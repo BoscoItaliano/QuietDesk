@@ -413,10 +413,22 @@ private func exerciseMixedRelay(_ fixture: Fixture, drop: Bool, blocked: Bool = 
                      "Video route change duplicated input or rebuilt the control peer")
 }
 
-// Both Macs sit behind the loopback "NAT", and interface addresses are not shared, so the node-observed
-// mapping is the only candidate: a direct path proves real sockets punched through the very ports they
-// use toward the Go node, with the inner DTLS session untouched.
-private func exerciseAssistedRelay(_ fixture: Fixture) throws {
+private struct CandidateExchange: Equatable {
+    let id: Data
+    let candidates: [RelayCandidate]
+
+    var boundCandidates: [RelayCandidate] {
+        let pairs = Dictionary(grouping: candidates, by: \.address).filter { Set($0.value.map(\.port)).count > 1 }
+        var seen = Set<String>()
+        // The bound port precedes its main-socket fallback. Restricting the fixture to the
+        // bound destinations makes real transmission through a bound socket observable.
+        return candidates.filter { pairs[$0.address] != nil && seen.insert($0.address).inserted }
+    }
+}
+
+// The node-assisted case advertises only node-observed loopback mappings. The hot-enable case starts
+// with assistance absent on the lease and exchanges real interface candidates over desktop TLS.
+private func exerciseAssistedRelay(_ fixture: Fixture, hotEnable: Bool = false) throws {
     let queue = DispatchQueue(label: "checks.relay.assisted-host")
     let key = try PairingKey.generate(), device = UUID()
     let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
@@ -426,6 +438,12 @@ private func exerciseAssistedRelay(_ fixture: Fixture) throws {
     let online = DispatchSemaphore(value: 0), localReady = DispatchSemaphore(value: 0), committed = DispatchSemaphore(value: 0)
     let frames = DispatchSemaphore(value: 0), viewerDirect = DispatchSemaphore(value: 0), hostDirect = DispatchSemaphore(value: 0)
     let viewerRelay = DispatchSemaphore(value: 0), hostRelay = DispatchSemaphore(value: 0)
+    let receivedHostCandidates = DispatchSemaphore(value: 0), receivedViewerCandidates = DispatchSemaphore(value: 0)
+    let hostRelayedTraffic = DispatchSemaphore(value: 0)
+    let hostOffer = RelayBox<CandidateExchange?>(nil), viewerOffer = RelayBox<CandidateExchange?>(nil)
+    let hostReceived = RelayBox<CandidateExchange?>(nil), viewerReceived = RelayBox<CandidateExchange?>(nil)
+    let viewerPath = RelayBox(RelayPeerPathState.relay), hostPath = RelayBox(RelayPeerPathState.relay)
+    let onlineCount = RelayBox(0), bindingAttempts = RelayBox(0), recoveredBinding = RelayBox(false)
     let hostMedia = RelayBox<MediaSession?>(nil), viewerMedia = RelayBox<MediaSession?>(nil), peers = RelayBox<[Peer]>([])
     let errors = RelayBox<[String]>([]), states = RelayBox<[String]>([]), sequence = RelayBox<UInt32>(0), shuttingDown = RelayBox(false)
     let hostAgent = RelayBox<RelayHostRegistration?>(nil)
@@ -437,9 +455,32 @@ private func exerciseAssistedRelay(_ fixture: Fixture) throws {
                 hostMedia.read()?.acceptAuxiliary(peer, role: role); return
             }
             do {
-                let media = try MediaSession.host(control: peer, key: key, port: hostPort.read(), settings: settings)
-                hostMedia.update { $0 = media }
-                media.hostDatagramBinding = { hostAgent.read()?.datagramBinding(for: $0) }
+                let media = try MediaSession.host(control: peer, key: key, port: hostPort.read(), settings: settings,
+                                                  relayRouting: hotEnable)
+                media.hostDatagramBinding = { endpoint in
+                    if hotEnable {
+                        bindingAttempts.update { $0 += 1 }
+                        // Force the accepted DTLS peer to miss the first route lookup.
+                        if bindingAttempts.read() == 1 { return nil }
+                    }
+                    let binding = hostAgent.read()?.datagramBinding(for: endpoint)
+                    if hotEnable, binding != nil { recoveredBinding.update { $0 = true } }
+                    return binding
+                }
+                if hotEnable {
+                    media.onDatagramChannelTraffic = { relayed, _, received in
+                        if relayed && received > 0 { hostRelayedTraffic.signal() }
+                    }
+                    media.onPeerAssistCapability = { endpoint, supported in
+                        hostAgent.read()?.setPeerControlSupported(supported, for: endpoint)
+                    }
+                    media.onPeerAssistCandidates = { id, candidates in
+                        let exchange = CandidateExchange(id: id, candidates: candidates)
+                        hostReceived.update { $0 = exchange }
+                        hostAgent.read()?.receiveDirectPeerCandidates(datagramID: id, candidates: exchange.boundCandidates)
+                        receivedViewerCandidates.signal()
+                    }
+                }
                 media.onPrepareRecovery = { $0(true) }
                 media.onProduceRecoveryFrame = { [weak media] in
                     sequence.update { $0 += 1 }; media?.sendVideo(relayPacket(sequence.read(), idr: true))
@@ -447,6 +488,7 @@ private func exerciseAssistedRelay(_ fixture: Fixture) throws {
                 media.onResumeFrames = { [weak media] in
                     sequence.update { $0 += 1 }; media?.sendVideo(relayPacket(sequence.read(), idr: false))
                 }
+                hostMedia.update { $0 = media }
                 peer.onMessageHandled = { message, resume in _ = media.receive(message); resume() }
                 media.start()
             } catch { errors.update { $0.append("Host media setup failed") } }
@@ -456,22 +498,42 @@ private func exerciseAssistedRelay(_ fixture: Fixture) throws {
     hostPort.update { $0 = listener.port!.rawValue }
     let agent = try RelayHostRegistration(endpoint: fixture.endpoint, accessKey: fixture.accessKey, deviceID: device,
         ownerKey: PairingKey.generate().data, localPort: listener.port!.rawValue, certificateAuthorities: fixture.authorities,
-        peerAssist: .on, peerInterfaceCandidates: false)
+        peerAssist: hotEnable ? .off : .on, peerInterfaceCandidates: hotEnable)
     hostAgent.update { $0 = agent }
-    agent.onStatus = { status in if case .online = status { online.signal() } }
+    agent.onStatus = { status in
+        if case .online = status {
+            onlineCount.update { $0 += 1 }
+            online.signal()
+        }
+        if case .failed(let error) = status, !shuttingDown.read() {
+            errors.update { $0.append("Registration failed: \(error.localizedDescription)") }
+        }
+    }
     agent.onPeerPath = { state in
+        hostPath.update { $0 = state }
         if case .direct = state { hostDirect.signal() } else if state == .relay { hostRelay.signal() }
     }
     agent.start()
     let bridge = try RelayViewerBridge(endpoint: fixture.endpoint, accessKey: fixture.accessKey, deviceID: device,
-        certificateAuthorities: fixture.authorities, peerAssist: .on, peerInterfaceCandidates: false)
+        certificateAuthorities: fixture.authorities, peerAssist: .on, peerInterfaceCandidates: hotEnable)
     bridge.onReady = { port in bridgePort.update { $0 = port }; localReady.signal() }
     bridge.onClose = { error in if !shuttingDown.read() { errors.update { $0.append("Bridge failed: \(error.localizedDescription)") } } }
     bridge.onDatagramFailure = { error in
         if !shuttingDown.read() { errors.update { $0.append("Datagram route failed: \(error.localizedDescription)") } }
     }
     bridge.onPeerPath = { state in
+        viewerPath.update { $0 = state }
         if case .direct = state { viewerDirect.signal() } else if state == .relay { viewerRelay.signal() }
+    }
+    if hotEnable {
+        agent.onDirectCandidates = { id, candidates in
+            hostOffer.update { $0 = CandidateExchange(id: id, candidates: candidates) }
+            hostMedia.read()?.sendPeerAssistCandidates(datagramID: id, candidates: candidates)
+        }
+        bridge.onDirectCandidates = { id, candidates in
+            viewerOffer.update { $0 = CandidateExchange(id: id, candidates: candidates) }
+            viewerMedia.read()?.sendPeerAssistCandidates(datagramID: id, candidates: candidates)
+        }
     }
     defer {
         shuttingDown.update { $0 = true }; viewerMedia.read()?.stop(); hostMedia.read()?.stop()
@@ -486,12 +548,23 @@ private func exerciseAssistedRelay(_ fixture: Fixture) throws {
     client.onReady = {
         do {
             let media = try MediaSession.viewer(control: client, key: key, host: "127.0.0.1", port: bridgePort.read()!,
-                                                settings: settings, relayedDatagram: true)
-            viewerMedia.update { $0 = media }
+                                                settings: settings, relayRouting: hotEnable, relayedDatagram: true)
             media.onVideo = { frame, complete in complete(true); if !frame.header.isIDR { frames.signal() } }
             media.onCommitStream = { _, _ in committed.signal() }
             media.onState = { state in states.update { $0.append(state) } }
-            media.onRelayedDatagramAuthenticated = { _, secret in bridge.enablePeerAssist(secret: secret) }
+            media.onRelayedDatagramAuthenticated = { endpoint, secret in
+                bridge.enablePeerAssist(secret: secret, for: endpoint)
+            }
+            if hotEnable {
+                media.onPeerAssistCapability = { endpoint, supported in bridge.setPeerControlSupported(supported, for: endpoint) }
+                media.onPeerAssistCandidates = { id, candidates in
+                    let exchange = CandidateExchange(id: id, candidates: candidates)
+                    viewerReceived.update { $0 = exchange }
+                    bridge.receiveDirectPeerCandidates(datagramID: id, candidates: exchange.boundCandidates)
+                    receivedHostCandidates.signal()
+                }
+            }
+            viewerMedia.update { $0 = media }
             client.onMessageHandled = { message, resume in _ = media.receive(message); resume() }
             media.start()
         } catch { errors.update { $0.append("Viewer media setup failed") } }
@@ -499,8 +572,29 @@ private func exerciseAssistedRelay(_ fixture: Fixture) throws {
     client.start()
     try waitRelay(committed, "Assisted relay media never committed: \(states.read()), \(errors.read())", seconds: 15)
     try waitRelay(frames, "Relay media did not resume its P-frame chain")
+    if hotEnable {
+        try requireRelay(bridge.peerTraffic.snapshot.relayed > 0 && states.read().contains("中继 UDP 视频"),
+                         "The lease did not carry relayed UDP before hot-enabling assistance: \(states.read())")
+        try requireRelay(recoveredBinding.read(), "DTLS verification did not recover the missed host route binding")
+        try waitRelay(hostRelayedTraffic, "Host inbound UDP kept the direct classification after rebinding", seconds: 5)
+        try waitRelay(receivedViewerCandidates, "The host did not receive the viewer's control-channel candidates")
+        agent.setPeerAssistMode(.on)
+        try waitRelay(receivedHostCandidates, "The viewer did not receive the host's control-channel candidates")
+        guard let host = hostOffer.read(), let viewer = viewerOffer.read() else {
+            throw RelayCheckFailure(message: "Local candidate exchange was incomplete")
+        }
+        try requireRelay(host.id.count == 16 && host.id == viewer.id && viewerReceived.read() == host && hostReceived.read() == viewer,
+                         "Desktop control changed the authenticated lease or its candidates")
+        try requireRelay(!host.boundCandidates.isEmpty && !viewer.boundCandidates.isEmpty,
+                         "The physical interface did not advertise separate bound and main socket ports")
+    }
     try waitRelay(viewerDirect, "Viewer never moved its relay lease onto the punched path: \(states.read())")
     try waitRelay(hostDirect, "Host never followed the viewer's nomination", seconds: 5)
+    if hotEnable {
+        try requireRelay(viewerPath.read() == .direct(.host) && hostPath.read() == .direct(.host),
+                         "The lease without node assistance did not select a host candidate")
+        try requireRelay(onlineCount.read() == 1, "Hot enable replaced the active host registration")
+    }
     Thread.sleep(forTimeInterval: 0.3)
     func deliver(_ count: Int) throws {
         for _ in 0..<count {
@@ -522,6 +616,13 @@ private func exerciseAssistedRelay(_ fixture: Fixture) throws {
     try requireRelay(bridge.peerTraffic.snapshot.relayed > relayed, "Video did not return to the node")
     try requireRelay(!states.read().dropFirst(mark).contains { $0.contains("TCP") }, "Path changes pushed media off UDP: \(states.read())")
     try requireRelay(errors.read().isEmpty, "Assisted session failed: \(errors.read())")
+    if hotEnable {
+        shuttingDown.update { $0 = true }
+        client.close("relay synthetic check finished")
+        bridge.stop()
+        try waitRelay(online, "The pending host registration did not reconnect after the active tunnels closed")
+        try requireRelay(onlineCount.read() == 2, "The host did not reconnect exactly once after its tunnels drained")
+    }
 }
 
 private func rejectedRelay(_ fixture: Fixture, wrongKey: Bool) throws {
@@ -619,6 +720,9 @@ private func rejectedRelay(_ fixture: Fixture, wrongKey: Bool) throws {
             run("Native endpoints preserve inner desktop DTLS media through authenticated Go datagram routing") { try exerciseRelay(fixture, udp: true) }
             run("Assisted relay UDP punches a direct path, keeps DTLS video flowing and returns to the node when turned off") {
                 try exerciseAssistedRelay(fixture)
+            }
+            run("Hot enabling assistance on a relay-only UDP lease punches with physical sockets and desktop control candidates") {
+                try exerciseAssistedRelay(fixture, hotEnable: true)
             }
             run("A confirmed node certificate covers registration, control, TCP bulk and DTLS routes") { try exerciseRelay(fixture, udp: true, pinned: true) }
             run("Relay access credentials cannot bypass a wrong desktop pairing key") { try exerciseRelay(fixture, udp: false, wrongPairing: true) }

@@ -152,8 +152,7 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published var mediaTCPOnly = UserDefaults.standard.bool(forKey: "mediaTCPOnly") {
         didSet { UserDefaults.standard.set(mediaTCPOnly, forKey: "mediaTCPOnly") }
     }
-    // Applies to both roles. Automatic and On switch live; leaving Off applies to the next video lease
-    // (viewer) or the next relay registration (host), because Off never negotiates the capability.
+    // Live UDP leases can use the desktop control exchange. Host registration is refreshed when idle.
     @Published var relayPeerAssist = RelayPeerAssistMode(rawValue: UserDefaults.standard.string(forKey: "relayPeerAssist") ?? "") ?? .automatic {
         didSet {
             UserDefaults.standard.set(relayPeerAssist.rawValue, forKey: "relayPeerAssist")
@@ -166,6 +165,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 viewerSession.mediaRelayBridge?.setPeerAssistMode(relayPeerAssist)
             }
             relayHostRegistrations.forEach { $0.setPeerAssistMode(relayPeerAssist) }
+            refreshRelayPeerStatus()
         }
     }
     @Published private(set) var relayPeerStatus = ""
@@ -230,6 +230,7 @@ final class DeskModel: ObservableObject, Identifiable {
     var mediaLossHigh: Bool { (mediaLossFraction ?? 0) >= MediaPathSample.corroboratedLoss }
     private var mediaRouteValue = ""
     private var peerPathState = RelayPeerPathState.relay
+    private var peerPathDiagnostic: RelayPeerPathDiagnostic?
     @Published var connectionDiagnosticsEnabled = UserDefaults.standard.bool(forKey: "connectionDiagnosticsEnabled") {
         didSet { services.updateConnectionReportPopup(connectionDiagnosticsEnabled) }
     }
@@ -1657,6 +1658,12 @@ final class DeskModel: ObservableObject, Identifiable {
                         self.setPeerPath(state, role: .host)
                     }
                 }
+                registration.onPeerPathDiagnostic = { [weak self, weak registration] diagnostic in
+                    DispatchQueue.main.async {
+                        guard let self, let registration, self.relayHostRegistrations.contains(where: { $0 === registration }) else { return }
+                        self.setPeerPathDiagnostic(diagnostic)
+                    }
+                }
                 registration.onServerInfo = { [weak self, weak registration] version, capabilities in
                     DispatchQueue.main.async {
                         guard let self, let registration,
@@ -2144,6 +2151,18 @@ final class DeskModel: ObservableObject, Identifiable {
                                 if let binding = registration.datagramBinding(for: endpoint) { return binding }
                             }
                             return nil
+                        }
+                        media.onPeerAssistCapability = { [weak media] endpoint, supported in
+                            for registration in relayRegistrations {
+                                registration.setPeerControlSupported(supported, for: endpoint) { [weak media] id, candidates in
+                                    media?.sendPeerAssistCandidates(datagramID: id, candidates: candidates)
+                                }
+                            }
+                        }
+                        media.onPeerAssistCandidates = { id, candidates in
+                            for registration in relayRegistrations {
+                                registration.receiveDirectPeerCandidates(datagramID: id, candidates: candidates)
+                            }
                         }
                         media.diagnostics = diagnostics
                         media.onVideoDeliveryDelay = { [weak mapping] delay in mapping?.noteVideoDeliveryDelay(delay) }
@@ -3026,10 +3045,28 @@ final class DeskModel: ObservableObject, Identifiable {
                 if self.mediaLoss != label { self.mediaLoss = label }
             }
         }
-        media.onRelayedDatagramAuthenticated = { [weak viewer] _, secret in
+        media.onRelayedDatagramAuthenticated = { [weak self, weak viewer] endpoint, secret in
             DispatchQueue.main.async {
-                guard let viewer else { return }
-                (viewer.mediaRelayBridge ?? viewer.relayBridge)?.enablePeerAssist(secret: secret)
+                guard let self, let viewer, self.viewerSession === viewer else { return }
+                viewer.relayBridge?.enablePeerAssist(secret: secret, for: endpoint)
+                viewer.mediaRelayBridge?.enablePeerAssist(secret: secret, for: endpoint)
+            }
+        }
+        media.onPeerAssistCapability = { [weak self, weak viewer, weak media] endpoint, supported in
+            DispatchQueue.main.async {
+                guard let self, let viewer, self.viewerSession === viewer else { return }
+                let sendCandidates: (Data, [RelayCandidate]) -> Void = { [weak media] id, candidates in
+                    media?.sendPeerAssistCandidates(datagramID: id, candidates: candidates)
+                }
+                viewer.relayBridge?.setPeerControlSupported(supported, for: endpoint, onDirectCandidates: sendCandidates)
+                viewer.mediaRelayBridge?.setPeerControlSupported(supported, for: endpoint, onDirectCandidates: sendCandidates)
+            }
+        }
+        media.onPeerAssistCandidates = { [weak self, weak viewer] id, candidates in
+            DispatchQueue.main.async {
+                guard let self, let viewer, self.viewerSession === viewer else { return }
+                viewer.relayBridge?.receiveDirectPeerCandidates(datagramID: id, candidates: candidates)
+                viewer.mediaRelayBridge?.receiveDirectPeerCandidates(datagramID: id, candidates: candidates)
             }
         }
         viewer.media = media
@@ -3185,12 +3222,20 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func observePeerPath(_ bridge: RelayViewerBridge, viewer: ViewerSession) {
         // A new lease starts on the relay even if its predecessor had confirmed a punched path.
+        setPeerPathDiagnostic(nil)
         setPeerPath(.relay, role: .viewer)
         bridge.onPeerPath = { [weak self, weak viewer, weak bridge] state in
             DispatchQueue.main.async {
                 guard let self, let viewer, let bridge, self.viewerSession === viewer,
                       viewer.relayBridge === bridge || viewer.mediaRelayBridge === bridge else { return }
                 self.setPeerPath(state, role: .viewer)
+            }
+        }
+        bridge.onPeerPathDiagnostic = { [weak self, weak viewer, weak bridge] diagnostic in
+            DispatchQueue.main.async {
+                guard let self, let viewer, let bridge, self.viewerSession === viewer,
+                      viewer.relayBridge === bridge || viewer.mediaRelayBridge === bridge else { return }
+                self.setPeerPathDiagnostic(diagnostic)
             }
         }
         bridge.onServerInfo = { [weak self, weak viewer, weak bridge] version, capabilities in
@@ -3210,6 +3255,7 @@ final class DeskModel: ObservableObject, Identifiable {
         mediaRouteValue = label
         let status = Self.peerRouteLabel(label, peerPath: peerPathState)
         if mediaTransportStatus != status { mediaTransportStatus = status }
+        refreshRelayPeerStatus()
     }
 
     // The bridge reports its outer path from real authenticated traffic; the label changes only once
@@ -3218,8 +3264,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard state != peerPathState else { return }
         peerPathState = state
         connectionDiagnostics?.setPeerPath(state)
-        let description = Self.peerPathDescription(state)
-        if relayPeerStatus != description { relayPeerStatus = description }
+        refreshRelayPeerStatus()
         if !mediaRouteValue.isEmpty {
             let status = Self.peerRouteLabel(mediaRouteValue, peerPath: state)
             if mediaTransportStatus != status { mediaTransportStatus = status }
@@ -3235,6 +3280,27 @@ final class DeskModel: ObservableObject, Identifiable {
         case .unreachable: phase = .failed
         }
         DiagnosticLog.shared.record(.peerPathChanged, role: role, state: phase, values: values)
+    }
+
+    private func setPeerPathDiagnostic(_ diagnostic: RelayPeerPathDiagnostic?) {
+        peerPathDiagnostic = diagnostic
+        refreshRelayPeerStatus()
+    }
+
+    private func refreshRelayPeerStatus() {
+        let description: String
+        if mediaRouteValue != "中继 UDP 视频" {
+            description = ""
+        } else if effectiveRelayPeerAssist == .off {
+            description = "已关闭打洞，视频经中继"
+        } else if peerPathState == .unreachable, peerPathDiagnostic == .localNetworkBlocked {
+            description = "局域网直连受阻，请检查系统「本地网络」权限、防火墙或路由器隔离（当前视频经中继）"
+        } else if peerPathState == .relay, peerPathDiagnostic == .peerAndRelayUnsupported {
+            description = "对端与中继节点版本较旧，未启用打洞辅助（视频经中继）"
+        } else {
+            description = Self.peerPathDescription(peerPathState)
+        }
+        if relayPeerStatus != description { relayPeerStatus = description }
     }
 
     private static func peerRouteLabel(_ label: String, peerPath: RelayPeerPathState) -> String {
@@ -6894,7 +6960,7 @@ final class DeskModel: ObservableObject, Identifiable {
         oldViewer.closeTailnetBridge?()
         controlTransportStatus = "尚未连接"
         mediaTransportStatus = "TCP 兼容模式"
-        mediaRouteValue = ""; peerPathState = .relay; relayPeerStatus = ""
+        mediaRouteValue = ""; peerPathState = .relay; peerPathDiagnostic = nil; relayPeerStatus = ""
         mediaLoss = ""; mediaLossFraction = nil
         automaticQualityNote = ""
         localNetworkQuality = false

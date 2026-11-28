@@ -114,6 +114,9 @@ public final class MediaSession: @unchecked Sendable {
     // Viewer only, once per relayed DTLS flow after it passed the session-key handshake and a
     // challenge in both directions. The secret lets the relay bridges authenticate a direct path.
     public var onRelayedDatagramAuthenticated: ((NWEndpoint, Data) -> Void)?
+    // Once per authenticated relay flow, before enabling its peer path.
+    public var onPeerAssistCapability: ((NWEndpoint, Bool) -> Void)?
+    public var onPeerAssistCandidates: ((Data, [RelayCandidate]) -> Void)?
     // Viewer only, on the media queue, once per sample window: the share of UDP video fragments that
     // missed the reorder window over about five seconds. Nil while video is not being received over
     // UDP (committed or on trial) or too few fragments arrived. Display and diagnostics only; path and quality policy do not use it.
@@ -243,6 +246,7 @@ public final class MediaSession: @unchecked Sendable {
     private var ingressBytes = 0
     private var ingressMessages = 0
     private var negotiated = false
+    private var peerAssistV1Negotiated = false
     private var sessionID: UUID?
     private var datagramKey: Data?
     private var grant: MediaBindingGrant?
@@ -375,7 +379,8 @@ public final class MediaSession: @unchecked Sendable {
                                               datagramInteractive: true, dynamicFrameWindow: true, parityFEC: true,
                                               blockFEC: true, datagramAudio: true,
                                               fecFragmentLimit: BlockFECPlanner.maximumProtectedFrameFragments,
-                                              fastRecovery: true))
+                                              fastRecovery: true,
+                                              peerAssistV1: self.relayRoutingEnabled && self.udpEnabled ? true : nil))
                 self.onState?("正在优化传输")
             }
         }
@@ -402,6 +407,15 @@ public final class MediaSession: @unchecked Sendable {
 
     public func sendVideo(_ packet: VideoPacket) {
         queue.async { [weak self] in self?.sendFrame(packet) }
+    }
+
+    public func sendPeerAssistCandidates(datagramID: Data, candidates: [RelayCandidate]) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped, self.peerAssistV1Negotiated, let sessionID = self.sessionID,
+                  let message = try? MediaControl(.peerCandidates, sessionID: sessionID,
+                                                  peerDatagramID: datagramID, peerCandidates: candidates).message() else { return }
+            self.control.send(message)
+        }
     }
 
     public func sendReliableData(_ message: Message) {
@@ -702,6 +716,7 @@ public final class MediaSession: @unchecked Sendable {
             if sessionID != nil { if offerSent { sendOffer() }; return }
             viewerAcceptsMarkedRepairs = value.markedRepairs == true
             relayRoutingNegotiated = relayRoutingEnabled && value.relayRouting == true
+            peerAssistV1Negotiated = relayRoutingNegotiated && value.peerAssistV1 == true
             datagramInteractiveNegotiated = value.datagramInteractive == true
             dynamicFrameWindowNegotiated = value.dynamicFrameWindow == true
             parityFECNegotiated = value.parityFEC == true
@@ -733,6 +748,7 @@ public final class MediaSession: @unchecked Sendable {
             sessionID = identifier; bindingToken = token; datagramKey = sessionKey
             negotiated = true; udpAvailable = udpEnabled && value.path != "tcp"
             relayRoutingNegotiated = relayRoutingEnabled && value.relayRouting == true
+            peerAssistV1Negotiated = relayRoutingNegotiated && udpEnabled && value.peerAssistV1 == true
             datagramInteractiveNegotiated = value.datagramInteractive == true
             dynamicFrameWindowNegotiated = value.dynamicFrameWindow == true
             parityFECNegotiated = value.parityFEC == true
@@ -746,6 +762,11 @@ public final class MediaSession: @unchecked Sendable {
             return
         }
         guard negotiated, value.sessionID == sessionID else { return }
+        if value.operation == .peerCandidates {
+            guard peerAssistV1Negotiated, let datagramID = value.peerDatagramID, let candidates = value.peerCandidates else { return }
+            onPeerAssistCandidates?(datagramID, candidates)
+            return
+        }
         if value.operation == .stats {
             guard side == .viewer, let milliseconds = value.encodeMilliseconds else { return }
             // Newer hosts report their window mean; an older host's per-second maximum is treated the same way.
@@ -1006,7 +1027,8 @@ public final class MediaSession: @unchecked Sendable {
                                  parityFEC: parityFECNegotiated ? true : nil,
                                  blockFEC: blockFECNegotiated ? true : nil,
                                  datagramAudio: datagramAudioNegotiated ? true : nil,
-                                 fastRecovery: fastRecoveryNegotiated ? true : nil))
+                                 fastRecovery: fastRecoveryNegotiated ? true : nil,
+                                 peerAssistV1: peerAssistV1Negotiated ? true : nil))
     }
 
     private func openAuxiliary(_ role: MediaChannelRole) {
@@ -1106,7 +1128,6 @@ public final class MediaSession: @unchecked Sendable {
 
     private func installDatagram(_ peer: BoundedDatagramPeer, hostBinding: ((Data) -> Void)? = nil, start: Bool = true, release: @escaping () -> Void = {}) {
         if side == .host { hostAssist = hostBinding; udpRelayed = hostBinding != nil }
-        let relayed = udpRelayed
         udpPeer = peer; udpVerified = false; receivedChallenge = false; challenges.clear(); lastPongAt = 0
         lastAnsweredChallengeAt = 0
         refreshInteractiveDatagramAvailability()
@@ -1122,7 +1143,7 @@ public final class MediaSession: @unchecked Sendable {
             self.control.trafficMeter.record(receivedBytes: receivedBytes)
             self.onBytes?(data.count)
             self.onChannelTraffic?(.mediaUDP, 0, receivedBytes)
-            self.onDatagramChannelTraffic?(relayed, 0, receivedBytes)
+            self.onDatagramChannelTraffic?(self.udpRelayed, 0, receivedBytes)
             self.diagnostics?.recordValue(.mediaDatagramReceivedBytes, data.count, kind: .mediaFrame)
             self.receiveDatagram(data)
         }
@@ -1267,10 +1288,16 @@ public final class MediaSession: @unchecked Sendable {
 
     private func verifiedUDP(receivedPong: Bool = true) {
         udpVerified = true
+        if side == .host, hostAssist == nil, let peer = udpPeer, let binding = hostDatagramBinding?(peer.endpoint) {
+            hostAssist = binding
+            udpRelayed = true
+            if active?.path == .udp { onState?(stateLabel(.udp)) }
+        }
         refreshInteractiveDatagramAvailability()
         if udpRelayed, let peer = udpPeer, assistAnnouncedPeer !== peer, let datagramKey, let sessionID {
             assistAnnouncedPeer = peer
             let secret = Self.peerAssistSecret(datagramKey: datagramKey, sessionID: sessionID)
+            onPeerAssistCapability?(peer.endpoint, peerAssistV1Negotiated)
             if side == .host { hostAssist?(secret) }
             else { onRelayedDatagramAuthenticated?(peer.endpoint, secret) }
         }

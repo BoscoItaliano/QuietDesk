@@ -8,27 +8,47 @@ public enum RelayRegistrationStatus {
 // A binding is captured when a DTLS peer is admitted. Only the registration queue
 // mutates leases, so its queued authentication cannot race a removal or port reuse.
 final class RelayHostDatagramBindings {
+    private struct Lease {
+        let port: UInt16
+        let activate: (Data) -> Void
+        let configureControl: ((Bool, ((Data, [RelayCandidate]) -> Void)?) -> Void)?
+    }
+
     private let queue: DispatchQueue
     private let lock = NSLock()
-    private var leases: [UUID: (port: UInt16, activate: (Data) -> Void)] = [:]
+    private var leases: [UUID: Lease] = [:]
 
     init(queue: DispatchQueue) { self.queue = queue }
 
-    func record(_ lease: UUID, port: UInt16, activate: @escaping (Data) -> Void) {
-        lock.withLock { leases[lease] = (port, activate) }
+    func record(_ lease: UUID, port: UInt16,
+                configureControl: ((Bool, ((Data, [RelayCandidate]) -> Void)?) -> Void)? = nil,
+                activate: @escaping (Data) -> Void) {
+        lock.withLock { leases[lease] = Lease(port: port, activate: activate, configureControl: configureControl) }
     }
 
     func remove(_ lease: UUID) { _ = lock.withLock { leases.removeValue(forKey: lease) } }
     func removeAll() { lock.withLock { leases.removeAll() } }
 
     func binding(for port: UInt16) -> ((Data) -> Void)? {
-        guard let lease = lock.withLock({ leases.first { $0.value.port == port }?.key }) else { return nil }
+        guard let lease = leaseID(for: port) else { return nil }
         return { [weak self] secret in
-            guard let self else { return }
-            queue.async {
-                let current = self.lock.withLock { self.leases[lease] }
-                if let current, current.port == port { current.activate(secret) }
-            }
+            self?.withLease(lease, port: port) { $0.activate(secret) }
+        }
+    }
+
+    func setPeerControlSupported(_ supported: Bool, for port: UInt16, onDirectCandidates: ((Data, [RelayCandidate]) -> Void)?) {
+        guard let lease = leaseID(for: port) else { return }
+        withLease(lease, port: port) { $0.configureControl?(supported, onDirectCandidates) }
+    }
+
+    private func leaseID(for port: UInt16) -> UUID? {
+        lock.withLock { leases.first { $0.value.port == port }?.key }
+    }
+
+    private func withLease(_ lease: UUID, port: UInt16, perform: @escaping (Lease) -> Void) {
+        queue.async { [weak self] in
+            guard let self, let current = self.lock.withLock({ self.leases[lease] }), current.port == port else { return }
+            perform(current)
         }
     }
 }
@@ -38,6 +58,8 @@ public final class RelayHostRegistration: @unchecked Sendable {
     public var onServerInfo: ((String?, [String]) -> Void)?
     /// Outer path of the most recently authenticated assisted video route; reported on the registration queue.
     public var onPeerPath: ((RelayPeerPathState) -> Void)?
+    public var onPeerPathDiagnostic: ((RelayPeerPathDiagnostic?) -> Void)?
+    public var onDirectCandidates: ((Data, [RelayCandidate]) -> Void)?
     public let peerTraffic = RelayPeerTrafficCounter()
     public let endpoint: RelayEndpoint
     public let deviceID: UUID
@@ -50,6 +72,8 @@ public final class RelayHostRegistration: @unchecked Sendable {
     private var channel: RelayTLSChannel?
     private var heartbeat: DispatchSourceTimer?
     private var registration: String?
+    private var registeredWithAssist = false
+    private var relayAdvertisesAssist = false
     private var started = false
     private var stopped = false
     private var generation = UUID()
@@ -62,6 +86,8 @@ public final class RelayHostRegistration: @unchecked Sendable {
     private var peerAssist: RelayPeerAssistMode
     private let peerInterfaceCandidates: Bool
     private var peerPath = RelayPeerPathState.relay
+    private var peerPathDiagnostic: RelayPeerPathDiagnostic?
+    private weak var peerPathRoute: HostDatagramRoute?
 
     public init(endpoint: RelayEndpoint, accessKey: Data, deviceID: UUID, ownerKey: Data, localPort: UInt16,
                 certificateAuthorities: [Data] = [], trustedCertificate: RelayNodeCertificate? = nil,
@@ -106,14 +132,49 @@ public final class RelayHostRegistration: @unchecked Sendable {
         Self.loopbackPort(of: endpoint).flatMap { datagramBindings.binding(for: $0) }
     }
 
-    /// Automatic/on switch immediately; turning assistance back on after "off" needs a new registration.
+    public func setPeerControlSupported(_ supported: Bool, for endpoint: NWEndpoint,
+                                        onDirectCandidates: ((Data, [RelayCandidate]) -> Void)? = nil) {
+        guard let port = Self.loopbackPort(of: endpoint) else { return }
+        datagramBindings.setPeerControlSupported(supported, for: port, onDirectCandidates: onDirectCandidates)
+    }
+
+    public func receiveDirectPeerCandidates(datagramID: Data, candidates: [RelayCandidate]) {
+        queue.async { [self] in routes[datagramID]?.pipe.receiveDirectPeerCandidates(candidates) }
+    }
+
     public func setPeerAssistMode(_ mode: RelayPeerAssistMode) {
-        queue.async { [self] in peerAssist = mode; routes.values.forEach { $0.setMode(mode) } }
+        queue.async { [self] in
+            peerAssist = mode
+            routes.values.forEach { $0.pipe.setMode(mode) }
+            reregisterIfIdle()
+        }
+    }
+
+    @discardableResult
+    private func reregisterIfIdle() -> Bool {
+        // The current mode and the last registration record a pending change until both routes drain.
+        guard peerAssist != .off, registration != nil, !registeredWithAssist,
+              forwarders.isEmpty, routes.isEmpty else { return false }
+        closeRegistrationChannel()
+        connect()
+        return true
+    }
+
+    private func selectPeerPathRoute(_ route: HostDatagramRoute?) {
+        guard peerPathRoute !== route else { return }
+        peerPathRoute = route
+        reportPeerPathDiagnostic(nil)
+        reportPeerPath(.relay)
     }
 
     private func reportPeerPath(_ state: RelayPeerPathState) {
         guard state != peerPath else { return }
         peerPath = state; onPeerPath?(state)
+    }
+
+    private func reportPeerPathDiagnostic(_ diagnostic: RelayPeerPathDiagnostic?) {
+        guard diagnostic != peerPathDiagnostic else { return }
+        peerPathDiagnostic = diagnostic; onPeerPathDiagnostic?(diagnostic)
     }
 
     public func ownsLocalEndpoint(_ endpoint: NWEndpoint) -> Bool {
@@ -135,8 +196,9 @@ public final class RelayHostRegistration: @unchecked Sendable {
             channel = connection
             connection.onReady = { [weak self, weak connection] in
                 guard let self, let connection, self.channel === connection, !self.stopped else { return }
+                let requestedAssist = self.peerAssist != .off
                 connection.send(RelayMessage(.register, accessKey: self.accessKey, deviceID: self.deviceID, ownerKey: self.ownerKey,
-                                             assist: self.peerAssist != .off ? true : nil))
+                                             assist: requestedAssist ? true : nil))
                 connection.readMessage(timeout: 10) { [weak self, weak connection] result in
                     guard let self, let connection, self.channel === connection else { return }
                     switch result {
@@ -145,6 +207,9 @@ public final class RelayHostRegistration: @unchecked Sendable {
                             self.disconnected(message.error ?? .invalid, channel: connection); return
                         }
                         self.registration = registration
+                        self.registeredWithAssist = requestedAssist
+                        self.relayAdvertisesAssist = message.capabilities?.contains("assist") == true
+                        if self.reregisterIfIdle() { return }
                         self.onServerInfo?(message.serverVersion, message.capabilities ?? [])
                         self.onStatus?(.online)
                         let timer = DispatchSource.makeTimerSource(queue: self.queue)
@@ -196,51 +261,76 @@ public final class RelayHostRegistration: @unchecked Sendable {
                             guard let self else { return }
                             self.endpointLock.withLock { _ = self.localSources.removeValue(forKey: id) }
                             self.forwarders.removeValue(forKey: id)
+                            self.reregisterIfIdle()
                         }
                         forwarder.start()
                     }
                 case .incomingDatagram:
                     guard let id = message.datagramID else { throw RelayServiceError.invalid }
                     if self.routes.count < 4, self.routes[id] == nil {
-                        let assist = message.assist == true && self.peerAssist != .off ? self.peerAssist : nil
                         let route = try HostDatagramRoute(message: message, endpoint: self.endpoint, localPort: self.localPort, queue: self.queue,
-                                                          assist: assist, counter: self.peerTraffic,
+                                                          mode: self.peerAssist, counter: self.peerTraffic,
                                                           interfaceCandidates: self.peerInterfaceCandidates)
                         self.routes[id] = route
-                        route.onConsent = { [weak self, weak connection] candidates in
-                            guard let self, let connection, self.channel === connection else { return }
-                            connection.send(RelayMessage(.assist, datagramID: id, candidates: candidates))
+                        if message.assist == true {
+                            route.pipe.onConsent = { [weak self, weak connection] candidates in
+                                guard let self, let connection, self.channel === connection else { return }
+                                connection.send(RelayMessage(.assist, datagramID: id, candidates: candidates))
+                            }
                         }
-                        route.onPathState = { [weak self] state in self?.reportPeerPath(state) }
+                        route.pipe.onDirectCandidates = { [weak self, weak route] id, candidates in
+                            guard let self, let route else { return }
+                            (route.onDirectCandidates ?? self.onDirectCandidates)?(id, candidates)
+                        }
+                        route.pipe.onPathState = { [weak self, weak route] state in
+                            guard let self, let route, self.peerPathRoute === route else { return }
+                            self.reportPeerPath(state)
+                        }
+                        route.pipe.onPathDiagnostic = { [weak self, weak route] diagnostic in
+                            guard let self, let route, self.peerPathRoute === route else { return }
+                            let reported = self.relayAdvertisesAssist && diagnostic == .peerAndRelayUnsupported ? nil : diagnostic
+                            self.reportPeerPathDiagnostic(reported)
+                        }
                         let lease = UUID()
-                        route.onLocalReady = { [weak self, weak route] connection in
-                            guard let self, let port = Self.localEndpointPort(of: connection) else { return }
-                            self.datagramBindings.record(lease, port: port) { [weak route] secret in route?.enableAssist(secret: secret) }
+                        route.onLocalReady = { [weak self, weak route] port in
+                            guard let self else { return }
+                            self.datagramBindings.record(lease, port: port, configureControl: { [weak self, weak route] supported, callback in
+                                guard let self, let route else { return }
+                                self.selectPeerPathRoute(route)
+                                route.onDirectCandidates = callback
+                                route.pipe.setPeerControlSupported(supported)
+                            }) { [weak self, weak route] secret in
+                                guard let self, let route else { return }
+                                self.selectPeerPathRoute(route)
+                                route.pipe.enableAssist(secret: secret)
+                            }
                         }
                         route.onClose = { [weak self, weak route] in
                             guard let self, let route, self.routes[id] === route else { return }
                             self.datagramBindings.remove(lease)
                             self.routes.removeValue(forKey: id)
-                            if route.assisted { self.reportPeerPath(.relay) }
+                            if self.peerPathRoute === route { self.selectPeerPathRoute(nil) }
+                            self.reregisterIfIdle()
                         }
                         route.start()
                     }
                 case .datagramClosed:
                     if let id = message.datagramID { self.routes[id]?.close() }
                 case .peerCandidates:
-                    if let id = message.datagramID, let candidates = message.candidates { self.routes[id]?.receivePeerCandidates(candidates) }
+                    if let id = message.datagramID, let candidates = message.candidates { self.routes[id]?.pipe.receivePeerCandidates(candidates) }
                 case .error: throw message.error ?? RelayServiceError.invalid
                 default: throw RelayServiceError.invalid
                 }
-                self.readNext(connection)
+                if self.channel === connection { self.readNext(connection) }
             } catch { self.disconnected(error, channel: connection) }
         }
     }
 
     private func disconnected(_ error: Error, channel connection: RelayTLSChannel) {
         guard channel === connection else { return }
-        channel = nil; registration = nil; generation = UUID()
-        heartbeat?.cancel(); heartbeat = nil; connection.close(); closeRoutes()
+        generation = UUID()
+        closeRegistrationChannel()
+        closeRoutes()
         guard !stopped else { return }
         onStatus?(.failed(error))
         let mayRetry = (error as? RelayServiceError)?.retryable ?? (error as? RelayTransportError)?.retryable ?? false
@@ -251,7 +341,15 @@ public final class RelayHostRegistration: @unchecked Sendable {
         }
     }
 
+    private func closeRegistrationChannel() {
+        heartbeat?.cancel(); heartbeat = nil
+        let connection = channel; channel = nil; registration = nil; registeredWithAssist = false
+        relayAdvertisesAssist = false
+        connection?.close()
+    }
+
     private func closeRoutes() {
+        selectPeerPathRoute(nil)
         let forwards = Array(forwarders.values); forwarders.removeAll()
         let datagrams = Array(routes.values); routes.removeAll()
         endpointLock.withLock { localSources.removeAll() }
@@ -263,8 +361,8 @@ public final class RelayHostRegistration: @unchecked Sendable {
     public func stop() {
         queue.async { [self] in
             guard !stopped else { return }; stopped = true; generation = UUID()
-            heartbeat?.cancel(); heartbeat = nil
-            let connection = channel; channel = nil; registration = nil; connection?.close(); closeRoutes()
+            closeRegistrationChannel()
+            closeRoutes()
         }
     }
 
@@ -273,68 +371,74 @@ public final class RelayHostRegistration: @unchecked Sendable {
 
 private final class HostDatagramRoute {
     var onClose: (() -> Void)?
-    var onLocalReady: ((NWConnection) -> Void)?
-    var onConsent: (([RelayCandidate]) -> Void)? {
-        get { assistedPipe?.onConsent } set { assistedPipe?.onConsent = newValue }
-    }
-    var onPathState: ((RelayPeerPathState) -> Void)? {
-        get { assistedPipe?.onPathState } set { assistedPipe?.onPathState = newValue }
-    }
-    var assisted: Bool { assistedPipe != nil }
-    private let pipe: RelayDatagramPipe
-    private let assistedPipe: RelayAssistedPipe?
+    var onLocalReady: ((UInt16) -> Void)?
+    var onDirectCandidates: ((Data, [RelayCandidate]) -> Void)?
+    let pipe: RelayAssistedPipe
     private let local: NWConnection
     private let queue: DispatchQueue
     private var closed = false
     private var pipeReady = false
-    private var localReady = false
+    private var localConnectionReady = false
+    private var registeredLocalPort: UInt16?
 
     init(message: RelayMessage, endpoint: RelayEndpoint, localPort: UInt16, queue: DispatchQueue,
-         assist: RelayPeerAssistMode?, counter: RelayPeerTrafficCounter, interfaceCandidates: Bool) throws {
+         mode: RelayPeerAssistMode, counter: RelayPeerTrafficCounter, interfaceCandidates: Bool) throws {
         guard let id = message.datagramID, let key = message.datagramKey, message.udpPort != nil else { throw RelayServiceError.invalid }
         self.queue = queue
-        if let assist {
-            let assisted = try RelayAssistedPipe(endpoint: endpoint, id: id, key: key, side: 1, mode: assist, queue: queue,
-                                                 counter: counter, probePort: message.probePort(relativeTo: endpoint),
-                                                 interfaceCandidates: interfaceCandidates)
-            assistedPipe = assisted; pipe = assisted
-        } else {
-            assistedPipe = nil
-            pipe = try RelayUDPPipe(endpoint: endpoint, port: endpoint.port, id: id, key: key, side: 1, queue: queue)
-        }
-        local = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: localPort)!, using: .udp)
+        let serverAssistSupported = message.assist == true
+        // Keep the same relay socket and lease if assistance is enabled during this session.
+        pipe = try RelayAssistedPipe(endpoint: endpoint, id: id, key: key, side: 1, mode: mode, queue: queue,
+                                     counter: counter,
+                                     probePort: serverAssistSupported ? message.probePort(relativeTo: endpoint) : nil,
+                                     interfaceCandidates: interfaceCandidates, serverAssistSupported: serverAssistSupported)
+        let parameters = NWParameters.udp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        local = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: localPort)!, using: parameters)
     }
-    func enableAssist(secret: Data) { assistedPipe?.enableAssist(secret: secret) }
-    func receivePeerCandidates(_ candidates: [RelayCandidate]) { assistedPipe?.receivePeerCandidates(candidates) }
-    func setMode(_ mode: RelayPeerAssistMode) { assistedPipe?.setMode(mode) }
+
     func start() {
         pipe.onReady = { [weak self] in self?.pipeReady = true; self?.receiveIfReady() }
         pipe.onPayload = { [weak self] data, complete in
-            guard let self, self.localReady, !self.closed else { complete(false); return }
-            self.onLocalReady?(self.local)
+            guard let self, !self.closed else { complete(false); return }
+            self.registerLocalIfReady(endpoint: self.local.currentPath?.localEndpoint)
+            guard self.registeredLocalPort != nil else { complete(false); return }
             self.local.send(content: data, completion: .contentProcessed { error in complete(error == nil) })
         }
         pipe.onClose = { [weak self] _ in self?.close() }
-        local.pathUpdateHandler = { [weak self] _ in
-            guard let self, self.localReady, !self.closed else { return }
-            self.onLocalReady?(self.local)
+        local.pathUpdateHandler = { [weak self] path in
+            self?.registerLocalIfReady(endpoint: path.localEndpoint)
         }
         local.stateUpdateHandler = { [weak self] state in
             guard let self, !self.closed else { return }
             switch state {
             case .ready:
-                self.localReady = true; self.onLocalReady?(self.local)
-                self.pipe.start()
+                self.localConnectionReady = true
+                self.registerLocalIfReady(endpoint: self.local.currentPath?.localEndpoint)
             case .failed, .cancelled: self.close()
             default: break
             }
         }
         local.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.registeredLocalPort == nil else { return }
+            self.close()
+        }
     }
+
+    private func registerLocalIfReady(endpoint: NWEndpoint?) {
+        guard localConnectionReady, !closed, let endpoint,
+              let port = RelayHostRegistration.loopbackPort(of: endpoint), port != registeredLocalPort else { return }
+        let needsStart = registeredLocalPort == nil
+        // Register the source port synchronously before the node can forward the first DTLS record.
+        onLocalReady?(port)
+        registeredLocalPort = port
+        if needsStart { pipe.start() }
+    }
+
     private var reading = false
     private var sending = 0
     private func receiveIfReady() {
-        guard pipeReady, localReady, !closed, !reading, sending < 64 else { return }
+        guard pipeReady, registeredLocalPort != nil, !closed, !reading, sending < 64 else { return }
         reading = true
         local.receiveMessage { [weak self] data, _, complete, error in
             guard let self, !self.closed else { return }; self.reading = false

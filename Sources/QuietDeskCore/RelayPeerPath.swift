@@ -30,6 +30,11 @@ public enum RelayPeerPathState: Equatable, Sendable {
     }
 }
 
+public enum RelayPeerPathDiagnostic: Equatable, Sendable {
+    case localNetworkBlocked
+    case peerAndRelayUnsupported
+}
+
 public struct RelayPeerAddress: Hashable, Sendable, CustomStringConvertible {
     public let host: String
     public let port: UInt16
@@ -124,6 +129,16 @@ public struct RelayPeerAddress: Hashable, Sendable, CustomStringConvertible {
         }
         return [preferred] + rest
     }
+}
+
+private extension IPv4Address {
+    var isPrivateLAN: Bool {
+        let bytes = rawValue
+        return bytes[0] == 10 || (bytes[0] == 172 && (16...31).contains(bytes[1])) ||
+            (bytes[0] == 192 && bytes[1] == 168)
+    }
+
+    var networkWord: UInt32 { rawValue.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) } }
 }
 
 public enum NATType: Equatable, Sendable {
@@ -352,7 +367,7 @@ public final class RelayPeerAgent {
     }
     private struct Remote {
         let address: RelayPeerAddress
-        let kind: RelayCandidate.Kind
+        var kind: RelayCandidate.Kind
         var due: TimeInterval
         var sent = 0
         var roundTrip: TimeInterval?
@@ -423,7 +438,7 @@ public final class RelayPeerAgent {
         for candidate in candidates.prefix(RelayCandidate.maximumPeer) where candidate.kind != .prflx && candidate.port > 0 {
             guard let host = RelayCandidate.canonicalAddress(candidate.address, allowLoopback: allowLoopback && candidate.kind == .srflx) else { continue }
             let address = RelayPeerAddress(host: host, port: candidate.port)
-            if candidate.kind == .srflx { srflxAddresses.append(address) }
+            if candidate.kind == .srflx, IPv4Address(host) != nil { srflxAddresses.append(address) }
             if !merged.contains(where: { $0.address == address }) { merged.append(Remote(address: address, kind: candidate.kind, due: now)) }
         }
         if srflxAddresses.count >= 2, let latest = srflxAddresses.last {
@@ -437,10 +452,17 @@ public final class RelayPeerAgent {
             merged.append(learned)
         }
         let changed = Set(merged.map(\.address)) != Set(remotes.map(\.address))
+        if !changed {
+            for index in remotes.indices {
+                if let current = merged.first(where: { $0.address == remotes[index].address }) {
+                    remotes[index].kind = current.kind
+                }
+            }
+            return []
+        }
         // Only a replacement list means the peer moved; the first list is the ordinary start.
-        if changed, !remotes.isEmpty { candidatesChanged = now }
+        if !remotes.isEmpty { candidatesChanged = now }
         remotes = merged
-        guard changed else { return [] }
         guard mode != .off else { return [] }
         if side == 1 { return beginHostChecks(now, reset: true) }
         if case .direct = phase { return [] }
@@ -459,7 +481,9 @@ public final class RelayPeerAgent {
             selected = nil; phase = .idle(next: nil); hostChecksUntil = 0
             return actions + setState(.relay)
         }
-        guard side == 0 else { return [] }
+        if side == 1 {
+            return previous == .off && !remotes.isEmpty ? beginHostChecks(now, reset: true) : []
+        }
         if previous == .off { failures = 0; return startAttempt(now) }
         if newMode == .on, case .relayPreferred = phase { return startAttempt(now) }
         return []
@@ -490,13 +514,21 @@ public final class RelayPeerAgent {
 
     /// `source` is nil for packets that arrived inside the authenticated relay datagram stream.
     public func receive(_ packet: Data, from sourceAddress: RelayPeerAddress?, now: TimeInterval) -> (payload: Data?, actions: [Action]) {
+        receive(packet, from: sourceAddress, now: now, onAuthenticatedSource: nil)
+    }
+
+    func receive(_ packet: Data, from sourceAddress: RelayPeerAddress?, now: TimeInterval,
+                 onAuthenticatedSource: ((RelayPeerAddress) -> Void)?) -> (payload: Data?, actions: [Action]) {
         let source: RelayPeerAddress?
         if let sourceAddress, sourceAddress != selected {
             guard sourceAddress.port > 0, let host = RelayCandidate.canonicalAddress(sourceAddress.host, allowLoopback: allowLoopback) else { return (nil, []) }
             source = RelayPeerAddress(host: host, port: sourceAddress.port)
         } else { source = sourceAddress }
-        guard let (kind, viaRelay, payload) = open(packet), viaRelay == (source == nil) else { return (nil, []) }
-        if let source, source == selected { lastDirectReceive = now }
+        guard let (kind, payload) = open(packet, viaRelay: source == nil) else { return (nil, []) }
+        if let source {
+            onAuthenticatedSource?(source)
+            if source == selected { lastDirectReceive = now }
+        }
         switch kind {
         case .data:
             return (source == nil ? nil : payload, [])
@@ -586,11 +618,13 @@ public final class RelayPeerAgent {
                 if let packet = seal(.attempt, Data(), viaRelay: true) { actions.append(.sendViaRelay(packet)) }
             }
             if now - lastRelayProbe >= timing.checkingRelayProbe { actions += probeRelay(now) }
-            if let firstSuccess, let best = remotes.filter({ $0.roundTrip != nil }).min(by: { $0.roundTrip! < $1.roundTrip! }) {
+            if let firstSuccess, let best = remotes.filter({ $0.roundTrip != nil }).min(by: { $0.roundTrip! < $1.roundTrip! }),
+               let direct = best.roundTrip {
                 let settled = now - firstSuccess >= timing.grace || remotes.allSatisfy { $0.roundTrip != nil }
-                let relayKnown = relayRoundTrip != nil || mode == .on || now - firstSuccess >= timing.relayWait
+                let fastLAN = best.kind == .host && IPv4Address(best.address.host)?.isPrivateLAN == true && direct <= 0.05
+                let relayKnown = fastLAN || relayRoundTrip != nil || mode == .on || now - firstSuccess >= timing.relayWait
                 guard settled, relayKnown else { return actions }
-                if mode == .automatic, let relay = relayRoundTrip, Self.slower(best.roundTrip!, than: relay) {
+                if mode == .automatic, !fastLAN, let relay = relayRoundTrip, Self.slower(direct, than: relay) {
                     // With a single candidate, allSatisfy is true on the first reply. Let later
                     // probes correct startup jitter before committing to the relay retry interval.
                     if remotes.count == 1, now - firstSuccess < timing.grace { return actions }
@@ -817,25 +851,26 @@ public final class RelayPeerAgent {
         return data
     }
 
-    private func open(_ data: Data) -> (Kind, Bool, Data)? {
+    private func open(_ data: Data, viaRelay: Bool) -> (Kind, Data)? {
         guard data.count >= Self.overhead, data.count <= Self.overhead + Self.maximumPayloadBytes, Self.isPeerPacket(data) else { return nil }
         let body = Data(data.dropLast(32))
         guard HMAC<SHA256>.isValidAuthenticationCode(Data(data.suffix(32)), authenticating: body, using: receiveKey) else { return nil }
         var reader = ByteReader(body)
         guard (try? reader.skip(4)) != nil, let sender: UInt8 = try? reader.take(), let flags: UInt8 = try? reader.take(),
               let sequence: UInt64 = try? reader.take(), let lease = try? reader.bytes(16), let length: UInt16 = try? reader.take(),
-              sender == 1 - side, lease == leaseID, Int(length) == reader.remaining,
+              sender == 1 - side, lease == leaseID, Int(length) == reader.remaining, (flags & 0x80 != 0) == viaRelay,
               let kind = Kind(rawValue: flags & 0x7f), let payload = try? reader.bytes(Int(length)) else { return nil }
-        let viaRelay = flags & 0x80 != 0
         let fresh = viaRelay ? relayReplay.accept(sequence) : directReplay.accept(sequence)
-        return fresh ? (kind, viaRelay, Data(payload)) : nil
+        return fresh ? (kind, Data(payload)) : nil
     }
 }
 
-/// One non-blocking dual-stack UDP socket. Reaching the node and the peer from the same local port is
-/// what lets the node-observed NAT mapping serve as the peer's destination.
+/// A non-blocking dual-stack UDP socket, optionally scoped to a local interface.
 final class RelayPeerSocket {
-    enum SendResult { case sent, dropped, failed }
+    enum SendResult {
+        case sent, dropped, localNetworkBlocked, failed
+        var isFailure: Bool { self == .failed || self == .localNetworkBlocked }
+    }
     var onPacket: ((Data, RelayPeerAddress) -> Void)?
     let port: UInt16
     private let descriptor: Int32
@@ -843,7 +878,22 @@ final class RelayPeerSocket {
     private var buffer = [UInt8](repeating: 0, count: 2048)
     private var closed = false
 
-    init(queue: DispatchQueue) throws {
+    private enum InterfaceBindingError: Error { case ipv4OptionUnsupported }
+
+    convenience init(queue: DispatchQueue, boundInterfaceIndex: UInt32? = nil) throws {
+        try self.init(queue: queue, boundInterfaceIndex: boundInterfaceIndex, useIPv6BindingOptionOnly: false)
+    }
+
+    static func bound(to index: UInt32, queue: DispatchQueue) throws -> RelayPeerSocket {
+        do {
+            return try RelayPeerSocket(queue: queue, boundInterfaceIndex: index)
+        } catch InterfaceBindingError.ipv4OptionUnsupported {
+            // Darwin's IPv6 option sets the shared PCB interface for IPv6 and mapped IPv4.
+            return try RelayPeerSocket(queue: queue, boundInterfaceIndex: index, useIPv6BindingOptionOnly: true)
+        }
+    }
+
+    private init(queue: DispatchQueue, boundInterfaceIndex: UInt32?, useIPv6BindingOptionOnly: Bool) throws {
         let descriptor = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
         guard descriptor >= 0 else { throw RelayTransportError.network }
         func option(_ level: Int32, _ name: Int32, _ value: Int32) -> Bool {
@@ -861,6 +911,19 @@ final class RelayPeerSocket {
                 }
             } && fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK) == 0
         guard bound else { Darwin.close(descriptor); throw RelayTransportError.network }
+        if let boundInterfaceIndex, boundInterfaceIndex > 0 {
+            let index = Int32(bitPattern: boundInterfaceIndex)
+            guard option(IPPROTO_IPV6, IPV6_BOUND_IF, index) else {
+                Darwin.close(descriptor)
+                throw RelayTransportError.network
+            }
+            if !useIPv6BindingOptionOnly, !option(IPPROTO_IP, IP_BOUND_IF, index) {
+                let error = errno
+                Darwin.close(descriptor)
+                if error == EINVAL { throw InterfaceBindingError.ipv4OptionUnsupported }
+                throw RelayTransportError.network
+            }
+        }
         // Video bursts are much larger than the default UDP buffers; a smaller system limit only means more drops.
         _ = option(SOL_SOCKET, SO_RCVBUF, 2 << 20); _ = option(SOL_SOCKET, SO_SNDBUF, 2 << 20)
         // The punched path carries the same interactive video as the relayed one.
@@ -895,7 +958,12 @@ final class RelayPeerSocket {
         }
         guard let written else { return .failed }
         if written == data.count { return .sent }
-        return written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) ? .dropped : .failed
+        guard written < 0 else { return .failed }
+        let error = errno
+        if error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS { return .dropped }
+        if error == EPERM || error == EACCES || error == EHOSTUNREACH,
+           IPv4Address(destination.host)?.isPrivateLAN == true { return .localNetworkBlocked }
+        return .failed
     }
 
     func close() {
@@ -908,6 +976,22 @@ final class RelayPeerSocket {
 
 public enum RelayPeerLocalCandidates {
     private static let ignoredPrefixes = ["awdl", "llw", "anpi", "ipsec", "gif", "stf", "xhc", "pktap"]
+
+    struct IPv4Subnet {
+        let address: UInt32
+        let netmask: UInt32
+
+        func contains(_ destination: IPv4Address) -> Bool {
+            (destination.networkWord & netmask) == (address & netmask)
+        }
+    }
+
+    struct InterfaceAddress {
+        let name: String
+        let address: String
+        let tunnel: Bool
+        var ipv4Subnet: IPv4Subnet?
+    }
 
     public static func isUsableInterface(name: String, ipv4 bytes: Data) -> Bool {
         guard bytes.count == 4 else { return false }
@@ -926,7 +1010,7 @@ public enum RelayPeerLocalCandidates {
     }
 
     public static func interfacePriority(name: String, address: String, preferred: String?, tunnel: Bool) -> Int {
-        if address == preferred { return 0 }
+        if !tunnel && address == preferred { return 0 }
         let lower = name.lowercased()
         if !tunnel && lower.hasPrefix("en") { return 1 }
         if !tunnel { return 2 }
@@ -935,56 +1019,91 @@ public enum RelayPeerLocalCandidates {
 
     /// Interface addresses another Mac on the same LAN or IPv6 internet can try. Loopback,
     /// link-local and multicast addresses are never reported.
-    public static func gather(port: UInt16) -> [RelayCandidate] {
-        typealias InterfaceAddress = (address: String, priority: Int)
-        let preferredV4 = preferredIPv4(), preferredV6 = preferredIPv6()
-        var ipv4: [InterfaceAddress] = [], ipv6: [InterfaceAddress] = []
-        func record(_ address: String, priority: Int, in list: inout [InterfaceAddress]) {
-            if let existing = list.firstIndex(where: { $0.address == address }) {
-                list[existing].priority = min(list[existing].priority, priority)
-            } else {
-                list.append((address, priority))
-            }
-        }
-        func ordered(_ list: [InterfaceAddress]) -> [String] {
-            list.enumerated()
-                .sorted { $0.element.priority != $1.element.priority ? $0.element.priority < $1.element.priority : $0.offset < $1.offset }
-                .map(\.element.address)
-        }
-        var head: UnsafeMutablePointer<ifaddrs>?
-        if getifaddrs(&head) == 0, let first = head {
-            defer { freeifaddrs(head) }
-            for pointer in sequence(first: first, next: { $0.pointee.ifa_next }) {
-                let entry = pointer.pointee, flags = Int32(entry.ifa_flags)
-                guard flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0,
-                      let namePointer = entry.ifa_name, let address = entry.ifa_addr else { continue }
-                let name = String(cString: namePointer)
-                let tunnel = flags & IFF_POINTOPOINT != 0 || name.lowercased().hasPrefix("utun")
-                switch Int32(address.pointee.sa_family) {
-                case AF_INET:
-                    let bytes = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { pointer in
-                        withUnsafeBytes(of: pointer.pointee.sin_addr) { Data($0) }
-                    }
-                    guard isUsableInterface(name: name, ipv4: bytes),
-                          let canonical = RelayCandidate.canonicalAddress(RelayPeerAddress.text(v4: bytes), allowLoopback: false) else { continue }
-                    record(canonical, priority: interfacePriority(name: name, address: canonical, preferred: preferredV4, tunnel: tunnel), in: &ipv4)
-                case AF_INET6:
-                    let ipv6Address = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
-                    let bytes = withUnsafeBytes(of: ipv6Address.sin6_addr) { Data($0) }
-                    guard !tunnel, ipv6Address.sin6_scope_id == 0, isUsableIPv6Interface(name: name, ipv6: bytes),
-                          let canonical = RelayCandidate.canonicalAddress(RelayPeerAddress.text(v6: bytes), allowLoopback: false) else { continue }
-                    record(canonical, priority: interfacePriority(name: name, address: canonical, preferred: preferredV6, tunnel: false), in: &ipv6)
-                default: continue
-                }
-            }
-        }
-        let globalIPv6 = ordered(ipv6).prefix(2)
-        let primaryIPv4 = ordered(ipv4).prefix(min(3, RelayCandidate.maximumLocal - globalIPv6.count))
-        return (Array(globalIPv6) + primaryIPv4)
-            .map { RelayCandidate(kind: .host, address: $0, port: port) }
+    public static func gather(port: UInt16, interfacePorts: [String: UInt16] = [:],
+                              limit: Int = RelayCandidate.maximumLocal) -> [RelayCandidate] {
+        gather(port: port, interfacePorts: interfacePorts, limit: limit, interfaces: interfaces())
     }
 
-    private static func preferredIPv4() -> String? {
+    static func gather(port: UInt16, interfacePorts: [String: UInt16], limit: Int,
+                       interfaces: [InterfaceAddress]) -> [RelayCandidate] {
+        guard !interfaces.isEmpty else { return [] }
+        return gather(port: port, interfacePorts: interfacePorts, limit: limit, interfaces: interfaces,
+                      routedIPv4: routedIPv4(), preferredV6: preferredIPv6())
+    }
+
+    static func gather(port: UInt16, interfacePorts: [String: UInt16], limit: Int,
+                       interfaces: [InterfaceAddress], routedIPv4: String?, preferredV6: String?) -> [RelayCandidate] {
+        guard port > 0, limit > 0 else { return [] }
+        let preferredV4 = preferredIPv4(routed: routedIPv4, interfaces: interfaces)
+        var seen = Set<String>()
+        func ordered(_ list: [InterfaceAddress], preferred: String?) -> [InterfaceAddress] {
+            list.enumerated().map { entry in
+                (entry.offset, entry.element, interfacePriority(name: entry.element.name, address: entry.element.address,
+                                                               preferred: preferred, tunnel: entry.element.tunnel))
+            }
+            .sorted { ($0.2, $0.0) < ($1.2, $1.0) }
+            .map { $0.1 }
+            .filter { seen.insert($0.address).inserted }
+        }
+        let physicalIPv4 = ordered(interfaces.filter { !$0.tunnel && IPv4Address($0.address) != nil }, preferred: preferredV4)
+        let globalIPv6 = ordered(interfaces.filter { !$0.tunnel && IPv4Address($0.address) == nil }, preferred: preferredV6)
+        let tunnelIPv4 = ordered(interfaces.filter { $0.tunnel && IPv4Address($0.address) != nil }, preferred: nil)
+        let orderedAddresses = Array(physicalIPv4.prefix(2)) + Array(globalIPv6.prefix(2)) +
+            physicalIPv4.dropFirst(2) + globalIPv6.dropFirst(2) + tunnelIPv4
+        let primary = orderedAddresses.map { entry in
+            let boundPort = entry.tunnel ? 0 : interfacePorts[entry.name] ?? 0
+            return RelayCandidate(kind: .host, address: entry.address, port: boundPort > 0 ? boundPort : port)
+        }
+        if limit <= RelayCandidate.maximumLocal { return Array(primary.prefix(limit)) }
+        // Keep the primary candidates at the front, then advertise their unbound fallback ports.
+        let first = primary.prefix(RelayCandidate.maximumLocal)
+        let fallback = first.compactMap { candidate in
+            candidate.port != port ? RelayCandidate(kind: .host, address: candidate.address, port: port) : nil
+        }
+        return Array((Array(first) + fallback + primary.dropFirst(first.count)).prefix(limit))
+    }
+
+    static func interfaces() -> [InterfaceAddress] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
+        defer { freeifaddrs(head) }
+        return sequence(first: first, next: { $0.pointee.ifa_next }).compactMap { pointer in
+            let entry = pointer.pointee, flags = Int32(entry.ifa_flags)
+            guard flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0,
+                  let namePointer = entry.ifa_name, let address = entry.ifa_addr else { return nil }
+            let name = String(cString: namePointer)
+            let tunnel = flags & IFF_POINTOPOINT != 0 || name.lowercased().hasPrefix("utun")
+            switch Int32(address.pointee.sa_family) {
+            case AF_INET:
+                let ipv4Address = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                let bytes = withUnsafeBytes(of: ipv4Address) { Data($0) }
+                guard isUsableInterface(name: name, ipv4: bytes),
+                      let canonical = RelayCandidate.canonicalAddress(RelayPeerAddress.text(v4: bytes), allowLoopback: false) else { return nil }
+                var subnet: IPv4Subnet?
+                if let mask = entry.ifa_netmask, mask.pointee.sa_family == sa_family_t(AF_INET) {
+                    let netmask = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                    if netmask != 0 { subnet = IPv4Subnet(address: ipv4Address.s_addr, netmask: netmask) }
+                }
+                return InterfaceAddress(name: name, address: canonical, tunnel: tunnel, ipv4Subnet: subnet)
+            case AF_INET6:
+                let ipv6Address = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                let bytes = withUnsafeBytes(of: ipv6Address.sin6_addr) { Data($0) }
+                guard !tunnel, ipv6Address.sin6_scope_id == 0, isUsableIPv6Interface(name: name, ipv6: bytes),
+                      let canonical = RelayCandidate.canonicalAddress(RelayPeerAddress.text(v6: bytes), allowLoopback: false) else { return nil }
+                return InterfaceAddress(name: name, address: canonical, tunnel: false)
+            default: return nil
+            }
+        }
+    }
+
+    private static func preferredIPv4(routed: String?, interfaces: [InterfaceAddress]) -> String? {
+        let physical = interfaces.filter { !$0.tunnel }
+        if let routed, physical.contains(where: { $0.address == routed }) { return routed }
+        let privateLAN = physical.filter { IPv4Address($0.address)?.isPrivateLAN == true }
+        return (privateLAN.first { $0.name.lowercased().hasPrefix("en") } ?? privateLAN.first)?.address
+    }
+
+    private static func routedIPv4() -> String? {
         let descriptor = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard descriptor >= 0 else { return nil }
         defer { Darwin.close(descriptor) }
@@ -1021,27 +1140,28 @@ public enum RelayPeerLocalCandidates {
     }
 }
 
-protocol RelayDatagramPipe: AnyObject {
-    var onReady: (() -> Void)? { get set }
-    var onPayload: ((Data, @escaping (Bool) -> Void) -> Void)? { get set }
-    var onClose: ((Error) -> Void)? { get set }
-    func start()
-    func send(_ payload: Data, completion: @escaping (Bool) -> Void)
-    func close()
-}
-
-extension RelayUDPPipe: RelayDatagramPipe {}
-
 /// A relay datagram route that can move its outer path onto a hole-punched direct path. Inner DTLS
 /// records are forwarded unchanged on either path; the relay lease stays warm as the fallback.
-final class RelayAssistedPipe: RelayDatagramPipe {
+final class RelayAssistedPipe {
     var onReady: (() -> Void)?
     var onPayload: ((Data, @escaping (Bool) -> Void) -> Void)?
     var onClose: ((Error) -> Void)?
     /// Called after the desktop session authenticated this route, with the addresses to share through the node.
     var onConsent: (([RelayCandidate]) -> Void)?
+    var onDirectCandidates: ((Data, [RelayCandidate]) -> Void)?
     var onPathState: ((RelayPeerPathState) -> Void)?
+    var onPathDiagnostic: ((RelayPeerPathDiagnostic?) -> Void)?
     private static let relayMagic = Data("QDR1".utf8)
+    private struct LANRoute {
+        let name: String
+        let socket: RelayPeerSocket
+        let ipv4Subnets: [RelayPeerLocalCandidates.IPv4Subnet]
+        let globalIPv6: [String]
+    }
+    private struct DirectRoute {
+        let socket: RelayPeerSocket
+        let lastReceived: TimeInterval
+    }
     private let endpoint: RelayEndpoint
     private let id: Data
     private let key: Data
@@ -1050,9 +1170,12 @@ final class RelayAssistedPipe: RelayDatagramPipe {
     private let counter: RelayPeerTrafficCounter
     private let timing: RelayPeerAgent.Timing
     private let interfaceCandidates: Bool
+    private let serverAssistSupported: Bool
     private let probePort: UInt16?
     private var mode: RelayPeerAssistMode
     private var socket: RelayPeerSocket?
+    private var lanRoutes: [LANRoute] = []
+    private var directRoutes: [RelayPeerAddress: DirectRoute] = [:]
     private var attempts: [(address: RelayPeerAddress, socket: RelayPeerSocket)] = []
     private var resolvedRelays: [RelayPeerAddress] = []
     private var relayChoices: [RelayPeerAddress] = []
@@ -1060,9 +1183,14 @@ final class RelayAssistedPipe: RelayDatagramPipe {
     private var firstPayload: Data?
     private var agent: RelayPeerAgent?
     private var secret: Data?
-    private var peerCandidates: [RelayCandidate]?
+    private var relayCandidates: [RelayCandidate] = []
+    private var directCandidates: [RelayCandidate] = []
+    private var peerControlSupported: Bool?
     private var pendingRelayPackets: [Data] = []
     private var lastConsent: [RelayCandidate]?
+    private var lastDirectCandidates: [RelayCandidate]?
+    private var lastPathDiagnostic: RelayPeerPathDiagnostic?
+    private var localNetworkBlocked = false
     private var sequence: UInt64 = 0
     private var replay = RelayReplayWindow()
     private var started = false
@@ -1078,11 +1206,12 @@ final class RelayAssistedPipe: RelayDatagramPipe {
     /// Without `interfaceCandidates` only the node-observed mapping is tried; no interface address is shared.
     init(endpoint: RelayEndpoint, id: Data, key: Data, side: UInt8, mode: RelayPeerAssistMode, queue: DispatchQueue,
          counter: RelayPeerTrafficCounter, probePort: UInt16? = nil, interfaceCandidates: Bool = true,
-         timing: RelayPeerAgent.Timing = .init()) throws {
+         serverAssistSupported: Bool = true, timing: RelayPeerAgent.Timing = .init()) throws {
         guard id.count == 16, key.count == 32, side <= 1 else { throw RelayServiceError.invalid }
         self.endpoint = endpoint; self.id = id; self.key = key; self.side = side; self.mode = mode
         self.queue = queue; self.counter = counter; self.interfaceCandidates = interfaceCandidates; self.timing = timing
-        self.probePort = probePort
+        self.serverAssistSupported = serverAssistSupported
+        self.probePort = serverAssistSupported ? probePort : nil
     }
 
     func start() {
@@ -1133,11 +1262,11 @@ final class RelayAssistedPipe: RelayDatagramPipe {
     }
 
     func send(_ payload: Data, completion: @escaping (Bool) -> Void) {
-        guard ready, let socket, payload.count <= RelayDatagram.maximumPayloadBytes else { completion(false); return }
+        guard ready, socket != nil, payload.count <= RelayDatagram.maximumPayloadBytes else { completion(false); return }
         if let agent, let (packet, destination) = agent.sealData(payload) {
-            let result = socket.send(packet, to: destination)
+            let result = sendDirect(packet, to: destination)
             if result == .sent { counter.record(directSent: payload.count) }
-            if result != .failed { completion(true); return }
+            if !result.isFailure { completion(true); return }
             perform(agent.directSendFailed(now: SessionClock.now))
         }
         if relayChoices.count > 1, firstPayload == nil { firstPayload = payload }
@@ -1156,27 +1285,68 @@ final class RelayAssistedPipe: RelayDatagramPipe {
     }
 
     func receivePeerCandidates(_ candidates: [RelayCandidate]) {
-        guard !closed else { return }
-        peerCandidates = candidates
-        if let agent { perform(agent.updateCandidates(candidates, now: SessionClock.now)) }
+        guard !closed, serverAssistSupported else { return }
+        relayCandidates = Array(candidates.prefix(RelayCandidate.maximumPeer))
+        updateRemoteCandidates()
+    }
+
+    func receiveDirectPeerCandidates(_ candidates: [RelayCandidate]) {
+        guard !closed, candidates.count <= RelayCandidate.maximumPeer, candidates.allSatisfy({
+            $0.kind == .host && $0.port > 0 && RelayCandidate.canonicalAddress($0.address, allowLoopback: false) == $0.address
+        }) else { return }
+        directCandidates = candidates
+        updateRemoteCandidates()
+    }
+
+    func setPeerControlSupported(_ supported: Bool) {
+        guard !closed, peerControlSupported != supported else { return }
+        peerControlSupported = supported
+        // The first publication may have happened before the control channel was ready.
+        if supported, mode != .off, let lastDirectCandidates { onDirectCandidates?(id, lastDirectCandidates) }
+        reportPathDiagnostic()
+    }
+
+    private func updateRemoteCandidates() {
+        guard let agent else { return }
+        var seen = Set<RelayPeerAddress>()
+        let ordered = relayCandidates.filter { $0.kind == .srflx } + directCandidates +
+            relayCandidates.filter { $0.kind == .host }
+        let merged = ordered.filter { seen.insert(RelayPeerAddress(host: $0.address, port: $0.port)).inserted }
+        perform(agent.updateCandidates(Array(merged.prefix(RelayCandidate.maximumPeer)), now: SessionClock.now))
     }
 
     func setMode(_ newMode: RelayPeerAssistMode) {
-        guard !closed else { return }
+        guard !closed, mode != newMode else { return }
+        let previous = mode
         mode = newMode
-        if let agent { perform(agent.setMode(newMode, now: SessionClock.now)) } else { activateIfAllowed() }
+        if let agent {
+            if newMode != .off, previous == .off {
+                refreshLocalCandidates(rebuildSockets: true)
+                sendRelay(Data(), observeMappings: true)
+            }
+            perform(agent.setMode(newMode, now: SessionClock.now))
+        } else {
+            if newMode != .off, probePort != nil { sendRelay(Data(), observeMappings: true) }
+            activateIfAllowed()
+        }
+        if newMode == .off {
+            closeLANSockets()
+            pendingRelayPackets.removeAll()
+            lastConsent = nil; lastDirectCandidates = nil; localNetworkBlocked = false
+        }
+        reportPathDiagnostic()
     }
 
     func close() { finish(RelayTransportError.cancelled) }
 
     private func activateIfAllowed() {
-        guard agent == nil, mode != .off, ready, let secret, let socket else { return }
+        guard agent == nil, mode != .off, ready, let secret, socket != nil else { return }
         let relay = relayChoices[relayIndex]
         let loopback = IPv4Address(relay.host)?.isLoopback == true || IPv6Address(relay.host)?.isLoopback == true
         guard let agent = try? RelayPeerAgent(side: side, leaseID: id, secret: secret, mode: mode, allowLoopback: loopback, timing: timing) else { return }
         self.agent = agent
-        consent(localCandidates(port: socket.port))
-        if let peerCandidates { perform(agent.updateCandidates(peerCandidates, now: SessionClock.now)) }
+        refreshLocalCandidates(rebuildSockets: true)
+        updateRemoteCandidates()
         if !pendingRelayPackets.isEmpty {
             let buffered = pendingRelayPackets
             pendingRelayPackets.removeAll()
@@ -1185,6 +1355,7 @@ final class RelayAssistedPipe: RelayDatagramPipe {
                 perform(agent.receive(packet, from: nil, now: now).actions)
             }
         }
+        guard !closed else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + timing.tick, repeating: timing.tick)
         timer.setEventHandler { [weak self] in
@@ -1194,24 +1365,91 @@ final class RelayAssistedPipe: RelayDatagramPipe {
         ticker = timer; timer.resume()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] _ in
-            guard let self, !self.closed, let agent = self.agent, let socket = self.socket else { return }
+            guard let self, !self.closed, let agent = self.agent else { return }
             guard self.monitorPrimed else { self.monitorPrimed = true; return }
+            guard self.mode != .off else { return }
             // Refresh the node's view of our mapping right away rather than at the next 15-second keepalive.
             self.sendRelay(Data(), observeMappings: true)
-            self.consent(self.localCandidates(port: socket.port))
+            self.refreshLocalCandidates(rebuildSockets: true)
             self.perform(agent.networkChanged(now: SessionClock.now))
         }
         self.monitor = monitor; monitor.start(queue: queue)
     }
 
-    private func localCandidates(port: UInt16) -> [RelayCandidate] {
-        interfaceCandidates ? RelayPeerLocalCandidates.gather(port: port) : []
+    private func refreshLocalCandidates(rebuildSockets: Bool) {
+        guard !closed, mode != .off, let socket else { return }
+        let interfaces = interfaceCandidates ? RelayPeerLocalCandidates.interfaces() : []
+        if rebuildSockets { rebuildLANSockets(interfaces: interfaces) }
+        let ports = Dictionary(uniqueKeysWithValues: lanRoutes.map { ($0.name, $0.socket.port) })
+        let candidates = RelayPeerLocalCandidates.gather(port: socket.port, interfacePorts: ports,
+                                                         limit: RelayCandidate.maximumPeer, interfaces: interfaces)
+        let local = Array(candidates.prefix(RelayCandidate.maximumLocal))
+        if serverAssistSupported, lastConsent != local {
+            lastConsent = local
+            onConsent?(local)
+        }
+        if lastDirectCandidates != candidates {
+            lastDirectCandidates = candidates
+            if peerControlSupported != false { onDirectCandidates?(id, candidates) }
+        }
     }
 
-    private func consent(_ candidates: [RelayCandidate]) {
-        guard candidates != lastConsent else { return }
-        lastConsent = candidates
-        onConsent?(candidates)
+    private func rebuildLANSockets(interfaces: [RelayPeerLocalCandidates.InterfaceAddress]) {
+        closeLANSockets()
+        let physical = interfaces.filter { !$0.tunnel }
+        let names = physical.map(\.name)
+        let preferred = names.filter { $0.lowercased().hasPrefix("en") }
+        var seen = Set<String>()
+        for name in preferred + names where seen.insert(name).inserted {
+            let index = if_nametoindex(name)
+            guard index > 0, let socket = try? RelayPeerSocket.bound(to: index, queue: queue) else { continue }
+            let addresses = physical.filter { $0.name == name }
+            lanRoutes.append(LANRoute(name: name, socket: socket, ipv4Subnets: addresses.compactMap(\.ipv4Subnet),
+                                      globalIPv6: addresses.map(\.address).filter { IPv4Address($0) == nil }))
+            socket.onPacket = { [weak self, weak socket] data, source in
+                guard let self, let socket, self.lanRoutes.contains(where: { $0.socket === socket }) else { return }
+                self.receiveDirect(data, from: source, on: socket)
+            }
+            if lanRoutes.count == 2 { break }
+        }
+    }
+
+    private func closeLANSockets() {
+        lanRoutes.forEach { $0.socket.close() }
+        lanRoutes.removeAll()
+        directRoutes.removeAll()
+    }
+
+    private func sendDirect(_ data: Data, to destination: RelayPeerAddress) -> RelayPeerSocket.SendResult {
+        let routed: RelayPeerSocket?
+        if let remembered = directRoutes[destination] { routed = remembered.socket }
+        else if let v4 = IPv4Address(destination.host) {
+            routed = lanRoutes.first { $0.ipv4Subnets.contains { $0.contains(v4) } }?.socket
+        } else if let v6 = IPv6Address(destination.host), v6.rawValue.first.map({ ($0 & 0xe0) == 0x20 }) == true {
+            routed = lanRoutes.first { !$0.globalIPv6.isEmpty }?.socket
+        } else { routed = nil }
+        if let routed, routed !== socket {
+            let result = routed.send(data, to: destination)
+            if result == .localNetworkBlocked { localNetworkBlocked = true }
+            if !result.isFailure { return result }
+        }
+        let result = socket?.send(data, to: destination) ?? .failed
+        if result == .localNetworkBlocked { localNetworkBlocked = true }
+        return result
+    }
+
+    private func receiveDirect(_ data: Data, from source: RelayPeerAddress, on receivingSocket: RelayPeerSocket) {
+        guard !closed, mode != .off, let agent, RelayPeerAgent.isPeerPacket(data) else { return }
+        let now = SessionClock.now
+        let result = agent.receive(data, from: source, now: now) { address in
+            if self.directRoutes[address] == nil, self.directRoutes.count >= 64,
+               let oldest = self.directRoutes.min(by: { $0.value.lastReceived < $1.value.lastReceived })?.key {
+                self.directRoutes.removeValue(forKey: oldest)
+            }
+            self.directRoutes[address] = DirectRoute(socket: receivingSocket, lastReceived: now)
+        }
+        perform(result.actions)
+        if let payload = result.payload { counter.record(directReceived: payload.count); deliver(payload) }
     }
 
     private func receive(_ data: Data, from source: RelayPeerAddress, on receivingSocket: RelayPeerSocket, relayAddress: RelayPeerAddress) {
@@ -1225,15 +1463,20 @@ final class RelayAssistedPipe: RelayDatagramPipe {
                 // Its reply may use a different source IP behind a load balancer.
                 relayChoices = [relayAddress]; relayIndex = 0; firstPayload = nil
                 socket = receivingSocket
+                directRoutes = directRoutes.filter { _, route in
+                    route.socket === receivingSocket || lanRoutes.contains { $0.socket === route.socket }
+                }
                 attempts.removeAll { attempt in
                     if attempt.socket === receivingSocket { return false }
                     attempt.socket.close(); return true
                 }
                 keepalive?.schedule(deadline: .now() + 15, repeating: 15)
                 sendRelay(Data(), observeMappings: true)
+                if agent != nil { refreshLocalCandidates(rebuildSockets: false) }
             }
             // DTLS records begin with a content type of 20-25, never the "QDP1" magic.
             if RelayPeerAgent.isPeerPacket(packet.payload) {
+                if mode == .off { return }
                 if let agent {
                     perform(agent.receive(packet.payload, from: nil, now: SessionClock.now).actions)
                 } else if pendingRelayPackets.count < 4 {
@@ -1243,10 +1486,8 @@ final class RelayAssistedPipe: RelayDatagramPipe {
             }
             counter.record(relayedReceived: packet.payload.count)
             deliver(packet.payload)
-        } else if let agent, RelayPeerAgent.isPeerPacket(data) {
-            let result = agent.receive(data, from: source, now: SessionClock.now)
-            perform(result.actions)
-            if let payload = result.payload { counter.record(directReceived: payload.count); deliver(payload) }
+        } else if receivingSocket === socket {
+            receiveDirect(data, from: source, on: receivingSocket)
         }
     }
 
@@ -1262,6 +1503,7 @@ final class RelayAssistedPipe: RelayDatagramPipe {
     }
 
     private func advanceRelay() {
+        if let socket { directRoutes = directRoutes.filter { $0.value.socket !== socket } }
         relayIndex = (relayIndex + 1) % relayChoices.count
         socket = nil
     }
@@ -1289,8 +1531,9 @@ final class RelayAssistedPipe: RelayDatagramPipe {
         for _ in relayChoices.indices {
             let address = relayChoices[relayIndex]
             socket = socket ?? relaySocket(for: address)
-            let result = socket?.send(data, to: address)
-            if let socket, result != .failed {
+            if let socket {
+                let result = socket.send(data, to: address)
+                if result.isFailure { advanceRelay(); continue }
                 if recordMedia, result == .sent { counter.record(relayedSent: payload.count) }
                 if observeMappings, let probePort, mode != .off {
                     probeMappings(from: socket, activeRelay: address, probePort: probePort, registration: data)
@@ -1316,22 +1559,45 @@ final class RelayAssistedPipe: RelayDatagramPipe {
     private func perform(_ actions: [RelayPeerAgent.Action]) {
         for action in actions where !closed {
             switch action {
-            case .send(let data, let address): _ = socket?.send(data, to: address)
+            case .send(let data, let address): _ = sendDirect(data, to: address)
             case .sendViaRelay(let data): sendRelay(data)
-            case .state(let state): onPathState?(state)
+            case .state(let state):
+                switch state {
+                case .checking, .direct: localNetworkBlocked = false
+                default: break
+                }
+                onPathState?(state)
+                reportPathDiagnostic()
             }
         }
+    }
+
+    private func reportPathDiagnostic() {
+        let diagnostic: RelayPeerPathDiagnostic?
+        if mode == .off { diagnostic = nil }
+        else if agent?.state == .unreachable, localNetworkBlocked { diagnostic = .localNetworkBlocked }
+        else if !serverAssistSupported, peerControlSupported == false { diagnostic = .peerAndRelayUnsupported }
+        else { diagnostic = nil }
+        guard lastPathDiagnostic != diagnostic else { return }
+        lastPathDiagnostic = diagnostic
+        onPathDiagnostic?(diagnostic)
     }
 
     private func finish(_ error: Error) {
         guard !closed else { return }
         closed = true; ready = false
+        closeLANSockets()
         keepalive?.cancel(); ticker?.cancel(); monitor?.cancel(); attempts.forEach { $0.socket.close() }
         keepalive = nil; ticker = nil; monitor = nil; attempts.removeAll(); socket = nil; agent = nil
         let callback = onClose
-        onClose = nil; onReady = nil; onPayload = nil; onConsent = nil; onPathState = nil
+        onClose = nil; onReady = nil; onPayload = nil; onConsent = nil; onDirectCandidates = nil
+        onPathState = nil; onPathDiagnostic = nil
         callback?(error)
     }
 
-    deinit { keepalive?.cancel(); ticker?.cancel(); monitor?.cancel(); attempts.forEach { $0.socket.close() } }
+    deinit {
+        keepalive?.cancel(); ticker?.cancel(); monitor?.cancel()
+        closeLANSockets()
+        attempts.forEach { $0.socket.close() }
+    }
 }

@@ -32,6 +32,7 @@ private final class SimulatedPeerNetwork {
     var dropNextRelayPackets = 0
     var blackhole = false
     var sameLAN = false
+    var clockStep = 10
     private(set) var milliseconds = 0
     var now: TimeInterval { Double(milliseconds) / 1000 }
     private var events: [(at: Int, run: () -> Void)] = []
@@ -65,10 +66,13 @@ private final class SimulatedPeerNetwork {
     }
 
     /// The node announces each side's observed mappings and interface address to the other side.
-    func announce(includeInterfaceCandidates: Bool = true, includeProbe: Bool = false) {
+    func announce(includeInterfaceCandidates: Bool = true, includeProbe: Bool = false, includeIPv6Mapping: Bool = false) {
         func candidates(for endpoint: Endpoint) -> [RelayCandidate] {
             let mapped = mapping(endpoint, toward: relay)
             var result = [RelayCandidate(kind: .srflx, address: mapped.host, port: mapped.port)]
+            if includeIPv6Mapping {
+                result.append(RelayCandidate(kind: .srflx, address: endpoint === viewer ? "2001:db8::2" : "2001:db8::3", port: mapped.port))
+            }
             if includeProbe {
                 let probed = mapping(endpoint, toward: relayProbe)
                 if mapped != probed { result.append(RelayCandidate(kind: .srflx, address: probed.host, port: probed.port)) }
@@ -137,7 +141,7 @@ private final class SimulatedPeerNetwork {
     func run(for seconds: TimeInterval) {
         let end = milliseconds + Int(seconds * 1000)
         while milliseconds < end {
-            milliseconds += 10
+            milliseconds += clockStep
             let due = events.filter { $0.at <= milliseconds }
             events.removeAll { $0.at <= milliseconds }
             due.forEach { $0.run() }
@@ -330,6 +334,41 @@ func runRelayPeerPathChecks() {
         try check(RelayPeerAddress.selectResolved([v4Addr, v6Addr], isRoutable: { $0 == v6Addr }) == v6Addr,
                   "Resolution did not fall back to routable IPv6 when IPv4 is unreachable")
     }
+    run("Physical IPv4 survives dual-stack candidate limits and a tunnel default route") {
+        let tunnel = "100.64.1.2"
+        try check(RelayPeerLocalCandidates.interfacePriority(name: "utun3", address: tunnel, preferred: tunnel, tunnel: true) == 3,
+                  "A preferred tunnel received physical-interface priority")
+        let interfaces: [RelayPeerLocalCandidates.InterfaceAddress] = [
+            .init(name: "utun3", address: tunnel, tunnel: true),
+            .init(name: "bridge0", address: "192.168.3.1", tunnel: false),
+            .init(name: "en0", address: "192.168.1.5", tunnel: false),
+            .init(name: "en1", address: "10.0.0.2", tunnel: false),
+            .init(name: "en1", address: "172.16.0.2", tunnel: false),
+            .init(name: "en0", address: "2001:db8::1", tunnel: false),
+            .init(name: "en1", address: "2001:db8::2", tunnel: false),
+            .init(name: "en1", address: "2001:db8::3", tunnel: false),
+            .init(name: "en1", address: "2001:db8::4", tunnel: false)
+        ]
+        let mainPort: UInt16 = 5000
+        let ports: [String: UInt16] = ["en0": 5001, "en1": 5002, "utun3": 5999]
+        func gather(_ interfaces: [RelayPeerLocalCandidates.InterfaceAddress], limit: Int = RelayCandidate.maximumLocal) -> [RelayCandidate] {
+            RelayPeerLocalCandidates.gather(port: mainPort, interfacePorts: ports, limit: limit, interfaces: interfaces,
+                                            routedIPv4: tunnel, preferredV6: "2001:db8::2")
+        }
+        let local = gather(interfaces)
+        try check(local.map(\.address) == ["192.168.1.5", "10.0.0.2", "2001:db8::2", "2001:db8::1"] &&
+                  local.map(\.port) == [5001, 5002, 5002, 5001], "IPv6 or the tunnel displaced physical IPv4 or its bound port")
+        let extended = gather(interfaces, limit: RelayCandidate.maximumPeer)
+        try check(Array(extended.prefix(RelayCandidate.maximumLocal)) == local &&
+                  extended.dropFirst(local.count).map(\.address) == local.map(\.address) &&
+                  extended.dropFirst(local.count).allSatisfy({ $0.port == mainPort }),
+                  "Extended exchange omitted the unbound fallback ports")
+        let onlyIPv4 = gather(interfaces.filter { IPv4Address($0.address) != nil })
+        try check(onlyIPv4.count == 4 && onlyIPv4.allSatisfy { $0.address != tunnel }, "Available IPv4 slots went unused or to the tunnel")
+        let onlyIPv6 = gather(interfaces.filter { IPv6Address($0.address) != nil })
+        try check(onlyIPv6.count == 4 && onlyIPv6[0].address == "2001:db8::2", "IPv6-only interfaces were artificially limited")
+        try check(gather(interfaces.filter(\.tunnel)).first?.port == mainPort, "A tunnel used an interface-bound port")
+    }
     run("Direct-path packets are authenticated, path-bound and never replayed") {
         let lease = Data(repeating: 9, count: 16)
         let viewer = try RelayPeerAgent(side: 0, leaseID: lease, secret: Data(repeating: 1, count: 32), mode: .automatic)
@@ -358,6 +397,15 @@ func runRelayPeerPathChecks() {
         }, "One authenticated packet started a probe round toward an unverified source")
         let silent = try RelayPeerAgent(side: 1, leaseID: lease, secret: Data(repeating: 1, count: 32), mode: .off)
         try check(silent.receive(probe, from: source, now: 0).actions.isEmpty, "A host with assistance off answered a direct check")
+
+        let routeHost = try RelayPeerAgent(side: 1, leaseID: lease, secret: Data(repeating: 1, count: 32), mode: .on)
+        var acceptedSources: [RelayPeerAddress] = []
+        let remember: (RelayPeerAddress) -> Void = { acceptedSources.append($0) }
+        _ = routeHost.receive(attempt, from: source, now: 0, onAuthenticatedSource: remember)
+        _ = outsider.receive(probe, from: source, now: 0, onAuthenticatedSource: remember)
+        _ = routeHost.receive(probe, from: source, now: 0, onAuthenticatedSource: remember)
+        _ = routeHost.receive(probe, from: source, now: 0.01, onAuthenticatedSource: remember)
+        try check(acceptedSources == [source], "Unauthenticated, wrong-path or replayed packets selected an ingress socket")
     }
     run("Port-restricted NATs on both sides punch through and move video off the relay") {
         let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
@@ -394,6 +442,26 @@ func runRelayPeerPathChecks() {
             network.run(for: 0.1)
             try check(network.viewer.delivered == [video], "Predicted mapping did not carry the video payload unchanged")
         }
+    }
+    run("Observed IPv6 mappings do not disrupt IPv4 NAT port prediction") {
+        let viewer = try RelayPeerAgent(side: 0, leaseID: Data(count: 16), secret: Data(count: 32), mode: .on)
+        let v4 = RelayPeerAddress(host: "198.51.100.11", port: 40_000)
+        let v6 = RelayPeerAddress(host: "2001:db8::1", port: 40_000)
+        let candidates = [v4, v6].map { RelayCandidate(kind: .srflx, address: $0.host, port: $0.port) }
+        let actions = viewer.updateCandidates(candidates, now: 0) +
+            (1...20).flatMap { viewer.tick(now: Double($0) * 0.05) }
+        let targets = actions.compactMap { action -> RelayPeerAddress? in
+            if case .send(_, let destination) = action { return destination }
+            return nil
+        }
+        try check(Set(targets) == Set([v4, v6]), "One IPv4 and one IPv6 mapping incorrectly triggered port scanning")
+
+        let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .linearSymmetric(step: 4))
+        network.announce(includeInterfaceCandidates: false, includeProbe: true, includeIPv6Mapping: true)
+        network.run(for: 2)
+        let predicted = RelayPeerAddress(host: network.host.publicIP, port: 30_008)
+        try check(network.bothDirect && network.viewer.agent.selected == predicted,
+                  "A mixed IPv4/IPv6 observation suppressed successful IPv4 prediction: \(network.viewer.states)")
     }
     run("A symmetric NAT reaches a full-cone host through a learned peer-reflexive address") {
         let network = try SimulatedPeerNetwork(viewerNAT: .symmetric, hostNAT: .fullCone)
@@ -440,6 +508,18 @@ func runRelayPeerPathChecks() {
         network.sameLAN = true; network.directLatency = 0.002
         network.announce(); network.run(for: 2)
         try check(network.bothDirect && network.viewer.agent.state == .direct(.host), "LAN candidate was not chosen: \(network.viewer.states)")
+    }
+    run("Automatic mode nominates a fast RFC1918 LAN path alongside an even faster relay") {
+        for latency in [0.002, 0.020] {
+            let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted, sharedPublicIP: true)
+            network.clockStep = 1
+            network.sameLAN = true
+            network.directLatency = latency
+            network.relayLatency = 0.001
+            network.announce(); network.run(for: 2)
+            try check(network.bothDirect && network.viewer.agent.state == .direct(.host),
+                      "Automatic mode declined LAN latency \(latency): \(network.viewer.states)")
+        }
     }
     run("Automatic mode keeps a faster relay while On uses any working direct path") {
         let automatic = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
@@ -537,5 +617,63 @@ func runRelayPeerPathChecks() {
         network.run(for: 2.0)
         try check(network.bothDirect && network.viewer.agent.state == .direct(.srflx),
                   "Initial burst jitter falsely rejected direct path: \(network.viewer.states)")
+    }
+}
+
+func runRelayPeerControlProtocolChecks() {
+    run("Desktop peer assist fields are optional and direct candidates have a strict wire shape") {
+        let session = UUID()
+        let key = Data(repeating: 7, count: 32)
+        let lease = Data(repeating: 4, count: 16)
+        let host = RelayCandidate(kind: .host, address: "192.168.10.20", port: 5_400)
+        for control in [MediaControl(.request), MediaControl(.offer, sessionID: session, token: key, datagramKey: key)] {
+            let payload = try control.message().payload
+            let legacy = try MediaControl.read(payload)
+            let json = try JSONSerialization.jsonObject(with: payload) as? [String: Any]
+            try check(legacy.peerAssistV1 == nil && json?["peerAssistV1"] == nil &&
+                      json?["peerDatagramID"] == nil && json?["peerCandidates"] == nil,
+                      "A legacy request or offer gained peer assist fields")
+        }
+        let request = try MediaControl.read(MediaControl(.request, peerAssistV1: true).message().payload)
+        let offer = try MediaControl.read(MediaControl(.offer, sessionID: session, token: key, datagramKey: key,
+                                                      peerAssistV1: true).message().payload)
+        try check(request.peerAssistV1 == true && offer.peerAssistV1 == true, "Peer assist capability was lost")
+        for candidates in [[], [host], Array(repeating: host, count: RelayCandidate.maximumPeer)] {
+            let encoded = try MediaControl(.peerCandidates, sessionID: session, peerDatagramID: lease,
+                                           peerCandidates: candidates).message()
+            let decoded = try MediaControl.read(encoded.payload)
+            try check(decoded.operation == .peerCandidates && decoded.sessionID == session && decoded.peerDatagramID == lease &&
+                      decoded.peerCandidates == candidates, "Lease candidates changed in transit")
+        }
+
+        let invalidCandidates = [
+            RelayCandidate(kind: .srflx, address: "192.168.10.20", port: 5_400),
+            RelayCandidate(kind: .prflx, address: "192.168.10.20", port: 5_400),
+            RelayCandidate(kind: .host, address: "192.168.10.20", port: 0),
+            RelayCandidate(kind: .host, address: "127.0.0.1", port: 5_400),
+            RelayCandidate(kind: .host, address: "::ffff:192.168.10.20", port: 5_400),
+            RelayCandidate(kind: .host, address: "fe80::1%en0", port: 5_400),
+            RelayCandidate(kind: .host, address: "quietdesk.local", port: 5_400),
+        ]
+        let invalidMessages = invalidCandidates.map {
+            MediaControl(.peerCandidates, sessionID: session, peerDatagramID: lease, peerCandidates: [$0])
+        } + [
+            MediaControl(.peerCandidates, sessionID: session, peerDatagramID: lease,
+                         peerCandidates: Array(repeating: host, count: RelayCandidate.maximumPeer + 1)),
+            MediaControl(.peerCandidates, sessionID: session, peerDatagramID: Data(count: 15), peerCandidates: []),
+            MediaControl(.peerCandidates, peerDatagramID: lease, peerCandidates: []),
+            MediaControl(.peerCandidates, sessionID: session, peerDatagramID: lease),
+            MediaControl(.peerCandidates, sessionID: session, role: .video, peerDatagramID: lease, peerCandidates: []),
+            MediaControl(.peerCandidates, sessionID: session, peerAssistV1: true, peerDatagramID: lease, peerCandidates: []),
+            MediaControl(.request, peerDatagramID: lease),
+            MediaControl(.request, peerCandidates: []),
+            MediaControl(.stats, sessionID: session, encodeMilliseconds: 3, peerAssistV1: true),
+        ]
+        for value in invalidMessages {
+            let payload = try JSONEncoder().encode(value)
+            try rejects("Accepted invalid peer assist payload: \(String(decoding: payload, as: UTF8.self))") {
+                _ = try MediaControl.read(payload)
+            }
+        }
     }
 }

@@ -6,7 +6,7 @@ public enum MappedTransferState: String, Codable, Sendable {
 
 public struct MediaControl: Codable, Sendable {
     public enum Operation: String, Codable, Sendable {
-        case request, offer, bind, bound, prepare, ready, decodedReady, commit, committed, abort, recover, stats
+        case request, offer, bind, bound, prepare, ready, decodedReady, commit, committed, abort, recover, stats, peerCandidates
     }
     public let operation: Operation
     public let sessionID: UUID?
@@ -46,6 +46,10 @@ public struct MediaControl: Codable, Sendable {
     public let fastRecovery: Bool?
     // Prepare only, after fastRecovery was negotiated: this transaction uses that shorter exchange.
     public let fast: Bool?
+    // Exchanged on the desktop control connection after both peers advertise the capability.
+    public let peerAssistV1: Bool?
+    public let peerDatagramID: Data?
+    public let peerCandidates: [RelayCandidate]?
 
     public init(_ operation: Operation, sessionID: UUID? = nil, token: Data? = nil,
                 datagramKey: Data? = nil, role: MediaChannelRole? = nil, transactionID: UUID? = nil,
@@ -54,7 +58,8 @@ public struct MediaControl: Codable, Sendable {
                 deliveryMilliseconds: Double? = nil, receiveFrameWindow: Int? = nil, markedRepairs: Bool? = nil,
                 encodeIdle: Bool? = nil, datagramInteractive: Bool? = nil, dynamicFrameWindow: Bool? = nil,
                 parityFEC: Bool? = nil, blockFEC: Bool? = nil, datagramAudio: Bool? = nil, mappedTransfer: MappedTransferState? = nil,
-                fecFragmentLimit: Int? = nil, fastRecovery: Bool? = nil, fast: Bool? = nil) {
+                fecFragmentLimit: Int? = nil, fastRecovery: Bool? = nil, fast: Bool? = nil,
+                peerAssistV1: Bool? = nil, peerDatagramID: Data? = nil, peerCandidates: [RelayCandidate]? = nil) {
         self.operation = operation; self.sessionID = sessionID; self.token = token
         self.datagramKey = datagramKey; self.role = role; self.transactionID = transactionID
         self.transportEpoch = transportEpoch; self.codecEpoch = codecEpoch; self.path = path
@@ -72,6 +77,9 @@ public struct MediaControl: Codable, Sendable {
         self.fecFragmentLimit = fecFragmentLimit
         self.fastRecovery = fastRecovery
         self.fast = fast
+        self.peerAssistV1 = peerAssistV1
+        self.peerDatagramID = peerDatagramID
+        self.peerCandidates = peerCandidates
     }
 
     public func validate() throws {
@@ -89,6 +97,9 @@ public struct MediaControl: Codable, Sendable {
               fecFragmentLimit.map({ operation == .request && $0 > 0 }) ?? true,
               fastRecovery == nil || operation == .request || operation == .offer,
               fast == nil || operation == .prepare,
+              peerAssistV1 == nil || operation == .request || operation == .offer,
+              peerDatagramID == nil || operation == .peerCandidates,
+              peerCandidates == nil || operation == .peerCandidates,
               encodeMilliseconds == nil || operation == .stats,
               encodeIdle == nil || operation == .stats,
               mappedTransfer == nil || operation == .stats,
@@ -122,6 +133,14 @@ public struct MediaControl: Codable, Sendable {
                   (0...10_000).contains(encodeMilliseconds), token == nil, datagramKey == nil,
                   role == nil, transactionID == nil, transportEpoch == nil, codecEpoch == nil, path == nil else {
                 throw DeskError.invalid("媒体计算观测无效")
+            }
+        case .peerCandidates:
+            guard sessionID != nil, peerDatagramID?.count == 16, let peerCandidates,
+                  peerCandidates.count <= RelayCandidate.maximumPeer,
+                  peerCandidates.allSatisfy({ $0.kind == .host && $0.wireValid }),
+                  token == nil, datagramKey == nil, role == nil, transactionID == nil,
+                  transportEpoch == nil, codecEpoch == nil, path == nil else {
+                throw DeskError.invalid("媒体打洞候选无效")
             }
         }
     }

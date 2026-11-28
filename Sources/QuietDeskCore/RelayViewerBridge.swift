@@ -8,6 +8,8 @@ public final class RelayViewerBridge: @unchecked Sendable {
     public var onDatagramFailure: ((Error) -> Void)?
     /// Outer path of the current assisted video lease; reported on the bridge queue.
     public var onPeerPath: ((RelayPeerPathState) -> Void)?
+    public var onPeerPathDiagnostic: ((RelayPeerPathDiagnostic?) -> Void)?
+    public var onDirectCandidates: ((Data, [RelayCandidate]) -> Void)?
     public var onServerInfo: ((String?, [String]) -> Void)?
     public let peerTraffic = RelayPeerTrafficCounter()
     public let endpoint: RelayEndpoint
@@ -21,6 +23,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
     private var peerAssist: RelayPeerAssistMode
     private let peerInterfaceCandidates: Bool
     private var peerPath = RelayPeerPathState.relay
+    private var peerPathDiagnostic: RelayPeerPathDiagnostic?
     private let queue = DispatchQueue(label: "quietdesk.relay-viewer", qos: .userInteractive)
     private var listener: NWListener?
     private var udpListener: NWListener?
@@ -31,9 +34,9 @@ public final class RelayViewerBridge: @unchecked Sendable {
     private var primary: UUID?
     private var datagramChannel: RelayTLSChannel?
     private var datagramLocal: NWConnection?
-    private var datagramPipe: RelayDatagramPipe?
-    private var assistedPipe: RelayAssistedPipe?
+    private var datagramPipe: RelayAssistedPipe?
     private var datagramID: Data?
+    private var datagramOnDirectCandidates: ((Data, [RelayCandidate]) -> Void)?
     private var datagramHeartbeat: DispatchSourceTimer?
     private var datagramGeneration = UUID()
     private var datagramReading = false
@@ -60,16 +63,48 @@ public final class RelayViewerBridge: @unchecked Sendable {
     }
 
     /// The desktop session authenticated the relayed DTLS flow; `secret` is derived from its media key.
-    public func enablePeerAssist(secret: Data) { queue.async { [self] in assistedPipe?.enableAssist(secret: secret) } }
+    public func enablePeerAssist(secret: Data) { queue.async { [self] in datagramPipe?.enableAssist(secret: secret) } }
 
-    /// Automatic/on switch immediately; turning assistance back on after "off" applies to the next video lease.
+    public func enablePeerAssist(secret: Data, for endpoint: NWEndpoint) {
+        queue.async { [self] in
+            guard matchesDatagramEndpoint(endpoint) else { return }
+            datagramPipe?.enableAssist(secret: secret)
+        }
+    }
+
+    public func setPeerControlSupported(_ supported: Bool, for endpoint: NWEndpoint,
+                                        onDirectCandidates: ((Data, [RelayCandidate]) -> Void)? = nil) {
+        queue.async { [self] in
+            guard matchesDatagramEndpoint(endpoint), let datagramPipe else { return }
+            datagramOnDirectCandidates = onDirectCandidates
+            datagramPipe.setPeerControlSupported(supported)
+        }
+    }
+
+    public func receiveDirectPeerCandidates(datagramID: Data, candidates: [RelayCandidate]) {
+        queue.async { [self] in
+            guard self.datagramID == datagramID else { return }
+            datagramPipe?.receiveDirectPeerCandidates(candidates)
+        }
+    }
+
     public func setPeerAssistMode(_ mode: RelayPeerAssistMode) {
-        queue.async { [self] in peerAssist = mode; assistedPipe?.setMode(mode) }
+        queue.async { [self] in peerAssist = mode; datagramPipe?.setMode(mode) }
+    }
+
+    private func matchesDatagramEndpoint(_ endpoint: NWEndpoint) -> Bool {
+        guard let port = RelayHostRegistration.loopbackPort(of: endpoint) else { return false }
+        return udpListener?.port?.rawValue == port
     }
 
     private func reportPeerPath(_ state: RelayPeerPathState) {
         guard state != peerPath else { return }
         peerPath = state; onPeerPath?(state)
+    }
+
+    private func reportPeerPathDiagnostic(_ diagnostic: RelayPeerPathDiagnostic?) {
+        guard diagnostic != peerPathDiagnostic else { return }
+        peerPathDiagnostic = diagnostic; onPeerPathDiagnostic?(diagnostic)
     }
 
     public func start() {
@@ -199,24 +234,32 @@ public final class RelayViewerBridge: @unchecked Sendable {
                         self.onServerInfo?(message.serverVersion, message.capabilities ?? [])
                         // A node's listener port may be private behind NAT. Only the user-configured
                         // public service endpoint determines where routing datagrams are sent.
-                        let pipe: RelayDatagramPipe
-                        if message.assist == true, self.peerAssist != .off {
-                            let assisted = try RelayAssistedPipe(endpoint: self.endpoint, id: id, key: key, side: 0, mode: self.peerAssist,
-                                                                 queue: self.queue, counter: self.peerTraffic,
-                                                                 probePort: message.probePort(relativeTo: self.endpoint),
-                                                                 interfaceCandidates: self.peerInterfaceCandidates)
-                            assisted.onConsent = { [weak self, weak channel] candidates in
+                        let serverAssistSupported = message.assist == true
+                        let relayAdvertisesAssist = message.capabilities?.contains("assist") == true
+                        // Keep the relay socket and lease if assistance is enabled during this session.
+                        let pipe = try RelayAssistedPipe(endpoint: self.endpoint, id: id, key: key, side: 0, mode: self.peerAssist,
+                                                         queue: self.queue, counter: self.peerTraffic,
+                                                         probePort: serverAssistSupported ? message.probePort(relativeTo: self.endpoint) : nil,
+                                                         interfaceCandidates: self.peerInterfaceCandidates,
+                                                         serverAssistSupported: serverAssistSupported)
+                        if serverAssistSupported {
+                            pipe.onConsent = { [weak self, weak channel] candidates in
                                 guard let self, let channel, self.datagramGeneration == token else { return }
                                 channel.send(RelayMessage(.assist, datagramID: id, candidates: candidates))
                             }
-                            assisted.onPathState = { [weak self] state in
-                                guard let self, self.datagramGeneration == token else { return }
-                                self.reportPeerPath(state)
-                            }
-                            self.assistedPipe = assisted; pipe = assisted
-                        } else {
-                            pipe = try RelayUDPPipe(endpoint: self.endpoint, port: self.endpoint.port, id: id, key: key, side: 0,
-                                                    queue: self.queue, counter: self.peerTraffic)
+                        }
+                        pipe.onDirectCandidates = { [weak self] id, candidates in
+                            guard let self, self.datagramGeneration == token else { return }
+                            (self.datagramOnDirectCandidates ?? self.onDirectCandidates)?(id, candidates)
+                        }
+                        pipe.onPathState = { [weak self] state in
+                            guard let self, self.datagramGeneration == token else { return }
+                            self.reportPeerPath(state)
+                        }
+                        pipe.onPathDiagnostic = { [weak self] diagnostic in
+                            guard let self, self.datagramGeneration == token else { return }
+                            let reported = relayAdvertisesAssist && diagnostic == .peerAndRelayUnsupported ? nil : diagnostic
+                            self.reportPeerPathDiagnostic(reported)
                         }
                         self.datagramPipe = pipe; self.datagramID = id
                         pipe.onReady = { [weak self, weak pipe] in
@@ -284,7 +327,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
             do {
                 let message = try result.get()
                 if message.op == .peerCandidates, let candidates = message.candidates, message.datagramID == self.datagramID {
-                    self.assistedPipe?.receivePeerCandidates(candidates)
+                    self.datagramPipe?.receivePeerCandidates(candidates)
                 } else if message.op != .pong { throw message.error ?? .invalid }
                 self.readDatagramHeartbeat(channel, token: token)
             } catch { self.datagramFailed(error, token: token) }
@@ -302,8 +345,9 @@ public final class RelayViewerBridge: @unchecked Sendable {
         datagramGeneration = UUID(); datagramReady = false; datagramReading = false; datagramSending = 0; pendingDatagrams.removeAll()
         datagramHeartbeat?.cancel(); datagramHeartbeat = nil
         let channel = datagramChannel; datagramChannel = nil; channel?.close()
-        let pipe = datagramPipe; datagramPipe = nil; assistedPipe = nil; datagramID = nil; pipe?.close()
+        let pipe = datagramPipe; datagramPipe = nil; datagramID = nil; datagramOnDirectCandidates = nil; pipe?.close()
         datagramLocal?.stateUpdateHandler = nil; datagramLocal?.cancel(); datagramLocal = nil
+        reportPeerPathDiagnostic(nil)
         reportPeerPath(.relay)
     }
 
