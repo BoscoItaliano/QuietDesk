@@ -1175,6 +1175,7 @@ final class RelayAssistedPipe {
     private var mode: RelayPeerAssistMode
     private var socket: RelayPeerSocket?
     private var lanRoutes: [LANRoute] = []
+    private var localCandidateAddresses: Set<String> = []
     private var directRoutes: [RelayPeerAddress: DirectRoute] = [:]
     private var attempts: [(address: RelayPeerAddress, socket: RelayPeerSocket)] = []
     private var resolvedRelays: [RelayPeerAddress] = []
@@ -1380,6 +1381,7 @@ final class RelayAssistedPipe {
         guard !closed, mode != .off, let socket else { return }
         let interfaces = interfaceCandidates ? RelayPeerLocalCandidates.interfaces() : []
         if rebuildSockets { rebuildLANSockets(interfaces: interfaces) }
+        localCandidateAddresses = Set(interfaces.map(\.address))
         let ports = Dictionary(uniqueKeysWithValues: lanRoutes.map { ($0.name, $0.socket.port) })
         let candidates = RelayPeerLocalCandidates.gather(port: socket.port, interfacePorts: ports,
                                                          limit: RelayCandidate.maximumPeer, interfaces: interfaces)
@@ -1417,12 +1419,16 @@ final class RelayAssistedPipe {
     private func closeLANSockets() {
         lanRoutes.forEach { $0.socket.close() }
         lanRoutes.removeAll()
+        localCandidateAddresses.removeAll()
         directRoutes.removeAll()
     }
 
     private func sendDirect(_ data: Data, to destination: RelayPeerAddress) -> RelayPeerSocket.SendResult {
         let routed: RelayPeerSocket?
         if let remembered = directRoutes[destination] { routed = remembered.socket }
+        // Traffic addressed to this machine can be delivered over lo0 even when
+        // the destination belongs to a physical interface.
+        else if localCandidateAddresses.contains(destination.host) { routed = nil }
         else if let v4 = IPv4Address(destination.host) {
             routed = lanRoutes.first { $0.ipv4Subnets.contains { $0.contains(v4) } }?.socket
         } else if let v6 = IPv6Address(destination.host), v6.rawValue.first.map({ ($0 & 0xe0) == 0x20 }) == true {
