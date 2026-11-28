@@ -370,6 +370,7 @@ private struct Scenario {
     var downlink: Impairment?
     var uplink: Impairment?
     var controlDelay: TimeInterval = 0
+    var recordHostRecoveryControls = false
     var limitTCPDownlink = false
     var seed: UInt64 = 20_261_121
 }
@@ -390,6 +391,7 @@ private struct Outcome {
     var latencies: [TimeInterval] = []
     // Seconds each recovery took on the viewer, from "recovering" to a committed path.
     var recoveryTimes: [TimeInterval] = []
+    var hostRecoveryControls: [MediaControl] = []
     // Applied settings over time, as seconds after arming and megabits@fps.
     var timeline: [String] = []
     // Diagnostic codes of the causes that moved video to another path (see MediaSwitchCause).
@@ -498,7 +500,16 @@ private func play(_ scenario: Scenario) throws -> Outcome {
                     }
                 }
                 media.onResumeFrames = { work.async { held = false; if !producing { producing = true; schedule(); streaming.signal() } } }
-                peer.onMessageHandled = { message, resume in traceControl("host", message); _ = media.receive(message); resume() }
+                peer.onMessageHandled = { message, resume in
+                    // A recovery transcript starts after the host confirms the initial stream.
+                    if scenario.recordHostRecoveryControls, armedAt.get() != nil, message.kind == .mediaControl,
+                       let control = try? MediaControl.read(message.payload), control.transactionID != nil {
+                        outcome.update { $0.hostRecoveryControls.append(control) }
+                    }
+                    traceControl("host", message)
+                    _ = media.receive(message)
+                    resume()
+                }
                 media.start()
             } catch { fail("host setup: \(error)") }
         }
@@ -748,18 +759,35 @@ private struct MediaImpairmentChecks {
                        "A lost lone frame was not delivered promptly: \(outcome.decoded)/\(outcome.submitted), \(outcome.latency(1)) ms")
         }
 
-        // A short outage breaks the reference chain. Recovering on the path in use takes the keyframe plus
-        // about one round trip; the full exchange would add two more trips over the slower control connection.
+        // An outage breaks the reference chain. Verify the short exchange on the wire so
+        // scheduling delay does not change which handshake the fixture observed.
         var outage = Scenario(name: "Recovery on the same path does not wait for extra control round trips")
         outage.seconds = 6
         outage.idrBytes = 24 * 1_024
         outage.downlink = Impairment(delay: 0.02, outage: 1.0...1.4)
         outage.uplink = Impairment(delay: 0.02, outage: 1.0...1.4)
         outage.controlDelay = 0.06
+        outage.recordHostRecoveryControls = true
         run(outage) { outcome in
             try expect(outcome.recoveries >= 1 && !outcome.usedTCP, "The outage did not force a recovery on UDP: \(outcome.states)")
+            let committed = outcome.hostRecoveryControls.filter { $0.operation == .committed }
+            try expect(!committed.isEmpty, "The host did not receive a recovery commit")
+            for confirmation in committed {
+                let transaction = outcome.hostRecoveryControls.filter { $0.transactionID == confirmation.transactionID }
+                let operations = transaction.map(\.operation.rawValue)
+                guard let prepare = transaction.first, prepare.operation == .prepare, prepare.fast == true else {
+                    throw ImpairmentFailure(description: "A committed recovery did not begin with fast prepare: \(operations)")
+                }
+                try expect(prepare.sessionID == confirmation.sessionID && prepare.transportEpoch == confirmation.transportEpoch &&
+                           prepare.codecEpoch == confirmation.codecEpoch && prepare.path == "udp" && confirmation.path == prepare.path,
+                           "Fast prepare and commit described different UDP streams: \(operations)")
+                try expect(!transaction.contains { $0.operation == .ready || $0.operation == .decodedReady },
+                           "The host received extra round-trip messages for a fast recovery: \(operations)")
+            }
             guard let slowest = outcome.recoveryTimes.max() else { throw ImpairmentFailure(description: "No recovery was timed") }
-            try expect(slowest <= 0.26, "A same-path recovery waited for the full exchange: \(outcome.recoveryTimes.map { Int($0 * 1_000) }) ms")
+            let recoveryLivenessLimit: TimeInterval = 0.5
+            try expect(slowest <= recoveryLivenessLimit,
+                       "Same-path recovery exceeded the \(Int(recoveryLivenessLimit * 1_000)) ms liveness bound: \(Int(slowest * 1_000)) ms")
             try expect(outcome.decoded >= 200, "Video did not resume after the recovery")
         }
 
