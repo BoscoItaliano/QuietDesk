@@ -3,7 +3,7 @@
 use super::app::{HostActivity, HostNotice, computer_name, network_runtime, serve_host, start_logging};
 use super::canvas::{self, WM_CANVAS_CLOSED, WM_CANVAS_CONNECTED, WM_CAPS_PREFERENCE};
 use super::clipboard;
-use super::settings::{Connection, QUALITY_LIMITS, Settings, VIEWER_QUALITIES, local_device_id, protect, unprotect};
+use super::settings::{Connection, QUALITY_LIMITS, Settings, TailnetSource, VIEWER_QUALITIES, local_device_id, parse_tailnet_address, protect, unprotect};
 use super::tailnet::{Panel as TailnetPanel, ViewerTarget};
 use super::util::{display_label, from_wide, wide};
 use super::workspace::*;
@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETPASSWORDCHAR, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, NMHDR};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETPASSWORDCHAR, EM_SETSEL, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, NMHDR};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, SetFocus, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -34,11 +34,42 @@ const WM_UPDATE_EVENT: u32 = WM_APP + 40;
 const TIMER_UPDATE_TICK: usize = 1;
 const TIMER_TAILNET_TICK: usize = 2;
 
+struct TailnetDraft {
+    host: Option<String>,
+    source: TailnetSource,
+    control_url: Option<String>,
+}
+
+impl TailnetDraft {
+    fn preference(&self, address: &str) -> (Option<TailnetSource>, Option<&str>) {
+        if ViewerTarget::embedded_host(address).is_some_and(|host| self.host.as_deref().is_none_or(|saved| host == saved)) {
+            (Some(self.source), self.control_url.as_deref())
+        } else {
+            (None, None)
+        }
+    }
+}
+
+struct ViewerHistory {
+    connection: Connection,
+    previous: Option<Connection>,
+    confirmed: bool,
+}
+
+fn same_saved_record(first: &Connection, second: &Connection) -> bool {
+    first.port == second.port
+        && first.address.eq_ignore_ascii_case(&second.address)
+        && first.code == second.code
+        && first.tailnet_source == second.tailnet_source
+        && first.tailnet_control_url == second.tailnet_control_url
+}
+
 struct Main {
     window: HWND,
     workspace: Rc<Workspace>,
     settings: Settings,
     selected_record: Cell<Option<usize>>,
+    draft_tailnet: RefCell<Option<TailnetDraft>>,
     table_records: RefCell<Vec<usize>>,
     host_code_visible: bool,
     local_identity: Option<DeviceIdentity>,
@@ -53,8 +84,7 @@ struct Main {
     /// Present while this PC is shared; closing it stops the listener and ends the session.
     sharing: Option<UnboundedSender<HostCommand>>,
     notices: Arc<Mutex<VecDeque<HostNotice>>>,
-    /// Keep each window registered; consume its history entry on the first connection.
-    viewers: Vec<(canvas::ViewerWindow, Option<Connection>)>,
+    viewers: Vec<(canvas::ViewerWindow, ViewerHistory)>,
     updater: super::update::WindowUpdater,
     tailnet: TailnetPanel,
 }
@@ -99,13 +129,47 @@ impl Main {
     }
 
     fn refresh_tailnet_controls(&self) {
-        self.set_text(TAILSCALE_STATUS, self.tailnet.status_line());
-        if self.text(TAILSCALE_ADDRESS) != self.tailnet.address() {
-            self.set_text(TAILSCALE_ADDRESS, self.tailnet.address());
+        for (source, [status, address_field, copy, login, disable, logout]) in [
+            (TailnetSource::Official, [TAILSCALE_STATUS, TAILSCALE_ADDRESS, TAILSCALE_COPY, TAILSCALE_LOGIN, TAILSCALE_DISABLE, TAILSCALE_LOGOUT]),
+            (TailnetSource::Custom, [HEADSCALE_STATUS, HEADSCALE_ADDRESS, HEADSCALE_COPY, HEADSCALE_LOGIN, HEADSCALE_DISABLE, HEADSCALE_LOGOUT]),
+        ] {
+            let address = self.tailnet.address(source);
+            self.set_text(status, self.tailnet.status_line(source));
+            if self.text(address_field) != address {
+                self.set_text(address_field, address);
+            }
+            for (button, enabled) in [
+                (copy, !address.is_empty()),
+                (login, self.tailnet.can_login(source)),
+                (disable, self.tailnet.can_disable(source)),
+                (logout, self.tailnet.can_logout(source)),
+            ] {
+                let _ = unsafe { EnableWindow(self.item(button), enabled) };
+            }
         }
-        unsafe {
-            let _ = EnableWindow(self.item(TAILSCALE_LOGIN), self.tailnet.can_login());
-            let _ = EnableWindow(self.item(TAILSCALE_LOGOUT), self.tailnet.can_logout());
+        self.refresh_sharing_tailnet();
+    }
+
+    fn refresh_sharing_tailnet(&self) {
+        let summary = [TailnetSource::Official, TailnetSource::Custom]
+            .into_iter()
+            .filter_map(|source| {
+                let address = self.tailnet.address(source);
+                (!address.is_empty()).then(|| format!("{} · {address}", source.title()))
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        self.set_text(SHARING_TAILNET, &summary);
+    }
+
+    fn set_tailnet_enabled(&mut self, source: TailnetSource, enabled: bool) {
+        let saved = match source {
+            TailnetSource::Official => &mut self.settings.tailscale_enabled,
+            TailnetSource::Custom => &mut self.settings.headscale_enabled,
+        };
+        if *saved != enabled {
+            *saved = enabled;
+            self.save();
         }
     }
 
@@ -287,10 +351,12 @@ impl Main {
             self.message(RECENT, LB_ADDSTRING, 0, wide(&device_display_name(&connection.name)).as_ptr() as isize);
         }
         let selected = selection.and_then(|selected| {
-            self.settings
-                .connections
-                .iter()
-                .position(|connection| connection.port == selected.port && connection.address.eq_ignore_ascii_case(&selected.address))
+            self.settings.connections.iter().position(|connection| {
+                connection.port == selected.port
+                    && connection.address.eq_ignore_ascii_case(&selected.address)
+                    && connection.tailnet_source == selected.tailnet_source
+                    && connection.tailnet_control_url == selected.tailnet_control_url
+            })
         });
         self.selected_record.set(selected);
         self.message(RECENT, LB_SETCURSEL, selected.filter(|index| *index < 3).unwrap_or(usize::MAX), 0);
@@ -315,13 +381,16 @@ impl Main {
                 query.is_empty()
                     || device_display_name(&connection.name).to_lowercase().contains(&query)
                     || format!("{}:{}", connection.address.to_lowercase(), connection.port).contains(&query)
+                    || connection.route_label().to_lowercase().contains(&query)
                     || connection.device_id.is_some_and(|id| id.to_string().contains(&query))
             })
             .take(limit)
-            .map(|(index, connection)| (index, device_display_name(&connection.name), format!("{}:{}", connection.address, connection.port)))
+            .map(|(index, connection)| {
+                (index, device_display_name(&connection.name), format!("{}:{}", connection.address, connection.port), connection.route_label())
+            })
             .collect::<Vec<_>>();
         let table = self.item(DEVICE_TABLE);
-        if let Err(error) = device_table::replace(table, rows.iter().map(|(_, name, endpoint)| (name.as_str(), endpoint.as_str()))) {
+        if let Err(error) = device_table::replace(table, rows.iter().map(|(_, name, endpoint, route)| (name.as_str(), endpoint.as_str(), *route))) {
             log::warn!("could not refresh device table: {error}");
         }
         let selected_row = self.selected().and_then(|index| rows.iter().position(|(row, ..)| *row == index));
@@ -368,7 +437,7 @@ impl Main {
             self.set_text(DETAIL_HEADING, &name);
             self.set_text(DETAIL_ENDPOINT, &endpoint);
             self.set_text(DETAIL_INSPECTOR_ENDPOINT, &endpoint);
-            self.set_text(DETAIL_ROUTE, if ViewerTarget::embedded_host(&connection.address).is_some() { "Tailscale" } else { "地址直连" });
+            self.set_text(DETAIL_ROUTE, connection.route_label());
             self.set_text(DETAIL_CREDENTIAL, if connection.code.is_empty() { "未保存" } else { "已保存" });
         }
         let summary = match self.workspace.detail_options() {
@@ -387,10 +456,17 @@ impl Main {
     fn edit_record(&self, connection: &Connection) {
         self.set_text(DEVICE_HEADING, "编辑连接");
         self.set_text(DEVICE_DETAIL, &device_display_name(&connection.name));
-        self.set_text(ADDRESS, &connection.address);
+        let host = ViewerTarget::embedded_host(&connection.address);
+        self.set_text(ADDRESS, host.unwrap_or(&connection.address));
         self.set_text(PORT, &connection.port.to_string());
         self.set_text(CODE, &unprotect(&connection.code).unwrap_or_default());
-        self.workspace.set_tailscale_mode(ViewerTarget::embedded_host(&connection.address).is_some());
+        self.workspace.set_tailscale_mode(host.is_some());
+        let hint = parse_tailnet_address(&connection.address).ok().flatten().and_then(|(_, source)| source);
+        self.draft_tailnet.replace(host.zip(connection.tailnet_source.or(hint)).map(|(host, source)| TailnetDraft {
+            host: Some(host.to_owned()),
+            source,
+            control_url: connection.tailnet_control_url.clone(),
+        }));
         self.show_connection_form();
     }
 
@@ -406,6 +482,7 @@ impl Main {
         self.set_text(PORT, &self.settings.port.to_string());
         self.set_text(CODE, "");
         self.workspace.set_tailscale_mode(false);
+        self.draft_tailnet.replace(None);
         self.workspace.set_draft_available(false);
     }
 
@@ -419,18 +496,30 @@ impl Main {
 
     fn select_connection_mode(&self, tailscale: bool) {
         let address = self.text(ADDRESS);
-        if !tailscale && let Some(host) = ViewerTarget::embedded_host(&address) {
-            self.set_text(ADDRESS, host);
+        if !tailscale {
+            self.draft_tailnet.replace(None);
+            if let Some(host) = ViewerTarget::embedded_host(&address) {
+                self.set_text(ADDRESS, host);
+            }
         }
         self.workspace.set_tailscale_mode(tailscale);
         let _ = unsafe { SetFocus(Some(self.item(ADDRESS))) };
+    }
+
+    fn adopt_tailnet_address(&self) {
+        let address = self.text(ADDRESS);
+        let Ok(Some((host, source))) = parse_tailnet_address(&address) else { return };
+        self.draft_tailnet.replace(source.map(|source| TailnetDraft { host: None, source, control_url: None }));
+        self.workspace.set_tailscale_mode(true);
+        self.set_text(ADDRESS, &host);
+        self.message(ADDRESS, EM_SETSEL, host.len(), host.len() as isize);
     }
 
     fn device_readiness(&self) {
         let Some(connection) = self.selected().map(|index| &self.settings.connections[index]) else { return };
         let has_key = unprotect(&connection.code).is_some_and(|code| PairingKey::parse(&code).is_ok());
         let pairing = if has_key { "本机已读取保存的配对码" } else { "配对码无法读取，请编辑连接后重新填写" };
-        let connection = if ViewerTarget::embedded_host(&connection.address).is_some() { self.tailnet.status_line() } else { "地址直连" };
+        let connection = connection.route_label();
         let description = format!("{pairing}\n连接方式：{connection}\n\n对端的键鼠控制权限将在连接后确认。");
         self.modal_prompt_open.store(true, Ordering::Release);
         unsafe { MessageBoxW(Some(self.window), PCWSTR(wide(&description).as_ptr()), w!("连接前就绪状态"), MB_OK | MB_ICONINFORMATION) };
@@ -471,6 +560,7 @@ impl Main {
         };
         self.workspace.set_sharing_active(active);
         self.set_text(SHARING_SUMMARY, text);
+        self.refresh_sharing_tailnet();
         for control in [NEW_CODE, HOST_PORT] {
             let _ = unsafe { EnableWindow(self.item(control), !active) };
         }
@@ -499,10 +589,22 @@ impl Main {
             address = format!("tailscale:{address}");
         }
         let Ok(port) = self.text(PORT).parse::<u16>() else { return self.alert("端口应为 1 到 65535 的数字") };
-        self.connect_to(address, port, &self.text(CODE));
+        let draft = self.draft_tailnet.borrow();
+        let (source, control) = draft.as_ref().map_or((None, None), |route| route.preference(&address));
+        let control = control.map(str::to_owned);
+        drop(draft);
+        let previous = self.selected().map(|index| self.settings.connections[index].clone());
+        self.connect_to(address, port, &self.text(CODE), (source, control.as_deref()), previous);
     }
 
-    fn connect_to(&mut self, address: String, port: u16, code: &str) {
+    fn connect_to(
+        &mut self,
+        address: String,
+        port: u16,
+        code: &str,
+        (source, control_url): (Option<TailnetSource>, Option<&str>),
+        previous: Option<Connection>,
+    ) {
         if address.is_empty() || port == 0 {
             return self.alert("请填写被控端的地址和端口");
         }
@@ -514,12 +616,22 @@ impl Main {
             Ok(stored) => stored,
             Err(error) => return self.alert(&error.to_string()),
         };
-        let target = match ViewerTarget::parse(&address, port, self.tailnet.client()) {
+        let target = match ViewerTarget::parse(&address, port, source, control_url, Some(self.tailnet.router())) {
             Ok(target) => target,
             Err(error) => return self.alert(&error.to_string()),
         };
+        let connection = Connection {
+            address: target.address_label(),
+            port,
+            name: String::new(),
+            code: stored,
+            device_id: None,
+            tailnet_source: None,
+            tailnet_control_url: None,
+        };
+        let previous = previous.filter(|record| unprotect(&record.code).and_then(|code| PairingKey::parse(&code).ok()).as_ref() == Some(&key));
         match canvas::open(&self.runtime, self.window, target, key, &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
-            Ok(window) => self.viewers.push((window, Some(Connection { address, port, name: String::new(), code: stored, device_id: None }))),
+            Ok(window) => self.viewers.push((window, ViewerHistory { connection, previous, confirmed: false })),
             Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
         }
     }
@@ -530,7 +642,13 @@ impl Main {
             self.alert("无法读取保存的配对码。请重新编辑连接并填写配对码。");
             return;
         };
-        self.connect_to(connection.address, connection.port, &code);
+        self.connect_to(
+            connection.address.clone(),
+            connection.port,
+            &code,
+            (connection.tailnet_source, connection.tailnet_control_url.as_deref()),
+            Some(connection.clone()),
+        );
     }
 
     fn toggle_sharing(&mut self) {
@@ -659,6 +777,7 @@ impl Main {
                 self.workspace.select(if self.selected().is_some() { Page::Detail } else { Page::Devices });
             }
             (DIRECT_MODE | TAILNET_MODE, BN_CLICKED) => self.select_connection_mode(id == TAILNET_MODE),
+            (ADDRESS, EN_CHANGE) => self.adopt_tailnet_address(),
             (SEARCH_DEVICES, EN_CHANGE) => self.refresh_device_list(),
             (RECENT_SCOPE | ALL_SCOPE, BN_CLICKED) => {
                 self.workspace.set_all_records(id == ALL_SCOPE);
@@ -723,15 +842,45 @@ impl Main {
                 }
             }
             (CONNECT, BN_CLICKED) => self.connect(),
-            (TAILSCALE_LOGIN, BN_CLICKED) => {
-                if self.tailnet.enable(true) && !self.settings.tailscale_enabled {
-                    self.settings.tailscale_enabled = true;
-                    self.save();
+            (TAILSCALE_LOGIN | HEADSCALE_LOGIN, BN_CLICKED) => {
+                let source = if id == TAILSCALE_LOGIN { TailnetSource::Official } else { TailnetSource::Custom };
+                if self.tailnet.login(source) {
+                    self.set_tailnet_enabled(source, true);
                 }
                 self.refresh_tailnet_controls();
             }
-            (TAILSCALE_LOGOUT, BN_CLICKED) => {
-                self.tailnet.logout();
+            (TAILSCALE_DISABLE | HEADSCALE_DISABLE, BN_CLICKED) => {
+                let source = if id == TAILSCALE_DISABLE { TailnetSource::Official } else { TailnetSource::Custom };
+                self.tailnet.disable(source);
+                self.set_tailnet_enabled(source, false);
+                self.refresh_tailnet_controls();
+            }
+            (TAILSCALE_LOGOUT | HEADSCALE_LOGOUT, BN_CLICKED) => {
+                let source = if id == TAILSCALE_LOGOUT { TailnetSource::Official } else { TailnetSource::Custom };
+                self.tailnet.logout(source);
+                self.refresh_tailnet_controls();
+            }
+            (TAILSCALE_COPY | HEADSCALE_COPY, BN_CLICKED) => {
+                let source = if id == TAILSCALE_COPY { TailnetSource::Official } else { TailnetSource::Custom };
+                let address = self.tailnet.address(source);
+                if !address.is_empty()
+                    && let Err(error) = clipboard::set_text(address)
+                {
+                    self.alert(&format!("无法复制地址：{error}"));
+                }
+            }
+            (HEADSCALE_SAVE, BN_CLICKED) => {
+                match self.tailnet.set_custom_control_url(&self.text(HEADSCALE_URL)) {
+                    Ok(url) => {
+                        self.set_text(HEADSCALE_URL, &url);
+                        if url.is_empty() {
+                            self.settings.headscale_enabled = false;
+                        }
+                        self.settings.headscale_control_url = url;
+                        self.save();
+                    }
+                    Err(error) => self.alert(error),
+                }
                 self.refresh_tailnet_controls();
             }
             (SHARED_DISPLAY, CBN_SELCHANGE) => {
@@ -936,10 +1085,9 @@ impl Main {
                 }
             }
             WM_TIMER if wparam.0 == TIMER_UPDATE_TICK => self.tick_updater(),
-            WM_TIMER if wparam.0 == TIMER_TAILNET_TICK && self.settings.tailscale_enabled => {
-                if self.tailnet.tick() {
-                    self.settings.tailscale_enabled = false;
-                    self.save();
+            WM_TIMER if wparam.0 == TIMER_TAILNET_TICK => {
+                for source in self.tailnet.tick() {
+                    self.set_tailnet_enabled(source, false);
                 }
                 self.refresh_tailnet_controls();
             }
@@ -949,19 +1097,7 @@ impl Main {
                     let _ = sharing.send(HostCommand::RefreshDisplays);
                 }
             }
-            WM_CANVAS_CONNECTED => {
-                if let Some((viewer, history)) = self.viewers.iter_mut().find(|(viewer, _)| viewer.window.0 as usize == wparam.0)
-                    && let Some(host) = viewer.connected.take()
-                    && let Some(mut connection) = history.take()
-                {
-                    connection.name = host.name;
-                    connection.device_id = host.id;
-                    let selection = self.selected().map(|index| self.settings.connections[index].clone());
-                    self.settings.remember(connection);
-                    self.save();
-                    self.refresh_recent(selection.as_ref());
-                }
-            }
+            WM_CANVAS_CONNECTED => self.remember_viewer(wparam.0),
             WM_CANVAS_CLOSED => {
                 self.viewers.retain(|(viewer, _)| viewer.window.0 as usize != wparam.0);
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
@@ -973,6 +1109,42 @@ impl Main {
             }
             _ => {}
         }
+    }
+
+    fn remember_viewer(&mut self, window: usize) {
+        let mut selection = self.selected().map(|index| self.settings.connections[index].clone());
+        let Some((viewer, history)) = self.viewers.iter_mut().find(|(viewer, _)| viewer.window.0 as usize == window) else { return };
+        let Some(host) = viewer.connected.take() else { return };
+        let connection = &mut history.connection;
+        let route_changed = connection.tailnet_source != host.tailnet_source || connection.tailnet_control_url != host.tailnet_control_url;
+        if history.confirmed && !route_changed {
+            return;
+        }
+
+        let known = history.previous.as_ref();
+        let index = known.and_then(|known| self.settings.connections.iter().position(|record| same_saved_record(record, known)));
+        // QuietDesk must not recreate a device the user removed during an existing session.
+        if history.confirmed && index.is_none() {
+            return;
+        }
+        let same_device = known.and_then(|known| known.device_id).zip(host.id).is_none_or(|(saved, received)| saved == received);
+        connection.name = host.name;
+        connection.device_id = host.id.or(known.and_then(|known| known.device_id).filter(|_| same_device));
+        connection.tailnet_source = host.tailnet_source;
+        connection.tailnet_control_url = host.tailnet_control_url;
+        let connection = connection.clone();
+        history.confirmed = true;
+        history.previous = Some(connection.clone());
+
+        if same_device && let Some(index) = index {
+            let previous = self.settings.connections.remove(index);
+            if selection.as_ref().is_some_and(|selected| same_saved_record(selected, &previous)) {
+                selection = Some(connection.clone());
+            }
+        }
+        self.settings.remember(connection);
+        self.save();
+        self.refresh_recent(selection.as_ref());
     }
 
     fn initialize_controls(&mut self) {
@@ -1008,8 +1180,15 @@ impl Main {
             self.workspace.select(Page::Devices);
         }
         self.refresh_update_controls();
+        self.set_text(HEADSCALE_URL, &self.settings.headscale_control_url);
         if self.settings.tailscale_enabled {
-            self.tailnet.enable(false);
+            self.tailnet.restore(TailnetSource::Official);
+        }
+        if !self.settings.headscale_control_url.is_empty()
+            && self.tailnet.set_custom_control_url(&self.settings.headscale_control_url).is_ok()
+            && self.settings.headscale_enabled
+        {
+            self.tailnet.restore(TailnetSource::Custom);
         }
         self.refresh_tailnet_controls();
     }
@@ -1177,6 +1356,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             displays: Vec::new(),
             active_display: None,
             selected_record: Cell::new(None),
+            draft_tailnet: RefCell::new(None),
             table_records: RefCell::new(Vec::new()),
             host_code_visible: false,
             host_activity: Arc::default(),
@@ -1239,7 +1419,8 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
                 SendMessageW(window, WM_COMMAND, Some(WPARAM(DEVICE_TABLE)), Some(LPARAM(0)));
             }
             NEW_CONNECTION | NEW_CONNECTION_PAGE | NAV_DEVICES | NAV_SHARING | NAV_NETWORK | NAV_SETTINGS | TAB_SHARING | TAB_HOST_QUALITY | TAB_BACKGROUND
-            | TAB_KEYBOARD | TAB_DEFAULTS | TAB_PRIVACY | TAB_UPDATES | TAB_TAILSCALE | TAILSCALE_LOGIN | TAILSCALE_LOGOUT | CONTINUE_CONNECTION | CONNECT
+            | TAB_KEYBOARD | TAB_DEFAULTS | TAB_PRIVACY | TAB_UPDATES | TAB_TAILSCALE | TAILSCALE_LOGIN | TAILSCALE_DISABLE | TAILSCALE_LOGOUT
+            | TAILSCALE_COPY | HEADSCALE_SAVE | HEADSCALE_LOGIN | HEADSCALE_DISABLE | HEADSCALE_LOGOUT | HEADSCALE_COPY | CONTINUE_CONNECTION | CONNECT
             | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE | DETAIL_CONNECT | DETAIL_OPTIONS
             | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE | TAILNET_MODE | CANCEL_CONNECTION
             | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | PRIVACY_SHARING | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING | DRAFT_DISPLAY
@@ -1250,4 +1431,19 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tailnet_tests {
+    use super::*;
+
+    #[test]
+    fn draft_route_preferences_are_scoped_to_the_entered_ip() {
+        let draft = TailnetDraft { host: Some("100.100.0.4".into()), source: TailnetSource::Custom, control_url: Some("https://headscale.example".into()) };
+        assert_eq!(draft.preference("tailscale:100.100.0.4"), (Some(TailnetSource::Custom), Some("https://headscale.example")));
+        assert_eq!(draft.preference("tailscale:100.100.0.5"), (None, None));
+        assert_eq!(draft.preference("100.100.0.4"), (None, None));
+        let pasted = TailnetDraft { host: None, source: TailnetSource::Custom, control_url: None };
+        assert_eq!(pasted.preference("tailscale:100.100.0.5"), (Some(TailnetSource::Custom), None));
+    }
 }

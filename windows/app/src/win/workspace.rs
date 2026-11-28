@@ -113,6 +113,17 @@ pub(super) const DRAFT_QUALITY: usize = 1352;
 pub(super) const DRAFT_RECONNECT: usize = 1353;
 pub(super) const RETURN_CONNECTION: usize = 1354;
 pub(super) const DETAIL_READY: usize = 1355;
+pub(super) const TAILSCALE_COPY: usize = 1356;
+pub(super) const TAILSCALE_DISABLE: usize = 1357;
+pub(super) const HEADSCALE_URL: usize = 1358;
+pub(super) const HEADSCALE_SAVE: usize = 1359;
+pub(super) const HEADSCALE_ADDRESS: usize = 1360;
+pub(super) const HEADSCALE_COPY: usize = 1361;
+pub(super) const HEADSCALE_STATUS: usize = 1362;
+pub(super) const HEADSCALE_LOGIN: usize = 1363;
+pub(super) const HEADSCALE_DISABLE: usize = 1364;
+pub(super) const HEADSCALE_LOGOUT: usize = 1365;
+pub(super) const SHARING_TAILNET: usize = 1366;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DetailOptions {
@@ -209,6 +220,7 @@ impl Area {
 enum Kind {
     Label(FontRole, Surface, TextTone),
     CenterLabel(FontRole, Surface, TextTone),
+    MultilineLabel(FontRole, Surface, TextTone),
     Edit { numeric: bool, read_only: bool, code: bool },
     Button,
     Check,
@@ -220,7 +232,7 @@ enum Kind {
 impl Kind {
     fn font(self) -> FontRole {
         match self {
-            Self::Label(font, ..) | Self::CenterLabel(font, ..) => font,
+            Self::Label(font, ..) | Self::CenterLabel(font, ..) | Self::MultilineLabel(font, ..) => font,
             Self::Edit { code: true, .. } => FontRole::Code,
             _ => FontRole::Body,
         }
@@ -231,6 +243,7 @@ impl Kind {
         let tab = WS_TABSTOP.0;
         let (class, style, extended) = match self {
             Self::Label(..) => (w!("STATIC"), SS_NOPREFIX.0 | SS_ENDELLIPSIS.0, WINDOW_EX_STYLE(0)),
+            Self::MultilineLabel(..) => (w!("STATIC"), SS_NOPREFIX.0, WINDOW_EX_STYLE(0)),
             Self::CenterLabel(..) => (w!("STATIC"), SS_NOPREFIX.0 | SS_CENTER.0, WINDOW_EX_STYLE(0)),
             Self::Edit { numeric, read_only, .. } => {
                 let mut style = tab | ES_AUTOHSCROLL as u32;
@@ -315,6 +328,7 @@ impl Workspace {
         let label = Label(FontRole::Body, Surface::Card, TextTone::Secondary);
         let value = Label(FontRole::Body, Surface::Card, TextTone::Ink);
         let small = Label(FontRole::Small, Surface::Card, TextTone::Muted);
+        let multiline = MultilineLabel(FontRole::Small, Surface::Card, TextTone::Secondary);
         let code_label = Label(FontRole::Code, Surface::Card, TextTone::Ink);
         let sidebar_title = Label(FontRole::Emphasis, Surface::Sidebar, TextTone::Ink);
         let sidebar_hint = Label(FontRole::Small, Surface::Sidebar, TextTone::Muted);
@@ -446,6 +460,7 @@ impl Workspace {
                 (port_entry, PORT, &port, -96, 217, 80, 31),
                 (label, 0, "配对码", 14, 272, -14, 20),
                 (code_entry, CODE, "", 14, 296, -14, 31),
+                (small, 0, "两种内置网络均可自动识别。", 14, 345, -14, 22),
             ],
         )?;
         add(
@@ -505,6 +520,7 @@ impl Workspace {
                 (small, 0, "关闭后，已连接的控制端仍可查看画面。", 15, 311, -14, 23),
                 (Button, COPY_CODE, "复制配对码", 14, 367, 95, 29),
                 (Button, NEW_CODE, "重新生成", 116, 367, 83, 29),
+                (multiline, SHARING_TAILNET, "", 14, 402, -14, 40),
             ],
         )?;
         add(Area::Page(HostQuality), &[(title, 0, "默认画质", 0, 88, 0, 36), (subtitle, 0, "设置共享显示器与本机编码上限。", 0, 129, 0, 23)])?;
@@ -537,16 +553,45 @@ impl Workspace {
         )?;
         add(
             Area::Page(Tailscale),
+            &[(title, 0, "Tailscale", 0, 88, 0, 36), (subtitle, 0, "官方和自建网络可同时在线。QuietDesk 会自动识别对端归属。", 0, 129, 0, 23)],
+        )?;
+        add(
+            Area::Left(Tailscale),
             &[
-                (title, 0, "Tailscale", 0, 88, 0, 36),
-                (subtitle, 0, "使用内置节点在同一 Tailscale 网络内建立连接。", 0, 129, 0, 23),
-                (section, 0, "本机设备", 14, 177, -14, 24),
-                (label, TAILSCALE_STATUS, "未启用", 14, 212, -14, 23),
-                (small, 0, "QuietDesk 连接地址", 14, 250, -14, 20),
-                (readonly, TAILSCALE_ADDRESS, "", 14, 273, -14, 33),
-                (small, 0, "在控制端输入此地址、共享端口和配对码。", 14, 320, -14, 23),
-                (Button, TAILSCALE_LOGIN, "登录 Tailscale", 14, 365, 135, 32),
-                (Button, TAILSCALE_LOGOUT, "退出 Tailscale", 157, 365, 135, 32),
+                (section, 0, "官方 Tailscale", 14, 175, -14, 25),
+                (
+                    multiline,
+                    0,
+                    "登录官方 Tailscale 账号。
+可与自建网络同时在线。",
+                    14,
+                    212,
+                    -14,
+                    42,
+                ),
+                (multiline, TAILSCALE_STATUS, "未启用", 14, 275, -14, 60),
+                (small, 0, "QuietDesk 连接地址", 14, 342, -14, 20),
+                (readonly, TAILSCALE_ADDRESS, "", 14, 365, -84, 30),
+                (Button, TAILSCALE_COPY, "复制地址", -78, 365, -14, 30),
+                (Button, TAILSCALE_LOGIN, "登录官方网络", 14, 410, 96, 31),
+                (Button, TAILSCALE_DISABLE, "停用", 117, 410, 49, 31),
+                (Button, TAILSCALE_LOGOUT, "退出账号", 173, 410, -14, 31),
+            ],
+        )?;
+        add(
+            Area::Right(Tailscale),
+            &[
+                (section, 0, "自建 Tailscale（Headscale）", 14, 175, -14, 25),
+                (small, 0, "控制服务器地址（HTTPS）", 14, 212, -14, 20),
+                (entry, HEADSCALE_URL, "", 14, 237, -72, 30),
+                (Button, HEADSCALE_SAVE, "保存", -65, 237, -14, 30),
+                (multiline, HEADSCALE_STATUS, "未启用", 14, 275, -14, 60),
+                (small, 0, "QuietDesk 连接地址", 14, 342, -14, 20),
+                (readonly, HEADSCALE_ADDRESS, "", 14, 365, -84, 30),
+                (Button, HEADSCALE_COPY, "复制地址", -78, 365, -14, 30),
+                (Button, HEADSCALE_LOGIN, "登录自建网络", 14, 410, 96, 31),
+                (Button, HEADSCALE_DISABLE, "停用", 117, 410, 49, 31),
+                (Button, HEADSCALE_LOGOUT, "退出账号", 173, 410, -14, 31),
             ],
         )?;
         add(Area::Page(Keyboard), &[(title, 0, "键盘与快捷键", 0, 88, 0, 36), (subtitle, 0, "按本机在远程连接中的角色设置修饰键。", 0, 129, 0, 23)])?;
@@ -944,7 +989,7 @@ impl Workspace {
                 full(160, 252);
                 full(261, 397);
             }
-            Page::Tailscale => full(160, 415),
+            Page::Tailscale => columns(160, 456),
         }
         unsafe {
             let _ = EndPaint(self.window, &paint);
@@ -953,7 +998,7 @@ impl Workspace {
 
     pub(super) fn control_colors(&self, dc: HDC, window: HWND) -> LRESULT {
         let (surface, tone) = match self.controls.iter().find(|control| control.window == window).map(|control| control.kind) {
-            Some(Kind::Label(_, surface, tone) | Kind::CenterLabel(_, surface, tone)) => (surface, tone),
+            Some(Kind::Label(_, surface, tone) | Kind::CenterLabel(_, surface, tone) | Kind::MultilineLabel(_, surface, tone)) => (surface, tone),
             Some(Kind::List) => (Surface::Sidebar, TextTone::Ink),
             Some(Kind::Edit { read_only: true, .. }) => (Surface::Inset, TextTone::Ink),
             _ => (Surface::Card, TextTone::Ink),
@@ -1006,12 +1051,15 @@ impl Workspace {
             TAB_PRIVACY => ButtonKind::Tab { selected: page == Page::Privacy },
             TAB_UPDATES => ButtonKind::Tab { selected: page == Page::Updates },
             TAB_TAILSCALE => ButtonKind::Tab { selected: page == Page::Tailscale },
-            CONNECT | DETAIL_CONNECT | NEW_CONNECTION_PAGE | UPDATE_ACTION | TAILSCALE_LOGIN | RETURN_CONNECTION | FINISH_MANAGING => ButtonKind::Primary,
+            CONNECT | DETAIL_CONNECT | NEW_CONNECTION_PAGE | UPDATE_ACTION | TAILSCALE_LOGIN | HEADSCALE_LOGIN | RETURN_CONNECTION | FINISH_MANAGING => {
+                ButtonKind::Primary
+            }
             SHARE if self.sharing_active.get() => ButtonKind::Danger,
             SHARE => ButtonKind::Primary,
             FORGET => ButtonKind::Danger,
-            COPY_CODE | NEW_CODE | UPDATE_NOTES | TAILSCALE_LOGOUT | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | CANCEL_CONNECTION
-            | DETAIL_EDIT | DETAIL_MENU | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | ABOUT | MANAGE_RECORDS => ButtonKind::Secondary,
+            COPY_CODE | NEW_CODE | UPDATE_NOTES | TAILSCALE_LOGOUT | HEADSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_COPY | TAILSCALE_DISABLE
+            | HEADSCALE_DISABLE | HEADSCALE_SAVE | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | CANCEL_CONNECTION | DETAIL_EDIT | DETAIL_MENU
+            | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | ABOUT | MANAGE_RECORDS => ButtonKind::Secondary,
             _ => return false,
         };
         self.theme.borrow().draw_button(item, button);

@@ -360,6 +360,10 @@ impl ParsedHttpUrl {
 }
 
 pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, UpdateError> {
+    parse_http_url_authority(raw, false)
+}
+
+pub(crate) fn parse_http_url_authority(raw: &str, allow_ipv6: bool) -> Result<ParsedHttpUrl, UpdateError> {
     if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b >= 0x7F) || raw.contains('#') || raw.contains('\\') {
         return Err(UpdateError::UnsafeUrl);
     }
@@ -375,22 +379,27 @@ pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, UpdateError> {
     if authority.is_empty() || authority.contains('@') {
         return Err(UpdateError::UnsafeUrl);
     }
-    let (host_raw, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        if h.contains(':') {
-            return Err(UpdateError::UnsafeUrl);
-        }
-        let parsed_port = p.parse::<u16>().map_err(|_| UpdateError::UnsafeUrl)?;
-        if parsed_port == 0 {
-            return Err(UpdateError::UnsafeUrl);
-        }
-        (h, Some(parsed_port))
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[').filter(|_| allow_ipv6) {
+        let (ip, suffix) = bracketed.split_once(']').ok_or(UpdateError::UnsafeUrl)?;
+        let ip = ip.parse::<std::net::Ipv6Addr>().map_err(|_| UpdateError::UnsafeUrl)?;
+        let port = if suffix.is_empty() { None } else { Some(suffix.strip_prefix(':').ok_or(UpdateError::UnsafeUrl)?) };
+        (format!("[{ip}]"), port)
+    } else if let Some((host, port)) = authority.split_once(':') {
+        (host.to_ascii_lowercase(), Some(port))
     } else {
-        (authority, None)
+        (authority.to_ascii_lowercase(), None)
     };
-    if host_raw.is_empty() {
+    if host.is_empty() {
         return Err(UpdateError::UnsafeUrl);
     }
-    let host = host_raw.to_ascii_lowercase();
+    let port = port
+        .map(|port| {
+            if allow_ipv6 && !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(UpdateError::UnsafeUrl);
+            }
+            port.parse::<u16>().ok().filter(|p| *p > 0).ok_or(UpdateError::UnsafeUrl)
+        })
+        .transpose()?;
     let (path_raw, query) = match tail.split_once('?') {
         Some((p, q)) => (if p.is_empty() { "/" } else { p }, Some(q.to_string())),
         None => (tail, None),

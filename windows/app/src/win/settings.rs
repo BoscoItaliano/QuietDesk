@@ -6,6 +6,7 @@ use quietdesk_core::PairingKey;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::keymap::{MacModifierMapping, PcModifierMapping};
 use quietdesk_core::messages::StreamSettings;
+pub use quietdesk_core::tailnet::{TailnetSource, parse_tailnet_address};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -39,8 +40,44 @@ pub struct Connection {
     pub name: String,
     #[serde(rename = "deviceID", default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet_source: Option<TailnetSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet_control_url: Option<String>,
     /// The pairing code, protected for this account.
     pub code: String,
+}
+
+impl Connection {
+    pub fn route_label(&self) -> &'static str {
+        match quietdesk_core::tailnet::embedded_host(&self.address) {
+            Some((_, hint)) => self.tailnet_source.or(hint).map_or("Tailscale", TailnetSource::title),
+            None => "地址直连",
+        }
+    }
+
+    fn normalize_route(&mut self) -> bool {
+        if let Ok(Some((ip, hint))) = parse_tailnet_address(&self.address) {
+            self.address = format!("tailscale:{ip}");
+            self.tailnet_source = self.tailnet_source.or(hint);
+        } else if quietdesk_core::tailnet::embedded_host(&self.address).is_none() {
+            self.tailnet_source = None;
+        }
+        if self.tailnet_source != Some(TailnetSource::Custom) {
+            self.tailnet_control_url = None;
+        }
+        quietdesk_core::tailnet::embedded_host(&self.address).is_some()
+    }
+
+    fn network_matches(&self, other: &Self) -> bool {
+        match (self.tailnet_source, other.tailnet_source) {
+            (Some(TailnetSource::Custom), Some(TailnetSource::Custom)) => {
+                self.tailnet_control_url.as_ref().zip(other.tailnet_control_url.as_ref()).is_none_or(|(first, second)| first == second)
+            }
+            (Some(first), Some(second)) => first == second,
+            _ => true,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -60,6 +97,10 @@ pub struct Settings {
     pub viewer_quality: usize,
     pub auto_reconnect: bool,
     pub tailscale_enabled: bool,
+    #[serde(default)]
+    pub headscale_enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub headscale_control_url: String,
     pub caps_forwarding: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
@@ -88,6 +129,8 @@ impl Default for Settings {
             viewer_quality: 2,
             auto_reconnect: true,
             tailscale_enabled: false,
+            headscale_enabled: false,
+            headscale_control_url: String::new(),
             caps_forwarding: false,
             auto_check_updates: true,
             auto_install_updates: false,
@@ -210,10 +253,17 @@ impl Settings {
         let read_key = |stored: &str| unprotect(stored).and_then(|code| PairingKey::parse(&code).ok());
         let key = read_key(&connection.code);
         let advertised = connection.device_id;
-        let embedded = super::tailnet::ViewerTarget::embedded_host(&connection.address).is_some();
+        let embedded = connection.normalize_route();
         self.connections.retain(|known| {
-            let endpoint = known.address.eq_ignore_ascii_case(&connection.address) && known.port == connection.port;
-            let same_route = embedded == super::tailnet::ViewerTarget::embedded_host(&known.address).is_some();
+            let known_host = quietdesk_core::tailnet::embedded_host(&known.address).map(|(host, _)| host);
+            let same_route = embedded == known_host.is_some() && connection.network_matches(known);
+            let endpoint = same_route
+                && known.port == connection.port
+                && if embedded {
+                    known_host.zip(quietdesk_core::tailnet::embedded_host(&connection.address)).is_some_and(|(known, (address, _))| known == address)
+                } else {
+                    known.address.eq_ignore_ascii_case(&connection.address)
+                };
             let same_id = same_route && advertised.is_some() && known.device_id == advertised;
             if !same_id && !endpoint {
                 return true;
@@ -221,6 +271,12 @@ impl Settings {
             let same_key = key.as_ref().is_some_and(|key| read_key(&known.code).as_ref() == Some(key));
             if endpoint && connection.device_id.is_none() && same_key {
                 connection.device_id = known.device_id;
+            }
+            if endpoint && same_key {
+                connection.tailnet_source = connection.tailnet_source.or(known.tailnet_source);
+                if connection.tailnet_source == Some(TailnetSource::Custom) && connection.tailnet_control_url.is_none() {
+                    connection.tailnet_control_url.clone_from(&known.tailnet_control_url);
+                }
             }
             !endpoint && !(same_id && same_key)
         });
@@ -316,7 +372,15 @@ mod tests {
 
     fn connection(address: &str, id: Option<Uuid>, key: u8) -> Connection {
         let pairing = PairingKey::from_bytes([key; 32]);
-        Connection { address: address.into(), port: 5908, name: "测试".into(), device_id: id, code: protect(&pairing.code()).unwrap() }
+        Connection {
+            address: address.into(),
+            port: 5908,
+            name: "测试".into(),
+            device_id: id,
+            tailnet_source: None,
+            tailnet_control_url: None,
+            code: protect(&pairing.code()).unwrap(),
+        }
     }
 
     #[test]
@@ -357,6 +421,8 @@ mod tests {
         let mut settings: Settings = serde_json::from_str(json).unwrap();
         assert!(settings.auto_reconnect);
         assert!(!settings.tailscale_enabled);
+        assert!(!settings.headscale_enabled);
+        assert!(settings.headscale_control_url.is_empty());
         assert!(!settings.caps_forwarding);
         assert_eq!(settings.port, 49123);
         settings.auto_reconnect = false;
@@ -368,5 +434,35 @@ mod tests {
         assert_eq!(saved.connections.len(), 1);
         assert_eq!(saved.connections[0].port, 49124);
         assert_eq!(saved.connections[0].code, "test-code");
+        assert_eq!(saved.connections[0].tailnet_source, None);
+        assert_eq!(saved.connections[0].tailnet_control_url, None);
+    }
+
+    #[test]
+    fn remembered_addresses_use_legacy_prefix_and_distinguish_control_servers() {
+        use TailnetSource::{Custom, Official};
+        assert_eq!(parse_tailnet_address("TAILSCALE:100.64.0.1"), Ok(Some(("100.64.0.1".into(), None))));
+        assert_eq!(parse_tailnet_address("Headscale:100.64.0.1"), Ok(Some(("100.64.0.1".into(), Some(Custom)))));
+        assert!(parse_tailnet_address("headscale:100.63.0.1").is_err());
+        assert_eq!(parse_tailnet_address("100.64.0.1"), Ok(None));
+        let mut settings = Settings::default();
+        let mut record: Connection = serde_json::from_str(r#"{"address":"headscale:100.64.0.1","port":49151,"name":"测试电脑","code":"synthetic"}"#).unwrap();
+        record.tailnet_control_url = Some("https://hs.example".into());
+        settings.remember(record.clone());
+        let saved = &settings.connections[0];
+        assert_eq!(saved.address, "tailscale:100.64.0.1");
+        assert_eq!(saved.route_label(), "自建 Tailscale");
+        assert_eq!(saved.tailnet_control_url.as_deref(), Some("https://hs.example"));
+        record.address = "tailscale:100.64.0.1".into();
+        record.tailnet_source = Some(Official);
+        settings.remember(record.clone());
+        assert_eq!(settings.connections.len(), 2);
+        assert_eq!(settings.connections[0].route_label(), "官方 Tailscale");
+        assert_eq!(settings.connections[0].tailnet_control_url, None);
+        record.address = "example.invalid".into();
+        settings.remember(record);
+        assert_eq!(settings.connections[0].route_label(), "地址直连");
+        assert_eq!(settings.connections[0].tailnet_source, None);
+        assert_eq!(settings.connections[0].tailnet_control_url, None);
     }
 }

@@ -28,6 +28,7 @@
 | WP12 | 端口映射 | 中 | 未开始 |
 | WP13 | 以系统服务运行（UAC 提示与锁屏可控） | 大，安全敏感 | 未开始，需用户先确认方案 |
 | WP14 | 工程化：ARM64、CI 与发布、签名、安装与更新、macOS 端文案 | 中，可拆分 | 已完成 ARM64 交叉构建与 Inno Setup 安装包（`c7ef032`）、Windows Ed25519 签名清单工具（`2e19294`）、Windows 应用内检查与空闲自动更新（`34f7dab`）、GitHub Actions CI/Release 自动打包发布（`99ce018`）；商业代码签名按用户决定暂不配置，真实 Windows 安装器界面与跨版本实机自更新待确认 |
+| — | 内置官方 Tailscale 与自建 Headscale 同时在线及自动选路 | 中 | 已实现（`feat(windows): add concurrent Headscale support and Tailscale route parity`），双向隔离互通与 x64／ARM64 交叉构建通过，Wine 与 Windows 实机结果见 [构建与检查记录](../BUILD-AND-CHECKS.md) |
 
 “规模”只表示相对工作量与风险，用于分配，不是工期。
 

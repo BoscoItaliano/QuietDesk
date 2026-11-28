@@ -27,6 +27,7 @@ use quality::AdaptiveQuality;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -38,6 +39,37 @@ const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const INPUT_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
 /// A host that does not confirm a quality change in this time has stopped responding.
 const SETTINGS_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
+
+fn initial_hello(message: &Message) -> Result<Hello> {
+    if message.kind != MessageKind::Hello {
+        return Err(DeskError::invalid("缺少会话信息"));
+    }
+    let hello: Hello = message.read_json()?;
+    hello.validate()?;
+    Ok(hello)
+}
+
+/// Confirms the first application message before an embedded-node attempt commits to its route.
+pub async fn read_initial_hello<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Result<Message> {
+    tokio::time::timeout(HELLO_TIMEOUT, async {
+        loop {
+            let message = wire::read_message(stream).await?.ok_or_else(|| DeskError::Network("对方已断开连接".into()))?;
+            match message.kind {
+                MessageKind::Ping => {
+                    let payload = if message.payload.len() == 8 { message.payload } else { Vec::new() };
+                    stream.write_all(&Message::new(MessageKind::Pong, payload).framed()?).await?;
+                }
+                MessageKind::Pong => {}
+                _ => {
+                    initial_hello(&message)?;
+                    return Ok(message);
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| DeskError::Network("加密连接建立后超过 30 秒未收到共享信息".into()))?
+}
 
 #[derive(Debug)]
 pub enum ViewerCommand {
@@ -353,10 +385,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
 impl<P: ViewerPlatform> ViewerSession<'_, P> {
     fn receive(&mut self, message: Message) -> Result<()> {
         let Some(hello) = &self.hello else {
-            if message.kind != MessageKind::Hello {
-                return Err(DeskError::invalid("缺少会话信息"));
-            }
-            return self.connected(message.read_json()?);
+            return self.connected(initial_hello(&message)?);
         };
         match message.kind {
             MessageKind::Video => {
@@ -502,7 +531,6 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn connected(&mut self, mut hello: Hello) -> Result<()> {
-        hello.validate()?;
         let stream = VideoStreamState { settings: hello.settings, width: hello.width, height: hello.height };
         self.stream = Some(stream);
         let live_settings = hello.live_settings == Some(true);

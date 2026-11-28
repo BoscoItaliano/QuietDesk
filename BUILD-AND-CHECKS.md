@@ -1,5 +1,12 @@
 # 构建与检查记录
 
+## 内置官方 Tailscale 与自建 Headscale（2026-11-28）
+
+- macOS 和 Windows 可同时运行两个内置节点。共享的 TCP 控制和 UDP 媒体可由两个节点转发。控制端按两个节点的设备表识别归属，同一 IPv4 在两边都出现时使用配对握手确认线路。Windows 远程窗口底栏显示实际网络来源和 P2P／DERP 状态。
+- Go 的 `go -C tailnet test -v ./...` 通过 12 项顶层检查，覆盖 WireGuard UDP 端口分离、已占用端口重选、旧自建状态恢复及 `lookup` 响应。macOS 隔离检查验证旧偏好迁移、双网共享、首选线路握手失败后的切换和映射认证前回退。提交 `8e90904` 前的 `./scripts/run-all-checks.sh` 共输出 1,337 条 PASS，0 条 FAIL 或 SKIP，核心 Swift 检查 506 项通过。仓库根目录 `./build-app.sh` 生成 `arm64` 和 `x86_64` Universal 应用和内置节点，并通过严格的临时签名校验。
+- `scripts/check-cargo-lock-age.py` 检查了锁文件中的 99 个注册表依赖。Rust 原生和 x64 Windows 交叉 Clippy 均通过。原生工作区通过 224 项单元测试和 19 项集成测试。双向互通脚本通过 62 项合成与回环检查，两条新增线路检查验证已配对的控制通道和持续 DTLS 媒体。
+- `scripts/build-windows.sh` 生成 x64 和 ARM64 便携 ZIP 并通过 PE 与系统 DLL 导入检查。Wine 脚本完成 x64 程序及测试程序编译，Docker 服务没有可用的套接字，Wine 运行阶段未开始。真实 Windows、官方公网与自建网络同时登录及跨网 P2P／DERP 表现待实机确认。
+
 ## Sender backlog and viewer window pixels (2026-11-27)
 
 - `5c1346a` applies a temporary bitrate limit to the running macOS host encoder. A prediction frame arriving behind at least 100 ms of estimated send backlog starts a 50 ms confirmation period. Sustained pressure halves the encoder target with a 1 Mbps floor. The transport keeps pacing at the negotiated target so queued data can drain. The encoder returns to the latest negotiated target after one second at or below 35 ms of estimated backlog. The UDP loopback fixture confirmed that the brake engaged within its 800 ms assertion, left a startup keyframe alone and released on the same stream. A synthetic VideoToolbox check verified that a live bitrate change during the brake became the restored target.

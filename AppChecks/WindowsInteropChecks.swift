@@ -111,6 +111,90 @@ private final class Probe {
     }
 }
 
+@MainActor
+private final class InteropTailnet {
+    let daemon: EmbeddedTailnet
+    private let defaults: UserDefaults
+    private let suite: String
+
+    init(work: String, customBridge: UInt16? = nil) throws {
+        let id = UUID().uuidString
+        suite = "local.quietdesk.windows-interop.\(id)"
+        let directory = URL(fileURLWithPath: work, isDirectory: true).appendingPathComponent(id, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let ports = customBridge.map { ["custom": $0] } ?? [:]
+        try JSONEncoder().encode(ports).write(to: directory.appendingPathComponent("tailnet-interop.json"))
+        guard let defaults = UserDefaults(suiteName: suite) else { throw Failure("Could not create isolated tailnet defaults") }
+        self.defaults = defaults
+        defaults.set(true, forKey: "embeddedTailnetDualNodeMigratedV1")
+        defaults.set(true, forKey: "embeddedTailnetEnabled")
+        defaults.set(true, forKey: "embeddedHeadscaleEnabled")
+        defaults.set("https://headscale.example", forKey: "embeddedHeadscaleControlURL")
+        daemon = EmbeddedTailnet(defaults: defaults, executable: URL(fileURLWithPath: CommandLine.arguments[0]), directory: directory)
+    }
+
+    func stop() {
+        daemon.disable(.official, logout: false)
+        daemon.disable(.custom, logout: false)
+        Task {
+            try? await Self.wait("both fixture nodes stop") { !self.daemon.official.changingAccount && !self.daemon.custom.changingAccount }
+            self.defaults.removePersistentDomain(forName: self.suite)
+        }
+    }
+
+    static func wait(_ what: String, seconds: Double = 10, until condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition() {
+            guard Date() < deadline else { throw Failure("Timed out waiting until \(what)") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    nonisolated static func runHelper() throws {
+        let arguments = CommandLine.arguments
+        let source = arguments.contains("--control-url") ? "custom" : "official"
+        let fixture = URL(fileURLWithPath: arguments[2], isDirectory: true).appendingPathComponent("tailnet-interop.json")
+        let bridgePort = try JSONDecoder().decode([String: UInt16].self, from: Data(contentsOf: fixture))[source]
+        var shared: UInt16 = 0
+        var udp = false
+        var bridgeOpen = false
+        while let line = readLine() {
+            guard let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let id = request["id"] as? Int, let op = request["op"] as? String else { throw Failure("Invalid helper command") }
+            var response: [String: Any] = ["id": id]
+            switch op {
+            case "status":
+                response["state"] = "Running"
+                response["ip"] = source == "custom" ? "100.64.0.2" : "100.64.0.1"
+                response["port"] = shared
+                response["udp"] = udp
+                if bridgeOpen, let bridgePort { response["bridgeRoutes"] = [String(bridgePort): ["path": "derp", "relay": "test"]] }
+            case "lookup":
+                response["state"] = "Running"
+                if request["host"] as? String == "100.64.0.42", bridgePort != nil {
+                    response["peerFound"] = true
+                    response["peerOnline"] = true
+                }
+            case "open":
+                if let bridgePort { response["port"] = bridgePort; bridgeOpen = true }
+                else { response["error"] = "Peer belongs to the other fixture network" }
+            case "close":
+                bridgeOpen = false
+            case "share":
+                shared = request["port"] as? UInt16 ?? 0
+                udp = shared != 0 && request["udp"] as? Bool == true
+                response["port"] = shared
+                response["udp"] = udp
+            default:
+                throw Failure("Unexpected helper operation")
+            }
+            var data = try JSONSerialization.data(withJSONObject: response)
+            data.append(10)
+            try FileHandle.standardOutput.write(contentsOf: data)
+        }
+    }
+}
+
 private enum CheckFEC: String, CaseIterable {
     case legacy, xor, block
 }
@@ -1231,12 +1315,14 @@ private final class MacHost: @unchecked Sendable {
     private let identityExchange: Bool?
     private let prepareHello: (Message) throws -> Message
     private let clipboard: InteropClipboard?
+    private let datagramReadiness: (@Sendable (NWListener, Bool) -> Void)?
     private var pump: DispatchSourceTimer?
 
     init(key: PairingKey, packets: [VideoPacket], size: (width: Int, height: Int), advertiseMedia: Bool, cursorImage: CursorImage?,
          externalPackets: [VideoPacket] = [], inputActions: Bool = true, relativeMouse: Bool = true, trackpadGestures: Bool = true,
          deviceID: UUID? = UUID(), identityExchange: Bool? = true, prepareHello: @escaping (Message) throws -> Message = { $0 },
-         on port: NWEndpoint.Port = .any, clipboard: InteropClipboard? = nil, advertiseAudio: Bool = true, fec: CheckFEC? = nil, legacyMedia: Bool = false) throws {
+         on port: NWEndpoint.Port = .any, clipboard: InteropClipboard? = nil, advertiseAudio: Bool = true, fec: CheckFEC? = nil, legacyMedia: Bool = false,
+         datagramReadiness: (@Sendable (NWListener, Bool) -> Void)? = nil) throws {
         self.legacyMedia = legacyMedia
         self.fec = fec
         self.advertiseAudio = advertiseAudio
@@ -1252,6 +1338,7 @@ private final class MacHost: @unchecked Sendable {
         self.identityExchange = identityExchange
         self.prepareHello = prepareHello
         self.clipboard = clipboard
+        self.datagramReadiness = datagramReadiness
         self.size = size
         let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
         let state = Shared(State(applied: VideoStreamState(settings: settings, width: size.width, height: size.height)))
@@ -1318,6 +1405,7 @@ private final class MacHost: @unchecked Sendable {
                 guard role == nil || role == .control, self.state.get().peer == nil else { peer.close("Unexpected connection"); return }
                 let applied = self.state.get().applied
                 let media = try MediaSession.host(control: peer, key: self.key, port: self.port, settings: applied.settings, relayRouting: true)
+                media.onHostDatagramReadiness = self.datagramReadiness
                 media.onPrepareStream = { [state = self.state, cursorID = self.cursorID, weak peer] stream, completion in
                     let request = state.update { state in
                         state.prepared = true; state.waiting.removeAll()
@@ -1758,10 +1846,15 @@ private func checkPhysicalClipboard(_ board: InteropClipboard, _ probe: Probe) t
 @main
 private struct WindowsInteropChecks {
     static func main() async {
-        await Task.detached { runChecks() }.value
+        if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--state-dir" {
+            do { try InteropTailnet.runHelper() }
+            catch { exit(1) }
+            return
+        }
+        await Task.detached { await runChecks() }.value
     }
 
-    private nonisolated static func runChecks() {
+    private nonisolated static func runChecks() async {
         guard CommandLine.arguments.count == 3 else {
             print("usage: WindowsInteropChecks <quietdesk-probe> <work directory>")
             exit(2)
@@ -1793,6 +1886,23 @@ private struct WindowsInteropChecks {
         let windowsID = UUID()
         let windowsIdentityOptions = ["--device-id", windowsID.uuidString, "--name", "  合成\nWindows\t电脑  "]
         let command = Int(CGEventFlags.maskCommand.rawValue) | 0x08, shift = Int(CGEventFlags.maskShift.rawValue) | 0x02
+
+        for windowsHost in [true, false] {
+            let name = windowsHost ? "A Mac viewer selects Headscale and receives Windows DTLS media" :
+                "A Windows viewer receives Mac DTLS media while official Tailscale and Headscale both share"
+            do {
+                if windowsHost {
+                    try await checkMacOverTailnet(probePath: probePath, work: work, key: key, recording: recording, size: size)
+                } else {
+                    try await checkWindowsOverTailnet(probePath: probePath, work: work, key: key, packets: packets, size: size)
+                }
+                passed += 1
+                print("PASS \(name)")
+            } catch {
+                failed += 1
+                print("FAIL \(name): \(error)")
+            }
+        }
 
         func withWindowsHost(_ extra: [String] = [], useMedia: Bool = true, udp: Bool = false, viewerKey: PairingKey? = nil, identity: DeviceIdentity? = nil, clipboard: InteropClipboard? = nil,
                              routeAuxiliary: ((UInt16) throws -> UInt16)? = nil,
@@ -3592,5 +3702,69 @@ private struct WindowsInteropChecks {
 
         print("Windows interop checks: \(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
+    }
+
+    @MainActor
+    private static func checkMacOverTailnet(probePath: String, work: String, key: PairingKey, recording: String, size: (width: Int, height: Int)) async throws {
+        let probe = try Probe(probePath, ["host", "--code", key.code, "--recording", recording, "--size", "\(size.width)x\(size.height)"])
+        defer { probe.stop() }
+        guard let port = try probe.next("listening")["port"] as? Int else { throw Failure("The Windows probe did not report its sharing port") }
+        let route = try InteropMediaRoute(target: UInt16(port), forwardUDP: true)
+        defer { route.stop() }
+        let fixture = try InteropTailnet(work: work, customBridge: route.port)
+        defer { fixture.stop() }
+        let daemon = fixture.daemon
+        try await InteropTailnet.wait("the two embedded nodes are online") { daemon.official.isRunning && daemon.custom.isRunning }
+        var bridge: EmbeddedTailnet.Bridge?, failure: String?, peerRoute: (String?, String?) = (nil, nil)
+        let close = daemon.bridge(host: "100.64.0.42", port: UInt16(port), preferredSource: .official,
+                                  ready: { bridge = $0 }, failed: { failure = $0 }, peerRouteChanged: { peerRoute = ($0, $1) })
+        defer { close() }
+        try await InteropTailnet.wait("the unique matching node opens its bridge") { bridge != nil || failure != nil }
+        guard let bridge else { throw Failure(failure ?? "No tailnet bridge") }
+        try require(bridge.source == .custom && bridge.controlURL == "https://headscale.example" && bridge.fallback == nil,
+                    "The sole matching Headscale peer lost to the saved official preference")
+        let preferred = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
+        let viewer = MacViewer(port: bridge.localPort, key: key, preferred: preferred, useMedia: true, udp: true)
+        defer { viewer.stop() }
+        try await InteropTailnet.wait("the Windows hello, decoded UDP video and selected bridge route arrive") {
+            let state = viewer.state.get()
+            return state.hello != nil && state.commitPaths.last == "udp" && state.decoded.count >= 5 && peerRoute == ("derp", "test")
+        }
+        try require(viewer.state.get().failures.isEmpty, "The macOS viewer rejected what the Windows host sent")
+    }
+
+    @MainActor
+    private static func checkWindowsOverTailnet(probePath: String, work: String, key: PairingKey, packets: [VideoPacket], size: (width: Int, height: Int)) async throws {
+        let fixture = try InteropTailnet(work: work)
+        defer { fixture.stop() }
+        let daemon = fixture.daemon
+        let host = try MacHost(key: key, packets: packets, size: size, advertiseMedia: true, cursorImage: nil,
+                               datagramReadiness: { listener, ready in Task { @MainActor in daemon.datagramReadiness(listener, ready: ready) } })
+        defer { host.stop() }
+        daemon.setSharing(port: host.port)
+        try await InteropTailnet.wait("both embedded nodes publish the Mac sharing port") {
+            daemon.official.shared.port == host.port && daemon.custom.shared.port == host.port
+        }
+        let route = try InteropMediaRoute(target: host.port, forwardUDP: false)
+        defer { route.stop() }
+        let probe = try Probe(probePath, ["viewer", "--code", key.code, "--port", "\(route.port)", "--preflight-hello"])
+        defer { probe.stop() }
+        try await InteropTailnet.wait("both nodes expose the live UDP socket") {
+            daemon.official.shared.udp && daemon.custom.shared.udp
+        }
+        route.forwardUDP(true)
+        try await InteropTailnet.wait("both sides commit the Mac UDP stream") {
+            guard let commit = host.state.get().commits.last, commit.path == "udp" else { return false }
+            return probe.all("mediaCommitted").contains {
+                $0["sessionID"] as? String == commit.sessionID?.uuidString.lowercased() &&
+                    $0["transportEpoch"] as? UInt32 == commit.transportEpoch
+            }
+        }
+        let framesAtCommit = probe.all("frame").count
+        try await InteropTailnet.wait("Windows continues receiving UDP video") {
+            host.state.get().commits.last?.path == "udp" && probe.all("frame").count >= framesAtCommit + 4
+        }
+        try require(try probe.next("connected")["name"] as? String == "检查用 Mac", "Windows did not authenticate the Mac hello")
+        try require(host.state.get().failures.isEmpty, "The macOS host rejected what the Windows viewer sent")
     }
 }

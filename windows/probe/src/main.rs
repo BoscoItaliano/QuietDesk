@@ -26,7 +26,7 @@ use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::reliability::{self, RetryStatus};
 use quietdesk_core::tls;
 use quietdesk_core::video::{EncodedFrame, H264FrameAssembler, VideoPacket};
-use quietdesk_core::viewer::{ViewerCommand, ViewerEvent, ViewerPlatform};
+use quietdesk_core::viewer::{ViewerCommand, ViewerEvent, ViewerPlatform, read_initial_hello};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -804,11 +804,16 @@ async fn run_viewer(arguments: &HashMap<String, String>) -> Result<ExitCode> {
             })
         },
         || async {
-            let result = tls::connect(host, port, &key).await;
+            let result: Result<_> = async {
+                let mut stream = tls::connect(host, port, &key).await?;
+                let hello = if arguments.contains_key("preflight-hello") { Some(read_initial_hello(&mut stream).await?) } else { None };
+                Ok((stream, hello))
+            }
+            .await;
             *connect_failure.lock().unwrap() = result.as_ref().err().map(ToString::to_string);
             result
         },
-        |stream, attempt| {
+        |(stream, hello), attempt| {
             let attempt = match stream.get_ref().peer_addr() {
                 Ok(addr) if !arguments.contains_key("no-auxiliary") => {
                     let attempt = attempt.with_auxiliary(addr, key.clone());
@@ -824,7 +829,7 @@ async fn run_viewer(arguments: &HashMap<String, String>) -> Result<ExitCode> {
             let identity = identity.clone();
             let clipboard = clipboard.clone();
             async move {
-                let (peer, incoming) = peer::spawn(stream, PeerConfig::default());
+                let (peer, incoming) = peer::spawn_with_initial_message(stream, PeerConfig::default(), hello);
                 let (acknowledgements, acknowledged) = mpsc::unbounded_channel();
                 let mut platform = ReportingViewer {
                     acknowledgements,

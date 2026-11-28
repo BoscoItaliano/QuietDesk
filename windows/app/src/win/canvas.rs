@@ -3,7 +3,8 @@
 use super::app::{DisplayGeometry, Frame, ViewerSink, ViewerTarget, run_viewer};
 use super::clipboard;
 use super::relative_mouse::RelativeMouse;
-use super::settings::{Settings, VIEWER_QUALITIES};
+use super::settings::{Settings, TailnetSource, VIEWER_QUALITIES};
+use super::tailnet::TailnetRoute;
 use super::util::{display_label, wide};
 use super::viewer_cursor::ViewerCursor;
 use super::viewer_gestures::{TouchGestures, Touchpad};
@@ -62,6 +63,7 @@ const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 /// What the session threads leave for the window thread.
 enum Notice {
     Session(ViewerEvent),
+    TailnetRoute(Option<TailnetRoute>),
     Retry { status: RetryStatus, serial: u64, generation: u64 },
 }
 
@@ -103,6 +105,11 @@ impl ViewerSink for Mailbox {
         }
         events.push_back(Notice::Session(event));
         drop(events);
+        self.post(WM_SESSION_EVENT);
+    }
+
+    fn tailnet_route(&self, route: Option<TailnetRoute>) {
+        self.events.lock().unwrap().push_back(Notice::TailnetRoute(route));
         self.post(WM_SESSION_EVENT);
     }
 
@@ -148,6 +155,8 @@ impl PendingMove {
 pub(super) struct ConnectedHost {
     pub name: String,
     pub id: Option<uuid::Uuid>,
+    pub tailnet_source: Option<TailnetSource>,
+    pub tailnet_control_url: Option<String>,
 }
 
 pub(super) struct ViewerWindow {
@@ -179,6 +188,7 @@ struct Canvas {
     started: Instant,
     name: String,
     connected: bool,
+    tailnet_route: Option<TailnetRoute>,
     can_control: bool,
     supports_pause: bool,
     supports_clipboard: bool,
@@ -311,6 +321,7 @@ pub(super) fn open(
             started: Instant::now(),
             name: address.clone(),
             connected: false,
+            tailnet_route: None,
             can_control: false,
             supports_pause: false,
             supports_clipboard: false,
@@ -1002,6 +1013,7 @@ impl Canvas {
             self.relative_enabled = false;
             self.relative_supported = false;
             self.chrome.set_connected(false);
+            self.tailnet_route = None;
             self.chrome.reset_metrics();
             self.update_input_menu();
             let _ = self.displays.update(&[], None, false);
@@ -1074,6 +1086,11 @@ impl Canvas {
         }
     }
 
+    fn update_tailnet_route(&mut self, route: Option<TailnetRoute>) {
+        self.chrome.set_tailnet_route(route.as_ref().map(|route| route.peer.label(route.source)));
+        self.tailnet_route = route;
+    }
+
     unsafe fn session_event(&mut self, event: ViewerEvent) {
         match event {
             ViewerEvent::Connected {
@@ -1118,7 +1135,12 @@ impl Canvas {
                 self.set_device_title();
                 self.set_status(if can_control { "点击画面开始操作" } else { "被控端未开放控制" });
                 if let Some(details) = self.host_details.upgrade() {
-                    details.set(Some(ConnectedHost { name: self.name.clone(), id: device_id }));
+                    details.set(Some(ConnectedHost {
+                        name: self.name.clone(),
+                        id: device_id,
+                        tailnet_source: self.tailnet_route.as_ref().map(|route| route.source),
+                        tailnet_control_url: self.tailnet_route.as_ref().and_then(|route| route.control_url.clone()),
+                    }));
                     unsafe { SendMessageW(self.owner, WM_CANVAS_CONNECTED, Some(WPARAM(self.window.0 as usize)), None) };
                 }
                 unsafe {
@@ -1387,7 +1409,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     for event in events {
                         match event {
                             Notice::Session(event) if canvas.current_generation() => canvas.session_event(event),
-                            Notice::Session(_) => {}
+                            Notice::TailnetRoute(route) if canvas.current_generation() => canvas.update_tailnet_route(route),
+                            Notice::Session(_) | Notice::TailnetRoute(_) => {}
                             Notice::Retry { status, serial, generation } => {
                                 canvas.generation = generation;
                                 canvas.retry_event(status, serial);

@@ -3,7 +3,7 @@
 
 use super::codec::{H264Decoder, MediaFoundation, Picture};
 use super::pipeline::WindowsHost;
-pub use super::tailnet::ViewerTarget;
+pub use super::tailnet::{TailnetRoute, ViewerTarget};
 use super::util::Com;
 use quietdesk_core::clipboard::{Exchange, Role};
 use quietdesk_core::clipboard_session::SessionClipboard;
@@ -296,6 +296,7 @@ pub trait ViewerSink: Send + Sync + 'static {
         None
     }
     fn event(&self, event: ViewerEvent);
+    fn tailnet_route(&self, _: Option<TailnetRoute>) {}
     fn retry(&self, status: RetryStatus);
     /// `frame` holds a new picture.
     fn frame_ready(&self, stream: Option<MediaStreamId>);
@@ -580,22 +581,46 @@ pub async fn run_viewer<S: ViewerSink>(
         controls,
         |status| sink.retry(status),
         || target.connect(&key),
-        |(stream, bridge), attempt| {
-            let attempt = match stream.get_ref().peer_addr() {
+        |connection, attempt| {
+            let attempt = match connection.stream.get_ref().peer_addr() {
                 Ok(addr) => attempt.with_auxiliary(addr, key.clone()).with_datagrams(addr),
                 Err(_) => attempt,
             };
             let (frame, sink) = (frame.clone(), sink.clone());
             async move {
-                let _bridge = bridge;
-                viewer_session(stream, attempt, frame, sink).await
+                let Some((bridge, mut previous)) = connection.tailnet else {
+                    sink.tailnet_route(None);
+                    return viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink).await;
+                };
+                sink.tailnet_route(Some(bridge.route(previous.clone())));
+                let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone());
+                let updates = async {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                        let current = bridge.peer_route().await;
+                        if current != previous {
+                            sink.tailnet_route(Some(bridge.route(current.clone())));
+                            previous = current;
+                        }
+                    }
+                };
+                tokio::select! {
+                    end = session => end,
+                    () = updates => unreachable!("route updates stop when the session ends"),
+                }
             }
         },
     )
     .await
 }
 
-async fn viewer_session<S: ViewerSink>(stream: tls::SecureStream, attempt: Attempt, frame: Arc<Mutex<Frame>>, sink: Arc<S>) -> ViewerEnd {
+async fn viewer_session<S: ViewerSink>(
+    stream: tls::SecureStream,
+    initial_hello: Option<quietdesk_core::wire::Message>,
+    attempt: Attempt,
+    frame: Arc<Mutex<Frame>>,
+    sink: Arc<S>,
+) -> ViewerEnd {
     let packets = Arc::new(DecodeQueue::new(window::MAX_BUFFERED_BYTES));
     let (acknowledgements, acknowledged) = mpsc::unbounded_channel();
     let (finished, decode_result) = tokio::sync::oneshot::channel();
@@ -611,7 +636,7 @@ async fn viewer_session<S: ViewerSink>(stream: tls::SecureStream, attempt: Attem
     if let Err(error) = decoding {
         return ViewerEnd { reason: format!("无法启动解码线程：{error}"), host_ended: false, retryable: false, local_stop: false };
     }
-    let (peer, incoming) = peer::spawn(stream, PeerConfig::default());
+    let (peer, incoming) = peer::spawn_with_initial_message(stream, PeerConfig::default(), initial_hello);
     let mut platform = WindowsViewer { packets, sink, display: None, media_display: None };
     let mut end = attempt.run(peer.clone(), incoming, &mut platform, acknowledged).await;
     drop(platform);

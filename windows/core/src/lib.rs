@@ -28,6 +28,7 @@ pub mod pairing;
 pub mod peer;
 pub mod pixel;
 pub mod reliability;
+pub mod tailnet;
 pub mod tls;
 pub mod update;
 pub mod video;

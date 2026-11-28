@@ -140,6 +140,7 @@ pub(super) struct Chrome {
     notice: String,
     resolution: String,
     latency: Option<String>,
+    tailnet_route: Option<String>,
     quality: Rc<Popup>,
     clipboard: Rc<Popup>,
     more: Rc<Popup>,
@@ -183,6 +184,7 @@ impl Chrome {
                 notice: String::new(),
                 resolution: String::new(),
                 latency: None,
+                tailnet_route: None,
                 quality: Rc::new(quality),
                 clipboard,
                 more,
@@ -238,7 +240,7 @@ impl Chrome {
                 x += width + px(gap);
             }
             let footer_y = self.viewport(client, full_screen).bottom + px(1);
-            let metrics_width = (client.right * 2 / 5).min(px(330));
+            let metrics_width = (client.right / 2).min(px(440));
             let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(28), flags);
             let _ = SetWindowPos(self.metrics, None, client.right - metrics_width, footer_y, (metrics_width - inset).max(0), px(28), flags);
         }
@@ -369,9 +371,15 @@ impl Chrome {
         }
     }
 
+    pub(super) fn set_tailnet_route(&mut self, route: Option<String>) {
+        self.tailnet_route = route;
+        self.update_metrics_text();
+    }
+
     pub(super) fn reset_metrics(&mut self) {
         self.resolution.clear();
         self.latency = None;
+        self.tailnet_route = None;
         self.update_metrics_text();
     }
 
@@ -384,6 +392,7 @@ impl Chrome {
 
     fn update_metrics_text(&self) {
         let values = [
+            self.tailnet_route.as_deref(),
             Some(self.resolution.as_str()).filter(|value| !value.is_empty()),
             self.latency.as_deref(),
             self.mode.needs_release_hint().then_some("Ctrl+Alt+Esc 释放"),

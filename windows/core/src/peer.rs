@@ -142,10 +142,21 @@ pub fn spawn<S>(stream: S, config: PeerConfig) -> (PeerHandle, mpsc::Receiver<Pe
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
+    spawn_with_initial_message(stream, config, None)
+}
+
+/// Starts a peer after its caller has already read the first application message.
+pub fn spawn_with_initial_message<S>(stream: S, config: PeerConfig, initial_message: Option<Message>) -> (PeerHandle, mpsc::Receiver<PeerEvent>)
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
     let (reader, mut writer) = tokio::io::split(stream);
     let (outgoing, mut queued) = mpsc::unbounded_channel();
     // A full channel stops reading, which lets TCP push back on a peer that sends faster than the session consumes.
     let (events, incoming) = mpsc::channel(32);
+    if let Some(message) = initial_message {
+        events.try_send(PeerEvent::Message(message)).expect("the newly created peer queue has room");
+    }
     let (finish, finished) = watch::channel(false);
     let (abort, mut aborted) = watch::channel(false);
     let shared = Arc::new(Shared {
