@@ -569,9 +569,11 @@ final class DeskModel: ObservableObject, Identifiable {
         let address: String
         let port: UInt16
         let key: PairingKey
-        let recordID: UUID?
+        var recordID: UUID?
         var trafficEndpoint: TrafficEndpoint
         var tailnetHost: String?
+        var preferredTailnetSource: TailnetSource?
+        var preferredTailnetControlURL: String?
         var relay: RelayConnectionInfo?
         var relayAccessKey: Data?
         var relayCertificate: RelayNodeCertificate?
@@ -2479,7 +2481,8 @@ final class DeskModel: ObservableObject, Identifiable {
     private func formTarget(savedRelayRoute: RelayConnectionInfo? = nil) throws -> Target {
         let enteredAddress = self.address.trimmingCharacters(in: .whitespacesAndNewlines)
         let strategy = savedRelayRoute?.strategy ?? (relayEnabled ? relayStrategy : .direct)
-        let tailnetHost = strategy == .relay ? nil : try TailnetAddress.host(in: enteredAddress)
+        let tailnet = strategy == .relay ? nil : try TailnetAddress.parsed(enteredAddress)
+        let tailnetHost = tailnet?.host
         if tailnetHost != nil, strategy != .direct {
             throw DeskError.invalid("Tailscale 连接请在连接方式中选择地址直连")
         }
@@ -2495,21 +2498,27 @@ final class DeskModel: ObservableObject, Identifiable {
             routes = try relayRoutes(deviceID: id, strategy: relayStrategy, preferred: nil)
         } else { routes = [] }
         let relay = routes.first?.info
-        let address = relay?.strategy == .relay ? "" : enteredAddress
+        let address = relay?.strategy == .relay ? "" : tailnetHost.map(TailnetAddress.canonicalAddress(for:)) ?? enteredAddress
         guard (!address.isEmpty || relay != nil), !address.contains("://"), !address.contains("/") else {
             throw DeskError.invalid("请输入域名或 IP，端口填在单独的端口栏")
         }
         let key = try PairingKey(code: viewerCode)
         let port: NWEndpoint.Port
         if address.isEmpty { port = 5908 } else { port = try validPort() }
-        let record = ConnectionStore.matching(connections, address: address, port: port.rawValue, preferredID: selectedConnectionID, relay: relay)
+        let record = tailnetHost == nil
+            ? ConnectionStore.matching(connections, address: address, port: port.rawValue, preferredID: selectedConnectionID, relay: relay)
+            : connections.first { $0.id == selectedConnectionID && $0.relay == nil && $0.matches(address: address, port: port.rawValue) }
         let endpoint: TrafficEndpoint
         if address.isEmpty, let relay { endpoint = try TrafficEndpoint(address: relay.endpoint.host, port: relay.endpoint.port) }
         else { endpoint = try TrafficEndpoint(address: tailnetHost ?? address, port: port.rawValue) }
         var target = Target(address: address, port: port.rawValue, key: key, recordID: record?.id,
-                            trafficEndpoint: endpoint, tailnetHost: tailnetHost, relay: relay, relayAccessKey: routes.first?.accessKey,
+                            trafficEndpoint: endpoint, tailnetHost: tailnetHost,
+                            preferredTailnetSource: tailnet?.explicitSource ?? (tailnetHost == nil ? nil : record?.tailnetSource),
+                            preferredTailnetControlURL: tailnet?.explicitSource == nil && tailnetHost != nil ? record?.tailnetControlURL : nil,
+                            relay: relay, relayAccessKey: routes.first?.accessKey,
                             relayCertificate: routes.first?.certificate)
         target.relayRoutes = routes
+        if tailnetHost != nil, record?.id == selectedConnectionID { target.expectedSavedHostID = record?.deviceID }
         return target
     }
 
@@ -2699,7 +2708,11 @@ final class DeskModel: ObservableObject, Identifiable {
     func savePortMappingDevice() throws -> UUID {
         guard mode == .viewer else { throw DeskError.invalid("请在连接设备页面保存目标") }
         let target = try formTarget()
-        if let id = target.recordID, let index = connections.firstIndex(where: { $0.id == id }) {
+        let candidate = target.tailnetHost.flatMap { _ in
+            ConnectionStore.matching(connections, address: target.address, port: target.port,
+                                     preferredTailnetSource: target.preferredTailnetSource)
+        }
+        if let id = target.recordID ?? candidate?.id, let index = connections.firstIndex(where: { $0.id == id }) {
             let account = "remote." + id.uuidString
             let addedKey: Bool
             if let existing = try KeyStore.load(account: account) {
@@ -2715,6 +2728,11 @@ final class DeskModel: ObservableObject, Identifiable {
             records[index].address = target.address
             records[index].port = target.port
             records[index].relay = target.relay
+            if let source = target.preferredTailnetSource, source != records[index].tailnetSource {
+                records[index].tailnetSource = source
+                records[index].tailnetControlURL = target.preferredTailnetControlURL
+            }
+            records[index].normalizeTailnetAddress()
             if records != connections {
                 try ConnectionStore.save(records)
                 connections = records
@@ -2729,7 +2747,8 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         let name = target.address.isEmpty ? (target.relay?.deviceID.uuidString ?? "") : target.address
         let record = ConnectionRecord(address: target.address, port: target.port, name: name,
-                                      lastConnected: .distantPast, relay: target.relay)
+                                      lastConnected: .distantPast, relay: target.relay, tailnetSource: target.preferredTailnetSource,
+                                      tailnetControlURL: target.preferredTailnetControlURL)
         let account = "remote." + record.id.uuidString
         let records = connections + [record]
         try KeyStore.save(target.key, account: account)
@@ -2751,7 +2770,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         let activeIDs = Set(sessions.compactMap(\.currentMappingRecordID))
         let tailnet = services.tailnet
-        let tailnetRunning = tailnet.enabled && tailnet.state == "Running"
+        let tailnetRunning = tailnet.hasAnyRunningNode
         let automatic = rule.routeMode == .automatic
         let records: [ConnectionRecord]
         if automatic {
@@ -2779,11 +2798,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             let prioritize = activeIDs.contains(record.id) || record.id == rule.deviceID
             if let host = try TailnetAddress.host(in: record.address) {
-                let candidate = PortMappingManager.RouteCandidate(label: RemoteMachineGroup.routeShortLabel(for: record),
-                                                                  classifiedOpen: { ready, failed in
-                    tailnet.bridge(host: host, port: record.port, ready: { ready("127.0.0.1", $0, key) },
-                                   failed: { failed(.network($0)) })
-                })
+                let candidate = mappingTailnetCandidate(record, host: host, key: key)
                 if automatic, !tailnetRunning, !prioritize { inactiveTailnet.append(candidate) }
                 else { candidates.append(candidate) }
                 continue
@@ -2827,6 +2842,27 @@ final class DeskModel: ObservableObject, Identifiable {
             throw DeskError.invalid("此设备没有可用的映射线路")
         }
         try portMappings.start(rule, candidates: candidates)
+    }
+
+    private func mappingTailnetCandidate(_ record: ConnectionRecord, host: String, key: PairingKey,
+                                         fallback: EmbeddedTailnet.BridgeCandidate? = nil) -> PortMappingManager.RouteCandidate {
+        let tailnet = services.tailnet
+        return .init(label: RemoteMachineGroup.routeShortLabel(for: record), key: key, openTailnet: { [weak self] ready, failed in
+            let opened: (EmbeddedTailnet.Bridge) -> Void = { [weak self] bridge in
+                var resolved = record
+                resolved.tailnetSource = bridge.source
+                let next = bridge.fallback.flatMap { self?.mappingTailnetCandidate(record, host: host, key: key, fallback: $0) }
+                ready(bridge.localPort, .init(label: RemoteMachineGroup.routeShortLabel(for: resolved), fallback: next, confirmed: {
+                    self?.rememberTailnetRoute(recordID: record.id, host: host, port: record.port, bridge: bridge)
+                }))
+            }
+            if let fallback {
+                return tailnet.bridge(host: host, port: record.port, candidate: fallback, ready: opened,
+                                      failed: { failed(.network($0)) })
+            }
+            return tailnet.bridge(host: host, port: record.port, preferredSource: record.tailnetSource,
+                preferredControlURL: record.tailnetControlURL, ready: opened, failed: { failed(.network($0)) })
+        })
     }
 
     private func portMappingPairingKey(for record: ConnectionRecord, in group: RemoteMachineGroup,
@@ -3120,7 +3156,9 @@ final class DeskModel: ObservableObject, Identifiable {
         media.onState = { [weak self, weak viewer] value in
             DispatchQueue.main.async {
                 guard let self, let viewer, self.viewerSession === viewer else { return }
-                self.setMediaRoute(target.tailnetHost != nil ? "Tailscale " + value : Self.mediaRouteLabel(value, relayed: viewer.usesRelayControl))
+                self.setMediaRoute(target.tailnetHost != nil
+                    ? (viewer.tailnetBridge?.source.title ?? "Tailscale") + " " + value
+                    : Self.mediaRouteLabel(value, relayed: viewer.usesRelayControl))
                 self.recordMediaRoute(value, role: .viewer, relayed: viewer.usesRelayControl)
             }
         }
@@ -3755,34 +3793,53 @@ final class DeskModel: ObservableObject, Identifiable {
             return
         }
         connectionDiagnostics?.waiting(.negotiating)
-        if let host = target.tailnetHost {
-            let viewer = viewerSession
-            guard viewer.closeTailnetBridge == nil else { return }
-            active = true
-            working = true
-            status = viewerSession.awaitingHostUpdate?.status ?? "正在通过 Tailscale 连接 \(host)…"
-            controlTransportStatus = "正在连接 Tailscale"
-            viewer.closeTailnetBridge = services.tailnet.bridge(host: host, port: target.port, ready: { [weak self, weak viewer] port in
-                guard let self, self.viewerSession === viewer else { return }
-                self.beginPeerConnection(target, host: "127.0.0.1", port: port, viaRelay: false)
-            }, failed: { [weak self, weak viewer] reason in
-                guard let self, self.viewerSession === viewer else { return }
-                if self.expireHostUpdateWaitIfNeeded() { return }
-                if self.reconnecting, self.effectiveAutoReconnect || self.isAwaitingHostUpdateRestart, self.services.tailnet.enabled {
-                    self.clearSession()
-                    self.scheduleReconnect(reason)
-                } else {
-                    self.stop(reason: reason)
-                    self.status = reason
-                    self.connectionError = reason
-                }
-            }, peerRouteChanged: { [weak self, weak viewer] path, relay in
-                guard let self, let viewer, self.viewerSession === viewer else { return }
-                self.connectionDiagnostics?.setTailnetPath(peerPath: path, relay: relay)
-            })
-            return
+        if target.tailnetHost != nil {
+            beginTailnetConnection(target)
+        } else {
+            beginPeerConnection(target, host: target.address, port: target.port, viaRelay: false)
         }
-        beginPeerConnection(target, host: target.address, port: target.port, viaRelay: false)
+    }
+
+    private func beginTailnetConnection(_ target: Target, fallback: EmbeddedTailnet.BridgeCandidate? = nil) {
+        let viewer = viewerSession
+        guard let host = target.tailnetHost, viewer.closeTailnetBridge == nil else { return }
+        active = true
+        working = true
+        status = viewer.awaitingHostUpdate?.status ?? "正在通过 Tailscale 连接 \(host)…"
+        controlTransportStatus = "正在连接 Tailscale"
+        let ready: (EmbeddedTailnet.Bridge) -> Void = { [weak self, weak viewer] bridge in
+            guard let self, let viewer, self.viewerSession === viewer else { return }
+            viewer.tailnetBridge = bridge
+            self.beginPeerConnection(target, host: "127.0.0.1", port: bridge.localPort, viaRelay: false)
+        }
+        let failed: (String) -> Void = { [weak self, weak viewer] reason in
+            guard let self, let viewer, self.viewerSession === viewer else { return }
+            if let peer = self.peer {
+                peer.close(reason, retryable: true)
+                return
+            }
+            if self.expireHostUpdateWaitIfNeeded() { return }
+            if self.reconnecting, self.effectiveAutoReconnect || self.isAwaitingHostUpdateRestart, self.services.tailnet.hasAnyEnabledNode {
+                self.clearSession()
+                self.scheduleReconnect(reason)
+            } else {
+                self.stop(reason: reason)
+                self.status = reason
+                self.connectionError = reason
+            }
+        }
+        let routeChanged: (String?, String?) -> Void = { [weak self, weak viewer] path, relay in
+            guard let self, let viewer, self.viewerSession === viewer else { return }
+            self.connectionDiagnostics?.setTailnetPath(peerPath: path, relay: relay)
+        }
+        if let fallback {
+            viewer.closeTailnetBridge = services.tailnet.bridge(host: host, port: target.port, candidate: fallback,
+                ready: ready, failed: failed, peerRouteChanged: routeChanged)
+        } else {
+            viewer.closeTailnetBridge = services.tailnet.bridge(host: host, port: target.port,
+                preferredSource: target.preferredTailnetSource, preferredControlURL: target.preferredTailnetControlURL,
+                ready: ready, failed: failed, peerRouteChanged: routeChanged)
+        }
     }
 
     private func beginPeerConnection(_ target: Target, host: String, port: UInt16, viaRelay: Bool) {
@@ -3808,7 +3865,7 @@ final class DeskModel: ObservableObject, Identifiable {
         viewer.usesRelayControl = viaRelay; viewer.transportHost = host; viewer.transportPort = port
         viewer.helloReceived = false
         connectionDiagnostics?.attach(channel, relayed: viaRelay, node: target.relay?.endpoint.address,
-                                      tailnet: target.tailnetHost != nil && !viaRelay)
+                                      tailnet: target.tailnetHost != nil && !viaRelay, tailnetSource: viewer.tailnetBridge?.source)
         candidate.onRoundTripMilliseconds = { [weak self, weak candidate, weak viewer] milliseconds in
             DispatchQueue.main.async {
                 guard let self, let candidate, let viewer, self.peer === candidate, self.viewerSession === viewer else { return }
@@ -3837,7 +3894,9 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 DiagnosticLog.shared.record(.connectionReady, role: .viewer, state: .ready,
                     values: viaRelay ? [.relayControl: 1] : ackStretchingDisabled.map { [.tcpAckStretchingDisabled: $0 ? 1 : 0] } ?? [:])
-                self.controlTransportStatus = target.tailnetHost != nil ? "Tailscale 控制" : (viaRelay ? "中继控制" : "直连控制")
+                self.controlTransportStatus = target.tailnetHost != nil
+                    ? (viewer.tailnetBridge?.source.title ?? "Tailscale") + " 控制"
+                    : (viaRelay ? "中继控制" : "直连控制")
                 self.status = viewer.awaitingHostUpdate?.status
                     ?? (viaRelay ? "中继连接已端到端加密，等待画面…" : "连接已加密，等待画面…")
             }
@@ -3873,6 +3932,12 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.relayConnectionFailure(relayError, endpoint: endpoint)
                 } else { originalReason }
                 if self.expireHostUpdateWaitIfNeeded() { return }
+                if let viewer, !viewer.helloReceived, let fallback = viewer.tailnetBridge?.fallback {
+                    self.recordDisconnect(reason)
+                    self.clearSession()
+                    self.beginTailnetConnection(target, fallback: fallback)
+                    return
+                }
                 if let update = self.viewerSession.awaitingHostUpdate {
                     // Port refusal while the host relaunches is a network failure even if ordinary
                     // automatic reconnect would stop. Keep authentication and protocol errors terminal.
@@ -4071,7 +4136,9 @@ final class DeskModel: ObservableObject, Identifiable {
                 let tailnet = try TailnetAddress.host(in: saved.address)
                 let endpoint = try TrafficEndpoint(address: tailnet ?? saved.address, port: saved.port)
                 target = Target(address: saved.address, port: saved.port, key: credential.key, recordID: saved.id,
-                                trafficEndpoint: endpoint, tailnetHost: tailnet, reuseSavedRecord: true,
+                                trafficEndpoint: endpoint, tailnetHost: tailnet,
+                                preferredTailnetSource: saved.tailnetSource, preferredTailnetControlURL: saved.tailnetControlURL,
+                                reuseSavedRecord: true,
                                 expectedSavedHostID: saved.deviceID)
             }
             return SessionLaunch(
@@ -4179,7 +4246,20 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func saveConnection(name: String, remoteDeviceID: UUID?, remoteRelayDeviceID: UUID?, hostRelayNodeDigests: [String]?) {
-        guard activeRouteBenchmarkOverride == nil, !savedTarget, let target else { return }
+        guard activeRouteBenchmarkOverride == nil, var target else { return }
+        let bridge = viewerSession.tailnetBridge
+        if let bridge {
+            target.preferredTailnetSource = bridge.source
+            target.preferredTailnetControlURL = bridge.controlURL
+            self.target = target
+        }
+        if savedTarget {
+            if let bridge, let id = viewerSession.mappingRecordID ?? currentRecordID ?? target.recordID,
+               let host = target.tailnetHost {
+                rememberTailnetRoute(recordID: id, host: host, port: target.port, bridge: bridge)
+            }
+            return
+        }
         do {
             let existing: ConnectionRecord?
             if target.reuseSavedRecord {
@@ -4187,7 +4267,10 @@ final class DeskModel: ObservableObject, Identifiable {
                 existing = saved
             } else {
                 existing = ConnectionStore.matching(connections, address: target.address, port: target.port,
-                                                    preferredID: target.recordID, relay: target.relay)
+                                                    preferredID: target.recordID, relay: target.relay,
+                                                    preferredTailnetSource: bridge?.source,
+                                                    preferredControlURL: bridge?.controlURL,
+                                                    authenticatedDeviceID: bridge == nil ? nil : remoteDeviceID)
             }
             var record = existing
                 ?? ConnectionRecord(address: target.address, port: target.port, name: name, videoSettings: viewerQualityPolicy.preferred, chromaSubsampling: savedChromaPreference, relay: target.relay, deviceID: remoteDeviceID)
@@ -4210,6 +4293,11 @@ final class DeskModel: ObservableObject, Identifiable {
                 record.port = target.port
                 record.relay = target.relay
             }
+            if let bridge {
+                record.tailnetSource = bridge.source
+                record.tailnetControlURL = bridge.controlURL
+            }
+            record.normalizeTailnetAddress()
             if let remoteDeviceID { record.deviceID = remoteDeviceID }
             if let relayID = remoteRelayDeviceID ?? target.relay?.deviceID {
                 record.knownRelayDeviceID = relayID
@@ -4231,6 +4319,11 @@ final class DeskModel: ObservableObject, Identifiable {
             updated.insert(record, at: 0)
             try ConnectionStore.save(updated)
             connections = updated
+            if bridge != nil {
+                target.recordID = record.id
+                target.expectedSavedHostID = remoteDeviceID ?? record.deviceID
+                self.target = target
+            }
             viewerSession.mappingRecordID = record.id
             if let remoteDeviceID {
                 portMappings.synchronizeHostDeviceID(forRecordID: record.id, hostDeviceID: remoteDeviceID)
@@ -4238,6 +4331,20 @@ final class DeskModel: ObservableObject, Identifiable {
             services.notifyConnectionsChanged(excluding: self)
             savedTarget = true
         } catch { self.error = "已连接，但快捷连接保存失败：\(error.localizedDescription)" }
+    }
+
+    private func rememberTailnetRoute(recordID: UUID, host: String, port: UInt16, bridge: EmbeddedTailnet.Bridge) {
+        var records = ConnectionStore.load()
+        guard let index = records.firstIndex(where: {
+            $0.id == recordID && $0.matches(address: TailnetAddress.canonicalAddress(for: host), port: port)
+        }), records[index].tailnetSource != bridge.source || records[index].tailnetControlURL != bridge.controlURL else { return }
+        records[index].tailnetSource = bridge.source
+        records[index].tailnetControlURL = bridge.controlURL
+        do {
+            try ConnectionStore.save(records)
+            connections = records
+            services.notifyConnectionsChanged(excluding: self)
+        } catch { self.error = "已连接，但 Tailscale 线路保存失败：\(error.localizedDescription)" }
     }
 
     func toggleLANScan() {
@@ -5215,7 +5322,7 @@ final class DeskModel: ObservableObject, Identifiable {
     /// The saved record of the current viewer connection; lock screen passwords are kept per record.
     var currentRecordID: UUID? {
         guard mode == .viewer, let target else { return nil }
-        if target.reuseSavedRecord { return target.recordID }
+        if target.reuseSavedRecord || target.tailnetHost != nil { return target.recordID }
         return ConnectionStore.matching(connections, address: target.address, port: target.port,
                                         preferredID: target.recordID, relay: target.relay)?.id
     }
@@ -7457,7 +7564,9 @@ final class DeskModel: ObservableObject, Identifiable {
                 port: candidate.port,
                 key: key,
                 recordID: recordPreference?.id,
-                trafficEndpoint: traffic, tailnetHost: tailnetHost
+                trafficEndpoint: traffic, tailnetHost: tailnetHost,
+                preferredTailnetSource: recordPreference?.tailnetSource,
+                preferredTailnetControlURL: recordPreference?.tailnetControlURL
             )
             relaySelectedForTarget = false
         }

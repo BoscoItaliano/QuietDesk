@@ -41,7 +41,9 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
     /// The size the codecs of this pair kept up with when the saved choice asked for more. A session on a
     /// path that is not the local network starts from it; a new saved choice clears it.
     public var sustainedVideoSize: SustainedVideoSize?
-    public init(id: UUID = UUID(), address: String, port: UInt16, name: String, lastConnected: Date = Date(), videoSettings: StreamSettings? = nil, chromaSubsampling: VideoChromaSubsampling? = nil, relay: RelayConnectionInfo? = nil, deviceID: UUID? = nil, wakeOnLAN: WakeOnLANConfiguration? = nil, sustainedVideoSize: SustainedVideoSize? = nil, knownRelayDeviceID: UUID? = nil, hostRelayNodeDigests: [String]? = nil) {
+    public var tailnetSource: TailnetSource?
+    public var tailnetControlURL: String?
+    public init(id: UUID = UUID(), address: String, port: UInt16, name: String, lastConnected: Date = Date(), videoSettings: StreamSettings? = nil, chromaSubsampling: VideoChromaSubsampling? = nil, relay: RelayConnectionInfo? = nil, deviceID: UUID? = nil, wakeOnLAN: WakeOnLANConfiguration? = nil, sustainedVideoSize: SustainedVideoSize? = nil, knownRelayDeviceID: UUID? = nil, hostRelayNodeDigests: [String]? = nil, tailnetSource: TailnetSource? = nil, tailnetControlURL: String? = nil) {
         self.id = id; self.address = address; self.port = port; self.name = name; self.lastConnected = lastConnected
         self.videoSettings = videoSettings
         self.chromaSubsampling = chromaSubsampling
@@ -51,10 +53,12 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
         self.hostRelayNodeDigests = hostRelayNodeDigests
         self.wakeOnLAN = wakeOnLAN
         self.sustainedVideoSize = sustainedVideoSize
+        self.tailnetSource = tailnetSource
+        self.tailnetControlURL = tailnetControlURL
     }
     private enum CodingKeys: String, CodingKey {
         case id, address, port, name, lastConnected, videoSettings, chromaSubsampling, relay, higherFrameRateVideoSettings, deviceID, wakeOnLAN
-        case sustainedVideoSize, customName, knownRelayDeviceID, hostRelayNodeDigests
+        case sustainedVideoSize, customName, knownRelayDeviceID, hostRelayNodeDigests, tailnetSource, tailnetControlURL
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -77,6 +81,8 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
         }
         wakeOnLAN = try? values.decode(WakeOnLANConfiguration.self, forKey: .wakeOnLAN)
         sustainedVideoSize = try? values.decode(SustainedVideoSize.self, forKey: .sustainedVideoSize)
+        tailnetSource = try? values.decodeIfPresent(TailnetSource.self, forKey: .tailnetSource)
+        tailnetControlURL = try? values.decodeIfPresent(String.self, forKey: .tailnetControlURL)
         if let higher = try? values.decode(StreamSettings.self, forKey: .higherFrameRateVideoSettings),
            higher.framesPerSecond > 60, (try? higher.validateControlValues()) != nil,
            higher.highRefreshCompatible == videoSettings {
@@ -99,6 +105,8 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
         try values.encodeIfPresent(hostRelayNodeDigests, forKey: .hostRelayNodeDigests)
         try values.encodeIfPresent(wakeOnLAN, forKey: .wakeOnLAN)
         try values.encodeIfPresent(sustainedVideoSize, forKey: .sustainedVideoSize)
+        try values.encodeIfPresent(tailnetSource, forKey: .tailnetSource)
+        try values.encodeIfPresent(tailnetControlURL, forKey: .tailnetControlURL)
         if let videoSettings, videoSettings.framesPerSecond > 60 {
             try values.encode(videoSettings, forKey: .higherFrameRateVideoSettings)
         }
@@ -106,7 +114,22 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
     public var displayName: String { customName ?? name }
     public var effectiveRelayDeviceID: UUID? { relay?.deviceID ?? knownRelayDeviceID }
 
+    public mutating func normalizeTailnetAddress() {
+        guard let route = try? TailnetAddress.parsed(address) else {
+            tailnetSource = nil
+            tailnetControlURL = nil
+            return
+        }
+        address = TailnetAddress.canonicalAddress(for: route.host)
+        tailnetSource = route.explicitSource ?? tailnetSource
+        if tailnetSource != .custom { tailnetControlURL = nil }
+    }
+
     public func matches(address: String, port: UInt16) -> Bool {
-        self.port == port && self.address.caseInsensitiveCompare(address) == .orderedSame
+        guard self.port == port else { return false }
+        if let host = try? TailnetAddress.host(in: address) {
+            return (try? TailnetAddress.host(in: self.address)) == host
+        }
+        return self.address.caseInsensitiveCompare(address) == .orderedSame
     }
 }

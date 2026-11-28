@@ -60,6 +60,15 @@ final class PortMappingManager: ObservableObject {
     typealias ClassifiedRoute = (_ ready: @escaping @MainActor (String, UInt16, PairingKey) -> Void,
                                  _ failed: @escaping @MainActor (RouteOpenFailure) -> Void) throws -> (() -> Void)
 
+    struct TailnetRoute {
+        let label: String
+        let fallback: RouteCandidate?
+        let confirmed: @MainActor () -> Void
+    }
+
+    typealias TailnetRouteOpener = (_ ready: @escaping @MainActor (UInt16, TailnetRoute) -> Void,
+                                   _ failed: @escaping @MainActor (RouteOpenFailure) -> Void) -> (() -> Void)
+
     enum RouteOpenFailure: LocalizedError {
         case network(String)
         case terminal(String)
@@ -78,7 +87,8 @@ final class PortMappingManager: ObservableObject {
 
     struct RouteCandidate {
         let label: String
-        let open: ClassifiedRoute
+        let open: (_ ready: @escaping @MainActor (String, UInt16, PairingKey, TailnetRoute?) -> Void,
+                   _ failed: @escaping @MainActor (RouteOpenFailure) -> Void) throws -> (() -> Void)
         let viewerNetworkFailure: @MainActor (String) -> RouteOpenFailure
 
         /// Use this initializer for openers whose string callbacks and unclassified throws are network failures.
@@ -92,15 +102,26 @@ final class PortMappingManager: ObservableObject {
         init(label: String, viewerNetworkFailure: @escaping @MainActor (String) -> RouteOpenFailure = { .network($0) },
              classifiedOpen: @escaping ClassifiedRoute) {
             self.label = label
-            self.open = classifiedOpen
+            self.open = { ready, failed in
+                try classifiedOpen({ ready($0, $1, $2, nil) }, failed)
+            }
             self.viewerNetworkFailure = viewerNetworkFailure
+        }
+
+        init(label: String, key: PairingKey, openTailnet: @escaping TailnetRouteOpener) {
+            self.label = label
+            open = { ready, failed in
+                openTailnet({ port, route in ready("127.0.0.1", port, key, route) }, failed)
+            }
+            viewerNetworkFailure = { .network($0) }
         }
     }
 
     private final class RouteAttempt {
-        let label: String
+        var label: String
         let viewerNetworkFailure: @MainActor (String) -> RouteOpenFailure
         var viewer: PortMappingViewer?
+        var tailnet: TailnetRoute?
         var closeRoute: (() -> Void)?
         var opening = true
         var openingFailure: RouteOpenFailure?
@@ -282,9 +303,10 @@ final class PortMappingManager: ObservableObject {
             run.attempt = attempt
             states[id] = .authorizing
             do {
-                let cleanup = try candidate.open({ [weak self, weak run, weak attempt] address, port, key in
+                let cleanup = try candidate.open({ [weak self, weak run, weak attempt] address, port, key, tailnet in
                     guard let self, let run, let attempt, self.isCurrent(attempt, in: run),
                           attempt.viewer == nil, attempt.openingFailure == nil else { return }
+                    attempt.tailnet = tailnet
                     self.startViewer(for: run, attempt: attempt, address: address, port: port, key: key)
                 }, { [weak self, weak run, weak attempt] failure in
                     guard let self, let run, let attempt, self.isCurrent(attempt, in: run) else { return }
@@ -326,8 +348,14 @@ final class PortMappingManager: ObservableObject {
                     case .stopped:
                         self.finish(rule.id, state: state)
                     case .authorizing, .listening:
-                        if case .listening = state { run.remainingCandidates.removeAll() }
-                        if !attempt.label.isEmpty { self.activeRouteLabels[rule.id] = attempt.label }
+                        let label = attempt.tailnet?.label ?? attempt.label
+                        if case .listening = state {
+                            run.remainingCandidates.removeAll()
+                            attempt.tailnet?.confirmed()
+                            attempt.tailnet = nil
+                            attempt.label = label
+                        }
+                        if !label.isEmpty { self.activeRouteLabels[rule.id] = label }
                         self.states[rule.id] = state
                     case .targetFailed:
                         self.states[rule.id] = state
@@ -352,6 +380,12 @@ final class PortMappingManager: ObservableObject {
     }
 
     private func prepareAlternate(after failure: RouteOpenFailure, in run: RunningRule) -> Bool {
+        if let attempt = run.attempt, attempt.viewer?.hasMappingResponse != true,
+           let fallback = attempt.tailnet?.fallback {
+            run.remainingCandidates.insert(fallback, at: 0)
+            closeAttempt(in: run)
+            return true
+        }
         guard failure.mayTryAlternateRoute, !run.remainingCandidates.isEmpty else {
             finish(run.rule.id, state: .failed(failure.localizedDescription))
             return false

@@ -533,7 +533,7 @@ struct ConnectionDiagnosticReportView: View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Label {
-                    Text(entry.route.media.title)
+                    Text(entry.route.mediaTitle)
                 } icon: {
                     Image(systemName: entry.route.media.symbol).foregroundStyle(entry.route.pathColor)
                 }
@@ -601,7 +601,7 @@ struct ConnectionDiagnosticReportView: View {
     }
 
     private func pathList(_ bucket: DiagnosticTimeBucket) -> String {
-        let paths = bucket.routes.keys.map { $0.media.title + " · " + $0.detail(relayNodeNames: relayNodeNames) }.sorted()
+        let paths = bucket.routes.keys.map { $0.mediaTitle + " · " + $0.detail(relayNodeNames: relayNodeNames) }.sorted()
         return paths.isEmpty ? "暂无路径观测" : paths.joined(separator: " / ")
     }
 
@@ -807,6 +807,16 @@ private extension DiagnosticQuality {
 }
 
 private extension DiagnosticRoute {
+    var mediaTitle: String {
+        guard let tailnetSource else { return media.title }
+        switch media {
+        case .tailnetUDP: return tailnetSource.title + " UDP 视频"
+        case .tailnetTCP: return tailnetSource.title + " TCP 视频"
+        case .tailnetCompatibleTCP: return tailnetSource.title + " TCP · 兼容模式"
+        default: return media.title
+        }
+    }
+
     var pathColor: Color {
         switch media {
         case .negotiating, .reconnecting, .paused: return .gray
@@ -830,10 +840,11 @@ private extension DiagnosticRoute {
         case .direct: path = "控制通道直连"
         case .relay: path = "控制通道经中继"
         case .tailnet:
+            let title = tailnetSource?.title ?? "Tailscale"
             switch tailnetPath {
-            case "direct": path = "控制通道经 Tailscale P2P 直连"
-            case "derp": path = "控制通道经 Tailscale DERP 中转"
-            default: path = "控制通道经 Tailscale · 底层路径未知"
+            case "direct": path = "控制通道经 \(title) P2P 直连"
+            case "derp": path = "控制通道经 \(title) DERP 中转"
+            default: path = "控制通道经 \(title) · 底层路径未知"
             }
         }
         guard let node else { return path }

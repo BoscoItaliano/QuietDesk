@@ -57,7 +57,10 @@ func TestPairedNodesUseRelayedTailnet(t *testing.T) {
 		return nil, ""
 	}
 	host, hostIP := node("quietdesk-host")
-	viewer, _ := node("quietdesk-viewer")
+	viewer, viewerIP := node("quietdesk-viewer")
+	if lookup, err := viewer.handle(request{Op: "lookup", Host: viewerIP}); err != nil || !lookup.SelfMatch || lookup.PeerFound || lookup.AuthURL != "" {
+		t.Fatalf("self lookup returned %+v, %v", lookup, err)
+	}
 	tcp, udp, port, err := listenLoopback()
 	if err != nil {
 		t.Fatal(err)
@@ -133,6 +136,10 @@ func TestPairedNodesUseRelayedTailnet(t *testing.T) {
 		if node == viewer && status.BridgeRoutes[route.Port].Path != "derp" {
 			t.Fatalf("viewer bridge did not report its observed DERP route: %+v", status.BridgeRoutes)
 		}
+	}
+	lookup, err := viewer.handle(request{Op: "lookup", Host: hostIP})
+	if err != nil || lookup.State != "Running" || !lookup.PeerFound || lookup.PeerHostName != "quietdesk-host" || lookup.PeerPath != "derp" || lookup.AuthURL != "" {
+		t.Fatalf("lookup did not find the active relayed peer: %+v, %v", lookup, err)
 	}
 	if _, err := host.handle(request{Op: "share", Port: port}); err != nil {
 		t.Fatal(err)

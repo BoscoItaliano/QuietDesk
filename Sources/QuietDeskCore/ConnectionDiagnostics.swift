@@ -22,12 +22,14 @@ public struct DiagnosticRoute: Codable, Hashable, Sendable {
     public let media: Media
     public let node: String?
     public let tailnetPath: String?
+    public let tailnetSource: TailnetSource?
 
-    public init(control: Control, media: Media, node: String? = nil, tailnetPath: String? = nil) {
+    public init(control: Control, media: Media, node: String? = nil, tailnetPath: String? = nil, tailnetSource: TailnetSource? = nil) {
         self.control = control
         self.media = media
         self.node = node.map { DiagnosticReportText.clean($0, allowsRelayAddress: true) }
         self.tailnetPath = ["direct", "derp"].first { $0 == tailnetPath }
+        self.tailnetSource = control == .tailnet ? tailnetSource : nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -35,7 +37,8 @@ public struct DiagnosticRoute: Codable, Hashable, Sendable {
         try self.init(control: values.decode(Control.self, forKey: .control),
                       media: values.decode(Media.self, forKey: .media),
                       node: values.decodeIfPresent(String.self, forKey: .node),
-                      tailnetPath: values.decodeIfPresent(String.self, forKey: .tailnetPath))
+                      tailnetPath: values.decodeIfPresent(String.self, forKey: .tailnetPath),
+                      tailnetSource: try? values.decodeIfPresent(TailnetSource.self, forKey: .tailnetSource))
     }
 
     fileprivate var samplesFrames: Bool {

@@ -63,6 +63,36 @@ func runReliabilityChecks() {
         try check(Set(object[0].keys) == Set(["id", "address", "port", "name", "lastConnected"]), "Unexpected history fields")
     }
 
+    run("Tailnet aliases validate CGNAT addresses and preserve legacy connection records") {
+        for (address, source) in [("TAILSCALE:100.64.0.1", nil), ("Headscale:100.127.255.254", TailnetSource.custom)] {
+            let parsed = try TailnetAddress.parsed(address)
+            try check(parsed?.host == address.split(separator: ":").last.map(String.init)
+                      && parsed?.explicitSource == source, "Address alias or network hint was lost")
+        }
+        for address in ["tailscale:100.63.0.1", "headscale:100.128.0.1", "headscale:fd7a:115c:a1e0::1",
+                        "tailscale:100.64.0.01", "headscale:100.64.0.1:5908"] {
+            try rejects("Invalid Tailscale IPv4 was accepted") { _ = try TailnetAddress.host(in: address) }
+        }
+        try check(TailnetAddress.host(in: "example.test") == nil, "Direct addresses entered the tailnet router")
+        let legacy = Data("""
+        {"id":"CEAE2556-BBCC-41B7-8C8A-F9AD2073FB45","address":"tailscale:100.64.0.1","port":5908,"name":"Home","lastConnected":0}
+        """.utf8)
+        var decoded = try JSONDecoder().decode(ConnectionRecord.self, from: legacy)
+        try check(decoded.tailnetSource == nil && decoded.tailnetControlURL == nil, "Old records no longer default to auto-routing")
+        decoded.address = "HEADSCALE:100.64.0.1"
+        decoded.tailnetControlURL = "https://control.example.test"
+        decoded.normalizeTailnetAddress()
+        let newData = try JSONEncoder().encode(decoded)
+        let roundTrip = try JSONDecoder().decode(ConnectionRecord.self, from: newData)
+        try check(roundTrip == decoded && decoded.address == "tailscale:100.64.0.1" && decoded.tailnetSource == .custom
+                  && decoded.tailnetControlURL == "https://control.example.test"
+                  && decoded.matches(address: "headscale:100.64.0.1", port: 5908)
+                  && RemoteMachineGroup.routeKindBadge(for: decoded) == "自建 Tailscale", "Sources or compatible addresses did not round-trip")
+        decoded.address = "desktop.example.test"
+        decoded.normalizeTailnetAddress()
+        try check(decoded.tailnetSource == nil && decoded.tailnetControlURL == nil, "A direct address retained obsolete source metadata")
+    }
+
     run("Clipboard paths reject traversal and preserve Unicode names") {
         let root = URL(fileURLWithPath: "/tmp/quietdesk-path-check")
         for path in ["../escape", "/etc/passwd", "a/../../escape", "a//b", ".", "a/./b", "bad\0name", ""] {

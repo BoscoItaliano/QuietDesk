@@ -31,7 +31,7 @@ public struct RemoteMachineGroup: Identifiable, Equatable, Sendable {
 
     public static func routeShortLabel(for record: ConnectionRecord, relayNodeNames: [String: String]) -> String {
         if let host = try? TailnetAddress.host(in: record.address) {
-            return "Tailscale · \(endpoint(host, port: record.port))"
+            return "\(record.tailnetSource?.title ?? "Tailscale") · \(endpoint(host, port: record.port))"
         }
         if let relay = record.relay {
             if relay.strategy == .relay || record.address.isEmpty {
@@ -44,7 +44,7 @@ public struct RemoteMachineGroup: Identifiable, Equatable, Sendable {
     }
 
     public static func routeKindBadge(for record: ConnectionRecord) -> String {
-        if (try? TailnetAddress.host(in: record.address)) != nil { return "Tailscale" }
+        if (try? TailnetAddress.host(in: record.address)) != nil { return record.tailnetSource?.title ?? "Tailscale" }
         guard let relay = record.relay else { return "直连" }
         return relay.strategy == .relay || record.address.isEmpty ? "自托管中继" : "直连+中继"
     }
@@ -152,7 +152,7 @@ public enum PortMappingMachineResolver {
                 guard relayEnabled, record.relay != nil else { return nil }
                 priority = 4
             } else {
-                guard !record.address.lowercased().hasPrefix(TailnetAddress.prefix), record.port != 0 else { return nil }
+                guard !TailnetAddress.hasPrefix(record.address), record.port != 0 else { return nil }
                 priority = 2
             }
             if activeConnectedRecordIDs.contains(record.id) { return (0, index, record) }

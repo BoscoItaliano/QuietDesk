@@ -15,8 +15,10 @@ public final class PortMappingViewer: @unchecked Sendable {
     private let statusLock = NSLock()
     private var alternateAllowed = false
     private var authenticatedRoute = false
+    private var mappingResponseReceived = false
     public var mayTryAlternateRoute: Bool { statusLock.withLock { alternateAllowed } }
     public var hasAuthenticatedRoute: Bool { statusLock.withLock { authenticatedRoute } }
+    public var hasMappingResponse: Bool { statusLock.withLock { mappingResponseReceived } }
     private var started = false
     private var stopped = false
     private var lease: Peer?
@@ -68,9 +70,12 @@ public final class PortMappingViewer: @unchecked Sendable {
                     do {
                         switch try PortMappingControl.read(message) {
                         case .granted(let token) where self.token == nil:
+                            self.statusLock.withLock { self.mappingResponseReceived = true }
                             self.token = token
                             try self.listen()
-                        case .rejected(let reason): self.finish(.failed(reason.explanation))
+                        case .rejected(let reason):
+                            self.statusLock.withLock { self.mappingResponseReceived = true }
+                            self.finish(.failed(reason.explanation))
                         default: throw DeskError.invalid("映射授权回复无效")
                         }
                         done()

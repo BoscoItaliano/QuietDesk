@@ -16,9 +16,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"tailscale.com/client/local"
@@ -48,6 +51,10 @@ type response struct {
 	UDP          bool                 `json:"udp,omitempty"`
 	PeerPath     string               `json:"peerPath,omitempty"`
 	PeerRelay    string               `json:"peerRelay,omitempty"`
+	PeerFound    bool                 `json:"peerFound,omitempty"`
+	PeerOnline   bool                 `json:"peerOnline,omitempty"`
+	PeerHostName string               `json:"peerHostName,omitempty"`
+	SelfMatch    bool                 `json:"selfMatch,omitempty"`
 	BridgeRoutes map[uint16]peerRoute `json:"bridgeRoutes,omitempty"`
 }
 
@@ -96,9 +103,10 @@ func main() {
 		}
 	}
 	machine, _ := os.Hostname()
-	node := tsnet.Server{Dir: nodeStateDir(*stateDir, control), Hostname: dnsname.SanitizeHostname("quietdesk-" + machine),
-		Logf: logger.Discard, UserLogf: logger.Discard, ControlURL: control, Port: uint16(*listenPort)}
-	h := helper{server: &node, portStateDir: *stateDir}
+	nodeDir, enrollmentURL := enrolledNodeState(*stateDir, control)
+	node := tsnet.Server{Dir: nodeDir, Hostname: dnsname.SanitizeHostname("quietdesk-" + machine),
+		Logf: logger.Discard, UserLogf: logger.Discard, ControlURL: enrollmentURL, Port: uint16(*listenPort)}
+	h := helper{server: &node, portStateDir: nodeDir}
 	defer node.Close()
 	defer h.closeRoutes()
 	serve(os.Stdin, os.Stdout, h.handle)
@@ -112,6 +120,14 @@ func normalizedControlURL(value string) (string, error) {
 	invalid := errors.New("control URL must use HTTPS (or loopback HTTP for testing) without credentials, query, or fragment")
 	parsed, err := url.Parse(value)
 	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || strings.Contains(value, "#") {
+		return "", invalid
+	}
+	_, authorityAndPath, _ := strings.Cut(value, "://")
+	_, rawPath, _ := strings.Cut(authorityAndPath, "/")
+	if strings.ContainsFunc(rawPath, func(c rune) bool {
+		alphanumeric := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+		return !alphanumeric && !strings.ContainsRune("/-._~!$&'()*+,;=:@%", c)
+	}) {
 		return "", invalid
 	}
 	host := parsed.Hostname()
@@ -128,8 +144,17 @@ func normalizedControlURL(value string) (string, error) {
 		}
 		host = ip.String()
 		canonicalHost = "[" + host + "]"
-	} else if dnsname.ValidHostname(host) != nil {
-		return "", invalid
+	} else {
+		domain := strings.TrimSuffix(host, ".")
+		numeric := strings.Trim(domain, "0123456789.") == ""
+		if numeric {
+			if ip, err := netip.ParseAddr(domain); err != nil || !ip.Is4() {
+				return "", invalid
+			}
+		}
+		if dnsname.ValidHostname(host) != nil {
+			return "", invalid
+		}
 	}
 	if port := parsed.Port(); port != "" || strings.HasSuffix(parsed.Host, ":") {
 		n, err := strconv.ParseUint(port, 10, 16)
@@ -141,10 +166,7 @@ func normalizedControlURL(value string) (string, error) {
 		}
 	}
 	parsed.Host = canonicalHost
-	if parsed.EscapedPath() == "/" {
-		parsed.Path = ""
-	}
-	return parsed.String(), nil
+	return strings.TrimRight(parsed.String(), "/"), nil
 }
 
 func nodeStateDir(stateDir, controlURL string) string {
@@ -155,26 +177,100 @@ func nodeStateDir(stateDir, controlURL string) string {
 	return filepath.Join(stateDir, fmt.Sprintf("control-%x", sha256.Sum256([]byte(controlURL))))
 }
 
+func enrolledNodeState(stateDir, controlURL string) (string, string) {
+	nodeDir := nodeStateDir(stateDir, controlURL)
+	if controlURL == "" {
+		return nodeDir, controlURL
+	}
+	if _, err := os.Lstat(nodeDir); !errors.Is(err, os.ErrNotExist) {
+		return nodeDir, controlURL
+	}
+	// Older versions hashed the URL with the original trailing slashes. Keep
+	// that exact URL with its enrollment because tsnet uses it in its profile.
+	entries, _ := os.ReadDir(stateDir)
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "control-") || len(entry.Name()) != len("control-")+sha256.Size*2 {
+			continue
+		}
+		priorDir := filepath.Join(stateDir, entry.Name())
+		path := filepath.Join(priorDir, "tailscaled.state")
+		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var state struct {
+			Profiles []byte `json:"_profiles"`
+		}
+		var profiles map[ipn.ProfileID]ipn.LoginProfile
+		if json.Unmarshal(data, &state) != nil || json.Unmarshal(state.Profiles, &profiles) != nil {
+			continue
+		}
+		for _, profile := range profiles {
+			legacy := profile.ControlURL
+			if strings.TrimRight(legacy, "/") == controlURL && nodeStateDir(stateDir, legacy) == priorDir {
+				return priorDir, legacy
+			}
+		}
+	}
+	return nodeDir, controlURL
+}
+
+var listenPortMu sync.Mutex
+
 func persistedListenPort(stateDir string) (uint16, error) {
+	// Keep concurrent callers in this process from mistaking a probe for a
+	// running node. A live helper in another process still owns its socket.
+	listenPortMu.Lock()
+	defer listenPortMu.Unlock()
 	if err := os.MkdirAll(stateDir, 0700); err != nil {
 		return 0, err
 	}
 	path := filepath.Join(stateDir, "wg-port")
-	if port, err := readListenPort(path); !errors.Is(err, os.ErrNotExist) {
-		return port, err
+	for {
+		port, err := readListenPort(path)
+		replace := err == nil
+		if replace {
+			probe, err := net.ListenUDP("udp", &net.UDPAddr{Port: int(port)})
+			if err == nil {
+				return port, probe.Close()
+			}
+			// Winsock's native error is distinct from Go's POSIX errno on Windows.
+			const winsockAddressInUse = syscall.Errno(10048)
+			if !errors.Is(err, syscall.EADDRINUSE) && !(runtime.GOOS == "windows" && errors.Is(err, winsockAddressInUse)) {
+				return 0, err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return 0, err
+		}
+		udp, err := net.ListenUDP("udp", nil)
+		if err != nil {
+			return 0, err
+		}
+		port = uint16(udp.LocalAddr().(*net.UDPAddr).Port)
+		err = udp.Close()
+		if err != nil {
+			return 0, err
+		}
+		if port < 1024 {
+			return 0, errors.New("automatic UDP port is outside the unprivileged range")
+		}
+		if err := writeListenPort(path, port, replace); err != nil {
+			if !replace && errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return 0, err
+		}
+		return port, nil
 	}
-	udp, err := net.ListenUDP("udp", nil)
+}
+
+func writeListenPort(path string, port uint16, replace bool) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".wg-port-*")
 	if err != nil {
-		return 0, err
-	}
-	defer udp.Close()
-	port := uint16(udp.LocalAddr().(*net.UDPAddr).Port)
-	if port < 1024 {
-		return 0, errors.New("automatic UDP port is outside the unprivileged range")
-	}
-	file, err := os.CreateTemp(stateDir, ".wg-port-*")
-	if err != nil {
-		return 0, err
+		return err
 	}
 	defer os.Remove(file.Name())
 	if _, err = fmt.Fprintln(file, port); err == nil {
@@ -184,16 +280,13 @@ func persistedListenPort(stateDir string) (uint16, error) {
 		err = closeErr
 	}
 	if err != nil {
-		return 0, err
+		return err
+	}
+	if replace {
+		return os.Rename(file.Name(), path)
 	}
 	// Publish a complete file without replacing a port chosen by another process.
-	if err := os.Link(file.Name(), path); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return readListenPort(path)
-		}
-		return 0, err
-	}
-	return port, nil
+	return os.Link(file.Name(), path)
 }
 
 func readListenPort(path string) (uint16, error) {
@@ -240,7 +333,7 @@ func serve(in io.Reader, out io.Writer, handle func(request) (response, error)) 
 
 func (h *helper) handle(req request) (response, error) {
 	var res response
-	if h.local == nil {
+	if h.local == nil && req.Op != "lookup" {
 		if h.server.Port == 0 && h.portStateDir != "" {
 			port, err := persistedListenPort(h.portStateDir)
 			if err != nil {
@@ -257,6 +350,8 @@ func (h *helper) handle(req request) (response, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	switch req.Op {
+	case "lookup":
+		return h.lookup(ctx, req)
 	case "status":
 		return h.status(ctx)
 	case "login":
@@ -289,6 +384,34 @@ func (h *helper) handle(req request) (response, error) {
 	default:
 		return res, errors.New("不支持的 Tailscale 请求")
 	}
+}
+
+func (h *helper) lookup(ctx context.Context, req request) (response, error) {
+	res := response{ID: req.ID}
+	ip, err := netip.ParseAddr(req.Host)
+	if err != nil || !tsaddr.IsTailscaleIPv4(ip) {
+		return res, errors.New("请输入有效的 Tailscale IPv4 地址（100.64.0.0/10）")
+	}
+	if h.local == nil {
+		res.State = ipn.Stopped.String()
+		return res, nil
+	}
+	st, err := h.local.Status(ctx)
+	if err != nil {
+		return res, fmt.Errorf("无法读取 Tailscale 设备：%w", err)
+	}
+	res.State = st.BackendState
+	if res.State != ipn.Running.String() {
+		return res, nil
+	}
+	if st.Self != nil && slices.Contains(st.Self.TailscaleIPs, ip) {
+		res.SelfMatch = true
+	} else if peer := networkPeer(st, ip); peer != nil {
+		route := routeSummary(peer)
+		res.PeerFound, res.PeerOnline, res.PeerHostName = true, peer.Online, peer.HostName
+		res.PeerPath, res.PeerRelay = route.Path, route.Relay
+	}
+	return res, nil
 }
 
 func (h *helper) status(ctx context.Context) (response, error) {
@@ -330,17 +453,8 @@ func outboundPeerRoutes(st *ipnstate.Status, outbound map[uint16]outboundRoute) 
 	}
 	routes := make(map[netip.Addr]peerRoute)
 	for _, peer := range st.Peer {
-		if peer == nil || !peer.InNetworkMap || !peer.InMagicSock || !peer.Active || peer.PeerRelay != "" {
-			continue
-		}
-		// Match the pinned Tailscale client's status classification for an active
-		// peer. Its DERP home region by itself does not indicate a carried flow.
-		var route peerRoute
-		if peer.CurAddr != "" {
-			route.Path = "direct"
-		} else if peer.Relay != "" {
-			route = peerRoute{Path: "derp", Relay: peer.Relay}
-		} else {
+		route := routeSummary(peer)
+		if route.Path == "" {
 			continue
 		}
 		for _, ip := range peer.TailscaleIPs {
@@ -356,6 +470,29 @@ func outboundPeerRoutes(st *ipnstate.Status, outbound map[uint16]outboundRoute) 
 		}
 	}
 	return known
+}
+
+func routeSummary(peer *ipnstate.PeerStatus) peerRoute {
+	// A DERP home region does not indicate traffic unless the peer is active.
+	if peer == nil || !peer.InNetworkMap || !peer.InMagicSock || !peer.Active || peer.PeerRelay != "" {
+		return peerRoute{}
+	}
+	if peer.CurAddr != "" {
+		return peerRoute{Path: "direct"}
+	}
+	if peer.Relay != "" {
+		return peerRoute{Path: "derp", Relay: peer.Relay}
+	}
+	return peerRoute{}
+}
+
+func networkPeer(st *ipnstate.Status, target netip.Addr) *ipnstate.PeerStatus {
+	for _, peer := range st.Peer {
+		if peer != nil && peer.InNetworkMap && slices.Contains(peer.TailscaleIPs, target) {
+			return peer
+		}
+	}
+	return nil
 }
 
 func statusPeer(st *ipnstate.Status, target netip.Addr) *ipnstate.PeerStatus {
@@ -453,14 +590,7 @@ func (h *helper) open(ctx context.Context, host string, port uint16) (uint16, er
 	if st.BackendState != ipn.Running.String() {
 		return 0, errors.New("Tailscale 节点尚未联网")
 	}
-	peerFound := false
-	for _, peer := range st.Peer {
-		if peer.InNetworkMap && slices.Contains(peer.TailscaleIPs, ip) {
-			peerFound = true
-			break
-		}
-	}
-	if !peerFound {
+	if networkPeer(st, ip) == nil {
 		return 0, errors.New("当前 tailnet 中未找到该 Tailscale 地址，请检查设备登录与访问规则")
 	}
 	target := netip.AddrPortFrom(ip, port)

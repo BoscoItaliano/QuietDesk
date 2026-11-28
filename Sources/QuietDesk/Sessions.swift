@@ -140,6 +140,7 @@ final class ViewerSession {
     var mediaRelayBridge: RelayViewerBridge?
     var usesRelayControl = false
     var closeTailnetBridge: (() -> Void)?
+    var tailnetBridge: EmbeddedTailnet.Bridge?
     var transportHost: String?
     var transportPort: UInt16?
     var relayTargetVerified = false

@@ -115,7 +115,7 @@ enum ConnectionEntryPresentation {
     }
 
     static func route(_ record: ConnectionRecord) -> String {
-        if (try? TailnetAddress.host(in: record.address)) != nil { return "Tailscale" }
+        if (try? TailnetAddress.host(in: record.address)) != nil { return record.tailnetSource?.title ?? "Tailscale" }
         return (record.relay?.strategy ?? .direct).title
     }
 
@@ -154,7 +154,7 @@ enum ConnectionEntryPresentation {
                 if !relayEnabled || strategy == .direct { return .address }
             } else {
                 if host.contains("://") || host.contains("/") { return .address }
-                if host.lowercased().hasPrefix(TailnetAddress.prefix), (try? TailnetAddress.host(in: host)) == nil { return .address }
+                if TailnetAddress.hasPrefix(host), (try? TailnetAddress.host(in: host)) == nil { return .address }
                 if UInt16(port).map({ $0 > 0 }) != true { return .port }
             }
         }
@@ -170,7 +170,7 @@ enum ConnectionEntryPresentation {
         filled.port = String(invitation.port)
         filled.code = invitation.code
         // The invitation names an address, which a relay-only connection has no field for.
-        if relayEnabled, filled.strategy == .relay { filled.strategy = .direct }
+        if relayEnabled, filled.strategy == .relay || TailnetAddress.hasPrefix(filled.address) { filled.strategy = .direct }
         return filled
     }
 }
@@ -259,15 +259,22 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                             enabled: relayEnabled)
     }
 
-    private var usesTailnet: Bool {
-        !usesRelay && draft.address.lowercased().hasPrefix(TailnetAddress.prefix)
+    private var usesTailnet: Bool { !usesRelay && TailnetAddress.hasPrefix(draft.address) }
+
+    private var tailnetPrefix: String {
+        draft.address.lowercased().hasPrefix(TailnetAddress.headscalePrefix) ? TailnetAddress.headscalePrefix : TailnetAddress.prefix
     }
 
     private var addressField: Binding<String> {
-        Binding(get: { usesTailnet ? String(draft.address.dropFirst(TailnetAddress.prefix.count)) : draft.address },
+        Binding(get: { usesTailnet ? String(draft.address.dropFirst(tailnetPrefix.count)) : draft.address },
                 set: { value in
-                    draft.address = usesTailnet && !value.lowercased().hasPrefix(TailnetAddress.prefix)
-                        ? TailnetAddress.prefix + value : value
+                    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if TailnetAddress.hasPrefix(trimmed) {
+                        draft.address = trimmed
+                        draft.strategy = .direct
+                    } else {
+                        draft.address = usesTailnet ? tailnetPrefix + value : value
+                    }
                 })
     }
 
@@ -1371,7 +1378,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             }
             if !usesRelay {
                 Toggle("通过内置 Tailscale 连接", isOn: Binding(get: { usesTailnet }, set: { enabled in
-                    draft.address = enabled ? TailnetAddress.prefix + draft.address : String(draft.address.dropFirst(TailnetAddress.prefix.count))
+                    draft.address = enabled ? TailnetAddress.prefix + draft.address : String(draft.address.dropFirst(tailnetPrefix.count))
                 }))
                 .toggleStyle(.checkbox)
                 .disabled(locked)
@@ -1391,7 +1398,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     )
                 }
             } else if usesTailnet {
-                Text("两端先在「网络与线路 → Tailscale」登录同一网络，然后填入对端显示的地址和 QuietDesk 配对码。")
+                Text("在「网络与线路 → Tailscale」登录后，会自动识别对端位于官方 Tailscale 还是自建 Headscale。填写对端地址和 QuietDesk 配对码即可连接。")
                     .font(.system(size: 12))
                     .foregroundStyle(DeskPalette.secondary)
             }

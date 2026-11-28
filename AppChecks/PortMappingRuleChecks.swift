@@ -343,6 +343,30 @@ private enum PortMappingRuleChecks {
         }
         try check(!forbiddenFallback && manager.activeRouteLabels[rule.id] == nil, "错误配对码不触发备用线路")
 
+        let unrelated = try MappingRouteFixture(key: wrongKey, allowed: target)
+        let unrelatedPort = try await unrelated.start()
+        defer { unrelated.stop() }
+        var collisionAttempts: [String] = []
+        let custom = PortMappingManager.RouteCandidate(label: "自建 Tailscale", key: key, openTailnet: { ready, _ in
+            collisionAttempts.append("打开自建")
+            ready(port, .init(label: "自建 Tailscale", fallback: nil, confirmed: { collisionAttempts.append("认证自建") }))
+            return { collisionAttempts.append("关闭自建") }
+        })
+        let official = PortMappingManager.RouteCandidate(label: "官方 Tailscale", key: key, openTailnet: { ready, _ in
+            collisionAttempts.append("打开官方")
+            ready(unrelatedPort, .init(label: "官方 Tailscale", fallback: custom, confirmed: { collisionAttempts.append("认证官方") }))
+            return { collisionAttempts.append("关闭官方") }
+        })
+        try manager.start(rule, candidates: [official, never])
+        try await waitUntil("同 IP 撞车后未切换到自建网络", timeout: 24) {
+            if case .listening = manager.states[rule.id] { return true }
+            return false
+        }
+        try check(collisionAttempts == ["打开官方", "关闭官方", "打开自建", "认证自建"]
+            && !forbiddenFallback && manager.activeRouteLabels[rule.id] == "自建 Tailscale",
+            "双网撞车时认证失败先清理官方桥，再认证并显示自建线路")
+        manager.stop(rule.id)
+
         var fixed = rule
         fixed.localPort = localPort
         try manager.saveRule(fixed)

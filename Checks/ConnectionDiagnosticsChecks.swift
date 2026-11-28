@@ -7,6 +7,17 @@ func runConnectionDiagnosticsChecks() {
     let relay = DiagnosticRoute(control: .direct, media: .relayUDP, node: "relay.test:7443")
     let reconnect = DiagnosticRoute(control: .unavailable, media: .reconnecting)
 
+    run("Diagnostic routes preserve tailnet sources and decode historical reports") {
+        let legacy = Data(#"{"control":"tailnet","media":"tailnetUDP","tailnetPath":"direct"}"#.utf8)
+        let decoder = JSONDecoder()
+        try check(decoder.decode(DiagnosticRoute.self, from: legacy).tailnetSource == nil, "Historical reports acquired a source")
+        let official = DiagnosticRoute(control: .tailnet, media: .tailnetUDP, tailnetPath: "direct", tailnetSource: .official)
+        let custom = DiagnosticRoute(control: .tailnet, media: .tailnetUDP, tailnetPath: "direct", tailnetSource: .custom)
+        let data = try JSONEncoder().encode([official, custom])
+        try check(decoder.decode([DiagnosticRoute].self, from: data) == [official, custom] && Set([official, custom]).count == 2,
+                  "Two tailnets with the same path were merged in the report")
+    }
+
     run("Connection report separates video and control routes, measurements and reconnect gaps") {
         let recorder = ConnectionDiagnosticRecorder(startedAt: start, now: 10, route: direct)
         recorder.recordTraffic(bytes: 1_000_000, frames: 40, seconds: 2, at: 12)
