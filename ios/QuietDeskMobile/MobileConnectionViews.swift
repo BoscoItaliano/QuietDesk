@@ -1,0 +1,1001 @@
+#if os(iOS)
+import QuietDeskCore
+import SwiftUI
+import UIKit
+
+struct MobileRootView: View {
+    private enum Tab: String, CaseIterable {
+        case connect, devices, settings
+
+        var title: LocalizedStringKey {
+            switch self {
+            case .connect: "连接"
+            case .devices: "设备"
+            case .settings: "设置"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .connect: "link"
+            case .devices: "desktopcomputer"
+            case .settings: "gearshape"
+            }
+        }
+    }
+
+    private enum DeviceFilter: CaseIterable {
+        case saved, nearby
+
+        var title: LocalizedStringKey {
+            switch self {
+            case .saved: "已保存"
+            case .nearby: "附近设备"
+            }
+        }
+    }
+
+    private enum Sheet: String, Identifiable {
+        case editor, invite, scanner, help, relay, tailnet, portMapping, update
+
+        var id: Self { self }
+    }
+
+    @ObservedObject var viewModel: MobileHomeViewModel
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var tab: Tab = .connect
+    @State private var filter: DeviceFilter = .saved
+    @State private var sheet: Sheet?
+    @State private var queuedSheet: Sheet?
+    @State private var sheetInFlight = false
+    @State private var showingSession = false
+    @State private var editorDraft = ConnectionEditorDraft()
+    @State private var deleteCandidate: ConnectionRecord?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+
+            switch tab {
+            case .connect: connectionPage
+            case .devices: devicesPage
+            case .settings: settingsPage
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(MobilePalette.page.ignoresSafeArea())
+        .safeAreaInset(edge: .bottom, spacing: 0) { tabBar }
+        .tint(MobilePalette.brand)
+        .sheet(item: $sheet, onDismiss: sheetDismissed) { item in
+            sheetContent(item)
+                .tint(MobilePalette.brand)
+        }
+        .fullScreenCover(isPresented: $showingSession, onDismiss: closeSession) {
+            if let session = viewModel.activeSession {
+                MobileSessionContainerView(session: session, onClose: closeSession)
+            }
+        }
+        .onAppear {
+            viewModel.updater.maybePerformAutomaticCheck(isSessionActive: viewModel.activeSession != nil)
+        }
+        .onChange(of: viewModel.activeSession != nil) { _, hasSession in
+            if hasSession && !sheetInFlight {
+                showingSession = true
+            }
+        }
+        .confirmationDialog(
+            "删除已保存的设备？",
+            isPresented: Binding(
+                get: { deleteCandidate != nil },
+                set: { if !$0 { deleteCandidate = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: deleteCandidate
+        ) { record in
+            Button("删除设备", role: .destructive) { viewModel.deleteRecord(record) }
+        } message: { record in
+            Text("将从此设备删除「\(record.displayName)」的连接记录和配对码。")
+        }
+        .alert(
+            "提示",
+            isPresented: Binding(
+                get: { viewModel.alertMessage != nil && !sheetInFlight && !showingSession },
+                set: { if !$0 { viewModel.alertMessage = nil } }
+            )
+        ) {
+            Button("确定", role: .cancel) { viewModel.alertMessage = nil }
+        } message: {
+            Text(viewModel.alertMessage ?? "")
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "desktopcomputer")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background(MobilePalette.action, in: RoundedRectangle(cornerRadius: 9))
+                .accessibilityHidden(true)
+            Text("QuietDesk")
+                .font(.title3.weight(.bold))
+                .tracking(-0.45)
+                .foregroundStyle(MobilePalette.ink)
+            Spacer()
+            switch tab {
+            case .connect:
+                headerButton("连接帮助", symbol: "questionmark.circle") { show(.help) }
+            case .devices:
+                headerButton("新建连接", symbol: "plus") { openEditor() }
+            case .settings:
+                Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
+            }
+        }
+        .frame(minHeight: 56)
+        .padding(.leading, 20)
+        .padding(.trailing, 12)
+        .frame(maxWidth: 610)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func headerButton(
+        _ title: LocalizedStringKey,
+        symbol: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 20, weight: .medium))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(MobilePalette.brand)
+        .accessibilityLabel(Text(title))
+    }
+
+    private var tabBar: some View {
+        HStack(spacing: 0) {
+            ForEach(Tab.allCases, id: \.self) { item in
+                Button {
+                    tab = item
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: item.symbol)
+                            .font(.system(size: 18, weight: tab == item ? .semibold : .medium))
+                            .accessibilityHidden(true)
+                        Text(item.title).font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(tab == item ? MobilePalette.brand : MobilePalette.muted)
+                    .frame(maxWidth: .infinity, minHeight: 53)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(tab == item ? .isSelected : [])
+            }
+        }
+        .frame(maxWidth: 610)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 3)
+        .background(alignment: .top) {
+            MobilePalette.surface.ignoresSafeArea(edges: .bottom)
+        }
+        .overlay(alignment: .top) {
+            Rectangle().fill(MobilePalette.line).frame(height: 1).allowsHitTesting(false)
+        }
+    }
+
+    private var connectionPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 19) {
+                MobilePageTitle(title: "连接设备")
+                VStack(spacing: 9) {
+                    Button { show(.scanner) } label: { scanCard }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                    let layout = dynamicTypeSize.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(spacing: 9)) : AnyLayout(HStackLayout(spacing: 9))
+                    layout {
+                        Button { show(.invite) } label: {
+                            Label("粘贴邀请", systemImage: "clipboard")
+                        }
+                        Button { openEditor() } label: {
+                            Label("手动输入", systemImage: "square.and.pencil")
+                        }
+                    }
+                    .buttonStyle(MobileActionStyle())
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("常用设备")
+                            .font(.headline)
+                            .foregroundStyle(MobilePalette.ink)
+                            .accessibilityAddTraits(.isHeader)
+                        Spacer(minLength: 4)
+                        if !viewModel.savedRecords.isEmpty {
+                            Button {
+                                viewModel.searchText = ""
+                                filter = .saved
+                                tab = .devices
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text("全部设备")
+                                    Image(systemName: "chevron.right").accessibilityHidden(true)
+                                }
+                                .font(.footnote.weight(.semibold))
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(MobilePalette.brand)
+                        }
+                    }
+
+                    if viewModel.savedRecords.isEmpty {
+                        MobileEmptyState(
+                            title: "还没有保存的设备",
+                            message: "完成首次配对后，可在这里一键连接。",
+                            symbol: "desktopcomputer"
+                        )
+                    } else {
+                        VStack(spacing: 0) {
+                            let recent = Array(viewModel.savedRecords.prefix(2))
+                            ForEach(recent) { record in
+                                if record.id != recent.first?.id {
+                                    Rectangle().fill(MobilePalette.line).frame(height: 1)
+                                }
+                                Button { viewModel.connectSaved(record) } label: {
+                                    savedEntry(record, compact: true, accessory: "arrow.up.right")
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .mobileCard()
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+            .padding(.bottom, 22)
+            .frame(maxWidth: 610)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    private var scanCard: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("扫码连接").font(.title2.weight(.bold))
+            Text("在电脑端打开连接二维码").font(.caption)
+            Image(systemName: "arrow.right")
+                .font(.subheadline.weight(.medium))
+                .padding(.top, 3)
+                .accessibilityHidden(true)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 18)
+        .frame(
+            minHeight: 144,
+            alignment: .leading
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(alignment: .trailing) {
+            LinearGradient(
+                colors: [Color(red: 0.10, green: 0.27, blue: 0.72), MobilePalette.action, Color(red: 0.21, green: 0.41, blue: 0.90)],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        }
+        .overlay(alignment: .trailing) {
+            if !dynamicTypeSize.isAccessibilitySize {
+                ScanCardMark()
+                    .frame(width: 132)
+                    .padding(.trailing, 10)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    private var devicesPage: some View {
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 13) {
+                    MobilePageTitle(title: "我的设备")
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(MobilePalette.muted)
+                            .accessibilityHidden(true)
+                        TextField("搜索名称或地址", text: $viewModel.searchText)
+                            .font(.body)
+                            .foregroundStyle(MobilePalette.ink)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityLabel("搜索设备名称或地址")
+                        if !viewModel.searchText.isEmpty {
+                            Button { viewModel.searchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(MobilePalette.muted)
+                                    .frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("清除搜索")
+                        }
+                    }
+                    .padding(.horizontal, 11)
+                    .frame(minHeight: 49)
+                    .mobileCard(radius: 13)
+
+                    Picker("设备来源", selection: $filter) {
+                        ForEach(DeviceFilter.allCases, id: \.self) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+            .listRowInsets(EdgeInsets(top: 10, leading: 0, bottom: 0, trailing: 0))
+            .listRowBackground(Color.clear)
+
+            Section {
+                switch filter {
+                case .saved: savedDeviceRows
+                case .nearby: nearbyDeviceRows
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .listSectionSpacing(12)
+        .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
+        .frame(maxWidth: 610)
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private var savedDeviceRows: some View {
+        if viewModel.filteredRecords.isEmpty {
+            if viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                MobileEmptyState(title: "暂无保存设备", message: "从连接页扫码、粘贴邀请或手动添加。", symbol: "desktopcomputer")
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            } else {
+                emptySearchRow
+            }
+        } else {
+            ForEach(viewModel.filteredRecords) { record in
+                HStack(spacing: 0) {
+                    Button { viewModel.connectSaved(record) } label: {
+                        savedEntry(record, compact: false, accessory: "")
+                    }
+                    .buttonStyle(.plain)
+                    Menu {
+                        Button { edit(record) } label: { Label("编辑连接", systemImage: "pencil") }
+                        if record.wakeOnLAN != nil {
+                            Button { viewModel.sendWakeOnLAN(record) } label: { Label("唤醒设备", systemImage: "power") }
+                        }
+                        Button(role: .destructive) { deleteCandidate = record } label: {
+                            Label("删除设备", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(MobilePalette.brand)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("\(record.displayName)的更多操作")
+                }
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(MobilePalette.surface)
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button(role: .destructive) { deleteCandidate = record } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                    Button { edit(record) } label: { Label("编辑", systemImage: "pencil") }
+                        .tint(MobilePalette.action)
+                }
+                .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                    if record.wakeOnLAN != nil {
+                        Button { viewModel.sendWakeOnLAN(record) } label: { Label("唤醒", systemImage: "power") }
+                            .tint(.orange)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var nearbyDeviceRows: some View {
+        let query = viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hosts = viewModel.discoveredHosts.filter { host in
+            query.isEmpty || host.serviceName.localizedCaseInsensitiveContains(query)
+                || host.endpointLabel.localizedCaseInsensitiveContains(query)
+        }
+        if hosts.isEmpty {
+            if query.isEmpty {
+                MobileEmptyState(
+                    title: "暂未发现局域网设备",
+                    message: "检查手机和远端设备是否在同一网络，并确认对方已开启共享。",
+                    symbol: "wifi"
+                )
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+            } else {
+                emptySearchRow
+            }
+        } else {
+            ForEach(hosts) { host in
+                let existing = BonjourDiscovery.matchingRecord(for: host, in: viewModel.savedRecords)
+                Button { connectDiscovered(host, existing: existing) } label: {
+                    MobileEntryRow(
+                        title: host.serviceName,
+                        subtitle: "\(host.endpointLabel) · \(existing == nil ? "配对" : "已保存")",
+                        symbol: "desktopcomputer",
+                        available: true
+                    )
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(MobilePalette.surface)
+            }
+        }
+    }
+
+    private var emptySearchRow: some View {
+        MobileEmptyState(title: "未找到设备", message: "试试其他设备名称或地址。", symbol: "magnifyingglass")
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
+    }
+
+    private var settingsPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 19) {
+                MobilePageTitle(title: "设置")
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionTitle("网络")
+                    VStack(spacing: 0) {
+                        settingsRow(
+                            "Tailscale / Headscale",
+                            subtitle: "组网登录与连接状态",
+                            symbol: "network",
+                            item: .tailnet
+                        )
+                        Rectangle().fill(MobilePalette.line).frame(height: 1)
+                        settingsRow(
+                            "自建中继节点",
+                            subtitle: "节点、证书与线路策略",
+                            symbol: "server.rack",
+                            item: .relay
+                        )
+                        Rectangle().fill(MobilePalette.line).frame(height: 1)
+                        settingsRow(
+                            "TCP 端口映射",
+                            subtitle: "管理本地到远端的映射",
+                            symbol: "arrow.left.arrow.right.square",
+                            item: .portMapping
+                        )
+                    }
+                    .mobileCard()
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionTitle("应用")
+                    settingsRow("检查更新", symbol: "arrow.up.circle", item: .update)
+                        .mobileCard()
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+            .padding(.bottom, 22)
+            .frame(maxWidth: 610)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    private func sectionTitle(_ title: LocalizedStringKey) -> some View {
+        Text(title).font(.headline).foregroundStyle(MobilePalette.ink).accessibilityAddTraits(.isHeader)
+    }
+
+    private func settingsRow(_ title: String, subtitle: String? = nil, symbol: String, item: Sheet) -> some View {
+        Button { show(item) } label: {
+            MobileEntryRow(title: title, subtitle: subtitle, symbol: symbol)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func savedEntry(_ record: ConnectionRecord, compact: Bool, accessory: String) -> some View {
+        let nearby = viewModel.discoveredHosts.contains { host in
+            BonjourDiscovery.matchingRecord(for: host, in: viewModel.savedRecords)?.id == record.id
+        }
+        var details = [nearby ? "局域网已发现" : "已保存"]
+        if !compact {
+            if !record.address.isEmpty {
+                let rawAddress = record.address
+                let needsBrackets = rawAddress.contains(":") && !TailnetAddress.hasPrefix(rawAddress)
+                let address = needsBrackets ? "[\(rawAddress)]" : rawAddress
+                details.append("\(address):\(record.port)")
+            } else if let relay = record.relay {
+                details.append(relay.endpoint.address)
+            }
+        }
+        if let relay = record.relay { details.append(relay.strategy.title) }
+        if viewModel.store.isTCPOnly(record.id) { details.append("仅 TCP") }
+        return MobileEntryRow(
+            title: record.displayName,
+            subtitle: details.joined(separator: " · "),
+            symbol: "desktopcomputer",
+            available: nearby,
+            accessory: accessory
+        )
+    }
+
+    @ViewBuilder
+    private func sheetContent(_ item: Sheet) -> some View {
+        switch item {
+        case .editor:
+            ConnectionEditorSheet(draft: editorDraft, relayNodes: viewModel.relayNodes) { draft in
+                try viewModel.saveAndConnect(
+                    editingID: draft.editingID,
+                    name: draft.name,
+                    address: draft.address,
+                    portText: draft.port,
+                    code: draft.code,
+                    tcpOnly: draft.tcpOnly,
+                    wolMAC: draft.wolMAC,
+                    deviceID: draft.deviceID,
+                    relayStrategy: draft.relayStrategy,
+                    relayEndpointAddress: draft.relayEndpointAddress,
+                    relayDeviceIDText: draft.relayDeviceIDText
+                )
+            }
+        case .invite:
+            ConnectionInviteSheet { invitation in openImported(invitation, from: "邀请") }
+        case .scanner:
+            MobileQRScannerSheet(
+                onDetected: { openImported($0, from: "二维码") },
+                onManualEntry: { openEditor() }
+            )
+        case .help:
+            ConnectionHelpSheet()
+        case .relay:
+            MobileRelaySettingsSheet(relayStore: viewModel.relayStore) { viewModel.reload() }
+        case .tailnet:
+            MobileTailnetSettingsSheet(tailnet: viewModel.tailnet) { peerAddress in
+                openEditor(ConnectionEditorDraft(name: peerAddress, address: peerAddress))
+            }
+        case .portMapping:
+            MobilePortMappingSheet(manager: viewModel.portMappings, savedRecords: viewModel.savedRecords)
+        case .update:
+            MobileUpdateSheet(updater: viewModel.updater)
+        }
+    }
+
+    private func show(_ item: Sheet) {
+        if sheetInFlight {
+            queuedSheet = item
+            sheet = nil
+        } else {
+            sheetInFlight = true
+            sheet = item
+        }
+    }
+
+    private func sheetDismissed() {
+        sheetInFlight = false
+        if let next = queuedSheet {
+            queuedSheet = nil
+            show(next)
+            return
+        }
+        editorDraft = ConnectionEditorDraft()
+        if viewModel.activeSession != nil {
+            showingSession = true
+        }
+    }
+
+    private func closeSession() {
+        viewModel.activeSession?.disconnect()
+        viewModel.activeSession = nil
+        showingSession = false
+        viewModel.reload()
+    }
+
+    private func openEditor(_ draft: ConnectionEditorDraft = ConnectionEditorDraft()) {
+        editorDraft = draft
+        if editorDraft.relayEndpointAddress.isEmpty {
+            editorDraft.relayEndpointAddress = viewModel.relayNodes.first?.endpoint.address ?? ""
+        }
+        show(.editor)
+    }
+
+    private func openImported(_ invitation: ConnectionInvitation, from source: String) {
+        var draft = ConnectionEditorDraft()
+        draft.apply(invitation, source: source)
+        openEditor(draft)
+    }
+
+    private func edit(_ record: ConnectionRecord) {
+        openEditor(ConnectionEditorDraft(
+            editingID: record.id,
+            name: record.displayName,
+            address: record.address,
+            port: String(record.port),
+            code: viewModel.store.secrets.loadPairingCode(for: record.id) ?? "",
+            tcpOnly: viewModel.store.isTCPOnly(record.id),
+            wolMAC: record.wakeOnLAN?.macAddress.formatted ?? "",
+            deviceID: record.deviceID,
+            relayStrategy: record.relay?.strategy ?? .direct,
+            relayEndpointAddress: record.relay?.endpoint.address ?? "",
+            relayDeviceIDText: (record.relay?.deviceID ?? record.knownRelayDeviceID ?? record.deviceID)?.uuidString ?? ""
+        ))
+    }
+
+    private func connectDiscovered(_ host: DiscoveredLANHost, existing: ConnectionRecord?) {
+        guard var existing else {
+            openEditor(ConnectionEditorDraft(
+                name: host.serviceName,
+                address: host.host,
+                port: String(host.port),
+                deviceID: host.deviceID
+            ))
+            return
+        }
+        if existing.address != host.host || existing.port != host.port,
+           let code = viewModel.store.secrets.loadPairingCode(for: existing.id),
+           let updated = try? viewModel.store.upsert(
+               id: existing.id,
+               address: host.host,
+               port: host.port,
+               name: existing.name,
+               code: code,
+               tcpOnly: viewModel.store.isTCPOnly(existing.id),
+               videoSettings: existing.videoSettings,
+               relay: existing.relay,
+               deviceID: host.deviceID ?? existing.deviceID,
+               wakeOnLAN: existing.wakeOnLAN
+           ) {
+            existing = updated
+            viewModel.reload()
+        }
+        viewModel.connectSaved(existing)
+    }
+}
+
+private struct ScanCardMark: View {
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 36)
+                .strokeBorder(.white.opacity(0.24), lineWidth: 1)
+                .frame(width: 166, height: 166)
+                .rotationEffect(.degrees(-24))
+            RoundedRectangle(cornerRadius: 31)
+                .strokeBorder(.white.opacity(0.29), lineWidth: 1)
+                .frame(width: 127, height: 127)
+                .rotationEffect(.degrees(-24))
+            Image(systemName: "qrcode.viewfinder")
+                .font(.system(size: 38, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: 76, height: 76)
+                .background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 22))
+                .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(.white.opacity(0.40), lineWidth: 1) }
+                .rotationEffect(.degrees(-9))
+                .shadow(color: .black.opacity(0.13), radius: 8, y: 7)
+        }
+    }
+}
+
+private struct ConnectionEditorDraft {
+    var editingID: UUID?
+    var name = ""
+    var address = ""
+    var port = "5908"
+    var code = ""
+    var tcpOnly = false
+    var wolMAC = ""
+    var deviceID: UUID?
+    var relayStrategy: RelayConnectionStrategy = .direct
+    var relayEndpointAddress = ""
+    var relayDeviceIDText = ""
+    var importSource: String?
+
+    mutating func apply(_ invitation: ConnectionInvitation, source: String) {
+        address = invitation.address
+        port = String(invitation.port)
+        code = invitation.code
+        if name.isEmpty { name = invitation.address }
+        importSource = source
+    }
+}
+
+private struct ConnectionEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State var draft: ConnectionEditorDraft
+    let relayNodes: [MobileRelayNodeRecord]
+    let onSaveAndConnect: (ConnectionEditorDraft) throws -> Void
+    @State private var advanced = false
+    @State private var inviteExpanded = false
+    @State private var inviteText = ""
+    @State private var revealCode = false
+    @State private var errorMessage: String?
+
+    private var title: LocalizedStringKey {
+        if draft.editingID != nil { return "编辑连接" }
+        return draft.importSource == nil ? "新建连接" : "确认连接信息"
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    MobilePageTitle(title: title)
+                    if let source = draft.importSource {
+                        Label("已填入\(source)中的连接信息", systemImage: "checkmark.circle")
+                            .font(.footnote)
+                            .foregroundStyle(MobilePalette.success)
+                    }
+
+                    MobileField(label: "设备名称（选填）") {
+                        TextField("例如：办公室电脑", text: $draft.name)
+                            .accessibilityLabel("设备名称（选填）")
+                    }
+                    if draft.relayStrategy != .relay {
+                        let addressLayout = dynamicTypeSize.isAccessibilitySize
+                            ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
+                        addressLayout {
+                            MobileField(label: "主机地址") {
+                                TextField("IP 或域名", text: $draft.address)
+                                    .keyboardType(.URL)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .accessibilityLabel("主机地址")
+                            }
+                            MobileField(label: "端口") {
+                                TextField("5908", text: $draft.port)
+                                    .keyboardType(.numberPad)
+                                    .accessibilityLabel("端口")
+                            }
+                            .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : 100)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        MobileField(label: "配对码") {
+                            HStack(spacing: 0) {
+                                Group {
+                                    if revealCode {
+                                        TextField("64 位十六进制", text: $draft.code)
+                                    } else {
+                                        SecureField("64 位十六进制", text: $draft.code)
+                                    }
+                                }
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(.body, design: .monospaced))
+                                .accessibilityLabel("配对码")
+                                Button { revealCode.toggle() } label: {
+                                    Image(systemName: revealCode ? "eye.slash" : "eye")
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(MobilePalette.brand)
+                                .accessibilityLabel(revealCode ? "隐藏配对码" : "显示配对码")
+                            }
+                        }
+                        Text("可在远端设备的共享页面查看。")
+                            .font(.caption)
+                            .foregroundStyle(MobilePalette.muted)
+                    }
+                    advancedOptions
+
+                    DisclosureGroup("从邀请填入", isExpanded: $inviteExpanded) {
+                        InvitationInput(text: $inviteText)
+                            .padding(.top, 6)
+                            .onChange(of: inviteText) { _, value in
+                                if let invitation = ConnectionInvitation(text: value) {
+                                    draft.apply(invitation, source: "邀请")
+                                    errorMessage = nil
+                                }
+                            }
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .tint(MobilePalette.brand)
+                    .padding(.horizontal, 4)
+
+                    if let errorMessage {
+                        Label(errorMessage, systemImage: "exclamationmark.circle")
+                            .font(.footnote)
+                            .foregroundStyle(MobilePalette.danger)
+                            .accessibilityIdentifier("connectionEditorError")
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                .frame(maxWidth: 610)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .background(MobilePalette.page.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Button {
+                    do {
+                        try onSaveAndConnect(draft)
+                        dismiss()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                        UIAccessibility.post(notification: .announcement, argument: error.localizedDescription)
+                    }
+                } label: {
+                    Label("保存并连接", systemImage: "arrow.right")
+                }
+                .buttonStyle(MobileActionStyle(prominent: true))
+                .frame(maxWidth: 570)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity)
+                .background(MobilePalette.page.ignoresSafeArea(edges: .bottom))
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(MobilePalette.page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+            }
+        }
+        .onAppear { advanced = draft.relayStrategy != .direct }
+    }
+
+    private var advancedOptions: some View {
+        DisclosureGroup(isExpanded: $advanced) {
+            VStack(alignment: .leading, spacing: 12) {
+                Picker("连接策略", selection: $draft.relayStrategy) {
+                    ForEach(RelayConnectionStrategy.allCases, id: \.self) { strategy in
+                        Text(strategy.title).tag(strategy)
+                    }
+                }
+                .font(.subheadline)
+
+                if draft.relayStrategy != .direct {
+                    if relayNodes.isEmpty {
+                        Text("尚未添加中继节点。可从「设置 → 自建中继节点」添加。")
+                            .font(.footnote)
+                            .foregroundStyle(MobilePalette.danger)
+                    } else {
+                        Picker("中继节点", selection: $draft.relayEndpointAddress) {
+                            if !draft.relayEndpointAddress.isEmpty,
+                               !relayNodes.contains(where: { $0.endpoint.address == draft.relayEndpointAddress }) {
+                                Text(draft.relayEndpointAddress).tag(draft.relayEndpointAddress)
+                            }
+                            ForEach(relayNodes) { node in
+                                Text(node.displayTitle).tag(node.endpoint.address)
+                            }
+                        }
+                        .font(.subheadline)
+                    }
+                    MobileField(label: "远端中继设备 ID") {
+                        TextField("设备 UUID", text: $draft.relayDeviceIDText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityLabel("远端中继设备 ID")
+                    }
+                }
+
+                Toggle("仅使用 TCP", isOn: $draft.tcpOnly)
+                    .font(.subheadline)
+                    .frame(minHeight: 44)
+                MobileField(label: "唤醒地址（选填）") {
+                    TextField("网卡 MAC 地址", text: $draft.wolMAC)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .accessibilityLabel("唤醒地址（选填）")
+                }
+            }
+            .padding(.top, 9)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("高级连接选项").font(.subheadline.weight(.semibold)).foregroundStyle(MobilePalette.ink)
+                Text("中继 · 仅 TCP · 局域网唤醒").font(.caption).foregroundStyle(MobilePalette.muted)
+            }
+            .frame(minHeight: 44)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .mobileCard()
+    }
+}
+
+private struct InvitationInput: View {
+    @Binding var text: String
+
+    var body: some View {
+        MobileField(label: "连接邀请") {
+            SecureField("quietdesk://…", text: $text)
+                .font(.system(.body, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .accessibilityLabel("连接邀请")
+        }
+    }
+}
+
+private struct ConnectionInviteSheet: View {
+    let onImport: (ConnectionInvitation) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var inviteText = ""
+    @State private var invalid = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    MobilePageTitle(title: "粘贴连接邀请")
+                    Text("在远端设备的共享页面复制连接信息，然后粘贴到这里。")
+                        .font(.footnote)
+                        .foregroundStyle(MobilePalette.muted)
+                    InvitationInput(text: $inviteText)
+                        .onChange(of: inviteText) { _, _ in invalid = false }
+                    if invalid {
+                        Text("无法识别连接邀请，请核对完整的 quietdesk:// 邀请。")
+                            .font(.footnote)
+                            .foregroundStyle(MobilePalette.danger)
+                    }
+                    Button("导入") {
+                        guard let invitation = ConnectionInvitation(text: inviteText) else {
+                            invalid = true
+                            return
+                        }
+                        onImport(invitation)
+                    }
+                    .buttonStyle(MobileActionStyle(prominent: true))
+                }
+                .frame(maxWidth: 570)
+                .padding(20)
+                .frame(maxWidth: .infinity)
+            }
+            .background(MobilePalette.page.ignoresSafeArea())
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+private struct ConnectionHelpSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    MobilePageTitle(title: "如何连接")
+                    Text("在 Mac、Windows 或支持屏幕共享的 Android 设备打开 QuietDesk 的共享页。扫码或复制连接邀请后，在手机上确认设备信息并连接。")
+                    Text("也可以手动输入远端地址、端口和共享页面显示的配对码。")
+                }
+                .foregroundStyle(MobilePalette.muted)
+                .frame(maxWidth: 570, alignment: .leading)
+                .padding(20)
+                .frame(maxWidth: .infinity)
+            }
+            .background(MobilePalette.page.ignoresSafeArea())
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+#endif

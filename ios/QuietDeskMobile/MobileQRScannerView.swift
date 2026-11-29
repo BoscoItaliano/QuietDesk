@@ -8,72 +8,89 @@ import Vision
 
 struct MobileQRScannerSheet: View {
     let onDetected: (ConnectionInvitation) -> Void
+    let onManualEntry: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @State private var cameraMessage: String?
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var photoError: String?
+    @State private var delivered = false
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                ZStack {
-                    CameraQRPreview(
-                        onInvitation: { invitation in
-                            onDetected(invitation)
-                            dismiss()
-                        },
-                        onStatusMessage: { msg in
-                            cameraMessage = msg
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    MobilePageTitle(title: "对准连接二维码")
+                    Text("在远端设备的 QuietDesk 共享页面打开连接二维码。")
+                        .font(.footnote)
+                        .foregroundStyle(MobilePalette.muted)
+
+                    ZStack {
+                        CameraQRPreview(
+                            active: scenePhase == .active,
+                            onInvitation: deliver,
+                            onStatusMessage: { cameraMessage = $0 }
+                        )
+                        if let cameraMessage {
+                            VStack(spacing: 9) {
+                                Image(systemName: "camera")
+                                    .font(.title)
+                                    .foregroundStyle(MobilePalette.brand)
+                                    .accessibilityHidden(true)
+                                Text(cameraMessage)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.white)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .padding(20)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(MobilePalette.sessionSurface)
+                        } else {
+                            RoundedRectangle(cornerRadius: 17)
+                                .strokeBorder(.white.opacity(0.8), lineWidth: 2)
+                                .padding(45)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
                         }
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                    .aspectRatio(1, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 22))
+                    .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(MobilePalette.line).allowsHitTesting(false) }
 
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(.white.opacity(0.65), lineWidth: 2)
-                        .frame(width: 230, height: 230)
-                        .allowsHitTesting(false)
+                    if cameraMessage != nil, AVCaptureDevice.authorizationStatus(for: .video) == .denied {
+                        Button {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        } label: {
+                            Label("打开相机权限设置", systemImage: "gearshape")
+                        }
+                        .buttonStyle(MobileActionStyle(prominent: true))
+                    }
 
-                    if let cameraMessage {
-                        Text(cameraMessage)
-                            .font(.subheadline)
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .padding(16)
-                            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 12))
-                            .padding(24)
+                    PhotosPicker(selection: $selectedPhoto, matching: .images) {
+                        Label("从相册选择二维码", systemImage: "photo.on.rectangle")
+                    }
+                    .buttonStyle(MobileActionStyle())
+                    .task(id: selectedPhoto) {
+                        guard let selectedPhoto else { return }
+                        await scanPhotoItem(selectedPhoto)
+                    }
+
+                    Button("改用手动输入", action: onManualEntry)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+
+                    if let photoError {
+                        Text(photoError)
+                            .font(.footnote)
+                            .foregroundStyle(MobilePalette.danger)
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: 380)
-                .padding(.horizontal, 16)
-
-                Text("将框对准桌面端「本机共享 → 连接二维码」即可离线填入连接信息")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 20)
-
-                PhotosPicker(selection: $selectedPhoto, matching: .images) {
-                    Label("从相册选择二维码图片", systemImage: "photo.on.rectangle")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .padding(.horizontal, 20)
-                .onChange(of: selectedPhoto) { _, item in
-                    guard let item else { return }
-                    Task { await scanPhotoItem(item) }
-                }
-
-                if let photoError {
-                    Text(photoError)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .padding(.horizontal, 20)
-                }
-
-                Spacer()
+                .frame(maxWidth: 430)
+                .padding(20)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.top, 12)
-            .navigationTitle("扫描连接二维码")
+            .background(MobilePalette.page.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -81,6 +98,13 @@ struct MobileQRScannerSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
+    }
+
+    private func deliver(_ invitation: ConnectionInvitation) {
+        guard !delivered else { return }
+        delivered = true
+        onDetected(invitation)
     }
 
     @MainActor
@@ -89,9 +113,10 @@ struct MobileQRScannerSheet: View {
         guard let data = try? await item.loadTransferable(type: Data.self),
               let uiImage = UIImage(data: data),
               let cgImage = uiImage.cgImage else {
-            photoError = "无法读取所选图片"
+            if !Task.isCancelled { photoError = "无法读取所选图片" }
             return
         }
+        guard !Task.isCancelled else { return }
         let request = VNDetectBarcodesRequest()
         request.symbologies = [.qr]
         do {
@@ -99,8 +124,7 @@ struct MobileQRScannerSheet: View {
             for observation in request.results ?? [] {
                 if let raw = observation.payloadStringValue,
                    let invitation = ConnectionInvitation(text: raw) {
-                    onDetected(invitation)
-                    dismiss()
+                    deliver(invitation)
                     return
                 }
             }
@@ -112,6 +136,7 @@ struct MobileQRScannerSheet: View {
 }
 
 private struct CameraQRPreview: UIViewControllerRepresentable {
+    let active: Bool
     let onInvitation: (ConnectionInvitation) -> Void
     let onStatusMessage: (String?) -> Void
 
@@ -122,7 +147,9 @@ private struct CameraQRPreview: UIViewControllerRepresentable {
         return controller
     }
 
-    func updateUIViewController(_ uiViewController: ScannerViewController, context: Context) {}
+    func updateUIViewController(_ controller: ScannerViewController, context: Context) {
+        controller.setSceneActive(active)
+    }
 }
 
 private final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
@@ -130,13 +157,30 @@ private final class ScannerViewController: UIViewController, AVCaptureMetadataOu
     var onStatusMessage: ((String?) -> Void)?
 
     private let session = AVCaptureSession()
+    private let captureQueue = DispatchQueue(label: "quietdesk.mobile.qr-capture")
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var delivered = false
+    private var sceneActive = true
+    private var presented = false
+    private var requestingPermission = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        presented = true
         checkPermissionAndConfigure()
+    }
+
+    func setSceneActive(_ active: Bool) {
+        guard active != sceneActive else { return }
+        sceneActive = active
+        if active && presented {
+            DispatchQueue.main.async { [weak self] in self?.checkPermissionAndConfigure() }
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -146,25 +190,34 @@ private final class ScannerViewController: UIViewController, AVCaptureMetadataOu
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        presented = false
         let capture = session
-        DispatchQueue.global(qos: .userInitiated).async {
+        captureQueue.async {
             if capture.isRunning { capture.stopRunning() }
         }
     }
 
     private func checkPermissionAndConfigure() {
+        guard sceneActive && presented && !delivered else { return }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            configureSession()
+            if previewLayer == nil {
+                configureSession()
+            } else {
+                onStatusMessage?(nil)
+                startCapture()
+            }
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+            guard !requestingPermission else { return }
+            requestingPermission = true
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] _ in
                 DispatchQueue.main.async {
-                    if granted { self?.configureSession() }
-                    else { self?.onStatusMessage?("未授予相机权限，可在系统设置中开启或改用相册导入") }
+                    self?.requestingPermission = false
+                    self?.checkPermissionAndConfigure()
                 }
             }
         default:
-            onStatusMessage?("相机权限未开启，请在系统设置中授权相机或从相册导入")
+            onStatusMessage?("相机权限未开启，可在系统设置中授权或从相册导入。")
         }
     }
 
@@ -194,10 +247,13 @@ private final class ScannerViewController: UIViewController, AVCaptureMetadataOu
         view.layer.addSublayer(layer)
         previewLayer = layer
         onStatusMessage?(nil)
+        startCapture()
+    }
 
+    private func startCapture() {
         let capture = session
-        DispatchQueue.global(qos: .userInitiated).async {
-            capture.startRunning()
+        captureQueue.async {
+            if !capture.isRunning { capture.startRunning() }
         }
     }
 

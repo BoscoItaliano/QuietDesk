@@ -10,6 +10,8 @@ import UniformTypeIdentifiers
 /// and on-demand clipboard + explicit file transfer.
 struct MobileSessionToolsSheet: View {
     @ObservedObject var session: MobileViewerSession
+    let onToggleShortcuts: () -> Void
+    let onOpenPassword: () -> Void
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedEdge: Int = 1920
@@ -27,6 +29,23 @@ struct MobileSessionToolsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("控制") {
+                    Toggle("仅观看", isOn: $session.viewOnly)
+                    Button {
+                        onToggleShortcuts()
+                        dismiss()
+                    } label: {
+                        Label("切换快捷键栏显示", systemImage: "keyboard")
+                    }
+                    Button {
+                        onOpenPassword()
+                        dismiss()
+                    } label: {
+                        Label("模拟键入密码", systemImage: "key.horizontal")
+                    }
+                    .disabled(!session.effectiveCanControl)
+                }
+
                 if session.supportsRemoteAudio {
                     Section("远端系统声音（48 kHz Opus）") {
                         Toggle(
@@ -289,7 +308,9 @@ struct MobileSessionToolsSheet: View {
                     }
                 }
             }
-            .navigationTitle("会话控制")
+            .scrollContentBackground(.hidden)
+            .background(MobilePalette.session)
+            .navigationTitle("会话工具")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

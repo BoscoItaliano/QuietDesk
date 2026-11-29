@@ -75,10 +75,10 @@ final class MobileStageViewController: UIViewController, UIGestureRecognizerDele
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .black
+        view.backgroundColor = MobilePalette.sessionBackground
         view.clipsToBounds = true
 
-        zoomContainer.backgroundColor = .black
+        zoomContainer.backgroundColor = MobilePalette.sessionBackground
         view.addSubview(zoomContainer)
 
         videoView.attach(mailbox: session.mailbox)
@@ -605,101 +605,53 @@ private final class BackspaceAwareTextField: UITextField {
 /// Floating sticky-modifier & special-key accessory bar for mobile touch sessions.
 struct MobileKeyboardAccessoryBar: View {
     @ObservedObject var session: MobileViewerSession
-    @Binding var keyboardPresented: Bool
-    @Binding var zoomScale: CGFloat
     let onOpenPasswordSheet: () -> Void
 
     var body: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Button {
-                    session.touchMode = session.touchMode == .trackpad ? .directTouch : .trackpad
-                } label: {
-                    Label(session.touchMode.label, systemImage: session.touchMode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.tap")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .tint(.white)
-
-                if zoomScale > 1.02 {
-                    Button(String(format: "%.1f× 重置", zoomScale)) {
-                        zoomScale = 1.0
-                    }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .tint(.yellow)
-                }
-
-                Button {
-                    session.viewOnly.toggle()
-                } label: {
-                    Image(systemName: session.viewOnly ? "lock.fill" : "hand.point.up.left.fill")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .tint(session.viewOnly ? .orange : .white)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                modifierPill("⌘", name: "Command", state: $session.stickyModifiers.command)
+                modifierPill("⌃", name: "Control", state: $session.stickyModifiers.control)
+                modifierPill("⌥", name: "Option", state: $session.stickyModifiers.option)
+                modifierPill("⇧", name: "Shift", state: $session.stickyModifiers.shift)
 
                 if session.supportsInputActions {
-                    Button("中/英") {
-                        session.sendInputAction(.switchInputSource)
-                    }
-                    .font(.caption.weight(.medium))
-                    .buttonStyle(.bordered)
-                    .tint(.white)
+                    quickButton("中/英") { session.sendInputAction(.switchInputSource) }
                 }
 
-                Button {
-                    onOpenPasswordSheet()
-                } label: {
-                    Image(systemName: "key.horizontal.fill")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .tint(.white)
-
-                Spacer(minLength: 4)
-
-                Button {
-                    keyboardPresented.toggle()
-                } label: {
-                    Image(systemName: keyboardPresented ? "keyboard.chevron.compact.down" : "keyboard")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.blue)
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    modifierPill("⌘", state: $session.stickyModifiers.command)
-                    modifierPill("⌃", state: $session.stickyModifiers.control)
-                    modifierPill("⌥", state: $session.stickyModifiers.option)
-                    modifierPill("⇧", state: $session.stickyModifiers.shift)
-
-                    Divider()
-                        .frame(height: 20)
-                        .overlay(.white.opacity(0.25))
-
-                    ForEach(MobileKeyMap.primaryQuickKeys) { key in
-                        Button(key.title) {
-                            UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
-                            session.tapQuickKey(key)
-                        }
-                        .font(.system(.caption, design: .monospaced).weight(.semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
-                        .foregroundStyle(.white)
+                ForEach(MobileKeyMap.primaryQuickKeys) { key in
+                    quickButton(key.title) {
+                        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+                        session.tapQuickKey(key)
                     }
                 }
+
+                Button(action: onOpenPasswordSheet) {
+                    Image(systemName: "key.horizontal")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("模拟键入密码")
             }
+            .padding(.horizontal, 5)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.vertical, 4)
+        .background(MobilePalette.sessionSurface, in: RoundedRectangle(cornerRadius: 13))
+        .disabled(!session.effectiveCanControl)
     }
 
-    private func modifierPill(_ symbol: String, state: Binding<StickyModifierState>) -> some View {
+    private func quickButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.system(.caption, design: .monospaced).weight(.semibold))
+            .padding(.horizontal, 8)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            .buttonStyle(.plain)
+    }
+
+    private func modifierPill(_ symbol: String, name: String, state: Binding<StickyModifierState>) -> some View {
         Button {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             state.wrappedValue.cycle()
@@ -712,8 +664,8 @@ struct MobileKeyboardAccessoryBar: View {
                 }
             }
             .font(.system(.caption, design: .monospaced).weight(.bold))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 5)
+            .frame(minWidth: 44, minHeight: 44)
             .background(
                 state.wrappedValue == .off
                     ? Color.white.opacity(0.14)
@@ -723,6 +675,8 @@ struct MobileKeyboardAccessoryBar: View {
             .foregroundStyle(.white)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(name))
+        .accessibilityAddTraits(state.wrappedValue.isActive ? .isSelected : [])
     }
 }
 
