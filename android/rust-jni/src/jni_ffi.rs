@@ -1,0 +1,104 @@
+//! Minimal, zero-dependency JNI 1.6 C ABI definitions matching `<jni.h>` frozen vtable slots.
+
+#![allow(non_camel_case_types)]
+
+use std::ffi::{CStr, CString, c_char, c_void};
+
+pub type jboolean = u8;
+pub type jbyte = i8;
+pub type jint = i32;
+pub type jsize = jint;
+pub type jlong = i64;
+pub type jobject = *mut c_void;
+pub type jclass = jobject;
+pub type jstring = jobject;
+pub type jbyteArray = jobject;
+pub type jfloatArray = jobject;
+pub type JNIEnv = *const JNINativeInterface;
+
+#[repr(C)]
+pub struct JNINativeInterface {
+    reserved: [*const c_void; 167],
+    pub new_string_utf: unsafe extern "system" fn(*mut JNIEnv, *const c_char) -> jstring, // 167
+    pub get_string_utf_len: unsafe extern "system" fn(*mut JNIEnv, jstring) -> jsize,     // 168
+    pub get_string_utf_chars:
+        unsafe extern "system" fn(*mut JNIEnv, jstring, *mut jboolean) -> *const c_char, // 169
+    pub release_string_utf_chars: unsafe extern "system" fn(*mut JNIEnv, jstring, *const c_char), // 170
+    pub get_array_length: unsafe extern "system" fn(*mut JNIEnv, jobject) -> jsize, // 171
+    reserved_arrays: [*const c_void; 4],                                            // 172..175
+    pub new_byte_array: unsafe extern "system" fn(*mut JNIEnv, jsize) -> jbyteArray, // 176
+    reserved_prim_new: [*const c_void; 4],                                          // 177..180
+    pub new_float_array: unsafe extern "system" fn(*mut JNIEnv, jsize) -> jfloatArray, // 181
+    reserved_elems: [*const c_void; 18],                                            // 182..199
+    pub get_byte_array_region:
+        unsafe extern "system" fn(*mut JNIEnv, jbyteArray, jsize, jsize, *mut jbyte), // 200
+    reserved_get_regions: [*const c_void; 7],                                       // 201..207
+    pub set_byte_array_region:
+        unsafe extern "system" fn(*mut JNIEnv, jbyteArray, jsize, jsize, *const jbyte), // 208
+    reserved_set_regions: [*const c_void; 4],                                       // 209..212
+    pub set_float_array_region:
+        unsafe extern "system" fn(*mut JNIEnv, jfloatArray, jsize, jsize, *const f32), // 213
+}
+
+/// Safely copies a Java `String` into a Rust `String`.
+///
+/// # Safety
+/// `env` must be a valid JNI thread pointer and `input` must be null or a valid `jstring`.
+pub unsafe fn read_jstring(env: *mut JNIEnv, input: jstring) -> Option<String> {
+    if env.is_null() || input.is_null() {
+        return None;
+    }
+    unsafe {
+        let table = &*(*env);
+        let chars = (table.get_string_utf_chars)(env, input, std::ptr::null_mut());
+        if chars.is_null() {
+            return None;
+        }
+        let owned = CStr::from_ptr(chars).to_string_lossy().into_owned();
+        (table.release_string_utf_chars)(env, input, chars);
+        Some(owned)
+    }
+}
+
+/// Allocates a Java `String` from a UTF-8 slice.
+///
+/// # Safety
+/// `env` must be a valid JNI thread pointer.
+pub unsafe fn make_jstring(env: *mut JNIEnv, text: &str) -> jstring {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    // Strip any interior NULs so `CString` always succeeds cleanly.
+    let sanitized: Vec<u8> = text.bytes().filter(|&b| b != 0).collect();
+    let Ok(c_str) = CString::new(sanitized) else {
+        return std::ptr::null_mut();
+    };
+    unsafe {
+        let table = &*(*env);
+        (table.new_string_utf)(env, c_str.as_ptr())
+    }
+}
+
+/// Allocates a Java `byte[]` from a byte slice.
+///
+/// # Safety
+/// `env` must be a valid JNI thread pointer.
+pub unsafe fn make_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> jbyteArray {
+    if env.is_null() || bytes.len() > i32::MAX as usize {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let table = &*(*env);
+        let array = (table.new_byte_array)(env, bytes.len() as jsize);
+        if !array.is_null() && !bytes.is_empty() {
+            (table.set_byte_array_region)(
+                env,
+                array,
+                0,
+                bytes.len() as jsize,
+                bytes.as_ptr() as *const jbyte,
+            );
+        }
+        array
+    }
+}

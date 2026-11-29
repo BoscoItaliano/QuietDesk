@@ -59,7 +59,7 @@ public final class PortMappingHost: @unchecked Sendable {
         readyPeer.onClose = { [weak self] reason in
             self?.queue.async { [weak self] in self?.remove(id, reason: reason) }
         }
-        queue.async { [weak self] in
+        queue.async { [weak self, entry] in
             guard let self, !self.stopped else { readyPeer.close("端口映射服务已关闭"); return }
             guard self.entries.count < 40 else { readyPeer.close("端口映射连接已满"); return }
             let wasEmpty = self.entries.isEmpty

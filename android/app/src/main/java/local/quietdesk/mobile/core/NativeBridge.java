@@ -1,0 +1,25 @@
+package local.quietdesk.mobile.core;
+
+public final class NativeBridge {
+    static {
+        System.loadLibrary("quietdesk_mobile_jni");
+    }
+
+    private NativeBridge() {}
+
+    public static native String parseInvitation(String text);
+
+    public static native String encodeQr(String text);
+
+    public static native long viewerStart(String configJson);
+
+    public static native int viewerCommand(long handle, String commandJson);
+
+    public static native String viewerPollEvents(long handle, int maxEvents);
+
+    public static native byte[] viewerPopVideoFrame(long handle);
+
+    public static native boolean viewerDecoded(long handle, int sequence);
+
+    public static native void viewerStop(long handle);
+}

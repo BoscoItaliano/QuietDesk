@@ -22,9 +22,13 @@ public final class VideoEncoder {
     /// as fast as H.264 at the same size; an Intel Mac keeps H.264, and a software HEVC encoder would be far slower.
     public static let hardwareHEVCAvailable: Bool = {
         #if arch(arm64)
+        var specification: [CFString: Any] = [:]
+        if #available(macOS 14.0, iOS 17.4, *) {
+            specification[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true
+        }
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(allocator: nil, width: 1280, height: 720, codecType: kCMVideoCodecType_HEVC,
-            encoderSpecification: [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary,
+            encoderSpecification: specification.isEmpty ? nil : specification as CFDictionary,
             imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
             compressionSessionOut: &created)
         guard status == noErr, let created else { return false }
@@ -38,12 +42,14 @@ public final class VideoEncoder {
     /// Whether Apple silicon's hardware media engine supports HEVC Main 4:4:4 true-color encoding.
     public static let hardwareHEVC444Available: Bool = {
         #if arch(arm64)
+        var specification: [CFString: Any] = [:]
+        if #available(macOS 14.0, iOS 17.4, *) {
+            specification[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = true
+            specification[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true
+        }
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(allocator: nil, width: 1280, height: 720, codecType: kCMVideoCodecType_HEVC,
-            encoderSpecification: [
-                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
-                kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true
-            ] as CFDictionary,
+            encoderSpecification: specification.isEmpty ? nil : specification as CFDictionary,
             imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
             compressionSessionOut: &created)
         guard status == noErr, let created else { return false }
@@ -76,12 +82,15 @@ public final class VideoEncoder {
         self.colorSpace = colorSpace
         self.configuredSettings = settings
         self.writeProperty = writeProperty
-        var specification: [CFString: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true]
-        if codec == .hevc { specification[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true }
+        var specification: [CFString: Any] = [:]
+        if #available(macOS 14.0, iOS 17.4, *) {
+            specification[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = true
+            if codec == .hevc { specification[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true }
+        }
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height),
             codecType: codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
-            encoderSpecification: specification as CFDictionary,
+            encoderSpecification: specification.isEmpty ? nil : specification as CFDictionary,
             imageBufferAttributes: nil, compressedDataAllocator: nil,
             outputCallback: { context, frameContext, status, info, sample in
                 guard let context else { return }
@@ -294,10 +303,13 @@ public final class VideoEncoder {
 
     public var hardwareAccelerationStatus: Bool? {
         guard let session else { return nil }
-        var value: Unmanaged<CFTypeRef>?
-        guard VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-                                    allocator: nil, valueOut: &value) == noErr else { return nil }
-        return (value?.takeRetainedValue() as? NSNumber)?.boolValue
+        if #available(macOS 14.0, iOS 17.4, *) {
+            var value: Unmanaged<CFTypeRef>?
+            guard VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                        allocator: nil, valueOut: &value) == noErr else { return nil }
+            return (value?.takeRetainedValue() as? NSNumber)?.boolValue
+        }
+        return nil
     }
 
     private static func packet(from sample: CMSampleBuffer, sequence: UInt32, codec: VideoCodec) throws -> VideoPacket {

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["core", "probe", "app"]
+members = ["core", "probe", "app", "../android/rust-jni"]
+default-members = ["core", "probe", "app"]
 
 [workspace.package]
 edition = "2024"

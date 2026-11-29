@@ -50,6 +50,9 @@ private func reject(_ message: String, _ body: () throws -> Void) throws {
                 try require(certificate == RelayNodeCertificate(data: der), "PEM and DER differ")
                 let expected = try String(contentsOf: directory.appendingPathComponent("fingerprint.txt"))
                 try require(expected.contains(certificate.fingerprint), "Fingerprint differs from OpenSSL")
+                let derBounds = RelayNodeCertificate.derValidityBounds(der)
+                try require(derBounds != nil && derBounds?.notAfter == certificate.expires,
+                            "DER X.509 validity parser did not match Security framework expiration")
                 for data in [Data(), Data(repeating: 0, count: RelayNodeCertificate.maximumBytes + 1), pem + pem,
                              Data("-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----".utf8),
                              try Data(contentsOf: directory.appendingPathComponent("privkey.pem"))] {

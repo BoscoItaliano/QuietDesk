@@ -1,0 +1,165 @@
+#!/bin/bash
+# Cross-compiles the Rust JNI core (arm64-v8a & x86_64) and packages/signs QuietDesk Android APKs
+# using the local Android SDK build-tools (aapt2, javac, d8, zipalign 16KB, apksigner) with zero Maven dependencies.
+# Usage: ./scripts/build-android.sh [all|arm64|x86_64]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+arch_mode="${1:-all}"
+if [[ "$arch_mode" != "all" && "$arch_mode" != "arm64" && "$arch_mode" != "x86_64" ]]; then
+    echo "用法: ./scripts/build-android.sh [all|arm64|x86_64]" >&2
+    exit 1
+fi
+
+source scripts/android-toolchain.sh
+
+version="${QUIETDESK_VERSION:-$(python3 scripts/version.py current | sed -n '1p')}"
+build_num="${QUIETDESK_BUILD_NUMBER:-$(python3 scripts/version.py current | sed -n '2p')}"
+work_root="${QUIETDESK_ANDROID_WORK_DIR:-$PWD/work/android-apk}"
+output="${QUIETDESK_ANDROID_DIST_DIR:-$PWD/outputs/android}"
+mkdir -p "$work_root" "$output"
+
+# Locate latest installed Android platform jar and build-tools.
+platform_jar="$(ls -1d "$ANDROID_HOME"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -n 1)"
+build_tools="$(ls -1d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
+if [[ -z "$platform_jar" || -z "$build_tools" ]]; then
+    echo "未找到 Android SDK platforms 或 build-tools（检查 ANDROID_HOME=$ANDROID_HOME）" >&2
+    exit 1
+fi
+
+aapt2="$build_tools/aapt2"
+d8="$build_tools/d8"
+zipalign="$build_tools/zipalign"
+apksigner="$build_tools/apksigner"
+
+if [[ "$arch_mode" == "all" ]]; then
+    targets=(arm64 x86_64)
+else
+    targets=("$arch_mode")
+fi
+
+# 1. Cross-compile Rust JNI shared libraries with 16 KB ELF max-page-size alignment.
+jni_stage="$work_root/jni-libs"
+rm -rf "$jni_stage"
+for arch in "${targets[@]}"; do
+    case "$arch" in
+        arm64)
+            rust_triple="aarch64-linux-android"
+            abi="arm64-v8a"
+            ;;
+        x86_64)
+            rust_triple="x86_64-linux-android"
+            abi="x86_64"
+            ;;
+    esac
+    (cd windows && cargo build --locked --release --target "$rust_triple" -p quietdesk-mobile-jni)
+    so_path="$CARGO_TARGET_DIR/$rust_triple/release/libquietdesk_mobile_jni.so"
+    "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-strip" --strip-unneeded "$so_path"
+    mkdir -p "$jni_stage/$abi"
+    cp "$so_path" "$jni_stage/$abi/libquietdesk_mobile_jni.so"
+    if [[ -f "$work_root/tailnet-libs/$abi/libquietdesk_tailnet.so" ]]; then
+        cp "$work_root/tailnet-libs/$abi/libquietdesk_tailnet.so" "$jni_stage/$abi/libquietdesk_tailnet.so"
+    fi
+done
+
+# 2. Compile Android resources, Java sources, and DEX bytecode.
+res_stage="$work_root/res-compiled"
+gen_src="$work_root/gen"
+classes_dir="$work_root/classes"
+dex_dir="$work_root/dex"
+rm -rf "$res_stage" "$gen_src" "$classes_dir" "$dex_dir"
+mkdir -p "$res_stage" "$gen_src" "$classes_dir" "$dex_dir"
+
+"$aapt2" compile --dir android/app/src/main/res -o "$res_stage/resources.zip"
+"$aapt2" link \
+    -I "$platform_jar" \
+    --manifest android/app/src/main/AndroidManifest.xml \
+    --min-sdk-version 29 \
+    --target-sdk-version 35 \
+    --version-code "$build_num" \
+    --version-name "$version" \
+    --java "$gen_src" \
+    -o "$work_root/base-resources.apk" \
+    "$res_stage/resources.zip"
+
+java_sources=()
+while IFS= read -r -d '' file; do
+    java_sources+=("$file")
+done < <(find android/app/src/main/java "$gen_src" -name "*.java" -print0)
+
+javac --release 17 -encoding UTF-8 -classpath "$platform_jar" -d "$classes_dir" "${java_sources[@]}"
+
+class_files=()
+while IFS= read -r -d '' file; do
+    class_files+=("$file")
+done < <(find "$classes_dir" -name "*.class" -print0)
+
+"$d8" --min-api 29 --lib "$platform_jar" --output "$dex_dir" "${class_files[@]}"
+
+# 3. Prepare signing material: external user keystore when configured, otherwise isolated local build keystore in work/.
+keystore_path="${QUIETDESK_ANDROID_KEYSTORE:-$work_root/local-build-debug.keystore}"
+keystore_pass="${QUIETDESK_ANDROID_KEYSTORE_PASS:-quietdesk-local-dev}"
+key_alias="${QUIETDESK_ANDROID_KEY_ALIAS:-quietdesk}"
+if [[ -z "${QUIETDESK_ANDROID_KEYSTORE:-}" && ! -f "$keystore_path" ]]; then
+    keytool -genkeypair \
+        -keystore "$keystore_path" \
+        -storepass "$keystore_pass" \
+        -keypass "$keystore_pass" \
+        -alias "$key_alias" \
+        -keyalg RSA \
+        -keysize 2048 \
+        -validity 10000 \
+        -dname "CN=QuietDesk Local Build, O=QuietDesk" >/dev/null 2>&1
+fi
+
+package_apk() {
+    local variant_name="$1"
+    shift
+    local abis=("$@")
+    local raw_apk="$work_root/unsigned-$variant_name.apk"
+    local aligned_apk="$work_root/aligned-$variant_name.apk"
+    local final_apk="$output/QuietDesk-$version-Android-$variant_name.apk"
+    local stage="$work_root/apk-stage-$variant_name"
+
+    rm -rf "$stage" "$raw_apk" "$aligned_apk" "$final_apk"
+    mkdir -p "$stage/META-INF"
+    cp "$work_root/base-resources.apk" "$raw_apk"
+    cp "$dex_dir/classes.dex" "$stage/classes.dex"
+    cat LICENSE Resources/Tailnet-Licenses.txt windows/licenses/THIRD-PARTY-OPUS.txt > "$stage/META-INF/LICENSE.txt"
+    (cd "$stage" && zip -q "$raw_apk" classes.dex META-INF/LICENSE.txt)
+
+    for abi in "${abis[@]}"; do
+        mkdir -p "$stage/lib/$abi"
+        cp "$jni_stage/$abi/"*.so "$stage/lib/$abi/"
+        # Native libraries stored uncompressed (-0) for 16 KB page-aligned direct mmap on Android 15+.
+        (cd "$stage" && zip -q -0 "$raw_apk" "lib/$abi/"*.so)
+    done
+
+    "$zipalign" -P 16 -f 4 "$raw_apk" "$aligned_apk"
+    "$apksigner" sign \
+        --ks "$keystore_path" \
+        --ks-key-alias "$key_alias" \
+        --ks-pass "pass:$keystore_pass" \
+        --v1-signing-enabled true \
+        --v2-signing-enabled true \
+        --v3-signing-enabled true \
+        --out "$final_apk" \
+        "$aligned_apk"
+    "$apksigner" verify --verbose "$final_apk" >/dev/null
+}
+
+if [[ "$arch_mode" == "all" ]]; then
+    package_apk "arm64-v8a" "arm64-v8a"
+    package_apk "universal" "arm64-v8a" "x86_64"
+elif [[ "$arch_mode" == "arm64" ]]; then
+    package_apk "arm64-v8a" "arm64-v8a"
+else
+    package_apk "x86_64" "x86_64"
+fi
+
+(
+    cd "$output"
+    shopt -s nullglob
+    apks=(QuietDesk-"$version"-Android-*.apk)
+    shasum -a 256 "${apks[@]}" | tee "SHA256SUMS-$version-Android.txt"
+)

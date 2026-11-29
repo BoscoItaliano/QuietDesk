@@ -70,7 +70,7 @@ public enum MediaSecureTransport {
 
     public static func negotiatedRole(on connection: NWConnection) -> MediaChannelRole? {
         guard let metadata = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else { return nil }
-        if #available(macOS 15.5, *) {
+        if #available(macOS 15.5, iOS 18.5, *) {
             guard let value = sec_protocol_metadata_copy_negotiated_protocol(metadata.securityProtocolMetadata) else { return nil }
             defer { free(UnsafeMutableRawPointer(mutating: value)) }
             let applicationProtocol = String(cString: value)

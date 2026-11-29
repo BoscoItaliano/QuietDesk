@@ -1,0 +1,493 @@
+import CoreMedia
+import CoreVideo
+import Darwin
+import Foundation
+import Network
+import VideoToolbox
+import QuietDeskCore
+
+private struct MobileCheckFailure: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+private func require(_ condition: @autoclosure () throws -> Bool, _ message: @autoclosure () -> String) throws {
+    guard try condition() else { throw MobileCheckFailure(message()) }
+}
+
+private final class SharedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+    init(_ value: Value) { self.value = value }
+    func get() -> Value { lock.withLock { value } }
+    func update<R>(_ body: (inout Value) throws -> R) rethrows -> R { try lock.withLock { try body(&value) } }
+}
+
+private func waitUntil(_ label: String, seconds: Double = 12, _ condition: () -> Bool) throws {
+    let deadline = Date().addingTimeInterval(seconds)
+    while !condition() {
+        guard Date() < deadline else { throw MobileCheckFailure("Timed out waiting for \(label)") }
+        usleep(5_000)
+    }
+}
+
+private func encodeSyntheticFrames(width: Int = 320, height: Int = 240, count: Int = 12) throws -> [VideoPacket] {
+    let settings = StreamSettings(longestEdge: 1280, framesPerSecond: 30, megabits: 5)
+    let encoder = try VideoEncoder(width: width, height: height, settings: settings, codec: .h264)
+    defer { encoder.stop() }
+    let out = SharedBox<[VideoPacket]>([])
+    encoder.onOutput = { result in
+        if case .success(let packet) = result { out.update { $0.append(packet) } }
+    }
+
+    for index in 0..<count {
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
+            &buffer
+        )
+        guard status == kCVReturnSuccess, let pixelBuffer = buffer else {
+            throw MobileCheckFailure("Failed to allocate synthetic CVPixelBuffer")
+        }
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
+            let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            memset(base, Int32((index * 23) & 0xFF), bytesPerRow * height)
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+        let pts = CMTime(value: Int64(index), timescale: 30)
+        try encoder.encode(pixelBuffer, time: pts, sequence: UInt32(index + 1), forceKeyFrame: index == 0)
+    }
+    try waitUntil("synthetic H.264 frames encode") { out.get().count == count }
+    return out.get()
+}
+
+/// Real `QuietDeskCore` host listener speaking TLS 1.2 PSK + ALPN + `MediaSession.host` over loopback.
+private final class SyntheticMacHost {
+    struct State {
+        var accepted: [Peer] = []
+        var peer: Peer?
+        var media: MediaSession?
+        var applied: VideoStreamState
+        var streaming = false
+        var prepared = false
+        var paused = false
+        var nextIndex = 0
+        var sequence: UInt32 = 0
+        var waiting: Set<UInt32> = []
+        var receiverLimit: Int?
+        var commits: Int = 0
+        var receivedInputs: [RemoteInput] = []
+        var failures: [String] = []
+    }
+
+    let port: UInt16
+    let key: PairingKey
+    let packets: [VideoPacket]
+    let state: SharedBox<State>
+    private let listener: NWListener
+    private var timer: DispatchSourceTimer?
+
+    init(key: PairingKey, packets: [VideoPacket], width: Int = 320, height: Int = 240) throws {
+        self.key = key
+        self.packets = packets
+        let initialSettings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
+        self.state = SharedBox(State(applied: VideoStreamState(settings: initialSettings, width: width, height: height)))
+
+        let params = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: params)
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        var handler: ((NWConnection) -> Void)?
+        listener.newConnectionHandler = { handler?($0) }
+        listener.start(queue: DispatchQueue(label: "mobile.interop.listener"))
+        guard ready.wait(timeout: .now() + 10) == .success, let boundPort = listener.port?.rawValue else {
+            throw MobileCheckFailure("SyntheticMacHost listener failed to bind")
+        }
+        self.port = boundPort
+        handler = { [weak self] conn in self?.accept(conn) }
+    }
+
+    func stop() {
+        timer?.cancel()
+        timer = nil
+        listener.cancel()
+        let (accepted, peer, media) = state.update { s -> ([Peer], Peer?, MediaSession?) in
+            let all = s.accepted; let p = s.peer; let m = s.media
+            s.accepted.removeAll(); s.peer = nil; s.media = nil
+            return (all, p, m)
+        }
+        media?.stop()
+        peer?.close("Host stopped")
+        for p in accepted { p.close("Host stopped") }
+    }
+
+    private func accept(_ connection: NWConnection) {
+        let peer = Peer(connection: connection)
+        state.update { $0.accepted.append(peer) }
+        peer.onReady = { [weak self, weak peer] in
+            guard let self, let peer else { return }
+            do {
+                let role = MediaSecureTransport.negotiatedRole(on: connection)
+                if let role, role == .video || role == .bulk {
+                    guard let media = self.state.get().media else { peer.close("No media session"); return }
+                    media.acceptAuxiliary(peer, role: role)
+                    return
+                }
+                guard role == nil || role == .control, self.state.get().peer == nil else {
+                    peer.close("Busy")
+                    return
+                }
+                let applied = self.state.get().applied
+                let media = try MediaSession.host(control: peer, key: self.key, port: self.port, settings: applied.settings)
+                media.onPrepareStream = { [state = self.state] _, done in
+                    state.update { $0.prepared = true; $0.waiting.removeAll() }
+                    done(true)
+                }
+                media.onReceiveFrameWindow = { [state = self.state] limit in state.update { $0.receiverLimit = limit } }
+                media.onProduceRecoveryFrame = { [weak self] in self?.emitFrame(recovery: true) }
+                media.onResumeFrames = { [state = self.state] in state.update { $0.prepared = false; $0.commits += 1 } }
+                media.onAcknowledged = { [state = self.state] seq in state.update { _ = $0.waiting.remove(seq) } }
+                media.onInteractiveInput = { [state = self.state] input in state.update { $0.receivedInputs.append(input) } }
+                media.start()
+                self.state.update { $0.peer = peer; $0.media = media }
+                self.startTimer()
+
+                let hello = Hello(
+                    name: "移动端互通检查主机",
+                    width: applied.width,
+                    height: applied.height,
+                    settings: applied.settings,
+                    canControl: true,
+                    liveSettings: true,
+                    controlStatusUpdates: true,
+                    extendedVideoSettings: true,
+                    deviceID: UUID(),
+                    deviceIdentityExchange: true,
+                    highRefreshVideoSettings: true,
+                    sessionPause: true,
+                    mediaTransportV1: true,
+                    sessionTerminationV1: true,
+                    initialStreamNegotiationV1: true,
+                    relativeMouseV1: true,
+                    trackpadGesturesV1: true,
+                    typeTextV1: true
+                )
+                peer.send(try Wire.json(.hello, hello))
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
+                    self?.state.update { $0.streaming = true }
+                }
+            } catch {
+                self.state.update { $0.failures.append("accept: \(error)") }
+                peer.close("\(error)")
+            }
+        }
+        peer.onMessage = { [weak self, weak peer] message in
+            guard let self, let peer else { return }
+            do {
+                if self.state.get().media?.receive(message) == true { return }
+                switch message.kind {
+                case .streamSettingsRequest:
+                    let req = try Wire.readJSON(StreamSettingsRequest.self, message.payload)
+                    try req.validate()
+                    let applied = VideoStreamState(settings: req.settings, width: 320, height: 240)
+                    let restart = self.state.update { s -> Bool in
+                        let r = s.streaming && s.applied != applied
+                        s.applied = applied
+                        if r { s.nextIndex = 0; s.waiting.removeAll(); if s.commits > 0 { s.prepared = true } }
+                        s.streaming = true
+                        return r
+                    }
+                    self.state.get().media?.updateSettings(applied.settings, restartsStream: restart)
+                    peer.send(try Wire.json(.streamSettingsResult, StreamSettingsResult(id: req.id, state: applied, error: nil, restartsStream: restart)))
+                case .controlStatus:
+                    peer.send(try Wire.json(.controlStatus, ControlStatus(canControl: true)))
+                case .sessionTermination:
+                    break
+                case .deviceIdentity:
+                    _ = try Wire.readJSON(DeviceIdentity.self, message.payload)
+                case .sessionPauseRequest:
+                    let req = try Wire.readJSON(SessionPauseRequest.self, message.payload)
+                    self.state.update { $0.paused = req.paused }
+                    self.state.get().media?.setPaused(req.paused)
+                    peer.send(try Wire.json(.sessionPauseResult, SessionPauseResult(id: req.id, paused: req.paused, error: nil)))
+                case .input:
+                    let input = try Wire.readJSON(RemoteInput.self, message.payload)
+                    try input.validate()
+                    self.state.update { $0.receivedInputs.append(input) }
+                case .acknowledgement:
+                    var reader = ByteReader(message.payload)
+                    let seq: UInt32 = try reader.take()
+                    self.state.update { _ = $0.waiting.remove(seq) }
+                default:
+                    break
+                }
+            } catch {
+                self.state.update { $0.failures.append("\(message.kind): \(error)") }
+                peer.close("\(error)")
+            }
+        }
+        peer.start()
+    }
+
+    private func startTimer() {
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "mobile.interop.pump"))
+        t.schedule(deadline: .now(), repeating: .milliseconds(10))
+        t.setEventHandler { [weak self] in self?.emitFrame(recovery: false) }
+        timer = t
+        t.resume()
+    }
+
+    private func emitFrame(recovery: Bool) {
+        state.update { s in
+            let limit = s.receiverLimit ?? 6
+            guard s.streaming, !s.paused, s.prepared == recovery, let media = s.media,
+                  s.waiting.count < limit else {
+                return
+            }
+            if recovery { s.nextIndex = 0 }
+            let src = packets[s.nextIndex]
+            s.nextIndex = (s.nextIndex + 1) % packets.count
+            s.sequence &+= 1
+            s.waiting.insert(s.sequence)
+            media.sendVideo(VideoPacket(sequence: s.sequence, codec: .h264, vps: Data(), sps: src.sps, pps: src.pps, avcc: src.avcc))
+        }
+    }
+}
+
+/// Dynamic loader for `libquietdesk_mobile_jni.dylib` built from `android/rust-jni`.
+private final class AndroidNativeDylib {
+    struct FrameMeta {
+        var sequence: UInt32 = 0
+        var codec: UInt32 = 0
+        var isKeyframe: UInt32 = 0
+        var isMediaFrame: UInt32 = 0
+    }
+
+    private let handle: UnsafeMutableRawPointer
+    private let fnParseInvitation: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnEncodeQr: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnViewerStart: @convention(c) (UnsafePointer<UInt8>, Int) -> UInt64
+    private let fnViewerCommand: @convention(c) (UInt64, UnsafePointer<UInt8>, Int) -> Int32
+    private let fnViewerPollEvents: @convention(c) (UInt64, UInt32) -> UnsafeMutablePointer<CChar>?
+    private let fnViewerPopFrame: @convention(c) (UInt64, UnsafeMutableRawPointer, UnsafeMutablePointer<UInt8>, Int) -> Int
+    private let fnViewerDecoded: @convention(c) (UInt64, UInt32) -> Bool
+    private let fnViewerStop: @convention(c) (UInt64) -> Void
+    private let fnStringFree: @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
+
+    init(path: String) throws {
+        guard let lib = dlopen(path, RTLD_NOW | RTLD_LOCAL) else {
+            let err = dlerror().map { String(cString: $0) } ?? "unknown dlopen error"
+            throw MobileCheckFailure("Could not load \(path): \(err)")
+        }
+        self.handle = lib
+        func sym<T>(_ name: String) throws -> T {
+            guard let ptr = dlsym(lib, name) else { throw MobileCheckFailure("Missing symbol \(name)") }
+            return unsafeBitCast(ptr, to: T.self)
+        }
+        fnParseInvitation = try sym("qd_mobile_parse_invitation")
+        fnEncodeQr = try sym("qd_mobile_encode_qr")
+        fnViewerStart = try sym("qd_mobile_viewer_start")
+        fnViewerCommand = try sym("qd_mobile_viewer_command")
+        fnViewerPollEvents = try sym("qd_mobile_viewer_poll_events")
+        fnViewerPopFrame = try sym("qd_mobile_viewer_pop_video_frame")
+        fnViewerDecoded = try sym("qd_mobile_viewer_decoded")
+        fnViewerStop = try sym("qd_mobile_viewer_stop")
+        fnStringFree = try sym("qd_mobile_string_free")
+    }
+
+    deinit { dlclose(handle) }
+
+    private func takeString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
+        guard let ptr else { return "" }
+        defer { fnStringFree(ptr) }
+        return String(cString: ptr)
+    }
+
+    func parseInvitation(_ text: String) throws -> [String: Any] {
+        let jsonStr = text.utf8.withContiguousStorageIfAvailable { buf in
+            takeString(fnParseInvitation(buf.baseAddress!, buf.count))
+        } ?? Data(text.utf8).withUnsafeBytes { raw in
+            takeString(fnParseInvitation(raw.bindMemory(to: UInt8.self).baseAddress!, raw.count))
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any] else {
+            throw MobileCheckFailure("Invalid JSON from qd_mobile_parse_invitation")
+        }
+        return obj
+    }
+
+    func startViewer(config: [String: Any]) throws -> UInt64 {
+        let data = try JSONSerialization.data(withJSONObject: config)
+        return data.withUnsafeBytes { raw in
+            fnViewerStart(raw.bindMemory(to: UInt8.self).baseAddress!, raw.count)
+        }
+    }
+
+    func sendCommand(_ session: UInt64, _ cmd: [String: Any]) throws -> Int32 {
+        let data = try JSONSerialization.data(withJSONObject: cmd)
+        return data.withUnsafeBytes { raw in
+            fnViewerCommand(session, raw.bindMemory(to: UInt8.self).baseAddress!, raw.count)
+        }
+    }
+
+    func pollEvents(_ session: UInt64) throws -> [[String: Any]] {
+        let raw = takeString(fnViewerPollEvents(session, 64))
+        return (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [[String: Any]]) ?? []
+    }
+
+    func popFrame(_ session: UInt64) -> (FrameMeta, Data)? {
+        var metaWords = [UInt32](repeating: 0, count: 4)
+        var buffer = [UInt8](repeating: 0, count: 512 * 1024)
+        let length = metaWords.withUnsafeMutableBytes { metaRaw in
+            buffer.withUnsafeMutableBufferPointer { ptr in
+                fnViewerPopFrame(session, metaRaw.baseAddress!, ptr.baseAddress!, ptr.count)
+            }
+        }
+        guard length > 0 else { return nil }
+        let meta = FrameMeta(
+            sequence: metaWords[0],
+            codec: metaWords[1],
+            isKeyframe: metaWords[2],
+            isMediaFrame: metaWords[3]
+        )
+        return (meta, Data(buffer.prefix(length)))
+    }
+
+    func markDecoded(_ session: UInt64, sequence: UInt32) -> Bool {
+        fnViewerDecoded(session, sequence)
+    }
+
+    func stopViewer(_ session: UInt64) {
+        fnViewerStop(session)
+    }
+}
+
+@main
+private struct MobileInteropChecks {
+    static func main() throws {
+        guard CommandLine.arguments.count >= 2 else {
+            throw MobileCheckFailure("Usage: MobileInteropChecks <path-to-libquietdesk_mobile_jni.dylib>")
+        }
+        let dylibPath = CommandLine.arguments[1]
+        let packets = try encodeSyntheticFrames()
+        let key = try PairingKey.generate()
+        var passed = 0
+        var failed = 0
+
+        func checkCase(_ name: String, _ body: () throws -> Void) {
+            do {
+                try body()
+                passed += 1
+                print("PASS \(name)")
+            } catch {
+                failed += 1
+                print("FAIL \(name): \(error)")
+            }
+        }
+
+        checkCase("iOS MobileCoreProbeSession authenticates TLS-PSK, commits DTLS media and hardware-decodes frames") {
+            let host = try SyntheticMacHost(key: key, packets: packets)
+            defer { host.stop() }
+
+            let done = DispatchSemaphore(value: 0)
+            let outcomeBox = SharedBox<Result<MobileCoreProbeSession.Outcome, Error>?>(nil)
+            let session = MobileCoreProbeSession()
+            session.connectAndVerify(host: "127.0.0.1", port: host.port, key: key, minimumDecodedFrames: 4) { result in
+                outcomeBox.update { $0 = result }
+                done.signal()
+            }
+            guard done.wait(timeout: .now() + 12) == .success, let result = outcomeBox.get() else {
+                session.stop()
+                throw MobileCheckFailure("iOS session timed out")
+            }
+            let outcome = try result.get()
+            try require(outcome.hostName == "移动端互通检查主机", "Unexpected host name: \(outcome.hostName)")
+            try require(outcome.committedStream != nil && outcome.decodedFrames >= 4, "iOS session did not commit and decode 4 frames")
+            try require(host.state.get().failures.isEmpty, "Host recorded protocol failures: \(host.state.get().failures)")
+        }
+
+        checkCase("iOS MobileCoreProbeSession rejects a mismatched pairing code before session establishment") {
+            let host = try SyntheticMacHost(key: key, packets: packets)
+            defer { host.stop() }
+            let wrongKey = try PairingKey.generate()
+            let done = DispatchSemaphore(value: 0)
+            let outcomeBox = SharedBox<Result<MobileCoreProbeSession.Outcome, Error>?>(nil)
+            let session = MobileCoreProbeSession()
+            session.connectAndVerify(host: "127.0.0.1", port: host.port, key: wrongKey, handshakeTimeout: 3) { result in
+                outcomeBox.update { $0 = result }
+                done.signal()
+            }
+            guard done.wait(timeout: .now() + 10) == .success, let result = outcomeBox.get() else {
+                session.stop()
+                throw MobileCheckFailure("Wrong-key iOS attempt timed out")
+            }
+            if case .success = result {
+                throw MobileCheckFailure("Wrong pairing key unexpectedly succeeded")
+            }
+        }
+
+        checkCase("Android JNI core parses invitations, commits DTLS media, delivers Annex-B frames and pauses/resumes cleanly") {
+            let android = try AndroidNativeDylib(path: dylibPath)
+            let sampleInvite = try ConnectionInvitation(address: "tailscale:100.64.9.8", port: 5908, key: key)
+            let parsed = try android.parseInvitation("  " + sampleInvite.text + "\n")
+            try require(parsed["ok"] as? Bool == true && parsed["address"] as? String == "tailscale:100.64.9.8",
+                        "Android JNI invitation parser failed")
+
+            let host = try SyntheticMacHost(key: key, packets: packets)
+            defer { host.stop() }
+
+            let handle = try android.startViewer(config: [
+                "host": "127.0.0.1",
+                "port": Int(host.port),
+                "code": key.code,
+                "longestEdge": 1280,
+                "framesPerSecond": 30,
+                "megabits": 8,
+                "autoReconnect": false,
+                "allowUdp": true,
+                "deviceId": UUID().uuidString,
+                "deviceName": "检查用 Android 手机"
+            ])
+            try require(handle > 0, "Android JNI viewerStart returned 0")
+            defer { android.stopViewer(handle) }
+
+            var sawConnected = false
+            var sawMediaCommitted = false
+            var decodedFrames = 0
+            try waitUntil("Android JNI viewer commits media and receives 8 frames") {
+                for ev in (try? android.pollEvents(handle)) ?? [] {
+                    switch ev["event"] as? String {
+                    case "connected":
+                        if ev["name"] as? String == "移动端互通检查主机" { sawConnected = true }
+                    case "mediaCommitted":
+                        sawMediaCommitted = true
+                    default:
+                        break
+                    }
+                }
+                while let (meta, annexB) = android.popFrame(handle) {
+                    guard annexB.starts(with: [0, 0, 0, 1]) else { return false }
+                    _ = android.markDecoded(handle, sequence: meta.sequence)
+                    decodedFrames += 1
+                }
+                return sawConnected && sawMediaCommitted && decodedFrames >= 8
+            }
+
+            // Pause and resume round-trip.
+            try require(try android.sendCommand(handle, ["op": "pause", "paused": true]) == 0, "Pause command failed")
+            try waitUntil("host enters paused state") { host.state.get().paused }
+            try require(try android.sendCommand(handle, ["op": "pause", "paused": false]) == 0, "Resume command failed")
+            try waitUntil("host resumes from pause") { !host.state.get().paused }
+            try require(host.state.get().failures.isEmpty, "Host recorded failures against Android JNI viewer: \(host.state.get().failures)")
+        }
+
+        print("Mobile interop checks: \(passed) passed, \(failed) failed")
+        if failed != 0 { exit(1) }
+    }
+}

@@ -454,6 +454,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "quietdesk-mobile-jni"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "openssl",
+ "quietdesk-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "quietdesk-probe"
 version = "0.1.0"
 dependencies = [

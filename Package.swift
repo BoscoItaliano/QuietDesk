@@ -3,8 +3,9 @@ import PackageDescription
 
 let package = Package(
     name: "QuietDesk",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
+        .library(name: "QuietDeskCore", targets: ["QuietDeskCore"]),
         .executable(name: "QuietDesk", targets: ["QuietDesk"]),
         .executable(name: "QuietDeskChecks", targets: ["QuietDeskChecks"]),
         .executable(name: "QuietDeskUpdateTool", targets: ["QuietDeskUpdateTool"])
