@@ -155,8 +155,9 @@ public final class MobileUi {
     public LinearLayout brandHeader() {
         LinearLayout header = horizontal();
         header.setMinimumHeight(dp(56));
-        ImageView mark = iconView(Icon.MONITOR, 19, Color.WHITE);
-        mark.setBackground(background(BLUE, 9, Color.TRANSPARENT));
+        ImageView mark = new ImageView(activity);
+        mark.setImageResource(R.drawable.quietdesk_brand);
+        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         LinearLayout.LayoutParams markParams = new LinearLayout.LayoutParams(dp(30), dp(30));
         markParams.setMarginEnd(dp(10));
         header.addView(mark, markParams);

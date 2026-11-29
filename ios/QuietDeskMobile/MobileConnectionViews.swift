@@ -111,11 +111,10 @@ struct MobileRootView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image(systemName: "desktopcomputer")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.white)
+            Image("QuietDeskBrand")
+                .resizable()
+                .scaledToFit()
                 .frame(width: 30, height: 30)
-                .background(MobilePalette.action, in: RoundedRectangle(cornerRadius: 9))
                 .accessibilityHidden(true)
             Text("QuietDesk")
                 .font(.title3.weight(.bold))

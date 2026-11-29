@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
 import local.quietdesk.mobile.storage.RelayNodeStore;
@@ -630,7 +631,7 @@ public final class HostCaptureService extends Service {
         PendingIntent stopPi = PendingIntent.getService(this, 2, stopIntent, piFlags);
 
         return new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setSmallIcon(R.drawable.quietdesk_notification)
                 .setContentTitle("QuietDesk 正在共享此安卓屏幕")
                 .setContentText(subtitle)
                 .setOngoing(true)
