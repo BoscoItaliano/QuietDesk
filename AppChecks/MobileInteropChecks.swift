@@ -1,5 +1,6 @@
 import CoreMedia
 import CoreVideo
+import CryptoKit
 import Darwin
 import Foundation
 import Network
@@ -546,6 +547,8 @@ private final class AndroidNativeDylib {
     private let fnRelayInspect: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnTailnetCmd: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnPortMappingCmd: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnVerifyAndroidUpdate: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnVerifyApkFile: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnViewerStop: @convention(c) (UInt64) -> Void
     private let fnStringFree: @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
 
@@ -576,6 +579,8 @@ private final class AndroidNativeDylib {
         fnRelayInspect = try sym("qd_mobile_relay_inspect")
         fnTailnetCmd = try sym("qd_mobile_tailnet_command")
         fnPortMappingCmd = try sym("qd_mobile_port_mapping_command")
+        fnVerifyAndroidUpdate = try sym("qd_mobile_verify_android_update")
+        fnVerifyApkFile = try sym("qd_mobile_verify_apk_file")
         fnViewerStop = try sym("qd_mobile_viewer_stop")
         fnStringFree = try sym("qd_mobile_string_free")
     }
@@ -720,6 +725,95 @@ private final class AndroidNativeDylib {
             throw MobileCheckFailure("Invalid JSON from qd_mobile_port_mapping_command: \(jsonStr)")
         }
         return obj
+    }
+
+    func verifyAndroidUpdate(_ req: [String: Any]) throws -> [String: Any] {
+        let data = try JSONSerialization.data(withJSONObject: req)
+        let jsonStr = data.withUnsafeBytes { raw in
+            takeString(fnVerifyAndroidUpdate(raw.bindMemory(to: UInt8.self).baseAddress!, raw.count))
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any] else {
+            throw MobileCheckFailure("Invalid JSON from qd_mobile_verify_android_update: \(jsonStr)")
+        }
+        return obj
+    }
+
+    func verifyApkFile(_ req: [String: Any]) throws -> [String: Any] {
+        let data = try JSONSerialization.data(withJSONObject: req)
+        let jsonStr = data.withUnsafeBytes { raw in
+            takeString(fnVerifyApkFile(raw.bindMemory(to: UInt8.self).baseAddress!, raw.count))
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any] else {
+            throw MobileCheckFailure("Invalid JSON from qd_mobile_verify_apk_file: \(jsonStr)")
+        }
+        return obj
+    }
+}
+
+/// Minimal single-shot/loopback HTTP server for testing `MobileUpdateManager` feed downloads.
+private final class LocalHTTPFixtureServer: @unchecked Sendable {
+    let port: UInt16
+    let responseBody = SharedBox(Data())
+    private let listenFD: Int32
+    private let stopped = SharedBox(false)
+
+    init() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw MobileCheckFailure("HTTP fixture socket() failed") }
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0, listen(fd, 8) == 0 else {
+            close(fd)
+            throw MobileCheckFailure("HTTP fixture bind/listen failed")
+        }
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: bound.sin_port)
+
+        DispatchQueue.global().async { [stopped = self.stopped, bodyBox = self.responseBody] in
+            while !stopped.get() {
+                let client = accept(fd, nil, nil)
+                guard client >= 0 else { break }
+                var reqBuf = [UInt8](repeating: 0, count: 4096)
+                _ = recv(client, &reqBuf, reqBuf.count, 0)
+                let body = bodyBox.get()
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                var packet = Data(header.utf8)
+                packet.append(body)
+                packet.withUnsafeBytes { raw in
+                    var off = 0
+                    while off < packet.count {
+                        let w = send(client, raw.baseAddress!.advanced(by: off), packet.count - off, 0)
+                        if w <= 0 { break }
+                        off += w
+                    }
+                }
+                _ = shutdown(client, SHUT_WR)
+                close(client)
+            }
+        }
+    }
+
+    func stop() {
+        stopped.update { $0 = true }
+        _ = shutdown(listenFD, SHUT_RDWR)
+        close(listenFD)
     }
 }
 
@@ -2010,6 +2104,192 @@ private struct MobileInteropChecks {
             let relayedEchoed = try tcpEchoRoundTrip(port: relayedBoundPort, payload: Data("QuietDesk Relayed Port Mapping OK!".utf8))
             try require(String(data: relayedEchoed, encoding: .utf8) == "QuietDesk Relayed Port Mapping OK!",
                         "Android relayed PortMappingViewer echoed unexpected data")
+        }
+
+        checkCase("iOS MobileUpdateManager M-WP7 verifies domain-separated Ed25519 QuietDesk-ios-update.json, rejects tampered signatures, and skips non-manual checks during active sessions") {
+            let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("quietdesk-ios-mwp7-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            let httpServer = try LocalHTTPFixtureServer()
+            defer { httpServer.stop() }
+
+            let signingKey = Curve25519.Signing.PrivateKey()
+            let pubKey = UpdatePublicKey(id: "mwp7-ios", key: signingKey.publicKey.rawRepresentation.base64EncodedString())
+            let testBundleID = "local.quietdesk.mobile.checks"
+            let feedURL = URL(string: "http://127.0.0.1:\(httpServer.port)/QuietDesk-ios-update.json")!
+
+            let manifest = IOSUpdateManifest(
+                bundleIdentifier: testBundleID,
+                version: "0.8.0",
+                build: 30,
+                minimumSystemVersion: "17.0",
+                publishedAt: "2026-11-29T06:00:00Z",
+                revision: String(repeating: "1", count: 40),
+                releaseNotesURL: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/tag/v0.8.0")!,
+                notes: "iOS 0.8.0 无签名 IPA 发布",
+                ipa: UpdateArchive(
+                    url: URL(string: "http://127.0.0.1:\(httpServer.port)/QuietDesk-0.8.0-iOS-unsigned.ipa")!,
+                    size: 14_200_000,
+                    sha256: String(repeating: "a", count: 64)
+                )
+            )
+            let payload = try JSONEncoder().encode(manifest)
+            let validSig = try signingKey.signature(for: IOSUpdateManifestVerifier.signingPrefix + payload)
+            let validEnvelope = try JSONEncoder().encode(SignedUpdateEnvelope(
+                keyID: "mwp7-ios",
+                payload: payload.base64EncodedString(),
+                signature: validSig.base64EncodedString()
+            ))
+            httpServer.responseBody.update { $0 = validEnvelope }
+
+            let updater = MainActor.assumeIsolated {
+                MobileUpdateManager(
+                    directory: tmpDir,
+                    bundleIdentifier: testBundleID,
+                    currentVersion: "0.7.3",
+                    currentBuild: 25,
+                    systemVersion: "17.5",
+                    feedURL: feedURL,
+                    publicKeys: [pubKey],
+                    allowLoopbackForTesting: true
+                )
+            }
+
+            // Automatic check must NOT run while an active remote session is running
+            let autoDone = SharedBox(false)
+            Task {
+                await updater.checkForUpdates(manual: false, isSessionActive: true)
+                autoDone.update { $0 = true }
+            }
+            try waitUntil("iOS auto update check while session active", seconds: 5) { autoDone.get() }
+            try require(MainActor.assumeIsolated { updater.status == .idle }, "Auto update check ran while remote session was active")
+
+            // Manual check verifies Ed25519 signature and surfaces .available(manifest)
+            let checkDone = SharedBox(false)
+            Task {
+                await updater.checkForUpdates(manual: true)
+                checkDone.update { $0 = true }
+            }
+            try waitUntil("iOS manual update check", seconds: 8) { checkDone.get() }
+            try require(MainActor.assumeIsolated { updater.status == .available(manifest) },
+                        "iOS MobileUpdateManager did not report available manifest: \(MainActor.assumeIsolated { updater.status })")
+
+            // Cross-OS replay (Android prefix) or tampered payload must fail verification
+            let crossSig = try signingKey.signature(for: AndroidUpdateManifestVerifier.signingPrefix + payload)
+            let crossEnvelope = try JSONEncoder().encode(SignedUpdateEnvelope(
+                keyID: "mwp7-ios",
+                payload: payload.base64EncodedString(),
+                signature: crossSig.base64EncodedString()
+            ))
+            httpServer.responseBody.update { $0 = crossEnvelope }
+            let badDone = SharedBox(false)
+            Task {
+                await updater.checkForUpdates(manual: true)
+                badDone.update { $0 = true }
+            }
+            try waitUntil("iOS cross-OS domain-separation update check", seconds: 8) { badDone.get() }
+            let failedCross = MainActor.assumeIsolated {
+                if case .failed = updater.status { return true }
+                return false
+            }
+            try require(failedCross, "iOS MobileUpdateManager accepted an Android-domain-prefixed signature!")
+        }
+
+        checkCase("Android JNI M-WP7 verifies Ed25519 QuietDesk-android-update.json, enforces ABI selection & cross-OS domain separation, and validates APK SHA-256 + PK header") {
+            let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("quietdesk-android-mwp7-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            let android = try AndroidNativeDylib(path: dylibPath)
+            let signingKey = Curve25519.Signing.PrivateKey()
+            let pubKeyBase64 = signingKey.publicKey.rawRepresentation.base64EncodedString()
+
+            var fakeApkBytes = Data([0x50, 0x4B, 0x03, 0x04])
+            fakeApkBytes.append(Data("QuietDesk-Android-0.8.0-signed-payload".utf8))
+            let apkSha256 = SHA256.hash(data: fakeApkBytes).map { String(format: "%02x", $0) }.joined()
+            let stagedApk = tmpDir.appendingPathComponent("QuietDesk-verified.apk")
+            try fakeApkBytes.write(to: stagedApk)
+
+            let testPkg = "local.quietdesk.mobile.checks"
+            let manifest = AndroidUpdateManifest(
+                packageName: testPkg,
+                version: "0.8.0",
+                build: 30,
+                minimumSdkInt: 29,
+                publishedAt: "2026-11-29T06:00:00Z",
+                revision: String(repeating: "2", count: 40),
+                releaseNotesURL: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/tag/v0.8.0")!,
+                notes: "Android 0.8.0 签名 APK",
+                packages: [
+                    "arm64-v8a": UpdateArchive(
+                        url: URL(string: "http://127.0.0.1:9999/QuietDesk-0.8.0-Android-arm64-v8a.apk")!,
+                        size: Int64(fakeApkBytes.count),
+                        sha256: apkSha256
+                    ),
+                    "universal": UpdateArchive(
+                        url: URL(string: "http://127.0.0.1:9999/QuietDesk-0.8.0-Android-universal.apk")!,
+                        size: Int64(fakeApkBytes.count),
+                        sha256: apkSha256
+                    )
+                ]
+            )
+            let payload = try JSONEncoder().encode(manifest)
+            let validSig = try signingKey.signature(for: AndroidUpdateManifestVerifier.signingPrefix + payload)
+            let envelopeData = try JSONEncoder().encode(SignedUpdateEnvelope(
+                keyID: "mwp7-android",
+                payload: payload.base64EncodedString(),
+                signature: validSig.base64EncodedString()
+            ))
+            let envelopeStr = String(decoding: envelopeData, as: UTF8.self)
+
+            let verified = try android.verifyAndroidUpdate([
+                "envelopeJson": envelopeStr,
+                "currentVersion": "0.7.3",
+                "currentBuild": 25,
+                "sdkInt": 35,
+                "abi": "arm64-v8a",
+                "packageName": testPkg,
+                "allowLoopbackForTesting": true,
+                "testPublicKeys": [["id": "mwp7-android", "key": pubKeyBase64]]
+            ])
+            try require(verified["ok"] as? Bool == true && verified["availability"] as? String == "available",
+                        "Android JNI verifyAndroidUpdate failed: \(verified)")
+            try require(verified["matchedAbi"] as? String == "arm64-v8a" && verified["sha256"] as? String == apkSha256,
+                        "Android JNI verifyAndroidUpdate returned unexpected package metadata: \(verified)")
+
+            // Production packageName must NEVER accept testPublicKeys or loopback HTTP URLs!
+            let prodRejected = try android.verifyAndroidUpdate([
+                "envelopeJson": envelopeStr,
+                "currentVersion": "0.7.3",
+                "currentBuild": 25,
+                "sdkInt": 35,
+                "abi": "arm64-v8a",
+                "packageName": "local.quietdesk.mobile",
+                "allowLoopbackForTesting": true,
+                "testPublicKeys": [["id": "mwp7-android", "key": pubKeyBase64]]
+            ])
+            try require(prodRejected["ok"] as? Bool == false,
+                        "Production Android packageName accepted injected test keys!")
+
+            // Verify staged APK SHA-256 + PK\x03\x04 check, and reject 1-byte tampering
+            let apkOk = try android.verifyApkFile([
+                "filePath": stagedApk.path,
+                "expectedSize": fakeApkBytes.count,
+                "expectedSha256": apkSha256
+            ])
+            try require(apkOk["ok"] as? Bool == true, "Valid staged APK failed SHA-256 check: \(apkOk)")
+
+            var tamperedBytes = fakeApkBytes
+            tamperedBytes[tamperedBytes.count - 1] ^= 0xFF
+            try tamperedBytes.write(to: stagedApk)
+            let apkTampered = try android.verifyApkFile([
+                "filePath": stagedApk.path,
+                "expectedSize": fakeApkBytes.count,
+                "expectedSha256": apkSha256
+            ])
+            try require(apkTampered["ok"] as? Bool == false, "Tampered APK passed SHA-256 check!")
         }
 
         print("Mobile interop checks: \(passed) passed, \(failed) failed")

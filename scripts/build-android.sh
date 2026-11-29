@@ -166,3 +166,31 @@ fi
     apks=(QuietDesk-"$version"-Android-*.apk)
     shasum -a 256 "${apks[@]}" | tee "SHA256SUMS-$version-Android.txt"
 )
+
+if [[ "$arch_mode" == "all" && -n "${QUIETDESK_UPDATE_SIGNING_KEY:-}" ]]; then
+    repo="${QUIETDESK_REPOSITORY:-nXiaoK/QuietDesk}"
+    rev="$(git rev-parse HEAD 2>/dev/null || true)"
+    tool_scratch="$work_root/update-tool"
+    mkdir -p "$tool_scratch/ModuleCache"
+    CLANG_MODULE_CACHE_PATH="$tool_scratch/ModuleCache" \
+    SWIFTPM_MODULECACHE_OVERRIDE="$tool_scratch/ModuleCache" \
+        swift run --scratch-path "$tool_scratch" --disable-sandbox QuietDeskUpdateTool sign-android \
+        --version "$version" \
+        --build "$build_num" \
+        --revision "$rev" \
+        --tag "v$version" \
+        --repository "$repo" \
+        --arm64-apk "$output/QuietDesk-$version-Android-arm64-v8a.apk" \
+        --universal-apk "$output/QuietDesk-$version-Android-universal.apk" \
+        --out "$output/QuietDesk-android-update.json"
+    CLANG_MODULE_CACHE_PATH="$tool_scratch/ModuleCache" \
+    SWIFTPM_MODULECACHE_OVERRIDE="$tool_scratch/ModuleCache" \
+        swift run --scratch-path "$tool_scratch" --disable-sandbox QuietDeskUpdateTool verify-android \
+        --version "$version" \
+        --build "$build_num" \
+        --revision "$rev" \
+        --repository "$repo" \
+        --arm64-apk "$output/QuietDesk-$version-Android-arm64-v8a.apk" \
+        --universal-apk "$output/QuietDesk-$version-Android-universal.apk" \
+        --manifest "$output/QuietDesk-android-update.json"
+fi

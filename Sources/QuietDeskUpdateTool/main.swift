@@ -50,7 +50,7 @@ private struct AppMetadata {
 private func arguments() throws -> (String, [String: String]) {
     let items = Array(CommandLine.arguments.dropFirst())
     guard let command = items.first else {
-        throw ToolError.invalid("用法: QuietDeskUpdateTool generate-key|sign|verify|sign-windows|verify-windows|check-key [选项]")
+        throw ToolError.invalid("用法: QuietDeskUpdateTool generate-key|sign|verify|sign-windows|verify-windows|sign-ios|verify-ios|sign-android|verify-android|check-key [选项]")
     }
     let allowed: Set<String>
     switch command {
@@ -68,6 +68,26 @@ private func arguments() throws -> (String, [String: String]) {
             "--config", "--app-id", "--version", "--build", "--revision", "--repository",
             "--x64-zip", "--x64-installer", "--arm64-zip", "--arm64-installer", "--require-installers",
             "--manifest"
+        ]
+    case "sign-ios":
+        allowed = [
+            "--config", "--bundle-id", "--version", "--build", "--min-ios", "--revision", "--tag",
+            "--repository", "--ipa", "--notes-file", "--out"
+        ]
+    case "verify-ios":
+        allowed = [
+            "--config", "--bundle-id", "--version", "--build", "--revision", "--repository",
+            "--ipa", "--manifest"
+        ]
+    case "sign-android":
+        allowed = [
+            "--config", "--package", "--version", "--build", "--min-sdk", "--revision", "--tag",
+            "--repository", "--arm64-apk", "--universal-apk", "--notes-file", "--out"
+        ]
+    case "verify-android":
+        allowed = [
+            "--config", "--package", "--version", "--build", "--revision", "--repository",
+            "--arm64-apk", "--universal-apk", "--manifest"
         ]
     case "check-key": allowed = ["--config"]
     default: throw ToolError.invalid("未知子命令")
@@ -386,6 +406,166 @@ private func verifyWindows(_ options: [String: String]) throws {
     print("Windows 更新签名、版本元数据与全部安装包校验通过")
 }
 
+private func signIOS(_ options: [String: String]) throws {
+    let configURL = URL(fileURLWithPath: options["--config"] ?? "Resources/update-feed.json")
+    let config = try JSONDecoder().decode(FeedConfig.self, from: Data(contentsOf: configURL))
+    let bundleID = options["--bundle-id"] ?? IOSUpdateManifest.productionBundleIdentifier
+    let version = try required("--version", in: options)
+    _ = try UpdateVersion(version)
+    let buildString = try required("--build", in: options)
+    guard let build = Int(buildString), build > 0, String(build) == buildString else {
+        throw ToolError.invalid("构建号无效")
+    }
+    let minIOS = options["--min-ios"] ?? "17.0"
+    let revision = options["--revision"] ?? ""
+    let tag = try required("--tag", in: options)
+    let repository = try required("--repository", in: options)
+    guard repository.range(of: #"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"#, options: .regularExpression) != nil,
+          tag == "v" + version else {
+        throw ToolError.invalid("仓库或版本标签不一致")
+    }
+    let ipaArchive = try buildWindowsArchive(
+        path: required("--ipa", in: options),
+        expectedName: "QuietDesk-\(version)-iOS-unsigned.ipa",
+        repository: repository,
+        tag: tag
+    )
+    let key = try signingKey()
+    let trusted = try matchedKey(key, in: config.publicKeys)
+    let notes = try options["--notes-file"].map { path in
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        return String(String.UnicodeScalarView(text.unicodeScalars.prefix(4_000)))
+    }
+    let manifest = IOSUpdateManifest(
+        bundleIdentifier: bundleID,
+        version: version,
+        build: build,
+        minimumSystemVersion: minIOS,
+        publishedAt: ISO8601DateFormatter().string(from: Date()),
+        revision: revision,
+        releaseNotesURL: URL(string: "https://github.com/\(repository)/releases/tag/\(tag)")!,
+        notes: notes,
+        ipa: ipaArchive
+    )
+    try manifest.validate(bundleIdentifier: bundleID, repository: repository)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let payload = try encoder.encode(manifest)
+    let signature = try key.signature(for: IOSUpdateManifestVerifier.signingPrefix + payload)
+    let envelope = SignedUpdateEnvelope(keyID: trusted.id, payload: payload.base64EncodedString(), signature: signature.base64EncodedString())
+    let data = try encoder.encode(envelope)
+    guard data.count <= UpdateManifestVerifier.maximumEnvelopeBytes else { throw ToolError.invalid("iOS 更新清单超过 64 KiB") }
+    try data.write(to: URL(fileURLWithPath: required("--out", in: options)), options: .atomic)
+    print("已签名 iOS 更新清单")
+}
+
+private func verifyIOS(_ options: [String: String]) throws {
+    let configURL = URL(fileURLWithPath: options["--config"] ?? "Resources/update-feed.json")
+    let config = try JSONDecoder().decode(FeedConfig.self, from: Data(contentsOf: configURL))
+    let bundleID = options["--bundle-id"] ?? IOSUpdateManifest.productionBundleIdentifier
+    let version = try required("--version", in: options)
+    let buildString = try required("--build", in: options)
+    guard let build = Int(buildString), build > 0 else { throw ToolError.invalid("构建号无效") }
+    let repository = options["--repository"] ?? config.repository ?? "nXiaoK/QuietDesk"
+    let data = try Data(contentsOf: URL(fileURLWithPath: try required("--manifest", in: options)))
+    let result = try IOSUpdateManifestVerifier.verify(data, publicKeys: config.publicKeys, bundleIdentifier: bundleID, repository: repository)
+    guard case .supported(let manifest) = result, manifest.version == version, manifest.build == build else {
+        throw ToolError.invalid("iOS 清单与期望版本或构建号不一致")
+    }
+    let ipa = try archiveDigest(URL(fileURLWithPath: required("--ipa", in: options)))
+    guard ipa.0 == manifest.ipa.size, ipa.1 == manifest.ipa.sha256 else {
+        throw ToolError.invalid("iOS IPA 大小或 SHA-256 不匹配")
+    }
+    print("iOS 更新签名与无签名 IPA 校验通过")
+}
+
+private func signAndroid(_ options: [String: String]) throws {
+    let configURL = URL(fileURLWithPath: options["--config"] ?? "Resources/update-feed.json")
+    let config = try JSONDecoder().decode(FeedConfig.self, from: Data(contentsOf: configURL))
+    let pkg = options["--package"] ?? AndroidUpdateManifest.productionPackageName
+    let version = try required("--version", in: options)
+    _ = try UpdateVersion(version)
+    let buildString = try required("--build", in: options)
+    guard let build = Int(buildString), build > 0, String(build) == buildString else {
+        throw ToolError.invalid("构建号无效")
+    }
+    let minSdk = Int(options["--min-sdk"] ?? "29") ?? 29
+    let revision = options["--revision"] ?? ""
+    let tag = try required("--tag", in: options)
+    let repository = try required("--repository", in: options)
+    guard repository.range(of: #"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"#, options: .regularExpression) != nil,
+          tag == "v" + version else {
+        throw ToolError.invalid("仓库或版本标签不一致")
+    }
+    let arm64APK = try buildWindowsArchive(
+        path: required("--arm64-apk", in: options),
+        expectedName: "QuietDesk-\(version)-Android-arm64-v8a.apk",
+        repository: repository,
+        tag: tag
+    )
+    let universalAPK = try buildWindowsArchive(
+        path: required("--universal-apk", in: options),
+        expectedName: "QuietDesk-\(version)-Android-universal.apk",
+        repository: repository,
+        tag: tag
+    )
+    let key = try signingKey()
+    let trusted = try matchedKey(key, in: config.publicKeys)
+    let notes = try options["--notes-file"].map { path in
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        return String(String.UnicodeScalarView(text.unicodeScalars.prefix(4_000)))
+    }
+    let manifest = AndroidUpdateManifest(
+        packageName: pkg,
+        version: version,
+        build: build,
+        minimumSdkInt: minSdk,
+        publishedAt: ISO8601DateFormatter().string(from: Date()),
+        revision: revision,
+        releaseNotesURL: URL(string: "https://github.com/\(repository)/releases/tag/\(tag)")!,
+        notes: notes,
+        packages: [
+            "arm64-v8a": arm64APK,
+            "universal": universalAPK
+        ]
+    )
+    try manifest.validate(packageName: pkg, repository: repository)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let payload = try encoder.encode(manifest)
+    let signature = try key.signature(for: AndroidUpdateManifestVerifier.signingPrefix + payload)
+    let envelope = SignedUpdateEnvelope(keyID: trusted.id, payload: payload.base64EncodedString(), signature: signature.base64EncodedString())
+    let data = try encoder.encode(envelope)
+    guard data.count <= UpdateManifestVerifier.maximumEnvelopeBytes else { throw ToolError.invalid("Android 更新清单超过 64 KiB") }
+    try data.write(to: URL(fileURLWithPath: required("--out", in: options)), options: .atomic)
+    print("已签名 Android 更新清单")
+}
+
+private func verifyAndroid(_ options: [String: String]) throws {
+    let configURL = URL(fileURLWithPath: options["--config"] ?? "Resources/update-feed.json")
+    let config = try JSONDecoder().decode(FeedConfig.self, from: Data(contentsOf: configURL))
+    let pkg = options["--package"] ?? AndroidUpdateManifest.productionPackageName
+    let version = try required("--version", in: options)
+    let buildString = try required("--build", in: options)
+    guard let build = Int(buildString), build > 0 else { throw ToolError.invalid("构建号无效") }
+    let repository = options["--repository"] ?? config.repository ?? "nXiaoK/QuietDesk"
+    let data = try Data(contentsOf: URL(fileURLWithPath: try required("--manifest", in: options)))
+    let result = try AndroidUpdateManifestVerifier.verify(data, publicKeys: config.publicKeys, packageName: pkg, repository: repository)
+    guard case .supported(let manifest) = result,
+          manifest.version == version, manifest.build == build,
+          let arm64 = manifest.packages["arm64-v8a"],
+          let universal = manifest.packages["universal"] else {
+        throw ToolError.invalid("Android 清单与期望版本或架构记录不一致")
+    }
+    let arm64File = try archiveDigest(URL(fileURLWithPath: required("--arm64-apk", in: options)))
+    let uniFile = try archiveDigest(URL(fileURLWithPath: required("--universal-apk", in: options)))
+    guard arm64File.0 == arm64.size, arm64File.1 == arm64.sha256,
+          uniFile.0 == universal.size, uniFile.1 == universal.sha256 else {
+        throw ToolError.invalid("Android APK 大小或 SHA-256 不匹配")
+    }
+    print("Android 更新签名与 APK 校验通过")
+}
+
 private func checkKey(_ options: [String: String]) -> Int32 {
     do {
         struct Configuration: Decodable { let publicKeys: [UpdatePublicKey] }
@@ -410,6 +590,10 @@ do {
     case "verify": try verify(options)
     case "sign-windows": try signWindows(options)
     case "verify-windows": try verifyWindows(options)
+    case "sign-ios": try signIOS(options)
+    case "verify-ios": try verifyIOS(options)
+    case "sign-android": try signAndroid(options)
+    case "verify-android": try verifyAndroid(options)
     case "check-key": exit(checkKey(options))
     default: break
     }

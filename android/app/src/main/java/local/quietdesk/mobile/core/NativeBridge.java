@@ -46,5 +46,9 @@ public final class NativeBridge {
 
     public static native String portMappingCommand(String cmdJson);
 
+    public static native String verifyAndroidUpdate(String reqJson);
+
+    public static native String verifyApkFile(String reqJson);
+
     public static native void viewerStop(long handle);
 }

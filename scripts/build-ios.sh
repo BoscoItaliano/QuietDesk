@@ -85,6 +85,15 @@ if [[ "$mode" == "all" || "$mode" == "ipa" ]]; then
 
     cp Resources/Tailnet-Licenses.txt "$device_app/Tailnet-Licenses.txt"
     plutil -lint "$device_app/Info.plist" >/dev/null
+    python3 - "$device_app/Info.plist" "Resources/update-feed.json" <<'PY'
+import json, plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    plist = plistlib.load(f)
+with open(sys.argv[2], "r", encoding="utf-8") as f:
+    feed = json.load(f)
+if plist.get("QuietDeskUpdatePublicKeys") != feed.get("publicKeys"):
+    raise SystemExit("iOS Info.plist QuietDeskUpdatePublicKeys out of sync with Resources/update-feed.json")
+PY
 
     ipa="$output/QuietDesk-$version-iOS-unsigned.ipa"
     staging="$(mktemp -d "$derived/ipa-stage.XXXXXX")"
@@ -98,4 +107,30 @@ if [[ "$mode" == "all" || "$mode" == "ipa" ]]; then
         cd "$output"
         shasum -a 256 "QuietDesk-$version-iOS-unsigned.ipa" | tee "SHA256SUMS-$version-iOS.txt"
     )
+
+    if [[ -n "${QUIETDESK_UPDATE_SIGNING_KEY:-}" ]]; then
+        repo="${QUIETDESK_REPOSITORY:-nXiaoK/QuietDesk}"
+        rev="$(git rev-parse HEAD 2>/dev/null || true)"
+        tool_scratch="$derived/update-tool"
+        mkdir -p "$tool_scratch/ModuleCache"
+        CLANG_MODULE_CACHE_PATH="$tool_scratch/ModuleCache" \
+        SWIFTPM_MODULECACHE_OVERRIDE="$tool_scratch/ModuleCache" \
+            swift run --scratch-path "$tool_scratch" --disable-sandbox QuietDeskUpdateTool sign-ios \
+            --version "$version" \
+            --build "$build" \
+            --revision "$rev" \
+            --tag "v$version" \
+            --repository "$repo" \
+            --ipa "$ipa" \
+            --out "$output/QuietDesk-ios-update.json"
+        CLANG_MODULE_CACHE_PATH="$tool_scratch/ModuleCache" \
+        SWIFTPM_MODULECACHE_OVERRIDE="$tool_scratch/ModuleCache" \
+            swift run --scratch-path "$tool_scratch" --disable-sandbox QuietDeskUpdateTool verify-ios \
+            --version "$version" \
+            --build "$build" \
+            --revision "$rev" \
+            --repository "$repo" \
+            --ipa "$ipa" \
+            --manifest "$output/QuietDesk-ios-update.json"
+    fi
 fi

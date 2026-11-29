@@ -63,6 +63,17 @@ import org.json.JSONObject;
  */
 public final class SessionActivity extends Activity implements TouchInputController.Callback {
     public static final String EXTRA_RECORD_ID = "record_id";
+
+    private static volatile int activeSessionCount = 0;
+    private static volatile long lastSessionEndedElapsedMs = 0L;
+
+    public static boolean isAnySessionActive() {
+        return activeSessionCount > 0;
+    }
+
+    public static long lastSessionEndedElapsedMs() {
+        return lastSessionEndedElapsedMs;
+    }
     private static final String IME_SENTINEL = "\u200B";
     private static final int REQ_PICK_SEND_FILES = 401;
 
@@ -191,6 +202,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             return;
         }
 
+        activeSessionCount++;
         buildUi();
         enterImmersiveFullscreen();
         startNativeSession(pairingCode);
@@ -847,6 +859,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
             NativeBridge.viewerStop(sessionHandle);
             sessionHandle = 0;
         }
+        if (activeSessionCount > 0) {
+            activeSessionCount--;
+        }
+        lastSessionEndedElapsedMs = android.os.SystemClock.elapsedRealtime();
         super.onDestroy();
     }
 

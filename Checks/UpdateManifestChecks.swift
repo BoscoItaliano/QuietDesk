@@ -384,6 +384,88 @@ func runUpdateManifestChecks() {
             )
         }
     }
+
+    run("iOS and Android update manifests enforce domain-separated Ed25519 signatures and feed URLs") {
+        let key = Curve25519.Signing.PrivateKey()
+        let keys = updateCheckKeys(key)
+
+        let iosManifest = IOSUpdateManifest(
+            version: "0.8.0",
+            build: 31,
+            minimumSystemVersion: "17.0",
+            publishedAt: "2026-10-20T08:00:00Z",
+            revision: String(repeating: "b", count: 40),
+            releaseNotesURL: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/tag/v0.8.0")!,
+            notes: "iOS 新版",
+            ipa: UpdateArchive(
+                url: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.0/QuietDesk-0.8.0-iOS-unsigned.ipa")!,
+                size: 5_100_000,
+                sha256: String(repeating: "c", count: 64)
+            )
+        )
+        let iosPayload = try JSONEncoder().encode(iosManifest)
+        let iosEnvelope = try JSONEncoder().encode(SignedUpdateEnvelope(
+            keyID: "checks",
+            payload: iosPayload.base64EncodedString(),
+            signature: try key.signature(for: IOSUpdateManifestVerifier.signingPrefix + iosPayload).base64EncodedString()
+        ))
+        try check(try IOSUpdateManifestVerifier.verify(iosEnvelope, publicKeys: keys) == .supported(iosManifest),
+                  "Valid iOS manifest did not verify")
+        try rejects("iOS manifest accepted by Android verifier despite domain separation") {
+            _ = try AndroidUpdateManifestVerifier.verify(iosEnvelope, publicKeys: keys)
+        }
+        try check(try iosManifest.assess(currentVersion: "0.7.3", currentBuild: 25, systemVersion: "17.4") == .available,
+                  "iOS update not offered")
+        try check(try iosManifest.assess(currentVersion: "0.7.3", currentBuild: 25, systemVersion: "16.7") == .requiresNewerSystem("17.0"),
+                  "iOS minimum version ignored")
+        try UpdateURLPolicy.validateIOSFeedURL(
+            URL(string: "https://github.com/nXiaoK/QuietDesk/releases/latest/download/QuietDesk-ios-update.json")!,
+            bundleIdentifier: IOSUpdateManifest.productionBundleIdentifier
+        )
+
+        let androidManifest = AndroidUpdateManifest(
+            version: "0.8.0",
+            build: 31,
+            minimumSdkInt: 29,
+            publishedAt: "2026-10-20T08:00:00Z",
+            revision: String(repeating: "d", count: 40),
+            releaseNotesURL: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/tag/v0.8.0")!,
+            notes: "Android 新版",
+            packages: [
+                "arm64-v8a": UpdateArchive(
+                    url: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.0/QuietDesk-0.8.0-Android-arm64-v8a.apk")!,
+                    size: 7_200_000,
+                    sha256: String(repeating: "e", count: 64)
+                ),
+                "universal": UpdateArchive(
+                    url: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.0/QuietDesk-0.8.0-Android-universal.apk")!,
+                    size: 12_400_000,
+                    sha256: String(repeating: "f", count: 64)
+                )
+            ]
+        )
+        let androidPayload = try JSONEncoder().encode(androidManifest)
+        let androidEnvelope = try JSONEncoder().encode(SignedUpdateEnvelope(
+            keyID: "checks",
+            payload: androidPayload.base64EncodedString(),
+            signature: try key.signature(for: AndroidUpdateManifestVerifier.signingPrefix + androidPayload).base64EncodedString()
+        ))
+        try check(try AndroidUpdateManifestVerifier.verify(androidEnvelope, publicKeys: keys) == .supported(androidManifest),
+                  "Valid Android manifest did not verify")
+        try rejects("Android manifest accepted by iOS verifier despite domain separation") {
+            _ = try IOSUpdateManifestVerifier.verify(androidEnvelope, publicKeys: keys)
+        }
+        try check(try androidManifest.assess(currentVersion: "0.7.3", currentBuild: 25, sdkInt: 34, abi: "arm64-v8a") == .available,
+                  "Android arm64-v8a update not offered")
+        try check(try androidManifest.assess(currentVersion: "0.7.3", currentBuild: 25, sdkInt: 34, abi: "x86_64") == .available,
+                  "Android fallback to universal APK failed")
+        try check(try androidManifest.assess(currentVersion: "0.7.3", currentBuild: 25, sdkInt: 28, abi: "arm64-v8a") == .requiresNewerSystem("API 29"),
+                  "Android minimumSdkInt ignored")
+        try UpdateURLPolicy.validateAndroidFeedURL(
+            URL(string: "https://github.com/nXiaoK/QuietDesk/releases/latest/download/QuietDesk-android-update.json")!,
+            packageName: AndroidUpdateManifest.productionPackageName
+        )
+    }
 }
 
 private func updateCheckManifest() -> UpdateManifest {

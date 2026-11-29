@@ -864,6 +864,159 @@ fn relay_inspect_json(req_json: &str) -> String {
     }
 }
 
+const BUILTIN_UPDATE_FEED_JSON: &str = include_str!("../../../Resources/update-feed.json");
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuiltinFeedConfig {
+    public_keys: Vec<quietdesk_core::update::UpdatePublicKey>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidVerifyUpdateRequest {
+    envelope_json: String,
+    current_version: String,
+    current_build: u64,
+    sdk_int: u32,
+    abi: String,
+    package_name: Option<String>,
+    repository: Option<String>,
+    #[serde(default)]
+    allow_loopback_for_testing: bool,
+    test_public_keys: Option<Vec<quietdesk_core::update::UpdatePublicKey>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidVerifyApkRequest {
+    file_path: String,
+    expected_size: u64,
+    expected_sha256: String,
+}
+
+fn verify_android_update_json(req_json: &str) -> String {
+    use quietdesk_core::update::{
+        AndroidUpdateAvailability, AndroidVerificationResult, PRODUCTION_ANDROID_PACKAGE,
+        verify_android_manifest,
+    };
+
+    let Ok(req) = serde_json::from_str::<AndroidVerifyUpdateRequest>(req_json) else {
+        return json!({ "ok": false, "error": "更新校验请求格式无效" }).to_string();
+    };
+    let pkg = req
+        .package_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(PRODUCTION_ANDROID_PACKAGE);
+    let repo = req
+        .repository
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("nXiaoK/QuietDesk");
+
+    let keys = if req.allow_loopback_for_testing && pkg != PRODUCTION_ANDROID_PACKAGE {
+        match req.test_public_keys {
+            Some(k) if !k.is_empty() => k,
+            _ => match serde_json::from_str::<BuiltinFeedConfig>(BUILTIN_UPDATE_FEED_JSON) {
+                Ok(cfg) => cfg.public_keys,
+                Err(_) => {
+                    return json!({ "ok": false, "error": "内置更新公钥表解析失败" }).to_string();
+                }
+            },
+        }
+    } else {
+        match serde_json::from_str::<BuiltinFeedConfig>(BUILTIN_UPDATE_FEED_JSON) {
+            Ok(cfg) => cfg.public_keys,
+            Err(_) => return json!({ "ok": false, "error": "内置更新公钥表解析失败" }).to_string(),
+        }
+    };
+
+    let verified = match verify_android_manifest(
+        req.envelope_json.as_bytes(),
+        &keys,
+        pkg,
+        req.allow_loopback_for_testing,
+        repo,
+    ) {
+        Ok(v) => v,
+        Err(err) => return json!({ "ok": false, "error": err.to_string() }).to_string(),
+    };
+
+    match verified {
+        AndroidVerificationResult::RequiresManualUpdate {
+            schema,
+            release_notes_url,
+        } => json!({
+            "ok": true,
+            "availability": "manualRequired",
+            "schema": schema,
+            "releaseNotesURL": release_notes_url,
+        })
+        .to_string(),
+        AndroidVerificationResult::Supported(manifest) => {
+            match manifest.assess(
+                &req.current_version,
+                req.current_build,
+                req.sdk_int,
+                &req.abi,
+            ) {
+                Ok(AndroidUpdateAvailability::UpToDate) => json!({
+                    "ok": true,
+                    "availability": "upToDate",
+                    "version": manifest.version,
+                })
+                .to_string(),
+                Ok(AndroidUpdateAvailability::InconsistentBuild) => json!({
+                    "ok": false,
+                    "error": "更新清单构建号低于当前已安装版本",
+                })
+                .to_string(),
+                Ok(AndroidUpdateAvailability::RequiresNewerAndroid(min_sdk)) => json!({
+                    "ok": true,
+                    "availability": "requiresNewerAndroid",
+                    "minimumSdkInt": min_sdk,
+                    "releaseNotesURL": manifest.release_notes_url,
+                })
+                .to_string(),
+                Ok(AndroidUpdateAvailability::Available) => {
+                    let Some((matched_abi, archive)) = manifest.selected_package(&req.abi) else {
+                        return json!({ "ok": true, "availability": "upToDate" }).to_string();
+                    };
+                    json!({
+                        "ok": true,
+                        "availability": "available",
+                        "version": manifest.version,
+                        "build": manifest.build,
+                        "matchedAbi": matched_abi,
+                        "url": archive.url,
+                        "size": archive.size,
+                        "sha256": archive.sha256,
+                        "notes": manifest.notes,
+                        "releaseNotesURL": manifest.release_notes_url,
+                    })
+                    .to_string()
+                }
+                Err(err) => json!({ "ok": false, "error": err.to_string() }).to_string(),
+            }
+        }
+    }
+}
+
+fn verify_apk_file_json(req_json: &str) -> String {
+    let Ok(req) = serde_json::from_str::<AndroidVerifyApkRequest>(req_json) else {
+        return json!({ "ok": false, "error": "APK 校验请求参数无效" }).to_string();
+    };
+    match quietdesk_core::update::verify_apk_file(
+        std::path::Path::new(&req.file_path),
+        req.expected_size,
+        &req.expected_sha256,
+    ) {
+        Ok(()) => json!({ "ok": true }).to_string(),
+        Err(err) => json!({ "ok": false, "error": err.to_string() }).to_string(),
+    }
+}
+
 #[derive(Clone)]
 struct ParsedRelayDial {
     endpoint: RelayEndpoint,
@@ -1762,6 +1915,25 @@ pub unsafe extern "C" fn qd_mobile_port_mapping_command(ptr: *const u8, len: usi
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_verify_android_update(
+    ptr: *const u8,
+    len: usize,
+) -> *mut c_char {
+    let Some(req_json) = slice_str(ptr, len) else {
+        return into_c_string(json!({ "ok": false, "error": "参数为空" }).to_string());
+    };
+    into_c_string(verify_android_update_json(req_json))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_verify_apk_file(ptr: *const u8, len: usize) -> *mut c_char {
+    let Some(req_json) = slice_str(ptr, len) else {
+        return into_c_string(json!({ "ok": false, "error": "参数为空" }).to_string());
+    };
+    into_c_string(verify_apk_file_json(req_json))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn qd_mobile_viewer_stop(handle: u64) {
     stop_viewer_internal(handle);
 }
@@ -1996,4 +2168,24 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_port
             &tailnet_bridge::execute_port_mapping_command(&RUNTIME, &raw),
         )
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_verifyAndroidUpdate(
+    env: *mut JNIEnv,
+    _class: jclass,
+    req_json: jstring,
+) -> jstring {
+    let raw = unsafe { read_jstring(env, req_json) }.unwrap_or_default();
+    unsafe { make_jstring(env, &verify_android_update_json(&raw)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_verifyApkFile(
+    env: *mut JNIEnv,
+    _class: jclass,
+    req_json: jstring,
+) -> jstring {
+    let raw = unsafe { read_jstring(env, req_json) }.unwrap_or_default();
+    unsafe { make_jstring(env, &verify_apk_file_json(&raw)) }
 }

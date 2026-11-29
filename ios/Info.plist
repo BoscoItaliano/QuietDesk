@@ -58,5 +58,16 @@
 	<array>
 		<string>_quietdesk._tcp</string>
 	</array>
+	<key>QuietDeskUpdateFeedURL</key>
+	<string>https://github.com/nXiaoK/QuietDesk/releases/latest/download/QuietDesk-ios-update.json</string>
+	<key>QuietDeskUpdatePublicKeys</key>
+	<array>
+		<dict>
+			<key>id</key>
+			<string>2026-10</string>
+			<key>key</key>
+			<string>ueDroPJcWmJL/PsEUaPEuesYwELXupcR96O7E2wgq/A=</string>
+		</dict>
+	</array>
 </dict>
 </plist>

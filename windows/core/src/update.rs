@@ -13,7 +13,9 @@ use std::io::Read;
 use std::time::Duration;
 
 pub const PRODUCTION_APP_ID: &str = "QuietDesk.Windows";
+pub const PRODUCTION_ANDROID_PACKAGE: &str = "local.quietdesk.mobile";
 pub const WINDOWS_SIGNING_PREFIX: &[u8] = b"QuietDesk-windows-update-v1\n";
+pub const ANDROID_SIGNING_PREFIX: &[u8] = b"QuietDesk-android-update-v1\n";
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
 pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
@@ -144,6 +146,37 @@ pub struct WindowsUpdateManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     pub packages: BTreeMap<String, WindowsArchPackages>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidUpdateManifest {
+    pub schema: u32,
+    pub package_name: String,
+    pub version: String,
+    pub build: u64,
+    pub minimum_sdk_int: u32,
+    pub published_at: String,
+    pub revision: String,
+    #[serde(rename = "releaseNotesURL")]
+    pub release_notes_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    pub packages: BTreeMap<String, UpdateArchive>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AndroidUpdateAvailability {
+    UpToDate,
+    Available,
+    RequiresNewerAndroid(u32),
+    InconsistentBuild,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AndroidVerificationResult {
+    Supported(AndroidUpdateManifest),
+    RequiresManualUpdate { schema: u32, release_notes_url: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,6 +368,187 @@ pub fn verify_manifest(
     let manifest: WindowsUpdateManifest = serde_json::from_slice(&payload).map_err(|_| UpdateError::InvalidPayload)?;
     manifest.validate(expected_app_id, allow_loopback_for_testing, repository)?;
     Ok(VerificationResult::Supported(manifest))
+}
+
+impl AndroidUpdateManifest {
+    pub fn validate(&self, expected_package: &str, allow_loopback: bool, repository: &str) -> Result<(), UpdateError> {
+        if self.schema != 1 {
+            return Err(UpdateError::InvalidField("schema"));
+        }
+        if expected_package.is_empty() || self.package_name != expected_package {
+            return Err(UpdateError::InvalidField("packageName"));
+        }
+        UpdateVersion::parse(&self.version)?;
+        if self.build == 0 {
+            return Err(UpdateError::InvalidField("build"));
+        }
+        if !(21..=99).contains(&self.minimum_sdk_int) {
+            return Err(UpdateError::InvalidField("minimumSdkInt"));
+        }
+        if !valid_iso8601_timestamp(&self.published_at) {
+            return Err(UpdateError::InvalidField("publishedAt"));
+        }
+        if !self.revision.is_empty() && !(self.revision.len() == 40 && self.revision.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(UpdateError::InvalidField("revision"));
+        }
+        if self.notes.as_ref().is_some_and(|text| text.chars().count() > MAX_NOTES_SCALARS) {
+            return Err(UpdateError::InvalidField("notes"));
+        }
+        validate_release_notes_url(&self.release_notes_url)?;
+        if self.packages.is_empty() {
+            return Err(UpdateError::InvalidField("packages"));
+        }
+        let allow_test_lo = allow_loopback && expected_package != PRODUCTION_ANDROID_PACKAGE;
+        for (abi, archive) in &self.packages {
+            if abi.is_empty() || abi.len() > 32 || !abi.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
+                return Err(UpdateError::InvalidField("packages"));
+            }
+            let url = parse_http_url(&archive.url)?;
+            if !(allow_test_lo && url.scheme == "http" && matches!(url.host.as_str(), "127.0.0.1" | "localhost")) {
+                validate_package_url(&archive.url, PRODUCTION_APP_ID, false, repository)?;
+            }
+            if archive.size == 0 || archive.size > MAX_ARCHIVE_BYTES {
+                return Err(UpdateError::InvalidField("archive.size"));
+            }
+            if archive.sha256.len() != 64 || !archive.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err(UpdateError::InvalidField("archive.sha256"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn selected_package(&self, abi: &str) -> Option<(&str, &UpdateArchive)> {
+        if let Some((k, pkg)) = self.packages.get_key_value(abi) {
+            return Some((k.as_str(), pkg));
+        }
+        self.packages.get("universal").map(|pkg| ("universal", pkg))
+    }
+
+    pub fn assess(&self, current_version: &str, current_build: u64, sdk_int: u32, abi: &str) -> Result<AndroidUpdateAvailability, UpdateError> {
+        if current_build == 0 {
+            return Err(UpdateError::InvalidField("currentBuild"));
+        }
+        if UpdateVersion::parse(&self.version)? <= UpdateVersion::parse(current_version)? {
+            return Ok(AndroidUpdateAvailability::UpToDate);
+        }
+        if self.build <= current_build {
+            return Ok(AndroidUpdateAvailability::InconsistentBuild);
+        }
+        if sdk_int < self.minimum_sdk_int {
+            return Ok(AndroidUpdateAvailability::RequiresNewerAndroid(self.minimum_sdk_int));
+        }
+        if self.selected_package(abi).is_none() {
+            return Ok(AndroidUpdateAvailability::UpToDate);
+        }
+        Ok(AndroidUpdateAvailability::Available)
+    }
+}
+
+pub fn verify_android_manifest(
+    data: &[u8],
+    public_keys: &[UpdatePublicKey],
+    expected_package: &str,
+    allow_loopback_for_testing: bool,
+    repository: &str,
+) -> Result<AndroidVerificationResult, UpdateError> {
+    if data.len() > MAX_ENVELOPE_BYTES {
+        return Err(UpdateError::EnvelopeTooLarge);
+    }
+    let mut seen_ids = HashSet::new();
+    for item in public_keys {
+        if item.id.is_empty()
+            || item.id.len() > 64
+            || !item.id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            || !seen_ids.insert(item.id.as_str())
+        {
+            return Err(UpdateError::UnknownKey);
+        }
+    }
+    let envelope: SignedUpdateEnvelope = serde_json::from_slice(data).map_err(|_| UpdateError::MalformedEnvelope)?;
+    if envelope.format != 1 {
+        return Err(UpdateError::UnsupportedFormat);
+    }
+    let matching: Vec<&UpdatePublicKey> = public_keys.iter().filter(|k| k.id == envelope.key_id).collect();
+    let Some(configured_key) = (matching.len() == 1).then(|| matching[0]) else {
+        return Err(UpdateError::UnknownKey);
+    };
+    let key_bytes = decode_base64_strict(&configured_key.key).ok_or(UpdateError::InvalidSignature)?;
+    let payload = decode_base64_strict(&envelope.payload).ok_or(UpdateError::InvalidSignature)?;
+    let signature = decode_base64_strict(&envelope.signature).ok_or(UpdateError::InvalidSignature)?;
+    if key_bytes.len() != 32 || signature.len() != 64 {
+        return Err(UpdateError::InvalidSignature);
+    }
+    let public_key = PKey::public_key_from_raw_bytes(&key_bytes, Id::ED25519).map_err(|_| UpdateError::InvalidSignature)?;
+    let mut signed_message = Vec::with_capacity(ANDROID_SIGNING_PREFIX.len() + payload.len());
+    signed_message.extend_from_slice(ANDROID_SIGNING_PREFIX);
+    signed_message.extend_from_slice(&payload);
+    let mut verifier = Verifier::new_without_digest(&public_key).map_err(|_| UpdateError::InvalidSignature)?;
+    let verified = verifier.verify_oneshot(&signature, &signed_message).map_err(|_| UpdateError::InvalidSignature)?;
+    if !verified {
+        return Err(UpdateError::InvalidSignature);
+    }
+
+    #[derive(Deserialize)]
+    struct Header {
+        schema: i64,
+        #[serde(rename = "releaseNotesURL")]
+        release_notes_url: String,
+    }
+    let header: Header = serde_json::from_slice(&payload).map_err(|_| UpdateError::InvalidPayload)?;
+    if header.schema <= 0 {
+        return Err(UpdateError::InvalidField("schema"));
+    }
+    validate_release_notes_url(&header.release_notes_url)?;
+    if header.schema > 1 {
+        return Ok(AndroidVerificationResult::RequiresManualUpdate {
+            schema: u32::try_from(header.schema).unwrap_or(u32::MAX),
+            release_notes_url: header.release_notes_url,
+        });
+    }
+
+    let manifest: AndroidUpdateManifest = serde_json::from_slice(&payload).map_err(|_| UpdateError::InvalidPayload)?;
+    manifest.validate(expected_package, allow_loopback_for_testing, repository)?;
+    Ok(AndroidVerificationResult::Supported(manifest))
+}
+
+pub fn verify_apk_file(path: &std::path::Path, expected_size: u64, expected_sha256: &str) -> Result<(), UpdateError> {
+    if expected_size == 0 || expected_size > MAX_ARCHIVE_BYTES {
+        return Err(UpdateError::InvalidField("archive.size"));
+    }
+    let normalized_sha = expected_sha256.trim().to_ascii_lowercase();
+    if normalized_sha.len() != 64 || !normalized_sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(UpdateError::InvalidField("archive.sha256"));
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| UpdateError::InvalidArchive(format!("无法读取下载的 APK：{e}")))?;
+    let mut digest = Sha256Digest::new();
+    let mut total: u64 = 0;
+    let mut header_checked = false;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| UpdateError::InvalidArchive(format!("读取 APK 失败：{e}")))?;
+        if n == 0 {
+            break;
+        }
+        if !header_checked {
+            if n < 4 || &buf[..4] != b"PK\x03\x04" {
+                return Err(UpdateError::InvalidArchive("下载的文件不是有效的 APK 压缩包".into()));
+            }
+            header_checked = true;
+        }
+        total += n as u64;
+        if total > MAX_ARCHIVE_BYTES {
+            return Err(UpdateError::InvalidArchive("APK 文件大小超过安全上限".into()));
+        }
+        digest.update(&buf[..n]);
+    }
+    if total != expected_size {
+        return Err(UpdateError::InvalidArchive(format!("APK 字节大小不匹配（期望 {expected_size}，实际 {total}）")));
+    }
+    let actual_sha = digest.finish_hex();
+    if actual_sha != normalized_sha {
+        return Err(UpdateError::InvalidArchive("APK SHA-256 哈希校验不匹配，已拒绝安装".into()));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1326,5 +1540,58 @@ mod tests {
         assert!(should_automatically_check(true, true, Duration::from_secs(120), 200_000, None, None));
         assert!(!should_automatically_check(true, true, Duration::from_secs(300), 200_000, Some(200_000 - 86_399), None));
         assert!(should_automatically_check(true, true, Duration::from_secs(300), 200_000, Some(200_000 - 86_400), None));
+    }
+
+    #[test]
+    fn android_manifest_verifies_domain_separated_ed25519_and_apk_sha256() {
+        let key = PKey::generate_ed25519().unwrap();
+        let pub_key = UpdatePublicKey { id: "2026-10".into(), key: openssl::base64::encode_block(&key.raw_public_key().unwrap()) };
+        let apk_bytes = b"PK\x03\x04synthetic-signed-apk-payload";
+        let apk_sha = sha256_hex(apk_bytes);
+        let mut packages = BTreeMap::new();
+        packages.insert(
+            "arm64-v8a".to_string(),
+            UpdateArchive {
+                url: "https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.0/QuietDesk-0.8.0-Android-arm64-v8a.apk".into(),
+                size: apk_bytes.len() as u64,
+                sha256: apk_sha.clone(),
+            },
+        );
+        let manifest = AndroidUpdateManifest {
+            schema: 1,
+            package_name: PRODUCTION_ANDROID_PACKAGE.into(),
+            version: "0.8.0".into(),
+            build: 31,
+            minimum_sdk_int: 29,
+            published_at: "2026-10-20T08:00:00Z".into(),
+            revision: "a".repeat(40),
+            release_notes_url: "https://github.com/nXiaoK/QuietDesk/releases/tag/v0.8.0".into(),
+            notes: Some("Android 更新".into()),
+            packages,
+        };
+        let payload = serde_json::to_vec(&manifest).unwrap();
+        let mut msg = Vec::from(ANDROID_SIGNING_PREFIX);
+        msg.extend_from_slice(&payload);
+        let mut signer = openssl::sign::Signer::new_without_digest(&key).unwrap();
+        let sig = signer.sign_oneshot_to_vec(&msg).unwrap();
+        let env_bytes = serde_json::to_vec(&SignedUpdateEnvelope {
+            format: 1,
+            key_id: "2026-10".into(),
+            payload: openssl::base64::encode_block(&payload),
+            signature: openssl::base64::encode_block(&sig),
+        })
+        .unwrap();
+
+        let verified = verify_android_manifest(&env_bytes, std::slice::from_ref(&pub_key), PRODUCTION_ANDROID_PACKAGE, false, "nXiaoK/QuietDesk").unwrap();
+        assert_eq!(verified, AndroidVerificationResult::Supported(manifest.clone()));
+        assert!(verify_manifest(&env_bytes, &[pub_key], PRODUCTION_APP_ID, false, "nXiaoK/QuietDesk").is_err());
+        assert_eq!(manifest.assess("0.7.3", 25, 34, "arm64-v8a").unwrap(), AndroidUpdateAvailability::Available);
+        assert_eq!(manifest.assess("0.7.3", 25, 28, "arm64-v8a").unwrap(), AndroidUpdateAvailability::RequiresNewerAndroid(29));
+
+        let tmp = std::env::temp_dir().join(format!("qd-apk-check-{}.apk", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, apk_bytes).unwrap();
+        assert!(verify_apk_file(&tmp, apk_bytes.len() as u64, &apk_sha).is_ok());
+        assert!(verify_apk_file(&tmp, (apk_bytes.len() + 1) as u64, &apk_sha).is_err());
+        let _ = std::fs::remove_file(&tmp);
     }
 }

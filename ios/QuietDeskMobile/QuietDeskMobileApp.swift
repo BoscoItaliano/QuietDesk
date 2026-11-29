@@ -27,6 +27,7 @@ final class MobileHomeViewModel: ObservableObject {
     let relayStore: MobileRelayStore
     let tailnet: MobileTailnetManager
     let portMappings: MobilePortMappingManager
+    let updater: MobileUpdateManager
     private let scanner: BonjourLANScanner
 
     init(
@@ -42,6 +43,7 @@ final class MobileHomeViewModel: ObservableObject {
             relayStore: relayStore,
             tailnet: tn
         )
+        self.updater = MobileUpdateManager()
         self.scanner = BonjourLANScanner(excludedDeviceID: store.localIdentity.id)
         self.savedRecords = store.records()
         self.relayNodes = relayStore.nodes()
@@ -205,6 +207,7 @@ struct MobileRootView: View {
     @State private var showingRelaySettings = false
     @State private var showingTailnetSettings = false
     @State private var showingPortMapping = false
+    @State private var showingUpdater = false
     @State private var editorDraft = ConnectionEditorDraft()
 
     var body: some View {
@@ -370,6 +373,12 @@ struct MobileRootView: View {
                         } label: {
                             Label("TCP 端口映射", systemImage: "arrow.left.arrow.right.square")
                         }
+                        Divider()
+                        Button {
+                            showingUpdater = true
+                        } label: {
+                            Label("检查软件更新", systemImage: "arrow.triangle.2.circlepath.circle")
+                        }
                     } label: {
                         Label("网络与隧道", systemImage: "network")
                     }
@@ -411,6 +420,12 @@ struct MobileRootView: View {
                     manager: viewModel.portMappings,
                     savedRecords: viewModel.savedRecords
                 )
+            }
+            .sheet(isPresented: $showingUpdater) {
+                MobileUpdateSheet(updater: viewModel.updater)
+            }
+            .onAppear {
+                viewModel.updater.maybePerformAutomaticCheck(isSessionActive: viewModel.activeSession != nil)
             }
             .sheet(isPresented: $showingScanner) {
                 MobileQRScannerSheet { invitation in

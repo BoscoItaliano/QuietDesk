@@ -219,6 +219,229 @@ public enum UpdateAvailability: Equatable, Sendable {
     case inconsistentBuild
 }
 
+public struct IOSUpdateManifest: Codable, Equatable, Sendable {
+    public static let productionBundleIdentifier = "local.quietdesk.mobile"
+
+    public let schema: Int
+    public let bundleIdentifier: String
+    public let version: String
+    public let build: Int
+    public let minimumSystemVersion: String
+    public let publishedAt: String
+    public let revision: String
+    public let releaseNotesURL: URL
+    public let notes: String?
+    public let ipa: UpdateArchive
+
+    public init(schema: Int = 1, bundleIdentifier: String = IOSUpdateManifest.productionBundleIdentifier,
+                version: String, build: Int, minimumSystemVersion: String = "17.0",
+                publishedAt: String, revision: String, releaseNotesURL: URL, notes: String? = nil,
+                ipa: UpdateArchive) {
+        self.schema = schema; self.bundleIdentifier = bundleIdentifier; self.version = version; self.build = build
+        self.minimumSystemVersion = minimumSystemVersion; self.publishedAt = publishedAt; self.revision = revision
+        self.releaseNotesURL = releaseNotesURL; self.notes = notes; self.ipa = ipa
+    }
+
+    public func validate(bundleIdentifier expectedBundleIdentifier: String = IOSUpdateManifest.productionBundleIdentifier,
+                         allowLoopbackForTesting: Bool = false, repository: String = "nXiaoK/QuietDesk") throws {
+        guard schema == 1 else { throw UpdateManifestError.invalidField("schema") }
+        guard !expectedBundleIdentifier.isEmpty, bundleIdentifier == expectedBundleIdentifier else {
+            throw UpdateManifestError.invalidField("bundleIdentifier")
+        }
+        _ = try UpdateVersion(version)
+        guard build > 0 else { throw UpdateManifestError.invalidField("build") }
+        _ = try UpdateSystemVersion(minimumSystemVersion)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        let date = formatter.date(from: publishedAt)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard publishedAt.range(of: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})\\z", options: .regularExpression) != nil,
+              (date ?? formatter.date(from: publishedAt)) != nil else {
+            throw UpdateManifestError.invalidField("publishedAt")
+        }
+        guard revision.isEmpty || (revision.utf8.count == 40 && revision.utf8.allSatisfy({
+            (48...57).contains($0) || (97...102).contains($0) || (65...70).contains($0)
+        })) else { throw UpdateManifestError.invalidField("revision") }
+        guard (notes?.unicodeScalars.count ?? 0) <= 4_000 else { throw UpdateManifestError.invalidField("notes") }
+        try UpdateURLPolicy.validateReleaseNotesURL(releaseNotesURL)
+        try UpdateURLPolicy.validateIOSPackageURL(ipa.url, bundleIdentifier: bundleIdentifier,
+                                                  allowLoopbackForTesting: allowLoopbackForTesting, repository: repository)
+        guard ipa.size > 0, ipa.size <= UpdateManifestVerifier.maximumArchiveBytes else {
+            throw UpdateManifestError.invalidField("ipa.size")
+        }
+        guard ipa.sha256.utf8.count == 64, ipa.sha256.utf8.allSatisfy({
+            (48...57).contains($0) || (97...102).contains($0)
+        }) else { throw UpdateManifestError.invalidField("ipa.sha256") }
+    }
+
+    public func assess(currentVersion: String, currentBuild: Int, systemVersion: String) throws -> UpdateAvailability {
+        guard currentBuild > 0 else { throw UpdateManifestError.invalidField("currentBuild") }
+        guard try UpdateVersion(version) > UpdateVersion(currentVersion) else { return .upToDate }
+        guard build > currentBuild else { return .inconsistentBuild }
+        guard try UpdateSystemVersion(minimumSystemVersion) <= UpdateSystemVersion(systemVersion) else {
+            return .requiresNewerSystem(minimumSystemVersion)
+        }
+        return .available
+    }
+}
+
+public enum IOSUpdateManifestVerificationResult: Equatable, Sendable {
+    case supported(IOSUpdateManifest)
+    case requiresManualUpdate(schema: Int, releaseNotesURL: URL)
+}
+
+public enum IOSUpdateManifestVerifier {
+    public static let signingPrefix = Data("QuietDesk-ios-update-v1\n".utf8)
+
+    public static func verify(_ data: Data, publicKeys: [UpdatePublicKey],
+                              bundleIdentifier: String = IOSUpdateManifest.productionBundleIdentifier,
+                              allowLoopbackForTesting: Bool = false,
+                              repository: String = "nXiaoK/QuietDesk") throws -> IOSUpdateManifestVerificationResult {
+        guard data.count <= UpdateManifestVerifier.maximumEnvelopeBytes else { throw UpdateManifestError.envelopeTooLarge }
+        let envelope: SignedUpdateEnvelope
+        do { envelope = try JSONDecoder().decode(SignedUpdateEnvelope.self, from: data) }
+        catch { throw UpdateManifestError.malformedEnvelope }
+        guard envelope.format == 1 else { throw UpdateManifestError.unsupportedFormat }
+        let matchingKeys = publicKeys.filter { $0.id == envelope.keyID }
+        guard matchingKeys.count == 1, let configuredKey = matchingKeys.first else { throw UpdateManifestError.unknownKey }
+        guard let keyBytes = Data(base64Encoded: configuredKey.key), keyBytes.count == 32,
+              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyBytes),
+              let payload = Data(base64Encoded: envelope.payload),
+              let signature = Data(base64Encoded: envelope.signature), signature.count == 64,
+              publicKey.isValidSignature(signature, for: signingPrefix + payload) else {
+            throw UpdateManifestError.invalidSignature
+        }
+        struct Header: Decodable { let schema: Int; let releaseNotesURL: URL }
+        let header: Header
+        do { header = try JSONDecoder().decode(Header.self, from: payload) }
+        catch { throw UpdateManifestError.invalidPayload }
+        guard header.schema > 0 else { throw UpdateManifestError.invalidField("schema") }
+        try UpdateURLPolicy.validateReleaseNotesURL(header.releaseNotesURL)
+        if header.schema > 1 { return .requiresManualUpdate(schema: header.schema, releaseNotesURL: header.releaseNotesURL) }
+        let manifest: IOSUpdateManifest
+        do { manifest = try JSONDecoder().decode(IOSUpdateManifest.self, from: payload) }
+        catch { throw UpdateManifestError.invalidPayload }
+        try manifest.validate(bundleIdentifier: bundleIdentifier, allowLoopbackForTesting: allowLoopbackForTesting, repository: repository)
+        return .supported(manifest)
+    }
+}
+
+public struct AndroidUpdateManifest: Codable, Equatable, Sendable {
+    public static let productionPackageName = "local.quietdesk.mobile"
+
+    public let schema: Int
+    public let packageName: String
+    public let version: String
+    public let build: Int
+    public let minimumSdkInt: Int
+    public let publishedAt: String
+    public let revision: String
+    public let releaseNotesURL: URL
+    public let notes: String?
+    public let packages: [String: UpdateArchive]
+
+    public init(schema: Int = 1, packageName: String = AndroidUpdateManifest.productionPackageName,
+                version: String, build: Int, minimumSdkInt: Int = 29,
+                publishedAt: String, revision: String, releaseNotesURL: URL, notes: String? = nil,
+                packages: [String: UpdateArchive]) {
+        self.schema = schema; self.packageName = packageName; self.version = version; self.build = build
+        self.minimumSdkInt = minimumSdkInt; self.publishedAt = publishedAt; self.revision = revision
+        self.releaseNotesURL = releaseNotesURL; self.notes = notes; self.packages = packages
+    }
+
+    public func validate(packageName expectedPackageName: String = AndroidUpdateManifest.productionPackageName,
+                         allowLoopbackForTesting: Bool = false, repository: String = "nXiaoK/QuietDesk") throws {
+        guard schema == 1 else { throw UpdateManifestError.invalidField("schema") }
+        guard !expectedPackageName.isEmpty, packageName == expectedPackageName else {
+            throw UpdateManifestError.invalidField("packageName")
+        }
+        _ = try UpdateVersion(version)
+        guard build > 0 else { throw UpdateManifestError.invalidField("build") }
+        guard (21...99).contains(minimumSdkInt) else { throw UpdateManifestError.invalidField("minimumSdkInt") }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        let date = formatter.date(from: publishedAt)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard publishedAt.range(of: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})\\z", options: .regularExpression) != nil,
+              (date ?? formatter.date(from: publishedAt)) != nil else {
+            throw UpdateManifestError.invalidField("publishedAt")
+        }
+        guard revision.isEmpty || (revision.utf8.count == 40 && revision.utf8.allSatisfy({
+            (48...57).contains($0) || (97...102).contains($0) || (65...70).contains($0)
+        })) else { throw UpdateManifestError.invalidField("revision") }
+        guard (notes?.unicodeScalars.count ?? 0) <= 4_000 else { throw UpdateManifestError.invalidField("notes") }
+        try UpdateURLPolicy.validateReleaseNotesURL(releaseNotesURL)
+        guard !packages.isEmpty else { throw UpdateManifestError.invalidField("packages") }
+        for (abi, archive) in packages {
+            guard abi.range(of: "^[a-z0-9_-]{1,32}\\z", options: .regularExpression) != nil else {
+                throw UpdateManifestError.invalidField("packages.\(abi)")
+            }
+            try UpdateURLPolicy.validateAndroidPackageURL(archive.url, packageName: packageName,
+                                                          allowLoopbackForTesting: allowLoopbackForTesting, repository: repository)
+            guard archive.size > 0, archive.size <= UpdateManifestVerifier.maximumArchiveBytes else {
+                throw UpdateManifestError.invalidField("packages.\(abi).size")
+            }
+            guard archive.sha256.utf8.count == 64, archive.sha256.utf8.allSatisfy({
+                (48...57).contains($0) || (97...102).contains($0)
+            }) else { throw UpdateManifestError.invalidField("packages.\(abi).sha256") }
+        }
+    }
+
+    public func selectedArchive(for abi: String) -> UpdateArchive? {
+        packages[abi] ?? packages["universal"]
+    }
+
+    public func assess(currentVersion: String, currentBuild: Int, sdkInt: Int, abi: String) throws -> UpdateAvailability {
+        guard currentBuild > 0 else { throw UpdateManifestError.invalidField("currentBuild") }
+        guard try UpdateVersion(version) > UpdateVersion(currentVersion) else { return .upToDate }
+        guard build > currentBuild else { return .inconsistentBuild }
+        guard sdkInt >= minimumSdkInt else { return .requiresNewerSystem("API \(minimumSdkInt)") }
+        guard selectedArchive(for: abi) != nil else { return .upToDate }
+        return .available
+    }
+}
+
+public enum AndroidUpdateManifestVerificationResult: Equatable, Sendable {
+    case supported(AndroidUpdateManifest)
+    case requiresManualUpdate(schema: Int, releaseNotesURL: URL)
+}
+
+public enum AndroidUpdateManifestVerifier {
+    public static let signingPrefix = Data("QuietDesk-android-update-v1\n".utf8)
+
+    public static func verify(_ data: Data, publicKeys: [UpdatePublicKey],
+                              packageName: String = AndroidUpdateManifest.productionPackageName,
+                              allowLoopbackForTesting: Bool = false,
+                              repository: String = "nXiaoK/QuietDesk") throws -> AndroidUpdateManifestVerificationResult {
+        guard data.count <= UpdateManifestVerifier.maximumEnvelopeBytes else { throw UpdateManifestError.envelopeTooLarge }
+        let envelope: SignedUpdateEnvelope
+        do { envelope = try JSONDecoder().decode(SignedUpdateEnvelope.self, from: data) }
+        catch { throw UpdateManifestError.malformedEnvelope }
+        guard envelope.format == 1 else { throw UpdateManifestError.unsupportedFormat }
+        let matchingKeys = publicKeys.filter { $0.id == envelope.keyID }
+        guard matchingKeys.count == 1, let configuredKey = matchingKeys.first else { throw UpdateManifestError.unknownKey }
+        guard let keyBytes = Data(base64Encoded: configuredKey.key), keyBytes.count == 32,
+              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyBytes),
+              let payload = Data(base64Encoded: envelope.payload),
+              let signature = Data(base64Encoded: envelope.signature), signature.count == 64,
+              publicKey.isValidSignature(signature, for: signingPrefix + payload) else {
+            throw UpdateManifestError.invalidSignature
+        }
+        struct Header: Decodable { let schema: Int; let releaseNotesURL: URL }
+        let header: Header
+        do { header = try JSONDecoder().decode(Header.self, from: payload) }
+        catch { throw UpdateManifestError.invalidPayload }
+        guard header.schema > 0 else { throw UpdateManifestError.invalidField("schema") }
+        try UpdateURLPolicy.validateReleaseNotesURL(header.releaseNotesURL)
+        if header.schema > 1 { return .requiresManualUpdate(schema: header.schema, releaseNotesURL: header.releaseNotesURL) }
+        let manifest: AndroidUpdateManifest
+        do { manifest = try JSONDecoder().decode(AndroidUpdateManifest.self, from: payload) }
+        catch { throw UpdateManifestError.invalidPayload }
+        try manifest.validate(packageName: packageName, allowLoopbackForTesting: allowLoopbackForTesting, repository: repository)
+        return .supported(manifest)
+    }
+}
+
 public struct UpdateManifest: Codable, Equatable, Sendable {
     public let schema: Int
     public let bundleIdentifier: String
@@ -383,9 +606,49 @@ public enum UpdateURLPolicy {
         guard validRepository(repository) else { throw UpdateManifestError.unsafeURL }
     }
 
+    public static func validateIOSPackageURL(_ url: URL, bundleIdentifier: String,
+                                             allowLoopbackForTesting: Bool = false,
+                                             repository: String = "nXiaoK/QuietDesk") throws {
+        if isAllowedMobileLoopback(url, id: bundleIdentifier, productionID: IOSUpdateManifest.productionBundleIdentifier, enabled: allowLoopbackForTesting) { return }
+        try validateArchiveURL(url, bundleIdentifier: productionBundleIdentifier,
+                               allowLoopbackForTesting: false, repository: repository)
+    }
+
+    public static func validateIOSFeedURL(_ url: URL, bundleIdentifier: String,
+                                          allowLoopbackForTesting: Bool = false) throws {
+        if isAllowedMobileLoopback(url, id: bundleIdentifier, productionID: IOSUpdateManifest.productionBundleIdentifier, enabled: allowLoopbackForTesting) { return }
+        guard isHTTPS(url), url.host?.lowercased() == "github.com",
+              url.path.hasSuffix("/releases/latest/download/QuietDesk-ios-update.json"),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.query == nil, components.fragment == nil else { throw UpdateManifestError.unsafeURL }
+        let repository = String(url.path.dropFirst().dropLast("/releases/latest/download/QuietDesk-ios-update.json".count))
+        guard validRepository(repository) else { throw UpdateManifestError.unsafeURL }
+    }
+
+    public static func validateAndroidPackageURL(_ url: URL, packageName: String,
+                                                 allowLoopbackForTesting: Bool = false,
+                                                 repository: String = "nXiaoK/QuietDesk") throws {
+        if isAllowedMobileLoopback(url, id: packageName, productionID: AndroidUpdateManifest.productionPackageName, enabled: allowLoopbackForTesting) { return }
+        try validateArchiveURL(url, bundleIdentifier: productionBundleIdentifier,
+                               allowLoopbackForTesting: false, repository: repository)
+    }
+
+    public static func validateAndroidFeedURL(_ url: URL, packageName: String,
+                                              allowLoopbackForTesting: Bool = false) throws {
+        if isAllowedMobileLoopback(url, id: packageName, productionID: AndroidUpdateManifest.productionPackageName, enabled: allowLoopbackForTesting) { return }
+        guard isHTTPS(url), url.host?.lowercased() == "github.com",
+              url.path.hasSuffix("/releases/latest/download/QuietDesk-android-update.json"),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.query == nil, components.fragment == nil else { throw UpdateManifestError.unsafeURL }
+        let repository = String(url.path.dropFirst().dropLast("/releases/latest/download/QuietDesk-android-update.json".count))
+        guard validRepository(repository) else { throw UpdateManifestError.unsafeURL }
+    }
+
     public static func allowsRedirect(to url: URL, bundleIdentifier: String,
                                       allowLoopbackForTesting: Bool = false) -> Bool {
-        isHTTPS(url) || isAllowedLoopback(url, bundleIdentifier: bundleIdentifier, enabled: allowLoopbackForTesting)
+        isHTTPS(url)
+            || isAllowedLoopback(url, bundleIdentifier: bundleIdentifier, enabled: allowLoopbackForTesting)
+            || isAllowedMobileLoopback(url, id: bundleIdentifier, productionID: IOSUpdateManifest.productionBundleIdentifier, enabled: allowLoopbackForTesting)
     }
 
     private static func isHTTPS(_ url: URL) -> Bool {
@@ -399,6 +662,11 @@ public enum UpdateURLPolicy {
     }
     private static func isAllowedWindowsLoopback(_ url: URL, appId: String, enabled: Bool) -> Bool {
         enabled && appId != WindowsUpdateManifest.productionAppID && !appId.isEmpty
+            && url.scheme?.lowercased() == "http" && ["127.0.0.1", "localhost"].contains(url.host?.lowercased() ?? "")
+            && url.user == nil && url.password == nil
+    }
+    private static func isAllowedMobileLoopback(_ url: URL, id: String, productionID: String, enabled: Bool) -> Bool {
+        enabled && id != productionID && !id.isEmpty
             && url.scheme?.lowercased() == "http" && ["127.0.0.1", "localhost"].contains(url.host?.lowercased() ?? "")
             && url.user == nil && url.password == nil
     }

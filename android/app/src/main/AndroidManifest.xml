@@ -43,5 +43,9 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
             android:exported="false"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
+
+        <receiver
+            android:name="local.quietdesk.mobile.update.UpdateInstallReceiver"
+            android:exported="false" />
     </application>
 </manifest>

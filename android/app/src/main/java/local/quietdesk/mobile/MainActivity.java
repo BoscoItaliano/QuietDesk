@@ -30,6 +30,7 @@ import local.quietdesk.mobile.session.SessionActivity;
 import local.quietdesk.mobile.storage.DeviceRecord;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
 import local.quietdesk.mobile.storage.RelayNodeStore;
+import local.quietdesk.mobile.update.AndroidUpdater;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -61,6 +62,7 @@ public final class MainActivity extends Activity {
         super.onStart();
         lanDiscovery.start();
         renderLists();
+        AndroidUpdater.maybeAutoCheckWhenIdle(this);
     }
 
     @Override
@@ -141,7 +143,15 @@ public final class MainActivity extends Activity {
         mappingBtn.setAllCaps(false);
         mappingBtn.setOnClickListener(v -> NetworkTunnelDialogs.showPortMappingDialog(this, store));
         LinearLayout.LayoutParams tnLp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tnLp2.rightMargin = dp(6);
         tunnelActions.addView(mappingBtn, tnLp2);
+
+        Button updateBtn = new Button(this);
+        updateBtn.setText("检查更新");
+        updateBtn.setAllCaps(false);
+        updateBtn.setOnClickListener(v -> AndroidUpdater.showUpdateDialog(this));
+        LinearLayout.LayoutParams tnLp3 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f);
+        tunnelActions.addView(updateBtn, tnLp3);
 
         root.addView(tunnelActions, tunnelRowLp);
 
