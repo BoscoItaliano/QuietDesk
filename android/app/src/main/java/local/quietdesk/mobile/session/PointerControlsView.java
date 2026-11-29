@@ -1,0 +1,161 @@
+package local.quietdesk.mobile.session;
+
+import android.content.Context;
+import android.content.res.Configuration;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.widget.FrameLayout;
+import java.util.function.IntConsumer;
+
+final class PointerControlsView extends FrameLayout {
+    private final Disc left;
+    private final Disc right;
+    private final Disc middle;
+    private final Wheel wheel;
+
+    PointerControlsView(Context context, IntConsumer click, IntConsumer scroll) {
+        super(context);
+        left = new Disc(context, 0, () -> click.accept(0));
+        right = new Disc(context, 1, () -> click.accept(1));
+        middle = new Disc(context, 2, () -> click.accept(2));
+        wheel = new Wheel(context, scroll);
+        int size = SessionWidgets.dp(context, 52);
+        addView(left, new FrameLayout.LayoutParams(size, size));
+        addView(right, new FrameLayout.LayoutParams(size, size));
+        addView(middle, new FrameLayout.LayoutParams(SessionWidgets.dp(context, 48), SessionWidgets.dp(context, 48)));
+        addView(wheel, new FrameLayout.LayoutParams(SessionWidgets.dp(context, 48), SessionWidgets.dp(context, 118)));
+    }
+
+    @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        int size = SessionWidgets.dp(getContext(), 52);
+        int gap = SessionWidgets.dp(getContext(), 22);
+        int bottom = SessionWidgets.dp(getContext(), 20);
+        left.setLayoutParams(position(size, size, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, -(size + gap) / 2, 0, bottom));
+        right.setLayoutParams(position(size, size, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, (size + gap) / 2, 0, bottom));
+        int center = Math.round(h * (getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? .50f : .62f));
+        int mid = SessionWidgets.dp(getContext(), 48);
+        FrameLayout.LayoutParams midParams = new FrameLayout.LayoutParams(mid, mid, Gravity.TOP | Gravity.END);
+        midParams.rightMargin = SessionWidgets.dp(getContext(), 54);
+        midParams.topMargin = center - mid / 2;
+        middle.setLayoutParams(midParams);
+        int trackHeight = SessionWidgets.dp(getContext(), 118);
+        FrameLayout.LayoutParams wheelParams = new FrameLayout.LayoutParams(SessionWidgets.dp(getContext(), 48), trackHeight, Gravity.TOP | Gravity.END);
+        wheelParams.rightMargin = SessionWidgets.dp(getContext(), 1);
+        wheelParams.topMargin = center - trackHeight / 2;
+        wheel.setLayoutParams(wheelParams);
+    }
+
+    private FrameLayout.LayoutParams position(int width, int height, int gravity, int offset, int top, int bottom) {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(width, height, gravity);
+        lp.leftMargin = offset;
+        lp.topMargin = top;
+        lp.bottomMargin = bottom;
+        return lp;
+    }
+
+    private static final class Disc extends View {
+        private final int button;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        Disc(Context context, int button, Runnable click) {
+            super(context);
+            this.button = button;
+            setContentDescription(button == 0 ? "鼠标左键" : button == 1 ? "鼠标右键" : "鼠标中键");
+            setOnClickListener(v -> click.run());
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float cx = getWidth() / 2f, cy = getHeight() / 2f;
+            paint.setColor(SessionPalette.POINTER_DISC);
+            canvas.drawCircle(cx, cy, Math.min(Math.min(cx, cy), SessionWidgets.dp(getContext(), button == 2 ? 23 : 26)), paint);
+            float w = SessionWidgets.dp(getContext(), 22), h = SessionWidgets.dp(getContext(), 30);
+            RectF body = new RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2);
+            paint.setColor(SessionPalette.POINTER_GLYPH);
+            canvas.drawRoundRect(body, w / 2, w / 2, paint);
+            paint.setColor(SessionPalette.ACCENT);
+            if (button == 2) {
+                canvas.drawRoundRect(cx - w * .07f, body.top + h * .08f, cx + w * .07f, body.top + h * .35f, w, w, paint);
+            } else {
+                canvas.save();
+                canvas.clipRect(button == 0 ? body.left : cx, body.top, button == 0 ? cx : body.right, body.top + h * .31f);
+                canvas.drawRoundRect(body, w / 2, w / 2, paint);
+                canvas.restore();
+            }
+        }
+    }
+
+    private static final class Wheel extends View {
+        private final IntConsumer scroll;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float displacement;
+        private boolean dragging;
+        private final Runnable repeat = new Runnable() {
+            @Override public void run() {
+                if (dragging) {
+                    if (Math.abs(displacement) > 3) {
+                        int lines = Math.max(1, Math.round(Math.abs(displacement) / SessionWidgets.dp(getContext(), 8)));
+                        scroll.accept(displacement < 0 ? lines : -lines);
+                    }
+                    postDelayed(this, 90);
+                }
+            }
+        };
+
+        Wheel(Context context, IntConsumer scroll) {
+            super(context);
+            this.scroll = scroll;
+            setContentDescription("鼠标滚轮");
+            setOnClickListener(v -> scroll.accept(3));
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float w = getWidth(), h = getHeight();
+            float left = (w - SessionWidgets.dp(getContext(), 30)) / 2;
+            float right = w - left;
+            paint.setColor(SessionPalette.POINTER_DISC);
+            canvas.drawRoundRect(left, 0, right, h, (right - left) / 2, (right - left) / 2, paint);
+            float thumbH = SessionWidgets.dp(getContext(), 40);
+            float center = h / 2 + displacement;
+            paint.setColor(SessionPalette.WHEEL_THUMB);
+            canvas.drawRoundRect(left + 1, center - thumbH / 2, right - 1, center + thumbH / 2,
+                    SessionWidgets.dp(getContext(), 8), SessionWidgets.dp(getContext(), 8), paint);
+            paint.setColor(SessionPalette.ACCENT);
+            paint.setStyle(Paint.Style.FILL);
+            SessionWidgets.triangle(getContext(), canvas, paint, w / 2, center - SessionWidgets.dp(getContext(), 10), true);
+            canvas.drawCircle(w / 2, center, SessionWidgets.dp(getContext(), 2.5f), paint);
+            SessionWidgets.triangle(getContext(), canvas, paint, w / 2, center + SessionWidgets.dp(getContext(), 10), false);
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    if (event.getY() < getHeight() / 3f) { scroll.accept(3); return true; }
+                    if (event.getY() > getHeight() * 2f / 3f) { scroll.accept(-3); return true; }
+                    dragging = true;
+                    repeat.run();
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (dragging) {
+                        float max = (getHeight() - SessionWidgets.dp(getContext(), 40)) / 2f;
+                        displacement = Math.max(-max, Math.min(max, event.getY() - getHeight() / 2f));
+                        invalidate();
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    dragging = false;
+                    removeCallbacks(repeat);
+                    displacement = 0;
+                    invalidate();
+                    return true;
+                default:
+                    return true;
+            }
+        }
+    }
+}

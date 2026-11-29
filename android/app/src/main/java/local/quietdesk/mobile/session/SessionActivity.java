@@ -11,10 +11,8 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Insets;
-import android.graphics.Color;
-import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -36,6 +34,7 @@ import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -49,6 +48,9 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.ScrollView;
 import android.widget.LinearLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.RadioButton;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
@@ -57,7 +59,6 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import local.quietdesk.mobile.MobileUi;
 import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.DeviceRecord;
@@ -89,13 +90,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
     private static final String IME_SENTINEL = "\u200B";
     private static final int REQ_PICK_SEND_FILES = 401;
-    private static final int CANVAS = 0xFF111623;
-    private static final int DARK_SURFACE = 0xFF1D2637;
-    private static final int DARK_DOCK = 0xFF232D43;
-    private static final int DARK_BORDER = 0xFF38455F;
-    private static final int FOREGROUND = 0xFFF2F5FF;
-    private static final int SECONDARY = 0xFFAEBBD2;
-    private static final int DANGER = 0xFFFFAAB5;
+    private static final long[] QUALITY_PRESETS = {4, 8, 15, 30};
 
     private static final long FLAG_CONTROL = (1L << 18) | 0x01L;
     private static final long FLAG_SHIFT = (1L << 17) | 0x02L;
@@ -138,9 +133,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private CursorOverlayView cursorView;
     private EditText hiddenImeInput;
 
-    private LinearLayout topHud;
-    private TextView hudTitle;
-    private TextView hudMetrics;
+    private String hostName = "";
+    private TextView panelStatus;
     private LinearLayout sessionRow;
     private LinearLayout bottomToolbar;
     private LinearLayout dockTools;
@@ -150,19 +144,20 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private ScrollView computerKeyScroller;
     private Button inputMethodTab;
     private Button computerKeyboardTab;
-    private LinearLayout mouseControls;
-    private Button mouseLauncher;
-    private Button closeVirtualMouse;
+    private PointerControlsView pointerControls;
+    private VirtualMouseView virtualMouse;
+    private ImageView mouseLauncher;
     private TextView draggingLabel;
-    private Button restoreToolsBtn;
-    private Button disconnectBtn;
-    private Button modeBtn;
-    private Button operationsBtn;
-    private Button keyboardBtn;
-    private Button overviewBtn;
-    private Button showDesktopBtn;
+    private ImageView restoreToolsBtn;
+    private LinearLayout operationsBtn;
+    private LinearLayout keyboardBtn;
+    private LinearLayout overviewBtn;
+    private LinearLayout showDesktopBtn;
+    private TextView transientMessage;
+    private final Runnable hideTransientMessage = () -> transientMessage.setVisibility(View.GONE);
     private boolean keyboardPanelVisible;
     private boolean computerKeyboardSelected;
+    private boolean functionPage;
     private boolean combinationMode;
     private boolean expandedVirtualMouse;
     private boolean showVirtualMouse = true;
@@ -206,6 +201,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean remoteScreenLocked;
     private boolean supportsDesktopActions;
     private boolean supportsShowDesktop;
+    private boolean supportsLockScreenAction;
+    private boolean supportsRestartSystem;
+    private boolean supportsShutDownSystem;
     private String hostPlatform = "";
     private boolean effectMuted;
     private boolean effectPrivacy;
@@ -220,6 +218,25 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean mediaCommitted;
     private long lastCursorImageSeq = -1;
     private boolean hudExpanded = true;
+    private boolean operationsVisible;
+    private enum OperationsPage {
+        ROOT("", null), DISPLAY("显示", ROOT), RESOLUTION("分辨率", DISPLAY),
+        SECURITY("安全", ROOT), MORE("更多", ROOT), SYSTEM("系统快捷操作", ROOT), CONNECTION("连接详情", ROOT);
+
+        final String title;
+        final OperationsPage parent;
+        OperationsPage(String title, OperationsPage parent) {
+            this.title = title;
+            this.parent = parent;
+        }
+    }
+    private OperationsPage operationsPage = OperationsPage.ROOT;
+    private ScrollView operationsScroll;
+    private LinearLayout operationsPanel;
+    private LinearLayout operationsHeader;
+    private View operationsDismissLayer;
+    private LinearLayout operationsContent;
+    private boolean customBitrate;
     private boolean updatingImeText;
     private boolean polling;
 
@@ -296,7 +313,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         || super.onGenericMotionEvent(event);
             }
         };
-        stageLayout.setBackgroundColor(CANVAS);
+        stageLayout.setBackgroundColor(SessionPalette.BG);
         stageLayout.setFocusable(true);
         stageLayout.setFocusableInTouchMode(true);
 
@@ -351,12 +368,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(CANVAS);
-        buildTopHud(root);
+        root.setBackgroundColor(SessionPalette.BG);
         sessionRow = new LinearLayout(this);
         root.addView(sessionRow, new LinearLayout.LayoutParams(-1, 0, 1f));
         sessionRow.addView(stageLayout);
         buildBottomToolbar(sessionRow);
+        buildOperationsPanel();
+        buildTransientMessage();
         buildKeyboardPanel(root);
         applySessionOrientation(getResources().getConfiguration());
         configureSessionInsets(root);
@@ -467,55 +485,6 @@ public final class SessionActivity extends Activity implements TouchInputControl
         });
     }
 
-    private void buildTopHud(LinearLayout root) {
-        topHud = new LinearLayout(this);
-        topHud.setGravity(Gravity.CENTER_VERTICAL);
-        topHud.setPadding(dp(14), dp(5), dp(14), dp(5));
-        topHud.setBackgroundColor(CANVAS);
-
-        LinearLayout identity = new LinearLayout(this);
-        identity.setGravity(Gravity.CENTER_VERTICAL);
-        identity.setMinimumHeight(dp(48));
-        identity.setOnClickListener(v -> showConnectionDetails());
-        identity.setFocusable(true);
-        identity.setScreenReaderFocusable(true);
-        identity.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33465C8C), null,
-                roundedBox(Color.WHITE, 10, 0)));
-        ImageView monitor = new ImageView(this);
-        monitor.setImageResource(R.drawable.qd_remote_monitor);
-        monitor.setColorFilter(0xFFC2D1FF);
-        monitor.setBackground(roundedBox(0xFF28344E, 11, 0));
-        monitor.setPadding(dp(8), dp(8), dp(8), dp(8));
-        monitor.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        identity.addView(monitor, new LinearLayout.LayoutParams(dp(38), dp(38)));
-
-        LinearLayout info = new LinearLayout(this);
-        info.setOrientation(LinearLayout.VERTICAL);
-        info.setPaddingRelative(dp(10), 0, dp(6), 0);
-        hudTitle = hudText(record.displayTitle(), 15, FOREGROUND, true);
-        hudTitle.setSingleLine(true);
-        hudTitle.setEllipsize(TextUtils.TruncateAt.END);
-        info.addView(hudTitle);
-        hudMetrics = hudText("正在建立连接", 12, SECONDARY, false);
-        hudMetrics.setSingleLine(true);
-        hudMetrics.setEllipsize(TextUtils.TruncateAt.END);
-        info.addView(hudMetrics);
-        identity.addView(info, new LinearLayout.LayoutParams(0, -2, 1f));
-        ImageView detailsArrow = new ImageView(this);
-        detailsArrow.setImageResource(R.drawable.qd_remote_details);
-        detailsArrow.setColorFilter(SECONDARY);
-        detailsArrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        LinearLayout.LayoutParams detailsParams = new LinearLayout.LayoutParams(dp(16), dp(16));
-        detailsParams.setMarginEnd(dp(8));
-        identity.addView(detailsArrow, detailsParams);
-        topHud.addView(identity, new LinearLayout.LayoutParams(0, -2, 1f));
-
-        disconnectBtn = sessionButton("退出", v -> requestDisconnect());
-        styleSessionButton(disconnectBtn, DANGER, 0xFF2C2130, 0xFF794D5C);
-        topHud.addView(disconnectBtn);
-        root.addView(topHud, new LinearLayout.LayoutParams(-1, -2));
-    }
-
     private void requestDisconnect() {
         if (!connected) {
             finish();
@@ -523,7 +492,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         }
         new AlertDialog.Builder(this)
                 .setTitle("断开连接？")
-                .setMessage("将结束与 " + hudTitle.getText() + " 的远控会话。")
+                .setMessage("将结束与 " + currentHostName() + " 的远控会话。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("断开连接", (dialog, which) -> finish())
                 .show();
@@ -532,33 +501,36 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void buildBottomToolbar(LinearLayout parent) {
         bottomToolbar = new LinearLayout(this);
         bottomToolbar.setOrientation(LinearLayout.VERTICAL);
-        bottomToolbar.setBackground(roundedBox(DARK_DOCK, 17, DARK_BORDER));
-        bottomToolbar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        bottomToolbar.setBackgroundColor(SessionPalette.BG);
 
         dockTools = new LinearLayout(this);
         dockTools.setGravity(Gravity.CENTER);
-        overviewBtn = dockButton("窗口总览", R.drawable.qd_remote_monitor, v -> sendDesktopAction("missionControl"));
-        showDesktopBtn = dockButton("显示桌面", R.drawable.qd_remote_expand, v -> sendDesktopAction("showDesktop"));
-        keyboardBtn = dockButton("键盘", R.drawable.qd_remote_keyboard, v -> toggleKeyboardPanel());
-        modeBtn = dockButton("鼠标指针", R.drawable.qd_remote_trackpad, v -> showInputModeDialog());
-        operationsBtn = dockButton("操作", R.drawable.qd_remote_tools, v -> showSessionToolsDialog());
+        overviewBtn = dockButton("展示所有窗口", R.drawable.qd_session_overview, v -> sendDesktopAction("missionControl"));
+        showDesktopBtn = dockButton("显示桌面", R.drawable.qd_session_desktop, v -> sendDesktopAction("showDesktop"));
+        keyboardBtn = dockButton("键盘", R.drawable.qd_session_keyboard, v -> toggleKeyboardPanel());
+        operationsBtn = dockButton("操作", R.drawable.qd_session_tools, v -> toggleOperations());
         bottomToolbar.addView(dockTools);
 
         dockBox = new FrameLayout(this) {
             @Override
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
                 int available = View.MeasureSpec.getSize(widthMeasureSpec) - getPaddingLeft() - getPaddingRight();
-                bottomToolbar.getLayoutParams().width = Math.min(dp(430), Math.max(0, available));
+                boolean landscape = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+                bottomToolbar.getLayoutParams().width = landscape ? available : Math.min(dp(560), Math.max(0, available));
                 super.onMeasure(widthMeasureSpec, heightMeasureSpec);
             }
         };
-        dockBox.setPadding(dp(8), dp(4), dp(8), dp(4));
-        dockBox.addView(bottomToolbar, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        dockBox.addView(bottomToolbar, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         parent.addView(dockBox);
         dockBox.setVisibility(View.GONE);
 
-        restoreToolsBtn = sessionButton("显示工具栏", v -> setToolsExpanded(true));
-        FrameLayout.LayoutParams restoreParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+        restoreToolsBtn = SessionWidgets.icon(this, R.drawable.qd_session_tools, SessionPalette.LABEL);
+        restoreToolsBtn.setContentDescription("显示工具栏");
+        restoreToolsBtn.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        restoreToolsBtn.setBackground(new InsetDrawable(SessionWidgets.shape(this, SessionPalette.LAUNCHER, 20), dp(4)));
+        restoreToolsBtn.setPadding(dp(12), dp(12), dp(12), dp(12));
+        restoreToolsBtn.setOnClickListener(v -> setToolsExpanded(true));
+        FrameLayout.LayoutParams restoreParams = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM | Gravity.END);
         restoreParams.setMargins(dp(12), 0, dp(12), dp(12));
         stageLayout.addView(restoreToolsBtn, restoreParams);
     }
@@ -570,19 +542,20 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 ? new LinearLayout.LayoutParams(0, -1, 1f)
                 : new LinearLayout.LayoutParams(-1, 0, 1f));
         dockBox.setLayoutParams(landscape
-                ? new LinearLayout.LayoutParams(dp(92), -1)
-                : new LinearLayout.LayoutParams(-1, -2));
+                ? new LinearLayout.LayoutParams(dp(84), -1)
+                : new LinearLayout.LayoutParams(-1, dp(70)));
         dockTools.setOrientation(landscape ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         dockTools.removeAllViews();
-        Button[] orderedTools = landscape
-                ? new Button[] {operationsBtn, modeBtn, keyboardBtn, showDesktopBtn, overviewBtn}
-                : new Button[] {overviewBtn, showDesktopBtn, keyboardBtn, modeBtn, operationsBtn};
-        for (Button tool : orderedTools) {
+        LinearLayout[] orderedTools = landscape
+                ? new LinearLayout[] {operationsBtn, keyboardBtn, showDesktopBtn, overviewBtn}
+                : new LinearLayout[] {overviewBtn, showDesktopBtn, keyboardBtn, operationsBtn};
+        for (LinearLayout tool : orderedTools) {
             dockTools.addView(tool, landscape
-                    ? new LinearLayout.LayoutParams(-1, -2)
-                    : new LinearLayout.LayoutParams(0, -2, 1f));
+                    ? new LinearLayout.LayoutParams(-1, 0, 1f)
+                    : new LinearLayout.LayoutParams(0, -1, 1f));
         }
-        dockTools.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+        dockTools.setLayoutParams(new LinearLayout.LayoutParams(-1, -1));
+        if (operationsScroll != null) layoutOperationsPanel();
     }
 
     @Override
@@ -590,8 +563,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
         super.onConfigurationChanged(configuration);
         if (sessionRow != null) {
             touchController.cancelInteractions();
+            virtualMouse.cancel();
+            virtualMouse.setTranslationX(0);
+            virtualMouse.setTranslationY(0);
             touchController.releasePointerCaptureIfHeld();
             applySessionOrientation(configuration);
+            buildComputerKeys(functionPage);
+            if (expandedVirtualMouse) virtualMouse.post(virtualMouse::positionPointer);
             enterImmersiveFullscreen();
         }
     }
@@ -604,49 +582,53 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void buildMouseControls() {
-        mouseControls = new LinearLayout(this);
-        mouseControls.setGravity(Gravity.CENTER_VERTICAL);
-        mouseControls.setPadding(dp(4), dp(4), dp(4), dp(4));
-        mouseControls.setBackground(roundedBox(DARK_DOCK, 12, DARK_BORDER));
-        mouseControls.addView(mouseButton("左键", 0));
-        mouseControls.addView(mouseButton("中键", 2));
-        mouseControls.addView(mouseButton("右键", 1));
-        Button wheelUp = sessionButton("↑", v -> touchController.rollMouseWheel(3));
-        wheelUp.setContentDescription("滚轮向上");
-        mouseControls.addView(wheelUp);
-        Button wheelDown = sessionButton("↓", v -> touchController.rollMouseWheel(-3));
-        wheelDown.setContentDescription("滚轮向下");
-        mouseControls.addView(wheelDown);
-        closeVirtualMouse = sessionButton("收起", v -> {
-            expandedVirtualMouse = false;
-            updateMouseControls();
+        pointerControls = new PointerControlsView(this, touchController::clickMouseButton, touchController::rollMouseWheel);
+        stageLayout.addView(pointerControls, new FrameLayout.LayoutParams(-1, -1));
+        virtualMouse = new VirtualMouseView(this, new VirtualMouseView.Actions() {
+            @Override public float[] clamp(float x, float y) {
+                return touchController.clampStagePoint(x, y);
+            }
+            @Override public void move(float x, float y, boolean dragging) {
+                touchController.movePointerToStagePoint(x, y, dragging);
+            }
+            @Override public void button(int button, boolean down) {
+                touchController.setMouseButtonDown(button, down);
+            }
+            @Override public void wheel(int lines) { touchController.rollMouseWheel(lines); }
+            @Override public void close() {
+                virtualMouse.cancel();
+                expandedVirtualMouse = false;
+                updateMouseControls();
+            }
         });
-        mouseControls.addView(closeVirtualMouse);
-        FrameLayout.LayoutParams controlsParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        controlsParams.bottomMargin = dp(10);
-        stageLayout.addView(mouseControls, controlsParams);
+        FrameLayout.LayoutParams mouseParams = new FrameLayout.LayoutParams(dp(124), dp(186), Gravity.END | Gravity.CENTER_VERTICAL);
+        mouseParams.rightMargin = dp(8);
+        mouseParams.bottomMargin = dp(24);
+        stageLayout.addView(virtualMouse, mouseParams);
 
-        mouseLauncher = sessionButton("鼠标", v -> {
+        mouseLauncher = SessionWidgets.icon(this, R.drawable.qd_session_mouse, SessionPalette.LABEL);
+        mouseLauncher.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        mouseLauncher.setContentDescription("展开虚拟鼠标");
+        mouseLauncher.setBackground(new InsetDrawable(SessionWidgets.shape(this, SessionPalette.LAUNCHER, 20), dp(4)));
+        mouseLauncher.setPadding(dp(12), dp(12), dp(12), dp(12));
+        mouseLauncher.setOnClickListener(v -> {
             expandedVirtualMouse = true;
             updateMouseControls();
+            virtualMouse.post(virtualMouse::positionPointer);
         });
-        FrameLayout.LayoutParams launcherParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL | Gravity.END);
-        launcherParams.rightMargin = dp(9);
+        FrameLayout.LayoutParams launcherParams = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER_VERTICAL | Gravity.END);
+        launcherParams.rightMargin = dp(2);
         stageLayout.addView(mouseLauncher, launcherParams);
 
-        draggingLabel = hudText("拖动", 13, FOREGROUND, true);
-        draggingLabel.setPadding(dp(9), dp(4), dp(9), dp(4));
-        draggingLabel.setBackground(roundedBox(DARK_DOCK, 8, DARK_BORDER));
+        draggingLabel = SessionWidgets.text(this, "拖动", 16, SessionPalette.LABEL, true);
+        draggingLabel.setPadding(dp(12), dp(6), dp(12), dp(6));
+        draggingLabel.setBackground(SessionWidgets.shape(this, SessionPalette.HINT, 6));
         draggingLabel.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         FrameLayout.LayoutParams draggingParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-        draggingParams.topMargin = dp(8);
-        draggingParams.leftMargin = dp(8);
+        draggingParams.topMargin = dp(10);
+        draggingParams.leftMargin = dp(10);
         stageLayout.addView(draggingLabel, draggingParams);
         draggingLabel.setVisibility(View.GONE);
-    }
-
-    private Button mouseButton(String label, int button) {
-        return sessionButton(label, v -> touchController.clickMouseButton(button));
     }
 
     private void updateMouseControls() {
@@ -654,29 +636,79 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean directExpanded = direct && showVirtualMouse && expandedVirtualMouse;
         boolean show = hudExpanded && canInjectControl();
         mouseLauncher.setVisibility(show && direct && showVirtualMouse && !expandedVirtualMouse ? View.VISIBLE : View.GONE);
-        mouseControls.setVisibility(show && (directExpanded || (!direct && showPointerButtons)) ? View.VISIBLE : View.GONE);
-        closeVirtualMouse.setVisibility(directExpanded ? View.VISIBLE : View.GONE);
+        virtualMouse.setVisibility(show && directExpanded ? View.VISIBLE : View.GONE);
+        pointerControls.setVisibility(show && !direct && showPointerButtons ? View.VISIBLE : View.GONE);
         touchController.setDirectMouseExpanded(show && directExpanded);
     }
 
     private void buildKeyboardPanel(LinearLayout root) {
         keyboardPanel = new LinearLayout(this);
         keyboardPanel.setOrientation(LinearLayout.VERTICAL);
-        keyboardPanel.setBackgroundColor(DARK_SURFACE);
+        keyboardPanel.setBackgroundColor(SessionPalette.KEYBOARD_BG);
         LinearLayout tabs = new LinearLayout(this);
+        tabs.setGravity(Gravity.CENTER_VERTICAL);
+        tabs.setBackgroundColor(SessionPalette.KEYBOARD_TABS);
         inputMethodTab = sessionButton("输入法", v -> switchKeyboard(false));
         computerKeyboardTab = sessionButton("电脑键盘", v -> switchKeyboard(true));
-        tabs.addView(inputMethodTab, new LinearLayout.LayoutParams(0, -2, 1f));
-        tabs.addView(computerKeyboardTab, new LinearLayout.LayoutParams(0, -2, 1f));
-        tabs.addView(sessionButton("关闭", v -> {
+        inputMethodTab.setTextSize(17);
+        computerKeyboardTab.setTextSize(17);
+        tabs.addView(inputMethodTab, new LinearLayout.LayoutParams(0, -1, 1f));
+        tabs.addView(computerKeyboardTab, new LinearLayout.LayoutParams(0, -1, 1f));
+        TextView close = SessionWidgets.text(this, "×", 26, SessionPalette.KEYBOARD_TABS, true);
+        close.setGravity(Gravity.CENTER);
+        close.setIncludeFontPadding(false);
+        close.setContentDescription("关闭键盘");
+        close.setBackground(SessionWidgets.shape(this, SessionPalette.CLOSE_DISC, 24));
+        close.setOnClickListener(v -> {
             hideSoftKeyboard();
             updateSessionChrome();
-        }));
-        keyboardPanel.addView(tabs, new LinearLayout.LayoutParams(-1, -2));
+        });
+        FrameLayout closeTarget = new FrameLayout(this);
+        closeTarget.addView(close, new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER));
+        tabs.addView(closeTarget, new LinearLayout.LayoutParams(dp(58), -1));
+        keyboardPanel.addView(tabs, new LinearLayout.LayoutParams(-1, dp(46)));
 
         computerKeys = new LinearLayout(this);
         computerKeys.setOrientation(LinearLayout.VERTICAL);
+        computerKeys.setPadding(dp(8), dp(8), dp(8), dp(8));
         computerKeyScroller = new ScrollView(this) {
+            private float downX;
+            private float downY;
+            private boolean swiping;
+
+            @Override public boolean onInterceptTouchEvent(MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downX = event.getX();
+                        downY = event.getY();
+                        swiping = false;
+                        break;
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = event.getX() - downX;
+                        float dy = event.getY() - downY;
+                        if (Math.abs(dx) > ViewConfiguration.get(getContext()).getScaledTouchSlop()
+                                && Math.abs(dx) > Math.abs(dy)) {
+                            swiping = true;
+                            return true;
+                        }
+                        break;
+                }
+                return super.onInterceptTouchEvent(event);
+            }
+
+            @Override public boolean onTouchEvent(MotionEvent event) {
+                if (swiping) {
+                    if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                        buildComputerKeys(event.getX() < downX);
+                        swiping = false;
+                    } else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                        swiping = false;
+                    }
+                    return true;
+                }
+                return super.onTouchEvent(event);
+            }
+
             @Override
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
                 Configuration configuration = getResources().getConfiguration();
@@ -696,35 +728,38 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void buildComputerKeys(boolean functionPage) {
+        this.functionPage = functionPage;
         computerKeys.removeAllViews();
         LinearLayout modifiers = new LinearLayout(this);
+        modifiers.setGravity(Gravity.CENTER_VERTICAL);
+        CheckBox combinations = new CheckBox(this);
+        combinations.setText("组合键模式");
+        combinations.setTextSize(17);
+        combinations.setTextColor(combinationMode ? SessionPalette.KEYBOARD_ACCENT : SessionPalette.COMBO_LABEL);
+        combinations.setButtonTintList(ColorStateList.valueOf(combinationMode ? SessionPalette.CHECKBOX_ON : SessionPalette.CHECKBOX_BORDER));
+        combinations.setChecked(combinationMode);
+        combinations.setOnCheckedChangeListener((button, checked) -> {
+            combinationMode = checked;
+            clearAllStickyModifiers();
+            buildComputerKeys(this.functionPage);
+            if (checked) showCombinationToast();
+        });
+        modifiers.addView(combinations, new LinearLayout.LayoutParams(0, dp(keyHeight()), 2.3f));
         ctrlModBtn = desktopKeyButton("Control", v -> toggleModifier(0));
         shiftModBtn = desktopKeyButton("Shift", v -> toggleModifier(1));
         optModBtn = desktopKeyButton("Option", v -> toggleModifier(2));
         cmdModBtn = desktopKeyButton("⌘", v -> toggleModifier(3));
         for (Button button : new Button[] {ctrlModBtn, shiftModBtn, optModBtn, cmdModBtn}) {
-            modifiers.addView(button, new LinearLayout.LayoutParams(0, -2, 1f));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(keyHeight()), 1f);
+            lp.leftMargin = dp(3);
+            modifiers.addView(button, lp);
         }
         refreshModifierPills();
         computerKeys.addView(modifiers, new LinearLayout.LayoutParams(-1, -2));
 
-        LinearLayout keyActions = new LinearLayout(this);
-        CheckBox combinations = new CheckBox(this);
-        combinations.setText("组合键模式");
-        combinations.setTextColor(FOREGROUND);
-        combinations.setChecked(combinationMode);
-        combinations.setOnCheckedChangeListener((button, checked) -> {
-            combinationMode = checked;
-            clearAllStickyModifiers();
-        });
-        keyActions.addView(combinations);
-        keyActions.addView(desktopKeyButton(functionPage ? "字母数字" : "功能键", v -> buildComputerKeys(!functionPage)));
-        keyActions.addView(desktopKeyButton("键入密码", v -> showSecurePasswordDialog()));
-        computerKeys.addView(keyActions, new LinearLayout.LayoutParams(-1, -2));
-
         if (functionPage) {
-            addDesktopKeyRow(new String[] {"Esc", "F1", "F2", "F3", "F4", "F5", "F6"},
-                    new int[] {0x35, 0x7A, 0x78, 0x63, 0x76, 0x60, 0x61});
+            addDesktopKeyRow(new String[] {"`", "Esc", "F1", "F2", "F3", "F4", "F5", "F6"},
+                    new int[] {0x32, 0x35, 0x7A, 0x78, 0x63, 0x76, 0x60, 0x61});
             addDesktopKeyRow(new String[] {"Tab", "F7", "F8", "F9", "F10", "F11", "F12"},
                     new int[] {0x30, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F});
             addDesktopKeyRow(new String[] {"Home", "End", "PgUp", "PgDn", "Del"},
@@ -732,17 +767,37 @@ public final class SessionActivity extends Activity implements TouchInputControl
             addDesktopKeyRow(new String[] {"←", "↓", "↑", "→", "Space", "Enter"},
                     new int[] {0x7B, 0x7D, 0x7E, 0x7C, 0x31, 0x24});
         } else {
+            addDesktopKeyRow(new String[] {"_ -", "+ =", "{ [", "} ]", "| \\", ": ;", "\" '", "< ,", "> .", "? /"},
+                    new int[] {0x1B, 0x18, 0x21, 0x1E, 0x2A, 0x29, 0x27, 0x2B, 0x2F, 0x2C});
             addDesktopKeyRow(new String[] {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
                     new int[] {0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19, 0x1D});
             addDesktopKeyRow(new String[] {"Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"},
                     new int[] {0x0C, 0x0D, 0x0E, 0x0F, 0x11, 0x10, 0x20, 0x22, 0x1F, 0x23});
-            addDesktopKeyRow(new String[] {"A", "S", "D", "F", "G", "H", "J", "K", "L", "⌫"},
+            addDesktopKeyRow(new String[] {"A", "S", "D", "F", "G", "H", "J", "K", "L", "←"},
                     new int[] {0x00, 0x01, 0x02, 0x03, 0x05, 0x04, 0x26, 0x28, 0x25, 0x33});
             addDesktopKeyRow(new String[] {"Z", "X", "C", "V", "B", "N", "M", "Space", "Enter"},
                     new int[] {0x06, 0x07, 0x08, 0x09, 0x0B, 0x2D, 0x2E, 0x31, 0x24});
-            addDesktopKeyRow(new String[] {"`", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/"},
-                    new int[] {0x32, 0x1B, 0x18, 0x21, 0x1E, 0x2A, 0x29, 0x27, 0x2B, 0x2F, 0x2C});
         }
+        LinearLayout dots = new LinearLayout(this);
+        dots.setGravity(Gravity.CENTER);
+        for (int i = 0; i < 2; i++) {
+            final boolean page = i == 1;
+            View dot = new View(this);
+            dot.setBackground(SessionWidgets.shape(this, page == functionPage ? SessionPalette.PAGE_DOT_ON : SessionPalette.PAGE_DOT_OFF, 2));
+            FrameLayout target = new FrameLayout(this);
+            target.setContentDescription(page ? "键盘第二页" : "键盘第一页");
+            target.setSelected(page == functionPage);
+            target.setOnClickListener(v -> buildComputerKeys(page));
+            target.addView(dot, new FrameLayout.LayoutParams(dp(18), dp(4), Gravity.CENTER));
+            LinearLayout.LayoutParams targetParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+            if (i != 0) targetParams.leftMargin = -dp(22);
+            dots.addView(target, targetParams);
+        }
+        computerKeys.addView(dots);
+    }
+
+    private int keyHeight() {
+        return getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 30 : 46;
     }
 
     private void addDesktopKeyRow(String[] labels, int[] codes) {
@@ -750,20 +805,54 @@ public final class SessionActivity extends Activity implements TouchInputControl
         for (int i = 0; i < labels.length; i++) {
             int code = codes[i];
             Button button = desktopKeyButton(labels[i], v -> sendDesktopKeyboardKey(code));
-            row.addView(button, new LinearLayout.LayoutParams(0, -2, labels[i].length() >= 4 ? 2f : 1f));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(keyHeight()), labels[i].length() >= 4 ? 2f : 1f);
+            if (i > 0) lp.leftMargin = dp(6);
+            row.addView(button, lp);
         }
-        computerKeys.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
+        rowParams.topMargin = dp(6);
+        computerKeys.addView(row, rowParams);
     }
 
     private Button desktopKeyButton(String label, View.OnClickListener action) {
         Button button = sessionButton(label, action);
         button.setMinimumWidth(0);
         button.setMinWidth(0);
-        button.setMinimumHeight(dp(36));
-        button.setMinHeight(dp(36));
+        button.setMinimumHeight(0);
+        button.setMinHeight(0);
         button.setPadding(dp(3), 0, dp(3), 0);
         button.setSingleLine(true);
+        button.setTextSize(label.length() == 1 ? 20 : label.length() <= 3 ? 16 : 15);
+        button.setTextColor(SessionPalette.KEY_LABEL);
+        button.setBackground(SessionWidgets.shape(this, SessionPalette.KEYBOARD_TABS, 6));
         return button;
+    }
+
+    private void showCombinationToast() {
+        showTransientMessage("组合键模式：选择" + ("windows".equals(hostPlatform) ? "Ctrl/Shift/Alt/Win" : "Control/Shift/Option/⌘")
+                + "来使用组合键", SessionPalette.KEYBOARD_ACCENT, 2500);
+    }
+
+    private void buildTransientMessage() {
+        transientMessage = SessionWidgets.text(this, "", 15, SessionPalette.LABEL, false);
+        transientMessage.setGravity(Gravity.CENTER);
+        transientMessage.setPadding(dp(14), dp(10), dp(14), dp(10));
+        transientMessage.setBackground(SessionWidgets.shape(this, SessionPalette.TOAST, 10));
+        transientMessage.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        params.bottomMargin = dp(12);
+        stageLayout.addView(transientMessage, params);
+        transientMessage.setVisibility(View.GONE);
+    }
+
+    private void showTransientMessage(String text, int color, long duration) {
+        uiHandler.removeCallbacks(hideTransientMessage);
+        transientMessage.setMaxWidth(Math.max(dp(48), stageLayout.getWidth() - dp(48)));
+        transientMessage.setText(text);
+        transientMessage.setTextColor(color);
+        transientMessage.setVisibility(View.VISIBLE);
+        transientMessage.bringToFront();
+        uiHandler.postDelayed(hideTransientMessage, duration);
     }
 
     private void toggleModifier(int index) {
@@ -790,6 +879,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         hudExpanded = expanded;
         if (!expanded) {
             hideSoftKeyboard();
+            closeOperations();
         }
         updateSessionChrome();
     }
@@ -798,45 +888,27 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean expanded = hudExpanded || !connected;
         boolean control = canInjectControl();
         boolean keyboardOpen = expanded && control && keyboardPanelVisible;
-        topHud.setVisibility(expanded && !keyboardOpen ? View.VISIBLE : View.GONE);
         dockBox.setVisibility(connected && expanded && !keyboardOpen ? View.VISIBLE : View.GONE);
-        restoreToolsBtn.setVisibility(!expanded ? View.VISIBLE : View.GONE);
+        restoreToolsBtn.setVisibility(connected && !expanded ? View.VISIBLE : View.GONE);
         keyboardPanel.setVisibility(keyboardOpen ? View.VISIBLE : View.GONE);
         computerKeyScroller.setVisibility(keyboardOpen && computerKeyboardSelected ? View.VISIBLE : View.GONE);
-        styleSessionButton(inputMethodTab, FOREGROUND, !computerKeyboardSelected ? 0xFF3A4B70 : DARK_DOCK, 0);
-        styleSessionButton(computerKeyboardTab, FOREGROUND, computerKeyboardSelected ? 0xFF3A4B70 : DARK_DOCK, 0);
+        styleKeyboardTab(inputMethodTab, !computerKeyboardSelected);
+        styleKeyboardTab(computerKeyboardTab, computerKeyboardSelected);
         keyboardBtn.setEnabled(control);
-        keyboardBtn.setAlpha(control ? 1 : 0.55f);
-        styleSessionButton(keyboardBtn, FOREGROUND, keyboardOpen ? 0xFF3A4B70 : DARK_DOCK, 0);
+        keyboardBtn.setAlpha(control ? 1 : 0.46f);
+        keyboardBtn.setBackground(SessionWidgets.shape(this, keyboardOpen ? SessionPalette.TOOLBAR_ACTIVE : SessionPalette.BG, 6));
+        operationsBtn.setBackground(SessionWidgets.shape(this, operationsVisible ? SessionPalette.TOOLBAR_ACTIVE : SessionPalette.BG, 6));
         overviewBtn.setVisibility(control && supportsDesktopActions ? View.VISIBLE : View.GONE);
         showDesktopBtn.setVisibility(control && supportsShowDesktop ? View.VISIBLE : View.GONE);
-        modeBtn.setVisibility(control && !supportsDesktopActions && !supportsShowDesktop ? View.VISIBLE : View.GONE);
-        boolean trackpad = touchController.getTouchMode() == TouchInputController.MODE_TRACKPAD;
-        modeBtn.setText(trackpad ? "鼠标指针" : "屏幕触控");
-        setDockIcon(modeBtn, trackpad ? R.drawable.qd_remote_trackpad : R.drawable.qd_remote_touch);
-        disconnectBtn.setText(connected ? "断开" : "退出");
         updateMouseControls();
     }
 
-    private void showInputModeDialog() {
-        if (!canInjectControl()) {
-            return;
-        }
-        String[] modes = {"屏幕触控", "鼠标指针"};
-        boolean trackpad = touchController.getTouchMode() == TouchInputController.MODE_TRACKPAD;
-        new AlertDialog.Builder(this)
-                .setTitle("操作方式")
-                .setSingleChoiceItems(modes, trackpad ? 1 : 0, (dialog, option) -> {
-                    int mode = option == 0 ? TouchInputController.MODE_DIRECT_TOUCH : TouchInputController.MODE_TRACKPAD;
-                    if (mode != touchController.getTouchMode()) {
-                        expandedVirtualMouse = false;
-                        touchController.setTouchMode(mode);
-                        updateSessionChrome();
-                    }
-                    dialog.dismiss();
-                })
-                .setNegativeButton("取消", null)
-                .show();
+    private void styleKeyboardTab(Button button, boolean selected) {
+        button.setTextColor(selected ? SessionPalette.KEYBOARD_ACCENT : SessionPalette.KEY_LABEL);
+        button.setBackground(SessionWidgets.shape(this, SessionPalette.KEYBOARD_TABS, 0));
+        Drawable underline = selected ? SessionWidgets.shape(this, SessionPalette.KEYBOARD_ACCENT, 1) : null;
+        if (underline != null) underline.setBounds(0, 0, (int) Math.ceil(button.getPaint().measureText(button.getText().toString())), dp(2));
+        button.setCompoundDrawables(null, null, null, underline);
     }
 
     private void toggleViewOnly() {
@@ -849,28 +921,24 @@ public final class SessionActivity extends Activity implements TouchInputControl
         }
         touchController.updateCursorVisibility();
         updateSessionChrome();
-        updateHudMetrics();
+        updatePanelStatus();
+        refreshOperationsPage(true);
     }
 
-    private Button dockButton(String label, int icon, View.OnClickListener onClick) {
-        Button button = sessionButton(label, onClick);
-        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        button.setPadding(0, dp(4), 0, dp(4));
-        button.setGravity(Gravity.CENTER);
-        button.setCompoundDrawablePadding(dp(3));
-        setDockIcon(button, icon);
-        styleSessionButton(button, FOREGROUND, DARK_DOCK, 0);
-        return button;
-    }
-
-    private void setDockIcon(Button button, int icon) {
-        Drawable drawable = getDrawable(icon);
-        if (drawable != null) {
-            drawable = drawable.mutate();
-            drawable.setTint(FOREGROUND);
-            drawable.setBounds(0, 0, dp(21), dp(21));
-        }
-        button.setCompoundDrawables(null, drawable, null, null);
+    private LinearLayout dockButton(String label, int icon, View.OnClickListener onClick) {
+        LinearLayout item = SessionWidgets.column(this);
+        item.setGravity(Gravity.CENTER);
+        item.setContentDescription(label);
+        item.setOnClickListener(onClick);
+        item.setBackground(SessionWidgets.shape(this, SessionPalette.BG, 6));
+        item.addView(SessionWidgets.icon(this, icon, SessionPalette.TOOLBAR_ITEM),
+                new LinearLayout.LayoutParams(dp(26), dp(26)));
+        TextView text = SessionWidgets.text(this, label, 13, SessionPalette.TOOLBAR_ITEM, false);
+        text.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(4);
+        item.addView(text, params);
+        return item;
     }
 
     private Button sessionButton(String label, View.OnClickListener onClick) {
@@ -886,36 +954,15 @@ public final class SessionActivity extends Activity implements TouchInputControl
         button.setStateListAnimator(null);
         button.setBackgroundTintList(null);
         button.setPadding(dp(10), dp(5), dp(10), dp(5));
-        styleSessionButton(button, FOREGROUND, DARK_SURFACE, DARK_BORDER);
+        styleSessionButton(button, SessionPalette.LABEL, SessionPalette.CARD);
         button.setOnClickListener(onClick);
         return button;
     }
 
-    private void styleSessionButton(Button button, int foreground, int surface, int border) {
+    private void styleSessionButton(Button button, int foreground, int surface) {
         button.setTextColor(foreground);
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x339CB9FF),
-                roundedBox(surface, 10, border), null));
-    }
-
-    private TextView hudText(String text, int size, int color, boolean bold) {
-        TextView label = new TextView(this);
-        label.setText(text);
-        label.setTextColor(color);
-        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
-        if (bold) {
-            label.setTypeface(Typeface.DEFAULT_BOLD);
-        }
-        return label;
-    }
-
-    private GradientDrawable roundedBox(int background, int radius, int border) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(background);
-        shape.setCornerRadius(dp(radius));
-        if (border != 0) {
-            shape.setStroke(dp(1), border);
-        }
-        return shape;
+                SessionWidgets.shape(this, surface, 10), null));
     }
 
     private void refreshModifierPills() {
@@ -928,26 +975,27 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void styleModButton(Button button, String label, int state) {
         button.setText(state == 2 ? label + "•" : label);
-        styleSessionButton(button, FOREGROUND, state == 2 ? 0xFF845027
-                : state == 1 ? 0xFF315596 : DARK_SURFACE, DARK_BORDER);
+        button.setTextColor(state != 0 ? SessionPalette.LABEL : SessionPalette.MODIFIER_LABEL);
+        button.setBackground(SessionWidgets.shape(this, state != 0 ? SessionPalette.ACCENT : SessionPalette.KEYBOARD_TABS,
+                6, combinationMode ? SessionPalette.KEYBOARD_ACCENT : 0));
     }
 
     private void buildCenterOverlay() {
         centerOverlay = new LinearLayout(this);
         centerOverlay.setOrientation(LinearLayout.VERTICAL);
         centerOverlay.setGravity(Gravity.CENTER_HORIZONTAL);
-        centerOverlay.setBackground(roundedBox(DARK_SURFACE, 19, DARK_BORDER));
+        centerOverlay.setBackground(SessionWidgets.shape(this, SessionPalette.PANEL, 14));
         int pad = dp(15);
         centerOverlay.setPadding(pad, pad, pad, pad);
         centerOverlay.setClickable(true);
 
-        overlayTitle = hudText("正在建立加密连接", 18, FOREGROUND, true);
+        overlayTitle = SessionWidgets.text(this, "正在建立加密连接", 18, SessionPalette.LABEL, true);
         overlayTitle.setGravity(Gravity.CENTER);
         overlayTitle.setAccessibilityHeading(true);
         overlayTitle.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         centerOverlay.addView(overlayTitle);
 
-        overlayMessage = hudText("正在等待远端设备响应。", 13, SECONDARY, false);
+        overlayMessage = SessionWidgets.text(this, "正在等待远端设备响应。", 14, SessionPalette.SECONDARY, false);
         overlayMessage.setGravity(Gravity.CENTER);
         overlayMessage.setPadding(0, dp(8), 0, dp(12));
         centerOverlay.addView(overlayMessage);
@@ -960,13 +1008,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
             }
         });
         retryButton.setVisibility(View.GONE);
-        styleSessionButton(retryButton, Color.WHITE, MobileUi.BLUE, 0);
-        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(-2, -2);
+        styleSessionButton(retryButton, SessionPalette.LABEL, SessionPalette.ACCENT);
+        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(-2, dp(44));
         retryParams.setMarginEnd(dp(6));
         actions.addView(retryButton, retryParams);
 
         returnButton = sessionButton("取消连接", v -> finish());
-        actions.addView(returnButton);
+        actions.addView(returnButton, new LinearLayout.LayoutParams(-2, dp(44)));
         centerOverlay.addView(actions);
 
         FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
@@ -1245,6 +1293,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (!canInjectControl()) {
             return;
         }
+        closeOperations();
         keyboardPanelVisible = true;
         computerKeyboardSelected = computer;
         updateSessionChrome();
@@ -1285,6 +1334,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (keyboardPanelVisible) {
             hideSoftKeyboard();
             updateSessionChrome();
+        } else if (operationsVisible && operationsPage != OperationsPage.ROOT) {
+            backOperationsPage();
+        } else if (operationsVisible) {
+            closeOperations();
         } else {
             super.onBackPressed();
         }
@@ -1379,7 +1432,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     @Override
-    public void onZoomChanged(float scale) {}
+    public void onZoomChanged(float scale) {
+        refreshOperationsPage(true);
+    }
 
     @Override
     public void onDragChanged(boolean dragging) {
@@ -1495,6 +1550,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         remoteScreenLocked = ev.optBoolean("screenLocked", false);
                         supportsDesktopActions = ev.optBoolean("desktopActions", false);
                         supportsShowDesktop = ev.optBoolean("showDesktop", false);
+                        supportsLockScreenAction = ev.optBoolean("lockScreenAction", false);
+                        supportsRestartSystem = ev.optBoolean("restartSystem", false);
+                        supportsShutDownSystem = ev.optBoolean("shutDownSystem", false);
                         hostPlatform = ev.isNull("hostPlatform") ? "" : ev.optString("hostPlatform", "");
                         refreshModifierPills();
                         appliedLongestEdge = ev.optLong("longestEdge", appliedLongestEdge);
@@ -1510,12 +1568,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
                             decoder.updateDimensions(videoWidth, videoHeight);
                         }
                         if (!remoteName.isEmpty()) {
-                            hudTitle.setText(remoteName);
+                            hostName = remoteName;
                         }
                         updateSessionChrome();
                         store.updateConfirmedHost(record.id, remoteName, remoteId);
                         applyAspectFitLayout();
-                        updateHudMetrics();
+                        updatePanelStatus();
+                        refreshOperationsPage(true);
                         centerOverlay.setVisibility(View.GONE);
                         break;
                     }
@@ -1530,7 +1589,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                             hideSoftKeyboard();
                         }
                         updateSessionChrome();
-                        updateHudMetrics();
+                        updatePanelStatus();
+                        refreshOperationsPage(true);
                         break;
                     }
                     case "cursor": {
@@ -1574,7 +1634,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                             Toast.makeText(this, "画质调整提示：" + err, Toast.LENGTH_SHORT).show();
                         }
                         applyAspectFitLayout();
-                        updateHudMetrics();
+                        updatePanelStatus();
+                        refreshOperationsPage(true);
                         break;
                     }
                     case "displays": {
@@ -1600,6 +1661,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         if (err != null && !err.isEmpty()) {
                             Toast.makeText(this, "显示器切换失败：" + err, Toast.LENGTH_SHORT).show();
                         }
+                        refreshOperationsPage(true);
                         break;
                     }
                     case "audio": {
@@ -1613,7 +1675,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         if (err != null && !err.isEmpty()) {
                             Toast.makeText(this, "音频提示：" + err, Toast.LENGTH_SHORT).show();
                         }
-                        updateHudMetrics();
+                        updatePanelStatus();
+                        refreshOperationsPage(true);
                         break;
                     }
                     case "sessionEffects": {
@@ -1625,6 +1688,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         if (err != null && !err.isEmpty()) {
                             Toast.makeText(this, "主机模式提示：" + err, Toast.LENGTH_SHORT).show();
                         }
+                        refreshOperationsPage(true);
                         break;
                     }
                     case "sessionUnlock": {
@@ -1636,12 +1700,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         } else if (err != null && !err.isEmpty()) {
                             Toast.makeText(this, "解锁未完成：" + err, Toast.LENGTH_SHORT).show();
                         }
+                        refreshOperationsPage(true);
                         break;
                     }
                     case "desktopAction": {
                         String err = ev.isNull("error") ? null : ev.optString("error", null);
                         if (err != null && !err.isEmpty()) {
-                            Toast.makeText(this, "桌面动作失败：" + err, Toast.LENGTH_SHORT).show();
+                            showTransientMessage("操作失败：" + err, SessionPalette.LABEL, 5000);
                         }
                         break;
                     }
@@ -1687,17 +1752,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     }
                     case "mediaCommitted": {
                         mediaCommitted = true;
-                        updateHudMetrics();
+                        updatePanelStatus();
                         break;
                     }
                     case "relayPath": {
                         updateRelayPath(ev.optString("state", ""), ev.optBoolean("viaTailnet", false));
-                        updateHudMetrics();
+                        updatePanelStatus();
                         break;
                     }
                     case "rtt": {
                         latestRttMs = ev.optDouble("milliseconds", -1);
-                        updateHudMetrics();
+                        updatePanelStatus();
                         break;
                     }
                     case "reconnecting": {
@@ -1768,242 +1833,470 @@ public final class SessionActivity extends Activity implements TouchInputControl
         }
     }
 
-    private void showSessionToolsDialog() {
-        if (!connected) {
-            return;
-        }
-        List<String> labels = new ArrayList<>();
-        List<Runnable> actions = new ArrayList<>();
-
-        labels.add("旋转屏幕");
-        actions.add(this::rotateSession);
-        if (canInjectControl()) {
-            boolean trackpad = touchController.getTouchMode() == TouchInputController.MODE_TRACKPAD;
-            labels.add("操作方式 · " + (trackpad ? "鼠标指针" : "屏幕触控"));
-            actions.add(this::showInputModeDialog);
-            labels.add(trackpad
-                    ? (showPointerButtons ? "隐藏鼠标按键" : "显示鼠标按键")
-                    : (showVirtualMouse ? "隐藏虚拟鼠标" : "显示虚拟鼠标"));
-            actions.add(() -> {
-                if (trackpad) {
-                    showPointerButtons = !showPointerButtons;
-                } else {
-                    showVirtualMouse = !showVirtualMouse;
-                    expandedVirtualMouse = false;
-                }
-                updateMouseControls();
-            });
-        }
-        if (remoteDisplays.size() > 1) {
-            labels.add("显示器 · " + remoteDisplays.size() + " 台");
-            actions.add(this::showDisplayPickerDialog);
-        }
-        if (supportsLiveSettings) {
-            labels.add("画质 · " + appliedLongestEdge + "p / " + appliedFps + " fps");
-            actions.add(this::showQualityPickerDialog);
-        }
-        if (supportsRemoteAudio) {
-            labels.add(remoteAudioEnabled ? "关闭远端声音" : "播放远端声音");
-            actions.add(this::toggleRemoteAudio);
-        }
-        if (hostCanControl) {
-            labels.add(viewOnly ? "退出仅观看" : "仅观看");
-            actions.add(this::toggleViewOnly);
-        }
-        if (canInjectControl()) {
-            labels.add("电脑键盘");
-            actions.add(() -> switchKeyboard(true));
-            labels.add("键入密码");
-            actions.add(this::showSecurePasswordDialog);
-        }
-        if (supportsInputActions && canInjectControl()) {
-            labels.add("切换远端输入源");
-            actions.add(() -> sendCommandJson("{\"op\":\"inputAction\",\"action\":\"switchInputSource\"}"));
-        }
-        if (touchController.getZoomScale() > 1.02f) {
-            labels.add("重置画面缩放");
-            actions.add(touchController::resetZoom);
-        }
-        if (supportsClipboardSync) {
-            labels.add("剪贴板与文件");
-            actions.add(this::showClipboardAndFilesDialog);
-        }
-        if (supportsDesktopActions && canInjectControl()) {
-            labels.add("远端桌面空间");
-            actions.add(this::showDesktopActionsDialog);
-        }
-        if (supportsSessionEffects) {
-            labels.add("被控端隐私与节能");
-            actions.add(this::showSessionEffectsDialog);
-        }
-        if (supportsSessionUnlock && hostCanControl) {
-            labels.add("远端锁屏密码解锁" + (remoteScreenLocked ? " · 已锁屏" : ""));
-            actions.add(this::showRemoteUnlockDialog);
-        }
-        labels.add("全屏 · 隐藏工具栏");
-        actions.add(() -> setToolsExpanded(false));
-        labels.add("连接详情");
-        actions.add(this::showConnectionDetails);
-
-        LinearLayout list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        list.setPadding(dp(15), 0, dp(15), dp(6));
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(list);
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("操作")
-                .setView(scroll)
-                .setNegativeButton("关闭", null)
-                .create();
-        for (int i = 0; i < labels.size(); i++) {
-            Runnable action = actions.get(i);
-            Button row = sessionButton(labels.get(i), v -> {
-                dialog.dismiss();
-                if (connected) {
-                    action.run();
-                }
-            });
-            row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-            params.topMargin = dp(5);
-            list.addView(row, params);
-        }
-        dialog.show();
+    private void buildOperationsPanel() {
+        operationsDismissLayer = new View(this);
+        operationsDismissLayer.setOnTouchListener((view, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) closeOperations();
+            return true;
+        });
+        operationsDismissLayer.setVisibility(View.GONE);
+        stageLayout.addView(operationsDismissLayer, new FrameLayout.LayoutParams(-1, -1));
+        operationsPanel = SessionWidgets.column(this);
+        operationsPanel.setBackgroundColor(SessionPalette.PANEL);
+        operationsHeader = new LinearLayout(this);
+        operationsHeader.setGravity(Gravity.CENTER_VERTICAL);
+        operationsPanel.addView(operationsHeader, new LinearLayout.LayoutParams(-1, dp(48)));
+        operationsContent = SessionWidgets.column(this);
+        operationsContent.setPadding(dp(19), 0, dp(19), dp(14));
+        operationsContent.setClipToPadding(false);
+        operationsScroll = new ScrollView(this);
+        operationsScroll.setFillViewport(true);
+        operationsScroll.addView(operationsContent, new ScrollView.LayoutParams(-1, -2));
+        operationsPanel.addView(operationsScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        operationsPanel.setVisibility(View.GONE);
+        stageLayout.addView(operationsPanel);
+        layoutOperationsPanel();
     }
 
-    private void showDisplayPickerDialog() {
-        if (remoteDisplays.isEmpty()) {
-            return;
+    private void layoutOperationsPanel() {
+        boolean landscape = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+        int screenWidth = getResources().getConfiguration().screenWidthDp;
+        int screenHeight = getResources().getConfiguration().screenHeightDp;
+        FrameLayout.LayoutParams lp = landscape
+                ? new FrameLayout.LayoutParams(dp(Math.max(320, Math.min(420, Math.round(screenWidth * .34f)))), -1, Gravity.END)
+                : new FrameLayout.LayoutParams(Math.min(dp(560), getResources().getDisplayMetrics().widthPixels),
+                        dp(Math.max(300, Math.round(screenHeight * .36f))), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        operationsPanel.setLayoutParams(lp);
+    }
+
+    private void toggleOperations() {
+        if (operationsVisible) {
+            closeOperations();
+        } else if (connected) {
+            hideSoftKeyboard();
+            operationsVisible = true;
+            operationsPage = OperationsPage.ROOT;
+            operationsDismissLayer.setVisibility(View.VISIBLE);
+            operationsPanel.setVisibility(View.VISIBLE);
+            refreshOperationsPage(false);
+            operationsPanel.setAlpha(0f);
+            operationsPanel.animate().alpha(1f).setDuration(140).start();
+            updateSessionChrome();
         }
-        String[] items = new String[remoteDisplays.size()];
-        int checked = 0;
-        for (int i = 0; i < remoteDisplays.size(); i++) {
-            DisplayItem item = remoteDisplays.get(i);
-            String mainTag = item.isMain ? " · 主屏" : "";
-            items[i] = item.name + " (" + item.width + "×" + item.height + mainTag + ")";
-            if (item.id == selectedDisplayId) {
-                checked = i;
+    }
+
+    private void closeOperations() {
+        if (!operationsVisible) return;
+        operationsVisible = false;
+        operationsPage = OperationsPage.ROOT;
+        operationsDismissLayer.setVisibility(View.GONE);
+        operationsPanel.setVisibility(View.GONE);
+        panelStatus = null;
+        updateSessionChrome();
+    }
+
+    private void openOperationsPage(OperationsPage page) {
+        if (page == OperationsPage.DISPLAY && operationsPage != OperationsPage.RESOLUTION) {
+            customBitrate = true;
+            for (long preset : QUALITY_PRESETS) {
+                if (appliedMbps == preset) customBitrate = false;
             }
         }
+        operationsPage = page;
+        refreshOperationsPage(false);
+    }
+
+    private void backOperationsPage() {
+        openOperationsPage(operationsPage.parent);
+    }
+
+    private void refreshOperationsPage(boolean preserveScroll) {
+        if (!operationsVisible) return;
+        int position = preserveScroll ? operationsScroll.getScrollY() : 0;
+        operationsContent.removeAllViews();
+        operationsHeader.removeAllViews();
+        panelStatus = null;
+        if (operationsPage == OperationsPage.ROOT) {
+            operationsHeader.setVisibility(View.GONE);
+            buildOperationsRoot();
+        } else {
+            operationsHeader.setVisibility(View.VISIBLE);
+            TextView back = SessionWidgets.text(this, "‹", 32, SessionPalette.LABEL, false);
+            back.setGravity(Gravity.CENTER);
+            back.setContentDescription("返回");
+            back.setOnClickListener(v -> backOperationsPage());
+            operationsHeader.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            TextView title = SessionWidgets.text(this, operationsPage.title, 18, SessionPalette.LABEL, false);
+            title.setGravity(Gravity.CENTER);
+            operationsHeader.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
+            operationsHeader.addView(new View(this), new LinearLayout.LayoutParams(dp(48), dp(48)));
+            switch (operationsPage) {
+                case DISPLAY -> buildDisplayPage();
+                case RESOLUTION -> buildResolutionPage();
+                case SECURITY -> buildSecurityPage();
+                case MORE -> buildMorePage();
+                case SYSTEM -> buildSystemPage();
+                case CONNECTION -> buildConnectionPage();
+                default -> {}
+            }
+        }
+        operationsScroll.post(() -> operationsScroll.scrollTo(0, position));
+    }
+
+    private void addBlock(View view) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(14);
+        operationsContent.addView(view, lp);
+    }
+
+    private void addSection(String title) {
+        addBlock(SessionWidgets.text(this, title, 16, SessionPalette.SECONDARY, false));
+    }
+
+    private void buildOperationsRoot() {
+        LinearLayout identity = new LinearLayout(this);
+        identity.setGravity(Gravity.CENTER_VERTICAL);
+        identity.addView(SessionWidgets.icon(this, R.drawable.qd_session_monitor, SessionPalette.LABEL),
+                new LinearLayout.LayoutParams(dp(22), dp(22)));
+        LinearLayout labels = SessionWidgets.column(this);
+        TextView name = SessionWidgets.text(this, currentHostName(), 15, SessionPalette.LABEL, true);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        labels.addView(name);
+        panelStatus = SessionWidgets.text(this, "", 12, SessionPalette.SECONDARY, false);
+        panelStatus.setSingleLine(true);
+        panelStatus.setEllipsize(TextUtils.TruncateAt.END);
+        labels.addView(panelStatus);
+        LinearLayout.LayoutParams labelsParams = new LinearLayout.LayoutParams(0, -2, 1);
+        labelsParams.leftMargin = dp(12);
+        identity.addView(labels, labelsParams);
+        identity.addView(SessionWidgets.text(this, "›", 24, SessionPalette.CHEVRON, false));
+        identity.setOnClickListener(v -> openOperationsPage(OperationsPage.CONNECTION));
+        operationsContent.addView(identity, new LinearLayout.LayoutParams(-1, dp(52)));
+        updatePanelStatus();
+
+        HorizontalScrollView tileScroll = new HorizontalScrollView(this);
+        tileScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout tiles = new LinearLayout(this);
+        addTile(tiles, "退出远控", R.drawable.qd_session_exit, false, this::requestDisconnect);
+        addTile(tiles, "旋转屏幕", R.drawable.qd_session_rotate, false, this::rotateSession);
+        if (supportsRemoteAudio) addTile(tiles, "声音", R.drawable.qd_session_audio, remoteAudioEnabled, this::toggleRemoteAudio);
+        if (hostCanControl) addTile(tiles, "仅观看", R.drawable.qd_session_eye, viewOnly, this::toggleViewOnly);
+        addTile(tiles, "全屏", R.drawable.qd_session_fullscreen, false, () -> setToolsExpanded(false));
+        tileScroll.addView(tiles);
+        LinearLayout.LayoutParams stripParams = new LinearLayout.LayoutParams(-1, -2);
+        stripParams.rightMargin = -dp(19);
+        operationsContent.addView(tileScroll, stripParams);
+
+        boolean control = canInjectControl();
+        boolean display = supportsLiveSettings || !remoteDisplays.isEmpty();
+        boolean security = supportsSessionEffects || (supportsSessionUnlock && hostCanControl) || control;
+        boolean more = supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions)) || touchController.getZoomScale() > 1.02f;
+        boolean system = control && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
+        if (control || display || security || more || system) addSection("操作");
+        if (control) {
+            LinearLayout card = SessionWidgets.card(this);
+            boolean direct = touchController.getTouchMode() == TouchInputController.MODE_DIRECT_TOUCH;
+            LinearLayout segments = SessionWidgets.segments(this, new String[] {"屏幕触控", "鼠标指针"}, direct ? 0 : 1, index -> {
+                int mode = index == 0 ? TouchInputController.MODE_DIRECT_TOUCH : TouchInputController.MODE_TRACKPAD;
+                if (mode != touchController.getTouchMode()) {
+                    virtualMouse.cancel();
+                    expandedVirtualMouse = false;
+                    touchController.setTouchMode(mode);
+                    updateSessionChrome();
+                    refreshOperationsPage(true);
+                }
+            });
+            LinearLayout.LayoutParams segmentParams = new LinearLayout.LayoutParams(-1, dp(46));
+            segmentParams.setMargins(dp(7), dp(7), dp(7), 0);
+            card.addView(segments, segmentParams);
+            card.addView(SessionWidgets.switchRow(this, direct ? "虚拟鼠标" : "显示鼠标按键",
+                    direct ? showVirtualMouse : showPointerButtons, checked -> {
+                        if (direct) {
+                            showVirtualMouse = checked;
+                            if (!checked) { virtualMouse.cancel(); expandedVirtualMouse = false; }
+                        } else {
+                            showPointerButtons = checked;
+                        }
+                        updateMouseControls();
+                    }), new LinearLayout.LayoutParams(-1, dp(56)));
+            addBlock(card);
+        }
+        if (display || security || more) {
+            LinearLayout nav = SessionWidgets.card(this);
+            if (display) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_monitor, "显示", null, true,
+                    () -> openOperationsPage(OperationsPage.DISPLAY)));
+            if (security) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_security, "安全", null, true,
+                    () -> openOperationsPage(OperationsPage.SECURITY)));
+            if (more) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_more, "更多", null, true,
+                    () -> openOperationsPage(OperationsPage.MORE)));
+            addBlock(nav);
+        }
+        if (system) {
+            LinearLayout card = SessionWidgets.card(this);
+            SessionWidgets.addRow(card, SessionWidgets.row(this, R.drawable.qd_session_power, "系统快捷操作", null, true,
+                    () -> openOperationsPage(OperationsPage.SYSTEM)));
+            addBlock(card);
+        }
+    }
+
+    private void addTile(LinearLayout tiles, String label, int icon, boolean selected, Runnable action) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(88), dp(88));
+        if (tiles.getChildCount() != 0) lp.leftMargin = dp(9);
+        tiles.addView(SessionWidgets.tile(this, label, icon, selected, action), lp);
+    }
+
+    private void buildDisplayPage() {
+        if (supportsLiveSettings) {
+            addSection("帧率与画面");
+            LinearLayout frameCard = SessionWidgets.card(this);
+            LinearLayout fps = SessionWidgets.segments(this, new String[] {"30 帧", "60 帧"}, appliedFps == 30 ? 0 : appliedFps == 60 ? 1 : -1,
+                    index -> sendQuality(appliedLongestEdge, index == 0 ? 30 : 60, appliedMbps));
+            LinearLayout.LayoutParams inner = new LinearLayout.LayoutParams(-1, dp(46));
+            inner.setMargins(dp(5), dp(5), dp(5), dp(5));
+            frameCard.addView(fps, inner);
+            addBlock(frameCard);
+
+            LinearLayout quality = SessionWidgets.card(this);
+            LinearLayout selector = SessionWidgets.segments(this, new String[] {"预设画质", "自定义码率"}, customBitrate ? 1 : 0, index -> {
+                customBitrate = index == 1;
+                refreshOperationsPage(true);
+            });
+            LinearLayout.LayoutParams selectorParams = new LinearLayout.LayoutParams(-1, dp(46));
+            selectorParams.setMargins(dp(5), dp(5), dp(5), dp(5));
+            quality.addView(selector, selectorParams);
+            if (customBitrate) {
+                int[] rates = {1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60};
+                LinearLayout sliderRow = new LinearLayout(this);
+                sliderRow.setGravity(Gravity.CENTER_VERTICAL);
+                sliderRow.setPadding(dp(10), 0, dp(10), 0);
+                SeekBar slider = new SeekBar(this);
+                slider.setProgressBackgroundTintList(ColorStateList.valueOf(SessionPalette.SWITCH_OFF));
+                slider.setProgressTintList(ColorStateList.valueOf(SessionPalette.ACCENT));
+                slider.setThumbTintList(ColorStateList.valueOf(SessionPalette.ACCENT));
+                slider.setMax(rates.length - 1);
+                int nearest = 0;
+                for (int i = 1; i < rates.length; i++) {
+                    if (Math.abs(rates[i] - appliedMbps) < Math.abs(rates[nearest] - appliedMbps)) nearest = i;
+                }
+                slider.setProgress(nearest);
+                slider.setContentDescription("自定义码率");
+                TextView value = SessionWidgets.text(this, rates[nearest] + " Mbps", 14, SessionPalette.LABEL, false);
+                slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                    @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) { value.setText(rates[progress] + " Mbps"); }
+                    @Override public void onStartTrackingTouch(SeekBar bar) {}
+                    @Override public void onStopTrackingTouch(SeekBar bar) { sendQuality(appliedLongestEdge, appliedFps, rates[bar.getProgress()]); }
+                });
+                sliderRow.addView(slider, new LinearLayout.LayoutParams(0, dp(48), 1));
+                sliderRow.addView(value);
+                quality.addView(sliderRow);
+            } else {
+                int selected = -1;
+                for (int i = 0; i < QUALITY_PRESETS.length; i++) if (QUALITY_PRESETS[i] == appliedMbps) selected = i;
+                LinearLayout presets = SessionWidgets.segments(this, new String[] {"流畅\n4M", "高清\n8M", "超清\n15M", "原画\n30M"},
+                        selected, index -> sendQuality(appliedLongestEdge, appliedFps, QUALITY_PRESETS[index]));
+                LinearLayout.LayoutParams presetParams = new LinearLayout.LayoutParams(-1, dp(58));
+                presetParams.setMargins(dp(5), 0, dp(5), dp(5));
+                quality.addView(presets, presetParams);
+            }
+            addBlock(quality);
+            addBlock(SessionWidgets.text(this, "使用流量时，预估消耗：约 " + Math.round(appliedMbps * 60.0 / 8 / 1.048576) + " MB/分钟",
+                    14, SessionPalette.SECONDARY, false));
+        }
+        if (!remoteDisplays.isEmpty() || supportsLiveSettings) {
+            addSection("多显示屏管理");
+            LinearLayout screens = SessionWidgets.card(this);
+            for (int i = 0; i < remoteDisplays.size(); i++) {
+                DisplayItem display = remoteDisplays.get(i);
+                LinearLayout row = radioRow("显示屏 " + (i + 1) + "（" + display.name + "）", display.id == selectedDisplayId,
+                        () -> selectDisplay(display.id));
+                SessionWidgets.addRow(screens, row, true);
+            }
+            if (supportsLiveSettings) SessionWidgets.addRow(screens, SessionWidgets.row(this, 0, "分辨率",
+                    videoWidth + " × " + videoHeight, true, () -> openOperationsPage(OperationsPage.RESOLUTION)));
+            addBlock(screens);
+        }
+    }
+
+    private LinearLayout radioRow(String label, boolean checked, Runnable action) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(56));
+        row.setPadding(dp(16), 0, dp(16), 0);
+        RadioButton radio = new RadioButton(this);
+        radio.setChecked(checked);
+        radio.setButtonTintList(ColorStateList.valueOf(checked ? SessionPalette.ACCENT : SessionPalette.CHEVRON));
+        radio.setClickable(false);
+        row.addView(radio);
+        TextView text = SessionWidgets.text(this, label, 17, SessionPalette.LABEL, false);
+        text.setPadding(dp(8), 0, 0, 0);
+        text.setMaxLines(2);
+        text.setEllipsize(TextUtils.TruncateAt.END);
+        row.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
+        row.setOnClickListener(v -> { if (!checked) action.run(); });
+        row.setSelected(checked);
+        return row;
+    }
+
+    private void buildResolutionPage() {
+        addSection("画面最长边（像素）");
+        LinearLayout card = SessionWidgets.card(this);
+        for (long edge : new long[] {1280, 1920, 2560, 3840, 8192}) {
+            SessionWidgets.addRow(card, radioRow(edge == 8192 ? "原分辨率" : String.valueOf(edge), edge == appliedLongestEdge, () -> {
+                sendQuality(edge, appliedFps, appliedMbps);
+                openOperationsPage(OperationsPage.DISPLAY);
+            }));
+        }
+        addBlock(card);
+    }
+
+    private void sendQuality(long edge, long fps, long mbps) {
+        try {
+            JSONObject cmd = new JSONObject();
+            cmd.put("op", "quality");
+            cmd.put("longestEdge", edge);
+            cmd.put("framesPerSecond", fps);
+            cmd.put("megabits", mbps);
+            NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+        } catch (JSONException ignored) {}
+    }
+
+    private void selectDisplay(long id) {
+        try {
+            JSONObject cmd = new JSONObject();
+            cmd.put("op", "selectDisplay");
+            cmd.put("displayId", id);
+            NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+        } catch (JSONException ignored) {}
+    }
+
+    private void buildSecurityPage() {
+        if (supportsSessionEffects) {
+            LinearLayout effects = SessionWidgets.card(this);
+            SessionWidgets.addRow(effects, SessionWidgets.switchRow(this, "被控端静音", effectMuted,
+                    value -> sendEffects(value, effectPrivacy, effectLockOnDisconnect, effectDimBuiltIn)));
+            SessionWidgets.addRow(effects, SessionWidgets.switchRow(this, "隐私黑屏", effectPrivacy,
+                    value -> sendEffects(effectMuted, value, effectLockOnDisconnect, effectDimBuiltIn)));
+            if (supportsSessionLock) SessionWidgets.addRow(effects, SessionWidgets.switchRow(this, "断开后自动锁屏", effectLockOnDisconnect,
+                    value -> sendEffects(effectMuted, effectPrivacy, value, effectDimBuiltIn)));
+            if (supportsDisplayDimming && builtInDisplayDimmable) SessionWidgets.addRow(effects,
+                    SessionWidgets.switchRow(this, "调暗内建屏幕", effectDimBuiltIn,
+                            value -> sendEffects(effectMuted, effectPrivacy, effectLockOnDisconnect, value)));
+            addBlock(effects);
+        }
+        LinearLayout actions = SessionWidgets.card(this);
+        if (supportsSessionUnlock && hostCanControl) SessionWidgets.addRow(actions,
+                SessionWidgets.row(this, 0, "远端锁屏密码解锁", remoteScreenLocked ? "已锁屏" : null, true, this::showRemoteUnlockDialog));
+        if (canInjectControl()) SessionWidgets.addRow(actions, SessionWidgets.row(this, 0, "键入密码", null, true, this::showSecurePasswordDialog));
+        if (actions.getChildCount() > 0) addBlock(actions);
+    }
+
+    private void sendEffects(boolean muted, boolean privacy, boolean lock, boolean dim) {
+        try {
+            JSONObject cmd = new JSONObject();
+            cmd.put("op", "sessionEffects");
+            cmd.put("muted", muted);
+            cmd.put("privacy", privacy);
+            cmd.put("lockOnDisconnect", lock);
+            cmd.put("dimBuiltInDisplay", dim);
+            NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+        } catch (JSONException ignored) {}
+    }
+
+    private void buildMorePage() {
+        LinearLayout card = SessionWidgets.card(this);
+        if (supportsClipboardSync) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "剪贴板与文件", null, true, this::showClipboardAndFilesDialog));
+        if (supportsInputActions && canInjectControl()) SessionWidgets.addRow(card,
+                SessionWidgets.row(this, 0, "切换远端输入源", null, false,
+                        () -> sendCommandJson("{\"op\":\"inputAction\",\"action\":\"switchInputSource\"}")));
+        if (supportsDesktopActions && canInjectControl()) {
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "远端桌面空间", null, false, null));
+            LinearLayout buttons = new LinearLayout(this);
+            buttons.setPadding(dp(12), 0, dp(12), dp(12));
+            String overview = "windows".equals(hostPlatform) ? "窗口总览" : "调度中心";
+            String[] labels = {"上一空间", overview, "下一空间"};
+            String[] actions = {"previousSpace", "missionControl", "nextSpace"};
+            for (int i = 0; i < labels.length; i++) {
+                String action = actions[i];
+                TextView button = SessionWidgets.text(this, labels[i], 15, SessionPalette.LABEL, false);
+                button.setSingleLine(true);
+                button.setGravity(Gravity.CENTER);
+                button.setBackground(SessionWidgets.shape(this, SessionPalette.SEGMENT_TRACK, 8));
+                button.setOnClickListener(v -> sendDesktopAction(action));
+                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(44), 1);
+                if (i > 0) params.leftMargin = dp(8);
+                buttons.addView(button, params);
+            }
+            card.addView(buttons);
+        }
+        if (touchController.getZoomScale() > 1.02f) SessionWidgets.addRow(card,
+                SessionWidgets.row(this, 0, "重置画面缩放", null, false, touchController::resetZoom));
+        if (card.getChildCount() > 0) addBlock(card);
+    }
+
+    private void buildSystemPage() {
+        LinearLayout card = SessionWidgets.card(this);
+        if (supportsLockScreenAction) SessionWidgets.addRow(card, SessionWidgets.row(this, R.drawable.qd_session_lock, "锁定桌面", null, false, () -> {
+            sendDesktopAction("lockScreen");
+            closeOperations();
+        }));
+        if (supportsRestartSystem) SessionWidgets.addRow(card, SessionWidgets.row(this, R.drawable.qd_session_restart, "重启电脑", null, false,
+                () -> confirmSystemAction(true)));
+        if (supportsShutDownSystem) SessionWidgets.addRow(card, SessionWidgets.row(this, R.drawable.qd_session_power, "关机", null, false,
+                () -> confirmSystemAction(false)));
+        addBlock(card);
+    }
+
+    private void confirmSystemAction(boolean restart) {
         new AlertDialog.Builder(this)
-                .setTitle("选择远端显示器")
-                .setSingleChoiceItems(items, checked, (d, which) -> {
-                    DisplayItem chosen = remoteDisplays.get(which);
-                    try {
-                        JSONObject cmd = new JSONObject();
-                        cmd.put("op", "selectDisplay");
-                        cmd.put("displayId", chosen.id);
-                        NativeBridge.viewerCommand(sessionHandle, cmd.toString());
-                    } catch (Exception ignored) {
+                .setTitle(restart ? "重启远端电脑？" : "关闭远端电脑？")
+                .setMessage(restart
+                        ? "远端电脑会请求所有应用退出后重新启动，未保存的内容可能丢失。重启期间连接会中断，远端重新登录并运行 QuietDesk 后才能再次连接。"
+                        : "远端电脑会请求所有应用退出后关机，未保存的内容可能丢失。关机后需要在现场开机或使用网络唤醒，才能再次连接。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton(restart ? "重启" : "关机", (dialog, which) -> {
+                    if (sendDesktopAction(restart ? "restartSystem" : "shutDownSystem")) {
+                        closeOperations();
+                        showTransientMessage(restart ? "已发送重启请求" : "已发送关机请求", SessionPalette.LABEL, 2500);
                     }
-                    d.dismiss();
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                }).show();
     }
 
-    private void showQualityPickerDialog() {
-        final long[][] presets = new long[][] {
-            {1280, 30, 4},
-            {1600, 30, 8},
-            {1920, 60, 12},
-            {2560, 60, 20},
-            {3840, 60, 35}
+    private void buildConnectionPage() {
+        LinearLayout card = SessionWidgets.card(this);
+        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "设备", currentHostName(), false, null));
+        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "状态", "已连接", false, null));
+        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "本机型号", Build.MODEL + " · Android " + Build.VERSION.RELEASE, false, null));
+        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "实际线路", liveRouteLabel(), false, null));
+        if (!rttLabel().isEmpty()) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "控制往返延迟", rttLabel(), false, null));
+        String video = videoWidth + " × " + videoHeight;
+        if (pictureReady && decoder != null && decoder.currentCodec() >= 0) video += decoder.currentCodec() == 1 ? " · HEVC" : " · H.264";
+        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "视频尺寸", video, false, null));
+        if (mediaCommitted) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "媒体流", "已就绪", false, null));
+        if (decoder != null) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "解码", decoder.diagnosticSummary(), false, null));
+        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "输入", canInjectControl() ? "可控制" : "仅观看", false, null));
+        if (remoteAudioEnabled) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "远端声音", "已开启", false, null));
+        addBlock(card);
+    }
+
+    private boolean sendDesktopAction(String action) {
+        boolean supported = switch (action) {
+            case "showDesktop" -> supportsShowDesktop;
+            case "lockScreen" -> supportsLockScreenAction;
+            case "restartSystem" -> supportsRestartSystem;
+            case "shutDownSystem" -> supportsShutDownSystem;
+            default -> supportsDesktopActions;
         };
-        final String[] names = new String[] {
-            "省流顺畅 · 1280p / 30fps / 4 Mbps",
-            "移动均衡 · 1600p / 30fps / 8 Mbps",
-            "高清高刷 · 1920p / 60fps / 12 Mbps",
-            "2K 桌面 · 2560p / 60fps / 20 Mbps",
-            "4K 原画 · 3840p / 60fps / 35 Mbps"
-        };
-        new AlertDialog.Builder(this)
-                .setTitle("选择串流画质档位")
-                .setItems(names, (d, which) -> {
-                    long[] p = presets[which];
-                    try {
-                        JSONObject cmd = new JSONObject();
-                        cmd.put("op", "quality");
-                        cmd.put("longestEdge", p[0]);
-                        cmd.put("framesPerSecond", p[1]);
-                        cmd.put("megabits", p[2]);
-                        NativeBridge.viewerCommand(sessionHandle, cmd.toString());
-                    } catch (Exception ignored) {
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
-    private void showDesktopActionsDialog() {
-        String overview = "windows".equals(hostPlatform) ? "窗口总览" : "打开调度中心 (Mission Control)";
-        String[] labels = {"切到左一桌面空间", overview, "切到右一桌面空间"};
-        String[] ops = {"previousSpace", "missionControl", "nextSpace"};
-        new AlertDialog.Builder(this)
-                .setTitle("远端桌面空间")
-                .setItems(labels, (d, which) -> sendDesktopAction(ops[which]))
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
-    private void sendDesktopAction(String action) {
-        boolean supported = "showDesktop".equals(action) ? supportsShowDesktop : supportsDesktopActions;
         if (supported && canInjectControl()) {
             try {
                 JSONObject cmd = new JSONObject();
                 cmd.put("op", "desktopAction");
                 cmd.put("action", action);
-                NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+                return NativeBridge.viewerCommand(sessionHandle, cmd.toString()) == 0;
             } catch (Exception ignored) {
             }
         }
-    }
-
-    private void showSessionEffectsDialog() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(18);
-        box.setPadding(pad, dp(10), pad, dp(6));
-
-        final CheckBox muteBox = new CheckBox(this);
-        muteBox.setText("被控端扬声器静音");
-        muteBox.setChecked(effectMuted);
-        box.addView(muteBox);
-
-        final CheckBox privacyBox = new CheckBox(this);
-        privacyBox.setText("被控端开启隐私黑屏遮罩");
-        privacyBox.setChecked(effectPrivacy);
-        box.addView(privacyBox);
-
-        final CheckBox lockBox = new CheckBox(this);
-        lockBox.setText("断开连接后自动锁屏");
-        lockBox.setChecked(effectLockOnDisconnect);
-        lockBox.setEnabled(supportsSessionLock);
-        box.addView(lockBox);
-
-        final CheckBox dimBox = new CheckBox(this);
-        dimBox.setText("调暗被控端内建屏幕亮度");
-        dimBox.setChecked(effectDimBuiltIn);
-        dimBox.setEnabled(supportsDisplayDimming && builtInDisplayDimmable);
-        box.addView(dimBox);
-
-        new AlertDialog.Builder(this)
-                .setTitle("被控端静音与隐私选项")
-                .setView(box)
-                .setPositiveButton("应用", (d, w) -> {
-                    try {
-                        JSONObject cmd = new JSONObject();
-                        cmd.put("op", "sessionEffects");
-                        cmd.put("muted", muteBox.isChecked());
-                        cmd.put("privacy", privacyBox.isChecked());
-                        cmd.put("lockOnDisconnect", supportsSessionLock && lockBox.isChecked());
-                        cmd.put("dimBuiltInDisplay", supportsDisplayDimming && builtInDisplayDimmable && dimBox.isChecked());
-                        NativeBridge.viewerCommand(sessionHandle, cmd.toString());
-                    } catch (Exception ignored) {
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        return false;
     }
 
     private void showRemoteUnlockDialog() {
@@ -2285,10 +2578,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 ? String.format(Locale.US, "%.0f ms", latestRttMs) : "";
     }
 
-    private void updateHudMetrics() {
-        if (!connected) {
-            return;
-        }
+    private void updatePanelStatus() {
+        if (!connected || panelStatus == null) return;
         String latency = rttLabel();
         String status = liveRouteLabel();
         if (!latency.isEmpty()) {
@@ -2297,48 +2588,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (viewOnly || !hostCanControl) {
             status += " · 仅观看";
         }
-        hudMetrics.setText(status);
+        panelStatus.setText(status);
     }
 
-    private void showConnectionDetails() {
-        StringBuilder details = new StringBuilder("设备：").append(hudTitle.getText());
-        if (connected) {
-            details.append("\n状态：已连接");
-            details.append("\n本机型号：").append(Build.MODEL).append(" · Android ").append(Build.VERSION.RELEASE);
-            details.append("\n实际线路：").append(liveRouteLabel());
-            String latency = rttLabel();
-            if (!latency.isEmpty()) {
-                details.append("\n控制往返延迟：").append(latency);
-            }
-            details.append("\n视频尺寸：").append(videoWidth).append(" × ").append(videoHeight);
-            if (pictureReady && decoder != null && decoder.currentCodec() >= 0) {
-                details.append(" · ").append(decoder.currentCodec() == 1 ? "HEVC" : "H.264");
-            }
-            if (mediaCommitted) {
-                details.append("\n媒体流已就绪");
-            }
-            if (decoder != null) {
-                details.append("\n").append(decoder.diagnosticSummary());
-            }
-            details.append("\n输入：").append(canInjectControl() ? "可控制" : "仅观看");
-            if (remoteAudioEnabled) {
-                details.append("\n远端声音已开启");
-            }
-        } else {
-            details.append("\n状态：").append(overlayTitle.getText());
-            if (overlayMessage.length() > 0) {
-                details.append("\n").append(overlayMessage.getText());
-            }
-        }
-        new AlertDialog.Builder(this)
-                .setTitle("连接详情")
-                .setMessage(details)
-                .setPositiveButton("关闭", null)
-                .show();
+    private String currentHostName() {
+        return hostName.isEmpty() ? record.displayTitle() : hostName;
     }
 
     private void clearDisconnectedSessionUi() {
         touchController.cancelInteractions();
+        virtualMouse.cancel();
+        closeOperations();
         connected = false;
         pictureReady = false;
         mediaCommitted = false;
@@ -2376,7 +2636,6 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void showOverlay(String title, String message, String retryLabel,
                              Runnable retry, String returnLabel) {
-        hudMetrics.setText(title);
         overlayTitle.setText(title);
         overlayMessage.setText(message == null ? "" : message);
         overlayMessage.setVisibility(overlayMessage.length() == 0 ? View.GONE : View.VISIBLE);
@@ -2418,8 +2677,5 @@ public final class SessionActivity extends Activity implements TouchInputControl
         }
     }
 
-    private int dp(int value) {
-        return Math.round(TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
-    }
+    private int dp(float value) { return SessionWidgets.dp(this, value); }
 }

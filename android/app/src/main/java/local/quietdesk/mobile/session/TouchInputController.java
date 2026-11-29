@@ -143,6 +143,37 @@ public final class TouchInputController {
         }
     }
 
+    public void movePointerToStagePoint(float x, float y, boolean dragging) {
+        if (callback.canInjectControl()) {
+            placeCursor(x, y, false);
+            sendPointerMotion(dragging, 0, 0, false);
+        }
+    }
+
+    float[] clampStagePoint(float x, float y) {
+        double[] position = viewToNormalized(x, y);
+        float nx = (float) Math.max(0, Math.min(1, position[0]));
+        float ny = (float) Math.max(0, Math.min(1, position[1]));
+        float cx = stageView.getWidth() * .5f;
+        float cy = stageView.getHeight() * .5f;
+        return new float[] {
+                (cursorView.getLeft() + nx * cursorView.getWidth() - cx) * zoomScale + cx + panOffsetX,
+                (cursorView.getTop() + ny * cursorView.getHeight() - cy) * zoomScale + cy + panOffsetY
+        };
+    }
+
+    public void setMouseButtonDown(int button, boolean down) {
+        int mask = switch (button) {
+            case 0 -> MotionEvent.BUTTON_PRIMARY;
+            case 1 -> MotionEvent.BUTTON_SECONDARY;
+            case 2 -> MotionEvent.BUTTON_TERTIARY;
+            default -> 0;
+        };
+        if (callback.canInjectControl()) {
+            syncMouseButtons(down ? mouseButtonsMask | mask : mouseButtonsMask & ~mask);
+        }
+    }
+
     public void rollMouseWheel(int lines) {
         if (callback.canInjectControl()) {
             sendWheelScroll(0, lines * 12.0, 0, lines);
@@ -520,6 +551,11 @@ public final class TouchInputController {
         }
         try {
             JSONObject inp = baseInput(dragging ? "drag" : "move");
+            if (dragging && (mouseButtonsMask & MotionEvent.BUTTON_SECONDARY) != 0) {
+                inp.put("button", 1);
+            } else if (dragging && (mouseButtonsMask & MotionEvent.BUTTON_TERTIARY) != 0) {
+                inp.put("button", 2);
+            }
             if (pointerDx != 0 || pointerDy != 0 || relative) {
                 inp.put("pointerDeltaX", Math.max(-10000.0, Math.min(10000.0, pointerDx)));
                 inp.put("pointerDeltaY", Math.max(-10000.0, Math.min(10000.0, pointerDy)));
