@@ -7,11 +7,10 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Color;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.ImageFormat;
 import android.graphics.SurfaceTexture;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraDevice;
@@ -25,13 +24,16 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.InputStream;
@@ -39,6 +41,8 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
+import local.quietdesk.mobile.MobileUi;
+import local.quietdesk.mobile.MobileUi.Icon;
 import local.quietdesk.mobile.core.NativeBridge;
 import org.json.JSONObject;
 
@@ -51,12 +55,17 @@ public final class QrScannerActivity extends Activity {
     public static final String EXTRA_PORT = "port";
     public static final String EXTRA_CODE = "code";
     public static final String EXTRA_INVITATION = "invitation";
+    public static final int RESULT_MANUAL_ENTRY = RESULT_FIRST_USER;
 
     private static final int REQ_CAMERA = 1001;
     private static final int REQ_GALLERY = 1002;
+    private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+    private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
 
     private TextureView textureView;
     private TextView statusLabel;
+    private Button cameraSettings;
+    private boolean cameraPermissionRequested;
     private HandlerThread cameraThread;
     private Handler cameraHandler;
     private CameraDevice cameraDevice;
@@ -65,73 +74,106 @@ public final class QrScannerActivity extends Activity {
     private final AtomicBoolean delivered = new AtomicBoolean(false);
     private final AtomicBoolean decodingFrame = new AtomicBoolean(false);
 
+    private static final int SCAN_BACKGROUND = 0xFF111623;
+    private static final int SCAN_TEXT = 0xFFF2F5FF;
+    private static final int SCAN_MUTED = 0xFFAEBBD2;
+    private static final String SCAN_HINT = "可使用相机扫描，或从相册导入二维码。";
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        MobileUi ui = new MobileUi(this);
+        LinearLayout root = ui.vertical();
+        root.setBackgroundColor(SCAN_BACKGROUND);
+        root.setPadding(dp(20), 0, dp(20), dp(16));
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#10151E"));
-        int pad = dp(18);
-        root.setPadding(pad, dp(28), pad, pad);
+        LinearLayout header = ui.horizontal();
+        header.setMinimumHeight(dp(54));
+        ImageView back = ui.iconButton(Icon.BACK, "返回");
+        back.setImageDrawable(ui.icon(Icon.BACK, 20, SCAN_TEXT));
+        back.setOnClickListener(view -> finish());
+        header.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        header.addView(ui.text("扫码连接", 17, SCAN_TEXT, true));
+        root.addView(header, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView heading = ui.text("对准连接二维码", 26, SCAN_TEXT, true);
+        heading.setAccessibilityHeading(true);
+        addSpaced(root, heading, 12);
+        addSpaced(root, ui.text("在远端设备的 QuietDesk 共享页面打开二维码。", 13, SCAN_MUTED, false), 6);
 
-        TextView title = new TextView(this);
-        title.setText("扫描连接二维码");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        header.addView(title, titleLp);
-
-        Button cancelBtn = new Button(this);
-        cancelBtn.setText("取消");
-        cancelBtn.setOnClickListener(v -> finish());
-        header.addView(cancelBtn);
-        root.addView(header);
-
-        FrameLayout previewBox = new FrameLayout(this);
-        LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        boxLp.topMargin = dp(16);
-        boxLp.bottomMargin = dp(16);
+        FrameLayout preview = new FrameLayout(this);
+        preview.setBackground(ui.background(0xFF172239, 20, 0xFF38455F));
+        preview.setClipToOutline(true);
+        LinearLayout.LayoutParams previewSize = new LinearLayout.LayoutParams(MATCH, 0, 1f);
+        previewSize.topMargin = dp(16);
+        root.addView(preview, previewSize);
 
         textureView = new TextureView(this);
-        previewBox.addView(textureView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        textureView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        preview.addView(textureView, new FrameLayout.LayoutParams(MATCH, MATCH));
 
-        View reticle = new View(this);
-        GradientDrawable border = new GradientDrawable();
-        border.setColor(Color.TRANSPARENT);
-        border.setCornerRadius(dp(16));
-        border.setStroke(dp(2), Color.argb(190, 255, 255, 255));
-        reticle.setBackground(border);
-        FrameLayout.LayoutParams reticleLp = new FrameLayout.LayoutParams(dp(230), dp(230), Gravity.CENTER);
-        previewBox.addView(reticle, reticleLp);
+        View reticle = new View(this) {
+            private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-        statusLabel = new TextView(this);
-        statusLabel.setTextColor(Color.WHITE);
-        statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            @Override protected void onDraw(Canvas canvas) {
+                float half = Math.min(getWidth(), getHeight()) * .34f;
+                float length = Math.min(dp(26), half * .43f);
+                paint.setColor(SCAN_TEXT);
+                paint.setStrokeWidth(dp(2));
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                canvas.save();
+                canvas.translate(getWidth() / 2f, getHeight() / 2f);
+                for (int corner = 0; corner < 4; corner++) {
+                    canvas.drawLine(-half, -half + length, -half, -half, paint);
+                    canvas.drawLine(-half, -half, -half + length, -half, paint);
+                    canvas.rotate(90);
+                }
+                canvas.restore();
+            }
+        };
+        reticle.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        preview.addView(reticle, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+        statusLabel = ui.text(SCAN_HINT, 13, SCAN_MUTED, false);
         statusLabel.setGravity(Gravity.CENTER);
-        statusLabel.setPadding(dp(14), dp(10), dp(14), dp(10));
-        statusLabel.setBackgroundColor(Color.argb(175, 0, 0, 0));
-        FrameLayout.LayoutParams statusLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
-        statusLabel.setText("对准桌面端「连接二维码」即可离线填入地址与配对码");
-        previewBox.addView(statusLabel, statusLp);
+        statusLabel.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        addSpaced(root, statusLabel, 11);
 
-        root.addView(previewBox, boxLp);
+        cameraSettings = secondaryButton(ui, "打开系统设置");
+        cameraSettings.setVisibility(View.GONE);
+        cameraSettings.setOnClickListener(view -> startActivity(new Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))));
+        addSpaced(root, cameraSettings, 8);
 
-        Button galleryBtn = new Button(this);
-        galleryBtn.setText("从相册选择二维码图片");
-        galleryBtn.setOnClickListener(v -> openGalleryPicker());
-        root.addView(galleryBtn, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout actions = ui.horizontal();
+        Button gallery = ui.button("从相册导入", true);
+        gallery.setOnClickListener(view -> openGalleryPicker());
+        LinearLayout.LayoutParams gallerySize = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        gallerySize.setMarginEnd(dp(8));
+        actions.addView(gallery, gallerySize);
+        Button manual = secondaryButton(ui, "改用手动输入");
+        manual.setOnClickListener(view -> {
+            setResult(RESULT_MANUAL_ENTRY);
+            finish();
+        });
+        actions.addView(manual, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        addSpaced(root, actions, 10);
 
+        ui.applySystemInsets(root, SCAN_BACKGROUND, SCAN_BACKGROUND);
         setContentView(root);
+    }
+
+    private Button secondaryButton(MobileUi ui, String label) {
+        Button button = ui.button(label, false);
+        button.setTextColor(SCAN_TEXT);
+        button.setBackground(ui.ripple(0xFF1D2637, 14, 0xFF38455F));
+        return button;
+    }
+
+    private void addSpaced(LinearLayout parent, View view, int top) {
+        LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(MATCH, WRAP);
+        spacing.topMargin = dp(top);
+        parent.addView(view, spacing);
     }
 
     @Override
@@ -170,8 +212,11 @@ public final class QrScannerActivity extends Activity {
 
     private void ensurePermissionAndOpenCamera() {
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            if (cameraSettings.getVisibility() == View.VISIBLE) statusLabel.setText(SCAN_HINT);
+            cameraSettings.setVisibility(View.GONE);
             openBackCamera();
-        } else {
+        } else if (!cameraPermissionRequested) {
+            cameraPermissionRequested = true;
             requestPermissions(new String[] {Manifest.permission.CAMERA}, REQ_CAMERA);
         }
     }
@@ -181,9 +226,11 @@ public final class QrScannerActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_CAMERA) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                cameraSettings.setVisibility(View.GONE);
                 openBackCamera();
             } else {
-                statusLabel.setText("未授予相机权限，可在系统设置开启或点击下方从相册导入二维码");
+                cameraSettings.setVisibility(View.VISIBLE);
+                statusLabel.setText("相机权限未开启。仍可从相册导入或手动输入。");
             }
         }
     }

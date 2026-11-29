@@ -6,10 +6,14 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.database.Cursor;
+import android.graphics.Insets;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.Uri;
@@ -20,8 +24,10 @@ import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.TypedValue;
+import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -39,6 +45,8 @@ import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.ScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -48,6 +56,8 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import local.quietdesk.mobile.MobileUi;
+import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.DeviceRecord;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
@@ -76,6 +86,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
     private static final String IME_SENTINEL = "\u200B";
     private static final int REQ_PICK_SEND_FILES = 401;
+    private static final int CANVAS = 0xFF111623;
+    private static final int DARK_SURFACE = 0xFF1D2637;
+    private static final int DARK_DOCK = 0xFF232D43;
+    private static final int DARK_BORDER = 0xFF38455F;
+    private static final int FOREGROUND = 0xFFF2F5FF;
+    private static final int SECONDARY = 0xFFAEBBD2;
+    private static final int DANGER = 0xFFFFAAB5;
 
     private static final long FLAG_CONTROL = (1L << 18) | 0x01L;
     private static final long FLAG_SHIFT = (1L << 17) | 0x02L;
@@ -114,13 +131,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private LinearLayout topHud;
     private TextView hudTitle;
     private TextView hudMetrics;
-    private Button audioBtn;
-    private Button toolsBtn;
     private LinearLayout bottomToolbar;
+    private HorizontalScrollView shortcuts;
+    private Button restoreToolsBtn;
+    private Button disconnectBtn;
     private Button modeBtn;
-    private Button zoomResetBtn;
-    private Button viewOnlyBtn;
-    private Button inputSourceBtn;
+    private Button keyboardBtn;
+    private boolean shortcutsExpanded;
+    private boolean keyboardRequested;
+    private boolean keyboardVisible;
+    private boolean pictureReady;
     private Button cmdModBtn;
     private Button ctrlModBtn;
     private Button optModBtn;
@@ -130,6 +150,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private TextView overlayTitle;
     private TextView overlayMessage;
     private Button retryButton;
+    private Button returnButton;
+    private Runnable retryAction;
 
     private int videoWidth = 1920;
     private int videoHeight = 1080;
@@ -227,7 +249,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         || super.onGenericMotionEvent(event);
             }
         };
-        stageLayout.setBackgroundColor(Color.BLACK);
+        stageLayout.setBackgroundColor(CANVAS);
         stageLayout.setFocusable(true);
         stageLayout.setFocusableInTouchMode(true);
 
@@ -255,7 +277,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
                             holder.getSurface(),
                             videoWidth,
                             videoHeight,
-                            () -> runOnUiThread(() -> centerOverlay.setVisibility(View.GONE)));
+                            () -> runOnUiThread(() -> {
+                                if (connected) {
+                                    pictureReady = true;
+                                    centerOverlay.setVisibility(View.GONE);
+                                }
+                            }));
                     decoder.start();
                 }
             }
@@ -270,15 +297,33 @@ public final class SessionActivity extends Activity implements TouchInputControl
         });
 
         setupHiddenImeField();
-        buildTopHud();
-        buildBottomToolbar();
         buildCenterOverlay();
 
-        setContentView(stageLayout);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(CANVAS);
+        buildTopHud(root);
+        root.addView(stageLayout, new LinearLayout.LayoutParams(-1, 0, 1f));
+        buildBottomToolbar(root);
+        configureSessionInsets(root);
+
+        setContentView(root);
+        updateSessionChrome();
     }
 
     private void setupHiddenImeField() {
-        hiddenImeInput = new EditText(this);
+        hiddenImeInput = new EditText(this) {
+            @Override
+            public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+                        && keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
+                    keyboardRequested = false;
+                    updateSessionChrome();
+                }
+                return super.onKeyPreIme(keyCode, event);
+            }
+        };
+        hiddenImeInput.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         hiddenImeInput.setImeOptions(EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_NONE);
         hiddenImeInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         hiddenImeInput.setText(IME_SENTINEL);
@@ -337,136 +382,130 @@ public final class SessionActivity extends Activity implements TouchInputControl
         updatingImeText = false;
     }
 
-    private void buildTopHud() {
-        topHud = new LinearLayout(this);
-        topHud.setOrientation(LinearLayout.HORIZONTAL);
-        topHud.setGravity(Gravity.CENTER_VERTICAL);
-        GradientDrawable hudBg = new GradientDrawable();
-        hudBg.setColor(Color.argb(190, 22, 28, 38));
-        hudBg.setCornerRadius(dp(24));
-        topHud.setBackground(hudBg);
-        topHud.setPadding(dp(10), dp(6), dp(10), dp(6));
-
-        Button toggleHudBtn = new Button(this);
-        toggleHudBtn.setText("≡");
-        toggleHudBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        toggleHudBtn.setOnClickListener(v -> {
-            hudExpanded = !hudExpanded;
-            hudTitle.setVisibility(hudExpanded ? View.VISIBLE : View.GONE);
-            hudMetrics.setVisibility(hudExpanded ? View.VISIBLE : View.GONE);
-            bottomToolbar.setVisibility(hudExpanded && connected ? View.VISIBLE : View.GONE);
+    private void configureSessionInsets(LinearLayout root) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            getWindow().setDecorFitsSystemWindows(false);
+        }
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            DisplayCutout cutout = insets.getDisplayCutout();
+            int top = cutout == null ? 0 : cutout.getSafeInsetTop();
+            int left = cutout == null ? 0 : cutout.getSafeInsetLeft();
+            int right = cutout == null ? 0 : cutout.getSafeInsetRight();
+            int bottom = cutout == null ? 0 : cutout.getSafeInsetBottom();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                boolean visible = insets.isVisible(WindowInsets.Type.ime());
+                if (keyboardVisible != visible) {
+                    keyboardVisible = visible;
+                    if (!visible) {
+                        keyboardRequested = false;
+                    }
+                    updateSessionChrome();
+                }
+                Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                bottom = Math.max(bottom, ime.bottom);
+            }
+            view.setPadding(left, top, right, bottom);
+            return insets;
         });
-        topHud.addView(toggleHudBtn, new LinearLayout.LayoutParams(dp(40), dp(36)));
-
-        LinearLayout infoCol = new LinearLayout(this);
-        infoCol.setOrientation(LinearLayout.VERTICAL);
-        infoCol.setPadding(dp(8), 0, dp(8), 0);
-
-        hudTitle = new TextView(this);
-        hudTitle.setText(record.displayTitle());
-        hudTitle.setTextColor(Color.WHITE);
-        hudTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        hudTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        hudTitle.setSingleLine(true);
-        infoCol.addView(hudTitle);
-
-        hudMetrics = new TextView(this);
-        hudMetrics.setText("正在握手…");
-        hudMetrics.setTextColor(Color.parseColor("#CBD5E1"));
-        hudMetrics.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        hudMetrics.setSingleLine(true);
-        infoCol.addView(hudMetrics);
-
-        topHud.addView(infoCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        audioBtn = smallBarButton("声音", v -> toggleRemoteAudio());
-        audioBtn.setVisibility(View.GONE);
-        topHud.addView(audioBtn);
-
-        toolsBtn = smallBarButton("控制", v -> showSessionToolsDialog());
-        toolsBtn.setVisibility(View.GONE);
-        topHud.addView(toolsBtn);
-
-        Button disconnectBtn = smallBarButton("断开", v -> finish());
-        topHud.addView(disconnectBtn);
-
-        FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP);
-        hudLp.setMargins(dp(12), dp(20), dp(12), 0);
-        stageLayout.addView(topHud, hudLp);
     }
 
-    private void buildBottomToolbar() {
+    private void buildTopHud(LinearLayout root) {
+        topHud = new LinearLayout(this);
+        topHud.setGravity(Gravity.CENTER_VERTICAL);
+        topHud.setPadding(dp(14), dp(5), dp(14), dp(5));
+        topHud.setBackgroundColor(CANVAS);
+
+        LinearLayout identity = new LinearLayout(this);
+        identity.setGravity(Gravity.CENTER_VERTICAL);
+        identity.setMinimumHeight(dp(48));
+        identity.setOnClickListener(v -> showConnectionDetails());
+        identity.setFocusable(true);
+        identity.setScreenReaderFocusable(true);
+        identity.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33465C8C), null,
+                roundedBox(Color.WHITE, 10, 0)));
+        ImageView monitor = new ImageView(this);
+        monitor.setImageResource(R.drawable.qd_remote_monitor);
+        monitor.setColorFilter(0xFFC2D1FF);
+        monitor.setBackground(roundedBox(0xFF28344E, 11, 0));
+        monitor.setPadding(dp(8), dp(8), dp(8), dp(8));
+        monitor.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        identity.addView(monitor, new LinearLayout.LayoutParams(dp(38), dp(38)));
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        info.setPaddingRelative(dp(10), 0, dp(6), 0);
+        hudTitle = hudText(record.displayTitle(), 15, FOREGROUND, true);
+        hudTitle.setSingleLine(true);
+        hudTitle.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(hudTitle);
+        hudMetrics = hudText("正在建立连接", 12, SECONDARY, false);
+        hudMetrics.setSingleLine(true);
+        hudMetrics.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(hudMetrics);
+        identity.addView(info, new LinearLayout.LayoutParams(0, -2, 1f));
+        ImageView detailsArrow = new ImageView(this);
+        detailsArrow.setImageResource(R.drawable.qd_remote_details);
+        detailsArrow.setColorFilter(SECONDARY);
+        detailsArrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams detailsParams = new LinearLayout.LayoutParams(dp(16), dp(16));
+        detailsParams.setMarginEnd(dp(8));
+        identity.addView(detailsArrow, detailsParams);
+        topHud.addView(identity, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        disconnectBtn = sessionButton("退出", v -> requestDisconnect());
+        styleSessionButton(disconnectBtn, DANGER, 0xFF2C2130, 0xFF794D5C);
+        topHud.addView(disconnectBtn);
+        root.addView(topHud, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void requestDisconnect() {
+        if (!connected) {
+            finish();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("断开连接？")
+                .setMessage("将结束与 " + hudTitle.getText() + " 的远控会话。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("断开连接", (dialog, which) -> finish())
+                .show();
+    }
+
+    private void buildBottomToolbar(LinearLayout root) {
         bottomToolbar = new LinearLayout(this);
         bottomToolbar.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable barBg = new GradientDrawable();
-        barBg.setColor(Color.argb(205, 18, 24, 34));
-        barBg.setCornerRadius(dp(16));
-        bottomToolbar.setBackground(barBg);
-        int p = dp(8);
-        bottomToolbar.setPadding(p, p, p, p);
-        bottomToolbar.setVisibility(View.GONE);
+        bottomToolbar.setBackground(roundedBox(DARK_DOCK, 17, DARK_BORDER));
+        bottomToolbar.setPadding(dp(4), dp(4), dp(4), dp(4));
 
-        LinearLayout row1 = new LinearLayout(this);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
-        row1.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout tools = new LinearLayout(this);
+        tools.setGravity(Gravity.CENTER_VERTICAL);
+        keyboardBtn = dockButton("键盘", R.drawable.qd_remote_keyboard, v -> toggleSoftKeyboard());
+        tools.addView(keyboardBtn, dockItem());
+        modeBtn = dockButton("触控板", R.drawable.qd_remote_trackpad, v -> toggleTouchMode());
+        tools.addView(modeBtn, dockItem());
+        Button fullscreen = dockButton("全屏", R.drawable.qd_remote_expand, v -> setToolsExpanded(false));
+        tools.addView(fullscreen, dockItem());
+        Button more = dockButton("更多", R.drawable.qd_remote_tools, v -> showSessionToolsDialog());
+        tools.addView(more, dockItem());
+        bottomToolbar.addView(tools);
 
-        modeBtn = smallBarButton("触控板", v -> {
-            int next = touchController.getTouchMode() == TouchInputController.MODE_TRACKPAD
-                    ? TouchInputController.MODE_DIRECT_TOUCH
-                    : TouchInputController.MODE_TRACKPAD;
-            touchController.setTouchMode(next);
-            modeBtn.setText(next == TouchInputController.MODE_TRACKPAD ? "触控板" : "触屏");
-        });
-        row1.addView(modeBtn);
-
-        zoomResetBtn = smallBarButton("1.0×", v -> touchController.resetZoom());
-        zoomResetBtn.setVisibility(View.GONE);
-        row1.addView(zoomResetBtn);
-
-        viewOnlyBtn = smallBarButton("可控", v -> {
-            viewOnly = !viewOnly;
-            if (viewOnly) {
-                sendCommandJson("{\"op\":\"releaseInput\"}");
-                clearAllStickyModifiers();
-            }
-            viewOnlyBtn.setText(viewOnly ? "仅观看" : "可控");
-            cursorView.setCursorVisible(canInjectControl());
-        });
-        row1.addView(viewOnlyBtn);
-
-        inputSourceBtn = smallBarButton("中/英", v -> sendCommandJson("{\"op\":\"inputAction\",\"action\":\"switchInputSource\"}"));
-        inputSourceBtn.setVisibility(View.GONE);
-        row1.addView(inputSourceBtn);
-
-        Button pwdBtn = smallBarButton("键入密码", v -> showSecurePasswordDialog());
-        row1.addView(pwdBtn);
-
-        View spacer = new View(this);
-        row1.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
-
-        Button kbBtn = smallBarButton("软键盘", v -> toggleSoftKeyboard());
-        row1.addView(kbBtn);
-
-        bottomToolbar.addView(row1);
-
-        HorizontalScrollView keyScroll = new HorizontalScrollView(this);
-        keyScroll.setHorizontalScrollBarEnabled(false);
+        shortcuts = new HorizontalScrollView(this);
+        shortcuts.setHorizontalScrollBarEnabled(false);
         LinearLayout keyRow = new LinearLayout(this);
-        keyRow.setOrientation(LinearLayout.HORIZONTAL);
-        keyRow.setPadding(0, dp(6), 0, 0);
+        keyRow.setPadding(0, dp(4), 0, 0);
 
-        cmdModBtn = smallBarButton("⌘", v -> { stickyCmd = (stickyCmd + 1) % 3; refreshModifierPills(); });
-        ctrlModBtn = smallBarButton("⌃", v -> { stickyCtrl = (stickyCtrl + 1) % 3; refreshModifierPills(); });
-        optModBtn = smallBarButton("⌥", v -> { stickyOpt = (stickyOpt + 1) % 3; refreshModifierPills(); });
-        shiftModBtn = smallBarButton("⇧", v -> { stickyShift = (stickyShift + 1) % 3; refreshModifierPills(); });
+        cmdModBtn = sessionButton("⌘", v -> { stickyCmd = (stickyCmd + 1) % 3; refreshModifierPills(); });
+        ctrlModBtn = sessionButton("⌃", v -> { stickyCtrl = (stickyCtrl + 1) % 3; refreshModifierPills(); });
+        optModBtn = sessionButton("⌥", v -> { stickyOpt = (stickyOpt + 1) % 3; refreshModifierPills(); });
+        shiftModBtn = sessionButton("⇧", v -> { stickyShift = (stickyShift + 1) % 3; refreshModifierPills(); });
         keyRow.addView(cmdModBtn);
         keyRow.addView(ctrlModBtn);
         keyRow.addView(optModBtn);
         keyRow.addView(shiftModBtn);
         refreshModifierPills();
+        keyRow.addView(sessionButton("键入密码", v -> showSecurePasswordDialog()));
 
-        Object[][] quickKeys = new Object[][] {
+        Object[][] quickKeys = {
             {"Esc", 0x35}, {"Tab", 0x30}, {"←", 0x7B}, {"↓", 0x7D}, {"↑", 0x7E}, {"→", 0x7C},
             {"⌫", 0x33}, {"⏎", 0x24}, {"Space", 0x31}, {"Home", 0x73}, {"End", 0x77},
             {"PgUp", 0x74}, {"PgDn", 0x79},
@@ -476,30 +515,139 @@ public final class SessionActivity extends Activity implements TouchInputControl
         for (Object[] item : quickKeys) {
             final String label = (String) item[0];
             final int macCode = (Integer) item[1];
-            keyRow.addView(smallBarButton(label, v -> sendMacKeyTap(macCode, activeModifierFlags())));
+            keyRow.addView(sessionButton(label, v -> sendMacKeyTap(macCode, activeModifierFlags())));
         }
 
-        keyScroll.addView(keyRow);
-        bottomToolbar.addView(keyScroll);
+        shortcuts.addView(keyRow);
+        bottomToolbar.addView(shortcuts, new LinearLayout.LayoutParams(-1, -2));
+        FrameLayout dockBox = new FrameLayout(this) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int available = View.MeasureSpec.getSize(widthMeasureSpec) - getPaddingLeft() - getPaddingRight();
+                bottomToolbar.getLayoutParams().width = Math.min(dp(430), Math.max(0, available));
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+            }
+        };
+        dockBox.setPadding(dp(12), dp(4), dp(12), dp(9));
+        dockBox.addView(bottomToolbar, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        root.addView(dockBox, new LinearLayout.LayoutParams(-1, -2));
+        dockBox.setVisibility(View.GONE);
 
-        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
-        barLp.setMargins(dp(10), 0, dp(10), dp(14));
-        stageLayout.addView(bottomToolbar, barLp);
+        restoreToolsBtn = sessionButton("显示工具栏", v -> setToolsExpanded(true));
+        FrameLayout.LayoutParams restoreParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+        restoreParams.setMargins(dp(12), 0, dp(12), dp(12));
+        stageLayout.addView(restoreToolsBtn, restoreParams);
     }
 
-    private Button smallBarButton(String label, View.OnClickListener onClick) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setAllCaps(false);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        b.setMinimumWidth(dp(42));
-        b.setMinWidth(dp(42));
-        b.setMinimumHeight(dp(34));
-        b.setMinHeight(dp(34));
-        b.setPadding(dp(8), dp(4), dp(8), dp(4));
-        b.setOnClickListener(onClick);
-        return b;
+    private void setToolsExpanded(boolean expanded) {
+        hudExpanded = expanded;
+        if (!expanded) {
+            hideSoftKeyboard();
+        }
+        updateSessionChrome();
+    }
+
+    private void updateSessionChrome() {
+        boolean expanded = hudExpanded || !connected;
+        topHud.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        ((View) bottomToolbar.getParent()).setVisibility(connected && expanded ? View.VISIBLE : View.GONE);
+        restoreToolsBtn.setVisibility(!expanded ? View.VISIBLE : View.GONE);
+        shortcuts.setVisibility(canInjectControl() && shortcutsExpanded ? View.VISIBLE : View.GONE);
+        keyboardBtn.setEnabled(canInjectControl());
+        keyboardBtn.setAlpha(canInjectControl() ? 1 : 0.55f);
+        styleSessionButton(keyboardBtn, FOREGROUND, shortcutsExpanded ? 0xFF3A4B70 : DARK_DOCK, 0);
+        disconnectBtn.setText(connected ? "断开" : "退出");
+    }
+
+    private void toggleTouchMode() {
+        int next = touchController.getTouchMode() == TouchInputController.MODE_TRACKPAD
+                ? TouchInputController.MODE_DIRECT_TOUCH : TouchInputController.MODE_TRACKPAD;
+        touchController.setTouchMode(next);
+        boolean trackpad = next == TouchInputController.MODE_TRACKPAD;
+        modeBtn.setText(trackpad ? "触控板" : "触屏");
+        setDockIcon(modeBtn, trackpad ? R.drawable.qd_remote_trackpad : R.drawable.qd_remote_touch);
+    }
+
+    private void toggleViewOnly() {
+        viewOnly = !viewOnly;
+        if (viewOnly) {
+            sendCommandJson("{\"op\":\"releaseInput\"}");
+            clearAllStickyModifiers();
+            hideSoftKeyboard();
+        }
+        cursorView.setCursorVisible(canInjectControl());
+        updateSessionChrome();
+        updateHudMetrics();
+    }
+
+    private LinearLayout.LayoutParams dockItem() {
+        return new LinearLayout.LayoutParams(0, -2, 1f);
+    }
+
+    private Button dockButton(String label, int icon, View.OnClickListener onClick) {
+        Button button = sessionButton(label, onClick);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        button.setPadding(0, dp(4), 0, dp(4));
+        button.setGravity(Gravity.CENTER);
+        button.setCompoundDrawablePadding(dp(3));
+        setDockIcon(button, icon);
+        styleSessionButton(button, FOREGROUND, DARK_DOCK, 0);
+        return button;
+    }
+
+    private void setDockIcon(Button button, int icon) {
+        Drawable drawable = getDrawable(icon);
+        if (drawable != null) {
+            drawable = drawable.mutate();
+            drawable.setTint(FOREGROUND);
+            drawable.setBounds(0, 0, dp(21), dp(21));
+        }
+        button.setCompoundDrawables(null, drawable, null, null);
+    }
+
+    private Button sessionButton(String label, View.OnClickListener onClick) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setLetterSpacing(0);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        button.setMinimumWidth(dp(48));
+        button.setMinWidth(dp(48));
+        button.setMinimumHeight(dp(48));
+        button.setMinHeight(dp(48));
+        button.setStateListAnimator(null);
+        button.setBackgroundTintList(null);
+        button.setPadding(dp(10), dp(5), dp(10), dp(5));
+        styleSessionButton(button, FOREGROUND, DARK_SURFACE, DARK_BORDER);
+        button.setOnClickListener(onClick);
+        return button;
+    }
+
+    private void styleSessionButton(Button button, int foreground, int surface, int border) {
+        button.setTextColor(foreground);
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x339CB9FF),
+                roundedBox(surface, 10, border), null));
+    }
+
+    private TextView hudText(String text, int size, int color, boolean bold) {
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextColor(color);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
+        if (bold) {
+            label.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+        return label;
+    }
+
+    private GradientDrawable roundedBox(int background, int radius, int border) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(background);
+        shape.setCornerRadius(dp(radius));
+        if (border != 0) {
+            shape.setStroke(dp(1), border);
+        }
+        return shape;
     }
 
     private void refreshModifierPills() {
@@ -509,67 +657,52 @@ public final class SessionActivity extends Activity implements TouchInputControl
         styleModButton(shiftModBtn, "⇧", stickyShift);
     }
 
-    private void styleModButton(Button btn, String label, int state) {
-        btn.setText(state == 2 ? label + "•" : label);
-        btn.setTextColor(state == 0 ? Color.BLACK : Color.WHITE);
-        if (state == 0) {
-            btn.getBackground().clearColorFilter();
-        } else {
-            GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius(dp(6));
-            bg.setColor(state == 2 ? Color.parseColor("#EA580C") : Color.parseColor("#2563EB"));
-            btn.setBackground(bg);
-        }
+    private void styleModButton(Button button, String label, int state) {
+        button.setText(state == 2 ? label + "•" : label);
+        styleSessionButton(button, FOREGROUND, state == 2 ? 0xFF845027
+                : state == 1 ? 0xFF315596 : DARK_SURFACE, DARK_BORDER);
     }
 
     private void buildCenterOverlay() {
         centerOverlay = new LinearLayout(this);
         centerOverlay.setOrientation(LinearLayout.VERTICAL);
         centerOverlay.setGravity(Gravity.CENTER_HORIZONTAL);
-        GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(Color.argb(215, 16, 21, 30));
-        cardBg.setCornerRadius(dp(18));
-        centerOverlay.setBackground(cardBg);
-        int cardPad = dp(22);
-        centerOverlay.setPadding(cardPad, cardPad, cardPad, cardPad);
+        centerOverlay.setBackground(roundedBox(DARK_SURFACE, 19, DARK_BORDER));
+        int pad = dp(15);
+        centerOverlay.setPadding(pad, pad, pad, pad);
+        centerOverlay.setClickable(true);
 
-        overlayTitle = new TextView(this);
-        overlayTitle.setText("正在建立加密连接…");
-        overlayTitle.setTextColor(Color.WHITE);
-        overlayTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        overlayTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        overlayTitle = hudText("正在建立加密连接", 18, FOREGROUND, true);
         overlayTitle.setGravity(Gravity.CENTER);
+        overlayTitle.setAccessibilityHeading(true);
+        overlayTitle.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         centerOverlay.addView(overlayTitle);
 
-        overlayMessage = new TextView(this);
-        overlayMessage.setText(record.endpointLabel());
-        overlayMessage.setTextColor(Color.parseColor("#CBD5E1"));
-        overlayMessage.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        overlayMessage = hudText("正在等待远端设备响应。", 13, SECONDARY, false);
         overlayMessage.setGravity(Gravity.CENTER);
-        overlayMessage.setPadding(0, dp(8), 0, dp(14));
+        overlayMessage.setPadding(0, dp(8), 0, dp(12));
         centerOverlay.addView(overlayMessage);
 
-        LinearLayout actionRow = new LinearLayout(this);
-        actionRow.setOrientation(LinearLayout.HORIZONTAL);
-        actionRow.setGravity(Gravity.CENTER);
-
-        retryButton = new Button(this);
-        retryButton.setText("立即重连");
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER);
+        retryButton = sessionButton("立即重连", v -> {
+            if (retryAction != null) {
+                retryAction.run();
+            }
+        });
         retryButton.setVisibility(View.GONE);
-        retryButton.setOnClickListener(v -> sendCommandJson("{\"op\":\"retryNow\"}"));
-        actionRow.addView(retryButton);
+        styleSessionButton(retryButton, Color.WHITE, MobileUi.BLUE, 0);
+        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(-2, -2);
+        retryParams.setMarginEnd(dp(6));
+        actions.addView(retryButton, retryParams);
 
-        Button exitBtn = new Button(this);
-        exitBtn.setText("返回列表");
-        exitBtn.setOnClickListener(v -> finish());
-        actionRow.addView(exitBtn);
+        returnButton = sessionButton("取消连接", v -> finish());
+        actions.addView(returnButton);
+        centerOverlay.addView(actions);
 
-        centerOverlay.addView(actionRow);
-
-        FrameLayout.LayoutParams overlayLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
-        overlayLp.setMargins(dp(28), dp(28), dp(28), dp(28));
-        stageLayout.addView(centerOverlay, overlayLp);
+        FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
+        overlayParams.setMargins(dp(20), dp(4), dp(20), dp(4));
+        stageLayout.addView(centerOverlay, overlayParams);
     }
 
     private void startNativeSession(String pairingCode) {
@@ -615,14 +748,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
             sessionHandle = NativeBridge.viewerStart(cfg.toString());
             if (sessionHandle == 0) {
-                showOverlay("无法启动会话", "连接配置或中继密钥无效，请检查地址与配对码", false);
+                showOverlay("无法启动会话", "连接配置或中继密钥无效，请检查地址与配对码", null, null, "返回");
                 return;
             }
             registerNetworkHandoffMonitor();
             polling = true;
             uiHandler.post(pollTask);
         } catch (Exception e) {
-            showOverlay("启动异常", e.getMessage(), false);
+            showOverlay("启动异常", e.getMessage(), null, null, "返回");
         }
     }
 
@@ -719,12 +852,29 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void toggleSoftKeyboard() {
-        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (imm == null) {
+        if (keyboardRequested || keyboardVisible) {
+            hideSoftKeyboard();
+            updateSessionChrome();
             return;
         }
-        hiddenImeInput.requestFocus();
-        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0);
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        shortcutsExpanded = true;
+        if (imm != null && hiddenImeInput.requestFocus()) {
+            keyboardRequested = imm.showSoftInput(hiddenImeInput, InputMethodManager.SHOW_IMPLICIT);
+        }
+        updateSessionChrome();
+    }
+
+    private void hideSoftKeyboard() {
+        if (keyboardRequested || keyboardVisible) {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(hiddenImeInput.getWindowToken(), 0);
+            }
+            stageLayout.requestFocus();
+        }
+        keyboardRequested = false;
+        shortcutsExpanded = false;
     }
 
     private void showSecurePasswordDialog() {
@@ -816,14 +966,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     @Override
-    public void onZoomChanged(float scale) {
-        if (scale > 1.02f) {
-            zoomResetBtn.setText(String.format(Locale.US, "%.1f×重置", scale));
-            zoomResetBtn.setVisibility(View.VISIBLE);
-        } else {
-            zoomResetBtn.setVisibility(View.GONE);
-        }
-    }
+    public void onZoomChanged(float scale) {}
 
     // MARK: - Lifecycle & Event Polling
 
@@ -838,8 +981,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onStop() {
-        touchController.releasePointerCaptureIfHeld();
-        clearAllStickyModifiers();
+        if (touchController != null) {
+            touchController.releasePointerCaptureIfHeld();
+            clearAllStickyModifiers();
+        }
         if (sessionHandle != 0 && !isFinishing()) {
             sendCommandJson("{\"op\":\"releaseInput\"}");
             sendCommandJson("{\"op\":\"pause\",\"paused\":true}");
@@ -944,11 +1089,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         if (!remoteName.isEmpty()) {
                             hudTitle.setText(remoteName);
                         }
-                        audioBtn.setVisibility(supportsRemoteAudio ? View.VISIBLE : View.GONE);
-                        audioBtn.setText(remoteAudioEnabled ? "音频开" : "声音");
-                        toolsBtn.setVisibility(View.VISIBLE);
-                        inputSourceBtn.setVisibility(supportsInputActions ? View.VISIBLE : View.GONE);
-                        bottomToolbar.setVisibility(hudExpanded ? View.VISIBLE : View.GONE);
+                        updateSessionChrome();
                         store.updateConfirmedHost(record.id, remoteName, remoteId);
                         applyAspectFitLayout();
                         updateHudMetrics();
@@ -958,6 +1099,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     case "control": {
                         hostCanControl = ev.optBoolean("canControl", false);
                         cursorView.setCursorVisible(canInjectControl());
+                        if (!canInjectControl()) {
+                            clearAllStickyModifiers();
+                            hideSoftKeyboard();
+                        }
+                        updateSessionChrome();
+                        updateHudMetrics();
                         break;
                     }
                     case "cursor": {
@@ -1032,7 +1179,6 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     }
                     case "audio": {
                         remoteAudioEnabled = ev.optBoolean("enabled", false);
-                        audioBtn.setText(remoteAudioEnabled ? "音频开" : "声音");
                         if (remoteAudioEnabled) {
                             startAudioPlayer();
                         } else {
@@ -1120,29 +1266,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         break;
                     }
                     case "relayPath": {
-                        String st = ev.optString("state", "");
-                        switch (st) {
-                            case "directHost":
-                                relayPathStatus = "打洞直连(LAN)";
-                                break;
-                            case "directSrflx":
-                            case "directPrflx":
-                                relayPathStatus = "打洞直连(P2P)";
-                                break;
-                            case "checking":
-                                relayPathStatus = "中继·打洞中";
-                                break;
-                            case "relayFaster":
-                            case "relay":
-                            case "unreachable":
-                                relayPathStatus = "中继转发";
-                                break;
-                            case "direct":
-                                relayPathStatus = "";
-                                break;
-                            default:
-                                break;
-                        }
+                        updateRelayPath(ev.optString("state", ""), ev.optBoolean("viaTailnet", false));
                         updateHudMetrics();
                         break;
                     }
@@ -1152,33 +1276,34 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         break;
                     }
                     case "reconnecting": {
-                        connected = false;
-                        mediaCommitted = false;
-                        remoteAudioEnabled = false;
-                        stopAudioPlayer();
-                        audioBtn.setVisibility(View.GONE);
-                        toolsBtn.setVisibility(View.GONE);
-                        bottomToolbar.setVisibility(View.GONE);
+                        clearDisconnectedSessionUi();
                         int attempt = ev.optInt("attempt", 1);
                         int secs = Math.max(1, (int) Math.ceil(ev.optDouble("delaySeconds", 1.0)));
                         String reason = ev.optString("reason", "连接已中断");
-                        showOverlay("正在重连（第 " + attempt + " 次，" + secs + " 秒后重试）", reason, true);
+                        String message = reason + "\n" + secs + " 秒后自动重试 · 第 " + attempt + " 次";
+                        showOverlay("连接中断，正在重连", message, "立即重连",
+                                () -> sendCommandJson("{\"op\":\"retryNow\"}"), "返回");
                         break;
                     }
                     case "retryConnecting": {
                         int attempt = ev.optInt("attempt", 1);
-                        showOverlay("正在尝试第 " + attempt + " 次重连…", record.endpointLabel(), false);
+                        showOverlay("正在尝试重新连接", "第 " + attempt + " 次 · " + record.endpointLabel(),
+                                null, null, "取消连接");
+                        break;
+                    }
+                    case "retryDeferred": {
+                        clearDisconnectedSessionUi();
+                        showOverlay("等待重新连接", ev.optString("reason", ""),
+                                "立即重连", () -> sendCommandJson("{\"op\":\"retryNow\"}"), "返回");
                         break;
                     }
                     case "ended": {
-                        connected = false;
-                        remoteAudioEnabled = false;
-                        stopAudioPlayer();
-                        audioBtn.setVisibility(View.GONE);
-                        toolsBtn.setVisibility(View.GONE);
-                        bottomToolbar.setVisibility(View.GONE);
+                        clearDisconnectedSessionUi();
+                        boolean canRetry = ev.optBoolean("retryable", false)
+                                && !ev.optBoolean("localStop", false) && !ev.optBoolean("hostEnded", false);
                         String reason = ev.optString("reason", "会话已结束");
-                        showOverlay("连接已结束", reason, false);
+                        showOverlay(canRetry ? "无法连接此设备" : "连接已结束", reason,
+                                canRetry ? "重试连接" : null, canRetry ? this::recreate : null, "返回");
                         break;
                     }
                     default:
@@ -1219,52 +1344,92 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void showSessionToolsDialog() {
-        final List<String> labels = new ArrayList<>();
-        final List<Runnable> actions = new ArrayList<>();
-
-        if (supportsRemoteAudio) {
-            labels.add("远端音频：" + (remoteAudioEnabled ? "已开启（点击关闭）" : "已关闭（点击开启）"));
-            actions.add(this::toggleRemoteAudio);
+        if (!connected) {
+            return;
         }
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+
         if (remoteDisplays.size() > 1) {
-            labels.add("切换远端显示器（共 " + remoteDisplays.size() + " 台）");
+            labels.add("显示器 · " + remoteDisplays.size() + " 台");
             actions.add(this::showDisplayPickerDialog);
         }
         if (supportsLiveSettings) {
-            labels.add("画质与帧率档位（当前 " + appliedLongestEdge + "p · " + appliedFps + "fps · " + appliedMbps + "Mbps）");
+            labels.add("画质 · " + appliedLongestEdge + "p / " + appliedFps + " fps");
             actions.add(this::showQualityPickerDialog);
         }
+        if (supportsRemoteAudio) {
+            labels.add(remoteAudioEnabled ? "关闭远端声音" : "播放远端声音");
+            actions.add(this::toggleRemoteAudio);
+        }
+        if (hostCanControl) {
+            labels.add(viewOnly ? "退出仅观看" : "仅观看");
+            actions.add(this::toggleViewOnly);
+        }
+        if (canInjectControl()) {
+            labels.add(shortcutsExpanded ? "收起快捷键" : "显示快捷键");
+            actions.add(() -> {
+                if (shortcutsExpanded) {
+                    hideSoftKeyboard();
+                } else {
+                    shortcutsExpanded = true;
+                }
+                updateSessionChrome();
+            });
+            labels.add("键入密码");
+            actions.add(this::showSecurePasswordDialog);
+        }
+        if (supportsInputActions && canInjectControl()) {
+            labels.add("切换远端输入源");
+            actions.add(() -> sendCommandJson("{\"op\":\"inputAction\",\"action\":\"switchInputSource\"}"));
+        }
+        if (touchController.getZoomScale() > 1.02f) {
+            labels.add("重置画面缩放");
+            actions.add(touchController::resetZoom);
+        }
+        if (supportsClipboardSync) {
+            labels.add("剪贴板与文件");
+            actions.add(this::showClipboardAndFilesDialog);
+        }
         if (supportsDesktopActions && canInjectControl()) {
-            labels.add("远端桌面空间切换（左右桌面 / 调度中心）");
+            labels.add("远端桌面空间");
             actions.add(this::showDesktopActionsDialog);
         }
         if (supportsSessionEffects) {
-            labels.add("被控端静音 / 隐私黑屏 / 断开锁屏");
+            labels.add("被控端隐私与节能");
             actions.add(this::showSessionEffectsDialog);
         }
         if (supportsSessionUnlock && hostCanControl) {
-            labels.add("远端锁屏密码解锁" + (remoteScreenLocked ? "（当前已锁屏）" : ""));
+            labels.add("远端锁屏密码解锁" + (remoteScreenLocked ? " · 已锁屏" : ""));
             actions.add(this::showRemoteUnlockDialog);
         }
-        if (supportsClipboardSync) {
-            labels.add("按需剪贴板同步与文件传输");
-            actions.add(this::showClipboardAndFilesDialog);
-        }
+        labels.add("连接详情");
+        actions.add(this::showConnectionDetails);
 
-        if (labels.isEmpty()) {
-            Toast.makeText(this, "当前会话暂无更多可用扩展项", Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        new AlertDialog.Builder(this)
-                .setTitle("会话控制中心")
-                .setItems(labels.toArray(new String[0]), (d, which) -> {
-                    if (which >= 0 && which < actions.size()) {
-                        actions.get(which).run();
-                    }
-                })
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(15), 0, dp(15), dp(6));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(list);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("会话工具")
+                .setView(scroll)
                 .setNegativeButton("关闭", null)
-                .show();
+                .create();
+        for (int i = 0; i < labels.size(); i++) {
+            Runnable action = actions.get(i);
+            Button row = sessionButton(labels.get(i), v -> {
+                dialog.dismiss();
+                if (connected) {
+                    action.run();
+                }
+            });
+            row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+            params.topMargin = dp(5);
+            list.addView(row, params);
+        }
+        dialog.show();
     }
 
     private void showDisplayPickerDialog() {
@@ -1642,13 +1807,100 @@ public final class SessionActivity extends Activity implements TouchInputControl
         return String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0));
     }
 
+    private void updateRelayPath(String state, boolean viaTailnet) {
+        if (viaTailnet) {
+            String name = state.startsWith("headscale") ? "Headscale" : "Tailscale";
+            String mode = state.substring(Math.min(name.length(), state.length()));
+            if (mode.equals("Direct")) {
+                relayPathStatus = name + " · P2P 直连";
+            } else if (mode.startsWith("Derp")) {
+                relayPathStatus = name + " · DERP 中继";
+            } else {
+                relayPathStatus = name;
+            }
+            return;
+        }
+        relayPathStatus = switch (state) {
+            case "directHost" -> "打洞直连 · 局域网";
+            case "directSrflx", "directPrflx" -> "打洞直连 · P2P";
+            case "checking" -> "中继 · 正在探测直连";
+            case "relayFaster", "relay", "unreachable" -> "自建中继";
+            case "direct" -> "";
+            default -> relayPathStatus;
+        };
+    }
+
+    private String liveRouteLabel() {
+        String route = relayPathStatus.isEmpty() ? "直连" : relayPathStatus;
+        return record.tcpOnly ? route + " · TCP" : route;
+    }
+
+    private String rttLabel() {
+        return latestRttMs >= 0 && Double.isFinite(latestRttMs)
+                ? String.format(Locale.US, "%.0f ms", latestRttMs) : "";
+    }
+
     private void updateHudMetrics() {
-        String codecLabel = (decoder != null && decoder.currentCodec() == 1) ? "HEVC" : "H.264";
-        String baseTransport = record.tcpOnly ? "仅 TCP" : (mediaCommitted ? "媒体流已就绪" : "TLS 控制流");
-        String transportLabel = relayPathStatus.isEmpty() ? baseTransport : (relayPathStatus + " · " + baseTransport);
-        String audioPart = remoteAudioEnabled ? " · 音频" : "";
-        String rttPart = latestRttMs >= 0 ? String.format(Locale.US, " · %.0f ms", latestRttMs) : "";
-        hudMetrics.setText(videoWidth + "×" + videoHeight + " · " + codecLabel + " · " + transportLabel + audioPart + rttPart);
+        if (!connected) {
+            return;
+        }
+        String latency = rttLabel();
+        String status = liveRouteLabel();
+        if (!latency.isEmpty()) {
+            status += " · " + latency;
+        }
+        if (viewOnly || !hostCanControl) {
+            status += " · 仅观看";
+        }
+        hudMetrics.setText(status);
+    }
+
+    private void showConnectionDetails() {
+        StringBuilder details = new StringBuilder("设备：").append(hudTitle.getText());
+        if (connected) {
+            details.append("\n状态：已连接");
+            details.append("\n实际线路：").append(liveRouteLabel());
+            String latency = rttLabel();
+            if (!latency.isEmpty()) {
+                details.append("\n往返延迟：").append(latency);
+            }
+            details.append("\n视频尺寸：").append(videoWidth).append(" × ").append(videoHeight);
+            if (pictureReady && decoder != null) {
+                details.append(" · ").append(decoder.currentCodec() == 1 ? "HEVC" : "H.264");
+            }
+            if (mediaCommitted) {
+                details.append("\n媒体流已就绪");
+            }
+            details.append("\n输入：").append(canInjectControl() ? "可控制" : "仅观看");
+            if (remoteAudioEnabled) {
+                details.append("\n远端声音已开启");
+            }
+        } else {
+            details.append("\n状态：").append(overlayTitle.getText());
+            if (overlayMessage.length() > 0) {
+                details.append("\n").append(overlayMessage.getText());
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("连接详情")
+                .setMessage(details)
+                .setPositiveButton("关闭", null)
+                .show();
+    }
+
+    private void clearDisconnectedSessionUi() {
+        connected = false;
+        pictureReady = false;
+        mediaCommitted = false;
+        remoteAudioEnabled = false;
+        latestRttMs = -1;
+        relayPathStatus = "";
+        clearAllStickyModifiers();
+        hideSoftKeyboard();
+        touchController.releasePointerCaptureIfHeld();
+        cursorView.setCursorVisible(false);
+        stopAudioPlayer();
+        updateSessionChrome();
     }
 
     private void applyAspectFitLayout() {
@@ -1671,10 +1923,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
         }
     }
 
-    private void showOverlay(String title, String message, boolean allowRetryNow) {
+    private void showOverlay(String title, String message, String retryLabel,
+                             Runnable retry, String returnLabel) {
+        hudMetrics.setText(title);
         overlayTitle.setText(title);
         overlayMessage.setText(message == null ? "" : message);
-        retryButton.setVisibility(allowRetryNow ? View.VISIBLE : View.GONE);
+        overlayMessage.setVisibility(overlayMessage.length() == 0 ? View.GONE : View.VISIBLE);
+        retryAction = retry;
+        retryButton.setText(retryLabel);
+        retryButton.setVisibility(retry != null ? View.VISIBLE : View.GONE);
+        returnButton.setText(returnLabel);
         centerOverlay.setVisibility(View.VISIBLE);
     }
 

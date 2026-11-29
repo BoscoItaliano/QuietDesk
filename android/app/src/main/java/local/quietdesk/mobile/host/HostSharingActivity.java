@@ -6,12 +6,12 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.res.Configuration;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
@@ -23,7 +23,8 @@ import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
+import android.widget.FrameLayout;
+import android.widget.Switch;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -36,6 +37,9 @@ import java.net.NetworkInterface;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import local.quietdesk.mobile.MainActivity;
+import local.quietdesk.mobile.MobileUi;
+import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
 import org.json.JSONArray;
@@ -51,26 +55,30 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private static final int REQ_POST_NOTIFICATIONS = 4103;
 
     private DeviceRecordStore store;
+    private MobileUi ui;
     private String pairingCode = "";
     private boolean codeRevealed = false;
     private boolean desiredAllowControl = true;
     private boolean desiredAudioEnabled = false;
 
     private TextView statusBadge;
+    private TextView sharingTitle;
     private TextView viewerBanner;
     private Button disconnectViewerBtn;
     private Button toggleShareBtn;
 
     private TextView a11yStatusText;
-    private CheckBox allowControlCheck;
-    private CheckBox shareAudioCheck;
+    private TextView audioStatusText;
+    private Switch shareAudioSwitch;
+    private boolean refreshingAudioSwitch;
 
     private TextView addressSummaryText;
     private TextView relaySummaryText;
     private TextView deviceUuidText;
     private TextView pairingCodeText;
 
-    private AlertDialog activeQrDialog = null;
+    private AlertDialog activeQrDialog;
+    private AlertDialog connectionInfoDialog;
     private final List<String> cachedTailnetAddresses = new ArrayList<>();
 
     @Override
@@ -96,13 +104,25 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     @Override
     protected void onResume() {
         super.onResume();
-        refreshPermissionAndAddressState();
+        renderSnapshot(HostCaptureService.currentSnapshot());
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        int oldBackground = ui.page;
+        super.onConfigurationChanged(newConfig);
+        if (oldBackground != new MobileUi(this).page) {
+            buildUi();
+        }
     }
 
     @Override
     protected void onPause() {
         // Anti-snooping: immediately dismiss any visible offline QR code when leaving foreground.
         dismissQrDialog();
+        if (connectionInfoDialog != null) {
+            connectionInfoDialog.dismiss();
+        }
         super.onPause();
     }
 
@@ -121,57 +141,38 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     }
 
     private void buildUi() {
+        ui = new MobileUi(this);
+        LinearLayout root = ui.vertical();
+        root.setBackgroundColor(ui.page);
+
         ScrollView scroll = new ScrollView(this);
+        scroll.setClipToPadding(false);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(Color.parseColor("#F5F7FB"));
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout content = ui.vertical();
+        content.setPadding(dp(20), 0, dp(20), dp(22));
+        content.addView(ui.brandHeader());
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(18);
-        root.setPadding(pad, dp(24), pad, pad);
+        TextView heading = ui.text("共享屏幕", 32, ui.text, true);
+        heading.setAccessibilityHeading(true);
+        content.addView(heading, spaced(8));
 
-        // Top header row
-        LinearLayout topRow = new LinearLayout(this);
-        topRow.setOrientation(LinearLayout.HORIZONTAL);
-        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout sharingCard = card(19, 15);
+        statusBadge = ui.text("", 12, ui.muted, true);
+        statusBadge.setPadding(dp(9), dp(4), dp(9), dp(4));
+        sharingCard.addView(statusBadge, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        Button backBtn = new Button(this);
-        backBtn.setText("← 返回");
-        backBtn.setAllCaps(false);
-        backBtn.setOnClickListener(v -> finish());
-        topRow.addView(backBtn);
+        sharingTitle = ui.text("", 20, ui.text, true);
+        sharingCard.addView(sharingTitle, spaced(10));
 
-        TextView header = new TextView(this);
-        header.setText("共享此安卓屏幕（被控端）");
-        header.setTextColor(Color.parseColor("#182232"));
-        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        header.setTypeface(Typeface.DEFAULT_BOLD);
-        header.setPadding(dp(10), 0, 0, 0);
-        topRow.addView(header);
-        root.addView(topRow);
+        viewerBanner = ui.text("", 13, ui.muted, false);
+        viewerBanner.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        sharingCard.addView(viewerBanner, spaced(3));
 
-        // Card 1: Sharing State + Start/Stop
-        LinearLayout stateCard = createCard();
-        statusBadge = new TextView(this);
-        statusBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        statusBadge.setTypeface(Typeface.DEFAULT_BOLD);
-        stateCard.addView(statusBadge);
-
-        viewerBanner = new TextView(this);
-        viewerBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        viewerBanner.setTextColor(Color.parseColor("#334155"));
-        viewerBanner.setPadding(0, dp(6), 0, dp(8));
-        stateCard.addView(viewerBanner);
-
-        disconnectViewerBtn = new Button(this);
-        disconnectViewerBtn.setText("立即断开当前远端设备");
-        disconnectViewerBtn.setAllCaps(false);
-        disconnectViewerBtn.setVisibility(View.GONE);
-        disconnectViewerBtn.setOnClickListener(v -> HostCaptureService.disconnectCurrentViewer());
-        stateCard.addView(disconnectViewerBtn);
-
-        toggleShareBtn = new Button(this);
-        toggleShareBtn.setAllCaps(false);
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        toggleShareBtn = button("开始共享", true);
         toggleShareBtn.setOnClickListener(v -> {
             if (HostCaptureService.isSharingActive()) {
                 stopSharingService();
@@ -179,156 +180,270 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                 requestStartSharing();
             }
         });
-        stateCard.addView(toggleShareBtn);
-        root.addView(stateCard, cardLayoutParams());
+        actions.addView(toggleShareBtn, new LinearLayout.LayoutParams(0, -2, 1f));
 
-        // Card 2: Real Permission & Control Gate Status
-        LinearLayout permCard = createCard();
-        TextView permTitle = sectionTitle("控制与声音采集权限（真实生效状态）");
-        permCard.addView(permTitle);
+        disconnectViewerBtn = button("断开当前设备", false);
+        disconnectViewerBtn.setVisibility(View.GONE);
+        disconnectViewerBtn.setOnClickListener(v -> HostCaptureService.disconnectCurrentViewer());
+        LinearLayout.LayoutParams disconnectParams = new LinearLayout.LayoutParams(0, -2, 1f);
+        disconnectParams.setMarginStart(dp(8));
+        actions.addView(disconnectViewerBtn, disconnectParams);
+        sharingCard.addView(actions, spaced(12));
+        content.addView(sharingCard, spaced(16));
 
-        a11yStatusText = new TextView(this);
-        a11yStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        a11yStatusText.setPadding(0, dp(6), 0, dp(8));
-        permCard.addView(a11yStatusText);
+        addSectionTitle(content, "共享权限");
+        LinearLayout permissions = card(17, 0);
+        LinearLayout controlRow = actionRow();
+        LinearLayout controlText = ui.vertical();
+        controlText.addView(ui.text("远端控制", 15, ui.text, true));
+        a11yStatusText = ui.text("", 12, ui.muted, false);
+        controlText.addView(a11yStatusText, spaced(2));
+        controlRow.addView(controlText, new LinearLayout.LayoutParams(0, -2, 1f));
+        addChevron(controlRow);
+        controlRow.setOnClickListener(v -> showControlSettings());
+        permissions.addView(controlRow);
+        View divider = new View(this);
+        divider.setBackgroundColor(ui.line);
+        permissions.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
 
-        LinearLayout a11yBtnRow = new LinearLayout(this);
-        a11yBtnRow.setOrientation(LinearLayout.HORIZONTAL);
-
-        Button openA11yBtn = new Button(this);
-        openA11yBtn.setText("前往无障碍设置");
-        openA11yBtn.setAllCaps(false);
-        openA11yBtn.setOnClickListener(v -> {
-            try {
-                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-            } catch (Exception e) {
-                Toast.makeText(this, "无法打开无障碍设置", Toast.LENGTH_SHORT).show();
+        LinearLayout audioRow = new LinearLayout(this);
+        audioRow.setGravity(Gravity.CENTER_VERTICAL);
+        audioRow.setPadding(dp(12), dp(3), dp(12), dp(3));
+        LinearLayout audioText = ui.vertical();
+        audioText.addView(ui.text("共享系统音频", 15, ui.text, true));
+        audioStatusText = ui.text("", 12, ui.muted, false);
+        audioText.addView(audioStatusText, spaced(2));
+        audioRow.addView(audioText, new LinearLayout.LayoutParams(0, -2, 1f));
+        shareAudioSwitch = new Switch(this);
+        shareAudioSwitch.setContentDescription("共享系统音频");
+        shareAudioSwitch.setMinHeight(dp(48));
+        shareAudioSwitch.setMinWidth(dp(48));
+        shareAudioSwitch.setChecked(desiredAudioEnabled);
+        shareAudioSwitch.setOnCheckedChangeListener((button, checked) -> {
+            if (refreshingAudioSwitch) {
+                return;
             }
-        });
-        LinearLayout.LayoutParams b1 =
-                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        b1.rightMargin = dp(6);
-        a11yBtnRow.addView(openA11yBtn, b1);
-
-        Button restrictedGuideBtn = new Button(this);
-        restrictedGuideBtn.setText("Android 13+ 受限设置指引");
-        restrictedGuideBtn.setAllCaps(false);
-        restrictedGuideBtn.setOnClickListener(v -> showRestrictedSettingsGuide());
-        LinearLayout.LayoutParams b2 =
-                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        a11yBtnRow.addView(restrictedGuideBtn, b2);
-        permCard.addView(a11yBtnRow);
-
-        allowControlCheck = new CheckBox(this);
-        allowControlCheck.setText("允许远端控制（点击、拖拽、滚动、全局返回与焦点输入）");
-        allowControlCheck.setChecked(desiredAllowControl);
-        allowControlCheck.setOnCheckedChangeListener((btn, checked) -> {
-            desiredAllowControl = checked;
-            HostCaptureService.setAllowControlLive(checked);
-            refreshPermissionAndAddressState();
-        });
-        permCard.addView(allowControlCheck);
-
-        shareAudioCheck = new CheckBox(this);
-        shareAudioCheck.setText("共享系统内部播放声音（Android 10+ Opus 48kHz）");
-        shareAudioCheck.setChecked(desiredAudioEnabled);
-        shareAudioCheck.setOnCheckedChangeListener((btn, checked) -> {
             if (checked && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED) {
+                updateAudioStatus(HostCaptureService.currentSnapshot());
                 requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
                 return;
             }
             desiredAudioEnabled = checked;
+            updateAudioStatus(HostCaptureService.currentSnapshot());
         });
-        permCard.addView(shareAudioCheck);
-        root.addView(permCard, cardLayoutParams());
+        audioRow.addView(shareAudioSwitch);
+        permissions.addView(audioRow);
+        content.addView(permissions, spaced(8));
 
-        // Card 3: Connection Addresses, Pairing Code & Offline QR
-        LinearLayout credCard = createCard();
-        credCard.addView(sectionTitle("连接信息与离线二维码"));
+        addSectionTitle(content, "连接信息");
+        LinearLayout connection = card(17, 0);
+        LinearLayout connectionRow = actionRow();
+        ImageView qrIcon = new ImageView(this);
+        qrIcon.setImageResource(R.drawable.qd_share_qr);
+        qrIcon.setColorFilter(ui.brand);
+        qrIcon.setBackground(ui.background(ui.tint, 10, 0));
+        qrIcon.setPadding(dp(8), dp(8), dp(8), dp(8));
+        connectionRow.addView(qrIcon, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        TextView connectionLabel = ui.text("地址与离线二维码", 15, ui.text, true);
+        LinearLayout.LayoutParams connectionLabelParams = new LinearLayout.LayoutParams(0, -2, 1f);
+        connectionLabelParams.setMarginStart(dp(10));
+        connectionRow.addView(connectionLabel, connectionLabelParams);
+        addChevron(connectionRow);
+        connectionRow.setOnClickListener(v -> showConnectionInfo());
+        connection.addView(connectionRow);
+        content.addView(connection, spaced(8));
 
-        addressSummaryText = new TextView(this);
-        addressSummaryText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        addressSummaryText.setTextColor(Color.parseColor("#1E293B"));
-        addressSummaryText.setPadding(0, dp(6), 0, dp(4));
-        credCard.addView(addressSummaryText);
+        int screenWidth = getResources().getConfiguration().screenWidthDp;
+        scroll.addView(content, new FrameLayout.LayoutParams(
+                screenWidth > 640 ? dp(640) : -1, -2, Gravity.CENTER_HORIZONTAL));
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        relaySummaryText = new TextView(this);
-        relaySummaryText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        relaySummaryText.setTextColor(Color.parseColor("#475569"));
-        credCard.addView(relaySummaryText);
+        View separator = new View(this);
+        separator.setBackgroundColor(ui.line);
+        root.addView(separator, new LinearLayout.LayoutParams(-1, dp(1)));
+        root.addView(ui.bar("share", this::openTab));
+        ui.applySystemInsets(root, ui.page, ui.surface);
+        setContentView(root);
+        renderSnapshot(HostCaptureService.currentSnapshot());
+    }
 
-        deviceUuidText = new TextView(this);
-        deviceUuidText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        deviceUuidText.setTextColor(Color.parseColor("#475569"));
-        deviceUuidText.setPadding(0, dp(2), 0, dp(8));
-        credCard.addView(deviceUuidText);
+    private void openTab(String page) {
+        if ("share".equals(page)) {
+            return;
+        }
+        Intent intent = new Intent(this, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(MainActivity.EXTRA_PAGE, page);
+        startActivity(intent);
+        finish();
+    }
 
-        pairingCodeText = new TextView(this);
+    private void showControlSettings() {
+        LinearLayout content = dialogContent();
+        boolean settingOn = QuietDeskAccessibilityService.isSettingChecked(this);
+        boolean serviceLive = QuietDeskAccessibilityService.isServiceConnected();
+        String message;
+        if (serviceLive) {
+            message = "无障碍服务已连接。开启共享并允许远端控制后，远端才可以操作屏幕。";
+        } else if (settingOn) {
+            message = "系统设置已开启，但无障碍服务尚未连接。可在系统设置中重新开启该服务。";
+        } else {
+            message = "当前只允许观看屏幕。要让远端操作，请在系统无障碍设置中启用 QuietDesk。";
+        }
+        content.addView(ui.text(message, 14, ui.muted, false));
+
+        Switch allow = new Switch(this);
+        allow.setText("允许远端控制");
+        allow.setTextColor(ui.text);
+        allow.setMinHeight(dp(48));
+        allow.setChecked(desiredAllowControl);
+        allow.setOnCheckedChangeListener((button, checked) -> {
+            desiredAllowControl = checked;
+            HostCaptureService.setAllowControlLive(checked);
+            refreshPermissionAndAddressState();
+        });
+        content.addView(allow, spaced(8));
+        Button settings = button("前往无障碍设置", true);
+        settings.setOnClickListener(v -> openAccessibilitySettings());
+        content.addView(settings, spaced(8));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Button guide = button("受限设置指引", false);
+            guide.setOnClickListener(v -> showRestrictedSettingsGuide());
+            content.addView(guide, spaced(8));
+        }
+        showDetails("远端控制", content);
+    }
+
+    private void openAccessibilitySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        } catch (Exception e) {
+            Toast.makeText(this, "无法打开无障碍设置", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showConnectionInfo() {
+        LinearLayout content = dialogContent();
+        addressSummaryText = ui.text("", 14, ui.text, false);
+        content.addView(addressSummaryText);
+        relaySummaryText = ui.text("", 13, ui.muted, false);
+        content.addView(relaySummaryText, spaced(8));
+        deviceUuidText = ui.text("", 13, ui.muted, false);
+        content.addView(deviceUuidText, spaced(8));
+        pairingCodeText = ui.text("", 13, ui.text, false);
         pairingCodeText.setTypeface(Typeface.MONOSPACE);
-        pairingCodeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        pairingCodeText.setTextColor(Color.parseColor("#0F172A"));
-        pairingCodeText.setPadding(dp(10), dp(8), dp(10), dp(8));
-        pairingCodeText.setBackground(roundedBox("#EEF2F8", dp(8)));
-        credCard.addView(pairingCodeText);
+        pairingCodeText.setPadding(dp(10), dp(9), dp(10), dp(9));
+        pairingCodeText.setBackground(ui.background(ui.page, 10, ui.line));
+        content.addView(pairingCodeText, spaced(12));
 
-        LinearLayout credRow1 = new LinearLayout(this);
-        credRow1.setOrientation(LinearLayout.HORIZONTAL);
-        credRow1.setPadding(0, dp(8), 0, 0);
-
-        Button revealBtn = new Button(this);
-        revealBtn.setText("显示/隐藏配对码");
-        revealBtn.setAllCaps(false);
-        revealBtn.setOnClickListener(v -> {
+        Button reveal = button("显示配对码", false);
+        reveal.setOnClickListener(v -> {
             codeRevealed = !codeRevealed;
             updatePairingCodeDisplay();
+            reveal.setText(codeRevealed ? "隐藏配对码" : "显示配对码");
         });
-        LinearLayout.LayoutParams c1 =
-                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        c1.rightMargin = dp(6);
-        credRow1.addView(revealBtn, c1);
-
-        Button rotateBtn = new Button(this);
-        rotateBtn.setText("更换配对码");
-        rotateBtn.setAllCaps(false);
-        rotateBtn.setOnClickListener(v -> {
+        Button rotate = button("更换配对码", false);
+        rotate.setOnClickListener(v -> {
             dismissQrDialog();
             pairingCode = rotateCodeAndPersist();
+            codeRevealed = false;
+            reveal.setText("显示配对码");
             updatePairingCodeDisplay();
-            Toast.makeText(this, "已更换 256-bit 配对码，旧连接已失效", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "已更换配对码，旧连接信息已失效", Toast.LENGTH_SHORT).show();
         });
-        LinearLayout.LayoutParams c2 =
-                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        credRow1.addView(rotateBtn, c2);
-        credCard.addView(credRow1);
+        LinearLayout codeActions = new LinearLayout(this);
+        codeActions.addView(reveal, new LinearLayout.LayoutParams(0, -2, 1f));
+        LinearLayout.LayoutParams rotateParams = new LinearLayout.LayoutParams(0, -2, 1f);
+        rotateParams.setMarginStart(dp(8));
+        codeActions.addView(rotate, rotateParams);
+        content.addView(codeActions, spaced(8));
 
-        LinearLayout credRow2 = new LinearLayout(this);
-        credRow2.setOrientation(LinearLayout.HORIZONTAL);
-        credRow2.setPadding(0, dp(6), 0, 0);
+        Button copyInvite = button("复制连接信息", false);
+        copyInvite.setOnClickListener(v -> copyFirstInvitationToClipboard());
+        content.addView(copyInvite, spaced(8));
+        Button showQr = button("显示离线二维码", true);
+        showQr.setOnClickListener(v -> showOfflineQrDialog());
+        content.addView(showQr, spaced(8));
+        codeRevealed = false;
 
-        Button copyInviteBtn = new Button(this);
-        copyInviteBtn.setText("复制连接信息");
-        copyInviteBtn.setAllCaps(false);
-        copyInviteBtn.setOnClickListener(v -> copyFirstInvitationToClipboard());
-        LinearLayout.LayoutParams c3 =
-                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        c3.rightMargin = dp(6);
-        credRow2.addView(copyInviteBtn, c3);
-
-        Button showQrBtn = new Button(this);
-        showQrBtn.setText("显示离线二维码");
-        showQrBtn.setAllCaps(false);
-        showQrBtn.setOnClickListener(v -> showOfflineQrDialog());
-        LinearLayout.LayoutParams c4 =
-                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        credRow2.addView(showQrBtn, c4);
-        credCard.addView(credRow2);
-
-        root.addView(credCard, cardLayoutParams());
-
-        scroll.addView(root);
-        setContentView(scroll);
+        connectionInfoDialog = showDetails("连接信息", content);
+        connectionInfoDialog.setOnDismissListener(dialog -> {
+            codeRevealed = false;
+            connectionInfoDialog = null;
+            addressSummaryText = null;
+            relaySummaryText = null;
+            deviceUuidText = null;
+            pairingCodeText = null;
+        });
         renderSnapshot(HostCaptureService.currentSnapshot());
+    }
+
+    private AlertDialog showDetails(String title, LinearLayout content) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+        return ui.alert()
+                .setTitle(title)
+                .setView(scroll)
+                .setPositiveButton("完成", null)
+                .show();
+    }
+
+    private LinearLayout dialogContent() {
+        LinearLayout content = ui.vertical();
+        content.setPadding(dp(20), dp(6), dp(20), dp(9));
+        return content;
+    }
+
+    private LinearLayout card(int radius, int padding) {
+        LinearLayout card = ui.vertical();
+        card.setBackground(ui.background(ui.surface, radius, ui.line));
+        card.setClipToOutline(true);
+        card.setPadding(dp(padding), dp(padding), dp(padding), dp(padding));
+        return card;
+    }
+
+    private LinearLayout actionRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(9), dp(12), dp(9));
+        row.setMinimumHeight(dp(58));
+        row.setBackground(ui.ripple(Color.TRANSPARENT, 0, 0));
+        row.setFocusable(true);
+        row.setScreenReaderFocusable(true);
+        return row;
+    }
+
+    private void addChevron(LinearLayout row) {
+        ImageView chevron = new ImageView(this);
+        chevron.setImageResource(R.drawable.qd_share_chevron);
+        chevron.setColorFilter(ui.muted);
+        chevron.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(chevron, new LinearLayout.LayoutParams(dp(17), dp(17)));
+    }
+
+    private void addSectionTitle(LinearLayout parent, String title) {
+        TextView heading = ui.text(title, 16, ui.text, true);
+        heading.setAccessibilityHeading(true);
+        parent.addView(heading, spaced(17));
+    }
+
+    private LinearLayout.LayoutParams spaced(int top) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(top);
+        return params;
+    }
+
+    private Button button(String label, boolean primary) {
+        Button button = ui.button(label, primary);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        return button;
+    }
+
+    private void styleButton(Button button, int foreground, int background, int stroke) {
+        button.setTextColor(foreground);
+        button.setBackground(ui.ripple(background, 14, stroke));
     }
 
     private String rotateCodeAndPersist() {
@@ -402,7 +517,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             boolean granted = grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             desiredAudioEnabled = granted;
-            shareAudioCheck.setChecked(granted);
+            updateAudioStatus(HostCaptureService.currentSnapshot());
             if (!granted) {
                 Toast.makeText(
                         this,
@@ -414,82 +529,108 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     }
 
     private void renderSnapshot(HostCaptureService.HostSnapshot snap) {
+        statusBadge.setText(snap.sharing ? "正在共享" : "未共享");
+        statusBadge.setTextColor(snap.sharing ? ui.success : ui.muted);
+        int activeBackground = ui.dark ? 0xFF234635 : 0xFFE4F4ED;
+        statusBadge.setBackground(ui.background(snap.sharing ? activeBackground : ui.page, 16, 0));
+        toggleShareBtn.setText(snap.sharing ? "停止共享" : "开始共享");
         if (snap.sharing) {
-            statusBadge.setText("● 正在共享本机屏幕（监听端口 " + snap.localPort + "）");
-            statusBadge.setTextColor(Color.parseColor("#15803D"));
-            toggleShareBtn.setText("停止共享本机屏幕");
+            styleButton(toggleShareBtn, ui.danger, ui.surface, ui.danger);
         } else {
-            statusBadge.setText("○ 当前未共享屏幕");
-            statusBadge.setTextColor(Color.parseColor("#475569"));
-            toggleShareBtn.setText("开始共享本机屏幕");
+            styleButton(toggleShareBtn, Color.WHITE, MobileUi.BLUE, 0);
         }
 
-        if (snap.sharing && snap.viewerConnected) {
-            String detail = "已连接控制端：" + snap.viewerName;
+        boolean hasViewer = snap.sharing && snap.viewerConnected;
+        disconnectViewerBtn.setVisibility(hasViewer ? View.VISIBLE : View.GONE);
+        if (hasViewer) {
+            String name = snap.viewerName == null ? "" : snap.viewerName.trim();
+            sharingTitle.setText(name.isEmpty() ? "远端已连接" : name + " 已连接");
+            boolean controlLive = snap.allowControl && QuietDeskAccessibilityService.isServiceConnected();
+            String detail = controlLive ? "当前会话 · 允许控制" : "当前会话 · 仅观看";
             if (snap.streamSummary != null && !snap.streamSummary.isEmpty()) {
-                detail += "\n实时流参数：" + snap.streamSummary;
+                detail += "\n" + snap.streamSummary;
             }
             viewerBanner.setText(detail);
-            disconnectViewerBtn.setVisibility(View.VISIBLE);
-        } else if (snap.lastError != null && !snap.lastError.isEmpty()) {
-            viewerBanner.setText("最近提示：" + snap.lastError);
-            disconnectViewerBtn.setVisibility(View.GONE);
         } else {
-            viewerBanner.setText(
-                    snap.sharing
-                            ? "等待 Mac / Windows / iOS / Android 控制端输入配对码或扫码连接…"
-                            : "点击下方按钮并确认系统录屏授权后，其他设备即可远程查看或控制此安卓设备。");
-            disconnectViewerBtn.setVisibility(View.GONE);
+            sharingTitle.setText(snap.sharing ? "等待远端连接" : "共享这台 Android 设备");
+            if (snap.lastError != null && !snap.lastError.isEmpty()) {
+                viewerBanner.setText(snap.lastError);
+            } else {
+                viewerBanner.setText(snap.sharing
+                        ? "使用下方连接信息从另一台设备接入。"
+                        : "启动后，其他设备可通过连接信息查看此屏幕。");
+            }
         }
 
-        relaySummaryText.setText("自建中继状态：" + snap.relaySummary);
-        String uuid = (snap.deviceId != null && !snap.deviceId.isEmpty())
-                ? snap.deviceId
-                : store.viewerDeviceId();
-        deviceUuidText.setText("本机设备 UUID（中继直连用）：" + uuid);
+        if (relaySummaryText != null) {
+            relaySummaryText.setText("自建中继：" + snap.relaySummary);
+            String uuid = (snap.deviceId != null && !snap.deviceId.isEmpty())
+                    ? snap.deviceId
+                    : store.viewerDeviceId();
+            deviceUuidText.setText("本机设备 ID：" + uuid);
+        }
         refreshPermissionAndAddressState();
         updatePairingCodeDisplay();
     }
 
     private void refreshPermissionAndAddressState() {
+        HostCaptureService.HostSnapshot snap = HostCaptureService.currentSnapshot();
         boolean settingOn = QuietDeskAccessibilityService.isSettingChecked(this);
         boolean serviceLive = QuietDeskAccessibilityService.isServiceConnected();
-        if (serviceLive) {
-            a11yStatusText.setText("无障碍控制服务：已连接并实际生效（仅在共享开启且勾选允许控制时响应手势）");
-            a11yStatusText.setTextColor(Color.parseColor("#15803D"));
-        } else if (settingOn) {
-            a11yStatusText.setText("无障碍控制服务：系统设置已勾选，但服务尚未实际连接（请在系统无障碍设置中重新开关一次）");
-            a11yStatusText.setTextColor(Color.parseColor("#B45309"));
+        if (!serviceLive) {
+            a11yStatusText.setText(settingOn ? "未生效 · 等待无障碍服务连接" : "未生效 · 无障碍服务未开启");
+        } else if (!(snap.sharing ? snap.allowControl : desiredAllowControl)) {
+            a11yStatusText.setText("远端控制已关闭 · 仅观看");
         } else {
-            a11yStatusText.setText("无障碍控制服务：未开启（当前仅支持远端观看屏幕画面，无法注入触控或返回键）");
-            a11yStatusText.setTextColor(Color.parseColor("#64748B"));
+            a11yStatusText.setText(snap.sharing ? "已生效 · 允许控制" : "无障碍服务已连接");
+        }
+        boolean controlLive = snap.sharing && snap.allowControl && serviceLive;
+        a11yStatusText.setTextColor(controlLive ? ui.success : ui.muted);
+        updateAudioStatus(snap);
+        if (addressSummaryText == null) {
+            return;
         }
 
         List<String> candidates = collectShareableAddresses();
-        int port = HostCaptureService.currentSnapshot().sharing
-                ? HostCaptureService.currentSnapshot().localPort
-                : 5908;
+        int port = snap.sharing ? snap.localPort : 5908;
         if (candidates.isEmpty()) {
-            addressSummaryText.setText("可用直连地址：暂未检测到局域网或 Tailscale IPv4（仍可通过自建中继连接）");
+            addressSummaryText.setText("暂未发现可用的局域网或组网地址");
         } else {
-            StringBuilder sb = new StringBuilder("可用直连地址（端口 ").append(port).append("）：");
-            for (String addr : candidates) {
-                sb.append("\n  • ").append(addr).append(":").append(port);
+            StringBuilder addresses = new StringBuilder("可用直连地址");
+            for (String address : candidates) {
+                addresses.append("\n").append(address).append(":").append(port);
             }
-            addressSummaryText.setText(sb.toString());
+            addressSummaryText.setText(addresses.toString());
         }
     }
 
+    private void updateAudioStatus(HostCaptureService.HostSnapshot snap) {
+        boolean granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+        refreshingAudioSwitch = true;
+        shareAudioSwitch.setChecked(desiredAudioEnabled && granted);
+        refreshingAudioSwitch = false;
+        if (snap.sharing) {
+            boolean audioAvailable = granted && snap.audioEnabled;
+            String summary = audioAvailable ? "本次共享允许传送声音" : "本次共享未启用声音";
+            if ((desiredAudioEnabled && granted) != audioAvailable) {
+                summary += " · 更改在下次共享时生效";
+            }
+            audioStatusText.setText(summary);
+        } else {
+            audioStatusText.setText(granted ? "" : "开启时需要录音权限");
+        }
+        audioStatusText.setVisibility(audioStatusText.length() == 0 ? View.GONE : View.VISIBLE);
+    }
+
     private void updatePairingCodeDisplay() {
-        if (pairingCode == null || pairingCode.isEmpty()) {
-            pairingCodeText.setText("配对码未生成");
+        if (pairingCodeText == null) {
             return;
         }
-        if (codeRevealed) {
-            pairingCodeText.setText("配对码：" + pairingCode);
+        if (pairingCode == null || pairingCode.isEmpty()) {
+            pairingCodeText.setText("配对码未生成");
         } else {
-            String prefix = pairingCode.length() >= 8 ? pairingCode.substring(0, 8) : pairingCode;
-            pairingCodeText.setText("配对码：" + prefix + "••••••••••••••••••••••••（已隐藏）");
+            pairingCodeText.setText(codeRevealed ? "配对码：" + pairingCode : "配对码：••••••••");
         }
     }
 
@@ -625,7 +766,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         TextView caption = new TextView(this);
         caption.setText("使用手机端 QuietDesk「扫码连接」扫描直连（切至后台或更换配对码时自动关闭防窥）");
         caption.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        caption.setTextColor(Color.parseColor("#5B6B82"));
+        caption.setTextColor(ui.muted);
         caption.setGravity(Gravity.CENTER);
         box.addView(caption);
 
@@ -652,7 +793,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         });
         renderSelected.run();
 
-        activeQrDialog = new AlertDialog.Builder(this)
+        activeQrDialog = ui.alert()
                 .setTitle("离线连接二维码")
                 .setView(box)
                 .setPositiveButton("关闭", (d, w) -> activeQrDialog = null)
@@ -716,7 +857,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                         + "2. 点击页面右上角「⋮」更多菜单（部分国产系统位于页面底部），选择「允许受限制的设置」并验证锁屏密码/指纹；\n"
                         + "3. 返回「无障碍设置」，即可正常开启「QuietDesk 远端控制辅助服务」。\n\n"
                         + "安全说明：该服务仅在您主动开启屏幕共享且勾选「允许远端控制」期间工作，断开后立即停止。";
-        new AlertDialog.Builder(this)
+        ui.alert()
                 .setTitle("Android 13+ 侧载无障碍开启指引")
                 .setMessage(guide)
                 .setNeutralButton(
@@ -734,41 +875,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                 .show();
     }
 
-    private LinearLayout createCard() {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(14);
-        card.setPadding(pad, pad, pad, pad);
-        card.setBackground(roundedBox("#FFFFFF", dp(12)));
-        return card;
-    }
-
-    private LinearLayout.LayoutParams cardLayoutParams() {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(12);
-        return lp;
-    }
-
-    private TextView sectionTitle(String text) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setTextColor(Color.parseColor("#182232"));
-        return tv;
-    }
-
-    private static GradientDrawable roundedBox(String hexColor, int radiusPx) {
-        GradientDrawable gd = new GradientDrawable();
-        gd.setColor(Color.parseColor(hexColor));
-        gd.setCornerRadius(radiusPx);
-        return gd;
-    }
-
-    private int dp(int val) {
-        return Math.round(
-                TypedValue.applyDimension(
-                        TypedValue.COMPLEX_UNIT_DIP, val, getResources().getDisplayMetrics()));
+    private int dp(int value) {
+        return ui.dp(value);
     }
 }
