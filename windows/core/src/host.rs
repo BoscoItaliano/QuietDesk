@@ -713,6 +713,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 session_pause: Some(true),
                 media_transport_v1: Some(true),
                 independent_cursor_v1: self.platform.supports_independent_cursor().then_some(true),
+                initial_cursor_negotiation_v1: None,
                 session_termination_v1: Some(true),
                 initial_stream_negotiation_v1: Some(true),
                 display_switching_v1: self.displays.as_ref().map(|_| true),

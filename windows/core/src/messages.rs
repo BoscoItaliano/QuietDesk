@@ -131,6 +131,8 @@ pub struct Hello {
     pub session_termination_v1: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_stream_negotiation_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_cursor_negotiation_v1: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_switching_v1: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -260,13 +262,25 @@ pub struct StreamSettingsRequest {
     pub codec: Option<VideoCodec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chroma_subsampling: Option<ChromaSubsampling>,
+    #[serde(rename = "cursorRequestID", default, skip_serializing_if = "Option::is_none")]
+    pub cursor_request_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_cursor: Option<bool>,
     #[serde(rename = "inPlaceBitrateV1", default, skip_serializing_if = "Option::is_none")]
     pub in_place_bitrate_v1: Option<bool>,
 }
 
 impl StreamSettingsRequest {
     pub fn new(settings: StreamSettings) -> Self {
-        Self { id: Uuid::new_v4(), settings, codec: None, chroma_subsampling: None, in_place_bitrate_v1: None }
+        Self {
+            id: Uuid::new_v4(),
+            settings,
+            codec: None,
+            chroma_subsampling: None,
+            cursor_request_id: None,
+            independent_cursor: None,
+            in_place_bitrate_v1: None,
+        }
     }
 }
 
@@ -825,6 +839,7 @@ mod tests {
             independent_cursor_v1: None,
             session_termination_v1: None,
             initial_stream_negotiation_v1: None,
+            initial_cursor_negotiation_v1: None,
             display_switching_v1: None,
             displays: None,
             selected_display_id: None,

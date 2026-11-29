@@ -238,6 +238,7 @@ struct SettingsRequest {
     sent: Instant,
     settings: StreamSettings,
     automatic: bool,
+    cursor_request_id: Option<Uuid>,
 }
 
 struct ViewerSession<'a, P: ViewerPlatform> {
@@ -491,6 +492,11 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 if self.supported(self.desired) == requested {
                     self.desired = result.state.settings;
                 }
+                if result.error.is_some() && self.pending_cursor.is_some_and(|(id, _)| Some(id) == request.cursor_request_id) {
+                    // The host declined the initial settings without confirming the cursor mode.
+                    self.pending_cursor = None;
+                    self.cursor_requested = false;
+                }
                 self.platform.event(ViewerEvent::Stream { stream: result.state, error: result.error });
                 self.request_settings()?;
                 self.request_cursor()?;
@@ -652,14 +658,20 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             self.peer.send(&request.message()?)?;
         }
         let confirm = live_settings && hello.initial_stream_negotiation_v1 == Some(true);
+        let initial_cursor = hello.initial_cursor_negotiation_v1 == Some(true) && hello.independent_cursor_v1 == Some(true) && self.media.is_some();
         let adaptive = live_settings && hello.adaptive_video_v1 == Some(true) && self.media.is_some();
         self.hello = Some(hello);
         if adaptive {
             self.adaptive = Some(AdaptiveQuality::new(self.supported(self.desired).megabits, Instant::now()));
         }
-        if confirm && self.supported(self.desired) == stream.settings {
+        if confirm {
             // The host holds its first frame until it hears the viewer's choice, even an unchanged one.
-            return self.send_settings(stream.settings, false);
+            let mut request = StreamSettingsRequest::new(self.supported(self.desired));
+            if initial_cursor {
+                request.cursor_request_id = Some(self.begin_cursor_request());
+                request.independent_cursor = Some(true);
+            }
+            return self.send_settings(request, false);
         }
         self.request_settings()
     }
@@ -888,11 +900,15 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         {
             return Ok(());
         }
+        let id = self.begin_cursor_request();
+        self.peer.send(&CursorControl::request(id, true).message()?)
+    }
+
+    fn begin_cursor_request(&mut self) -> Uuid {
         let id = Uuid::new_v4();
-        self.peer.send(&CursorControl::request(id, true).message()?)?;
         self.cursor_requested = true;
         self.pending_cursor = Some((id, Instant::now() + Duration::from_secs(25)));
-        Ok(())
+        id
     }
 
     fn receive_cursor(&mut self, message: Message) -> Result<()> {
@@ -956,13 +972,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         if !live || self.pending_settings.is_some() || self.stream.is_some_and(|stream| stream.settings == desired) {
             return Ok(());
         }
-        self.send_settings(desired, false)
+        self.send_settings(StreamSettingsRequest::new(desired), false)
     }
 
-    fn send_settings(&mut self, settings: StreamSettings, automatic: bool) -> Result<()> {
-        let mut request = StreamSettingsRequest::new(settings);
+    fn send_settings(&mut self, mut request: StreamSettingsRequest, automatic: bool) -> Result<()> {
         request.in_place_bitrate_v1 = self.adaptive.is_some().then_some(true);
-        self.pending_settings = Some(SettingsRequest { id: request.id, sent: Instant::now(), settings, automatic });
+        self.pending_settings =
+            Some(SettingsRequest { id: request.id, sent: Instant::now(), settings: request.settings, automatic, cursor_request_id: request.cursor_request_id });
         self.peer.send(&Message::json(MessageKind::StreamSettingsRequest, &request)?)
     }
 
@@ -979,7 +995,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             let settings = StreamSettings { megabits, ..stream.settings };
             self.desired = settings;
             log::info!("viewer adapting video bitrate: {} to {megabits} Mbps", stream.settings.megabits);
-            return self.send_settings(settings, true);
+            return self.send_settings(StreamSettingsRequest::new(settings), true);
         }
         Ok(())
     }
@@ -1665,6 +1681,111 @@ mod tests {
         };
         let (end, ()) = tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(session, exchange) }).await.unwrap();
         assert!(end.local_stop);
+    }
+
+    #[tokio::test]
+    async fn initial_cursor_negotiation_skips_the_post_commit_switch_and_falls_back_for_older_hosts() {
+        #[derive(Default)]
+        struct CursorDecoder {
+            enabled_on: Option<MediaStreamId>,
+        }
+        impl ViewerPlatform for CursorDecoder {
+            fn video(&mut self, _: VideoPacket) -> Result<()> {
+                unreachable!()
+            }
+            fn media_video(&mut self, _: VideoPacket, _: MediaStreamId, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn event(&mut self, event: ViewerEvent) {
+                if let ViewerEvent::Cursor(cursor) = event
+                    && cursor.enabled
+                {
+                    self.enabled_on = cursor.committed_stream();
+                }
+            }
+        }
+        let original = StreamSettings::new(1920, 30, 8);
+        let changed = StreamSettings::new(1280, 30, 6);
+        for (supports_initial, desired, reject_initial) in [(true, original, false), (true, changed, false), (false, original, false), (true, changed, true)] {
+            let (left, right) = tokio::io::duplex(16 * 1024);
+            let (host, mut events) = peer::spawn(left, PeerConfig::default());
+            let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+            let (commands, queue) = mpsc::unbounded_channel();
+            let (decoder, acknowledgements) = mpsc::unbounded_channel();
+            let mut platform = CursorDecoder::default();
+            let exchange = async {
+                let mut hello = serde_json::json!({"version":1,"name":"host","width":640,"height":360,"settings":original,
+                    "canControl":true,"liveSettings":true,"extendedVideoSettings":true,"mediaTransportV1":true,"independentCursorV1":true,"initialStreamNegotiationV1":true});
+                if supports_initial {
+                    hello["initialCursorNegotiationV1"] = true.into();
+                }
+                host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+                let capabilities = MediaControl::read(&next(&mut events).await).unwrap();
+                let first = next(&mut events).await;
+                assert_eq!(first.kind, MessageKind::StreamSettingsRequest);
+                let payload: serde_json::Value = first.read_json().unwrap();
+                let settings: StreamSettingsRequest = first.read_json().unwrap();
+                assert_eq!(settings.settings, desired);
+                assert_eq!(payload.get("independentCursor").and_then(|value| value.as_bool()), supports_initial.then_some(true));
+                assert_eq!(payload.get("cursorRequestID").is_some(), supports_initial);
+                let cursor = Uuid::new_v4();
+                if let Some(id) = settings.cursor_request_id.filter(|_| !reject_initial) {
+                    // macOS can confirm the cursor mode before its initial settings reply.
+                    host.send(&CursorControl::status(id, cursor, 1, true, None).message().unwrap()).unwrap();
+                }
+                let result = StreamSettingsResult {
+                    id: settings.id,
+                    state: VideoStreamState { settings: if reject_initial { original } else { desired }, width: 640, height: 360 },
+                    error: reject_initial.then(|| "settings unavailable".into()),
+                    codec: None,
+                    chroma_subsampling: None,
+                    restarts_stream: Some(false),
+                };
+                host.send(&Message::json(MessageKind::StreamSettingsResult, &result).unwrap()).unwrap();
+                let mut media = HostMedia::default();
+                let Some(HostMediaEvent::Send(offer)) = media.control(&capabilities, false).unwrap().pop() else { panic!("expected offer") };
+                host.send(&offer.message().unwrap()).unwrap();
+                let prepare = MediaControl::read(&next(&mut events).await).unwrap();
+                media.control(&prepare, false).unwrap();
+                let stream = media.preparing().unwrap();
+                if supports_initial && !reject_initial {
+                    host.send(&CursorControl::binding(cursor, 1, true, stream).message().unwrap()).unwrap();
+                }
+                host.send(&media.prepared().unwrap().message().unwrap()).unwrap();
+                let ready = MediaControl::read(&next(&mut events).await).unwrap();
+                assert_eq!(media.control(&ready, false).unwrap(), vec![HostMediaEvent::ProduceKeyFrame]);
+                let frame = EncodedFrame { sps: vec![0x67], pps: vec![0x68], avcc: vec![0, 0, 0, 1, 0x65] };
+                let crate::media::HostFrame::Media(frame) = media.frame(1, frame).unwrap() else { panic!("expected shared IDR") };
+                host.send(&frame).unwrap();
+                assert_eq!(MediaFeedback::decode(&next(&mut events).await.payload).unwrap().kind, FeedbackKind::Reassembled);
+                decoder.send(DecodeReceipt::Media(stream, 1)).unwrap();
+                assert_eq!(MediaFeedback::decode(&next(&mut events).await.payload).unwrap().kind, FeedbackKind::Decoded);
+                let decoded_ready = MediaControl::read(&next(&mut events).await).unwrap();
+                let Some(HostMediaEvent::Send(commit)) = media.control(&decoded_ready, false).unwrap().pop() else { panic!("expected commit") };
+                host.send(&commit.message().unwrap()).unwrap();
+                assert_eq!(MediaControl::read(&next(&mut events).await).unwrap().operation, MediaOperation::Committed);
+                if !supports_initial || reject_initial {
+                    let separate = CursorControl::read(&next(&mut events).await).unwrap();
+                    assert_eq!(separate.operation, CursorOperation::Request);
+                    assert_ne!(separate.request_id, settings.cursor_request_id);
+                }
+                // Subsequent quality changes must never send another initial cursor selection.
+                commands.send(ViewerCommand::Quality(StreamSettings::new(1280, 30, 5))).unwrap();
+                let later = next(&mut events).await;
+                assert_eq!(later.kind, MessageKind::StreamSettingsRequest);
+                let later: StreamSettingsRequest = later.read_json().unwrap();
+                assert_eq!((later.cursor_request_id, later.independent_cursor), (None, None));
+                commands.send(ViewerCommand::Disconnect).unwrap();
+                stream
+            };
+            let (end, stream) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(run(viewer, incoming, &mut platform, desired, queue, acknowledgements), exchange)
+            })
+            .await
+            .unwrap();
+            assert!(end.local_stop);
+            assert_eq!(platform.enabled_on, (supports_initial && !reject_initial).then_some(stream));
+        }
     }
 
     #[tokio::test]
