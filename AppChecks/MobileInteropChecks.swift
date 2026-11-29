@@ -318,6 +318,8 @@ private final class SyntheticMacHost {
                     trackpadGesturesV1: true,
                     typeTextV1: true,
                     showDesktopV1: true,
+                    lockScreenActionV1: true,
+                    restartSystemV1: true,
                     hostPlatform: "macos"
                 )
                 peer.send(try Wire.json(.hello, hello))
@@ -416,7 +418,8 @@ private final class SyntheticMacHost {
                 case .desktopActionRequest:
                     let req = try Wire.readJSON(DesktopActionRequest.self, message.payload)
                     self.state.update { $0.desktopActions.append(req.action) }
-                    peer.send(try Wire.json(.desktopActionResult, DesktopActionResult(id: req.id, error: nil)))
+                    peer.send(try Wire.json(.desktopActionResult, DesktopActionResult(id: req.id,
+                        error: req.action == .restartSystem ? "合成主机拒绝重启" : nil)))
                 case .controlStatus:
                     peer.send(try Wire.json(.controlStatus, ControlStatus(canControl: true)))
                 case .sessionTermination:
@@ -1571,6 +1574,7 @@ private struct MobileInteropChecks {
             try waitUntil("iOS viewer identifies the macOS host, negotiates Show Desktop and receives 2 displays") {
                 MainActor.assumeIsolated {
                     viewer.phase == .connected && viewer.hostPlatform == "macos" && viewer.supportsShowDesktop
+                        && viewer.supportsLockScreenAction && viewer.supportsRestartSystem && !viewer.supportsShutDownSystem
                         && viewer.displays.count == 2 && viewer.decodedFrameCount >= 2
                 }
             }
@@ -1603,6 +1607,16 @@ private struct MobileInteropChecks {
             try waitUntil("iOS viewer sends the negotiated Show Desktop action") {
                 host.state.get().desktopActions.contains(.showDesktop)
             }
+            MainActor.assumeIsolated {
+                viewer.sendDesktopAction(.lockScreen)
+                viewer.sendDesktopAction(.shutDownSystem)
+                viewer.sendDesktopAction(.restartSystem)
+            }
+            try waitUntil("iOS system actions honor capability and deliver the restart error") {
+                host.state.get().desktopActions.contains(.lockScreen)
+                    && MainActor.assumeIsolated { viewer.lastDesktopActionError == "合成主机拒绝重启" }
+            }
+            try require(!host.state.get().desktopActions.contains(.shutDownSystem), "iOS sent unadvertised shutdown")
 
             // 4. On-demand clipboard pull from host
             host.stageClipboardText("来自主机按需剪贴板文本")
@@ -1661,7 +1675,10 @@ private struct MobileInteropChecks {
                 for ev in (try? android.pollEvents(handle)) ?? [] {
                     if ev["event"] as? String == "connected",
                        ev["hostPlatform"] as? String == "macos",
-                       ev["showDesktop"] as? Bool == true {
+                       ev["showDesktop"] as? Bool == true,
+                       ev["lockScreenAction"] as? Bool == true,
+                       ev["restartSystem"] as? Bool == true,
+                       ev["shutDownSystem"] as? Bool == false {
                         sawConnected = true
                     }
                     if ev["event"] as? String == "displays",
@@ -1701,10 +1718,14 @@ private struct MobileInteropChecks {
             try require(try android.sendCommand(handle, ["op": "unlockSession", "password": "AndroidUnlock!"]) == 0, "unlockSession failed")
             try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "nextSpace"]) == 0, "desktopAction failed")
             try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "showDesktop"]) == 0, "Show Desktop failed")
+            try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "lockScreen"]) == 0, "Lock Screen failed")
+            try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "shutDownSystem"]) == 0, "Shutdown command failed")
+            try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "restartSystem"]) == 0, "Restart command failed")
 
             var displaySwitched = false
             var effectsConfirmed = false
             var unlockConfirmed = false
+            var restartError = false
             try waitUntil("Android JNI confirms display 2, sessionEffects and sessionUnlock") {
                 for ev in (try? android.pollEvents(handle)) ?? [] {
                     switch ev["event"] as? String {
@@ -1717,14 +1738,17 @@ private struct MobileInteropChecks {
                         }
                     case "sessionUnlock":
                         if ev["outcome"] as? String == "unlocked" { unlockConfirmed = true }
+                    case "desktopAction":
+                        if ev["error"] as? String == "合成主机拒绝重启" { restartError = true }
                     default:
                         break
                     }
                 }
                 let desktopActions = host.state.get().desktopActions
-                return displaySwitched && effectsConfirmed && unlockConfirmed
-                    && desktopActions.contains(.nextSpace) && desktopActions.contains(.showDesktop)
+                return displaySwitched && effectsConfirmed && unlockConfirmed && restartError
+                    && desktopActions.contains(.nextSpace) && desktopActions.contains(.showDesktop) && desktopActions.contains(.lockScreen)
             }
+            try require(!host.state.get().desktopActions.contains(.shutDownSystem), "Android sent unadvertised shutdown")
 
             // 3. On-demand clipboard pull
             host.stageClipboardText("Android 拉取剪贴板测试")

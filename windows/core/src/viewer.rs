@@ -128,6 +128,9 @@ pub enum ViewerEvent {
         screen_locked: bool,
         desktop_actions: bool,
         show_desktop: bool,
+        lock_screen_action: bool,
+        restart_system: bool,
+        shut_down_system: bool,
         host_platform: Option<String>,
     },
     /// The stream now has this size and quality; `error` says why a requested change was not applied.
@@ -621,6 +624,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             screen_locked: hello.screen_locked == Some(true),
             desktop_actions: hello.desktop_actions_v1 == Some(true),
             show_desktop: hello.desktop_actions_v1 == Some(true) && hello.show_desktop_v1 == Some(true),
+            lock_screen_action: RemoteDesktopAction::LockScreen.supported_by(&hello),
+            restart_system: RemoteDesktopAction::RestartSystem.supported_by(&hello),
+            shut_down_system: RemoteDesktopAction::ShutDownSystem.supported_by(&hello),
             host_platform: hello.host_platform.as_ref().filter(|platform| matches!(platform.as_str(), "macos" | "windows" | "android")).cloned(),
         });
         if hello.device_identity_exchange == Some(true)
@@ -1109,10 +1115,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::DesktopAction(action) => {
                 let Some(hello) = &self.hello else { return Ok(()) };
-                if hello.desktop_actions_v1 != Some(true)
-                    || !hello.can_control
-                    || (action == RemoteDesktopAction::ShowDesktop && hello.show_desktop_v1 != Some(true))
-                {
+                if !hello.can_control || !action.supported_by(hello) {
                     return Ok(());
                 }
                 let req = DesktopActionRequest { id: Uuid::new_v4(), action };
@@ -1237,6 +1240,40 @@ mod tests {
         fn event(&mut self, event: ViewerEvent) {
             self.0.send(event).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn system_actions_are_sent_only_when_advertised() {
+        let (left, right) = tokio::io::duplex(8192);
+        let (host, mut from_viewer) = peer::spawn(left, PeerConfig::default());
+        let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+        let (input, commands) = mpsc::unbounded_channel();
+        let (_decoder, acks) = mpsc::unbounded_channel();
+        let (notices, mut events) = mpsc::unbounded_channel();
+        let mut observer = Observer(notices);
+        let quality = StreamSettings::new(1920, 30, 8);
+        let exchange = async {
+            let hello = serde_json::json!({
+                "version": 1, "name": "host", "width": 1280, "height": 720,
+                "settings": quality, "canControl": true, "desktopActionsV1": true, "lockScreenActionV1": true
+            });
+            host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+            assert!(matches!(
+                events.recv().await.unwrap(),
+                ViewerEvent::Connected { lock_screen_action: true, restart_system: false, shut_down_system: false, .. }
+            ));
+            input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::RestartSystem)).unwrap();
+            input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::ShutDownSystem)).unwrap();
+            input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::LockScreen)).unwrap();
+            let request: DesktopActionRequest = next(&mut from_viewer).await.read_json().unwrap();
+            assert_eq!(request.action, RemoteDesktopAction::LockScreen);
+            input.send(ViewerCommand::Disconnect).unwrap();
+        };
+        let (end, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run(viewer, incoming, &mut observer, quality, commands, acks), exchange) })
+                .await
+                .unwrap();
+        assert!(end.local_stop);
     }
 
     #[tokio::test]

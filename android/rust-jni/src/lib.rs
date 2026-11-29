@@ -477,6 +477,9 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 screen_locked,
                 desktop_actions,
                 show_desktop,
+                lock_screen_action,
+                restart_system,
+                shut_down_system,
                 host_platform,
             } => json!({
                 "event": "connected",
@@ -504,6 +507,9 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 "screenLocked": screen_locked,
                 "desktopActions": desktop_actions,
                 "showDesktop": show_desktop,
+                "lockScreenAction": lock_screen_action,
+                "restartSystem": restart_system,
+                "shutDownSystem": shut_down_system,
                 "hostPlatform": host_platform,
             }),
             ViewerEvent::Stream { stream, error } => json!({

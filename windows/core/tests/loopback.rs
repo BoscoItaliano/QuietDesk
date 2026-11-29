@@ -36,6 +36,7 @@ struct HostLog {
     switched: Vec<u32>,
     actions: Vec<(InputAction, tokio::sync::oneshot::Sender<Result<InputActionOutcome>>)>,
     supports_actions: bool,
+    supports_desktop_actions: bool,
     supports_gestures: bool,
     gesture_check: Option<tokio::time::Instant>,
     checked_gesture: bool,
@@ -55,6 +56,10 @@ struct FakeHost {
 }
 
 impl HostPlatform for FakeHost {
+    fn supports_desktop_actions(&self) -> bool {
+        self.log.lock().unwrap().supports_desktop_actions
+    }
+
     fn supports_audio_capture(&self) -> bool {
         self.log.lock().unwrap().supports_sound
     }
@@ -437,6 +442,9 @@ async fn a_session_negotiates_streams_controls_and_ends_as_the_macos_roles_do() 
                     screen_locked: false,
                     desktop_actions: false,
                     show_desktop: false,
+                    lock_screen_action: false,
+                    restart_system: false,
+                    shut_down_system: false,
                     host_platform: None,
                 }
             );
@@ -664,6 +672,46 @@ async fn a_forwarded_modifier_cannot_combine_with_the_platform_shortcut() {
         fixture.viewer_commands.send(ViewerCommand::Disconnect).unwrap();
     })
     .await;
+}
+
+#[tokio::test]
+async fn unsupported_system_action_returns_error_and_keeps_session_open() {
+    use quietdesk_core::messages::DesktopActionResult;
+    let (left, right) = tokio::io::duplex(8192);
+    let (host, incoming) = peer::spawn(left, PeerConfig::default());
+    let (viewer, mut messages) = peer::spawn(right, PeerConfig::default());
+    let log = Arc::new(Mutex::new(HostLog { supports_desktop_actions: true, ..Default::default() }));
+    let mut platform = FakeHost { log: log.clone(), sink: Arc::default() };
+    let (commands, queue) = mpsc::unbounded_channel();
+    let exchange = async {
+        let hello: Hello = next_message(&mut messages).await.read_json().unwrap();
+        assert_eq!(hello.desktop_actions_v1, Some(true));
+        assert_eq!(hello.restart_system_v1, None);
+        until("capture starts", || !log.lock().unwrap().configured.is_empty()).await;
+        let id = uuid::Uuid::new_v4();
+        viewer
+            .send(
+                &Message::json(
+                    MessageKind::DesktopActionRequest,
+                    &serde_json::json!({
+                        "id": id, "action": "restartSystem"
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let reply = next_message(&mut messages).await;
+        assert_eq!(reply.kind, MessageKind::DesktopActionResult);
+        let result: DesktopActionResult = reply.read_json().unwrap();
+        assert_eq!(result.id, id);
+        assert_eq!(result.error.as_deref(), Some("当前系统不支持该远端操作"));
+        viewer.send(&Message::new(MessageKind::Clipboard, b"still connected".to_vec())).unwrap();
+        until("host handles another message", || log.lock().unwrap().clipboard.as_deref() == Some("still connected")).await;
+        commands.send(HostCommand::End).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(host::run(host, incoming, &mut platform, host_options(), queue, |_| {}), exchange) })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

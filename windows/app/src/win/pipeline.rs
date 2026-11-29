@@ -707,6 +707,10 @@ impl HostPlatform for WindowsHost {
         true
     }
 
+    fn supports_system_action(&self, action: RemoteDesktopAction) -> bool {
+        matches!(action, RemoteDesktopAction::LockScreen | RemoteDesktopAction::RestartSystem | RemoteDesktopAction::ShutDownSystem)
+    }
+
     fn desktop_action(&mut self, action: RemoteDesktopAction) -> Result<()> {
         inject::desktop_action(action)
     }

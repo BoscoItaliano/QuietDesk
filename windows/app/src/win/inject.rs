@@ -16,9 +16,17 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::HumanInterfaceDevice::{
     GUID_DEVINTERFACE_KEYBOARD, IOCTL_KEYBOARD_QUERY_INDICATORS, KEYBOARD_CAPS_LOCK_ON, KEYBOARD_INDICATOR_PARAMETERS,
 };
-use windows::Win32::Foundation::{HANDLE, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError, HANDLE, LUID, POINT, RECT, SetLastError};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    TOKEN_QUERY,
+};
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
+use windows::Win32::System::Shutdown::{
+    EWX_POWEROFF, EWX_REBOOT, EXIT_WINDOWS_FLAGS, ExitWindowsEx, LockWorkStation, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_OTHER, SHTDN_REASON_MINOR_OTHER,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetClipCursor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, SM_CXVIRTUALSCREEN,
@@ -203,15 +211,16 @@ fn send_keys(events: &[(VIRTUAL_KEY, bool)]) -> usize {
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
 }
 
-fn desktop_shortcut(action: RemoteDesktopAction) -> &'static [(VIRTUAL_KEY, bool)] {
-    match action {
+fn desktop_shortcut(action: RemoteDesktopAction) -> Option<&'static [(VIRTUAL_KEY, bool)]> {
+    Some(match action {
         RemoteDesktopAction::PreviousSpace => {
             &[(VK_LWIN, true), (VK_LCONTROL, true), (VK_LEFT, true), (VK_LEFT, false), (VK_LCONTROL, false), (VK_LWIN, false)]
         }
         RemoteDesktopAction::NextSpace => &[(VK_LWIN, true), (VK_LCONTROL, true), (VK_RIGHT, true), (VK_RIGHT, false), (VK_LCONTROL, false), (VK_LWIN, false)],
         RemoteDesktopAction::MissionControl => &[(VK_LWIN, true), (VK_TAB, true), (VK_TAB, false), (VK_LWIN, false)],
         RemoteDesktopAction::ShowDesktop => &[(VK_LWIN, true), (VK_D, true), (VK_D, false), (VK_LWIN, false)],
-    }
+        RemoteDesktopAction::LockScreen | RemoteDesktopAction::RestartSystem | RemoteDesktopAction::ShutDownSystem => return None,
+    })
 }
 
 fn modifiers_held() -> bool {
@@ -219,10 +228,41 @@ fn modifiers_held() -> bool {
 }
 
 pub(super) fn desktop_action(action: RemoteDesktopAction) -> Result<()> {
-    if modifiers_held() {
-        return Err(DeskError::platform("远端键盘有修饰键尚未松开"));
+    match action {
+        RemoteDesktopAction::LockScreen => unsafe { LockWorkStation() }.map_err(|e| DeskError::platform(format!("无法锁定远端桌面：{e}"))),
+        RemoteDesktopAction::RestartSystem => system_power(EWX_REBOOT),
+        RemoteDesktopAction::ShutDownSystem => system_power(EWX_POWEROFF),
+        _ => {
+            if modifiers_held() {
+                return Err(DeskError::platform("远端键盘有修饰键尚未松开"));
+            }
+            let shortcut = desktop_shortcut(action).ok_or_else(|| DeskError::platform("当前系统不支持该远端操作"))?;
+            send_shortcut(shortcut, send_keys)
+        }
     }
-    send_shortcut(desktop_shortcut(action), send_keys)
+}
+
+fn system_power(flags: EXIT_WINDOWS_FLAGS) -> Result<()> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)
+            .map_err(|e| DeskError::platform(format!("无法获取关机权限：{e}")))?;
+        let privilege = (|| {
+            let mut luid = LUID::default();
+            LookupPrivilegeValueW(PCWSTR::null(), SE_SHUTDOWN_NAME, &mut luid).map_err(|e| DeskError::platform(format!("无法查找关机权限：{e}")))?;
+            let state = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }] };
+            SetLastError(ERROR_SUCCESS);
+            AdjustTokenPrivileges(token, false, Some(&state), 0, None, None).map_err(|e| DeskError::platform(format!("无法启用关机权限：{e}")))?;
+            if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+                return Err(DeskError::platform(format!("无法启用关机权限（系统错误 {}）", ERROR_NOT_ALL_ASSIGNED.0)));
+            }
+            Ok(())
+        })();
+        let _ = CloseHandle(token);
+        privilege?;
+        ExitWindowsEx(flags, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED)
+            .map_err(|e| DeskError::platform(format!("无法请求系统关机或重启：{e}")))
+    }
 }
 
 fn text_inputs(text: &str, submit_return: bool) -> Vec<INPUT> {
@@ -584,12 +624,12 @@ mod tests {
 
     #[test]
     fn desktop_shortcuts_use_the_windows_shell_controls() {
-        assert_eq!(desktop_shortcut(RemoteDesktopAction::ShowDesktop), &[(VK_LWIN, true), (VK_D, true), (VK_D, false), (VK_LWIN, false)]);
-        assert_eq!(desktop_shortcut(RemoteDesktopAction::MissionControl), &[(VK_LWIN, true), (VK_TAB, true), (VK_TAB, false), (VK_LWIN, false)]);
+        assert_eq!(desktop_shortcut(RemoteDesktopAction::ShowDesktop), Some(&[(VK_LWIN, true), (VK_D, true), (VK_D, false), (VK_LWIN, false)][..]));
+        assert_eq!(desktop_shortcut(RemoteDesktopAction::MissionControl), Some(&[(VK_LWIN, true), (VK_TAB, true), (VK_TAB, false), (VK_LWIN, false)][..]));
         for (action, arrow) in [(RemoteDesktopAction::PreviousSpace, VK_LEFT), (RemoteDesktopAction::NextSpace, VK_RIGHT)] {
             assert_eq!(
                 desktop_shortcut(action),
-                &[(VK_LWIN, true), (VK_LCONTROL, true), (arrow, true), (arrow, false), (VK_LCONTROL, false), (VK_LWIN, false)]
+                Some(&[(VK_LWIN, true), (VK_LCONTROL, true), (arrow, true), (arrow, false), (VK_LCONTROL, false), (VK_LWIN, false)][..])
             );
         }
     }

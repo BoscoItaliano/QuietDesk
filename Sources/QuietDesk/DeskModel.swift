@@ -348,6 +348,9 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     @Published private(set) var supportsDesktopActions = false
     private var supportsShowDesktop = false
+    private var supportsLockScreenAction = false
+    private var supportsRestartSystem = false
+    private var supportsShutDownSystem = false
     @Published private(set) var desktopActionWorking = false
     @Published private(set) var desktopActionStatus = ""
     /// Briefly shown over the picture when the window toolbar's action is refused or unconfirmed.
@@ -2391,7 +2394,9 @@ final class DeskModel: ObservableObject, Identifiable {
                             relayNodeDigests: self.relayEnabled ? Array(self.relayNodes
                                 .compactMap { try? RelayEndpoint(address: $0) }
                                 .prefix(RelayNodeNaming.maximumNodeDigests).map(RelayNodeNaming.endpointDigest)) : nil,
-                            showDesktopV1: true, hostPlatform: "macos")))
+                            showDesktopV1: true, lockScreenActionV1: true,
+                            restartSystemV1: true, shutDownSystemV1: true,
+                            hostPlatform: "macos")))
                         host.connectionID = UUID()
                         self.objectWillChange.send()
                         candidate.setVideoPacing(VideoSendPacing(megabits: settings.megabits))
@@ -4915,6 +4920,9 @@ final class DeskModel: ObservableObject, Identifiable {
             supportsSessionUnlock = hello.sessionUnlockV1 == true
             supportsDesktopActions = hello.desktopActionsV1 == true
             supportsShowDesktop = supportsDesktopActions && hello.showDesktopV1 == true
+            supportsLockScreenAction = supportsDesktopActions && hello.lockScreenActionV1 == true
+            supportsRestartSystem = supportsDesktopActions && hello.restartSystemV1 == true
+            supportsShutDownSystem = supportsDesktopActions && hello.shutDownSystemV1 == true
             supportsRemoteTextTyping = hello.typeTextV1 == true
             supportsDisplaySwitching = hello.displaySwitchingV1 == true
             if supportsDisplaySwitching {
@@ -5600,9 +5608,20 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    func supportsDesktopAction(_ action: RemoteDesktopAction) -> Bool {
+        guard supportsDesktopActions else { return false }
+        switch action {
+        case .previousSpace, .nextSpace, .missionControl: return true
+        case .showDesktop: return supportsShowDesktop
+        case .lockScreen: return supportsLockScreenAction
+        case .restartSystem: return supportsRestartSystem
+        case .shutDownSystem: return supportsShutDownSystem
+        }
+    }
+
     func sendDesktopAction(_ action: RemoteDesktopAction) {
         guard mode == .viewer, desktopActionUnavailableReason == nil, let peer,
-              action != .showDesktop || supportsShowDesktop else { return }
+              supportsDesktopAction(action) else { return }
         canvas.releaseControl()
         let viewer = viewerSession
         let request = DesktopActionRequest(action: action)
@@ -7237,6 +7256,9 @@ final class DeskModel: ObservableObject, Identifiable {
         oldViewer.audioPlayer?.stop()
         supportsDesktopActions = false
         supportsShowDesktop = false
+        supportsLockScreenAction = false
+        supportsRestartSystem = false
+        supportsShutDownSystem = false
         desktopActionWorking = false
         desktopActionStatus = ""
         desktopActionNoticeTask?.cancel()

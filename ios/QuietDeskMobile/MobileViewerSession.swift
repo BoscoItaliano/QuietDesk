@@ -131,6 +131,10 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var lastUnlockResult: SessionUnlockResult?
     @Published public private(set) var supportsDesktopActions: Bool = false
     @Published public private(set) var supportsShowDesktop: Bool = false
+    @Published public private(set) var supportsLockScreenAction: Bool = false
+    @Published public private(set) var supportsRestartSystem: Bool = false
+    @Published public private(set) var supportsShutDownSystem: Bool = false
+    @Published public private(set) var lastDesktopActionError: String?
     @Published public private(set) var hostPlatform: String?
     @Published public private(set) var supportsClipboardSync: Bool = false
     @Published public private(set) var remoteClipboardManifest: ClipboardManifest?
@@ -574,9 +578,25 @@ public final class MobileViewerSession: ObservableObject {
         peer.send(try Wire.json(.sessionUnlockRequest, req))
     }
 
+    public func supportsDesktopAction(_ action: RemoteDesktopAction) -> Bool {
+        guard supportsDesktopActions else { return false }
+        switch action {
+        case .previousSpace, .nextSpace, .missionControl: return true
+        case .showDesktop: return supportsShowDesktop
+        case .lockScreen: return supportsLockScreenAction
+        case .restartSystem: return supportsRestartSystem
+        case .shutDownSystem: return supportsShutDownSystem
+        }
+    }
+
+    public var supportsAnySystemQuickAction: Bool {
+        supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem
+    }
+
     public func sendDesktopAction(_ action: RemoteDesktopAction) {
         guard effectiveCanControl, let peer = controlPeer,
-              (action == .showDesktop ? supportsShowDesktop : supportsDesktopActions) else { return }
+              supportsDesktopAction(action) else { return }
+        lastDesktopActionError = nil
         let req = DesktopActionRequest(action: action)
         if let msg = try? Wire.json(.desktopActionRequest, req) {
             peer.send(msg)
@@ -977,6 +997,10 @@ public final class MobileViewerSession: ObservableObject {
                 remoteScreenLocked = hello.screenLocked == true
                 supportsDesktopActions = hello.desktopActionsV1 == true
                 supportsShowDesktop = supportsDesktopActions && hello.showDesktopV1 == true
+                supportsLockScreenAction = supportsDesktopActions && hello.lockScreenActionV1 == true
+                supportsRestartSystem = supportsDesktopActions && hello.restartSystemV1 == true
+                supportsShutDownSystem = supportsDesktopActions && hello.shutDownSystemV1 == true
+                lastDesktopActionError = nil
                 hostPlatform = hello.hostPlatform
                 supportsClipboardSync = hello.clipboardSync == true
                 phase = .connected
@@ -1286,7 +1310,8 @@ public final class MobileViewerSession: ObservableObject {
 
             case .desktopActionResult:
                 guard supportsDesktopActions else { return }
-                _ = try Wire.readJSON(DesktopActionResult.self, message.payload)
+                let res = try Wire.readJSON(DesktopActionResult.self, message.payload)
+                lastDesktopActionError = res.error
 
             case .cursorControl:
                 guard hostSupportsIndependentCursor else { return }

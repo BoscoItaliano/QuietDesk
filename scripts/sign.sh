@@ -60,11 +60,24 @@ if [[ "$IDENTITY" == "-" ]]; then
     sign_args=(--sign -)
 elif is_developer_id "$IDENTITY"; then
     sign_args=(--options runtime --timestamp --sign "$IDENTITY")
+    app_entitlements="$(mktemp -t quietdesk-entitlements.XXXXXX)"
+    trap 'rm -f "$app_entitlements"' EXIT
+    cat > "$app_entitlements" <<'ENTITLEMENTS'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.automation.apple-events</key><true/>
+</dict></plist>
+ENTITLEMENTS
 else
     sign_args=(--timestamp=none --sign "$IDENTITY")
 fi
 
 codesign --force "${sign_args[@]}" "$APP/Contents/Helpers/QuietDeskTailnet"
-codesign --force "${sign_args[@]}" "$APP"
+if [[ -n "${app_entitlements:-}" ]]; then
+    codesign --force "${sign_args[@]}" --entitlements "$app_entitlements" "$APP"
+else
+    codesign --force "${sign_args[@]}" "$APP"
+fi
 codesign --verify --deep --strict --verbose=2 "$APP"
 "$ROOT_DIR/scripts/check-cert-pin.sh" "$APP"

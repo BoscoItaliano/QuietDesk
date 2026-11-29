@@ -373,6 +373,10 @@ pub trait HostPlatform {
     fn supports_show_desktop(&self) -> bool {
         false
     }
+    /// Whether `desktop_action` accepts this system action (lock screen, restart, shut down).
+    fn supports_system_action(&self, _action: RemoteDesktopAction) -> bool {
+        false
+    }
     fn host_platform(&self) -> Option<&'static str> {
         None
     }
@@ -734,6 +738,12 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 screen_locked: None,
                 desktop_actions_v1: self.platform.supports_desktop_actions().then_some(true),
                 show_desktop_v1: (self.platform.supports_desktop_actions() && self.platform.supports_show_desktop()).then_some(true),
+                lock_screen_action_v1: (self.platform.supports_desktop_actions() && self.platform.supports_system_action(RemoteDesktopAction::LockScreen))
+                    .then_some(true),
+                restart_system_v1: (self.platform.supports_desktop_actions() && self.platform.supports_system_action(RemoteDesktopAction::RestartSystem))
+                    .then_some(true),
+                shut_down_system_v1: (self.platform.supports_desktop_actions() && self.platform.supports_system_action(RemoteDesktopAction::ShutDownSystem))
+                    .then_some(true),
                 host_platform: self.platform.host_platform().map(str::to_owned),
             },
         )?)?;
@@ -1491,6 +1501,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     Some("当前未允许远端控制".into())
                 } else if req.action == RemoteDesktopAction::ShowDesktop && !self.platform.supports_show_desktop() {
                     Some("当前系统不支持显示远端桌面".into())
+                } else if matches!(req.action, RemoteDesktopAction::LockScreen | RemoteDesktopAction::RestartSystem | RemoteDesktopAction::ShutDownSystem)
+                    && !self.platform.supports_system_action(req.action)
+                {
+                    Some("当前系统不支持该远端操作".into())
                 } else {
                     self.release_input();
                     self.platform.desktop_action(req.action).err().map(|e| {

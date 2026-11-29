@@ -1396,6 +1396,10 @@ impl HostPlatform for AndroidHostPlatform {
         true
     }
 
+    fn supports_system_action(&self, action: RemoteDesktopAction) -> bool {
+        action == RemoteDesktopAction::LockScreen
+    }
+
     fn host_platform(&self) -> Option<&'static str> {
         Some("android")
     }
@@ -1409,6 +1413,10 @@ impl HostPlatform for AndroidHostPlatform {
             RemoteDesktopAction::PreviousSpace => "back",
             RemoteDesktopAction::NextSpace => "home",
             RemoteDesktopAction::MissionControl => "recents",
+            RemoteDesktopAction::LockScreen => "lockScreen",
+            RemoteDesktopAction::RestartSystem | RemoteDesktopAction::ShutDownSystem => {
+                return Err(DeskError::platform("当前系统不支持该远端操作"));
+            }
             RemoteDesktopAction::ShowDesktop => {
                 return Err(DeskError::platform("当前系统不支持显示远端桌面"));
             }

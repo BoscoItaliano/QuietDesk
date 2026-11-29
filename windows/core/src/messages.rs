@@ -157,6 +157,12 @@ pub struct Hello {
     pub desktop_actions_v1: Option<bool>,
     #[serde(rename = "showDesktopV1", default, skip_serializing_if = "Option::is_none")]
     pub show_desktop_v1: Option<bool>,
+    #[serde(rename = "lockScreenActionV1", default, skip_serializing_if = "Option::is_none")]
+    pub lock_screen_action_v1: Option<bool>,
+    #[serde(rename = "restartSystemV1", default, skip_serializing_if = "Option::is_none")]
+    pub restart_system_v1: Option<bool>,
+    #[serde(rename = "shutDownSystemV1", default, skip_serializing_if = "Option::is_none")]
+    pub shut_down_system_v1: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_platform: Option<String>,
 }
@@ -755,6 +761,24 @@ pub enum RemoteDesktopAction {
     NextSpace,
     MissionControl,
     ShowDesktop,
+    LockScreen,
+    RestartSystem,
+    ShutDownSystem,
+}
+
+impl RemoteDesktopAction {
+    pub fn supported_by(self, hello: &Hello) -> bool {
+        if hello.desktop_actions_v1 != Some(true) {
+            return false;
+        }
+        match self {
+            Self::PreviousSpace | Self::NextSpace | Self::MissionControl => true,
+            Self::ShowDesktop => hello.show_desktop_v1 == Some(true),
+            Self::LockScreen => hello.lock_screen_action_v1 == Some(true),
+            Self::RestartSystem => hello.restart_system_v1 == Some(true),
+            Self::ShutDownSystem => hello.shut_down_system_v1 == Some(true),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -857,6 +881,9 @@ mod tests {
             screen_locked: None,
             desktop_actions_v1: None,
             show_desktop_v1: None,
+            lock_screen_action_v1: None,
+            restart_system_v1: None,
+            shut_down_system_v1: None,
             host_platform: None,
         };
         let json = serde_json::to_string(&hello).unwrap();

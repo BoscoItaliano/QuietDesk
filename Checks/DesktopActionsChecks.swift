@@ -7,9 +7,14 @@ func runDesktopActionsChecks() {
         let bytes = try JSONEncoder().encode(legacy)
         let fields = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
         try check(fields["desktopActionsV1"] == nil, "New capability was enabled by default")
+        try check(fields["lockScreenActionV1"] == nil && fields["restartSystemV1"] == nil && fields["shutDownSystemV1"] == nil,
+                  "Legacy hello advertised system actions")
         try check(Wire.readJSON(Hello.self, bytes).desktopActionsV1 == nil, "Legacy hello enabled desktop actions")
-        let current = Hello(name: "fixture", width: 1920, height: 1080, settings: .init(), canControl: true, desktopActionsV1: true)
-        try check(Wire.readJSON(Hello.self, JSONEncoder().encode(current)).desktopActionsV1 == true, "Capability was lost")
+        let current = Hello(name: "fixture", width: 1920, height: 1080, settings: .init(), canControl: true, desktopActionsV1: true,
+                            lockScreenActionV1: true, restartSystemV1: true, shutDownSystemV1: true)
+        let decoded = try Wire.readJSON(Hello.self, JSONEncoder().encode(current))
+        try check(decoded.desktopActionsV1 == true && decoded.lockScreenActionV1 == true && decoded.restartSystemV1 == true
+                  && decoded.shutDownSystemV1 == true, "Capabilities were lost")
         try check(MessageKind.sessionUnlockRequest.rawValue == 32 && MessageKind.sessionTermination.rawValue == 34
                   && MessageKind.desktopActionRequest.rawValue == 35 && MessageKind.desktopActionResult.rawValue == 36,
                   "Existing wire numbers changed")
