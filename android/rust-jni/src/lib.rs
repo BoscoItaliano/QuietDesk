@@ -445,6 +445,8 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 session_unlock,
                 screen_locked,
                 desktop_actions,
+                show_desktop,
+                host_platform,
             } => json!({
                 "event": "connected",
                 "name": name,
@@ -470,6 +472,8 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 "sessionUnlock": session_unlock,
                 "screenLocked": screen_locked,
                 "desktopActions": desktop_actions,
+                "showDesktop": show_desktop,
+                "hostPlatform": host_platform,
             }),
             ViewerEvent::Stream { stream, error } => json!({
                 "event": "stream",

@@ -3,15 +3,15 @@ import GameController
 import QuietDeskCore
 
 public enum MobileTouchMode: String, CaseIterable, Equatable, Sendable {
-    /// Default on phones: finger motion moves a local instant cursor with acceleration; tap = left, 2-finger tap = right.
+    /// Finger motion moves the pointer from its current position, including in letterboxed areas.
     case trackpad
-    /// 1:1 absolute mapping onto the remote display; tap = left, 2-finger tap / long-press = right.
+    /// Finger positions map to the corresponding point inside the remote display.
     case directTouch
 
     public var label: String {
         switch self {
-        case .trackpad: return "触控板"
-        case .directTouch: return "直接触屏"
+        case .trackpad: return "鼠标指针"
+        case .directTouch: return "屏幕触控"
         }
     }
 }

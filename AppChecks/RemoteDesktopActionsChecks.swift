@@ -89,6 +89,19 @@ private struct RemoteDesktopActionsChecks {
             }
         }
 
+        await run("Show Desktop sends one balanced function-key shortcut without holding Control") {
+            let recorder = ShortcutRecorder()
+            var waits = 0
+            let executor = recorder.executor { waits += 1 }
+            let error = await executor.perform(.showDesktop)
+            try require(error == nil && waits == 1 && !executor.isExecuting, "Show Desktop did not complete one bounded send")
+            try require(recorder.events.map(\.type) == [.keyDown, .keyUp]
+                        && recorder.events.allSatisfy { $0.getIntegerValueField(.keyboardEventKeycode) == 103 },
+                        "Show Desktop did not deliver a balanced F11 press")
+            try require(recorder.events.allSatisfy { $0.flags == [.maskAlphaShift, .maskSecondaryFn] },
+                        "Show Desktop leaked unrelated modifiers or changed Caps Lock")
+        }
+
         await run("Lock, missing accessibility and secure input reject shortcuts before any input") {
             for blocked in 0..<3 {
                 let recorder = ShortcutRecorder()

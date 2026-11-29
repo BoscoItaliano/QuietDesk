@@ -1,6 +1,7 @@
 #if os(iOS)
 import QuietDeskCore
 import SwiftUI
+import UIKit
 
 struct MobileSessionContainerView: View {
     private enum Sheet: String, Identifiable {
@@ -9,13 +10,24 @@ struct MobileSessionContainerView: View {
         var id: Self { self }
     }
 
+    private enum KeyboardMode: String, CaseIterable {
+        case inputMethod = "输入法"
+        case computer = "电脑键盘"
+    }
+
     @ObservedObject var session: MobileViewerSession
     let onClose: () -> Void
     @Environment(\.scenePhase) private var scenePhase
     @State private var immersive = false
     @State private var shortcutsVisible = false
     @State private var keyboardPresented = false
+    @State private var keyboardMode: KeyboardMode?
+    @State private var landscape = false
     @State private var zoomScale: CGFloat = 1
+    @State private var showVirtualMouse = true
+    @State private var virtualMouseExpanded = false
+    @State private var showPointerButtons = true
+    @State private var orientationMessage: String?
     @State private var sheet: Sheet?
     @State private var passwordQueued = false
     @State private var disconnectConfirmation = false
@@ -30,21 +42,18 @@ struct MobileSessionContainerView: View {
                 header
             }
 
-            ZStack {
-                MobileInteractiveStageRepresentable(
-                    session: session,
-                    keyboardPresented: $keyboardPresented,
-                    zoomScale: $zoomScale
-                )
-                connectionStatus
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if connected {
-                if controlsHidden {
-                    showControlsButton
-                } else {
-                    controls
+            let dockOnSide = landscape && connected && !controlsHidden
+            let layout = dockOnSide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+            layout {
+                stageWithKeyboard
+                if connected {
+                    if controlsHidden {
+                        showControlsButton
+                    } else if dockOnSide {
+                        landscapeControls
+                    } else if keyboardMode == nil {
+                        portraitControls
+                    }
                 }
             }
         }
@@ -61,6 +70,13 @@ struct MobileSessionContainerView: View {
             case .tools:
                 MobileSessionToolsSheet(
                     session: session,
+                    showVirtualMouse: $showVirtualMouse,
+                    showPointerButtons: $showPointerButtons,
+                    onRotate: rotateSession,
+                    onHideControls: {
+                        setKeyboardMode(nil)
+                        immersive = true
+                    },
                     onToggleShortcuts: { shortcutsVisible.toggle() },
                     onOpenPassword: { passwordQueued = true }
                 )
@@ -73,6 +89,14 @@ struct MobileSessionContainerView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("将结束与「\(title)」的连接。")
+        }
+        .alert("旋转屏幕", isPresented: Binding(
+            get: { orientationMessage != nil },
+            set: { if !$0 { orientationMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { orientationMessage = nil }
+        } message: {
+            Text(orientationMessage ?? "")
         }
         .alert(
             "接收远端文件请求",
@@ -90,11 +114,143 @@ struct MobileSessionContainerView: View {
             Text("远端请求发送 \(offer.count) 项（共 \(size)）：\(names)")
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase != .active { keyboardPresented = false }
+            if newPhase != .active { setKeyboardMode(nil) }
             session.setSceneBackgrounded(newPhase != .active)
         }
         .onChange(of: session.effectiveCanControl) { _, canControl in
-            if !canControl { keyboardPresented = false }
+            if !canControl { setKeyboardMode(nil) }
+        }
+        .onChange(of: keyboardPresented) { _, presented in
+            if !presented && keyboardMode == .inputMethod { setKeyboardMode(nil) }
+        }
+        .onChange(of: session.touchMode) { _, _ in
+            virtualMouseExpanded = false
+        }
+    }
+
+    private var stageWithKeyboard: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                MobileInteractiveStageRepresentable(
+                    session: session,
+                    virtualMouseExpanded: virtualMouseExpanded && showVirtualMouse && !controlsHidden && keyboardMode == nil,
+                    keyboardPresented: $keyboardPresented,
+                    zoomScale: $zoomScale,
+                    landscape: $landscape
+                )
+                connectionStatus
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .topTrailing) { stageStatus }
+            .overlay(alignment: .trailing) {
+                if session.effectiveCanControl && !controlsHidden && keyboardMode == nil {
+                    mouseControls
+                        .padding(.trailing, 8)
+                }
+            }
+
+            if let keyboardMode {
+                keyboardPanel(keyboardMode)
+            } else if shortcutsVisible && connected && !controlsHidden {
+                MobileKeyboardAccessoryBar(session: session) { sheet = .password }
+                    .padding(.horizontal, 10)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var stageStatus: some View {
+        if connected && !controlsHidden && (session.viewOnly || !session.canControl || session.isPaused || zoomScale > 1.02) {
+            HStack(spacing: 8) {
+                if session.viewOnly || !session.canControl || session.isPaused {
+                    Label(
+                        session.isPaused ? "画面已暂停" : "仅观看",
+                        systemImage: session.isPaused ? "pause.circle" : "eye"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(MobilePalette.sessionMuted)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                }
+                if zoomScale > 1.02 {
+                    Button(String(format: "%.1f× 重置", zoomScale)) { zoomScale = 1 }
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 44)
+                        .padding(.horizontal, 6)
+                }
+            }
+            .background(MobilePalette.sessionSurface, in: RoundedRectangle(cornerRadius: 9))
+            .padding(8)
+        }
+    }
+
+    @ViewBuilder
+    private var mouseControls: some View {
+        if session.touchMode == .trackpad && showPointerButtons {
+            MobileMouseControls(session: session, collapse: nil)
+        } else if session.touchMode == .directTouch && showVirtualMouse {
+            if virtualMouseExpanded {
+                MobileMouseControls(session: session) { virtualMouseExpanded = false }
+            } else {
+                Button { virtualMouseExpanded = true } label: {
+                    Image(systemName: "computermouse")
+                        .font(.system(size: 20, weight: .medium))
+                        .frame(width: 48, height: 48)
+                        .background(MobilePalette.sessionSurface.opacity(0.88), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("展开虚拟鼠标")
+            }
+        }
+    }
+
+    private func keyboardPanel(_ mode: KeyboardMode) -> some View {
+        VStack(spacing: 1) {
+            HStack(spacing: 5) {
+                ForEach(KeyboardMode.allCases, id: \.self) { item in
+                    Button { setKeyboardMode(item) } label: {
+                        Text(item.rawValue)
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .background(item == mode ? .white.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 9))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(item == mode ? .isSelected : [])
+                }
+
+                Button { setKeyboardMode(nil) } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("收起键盘")
+            }
+            .padding(.horizontal, 8)
+            if mode == .computer {
+                MobileComputerKeyboard(session: session, compact: landscape)
+            } else if shortcutsVisible {
+                MobileKeyboardAccessoryBar(session: session) { sheet = .password }
+                    .padding(.horizontal, 8)
+            }
+        }
+        .background(MobilePalette.sessionSurface)
+    }
+
+    private func setKeyboardMode(_ mode: KeyboardMode?) {
+        keyboardMode = mode
+        keyboardPresented = mode == .inputMethod
+    }
+
+    private func rotateSession() {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else { return }
+        let target: UIInterfaceOrientationMask = scene.effectiveGeometry.interfaceOrientation.isLandscape ? .portrait : .landscape
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in
+            Task { @MainActor in
+                orientationMessage = "当前窗口无法切换方向。"
+            }
         }
     }
 
@@ -165,57 +321,71 @@ struct MobileSessionContainerView: View {
         }
     }
 
-    private var controls: some View {
-        VStack(spacing: 6) {
-            if session.viewOnly || !session.canControl || session.isPaused || zoomScale > 1.02 {
-                HStack {
-                    if session.viewOnly || !session.canControl || session.isPaused {
-                        Label(
-                            session.isPaused ? "画面已暂停" : "仅观看",
-                            systemImage: session.isPaused ? "pause.circle" : "eye"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(MobilePalette.sessionMuted)
-                    }
-                    Spacer()
-                    if zoomScale > 1.02 {
-                        Button(String(format: "%.1f× 重置", zoomScale)) { zoomScale = 1 }
-                            .font(.caption.weight(.semibold))
-                            .frame(minHeight: 44)
-                    }
-                }
-                .padding(.horizontal, 7)
-            }
-            if shortcutsVisible || keyboardPresented {
-                MobileKeyboardAccessoryBar(session: session) { sheet = .password }
-            }
-            HStack(spacing: 3) {
-                dockButton("键盘", symbol: "keyboard", selected: keyboardPresented) {
-                    keyboardPresented.toggle()
-                }
-                .disabled(!session.effectiveCanControl)
-                dockButton(
-                    session.touchMode == .trackpad ? "触控板" : "触屏",
-                    symbol: session.touchMode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.tap"
-                ) {
-                    session.touchMode = session.touchMode == .trackpad ? .directTouch : .trackpad
-                }
-                .accessibilityHint("切换触控方式")
-                dockButton("全屏", symbol: "arrow.up.left.and.arrow.down.right") {
-                    keyboardPresented = false
-                    immersive = true
-                }
-                dockButton("更多", symbol: "slider.horizontal.3") { sheet = .tools }
-            }
-            .padding(4)
-            .background(MobilePalette.sessionSurface, in: RoundedRectangle(cornerRadius: 17))
-            .overlay { RoundedRectangle(cornerRadius: 17).strokeBorder(.white.opacity(0.14)).allowsHitTesting(false) }
+    private var portraitControls: some View {
+        HStack(spacing: 3) {
+            windowOverviewButton
+            desktopButton
+            keyboardButton
+            operationButton
         }
+        .padding(4)
+        .background(MobilePalette.sessionSurface, in: RoundedRectangle(cornerRadius: 17))
+        .overlay { RoundedRectangle(cornerRadius: 17).strokeBorder(.white.opacity(0.14)).allowsHitTesting(false) }
         .frame(maxWidth: 430)
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
         .background(MobilePalette.session)
+    }
+
+    private var landscapeControls: some View {
+        ScrollView {
+            VStack(spacing: 3) {
+                operationButton
+                keyboardButton
+                desktopButton
+                windowOverviewButton
+            }
+            .padding(5)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .frame(width: 80)
+        .background(MobilePalette.sessionSurface)
+    }
+
+    @ViewBuilder
+    private var windowOverviewButton: some View {
+        if session.supportsDesktopActions {
+            dockButton("展示所有窗口", symbol: "rectangle.3.group") {
+                session.sendDesktopAction(.missionControl)
+            }
+            .disabled(!session.effectiveCanControl)
+        }
+    }
+
+    @ViewBuilder
+    private var desktopButton: some View {
+        if session.supportsShowDesktop {
+            dockButton("显示桌面", symbol: "macwindow") {
+                session.sendDesktopAction(.showDesktop)
+            }
+            .disabled(!session.effectiveCanControl)
+        }
+    }
+
+    private var keyboardButton: some View {
+        dockButton("键盘", symbol: "keyboard", selected: keyboardMode != nil) {
+            setKeyboardMode(keyboardMode == nil ? .inputMethod : nil)
+        }
+        .disabled(!session.effectiveCanControl)
+    }
+
+    private var operationButton: some View {
+        dockButton("操作", symbol: "slider.horizontal.3") {
+            setKeyboardMode(nil)
+            sheet = .tools
+        }
     }
 
     private func dockButton(

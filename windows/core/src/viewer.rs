@@ -127,6 +127,8 @@ pub enum ViewerEvent {
         session_unlock: bool,
         screen_locked: bool,
         desktop_actions: bool,
+        show_desktop: bool,
+        host_platform: Option<String>,
     },
     /// The stream now has this size and quality; `error` says why a requested change was not applied.
     Stream {
@@ -618,6 +620,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             session_unlock: hello.session_unlock_v1 == Some(true),
             screen_locked: hello.screen_locked == Some(true),
             desktop_actions: hello.desktop_actions_v1 == Some(true),
+            show_desktop: hello.desktop_actions_v1 == Some(true) && hello.show_desktop_v1 == Some(true),
+            host_platform: hello.host_platform.as_ref().filter(|platform| matches!(platform.as_str(), "macos" | "windows" | "android")).cloned(),
         });
         if hello.device_identity_exchange == Some(true)
             && let Some(identity) = self.platform.local_identity()
@@ -1105,7 +1109,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::DesktopAction(action) => {
                 let Some(hello) = &self.hello else { return Ok(()) };
-                if hello.desktop_actions_v1 != Some(true) || !hello.can_control {
+                if hello.desktop_actions_v1 != Some(true)
+                    || !hello.can_control
+                    || (action == RemoteDesktopAction::ShowDesktop && hello.show_desktop_v1 != Some(true))
+                {
                     return Ok(());
                 }
                 let req = DesktopActionRequest { id: Uuid::new_v4(), action };
@@ -1229,6 +1236,51 @@ mod tests {
         }
         fn event(&mut self, event: ViewerEvent) {
             self.0.send(event).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn show_desktop_requires_its_own_host_capability() {
+        for (platform, supported) in [(None, false), (Some("windows"), true)] {
+            let (left, right) = tokio::io::duplex(8192);
+            let (host, mut from_viewer) = peer::spawn(left, PeerConfig::default());
+            let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+            let (input, commands) = mpsc::unbounded_channel();
+            let (_decoder, acks) = mpsc::unbounded_channel();
+            let (notices, mut events) = mpsc::unbounded_channel();
+            let mut observer = Observer(notices);
+            let quality = StreamSettings::new(1920, 30, 8);
+            let exchange = async {
+                let mut hello = serde_json::json!({
+                    "version": 1, "name": "host", "width": 1280, "height": 720,
+                    "settings": quality, "canControl": true, "desktopActionsV1": true
+                });
+                if let Some(platform) = platform {
+                    hello["hostPlatform"] = platform.into();
+                    hello["showDesktopV1"] = supported.into();
+                }
+                host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+                let ViewerEvent::Connected { desktop_actions, show_desktop, host_platform, .. } = events.recv().await.unwrap() else {
+                    panic!("expected a connected viewer");
+                };
+                assert!(desktop_actions);
+                assert_eq!(show_desktop, supported);
+                assert_eq!(host_platform.as_deref(), platform);
+                input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::ShowDesktop)).unwrap();
+                input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::MissionControl)).unwrap();
+                if supported {
+                    let desktop: DesktopActionRequest = next(&mut from_viewer).await.read_json().unwrap();
+                    assert_eq!(desktop.action, RemoteDesktopAction::ShowDesktop);
+                }
+                let windows: DesktopActionRequest = next(&mut from_viewer).await.read_json().unwrap();
+                assert_eq!(windows.action, RemoteDesktopAction::MissionControl);
+                input.send(ViewerCommand::Disconnect).unwrap();
+            };
+            let (end, ()) =
+                tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run(viewer, incoming, &mut observer, quality, commands, acks), exchange) })
+                    .await
+                    .unwrap();
+            assert!(end.local_stop);
         }
     }
 

@@ -13,7 +13,7 @@ use quietdesk_core::display::{DisplaySwitch, HostDisplays};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{FrameSink, FrameSubmission, HostCursorSample, HostPlatform, InputActionOutcome};
 use quietdesk_core::input::InjectOp;
-use quietdesk_core::messages::{InputAction, StreamSettings, VideoStreamState};
+use quietdesk_core::messages::{InputAction, RemoteDesktopAction, StreamSettings, VideoStreamState};
 use quietdesk_core::pixel::{Nv12Converter, draw_pointer};
 use quietdesk_core::video::EncodedFrame;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -693,6 +693,30 @@ impl HostPlatform for WindowsHost {
 
     fn supports_relative_mouse(&self) -> bool {
         true
+    }
+
+    fn host_platform(&self) -> Option<&'static str> {
+        Some("windows")
+    }
+
+    fn supports_desktop_actions(&self) -> bool {
+        true
+    }
+
+    fn supports_show_desktop(&self) -> bool {
+        true
+    }
+
+    fn desktop_action(&mut self, action: RemoteDesktopAction) -> Result<()> {
+        inject::desktop_action(action)
+    }
+
+    fn supports_type_text(&self) -> bool {
+        true
+    }
+
+    fn type_text(&mut self, text: &str, submit_return: bool) -> Result<usize> {
+        inject::type_text(text, submit_return)
     }
 
     fn supports_input_actions(&self) -> bool {

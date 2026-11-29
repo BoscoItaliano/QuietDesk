@@ -6,8 +6,8 @@ import android.view.GestureDetector;
 import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.MotionEvent;
-import android.view.ScaleGestureDetector;
 import android.view.View;
+import android.view.ViewConfiguration;
 import local.quietdesk.mobile.core.NativeBridge;
 import org.json.JSONObject;
 
@@ -35,6 +35,8 @@ public final class TouchInputController {
         boolean supportsRelativeMouse();
 
         void onZoomChanged(float scale);
+
+        void onDragChanged(boolean dragging);
     }
 
     private final View stageView;
@@ -42,21 +44,34 @@ public final class TouchInputController {
     private final CursorOverlayView cursorView;
     private final Callback callback;
     private final GestureDetector singleFingerDetector;
-    private final ScaleGestureDetector scaleDetector;
+    private final int touchSlop;
+
+    private enum MultiTouch { PENDING, ZOOM, PAN, SCROLL }
+    private static final float MIN_ZOOM = 1.0f;
+    private static final float MAX_ZOOM = 5.0f;
 
     private int touchMode = MODE_TRACKPAD;
     private float zoomScale = 1.0f;
     private float panOffsetX = 0f;
     private float panOffsetY = 0f;
 
+    private float downX;
+    private float downY;
+    private boolean touchActive;
+    private boolean suppressSingleFinger;
+    private boolean directDragStartedInside;
+    private boolean directMouseExpanded;
+    private boolean physicalMouseActive;
+    private boolean moved;
     private float lastTouchX;
     private float lastTouchY;
-    private long lastTouchTimeMs;
-    private boolean isTwoFingerGesture;
-    private boolean isScrolling;
-    private float twoFingerDownX;
-    private float twoFingerDownY;
-    private long twoFingerDownTimeMs;
+    private MultiTouch multiTouch = MultiTouch.PENDING;
+    private float startMidX;
+    private float startMidY;
+    private float startSpan;
+    private float lastSpan;
+    private float maxMultiTravel;
+    private long multiDownTimeMs;
     private boolean longPressDragging;
     private int mouseButtonsMask;
     private boolean pointerCaptured;
@@ -67,64 +82,29 @@ public final class TouchInputController {
         this.cursorView = cursorView;
         this.callback = callback;
 
-        this.scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            @Override
-            public boolean onScale(ScaleGestureDetector detector) {
-                float next = Math.max(1.0f, Math.min(5.0f, zoomScale * detector.getScaleFactor()));
-                if (Math.abs(next - zoomScale) > 0.002f) {
-                    zoomScale = next;
-                    if (zoomScale <= 1.01f) {
-                        panOffsetX = 0f;
-                        panOffsetY = 0f;
-                    }
-                    applyZoomTransform();
-                    callback.onZoomChanged(zoomScale);
-                }
-                return true;
-            }
-        });
+        this.touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
 
         this.singleFingerDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
             @Override
-            public boolean onSingleTapConfirmed(MotionEvent e) {
-                if (!callback.canInjectControl() || isTwoFingerGesture) {
-                    return false;
-                }
-                if (touchMode == MODE_DIRECT_TOUCH) {
-                    double[] norm = viewToNormalized(e.getX(), e.getY());
-                    cursorView.setCursorPosition(norm[0], norm[1]);
-                }
-                sendClick(0, 1);
-                return true;
+            public boolean onSingleTapConfirmed(MotionEvent event) {
+                return tap(event, 1);
             }
 
             @Override
-            public boolean onDoubleTap(MotionEvent e) {
-                if (!callback.canInjectControl() || isTwoFingerGesture) {
-                    return false;
-                }
-                if (touchMode == MODE_DIRECT_TOUCH) {
-                    double[] norm = viewToNormalized(e.getX(), e.getY());
-                    cursorView.setCursorPosition(norm[0], norm[1]);
-                }
-                sendClick(0, 2);
-                return true;
+            public boolean onDoubleTap(MotionEvent event) {
+                return tap(event, 2);
             }
 
             @Override
-            public void onLongPress(MotionEvent e) {
-                if (!callback.canInjectControl() || isTwoFingerGesture) {
+            public void onLongPress(MotionEvent event) {
+                if (!callback.canInjectControl() || !touchActive || suppressSingleFinger || moved) {
+                    return;
+                }
+                if (touchMode == MODE_DIRECT_TOUCH && !placeCursor(event.getX(), event.getY(), true)) {
                     return;
                 }
                 stageView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                if (touchMode == MODE_TRACKPAD) {
-                    longPressDragging = true;
-                    sendButton(true, 0, 1);
-                } else {
-                    double[] norm = viewToNormalized(e.getX(), e.getY());
-                    cursorView.setCursorPosition(norm[0], norm[1]);
-                    sendClick(1, 1);
-                }
+                beginDrag();
             }
         });
 
@@ -136,8 +116,37 @@ public final class TouchInputController {
     }
 
     public void setTouchMode(int mode) {
-        this.touchMode = mode;
-        cursorView.setCursorVisible(callback.canInjectControl());
+        cancelInteractions();
+        touchMode = mode;
+        updateCursorVisibility();
+    }
+
+    public void setDirectMouseExpanded(boolean expanded) {
+        directMouseExpanded = expanded;
+        updateCursorVisibility();
+    }
+
+    public void updateCursorVisibility() {
+        cursorView.setCursorVisible(callback.canInjectControl()
+                && (touchMode == MODE_TRACKPAD || directMouseExpanded || physicalMouseActive));
+    }
+
+    public void updateHostPosition(double x, double y) {
+        if (touchMode == MODE_DIRECT_TOUCH && !touchActive) {
+            cursorView.setCursorPosition(x, y);
+        }
+    }
+
+    public void clickMouseButton(int button) {
+        if (callback.canInjectControl()) {
+            sendClick(button, 1);
+        }
+    }
+
+    public void rollMouseWheel(int lines) {
+        if (callback.canInjectControl()) {
+            sendWheelScroll(0, lines * 12.0, 0, lines);
+        }
     }
 
     public float getZoomScale() {
@@ -145,11 +154,15 @@ public final class TouchInputController {
     }
 
     public void resetZoom() {
-        zoomScale = 1.0f;
+        zoomScale = MIN_ZOOM;
         panOffsetX = 0f;
         panOffsetY = 0f;
         applyZoomTransform();
-        callback.onZoomChanged(1.0f);
+        callback.onZoomChanged(zoomScale);
+    }
+
+    public void onStageLayoutChanged() {
+        applyZoomTransform();
     }
 
     public void releasePointerCaptureIfHeld() {
@@ -159,125 +172,234 @@ public final class TouchInputController {
         }
     }
 
+    public void cancelInteractions() {
+        cancelTapRecognition();
+        finishMultiTouch(true);
+        endDrag();
+        touchActive = false;
+        if (mouseButtonsMask != 0) {
+            syncMouseButtons(0);
+        }
+    }
+
+    private boolean tap(MotionEvent event, int clicks) {
+        if (!callback.canInjectControl() || suppressSingleFinger) {
+            return false;
+        }
+        if (touchMode == MODE_DIRECT_TOUCH && !placeCursor(event.getX(), event.getY(), true)) {
+            return false;
+        }
+        sendClick(0, clicks);
+        return true;
+    }
+
     public boolean onTouchEvent(MotionEvent event) {
         if (isMouseSource(event)) {
             return handleMouseTouchOrButton(event);
         }
-        scaleDetector.onTouchEvent(event);
-
+        if (physicalMouseActive) {
+            physicalMouseActive = false;
+            updateCursorVisibility();
+        }
         int action = event.getActionMasked();
-        int count = event.getPointerCount();
-
         if (action == MotionEvent.ACTION_DOWN) {
-            isTwoFingerGesture = false;
-            isScrolling = false;
-            lastTouchX = event.getX(0);
-            lastTouchY = event.getY(0);
-            lastTouchTimeMs = SystemClock.uptimeMillis();
-            if (touchMode == MODE_DIRECT_TOUCH && callback.canInjectControl()) {
-                double[] norm = viewToNormalized(lastTouchX, lastTouchY);
-                cursorView.setCursorPosition(norm[0], norm[1]);
+            touchActive = true;
+            suppressSingleFinger = false;
+            moved = false;
+            lastTouchX = downX = event.getX();
+            lastTouchY = downY = event.getY();
+            directDragStartedInside = touchMode == MODE_DIRECT_TOUCH
+                    && callback.canInjectControl() && placeCursor(downX, downY, true);
+        } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            cancelTapRecognition();
+            endDrag();
+            if (event.getPointerCount() == 2 && !suppressSingleFinger) {
+                startMultiTouch(event);
+            } else {
+                maxMultiTravel = Float.POSITIVE_INFINITY;
             }
-        } else if (action == MotionEvent.ACTION_POINTER_DOWN && count == 2) {
-            isTwoFingerGesture = true;
-            twoFingerDownX = (event.getX(0) + event.getX(1)) * 0.5f;
-            twoFingerDownY = (event.getY(0) + event.getY(1)) * 0.5f;
-            lastTouchX = twoFingerDownX;
-            lastTouchY = twoFingerDownY;
-            twoFingerDownTimeMs = SystemClock.uptimeMillis();
+            suppressSingleFinger = true;
         } else if (action == MotionEvent.ACTION_MOVE) {
-            if (count >= 2) {
-                float midX = (event.getX(0) + event.getX(1)) * 0.5f;
-                float midY = (event.getY(0) + event.getY(1)) * 0.5f;
-                float dx = midX - lastTouchX;
-                float dy = midY - lastTouchY;
-                lastTouchX = midX;
-                lastTouchY = midY;
-
-                if (!scaleDetector.isInProgress() && Math.hypot(midX - twoFingerDownX, midY - twoFingerDownY) > 10f) {
-                    if (zoomScale > 1.05f && touchMode == MODE_DIRECT_TOUCH) {
-                        panOffsetX += dx;
-                        panOffsetY += dy;
-                        applyZoomTransform();
-                    } else if (callback.canInjectControl()) {
-                        if (!isScrolling) {
-                            isScrolling = true;
-                            sendScroll(0, 0, 1); // phase = began
-                        }
-                        sendScroll(dx * 1.6, dy * 1.6, 2); // phase = changed
-                    }
-                }
-                return true;
-            } else if (!isTwoFingerGesture && callback.canInjectControl()) {
-                float x = event.getX(0);
-                float y = event.getY(0);
-                long now = SystemClock.uptimeMillis();
-                double dt = Math.max(0.004, Math.min(0.1, (now - lastTouchTimeMs) / 1000.0));
-                float dx = (x - lastTouchX) / zoomScale;
-                float dy = (y - lastTouchY) / zoomScale;
-                lastTouchX = x;
-                lastTouchY = y;
-                lastTouchTimeMs = now;
-
-                if (Math.hypot(dx, dy) > 0.25f) {
-                    if (touchMode == MODE_TRACKPAD) {
-                        double density = Math.max(1.0, stageView.getResources().getDisplayMetrics().density);
-                        double dxPts = dx / density;
-                        double dyPts = dy / density;
-                        double speed = Math.hypot(dxPts, dyPts) / dt;
-                        double gain = Math.min(3.2, 1.05 + speed / 650.0);
-                        double pxX = dxPts * gain * 1.45;
-                        double pxY = dyPts * gain * 1.45;
-                        double nx = cursorView.getNormX() + pxX / Math.max(320, callback.remoteWidth());
-                        double ny = cursorView.getNormY() + pxY / Math.max(240, callback.remoteHeight());
-                        cursorView.setCursorPosition(nx, ny);
-                        sendPointerMotion(longPressDragging, pxX, pxY, false);
-                    } else {
-                        double[] norm = viewToNormalized(x, y);
-                        cursorView.setCursorPosition(norm[0], norm[1]);
-                        if (!longPressDragging) {
-                            longPressDragging = true;
-                            sendButton(true, 0, 1);
-                        }
-                        sendPointerMotion(true, 0, 0, false);
-                    }
-                }
+            if (event.getPointerCount() == 2) {
+                moveMultiTouch(event);
+            } else if (!suppressSingleFinger && callback.canInjectControl()) {
+                moveSingleFinger(event);
             }
-        } else if (action == MotionEvent.ACTION_POINTER_UP && count == 2) {
-            long elapsed = SystemClock.uptimeMillis() - twoFingerDownTimeMs;
-            float midX = (event.getX(0) + event.getX(1)) * 0.5f;
-            float midY = (event.getY(0) + event.getY(1)) * 0.5f;
-            if (!isScrolling && elapsed < 280 && Math.hypot(midX - twoFingerDownX, midY - twoFingerDownY) < 24f) {
-                if (callback.canInjectControl()) {
-                    stageView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                    if (touchMode == MODE_DIRECT_TOUCH) {
-                        double[] norm = viewToNormalized(midX, midY);
-                        cursorView.setCursorPosition(norm[0], norm[1]);
-                    }
-                    sendClick(1, 1);
-                }
-            }
+        } else if (action == MotionEvent.ACTION_POINTER_UP && event.getPointerCount() == 2) {
+            maybeClickWithTwoFingers(event);
+            finishMultiTouch(false);
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            if (isScrolling) {
-                isScrolling = false;
-                sendScroll(0, 0, action == MotionEvent.ACTION_CANCEL ? 8 : 4);
-            }
-            if (longPressDragging) {
-                longPressDragging = false;
-                sendButton(false, 0, 1);
-            }
+            touchActive = false;
+            finishMultiTouch(action == MotionEvent.ACTION_CANCEL);
+            endDrag();
         }
 
-        if (!isTwoFingerGesture) {
+        if (!suppressSingleFinger) {
             singleFingerDetector.onTouchEvent(event);
         }
         return true;
+    }
+
+    private void cancelTapRecognition() {
+        long now = SystemClock.uptimeMillis();
+        MotionEvent cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0, 0, 0);
+        singleFingerDetector.onTouchEvent(cancel);
+        cancel.recycle();
+    }
+
+    private void beginDrag() {
+        if (!longPressDragging) {
+            longPressDragging = true;
+            sendButton(true, 0, 1);
+            callback.onDragChanged(true);
+        }
+    }
+
+    private void endDrag() {
+        if (longPressDragging) {
+            longPressDragging = false;
+            if (callback.canInjectControl()) {
+                sendButton(false, 0, 1);
+            }
+            callback.onDragChanged(false);
+        }
+    }
+
+    private void moveSingleFinger(MotionEvent event) {
+        float x = event.getX();
+        float y = event.getY();
+        if (!moved && !longPressDragging && Math.hypot(x - downX, y - downY) < touchSlop) {
+            return;
+        }
+        moved = true;
+        float dx = (x - lastTouchX) / zoomScale;
+        float dy = (y - lastTouchY) / zoomScale;
+        lastTouchX = x;
+        lastTouchY = y;
+
+        if (touchMode == MODE_TRACKPAD) {
+            double nx = dx / Math.max(1, cursorView.getWidth());
+            double ny = dy / Math.max(1, cursorView.getHeight());
+            cursorView.setCursorPosition(cursorView.getNormX() + nx, cursorView.getNormY() + ny);
+            sendPointerMotion(longPressDragging, nx * callback.remoteWidth(), ny * callback.remoteHeight(), false);
+        } else if (directDragStartedInside) {
+            if (!longPressDragging) {
+                placeCursor(downX, downY, false);
+                beginDrag();
+            }
+            placeCursor(x, y, false);
+            sendPointerMotion(true, 0, 0, false);
+        }
+    }
+
+    private static float midpoint(float first, float second) {
+        return (first + second) * 0.5f;
+    }
+
+    private static float span(MotionEvent event) {
+        return (float) Math.hypot(event.getX(0) - event.getX(1), event.getY(0) - event.getY(1));
+    }
+
+    private void startMultiTouch(MotionEvent event) {
+        multiTouch = MultiTouch.PENDING;
+        startMidX = lastTouchX = midpoint(event.getX(0), event.getX(1));
+        startMidY = lastTouchY = midpoint(event.getY(0), event.getY(1));
+        startSpan = lastSpan = span(event);
+        multiDownTimeMs = event.getEventTime();
+        maxMultiTravel = 0;
+    }
+
+    private void moveMultiTouch(MotionEvent event) {
+        if (maxMultiTravel == Float.POSITIVE_INFINITY) {
+            return;
+        }
+        float midX = midpoint(event.getX(0), event.getX(1));
+        float midY = midpoint(event.getY(0), event.getY(1));
+        float currentSpan = span(event);
+        float spanChange = Math.abs(currentSpan - startSpan);
+        float travel = (float) Math.hypot(midX - startMidX, midY - startMidY);
+        maxMultiTravel = Math.max(maxMultiTravel, Math.max(travel, spanChange));
+        if (multiTouch == MultiTouch.PENDING) {
+            if (spanChange > touchSlop && spanChange >= travel) {
+                multiTouch = MultiTouch.ZOOM;
+            } else if (travel > touchSlop) {
+                multiTouch = zoomScale > 1.01f && touchMode == MODE_DIRECT_TOUCH
+                        ? MultiTouch.PAN : MultiTouch.SCROLL;
+                if (multiTouch == MultiTouch.SCROLL && callback.canInjectControl()) {
+                    sendScroll(0, 0, 1);
+                }
+            } else {
+                return;
+            }
+        }
+
+        float dx = midX - lastTouchX;
+        float dy = midY - lastTouchY;
+        switch (multiTouch) {
+            case ZOOM -> applyPinch(midX, midY, currentSpan);
+            case PAN -> {
+                panOffsetX += dx;
+                panOffsetY += dy;
+                applyZoomTransform();
+            }
+            case SCROLL -> {
+                if (callback.canInjectControl()) {
+                    sendScroll(dx * 1.6, dy * 1.6, 2);
+                }
+            }
+            default -> {}
+        }
+        lastTouchX = midX;
+        lastTouchY = midY;
+        lastSpan = currentSpan;
+    }
+
+    private void applyPinch(float x, float y, float currentSpan) {
+        float next = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoomScale * currentSpan / Math.max(1f, lastSpan)));
+        if (next <= MIN_ZOOM) {
+            panOffsetX = 0f;
+            panOffsetY = 0f;
+        } else {
+            float ratio = next / zoomScale;
+            float centerX = stageView.getWidth() * 0.5f;
+            float centerY = stageView.getHeight() * 0.5f;
+            panOffsetX = x - centerX - (lastTouchX - centerX - panOffsetX) * ratio;
+            panOffsetY = y - centerY - (lastTouchY - centerY - panOffsetY) * ratio;
+        }
+        zoomScale = next;
+        applyZoomTransform();
+        callback.onZoomChanged(zoomScale);
+    }
+
+    private void maybeClickWithTwoFingers(MotionEvent event) {
+        if (multiTouch != MultiTouch.PENDING || maxMultiTravel >= touchSlop
+                || Math.abs(span(event) - startSpan) >= touchSlop || !callback.canInjectControl()
+                || event.getEventTime() - multiDownTimeMs >= 280) {
+            return;
+        }
+        float x = midpoint(event.getX(0), event.getX(1));
+        float y = midpoint(event.getY(0), event.getY(1));
+        if (Math.hypot(x - startMidX, y - startMidY) >= touchSlop
+                || (touchMode == MODE_DIRECT_TOUCH && !placeCursor(x, y, true))) {
+            return;
+        }
+        stageView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        sendClick(1, 1);
+    }
+
+    private void finishMultiTouch(boolean cancelled) {
+        if (multiTouch == MultiTouch.SCROLL && callback.canInjectControl()) {
+            sendScroll(0, 0, cancelled ? 8 : 4);
+        }
+        multiTouch = MultiTouch.PENDING;
     }
 
     public boolean onGenericMotionEvent(MotionEvent event) {
         if (!isMouseSource(event) || !callback.canInjectControl()) {
             return false;
         }
+        physicalMouseActive = true;
+        updateCursorVisibility();
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_HOVER_MOVE) {
             double[] norm = viewToNormalized(event.getX(), event.getY());
@@ -297,6 +419,8 @@ public final class TouchInputController {
         if (!callback.canInjectControl()) {
             return false;
         }
+        physicalMouseActive = true;
+        updateCursorVisibility();
         if (callback.supportsRelativeMouse() && !pointerCaptured && stageView.hasWindowFocus()) {
             stageView.requestPointerCapture();
             pointerCaptured = true;
@@ -356,8 +480,8 @@ public final class TouchInputController {
     }
 
     private void applyZoomTransform() {
-        float maxPanX = Math.max(0f, stageView.getWidth() * (zoomScale - 1f) * 0.5f);
-        float maxPanY = Math.max(0f, stageView.getHeight() * (zoomScale - 1f) * 0.5f);
+        float maxPanX = Math.max(0f, (cursorView.getWidth() * zoomScale - stageView.getWidth()) * 0.5f);
+        float maxPanY = Math.max(0f, (cursorView.getHeight() * zoomScale - stageView.getHeight()) * 0.5f);
         panOffsetX = Math.max(-maxPanX, Math.min(maxPanX, panOffsetX));
         panOffsetY = Math.max(-maxPanY, Math.min(maxPanY, panOffsetY));
         zoomContainer.setScaleX(zoomScale);
@@ -376,9 +500,17 @@ public final class TouchInputController {
         int top = cursorView.getTop();
         int w = Math.max(1, cursorView.getWidth());
         int h = Math.max(1, cursorView.getHeight());
-        double nx = Math.max(0.0, Math.min(1.0, (unzoomedX - left) / w));
-        double ny = Math.max(0.0, Math.min(1.0, (unzoomedY - top) / h));
-        return new double[] {nx, ny};
+        return new double[] {(unzoomedX - left) / w, (unzoomedY - top) / h};
+    }
+
+    private boolean placeCursor(float x, float y, boolean requirePicture) {
+        double[] position = viewToNormalized(x, y);
+        if (requirePicture && (cursorView.getWidth() < 2 || cursorView.getHeight() < 2
+                || position[0] < 0 || position[0] > 1 || position[1] < 0 || position[1] > 1)) {
+            return false;
+        }
+        cursorView.setCursorPosition(position[0], position[1]);
+        return true;
     }
 
     private void sendPointerMotion(boolean dragging, double pointerDx, double pointerDy, boolean relative) {

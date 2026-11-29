@@ -10,6 +10,10 @@ import UniformTypeIdentifiers
 /// and on-demand clipboard + explicit file transfer.
 struct MobileSessionToolsSheet: View {
     @ObservedObject var session: MobileViewerSession
+    @Binding var showVirtualMouse: Bool
+    @Binding var showPointerButtons: Bool
+    let onRotate: () -> Void
+    let onHideControls: () -> Void
     let onToggleShortcuts: () -> Void
     let onOpenPassword: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -31,6 +35,35 @@ struct MobileSessionToolsSheet: View {
             Form {
                 Section("控制") {
                     Toggle("仅观看", isOn: $session.viewOnly)
+                    Button {
+                        dismiss()
+                        onRotate()
+                    } label: {
+                        Label("旋转屏幕", systemImage: "rotate.right")
+                    }
+                    Button {
+                        dismiss()
+                        onHideControls()
+                    } label: {
+                        Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                }
+
+                Section("操作方式") {
+                    Picker("操作方式", selection: $session.touchMode) {
+                        ForEach(MobileTouchMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    if session.touchMode == .directTouch {
+                        Toggle("虚拟鼠标", isOn: $showVirtualMouse)
+                    } else {
+                        Toggle("显示鼠标按键", isOn: $showPointerButtons)
+                    }
+                }
+
+                Section("键盘") {
                     Button {
                         onToggleShortcuts()
                         dismiss()

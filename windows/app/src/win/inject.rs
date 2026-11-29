@@ -5,7 +5,7 @@ use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::InputActionOutcome;
 use quietdesk_core::input::{InjectOp, MouseButton};
 use quietdesk_core::keymap::PcKey;
-use quietdesk_core::messages::{InputAction, InputFeedback};
+use quietdesk_core::messages::{InputAction, InputFeedback, RemoteDesktopAction};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -155,43 +155,109 @@ impl Shortcut {
         }
     }
 
-    fn send(self, mut submit: impl FnMut(&[(VIRTUAL_KEY, bool)]) -> usize) -> Result<()> {
-        let events = self.events();
-        let count = submit(events);
-        if count == events.len() {
-            return Ok(());
-        }
-        // Only undo key-downs in the accepted prefix. Never repeat a toggle or the shortcut.
-        let mut held = Vec::new();
-        for &(key, down) in &events[..count] {
-            if down {
-                held.push(key);
-            } else {
-                held.retain(|k| *k != key);
-            }
-        }
-        let releases: Vec<_> = held.into_iter().rev().map(|k| (k, false)).collect();
-        let mut pending = &releases[..];
-        while !pending.is_empty() {
-            let released = submit(pending);
-            if released == 0 {
-                return Err(DeskError::platform("远端系统未接受快捷键释放，请检查远端键盘"));
-            }
-            pending = &pending[released..];
-        }
-        Err(DeskError::platform("远端系统未完整接受快捷键"))
+    fn send(self, submit: impl FnMut(&[(VIRTUAL_KEY, bool)]) -> usize) -> Result<()> {
+        send_shortcut(self.events(), submit)
     }
+}
+
+fn send_shortcut(events: &[(VIRTUAL_KEY, bool)], mut submit: impl FnMut(&[(VIRTUAL_KEY, bool)]) -> usize) -> Result<()> {
+    let count = submit(events);
+    if count == events.len() {
+        return Ok(());
+    }
+    // Only undo key-downs in the accepted prefix. Never repeat a toggle or the shortcut.
+    let mut held = Vec::new();
+    for &(key, down) in &events[..count] {
+        if down {
+            held.push(key);
+        } else {
+            held.retain(|k| *k != key);
+        }
+    }
+    let releases: Vec<_> = held.into_iter().rev().map(|k| (k, false)).collect();
+    let mut pending = &releases[..];
+    while !pending.is_empty() {
+        let released = submit(pending);
+        if released == 0 {
+            return Err(DeskError::platform("远端系统未接受快捷键释放，请检查远端键盘"));
+        }
+        pending = &pending[released..];
+    }
+    Err(DeskError::platform("远端系统未完整接受快捷键"))
 }
 
 fn send_keys(events: &[(VIRTUAL_KEY, bool)]) -> usize {
     let inputs: Vec<_> = events
         .iter()
         .map(|&(k, down)| {
-            let pressed = if k == VK_LWIN { quietdesk_core::keymap::pc::LEFT_WINDOWS } else { PcKey::Virtual(k.0) };
+            let pressed = match k {
+                VK_LWIN => quietdesk_core::keymap::pc::LEFT_WINDOWS,
+                VK_LCONTROL => quietdesk_core::keymap::pc::LEFT_CONTROL,
+                VK_LEFT => PcKey::Scan { code: 0x4B, extended: true },
+                VK_RIGHT => PcKey::Scan { code: 0x4D, extended: true },
+                _ => PcKey::Virtual(k.0),
+            };
             key(pressed, down)
         })
         .collect();
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
+}
+
+fn desktop_shortcut(action: RemoteDesktopAction) -> &'static [(VIRTUAL_KEY, bool)] {
+    match action {
+        RemoteDesktopAction::PreviousSpace => {
+            &[(VK_LWIN, true), (VK_LCONTROL, true), (VK_LEFT, true), (VK_LEFT, false), (VK_LCONTROL, false), (VK_LWIN, false)]
+        }
+        RemoteDesktopAction::NextSpace => &[(VK_LWIN, true), (VK_LCONTROL, true), (VK_RIGHT, true), (VK_RIGHT, false), (VK_LCONTROL, false), (VK_LWIN, false)],
+        RemoteDesktopAction::MissionControl => &[(VK_LWIN, true), (VK_TAB, true), (VK_TAB, false), (VK_LWIN, false)],
+        RemoteDesktopAction::ShowDesktop => &[(VK_LWIN, true), (VK_D, true), (VK_D, false), (VK_LWIN, false)],
+    }
+}
+
+fn modifiers_held() -> bool {
+    [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0)
+}
+
+pub(super) fn desktop_action(action: RemoteDesktopAction) -> Result<()> {
+    if modifiers_held() {
+        return Err(DeskError::platform("远端键盘有修饰键尚未松开"));
+    }
+    send_shortcut(desktop_shortcut(action), send_keys)
+}
+
+fn text_inputs(text: &str, submit_return: bool) -> Vec<INPUT> {
+    let mut inputs = Vec::with_capacity(text.len() * 2 + 2);
+    for unit in text.encode_utf16() {
+        match unit {
+            0x0A => inputs.extend([key(PcKey::Virtual(VK_RETURN.0), true), key(PcKey::Virtual(VK_RETURN.0), false)]),
+            0x09 => inputs.extend([key(PcKey::Virtual(VK_TAB.0), true), key(PcKey::Virtual(VK_TAB.0), false)]),
+            _ => inputs.extend(
+                [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP]
+                    .map(|flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wScan: unit, dwFlags: flags, ..Default::default() } } }),
+            ),
+        }
+    }
+    if submit_return {
+        inputs.extend([key(PcKey::Virtual(VK_RETURN.0), true), key(PcKey::Virtual(VK_RETURN.0), false)]);
+    }
+    inputs
+}
+
+pub(super) fn type_text(text: &str, submit_return: bool) -> Result<usize> {
+    let focus = Focus::current().ok_or_else(|| DeskError::platform("请先在远端选中输入位置"))?;
+    let inputs = text_inputs(text, submit_return);
+    if modifiers_held() || Focus::current() != Some(focus) {
+        return Err(DeskError::platform("远端输入位置已改变或有修饰键尚未松开"));
+    }
+    let accepted = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize;
+    if accepted == inputs.len() {
+        return Ok(text.chars().count());
+    }
+    // All edges are adjacent down/up pairs. Only release the trailing accepted down.
+    if !accepted.is_multiple_of(2) {
+        let _ = unsafe { SendInput(&inputs[accepted..accepted + 1], size_of::<INPUT>() as i32) };
+    }
+    Err(DeskError::platform("远端系统未完整接受文字键入，请检查输入位置"))
 }
 
 fn feedback(message: &str, caps_locked: bool) -> InputFeedback {
@@ -515,6 +581,50 @@ mod tests {
     use super::*;
     use InputAction::{SwitchInputSource, ToggleCapsLock};
     use InputActionOutcome::{Confirmed, Unconfirmed};
+
+    #[test]
+    fn desktop_shortcuts_use_the_windows_shell_controls() {
+        assert_eq!(desktop_shortcut(RemoteDesktopAction::ShowDesktop), &[(VK_LWIN, true), (VK_D, true), (VK_D, false), (VK_LWIN, false)]);
+        assert_eq!(desktop_shortcut(RemoteDesktopAction::MissionControl), &[(VK_LWIN, true), (VK_TAB, true), (VK_TAB, false), (VK_LWIN, false)]);
+        for (action, arrow) in [(RemoteDesktopAction::PreviousSpace, VK_LEFT), (RemoteDesktopAction::NextSpace, VK_RIGHT)] {
+            assert_eq!(
+                desktop_shortcut(action),
+                &[(VK_LWIN, true), (VK_LCONTROL, true), (arrow, true), (arrow, false), (VK_LCONTROL, false), (VK_LWIN, false)]
+            );
+        }
+    }
+
+    #[test]
+    fn text_injection_builds_balanced_unicode_and_control_key_pairs() {
+        let inputs = text_inputs("你😀\t\n", true);
+        let pairs: Vec<_> = inputs
+            .iter()
+            .map(|input| {
+                assert_eq!(input.r#type, INPUT_KEYBOARD);
+                let keyboard = unsafe { input.Anonymous.ki };
+                (keyboard.wVk, keyboard.wScan, keyboard.dwFlags)
+            })
+            .collect();
+        let unicode = KEYEVENTF_UNICODE;
+        let up = KEYEVENTF_KEYUP;
+        assert_eq!(
+            pairs,
+            [
+                (VIRTUAL_KEY(0), 0x4F60, unicode),
+                (VIRTUAL_KEY(0), 0x4F60, unicode | up),
+                (VIRTUAL_KEY(0), 0xD83D, unicode),
+                (VIRTUAL_KEY(0), 0xD83D, unicode | up),
+                (VIRTUAL_KEY(0), 0xDE00, unicode),
+                (VIRTUAL_KEY(0), 0xDE00, unicode | up),
+                (VK_TAB, 0, KEYBD_EVENT_FLAGS(0)),
+                (VK_TAB, 0, up),
+                (VK_RETURN, 0, KEYBD_EVENT_FLAGS(0)),
+                (VK_RETURN, 0, up),
+                (VK_RETURN, 0, KEYBD_EVENT_FLAGS(0)),
+                (VK_RETURN, 0, up),
+            ]
+        );
+    }
 
     #[test]
     fn relative_mouse_keeps_full_native_delta_inside_an_existing_clip() {

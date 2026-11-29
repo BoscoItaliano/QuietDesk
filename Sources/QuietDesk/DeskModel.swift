@@ -345,6 +345,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
     @Published private(set) var supportsDesktopActions = false
+    private var supportsShowDesktop = false
     @Published private(set) var desktopActionWorking = false
     @Published private(set) var desktopActionStatus = ""
     /// Briefly shown over the picture when the window toolbar's action is refused or unconfirmed.
@@ -2263,7 +2264,8 @@ final class DeskModel: ObservableObject, Identifiable {
                             hostUpdateRestartV1: true,
                             relayNodeDigests: self.relayEnabled ? Array(self.relayNodes
                                 .compactMap { try? RelayEndpoint(address: $0) }
-                                .prefix(RelayNodeNaming.maximumNodeDigests).map(RelayNodeNaming.endpointDigest)) : nil)))
+                                .prefix(RelayNodeNaming.maximumNodeDigests).map(RelayNodeNaming.endpointDigest)) : nil,
+                            showDesktopV1: true, hostPlatform: "macos")))
                         host.connectionID = UUID()
                         self.objectWillChange.send()
                         candidate.setVideoPacing(VideoSendPacing(megabits: settings.megabits))
@@ -4785,6 +4787,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 && activeRouteBenchmarkOverride == nil
             supportsSessionUnlock = hello.sessionUnlockV1 == true
             supportsDesktopActions = hello.desktopActionsV1 == true
+            supportsShowDesktop = supportsDesktopActions && hello.showDesktopV1 == true
             supportsRemoteTextTyping = hello.typeTextV1 == true
             supportsDisplaySwitching = hello.displaySwitchingV1 == true
             if supportsDisplaySwitching {
@@ -5471,7 +5474,8 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func sendDesktopAction(_ action: RemoteDesktopAction) {
-        guard mode == .viewer, desktopActionUnavailableReason == nil, let peer else { return }
+        guard mode == .viewer, desktopActionUnavailableReason == nil, let peer,
+              action != .showDesktop || supportsShowDesktop else { return }
         canvas.releaseControl()
         let viewer = viewerSession
         let request = DesktopActionRequest(action: action)
@@ -7105,6 +7109,7 @@ final class DeskModel: ObservableObject, Identifiable {
         oldViewer.audioTimeout?.cancel()
         oldViewer.audioPlayer?.stop()
         supportsDesktopActions = false
+        supportsShowDesktop = false
         desktopActionWorking = false
         desktopActionStatus = ""
         desktopActionNoticeTask?.cancel()

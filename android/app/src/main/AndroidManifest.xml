@@ -47,7 +47,8 @@
             android:name="local.quietdesk.mobile.session.SessionActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
             android:exported="false"
-            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:windowSoftInputMode="adjustResize" />
 
         <activity
             android:name="local.quietdesk.mobile.host.HostSharingActivity"

@@ -81,7 +81,13 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var isPaused: Bool = false
 
     // M-WP3 interactive input, cursor & peripheral state
-    @Published public var touchMode: MobileTouchMode = .trackpad
+    @Published public var touchMode: MobileTouchMode = .trackpad {
+        didSet {
+            if touchMode != oldValue, let button = isDraggingButton {
+                setMouseDown(false, button: button)
+            }
+        }
+    }
     @Published public var viewOnly: Bool = false {
         didSet {
             if viewOnly {
@@ -121,6 +127,8 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var remoteScreenLocked: Bool = false
     @Published public private(set) var lastUnlockResult: SessionUnlockResult?
     @Published public private(set) var supportsDesktopActions: Bool = false
+    @Published public private(set) var supportsShowDesktop: Bool = false
+    @Published public private(set) var hostPlatform: String?
     @Published public private(set) var supportsClipboardSync: Bool = false
     @Published public private(set) var remoteClipboardManifest: ClipboardManifest?
     @Published public private(set) var lastReceivedClipboardText: String?
@@ -196,8 +204,10 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public var effectiveCanControl: Bool {
-        phase == .connected && canControl && !viewOnly && !isPaused
+        phase == .connected && canControl && !viewOnly && !isPaused && !isBackgrounded
     }
+
+    var usesWindowsKeyboard: Bool { hostPlatform == "windows" }
 
     public func start(_ target: Target) {
         stopInternal(reason: nil, resetTarget: true)
@@ -356,12 +366,7 @@ public final class MobileViewerSession: ObservableObject {
             } else {
                 physicalModifierFlags &= ~modBits
             }
-            var input = RemoteInput(kind: .flags)
-            input.keyCode = keyCode
-            input.flags = activeModifierFlags() | extraFlags
-            if let msg = try? Wire.json(.input, input) {
-                peer.send(msg)
-            }
+            sendModifierFlags(keyCode: keyCode, flags: activeModifierFlags() | extraFlags, peer: peer)
             return
         }
         var input = RemoteInput(kind: down ? .keyDown : .keyUp)
@@ -377,8 +382,45 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func tapQuickKey(_ quickKey: MobileKeyMap.QuickKey) {
-        sendPhysicalKey(keyCode: quickKey.keyCode, down: true, extraFlags: quickKey.extraFlags)
-        sendPhysicalKey(keyCode: quickKey.keyCode, down: false, extraFlags: quickKey.extraFlags)
+        tapKey(quickKey.keyCode, extraFlags: quickKey.extraFlags)
+    }
+
+    func tapKey(_ keyCode: UInt16, extraFlags: UInt64 = 0) {
+        guard effectiveCanControl, let peer = controlPeer else { return }
+        if let flags = MobileKeyMap.modifierBits(for: keyCode) {
+            guard physicalModifierFlags & flags != flags else { return }
+            sendModifierFlags(keyCode: keyCode, flags: physicalModifierFlags | flags, peer: peer)
+            sendModifierFlags(keyCode: keyCode, flags: physicalModifierFlags, peer: peer)
+            return
+        }
+        var synthetic: [(code: UInt16, flags: UInt64)] = []
+        if usesWindowsKeyboard {
+            let requested = activeModifierFlags() | extraFlags
+            var sentFlags = physicalModifierFlags
+            let modifiers: [(UInt16, UInt64)] = [
+                (59, MobileKeyMap.flagControl), (56, MobileKeyMap.flagShift), (58, MobileKeyMap.flagOption), (54, 0x10)
+            ]
+            for (code, requestedBit) in modifiers {
+                guard let flags = MobileKeyMap.modifierBits(for: code),
+                      requested & requestedBit != 0, sentFlags & flags != flags else { continue }
+                sentFlags |= flags
+                synthetic.append((code, flags))
+                sendModifierFlags(keyCode: code, flags: sentFlags, peer: peer)
+            }
+        }
+        sendPhysicalKey(keyCode: keyCode, down: true, extraFlags: extraFlags)
+        sendPhysicalKey(keyCode: keyCode, down: false, extraFlags: extraFlags)
+        while let modifier = synthetic.popLast() {
+            let flags = synthetic.reduce(physicalModifierFlags) { $0 | $1.flags }
+            sendModifierFlags(keyCode: modifier.code, flags: flags, peer: peer)
+        }
+    }
+
+    private func sendModifierFlags(keyCode: UInt16, flags: UInt64, peer: Peer) {
+        var input = RemoteInput(kind: .flags)
+        input.keyCode = keyCode
+        input.flags = flags
+        if let message = try? Wire.json(.input, input) { peer.send(message) }
     }
 
     public func sendInputAction(_ kind: RemoteInput.Kind) {
@@ -399,11 +441,9 @@ public final class MobileViewerSession: ObservableObject {
         if text.count == 1, let onlyChar = text.first, let (code, needsShift) = MobileKeyMap.asciiKey(for: onlyChar) {
             if stickyModifiers.hasNonShiftActive || !supportsTypeText {
                 let shiftFlag = needsShift ? MobileKeyMap.flagShift : 0
-                sendPhysicalKey(keyCode: code, down: true, extraFlags: shiftFlag)
-                sendPhysicalKey(keyCode: code, down: false, extraFlags: shiftFlag)
+                tapKey(code, extraFlags: shiftFlag)
                 if submitReturn {
-                    sendPhysicalKey(keyCode: 0x24, down: true)
-                    sendPhysicalKey(keyCode: 0x24, down: false)
+                    tapKey(0x24)
                 }
                 return
             }
@@ -420,13 +460,9 @@ public final class MobileViewerSession: ObservableObject {
         for ch in text {
             guard let (code, needsShift) = MobileKeyMap.asciiKey(for: ch) else { continue }
             let shiftFlag = needsShift ? MobileKeyMap.flagShift : 0
-            sendPhysicalKey(keyCode: code, down: true, extraFlags: shiftFlag)
-            sendPhysicalKey(keyCode: code, down: false, extraFlags: shiftFlag)
+            tapKey(code, extraFlags: shiftFlag)
         }
-        if submitReturn {
-            sendPhysicalKey(keyCode: 0x24, down: true)
-            sendPhysicalKey(keyCode: 0x24, down: false)
-        }
+        if submitReturn { tapKey(0x24) }
     }
 
     public func sendSecurePassword(_ password: String, submitReturn: Bool) throws {
@@ -443,13 +479,9 @@ public final class MobileViewerSession: ObservableObject {
                 throw DeskError.invalid("远端旧版本不支持直接键入非 ASCII 字符密码")
             }
             let shiftFlag = needsShift ? MobileKeyMap.flagShift : 0
-            sendPhysicalKey(keyCode: code, down: true, extraFlags: shiftFlag)
-            sendPhysicalKey(keyCode: code, down: false, extraFlags: shiftFlag)
+            tapKey(code, extraFlags: shiftFlag)
         }
-        if submitReturn {
-            sendPhysicalKey(keyCode: 0x24, down: true)
-            sendPhysicalKey(keyCode: 0x24, down: false)
-        }
+        if submitReturn { tapKey(0x24) }
     }
 
     // MARK: - Audio, Displays, Quality, Effects, Unlock & Clipboard (M-WP4)
@@ -530,7 +562,8 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func sendDesktopAction(_ action: RemoteDesktopAction) {
-        guard effectiveCanControl, supportsDesktopActions, let peer = controlPeer else { return }
+        guard effectiveCanControl, let peer = controlPeer,
+              (action == .showDesktop ? supportsShowDesktop : supportsDesktopActions) else { return }
         let req = DesktopActionRequest(action: action)
         if let msg = try? Wire.json(.desktopActionRequest, req) {
             peer.send(msg)
@@ -560,7 +593,12 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func activeModifierFlags() -> UInt64 {
-        physicalModifierFlags | stickyModifiers.macFlags
+        var stickyFlags = stickyModifiers.macFlags
+        if usesWindowsKeyboard && stickyModifiers.command.isActive {
+            // Right Command carries the explicit Windows key regardless of the host's Command-as-Control setting.
+            stickyFlags = (stickyFlags & ~0x08) | 0x10
+        }
+        return physicalModifierFlags | stickyFlags
     }
 
     private func MobileInputMapDelta(dxPoints: Double, dyPoints: Double, dtSeconds: Double) -> (normDX: Double, normDY: Double, pixelDX: Double, pixelDY: Double) {
@@ -869,6 +907,8 @@ public final class MobileViewerSession: ObservableObject {
                 supportsSessionUnlock = hello.sessionUnlockV1 == true
                 remoteScreenLocked = hello.screenLocked == true
                 supportsDesktopActions = hello.desktopActionsV1 == true
+                supportsShowDesktop = supportsDesktopActions && hello.showDesktopV1 == true
+                hostPlatform = hello.hostPlatform
                 supportsClipboardSync = hello.clipboardSync == true
                 phase = .connected
                 portMappingTraffic?.setDesktopActive(true)

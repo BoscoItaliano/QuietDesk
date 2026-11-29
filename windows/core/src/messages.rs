@@ -155,6 +155,10 @@ pub struct Hello {
     pub screen_locked: Option<bool>,
     #[serde(rename = "desktopActionsV1", default, skip_serializing_if = "Option::is_none")]
     pub desktop_actions_v1: Option<bool>,
+    #[serde(rename = "showDesktopV1", default, skip_serializing_if = "Option::is_none")]
+    pub show_desktop_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_platform: Option<String>,
 }
 
 /// A label and identifier supplied by a peer after the pairing handshake.
@@ -750,6 +754,7 @@ pub enum RemoteDesktopAction {
     PreviousSpace,
     NextSpace,
     MissionControl,
+    ShowDesktop,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -851,6 +856,8 @@ mod tests {
             session_unlock_v1: None,
             screen_locked: None,
             desktop_actions_v1: None,
+            show_desktop_v1: None,
+            host_platform: None,
         };
         let json = serde_json::to_string(&hello).unwrap();
         assert_eq!(

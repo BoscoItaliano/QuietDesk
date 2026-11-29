@@ -370,6 +370,12 @@ pub trait HostPlatform {
     fn supports_desktop_actions(&self) -> bool {
         false
     }
+    fn supports_show_desktop(&self) -> bool {
+        false
+    }
+    fn host_platform(&self) -> Option<&'static str> {
+        None
+    }
     fn desktop_action(&mut self, _action: RemoteDesktopAction) -> Result<()> {
         Err(DeskError::platform("当前系统不支持远端桌面动作"))
     }
@@ -727,6 +733,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 session_unlock_v1: None,
                 screen_locked: None,
                 desktop_actions_v1: self.platform.supports_desktop_actions().then_some(true),
+                show_desktop_v1: (self.platform.supports_desktop_actions() && self.platform.supports_show_desktop()).then_some(true),
+                host_platform: self.platform.host_platform().map(str::to_owned),
             },
         )?)?;
         Ok(initial)
@@ -1479,9 +1487,12 @@ impl<P: HostPlatform> HostSession<'_, P> {
             }
             MessageKind::DesktopActionRequest if self.platform.supports_desktop_actions() => {
                 let req: DesktopActionRequest = message.read_json()?;
-                let error = if !self.options.allow_control || self.paused {
+                let error = if !self.options.allow_control || self.paused || self.state.is_none() {
                     Some("当前未允许远端控制".into())
+                } else if req.action == RemoteDesktopAction::ShowDesktop && !self.platform.supports_show_desktop() {
+                    Some("当前系统不支持显示远端桌面".into())
                 } else {
+                    self.release_input();
                     self.platform.desktop_action(req.action).err().map(|e| {
                         let s: String = e.to_string().chars().filter(|c| !c.is_control()).take(240).collect();
                         if s.is_empty() { "无法执行远端动作".into() } else { s }

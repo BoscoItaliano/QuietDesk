@@ -9,6 +9,7 @@ extension RemoteDesktopAction {
         case .previousSpace: return "上一空间"
         case .nextSpace: return "下一空间"
         case .missionControl: return "调度中心，选择桌面…"
+        case .showDesktop: return "显示桌面"
         }
     }
 
@@ -16,6 +17,7 @@ extension RemoteDesktopAction {
         switch self {
         case .previousSpace: return "上一空间"
         case .missionControl: return "调度中心"
+        case .showDesktop: return "显示桌面"
         case .nextSpace: return "下一空间"
         }
     }
@@ -26,6 +28,7 @@ extension RemoteDesktopAction {
         case .previousSpace: return "arrow.left.square"
         case .nextSpace: return "arrow.right.square"
         case .missionControl: return "rectangle.3.group"
+        case .showDesktop: return "macwindow"
         }
     }
 
@@ -34,6 +37,7 @@ extension RemoteDesktopAction {
         case .previousSpace: return "切换到远端上一空间，也会经过全屏应用（远端默认 ⌃←）"
         case .nextSpace: return "切换到远端下一空间，也会经过全屏应用（远端默认 ⌃→）"
         case .missionControl: return "在远端打开调度中心，再点按画面选择桌面（远端默认 ⌃↑）"
+        case .showDesktop: return "移开远端窗口，显示桌面（远端默认 Fn-F11）"
         }
     }
 

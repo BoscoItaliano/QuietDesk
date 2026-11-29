@@ -1396,6 +1396,10 @@ impl HostPlatform for AndroidHostPlatform {
         true
     }
 
+    fn host_platform(&self) -> Option<&'static str> {
+        Some("android")
+    }
+
     fn desktop_action(&mut self, action: RemoteDesktopAction) -> Result<()> {
         let mut guard = self.instance.shared.lock().unwrap();
         if !guard.allow_control || guard.paused {
@@ -1405,6 +1409,9 @@ impl HostPlatform for AndroidHostPlatform {
             RemoteDesktopAction::PreviousSpace => "back",
             RemoteDesktopAction::NextSpace => "home",
             RemoteDesktopAction::MissionControl => "recents",
+            RemoteDesktopAction::ShowDesktop => {
+                return Err(DeskError::platform("当前系统不支持显示远端桌面"));
+            }
         };
         guard.push_event(json!({
             "event": "globalAction",

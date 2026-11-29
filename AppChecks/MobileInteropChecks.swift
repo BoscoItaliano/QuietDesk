@@ -316,7 +316,9 @@ private final class SyntheticMacHost {
                     remoteAudioV1: true,
                     relativeMouseV1: true,
                     trackpadGesturesV1: true,
-                    typeTextV1: true
+                    typeTextV1: true,
+                    showDesktopV1: true,
+                    hostPlatform: "macos"
                 )
                 peer.send(try Wire.json(.hello, hello))
                 DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
@@ -1535,9 +1537,10 @@ private struct MobileInteropChecks {
                 ))
             }
 
-            try waitUntil("iOS viewer connects and receives 2 displays") {
+            try waitUntil("iOS viewer identifies the macOS host, negotiates Show Desktop and receives 2 displays") {
                 MainActor.assumeIsolated {
-                    viewer.phase == .connected && viewer.displays.count == 2 && viewer.decodedFrameCount >= 2
+                    viewer.phase == .connected && viewer.hostPlatform == "macos" && viewer.supportsShowDesktop
+                        && viewer.displays.count == 2 && viewer.decodedFrameCount >= 2
                 }
             }
 
@@ -1564,6 +1567,10 @@ private struct MobileInteropChecks {
                 MainActor.assumeIsolated {
                     viewer.sessionEffects == desiredEffects && !viewer.remoteScreenLocked && viewer.lastUnlockResult?.outcome == .unlocked
                 } && host.state.get().desktopActions.contains(.missionControl)
+            }
+            MainActor.assumeIsolated { viewer.sendDesktopAction(.showDesktop) }
+            try waitUntil("iOS viewer sends the negotiated Show Desktop action") {
+                host.state.get().desktopActions.contains(.showDesktop)
             }
 
             // 4. On-demand clipboard pull from host
@@ -1619,9 +1626,13 @@ private struct MobileInteropChecks {
 
             var sawDisplays = false
             var sawConnected = false
-            try waitUntil("Android JNI connects and receives initial display list") {
+            try waitUntil("Android JNI negotiates the macOS desktop action and receives the initial display list") {
                 for ev in (try? android.pollEvents(handle)) ?? [] {
-                    if ev["event"] as? String == "connected" { sawConnected = true }
+                    if ev["event"] as? String == "connected",
+                       ev["hostPlatform"] as? String == "macos",
+                       ev["showDesktop"] as? Bool == true {
+                        sawConnected = true
+                    }
                     if ev["event"] as? String == "displays",
                        let list = ev["displays"] as? [[String: Any]], list.count == 2 {
                         sawDisplays = true
@@ -1658,6 +1669,7 @@ private struct MobileInteropChecks {
             ]) == 0, "sessionEffects failed")
             try require(try android.sendCommand(handle, ["op": "unlockSession", "password": "AndroidUnlock!"]) == 0, "unlockSession failed")
             try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "nextSpace"]) == 0, "desktopAction failed")
+            try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "showDesktop"]) == 0, "Show Desktop failed")
 
             var displaySwitched = false
             var effectsConfirmed = false
@@ -1678,9 +1690,10 @@ private struct MobileInteropChecks {
                         break
                     }
                 }
+                let desktopActions = host.state.get().desktopActions
                 return displaySwitched && effectsConfirmed && unlockConfirmed
+                    && desktopActions.contains(.nextSpace) && desktopActions.contains(.showDesktop)
             }
-            try require(host.state.get().desktopActions.contains(.nextSpace), "Host did not receive Android nextSpace")
 
             // 3. On-demand clipboard pull
             host.stageClipboardText("Android 拉取剪贴板测试")

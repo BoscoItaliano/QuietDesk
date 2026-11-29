@@ -42,27 +42,36 @@ final class RemoteDesktopActionExecutor {
         guard !Task.isCancelled else { return "桌面操作已取消" }
         if let error = unavailableReason { return error }
         let key: CGKeyCode
+        let usesControl = action != .showDesktop
         switch action {
         case .previousSpace: key = CGKeyCode(kVK_LeftArrow)
         case .nextSpace: key = CGKeyCode(kVK_RightArrow)
         case .missionControl: key = CGKeyCode(kVK_UpArrow)
+        case .showDesktop: key = CGKeyCode(kVK_F11)
         }
         // Prepare releases before sending any press, including allocation failure paths.
-        guard let controlDown = makeKeyEvent(CGKeyCode(kVK_Control), true),
-              let controlUp = makeKeyEvent(CGKeyCode(kVK_Control), false),
-              let keyDown = makeKeyEvent(key, true),
-              let keyUp = makeKeyEvent(key, false) else {
+        guard let keyDown = makeKeyEvent(key, true), let keyUp = makeKeyEvent(key, false) else {
             return "无法建立远端桌面快捷键事件"
         }
         let capsLock = currentFlags().intersection(.maskAlphaShift)
-        controlDown.type = .flagsChanged
-        controlDown.flags = capsLock.union(.maskControl)
-        controlUp.type = .flagsChanged
-        controlUp.flags = capsLock
-        // Hardware arrow keys carry Fn and keypad flags, and macOS registers these shortcuts as ⌃Fn;
-        // an arrow without Fn reaches the front app as ordinary ⌃← instead.
+        let controlEvents: (down: CGEvent, up: CGEvent)?
+        if usesControl {
+            guard let controlDown = makeKeyEvent(CGKeyCode(kVK_Control), true),
+                  let controlUp = makeKeyEvent(CGKeyCode(kVK_Control), false) else {
+                return "无法建立远端桌面快捷键事件"
+            }
+            controlDown.type = .flagsChanged
+            controlDown.flags = capsLock.union(.maskControl)
+            controlUp.type = .flagsChanged
+            controlUp.flags = capsLock
+            controlEvents = (controlDown, controlUp)
+        } else {
+            controlEvents = nil
+        }
+        // The registered defaults are Control-Fn for the arrows and Fn-F11 for Show Desktop.
+        let shortcutFlags: CGEventFlags = usesControl ? [.maskControl, .maskSecondaryFn, .maskNumericPad] : [.maskSecondaryFn]
         for event in [keyDown, keyUp] {
-            event.flags = capsLock.union([.maskControl, .maskSecondaryFn, .maskNumericPad])
+            event.flags = capsLock.union(shortcutFlags)
             event.setIntegerValueField(.keyboardEventAutorepeat, value: 0)
         }
 
@@ -73,8 +82,10 @@ final class RemoteDesktopActionExecutor {
             releaseKeys()
             isExecuting = false
         }
-        pendingReleases.append(controlUp)
-        postEvent(controlDown)
+        if let controlEvents {
+            pendingReleases.append(controlEvents.up)
+            postEvent(controlEvents.down)
+        }
         guard generation == token, !Task.isCancelled else { return "桌面操作已取消" }
         if let error = unavailableReason { return error }
         pendingReleases.insert(keyUp, at: 0)
