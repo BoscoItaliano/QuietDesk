@@ -1,5 +1,18 @@
 # 构建与检查记录
 
+## 移动端双触控模式、即时光标、软键盘 `typeTextV1` 与外接键鼠（2026-11-29，`4b6279e`）
+
+- **做了什么**：
+  - `windows/core/src/{messages.rs,viewer.rs,keymap.rs,host.rs}`、`android/rust-jni/src/lib.rs`：为 Rust 跨平台核心补齐 `typeTextV1`（消息 46/47 `TypeTextRequest` / `TypeTextResult` 换行规范化、512 字符与 2048 字节上限及控制/格式字符拦截）、Android `KeyEvent.KEYCODE_*` 与单字节 ASCII 到 macOS 虚拟键码映射，以及 `CursorShape` PNG 按序号拉取与 `rename_all_fields = "camelCase"` 命令反序列化修复。
+  - `ios/QuietDeskMobile/{MobileInputMapper.swift,MobileInteractiveOverlayView.swift,MobileViewerSession.swift,QuietDeskMobileApp.swift}`：实现虚拟触控板（带速度增益与本地热点对齐 `CursorImage` 即时渲染）与直接触屏双模式切换、1×–5× 双指捏合画布缩放与平移、粘滞修饰键（`⌘`/`⌃`/`⌥`/`⇧` 单次生效与双击锁定）与 `Esc`/`Tab`/方向键/`F1–F12` 快捷栏、输入法 `markedTextRange` 拼音合成保护与多字符 `typeTextV1` 直送、不经剪贴板的安全键入密码面板，以及 iPadOS `GCKeyboard`、`GCMouse` 与 `UIPointerLockState`（`relativeMouseV1`）支持。
+  - `android/app/src/main/java/local/quietdesk/mobile/session/{CursorOverlayView.java,TouchInputController.java,SessionActivity.java}`：实现虚拟触控板与直接触屏双模式、`ScaleGestureDetector` 1×–5× 缩放、`CursorShape` PNG 本地叠加渲染、蓝牙/USB 键鼠（含 `OnCapturedPointerListener` 相对鼠标锁定与滚轮）、IME `getComposingSpanStart` 合成守卫 + `typeTextV1` 路由及底部粘滞修饰键工具栏。
+- **跑了什么与结果**：
+  - `(cd windows && cargo fmt --check)`、macOS 本机、`aarch64-linux-android`、`x86_64-linux-android` 与 `x86_64-pc-windows-gnullvm`（`quietdesk-app` / `quietdesk-probe`）`cargo clippy --locked -- -D warnings` 全部零警告通过。
+  - `./scripts/run-mobile-interop-checks.sh`：**`Mobile interop checks: 7 passed, 0 failed`**（新增 iOS 与 Android 双端 `independentCursorV1` 光标 PNG 接收、触控板与相对鼠标增量、单次粘滞 `⌘C` 自动复位、输入法切换回执及 `typeTextV1` 中文模拟键入全链路检查，并在集成检查中捕获和修复了 `BridgeCommand` 结构体变体字段名未转驼峰的问题）。
+  - `./scripts/build-ios.sh all`：模拟器应用与 `QuietDesk-0.7.3-iOS-unsigned.ipa`（SHA-256 `4b2e47b5...`）零付费受限权限校验通过；`./scripts/build-android.sh all`：`QuietDesk-0.7.3-Android-arm64-v8a.apk`（SHA-256 `08f7f102...`）与 `universal.apk`（SHA-256 `dc95f043...`）签名校验通过。
+- **没验证什么**：
+  - iPad 妙控键盘/蓝牙鼠标指针锁定、`UIPinchGestureRecognizer` / `ScaleGestureDetector` 真机多指手势手感及各手机厂商软键盘候选词上屏细节仍待真机实测确认。
+
 ## 移动端直连远控画布、离线扫码与硬件视频解码（2026-11-29，`50cdb91`）
 
 - **做了什么**：
