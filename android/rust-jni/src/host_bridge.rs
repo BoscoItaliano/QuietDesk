@@ -152,6 +152,45 @@ struct ActiveAudioState {
     was_paused: bool,
 }
 
+// MediaProjection keeps encoding even when the transport window is full. After losing
+// one of those pictures its subsequent inter frames may reference pixels the viewer lacks.
+struct EncoderReferenceChain {
+    waiting_for_idr: bool,
+    last_idr_request: Instant,
+}
+
+impl EncoderReferenceChain {
+    const REQUEST_INTERVAL: Duration = Duration::from_millis(300);
+
+    fn idr_requested(now: Instant) -> Self {
+        Self {
+            waiting_for_idr: true,
+            last_idr_request: now,
+        }
+    }
+
+    fn offer(&mut self, key: bool, submit: impl FnOnce() -> FrameSubmission) -> FrameSubmission {
+        let result = if key || !self.waiting_for_idr {
+            submit()
+        } else {
+            FrameSubmission::Dropped
+        };
+        self.waiting_for_idr = result != FrameSubmission::Queued;
+        result
+    }
+
+    fn request_due(&mut self, now: Instant, has_credit: impl FnOnce() -> bool) -> bool {
+        if self.waiting_for_idr
+            && now.duration_since(self.last_idr_request) >= Self::REQUEST_INTERVAL
+            && has_credit()
+        {
+            self.last_idr_request = now;
+            return true;
+        }
+        false
+    }
+}
+
 struct HostSharedState {
     events: VecDeque<Value>,
     screen_width: u32,
@@ -162,7 +201,7 @@ struct HostSharedState {
     pairing_code: String,
     frame_sink: Option<FrameSink>,
     assembler: H264FrameAssembler,
-    awaiting_keyframe: bool,
+    encoder_reference: EncoderReferenceChain,
     paused: bool,
     audio: Option<ActiveAudioState>,
     clipboard_text: Option<String>,
@@ -372,7 +411,7 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
             pairing_code: pairing_code.clone(),
             frame_sink: None,
             assembler: H264FrameAssembler::default(),
-            awaiting_keyframe: true,
+            encoder_reference: EncoderReferenceChain::idr_requested(Instant::now()),
             paused: false,
             audio: None,
             clipboard_text: None,
@@ -1054,7 +1093,7 @@ impl HostPlatform for AndroidHostPlatform {
             let mut guard = self.instance.shared.lock().unwrap();
             let (w, h) = settings.dimensions(guard.screen_width, guard.screen_height);
             guard.frame_sink = Some(frames);
-            guard.awaiting_keyframe = true;
+            guard.encoder_reference = EncoderReferenceChain::idr_requested(Instant::now());
             guard.push_event(json!({
                 "event": "encoderConfigure",
                 "width": w,
@@ -1085,7 +1124,7 @@ impl HostPlatform for AndroidHostPlatform {
 
     async fn request_key_frame(&mut self) -> Result<()> {
         let mut guard = self.instance.shared.lock().unwrap();
-        guard.awaiting_keyframe = true;
+        guard.encoder_reference = EncoderReferenceChain::idr_requested(Instant::now());
         guard.push_event(json!({
             "event": "requestKeyFrame",
         }));
@@ -1095,6 +1134,9 @@ impl HostPlatform for AndroidHostPlatform {
     async fn set_paused(&mut self, paused: bool) -> Result<()> {
         let mut guard = self.instance.shared.lock().unwrap();
         guard.paused = paused;
+        if paused {
+            guard.encoder_reference.waiting_for_idr = true;
+        }
         guard.push_event(json!({
             "event": "paused",
             "paused": paused,
@@ -1617,7 +1659,10 @@ pub fn host_submit_h264_annex_b(handle: u64, annex_b: &[u8]) -> i32 {
     let frame = match guard.assembler.assemble(annex_b) {
         Ok(Some(f)) => f,
         Ok(None) => return 0,
-        Err(_) => return -2,
+        Err(_) => {
+            guard.encoder_reference.waiting_for_idr = true;
+            return -2;
+        }
     };
     if guard.paused {
         return 2;
@@ -1625,14 +1670,11 @@ pub fn host_submit_h264_annex_b(handle: u64, annex_b: &[u8]) -> i32 {
     let Some(sink) = guard.frame_sink.clone() else {
         return -1;
     };
-    if guard.awaiting_keyframe && !frame.is_key_frame() {
-        return 2;
-    }
-    match sink.try_submit(frame) {
-        FrameSubmission::Queued => {
-            guard.awaiting_keyframe = false;
-            1
-        }
+    match guard
+        .encoder_reference
+        .offer(frame.is_key_frame(), || sink.try_submit(frame))
+    {
+        FrameSubmission::Queued => 1,
         FrameSubmission::Dropped => 2,
         FrameSubmission::Closed => {
             guard.frame_sink = None;
@@ -1699,6 +1741,21 @@ pub fn host_poll_events_json(handle: u64) -> String {
         return "[]".to_string();
     };
     let mut guard = inst.shared.lock().unwrap();
+    // An idle screen may produce no more pictures after the one that was dropped.
+    // Retry from the event poll as soon as the transport can accept an IDR.
+    let HostSharedState {
+        encoder_reference,
+        frame_sink,
+        paused,
+        ..
+    } = &mut *guard;
+    if !*paused
+        && encoder_reference.request_due(Instant::now(), || {
+            frame_sink.as_ref().is_some_and(FrameSink::has_credit)
+        })
+    {
+        guard.push_event(json!({ "event": "requestKeyFrame" }));
+    }
     if guard.events.is_empty() {
         return "[]".to_string();
     }
@@ -1802,5 +1859,47 @@ pub fn stop_host(handle: u64) {
     let mut regs = inst.relays.lock().unwrap();
     for reg in regs.drain(..) {
         reg.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use FrameSubmission::{Dropped, Queued};
+
+    #[test]
+    fn backpressure_resumes_with_an_accepted_idr() {
+        let start = Instant::now();
+        let mut chain = EncoderReferenceChain::idr_requested(start);
+        let must_not_submit = || panic!("a dependent picture reached the sink");
+        assert_eq!(chain.offer(true, || Queued), Queued);
+        assert_eq!(chain.offer(false, || Queued), Queued);
+        assert_eq!(chain.offer(false, || Dropped), Dropped);
+        let later = start + Duration::from_secs(1);
+        assert!(!chain.request_due(later, || false));
+        // The screen is now idle. Credit returning alone must trigger recovery.
+        assert!(chain.request_due(later, || true));
+        for _ in 0..60 {
+            assert_eq!(chain.offer(false, must_not_submit), Dropped);
+            assert!(!chain.request_due(later, || true));
+        }
+        // The window filled between the credit probe and submission of the requested IDR.
+        assert_eq!(chain.offer(true, || Dropped), Dropped);
+        let retry = later + EncoderReferenceChain::REQUEST_INTERVAL;
+        assert!(chain.request_due(retry, || true));
+        assert_eq!(chain.offer(true, || Queued), Queued);
+        assert_eq!(chain.offer(false, || Queued), Queued);
+        assert!(!chain.request_due(retry + Duration::from_secs(3), || true));
+    }
+
+    #[test]
+    fn sink_rejection_invalidates_an_active_chain_even_after_a_positive_credit_probe() {
+        let start = Instant::now();
+        let mut chain = EncoderReferenceChain::idr_requested(start);
+        assert_eq!(chain.offer(true, || Queued), Queued);
+        assert_eq!(chain.offer(false, || Dropped), Dropped);
+        assert_eq!(chain.offer(false, || panic!("missing reference")), Dropped);
+        assert_eq!(chain.offer(true, || Queued), Queued);
+        assert_eq!(chain.offer(false, || Queued), Queued);
     }
 }

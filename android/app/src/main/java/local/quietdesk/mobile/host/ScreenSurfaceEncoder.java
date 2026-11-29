@@ -8,6 +8,7 @@ import android.media.MediaFormat;
 import android.media.projection.MediaProjection;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.Surface;
 import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -17,6 +18,7 @@ import local.quietdesk.mobile.core.NativeBridge;
  * Hardware H.264 surface encoder fed directly by a MediaProjection VirtualDisplay.
  */
 final class ScreenSurfaceEncoder {
+    private static final long CREDIT_GRACE_MS = 50;
     private final MediaProjection projection;
     private final long hostHandle;
     private final int densityDpi;
@@ -28,6 +30,7 @@ final class ScreenSurfaceEncoder {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private int currentWidth = 0;
     private int currentHeight = 0;
+    private int currentFps = 0;
 
     ScreenSurfaceEncoder(MediaProjection projection, long hostHandle, int densityDpi) {
         this.projection = projection;
@@ -41,7 +44,8 @@ final class ScreenSurfaceEncoder {
         int clampedFps = Math.max(15, Math.min(60, fps));
         int bitrateBps = Math.max(500_000, Math.min(25_000_000, megabits * 1_000_000));
 
-        if (running.get() && codec != null && evenW == currentWidth && evenH == currentHeight) {
+        if (running.get() && codec != null && evenW == currentWidth && evenH == currentHeight
+                && clampedFps == currentFps) {
             setBitrate(megabits);
             requestKeyFrame();
             return;
@@ -55,6 +59,10 @@ final class ScreenSurfaceEncoder {
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, clampedFps);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Surface input may arrive at the display's 90/120 Hz refresh rate.
+            format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, clampedFps);
+        }
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 120);
         format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -85,6 +93,7 @@ final class ScreenSurfaceEncoder {
         this.inputSurface = surface;
         this.currentWidth = evenW;
         this.currentHeight = evenH;
+        this.currentFps = clampedFps;
         this.running.set(true);
 
         Thread worker = new Thread(() -> drainLoop(encoder), "qd-host-avc");
@@ -121,6 +130,7 @@ final class ScreenSurfaceEncoder {
 
     private void drainLoop(MediaCodec activeCodec) {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        boolean previousPictureQueued = false;
         while (running.get()) {
             try {
                 int outIndex = activeCodec.dequeueOutputBuffer(info, 20_000L);
@@ -133,14 +143,29 @@ final class ScreenSurfaceEncoder {
                         if (buf != null && info.size > 0) {
                             boolean isConfig =
                                     (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
-                            boolean isKey =
-                                    (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-                            if (isConfig || isKey || NativeBridge.hostHasFrameCredit(hostHandle)) {
-                                byte[] annexB = new byte[info.size];
-                                buf.position(info.offset);
-                                buf.limit(info.offset + info.size);
-                                buf.get(annexB);
-                                NativeBridge.hostSubmitH264AnnexB(hostHandle, annexB);
+                            if (!isConfig && !NativeBridge.hostHasFrameCredit(hostHandle)) {
+                                if (previousPictureQueued) {
+                                    // Give a delayed acknowledgement time to free a slot.
+                                    long deadline = SystemClock.elapsedRealtime() + CREDIT_GRACE_MS;
+                                    while (running.get() && SystemClock.elapsedRealtime() < deadline
+                                            && !NativeBridge.hostHasFrameCredit(hostHandle)) {
+                                        SystemClock.sleep(3);
+                                    }
+                                } else if ((info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) == 0) {
+                                    // Rust already knows the reference chain has stopped.
+                                    continue;
+                                }
+                            }
+                            if (!running.get()) {
+                                return;
+                            }
+                            byte[] annexB = new byte[info.size];
+                            buf.position(info.offset);
+                            buf.limit(info.offset + info.size);
+                            buf.get(annexB);
+                            int result = NativeBridge.hostSubmitH264AnnexB(hostHandle, annexB);
+                            if (result != 0) {
+                                previousPictureQueued = result == 1;
                             }
                         }
                     } finally {
