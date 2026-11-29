@@ -19,6 +19,7 @@ mod viewer_gestures;
 pub use viewer_cursor::read_back_cursor;
 pub mod inject;
 pub mod pipeline;
+mod qr_dialog;
 mod relative_mouse;
 pub mod settings;
 mod tailnet;

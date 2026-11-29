@@ -32,6 +32,7 @@ struct SharingView: View {
     @State private var showRestoreCodeSheet = false
     @State private var previousCode = ""
     @State private var showRelaySettings = false
+    @State private var showQRCodeSheet = false
     @State private var showPermissionTroubleshooting = false
     @State private var showPairingSafety = false
     @State private var showEncodingDetails = false
@@ -97,15 +98,30 @@ struct SharingView: View {
             refreshLocalAddresses()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshLocalAddresses() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            showQRCodeSheet = false
+        }
         .onChange(of: page) { _, newPage in
             if newPage != .sharing {
                 previousCode = ""
                 showCode = false
+                showQRCodeSheet = false
             }
         }
         .onDisappear {
             previousCode = ""
             showCode = false
+            showQRCodeSheet = false
+        }
+        .sheet(isPresented: $showQRCodeSheet) {
+            ConnectionQRCodeSheet(
+                model: model,
+                tailnet: model.services.tailnet,
+                localAddresses: localAddresses,
+                initialAddress: invitationAddress
+            ) {
+                showQRCodeSheet = false
+            }
         }
         .sheet(isPresented: $showRelaySettings) {
             RelaySettingsView(
@@ -128,6 +144,7 @@ struct SharingView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: SystemQuitHandler.dismissSheets)) { _ in
             showRelaySettings = false
+            showQRCodeSheet = false
             showRestoreCodeSheet = false
             confirmingRegeneration = false
         }
@@ -332,6 +349,17 @@ struct SharingView: View {
         (address.contains(":") ? "[\(address)]" : address) + ":" + model.hostPort
     }
 
+    private var hasOnlineTailnetAddress: Bool {
+        let tailnet = model.services.tailnet
+        return (tailnet.official.isRunning && tailnet.official.ip != nil)
+            || (tailnet.custom.isRunning && tailnet.custom.ip != nil)
+    }
+
+    private var canPresentQRCode: Bool {
+        !model.hostCode.isEmpty && UInt16(model.hostPort).map({ $0 > 0 }) == true
+            && (invitationAddress != nil || hasOnlineTailnetAddress)
+    }
+
     @ViewBuilder
     private var localAddressValue: some View {
         if let address = invitationAddress {
@@ -357,7 +385,27 @@ struct SharingView: View {
                 Button("复制连接信息") { invitationStatus = model.copyConnectionInvitation(address: address) }
                     .buttonStyle(DeskButtonStyle(.secondary))
                     .disabled(model.hostCode.isEmpty)
-                    .help("把地址、端口和配对码作为一段文字复制；在另一台 Mac 的“新建连接”里粘贴即可填好")
+                    .help("把地址、端口和配对码作为一段文字复制；在另一台设备的“新建连接”里粘贴即可填好")
+                Button("连接二维码…") {
+                    model.prepareHostCode()
+                    showQRCodeSheet = true
+                }
+                .buttonStyle(DeskButtonStyle(.secondary))
+                .disabled(!canPresentQRCode)
+                .help("在本地离线生成 quietdesk:// 连接二维码，供手机或平板扫码连接")
+            }
+        } else if hasOnlineTailnetAddress {
+            HStack(spacing: 7) {
+                Text("通过 Tailscale 在线")
+                    .font(.system(size: 13))
+                    .foregroundStyle(DeskPalette.secondary)
+                Button("连接二维码…") {
+                    model.prepareHostCode()
+                    showQRCodeSheet = true
+                }
+                .buttonStyle(DeskButtonStyle(.secondary))
+                .disabled(!canPresentQRCode)
+                .help("在本地离线生成 Tailscale 连接二维码，供手机或平板扫码连接")
             }
         } else {
             Text("未连接网络")
@@ -402,7 +450,10 @@ struct SharingView: View {
             .buttonStyle(DeskButtonStyle(.secondary))
             .disabled(listenerSettingsLocked)
             .confirmationDialog("重新生成本机配对码？", isPresented: $confirmingRegeneration, titleVisibility: .visible) {
-                Button("重新生成", role: .destructive) { model.regenerateKey() }
+                Button("重新生成", role: .destructive) {
+                    showQRCodeSheet = false
+                    model.regenerateKey()
+                }
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("旧配对码会立即失效。所有已配对的控制端都需要输入新配对码才能再次连接。")

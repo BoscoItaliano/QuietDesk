@@ -7,12 +7,14 @@ use super::settings::{Connection, QUALITY_LIMITS, Settings, TailnetSource, VIEWE
 use super::tailnet::{Panel as TailnetPanel, ViewerTarget};
 use super::util::{display_label, from_wide, wide};
 use super::workspace::*;
-use super::{device_table, displays};
+use super::{device_table, displays, qr_dialog};
 use quietdesk_core::display::RemoteDisplayInfo;
 use quietdesk_core::host::{HostCommand, HostEvent, HostOptions};
+use quietdesk_core::invitation::ConnectionInvitation;
 use quietdesk_core::keymap::{MacModifierMapping, PcModifierMapping};
 use quietdesk_core::messages::{DeviceIdentity, device_display_name};
 use quietdesk_core::pairing::PairingKey;
+use quietdesk_core::qr::QrMatrix;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -69,6 +71,7 @@ struct Main {
     workspace: Rc<Workspace>,
     settings: Settings,
     selected_record: Cell<Option<usize>>,
+    adopting_invitation: Cell<bool>,
     draft_tailnet: RefCell<Option<TailnetDraft>>,
     table_records: RefCell<Vec<usize>>,
     host_code_visible: bool,
@@ -515,6 +518,68 @@ impl Main {
         self.message(ADDRESS, EM_SETSEL, host.len(), host.len() as isize);
     }
 
+    fn on_connection_field_changed(&self, id: usize) {
+        if self.adopting_invitation.get() {
+            return;
+        }
+        let entered = self.text(id);
+        if let Some(invitation) = ConnectionInvitation::parse(&entered) {
+            self.adopting_invitation.set(true);
+            if let Ok(Some((host, source))) = parse_tailnet_address(&invitation.address) {
+                self.draft_tailnet.replace(source.map(|source| TailnetDraft { host: None, source, control_url: None }));
+                self.workspace.set_tailscale_mode(true);
+                self.set_text(ADDRESS, &host);
+            } else {
+                self.draft_tailnet.replace(None);
+                self.workspace.set_tailscale_mode(false);
+                self.set_text(ADDRESS, &invitation.address);
+            }
+            self.set_text(PORT, &invitation.port.to_string());
+            self.set_text(CODE, &invitation.code);
+            self.adopting_invitation.set(false);
+            return;
+        }
+        if id == ADDRESS {
+            self.adopt_tailnet_address();
+        }
+    }
+
+    fn show_qr_code(&mut self) {
+        let Ok(port) = self.text(HOST_PORT).parse::<u16>().ok().filter(|&p| p > 0).ok_or(()) else {
+            return self.alert("共享监听端口应为 1 到 65535 的整数");
+        };
+        let Some(key) = self.host_key() else { return };
+        let mut options = Vec::new();
+        for addr in ConnectionInvitation::local_addresses(Some(&computer_name())) {
+            if let Ok(invitation) = ConnectionInvitation::new(&addr, port, &key)
+                && let Ok(matrix) = QrMatrix::encode_bytes(invitation.text().as_bytes())
+            {
+                let host_label = if addr.contains(':') { format!("[{addr}]") } else { addr };
+                options.push(qr_dialog::QrEndpointOption { label: format!("局域网 / 直连 · {host_label}:{port}"), invitation, matrix });
+            }
+        }
+        for source in [TailnetSource::Official, TailnetSource::Custom] {
+            let raw = self.tailnet.address(source);
+            let Some((_, ip)) = raw.split_once(':') else { continue };
+            let prefix = match source {
+                TailnetSource::Official => "tailscale:",
+                TailnetSource::Custom => "headscale:",
+            };
+            let address = format!("{prefix}{ip}");
+            if let Ok(invitation) = ConnectionInvitation::new(&address, port, &key)
+                && let Ok(matrix) = QrMatrix::encode_bytes(invitation.text().as_bytes())
+            {
+                options.push(qr_dialog::QrEndpointOption { label: format!("{} · {address}:{port}", source.title()), invitation, matrix });
+            }
+        }
+        if options.is_empty() {
+            return self.alert("当前没有可用的局域网或在线 Tailscale 地址，无法生成连接二维码。");
+        }
+        self.modal_prompt_open.store(true, Ordering::Release);
+        qr_dialog::show_modal(self.window, options);
+        self.modal_prompt_open.store(false, Ordering::Release);
+    }
+
     fn device_readiness(&self) {
         let Some(connection) = self.selected().map(|index| &self.settings.connections[index]) else { return };
         let has_key = unprotect(&connection.code).is_some_and(|code| PairingKey::parse(&code).is_ok());
@@ -777,7 +842,7 @@ impl Main {
                 self.workspace.select(if self.selected().is_some() { Page::Detail } else { Page::Devices });
             }
             (DIRECT_MODE | TAILNET_MODE, BN_CLICKED) => self.select_connection_mode(id == TAILNET_MODE),
-            (ADDRESS, EN_CHANGE) => self.adopt_tailnet_address(),
+            (ADDRESS | PORT | CODE, EN_CHANGE) => self.on_connection_field_changed(id),
             (SEARCH_DEVICES, EN_CHANGE) => self.refresh_device_list(),
             (RECENT_SCOPE | ALL_SCOPE, BN_CLICKED) => {
                 self.workspace.set_all_records(id == ALL_SCOPE);
@@ -947,6 +1012,7 @@ impl Main {
             (HOST_CODE_INFO, BN_CLICKED) => {
                 self.alert("配对码会以当前 Windows 账户的加密保护存储。请只与受信任的设备共享配对码。重新生成后，其他设备需使用新配对码。");
             }
+            (HOST_QR_CODE, BN_CLICKED) => self.show_qr_code(),
             (COPY_CODE, BN_CLICKED) => {
                 if let Some(code) = self.settings.host_code.as_deref().and_then(unprotect)
                     && let Err(error) = clipboard::set_text(&code)
@@ -1356,6 +1422,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             displays: Vec::new(),
             active_display: None,
             selected_record: Cell::new(None),
+            adopting_invitation: Cell::new(false),
             draft_tailnet: RefCell::new(None),
             table_records: RefCell::new(Vec::new()),
             host_code_visible: false,
@@ -1423,8 +1490,8 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | TAILSCALE_COPY | HEADSCALE_SAVE | HEADSCALE_LOGIN | HEADSCALE_DISABLE | HEADSCALE_LOGOUT | HEADSCALE_COPY | CONTINUE_CONNECTION | CONNECT
             | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE | DETAIL_CONNECT | DETAIL_OPTIONS
             | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE | TAILNET_MODE | CANCEL_CONNECTION
-            | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | PRIVACY_SHARING | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING | DRAFT_DISPLAY
-            | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET => {
+            | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING
+            | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             _ => return false,

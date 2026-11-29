@@ -18,11 +18,13 @@ use quietdesk_core::host::{
     self, FrameSink, FrameSubmission, HostCommand, HostConnections, HostCursorSample, HostEvent, HostOptions, HostPlatform, InputActionOutcome,
 };
 use quietdesk_core::input::{CapsLockPress, DoubleClick, InjectOp, PcKeyEvent, ViewerInputTranslator};
+use quietdesk_core::invitation::ConnectionInvitation;
 use quietdesk_core::keymap::{MacModifierMapping, PcModifierMapping};
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId};
 use quietdesk_core::messages::{DeviceIdentity, InputAction, InputFeedback, MomentumPhase, ScrollPhase, StreamSettings, TrackpadGesture, VideoStreamState};
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::peer::{self, PeerConfig};
+use quietdesk_core::qr::QrMatrix;
 use quietdesk_core::reliability::{self, RetryStatus};
 use quietdesk_core::tls;
 use quietdesk_core::video::{EncodedFrame, H264FrameAssembler, VideoPacket};
@@ -857,6 +859,29 @@ async fn run_viewer(arguments: &HashMap<String, String>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_qr_invitation(options: &HashMap<String, String>) -> Result<ExitCode> {
+    let code = options.get("code").ok_or_else(|| DeskError::invalid("缺少 --code"))?;
+    let address = options.get("address").ok_or_else(|| DeskError::invalid("缺少 --address"))?;
+    let port: u16 = options.get("port").ok_or_else(|| DeskError::invalid("缺少 --port"))?.parse().map_err(|_| DeskError::invalid("端口无效"))?;
+    let key = PairingKey::parse(code)?;
+    let invitation = ConnectionInvitation::new(address, port, &key)?;
+    let parsed = options.get("parse").and_then(|raw| ConnectionInvitation::parse(raw));
+    let matrix = QrMatrix::encode_bytes(invitation.text().as_bytes())?;
+    let size = matrix.size();
+    let rows: Vec<String> = (0..size).map(|y| (0..size).map(|x| if matrix.get(x, y) { '1' } else { '0' }).collect()).collect();
+    emit(json!({
+        "event": "qrInvitation",
+        "address": invitation.address,
+        "port": invitation.port,
+        "code": invitation.code,
+        "text": invitation.text(),
+        "parsedText": parsed.map(|item| item.text()),
+        "size": size,
+        "rows": rows,
+    }));
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
     let role = arguments.next().unwrap_or_default();
@@ -884,7 +909,8 @@ fn main() -> ExitCode {
         match role.as_str() {
             "host" => run_host(&options).await.map(|()| ExitCode::SUCCESS),
             "viewer" => run_viewer(&options).await,
-            _ => Err(DeskError::invalid("用法：quietdesk-probe host|viewer --code <配对码> …")),
+            "qr-invitation" => run_qr_invitation(&options),
+            _ => Err(DeskError::invalid("用法：quietdesk-probe host|viewer|qr-invitation --code <配对码> …")),
         }
     });
     match result {

@@ -124,6 +124,7 @@ pub(super) const HEADSCALE_LOGIN: usize = 1363;
 pub(super) const HEADSCALE_DISABLE: usize = 1364;
 pub(super) const HEADSCALE_LOGOUT: usize = 1365;
 pub(super) const SHARING_TAILNET: usize = 1366;
+pub(super) const HOST_QR_CODE: usize = 1367;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DetailOptions {
@@ -510,6 +511,7 @@ impl Workspace {
                 (host_code, HOST_CODE, "", 14, 367, -70, 29),
                 (Button, HOST_SHOW_CODE, "显示", -62, 367, 48, 29),
                 (Button, HOST_CODE_INFO, "安全说明", 14, 408, 72, 29),
+                (Button, HOST_QR_CODE, "连接二维码", 93, 408, 95, 29),
             ],
         )?;
         add(
@@ -1058,8 +1060,8 @@ impl Workspace {
             SHARE => ButtonKind::Primary,
             FORGET => ButtonKind::Danger,
             COPY_CODE | NEW_CODE | UPDATE_NOTES | TAILSCALE_LOGOUT | HEADSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_COPY | TAILSCALE_DISABLE
-            | HEADSCALE_DISABLE | HEADSCALE_SAVE | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | CANCEL_CONNECTION | DETAIL_EDIT | DETAIL_MENU
-            | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | ABOUT | MANAGE_RECORDS => ButtonKind::Secondary,
+            | HEADSCALE_DISABLE | HEADSCALE_SAVE | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | CANCEL_CONNECTION | DETAIL_EDIT
+            | DETAIL_MENU | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | ABOUT | MANAGE_RECORDS => ButtonKind::Secondary,
             _ => return false,
         };
         self.theme.borrow().draw_button(item, button);

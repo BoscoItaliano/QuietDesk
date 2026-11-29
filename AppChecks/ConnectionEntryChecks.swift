@@ -180,6 +180,12 @@ private struct ConnectionEntryChecks {
             draft.strategy = .automatic
             try require(ConnectionEntryPresentation.adopting(invitation.text, into: draft, relayEnabled: true)?.strategy == .automatic,
                         "An automatic draft lost its relay")
+            let tailnetInvite = try ConnectionInvitation(address: "headscale:100.100.3.4", port: 5908, key: key)
+            guard let tailnetFilled = ConnectionEntryPresentation.adopting(tailnetInvite.text, into: draft, relayEnabled: true) else {
+                throw EntryCheckFailure("A pasted Headscale invitation was not recognised")
+            }
+            try require(tailnetFilled.address == "headscale:100.100.3.4" && tailnetFilled.strategy == .direct,
+                        "A Tailnet invitation did not switch strategy to direct")
             for text in ["192.168.1.10", key.code, "quietdesk://192.168.1.10:6001", "studio.local", ""] {
                 try require(ConnectionEntryPresentation.adopting(text, into: draft, relayEnabled: false) == nil,
                             "Ordinary input was replaced: \(text.prefix(24))")

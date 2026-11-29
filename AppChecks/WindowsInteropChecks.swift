@@ -1,6 +1,7 @@
 import AppKit
 import Network
 import VideoToolbox
+import Vision
 import QuietDeskCore
 
 // The Windows client is built from windows/core. These checks run that code, through the headless
@@ -1902,6 +1903,43 @@ private struct WindowsInteropChecks {
                 failed += 1
                 print("FAIL \(name): \(error)")
             }
+        }
+
+        do {
+            let name = "Mac and Windows generate identical connection invitations and scannable offline QR codes"
+            for (rawAddress, port) in [("192.168.1.10", UInt16(5908)), ("2001:DB8::5", UInt16(5908)),
+                                       ("Studio.local", UInt16(6000)), ("TAILSCALE:100.64.1.20", UInt16(5908)),
+                                       ("Headscale:100.100.2.9", UInt16(6012))] {
+                let macInvitation = try ConnectionInvitation(address: rawAddress, port: port, key: key)
+                let probe = try Probe(probePath, ["qr-invitation", "--address", rawAddress, "--port", "\(port)",
+                                                  "--code", key.code, "--parse", "  " + macInvitation.text + "\n"])
+                defer { probe.stop() }
+                let event = try probe.next("qrInvitation")
+                try require(event["text"] as? String == macInvitation.text, "Windows invitation text differed for \(rawAddress)")
+                try require(event["parsedText"] as? String == macInvitation.text, "Windows failed to parse Mac invitation for \(rawAddress)")
+                guard let qrSize = event["size"] as? Int, let rows = event["rows"] as? [String], rows.count == qrSize else {
+                    throw Failure("Missing QR matrix from probe for \(rawAddress)")
+                }
+                let rustModules = rows.flatMap { $0.map { $0 == "1" } }
+                guard let swiftMatrix = ConnectionQRCode.encodeMatrix(Data(macInvitation.text.utf8)) else {
+                    throw Failure("Swift QR matrix encoding failed for \(rawAddress)")
+                }
+                try require(swiftMatrix.size == qrSize && swiftMatrix.modules == rustModules,
+                            "Swift and Rust QR matrices differed for \(rawAddress)")
+                guard let cgImage = ConnectionQRCode.renderCGImage(size: qrSize, modules: rustModules, moduleScale: 8, quietZoneModules: 4) else {
+                    throw Failure("Failed to render Rust QR matrix to CGImage")
+                }
+                let request = VNDetectBarcodesRequest()
+                request.symbologies = [.qr]
+                try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
+                try require(request.results?.first?.payloadStringValue == macInvitation.text,
+                            "Vision QR scanner decoded unexpected payload for \(rawAddress)")
+            }
+            passed += 1
+            print("PASS \(name)")
+        } catch {
+            failed += 1
+            print("FAIL Mac and Windows generate identical connection invitations and scannable offline QR codes: \(error)")
         }
 
         func withWindowsHost(_ extra: [String] = [], useMedia: Bool = true, udp: Bool = false, viewerKey: PairingKey? = nil, identity: DeviceIdentity? = nil, clipboard: InteropClipboard? = nil,
