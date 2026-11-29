@@ -89,8 +89,42 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var lastInputFeedback: String?
     @Published public private(set) var lastTypeTextResult: TypeTextResult?
 
+    // M-WP4 audio, displays, quality, effects, unlock, desktop actions & on-demand clipboard/files
+    @Published public private(set) var supportsRemoteAudio: Bool = false
+    @Published public private(set) var remoteAudioEnabled: Bool = false
+    @Published public private(set) var remoteAudioPending: Bool = false
+    @Published public private(set) var remoteAudioError: String?
+    @Published public private(set) var supportsDisplaySwitching: Bool = false
+    @Published public private(set) var displays: [RemoteDisplayInfo] = []
+    @Published public private(set) var selectedDisplayID: UInt32?
+    @Published public private(set) var supportsHEVC: Bool = false
+    @Published public private(set) var supportsHEVC444: Bool = false
+    @Published public private(set) var appliedChroma: VideoChromaSubsampling = .yuv420
+    @Published public private(set) var supportsSessionEffects: Bool = false
+    @Published public private(set) var supportsSessionLock: Bool = false
+    @Published public private(set) var supportsDisplayDimming: Bool = false
+    @Published public private(set) var builtInDisplayDimmable: Bool = false
+    @Published public private(set) var sessionEffects = SessionEffectsState()
+    @Published public private(set) var supportsSessionUnlock: Bool = false
+    @Published public private(set) var remoteScreenLocked: Bool = false
+    @Published public private(set) var lastUnlockResult: SessionUnlockResult?
+    @Published public private(set) var supportsDesktopActions: Bool = false
+    @Published public private(set) var supportsClipboardSync: Bool = false
+    @Published public private(set) var remoteClipboardManifest: ClipboardManifest?
+    @Published public private(set) var lastReceivedClipboardText: String?
+    @Published public private(set) var lastReceivedClipboardPNG: Data?
+    @Published public private(set) var pendingFileOffer: ClipboardFileOffer?
+    @Published public private(set) var savedFileURLs: [URL] = []
+    @Published public private(set) var clipboardStatusMessage: String?
+
     public let mailbox = LatestMobileFrameMailbox()
     private let store: MobileDeviceStore?
+    private let audioPlayer: MobileAudioPlayer
+    private let clipboardBaseDirectory: URL?
+    private var clipboardCoordinator: MobileClipboardCoordinator?
+    private var effectsMemory = SessionEffectsMemory()
+    private var pendingAudioRequestID: UUID?
+    private var pendingDisplayRequestID: UUID?
 
     private var target: Target?
     private var attemptGeneration: UInt64 = 0
@@ -116,8 +150,18 @@ public final class MobileViewerSession: ObservableObject {
     private var isBackgrounded = false
     private var deferredReconnectReason: String?
 
-    public init(store: MobileDeviceStore? = nil) {
+    public init(
+        store: MobileDeviceStore? = nil,
+        enableHardwareAudioOutput: Bool = true,
+        clipboardBaseDirectory: URL? = nil
+    ) {
         self.store = store
+        self.audioPlayer = MobileAudioPlayer(enableHardwareOutput: enableHardwareAudioOutput)
+        self.clipboardBaseDirectory = clipboardBaseDirectory
+    }
+
+    public var decodedAudioChunks: Int {
+        audioPlayer.decodedChunks
     }
 
     public var effectiveCanControl: Bool {
@@ -375,6 +419,113 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
+    // MARK: - Audio, Displays, Quality, Effects, Unlock & Clipboard (M-WP4)
+
+    public func setRemoteAudioEnabled(_ enabled: Bool) {
+        guard phase == .connected, supportsRemoteAudio, let peer = controlPeer else { return }
+        let reqID = UUID()
+        pendingAudioRequestID = reqID
+        remoteAudioPending = true
+        remoteAudioError = nil
+        if !enabled {
+            audioPlayer.stop()
+            remoteAudioEnabled = false
+        }
+        if let msg = try? RemoteAudioControl.request(id: reqID, enabled: enabled, redundantOpus: enabled ? true : nil).message() {
+            peer.send(msg)
+        }
+    }
+
+    public func selectDisplay(_ displayID: UInt32) {
+        guard phase == .connected, supportsDisplaySwitching, selectedDisplayID != displayID, let peer = controlPeer else { return }
+        releaseAllInputs()
+        let reqID = UUID()
+        pendingDisplayRequestID = reqID
+        if let msg = try? DisplayControl.select(id: reqID, displayID: displayID).message() {
+            peer.send(msg)
+        }
+    }
+
+    public func chooseQuality(
+        settings: StreamSettings,
+        codec: VideoCodec? = nil,
+        chroma: VideoChromaSubsampling? = nil
+    ) throws {
+        guard hostSupportsLiveSettings, let peer = controlPeer, var videoTuning = tuning else { return }
+        try videoTuning.choose(settings)
+        if let codec {
+            if codec == .hevc && supportsHEVC && VideoDecoder.hardwareHEVCAvailable {
+                videoTuning.chooseCodec(.hevc)
+            } else {
+                videoTuning.chooseCodec(.h264)
+            }
+        }
+        if let chroma {
+            if chroma == .yuv444 && supportsHEVC444 && VideoDecoder.hardwareHEVC444Available {
+                videoTuning.chooseChromaSubsampling(.yuv444)
+            } else {
+                videoTuning.chooseChromaSubsampling(.yuv420)
+            }
+        }
+        if let req = videoTuning.nextRequest() {
+            peer.send(try Wire.json(.streamSettingsRequest, req))
+        }
+        tuning = videoTuning
+    }
+
+    public func setSessionEffects(_ next: SessionEffectsState) {
+        guard phase == .connected, supportsSessionEffects, let peer = controlPeer else { return }
+        let sanitized = SessionEffectsState(
+            muted: next.muted,
+            privacy: next.privacy,
+            lockOnDisconnect: supportsSessionLock ? next.lockOnDisconnect : false,
+            dimBuiltInDisplay: (supportsDisplayDimming && builtInDisplayDimmable) ? next.dimBuiltInDisplay : false
+        )
+        let req = SessionEffectsRequest(state: sanitized)
+        effectsMemory.requested(req, from: sessionEffects)
+        if let msg = try? Wire.json(.sessionEffectsRequest, req) {
+            peer.send(msg)
+        }
+    }
+
+    public func unlockRemoteScreen(password: String) throws {
+        guard phase == .connected, supportsSessionUnlock, canControl, let peer = controlPeer else {
+            throw DeskError.invalid("当前连接不支持远端锁屏解锁或尚未开放控制权限")
+        }
+        let req = try SessionUnlockRequest(password: password)
+        peer.send(try Wire.json(.sessionUnlockRequest, req))
+    }
+
+    public func sendDesktopAction(_ action: RemoteDesktopAction) {
+        guard effectiveCanControl, supportsDesktopActions, let peer = controlPeer else { return }
+        let req = DesktopActionRequest(action: action)
+        if let msg = try? Wire.json(.desktopActionRequest, req) {
+            peer.send(msg)
+        }
+    }
+
+    public func pushClipboardText(_ text: String) {
+        clipboardCoordinator?.pushText(text)
+    }
+
+    public func pushClipboardPNG(_ pngData: Data) {
+        clipboardCoordinator?.pushPNG(pngData)
+    }
+
+    public func pullRemoteClipboard() {
+        clipboardCoordinator?.pullRemoteClipboard()
+    }
+
+    public func sendFiles(_ urls: [URL]) {
+        clipboardCoordinator?.sendFiles(urls)
+    }
+
+    public func respondToFileOffer(accept: Bool) {
+        guard let offer = pendingFileOffer else { return }
+        pendingFileOffer = nil
+        clipboardCoordinator?.respondToFileOffer(id: offer.id, accept: accept)
+    }
+
     private func activeModifierFlags() -> UInt64 {
         physicalModifierFlags | stickyModifiers.macFlags
     }
@@ -505,6 +656,7 @@ public final class MobileViewerSession: ObservableObject {
 
     private func handleControlMessage(_ message: Message, peer: Peer, target: Target, generation: UInt64) {
         if mediaSession?.receive(message) == true { return }
+        if clipboardCoordinator?.receive(message) == true { return }
         do {
             switch message.kind {
             case .hello:
@@ -524,6 +676,20 @@ public final class MobileViewerSession: ObservableObject {
                 supportsRelativeMouse = hello.relativeMouseV1 == true
                 supportsTrackpadGestures = hello.trackpadGesturesV1 == true
                 supportsInputActions = hello.inputActions == true
+                supportsRemoteAudio = hello.remoteAudioV1 == true
+                supportsDisplaySwitching = hello.displaySwitchingV1 == true
+                displays = hello.displays ?? []
+                selectedDisplayID = hello.selectedDisplayID ?? hello.displays?.first?.id
+                supportsHEVC = hello.hevcVideoV1 == true
+                supportsHEVC444 = hello.hevc444VideoV1 == true
+                supportsSessionEffects = hello.sessionEffects == true
+                supportsSessionLock = hello.sessionLockV1 == true
+                supportsDisplayDimming = hello.displayDimmingV1 == true
+                builtInDisplayDimmable = hello.builtInDisplayDimmable == true
+                supportsSessionUnlock = hello.sessionUnlockV1 == true
+                remoteScreenLocked = hello.screenLocked == true
+                supportsDesktopActions = hello.desktopActionsV1 == true
+                supportsClipboardSync = hello.clipboardSync == true
                 phase = .connected
                 updateIdleTimer()
 
@@ -542,6 +708,56 @@ public final class MobileViewerSession: ObservableObject {
                 }
                 if hello.controlStatusUpdates == true {
                     peer.send(Message(.controlStatus))
+                }
+                if hello.displaySwitchingV1 == true {
+                    peer.send(try DisplayControl.subscribe().message())
+                }
+                if hello.sessionEffects == true, let remembered = effectsMemory.connectionState {
+                    peer.send(try Wire.json(.sessionEffectsRequest, SessionEffectsRequest(state: remembered)))
+                }
+
+                if hello.clipboardSync == true {
+                    let clip = MobileClipboardCoordinator(baseDirectory: clipboardBaseDirectory) { [weak peer] msg in
+                        peer?.send(msg)
+                    }
+                    clip.onStatus = { [weak self] status in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.attemptGeneration == generation else { return }
+                            self.clipboardStatusMessage = status
+                        }
+                    }
+                    clip.onRemoteManifest = { [weak self] manifest in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.attemptGeneration == generation else { return }
+                            self.remoteClipboardManifest = manifest
+                        }
+                    }
+                    clip.onReceivedText = { [weak self] text in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.attemptGeneration == generation else { return }
+                            self.lastReceivedClipboardText = text
+                        }
+                    }
+                    clip.onReceivedPNG = { [weak self] png in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.attemptGeneration == generation else { return }
+                            self.lastReceivedClipboardPNG = png
+                        }
+                    }
+                    clip.onFileOffer = { [weak self] offer in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.attemptGeneration == generation else { return }
+                            self.pendingFileOffer = offer
+                        }
+                    }
+                    clip.onFilesSaved = { [weak self] urls in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.attemptGeneration == generation else { return }
+                            self.savedFileURLs.append(contentsOf: urls)
+                        }
+                    }
+                    self.clipboardCoordinator = clip
+                    clip.greetPeer()
                 }
 
                 let initialDesired: StreamSettings = {
@@ -618,6 +834,15 @@ public final class MobileViewerSession: ObservableObject {
                             }
                         }
                     }
+                    media.onReliableData = { [weak self] bulkMsg in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.attemptGeneration == generation else { return }
+                            _ = self.clipboardCoordinator?.receive(bulkMsg)
+                        }
+                    }
+                    media.onAudioPacket = { [audioPlayer = self.audioPlayer] packet in
+                        audioPlayer.push(packet)
+                    }
                     media.onVideo = { [weak self] frame, ack in
                         activeDecoder.decode(frame.packet) { result in
                             switch result {
@@ -638,6 +863,7 @@ public final class MobileViewerSession: ObservableObject {
                         }
                     }
                     self.mediaSession = media
+                    self.clipboardCoordinator?.bindMediaSession(media)
                     media.start()
                 } else {
                     mediaPathLabel = "TLS 控制通道兼容流"
@@ -654,6 +880,7 @@ public final class MobileViewerSession: ObservableObject {
                 if var videoTuning = tuning, try videoTuning.receive(res, maximumFrameRate: maxFPS) {
                     appliedSettings = videoTuning.applied.settings
                     appliedCodec = videoTuning.appliedCodec
+                    appliedChroma = videoTuning.appliedChroma
                     videoWidth = videoTuning.applied.width
                     videoHeight = videoTuning.applied.height
                     if let followUp = videoTuning.nextRequest() {
@@ -662,6 +889,83 @@ public final class MobileViewerSession: ObservableObject {
                     tuning = videoTuning
                     requestIndependentCursorIfNeeded()
                 }
+
+            case .displayControl:
+                guard supportsDisplaySwitching else { return }
+                let ctrl = try DisplayControl.read(message.payload)
+                switch ctrl.operation {
+                case .state:
+                    if let list = ctrl.displays { displays = list }
+                    if let sel = ctrl.selectedDisplayID { selectedDisplayID = sel }
+                    if let vs = ctrl.videoState {
+                        videoWidth = vs.width
+                        videoHeight = vs.height
+                        appliedSettings = vs.settings
+                        var vt = tuning
+                        try? vt?.synchronizeHostState(vs)
+                        tuning = vt
+                    }
+                case .result:
+                    guard ctrl.id == pendingDisplayRequestID else { return }
+                    pendingDisplayRequestID = nil
+                    if let list = ctrl.displays { displays = list }
+                    if let sel = ctrl.selectedDisplayID { selectedDisplayID = sel }
+                    if ctrl.error == nil, let vs = ctrl.videoState {
+                        videoWidth = vs.width
+                        videoHeight = vs.height
+                        appliedSettings = vs.settings
+                        var vt = tuning
+                        try? vt?.synchronizeHostState(vs)
+                        tuning = vt
+                    }
+                default:
+                    break
+                }
+
+            case .audioControl:
+                guard supportsRemoteAudio else { return }
+                let ctrl = try RemoteAudioControl.read(message.payload)
+                guard ctrl.operation == .status else { return }
+                if let reqID = ctrl.requestID, reqID != pendingAudioRequestID { return }
+                pendingAudioRequestID = nil
+                remoteAudioPending = false
+                if ctrl.enabled, let epoch = ctrl.epoch {
+                    do {
+                        try audioPlayer.start(epoch: epoch, magicCookie: ctrl.magicCookie)
+                        remoteAudioEnabled = true
+                        remoteAudioError = nil
+                    } catch {
+                        remoteAudioEnabled = false
+                        remoteAudioError = error.localizedDescription
+                    }
+                } else {
+                    audioPlayer.stop()
+                    remoteAudioEnabled = false
+                    remoteAudioError = ctrl.error
+                }
+
+            case .audioFrame:
+                guard supportsRemoteAudio, remoteAudioEnabled, !isPaused else { return }
+                let pkt = try RemoteAudioPacket.decode(message.payload)
+                audioPlayer.push(pkt)
+
+            case .sessionEffectsResult:
+                guard supportsSessionEffects else { return }
+                let res = try Wire.readJSON(SessionEffectsResult.self, message.payload)
+                effectsMemory.confirmed(res)
+                sessionEffects = res.state
+
+            case .sessionUnlockResult:
+                guard supportsSessionUnlock else { return }
+                let res = try Wire.readJSON(SessionUnlockResult.self, message.payload)
+                lastUnlockResult = res
+                if res.outcome == .unlocked || res.outcome == .notLocked {
+                    remoteScreenLocked = false
+                }
+
+            case .desktopActionResult:
+                guard supportsDesktopActions else { return }
+                _ = try Wire.readJSON(DesktopActionResult.self, message.payload)
 
             case .cursorControl:
                 guard hostSupportsIndependentCursor else { return }
@@ -836,9 +1140,19 @@ public final class MobileViewerSession: ObservableObject {
     private func teardownActiveTransport() {
         let media = mediaSession
         let peer = controlPeer
+        let clip = clipboardCoordinator
         mediaSession = nil
         controlPeer = nil
+        clipboardCoordinator = nil
         tuning = nil
+        pendingAudioRequestID = nil
+        pendingDisplayRequestID = nil
+        effectsMemory.cancel()
+        audioPlayer.stop()
+        remoteAudioEnabled = false
+        remoteAudioPending = false
+        pendingFileOffer = nil
+        clip?.stop()
         media?.stop()
         peer?.close("会话结束")
         decoder.stop()

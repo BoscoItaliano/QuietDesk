@@ -594,6 +594,9 @@ impl ViewerPlatform for ReportingViewer {
             ViewerEvent::ClipboardText(text) => json!({ "event": "clipboardText", "text": text }),
             ViewerEvent::ClipboardStatus(message) => json!({"event":"clipboardStatus","message":message}),
             ViewerEvent::TypeTextResult(res) => json!({"event":"typeTextResult","typedCount":res.typed_count,"cancelled":res.cancelled,"error":res.error}),
+            ViewerEvent::SessionEffects { state, error } => json!({"event":"sessionEffects","state":state,"error":error}),
+            ViewerEvent::SessionUnlock(res) => json!({"event":"sessionUnlock","outcome":res.outcome,"error":res.error}),
+            ViewerEvent::DesktopAction(res) => json!({"event":"desktopAction","error":res.error}),
         });
     }
 }

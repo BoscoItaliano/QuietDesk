@@ -453,6 +453,7 @@ private struct MobileSessionContainerView: View {
     @State private var keyboardPresented = false
     @State private var zoomScale: CGFloat = 1.0
     @State private var showingPasswordSheet = false
+    @State private var showingToolsSheet = false
 
     var body: some View {
         ZStack {
@@ -489,6 +490,28 @@ private struct MobileSessionContainerView: View {
         .statusBarHidden(!hudExpanded)
         .sheet(isPresented: $showingPasswordSheet) {
             MobileSecurePasswordSheet(session: session)
+        }
+        .sheet(isPresented: $showingToolsSheet) {
+            MobileSessionToolsSheet(session: session)
+        }
+        .alert(
+            "接收远端文件请求",
+            isPresented: Binding(
+                get: { session.pendingFileOffer != nil },
+                set: { if !$0 { session.respondToFileOffer(accept: false) } }
+            ),
+            presenting: session.pendingFileOffer
+        ) { _ in
+            Button("接收并保存") {
+                session.respondToFileOffer(accept: true)
+            }
+            Button("拒绝", role: .cancel) {
+                session.respondToFileOffer(accept: false)
+            }
+        } message: { offer in
+            let names = offer.names.prefix(3).joined(separator: "、")
+            let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(offer.bytes), countStyle: .file)
+            Text("远端请求发送 \(offer.count) 项（共 \(sizeStr)）：\(names)")
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
@@ -530,6 +553,24 @@ private struct MobileSessionContainerView: View {
                     .foregroundStyle(.white.opacity(0.78))
                 }
                 Spacer(minLength: 4)
+                if session.phase == .connected {
+                    if session.supportsRemoteAudio {
+                        Button {
+                            session.setRemoteAudioEnabled(!session.remoteAudioEnabled)
+                        } label: {
+                            Image(systemName: session.remoteAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash")
+                                .font(.subheadline)
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    Button {
+                        showingToolsSheet = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.subheadline)
+                            .foregroundStyle(.white)
+                    }
+                }
                 Button("断开", role: .destructive) {
                     onClose()
                 }

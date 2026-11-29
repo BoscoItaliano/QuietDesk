@@ -15,9 +15,10 @@ use crate::media::fragment::{ReceiveEvent, Receiver};
 use crate::media::{DecodeReceipt, MediaControl, MediaStreamId, ViewerMedia, ViewerMediaEvent};
 use crate::media::{FeedbackKind, MediaFeedback, MediaOperation, MediaPath};
 use crate::messages::{
-    ChromaSubsampling, ControlStatus, DeviceIdentity, HOST_ENDED_REASON, Hello, InputFeedback, RemoteInput, SessionPauseRequest, SessionPauseResult,
-    SessionTermination, StreamSettings, StreamSettingsRequest, StreamSettingsResult, TerminationOperation, TypeTextRequest, TypeTextResult, VideoCodec,
-    VideoStreamState, device_display_name,
+    ChromaSubsampling, ControlStatus, DesktopActionRequest, DesktopActionResult, DeviceIdentity, HOST_ENDED_REASON, Hello, InputFeedback, RemoteDesktopAction,
+    RemoteInput, SessionEffectsRequest, SessionEffectsResult, SessionEffectsState, SessionPauseRequest, SessionPauseResult, SessionTermination,
+    SessionUnlockRequest, SessionUnlockResult, StreamSettings, StreamSettingsRequest, StreamSettingsResult, TerminationOperation, TypeTextRequest,
+    TypeTextResult, VideoCodec, VideoStreamState, device_display_name,
 };
 use crate::peer::{PeerEvent, PeerHandle, input_echo};
 use crate::reliability::{Attempt, AttemptProgress};
@@ -96,6 +97,9 @@ pub enum ViewerCommand {
         submit_return: bool,
     },
     CancelTypeText,
+    SessionEffects(SessionEffectsState),
+    UnlockSession(String),
+    DesktopAction(RemoteDesktopAction),
     Disconnect,
 }
 
@@ -114,6 +118,13 @@ pub enum ViewerEvent {
         clipboard_sync: bool,
         remote_audio: bool,
         type_text: bool,
+        session_effects: bool,
+        session_lock: bool,
+        display_dimming: bool,
+        built_in_display_dimmable: bool,
+        session_unlock: bool,
+        screen_locked: bool,
+        desktop_actions: bool,
     },
     /// The stream now has this size and quality; `error` says why a requested change was not applied.
     Stream {
@@ -147,6 +158,12 @@ pub enum ViewerEvent {
         error: Option<String>,
     },
     TypeTextResult(TypeTextResult),
+    SessionEffects {
+        state: SessionEffectsState,
+        error: Option<String>,
+    },
+    SessionUnlock(SessionUnlockResult),
+    DesktopAction(DesktopActionResult),
 }
 
 /// Why a session ended.
@@ -544,6 +561,18 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 }
                 self.platform.event(ViewerEvent::TypeTextResult(res));
             }
+            MessageKind::SessionEffectsResult if hello.session_effects == Some(true) => {
+                let res: SessionEffectsResult = message.read_json()?;
+                self.platform.event(ViewerEvent::SessionEffects { state: res.state, error: res.error });
+            }
+            MessageKind::SessionUnlockResult if hello.session_unlock_v1 == Some(true) => {
+                let res: SessionUnlockResult = message.read_json()?;
+                self.platform.event(ViewerEvent::SessionUnlock(res));
+            }
+            MessageKind::DesktopActionResult if hello.desktop_actions_v1 == Some(true) => {
+                let res: DesktopActionResult = message.read_json()?;
+                self.platform.event(ViewerEvent::DesktopAction(res));
+            }
             _ => return Err(DeskError::invalid("收到当前角色不支持的消息")),
         }
         Ok(())
@@ -571,6 +600,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             relative_mouse: hello.relative_mouse_v1 == Some(true),
             trackpad_gestures: hello.trackpad_gestures_v1 == Some(true),
             type_text: hello.type_text_v1 == Some(true),
+            session_effects: hello.session_effects == Some(true),
+            session_lock: hello.session_lock_v1 == Some(true),
+            display_dimming: hello.display_dimming_v1 == Some(true),
+            built_in_display_dimmable: hello.built_in_display_dimmable == Some(true),
+            session_unlock: hello.session_unlock_v1 == Some(true),
+            screen_locked: hello.screen_locked == Some(true),
+            desktop_actions: hello.desktop_actions_v1 == Some(true),
         });
         if hello.device_identity_exchange == Some(true)
             && let Some(identity) = self.platform.local_identity()
@@ -1007,6 +1043,36 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     self.peer.send(&Message::json(MessageKind::TypeTextRequest, &req)?)?;
                 }
                 Ok(())
+            }
+            ViewerCommand::SessionEffects(mut state) => {
+                let Some(hello) = &self.hello else { return Ok(()) };
+                if hello.session_effects != Some(true) {
+                    return Ok(());
+                }
+                if hello.session_lock_v1 != Some(true) {
+                    state.lock_on_disconnect = false;
+                }
+                if hello.display_dimming_v1 != Some(true) {
+                    state.dim_built_in_display = false;
+                }
+                let req = SessionEffectsRequest { id: Uuid::new_v4(), state };
+                self.peer.send(&Message::json(MessageKind::SessionEffectsRequest, &req)?)
+            }
+            ViewerCommand::UnlockSession(password) => {
+                let Some(hello) = &self.hello else { return Ok(()) };
+                if hello.session_unlock_v1 != Some(true) || !hello.can_control {
+                    return Ok(());
+                }
+                let req = SessionUnlockRequest::new(&password)?;
+                self.peer.send(&Message::json(MessageKind::SessionUnlockRequest, &req)?)
+            }
+            ViewerCommand::DesktopAction(action) => {
+                let Some(hello) = &self.hello else { return Ok(()) };
+                if hello.desktop_actions_v1 != Some(true) || !hello.can_control {
+                    return Ok(());
+                }
+                let req = DesktopActionRequest { id: Uuid::new_v4(), action };
+                self.peer.send(&Message::json(MessageKind::DesktopActionRequest, &req)?)
             }
             ViewerCommand::Disconnect => Ok(()),
         }

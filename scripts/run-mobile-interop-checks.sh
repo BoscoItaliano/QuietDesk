@@ -12,25 +12,36 @@ export SWIFTPM_MODULECACHE_OVERRIDE="$CLANG_MODULE_CACHE_PATH"
 export CARGO_TARGET_DIR="${QUIETDESK_WINDOWS_TARGET_DIR:-$PWD/work/windows-build/target}"
 mkdir -p "$CLANG_MODULE_CACHE_PATH" "$CARGO_TARGET_DIR"
 
-(cd windows && cargo build --locked -p quietdesk-mobile-jni)
 dylib="$CARGO_TARGET_DIR/debug/libquietdesk_mobile_jni.dylib"
+if [[ "${1:-}" != "--run-only" ]]; then
+    (cd windows && cargo build --locked -p quietdesk-mobile-jni)
+fi
 [[ -f "$dylib" ]] || { echo "Missing $dylib" >&2; exit 1; }
 
 swift_build=(swift build --scratch-path "$check_root" --disable-sandbox --cache-path "$check_root/cache" \
     --config-path "$check_root/configuration" --security-path "$check_root/security")
-"${swift_build[@]}" --target QuietDeskCore
+if [[ "${1:-}" != "--run-only" ]]; then
+    "${swift_build[@]}" --target QuietDeskCore
+fi
 build_directory="$("${swift_build[@]}" --show-bin-path)"
 core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
 
-swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
-    -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
-    "${core_objects[@]}" \
-    ios/QuietDeskMobile/MobileCoreSession.swift \
-    ios/QuietDeskMobile/MobileCredentialStore.swift \
-    ios/QuietDeskMobile/MobileInputMapper.swift \
-    ios/QuietDeskMobile/MobileVideoCanvasView.swift \
-    ios/QuietDeskMobile/MobileViewerSession.swift \
-    AppChecks/MobileInteropChecks.swift \
-    -o "$build_directory/MobileInteropChecks"
+if [[ "${1:-}" != "--run-only" ]]; then
+    swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+        -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+        "${core_objects[@]}" \
+        ios/QuietDeskMobile/MobileAudioPlayer.swift \
+        ios/QuietDeskMobile/MobileClipboardCoordinator.swift \
+        ios/QuietDeskMobile/MobileCoreSession.swift \
+        ios/QuietDeskMobile/MobileCredentialStore.swift \
+        ios/QuietDeskMobile/MobileInputMapper.swift \
+        ios/QuietDeskMobile/MobileVideoCanvasView.swift \
+        ios/QuietDeskMobile/MobileViewerSession.swift \
+        AppChecks/MobileInteropChecks.swift \
+        -o "$build_directory/MobileInteropChecks"
+fi
+if [[ "${1:-}" == "--build-only" ]]; then
+    exit 0
+fi
 
 "$build_directory/MobileInteropChecks" "$dylib"

@@ -27,5 +27,11 @@ public final class NativeBridge {
 
     public static native byte[] viewerGetCursorPng(long handle);
 
+    public static native float[] viewerPopAudioPcm(long handle);
+
+    public static native byte[] viewerPopReceivedPng(long handle);
+
+    public static native int viewerStageClipboardPng(long handle, byte[] pngBytes);
+
     public static native void viewerStop(long handle);
 }

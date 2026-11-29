@@ -2,14 +2,20 @@ package local.quietdesk.mobile.session;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -34,6 +40,11 @@ import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.DeviceRecord;
@@ -44,21 +55,40 @@ import org.json.JSONObject;
 /**
  * Fullscreen remote desktop viewer Activity hosting SurfaceView hardware video decoding,
  * dual touch modes (Trackpad + Direct Touch), local instant CursorShape overlay,
- * sticky modifier & special-key bar, IME `typeTextV1` routing, and hardware peripherals.
+ * sticky modifier & special-key bar, IME `typeTextV1` routing, Opus 48 kHz audio playout,
+ * multi-display switching, session effects/unlock, and on-demand clipboard/file transfer.
  */
 public final class SessionActivity extends Activity implements TouchInputController.Callback {
     public static final String EXTRA_RECORD_ID = "record_id";
     private static final String IME_SENTINEL = "\u200B";
+    private static final int REQ_PICK_SEND_FILES = 401;
 
     private static final long FLAG_CONTROL = (1L << 18) | 0x01L;
     private static final long FLAG_SHIFT = (1L << 17) | 0x02L;
     private static final long FLAG_OPTION = (1L << 19) | 0x20L;
     private static final long FLAG_COMMAND = (1L << 20) | 0x08L;
 
+    private static final class DisplayItem {
+        final long id;
+        final String name;
+        final int width;
+        final int height;
+        final boolean isMain;
+
+        DisplayItem(long id, String name, int width, int height, boolean isMain) {
+            this.id = id;
+            this.name = name;
+            this.width = width;
+            this.height = height;
+            this.isMain = isMain;
+        }
+    }
+
     private DeviceRecordStore store;
     private DeviceRecord record;
     private long sessionHandle;
     private VideoSurfaceDecoder decoder;
+    private AudioTrackPlayer audioPlayer;
     private TouchInputController touchController;
 
     private FrameLayout stageLayout;
@@ -70,6 +100,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private LinearLayout topHud;
     private TextView hudTitle;
     private TextView hudMetrics;
+    private Button audioBtn;
+    private Button toolsBtn;
     private LinearLayout bottomToolbar;
     private Button modeBtn;
     private Button zoomResetBtn;
@@ -87,13 +119,34 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private int videoWidth = 1920;
     private int videoHeight = 1080;
+    private long appliedLongestEdge = 1920;
+    private long appliedFps = 60;
+    private long appliedMbps = 12;
     private double latestRttMs = -1;
     private boolean connected;
     private boolean hostCanControl;
     private boolean viewOnly;
+    private boolean supportsLiveSettings;
     private boolean supportsRelativeMouse;
     private boolean supportsTypeText;
     private boolean supportsInputActions;
+    private boolean supportsRemoteAudio;
+    private boolean remoteAudioEnabled;
+    private boolean supportsClipboardSync;
+    private boolean supportsSessionEffects;
+    private boolean supportsSessionLock;
+    private boolean supportsDisplayDimming;
+    private boolean builtInDisplayDimmable;
+    private boolean supportsSessionUnlock;
+    private boolean remoteScreenLocked;
+    private boolean supportsDesktopActions;
+    private boolean effectMuted;
+    private boolean effectPrivacy;
+    private boolean effectLockOnDisconnect;
+    private boolean effectDimBuiltIn;
+    private String remoteClipboardKind = "";
+    private final List<DisplayItem> remoteDisplays = new ArrayList<>();
+    private long selectedDisplayId = -1;
     private boolean mediaCommitted;
     private long lastCursorImageSeq = -1;
     private boolean hudExpanded = true;
@@ -308,10 +361,15 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
         topHud.addView(infoCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        Button disconnectBtn = new Button(this);
-        disconnectBtn.setText("断开");
-        disconnectBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        disconnectBtn.setOnClickListener(v -> finish());
+        audioBtn = smallBarButton("声音", v -> toggleRemoteAudio());
+        audioBtn.setVisibility(View.GONE);
+        topHud.addView(audioBtn);
+
+        toolsBtn = smallBarButton("控制", v -> showSessionToolsDialog());
+        toolsBtn.setVisibility(View.GONE);
+        topHud.addView(toolsBtn);
+
+        Button disconnectBtn = smallBarButton("断开", v -> finish());
         topHud.addView(disconnectBtn);
 
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
@@ -498,6 +556,15 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void startNativeSession(String pairingCode) {
         try {
+            appliedLongestEdge = record.longestEdge;
+            appliedFps = record.framesPerSecond;
+            appliedMbps = record.megabits;
+
+            File clipStorage = new File(getFilesDir(), "session_clipboard");
+            if (!clipStorage.exists()) {
+                clipStorage.mkdirs();
+            }
+
             JSONObject cfg = new JSONObject();
             cfg.put("host", record.address);
             cfg.put("port", record.port);
@@ -509,6 +576,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             cfg.put("allowUdp", !record.tcpOnly);
             cfg.put("deviceId", store.viewerDeviceId());
             cfg.put("deviceName", store.viewerDeviceName());
+            cfg.put("storageDir", clipStorage.getAbsolutePath());
 
             sessionHandle = NativeBridge.viewerStart(cfg.toString());
             if (sessionHandle == 0) {
@@ -748,6 +816,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     protected void onDestroy() {
         polling = false;
         uiHandler.removeCallbacksAndMessages(null);
+        stopAudioPlayer();
         stopDecoder();
         if (sessionHandle != 0) {
             NativeBridge.viewerStop(sessionHandle);
@@ -773,9 +842,22 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     case "connected": {
                         connected = true;
                         hostCanControl = ev.optBoolean("canControl", false);
+                        supportsLiveSettings = ev.optBoolean("liveSettings", false);
                         supportsRelativeMouse = ev.optBoolean("relativeMouse", false);
                         supportsTypeText = ev.optBoolean("typeText", false);
                         supportsInputActions = ev.optBoolean("inputActions", false);
+                        supportsRemoteAudio = ev.optBoolean("remoteAudio", false);
+                        supportsClipboardSync = ev.optBoolean("clipboardSync", false);
+                        supportsSessionEffects = ev.optBoolean("sessionEffects", false);
+                        supportsSessionLock = ev.optBoolean("sessionLock", false);
+                        supportsDisplayDimming = ev.optBoolean("displayDimming", false);
+                        builtInDisplayDimmable = ev.optBoolean("builtInDisplayDimmable", false);
+                        supportsSessionUnlock = ev.optBoolean("sessionUnlock", false);
+                        remoteScreenLocked = ev.optBoolean("screenLocked", false);
+                        supportsDesktopActions = ev.optBoolean("desktopActions", false);
+                        appliedLongestEdge = ev.optLong("longestEdge", appliedLongestEdge);
+                        appliedFps = ev.optLong("framesPerSecond", appliedFps);
+                        appliedMbps = ev.optLong("megabits", appliedMbps);
                         String remoteName = ev.optString("name", "");
                         String remoteId = ev.isNull("deviceId") ? "" : ev.optString("deviceId", "");
                         videoWidth = Math.max(2, ev.optInt("width", videoWidth));
@@ -788,6 +870,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         if (!remoteName.isEmpty()) {
                             hudTitle.setText(remoteName);
                         }
+                        audioBtn.setVisibility(supportsRemoteAudio ? View.VISIBLE : View.GONE);
+                        audioBtn.setText(remoteAudioEnabled ? "音频开" : "声音");
+                        toolsBtn.setVisibility(View.VISIBLE);
                         inputSourceBtn.setVisibility(supportsInputActions ? View.VISIBLE : View.GONE);
                         bottomToolbar.setVisibility(hudExpanded ? View.VISIBLE : View.GONE);
                         store.updateConfirmedHost(record.id, remoteName, remoteId);
@@ -831,12 +916,128 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     case "stream": {
                         videoWidth = Math.max(2, ev.optInt("width", videoWidth));
                         videoHeight = Math.max(2, ev.optInt("height", videoHeight));
+                        appliedLongestEdge = ev.optLong("longestEdge", appliedLongestEdge);
+                        appliedFps = ev.optLong("framesPerSecond", appliedFps);
+                        appliedMbps = ev.optLong("megabits", appliedMbps);
                         cursorView.setRemoteDimensions(videoWidth, videoHeight);
                         if (decoder != null) {
                             decoder.updateDimensions(videoWidth, videoHeight);
                         }
+                        String err = ev.isNull("error") ? null : ev.optString("error", null);
+                        if (err != null && !err.isEmpty()) {
+                            Toast.makeText(this, "画质调整提示：" + err, Toast.LENGTH_SHORT).show();
+                        }
                         applyAspectFitLayout();
                         updateHudMetrics();
+                        break;
+                    }
+                    case "displays": {
+                        remoteDisplays.clear();
+                        JSONArray arr = ev.optJSONArray("displays");
+                        if (arr != null) {
+                            for (int d = 0; d < arr.length(); d++) {
+                                JSONObject obj = arr.optJSONObject(d);
+                                if (obj != null) {
+                                    remoteDisplays.add(new DisplayItem(
+                                            obj.optLong("id", 0L),
+                                            obj.optString("name", "显示器"),
+                                            obj.optInt("width", 0),
+                                            obj.optInt("height", 0),
+                                            obj.optBoolean("isMain", false)));
+                                }
+                            }
+                        }
+                        if (!ev.isNull("selected")) {
+                            selectedDisplayId = ev.optLong("selected", selectedDisplayId);
+                        }
+                        String err = ev.isNull("error") ? null : ev.optString("error", null);
+                        if (err != null && !err.isEmpty()) {
+                            Toast.makeText(this, "显示器切换失败：" + err, Toast.LENGTH_SHORT).show();
+                        }
+                        break;
+                    }
+                    case "audio": {
+                        remoteAudioEnabled = ev.optBoolean("enabled", false);
+                        audioBtn.setText(remoteAudioEnabled ? "音频开" : "声音");
+                        if (remoteAudioEnabled) {
+                            startAudioPlayer();
+                        } else {
+                            stopAudioPlayer();
+                        }
+                        String err = ev.isNull("error") ? null : ev.optString("error", null);
+                        if (err != null && !err.isEmpty()) {
+                            Toast.makeText(this, "音频提示：" + err, Toast.LENGTH_SHORT).show();
+                        }
+                        updateHudMetrics();
+                        break;
+                    }
+                    case "sessionEffects": {
+                        effectMuted = ev.optBoolean("muted", false);
+                        effectPrivacy = ev.optBoolean("privacy", false);
+                        effectLockOnDisconnect = ev.optBoolean("lockOnDisconnect", false);
+                        effectDimBuiltIn = ev.optBoolean("dimBuiltInDisplay", false);
+                        String err = ev.isNull("error") ? null : ev.optString("error", null);
+                        if (err != null && !err.isEmpty()) {
+                            Toast.makeText(this, "主机模式提示：" + err, Toast.LENGTH_SHORT).show();
+                        }
+                        break;
+                    }
+                    case "sessionUnlock": {
+                        String outcome = ev.optString("outcome", "");
+                        String err = ev.isNull("error") ? null : ev.optString("error", null);
+                        if ("unlocked".equals(outcome) || "notLocked".equals(outcome)) {
+                            remoteScreenLocked = false;
+                            Toast.makeText(this, "远端屏幕已解锁", Toast.LENGTH_SHORT).show();
+                        } else if (err != null && !err.isEmpty()) {
+                            Toast.makeText(this, "解锁未完成：" + err, Toast.LENGTH_SHORT).show();
+                        }
+                        break;
+                    }
+                    case "desktopAction": {
+                        String err = ev.isNull("error") ? null : ev.optString("error", null);
+                        if (err != null && !err.isEmpty()) {
+                            Toast.makeText(this, "桌面动作失败：" + err, Toast.LENGTH_SHORT).show();
+                        }
+                        break;
+                    }
+                    case "clipboardManifest": {
+                        remoteClipboardKind = ev.optString("kind", "");
+                        break;
+                    }
+                    case "clipboardText": {
+                        String text = ev.optString("text", "");
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null && !text.isEmpty()) {
+                            cm.setPrimaryClip(ClipData.newPlainText("QuietDesk", text));
+                            Toast.makeText(this, "已拉取远端文本到本机剪贴板（" + text.length() + " 字）", Toast.LENGTH_SHORT).show();
+                        }
+                        break;
+                    }
+                    case "clipboardPng": {
+                        byte[] png = NativeBridge.viewerPopReceivedPng(sessionHandle);
+                        if (png != null && png.length > 0) {
+                            File outDir = receivedDownloadsDir();
+                            File outFile = new File(outDir, "clipboard-" + System.currentTimeMillis() + ".png");
+                            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                                fos.write(png);
+                                Toast.makeText(this, "已接收剪贴板图片：" + outFile.getName(), Toast.LENGTH_SHORT).show();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        break;
+                    }
+                    case "fileOffer": {
+                        showIncomingFileOfferDialog(ev);
+                        break;
+                    }
+                    case "filesReceived": {
+                        boolean ok = ev.optBoolean("success", false);
+                        JSONArray paths = ev.optJSONArray("paths");
+                        int count = paths != null ? paths.length() : 0;
+                        Toast.makeText(
+                                this,
+                                ok ? ("已接收并保存 " + count + " 个文件") : "接收文件保存时部分失败",
+                                Toast.LENGTH_LONG).show();
                         break;
                     }
                     case "mediaCommitted": {
@@ -852,6 +1053,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     case "reconnecting": {
                         connected = false;
                         mediaCommitted = false;
+                        remoteAudioEnabled = false;
+                        stopAudioPlayer();
+                        audioBtn.setVisibility(View.GONE);
+                        toolsBtn.setVisibility(View.GONE);
                         bottomToolbar.setVisibility(View.GONE);
                         int attempt = ev.optInt("attempt", 1);
                         int secs = Math.max(1, (int) Math.ceil(ev.optDouble("delaySeconds", 1.0)));
@@ -866,6 +1071,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     }
                     case "ended": {
                         connected = false;
+                        remoteAudioEnabled = false;
+                        stopAudioPlayer();
+                        audioBtn.setVisibility(View.GONE);
+                        toolsBtn.setVisibility(View.GONE);
                         bottomToolbar.setVisibility(View.GONE);
                         String reason = ev.optString("reason", "会话已结束");
                         showOverlay("连接已结束", reason, false);
@@ -879,11 +1088,465 @@ public final class SessionActivity extends Activity implements TouchInputControl
         }
     }
 
+    // MARK: - M-WP4 Audio, Displays, Quality, Effects, Unlock & Clipboard/Files
+
+    private void toggleRemoteAudio() {
+        if (!supportsRemoteAudio || sessionHandle == 0) {
+            return;
+        }
+        try {
+            JSONObject cmd = new JSONObject();
+            cmd.put("op", "remoteAudio");
+            cmd.put("enabled", !remoteAudioEnabled);
+            NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void startAudioPlayer() {
+        if (audioPlayer == null && sessionHandle != 0) {
+            audioPlayer = new AudioTrackPlayer(this, sessionHandle);
+            audioPlayer.start();
+        }
+    }
+
+    private void stopAudioPlayer() {
+        if (audioPlayer != null) {
+            audioPlayer.stop();
+            audioPlayer = null;
+        }
+    }
+
+    private void showSessionToolsDialog() {
+        final List<String> labels = new ArrayList<>();
+        final List<Runnable> actions = new ArrayList<>();
+
+        if (supportsRemoteAudio) {
+            labels.add("远端音频：" + (remoteAudioEnabled ? "已开启（点击关闭）" : "已关闭（点击开启）"));
+            actions.add(this::toggleRemoteAudio);
+        }
+        if (remoteDisplays.size() > 1) {
+            labels.add("切换远端显示器（共 " + remoteDisplays.size() + " 台）");
+            actions.add(this::showDisplayPickerDialog);
+        }
+        if (supportsLiveSettings) {
+            labels.add("画质与帧率档位（当前 " + appliedLongestEdge + "p · " + appliedFps + "fps · " + appliedMbps + "Mbps）");
+            actions.add(this::showQualityPickerDialog);
+        }
+        if (supportsDesktopActions && canInjectControl()) {
+            labels.add("远端桌面空间切换（左右桌面 / 调度中心）");
+            actions.add(this::showDesktopActionsDialog);
+        }
+        if (supportsSessionEffects) {
+            labels.add("被控端静音 / 隐私黑屏 / 断开锁屏");
+            actions.add(this::showSessionEffectsDialog);
+        }
+        if (supportsSessionUnlock && hostCanControl) {
+            labels.add("远端锁屏密码解锁" + (remoteScreenLocked ? "（当前已锁屏）" : ""));
+            actions.add(this::showRemoteUnlockDialog);
+        }
+        if (supportsClipboardSync) {
+            labels.add("按需剪贴板同步与文件传输");
+            actions.add(this::showClipboardAndFilesDialog);
+        }
+
+        if (labels.isEmpty()) {
+            Toast.makeText(this, "当前会话暂无更多可用扩展项", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        new AlertDialog.Builder(this)
+                .setTitle("会话控制中心")
+                .setItems(labels.toArray(new String[0]), (d, which) -> {
+                    if (which >= 0 && which < actions.size()) {
+                        actions.get(which).run();
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void showDisplayPickerDialog() {
+        if (remoteDisplays.isEmpty()) {
+            return;
+        }
+        String[] items = new String[remoteDisplays.size()];
+        int checked = 0;
+        for (int i = 0; i < remoteDisplays.size(); i++) {
+            DisplayItem item = remoteDisplays.get(i);
+            String mainTag = item.isMain ? " · 主屏" : "";
+            items[i] = item.name + " (" + item.width + "×" + item.height + mainTag + ")";
+            if (item.id == selectedDisplayId) {
+                checked = i;
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择远端显示器")
+                .setSingleChoiceItems(items, checked, (d, which) -> {
+                    DisplayItem chosen = remoteDisplays.get(which);
+                    try {
+                        JSONObject cmd = new JSONObject();
+                        cmd.put("op", "selectDisplay");
+                        cmd.put("displayId", chosen.id);
+                        NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+                    } catch (Exception ignored) {
+                    }
+                    d.dismiss();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showQualityPickerDialog() {
+        final long[][] presets = new long[][] {
+            {1280, 30, 4},
+            {1600, 30, 8},
+            {1920, 60, 12},
+            {2560, 60, 20},
+            {3840, 60, 35}
+        };
+        final String[] names = new String[] {
+            "省流顺畅 · 1280p / 30fps / 4 Mbps",
+            "移动均衡 · 1600p / 30fps / 8 Mbps",
+            "高清高刷 · 1920p / 60fps / 12 Mbps",
+            "2K 桌面 · 2560p / 60fps / 20 Mbps",
+            "4K 原画 · 3840p / 60fps / 35 Mbps"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("选择串流画质档位")
+                .setItems(names, (d, which) -> {
+                    long[] p = presets[which];
+                    try {
+                        JSONObject cmd = new JSONObject();
+                        cmd.put("op", "quality");
+                        cmd.put("longestEdge", p[0]);
+                        cmd.put("framesPerSecond", p[1]);
+                        cmd.put("megabits", p[2]);
+                        NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+                    } catch (Exception ignored) {
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showDesktopActionsDialog() {
+        final String[] labels = new String[] {"切到左一桌面空间", "打开调度中心 (Mission Control)", "切到右一桌面空间"};
+        final String[] ops = new String[] {"previousSpace", "missionControl", "nextSpace"};
+        new AlertDialog.Builder(this)
+                .setTitle("远端桌面空间")
+                .setItems(labels, (d, which) -> {
+                    try {
+                        JSONObject cmd = new JSONObject();
+                        cmd.put("op", "desktopAction");
+                        cmd.put("action", ops[which]);
+                        NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+                    } catch (Exception ignored) {
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showSessionEffectsDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(18);
+        box.setPadding(pad, dp(10), pad, dp(6));
+
+        final CheckBox muteBox = new CheckBox(this);
+        muteBox.setText("被控端扬声器静音");
+        muteBox.setChecked(effectMuted);
+        box.addView(muteBox);
+
+        final CheckBox privacyBox = new CheckBox(this);
+        privacyBox.setText("被控端开启隐私黑屏遮罩");
+        privacyBox.setChecked(effectPrivacy);
+        box.addView(privacyBox);
+
+        final CheckBox lockBox = new CheckBox(this);
+        lockBox.setText("断开连接后自动锁屏");
+        lockBox.setChecked(effectLockOnDisconnect);
+        lockBox.setEnabled(supportsSessionLock);
+        box.addView(lockBox);
+
+        final CheckBox dimBox = new CheckBox(this);
+        dimBox.setText("调暗被控端内建屏幕亮度");
+        dimBox.setChecked(effectDimBuiltIn);
+        dimBox.setEnabled(supportsDisplayDimming && builtInDisplayDimmable);
+        box.addView(dimBox);
+
+        new AlertDialog.Builder(this)
+                .setTitle("被控端静音与隐私选项")
+                .setView(box)
+                .setPositiveButton("应用", (d, w) -> {
+                    try {
+                        JSONObject cmd = new JSONObject();
+                        cmd.put("op", "sessionEffects");
+                        cmd.put("muted", muteBox.isChecked());
+                        cmd.put("privacy", privacyBox.isChecked());
+                        cmd.put("lockOnDisconnect", supportsSessionLock && lockBox.isChecked());
+                        cmd.put("dimBuiltInDisplay", supportsDisplayDimming && builtInDisplayDimmable && dimBox.isChecked());
+                        NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+                    } catch (Exception ignored) {
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showRemoteUnlockDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(18);
+        box.setPadding(pad, dp(12), pad, dp(4));
+
+        final EditText pwdInput = new EditText(this);
+        pwdInput.setHint("输入远端系统登录密码");
+        pwdInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pwdInput.setSingleLine(true);
+        box.addView(pwdInput);
+
+        new AlertDialog.Builder(this)
+                .setTitle("解锁远端锁屏")
+                .setView(box)
+                .setPositiveButton("解锁", (d, w) -> {
+                    String pwd = pwdInput.getText().toString();
+                    pwdInput.setText("");
+                    if (!pwd.isEmpty()) {
+                        try {
+                            JSONObject cmd = new JSONObject();
+                            cmd.put("op", "unlockSession");
+                            cmd.put("password", pwd);
+                            NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+                        } catch (Exception ignored) {
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showClipboardAndFilesDialog() {
+        String remoteHint = remoteClipboardKind.isEmpty() ? "" : ("（远端当前：" + remoteClipboardKind + "）");
+        String[] items = new String[] {
+            "发送本机当前剪贴板文本到远端",
+            "手动输入文本发送到远端剪贴板",
+            "拉取远端剪贴板内容到本机" + remoteHint,
+            "选择本机文件发送到远端…"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("按需剪贴板与文件传输")
+                .setItems(items, (d, which) -> {
+                    switch (which) {
+                        case 0:
+                            pushSystemClipboardToRemote();
+                            break;
+                        case 1:
+                            showManualClipboardTextDialog();
+                            break;
+                        case 2:
+                            sendCommandJson("{\"op\":\"pullRemoteClipboard\"}");
+                            break;
+                        case 3:
+                            launchSendFilesPicker();
+                            break;
+                        default:
+                            break;
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void pushSystemClipboardToRemote() {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm == null || !cm.hasPrimaryClip() || cm.getPrimaryClip() == null
+                || cm.getPrimaryClip().getItemCount() == 0) {
+            Toast.makeText(this, "本机剪贴板当前没有可读文本", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        CharSequence text = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+        if (text == null || text.length() == 0) {
+            Toast.makeText(this, "本机剪贴板文本为空", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            JSONObject cmd = new JSONObject();
+            cmd.put("op", "pushClipboardText");
+            cmd.put("text", text.toString());
+            NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+            Toast.makeText(this, "已发送剪贴板文本到远端", Toast.LENGTH_SHORT).show();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void showManualClipboardTextDialog() {
+        final EditText input = new EditText(this);
+        input.setHint("输入要写入远端剪贴板的文本");
+        new AlertDialog.Builder(this)
+                .setTitle("发送文本到远端剪贴板")
+                .setView(input)
+                .setPositiveButton("发送", (d, w) -> {
+                    String val = input.getText().toString();
+                    if (!val.isEmpty()) {
+                        try {
+                            JSONObject cmd = new JSONObject();
+                            cmd.put("op", "pushClipboardText");
+                            cmd.put("text", val);
+                            NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+                        } catch (Exception ignored) {
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void launchSendFilesPicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(intent, REQ_PICK_SEND_FILES);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_PICK_SEND_FILES || resultCode != Activity.RESULT_OK || data == null || sessionHandle == 0) {
+            return;
+        }
+        final List<Uri> uris = new ArrayList<>();
+        if (data.getClipData() != null) {
+            ClipData clip = data.getClipData();
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (uris.isEmpty()) {
+            return;
+        }
+        new Thread(() -> stageAndSendPickedUris(uris), "quietdesk-file-stage").start();
+    }
+
+    private void stageAndSendPickedUris(List<Uri> uris) {
+        File stageRoot = new File(getCacheDir(), "outgoing_files_" + System.currentTimeMillis());
+        stageRoot.mkdirs();
+        JSONArray paths = new JSONArray();
+        byte[] buf = new byte[64 * 1024];
+
+        for (int i = 0; i < uris.size(); i++) {
+            Uri uri = uris.get(i);
+            String name = queryDisplayName(uri, "file-" + (i + 1));
+            File dst = new File(stageRoot, sanitizeFileName(name));
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 FileOutputStream out = new FileOutputStream(dst)) {
+                if (in == null) continue;
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+                paths.put(dst.getAbsolutePath());
+            } catch (Exception ignored) {
+            }
+        }
+
+        if (paths.length() == 0 || sessionHandle == 0) {
+            return;
+        }
+        try {
+            JSONObject cmd = new JSONObject();
+            cmd.put("op", "sendFiles");
+            cmd.put("paths", paths);
+            NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+            runOnUiThread(() -> Toast.makeText(
+                    this, "正在向远端发送 " + paths.length() + " 个文件…", Toast.LENGTH_SHORT).show());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String queryDisplayName(Uri uri, String fallback) {
+        try (Cursor c = getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String val = c.getString(0);
+                if (val != null && !val.trim().isEmpty()) {
+                    return val.trim();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return fallback;
+    }
+
+    private static String sanitizeFileName(String raw) {
+        String cleaned = raw.replace('/', '_').replace('\\', '_').replace('\0', '_').trim();
+        if (cleaned.isEmpty() || ".".equals(cleaned) || "..".equals(cleaned)) {
+            return "file.bin";
+        }
+        return cleaned;
+    }
+
+    private void showIncomingFileOfferDialog(JSONObject ev) {
+        JSONArray names = ev.optJSONArray("names");
+        long bytes = ev.optLong("bytes", 0L);
+        int entries = ev.optInt("entries", 1);
+        StringBuilder sb = new StringBuilder();
+        sb.append("远端请求发送 ").append(entries).append(" 个项目（共 ")
+                .append(formatBytes(bytes)).append("）：\n\n");
+        if (names != null) {
+            int limit = Math.min(names.length(), 6);
+            for (int i = 0; i < limit; i++) {
+                sb.append("• ").append(names.optString(i, "文件")).append('\n');
+            }
+            if (names.length() > limit) {
+                sb.append("…等 ").append(names.length()).append(" 项\n");
+            }
+        }
+        final boolean[] responded = new boolean[] {false};
+        new AlertDialog.Builder(this)
+                .setTitle("接收远端文件确认")
+                .setMessage(sb.toString().trim())
+                .setPositiveButton("接收保存", (d, w) -> {
+                    responded[0] = true;
+                    sendCommandJson("{\"op\":\"respondFileOffer\",\"accept\":true}");
+                })
+                .setNegativeButton("拒绝", (d, w) -> {
+                    responded[0] = true;
+                    sendCommandJson("{\"op\":\"respondFileOffer\",\"accept\":false}");
+                })
+                .setOnCancelListener(d -> {
+                    if (!responded[0]) {
+                        sendCommandJson("{\"op\":\"respondFileOffer\",\"accept\":false}");
+                    }
+                })
+                .show();
+    }
+
+    private File receivedDownloadsDir() {
+        File ext = getExternalFilesDir(null);
+        File dir = new File(ext != null ? ext : getFilesDir(), "ReceivedFiles");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        return String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0));
+    }
+
     private void updateHudMetrics() {
         String codecLabel = (decoder != null && decoder.currentCodec() == 1) ? "HEVC" : "H.264";
         String transportLabel = record.tcpOnly ? "仅 TCP" : (mediaCommitted ? "媒体流已就绪" : "TLS 控制流");
+        String audioPart = remoteAudioEnabled ? " · 音频" : "";
         String rttPart = latestRttMs >= 0 ? String.format(Locale.US, " · %.0f ms", latestRttMs) : "";
-        hudMetrics.setText(videoWidth + "×" + videoHeight + " · " + codecLabel + " · " + transportLabel + rttPart);
+        hudMetrics.setText(videoWidth + "×" + videoHeight + " · " + codecLabel + " · " + transportLabel + audioPart + rttPart);
     }
 
     private void applyAspectFitLayout() {

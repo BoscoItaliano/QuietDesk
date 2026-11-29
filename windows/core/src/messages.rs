@@ -139,6 +139,20 @@ pub struct Hello {
     pub selected_display_id: Option<u32>,
     #[serde(rename = "typeTextV1", default, skip_serializing_if = "Option::is_none")]
     pub type_text_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_effects: Option<bool>,
+    #[serde(rename = "sessionLockV1", default, skip_serializing_if = "Option::is_none")]
+    pub session_lock_v1: Option<bool>,
+    #[serde(rename = "displayDimmingV1", default, skip_serializing_if = "Option::is_none")]
+    pub display_dimming_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_in_display_dimmable: Option<bool>,
+    #[serde(rename = "sessionUnlockV1", default, skip_serializing_if = "Option::is_none")]
+    pub session_unlock_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_locked: Option<bool>,
+    #[serde(rename = "desktopActionsV1", default, skip_serializing_if = "Option::is_none")]
+    pub desktop_actions_v1: Option<bool>,
 }
 
 /// A label and identifier supplied by a peer after the pairing handshake.
@@ -628,6 +642,119 @@ impl TypeTextResult {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEffectsState {
+    pub muted: bool,
+    pub privacy: bool,
+    #[serde(default)]
+    pub lock_on_disconnect: bool,
+    #[serde(default)]
+    pub dim_built_in_display: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEffectsRequest {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub id: Uuid,
+    pub state: SessionEffectsState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEffectsResult {
+    #[serde(default, with = "uuid::serde::hyphenated::option", skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    pub state: SessionEffectsState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUnlockRequest {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub id: Uuid,
+    pub password: String,
+}
+
+impl SessionUnlockRequest {
+    pub const MAXIMUM_PASSWORD_LENGTH: usize = 128;
+
+    pub fn new(password: &str) -> Result<Self> {
+        Self::validate_password(password)?;
+        Ok(Self { id: Uuid::new_v4(), password: password.to_owned() })
+    }
+
+    pub fn validate_password(password: &str) -> Result<()> {
+        if password.is_empty() || password.chars().count() > Self::MAXIMUM_PASSWORD_LENGTH {
+            return Err(DeskError::invalid("锁屏密码为空或超过 128 个字符"));
+        }
+        let has_control = password.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00AD}'
+                        | '\u{061C}'
+                        | '\u{180E}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202F}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{FEFF}'
+                        | '\u{FFF9}'..='\u{FFFB}'
+                )
+        });
+        if has_control {
+            return Err(DeskError::invalid("锁屏密码含有不允许的控制字符或格式符"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionUnlockOutcome {
+    Unlocked,
+    NotLocked,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUnlockResult {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub id: Uuid,
+    pub outcome: SessionUnlockOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteDesktopAction {
+    PreviousSpace,
+    NextSpace,
+    MissionControl,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopActionRequest {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub id: Uuid,
+    pub action: RemoteDesktopAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopActionResult {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,6 +829,13 @@ mod tests {
             displays: None,
             selected_display_id: None,
             type_text_v1: None,
+            session_effects: None,
+            session_lock_v1: None,
+            display_dimming_v1: None,
+            built_in_display_dimmable: None,
+            session_unlock_v1: None,
+            screen_locked: None,
+            desktop_actions_v1: None,
         };
         let json = serde_json::to_string(&hello).unwrap();
         assert_eq!(

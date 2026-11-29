@@ -70,13 +70,45 @@ private func encodeSyntheticFrames(width: Int = 320, height: Int = 240, count: I
     return out.get()
 }
 
+private func encodeSyntheticOpusPayloads(count: Int = 12) throws -> (magicCookie: Data?, payloads: [Data]) {
+    let encoder = try OpusAudioEncoder()
+    let framesPerChunk = RemoteAudioControl.framesPerPacket
+    var payloads: [Data] = []
+    var frameCursor = 0
+    for _ in 0..<count {
+        var chunk = [Float]()
+        chunk.reserveCapacity(framesPerChunk * 2)
+        for _ in 0..<framesPerChunk {
+            let phase = Float(frameCursor) * 2.0 * .pi * 440.0 / Float(RemoteAudioControl.sampleRate)
+            let s = sin(phase) * 0.35
+            chunk.append(s)
+            chunk.append(-s)
+            frameCursor += 1
+        }
+        payloads.append(contentsOf: try encoder.encode(interleavedStereoSamples: chunk))
+    }
+    try require(payloads.count >= count, "Expected \(count) Opus payloads, got \(payloads.count)")
+    return (encoder.magicCookie, payloads)
+}
+
 /// Real `QuietDeskCore` host listener speaking TLS 1.2 PSK + ALPN + `MediaSession.host` over loopback.
 private final class SyntheticMacHost {
     struct State {
         var accepted: [Peer] = []
         var peer: Peer?
         var media: MediaSession?
+        var clipboard: MobileClipboardCoordinator?
         var applied: VideoStreamState
+        var selectedDisplayID: UInt32 = 1
+        var audioEnabled: Bool = false
+        var audioRedundant: Bool = false
+        var audioTick: UInt64 = 0
+        var audioSeq: UInt64 = 0
+        var audioPayloads: [Data] = []
+        var effects = SessionEffectsState()
+        var unlockPasswords: [String] = []
+        var desktopActions: [RemoteDesktopAction] = []
+        var receivedClipboardTexts: [String] = []
         var streaming = false
         var prepared = false
         var paused = false
@@ -97,14 +129,22 @@ private final class SyntheticMacHost {
     let hostDeviceID: UUID
     let key: PairingKey
     let packets: [VideoPacket]
+    let displays: [RemoteDisplayInfo]
     let state: SharedBox<State>
     private let listener: NWListener
     private var timer: DispatchSourceTimer?
+    private let tempClipboardDir: URL
 
     init(key: PairingKey, packets: [VideoPacket], preferredPort: UInt16? = nil, hostDeviceID: UUID = UUID(), width: Int = 320, height: Int = 240) throws {
         self.key = key
         self.packets = packets
         self.hostDeviceID = hostDeviceID
+        self.displays = [
+            RemoteDisplayInfo(id: 1, name: "内建视网膜显示器", width: width, height: height, isMain: true),
+            RemoteDisplayInfo(id: 2, name: "Studio Display", width: 640, height: 480, isMain: false)
+        ]
+        self.tempClipboardDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("quietdesk-host-clip-\(UUID().uuidString)", isDirectory: true)
         let initialSettings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
         self.state = SharedBox(State(applied: VideoStreamState(settings: initialSettings, width: width, height: height)))
 
@@ -125,18 +165,28 @@ private final class SyntheticMacHost {
         handler = { [weak self] conn in self?.accept(conn) }
     }
 
+    func stageClipboardText(_ text: String) {
+        state.get().clipboard?.pushText(text)
+    }
+
+    func sendFiles(_ urls: [URL]) {
+        state.get().clipboard?.sendFiles(urls)
+    }
+
     func stop() {
         timer?.cancel()
         timer = nil
         listener.cancel()
-        let (accepted, peer, media) = state.update { s -> ([Peer], Peer?, MediaSession?) in
-            let all = s.accepted; let p = s.peer; let m = s.media
-            s.accepted.removeAll(); s.peer = nil; s.media = nil
-            return (all, p, m)
+        let (accepted, peer, media, clip) = state.update { s -> ([Peer], Peer?, MediaSession?, MobileClipboardCoordinator?) in
+            let all = s.accepted; let p = s.peer; let m = s.media; let c = s.clipboard
+            s.accepted.removeAll(); s.peer = nil; s.media = nil; s.clipboard = nil
+            return (all, p, m, c)
         }
+        clip?.stop()
         media?.stop()
         peer?.close("Host stopped")
         for p in accepted { p.close("Host stopped") }
+        try? FileManager.default.removeItem(at: tempClipboardDir)
     }
 
     private func accept(_ connection: NWConnection) {
@@ -166,8 +216,18 @@ private final class SyntheticMacHost {
                 media.onResumeFrames = { [state = self.state] in state.update { $0.prepared = false; $0.commits += 1 } }
                 media.onAcknowledged = { [state = self.state] seq in state.update { _ = $0.waiting.remove(seq) } }
                 media.onInteractiveInput = { [state = self.state] input in state.update { $0.receivedInputs.append(input) } }
+                media.onReliableData = { [state = self.state] bulkMsg in
+                    _ = state.get().clipboard?.receive(bulkMsg)
+                }
+                let hostClip = MobileClipboardCoordinator(baseDirectory: self.tempClipboardDir) { [weak peer] msg in
+                    peer?.send(msg)
+                }
+                hostClip.bindMediaSession(media)
+                hostClip.onReceivedText = { [state = self.state] text in
+                    state.update { $0.receivedClipboardTexts.append(text) }
+                }
                 media.start()
-                self.state.update { $0.peer = peer; $0.media = media }
+                self.state.update { $0.peer = peer; $0.media = media; $0.clipboard = hostClip }
                 self.startTimer()
 
                 let hello = Hello(
@@ -176,17 +236,29 @@ private final class SyntheticMacHost {
                     height: applied.height,
                     settings: applied.settings,
                     canControl: true,
+                    clipboardSync: true,
                     liveSettings: true,
                     controlStatusUpdates: true,
                     extendedVideoSettings: true,
                     deviceID: self.hostDeviceID,
                     deviceIdentityExchange: true,
                     highRefreshVideoSettings: true,
+                    sessionEffects: true,
                     sessionPause: true,
                     mediaTransportV1: true,
                     independentCursorV1: true,
+                    sessionLockV1: true,
+                    sessionUnlockV1: true,
+                    screenLocked: true,
+                    displayDimmingV1: true,
+                    builtInDisplayDimmable: true,
                     sessionTerminationV1: true,
+                    desktopActionsV1: true,
                     initialStreamNegotiationV1: true,
+                    displaySwitchingV1: true,
+                    displays: self.displays,
+                    selectedDisplayID: 1,
+                    remoteAudioV1: true,
                     relativeMouseV1: true,
                     trackpadGesturesV1: true,
                     typeTextV1: true
@@ -204,11 +276,19 @@ private final class SyntheticMacHost {
             guard let self, let peer else { return }
             do {
                 if self.state.get().media?.receive(message) == true { return }
+                if message.kind == .clipboardSettings {
+                    let clip = self.state.get().clipboard
+                    _ = clip?.receive(message)
+                    clip?.greetPeer()
+                    return
+                }
+                if self.state.get().clipboard?.receive(message) == true { return }
                 switch message.kind {
                 case .streamSettingsRequest:
                     let req = try Wire.readJSON(StreamSettingsRequest.self, message.payload)
                     try req.validate()
-                    let applied = VideoStreamState(settings: req.settings, width: 320, height: 240)
+                    let current = self.state.get().applied
+                    let applied = VideoStreamState(settings: req.settings, width: current.width, height: current.height)
                     let restart = self.state.update { s -> Bool in
                         let r = s.streaming && s.applied != applied
                         s.applied = applied
@@ -218,6 +298,68 @@ private final class SyntheticMacHost {
                     }
                     self.state.get().media?.updateSettings(applied.settings, restartsStream: restart)
                     peer.send(try Wire.json(.streamSettingsResult, StreamSettingsResult(id: req.id, state: applied, error: nil, restartsStream: restart)))
+                case .displayControl:
+                    let ctrl = try DisplayControl.read(message.payload)
+                    switch ctrl.operation {
+                    case .subscribe:
+                        let s = self.state.get()
+                        peer.send(try DisplayControl.state(
+                            displays: self.displays,
+                            selectedDisplayID: s.selectedDisplayID,
+                            videoState: s.applied
+                        ).message())
+                    case .select:
+                        guard let id = ctrl.id, let targetID = ctrl.displayID,
+                              let info = self.displays.first(where: { $0.id == targetID }) else { break }
+                        let nextState = self.state.update { s -> VideoStreamState in
+                            s.selectedDisplayID = targetID
+                            let vs = VideoStreamState(settings: s.applied.settings, width: info.width, height: info.height)
+                            s.applied = vs
+                            return vs
+                        }
+                        peer.send(try DisplayControl.result(
+                            id: id,
+                            selectedDisplayID: targetID,
+                            displays: self.displays,
+                            videoState: nextState
+                        ).message())
+                    default:
+                        break
+                    }
+                case .audioControl:
+                    let ctrl = try RemoteAudioControl.read(message.payload)
+                    guard ctrl.operation == .request else { break }
+                    if ctrl.enabled {
+                        let encoded = try encodeSyntheticOpusPayloads(count: 16)
+                        self.state.update {
+                            $0.audioEnabled = true
+                            $0.audioRedundant = ctrl.redundantOpus == true
+                            $0.audioSeq = 0
+                            $0.audioPayloads = encoded.payloads
+                        }
+                        peer.send(try RemoteAudioControl.status(
+                            requestID: ctrl.requestID,
+                            enabled: true,
+                            epoch: 1,
+                            magicCookie: encoded.magicCookie,
+                            redundantOpus: ctrl.redundantOpus == true ? true : nil
+                        ).message())
+                    } else {
+                        self.state.update { $0.audioEnabled = false }
+                        peer.send(try RemoteAudioControl.status(requestID: ctrl.requestID, enabled: false).message())
+                    }
+                case .sessionEffectsRequest:
+                    let req = try Wire.readJSON(SessionEffectsRequest.self, message.payload)
+                    self.state.update { $0.effects = req.state }
+                    peer.send(try Wire.json(.sessionEffectsResult, SessionEffectsResult(id: req.id, state: req.state, error: nil)))
+                case .sessionUnlockRequest:
+                    let req = try Wire.readJSON(SessionUnlockRequest.self, message.payload)
+                    self.state.update { $0.unlockPasswords.append(req.password) }
+                    peer.send(try Wire.json(.sessionUnlockResult, SessionUnlockResult(id: req.id, outcome: .unlocked, error: nil)))
+                case .desktopActionRequest:
+                    let req = try Wire.readJSON(DesktopActionRequest.self, message.payload)
+                    self.state.update { $0.desktopActions.append(req.action) }
+                    peer.send(try Wire.json(.desktopActionResult, DesktopActionResult(id: req.id, error: nil)))
                 case .controlStatus:
                     peer.send(try Wire.json(.controlStatus, ControlStatus(canControl: true)))
                 case .sessionTermination:
@@ -296,6 +438,18 @@ private final class SyntheticMacHost {
 
     private func emitFrame(recovery: Bool) {
         state.update { s in
+            if !recovery { s.audioTick &+= 1 }
+            if !recovery, s.audioEnabled, !s.paused, !s.audioPayloads.isEmpty, s.audioTick % 2 == 0 {
+                let idx = Int(s.audioSeq) % s.audioPayloads.count
+                let prevIdx = Int(s.audioSeq > 0 ? (s.audioSeq - 1) : 0) % s.audioPayloads.count
+                s.audioSeq &+= 1
+                let prev = (s.audioRedundant && s.audioSeq > 1) ? s.audioPayloads[prevIdx] : nil
+                if let pkt = try? RemoteAudioPacket(epoch: 1, sequence: s.audioSeq, opusPayload: s.audioPayloads[idx], previousOpusPayload: prev) {
+                    if s.media?.sendAudioPacket(pkt) != true {
+                        s.peer?.send(Message(.audioFrame, pkt.encode()))
+                    }
+                }
+            }
             let limit = s.receiverLimit ?? 6
             guard s.streaming, !s.paused, s.prepared == recovery, let media = s.media,
                   s.waiting.count < limit else {
@@ -331,6 +485,9 @@ private final class AndroidNativeDylib {
     private let fnViewerPopFrame: @convention(c) (UInt64, UnsafeMutableRawPointer, UnsafeMutablePointer<UInt8>, Int) -> Int
     private let fnViewerDecoded: @convention(c) (UInt64, UInt32) -> Bool
     private let fnViewerCursorPng: @convention(c) (UInt64, UnsafeMutablePointer<UInt8>, Int) -> Int
+    private let fnViewerPopAudioPcm: @convention(c) (UInt64, UnsafeMutablePointer<Float>, Int) -> Int
+    private let fnViewerPopReceivedPng: @convention(c) (UInt64, UnsafeMutablePointer<UInt8>, Int) -> Int
+    private let fnViewerStageClipboardPng: @convention(c) (UInt64, UnsafePointer<UInt8>, Int) -> Int32
     private let fnViewerStop: @convention(c) (UInt64) -> Void
     private let fnStringFree: @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
 
@@ -354,6 +511,9 @@ private final class AndroidNativeDylib {
         fnViewerPopFrame = try sym("qd_mobile_viewer_pop_video_frame")
         fnViewerDecoded = try sym("qd_mobile_viewer_decoded")
         fnViewerCursorPng = try sym("qd_mobile_viewer_cursor_png")
+        fnViewerPopAudioPcm = try sym("qd_mobile_viewer_pop_audio_pcm")
+        fnViewerPopReceivedPng = try sym("qd_mobile_viewer_pop_received_png")
+        fnViewerStageClipboardPng = try sym("qd_mobile_viewer_stage_clipboard_png")
         fnViewerStop = try sym("qd_mobile_viewer_stop")
         fnStringFree = try sym("qd_mobile_string_free")
     }
@@ -442,6 +602,15 @@ private final class AndroidNativeDylib {
         }
         guard n > 0 else { return nil }
         return Data(buffer.prefix(n))
+    }
+
+    func popAudioPcm(_ session: UInt64) -> [Float]? {
+        var buffer = [Float](repeating: 0, count: 4096)
+        let n = buffer.withUnsafeMutableBufferPointer { ptr in
+            fnViewerPopAudioPcm(session, ptr.baseAddress!, ptr.count)
+        }
+        guard n > 0 else { return nil }
+        return Array(buffer.prefix(n))
     }
 
     func stopViewer(_ session: UInt64) {
@@ -825,6 +994,227 @@ private struct MobileInteropChecks {
             try require(hostState.receivedTypeTexts.contains { $0.text == "安卓中文键入测试" && $0.submitReturn },
                         "Host did not receive Android TypeTextRequest with submitReturn=true")
             try require(hostState.failures.isEmpty, "Host recorded failures during Android M-WP3 check: \(hostState.failures)")
+        }
+
+        checkCase("iOS MobileViewerSession M-WP4 decodes Opus audio, switches displays, applies effects/unlock and transfers clipboard/files") {
+            let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("quietdesk-ios-mwp4-\(UUID().uuidString)", isDirectory: true)
+            let srcDir = tmpDir.appendingPathComponent("src", isDirectory: true)
+            try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            let sampleFile = srcDir.appendingPathComponent("report.txt")
+            let sampleContent = Data("QuietDesk iOS M-WP4 file payload\n".utf8)
+            try sampleContent.write(to: sampleFile)
+
+            let host = try SyntheticMacHost(key: key, packets: packets)
+            defer { host.stop() }
+
+            let viewer = MainActor.assumeIsolated {
+                MobileViewerSession(enableHardwareAudioOutput: false, clipboardBaseDirectory: tmpDir.appendingPathComponent("viewer", isDirectory: true))
+            }
+            defer { MainActor.assumeIsolated { viewer.disconnect() } }
+
+            MainActor.assumeIsolated {
+                viewer.start(MobileViewerSession.Target(
+                    displayTitle: "M-WP4 iOS 检查主机",
+                    host: "127.0.0.1",
+                    port: host.port,
+                    key: key,
+                    autoReconnect: false
+                ))
+            }
+
+            try waitUntil("iOS viewer connects and receives 2 displays") {
+                MainActor.assumeIsolated {
+                    viewer.phase == .connected && viewer.displays.count == 2 && viewer.decodedFrameCount >= 2
+                }
+            }
+
+            // 1. Opus 48kHz stereo audio decode
+            MainActor.assumeIsolated { viewer.setRemoteAudioEnabled(true) }
+            try waitUntil("iOS viewer decodes Opus stereo audio chunks") {
+                MainActor.assumeIsolated { viewer.remoteAudioEnabled && viewer.decodedAudioChunks >= 5 }
+            }
+
+            // 2. Multi-display switch (1 -> 2, 640x480)
+            MainActor.assumeIsolated { viewer.selectDisplay(2) }
+            try waitUntil("iOS viewer switches to display 2 (640x480)") {
+                MainActor.assumeIsolated { viewer.selectedDisplayID == 2 && viewer.videoWidth == 640 && viewer.videoHeight == 480 }
+            }
+
+            // 3. Session effects, remote screen unlock, and desktop Space action
+            let desiredEffects = SessionEffectsState(muted: true, privacy: true, lockOnDisconnect: true, dimBuiltInDisplay: true)
+            try MainActor.assumeIsolated {
+                viewer.setSessionEffects(desiredEffects)
+                try viewer.unlockRemoteScreen(password: "QuietDeskPass!")
+                viewer.sendDesktopAction(.missionControl)
+            }
+            try waitUntil("iOS viewer confirms sessionEffects, unlock and desktopAction") {
+                MainActor.assumeIsolated {
+                    viewer.sessionEffects == desiredEffects && !viewer.remoteScreenLocked && viewer.lastUnlockResult?.outcome == .unlocked
+                } && host.state.get().desktopActions.contains(.missionControl)
+            }
+
+            // 4. On-demand clipboard pull from host
+            host.stageClipboardText("来自主机按需剪贴板文本")
+            try waitUntil("iOS viewer receives remoteClipboardManifest") {
+                MainActor.assumeIsolated { viewer.remoteClipboardManifest?.kind == .text }
+            }
+            MainActor.assumeIsolated { viewer.pullRemoteClipboard() }
+            try waitUntil("iOS viewer pulls on-demand clipboard text") {
+                MainActor.assumeIsolated { viewer.lastReceivedClipboardText == "来自主机按需剪贴板文本" }
+            }
+
+            // 5. Explicit-approval file offer from host -> viewer saves file
+            host.sendFiles([sampleFile])
+            try waitUntil("iOS viewer receives incoming file offer") {
+                MainActor.assumeIsolated { viewer.pendingFileOffer?.names == ["report.txt"] }
+            }
+            MainActor.assumeIsolated { viewer.respondToFileOffer(accept: true) }
+            try waitUntil("iOS viewer saves approved file to ReceivedFiles") {
+                MainActor.assumeIsolated { !viewer.savedFileURLs.isEmpty }
+            }
+            let savedURL = MainActor.assumeIsolated { viewer.savedFileURLs[0] }
+            try require(try Data(contentsOf: savedURL) == sampleContent, "Saved iOS file content mismatch")
+            try require(host.state.get().failures.isEmpty, "Host recorded failures during iOS M-WP4 check: \(host.state.get().failures)")
+        }
+
+        checkCase("Android JNI M-WP4 decodes 48kHz float PCM audio, switches displays, applies effects/unlock and transfers clipboard/files") {
+            let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("quietdesk-android-mwp4-\(UUID().uuidString)", isDirectory: true)
+            let srcDir = tmpDir.appendingPathComponent("src", isDirectory: true)
+            let androidStorage = tmpDir.appendingPathComponent("android_storage", isDirectory: true)
+            try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: androidStorage, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            let sampleFile = srcDir.appendingPathComponent("android-note.txt")
+            let sampleContent = Data("Android file transfer OK\n".utf8)
+            try sampleContent.write(to: sampleFile)
+
+            let android = try AndroidNativeDylib(path: dylibPath)
+            let host = try SyntheticMacHost(key: key, packets: packets)
+            defer { host.stop() }
+
+            let handle = try android.startViewer(config: [
+                "host": "127.0.0.1",
+                "port": Int(host.port),
+                "code": key.code,
+                "autoReconnect": false,
+                "allowUdp": true,
+                "storageDir": androidStorage.path
+            ])
+            defer { android.stopViewer(handle) }
+
+            var sawDisplays = false
+            var sawConnected = false
+            try waitUntil("Android JNI connects and receives initial display list") {
+                for ev in (try? android.pollEvents(handle)) ?? [] {
+                    if ev["event"] as? String == "connected" { sawConnected = true }
+                    if ev["event"] as? String == "displays",
+                       let list = ev["displays"] as? [[String: Any]], list.count == 2 {
+                        sawDisplays = true
+                    }
+                }
+                while let (meta, _) = android.popFrame(handle) { _ = android.markDecoded(handle, sequence: meta.sequence) }
+                return sawConnected && sawDisplays
+            }
+
+            // 1. Enable remote audio and pop decoded 48 kHz stereo Float32 PCM chunks
+            try require(try android.sendCommand(handle, ["op": "remoteAudio", "enabled": true]) == 0, "Android remoteAudio enable failed")
+            var pcmChunks = 0
+            var sawNonZeroSample = false
+            try waitUntil("Android JNI pops decoded 48kHz stereo PCM audio") {
+                _ = try? android.pollEvents(handle)
+                while let (meta, _) = android.popFrame(handle) { _ = android.markDecoded(handle, sequence: meta.sequence) }
+                while let pcm = android.popAudioPcm(handle) {
+                    if pcm.count == 1920 {
+                        pcmChunks += 1
+                        if pcm.contains(where: { abs($0) > 0.001 }) { sawNonZeroSample = true }
+                    }
+                }
+                return pcmChunks >= 4 && sawNonZeroSample
+            }
+
+            // 2. Switch display -> 2, apply sessionEffects, unlockSession, and desktopAction
+            try require(try android.sendCommand(handle, ["op": "selectDisplay", "displayId": 2]) == 0, "selectDisplay failed")
+            try require(try android.sendCommand(handle, [
+                "op": "sessionEffects",
+                "muted": true,
+                "privacy": true,
+                "lockOnDisconnect": true,
+                "dimBuiltInDisplay": true
+            ]) == 0, "sessionEffects failed")
+            try require(try android.sendCommand(handle, ["op": "unlockSession", "password": "AndroidUnlock!"]) == 0, "unlockSession failed")
+            try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "nextSpace"]) == 0, "desktopAction failed")
+
+            var displaySwitched = false
+            var effectsConfirmed = false
+            var unlockConfirmed = false
+            try waitUntil("Android JNI confirms display 2, sessionEffects and sessionUnlock") {
+                for ev in (try? android.pollEvents(handle)) ?? [] {
+                    switch ev["event"] as? String {
+                    case "displays":
+                        if (ev["selected"] as? Int) == 2 { displaySwitched = true }
+                    case "sessionEffects":
+                        if ev["muted"] as? Bool == true && ev["privacy"] as? Bool == true
+                            && ev["lockOnDisconnect"] as? Bool == true && ev["dimBuiltInDisplay"] as? Bool == true {
+                            effectsConfirmed = true
+                        }
+                    case "sessionUnlock":
+                        if ev["outcome"] as? String == "unlocked" { unlockConfirmed = true }
+                    default:
+                        break
+                    }
+                }
+                return displaySwitched && effectsConfirmed && unlockConfirmed
+            }
+            try require(host.state.get().desktopActions.contains(.nextSpace), "Host did not receive Android nextSpace")
+
+            // 3. On-demand clipboard pull
+            host.stageClipboardText("Android 拉取剪贴板测试")
+            var sawManifest = false
+            try waitUntil("Android JNI receives clipboardManifest") {
+                for ev in (try? android.pollEvents(handle)) ?? [] {
+                    if ev["event"] as? String == "clipboardManifest" && ev["kind"] as? String == "text" {
+                        sawManifest = true
+                    }
+                }
+                return sawManifest
+            }
+            try require(try android.sendCommand(handle, ["op": "pullRemoteClipboard"]) == 0, "pullRemoteClipboard failed")
+            var pulledText: String?
+            try waitUntil("Android JNI receives pulled clipboardText") {
+                for ev in (try? android.pollEvents(handle)) ?? [] where ev["event"] as? String == "clipboardText" {
+                    pulledText = ev["text"] as? String
+                }
+                return pulledText == "Android 拉取剪贴板测试"
+            }
+
+            // 4. Explicit file offer approval & disk save
+            host.sendFiles([sampleFile])
+            var sawOffer = false
+            try waitUntil("Android JNI receives fileOffer") {
+                for ev in (try? android.pollEvents(handle)) ?? [] where ev["event"] as? String == "fileOffer" {
+                    let names = ev["names"] as? [String]
+                    if names == ["android-note.txt"] { sawOffer = true }
+                }
+                return sawOffer
+            }
+            try require(try android.sendCommand(handle, ["op": "respondFileOffer", "accept": true]) == 0, "respondFileOffer failed")
+            var receivedPaths: [String] = []
+            try waitUntil("Android JNI saves approved file and emits filesReceived") {
+                for ev in (try? android.pollEvents(handle)) ?? [] where ev["event"] as? String == "filesReceived" {
+                    if ev["success"] as? Bool == true, let p = ev["paths"] as? [String] {
+                        receivedPaths = p
+                    }
+                }
+                return !receivedPaths.isEmpty
+            }
+            try require(try Data(contentsOf: URL(fileURLWithPath: receivedPaths[0])) == sampleContent,
+                        "Saved Android file content mismatch")
+            try require(host.state.get().failures.isEmpty, "Host recorded failures during Android M-WP4 check: \(host.state.get().failures)")
         }
 
         print("Mobile interop checks: \(passed) passed, \(failed) failed")

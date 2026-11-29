@@ -677,6 +677,13 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 displays: self.displays.as_ref().map(|layout| layout.displays.clone()),
                 selected_display_id: self.displays.as_ref().map(|layout| layout.selected_display_id),
                 type_text_v1: None,
+                session_effects: None,
+                session_lock_v1: None,
+                display_dimming_v1: None,
+                built_in_display_dimmable: None,
+                session_unlock_v1: None,
+                screen_locked: None,
+                desktop_actions_v1: None,
             },
         )?)?;
         Ok(initial)

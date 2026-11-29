@@ -128,3 +128,21 @@ pub unsafe fn read_jbyte_array(
         Some(out)
     }
 }
+
+/// Allocates a Java `float[]` from an `f32` slice.
+///
+/// # Safety
+/// `env` must be a valid JNI thread pointer.
+pub unsafe fn make_jfloat_array(env: *mut JNIEnv, floats: &[f32]) -> jfloatArray {
+    if env.is_null() || floats.len() > i32::MAX as usize {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let table = &*(*env);
+        let array = (table.new_float_array)(env, floats.len() as jsize);
+        if !array.is_null() && !floats.is_empty() {
+            (table.set_float_array_region)(env, array, 0, floats.len() as jsize, floats.as_ptr());
+        }
+        array
+    }
+}

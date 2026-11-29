@@ -1239,6 +1239,10 @@ impl Canvas {
                     self.set_status(&format!("模拟键入失败：{error}"));
                 }
             }
+            ViewerEvent::SessionEffects { error: Some(error), .. } => {
+                self.set_status(&format!("被控端效果设置失败：{error}"));
+            }
+            ViewerEvent::SessionEffects { .. } | ViewerEvent::SessionUnlock(_) | ViewerEvent::DesktopAction(_) => {}
         }
     }
 }

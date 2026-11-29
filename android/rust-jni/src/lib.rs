@@ -8,16 +8,23 @@
 pub mod jni_ffi;
 
 use jni_ffi::{
-    JNIEnv, jboolean, jbyteArray, jclass, jint, jlong, jstring, make_jbyte_array, make_jstring,
-    read_jbyte_array, read_jstring,
+    JNIEnv, jboolean, jbyteArray, jclass, jfloatArray, jint, jlong, jstring, make_jbyte_array,
+    make_jfloat_array, make_jstring, read_jbyte_array, read_jstring,
 };
+use quietdesk_core::audio::{AudioPlayout, INTERLEAVED_SAMPLES};
+use quietdesk_core::audio_session::{AudioPlayback, PlaybackEvent};
+use quietdesk_core::clipboard::{
+    self, Action as ClipAction, Exchange as ClipExchange, Input as ClipInput, Kind as ClipKind,
+    Payload as ClipPayload, Revision as ClipRevision, Role as ClipRole,
+};
+use quietdesk_core::clipboard_session::SessionClipboard;
 use quietdesk_core::cursor::CursorImage;
 use quietdesk_core::invitation::ConnectionInvitation;
 use quietdesk_core::keymap::{self, mac};
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId};
 use quietdesk_core::messages::{
-    DeviceIdentity, InputAction, InputKind, RemoteInput, StreamSettings, VideoCodec,
-    device_display_name,
+    DeviceIdentity, InputAction, InputKind, RemoteDesktopAction, RemoteInput, SessionEffectsState,
+    StreamSettings, VideoCodec, device_display_name,
 };
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::peer::{self, PeerConfig};
@@ -31,6 +38,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_char};
+use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::runtime::Runtime;
@@ -68,10 +77,18 @@ struct QueuedFrame {
 struct ViewerSharedState {
     events: VecDeque<Value>,
     frames: VecDeque<QueuedFrame>,
+    audio_pcm: VecDeque<Vec<f32>>,
     pending_receipts: VecDeque<(u32, DecodeReceipt)>,
     ack_sender: Option<mpsc::UnboundedSender<DecodeReceipt>>,
     cursor_image: Option<Arc<CursorImage>>,
     cursor_image_seq: u64,
+    clipboard_tx: Option<mpsc::Sender<ClipInput>>,
+    local_clip_token: u64,
+    staged_clipboard: Option<ClipPayload>,
+    remote_manifest: Option<(ClipRevision, ClipKind)>,
+    pending_file_offer: Option<ClipRevision>,
+    received_png: Option<Vec<u8>>,
+    received_files_dir: Option<PathBuf>,
 }
 
 struct ViewerBridgeSession {
@@ -97,6 +114,7 @@ struct StartViewerConfig {
     allow_udp: bool,
     device_id: Option<String>,
     device_name: Option<String>,
+    storage_dir: Option<String>,
 }
 
 fn default_edge() -> i64 {
@@ -180,14 +198,106 @@ enum BridgeCommand {
     InputAction {
         action: String,
     },
+    SessionEffects {
+        #[serde(default)]
+        muted: bool,
+        #[serde(default)]
+        privacy: bool,
+        #[serde(default)]
+        lock_on_disconnect: bool,
+        #[serde(default)]
+        dim_built_in_display: bool,
+    },
+    UnlockSession {
+        password: String,
+    },
+    DesktopAction {
+        action: RemoteDesktopAction,
+    },
+    PushClipboardText {
+        text: String,
+    },
+    PullRemoteClipboard,
+    SendFiles {
+        paths: Vec<String>,
+    },
+    RespondFileOffer {
+        accept: bool,
+    },
 }
 
 struct BridgeViewerPlatform {
     shared: Arc<ViewerBridgeSession>,
     identity: Option<DeviceIdentity>,
+    storage_dir: Option<PathBuf>,
 }
 
 impl ViewerPlatform for BridgeViewerPlatform {
+    fn supports_audio_playback(&self) -> bool {
+        true
+    }
+
+    fn start_audio_playback(
+        &mut self,
+        epoch: NonZeroU32,
+        paused: bool,
+    ) -> quietdesk_core::error::Result<AudioPlayback> {
+        let mut playout = AudioPlayout::new(epoch)?;
+        let (playback, mut worker) = AudioPlayback::channel(paused);
+        let shared = self.shared.clone();
+        {
+            shared.shared.lock().unwrap().audio_pcm.clear();
+        }
+        RUNTIME.spawn(async move {
+            if worker.events.send(PlaybackEvent::Ready).await.is_err() {
+                return;
+            }
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(10));
+            loop {
+                tokio::select! {
+                    maybe_pkt = worker.packets.recv() => {
+                        let Some(pkt) = maybe_pkt else { break };
+                        if !worker.paused.borrow().paused {
+                            let in_flight = shared.shared.lock().unwrap().audio_pcm.len();
+                            playout.push(pkt, in_flight);
+                            drain_audio_playout(&mut playout, &shared);
+                        }
+                    }
+                    _ = interval.tick() => {
+                        if !worker.paused.borrow().paused {
+                            drain_audio_playout(&mut playout, &shared);
+                        }
+                    }
+                }
+            }
+        });
+        Ok(playback)
+    }
+
+    fn open_clipboard(&mut self) -> Option<SessionClipboard> {
+        let base_dir = self
+            .storage_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("quietdesk_mobile_clip"));
+        let staging_dir = base_dir.join("staging");
+        let received_dir = base_dir.join("received");
+        let _ = std::fs::create_dir_all(&staging_dir);
+        let _ = std::fs::create_dir_all(&received_dir);
+        let exchange = ClipExchange::start(ClipRole::Viewer, staging_dir, true, true).ok()?;
+        let input_tx = exchange.input.clone();
+        {
+            let mut guard = self.shared.shared.lock().unwrap();
+            guard.clipboard_tx = Some(input_tx.clone());
+            guard.received_files_dir = Some(received_dir.clone());
+            guard.remote_manifest = None;
+            guard.pending_file_offer = None;
+        }
+        let shared_ref = self.shared.clone();
+        Some(SessionClipboard::new(exchange, move |action| {
+            handle_clipboard_native_action(action, &shared_ref, &input_tx, &received_dir);
+        }))
+    }
+
     fn local_identity(&self) -> Option<&DeviceIdentity> {
         self.identity.as_ref()
     }
@@ -256,6 +366,13 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 clipboard_sync,
                 remote_audio,
                 type_text,
+                session_effects,
+                session_lock,
+                display_dimming,
+                built_in_display_dimmable,
+                session_unlock,
+                screen_locked,
+                desktop_actions,
             } => json!({
                 "event": "connected",
                 "name": name,
@@ -274,6 +391,13 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 "clipboardSync": clipboard_sync,
                 "remoteAudio": remote_audio,
                 "typeText": type_text,
+                "sessionEffects": session_effects,
+                "sessionLock": session_lock,
+                "displayDimming": display_dimming,
+                "builtInDisplayDimmable": built_in_display_dimmable,
+                "sessionUnlock": session_unlock,
+                "screenLocked": screen_locked,
+                "desktopActions": desktop_actions,
             }),
             ViewerEvent::Stream { stream, error } => json!({
                 "event": "stream",
@@ -388,12 +512,179 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 "cancelled": result.cancelled,
                 "error": result.error,
             }),
+            ViewerEvent::SessionEffects { state, error } => json!({
+                "event": "sessionEffects",
+                "muted": state.muted,
+                "privacy": state.privacy,
+                "lockOnDisconnect": state.lock_on_disconnect,
+                "dimBuiltInDisplay": state.dim_built_in_display,
+                "error": error,
+            }),
+            ViewerEvent::SessionUnlock(res) => json!({
+                "event": "sessionUnlock",
+                "outcome": res.outcome,
+                "error": res.error,
+            }),
+            ViewerEvent::DesktopAction(res) => json!({
+                "event": "desktopAction",
+                "error": res.error,
+            }),
         };
         let mut guard = self.shared.shared.lock().unwrap();
         if guard.events.len() >= 512 {
             guard.events.pop_front();
         }
         guard.events.push_back(serialized);
+    }
+}
+
+fn drain_audio_playout(playout: &mut AudioPlayout, shared: &Arc<ViewerBridgeSession>) {
+    loop {
+        let in_flight = shared.shared.lock().unwrap().audio_pcm.len();
+        if in_flight >= 4 {
+            break;
+        }
+        match playout.next(in_flight) {
+            Ok(Some(pcm)) => {
+                let mut guard = shared.shared.lock().unwrap();
+                if guard.audio_pcm.len() >= 6 {
+                    guard.audio_pcm.pop_front();
+                }
+                guard.audio_pcm.push_back(pcm.to_vec());
+            }
+            _ => break,
+        }
+    }
+}
+
+fn copy_path_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dst).map(|_| ())
+    }
+}
+
+fn handle_clipboard_native_action(
+    action: ClipAction,
+    shared: &Arc<ViewerBridgeSession>,
+    input_tx: &mpsc::Sender<ClipInput>,
+    received_dir: &std::path::Path,
+) {
+    match action {
+        ClipAction::CountFileRoots { token, .. } => {
+            let _ = input_tx.try_send(ClipInput::FileRootCount {
+                token,
+                include_names: false,
+                count: None,
+                names: None,
+            });
+        }
+        ClipAction::Read { token, kind } => {
+            let payload = {
+                let guard = shared.shared.lock().unwrap();
+                match (&guard.staged_clipboard, kind) {
+                    (Some(ClipPayload::Text(t)), ClipKind::Text) => {
+                        Some(ClipPayload::Text(t.clone()))
+                    }
+                    (Some(ClipPayload::Png(p)), ClipKind::Png) => Some(ClipPayload::Png(p.clone())),
+                    _ => None,
+                }
+            };
+            let _ = input_tx.try_send(ClipInput::Read { token, payload });
+        }
+        ClipAction::Advertise {
+            revision,
+            kind,
+            file_root_count,
+        } => {
+            let mut guard = shared.shared.lock().unwrap();
+            guard.remote_manifest = Some((revision, kind));
+            guard.events.push_back(json!({
+                "event": "clipboardManifest",
+                "kind": kind,
+                "fileRootCount": file_root_count,
+            }));
+        }
+        ClipAction::Clear => {
+            let mut guard = shared.shared.lock().unwrap();
+            guard.remote_manifest = None;
+            guard.pending_file_offer = None;
+        }
+        ClipAction::FileOffer(offer) => {
+            let mut guard = shared.shared.lock().unwrap();
+            guard.pending_file_offer = Some(offer.revision);
+            guard.events.push_back(json!({
+                "event": "fileOffer",
+                "names": offer.names,
+                "roots": offer.roots,
+                "entries": offer.entries,
+                "bytes": offer.bytes,
+                "explicitDrop": offer.explicit_drop,
+            }));
+        }
+        ClipAction::Apply {
+            revision, payload, ..
+        } => match payload {
+            ClipPayload::Text(text) => {
+                let _ = input_tx.try_send(ClipInput::Applied {
+                    revision,
+                    success: true,
+                });
+                shared.shared.lock().unwrap().events.push_back(json!({
+                    "event": "clipboardText",
+                    "text": text,
+                }));
+            }
+            ClipPayload::Png(png) => {
+                let _ = input_tx.try_send(ClipInput::Applied {
+                    revision,
+                    success: true,
+                });
+                let mut guard = shared.shared.lock().unwrap();
+                guard.received_png = Some(png);
+                guard.events.push_back(json!({
+                    "event": "clipboardPng",
+                }));
+            }
+            ClipPayload::Files(paths) => {
+                let mut saved_paths = Vec::new();
+                let mut ok = true;
+                for src in &paths {
+                    if let Some(name) = src.file_name() {
+                        let dst = received_dir.join(name);
+                        if copy_path_recursive(src, &dst).is_ok() {
+                            saved_paths.push(dst.to_string_lossy().into_owned());
+                        } else {
+                            ok = false;
+                        }
+                    }
+                }
+                let _ = input_tx.try_send(ClipInput::Applied {
+                    revision,
+                    success: ok,
+                });
+                shared.shared.lock().unwrap().events.push_back(json!({
+                    "event": "filesReceived",
+                    "success": ok,
+                    "paths": saved_paths,
+                }));
+            }
+        },
+        ClipAction::Status(status) => {
+            shared.shared.lock().unwrap().events.push_back(json!({
+                "event": "clipboardStatus",
+                "status": status,
+            }));
+        }
     }
 }
 
@@ -486,16 +777,25 @@ fn start_viewer_internal(config_json: &str) -> u64 {
             name: device_display_name(cfg.device_name.as_deref().unwrap_or("QuietDesk Android")),
         });
 
+    let storage_dir = cfg.storage_dir.as_deref().map(PathBuf::from);
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let bridge = Arc::new(ViewerBridgeSession {
         command_tx,
         shared: Mutex::new(ViewerSharedState {
             events: VecDeque::new(),
             frames: VecDeque::new(),
+            audio_pcm: VecDeque::new(),
             pending_receipts: VecDeque::new(),
             ack_sender: None,
             cursor_image: None,
             cursor_image_seq: 0,
+            clipboard_tx: None,
+            local_clip_token: 0,
+            staged_clipboard: None,
+            remote_manifest: None,
+            pending_file_offer: None,
+            received_png: None,
+            received_files_dir: None,
         }),
     });
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
@@ -514,6 +814,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
         let run_key = key.clone();
         let run_ref = session_ref.clone();
         let run_identity = identity.clone();
+        let run_storage = storage_dir.clone();
 
         let end = reliability::run(
             quality,
@@ -565,6 +866,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                 };
                 let platform_ref = run_ref.clone();
                 let identity = run_identity.clone();
+                let attempt_storage = run_storage.clone();
                 async move {
                     let (peer, incoming) =
                         peer::spawn_with_initial_message(stream, PeerConfig::default(), hello);
@@ -572,12 +874,14 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     {
                         let mut guard = platform_ref.shared.lock().unwrap();
                         guard.frames.clear();
+                        guard.audio_pcm.clear();
                         guard.pending_receipts.clear();
                         guard.ack_sender = Some(ack_tx);
                     }
                     let mut platform = BridgeViewerPlatform {
                         shared: platform_ref.clone(),
                         identity,
+                        storage_dir: attempt_storage,
                     };
                     let result = attempt
                         .run(peer.clone(), incoming, &mut platform, ack_rx)
@@ -763,6 +1067,129 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
             };
             send_one(ViewerCommand::Input(act.remote_input()).into())
         }
+        BridgeCommand::SessionEffects {
+            muted,
+            privacy,
+            lock_on_disconnect,
+            dim_built_in_display,
+        } => send_one(
+            ViewerCommand::SessionEffects(SessionEffectsState {
+                muted,
+                privacy,
+                lock_on_disconnect,
+                dim_built_in_display,
+            })
+            .into(),
+        ),
+        BridgeCommand::UnlockSession { password } => {
+            send_one(ViewerCommand::UnlockSession(password).into())
+        }
+        BridgeCommand::DesktopAction { action } => {
+            send_one(ViewerCommand::DesktopAction(action).into())
+        }
+        BridgeCommand::PushClipboardText { text } => {
+            let mut guard = session.shared.lock().unwrap();
+            if let Some(tx) = guard.clipboard_tx.clone() {
+                guard.local_clip_token = guard.local_clip_token.wrapping_add(1);
+                let token = guard.local_clip_token;
+                guard.staged_clipboard = Some(ClipPayload::Text(text));
+                drop(guard);
+                if tx
+                    .try_send(ClipInput::LocalChanged {
+                        token,
+                        kind: Some(ClipKind::Text),
+                    })
+                    .is_ok()
+                {
+                    0
+                } else {
+                    -3
+                }
+            } else {
+                drop(guard);
+                send_one(ViewerCommand::SendClipboard(text).into())
+            }
+        }
+        BridgeCommand::PullRemoteClipboard => {
+            let (tx_opt, manifest_opt) = {
+                let guard = session.shared.lock().unwrap();
+                (guard.clipboard_tx.clone(), guard.remote_manifest)
+            };
+            if let (Some(tx), Some((rev, _))) = (tx_opt, manifest_opt) {
+                if tx.try_send(ClipInput::Paste(rev)).is_ok() {
+                    0
+                } else {
+                    -3
+                }
+            } else {
+                send_one(ViewerCommand::RequestClipboard.into())
+            }
+        }
+        BridgeCommand::SendFiles { paths } => {
+            let tx_opt = session.shared.lock().unwrap().clipboard_tx.clone();
+            let Some(tx) = tx_opt else { return -3 };
+            let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+            if tx.try_send(ClipInput::DropFiles(path_bufs)).is_ok() {
+                0
+            } else {
+                -3
+            }
+        }
+        BridgeCommand::RespondFileOffer { accept } => {
+            let (tx_opt, rev_opt) = {
+                let mut guard = session.shared.lock().unwrap();
+                (guard.clipboard_tx.clone(), guard.pending_file_offer.take())
+            };
+            let (Some(tx), Some(revision)) = (tx_opt, rev_opt) else {
+                return -3;
+            };
+            if tx
+                .try_send(ClipInput::Decision { revision, accept })
+                .is_ok()
+            {
+                0
+            } else {
+                -3
+            }
+        }
+    }
+}
+
+fn pop_viewer_audio_pcm_internal(handle: u64) -> Option<Vec<f32>> {
+    let session = VIEWERS.lock().unwrap().get(&handle).cloned()?;
+    session.shared.lock().unwrap().audio_pcm.pop_front()
+}
+
+fn pop_viewer_received_png_internal(handle: u64) -> Option<Vec<u8>> {
+    let session = VIEWERS.lock().unwrap().get(&handle).cloned()?;
+    session.shared.lock().unwrap().received_png.take()
+}
+
+fn stage_viewer_clipboard_png_internal(handle: u64, png_bytes: Vec<u8>) -> i32 {
+    if png_bytes.is_empty() || png_bytes.len() > clipboard::MAX_PNG_BYTES {
+        return -2;
+    }
+    let Some(session) = VIEWERS.lock().unwrap().get(&handle).cloned() else {
+        return -1;
+    };
+    let mut guard = session.shared.lock().unwrap();
+    let Some(tx) = guard.clipboard_tx.clone() else {
+        return -3;
+    };
+    guard.local_clip_token = guard.local_clip_token.wrapping_add(1);
+    let token = guard.local_clip_token;
+    guard.staged_clipboard = Some(ClipPayload::Png(png_bytes));
+    drop(guard);
+    if tx
+        .try_send(ClipInput::LocalChanged {
+            token,
+            kind: Some(ClipKind::Png),
+        })
+        .is_ok()
+    {
+        0
+    } else {
+        -3
     }
 }
 
@@ -940,6 +1367,53 @@ pub unsafe extern "C" fn qd_mobile_viewer_cursor_png(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_viewer_pop_audio_pcm(
+    handle: u64,
+    out_floats: *mut f32,
+    float_cap: usize,
+) -> isize {
+    let Some(pcm) = pop_viewer_audio_pcm_internal(handle) else {
+        return 0;
+    };
+    if !out_floats.is_null() && float_cap >= pcm.len() {
+        unsafe { std::ptr::copy_nonoverlapping(pcm.as_ptr(), out_floats, pcm.len()) };
+        pcm.len() as isize
+    } else {
+        -(INTERLEAVED_SAMPLES as isize)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_viewer_pop_received_png(
+    handle: u64,
+    out_buf: *mut u8,
+    buf_cap: usize,
+) -> isize {
+    let Some(png) = pop_viewer_received_png_internal(handle) else {
+        return 0;
+    };
+    if !out_buf.is_null() && buf_cap >= png.len() {
+        unsafe { std::ptr::copy_nonoverlapping(png.as_ptr(), out_buf, png.len()) };
+        png.len() as isize
+    } else {
+        -(png.len() as isize)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_viewer_stage_clipboard_png(
+    handle: u64,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    if ptr.is_null() || len == 0 {
+        return -2;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+    stage_viewer_clipboard_png_internal(handle, bytes)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn qd_mobile_viewer_stop(handle: u64) {
     stop_viewer_internal(handle);
 }
@@ -1082,6 +1556,44 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_view
         return std::ptr::null_mut();
     };
     unsafe { make_jbyte_array(env, &png) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_viewerPopAudioPcm(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) -> jfloatArray {
+    let Some(pcm) = pop_viewer_audio_pcm_internal(handle as u64) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { make_jfloat_array(env, &pcm) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_viewerPopReceivedPng(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) -> jbyteArray {
+    let Some(png) = pop_viewer_received_png_internal(handle as u64) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { make_jbyte_array(env, &png) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_viewerStageClipboardPng(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+    png_bytes: jbyteArray,
+) -> jint {
+    let Some(bytes) = (unsafe { read_jbyte_array(env, png_bytes, clipboard::MAX_PNG_BYTES) })
+    else {
+        return -2;
+    };
+    stage_viewer_clipboard_png_internal(handle as u64, bytes)
 }
 
 #[unsafe(no_mangle)]

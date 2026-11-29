@@ -429,6 +429,13 @@ async fn a_session_negotiates_streams_controls_and_ends_as_the_macos_roles_do() 
                     clipboard_sync: false,
                     remote_audio: false,
                     type_text: false,
+                    session_effects: false,
+                    session_lock: false,
+                    display_dimming: false,
+                    built_in_display_dimmable: false,
+                    session_unlock: false,
+                    screen_locked: false,
+                    desktop_actions: false,
                 }
             );
             assert!(log.events.contains(&ViewerEvent::Control(true)), "the viewer subscribed to control changes");
