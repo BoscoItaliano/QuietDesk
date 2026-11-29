@@ -7,17 +7,29 @@ import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.util.UUID;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 import local.quietdesk.mobile.core.NativeBridge;
+import org.json.JSONObject;
 
 /**
  * Hardware-backed AndroidKeyStore AES-GCM 256-bit credential store for TLS-PSK pairing codes.
  * Never persists plaintext pairing keys on disk or includes them in error messages.
  */
 public final class SecureCredentialStore {
+    public static final class ApprovedConnection {
+        public final String id;
+        public final String code;
+
+        public ApprovedConnection(String id, String code) {
+            this.id = id;
+            this.code = code;
+        }
+    }
+
     private static final String KEYSTORE_PROVIDER = "AndroidKeyStore";
     private static final String KEY_ALIAS = "quietdesk_pairing_aes_v1";
     private static final String PREFS_NAME = "quietdesk_encrypted_secrets";
@@ -35,6 +47,10 @@ public final class SecureCredentialStore {
         if (normalized.isEmpty()) {
             throw new IllegalArgumentException("配对码应为完整的 64 位十六进制字符");
         }
+        prefs.edit().putString("code_" + recordId, encrypt(normalized)).apply();
+    }
+
+    private String encrypt(String plaintext) throws Exception {
         SecretKey key = getOrCreateSecretKey();
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key);
@@ -42,17 +58,22 @@ public final class SecureCredentialStore {
         if (iv == null || iv.length != GCM_IV_BYTES) {
             throw new IllegalStateException("系统安全存储初始化向量长度异常");
         }
-        byte[] encrypted = cipher.doFinal(normalized.getBytes(StandardCharsets.UTF_8));
+        byte[] encrypted = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
         byte[] combined = new byte[GCM_IV_BYTES + encrypted.length];
         System.arraycopy(iv, 0, combined, 0, GCM_IV_BYTES);
         System.arraycopy(encrypted, 0, combined, GCM_IV_BYTES, encrypted.length);
 
-        String encoded = Base64.encodeToString(combined, Base64.NO_WRAP);
-        prefs.edit().putString("code_" + recordId, encoded).apply();
+        return Base64.encodeToString(combined, Base64.NO_WRAP);
     }
 
     public String loadPairingCode(String recordId) {
-        String encoded = prefs.getString("code_" + recordId, null);
+        String candidate = decrypt(prefs.getString("code_" + recordId, null));
+        if (candidate == null) return null;
+        String normalized = NativeBridge.normalizePairingCode(candidate);
+        return normalized.isEmpty() ? null : normalized;
+    }
+
+    private String decrypt(String encoded) {
         if (encoded == null || encoded.isEmpty()) {
             return null;
         }
@@ -70,9 +91,7 @@ public final class SecureCredentialStore {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
             byte[] plain = cipher.doFinal(ciphertext);
-            String candidate = new String(plain, StandardCharsets.UTF_8);
-            String normalized = NativeBridge.normalizePairingCode(candidate);
-            return normalized.isEmpty() ? null : normalized;
+            return new String(plain, StandardCharsets.UTF_8);
         } catch (Exception ignored) {
             return null;
         }
@@ -80,6 +99,39 @@ public final class SecureCredentialStore {
 
     public void deletePairingCode(String recordId) {
         prefs.edit().remove("code_" + recordId).apply();
+    }
+
+    public void saveApprovedConnection(String recordId, ApprovedConnection credential) throws Exception {
+        JSONObject data = new JSONObject();
+        UUID id = UUID.fromString(credential.id);
+        String code = NativeBridge.normalizePairingCode(credential.code);
+        if (!credential.id.equalsIgnoreCase(id.toString()) || code.isEmpty()) {
+            throw new IllegalArgumentException("被控端返回的连接凭据无效");
+        }
+        data.put("id", id.toString());
+        data.put("code", code);
+        if (!prefs.edit().putString("approved_" + recordId, encrypt(data.toString())).commit()) {
+            throw new IllegalStateException("无法保存已获准设备的凭据");
+        }
+    }
+
+    public ApprovedConnection loadApprovedConnection(String recordId) {
+        String plaintext = decrypt(prefs.getString("approved_" + recordId, null));
+        if (plaintext == null) return null;
+        try {
+            JSONObject data = new JSONObject(plaintext);
+            String id = data.getString("id");
+            String code = NativeBridge.normalizePairingCode(data.getString("code"));
+            if (id.equalsIgnoreCase(UUID.fromString(id).toString()) && !code.isEmpty()) {
+                return new ApprovedConnection(id, code);
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    public void deleteApprovedConnection(String recordId) {
+        prefs.edit().remove("approved_" + recordId).apply();
     }
 
     public void saveRelayAccessKey(String endpointKey, String rawHex) throws Exception {

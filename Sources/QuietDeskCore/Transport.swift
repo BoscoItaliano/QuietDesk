@@ -21,7 +21,12 @@ public enum SecureTransport {
     }
 
     public static func parameters(key: PairingKey, responsiveAcknowledgements: Bool = false) -> NWParameters {
-        parameters(psk: key.data, identity: Data("quietdesk-v1".utf8), responsiveAcknowledgements: responsiveAcknowledgements)
+        let identity = key.approvedConnectionID.map { ConnectionApproval.tlsIdentityPrefix + $0.uuidString.lowercased() } ?? "quietdesk-v1"
+        let value = parameters(psk: key.data, identity: Data(identity.utf8), responsiveAcknowledgements: responsiveAcknowledgements)
+        if let id = key.approvedConnectionID {
+            value.defaultProtocolStack.applicationProtocols.append(ApprovalTransportFramer.clientOptions(id: id))
+        }
+        return value
     }
 
     static func parameters(psk: Data, identity: Data, responsiveAcknowledgements: Bool) -> NWParameters {
@@ -57,6 +62,8 @@ public enum SecureTransport {
 public final class Peer {
     public let queue: DispatchQueue
     public var onReady: (() -> Void)?
+    /// Takes over the raw byte stream on listeners that explicitly route connection-approval requests.
+    public var onUnsecuredReady: ((NWConnection) -> Void)?
     public var onMessage: ((Message) -> Void)?
     public var onMessageHandled: ((Message, @escaping () -> Void) -> Void)?
     public var onClose: ((String) -> Void)?
@@ -164,6 +171,13 @@ public final class Peer {
                 guard let self, !self.closed else { return }
                 switch state {
                 case .ready:
+                    if let handler = self.onUnsecuredReady, connection.metadata(definition: NWProtocolTLS.definition) == nil {
+                        self.onUnsecuredReady = nil
+                        self.timer?.cancel()
+                        self.timer = nil
+                        handler(self.connection)
+                        return
+                    }
                     self.ready = true
                     self.lastReceived = SessionClock.uptime
                     self.updateTransportDiagnostics()

@@ -1,4 +1,5 @@
 pub mod app;
+mod approved_connections;
 mod audio;
 pub mod canvas;
 pub mod capture;

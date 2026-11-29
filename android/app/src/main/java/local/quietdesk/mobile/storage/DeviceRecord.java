@@ -10,6 +10,7 @@ public final class DeviceRecord {
     public int port;
     public String remoteDeviceId;
     public boolean tcpOnly;
+    public boolean requestApproval;
     public int longestEdge;
     public int framesPerSecond;
     public int megabits;
@@ -81,6 +82,7 @@ public final class DeviceRecord {
         obj.put("port", port);
         obj.put("remoteDeviceId", remoteDeviceId);
         obj.put("tcpOnly", tcpOnly);
+        if (requestApproval) obj.put("requestApproval", true);
         obj.put("longestEdge", longestEdge);
         obj.put("framesPerSecond", framesPerSecond);
         obj.put("megabits", megabits);
@@ -93,7 +95,7 @@ public final class DeviceRecord {
     }
 
     public static DeviceRecord fromJson(JSONObject obj) throws JSONException {
-        return new DeviceRecord(
+        DeviceRecord record = new DeviceRecord(
                 obj.getString("id"),
                 obj.optString("name", ""),
                 obj.optString("address", ""),
@@ -108,5 +110,7 @@ public final class DeviceRecord {
                 obj.optString("relayEndpoint", ""),
                 obj.optString("relayDeviceId", ""),
                 obj.optLong("lastConnectedEpochMs", 0L));
+        record.requestApproval = obj.optBoolean("requestApproval", false);
+        return record;
     }
 }

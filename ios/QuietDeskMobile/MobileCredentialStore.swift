@@ -12,6 +12,9 @@ public protocol MobileSecretStoring: Sendable {
     func savePairingCode(_ code: String, for recordID: UUID) throws
     func loadPairingCode(for recordID: UUID) -> String?
     func deletePairingCode(for recordID: UUID)
+    func saveApprovedConnection(_ credential: ApprovedConnectionCredential, for recordID: UUID) throws
+    func loadApprovedConnection(for recordID: UUID) -> ApprovedConnectionCredential?
+    func deleteApprovedConnection(for recordID: UUID)
 }
 
 public final class KeychainMobileSecretStore: MobileSecretStoring, @unchecked Sendable {
@@ -67,11 +70,56 @@ public final class KeychainMobileSecretStore: MobileSecretStoring, @unchecked Se
         ]
         SecItemDelete(query as CFDictionary)
     }
+
+    private struct StoredApproval: Codable {
+        let id: UUID
+        let code: String
+    }
+
+    private func approvalQuery(_ recordID: UUID) -> [CFString: Any] {
+        [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: "\(service).approved-connections",
+            kSecAttrAccount: recordID.uuidString.lowercased()
+        ]
+    }
+
+    public func saveApprovedConnection(_ credential: ApprovedConnectionCredential, for recordID: UUID) throws {
+        let data = try JSONEncoder().encode(StoredApproval(id: credential.id, code: credential.key.code))
+        let query = approvalQuery(recordID)
+        var status = SecItemUpdate(query as CFDictionary, [kSecValueData: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var insert = query
+            insert[kSecValueData] = data
+            insert[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(insert as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else {
+            throw DeskError.system("无法保存已获准设备的凭据", status)
+        }
+    }
+
+    public func loadApprovedConnection(for recordID: UUID) -> ApprovedConnectionCredential? {
+        var query = approvalQuery(recordID)
+        query[kSecReturnData] = true
+        query[kSecMatchLimit] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              let stored = try? JSONDecoder().decode(StoredApproval.self, from: data),
+              let key = try? PairingKey(code: stored.code) else { return nil }
+        return ApprovedConnectionCredential(id: stored.id, key: key)
+    }
+
+    public func deleteApprovedConnection(for recordID: UUID) {
+        SecItemDelete(approvalQuery(recordID) as CFDictionary)
+    }
 }
 
 public final class InMemoryMobileSecretStore: MobileSecretStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var map: [UUID: String] = [:]
+    private var approvals: [UUID: ApprovedConnectionCredential] = [:]
 
     public init() {}
 
@@ -87,6 +135,18 @@ public final class InMemoryMobileSecretStore: MobileSecretStoring, @unchecked Se
     public func deletePairingCode(for recordID: UUID) {
         lock.withLock { _ = map.removeValue(forKey: recordID) }
     }
+
+    public func saveApprovedConnection(_ credential: ApprovedConnectionCredential, for recordID: UUID) throws {
+        lock.withLock { approvals[recordID] = credential }
+    }
+
+    public func loadApprovedConnection(for recordID: UUID) -> ApprovedConnectionCredential? {
+        lock.withLock { approvals[recordID] }
+    }
+
+    public func deleteApprovedConnection(for recordID: UUID) {
+        lock.withLock { _ = approvals.removeValue(forKey: recordID) }
+    }
 }
 
 /// Persists non-secret `ConnectionRecord` entries and the viewer's stable `DeviceIdentity`.
@@ -95,6 +155,7 @@ public final class MobileDeviceStore: @unchecked Sendable {
         var viewerDeviceID: UUID
         var records: [ConnectionRecord]
         var tcpOnlyRecordIDs: Set<UUID>
+        var approvalRecordIDs: Set<UUID>?
     }
 
     private let fileURL: URL
@@ -137,6 +198,19 @@ public final class MobileDeviceStore: @unchecked Sendable {
         lock.withLock { state.tcpOnlyRecordIDs.contains(id) }
     }
 
+    public func usesConnectionApproval(_ id: UUID) -> Bool {
+        lock.withLock { state.approvalRecordIDs?.contains(id) == true }
+    }
+
+    public func saveApprovedConnection(_ credential: ApprovedConnectionCredential, for recordID: UUID) throws {
+        try lock.withLock {
+            guard state.approvalRecordIDs?.contains(recordID) == true else {
+                throw DeskError.invalid("连接记录已更改，请重新发起连接")
+            }
+            try secrets.saveApprovedConnection(credential, for: recordID)
+        }
+    }
+
     @discardableResult
     public func upsert(
         id: UUID? = nil,
@@ -148,7 +222,8 @@ public final class MobileDeviceStore: @unchecked Sendable {
         videoSettings: StreamSettings? = nil,
         relay: RelayConnectionInfo? = nil,
         deviceID: UUID? = nil,
-        wakeOnLAN: WakeOnLANConfiguration? = nil
+        wakeOnLAN: WakeOnLANConfiguration? = nil,
+        resetApproval: Bool = false
     ) throws -> ConnectionRecord {
         let normalizedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let relayOnly = relay?.strategy == .relay
@@ -156,17 +231,39 @@ public final class MobileDeviceStore: @unchecked Sendable {
             throw DeskError.invalid("请填写有效的直连地址与端口，或选择通过中继节点连接")
         }
         let effectivePort: UInt16 = port > 0 ? port : 5908
-        let key = try PairingKey(code: code)
+        let normalizedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = normalizedCode.isEmpty ? nil : try PairingKey(code: normalizedCode)
 
-        let saved: ConnectionRecord = lock.withLock {
-            if let existingIndex = state.records.firstIndex(where: { rec in
-                if let id, rec.id == id { return true }
+        return try lock.withLock {
+            let existingIndex = state.records.firstIndex { rec in
+                if let id { return rec.id == id }
                 if let deviceID, rec.deviceID == deviceID { return true }
                 if let r = relay, rec.relay?.deviceID == r.deviceID { return true }
                 return !normalizedAddress.isEmpty
                     && rec.address.caseInsensitiveCompare(normalizedAddress) == .orderedSame
                     && rec.port == effectivePort
-            }) {
+            }
+            let recordID = existingIndex.map { state.records[$0].id } ?? id ?? UUID()
+            if let key {
+                try secrets.savePairingCode(key.code, for: recordID)
+                secrets.deleteApprovedConnection(for: recordID)
+                state.approvalRecordIDs?.remove(recordID)
+            } else {
+                secrets.deletePairingCode(for: recordID)
+                let destinationChanged = existingIndex.map { index in
+                    let current = state.records[index]
+                    return current.address.caseInsensitiveCompare(normalizedAddress) != .orderedSame
+                        || current.port != effectivePort
+                        || current.relay?.endpoint != relay?.endpoint
+                        || current.relay?.deviceID != relay?.deviceID
+                } ?? false
+                if resetApproval || destinationChanged {
+                    secrets.deleteApprovedConnection(for: recordID)
+                }
+                if state.approvalRecordIDs == nil { state.approvalRecordIDs = [] }
+                state.approvalRecordIDs?.insert(recordID)
+            }
+            if let existingIndex {
                 var updated = state.records[existingIndex]
                 updated.address = normalizedAddress
                 updated.port = effectivePort
@@ -186,7 +283,7 @@ public final class MobileDeviceStore: @unchecked Sendable {
                     ? (relay.map { "中继设备 \($0.deviceID.uuidString.prefix(8))" } ?? "远程桌面")
                     : normalizedAddress
                 let record = ConnectionRecord(
-                    id: id ?? UUID(),
+                    id: recordID,
                     address: normalizedAddress,
                     port: effectivePort,
                     name: name.isEmpty ? fallbackTitle : name,
@@ -202,8 +299,17 @@ public final class MobileDeviceStore: @unchecked Sendable {
                 return record
             }
         }
-        try secrets.savePairingCode(key.code, for: saved.id)
-        return saved
+    }
+
+    public func updateDiscoveredEndpoint(recordID: UUID, deviceID: UUID, address: String, port: UInt16) -> ConnectionRecord? {
+        lock.withLock {
+            guard !address.isEmpty, port > 0,
+                  let index = state.records.firstIndex(where: { $0.id == recordID && $0.deviceID == deviceID }) else { return nil }
+            state.records[index].address = address
+            state.records[index].port = port
+            persistLocked()
+            return state.records[index]
+        }
     }
 
     public func updateConfirmedHost(
@@ -228,9 +334,11 @@ public final class MobileDeviceStore: @unchecked Sendable {
         lock.withLock {
             state.records.removeAll { $0.id == id }
             state.tcpOnlyRecordIDs.remove(id)
+            state.approvalRecordIDs?.remove(id)
             persistLocked()
         }
         secrets.deletePairingCode(for: id)
+        secrets.deleteApprovedConnection(for: id)
     }
 
     private func persistLocked() {

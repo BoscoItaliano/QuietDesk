@@ -45,6 +45,7 @@ pub(super) const QUALITY_LIMIT: usize = 1109;
 pub(super) const MAC_MODIFIERS: usize = 1110;
 pub(super) const SHARED_DISPLAY: usize = 1111;
 pub(super) const SHARING_SUMMARY: usize = 1112;
+pub(super) const AUTHORIZED_DEVICES: usize = 1113;
 pub(super) const UPDATE_STATUS: usize = 1201;
 pub(super) const UPDATE_ACTION: usize = 1202;
 pub(super) const UPDATE_NOTES: usize = 1203;
@@ -520,6 +521,7 @@ impl Workspace {
                 (section, 0, "访问与权限", 14, 238, -14, 24),
                 (Check, ALLOW_CONTROL, "允许控制端操作键盘和鼠标", 14, 276, -14, 27),
                 (small, 0, "关闭后，已连接的控制端仍可查看画面。", 15, 311, -14, 23),
+                (Button, AUTHORIZED_DEVICES, "已授权设备", 14, 338, 95, 26),
                 (Button, COPY_CODE, "复制配对码", 14, 367, 95, 29),
                 (Button, NEW_CODE, "重新生成", 116, 367, 83, 29),
                 (multiline, SHARING_TAILNET, "", 14, 402, -14, 40),
@@ -1061,7 +1063,7 @@ impl Workspace {
             FORGET => ButtonKind::Danger,
             COPY_CODE | NEW_CODE | UPDATE_NOTES | TAILSCALE_LOGOUT | HEADSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_COPY | TAILSCALE_DISABLE
             | HEADSCALE_DISABLE | HEADSCALE_SAVE | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | CANCEL_CONNECTION | DETAIL_EDIT
-            | DETAIL_MENU | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | ABOUT | MANAGE_RECORDS => ButtonKind::Secondary,
+            | DETAIL_MENU | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | ABOUT | MANAGE_RECORDS | AUTHORIZED_DEVICES => ButtonKind::Secondary,
             _ => return false,
         };
         self.theme.borrow().draw_button(item, button);

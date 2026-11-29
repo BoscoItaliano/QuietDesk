@@ -552,7 +552,8 @@ struct MobileRootView: View {
                     deviceID: draft.deviceID,
                     relayStrategy: draft.relayStrategy,
                     relayEndpointAddress: draft.relayEndpointAddress,
-                    relayDeviceIDText: draft.relayDeviceIDText
+                    relayDeviceIDText: draft.relayDeviceIDText,
+                    resetApproval: draft.resetApproval
                 )
             }
         case .invite:
@@ -633,7 +634,8 @@ struct MobileRootView: View {
             deviceID: record.deviceID,
             relayStrategy: record.relay?.strategy ?? .direct,
             relayEndpointAddress: record.relay?.endpoint.address ?? "",
-            relayDeviceIDText: (record.relay?.deviceID ?? record.knownRelayDeviceID ?? record.deviceID)?.uuidString ?? ""
+            relayDeviceIDText: (record.relay?.deviceID ?? record.knownRelayDeviceID ?? record.deviceID)?.uuidString ?? "",
+            hasApprovedConnection: viewModel.store.secrets.loadApprovedConnection(for: record.id) != nil
         ))
     }
 
@@ -648,18 +650,12 @@ struct MobileRootView: View {
             return
         }
         if existing.address != host.host || existing.port != host.port,
-           let code = viewModel.store.secrets.loadPairingCode(for: existing.id),
-           let updated = try? viewModel.store.upsert(
-               id: existing.id,
+           let deviceID = host.deviceID,
+           let updated = viewModel.store.updateDiscoveredEndpoint(
+               recordID: existing.id,
+               deviceID: deviceID,
                address: host.host,
-               port: host.port,
-               name: existing.name,
-               code: code,
-               tcpOnly: viewModel.store.isTCPOnly(existing.id),
-               videoSettings: existing.videoSettings,
-               relay: existing.relay,
-               deviceID: host.deviceID ?? existing.deviceID,
-               wakeOnLAN: existing.wakeOnLAN
+               port: host.port
            ) {
             existing = updated
             viewModel.reload()
@@ -704,6 +700,8 @@ private struct ConnectionEditorDraft {
     var relayEndpointAddress = ""
     var relayDeviceIDText = ""
     var importSource: String?
+    var hasApprovedConnection = false
+    var resetApproval = false
 
     mutating func apply(_ invitation: ConnectionInvitation, source: String) {
         address = invitation.address
@@ -767,7 +765,7 @@ private struct ConnectionEditorSheet: View {
                     }
 
                     VStack(alignment: .leading, spacing: 5) {
-                        MobileField(label: "配对码") {
+                        MobileField(label: "配对码（可选）") {
                             HStack(spacing: 0) {
                                 Group {
                                     if revealCode {
@@ -790,9 +788,13 @@ private struct ConnectionEditorSheet: View {
                                 .accessibilityLabel(revealCode ? "隐藏配对码" : "显示配对码")
                             }
                         }
-                        Text("可在远端设备的共享页面查看。")
+                        Text("留空时由对方在被控设备上确认。对方同意后，此设备可直接连接。")
                             .font(.caption)
                             .foregroundStyle(MobilePalette.muted)
+                        if draft.hasApprovedConnection && draft.code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Toggle("保存并连接时重新申请授权", isOn: $draft.resetApproval)
+                                .font(.footnote)
+                        }
                     }
                     advancedOptions
 
@@ -982,7 +984,7 @@ private struct ConnectionHelpSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     MobilePageTitle(title: "如何连接")
                     Text("在 Mac、Windows 或支持屏幕共享的 Android 设备打开 QuietDesk 的共享页。扫码或复制连接邀请后，在手机上确认设备信息并连接。")
-                    Text("也可以手动输入远端地址、端口和共享页面显示的配对码。")
+                    Text("也可以手动输入远端地址和端口，配对码可留空。")
                 }
                 .foregroundStyle(MobilePalette.muted)
                 .frame(maxWidth: 570, alignment: .leading)

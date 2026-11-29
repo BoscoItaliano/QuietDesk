@@ -21,6 +21,9 @@ public enum MediaChannelRole: String, Codable, CaseIterable, Hashable, Sendable 
 public enum MediaSecureTransport {
     public static func tlsParameters(key: PairingKey, roles: [MediaChannelRole], responsiveAcknowledgements: Bool = true) throws -> NWParameters {
         guard !roles.isEmpty, Set(roles).count == roles.count else { throw DeskError.invalid("媒体通道角色无效") }
+        guard key.approvedConnectionID == nil || !roles.contains(.portMapping) else {
+            throw DeskError.invalid("端口映射需要单独的配对码")
+        }
         let mappingOnly = roles == [.portMapping]
         let identity = Data("quietdesk-mapping-v1".utf8)
         let mappingKey = roles.contains(.portMapping)

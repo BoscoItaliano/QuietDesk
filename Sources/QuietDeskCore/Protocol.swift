@@ -90,6 +90,7 @@ public enum Wire {
 
 public struct PairingKey: Sendable {
     public let data: Data
+    public let approvedConnectionID: UUID?
     public var code: String {
         let hex = data.map { String(format: "%02X", $0) }.joined()
         return stride(from: 0, to: hex.count, by: 8).map { offset in
@@ -113,7 +114,7 @@ public struct PairingKey: Sendable {
             bytes.append(value)
             cursor = end
         }
-        self.data = bytes
+        self.init(data: bytes)
     }
 
     public static func generate() throws -> PairingKey {
@@ -123,7 +124,10 @@ public struct PairingKey: Sendable {
         return PairingKey(data: Data(bytes))
     }
 
-    private init(data: Data) { self.data = data }
+    init(data: Data, approvedConnectionID: UUID? = nil) {
+        self.data = data
+        self.approvedConnectionID = approvedConnectionID
+    }
 }
 
 public struct StreamSettings: Codable, Equatable, Sendable {

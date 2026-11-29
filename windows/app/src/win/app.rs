@@ -1,6 +1,7 @@
 //! The sessions behind the windows: a listener that serves one viewer at a time, and a viewer connection
 //! with its decode thread. Both run on the network thread's runtime and report through callbacks.
 
+use super::approved_connections::ApprovedConnections;
 use super::codec::{H264Decoder, MediaFoundation, Picture};
 use super::pipeline::WindowsHost;
 pub use super::tailnet::{TailnetRoute, ViewerTarget};
@@ -12,6 +13,7 @@ use quietdesk_core::host::{self, HostCommand, HostConnections, HostEvent, HostOp
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId, window};
 use quietdesk_core::messages::{DeviceIdentity, StreamSettings};
 use quietdesk_core::pairing::PairingKey;
+use quietdesk_core::pairing_approval::{self, APPROVAL_TIMEOUT, HostPending, Incoming};
 use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::pixel::nv12_to_bgra;
 use quietdesk_core::reliability::{self, Attempt, RetryStatus, ViewerControl};
@@ -19,20 +21,98 @@ use quietdesk_core::tls;
 use quietdesk_core::video::VideoPacket;
 use quietdesk_core::viewer::{ViewerEnd, ViewerEvent, ViewerPlatform};
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::{Arc, Condvar, Mutex};
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum HostNotice {
     Listening(Arc<TcpListener>),
     MediaSocket(bool, Arc<std::net::UdpSocket>),
     /// Sharing could not start or had to stop.
     Failed(String),
+    Approval(ConnectionApproval),
     DisplayError(String),
     Connected,
     Session(HostEvent),
     Ended(String),
+}
+
+pub struct ConnectionApproval {
+    pub(super) name: String,
+    pub(super) comparison_code: String,
+    pub(super) address: Option<SocketAddr>,
+    pub(super) reply: oneshot::Sender<bool>,
+}
+
+impl std::fmt::Debug for ConnectionApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionApproval").finish_non_exhaustive()
+    }
+}
+
+enum HostOpening {
+    Control { stream: tls::SecureStream, grant: Option<(uuid::Uuid, tls::Acceptor)> },
+    Approval { pending: Box<HostPending>, address: Option<SocketAddr>, store: ApprovedConnections },
+    Auxiliary,
+}
+
+async fn open_host_connection(mut tcp: TcpStream, acceptor: tls::Acceptor, approved: Option<ApprovedConnections>, host_name: String) -> Result<HostOpening> {
+    match pairing_approval::classify(&mut tcp).await? {
+        Incoming::Legacy => {
+            let (role, stream) = acceptor.accept_role(tcp).await?;
+            Ok(if role.is_none() { HostOpening::Control { stream, grant: None } } else { HostOpening::Auxiliary })
+        }
+        Incoming::Approval => {
+            let store = approved.ok_or_else(|| DeskError::platform("本机无法保存设备授权"))?;
+            let address = tcp.peer_addr().ok();
+            let pending = pairing_approval::accept(tcp, &host_name).await?;
+            Ok(HostOpening::Approval { pending: Box::new(pending), address, store })
+        }
+        Incoming::Trusted(id) => {
+            let store = approved.ok_or_else(|| DeskError::Pairing("此设备的连接授权不存在".into()))?;
+            let key = store.lookup(id)?.ok_or_else(|| DeskError::Pairing("此设备的连接授权不存在".into()))?;
+            let acceptor = tls::Acceptor::new_trusted(id, &key)?;
+            let (role, stream) = acceptor.accept_role(tcp).await?;
+            if store.lookup(id)?.as_ref() != Some(&key) {
+                return Err(DeskError::Pairing("此设备的连接授权已撤销".into()));
+            }
+            Ok(if role.is_none() { HostOpening::Control { stream, grant: Some((id, acceptor)) } } else { HostOpening::Auxiliary })
+        }
+    }
+}
+
+async fn settle_approval(mut pending: HostPending, address: Option<SocketAddr>, store: ApprovedConnections, notify: impl Fn(HostNotice)) -> Result<()> {
+    let (reply, decision) = oneshot::channel();
+    notify(HostNotice::Approval(ConnectionApproval {
+        name: pending.display_name().to_owned(),
+        comparison_code: pending.comparison_code().to_owned(),
+        address,
+        reply,
+    }));
+    let accepted = tokio::select! {
+        r = tokio::time::timeout(APPROVAL_TIMEOUT, decision) => matches!(r, Ok(Ok(true))),
+        _ = pending.disconnected() => return Ok(()),
+    };
+    if !accepted {
+        return pending.finish(None).await;
+    }
+    let grant = match store.issue(pending.display_name()) {
+        Ok(grant) => grant,
+        Err(error) => {
+            let _ = pending.finish(None).await;
+            return Err(error);
+        }
+    };
+    if let Err(error) = pending.finish(Some(&grant)).await {
+        let _ = store.revoke(grant.id);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -115,16 +195,24 @@ pub async fn serve_host(
     };
     let listener = Arc::new(listener);
     notify(HostNotice::Listening(listener.clone()));
+    let approved = ApprovedConnections::for_account().ok();
+    let host_name = options.lock().unwrap().name.clone();
+    let mut next_approval = Instant::now();
     let remember = |options: &Mutex<HostOptions>, command: &HostCommand| match command {
         HostCommand::AllowControl(allowed) => options.lock().unwrap().allow_control = *allowed,
         HostCommand::Clipboard(enabled) => options.lock().unwrap().clipboard = *enabled,
         HostCommand::End | HostCommand::SelectDisplay(_) | HostCommand::RefreshDisplays => {}
     };
     loop {
-        let mut waiting = tls::PendingHandshakes::new(&acceptor);
-        let stream = loop {
+        let mut waiting = JoinSet::new();
+        let mut approvals = JoinSet::new();
+        let (stream, grant) = loop {
             tokio::select! {
-                accepted = listener.accept() => { if let Ok((tcp, _)) = accepted { waiting.start(tcp); } }
+                accepted = listener.accept() => {
+                    if let Ok((tcp, _)) = accepted && waiting.len() < 4 {
+                        waiting.spawn(open_host_connection(tcp, acceptor.clone(), approved.clone(), host_name.clone()));
+                    }
+                }
                 command = commands.recv() => match command {
                     Some(command) => {
                         if matches!(command, HostCommand::SelectDisplay(_) | HostCommand::RefreshDisplays) {
@@ -154,16 +242,31 @@ pub async fn serve_host(
                     }
                     None => return,
                 },
-                secured = waiting.next() => match secured {
-                    Ok((None, stream)) => break stream,
-                    Ok((Some(_), _)) => {}
-                    Err(error) => log::info!("a connection did not complete the pairing handshake: {error}"),
+                secured = waiting.join_next(), if !waiting.is_empty() => match secured {
+                    Some(Ok(Ok(HostOpening::Control { stream, grant }))) => break (stream, grant),
+                    Some(Ok(Ok(HostOpening::Approval { pending, address, store }))) => {
+                        if approvals.is_empty() && Instant::now() >= next_approval {
+                            next_approval = Instant::now() + Duration::from_secs(5);
+                            approvals.spawn(settle_approval(*pending, address, store, notify.clone()));
+                        }
+                    }
+                    Some(Ok(Err(error))) => log::info!("a connection did not complete the pairing handshake: {error}"),
+                    _ => {}
                 },
+                settled = approvals.join_next(), if !approvals.is_empty() => {
+                    if let Some(Ok(Err(error))) = settled {
+                        log::warn!("could not complete a device approval: {error}");
+                    }
+                }
             }
         };
+        drop(approvals);
         drop(waiting);
         let Some(session_activity) = activity.start_session() else { continue };
-        let mut active = tls::PendingHandshakes::new(&acceptor);
+        let mut active = match grant {
+            Some((id, acceptor)) => tls::PendingHandshakes::new_trusted(&acceptor, id),
+            None => tls::PendingHandshakes::new(&acceptor),
+        };
         let (auxiliary, accepted) = mpsc::channel(4);
         let address = stream.get_ref().local_addr().ok();
         let report = notify.clone();

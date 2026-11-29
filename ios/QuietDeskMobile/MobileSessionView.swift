@@ -433,10 +433,17 @@ struct MobileSessionContainerView: View {
             EmptyView()
         case .connecting(let attempt):
             statusCard(
-                attempt <= 1 ? "正在建立加密连接" : "正在尝试第 \(attempt) 次连接",
-                message: "正在等待远端设备响应。",
+                session.requestingConnectionApproval
+                    ? (session.comparisonCode != nil && !session.comparisonConfirmed ? "确认本次连接" : "等待对方同意连接")
+                    : (attempt <= 1 ? "正在建立加密连接" : "正在尝试第 \(attempt) 次连接"),
+                message: session.comparisonCode.map { "校验号 \($0)\n请与被控端核对。号码一致时，双方分别确认。" }
+                    ?? (session.requestingConnectionApproval ? "正在向被控设备发起授权请求。" : "正在等待远端设备响应。"),
                 progress: true
             ) {
+                if session.comparisonCode != nil && !session.comparisonConfirmed {
+                    Button("校验号一致", action: session.confirmConnectionComparisonCode)
+                        .buttonStyle(MobileActionStyle(prominent: true))
+                }
                 Button("取消连接", role: .cancel, action: onClose)
                     .buttonStyle(MobileActionStyle())
             }

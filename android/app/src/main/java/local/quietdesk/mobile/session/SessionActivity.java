@@ -63,7 +63,9 @@ import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.DeviceRecord;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
 import local.quietdesk.mobile.storage.RelayNodeStore;
+import local.quietdesk.mobile.storage.SecureCredentialStore;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
@@ -122,6 +124,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private DeviceRecordStore store;
     private DeviceRecord record;
     private long sessionHandle;
+    private long approvalHandle;
+    private String approvalComparisonCode;
+    private boolean comparisonConfirmed;
+    private SecureCredentialStore.ApprovedConnection pendingApprovedConnection;
     private VideoSurfaceDecoder decoder;
     private AudioTrackPlayer audioPlayer;
     private TouchInputController touchController;
@@ -234,6 +240,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
             uiHandler.postDelayed(this, 16);
         }
     };
+    private final Runnable approvalPollTask = new Runnable() {
+        @Override
+        public void run() {
+            if (approvalHandle == 0 || isFinishing()) return;
+            if (pollApproval()) uiHandler.postDelayed(this, 150);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -243,8 +256,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         store = new DeviceRecordStore(this);
         String recordId = getIntent().getStringExtra(EXTRA_RECORD_ID);
         record = store.findById(recordId);
-        String pairingCode = record != null ? store.secrets.loadPairingCode(record.id) : null;
-        if (record == null || pairingCode == null || pairingCode.isEmpty()) {
+        String pairingCode = record == null || record.requestApproval ? null : store.secrets.loadPairingCode(record.id);
+        if (record == null || (!record.requestApproval && pairingCode == null)) {
             finish();
             return;
         }
@@ -252,7 +265,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
         activeSessionCount++;
         buildUi();
         enterImmersiveFullscreen();
-        startNativeSession(pairingCode);
+        if (!record.requestApproval) {
+            startNativeSession(pairingCode, null);
+        } else {
+            SecureCredentialStore.ApprovedConnection approved = store.secrets.loadApprovedConnection(record.id);
+            if (approved != null) {
+                startNativeSession(approved.code, approved.id);
+            } else {
+                startApproval();
+            }
+        }
     }
 
     private void buildUi() {
@@ -952,7 +974,115 @@ public final class SessionActivity extends Activity implements TouchInputControl
         stageLayout.addView(centerOverlay, overlayParams);
     }
 
-    private void startNativeSession(String pairingCode) {
+    private JSONObject viewerConfig() throws JSONException {
+        JSONObject cfg = new JSONObject();
+        cfg.put("host", record.address);
+        cfg.put("port", record.port);
+        cfg.put("allowUdp", !record.tcpOnly);
+        cfg.put("deviceId", store.viewerDeviceId());
+        cfg.put("deviceName", store.viewerDeviceName());
+
+        if (record.relayStrategy != null && !"direct".equals(record.relayStrategy)) {
+            cfg.put("relayStrategy", record.relayStrategy);
+            cfg.put("relayEndpoint", record.relayEndpoint);
+            cfg.put("relayDeviceId", record.relayDeviceId);
+            String relayKey = store.relays.loadAccessKey(record.relayEndpoint);
+            if (relayKey != null && !relayKey.isEmpty()) cfg.put("relayAccessKey", relayKey);
+            RelayNodeStore.RelayNode node = store.relays.find(record.relayEndpoint);
+            if (node != null) {
+                cfg.put("relayPeerAssist", node.peerAssist);
+                if (!node.pinnedCertBase64.isEmpty()) cfg.put("relayPinnedCert", node.pinnedCertBase64);
+            }
+        }
+        return cfg;
+    }
+
+    private void startApproval() {
+        try {
+            approvalHandle = NativeBridge.approvalStart(viewerConfig().toString());
+            if (approvalHandle == 0) {
+                showOverlay("无法发起授权", "请检查被控端地址或中继连接设置。", null, null, "返回");
+                return;
+            }
+            approvalComparisonCode = null;
+            comparisonConfirmed = false;
+            pendingApprovedConnection = null;
+            showOverlay("等待对方同意连接", "正在向被控设备发起授权请求。", null, null, "取消连接");
+            uiHandler.post(approvalPollTask);
+        } catch (JSONException e) {
+            showOverlay("无法发起授权", "连接设置无效。", null, null, "返回");
+        }
+    }
+
+    private boolean pollApproval() {
+        try {
+            JSONObject status = new JSONObject(NativeBridge.approvalStatus(approvalHandle));
+            switch (status.getString("state")) {
+                case "waiting":
+                    return true;
+                case "comparison":
+                    String code = status.getString("comparison");
+                    if (!code.equals(approvalComparisonCode)) {
+                        approvalComparisonCode = code;
+                        showApprovalComparison();
+                    }
+                    return true;
+                case "approved":
+                    approvalComparisonCode = status.getString("comparison");
+                    pendingApprovedConnection = new SecureCredentialStore.ApprovedConnection(
+                            status.getString("id"), status.getString("code"));
+                    stopApproval();
+                    if (comparisonConfirmed) finishApprovedConnection();
+                    else showApprovalComparison();
+                    return false;
+                default:
+                    String reason = status.optString("reason", "被控端未完成确认。");
+                    stopApproval();
+                    showOverlay("连接未获授权", reason, "重新申请", this::startApproval, "返回");
+                    return false;
+            }
+        } catch (JSONException e) {
+            stopApproval();
+            showOverlay("连接未获授权", "无法读取被控端的授权状态。", "重新申请", this::startApproval, "返回");
+            return false;
+        }
+    }
+
+    private void showApprovalComparison() {
+        showOverlay(comparisonConfirmed ? "等待对方同意连接" : "确认本次连接",
+                "校验号 " + approvalComparisonCode + "\n请与被控端核对。号码一致时，双方分别确认。",
+                comparisonConfirmed ? null : "校验号一致",
+                comparisonConfirmed ? null : this::confirmApprovalComparison, "取消连接");
+    }
+
+    private void confirmApprovalComparison() {
+        if (isFinishing() || approvalComparisonCode == null) return;
+        comparisonConfirmed = true;
+        if (pendingApprovedConnection != null) finishApprovedConnection();
+        else showApprovalComparison();
+    }
+
+    private void finishApprovedConnection() {
+        SecureCredentialStore.ApprovedConnection approved = pendingApprovedConnection;
+        pendingApprovedConnection = null;
+        approvalComparisonCode = null;
+        try {
+            store.secrets.saveApprovedConnection(record.id, approved);
+        } catch (Exception e) {
+            showOverlay("无法保存授权", "请检查设备的安全存储后重新连接。", "重新申请", this::startApproval, "返回");
+            return;
+        }
+        showOverlay("正在建立加密连接", "已保存设备授权。", null, null, "取消连接");
+        startNativeSession(approved.code, approved.id);
+    }
+
+    private void stopApproval() {
+        if (approvalHandle == 0) return;
+        NativeBridge.approvalStop(approvalHandle);
+        approvalHandle = 0;
+    }
+
+    private void startNativeSession(String pairingCode, String approvedID) {
         try {
             appliedLongestEdge = record.longestEdge;
             appliedFps = record.framesPerSecond;
@@ -963,35 +1093,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 clipStorage.mkdirs();
             }
 
-            JSONObject cfg = new JSONObject();
-            cfg.put("host", record.address);
-            cfg.put("port", record.port);
+            JSONObject cfg = viewerConfig();
             cfg.put("code", pairingCode);
+            cfg.put("approvedId", approvedID);
             cfg.put("longestEdge", record.longestEdge);
             cfg.put("framesPerSecond", record.framesPerSecond);
             cfg.put("megabits", record.megabits);
             cfg.put("autoReconnect", true);
-            cfg.put("allowUdp", !record.tcpOnly);
-            cfg.put("deviceId", store.viewerDeviceId());
-            cfg.put("deviceName", store.viewerDeviceName());
             cfg.put("storageDir", clipStorage.getAbsolutePath());
-
-            if (record.relayStrategy != null && !"direct".equals(record.relayStrategy)) {
-                cfg.put("relayStrategy", record.relayStrategy);
-                cfg.put("relayEndpoint", record.relayEndpoint);
-                cfg.put("relayDeviceId", record.relayDeviceId);
-                String relayKey = store.relays.loadAccessKey(record.relayEndpoint);
-                if (relayKey != null && !relayKey.isEmpty()) {
-                    cfg.put("relayAccessKey", relayKey);
-                }
-                RelayNodeStore.RelayNode node = store.relays.find(record.relayEndpoint);
-                if (node != null) {
-                    cfg.put("relayPeerAssist", node.peerAssist);
-                    if (!node.pinnedCertBase64.isEmpty()) {
-                        cfg.put("relayPinnedCert", node.pinnedCertBase64);
-                    }
-                }
-            }
 
             sessionHandle = NativeBridge.viewerStart(cfg.toString());
             if (sessionHandle == 0) {
@@ -1307,6 +1416,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     protected void onDestroy() {
         polling = false;
         uiHandler.removeCallbacksAndMessages(null);
+        stopApproval();
         unregisterNetworkHandoffMonitor();
         stopAudioPlayer();
         stopDecoder();

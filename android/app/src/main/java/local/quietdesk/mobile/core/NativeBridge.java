@@ -22,6 +22,12 @@ public final class NativeBridge {
 
     public static native long viewerStart(String configJson);
 
+    public static native long approvalStart(String configJson);
+
+    public static native String approvalStatus(long handle);
+
+    public static native void approvalStop(long handle);
+
     public static native int viewerCommand(long handle, String commandJson);
 
     public static native String viewerPollEvents(long handle, int maxEvents);

@@ -75,8 +75,12 @@ final class MobileHomeViewModel: ObservableObject {
     }
 
     func connectSaved(_ record: ConnectionRecord) {
-        guard let code = store.secrets.loadPairingCode(for: record.id),
-              let key = try? PairingKey(code: code) else {
+        let key: PairingKey?
+        if store.usesConnectionApproval(record.id) {
+            key = store.secrets.loadApprovedConnection(for: record.id)?.pairingKey
+        } else if let code = store.secrets.loadPairingCode(for: record.id), let manualKey = try? PairingKey(code: code) {
+            key = manualKey
+        } else {
             alertMessage = "未找到该设备的配对码，请编辑连接并重新填入配对码或扫码导入"
             return
         }
@@ -133,7 +137,8 @@ final class MobileHomeViewModel: ObservableObject {
         deviceID: UUID?,
         relayStrategy: RelayConnectionStrategy,
         relayEndpointAddress: String,
-        relayDeviceIDText: String
+        relayDeviceIDText: String,
+        resetApproval: Bool
     ) throws {
         let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsedPort = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 5908
@@ -174,7 +179,8 @@ final class MobileHomeViewModel: ObservableObject {
             tcpOnly: tcpOnly,
             relay: relayInfo,
             deviceID: deviceID,
-            wakeOnLAN: wolConfig
+            wakeOnLAN: wolConfig,
+            resetApproval: resetApproval
         )
         reload()
         connectSaved(saved)

@@ -24,7 +24,7 @@ public final class MobileViewerSession: ObservableObject {
         public let displayTitle: String
         public let host: String
         public let port: UInt16
-        public let key: PairingKey
+        public let key: PairingKey?
         public let preferredSettings: StreamSettings?
         public let preferredChroma: VideoChromaSubsampling?
         public let udpEnabled: Bool
@@ -40,7 +40,7 @@ public final class MobileViewerSession: ObservableObject {
             displayTitle: String,
             host: String,
             port: UInt16,
-            key: PairingKey,
+            key: PairingKey?,
             preferredSettings: StreamSettings? = nil,
             preferredChroma: VideoChromaSubsampling? = nil,
             udpEnabled: Bool = true,
@@ -69,6 +69,9 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     @Published public private(set) var phase: Phase = .idle
+    @Published public private(set) var requestingConnectionApproval = false
+    @Published public private(set) var comparisonCode: String?
+    @Published public private(set) var comparisonConfirmed = false
     @Published public private(set) var hostName: String = ""
     @Published public private(set) var canControl: Bool = false
     @Published public private(set) var videoWidth: Int = 1920
@@ -162,6 +165,9 @@ public final class MobileViewerSession: ObservableObject {
     private var lastNetworkSignature: String?
 
     private var target: Target?
+    private var sessionPairingKey: PairingKey?
+    private var approvalTask: Task<Void, Never>?
+    private var pendingApprovedConnection: ApprovedConnectionCredential?
     private var attemptGeneration: UInt64 = 0
     private var controlPeer: Peer?
     private var mediaSession: MediaSession?
@@ -212,6 +218,7 @@ public final class MobileViewerSession: ObservableObject {
     public func start(_ target: Target) {
         stopInternal(reason: nil, resetTarget: true)
         self.target = target
+        self.sessionPairingKey = target.key
         self.hostName = target.displayTitle
         self.backoff.reset()
         self.decodedFrameCount = 0
@@ -234,6 +241,12 @@ public final class MobileViewerSession: ObservableObject {
 
     public func disconnect() {
         stopInternal(reason: "已断开连接", resetTarget: true)
+    }
+
+    public func confirmConnectionComparisonCode() {
+        guard requestingConnectionApproval, comparisonCode != nil else { return }
+        comparisonConfirmed = true
+        finishApprovedConnectionIfReady()
     }
 
     public func releaseAllInputs() {
@@ -825,7 +838,11 @@ public final class MobileViewerSession: ObservableObject {
             }
             activeDialHost = host
             activeDialPort = port
-            let tlsParams = try MediaSecureTransport.tlsParameters(key: target.key, roles: [.control])
+            guard let key = sessionPairingKey else {
+                beginConnectionApproval(endpoint: .hostPort(host: NWEndpoint.Host(host), port: nwPort), target: target, generation: generation)
+                return
+            }
+            let tlsParams = try MediaSecureTransport.tlsParameters(key: key, roles: [.control])
             let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: tlsParams)
             let peer = Peer(connection: connection, handshakeTimeout: handshakeTimeout)
             self.controlPeer = peer
@@ -869,6 +886,58 @@ public final class MobileViewerSession: ObservableObject {
         } catch {
             phase = .ended(reason: error.localizedDescription)
             updateIdleTimer()
+        }
+    }
+
+    private func beginConnectionApproval(endpoint: NWEndpoint, target: Target, generation: UInt64) {
+        guard let store, let recordID = target.recordID, store.usesConnectionApproval(recordID) else {
+            phase = .ended(reason: "该连接记录缺少配对凭据。请返回设备列表检查连接设置。")
+            teardownActiveTransport()
+            return
+        }
+        requestingConnectionApproval = true
+        approvalTask = Task { @MainActor [weak self] in
+            do {
+                let credential = try await ConnectionApproval.request(
+                    endpoint: endpoint,
+                    name: store.localIdentity.name
+                ) { [weak self] code in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.attemptGeneration == generation, self.requestingConnectionApproval else { return }
+                        self.comparisonCode = code
+                    }
+                }
+                guard let self, self.attemptGeneration == generation, !Task.isCancelled else { return }
+                self.approvalTask = nil
+                let completedRelay = self.relayBridge
+                self.relayBridge = nil
+                completedRelay?.stop()
+                if let bridge = self.activeTailnetBridge {
+                    self.activeTailnetBridge = nil
+                    self.tailnet?.closeBridge(bridge)
+                }
+                self.pendingApprovedConnection = credential
+                self.finishApprovedConnectionIfReady()
+            } catch {
+                guard let self, self.attemptGeneration == generation, !Task.isCancelled else { return }
+                self.approvalTask = nil
+                self.teardownActiveTransport()
+                self.phase = .ended(reason: error.localizedDescription)
+            }
+        }
+    }
+
+    private func finishApprovedConnectionIfReady() {
+        guard comparisonConfirmed, let credential = pendingApprovedConnection,
+              let store, let recordID = target?.recordID else { return }
+        do {
+            try store.saveApprovedConnection(credential, for: recordID)
+            sessionPairingKey = credential.pairingKey
+            // Approval used its own stream. Reopen the route for the authenticated desktop.
+            dialAttempt(attemptNumber: 1)
+        } catch {
+            teardownActiveTransport()
+            phase = .ended(reason: error.localizedDescription)
         }
     }
 
@@ -1027,11 +1096,11 @@ public final class MobileViewerSession: ObservableObject {
                 }
                 self.tuning = videoTuning
 
-                if hello.mediaTransportV1 == true {
+                if hello.mediaTransportV1 == true, let key = sessionPairingKey {
                     let viaRelay = self.usingRelayTransport
                     let media = try MediaSession.viewer(
                         control: peer,
-                        key: target.key,
+                        key: key,
                         host: self.activeDialHost,
                         port: self.activeDialPort,
                         settings: initialDesired,
@@ -1350,6 +1419,10 @@ public final class MobileViewerSession: ObservableObject {
             phase = .idle
             return
         }
+        guard sessionPairingKey != nil else {
+            phase = .ended(reason: reason)
+            return
+        }
         if hostEndedExplicitly {
             phase = .ended(reason: SessionTermination.hostEndedReason)
             return
@@ -1446,6 +1519,12 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func teardownActiveTransport() {
+        approvalTask?.cancel()
+        approvalTask = nil
+        pendingApprovedConnection = nil
+        requestingConnectionApproval = false
+        comparisonCode = nil
+        comparisonConfirmed = false
         let media = mediaSession
         let peer = controlPeer
         let clip = clipboardCoordinator
@@ -1482,6 +1561,7 @@ public final class MobileViewerSession: ObservableObject {
         deferredReconnectReason = nil
         if resetTarget {
             target = nil
+            sessionPairingKey = nil
             stopNetworkMonitor()
         }
         stickyModifiers.clearAll()

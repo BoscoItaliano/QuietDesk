@@ -1153,6 +1153,37 @@ private struct MobileInteropChecks {
             }
         }
 
+        checkCase("iOS records keep approved credentials separate from the optional pairing code") {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let secrets = InMemoryMobileSecretStore()
+            let store = MobileDeviceStore(directory: directory, secrets: secrets)
+            let legacy = try store.upsert(address: "127.0.0.1", port: 5908, name: "检查设备", code: key.code)
+            let saved = try store.upsert(id: legacy.id, address: legacy.address, port: legacy.port, name: legacy.name, code: " ")
+            try require(saved.id == legacy.id && store.usesConnectionApproval(saved.id), "Empty code did not select the approval route")
+            try require(secrets.loadPairingCode(for: saved.id) == nil, "The removed manual credential remained active")
+
+            let grant = ApprovedConnectionCredential(id: UUID(), key: try PairingKey.generate())
+            try store.saveApprovedConnection(grant, for: saved.id)
+            let restored = MobileDeviceStore(directory: directory, secrets: secrets)
+            try require(restored.usesConnectionApproval(saved.id), "Authorization preference was not restored")
+            try require(restored.secrets.loadApprovedConnection(for: saved.id)?.id == grant.id, "Authorization credential was not retained")
+            try require(restored.secrets.loadPairingCode(for: saved.id) == nil, "Approved credential appeared as a manual code")
+
+            _ = try restored.upsert(id: saved.id, address: saved.address, port: saved.port, name: "新名称", code: "")
+            try require(restored.secrets.loadApprovedConnection(for: saved.id)?.id == grant.id, "Renaming the device cleared its approval")
+            _ = try restored.upsert(id: saved.id, address: saved.address, port: saved.port + 1, name: saved.name, code: "")
+            try require(restored.secrets.loadApprovedConnection(for: saved.id) == nil, "An approved credential was retained for a changed destination")
+            try restored.saveApprovedConnection(grant, for: saved.id)
+            _ = try restored.upsert(id: saved.id, address: saved.address, port: saved.port + 1, name: saved.name, code: "", resetApproval: true)
+            try require(restored.secrets.loadApprovedConnection(for: saved.id) == nil, "Explicit reauthorization did not clear the old grant")
+            try restored.saveApprovedConnection(grant, for: saved.id)
+
+            _ = try restored.upsert(id: saved.id, address: saved.address, port: saved.port, name: saved.name, code: key.code)
+            try require(!restored.usesConnectionApproval(saved.id), "An explicitly supplied code did not replace approval mode")
+            try require(restored.secrets.loadApprovedConnection(for: saved.id) == nil, "Replaced approval credential remained active")
+        }
+
         checkCase("iOS MobileCoreProbeSession authenticates TLS-PSK, commits DTLS media and hardware-decodes frames") {
             let host = try SyntheticMacHost(key: key, packets: packets)
             defer { host.stop() }

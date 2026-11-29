@@ -35,6 +35,7 @@ struct SharingView: View {
     @State private var showQRCodeSheet = false
     @State private var showPermissionTroubleshooting = false
     @State private var showPairingSafety = false
+    @State private var deviceToRevoke: ApprovedConnectionDevice?
     @State private var showEncodingDetails = false
     @State private var showBackgroundDetails = false
     @FocusState private var portFocused: Bool
@@ -62,6 +63,7 @@ struct SharingView: View {
                         } trailing: {
                             VStack(alignment: .leading, spacing: 18) {
                                 permissionHealth
+                                approvedConnections
                                 if locked { sharingLockedNoticeGroup }
                             }
                         }
@@ -95,6 +97,7 @@ struct SharingView: View {
         .controlSize(.small)
         .onAppear {
             model.prepareHostCode()
+            model.refreshApprovedConnectionDevices()
             refreshLocalAddresses()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshLocalAddresses() }
@@ -142,11 +145,22 @@ struct SharingView: View {
         .sheet(isPresented: $showRestoreCodeSheet) {
             restorePreviousCodeSheet
         }
+        .confirmationDialog("撤销设备信任？",
+                            isPresented: Binding(get: { deviceToRevoke != nil }, set: { if !$0 { deviceToRevoke = nil } }),
+                            titleVisibility: .visible, presenting: deviceToRevoke) { device in
+            Button("撤销信任", role: .destructive) {
+                model.revokeApprovedConnectionDevice(id: device.id)
+                deviceToRevoke = nil
+            }
+        } message: { device in
+            Text("「\(device.name)」下次免配对码连接时需要重新确认。")
+        }
         .onReceive(NotificationCenter.default.publisher(for: SystemQuitHandler.dismissSheets)) { _ in
             showRelaySettings = false
             showQRCodeSheet = false
             showRestoreCodeSheet = false
             confirmingRegeneration = false
+            deviceToRevoke = nil
         }
     }
 
@@ -291,6 +305,35 @@ struct SharingView: View {
                 ],
                 tone: .warning
             )
+        }
+    }
+
+    private var approvedConnections: some View {
+        DeskSettingsGroup(title: "已信任设备") {
+            Text("控制端留空配对码时，首次连接会在本机请求确认。")
+                .font(.caption)
+                .foregroundStyle(DeskPalette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 8)
+            if let error = model.approvedConnectionStorageError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(DeskPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 8)
+            } else if model.approvedConnectionDevices.isEmpty {
+                Text("暂无通过连接请求信任的设备")
+                    .font(.caption)
+                    .foregroundStyle(DeskPalette.secondary)
+                    .padding(.bottom, 8)
+            }
+            ForEach(model.approvedConnectionDevices) { device in
+                Divider()
+                DeskSettingsRow(title: device.name, detail: device.approvedAt.formatted(date: .abbreviated, time: .shortened)) {
+                    Button("撤销…") { deviceToRevoke = device }
+                        .buttonStyle(DeskButtonStyle(.secondary))
+                }
+            }
         }
     }
 

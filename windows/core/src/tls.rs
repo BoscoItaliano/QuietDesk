@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::task::JoinSet;
 use tokio_openssl::SslStream;
+use uuid::Uuid;
 
 pub type SecureStream = SslStream<TcpStream>;
 
@@ -95,6 +96,19 @@ pub async fn connect(host: &str, port: u16, key: &PairingKey) -> Result<SecureSt
     connect_to((host, port), key, None).await
 }
 
+/// A per-device grant is resolved by its prefix before the PSK TLS handshake.
+pub async fn connect_trusted(host: &str, port: u16, id: Uuid, key: &PairingKey) -> Result<SecureStream> {
+    connect_trusted_on(dial((host, port)).await?, id, key).await
+}
+
+/// Uses an existing TCP bridge without changing its authenticated destination.
+pub async fn connect_trusted_on(mut tcp: TcpStream, id: Uuid, key: &PairingKey) -> Result<SecureStream> {
+    tcp.set_nodelay(true)?;
+    crate::pairing_approval::write_trusted_prefix(&mut tcp, id).await?;
+    let context = client_context(key, Some(CONTROL_PROTOCOL), approved_identity(id).as_bytes())?;
+    handshake(&context, tcp, false).await
+}
+
 /// Authenticate the same endpoint as the established control socket; an omitted ALPN is not an auxiliary connection.
 pub async fn connect_auxiliary(addr: SocketAddr, key: &PairingKey, role: AuxiliaryRole) -> Result<SecureStream> {
     let stream = connect_to(addr, key, Some(role.protocol_list())).await?;
@@ -130,24 +144,36 @@ pub async fn connect_port_mapping(host: &str, port: u16, key: &PairingKey) -> Re
 }
 
 async fn connect_to(addr: impl ToSocketAddrs, key: &PairingKey, protocols: Option<&[u8]>) -> Result<SecureStream> {
+    let context = client_context(key, protocols, IDENTITY)?;
+    handshake(&context, dial(addr).await?, false).await
+}
+
+fn approved_identity(id: Uuid) -> String {
+    format!("quietdesk-approved-v1-{id}")
+}
+
+fn client_context(key: &PairingKey, protocols: Option<&[u8]>, identity: &[u8]) -> Result<SslContext> {
     let mut builder = context(SslMethod::tls_client()).map_err(configuration_error)?;
     if let Some(protocols) = protocols {
         builder.set_alpn_protos(protocols).map_err(configuration_error)?;
     }
     let secret = *key.bytes();
-    builder.set_psk_client_callback(move |_, _, identity, psk| {
+    let identity = identity.to_vec();
+    builder.set_psk_client_callback(move |_, _, target, psk| {
         // OpenSSL sizes both buffers for the largest identity and key it supports.
-        identity[..IDENTITY.len()].copy_from_slice(IDENTITY);
-        identity[IDENTITY.len()] = 0;
+        target[..identity.len()].copy_from_slice(&identity);
+        target[identity.len()] = 0;
         psk[..secret.len()].copy_from_slice(&secret);
         Ok(secret.len())
     });
-    let context = builder.build();
-    let tcp = match tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(addr)).await {
-        Ok(connected) => connected?,
-        Err(_) => return Err(DeskError::Network("建立连接超时，请检查地址或远端状态".to_string())),
-    };
-    handshake(&context, tcp, false).await
+    Ok(builder.build())
+}
+
+async fn dial(addr: impl ToSocketAddrs) -> Result<TcpStream> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| DeskError::Network("建立连接超时，请检查地址或远端状态".to_string()))?
+        .map_err(DeskError::from)
 }
 
 /// Accepts desktop connections from viewers that hold the pairing key.
@@ -168,12 +194,28 @@ impl Acceptor {
         Ok(Self { context: builder.build() })
     }
 
+    pub fn new_trusted(id: Uuid, key: &PairingKey) -> Result<Self> {
+        let mut builder = Self::server_context_with_identity(key, approved_identity(id).as_bytes())?;
+        builder.set_alpn_select_callback(|_, offered| {
+            [CONTROL_PROTOCOL, AuxiliaryRole::Video.protocol_list(), AuxiliaryRole::Bulk.protocol_list()]
+                .into_iter()
+                .find_map(|protocol| openssl::ssl::select_next_proto(protocol, offered))
+                .ok_or(AlpnError::ALERT_FATAL)
+        });
+        Ok(Self { context: builder.build() })
+    }
+
     fn server_context(key: &PairingKey) -> Result<SslContextBuilder> {
+        Self::server_context_with_identity(key, IDENTITY)
+    }
+
+    fn server_context_with_identity(key: &PairingKey, identity: &[u8]) -> Result<SslContextBuilder> {
         let mut builder = context(SslMethod::tls_server()).map_err(configuration_error)?;
         let secret = *key.bytes();
+        let expected = identity.to_vec();
         builder.set_psk_server_callback(move |_, identity, psk| {
             // Zero tells OpenSSL the identity is unknown; the handshake then fails.
-            if identity != Some(IDENTITY) {
+            if identity != Some(expected.as_slice()) {
                 return Ok(0);
             }
             psk[..secret.len()].copy_from_slice(&secret);
@@ -209,19 +251,32 @@ impl Acceptor {
 /// The handshakes admitted while waiting for a control connection or during one active session.
 pub struct PendingHandshakes {
     acceptor: Acceptor,
+    trusted_id: Option<Uuid>,
     attempts: JoinSet<Result<(Option<AuxiliaryRole>, SecureStream)>>,
 }
 
 impl PendingHandshakes {
     const LIMIT: usize = 4;
     pub fn new(acceptor: &Acceptor) -> Self {
-        Self { acceptor: acceptor.clone(), attempts: JoinSet::new() }
+        Self { acceptor: acceptor.clone(), trusted_id: None, attempts: JoinSet::new() }
     }
 
-    pub fn start(&mut self, tcp: TcpStream) {
+    pub fn new_trusted(acceptor: &Acceptor, id: Uuid) -> Self {
+        Self { acceptor: acceptor.clone(), trusted_id: Some(id), attempts: JoinSet::new() }
+    }
+
+    pub fn start(&mut self, mut tcp: TcpStream) {
         if self.attempts.len() < Self::LIMIT {
             let acceptor = self.acceptor.clone();
-            self.attempts.spawn(async move { acceptor.accept_role(tcp).await });
+            let trusted_id = self.trusted_id;
+            self.attempts.spawn(async move {
+                if let Some(id) = trusted_id
+                    && crate::pairing_approval::classify(&mut tcp).await? != crate::pairing_approval::Incoming::Trusted(id)
+                {
+                    return Err(DeskError::Pairing("辅助通道的设备授权与当前会话不一致".into()));
+                }
+                acceptor.accept_role(tcp).await
+            });
         }
     }
 
@@ -262,6 +317,30 @@ mod tests {
         let mut received = [0u8; 4];
         server.read_exact(&mut received).await.unwrap();
         assert_eq!(&received, b"ping");
+    }
+
+    #[tokio::test]
+    async fn a_stored_grant_requires_its_own_preface_identity_and_secret() {
+        use crate::pairing_approval::{Incoming, classify};
+
+        let id = Uuid::new_v4();
+        let key = PairingKey::generate().unwrap();
+        let acceptor = Acceptor::new_trusted(id, &key).unwrap();
+        for (client_id, client_key, valid) in [(id, key.clone(), true), (id, PairingKey::generate().unwrap(), false), (Uuid::new_v4(), key.clone(), false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let host = async {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                assert_eq!(classify(&mut tcp).await.unwrap(), Incoming::Trusted(client_id));
+                acceptor.accept(tcp).await
+            };
+            let (host, viewer) = tokio::join!(host, connect_trusted("127.0.0.1", port, client_id, &client_key));
+            assert_eq!(host.is_ok(), valid);
+            assert_eq!(viewer.is_ok(), valid);
+            if let Ok(stream) = host {
+                assert_eq!(stream.ssl().selected_alpn_protocol(), Some(&CONTROL_PROTOCOL[1..]));
+            }
+        }
     }
 
     #[tokio::test]

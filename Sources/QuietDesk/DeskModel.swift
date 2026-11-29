@@ -43,6 +43,8 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var controlTransportStatus = "尚未连接"
     @Published var hostCode = ""
     @Published private(set) var hostCodeNeedsSetup = false
+    @Published private(set) var approvedConnectionDevices: [ApprovedConnectionDevice] = []
+    @Published private(set) var approvedConnectionStorageError: String?
     @Published var hostPort = UserDefaults.standard.string(forKey: "listenPort") ?? "5908" {
         didSet { UserDefaults.standard.set(hostPort, forKey: "listenPort") }
     }
@@ -479,6 +481,16 @@ final class DeskModel: ObservableObject, Identifiable {
     private var hostListenerReady = false
     private var mappingServer: PortMappingHost?
     private var listener: NWListener?
+    private let approvedConnectionStore = KeyStore.approvedConnections
+    private struct PendingConnectionApproval {
+        let id: UUID
+        let deviceName: String
+        let deadline: TimeInterval
+        let panel: ConnectionApprovalPanel
+        let timeout: Task<Void, Never>
+        let reply: CheckedContinuation<ApprovedConnectionCredential?, Never>
+    }
+    @Published private var pendingConnectionApproval: PendingConnectionApproval?
     private var relayHostRegistrations: [RelayHostRegistration] = []
     private var relayRegistrationStates: [RelayEndpoint: RelayRegistrationStatus] = [:]
     private var relaySelectedForTarget = false
@@ -510,7 +522,10 @@ final class DeskModel: ObservableObject, Identifiable {
     private var performanceRole: DiagnosticLog.Role?
     private var permissionTimer: Timer?
     private var permissionGuide: PermissionGuide?
-    var updatePromptBlocked: Bool { permissionGuide?.isVisible == true || error != nil || pendingFileOffer != nil || portMappings.hostApprovalPending }
+    var updatePromptBlocked: Bool {
+        permissionGuide?.isVisible == true || error != nil || pendingFileOffer != nil
+            || portMappings.hostApprovalPending || pendingConnectionApproval != nil
+    }
     var hasIncomingControlConnection: Bool { mode == .host && peer != nil }
     var currentHostConnectionID: UUID? { mode == .host ? hostSession.connectionID : nil }
     var isHostQualityProbeActive: Bool { mode == .host && hostSession.qualityProbeActive }
@@ -1126,6 +1141,26 @@ final class DeskModel: ObservableObject, Identifiable {
                 hostCodeNeedsSetup = false
             } else { hostCodeNeedsSetup = true }
         } catch { self.error = error.localizedDescription }
+    }
+
+    func refreshApprovedConnectionDevices() {
+        guard mode == .host else { return }
+        do {
+            approvedConnectionDevices = try approvedConnectionStore.devices()
+            approvedConnectionStorageError = nil
+        } catch {
+            approvedConnectionStorageError = error.localizedDescription
+        }
+    }
+
+    func revokeApprovedConnectionDevice(id: UUID) {
+        guard mode == .host else { return }
+        do {
+            try approvedConnectionStore.revoke(id: id)
+            refreshApprovedConnectionDevices()
+        } catch {
+            approvedConnectionStorageError = error.localizedDescription
+        }
     }
 
     func regenerateKey() {
@@ -1849,6 +1884,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func closeHostListener() {
+        cancelConnectionApproval()
         let previous = listener
         listener = nil
         hostListenerReady = false
@@ -1868,7 +1904,10 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func ensureHostListener(key: PairingKey, port: NWEndpoint.Port) throws {
         guard listener == nil else { return }
-        let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+        let credentialStore = approvedConnectionStore
+        let parameters = try ConnectionApproval.serverParameters(legacyKey: key, lookup: { id in
+            try? credentialStore.credential(for: id)
+        })
         let server = try NWListener(using: parameters, on: port)
         let admission = PendingHandshakeGate()
         // Relay streams share a loopback source; give them a separate pending handshake budget.
@@ -1889,7 +1928,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     return
                 }
                 if self.active {
-                    self.accept(connection, generation: self.generation, admission: gate, id: id, listeningPort: port.rawValue, key: key)
+                    self.accept(connection, generation: self.generation, admission: gate, id: id, listeningPort: port.rawValue)
                 } else {
                     self.acceptMappingOnly(connection, admission: gate, id: id)
                 }
@@ -1951,15 +1990,72 @@ final class DeskModel: ObservableObject, Identifiable {
         if hostingRequested { restartHostAfterFailure(reason) } else { closeHostListener() }
     }
 
+    private var mayRequestConnectionApproval: Bool {
+        active && hostingRequested && hostListenerReady && !systemSleeping && peer == nil
+            && !hostSession.restartingForUpdate && !ScreenLockState.isLockedOnConsole
+    }
+
+    private func requestConnectionApproval(id: UUID, generation token: UUID, deviceName: String,
+                                           verificationNumber: String) async -> ApprovedConnectionCredential? {
+        guard mayRequestConnectionApproval, generation == token, pending[id] != nil,
+              pendingConnectionApproval == nil, !Task.isCancelled else { return nil }
+        let deadline = SessionClock.now + 60
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { reply in
+                let panel = ConnectionApprovalPanel(deviceName: deviceName, verificationNumber: verificationNumber) { [weak self] allowed in
+                    self?.finishConnectionApproval(id: id, allowed: allowed)
+                }
+                let timeout = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(60)) }
+                    catch { return }
+                    self?.finishConnectionApproval(id: id, allowed: false)
+                }
+                pendingConnectionApproval = PendingConnectionApproval(id: id, deviceName: deviceName, deadline: deadline,
+                                                                      panel: panel, timeout: timeout, reply: reply)
+                panel.present()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.finishConnectionApproval(id: id, allowed: false) }
+        }
+    }
+
+    private func finishConnectionApproval(id: UUID, allowed: Bool) {
+        guard let request = pendingConnectionApproval, request.id == id else { return }
+        pendingConnectionApproval = nil
+        request.timeout.cancel()
+        request.panel.dismiss()
+        guard allowed, SessionClock.now < request.deadline, mayRequestConnectionApproval, pending[id] != nil else {
+            request.reply.resume(returning: nil)
+            return
+        }
+        do {
+            let credentialID = UUID()
+            let key = try approvedConnectionStore.approve(id: credentialID, name: request.deviceName)
+            refreshApprovedConnectionDevices()
+            request.reply.resume(returning: ApprovedConnectionCredential(id: credentialID, key: key))
+        } catch {
+            approvedConnectionStorageError = error.localizedDescription
+            self.error = "无法保存设备信任：\(error.localizedDescription)"
+            request.reply.resume(returning: nil)
+        }
+    }
+
+    private func cancelConnectionApproval() {
+        guard let id = pendingConnectionApproval?.id else { return }
+        finishConnectionApproval(id: id, allowed: false)
+    }
+
     /// Standalone service never installs desktop message handlers or creates a capture/input session.
     private func acceptMappingOnly(_ connection: NWConnection, admission: PendingHandshakeGate, id: UUID) {
         let candidate = Peer(connection: connection)
         let mapping = mappingServer
+        candidate.onUnsecuredReady = { connection in connection.cancel() }
         candidate.onReady = { [weak self, weak candidate] in
             admission.authenticated(id)
             guard let candidate else { return }
             candidate.onReady = nil
-            if let mapping, MediaSecureTransport.negotiatedRole(on: connection) == .portMapping {
+            if let mapping, MediaSecureTransport.negotiatedRole(on: connection) == .portMapping,
+               ConnectionApproval.authenticatedKey(on: connection)?.approvedConnectionID == nil {
                 mapping.accept(candidate)
             } else { candidate.close("桌面共享尚未开启") }
             DispatchQueue.main.async { self?.pending.removeValue(forKey: id) }
@@ -1972,7 +2068,7 @@ final class DeskModel: ObservableObject, Identifiable {
         candidate.start()
     }
 
-    private func accept(_ connection: NWConnection, generation token: UUID, admission: PendingHandshakeGate, id: UUID, listeningPort: UInt16, key: PairingKey) {
+    private func accept(_ connection: NWConnection, generation token: UUID, admission: PendingHandshakeGate, id: UUID, listeningPort: UInt16) {
         let diagnostics = PerformanceDiagnostics()
         let ackStretchingDisabled = (connection.parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)?.disableAckStretching
         let loopback = RelayHostRegistration.loopbackPort(of: connection.endpoint) != nil
@@ -1984,6 +2080,8 @@ final class DeskModel: ObservableObject, Identifiable {
         let mapping = mappingServer
         let auxiliarySession = hostSession.media
         let relayRegistrations = relayHostRegistrations
+        let credentialStore = approvedConnectionStore
+        let desktopName = Host.current().localizedName ?? "QuietDesk Mac"
         let immediateInputs = HostImmediateInputQueue()
         let activeInputGate = hostSession.inputGate
         let inputQueue = hostInputQueue
@@ -2030,6 +2128,21 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         pending[id] = candidate
+        candidate.onUnsecuredReady = { [weak self, weak candidate] connection in
+            Task { @MainActor in
+                guard let self, let candidate, self.mayRequestConnectionApproval, self.generation == token,
+                      self.pending[id] === candidate else { connection.cancel(); return }
+                do {
+                    try await ConnectionApproval.serve(connection: connection, name: desktopName) { [weak self] name, number in
+                        await self?.requestConnectionApproval(id: id, generation: token, deviceName: name,
+                                                              verificationNumber: number)
+                    }
+                    candidate.close()
+                } catch {
+                    candidate.close(error.localizedDescription)
+                }
+            }
+        }
         candidate.onReady = { [weak self, weak candidate] in
             admission.authenticated(id)
             // The node that forwarded this control channel, if any; every node carries the same device ID.
@@ -2037,12 +2150,24 @@ final class DeskModel: ObservableObject, Identifiable {
             let relayed = relayRegistration != nil
             if relayed { candidate?.setTransportDiagnosticsSupported(false) }
             let role = MediaSecureTransport.negotiatedRole(on: connection)
+            let authenticatedKey = ConnectionApproval.authenticatedKey(on: connection)
             if role == .portMapping {
                 candidate?.onReady = nil
                 candidate?.onTraffic = nil
                 candidate?.trafficMeter.onUpdate = nil
-                if let candidate, let mapping { mapping.accept(candidate) } else { candidate?.close("端口映射服务已关闭") }
+                if let candidate, let mapping, authenticatedKey?.approvedConnectionID == nil {
+                    mapping.accept(candidate)
+                } else { candidate?.close("此连接无法使用端口映射") }
                 DispatchQueue.main.async { self?.pending.removeValue(forKey: id) }
+                return
+            }
+            guard let key = authenticatedKey else {
+                candidate?.close("无法确认连接身份")
+                return
+            }
+            if let credentialID = key.approvedConnectionID,
+               (try? credentialStore.credential(for: credentialID))?.data != key.data {
+                candidate?.close("设备信任已撤销")
                 return
             }
             if let role, role != .control {
@@ -2067,6 +2192,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 DiagnosticLog.shared.record(.connectionReady, role: .host, state: .ready,
                     values: relayed ? [.relayControl: 1] : ackStretchingDisabled.map { [.tcpAckStretchingDisabled: $0 ? 1 : 0] } ?? [:])
+                self.cancelConnectionApproval()
                 self.peer = candidate
                 self.attachPerformanceDiagnostics(diagnostics, role: .host)
                 self.dataChannel = channel
@@ -2464,6 +2590,7 @@ final class DeskModel: ObservableObject, Identifiable {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.pending.removeValue(forKey: id)
+                self.finishConnectionApproval(id: id, allowed: false)
                 if let candidate, self.generation == token, self.peer === candidate {
                     self.recordDisconnect(reason)
                     self.clearSession()
@@ -7297,6 +7424,7 @@ final class DeskModel: ObservableObject, Identifiable {
         hostingRequested = false
         if mode == .viewer { stopLANScan() }
         if mode == .host {
+            cancelConnectionApproval()
             if !mappingHosting { closeHostListener() }
             else { services.tailnet.setSharing(port: 0); updateHostBonjourService() }
         }

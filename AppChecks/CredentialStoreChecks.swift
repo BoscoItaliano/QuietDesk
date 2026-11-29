@@ -352,6 +352,26 @@ private struct CredentialStoreChecks {
             try require(try codes.load()?.code == testKey().code, "Secret removal touched the pairing code")
         }
 
+        run("Host approves distinct device credentials, persists them, and revokes just the selected device") { folder in
+            let pairingCodes = LocalCredentialStore(directory: folder)
+            try pairingCodes.save(testKey())
+            let firstID = UUID(), secondID = UUID()
+            let store = ApprovedConnectionStore(directory: folder)
+            try require(try store.credential(for: firstID) == nil, "A device was trusted before approval")
+            let firstKey = try store.approve(id: firstID, name: "Phone")
+            let secondKey = try store.approve(id: secondID, name: "Tablet")
+            try require(firstKey.data != secondKey.data && firstKey.code != testKey().code, "A device reused another credential")
+
+            let reopened = ApprovedConnectionStore(directory: folder)
+            try require(try reopened.credential(for: firstID)?.data == firstKey.data, "Device trust did not persist")
+            try require(Set(try reopened.devices().map(\.id)) == [firstID, secondID], "The approved device list lost a device")
+            try require(try permissions(folder.appendingPathComponent("approved-connections.json")) == 0o600, "Device credentials are not private")
+            try reopened.revoke(id: firstID)
+            try require(try store.credential(for: firstID) == nil, "Another store reader retained revoked trust")
+            try require(try store.credential(for: secondID)?.data == secondKey.data, "Revocation affected another device")
+            try require(try pairingCodes.load()?.code == testKey().code, "Approval or revocation changed the manually shared code")
+        }
+
         print("\(passed) credential and re-entry checks passed, \(failed) failed")
         if failed != 0 { exit(1) }
     }

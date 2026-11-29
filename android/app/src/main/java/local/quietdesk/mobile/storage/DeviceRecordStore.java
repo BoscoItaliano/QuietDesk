@@ -85,7 +85,8 @@ public final class DeviceRecordStore {
             String remoteDeviceId,
             String relayStrategy,
             String relayEndpoint,
-            String relayDeviceId) throws Exception {
+            String relayDeviceId,
+            boolean resetApproval) throws Exception {
         String cleanAddr = address == null ? "" : address.trim();
         String cleanStrategy = (relayStrategy == null || relayStrategy.isEmpty()) ? "direct" : relayStrategy;
         String cleanRelayEp = RelayNodeStore.normalizeEndpoint(relayEndpoint);
@@ -117,9 +118,12 @@ public final class DeviceRecordStore {
         long now = System.currentTimeMillis();
         DeviceRecord target = null;
         for (DeviceRecord rec : records) {
-            if (editingId != null && editingId.equals(rec.id)) {
-                target = rec;
-                break;
+            if (editingId != null) {
+                if (editingId.equals(rec.id)) {
+                    target = rec;
+                    break;
+                }
+                continue;
             }
             if (remoteDeviceId != null && !remoteDeviceId.isEmpty() && remoteDeviceId.equalsIgnoreCase(rec.remoteDeviceId)) {
                 target = rec;
@@ -129,14 +133,26 @@ public final class DeviceRecordStore {
                 target = rec;
                 break;
             }
-            if (editingId == null && !cleanAddr.isEmpty() && rec.port == effectivePort && rec.address.equalsIgnoreCase(cleanAddr)) {
+            if (!cleanAddr.isEmpty() && rec.port == effectivePort && rec.address.equalsIgnoreCase(cleanAddr)) {
                 target = rec;
                 break;
             }
         }
 
         String recordId = target != null ? target.id : UUID.randomUUID().toString();
-        secrets.savePairingCode(recordId, pairingCode);
+        boolean requestApproval = pairingCode == null || pairingCode.trim().isEmpty();
+        if (requestApproval) {
+            secrets.deletePairingCode(recordId);
+            boolean destinationChanged = target != null && (!target.address.equalsIgnoreCase(cleanAddr)
+                    || target.port != effectivePort || !target.relayEndpoint.equals(cleanRelayEp)
+                    || !target.relayDeviceId.equalsIgnoreCase(cleanRelayDev));
+            if (resetApproval || destinationChanged) {
+                secrets.deleteApprovedConnection(recordId);
+            }
+        } else {
+            secrets.savePairingCode(recordId, pairingCode);
+            secrets.deleteApprovedConnection(recordId);
+        }
 
         if (target != null) {
             target.address = cleanAddr;
@@ -173,6 +189,7 @@ public final class DeviceRecordStore {
                     now);
             records.add(0, target);
         }
+        target.requestApproval = requestApproval;
         persistLocked();
         return target;
     }
@@ -206,6 +223,7 @@ public final class DeviceRecordStore {
     public synchronized void remove(String recordId) {
         records.removeIf(r -> r.id.equals(recordId));
         secrets.deletePairingCode(recordId);
+        secrets.deleteApprovedConnection(recordId);
         persistLocked();
     }
 

@@ -29,6 +29,7 @@ use quietdesk_core::messages::{
     StreamSettings, VideoCodec, device_display_name,
 };
 use quietdesk_core::pairing::PairingKey;
+use quietdesk_core::pairing_approval;
 use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::qr::QrMatrix;
 use quietdesk_core::qr_decode;
@@ -48,6 +49,8 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -63,6 +66,8 @@ static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static VIEWERS: LazyLock<Mutex<HashMap<u64, Arc<ViewerBridgeSession>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static APPROVALS: LazyLock<Mutex<HashMap<u64, ApprovalBridgeSession>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[repr(C)]
@@ -163,7 +168,9 @@ struct StartViewerConfig {
     host: String,
     #[serde(default)]
     port: u16,
+    #[serde(default)]
     code: String,
+    approved_id: Option<Uuid>,
     #[serde(default = "default_edge")]
     longest_edge: i64,
     #[serde(default = "default_fps")]
@@ -183,6 +190,30 @@ struct StartViewerConfig {
     relay_strategy: Option<RelayConnectionStrategy>,
     relay_peer_assist: Option<RelayPeerAssistMode>,
     relay_pinned_cert: Option<String>,
+}
+
+enum ApprovalOutcome {
+    Pending,
+    Approved(pairing_approval::Grant),
+    Failed(String),
+}
+
+struct ApprovalState {
+    comparison: Option<String>,
+    outcome: ApprovalOutcome,
+}
+
+struct ApprovalBridgeSession {
+    state: Arc<Mutex<ApprovalState>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+struct ApprovalTailnetBridge(tailnet_bridge::OpenedTailnetBridge);
+
+impl Drop for ApprovalTailnetBridge {
+    fn drop(&mut self) {
+        tailnet_bridge::close_bridge(&self.0);
+    }
 }
 
 fn default_edge() -> i64 {
@@ -1080,13 +1111,9 @@ struct ParsedRelayDial {
     peer_assist: RelayPeerAssistMode,
 }
 
-fn start_viewer_internal(config_json: &str) -> u64 {
-    let Ok(cfg) = serde_json::from_str::<StartViewerConfig>(config_json) else {
-        return 0;
-    };
-    let Ok(key) = PairingKey::parse(&cfg.code) else {
-        return 0;
-    };
+fn parse_viewer_route(
+    cfg: &StartViewerConfig,
+) -> Option<(RelayConnectionStrategy, Option<ParsedRelayDial>)> {
     let strategy = cfg
         .relay_strategy
         .unwrap_or(RelayConnectionStrategy::Direct);
@@ -1098,31 +1125,16 @@ fn start_viewer_internal(config_json: &str) -> u64 {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            let Ok(ep) = RelayEndpoint::parse(ep_str) else {
-                return 0;
-            };
-            let Some(ak_str) = cfg.relay_access_key.as_deref() else {
-                return 0;
-            };
-            let Ok(ak) = relay::parse_access_key(ak_str) else {
-                return 0;
-            };
-            let Some(dev_str) = cfg.relay_device_id.as_deref() else {
-                return 0;
-            };
-            let Ok(dev_id) = Uuid::parse_str(dev_str.trim()) else {
-                return 0;
-            };
+            let ep = RelayEndpoint::parse(ep_str).ok()?;
+            let ak = relay::parse_access_key(cfg.relay_access_key.as_deref()?).ok()?;
+            let dev_id = Uuid::parse_str(cfg.relay_device_id.as_deref()?.trim()).ok()?;
             let pinned = match cfg
                 .relay_pinned_cert
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(raw) => match RelayNodeCertificate::from_base64_or_pem(raw) {
-                    Ok(c) => Some(c),
-                    Err(_) => return 0,
-                },
+                Some(raw) => Some(RelayNodeCertificate::from_base64_or_pem(raw).ok()?),
                 None => None,
             };
             let assist = cfg
@@ -1137,7 +1149,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
             })
         } else {
             if !has_direct {
-                return 0;
+                return None;
             }
             None
         }
@@ -1145,16 +1157,156 @@ fn start_viewer_internal(config_json: &str) -> u64 {
         None
     };
 
-    if strategy == RelayConnectionStrategy::Direct && !has_direct {
-        return 0;
+    match strategy {
+        RelayConnectionStrategy::Direct if !has_direct => None,
+        RelayConnectionStrategy::Relay if parsed_relay.is_none() => None,
+        RelayConnectionStrategy::Automatic if !has_direct && parsed_relay.is_none() => None,
+        _ => Some((strategy, parsed_relay)),
     }
-    if strategy == RelayConnectionStrategy::Relay && parsed_relay.is_none() {
-        return 0;
-    }
-    if strategy == RelayConnectionStrategy::Automatic && !has_direct && parsed_relay.is_none() {
-        return 0;
-    }
+}
 
+async fn connect_for_approval(
+    host: String,
+    port: u16,
+    timeout: Duration,
+) -> quietdesk_core::error::Result<(TcpStream, Option<ApprovalTailnetBridge>)> {
+    let bridge = if quietdesk_core::tailnet::embedded_host(&host).is_some() {
+        let address = host.clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                tailnet_bridge::open_bridge_for_address(&address, port, None)
+                    .map(ApprovalTailnetBridge)
+            })
+            .await
+            .map_err(|_| quietdesk_core::DeskError::platform("Tailscale 拨号线程中断"))??,
+        )
+    } else {
+        None
+    };
+    let (addr, port) = bridge.as_ref().map_or((host.as_str(), port), |bridge| {
+        ("127.0.0.1", bridge.0.local_port)
+    });
+    let stream = tokio::time::timeout(timeout, TcpStream::connect((addr, port)))
+        .await
+        .map_err(|_| quietdesk_core::DeskError::Network("连接被控端的授权入口超时".into()))??;
+    Ok((stream, bridge))
+}
+
+async fn request_viewer_approval(
+    cfg: StartViewerConfig,
+    strategy: RelayConnectionStrategy,
+    relay: Option<ParsedRelayDial>,
+    on_comparison: impl FnOnce(String),
+) -> quietdesk_core::error::Result<pairing_approval::Grant> {
+    let name = device_display_name(cfg.device_name.as_deref().unwrap_or("QuietDesk Android"));
+    if strategy == RelayConnectionStrategy::Direct || relay.is_none() {
+        let (stream, _bridge) =
+            connect_for_approval(cfg.host, cfg.port, Duration::from_secs(10)).await?;
+        return pairing_approval::request_on(stream, &name, on_comparison).await;
+    }
+    if strategy == RelayConnectionStrategy::Automatic
+        && !cfg.host.trim().is_empty()
+        && cfg.port > 0
+        && let Ok((stream, _bridge)) =
+            connect_for_approval(cfg.host, cfg.port, Duration::from_millis(3500)).await
+    {
+        return pairing_approval::request_on(stream, &name, on_comparison).await;
+    }
+    let relay = relay.expect("relay route was parsed");
+    let bridge = RelayViewerBridge::start(RelayViewerConfig {
+        endpoint: relay.endpoint,
+        access_key: relay.access_key,
+        device_id: relay.device_id,
+        pinned_cert: relay.pinned_cert,
+        udp_enabled: false,
+        peer_assist: RelayPeerAssistMode::Off,
+        on_peer_path: None,
+    })
+    .await?;
+    pairing_approval::request("127.0.0.1", bridge.local_port(), &name, on_comparison).await
+}
+
+fn start_approval_internal(config_json: &str) -> u64 {
+    let Ok(cfg) = serde_json::from_str::<StartViewerConfig>(config_json) else {
+        return 0;
+    };
+    let Some((strategy, route)) = parse_viewer_route(&cfg) else {
+        return 0;
+    };
+    let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let state = Arc::new(Mutex::new(ApprovalState {
+        comparison: None,
+        outcome: ApprovalOutcome::Pending,
+    }));
+    let task_state = state.clone();
+    let task = RUNTIME.spawn(async move {
+        let result = request_viewer_approval(cfg, strategy, route, |comparison| {
+            task_state.lock().unwrap().comparison = Some(comparison);
+        })
+        .await;
+        task_state.lock().unwrap().outcome = match result {
+            Ok(grant) => ApprovalOutcome::Approved(grant),
+            Err(error) => ApprovalOutcome::Failed(error.to_string()),
+        };
+    });
+    APPROVALS
+        .lock()
+        .unwrap()
+        .insert(handle, ApprovalBridgeSession { state, task });
+    handle
+}
+
+fn approval_status_internal(handle: u64) -> String {
+    let approvals = APPROVALS.lock().unwrap();
+    let Some(session) = approvals.get(&handle) else {
+        return json!({ "state": "failed", "reason": "授权请求已取消" }).to_string();
+    };
+    let state = session.state.lock().unwrap();
+    match &state.outcome {
+        ApprovalOutcome::Pending => match &state.comparison {
+            Some(comparison) => json!({ "state": "comparison", "comparison": comparison }),
+            None => json!({ "state": "waiting" }),
+        },
+        ApprovalOutcome::Approved(grant) => json!({
+            "state": "approved",
+            "comparison": state.comparison,
+            "id": grant.id,
+            "code": grant.key.code(),
+        }),
+        ApprovalOutcome::Failed(reason) => json!({ "state": "failed", "reason": reason }),
+    }
+    .to_string()
+}
+
+fn stop_approval_internal(handle: u64) {
+    if let Some(session) = APPROVALS.lock().unwrap().remove(&handle) {
+        session.task.abort();
+    }
+}
+
+async fn connect_viewer_tls(
+    host: &str,
+    port: u16,
+    key: &PairingKey,
+    approved_id: Option<Uuid>,
+) -> quietdesk_core::error::Result<tls::SecureStream> {
+    match approved_id {
+        Some(id) => tls::connect_trusted(host, port, id, key).await,
+        None => tls::connect(host, port, key).await,
+    }
+}
+
+fn start_viewer_internal(config_json: &str) -> u64 {
+    let Ok(cfg) = serde_json::from_str::<StartViewerConfig>(config_json) else {
+        return 0;
+    };
+    let Ok(key) = PairingKey::parse(&cfg.code) else {
+        return 0;
+    };
+    let Some((strategy, parsed_relay)) = parse_viewer_route(&cfg) else {
+        return 0;
+    };
+    let approved_id = cfg.approved_id;
     let quality = StreamSettings::new(cfg.longest_edge, cfg.frames_per_second, cfg.megabits);
     let identity = cfg
         .device_id
@@ -1247,7 +1399,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                             })
                             .await
                             .map_err(|_| quietdesk_core::DeskError::platform("Tailscale 拨号线程中断"))??;
-                            match tls::connect("127.0.0.1", opened.local_port, &dial_key).await {
+                            match connect_viewer_tls("127.0.0.1", opened.local_port, &dial_key, approved_id).await {
                                 Ok(mut stream) => match read_initial_hello(&mut stream).await {
                                     Ok(hello) => {
                                         ev_sink.shared.lock().unwrap().events.push_back(json!({
@@ -1269,7 +1421,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                                 }
                             }
                         } else {
-                            let mut stream = tls::connect(&target_host, target_port, &dial_key).await?;
+                            let mut stream = connect_viewer_tls(&target_host, target_port, &dial_key, approved_id).await?;
                             let hello = read_initial_hello(&mut stream).await?;
                             Ok((stream, Some(hello), None))
                         }
@@ -1334,7 +1486,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         "endpoint": ep_label,
                     }));
 
-                    match tls::connect("127.0.0.1", rb.local_port(), &key).await {
+                    match connect_viewer_tls("127.0.0.1", rb.local_port(), &key, approved_id).await {
                         Ok(mut stream) => {
                             let hello = read_initial_hello(&mut stream).await?;
                             Ok((stream, Some(hello), Some(rb), None))
@@ -1358,7 +1510,11 @@ fn start_viewer_internal(config_json: &str) -> u64 {
             move |(stream, hello, relay_bridge, tailnet_bridge), attempt| {
                 let attempt = match stream.get_ref().peer_addr() {
                     Ok(addr) => {
-                        let attempt = attempt.with_auxiliary(addr, run_key.clone());
+                        let attempt = if approved_id.is_none() {
+                            attempt.with_auxiliary(addr, run_key.clone())
+                        } else {
+                            attempt
+                        };
                         if allow_udp {
                             attempt.with_datagrams(addr)
                         } else {
@@ -2138,6 +2294,36 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_view
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_approvalStart(
+    env: *mut JNIEnv,
+    _class: jclass,
+    config_json: jstring,
+) -> jlong {
+    let Some(cfg) = (unsafe { read_jstring(env, config_json) }) else {
+        return 0;
+    };
+    start_approval_internal(&cfg) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_approvalStatus(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) -> jstring {
+    unsafe { make_jstring(env, &approval_status_internal(handle as u64)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_approvalStop(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) {
+    stop_approval_internal(handle as u64);
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_viewerCommand(
     env: *mut JNIEnv,
     _class: jclass,
@@ -2492,5 +2678,70 @@ mod video_queue_tests {
         assert!(queue.enqueue(frame(DecodeReceipt::Legacy(42))).is_err());
         assert_eq!(queue.take_tag(tag), Some(DecodeReceipt::Legacy(0)));
         queue.enqueue(frame(DecodeReceipt::Legacy(42))).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn approval_status_keeps_the_comparison_when_the_host_approves_immediately() {
+        let (listener, port) = RUNTIME.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            (listener, port)
+        });
+        let grant = pairing_approval::Grant::generate().unwrap();
+        let host_grant = grant.clone();
+        let host = RUNTIME.spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                pairing_approval::classify(&mut stream).await.unwrap(),
+                pairing_approval::Incoming::Approval
+            );
+            let pending = pairing_approval::accept(stream, "Synthetic host")
+                .await
+                .unwrap();
+            let comparison = pending.comparison_code().to_owned();
+            pending.finish(Some(&host_grant)).await.unwrap();
+            comparison
+        });
+        let cfg = json!({ "host": "127.0.0.1", "port": port, "deviceName": "Synthetic Android" })
+            .to_string();
+        assert_eq!(
+            start_viewer_internal(&cfg),
+            0,
+            "missing code must not start a desktop session"
+        );
+        let handle = start_approval_internal(&cfg);
+        assert_ne!(handle, 0);
+        let (status, host_comparison) = RUNTIME.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let host_comparison = host.await.unwrap();
+                loop {
+                    let status: Value =
+                        serde_json::from_str(&approval_status_internal(handle)).unwrap();
+                    match status["state"].as_str().unwrap() {
+                        "approved" => break (status, host_comparison),
+                        "failed" => panic!("approval ended before the grant"),
+                        _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(status["comparison"], host_comparison);
+        assert_eq!(status["id"], grant.id.to_string());
+        assert!(
+            status["code"]
+                .as_str()
+                .is_some_and(|code| code == grant.key.code())
+        );
+        stop_approval_internal(handle);
+        let stopped: Value = serde_json::from_str(&approval_status_internal(handle)).unwrap();
+        assert_eq!(stopped["state"], "failed");
+        assert!(stopped.get("code").is_none());
     }
 }

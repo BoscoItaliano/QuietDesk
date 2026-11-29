@@ -635,8 +635,7 @@ public final class MainActivity extends Activity {
     }
 
     private void launchSession(DeviceRecord rec) {
-        String code = store.secrets.loadPairingCode(rec.id);
-        if (code == null || code.isEmpty()) {
+        if (!rec.requestApproval && store.secrets.loadPairingCode(rec.id) == null) {
             Toast.makeText(this, "未找到安全配对码，请编辑设备重新填入，或扫码导入", Toast.LENGTH_LONG).show();
             return;
         }
@@ -833,8 +832,14 @@ public final class MainActivity extends Activity {
             reveal.setImageDrawable(ui.icon(hidden ? Icon.EYE_OFF : Icon.EYE, 20, ui.brand));
         });
         codeRow.addView(reveal, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END | Gravity.CENTER_VERTICAL));
-        addSpaced(form, field("配对码", code, codeRow), 12);
-        addSpaced(form, ui.text("可在远端设备的共享页面查看。", 12, ui.muted, false), 5);
+        addSpaced(form, field("配对码（可选）", code, codeRow), 12);
+        addSpaced(form, ui.text("留空时由对方在被控设备上确认。同意后，此设备可直接连接。", 12, ui.muted, false), 4);
+        CheckBox resetApproval = new CheckBox(this);
+        if (editingId != null && store.secrets.loadApprovedConnection(editingId) != null) {
+            resetApproval.setText("保存并连接时重新申请授权");
+            resetApproval.setTextColor(ui.text);
+            addSpaced(form, resetApproval, 5);
+        }
 
         importInvite.setOnClickListener(view -> showInvitationDialog(invitation -> {
             address.setText(invitation.address);
@@ -945,7 +950,7 @@ public final class MainActivity extends Activity {
                 DeviceRecord saved = store.upsert(editingId, name.getText().toString(), address.getText().toString(),
                         parsedPort, code.getText().toString(), tcpOnly.isChecked(), wol.getText().toString(),
                         remoteDeviceId, strategies[selectedStrategy[0]], relayEndpoint.getText().toString(),
-                        relayDevice.getText().toString());
+                        relayDevice.getText().toString(), resetApproval.isChecked());
                 dialog.dismiss();
                 renderLists();
                 launchSession(saved);

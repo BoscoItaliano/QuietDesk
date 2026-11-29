@@ -1,6 +1,7 @@
 //! The workspace owns connection, sharing and update state for the main window.
 
-use super::app::{HostActivity, HostNotice, computer_name, network_runtime, serve_host, start_logging};
+use super::app::{ConnectionApproval, HostActivity, HostNotice, computer_name, network_runtime, serve_host, start_logging};
+use super::approved_connections::ApprovedConnections;
 use super::canvas::{self, WM_CANVAS_CLOSED, WM_CANVAS_CONNECTED, WM_CAPS_PREFERENCE};
 use super::clipboard;
 use super::settings::{Connection, QUALITY_LIMITS, Settings, TailnetSource, VIEWER_QUALITIES, local_device_id, parse_tailnet_address, protect, unprotect};
@@ -25,11 +26,15 @@ use tokio::sync::watch;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETPASSWORDCHAR, EM_SETSEL, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, NMHDR};
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, EM_SETPASSWORDCHAR, EM_SETSEL, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, NMHDR, TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG,
+    TDCBF_CANCEL_BUTTON, TDCBF_NO_BUTTON, TDCBF_YES_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDF_NO_DEFAULT_RADIO_BUTTON, TDM_CLICK_BUTTON,
+    TDN_TIMER, TaskDialogIndirect,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, SetFocus, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{HRESULT, PCWSTR, w};
 
 const WM_HOST_NOTICE: u32 = WM_APP + 10;
 const WM_UPDATE_EVENT: u32 = WM_APP + 40;
@@ -763,6 +768,7 @@ impl Main {
             return;
         }
         match notice {
+            HostNotice::Approval(request) => self.show_connection_approval(request),
             HostNotice::Listening(listener) => {
                 let port = listener.local_addr().map_or(self.settings.port, |a| a.port());
                 self.tailnet.share(Some(listener));
@@ -815,6 +821,83 @@ impl Main {
             }
         }
         self.refresh_sharing_summary();
+    }
+
+    fn show_connection_approval(&self, request: ConnectionApproval) {
+        if request.reply.is_closed() {
+            return;
+        }
+        let address = request.address.map_or_else(|| "未知来源".into(), |address| address.ip().to_string());
+        let body = wide(&format!(
+            "控制端：{}（{}）\n核对数字：{}\n\n请和控制端核对屏幕上显示的数字。同意后，此设备下次可直接连接。",
+            request.name, address, request.comparison_code,
+        ));
+        let config = TASKDIALOGCONFIG {
+            cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: self.window,
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
+            dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+            pszWindowTitle: w!("QuietDesk · 连接请求"),
+            pszMainInstruction: w!("允许这台设备连接吗？"),
+            pszContent: PCWSTR(body.as_ptr()),
+            nDefaultButton: IDNO.0,
+            pfCallback: Some(connection_approval_event),
+            lpCallbackData: std::ptr::from_ref(&request.reply) as isize,
+            ..Default::default()
+        };
+        let mut button = 0;
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
+        self.modal_prompt_open.store(false, Ordering::Release);
+        let _ = request.reply.send(result.is_ok() && button == IDYES.0);
+    }
+
+    fn show_authorized_devices(&self) {
+        let store = match ApprovedConnections::for_account() {
+            Ok(store) => store,
+            Err(error) => return self.alert(&error.to_string()),
+        };
+        let viewers = match store.viewers() {
+            Ok(viewers) => viewers,
+            Err(error) => return self.alert(&error.to_string()),
+        };
+        if viewers.is_empty() {
+            return self.alert("还没有通过此电脑确认的设备。");
+        }
+        let labels: Vec<_> = viewers.iter().map(|viewer| wide(&format!("{}（{}）", viewer.name, &viewer.id.simple().to_string()[..8]))).collect();
+        let choices: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| TASKDIALOG_BUTTON { nButtonID: 1000 + index as i32, pszButtonText: PCWSTR(label.as_ptr()) })
+            .collect();
+        let revoke = TASKDIALOG_BUTTON { nButtonID: IDYES.0, pszButtonText: w!("撤销信任") };
+        let config = TASKDIALOGCONFIG {
+            cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: self.window,
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_NO_DEFAULT_RADIO_BUTTON,
+            dwCommonButtons: TDCBF_CANCEL_BUTTON,
+            pszWindowTitle: w!("QuietDesk · 已授权设备"),
+            pszMainInstruction: w!("选择要撤销信任的设备"),
+            pszContent: w!("撤销后，该设备下次连接需要重新确认。"),
+            cButtons: 1,
+            pButtons: &revoke,
+            nDefaultButton: IDCANCEL.0,
+            cRadioButtons: choices.len() as u32,
+            pRadioButtons: choices.as_ptr(),
+            ..Default::default()
+        };
+        let (mut button, mut selection) = (0, 0);
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), Some(&mut selection), None) };
+        self.modal_prompt_open.store(false, Ordering::Release);
+        if result.is_ok()
+            && button == IDYES.0
+            && selection >= 1000
+            && let Some(viewer) = viewers.get((selection - 1000) as usize)
+            && let Err(error) = store.revoke(viewer.id)
+        {
+            self.alert(&error.to_string());
+        }
     }
 
     fn update_session_status(&mut self, text: String) {
@@ -1013,6 +1096,7 @@ impl Main {
                 self.alert("配对码会以当前 Windows 账户的加密保护存储。请只与受信任的设备共享配对码。重新生成后，其他设备需使用新配对码。");
             }
             (HOST_QR_CODE, BN_CLICKED) => self.show_qr_code(),
+            (AUTHORIZED_DEVICES, BN_CLICKED) => self.show_authorized_devices(),
             (COPY_CODE, BN_CLICKED) => {
                 if let Some(code) = self.settings.host_code.as_deref().and_then(unprotect)
                     && let Err(error) = clipboard::set_text(&code)
@@ -1260,6 +1344,15 @@ impl Main {
     }
 }
 
+unsafe extern "system" fn connection_approval_event(hwnd: HWND, notification: TASKDIALOG_NOTIFICATIONS, _: WPARAM, _: LPARAM, data: isize) -> HRESULT {
+    if notification == TDN_TIMER && unsafe { &*(data as *const tokio::sync::oneshot::Sender<bool>) }.is_closed() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), TDM_CLICK_BUTTON.0 as u32, WPARAM(IDNO.0 as usize), LPARAM(0));
+        }
+    }
+    S_OK
+}
+
 struct WindowState {
     workspace: Rc<Workspace>,
     main: RefCell<Main>,
@@ -1491,7 +1584,7 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE | DETAIL_CONNECT | DETAIL_OPTIONS
             | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE | TAILNET_MODE | CANCEL_CONNECTION
             | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING
-            | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET => {
+            | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             _ => return false,

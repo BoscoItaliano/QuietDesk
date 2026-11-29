@@ -26,6 +26,7 @@ pub mod keymap;
 pub mod media;
 pub mod messages;
 pub mod pairing;
+pub mod pairing_approval;
 pub mod peer;
 pub mod pixel;
 pub mod port_mapping;

@@ -8,6 +8,7 @@ enum KeyStore {
     private static let store = LocalCredentialStore(directory: directory)
     // Other secrets live in their own file: older versions reject a pairing-code file holding anything else.
     private static let secrets = LocalCredentialStore(directory: directory, filename: "session-secrets.json", holdsPairingCodes: false)
+    static let approvedConnections = ApprovedConnectionStore(directory: directory)
 
     static func load(account: String = "host") throws -> PairingKey? {
         try store.load(account: account)
@@ -24,6 +25,57 @@ enum KeyStore {
     static func loadSecret(account: String) throws -> String? { try secrets.loadSecret(account: account) }
     static func saveSecret(_ value: String, account: String) throws { try secrets.saveSecret(value, account: account) }
     static func removeSecret(account: String) throws { try secrets.remove(account: account) }
+}
+
+struct ApprovedConnectionDevice: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    let name: String
+    let approvedAt: Date
+}
+
+struct ApprovedConnectionStore: Sendable {
+    private struct Entry: Codable {
+        let device: ApprovedConnectionDevice
+        let code: String
+    }
+
+    private let storage: LocalCredentialStore
+
+    init(directory: URL) {
+        storage = LocalCredentialStore(directory: directory, filename: "approved-connections.json", holdsPairingCodes: false)
+    }
+
+    /// The caller sends the grant only after this atomic write succeeds.
+    func approve(id: UUID, name: String, now: Date = Date()) throws -> PairingKey {
+        let key = try PairingKey.generate()
+        let entry = Entry(device: ApprovedConnectionDevice(id: id, name: name, approvedAt: now), code: key.code)
+        let encoded = try JSONEncoder().encode(entry)
+        try storage.saveSecret(String(decoding: encoded, as: UTF8.self), account: id.uuidString)
+        return key
+    }
+
+    /// The transport can call this from its queue. LocalCredentialStore serializes file access.
+    func credential(for id: UUID) throws -> PairingKey? {
+        guard let reference = try storage.loadSecret(account: id.uuidString) else { return nil }
+        return try PairingKey(code: decode(reference, account: id.uuidString).code)
+    }
+
+    func devices() throws -> [ApprovedConnectionDevice] {
+        try storage.loadSecrets().map { try decode($0.value, account: $0.key).device }
+            .sorted { $0.approvedAt > $1.approvedAt }
+    }
+
+    func revoke(id: UUID) throws {
+        try storage.remove(account: id.uuidString)
+    }
+
+    private func decode(_ value: String, account: String) throws -> Entry {
+        let entry = try JSONDecoder().decode(Entry.self, from: Data(value.utf8))
+        guard entry.device.id.uuidString == account else {
+            throw DeskError.invalid("已信任设备的本机凭据与记录不一致")
+        }
+        return entry
+    }
 }
 
 // Codes are plaintext JSON protected by the current account's file permissions, not encryption.
@@ -70,6 +122,10 @@ struct LocalCredentialStore: Sendable {
 
     func loadSecret(account: String) throws -> String? {
         try withLockedDirectory { descriptor in try read(descriptor).document.codes[account] }
+    }
+
+    func loadSecrets() throws -> [String: String] {
+        try withLockedDirectory { descriptor in try read(descriptor).document.codes }
     }
 
     func saveSecret(_ value: String, account: String) throws {
