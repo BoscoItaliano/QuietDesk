@@ -1428,6 +1428,26 @@ impl ViewerMedia {
         Ok(())
     }
 
+    pub(crate) fn retire_legacy_decode(&mut self, sequence: u32) {
+        self.legacy_decodes.retain(|(pending, _)| *pending != sequence);
+    }
+
+    pub(crate) fn decoder_failed(&mut self, stream: MediaStreamId, sequence: u32, now: Instant) -> Result<Vec<ViewerMediaEvent>> {
+        let current =
+            self.receiving.as_ref().is_some_and(|receiver| receiver.stream == stream && receiver.pending.iter().any(|frame| frame.sequence == sequence));
+        if !current {
+            return Ok(Vec::new());
+        }
+        // If even the opening IDR failed, pace further attempts just like an aborted transaction.
+        // A decoder failure on a working route does not count as a UDP delivery failure.
+        if self.transaction.is_some() {
+            let abort = self.abandon().expect("a receiving transaction is present");
+            self.retry_at = Some(now + Self::RETRY_DELAY);
+            return Ok(vec![ViewerMediaEvent::Send(abort.message()?)]);
+        }
+        self.restart(now)
+    }
+
     pub fn decoded(&mut self, receipt: DecodeReceipt) -> Result<Vec<ViewerMediaEvent>> {
         let (stream, sequence) = match receipt {
             DecodeReceipt::Legacy(sequence) => {
@@ -2420,6 +2440,27 @@ mod tests {
         assert_eq!(pair.settled, 1);
         pair.decode(8);
         assert_eq!(pair.settled, 2);
+    }
+
+    #[test]
+    fn a_local_decoder_failure_opens_one_fresh_stream_and_paces_failed_opening_frames() {
+        let mut pair = Pair::new();
+        pair.open();
+        let old = pair.viewer.active().unwrap();
+        assert_eq!(pair.encode(2, dependent_frame()), "media");
+        assert!(pair.viewer.decoder_failed(old, 9, pair.now).unwrap().is_empty());
+        let events = pair.viewer.decoder_failed(old, 2, pair.now).unwrap();
+        pair.viewer_events(events);
+        assert!(pair.viewer.decoder_failed(old, 2, pair.now).unwrap().is_empty());
+        let ready = pair.host.prepared().unwrap();
+        pair.viewer_receives(ready);
+        let fresh = pair.viewer.receiving_stream().unwrap();
+        assert_ne!(fresh, old);
+        assert_eq!(pair.encode(2, key_frame()), "media");
+        let failed = pair.viewer.decoder_failed(fresh, 2, pair.now).unwrap();
+        assert!(matches!(&failed[..], [ViewerMediaEvent::Send(message)] if MediaControl::read(message).unwrap().operation == MediaOperation::Abort));
+        assert!(pair.viewer.tick(pair.now).unwrap().is_empty());
+        assert!(!pair.viewer.tick(pair.now + ViewerMedia::RETRY_DELAY).unwrap().is_empty());
     }
 
     #[test]

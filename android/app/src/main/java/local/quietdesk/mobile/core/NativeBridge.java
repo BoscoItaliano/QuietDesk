@@ -28,7 +28,7 @@ public final class NativeBridge {
 
     public static native byte[] viewerPopVideoFrame(long handle);
 
-    public static native boolean viewerDecoded(long handle, int sequence);
+    public static native boolean viewerFinishVideoFrame(long handle, long tag, boolean decoded);
 
     public static native byte[] viewerGetCursorPng(long handle);
 

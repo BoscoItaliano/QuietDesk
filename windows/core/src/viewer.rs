@@ -75,6 +75,8 @@ pub async fn read_initial_hello<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut 
 
 #[derive(Debug)]
 pub enum ViewerCommand {
+    /// The local decoder lost its reference chain. The receipt fences callbacks from retired streams.
+    DecoderFailed(DecodeReceipt),
     Input(RemoteInput),
     /// The canvas flushed this movement before a reliable click, wheel, gesture or key.
     FlushPointer(Box<RemoteInput>),
@@ -996,6 +998,17 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             _ if self.hello.is_none() => Ok(()),
             ViewerCommand::Input(input) => self.queue_input(input, false),
             ViewerCommand::FlushPointer(input) => self.queue_input(*input, true),
+            ViewerCommand::DecoderFailed(receipt) => match receipt {
+                DecodeReceipt::Media(stream, sequence) => self.update_media(|media| media.decoder_failed(stream, sequence, Instant::now())),
+                DecodeReceipt::Legacy(sequence) => {
+                    if let Some(media) = self.media.as_mut().filter(|media| media.has_offer()) {
+                        media.retire_legacy_decode(sequence);
+                        Ok(())
+                    } else {
+                        Err(DeskError::platform("视频解码器需要重新建立连接以获取关键帧"))
+                    }
+                }
+            },
             ViewerCommand::ReleaseInput => self.cancel_input_replies(true),
             ViewerCommand::SelectDisplay(id) => {
                 if self.display_request.is_some() || self.selected_display == Some(id) {
