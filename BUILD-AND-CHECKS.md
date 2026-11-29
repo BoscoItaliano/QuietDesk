@@ -1,5 +1,25 @@
 # 构建与检查记录
 
+## 移动端全栈闭环（M-WP4–M-WP8）与四端跨平台回归审计（2026-11-29，`79cde11`、`96a309d`、`3f074a4`、`e3ee816`、`0a8176f`）
+
+- **做了什么**：
+  - **`M-WP4`（`79cde11`）**：双端接入 48 kHz 双声道 Opus 远端音频播放（iOS `OpusAudioDecoder` + `RemoteAudioJitterBuffer` + `AVAudioEngine`，Android `quietdesk-core` `AudioPlayout` + `AudioTrack` `MODE_STREAM` 焦点恢复）、多显示器实时切换（`displayControl`）、会话画质上限与仅观看控制、被控静音/黑屏遮罩/断开锁屏/锁屏密码解锁（`sessionEffects` / `sessionUnlockV1`），以及严格不后台轮询系统剪贴板的 `onDemandClipboard` 按需文字/图片传输与文件逐次确认落盘。
+  - **`M-WP5`（`96a309d`、`4521559`）**：iOS 接入 `RelayViewerBridge`、叶证书指纹探测与锚定（修复 `ProbeRetainer` 防止异步探测提前释放）、`QDP1` 打洞及线路质量测速；在 `windows/core/src/relay.rs` 实现完整 Rust 版自托管中继客户端（TLS 叶证书 SAN 校验、`QDR1` HMAC-SHA256 封装与 512 窗口防重放、`QDP1` HKDF-SHA256 P2P 打洞）并接入 Android 控制端。
+  - **`M-WP6`（`3f074a4`）**：将 `tailnet/` 核心节点与回环桥抽入 `tailnet/internal/node`（桌面端 `tailnet/main.go` 保持 `CGO_ENABLED=0` 子进程不变），新增 `tailnet/mobile` 进程内库（`debug.SetMemoryLimit(64 << 20)` 与登录域名同源校验）及 `scripts/build-tailnet-mobile.sh`（产出 iOS 模拟器 `arm64+x86_64` / 真机 `arm64` 静态库与 Android 16KB 页对齐 `arm64-v8a` / `x86_64` `.so`），支持官方 Tailscale 与自建 Headscale 双节点同时在线与自动选路；在 `windows/core/src/port_mapping.rs` 实现 `quietdesk-mapping/1` ALPN TCP 端口映射并完成 iOS 与 Android 双端接入。
+  - **`M-WP7`（`e3ee816`）**：新增域分隔前缀 `QuietDesk-ios-update-v1\n` 与 `QuietDesk-android-update-v1\n` 的 Ed25519 更新清单及 `QuietDeskUpdateTool` 的 `sign-ios`/`verify-ios`、`sign-android`/`verify-android` 子命令（扩展 `scripts/check-update-tool.py` 校验跨平台前缀防重放与篡改拦截）；iOS 实现 `MobileUpdateManager` 新版验签与下载引导，Android 实现 `AndroidUpdater` + `UpdateInstallReceiver` 在非远控/非共享空闲期验签下载并调起 `PackageInstaller.Session` 升级。
+  - **`M-WP8`（`0a8176f`）**：实现完整 Android 被控端（Host Mode）——为 `windows/core` 补齐 `RelayHostRegistration`（含 `side=1` `QDR1` 租约与 `QDP1` 打洞）及可选 `typeTextV1`/`sessionLockV1`/`desktopActionsV1` `HostPlatform` 钩子；新增 `android/rust-jni/src/host_bridge.rs` 与 `local.quietdesk.mobile.host.*`（`HostCaptureService` 前台 `MediaProjection` + `ScreenSurfaceEncoder` 硬件 H.264 零拷贝编码 + `HostAudioPlaybackCapture` Android 10+ 48 kHz 内录、`QuietDeskAccessibilityService` 严格三重门控的免 Root 点击/连续拖拽/滑动/全局返回桌面锁屏/`ACTION_SET_TEXT` 输入、区分「系统设置勾选」与「服务实际连接」的权限检测、Android 13+ 受限设置开启指引及防窥自动收起的离线 `quietdesk://` 二维码弹窗）。
+- **跑了什么与结果**：
+  - **移动端双向互通检查**：`./scripts/run-mobile-interop-checks.sh` 全量通过（**`Mobile interop checks: 16 passed, 0 failed`**，覆盖 iOS 与 Android 双端 TLS/DTLS-PSK、硬解、离线灰度 QR 解码、即时光标、`typeTextV1`、48 kHz Opus、切屏、按需剪贴板/文件、真实 `quietdesk-relay` 证书固定与 `QDP1` 打洞、`quietdesk-mapping/1` 直连与经中继端口映射、Ed25519 跨系统防重放验签，以及 Android 被控端经自托管中继 + `QDP1` 打洞向 iOS 控制端推流 H.264 + 48 kHz Opus 并执行手势/中文键入/全局动作与实时控制权撤销）。
+  - **macOS 与更新链路检查**：`QuietDeskChecks` **`507 passed, 0 failed`**；`./scripts/run-update-checks.sh` 全过；`./scripts/run-connection-entry-checks.sh`（`19 passed` + `EmbeddedTailnetChecks`）、`./scripts/run-relay-certificate-checks.sh`（`7 passed`）、`./scripts/run-relay-connection-checks.sh`（`4 passed`）、`python3 scripts/check-update-tool.py` 与 Python 脚本单测（**`68 passed`**）全部通过。
+  - **Rust / Windows / Go 全量回归**：未引入任何新外部 Cargo 依赖（`python3 scripts/check-cargo-lock-age.py` 校验 99 个锁定包通过）；macOS、`aarch64-linux-android`、`x86_64-linux-android`、`x86_64-pc-windows-gnullvm`、`aarch64-pc-windows-gnullvm` 全部 `cargo clippy --locked -- -D warnings` 零警告通过；`cargo test --locked -p quietdesk-core --lib` **`234 passed, 0 failed`**；`./scripts/run-windows-interop-checks.sh` **`63 passed, 0 failed`**；`go -C relay test ./...` 与 `go -C tailnet test -mod=readonly -tags ts_omit_logtail ./...` 通过。
+  - **四端安装包构建与完整性校验**：
+    - iOS：`./scripts/build-ios.sh all` 产出模拟器包与 `outputs/ios/QuietDesk-0.7.3-iOS-unsigned.ipa`（SHA-256 `77282f0a...`），静态校验零付费受限 Entitlement 通过。
+    - Android：`./scripts/build-android.sh all` 产出 `outputs/android/QuietDesk-0.7.3-Android-arm64-v8a.apk`（SHA-256 `e07d9caa...`）与 `QuietDesk-0.7.3-Android-universal.apk`（SHA-256 `1744f91d...`），通过 16 KB `zipalign` 与 `apksigner` 签名校验。
+    - Windows：`./scripts/build-windows.sh all` 产出 `QuietDesk-0.7.3-Windows-x64.zip`（SHA-256 `69b2d6de...`）与 `QuietDesk-0.7.3-Windows-arm64.zip`（SHA-256 `c2d6fc55...`），通过 PE 头与系统 DLL 白名单检查。
+    - macOS：在隔离目录 `outputs/macos-universal/` 完成 `arm64 + x86_64` Universal 构建与签名校验，未触碰本机生产版应用、权限、钥匙串或剪贴板。
+- **没验证什么**：
+  - iPhone / iPad 真机侧载重签（TrollStore / AltStore / SideStore）安装运行、后置摄像头物理对屏扫码、妙控键鼠物理外设交互；Android 物理真机 `PackageInstaller` 系统安装确认弹窗、`MediaProjection` 系统录屏弹窗、Android 13+「允许受限制的设置」手动开启流程及跨运营商蜂窝网实网 NAT 打洞，仍为物理真机验收项。按协作约束所有提交均保存在本地 `main`，未执行 `git push`。
+
 ## 移动端双触控模式、即时光标、软键盘 `typeTextV1` 与外接键鼠（2026-11-29，`4b6279e`）
 
 - **做了什么**：

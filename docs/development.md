@@ -275,3 +275,17 @@ Docker 检查使用随机项目名、临时自签名证书和独立命名卷，�
 `--build-only` 只编译原生测试，不运行网络。混合路径测试的专用密文代理仅通过 ClientHello 中的 ALPN 区分视频角色，不持有桌面密钥；丢弃真实 TLS 视频记录，控制和可靠数据仍由真实 Peer 处理。节点测试只在显式临时 fixture 目录下生成测试证书与凭据，结束清理服务；不要把该目录放进源码包。
 
 实现位于 `relay/`、Core 的 `Relay*` 传输桥，以及可选的媒体能力协商。所有新增媒体字段可选，默认不启用混合恢复；业务模型只在显式配置并匹配目标标识后提供候选。协议细节见 [中继协议](relay-protocol.md)。
+
+## iOS / iPadOS 与 Android 版开发与检查
+
+移动端位于 `ios/`（SwiftUI/UIKit 原生工程，直接引用根目录 `Sources/QuietDeskCore` 与 `ios/QuietDeskTailnet`）和 `android/`（原生 Android SDK 工程 + `android/rust-jni`，复用 `windows/core` 与 `tailnet/mobile`）：
+
+```sh
+./scripts/build-tailnet-mobile.sh all          # 编译 iOS 模拟器/真机静态库 (.a) 与 Android 16KB 对齐动态库 (.so)
+./scripts/build-ios.sh all                     # 编译模拟器应用，产出 outputs/ios/ 无签名 IPA 并审计零付费受限权限
+./scripts/build-android.sh all                 # 编译 arm64-v8a / universal APK，执行 16KB zipalign 与 apksigner 签名校验
+./scripts/run-mobile-interop-checks.sh         # 运行 iOS 核心与 Android Rust JNI 核心对真实现主/被控与中继/端口映射的双向互通检查
+```
+
+- **iOS 零受限权限约束**：无签名 `.ipa` 不得引入 `NetworkExtension`、`App Groups` 或付费 `com.apple.developer.networking.multicast` 等受限 Entitlement，`build-ios.sh` 会在打包阶段静态拦截。
+- **Android 签名隔离**：未提供外部密钥库环境变量时，`build-android.sh` 在已忽略的 `work/android-build/` 生成仅本机临时调试密钥完成 v1/v2/v3 签名校验；正式发布通过仓库外环境变量注入密钥库（并可配合 `QuietDeskUpdateTool sign-android` 签发 `QuietDesk-android-update.json`），严禁将任何私钥或口令写入仓库。架构与工作包说明见 [mobile-plan.md](mobile-plan.md)。

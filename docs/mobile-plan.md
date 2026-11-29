@@ -17,7 +17,7 @@
 | M-WP5 | 自托管中继与 NAT 打洞（必选：iOS 接入 `RelayViewerBridge` + `QDP1` 打洞与线路测速；在 `windows/core` 实现 Rust 版中继客户端与打洞，Android 与 Windows 共同复用） | 大 | 已完成（`96a309d`），双端构建、中继叶子证书指纹探测与锁定、错误证书拦截、`automatic` 自动降级及双向 `QDP1` 打洞升级（Rust 控制端 ↔ Swift 被控端）互通检查通过；公网跨运营商 NAT 穿透待实网确认 |
 | M-WP6 | 内置官方 Tailscale / 自建 Headscale 与端口映射（必选：`tailnet/mobile` 进程内 `c-archive` / `c-shared` 库化封装，双节点同时在线与自动选路；双端 TCP 端口映射） | 大 | 已完成（`3f074a4`），Go 双节点并发测试、iOS 零受限权限静态链接与 Android 16KB 对齐 `c-shared` 打包、双端 `quietdesk-mapping/1` 直连与经中继端口映射（13 项互通检查）全部通过；实机网页登录与 DERP 切换待真机确认 |
 | M-WP7 | 应用内更新、打包签名与发布闭环（iOS 产出零受限权限的无签名 `.ipa` 并支持 Ed25519 更新清单检查提示；Android 产出签名 `.apk` 并支持 Ed25519 清单验签下载与系统安装升级） | 中 | 已完成（`e3ee816`），双端构建、Ed25519 跨系统前缀域隔离验签、APK SHA-256 校验、iOS 零受限权限审计与 15 项互通检查全部通过；真机 `PackageInstaller` 升级弹窗待实机确认 |
-| M-WP8 | Android 被控端（二期扩展：`MediaProjection` 屏幕硬件编码、`AudioPlaybackCapture` 系统声音回传、`AccessibilityService` 免 Root 触控/手势/全局动作注入与侧载权限引导） | 特大 | 未开始（排在控制端 M-WP0–M-WP7 全部完成后） |
+| M-WP8 | Android 被控端（二期扩展：`MediaProjection` 屏幕硬件编码、`AudioPlaybackCapture` 系统声音回传、`AccessibilityService` 免 Root 触控/手势/全局动作注入与侧载权限引导） | 特大 | 已完成（`0a8176f`），Android 被控端中继注册、`QDP1` 打洞升级、H.264 + 48 kHz Opus 推流及三重门控手势/`typeTextV1`/全局动作（16 项互通检查）与双架构 APK 构建全部通过；真机录屏弹窗与 Android 13+ 受限设置开启流程待实机确认 |
 
 ## 2. 已确认的产品与工程决策
 

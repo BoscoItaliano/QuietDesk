@@ -64,6 +64,8 @@
 
 **Mac 与 Windows 互控**：GitHub Releases 同时提供 macOS Universal 安装包与 Windows `x64` / `ARM64` 安装程序（`Setup.exe`）及绿色便携包（`.zip`），支持 Mac 控制 Windows 与 Windows 控制 Mac，共用同一套配对码。范围与限制见 [Windows 版说明](docs/windows.md)。
 
+**iOS / iPadOS 与 Android 移动端**：仓库同时提供原生 iOS/iPadOS（17.0+，无签名 `.ipa`，零付费受限 Entitlement，兼容 TrollStore 与个人免费 Apple ID 重签）与原生 Android（Android 10 / API 29+，签名 `.apk`，内置 Ed25519 自更新与免 Root 被控端）实现，支持纯本地离线扫描桌面端 `quietdesk://` 连接二维码、自托管中继 + `QDP1` 打洞及进程内双节点 Tailscale / Headscale。详见 [iOS 与 Android 实施方案](docs/mobile-plan.md)。
+
 ## 更新应用
 
 首次安装请从 [Releases](https://github.com/nXiaoK/QuietDesk/releases/latest) 下载对应系统的安装包。仓库已在 `Resources/update-feed.json` 内置 Ed25519 更新验签公钥；GitHub Actions 发布时会自动签发 `QuietDesk-update.json`（macOS）与 `QuietDesk-windows-update.json`（Windows），后续升级可直接在软件内完成，无需手动前往 GitHub 下载。
@@ -82,7 +84,7 @@
 
 ## 文档与开发
 
-[详细使用](docs/usage.md) · [Windows 版（第一版）](docs/windows.md) · [UDP/TCP 传输](docs/udp-tcp-transport.md) · [自托管中继](docs/relay.md) · [安全说明](docs/security.md) · [构建与检查](docs/development.md)
+[详细使用](docs/usage.md) · [Windows 版（第一版）](docs/windows.md) · [iOS 与 Android 端](docs/mobile-plan.md) · [UDP/TCP 传输](docs/udp-tcp-transport.md) · [自托管中继](docs/relay.md) · [安全说明](docs/security.md) · [构建与检查](docs/development.md)
 
 构建需要 Apple 命令行开发工具、Swift 5.9+、Python 3 和 Go（内置 Tailscale 所需工具链版本见 `tailnet/go.mod`）。
 
