@@ -15,7 +15,7 @@
 | M-WP3 | 触控交互、软键盘与平板外设（虚拟触控板模式 + 独立即时光标本地合成、直接触屏模式、画布捏合缩放；粘滞修饰键工具栏、`typeTextV1` 中文输入融合、安全键入密码；iPadOS 妙控键鼠与 Android 外接物理键鼠适配） | 大 | 已完成（`4b6279e`），双端构建、即时光标 PNG 投递、粘滞快捷键、相对鼠标与 `typeTextV1` 中文键入互通检查通过；实机触感与外设待真机确认 |
 | M-WP4 | 远端音频、多显示器、会话效果与按需剪贴板/文件（48 kHz Opus 播放与路由切换、实时切屏、画质与自适应上限、被控静音/黑屏遮罩/断开锁屏、按需文字/图片剪贴板与多文件逐次确认落盘） | 大 | 已完成（`79cde11`），双端构建、48 kHz Opus 解码播放、切屏、被控效果/锁屏解锁及按需剪贴板/文件落盘互通检查通过；实机音频路由与外设待真机确认 |
 | M-WP5 | 自托管中继与 NAT 打洞（必选：iOS 接入 `RelayViewerBridge` + `QDP1` 打洞与线路测速；在 `windows/core` 实现 Rust 版中继客户端与打洞，Android 与 Windows 共同复用） | 大 | 已完成（`96a309d`），双端构建、中继叶子证书指纹探测与锁定、错误证书拦截、`automatic` 自动降级及双向 `QDP1` 打洞升级（Rust 控制端 ↔ Swift 被控端）互通检查通过；公网跨运营商 NAT 穿透待实网确认 |
-| M-WP6 | 内置官方 Tailscale / 自建 Headscale 与端口映射（必选：`tailnet/mobile` 进程内 `c-archive` / `c-shared` 库化封装，双节点同时在线与自动选路；双端 TCP 端口映射） | 大 | 未开始 |
+| M-WP6 | 内置官方 Tailscale / 自建 Headscale 与端口映射（必选：`tailnet/mobile` 进程内 `c-archive` / `c-shared` 库化封装，双节点同时在线与自动选路；双端 TCP 端口映射） | 大 | 已完成（`3f074a4`），Go 双节点并发测试、iOS 零受限权限静态链接与 Android 16KB 对齐 `c-shared` 打包、双端 `quietdesk-mapping/1` 直连与经中继端口映射（13 项互通检查）全部通过；实机网页登录与 DERP 切换待真机确认 |
 | M-WP7 | 应用内更新、打包签名与发布闭环（iOS 产出零受限权限的无签名 `.ipa` 并支持 Ed25519 更新清单检查提示；Android 产出签名 `.apk` 并支持 Ed25519 清单验签下载与系统安装升级） | 中 | 未开始 |
 | M-WP8 | Android 被控端（二期扩展：`MediaProjection` 屏幕硬件编码、`AudioPlaybackCapture` 系统声音回传、`AccessibilityService` 免 Root 触控/手势/全局动作注入与侧载权限引导） | 特大 | 未开始（排在控制端 M-WP0–M-WP7 全部完成后） |
 
