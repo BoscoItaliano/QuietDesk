@@ -11,10 +11,13 @@ use jni_ffi::{
     JNIEnv, jboolean, jbyteArray, jclass, jint, jlong, jstring, make_jbyte_array, make_jstring,
     read_jbyte_array, read_jstring,
 };
+use quietdesk_core::cursor::CursorImage;
 use quietdesk_core::invitation::ConnectionInvitation;
+use quietdesk_core::keymap::{self, mac};
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId};
 use quietdesk_core::messages::{
-    DeviceIdentity, RemoteInput, StreamSettings, VideoCodec, device_display_name,
+    DeviceIdentity, InputAction, InputKind, RemoteInput, StreamSettings, VideoCodec,
+    device_display_name,
 };
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::peer::{self, PeerConfig};
@@ -67,6 +70,8 @@ struct ViewerSharedState {
     frames: VecDeque<QueuedFrame>,
     pending_receipts: VecDeque<(u32, DecodeReceipt)>,
     ack_sender: Option<mpsc::UnboundedSender<DecodeReceipt>>,
+    cursor_image: Option<Arc<CursorImage>>,
+    cursor_image_seq: u64,
 }
 
 struct ViewerBridgeSession {
@@ -108,7 +113,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "camelCase")]
+#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum BridgeCommand {
     Disconnect,
     Idle {
@@ -139,6 +144,41 @@ enum BridgeCommand {
     RequestClipboard,
     Input {
         input: RemoteInput,
+    },
+    FlushPointer {
+        input: RemoteInput,
+    },
+    TypeText {
+        text: String,
+        #[serde(default)]
+        submit_return: bool,
+    },
+    CancelTypeText,
+    MacKey {
+        key_code: u16,
+        down: bool,
+        #[serde(default)]
+        repeat: bool,
+        #[serde(default)]
+        flags: u64,
+    },
+    AndroidKey {
+        key_code: i32,
+        down: bool,
+        #[serde(default)]
+        repeat: bool,
+        #[serde(default)]
+        meta_state: i32,
+        #[serde(default)]
+        sticky_flags: u64,
+    },
+    AsciiText {
+        text: String,
+        #[serde(default)]
+        sticky_flags: u64,
+    },
+    InputAction {
+        action: String,
     },
 }
 
@@ -215,6 +255,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 trackpad_gestures,
                 clipboard_sync,
                 remote_audio,
+                type_text,
             } => json!({
                 "event": "connected",
                 "name": name,
@@ -232,6 +273,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 "trackpadGestures": trackpad_gestures,
                 "clipboardSync": clipboard_sync,
                 "remoteAudio": remote_audio,
+                "typeText": type_text,
             }),
             ViewerEvent::Stream { stream, error } => json!({
                 "event": "stream",
@@ -300,14 +342,37 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 "error": error,
             }),
             ViewerEvent::Cursor(cursor) => {
+                let mut guard = self.shared.shared.lock().unwrap();
+                let image_changed = match (&guard.cursor_image, &cursor.image) {
+                    (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                    (None, None) => false,
+                    _ => true,
+                };
+                if image_changed {
+                    guard.cursor_image = cursor.image.clone();
+                    guard.cursor_image_seq = guard.cursor_image_seq.wrapping_add(1);
+                }
+                let image_seq = guard.cursor_image_seq;
                 let pos = cursor.position.as_ref();
-                json!({
+                let img = cursor.image.as_ref();
+                let ev = json!({
                     "event": "cursor",
                     "enabled": cursor.enabled,
                     "inDisplay": pos.map(|p| p.inside_display).unwrap_or(false),
                     "x": pos.map(|p| p.x).unwrap_or(0.5),
                     "y": pos.map(|p| p.y).unwrap_or(0.5),
-                })
+                    "hasImage": img.is_some(),
+                    "imageSeq": image_seq,
+                    "logicalWidth": img.map(|i| i.logical_width).unwrap_or(16.0),
+                    "logicalHeight": img.map(|i| i.logical_height).unwrap_or(24.0),
+                    "hotSpotX": img.map(|i| i.hot_spot_x).unwrap_or(0.0),
+                    "hotSpotY": img.map(|i| i.hot_spot_y).unwrap_or(0.0),
+                });
+                if guard.events.len() >= 512 {
+                    guard.events.pop_front();
+                }
+                guard.events.push_back(ev);
+                return;
             }
             ViewerEvent::InputStatus(feedback) => json!({
                 "event": "inputStatus",
@@ -316,6 +381,12 @@ impl ViewerPlatform for BridgeViewerPlatform {
             }),
             ViewerEvent::InputActionTimeout => json!({
                 "event": "inputActionTimeout",
+            }),
+            ViewerEvent::TypeTextResult(result) => json!({
+                "event": "typeTextResult",
+                "typedCount": result.typed_count,
+                "cancelled": result.cancelled,
+                "error": result.error,
             }),
         };
         let mut guard = self.shared.shared.lock().unwrap();
@@ -423,6 +494,8 @@ fn start_viewer_internal(config_json: &str) -> u64 {
             frames: VecDeque::new(),
             pending_receipts: VecDeque::new(),
             ack_sender: None,
+            cursor_image: None,
+            cursor_image_seq: 0,
         }),
     });
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
@@ -528,6 +601,47 @@ fn start_viewer_internal(config_json: &str) -> u64 {
     handle
 }
 
+fn android_meta_to_mac_flags(meta_state: i32) -> u64 {
+    // Android KeyEvent.META_SHIFT_ON = 0x1, META_ALT_ON = 0x2, META_CTRL_ON = 0x1000, META_META_ON = 0x10000.
+    let mut flags = 0u64;
+    if (meta_state & 0x1) != 0 {
+        flags |= mac::FLAG_SHIFT | 0x02;
+    }
+    if (meta_state & 0x2) != 0 {
+        flags |= mac::FLAG_OPTION | 0x20;
+    }
+    if (meta_state & 0x1000) != 0 {
+        flags |= mac::FLAG_CONTROL | 0x01;
+    }
+    if (meta_state & 0x10000) != 0 {
+        flags |= mac::FLAG_COMMAND | 0x08;
+    }
+    flags
+}
+
+fn build_mac_key_event(key_code: u16, down: bool, repeat: bool, base_flags: u64) -> RemoteInput {
+    if let Some((dev_bit, mod_bit)) = mac::modifier_flags(key_code) {
+        let mut inp = RemoteInput::new(InputKind::Flags);
+        inp.key_code = key_code;
+        inp.flags = if down {
+            base_flags | dev_bit | mod_bit
+        } else {
+            base_flags & !(dev_bit | mod_bit)
+        };
+        inp
+    } else {
+        let mut inp = RemoteInput::new(if down {
+            InputKind::KeyDown
+        } else {
+            InputKind::KeyUp
+        });
+        inp.key_code = key_code;
+        inp.is_repeat = down && repeat;
+        inp.flags = base_flags | mac::key_flags(key_code);
+        inp
+    }
+}
+
 fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
     let Some(session) = VIEWERS.lock().unwrap().get(&handle).cloned() else {
         return -1;
@@ -535,36 +649,127 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
     let Ok(parsed) = serde_json::from_str::<BridgeCommand>(cmd_json) else {
         return -2;
     };
-    let control: ViewerControl = match parsed {
-        BridgeCommand::Disconnect => ViewerCommand::Disconnect.into(),
-        BridgeCommand::Idle { idle } => ViewerControl::Idle(idle),
-        BridgeCommand::RetryNow => ViewerControl::RetryNow,
-        BridgeCommand::AutoReconnect { enabled } => ViewerControl::AutoReconnect(enabled),
-        BridgeCommand::Pause { paused } => ViewerCommand::Pause(paused).into(),
-        BridgeCommand::ReleaseInput => ViewerCommand::ReleaseInput.into(),
+    let send_one = |ctrl: ViewerControl| -> i32 {
+        if session.command_tx.send(ctrl).is_ok() {
+            0
+        } else {
+            -3
+        }
+    };
+    match parsed {
+        BridgeCommand::Disconnect => send_one(ViewerCommand::Disconnect.into()),
+        BridgeCommand::Idle { idle } => send_one(ViewerControl::Idle(idle)),
+        BridgeCommand::RetryNow => send_one(ViewerControl::RetryNow),
+        BridgeCommand::AutoReconnect { enabled } => send_one(ViewerControl::AutoReconnect(enabled)),
+        BridgeCommand::Pause { paused } => send_one(ViewerCommand::Pause(paused).into()),
+        BridgeCommand::ReleaseInput => send_one(ViewerCommand::ReleaseInput.into()),
         BridgeCommand::Quality {
             longest_edge,
             frames_per_second,
             megabits,
-        } => ViewerCommand::Quality(StreamSettings::new(
-            longest_edge,
-            frames_per_second,
-            megabits,
-        ))
-        .into(),
+        } => send_one(
+            ViewerCommand::Quality(StreamSettings::new(
+                longest_edge,
+                frames_per_second,
+                megabits,
+            ))
+            .into(),
+        ),
         BridgeCommand::SelectDisplay { display_id } => {
-            ViewerCommand::SelectDisplay(display_id).into()
+            send_one(ViewerCommand::SelectDisplay(display_id).into())
         }
-        BridgeCommand::RemoteAudio { enabled } => ViewerCommand::RemoteAudio(enabled).into(),
-        BridgeCommand::SendClipboard { text } => ViewerCommand::SendClipboard(text).into(),
-        BridgeCommand::RequestClipboard => ViewerCommand::RequestClipboard.into(),
-        BridgeCommand::Input { input } => ViewerCommand::Input(input).into(),
-    };
-    if session.command_tx.send(control).is_ok() {
-        0
-    } else {
-        -3
+        BridgeCommand::RemoteAudio { enabled } => {
+            send_one(ViewerCommand::RemoteAudio(enabled).into())
+        }
+        BridgeCommand::SendClipboard { text } => {
+            send_one(ViewerCommand::SendClipboard(text).into())
+        }
+        BridgeCommand::RequestClipboard => send_one(ViewerCommand::RequestClipboard.into()),
+        BridgeCommand::Input { input } => send_one(ViewerCommand::Input(input).into()),
+        BridgeCommand::FlushPointer { input } => {
+            send_one(ViewerCommand::FlushPointer(Box::new(input)).into())
+        }
+        BridgeCommand::TypeText {
+            text,
+            submit_return,
+        } => send_one(
+            ViewerCommand::TypeText {
+                text,
+                submit_return,
+            }
+            .into(),
+        ),
+        BridgeCommand::CancelTypeText => send_one(ViewerCommand::CancelTypeText.into()),
+        BridgeCommand::MacKey {
+            key_code,
+            down,
+            repeat,
+            flags,
+        } => send_one(
+            ViewerCommand::Input(build_mac_key_event(key_code, down, repeat, flags)).into(),
+        ),
+        BridgeCommand::AndroidKey {
+            key_code,
+            down,
+            repeat,
+            meta_state,
+            sticky_flags,
+        } => {
+            if key_code == 115 {
+                // Caps Lock toggle action on key down
+                if down {
+                    return send_one(
+                        ViewerCommand::Input(InputAction::ToggleCapsLock.remote_input()).into(),
+                    );
+                }
+                return 0;
+            }
+            let Some(mac_code) = keymap::android_keycode_to_mac(key_code) else {
+                return -4;
+            };
+            let combined_flags = android_meta_to_mac_flags(meta_state) | sticky_flags;
+            send_one(
+                ViewerCommand::Input(build_mac_key_event(mac_code, down, repeat, combined_flags))
+                    .into(),
+            )
+        }
+        BridgeCommand::AsciiText { text, sticky_flags } => {
+            for ch in text.chars() {
+                let Some((mac_code, shift)) = keymap::ascii_to_mac_key(ch) else {
+                    continue;
+                };
+                let flags = sticky_flags | if shift { mac::FLAG_SHIFT | 0x02 } else { 0 };
+                let down_ev = build_mac_key_event(mac_code, true, false, flags);
+                let up_ev = build_mac_key_event(mac_code, false, false, flags);
+                if session
+                    .command_tx
+                    .send(ViewerCommand::Input(down_ev).into())
+                    .is_err()
+                    || session
+                        .command_tx
+                        .send(ViewerCommand::Input(up_ev).into())
+                        .is_err()
+                {
+                    return -3;
+                }
+            }
+            0
+        }
+        BridgeCommand::InputAction { action } => {
+            let act = match action.as_str() {
+                "switchInputSource" => InputAction::SwitchInputSource,
+                "toggleCapsLock" => InputAction::ToggleCapsLock,
+                _ => return -2,
+            };
+            send_one(ViewerCommand::Input(act.remote_input()).into())
+        }
     }
+}
+
+fn get_viewer_cursor_png_internal(handle: u64) -> Option<Vec<u8>> {
+    let session = VIEWERS.lock().unwrap().get(&handle).cloned()?;
+    let guard = session.shared.lock().unwrap();
+    guard.cursor_image.as_ref().map(|img| img.png.clone())
 }
 
 fn poll_viewer_events_internal(handle: u64, max_events: usize) -> String {
@@ -718,6 +923,23 @@ pub extern "C" fn qd_mobile_viewer_decoded(handle: u64, sequence: u32) -> bool {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_viewer_cursor_png(
+    handle: u64,
+    out_buf: *mut u8,
+    buf_cap: usize,
+) -> isize {
+    let Some(png) = get_viewer_cursor_png_internal(handle) else {
+        return 0;
+    };
+    if !out_buf.is_null() && buf_cap >= png.len() {
+        unsafe { std::ptr::copy_nonoverlapping(png.as_ptr(), out_buf, png.len()) };
+        png.len() as isize
+    } else {
+        -(png.len() as isize)
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn qd_mobile_viewer_stop(handle: u64) {
     stop_viewer_internal(handle);
 }
@@ -848,6 +1070,18 @@ pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_viewerDecod
         handle as u64,
         sequence as u32,
     ))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_viewerGetCursorPng(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) -> jbyteArray {
+    let Some(png) = get_viewer_cursor_png_internal(handle as u64) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { make_jbyte_array(env, &png) }
 }
 
 #[unsafe(no_mangle)]

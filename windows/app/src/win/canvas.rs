@@ -1234,6 +1234,11 @@ impl Canvas {
                 Ok(()) => self.set_status("已接收远端剪贴板文字"),
                 Err(error) => self.set_status(&error.to_string()),
             },
+            ViewerEvent::TypeTextResult(result) => {
+                if let Some(error) = result.error {
+                    self.set_status(&format!("模拟键入失败：{error}"));
+                }
+            }
         }
     }
 }

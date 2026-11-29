@@ -137,6 +137,8 @@ pub struct Hello {
     pub displays: Option<Vec<RemoteDisplayInfo>>,
     #[serde(rename = "selectedDisplayID", skip_serializing_if = "Option::is_none")]
     pub selected_display_id: Option<u32>,
+    #[serde(rename = "typeTextV1", default, skip_serializing_if = "Option::is_none")]
+    pub type_text_v1: Option<bool>,
 }
 
 /// A label and identifier supplied by a peer after the pairing handshake.
@@ -529,6 +531,103 @@ impl RemoteInput {
     }
 }
 
+/// Simulated keystroke text payload (`MessageKind::TypeTextRequest`), matching `RemoteTextTyping.swift`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeTextRequest {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub id: Uuid,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub submit_return: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancel: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl TypeTextRequest {
+    pub const MAXIMUM_CHARACTER_COUNT: usize = 512;
+    pub const MAXIMUM_UTF8_BYTES: usize = 2048;
+
+    pub fn new(text: &str, submit_return: bool) -> Result<Self> {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        Self::validate_text(&normalized)?;
+        Ok(Self { id: Uuid::new_v4(), text: normalized, submit_return, cancel: false })
+    }
+
+    pub fn cancel(id: Uuid) -> Self {
+        Self { id, text: String::new(), submit_return: false, cancel: true }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.cancel {
+            if self.text.is_empty() && !self.submit_return { Ok(()) } else { Err(DeskError::invalid("取消模拟键入请求字段无效")) }
+        } else {
+            Self::validate_text(&self.text)
+        }
+    }
+
+    pub fn validate_text(normalized: &str) -> Result<()> {
+        if normalized.is_empty() {
+            return Err(DeskError::invalid("要模拟键入的文字不能为空"));
+        }
+        if normalized.len() > Self::MAXIMUM_UTF8_BYTES || normalized.chars().count() > Self::MAXIMUM_CHARACTER_COUNT {
+            return Err(DeskError::invalid("模拟键入单次最多支持 512 个字符（不超过 2048 字节）"));
+        }
+        for ch in normalized.chars() {
+            if ch == '\n' || ch == '\t' {
+                continue;
+            }
+            let forbidden = ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{00AD}'
+                        | '\u{061C}'
+                        | '\u{180E}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202F}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{FEFF}'
+                        | '\u{FFF9}'..='\u{FFFB}'
+                );
+            if forbidden {
+                return Err(DeskError::invalid("模拟键入内容包含不允许的控制字符或不可见格式符"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeTextResult {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub id: Uuid,
+    pub typed_count: usize,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl TypeTextResult {
+    pub fn validate(&self) -> Result<()> {
+        if self.typed_count > TypeTextRequest::MAXIMUM_CHARACTER_COUNT {
+            return Err(DeskError::invalid("模拟键入结果计数超出范围"));
+        }
+        if let Some(err) = &self.error
+            && (err.is_empty() || err.chars().count() > 240)
+        {
+            return Err(DeskError::invalid("模拟键入错误说明长度无效"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,6 +701,7 @@ mod tests {
             display_switching_v1: None,
             displays: None,
             selected_display_id: None,
+            type_text_v1: None,
         };
         let json = serde_json::to_string(&hello).unwrap();
         assert_eq!(

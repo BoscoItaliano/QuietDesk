@@ -27,6 +27,7 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     "${core_objects[@]}" \
     ios/QuietDeskMobile/MobileCoreSession.swift \
     ios/QuietDeskMobile/MobileCredentialStore.swift \
+    ios/QuietDeskMobile/MobileInputMapper.swift \
     ios/QuietDeskMobile/MobileVideoCanvasView.swift \
     ios/QuietDeskMobile/MobileViewerSession.swift \
     AppChecks/MobileInteropChecks.swift \

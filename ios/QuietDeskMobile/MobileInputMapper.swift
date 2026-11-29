@@ -1,0 +1,314 @@
+import Foundation
+import GameController
+import QuietDeskCore
+
+public enum MobileTouchMode: String, CaseIterable, Equatable, Sendable {
+    /// Default on phones: finger motion moves a local instant cursor with acceleration; tap = left, 2-finger tap = right.
+    case trackpad
+    /// 1:1 absolute mapping onto the remote display; tap = left, 2-finger tap / long-press = right.
+    case directTouch
+
+    public var label: String {
+        switch self {
+        case .trackpad: return "触控板"
+        case .directTouch: return "直接触屏"
+        }
+    }
+}
+
+public enum StickyModifierState: Equatable, Sendable {
+    case off
+    case oneShot
+    case locked
+
+    public var isActive: Bool { self != .off }
+
+    public mutating func cycle() {
+        switch self {
+        case .off: self = .oneShot
+        case .oneShot: self = .locked
+        case .locked: self = .off
+        }
+    }
+}
+
+public struct MobileStickyModifiers: Equatable, Sendable {
+    public var command: StickyModifierState = .off
+    public var control: StickyModifierState = .off
+    public var option: StickyModifierState = .off
+    public var shift: StickyModifierState = .off
+
+    public init() {}
+
+    public var hasAnyActive: Bool {
+        command.isActive || control.isActive || option.isActive || shift.isActive
+    }
+
+    public var hasNonShiftActive: Bool {
+        command.isActive || control.isActive || option.isActive
+    }
+
+    public var macFlags: UInt64 {
+        var flags: UInt64 = 0
+        if control.isActive { flags |= (1 << 18) | 0x01 }
+        if shift.isActive { flags |= (1 << 17) | 0x02 }
+        if command.isActive { flags |= (1 << 20) | 0x08 }
+        if option.isActive { flags |= (1 << 19) | 0x20 }
+        return flags
+    }
+
+    public mutating func consumeOneShot() {
+        if command == .oneShot { command = .off }
+        if control == .oneShot { control = .off }
+        if option == .oneShot { option = .off }
+        if shift == .oneShot { shift = .off }
+    }
+
+    public mutating func clearAll() {
+        command = .off
+        control = .off
+        option = .off
+        shift = .off
+    }
+}
+
+public enum MobileKeyMap {
+    public static let flagShift: UInt64 = (1 << 17) | 0x02
+    public static let flagControl: UInt64 = (1 << 18) | 0x01
+    public static let flagOption: UInt64 = (1 << 19) | 0x20
+    public static let flagCommand: UInt64 = (1 << 20) | 0x08
+    public static let flagNumericPad: UInt64 = 1 << 21
+    public static let flagFunction: UInt64 = 1 << 23
+
+    public struct QuickKey: Identifiable, Sendable {
+        public let id: String
+        public let title: String
+        public let keyCode: UInt16
+        public let extraFlags: UInt64
+
+        public init(_ id: String, _ title: String, keyCode: UInt16, extraFlags: UInt64 = 0) {
+            self.id = id
+            self.title = title
+            self.keyCode = keyCode
+            self.extraFlags = extraFlags
+        }
+    }
+
+    public static let primaryQuickKeys: [QuickKey] = [
+        QuickKey("esc", "Esc", keyCode: 0x35),
+        QuickKey("tab", "Tab", keyCode: 0x30),
+        QuickKey("left", "←", keyCode: 0x7B),
+        QuickKey("down", "↓", keyCode: 0x7D),
+        QuickKey("up", "↑", keyCode: 0x7E),
+        QuickKey("right", "→", keyCode: 0x7C),
+        QuickKey("bs", "⌫", keyCode: 0x33),
+        QuickKey("ret", "⏎", keyCode: 0x24),
+        QuickKey("space", "Space", keyCode: 0x31),
+        QuickKey("home", "Home", keyCode: 0x73),
+        QuickKey("end", "End", keyCode: 0x77),
+        QuickKey("pgup", "PgUp", keyCode: 0x74),
+        QuickKey("pgdn", "PgDn", keyCode: 0x79),
+        QuickKey("f1", "F1", keyCode: 0x7A),
+        QuickKey("f2", "F2", keyCode: 0x78),
+        QuickKey("f3", "F3", keyCode: 0x63),
+        QuickKey("f4", "F4", keyCode: 0x76),
+        QuickKey("f5", "F5", keyCode: 0x60),
+        QuickKey("f6", "F6", keyCode: 0x61),
+        QuickKey("f7", "F7", keyCode: 0x62),
+        QuickKey("f8", "F8", keyCode: 0x64),
+        QuickKey("f9", "F9", keyCode: 0x65),
+        QuickKey("f10", "F10", keyCode: 0x6D),
+        QuickKey("f11", "F11", keyCode: 0x67),
+        QuickKey("f12", "F12", keyCode: 0x6F)
+    ]
+
+    public static func intrinsicFlags(for keyCode: UInt16) -> UInt64 {
+        switch keyCode {
+        case 123...126:
+            return flagNumericPad | flagFunction
+        case 65, 67, 69, 71, 75, 76, 78, 81...89, 91, 92:
+            return flagNumericPad
+        case 96...101, 103, 105...107, 109, 111, 113...122, 64, 79, 80, 90:
+            return flagFunction
+        default:
+            return 0
+        }
+    }
+
+    public static func modifierBits(for keyCode: UInt16) -> UInt64? {
+        switch keyCode {
+        case 59: return (1 << 18) | 0x01 // Left Control
+        case 62: return (1 << 18) | 0x2000 // Right Control
+        case 56: return (1 << 17) | 0x02 // Left Shift
+        case 60: return (1 << 17) | 0x04 // Right Shift
+        case 55: return (1 << 20) | 0x08 // Left Command
+        case 54: return (1 << 20) | 0x10 // Right Command
+        case 58: return (1 << 19) | 0x20 // Left Option
+        case 61: return (1 << 19) | 0x40 // Right Option
+        default: return nil
+        }
+    }
+
+    /// Accelerates finger movement in Virtual Trackpad mode (points -> remote normalized delta).
+    public static func trackpadDelta(
+        dxPoints: Double,
+        dyPoints: Double,
+        dtSeconds: Double,
+        remoteWidth: Int,
+        remoteHeight: Int
+    ) -> (normDX: Double, normDY: Double, pixelDX: Double, pixelDY: Double) {
+        let safeDT = max(0.004, min(0.1, dtSeconds))
+        let speedPtsPerSec = hypot(dxPoints, dyPoints) / safeDT
+        let gain = min(3.2, 1.05 + speedPtsPerSec / 650.0)
+        let pxX = dxPoints * gain * 1.45
+        let pxY = dyPoints * gain * 1.45
+        let w = Double(max(320, remoteWidth))
+        let h = Double(max(240, remoteHeight))
+        return (pxX / w, pxY / h, pxX, pxY)
+    }
+
+    public static func asciiKey(for character: Character) -> (keyCode: UInt16, shift: Bool)? {
+        switch character {
+        case "a": return (0x00, false); case "A": return (0x00, true)
+        case "b": return (0x0B, false); case "B": return (0x0B, true)
+        case "c": return (0x08, false); case "C": return (0x08, true)
+        case "d": return (0x02, false); case "D": return (0x02, true)
+        case "e": return (0x0E, false); case "E": return (0x0E, true)
+        case "f": return (0x03, false); case "F": return (0x03, true)
+        case "g": return (0x05, false); case "G": return (0x05, true)
+        case "h": return (0x04, false); case "H": return (0x04, true)
+        case "i": return (0x22, false); case "I": return (0x22, true)
+        case "j": return (0x26, false); case "J": return (0x26, true)
+        case "k": return (0x28, false); case "K": return (0x28, true)
+        case "l": return (0x25, false); case "L": return (0x25, true)
+        case "m": return (0x2E, false); case "M": return (0x2E, true)
+        case "n": return (0x2D, false); case "N": return (0x2D, true)
+        case "o": return (0x1F, false); case "O": return (0x1F, true)
+        case "p": return (0x23, false); case "P": return (0x23, true)
+        case "q": return (0x0C, false); case "Q": return (0x0C, true)
+        case "r": return (0x0F, false); case "R": return (0x0F, true)
+        case "s": return (0x01, false); case "S": return (0x01, true)
+        case "t": return (0x11, false); case "T": return (0x11, true)
+        case "u": return (0x20, false); case "U": return (0x20, true)
+        case "v": return (0x09, false); case "V": return (0x09, true)
+        case "w": return (0x0D, false); case "W": return (0x0D, true)
+        case "x": return (0x07, false); case "X": return (0x07, true)
+        case "y": return (0x10, false); case "Y": return (0x10, true)
+        case "z": return (0x06, false); case "Z": return (0x06, true)
+        case "1": return (0x12, false); case "!": return (0x12, true)
+        case "2": return (0x13, false); case "@": return (0x13, true)
+        case "3": return (0x14, false); case "#": return (0x14, true)
+        case "4": return (0x15, false); case "$": return (0x15, true)
+        case "5": return (0x17, false); case "%": return (0x17, true)
+        case "6": return (0x16, false); case "^": return (0x16, true)
+        case "7": return (0x1A, false); case "&": return (0x1A, true)
+        case "8": return (0x1C, false); case "*": return (0x1C, true)
+        case "9": return (0x19, false); case "(": return (0x19, true)
+        case "0": return (0x1D, false); case ")": return (0x1D, true)
+        case "-": return (0x1B, false); case "_": return (0x1B, true)
+        case "=": return (0x18, false); case "+": return (0x18, true)
+        case "[": return (0x21, false); case "{": return (0x21, true)
+        case "]": return (0x1E, false); case "}": return (0x1E, true)
+        case "\\": return (0x2A, false); case "|": return (0x2A, true)
+        case ";": return (0x29, false); case ":": return (0x29, true)
+        case "'": return (0x27, false); case "\"": return (0x27, true)
+        case ",": return (0x2B, false); case "<": return (0x2B, true)
+        case ".": return (0x2F, false); case ">": return (0x2F, true)
+        case "/": return (0x2C, false); case "?": return (0x2C, true)
+        case "`": return (0x32, false); case "~": return (0x32, true)
+        case " ": return (0x31, false)
+        case "\t": return (0x30, false)
+        case "\n", "\r": return (0x24, false)
+        default: return nil
+        }
+    }
+
+    /// Maps `GameController` physical HID `GCKeyCode` (iPadOS Magic Keyboard / Bluetooth keyboards) to macOS virtual key code.
+    public static func macKeyCode(for gcCode: GCKeyCode) -> UInt16? {
+        switch gcCode {
+        case .keyA: return 0x00
+        case .keyS: return 0x01
+        case .keyD: return 0x02
+        case .keyF: return 0x03
+        case .keyH: return 0x04
+        case .keyG: return 0x05
+        case .keyZ: return 0x06
+        case .keyX: return 0x07
+        case .keyC: return 0x08
+        case .keyV: return 0x09
+        case .keyB: return 0x0B
+        case .keyQ: return 0x0C
+        case .keyW: return 0x0D
+        case .keyE: return 0x0E
+        case .keyR: return 0x0F
+        case .keyY: return 0x10
+        case .keyT: return 0x11
+        case .one: return 0x12
+        case .two: return 0x13
+        case .three: return 0x14
+        case .four: return 0x15
+        case .six: return 0x16
+        case .five: return 0x17
+        case .equalSign: return 0x18
+        case .nine: return 0x19
+        case .seven: return 0x1A
+        case .hyphen: return 0x1B
+        case .eight: return 0x1C
+        case .zero: return 0x1D
+        case .closeBracket: return 0x1E
+        case .keyO: return 0x1F
+        case .keyU: return 0x20
+        case .openBracket: return 0x21
+        case .keyI: return 0x22
+        case .keyP: return 0x23
+        case .returnOrEnter: return 0x24
+        case .keyL: return 0x25
+        case .keyJ: return 0x26
+        case .quote: return 0x27
+        case .keyK: return 0x28
+        case .semicolon: return 0x29
+        case .backslash: return 0x2A
+        case .comma: return 0x2B
+        case .slash: return 0x2C
+        case .keyN: return 0x2D
+        case .keyM: return 0x2E
+        case .period: return 0x2F
+        case .tab: return 0x30
+        case .spacebar: return 0x31
+        case .graveAccentAndTilde: return 0x32
+        case .deleteOrBackspace: return 0x33
+        case .escape: return 0x35
+        case .deleteForward: return 0x75
+        case .leftArrow: return 0x7B
+        case .rightArrow: return 0x7C
+        case .downArrow: return 0x7D
+        case .upArrow: return 0x7E
+        case .home: return 0x73
+        case .end: return 0x77
+        case .pageUp: return 0x74
+        case .pageDown: return 0x79
+        case .F1: return 0x7A
+        case .F2: return 0x78
+        case .F3: return 0x63
+        case .F4: return 0x76
+        case .F5: return 0x60
+        case .F6: return 0x61
+        case .F7: return 0x62
+        case .F8: return 0x64
+        case .F9: return 0x65
+        case .F10: return 0x6D
+        case .F11: return 0x67
+        case .F12: return 0x6F
+        case .leftControl: return 59
+        case .rightControl: return 62
+        case .leftShift: return 56
+        case .rightShift: return 60
+        case .leftGUI: return 55
+        case .rightGUI: return 54
+        case .leftAlt: return 58
+        case .rightAlt: return 61
+        case .capsLock: return 57
+        default: return nil
+        }
+    }
+}

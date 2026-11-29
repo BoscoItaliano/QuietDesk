@@ -593,6 +593,7 @@ impl ViewerPlatform for ReportingViewer {
             ViewerEvent::RoundTrip(milliseconds) => json!({ "event": "roundTrip", "milliseconds": milliseconds }),
             ViewerEvent::ClipboardText(text) => json!({ "event": "clipboardText", "text": text }),
             ViewerEvent::ClipboardStatus(message) => json!({"event":"clipboardStatus","message":message}),
+            ViewerEvent::TypeTextResult(res) => json!({"event":"typeTextResult","typedCount":res.typed_count,"cancelled":res.cancelled,"error":res.error}),
         });
     }
 }

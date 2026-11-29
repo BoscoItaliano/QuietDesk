@@ -450,27 +450,50 @@ private struct MobileSessionContainerView: View {
     let onClose: () -> Void
     @Environment(\.scenePhase) private var scenePhase
     @State private var hudExpanded = true
+    @State private var keyboardPresented = false
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var showingPasswordSheet = false
 
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack {
             Color.black.ignoresSafeArea()
 
-            MobileVideoCanvasRepresentable(mailbox: session.mailbox)
-                .ignoresSafeArea()
-                .onTapGesture(count: 2) {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        hudExpanded.toggle()
-                    }
-                }
+            MobileInteractiveStageRepresentable(
+                session: session,
+                keyboardPresented: $keyboardPresented,
+                zoomScale: $zoomScale
+            )
+            .ignoresSafeArea()
 
-            topHUD
-                .padding(.top, 8)
-                .padding(.horizontal, 12)
+            VStack(spacing: 0) {
+                topHUD
+                    .padding(.top, 6)
+                    .padding(.horizontal, 12)
+
+                Spacer()
+
+                if session.phase == .connected {
+                    MobileKeyboardAccessoryBar(
+                        session: session,
+                        keyboardPresented: $keyboardPresented,
+                        zoomScale: $zoomScale,
+                        onOpenPasswordSheet: { showingPasswordSheet = true }
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+                }
+            }
 
             centerOverlay
         }
         .statusBarHidden(!hudExpanded)
+        .sheet(isPresented: $showingPasswordSheet) {
+            MobileSecurePasswordSheet(session: session)
+        }
         .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                keyboardPresented = false
+            }
             session.setSceneBackgrounded(newPhase != .active)
         }
     }

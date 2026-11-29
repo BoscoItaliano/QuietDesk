@@ -16,7 +16,8 @@ use crate::media::{DecodeReceipt, MediaControl, MediaStreamId, ViewerMedia, View
 use crate::media::{FeedbackKind, MediaFeedback, MediaOperation, MediaPath};
 use crate::messages::{
     ChromaSubsampling, ControlStatus, DeviceIdentity, HOST_ENDED_REASON, Hello, InputFeedback, RemoteInput, SessionPauseRequest, SessionPauseResult,
-    SessionTermination, StreamSettings, StreamSettingsRequest, StreamSettingsResult, TerminationOperation, VideoCodec, VideoStreamState, device_display_name,
+    SessionTermination, StreamSettings, StreamSettingsRequest, StreamSettingsResult, TerminationOperation, TypeTextRequest, TypeTextResult, VideoCodec,
+    VideoStreamState, device_display_name,
 };
 use crate::peer::{PeerEvent, PeerHandle, input_echo};
 use crate::reliability::{Attempt, AttemptProgress};
@@ -89,6 +90,12 @@ pub enum ViewerCommand {
     },
     /// Stops or resumes the picture while keeping the session, when the host supports it.
     Pause(bool),
+    /// Asks a `typeTextV1` host to type printable text directly without touching the remote clipboard.
+    TypeText {
+        text: String,
+        submit_return: bool,
+    },
+    CancelTypeText,
     Disconnect,
 }
 
@@ -106,6 +113,7 @@ pub enum ViewerEvent {
         trackpad_gestures: bool,
         clipboard_sync: bool,
         remote_audio: bool,
+        type_text: bool,
     },
     /// The stream now has this size and quality; `error` says why a requested change was not applied.
     Stream {
@@ -138,6 +146,7 @@ pub enum ViewerEvent {
         pending: bool,
         error: Option<String>,
     },
+    TypeTextResult(TypeTextResult),
 }
 
 /// Why a session ended.
@@ -226,6 +235,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     display_request: Option<(Uuid, u32, Instant)>,
     pending_settings: Option<SettingsRequest>,
     pending_pause: Option<Uuid>,
+    pending_type_text: Option<Uuid>,
     paused: bool,
     input_reply_deadline: Option<Instant>,
     queued_input: VecDeque<(RemoteInput, bool)>,
@@ -280,6 +290,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         display_request: None,
         pending_settings: None,
         pending_pause: None,
+        pending_type_text: None,
         paused: false,
         input_reply_deadline: None,
         queued_input: VecDeque::new(),
@@ -525,6 +536,14 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     self.platform.event(ViewerEvent::ClipboardText(text.ok_or_else(|| DeskError::invalid("剪贴板文字过大或编码无效"))?));
                 }
             }
+            MessageKind::TypeTextResult if hello.type_text_v1 == Some(true) => {
+                let res: TypeTextResult = message.read_json()?;
+                res.validate()?;
+                if self.pending_type_text == Some(res.id) {
+                    self.pending_type_text = None;
+                }
+                self.platform.event(ViewerEvent::TypeTextResult(res));
+            }
             _ => return Err(DeskError::invalid("收到当前角色不支持的消息")),
         }
         Ok(())
@@ -551,6 +570,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             input_actions: hello.input_actions == Some(true),
             relative_mouse: hello.relative_mouse_v1 == Some(true),
             trackpad_gestures: hello.trackpad_gestures_v1 == Some(true),
+            type_text: hello.type_text_v1 == Some(true),
         });
         if hello.device_identity_exchange == Some(true)
             && let Some(identity) = self.platform.local_identity()
@@ -969,6 +989,24 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.cancel_input_replies(false)?;
                 self.pending_pause = Some(request.id);
                 self.peer.send(&Message::json(MessageKind::SessionPauseRequest, &request)?)
+            }
+            ViewerCommand::TypeText { text, submit_return } => {
+                let Some(hello) = &self.hello else { return Ok(()) };
+                if !hello.can_control || self.paused || hello.type_text_v1 != Some(true) {
+                    return Ok(());
+                }
+                let req = TypeTextRequest::new(&text, submit_return)?;
+                self.pending_type_text = Some(req.id);
+                self.peer.send(&Message::json(MessageKind::TypeTextRequest, &req)?)
+            }
+            ViewerCommand::CancelTypeText => {
+                if let Some(id) = self.pending_type_text.take()
+                    && self.hello.as_ref().is_some_and(|h| h.type_text_v1 == Some(true))
+                {
+                    let req = TypeTextRequest::cancel(id);
+                    self.peer.send(&Message::json(MessageKind::TypeTextRequest, &req)?)?;
+                }
+                Ok(())
             }
             ViewerCommand::Disconnect => Ok(()),
         }

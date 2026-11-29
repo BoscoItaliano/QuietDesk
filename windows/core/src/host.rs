@@ -676,6 +676,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 display_switching_v1: self.displays.as_ref().map(|_| true),
                 displays: self.displays.as_ref().map(|layout| layout.displays.clone()),
                 selected_display_id: self.displays.as_ref().map(|layout| layout.selected_display_id),
+                type_text_v1: None,
             },
         )?)?;
         Ok(initial)

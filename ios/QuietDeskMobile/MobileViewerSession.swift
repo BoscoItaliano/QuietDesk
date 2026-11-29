@@ -1,4 +1,5 @@
 import Combine
+import CoreGraphics
 import CoreVideo
 import Foundation
 import Network
@@ -67,6 +68,27 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var decodedFrameCount: Int = 0
     @Published public private(set) var isPaused: Bool = false
 
+    // M-WP3 interactive input, cursor & peripheral state
+    @Published public var touchMode: MobileTouchMode = .trackpad
+    @Published public var viewOnly: Bool = false {
+        didSet {
+            if viewOnly {
+                releaseAllInputs()
+            }
+        }
+    }
+    @Published public var stickyModifiers = MobileStickyModifiers()
+    @Published public private(set) var cursorEnabled: Bool = false
+    @Published public private(set) var cursorImage: CursorImage?
+    @Published public private(set) var localCursorX: Double = 0.5
+    @Published public private(set) var localCursorY: Double = 0.5
+    @Published public private(set) var supportsTypeText: Bool = false
+    @Published public private(set) var supportsRelativeMouse: Bool = false
+    @Published public private(set) var supportsTrackpadGestures: Bool = false
+    @Published public private(set) var supportsInputActions: Bool = false
+    @Published public private(set) var lastInputFeedback: String?
+    @Published public private(set) var lastTypeTextResult: TypeTextResult?
+
     public let mailbox = LatestMobileFrameMailbox()
     private let store: MobileDeviceStore?
 
@@ -76,6 +98,14 @@ public final class MobileViewerSession: ObservableObject {
     private var mediaSession: MediaSession?
     private var decoder = VideoDecoder()
     private var tuning: VideoTuningSession?
+    private var cursorState = CursorPresentationState()
+    private var pendingCursorRequestID: UUID?
+    private var cursorRequested = false
+    private var hostSupportsIndependentCursor = false
+    private var pointerSequence: UInt64 = 0
+    private var physicalModifierFlags: UInt64 = 0
+    private var isDraggingButton: Int?
+
     private var backoff = RetryBackoff()
     private var reconnectTask: Task<Void, Never>?
     private var connectedAtUptime: TimeInterval?
@@ -88,6 +118,10 @@ public final class MobileViewerSession: ObservableObject {
 
     public init(store: MobileDeviceStore? = nil) {
         self.store = store
+    }
+
+    public var effectiveCanControl: Bool {
+        phase == .connected && canControl && !viewOnly && !isPaused
     }
 
     public func start(_ target: Target) {
@@ -115,12 +149,274 @@ public final class MobileViewerSession: ObservableObject {
         stopInternal(reason: "已断开连接", resetTarget: true)
     }
 
+    public func releaseAllInputs() {
+        stickyModifiers.clearAll()
+        physicalModifierFlags = 0
+        isDraggingButton = nil
+        controlPeer?.send(Message(.releaseInput))
+    }
+
+    // MARK: - Pointer & Gesture Input (M-WP3)
+
+    public func moveTrackpad(dxPoints: Double, dyPoints: Double, dtSeconds: Double, dragging: Bool) {
+        guard effectiveCanControl else { return }
+        let delta = MobileInputMapDelta(dxPoints: dxPoints, dyPoints: dyPoints, dtSeconds: dtSeconds)
+        localCursorX = min(1.0, max(0.0, localCursorX + delta.normDX))
+        localCursorY = min(1.0, max(0.0, localCursorY + delta.normDY))
+
+        var input = RemoteInput(kind: dragging ? .drag : .move)
+        input.x = localCursorX
+        input.y = localCursorY
+        input.button = isDraggingButton ?? 0
+        input.flags = activeModifierFlags()
+        input.pointerDeltaX = min(RemoteInput.maximumPointerDelta, max(-RemoteInput.maximumPointerDelta, delta.pixelDX))
+        input.pointerDeltaY = min(RemoteInput.maximumPointerDelta, max(-RemoteInput.maximumPointerDelta, delta.pixelDY))
+        dispatchPointer(input, flush: false)
+    }
+
+    public func moveDirectTouch(normX: Double, normY: Double, dragging: Bool) {
+        guard effectiveCanControl else { return }
+        localCursorX = min(1.0, max(0.0, normX))
+        localCursorY = min(1.0, max(0.0, normY))
+        var input = RemoteInput(kind: dragging ? .drag : .move)
+        input.x = localCursorX
+        input.y = localCursorY
+        input.button = isDraggingButton ?? 0
+        input.flags = activeModifierFlags()
+        dispatchPointer(input, flush: false)
+    }
+
+    public func sendRelativeMouseDelta(dx: Double, dy: Double, dragging: Bool) {
+        guard effectiveCanControl else { return }
+        let w = Double(max(320, videoWidth))
+        let h = Double(max(240, videoHeight))
+        localCursorX = min(1.0, max(0.0, localCursorX + dx / w))
+        localCursorY = min(1.0, max(0.0, localCursorY + dy / h))
+
+        var input = RemoteInput(kind: dragging ? .drag : .move)
+        input.x = localCursorX
+        input.y = localCursorY
+        input.button = isDraggingButton ?? 0
+        input.flags = activeModifierFlags()
+        input.pointerDeltaX = min(RemoteInput.maximumPointerDelta, max(-RemoteInput.maximumPointerDelta, dx))
+        input.pointerDeltaY = min(RemoteInput.maximumPointerDelta, max(-RemoteInput.maximumPointerDelta, dy))
+        if supportsRelativeMouse {
+            input.relativeMouse = true
+        }
+        dispatchPointer(input, flush: false)
+    }
+
+    public func setMouseDown(_ down: Bool, button: Int = 0, normX: Double? = nil, normY: Double? = nil, clicks: Int = 1) {
+        guard effectiveCanControl else { return }
+        if let normX, let normY {
+            localCursorX = min(1.0, max(0.0, normX))
+            localCursorY = min(1.0, max(0.0, normY))
+        }
+        isDraggingButton = down ? button : nil
+        var input = RemoteInput(kind: down ? .down : .up)
+        input.x = localCursorX
+        input.y = localCursorY
+        input.button = min(RemoteInput.maximumButtonNumber, max(0, button))
+        input.clicks = min(3, max(1, clicks))
+        input.flags = activeModifierFlags()
+        dispatchPointer(input, flush: true)
+        if !down {
+            stickyModifiers.consumeOneShot()
+        }
+    }
+
+    public func click(button: Int = 0, clicks: Int = 1, normX: Double? = nil, normY: Double? = nil) {
+        guard effectiveCanControl else { return }
+        if let normX, let normY {
+            moveDirectTouch(normX: normX, normY: normY, dragging: false)
+        }
+        setMouseDown(true, button: button, clicks: clicks)
+        setMouseDown(false, button: button, clicks: clicks)
+    }
+
+    public func sendScroll(
+        deltaX: Double,
+        deltaY: Double,
+        phase: RemoteInput.ScrollPhase? = nil,
+        momentum: RemoteInput.MomentumPhase? = nil
+    ) {
+        guard effectiveCanControl else { return }
+        var input = RemoteInput(kind: .scroll)
+        input.x = localCursorX
+        input.y = localCursorY
+        input.deltaX = min(3000, max(-3000, deltaX))
+        input.deltaY = min(3000, max(-3000, deltaY))
+        input.flags = activeModifierFlags()
+        input.scrollPhase = phase
+        input.momentumPhase = momentum
+        let isBoundary = phase == .began || phase == .ended || phase == .cancelled || momentum == .ended
+        dispatchPointer(input, flush: isBoundary)
+    }
+
+    public func sendMagnify(magnification: Double, phase: RemoteInput.ScrollPhase) {
+        guard effectiveCanControl, supportsTrackpadGestures else { return }
+        var input = RemoteInput(kind: .magnify)
+        input.x = localCursorX
+        input.y = localCursorY
+        input.magnification = min(RemoteInput.maximumMagnification, max(-RemoteInput.maximumMagnification, magnification))
+        input.gesturePhase = phase
+        dispatchPointer(input, flush: phase != .changed)
+    }
+
+    // MARK: - Keyboard & Text Typing (M-WP3)
+
+    public func sendPhysicalKey(keyCode: UInt16, down: Bool, isRepeat: Bool = false, extraFlags: UInt64 = 0) {
+        guard effectiveCanControl, let peer = controlPeer else { return }
+        if keyCode == 57 { // Caps Lock
+            if down && supportsInputActions {
+                sendInputAction(.toggleCapsLock)
+            }
+            return
+        }
+        if let modBits = MobileKeyMap.modifierBits(for: keyCode) {
+            if down {
+                physicalModifierFlags |= modBits
+            } else {
+                physicalModifierFlags &= ~modBits
+            }
+            var input = RemoteInput(kind: .flags)
+            input.keyCode = keyCode
+            input.flags = activeModifierFlags() | extraFlags
+            if let msg = try? Wire.json(.input, input) {
+                peer.send(msg)
+            }
+            return
+        }
+        var input = RemoteInput(kind: down ? .keyDown : .keyUp)
+        input.keyCode = keyCode
+        input.isRepeat = down && isRepeat
+        input.flags = activeModifierFlags() | extraFlags | MobileKeyMap.intrinsicFlags(for: keyCode)
+        if (try? input.validate()) != nil, let msg = try? Wire.json(.input, input) {
+            peer.send(msg)
+        }
+        if !down {
+            stickyModifiers.consumeOneShot()
+        }
+    }
+
+    public func tapQuickKey(_ quickKey: MobileKeyMap.QuickKey) {
+        sendPhysicalKey(keyCode: quickKey.keyCode, down: true, extraFlags: quickKey.extraFlags)
+        sendPhysicalKey(keyCode: quickKey.keyCode, down: false, extraFlags: quickKey.extraFlags)
+    }
+
+    public func sendInputAction(_ kind: RemoteInput.Kind) {
+        guard effectiveCanControl, supportsInputActions, let peer = controlPeer else { return }
+        guard kind == .switchInputSource || kind == .toggleCapsLock else { return }
+        var input = RemoteInput(kind: kind)
+        input.independentCapsLock = true
+        if let msg = try? Wire.json(.input, input) {
+            peer.send(msg)
+        }
+    }
+
+    /// Routes soft-keyboard text commits: single ASCII with active modifiers uses keystrokes;
+    /// multi-character or non-ASCII (e.g. Chinese IME) uses `typeTextV1` when negotiated.
+    public func sendCommittedText(_ text: String, submitReturn: Bool = false) {
+        guard effectiveCanControl, !text.isEmpty, let peer = controlPeer else { return }
+
+        if text.count == 1, let onlyChar = text.first, let (code, needsShift) = MobileKeyMap.asciiKey(for: onlyChar) {
+            if stickyModifiers.hasNonShiftActive || !supportsTypeText {
+                let shiftFlag = needsShift ? MobileKeyMap.flagShift : 0
+                sendPhysicalKey(keyCode: code, down: true, extraFlags: shiftFlag)
+                sendPhysicalKey(keyCode: code, down: false, extraFlags: shiftFlag)
+                if submitReturn {
+                    sendPhysicalKey(keyCode: 0x24, down: true)
+                    sendPhysicalKey(keyCode: 0x24, down: false)
+                }
+                return
+            }
+        }
+
+        if supportsTypeText, let req = try? TypeTextRequest(text: text, submitReturn: submitReturn),
+           let msg = try? Wire.json(.typeTextRequest, req) {
+            peer.send(msg)
+            stickyModifiers.consumeOneShot()
+            return
+        }
+
+        // Fallback for legacy hosts without typeTextV1: send representable ASCII characters.
+        for ch in text {
+            guard let (code, needsShift) = MobileKeyMap.asciiKey(for: ch) else { continue }
+            let shiftFlag = needsShift ? MobileKeyMap.flagShift : 0
+            sendPhysicalKey(keyCode: code, down: true, extraFlags: shiftFlag)
+            sendPhysicalKey(keyCode: code, down: false, extraFlags: shiftFlag)
+        }
+        if submitReturn {
+            sendPhysicalKey(keyCode: 0x24, down: true)
+            sendPhysicalKey(keyCode: 0x24, down: false)
+        }
+    }
+
+    public func sendSecurePassword(_ password: String, submitReturn: Bool) throws {
+        guard effectiveCanControl, let peer = controlPeer else {
+            throw DeskError.invalid("当前会话尚未就绪或处于仅观看模式")
+        }
+        if supportsTypeText {
+            let req = try TypeTextRequest(text: password, submitReturn: submitReturn)
+            peer.send(try Wire.json(.typeTextRequest, req))
+            return
+        }
+        for ch in password {
+            guard let (code, needsShift) = MobileKeyMap.asciiKey(for: ch) else {
+                throw DeskError.invalid("远端旧版本不支持直接键入非 ASCII 字符密码")
+            }
+            let shiftFlag = needsShift ? MobileKeyMap.flagShift : 0
+            sendPhysicalKey(keyCode: code, down: true, extraFlags: shiftFlag)
+            sendPhysicalKey(keyCode: code, down: false, extraFlags: shiftFlag)
+        }
+        if submitReturn {
+            sendPhysicalKey(keyCode: 0x24, down: true)
+            sendPhysicalKey(keyCode: 0x24, down: false)
+        }
+    }
+
+    private func activeModifierFlags() -> UInt64 {
+        physicalModifierFlags | stickyModifiers.macFlags
+    }
+
+    private func MobileInputMapDelta(dxPoints: Double, dyPoints: Double, dtSeconds: Double) -> (normDX: Double, normDY: Double, pixelDX: Double, pixelDY: Double) {
+        MobileKeyMap.trackpadDelta(
+            dxPoints: dxPoints,
+            dyPoints: dyPoints,
+            dtSeconds: dtSeconds,
+            remoteWidth: videoWidth,
+            remoteHeight: videoHeight
+        )
+    }
+
+    private func dispatchPointer(_ base: RemoteInput, flush: Bool) {
+        guard let peer = controlPeer else { return }
+        pointerSequence &+= 1
+        var input = base
+        input.pointerSequence = pointerSequence
+        guard (try? input.validate()) != nil else { return }
+
+        if !flush,
+           (input.kind == .move || input.kind == .drag || input.kind == .scroll),
+           mediaSession?.sendInteractiveInput(input) == true {
+            return
+        }
+        if let msg = try? Wire.json(.input, input) {
+            peer.send(msg)
+        }
+    }
+
+    // MARK: - Scene Lifecycle & Transport
+
     public func setSceneBackgrounded(_ backgrounded: Bool) {
         guard isBackgrounded != backgrounded else { return }
         isBackgrounded = backgrounded
         updateIdleTimer()
 
         if backgrounded {
+            stickyModifiers.clearAll()
+            physicalModifierFlags = 0
+            isDraggingButton = nil
             if let peer = controlPeer {
                 peer.send(Message(.releaseInput))
                 if hostSupportsPause {
@@ -158,6 +454,14 @@ public final class MobileViewerSession: ObservableObject {
         roundTripMilliseconds = nil
         connectedAtUptime = nil
         hostEndedExplicitly = false
+        cursorState = CursorPresentationState()
+        pendingCursorRequestID = nil
+        cursorRequested = false
+        cursorEnabled = false
+        cursorImage = nil
+        pointerSequence = 0
+        physicalModifierFlags = 0
+        isDraggingButton = nil
         decoder = VideoDecoder()
 
         do {
@@ -215,6 +519,11 @@ public final class MobileViewerSession: ObservableObject {
                 appliedSettings = hello.settings
                 hostSupportsPause = hello.sessionPause == true
                 hostSupportsLiveSettings = hello.liveSettings == true
+                hostSupportsIndependentCursor = hello.independentCursorV1 == true && hello.mediaTransportV1 == true
+                supportsTypeText = hello.typeTextV1 == true
+                supportsRelativeMouse = hello.relativeMouseV1 == true
+                supportsTrackpadGestures = hello.trackpadGesturesV1 == true
+                supportsInputActions = hello.inputActions == true
                 phase = .connected
                 updateIdleTimer()
 
@@ -230,6 +539,9 @@ public final class MobileViewerSession: ObservableObject {
                         supportsUpdateRestart: hello.hostUpdateRestartV1 == true ? true : nil
                     )
                     peer.send(try sub.message())
+                }
+                if hello.controlStatusUpdates == true {
+                    peer.send(Message(.controlStatus))
                 }
 
                 let initialDesired: StreamSettings = {
@@ -256,6 +568,12 @@ public final class MobileViewerSession: ObservableObject {
                         videoTuning.chooseChromaSubsampling(.yuv444)
                     }
                 }
+                if hostSupportsIndependentCursor && hello.initialCursorNegotiationV1 == true && hello.liveSettings == true {
+                    let cursorReqID = UUID()
+                    videoTuning.chooseInitialCursor(requestID: cursorReqID, enabled: true)
+                    pendingCursorRequestID = cursorReqID
+                    cursorRequested = true
+                }
                 if hello.liveSettings == true {
                     let req = hello.initialStreamNegotiationV1 == true
                         ? videoTuning.initialConfirmationRequest()
@@ -281,6 +599,23 @@ public final class MobileViewerSession: ObservableObject {
                         Task { @MainActor [weak self] in
                             guard let self, self.attemptGeneration == generation else { return }
                             self.mediaPathLabel = state
+                        }
+                    }
+                    media.onCommitStream = { [weak self] streamID, _ in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.attemptGeneration == generation else { return }
+                            if self.cursorState.commit(streamID) {
+                                self.syncPublishedCursorState(fromRemoteMove: false)
+                            }
+                            self.requestIndependentCursorIfNeeded()
+                        }
+                    }
+                    media.onCursorPosition = { [weak self] pos in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.attemptGeneration == generation else { return }
+                            if self.cursorState.update(pos) {
+                                self.syncPublishedCursorState(fromRemoteMove: true)
+                            }
                         }
                     }
                     media.onVideo = { [weak self] frame, ack in
@@ -325,7 +660,48 @@ public final class MobileViewerSession: ObservableObject {
                         peer.send(try Wire.json(.streamSettingsRequest, followUp))
                     }
                     tuning = videoTuning
+                    requestIndependentCursorIfNeeded()
                 }
+
+            case .cursorControl:
+                guard hostSupportsIndependentCursor else { return }
+                let ctrl = try CursorControl.read(message.payload)
+                switch ctrl.operation {
+                case .status:
+                    guard ctrl.requestID == pendingCursorRequestID else { return }
+                    pendingCursorRequestID = nil
+                    if cursorState.status(ctrl) {
+                        syncPublishedCursorState(fromRemoteMove: false)
+                    }
+                case .binding:
+                    if cursorState.bind(ctrl) {
+                        syncPublishedCursorState(fromRemoteMove: false)
+                    }
+                case .request:
+                    throw DeskError.invalid("光标控制消息方向无效")
+                }
+
+            case .cursorShape:
+                guard hostSupportsIndependentCursor else { return }
+                let shape = try CursorShape.decode(message.payload)
+                if cursorState.update(shape) {
+                    syncPublishedCursorState(fromRemoteMove: false)
+                }
+
+            case .cursorPosition:
+                guard hostSupportsIndependentCursor else { return }
+                let pos = try CursorPosition.decode(message.payload)
+                if cursorState.update(pos) {
+                    syncPublishedCursorState(fromRemoteMove: true)
+                }
+
+            case .inputStatus:
+                let feedback = try Wire.readJSON(InputFeedback.self, message.payload)
+                lastInputFeedback = feedback.message
+
+            case .typeTextResult:
+                guard supportsTypeText else { return }
+                lastTypeTextResult = try Wire.readJSON(TypeTextResult.self, message.payload)
 
             case .controlStatus:
                 let status = try Wire.readJSON(ControlStatus.self, message.payload)
@@ -375,6 +751,30 @@ public final class MobileViewerSession: ObservableObject {
             }
         } catch {
             peer.close(error.localizedDescription)
+        }
+    }
+
+    private func requestIndependentCursorIfNeeded() {
+        guard hostSupportsIndependentCursor,
+              !cursorRequested,
+              tuning?.pending == nil,
+              let peer = controlPeer else {
+            return
+        }
+        let reqID = UUID()
+        if let msg = try? CursorControl(.request, requestID: reqID, enabled: true).message() {
+            cursorRequested = true
+            pendingCursorRequestID = reqID
+            peer.send(msg)
+        }
+    }
+
+    private func syncPublishedCursorState(fromRemoteMove: Bool) {
+        cursorEnabled = cursorState.enabled
+        cursorImage = cursorState.image
+        if fromRemoteMove, touchMode == .directTouch, let pos = cursorState.position, pos.insideDisplay {
+            localCursorX = pos.x
+            localCursorY = pos.y
         }
     }
 
@@ -452,6 +852,9 @@ public final class MobileViewerSession: ObservableObject {
         if resetTarget {
             target = nil
         }
+        stickyModifiers.clearAll()
+        physicalModifierFlags = 0
+        isDraggingButton = nil
         teardownActiveTransport()
         mailbox.clear()
         isPaused = false

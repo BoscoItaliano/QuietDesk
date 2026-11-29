@@ -85,9 +85,11 @@ private final class SyntheticMacHost {
         var waiting: Set<UInt32> = []
         var receiverLimit: Int?
         var commits: Int = 0
+        var activeStreamID: MediaStreamID?
         var releaseInputCount: Int = 0
         var receivedDeviceID: UUID?
         var receivedInputs: [RemoteInput] = []
+        var receivedTypeTexts: [(text: String, submitReturn: Bool)] = []
         var failures: [String] = []
     }
 
@@ -155,8 +157,8 @@ private final class SyntheticMacHost {
                 }
                 let applied = self.state.get().applied
                 let media = try MediaSession.host(control: peer, key: self.key, port: self.port, settings: applied.settings)
-                media.onPrepareStream = { [state = self.state] _, done in
-                    state.update { $0.prepared = true; $0.waiting.removeAll() }
+                media.onPrepareStream = { [state = self.state] streamID, done in
+                    state.update { $0.prepared = true; $0.activeStreamID = streamID; $0.waiting.removeAll() }
                     done(true)
                 }
                 media.onReceiveFrameWindow = { [state = self.state] limit in state.update { $0.receiverLimit = limit } }
@@ -182,6 +184,7 @@ private final class SyntheticMacHost {
                     highRefreshVideoSettings: true,
                     sessionPause: true,
                     mediaTransportV1: true,
+                    independentCursorV1: true,
                     sessionTerminationV1: true,
                     initialStreamNegotiationV1: true,
                     relativeMouseV1: true,
@@ -233,6 +236,41 @@ private final class SyntheticMacHost {
                     let input = try Wire.readJSON(RemoteInput.self, message.payload)
                     try input.validate()
                     self.state.update { $0.receivedInputs.append(input) }
+                    if input.kind == .switchInputSource || input.kind == .toggleCapsLock {
+                        peer.send(try Wire.json(.inputStatus, InputFeedback(message: "ABC", capsLocked: false)))
+                    }
+                case .cursorControl:
+                    let ctrl = try CursorControl.read(message.payload)
+                    if ctrl.operation == .request, let reqID = ctrl.requestID {
+                        let cursorID = UUID()
+                        peer.send(try CursorControl(.status, requestID: reqID, cursorID: cursorID, epoch: 1, enabled: ctrl.enabled).message())
+                        if let streamID = self.state.get().activeStreamID {
+                            peer.send(try CursorControl(.binding, cursorID: cursorID, epoch: 1, enabled: ctrl.enabled, stream: streamID).message())
+                        }
+                        let png = Data([
+                            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+                            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+                            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+                            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+                            0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54,
+                            0x78, 0x9C, 0x63, 0xF8, 0xFF, 0xFF, 0xFF, 0x7F,
+                            0x00, 0x09, 0xFB, 0x03, 0xFD, 0x28, 0x86, 0xE3, 0x87,
+                            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+                            0xAE, 0x42, 0x60, 0x82
+                        ])
+                        let img = try CursorImage(png: png, pixelWidth: 1, pixelHeight: 1, logicalWidth: 16, logicalHeight: 24, hotSpotX: 1, hotSpotY: 1)
+                        let shape = try CursorShape(cursorID: cursorID, epoch: 1, revision: 1, image: img)
+                        peer.send(Message(.cursorShape, shape.encode()))
+                        let pos = try CursorPosition(cursorID: cursorID, epoch: 1, sequence: 1, insideDisplay: true, x: 0.75, y: 0.25)
+                        peer.send(Message(.cursorPosition, pos.encode()))
+                    }
+                case .typeTextRequest:
+                    let req = try Wire.readJSON(TypeTextRequest.self, message.payload)
+                    if !req.cancel {
+                        self.state.update { $0.receivedTypeTexts.append((req.text, req.submitReturn)) }
+                    }
+                    let res = try TypeTextResult(id: req.id, typedCount: req.text.count, cancelled: req.cancel, error: nil)
+                    peer.send(try Wire.json(.typeTextResult, res))
                 case .acknowledgement:
                     var reader = ByteReader(message.payload)
                     let seq: UInt32 = try reader.take()
@@ -292,6 +330,7 @@ private final class AndroidNativeDylib {
     private let fnViewerPollEvents: @convention(c) (UInt64, UInt32) -> UnsafeMutablePointer<CChar>?
     private let fnViewerPopFrame: @convention(c) (UInt64, UnsafeMutableRawPointer, UnsafeMutablePointer<UInt8>, Int) -> Int
     private let fnViewerDecoded: @convention(c) (UInt64, UInt32) -> Bool
+    private let fnViewerCursorPng: @convention(c) (UInt64, UnsafeMutablePointer<UInt8>, Int) -> Int
     private let fnViewerStop: @convention(c) (UInt64) -> Void
     private let fnStringFree: @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
 
@@ -314,6 +353,7 @@ private final class AndroidNativeDylib {
         fnViewerPollEvents = try sym("qd_mobile_viewer_poll_events")
         fnViewerPopFrame = try sym("qd_mobile_viewer_pop_video_frame")
         fnViewerDecoded = try sym("qd_mobile_viewer_decoded")
+        fnViewerCursorPng = try sym("qd_mobile_viewer_cursor_png")
         fnViewerStop = try sym("qd_mobile_viewer_stop")
         fnStringFree = try sym("qd_mobile_string_free")
     }
@@ -393,6 +433,15 @@ private final class AndroidNativeDylib {
 
     func markDecoded(_ session: UInt64, sequence: UInt32) -> Bool {
         fnViewerDecoded(session, sequence)
+    }
+
+    func getCursorPng(_ session: UInt64) -> Data? {
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        let n = buffer.withUnsafeMutableBufferPointer { ptr in
+            fnViewerCursorPng(session, ptr.baseAddress!, ptr.count)
+        }
+        guard n > 0 else { return nil }
+        return Data(buffer.prefix(n))
     }
 
     func stopViewer(_ session: UInt64) {
@@ -649,6 +698,133 @@ private struct MobileInteropChecks {
                 while let (meta, _) = android.popFrame(handle) { _ = android.markDecoded(handle, sequence: meta.sequence) }
                 return reconnected
             }
+        }
+
+        checkCase("iOS MobileViewerSession + MobileInputMapper negotiates CursorShape, sticky shortcuts, relative mouse and Chinese typeTextV1") {
+            let host = try SyntheticMacHost(key: key, packets: packets)
+            defer { host.stop() }
+
+            let viewer = MainActor.assumeIsolated { MobileViewerSession() }
+            defer { MainActor.assumeIsolated { viewer.disconnect() } }
+
+            try require(MobileKeyMap.macKeyCode(for: .keyC) == 0x08 && MobileKeyMap.macKeyCode(for: .F5) == 0x60,
+                        "GCKeyCode mapping mismatch")
+
+            MainActor.assumeIsolated {
+                viewer.start(MobileViewerSession.Target(
+                    displayTitle: "输入互通主机",
+                    host: "127.0.0.1",
+                    port: host.port,
+                    key: key,
+                    autoReconnect: false
+                ))
+            }
+
+            try waitUntil("iOS viewer receives independent CursorImage and decodes video") {
+                MainActor.assumeIsolated {
+                    viewer.phase == .connected && viewer.decodedFrameCount >= 2 && viewer.cursorImage != nil
+                }
+            }
+
+            // Trackpad motion, right-click, phased scroll, relative mouse delta, one-shot Cmd+C, and Chinese typeTextV1.
+            MainActor.assumeIsolated {
+                viewer.moveTrackpad(dxPoints: 24, dyPoints: -12, dtSeconds: 0.016, dragging: false)
+                viewer.click(button: 1, clicks: 1)
+                viewer.sendScroll(deltaX: 0, deltaY: -40, phase: .began)
+                viewer.sendScroll(deltaX: 0, deltaY: -40, phase: .ended)
+                viewer.sendRelativeMouseDelta(dx: 18, dy: 9, dragging: false)
+
+                viewer.stickyModifiers.command.cycle() // .oneShot
+                viewer.sendCommittedText("c")
+                viewer.sendCommittedText("你好，远程桌面！")
+            }
+
+            try require(MainActor.assumeIsolated { !viewer.stickyModifiers.command.isActive },
+                        "One-shot sticky Command modifier did not auto-clear after shortcut")
+
+            try waitUntil("host receives pointer, scroll, relative mouse, Cmd+C and Chinese TypeTextRequest") {
+                let s = host.state.get()
+                let hasRightClick = s.receivedInputs.contains { $0.kind == .down && $0.button == 1 }
+                let hasRelative = s.receivedInputs.contains { $0.relativeMouse == true && $0.pointerDeltaX == 18 }
+                let hasCmdC = s.receivedInputs.contains { $0.kind == .keyDown && $0.keyCode == 0x08 && ($0.flags & (1 << 20)) != 0 }
+                let hasChinese = s.receivedTypeTexts.contains { $0.text == "你好，远程桌面！" && !$0.submitReturn }
+                return hasRightClick && hasRelative && hasCmdC && hasChinese
+            }
+            try waitUntil("viewer receives TypeTextResult confirmation") {
+                MainActor.assumeIsolated { viewer.lastTypeTextResult?.typedCount == "你好，远程桌面！".count }
+            }
+            try require(host.state.get().failures.isEmpty, "Host recorded failures during iOS M-WP3 check: \(host.state.get().failures)")
+        }
+
+        checkCase("Android JNI delivers CursorShape PNG, maps physical Android keys + sticky modifiers, and executes typeTextV1") {
+            let android = try AndroidNativeDylib(path: dylibPath)
+            let host = try SyntheticMacHost(key: key, packets: packets)
+            defer { host.stop() }
+
+            let handle = try android.startViewer(config: [
+                "host": "127.0.0.1",
+                "port": Int(host.port),
+                "code": key.code,
+                "autoReconnect": false,
+                "allowUdp": true
+            ])
+            defer { android.stopViewer(handle) }
+
+            var sawCursorWithImage = false
+            var sawTypeTextCapability = false
+            try waitUntil("Android JNI receives cursor image after media commit") {
+                for ev in (try? android.pollEvents(handle)) ?? [] {
+                    switch ev["event"] as? String {
+                    case "connected":
+                        sawTypeTextCapability = (ev["typeText"] as? Bool) == true
+                    case "cursor":
+                        if ev["hasImage"] as? Bool == true { sawCursorWithImage = true }
+                    default:
+                        break
+                    }
+                }
+                while let (meta, _) = android.popFrame(handle) { _ = android.markDecoded(handle, sequence: meta.sequence) }
+                return sawTypeTextCapability && sawCursorWithImage
+            }
+
+            guard let png = android.getCursorPng(handle), png.starts(with: [0x89, 0x50, 0x4E, 0x47]) else {
+                throw MobileCheckFailure("Android qd_mobile_viewer_cursor_png did not return valid PNG")
+            }
+
+            // Send Android KEYCODE_C (31) with sticky Command flag ((1 << 20) | 0x08), switchInputSource, and Chinese typeText.
+            let cmdFlag: UInt64 = (1 << 20) | 0x08
+            try require(try android.sendCommand(handle, [
+                "op": "androidKey", "keyCode": 31, "down": true, "repeat": false, "metaState": 0, "stickyFlags": cmdFlag
+            ]) == 0, "androidKey down failed")
+            try require(try android.sendCommand(handle, [
+                "op": "androidKey", "keyCode": 31, "down": false, "repeat": false, "metaState": 0, "stickyFlags": cmdFlag
+            ]) == 0, "androidKey up failed")
+            try require(try android.sendCommand(handle, [
+                "op": "inputAction", "action": "switchInputSource"
+            ]) == 0, "inputAction failed")
+            try require(try android.sendCommand(handle, [
+                "op": "typeText", "text": "安卓中文键入测试", "submitReturn": true
+            ]) == 0, "typeText command failed")
+
+            var sawInputStatus = false
+            var sawTypeResult = false
+            try waitUntil("Android JNI completes Cmd+C, inputStatus echo, and typeTextResult") {
+                for ev in (try? android.pollEvents(handle)) ?? [] {
+                    if ev["event"] as? String == "inputStatus" && ev["message"] as? String == "ABC" {
+                        sawInputStatus = true
+                    }
+                    if ev["event"] as? String == "typeTextResult" && ev["typedCount"] as? Int == 8 {
+                        sawTypeResult = true
+                    }
+                }
+                return sawInputStatus && sawTypeResult
+            }
+            let hostState = host.state.get()
+            try require(hostState.receivedInputs.contains { $0.kind == .keyDown && $0.keyCode == 0x08 && ($0.flags & (1 << 20)) != 0 },
+                        "Host did not receive Android Cmd+C")
+            try require(hostState.receivedTypeTexts.contains { $0.text == "安卓中文键入测试" && $0.submitReturn },
+                        "Host did not receive Android TypeTextRequest with submitReturn=true")
+            try require(hostState.failures.isEmpty, "Host recorded failures during Android M-WP3 check: \(hostState.failures)")
         }
 
         print("Mobile interop checks: \(passed) passed, \(failed) failed")

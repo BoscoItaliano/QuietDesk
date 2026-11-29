@@ -25,5 +25,7 @@ public final class NativeBridge {
 
     public static native boolean viewerDecoded(long handle, int sequence);
 
+    public static native byte[] viewerGetCursorPng(long handle);
+
     public static native void viewerStop(long handle);
 }
