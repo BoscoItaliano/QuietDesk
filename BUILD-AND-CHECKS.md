@@ -1,5 +1,18 @@
 # 构建与检查记录
 
+## 移动端核心底座与构建互通脚手架（2026-11-29，`42a410d`）
+
+- **做了什么**：
+  - `Package.swift` 与 `Sources/QuietDeskCore`（`MediaSecureTransport.swift`、`RelayNodeCertificate.swift`、`Video.swift`、`PortMappingHost.swift`）：暴露 `QuietDeskCore` 库产物并声明 `.iOS(.v17)`；为 iOS 补齐严格 RFC 5280 DER X.509 `TBSCertificate` 有效期解析以替代 macOS 专属 `SecCertificateCopyValues`，补齐 iOS 17.4 / 18.5 硬件编码与 ALPN 可用性守卫。
+  - `ios/` 与 `scripts/build-ios.sh`：建立 `QuietDeskMobile.xcodeproj`（iOS 17.0+，iPhone/iPad 通用，无签名构建）与 `MobileCoreProbeSession`，打包脚本自动校验零付费受限 Entitlement 并生成 `outputs/ios/QuietDesk-0.7.3-iOS-unsigned.ipa`。
+  - `android/`、`android/rust-jni`、`scripts/android-toolchain.sh` 与 `scripts/build-android.sh`：基于 `windows/core` 构建零新增第三方 crate 的 `quietdesk-mobile-jni`（同时提供 JNI 与 C ABI），使用固定 SHA-256 的 Android NDK r27c 交叉编译 `aarch64-linux-android` 与 `x86_64-linux-android`（开启 16 KB ELF 页对齐），调用本机 Android SDK `aapt2`/`javac`/`d8`/`zipalign -P 16`/`apksigner` 产出签名 APK。
+- **跑了什么与结果**：
+  - `./scripts/run-relay-certificate-checks.sh`：`7 passed, 0 failed`（含 DER 有效期解析与 `Security` 框架结果一致性核对）。
+  - `./scripts/run-mobile-interop-checks.sh`：`Mobile interop checks: 3 passed, 0 failed`（覆盖 iOS 核心会话 TLS-PSK 握手、DTLS 媒体流提交与 `VideoDecoder` 硬解、错码拦截，以及 Android JNI 核心邀请解析、DTLS 媒体提交、Annex-B 帧投递与暂停/恢复往返）。
+  - `cargo clippy --locked` 在 macOS 主机、`aarch64-linux-android` 与 `x86_64-linux-android` 三目标均零警告通过；`./scripts/build-ios.sh all` 验证模拟器包与 `QuietDesk-0.7.3-iOS-unsigned.ipa`（SHA-256 `965bf387...`）；`./scripts/build-android.sh all` 生成并通过 `apksigner` v1/v2/v3 校验 `QuietDesk-0.7.3-Android-arm64-v8a.apk`（SHA-256 `c09b9e0b...`）与 `universal.apk`（SHA-256 `63c88ee5...`）。
+- **没验证什么**：
+  - 尚未在真实 iPhone/iPad（侧载重签）与真实 Android 手机/平板安装启动。
+
 ## 移动端实施方案与桌面端纯本地连接二维码（2026-11-29，`a017783`、`c69e97a`）
 
 - **做了什么**（线上网络线格式、配对码格式与本地存储不变）：
