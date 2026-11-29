@@ -151,6 +151,88 @@ def check(tool, work):
         )
         arm64_setup.write_bytes(arm64_setup.read_bytes() + b"tampered")
         run(*win_verify, succeeds=False)
+
+        ios_ipa = fixture / "QuietDesk-0.8.0-iOS-unsigned.ipa"
+        ios_ipa.write_bytes(b"PK\x03\x04Synthetic iOS unsigned IPA\n")
+        ios_manifest = fixture / "QuietDesk-ios-update.json"
+        run(
+            "sign-ios",
+            "--config", win_config,
+            "--version", "0.8.0",
+            "--build", "31",
+            "--revision", "b" * 40,
+            "--tag", "v0.8.0",
+            "--repository", "nXiaoK/QuietDesk",
+            "--ipa", ios_ipa,
+            "--notes-file", notes,
+            "--out", ios_manifest,
+            secret=known_secrets[0],
+        )
+        ios_verify = (
+            "verify-ios",
+            "--config", win_config,
+            "--version", "0.8.0",
+            "--build", "31",
+            "--repository", "nXiaoK/QuietDesk",
+            "--ipa", ios_ipa,
+            "--manifest", ios_manifest,
+        )
+        run(*ios_verify)
+
+        and_arm64 = fixture / "QuietDesk-0.8.0-Android-arm64-v8a.apk"
+        and_uni = fixture / "QuietDesk-0.8.0-Android-universal.apk"
+        and_arm64.write_bytes(b"PK\x03\x04Synthetic Android arm64 APK\n")
+        and_uni.write_bytes(b"PK\x03\x04Synthetic Android universal APK\n")
+        and_manifest = fixture / "QuietDesk-android-update.json"
+        run(
+            "sign-android",
+            "--config", win_config,
+            "--version", "0.8.0",
+            "--build", "31",
+            "--revision", "c" * 40,
+            "--tag", "v0.8.0",
+            "--repository", "nXiaoK/QuietDesk",
+            "--arm64-apk", and_arm64,
+            "--universal-apk", and_uni,
+            "--notes-file", notes,
+            "--out", and_manifest,
+            secret=known_secrets[0],
+        )
+        and_verify = (
+            "verify-android",
+            "--config", win_config,
+            "--version", "0.8.0",
+            "--build", "31",
+            "--repository", "nXiaoK/QuietDesk",
+            "--arm64-apk", and_arm64,
+            "--universal-apk", and_uni,
+            "--manifest", and_manifest,
+        )
+        run(*and_verify)
+        # Cross-OS domain separation: iOS manifest must fail verify-android and vice versa.
+        run(
+            "verify-android",
+            "--config", win_config,
+            "--version", "0.8.0",
+            "--build", "31",
+            "--repository", "nXiaoK/QuietDesk",
+            "--arm64-apk", and_arm64,
+            "--universal-apk", and_uni,
+            "--manifest", ios_manifest,
+            succeeds=False,
+        )
+        run(
+            "verify-ios",
+            "--config", win_config,
+            "--version", "0.8.0",
+            "--build", "31",
+            "--repository", "nXiaoK/QuietDesk",
+            "--ipa", ios_ipa,
+            "--manifest", and_manifest,
+            succeeds=False,
+        )
+        and_arm64.write_bytes(and_arm64.read_bytes() + b"tampered")
+        run(*and_verify, succeeds=False)
     print("Update publishing checks passed (temporary keys, synthetic metadata).")
 
 
