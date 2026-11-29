@@ -22,3 +22,8 @@ __pycache__/
 
 # Rust build output of the Windows client
 windows/target/
+
+# Android Gradle build cache
+android/.gradle/
+android/build/
+android/app/build/
