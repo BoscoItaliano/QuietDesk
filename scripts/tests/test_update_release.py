@@ -87,13 +87,12 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(dependencies)
         self.assertCountEqual(
             [job.strip() for job in dependencies.group(1).split(",")],
-            ["relay-docker", "windows-installer", "macos-checks"],
+            ["release-version", "relay-docker", "windows-installer", "macos-checks", "ios-package", "android-package"],
         )
         self.assertRegex(release, r"(?m)^    if: github.ref == 'refs/heads/main'$")
 
     def test_preflight_runs_before_any_release_side_effect(self):
         value = self.jobs["release"]
-        self.assertLess(value.index("name: Allocate version"), value.index("name: Preflight update signing"))
         self.assertLess(value.index("name: Preflight update signing"), value.index("git tag -a"))
         self.assertIn("echo 'skip=true'", value)
         self.assertIn("if: steps.draft.outputs.skip != 'true' &&", value)
@@ -108,6 +107,40 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("dist/QuietDesk-windows-update.json", publish)
         self.assertLess(publish.index("gh release upload"), publish.index("--draft=false"))
 
+    def test_mobile_builds_use_the_shared_release_version(self):
+        self.assertEqual(self.workflow.count("scripts/version.py next"), 1)
+        self.assertIn("scripts/version.py next", self.jobs["release-version"])
+
+        for job, command in (("ios-package", "build-ios.sh ipa"), ("android-package", "build-android.sh all")):
+            with self.subTest(job=job):
+                value = self.jobs[job]
+                self.assertRegex(value, r"(?m)^    if: github.ref == 'refs/heads/main'$")
+                self.assertIn("QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}", value)
+                self.assertIn("QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}", value)
+                self.assertIn(f"./scripts/{command}", value)
+        self.assertNotIn("secrets.", self.jobs["ios-package"])
+        self.assertIn("secrets.QUIETDESK_ANDROID_KEYSTORE_BASE64", self.jobs["android-package"])
+        self.assertIn("secrets.QUIETDESK_ANDROID_KEYSTORE_PASS", self.jobs["android-package"])
+        self.assertNotIn("QUIETDESK_ANDROID_KEYSTORE", self.jobs["release"])
+
+    def test_mobile_assets_and_update_manifests_gate_publication(self):
+        release = self.jobs["release"]
+        download = release[release.index("name: Download verified mobile packages"):release.index("name: Create draft release and upload packages")]
+        draft = release[release.index("name: Create draft release and upload packages"):release.index("name: Sign update manifest")]
+        signing = release[release.index("name: Sign update manifest"):release.index("name: Save packages")]
+        publish = release[release.index("name: Publish verified release"):]
+
+        for directory, platform in (("ios", "iOS"), ("android", "Android")):
+            with self.subTest(platform=platform):
+                self.assertIn(f"outputs/{directory}", download)
+                self.assertRegex(download, rf'shasum -a 256 -c "SHA256SUMS-[^"\n]+-{platform}\.txt"')
+                self.assertIn(f"-{platform}.txt", draft)
+                self.assertIn(f'"$tool" sign-{directory}', signing)
+                self.assertIn(f'"$tool" verify-{directory}', signing)
+                self.assertIn(f"QuietDesk-{directory}-update.json", publish.split("--draft=false", 1)[0])
+        for package in ("-iOS-unsigned.ipa", "-Android-arm64-v8a.apk", "-Android-universal.apk"):
+            self.assertIn(package, draft)
+
     def test_release_never_sets_test_source_overrides(self):
         value = self.workflow
         self.assertNotIn("QUIETDESK_UPDATE_FEED_URL:", value)
@@ -115,6 +148,14 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("QUIETDESK_BUNDLE_IDENTIFIER:", value)
         self.assertNotIn("QUIETDESK_WINDOWS_UPDATE_FEED_URL:", value)
         self.assertNotIn("QUIETDESK_WINDOWS_APP_ID:", value)
+
+    def test_ci_preview_uses_only_a_temporary_signing_key(self):
+        preview = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertNotIn("secrets.QUIETDESK_", preview)
+        key_file = '"$RUNNER_TEMP/quietdesk-update-test-key"'
+        self.assertIn(f"generate-key --out {key_file}", preview)
+        self.assertIn(f"cat {key_file}", preview)
+        self.assertIn(f"if: always()\n        run: rm -f {key_file}", preview)
 
     def test_code_signing_keychain_lifecycle_and_secret_scoping(self):
         value = self.jobs["release"]

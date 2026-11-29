@@ -58,7 +58,7 @@ SIGNING_IDENTITY='Developer ID Application: …' ./build-app.sh
 
 ### GitHub Actions 固定证书签名（保持线上 DMG 与本机一致的签名锚点）
 
-`Build and release macOS` 工作流支持可选的代码签名 Secrets：
+可在 `Build and release QuietDesk` 工作流中配置以下 macOS 代码签名 Secrets。
 
 - `QUIETDESK_CODESIGN_P12_BASE64`：仅包含目标代码签名证书与配对私钥的 PKCS#12（Base64 编码）
 - `QUIETDESK_CODESIGN_P12_PASSWORD`：该 PKCS#12 的导出保护密码
@@ -104,7 +104,7 @@ python3 scripts/version.py current
 工作流分为：
 
 - **CI**：PR 面向 `main` 时运行 Python 检查、`QuietDeskChecks`、下方独立 App 检查、Universal 构建及应用元数据检查；另生成临时更新密钥，在独立 bundle ID 下构建，并对实际 ZIP 执行 sign → verify。也支持手动运行，不接触正式签名 secret 或发布安装包。
-- **Build and release macOS**：推送 `main` 会触发；手动运行仅从 `main` 发布。分配版本后先检查更新签名配置，再执行 Core 与独立 App 检查、Universal 构建、打包。既有资产上传草稿后，生成并复验更新清单，最后上传清单并公开 Release。公钥表为空时 warning 并跳过清单；默认仍为临时签名、未公证。
+- **Build and release QuietDesk** 在推送 `main` 后自动运行，也可从 `main` 手动运行。工作流为各平台分配同一版本和构建号，并等待桌面端、中继和移动端检查及打包通过。移动端作业生成 iOS 无签名 IPA、Android arm64-v8a 和通用 APK，校验 SHA-256 后与桌面端及中继产物一起上传到同一 Release。工作流复验各平台的更新清单后公开 Release。公钥表为空时会发出警告并跳过清单。
 
 两项 Mac 工作流使用 `macos-26` 运行器，并在所有 Swift 检查及构建前选择镜像已安装的最新稳定版 Xcode（`latest-stable`，排除该 Action 识别的 beta，也不自动下载 Xcode）。镜像更新后自动跟随其中的最新稳定工具链；不保证 Apple 刚发布的版本已在 GitHub 镜像中提供。日志输出 Xcode、Swift、macOS SDK 版本和路径，并通过 `vtool` 输出最终应用两个架构的实际 SDK 与最低系统版本。应用继续支持 macOS 14+ 和 Universal；SDK 版本不等于最低运行系统版本。
 
@@ -118,7 +118,7 @@ python3 scripts/version.py current
 
 ## 更新签名与发布
 
-更新器完全使用系统框架：URLSession、CryptoKit、Security 与 `ditto`。`QuietDeskUpdateTool` 是依赖 Core 的开发工具，不放入 `.app`。`Resources/update-feed.json` 指定固定 GitHub Release 清单地址和公钥表；`build-app.sh` 校验配置后通过 `plutil` 写入 `QuietDeskUpdateFeedURL`、`QuietDeskUpdatePublicKeys`。当前公钥表为空，更新入口、首次询问和自动网络检查均关闭；发布流程只发 warning 并跳过签名清单。首个启用更新器的版本需用户手动安装一次。
+更新器使用 URLSession、CryptoKit、Security 与 `ditto`。`QuietDeskUpdateTool` 是依赖 Core、在应用包外运行的开发工具。`Resources/update-feed.json` 指定固定 GitHub Release 清单地址和公钥表。`build-app.sh` 校验配置后通过 `plutil` 写入 `QuietDeskUpdateFeedURL`、`QuietDeskUpdatePublicKeys`。公钥表为空时，更新入口、首次询问和自动网络检查均关闭，发布流程会发出警告并跳过签名清单。首个启用更新器的版本需用户手动安装一次。
 
 正式密钥必须由维护者本人生成、保存和设置，不能让实现或排障过程读取正式私钥。以下为维护者在自己机器上执行的命令示例；输出只有公钥和 keyID，私钥写在仓库外，文件权限为 `0600`，工具拒绝覆盖已有文件或写进 Git 仓库目录：
 
@@ -137,7 +137,7 @@ gh secret set QUIETDESK_UPDATE_SIGNING_KEY --repo nXiaoK/QuietDesk \
 
 私钥内容是 base64 编码的 32 字节 Ed25519 原始私钥，需由维护者离线备份两份。丢失后，已安装客户端无法信任新密钥，必须手动安装一次内置新公钥的版本。轮换时先发布同时内置新旧公钥、仍由旧私钥签名的版本，待用户升级后再切换 secret 使用新私钥；不要直接删除旧公钥并期望旧客户端自动接受新签名。工具默认以年月生成 keyID，同月生成轮换密钥时，需在公钥配置中为新密钥指定不同的唯一 `id`；签名工具会按公钥匹配并采用配置中的 `id`。
 
-发布前置检查放在版本分配之后、项目检查与构建之前，早于标签、草稿和发布。公钥非空但 secret 缺失或不匹配时直接失败，按提示设置正确 secret 后重跑。`check-key --config Resources/update-feed.json` 只输出“匹配 / 不匹配 / 缺失”，不输出私钥。签名步骤取草稿 Release 说明并截断到 4000 字符，`sign --app ... --archive ... --tag ... --repository ... --out ...` 生成 `QuietDesk-update.json`，再用 `verify --app ... --archive ... --manifest ...` 对照构建内公钥、应用元数据与 ZIP 大小/SHA-256 复验。签名失败的新 Release 保持草稿；全部验证成功后才上传清单并标记 latest。若已有更新的 `main` 提交，输出跳过标志并跳过后续签名/发布。
+发布作业在 macOS 打包前预检更新签名配置，早于创建标签和草稿。公钥非空但 secret 缺失或不匹配时直接失败，按提示设置正确 secret 后重跑。`check-key --config Resources/update-feed.json` 只输出“匹配 / 不匹配 / 缺失”，不输出私钥。签名步骤取草稿 Release 说明并截断到 4000 字符，`sign --app ... --archive ... --tag ... --repository ... --out ...` 生成 `QuietDesk-update.json`，再用 `verify --app ... --archive ... --manifest ...` 对照构建内公钥、应用元数据与 ZIP 大小/SHA-256 复验。签名失败的新 Release 保持草稿。全部验证成功后才上传清单并标记 latest。若已有更新的 `main` 提交，输出跳过标志并跳过后续签名和发布。
 
 测试覆盖可直接运行：
 
@@ -281,11 +281,12 @@ Docker 检查使用随机项目名、临时自签名证书和独立命名卷，�
 移动端位于 `ios/`（SwiftUI/UIKit 原生工程，直接引用根目录 `Sources/QuietDeskCore` 与 `ios/QuietDeskTailnet`）和 `android/`（原生 Android SDK 工程 + `android/rust-jni`，复用 `windows/core` 与 `tailnet/mobile`）：
 
 ```sh
-./scripts/build-tailnet-mobile.sh all          # 编译 iOS 模拟器/真机静态库 (.a) 与 Android 16KB 对齐动态库 (.so)
 ./scripts/build-ios.sh all                     # 编译模拟器应用，产出 outputs/ios/ 无签名 IPA 并审计零付费受限权限
 ./scripts/build-android.sh all                 # 编译 arm64-v8a / universal APK，执行 16KB zipalign 与 apksigner 签名校验
 ./scripts/run-mobile-interop-checks.sh         # 运行 iOS 核心与 Android Rust JNI 核心对真实现主/被控与中继/端口映射的双向互通检查
 ```
 
 - **iOS 零受限权限约束**：无签名 `.ipa` 不得引入 `NetworkExtension`、`App Groups` 或付费 `com.apple.developer.networking.multicast` 等受限 Entitlement，`build-ios.sh` 会在打包阶段静态拦截。
-- **Android 签名隔离**：未提供外部密钥库环境变量时，`build-android.sh` 在已忽略的 `work/android-build/` 生成仅本机临时调试密钥完成 v1/v2/v3 签名校验；正式发布通过仓库外环境变量注入密钥库（并可配合 `QuietDeskUpdateTool sign-android` 签发 `QuietDesk-android-update.json`），严禁将任何私钥或口令写入仓库。架构与工作包说明见 [mobile-plan.md](mobile-plan.md)。
+- **iOS 发布**运行 `./scripts/build-ios.sh ipa`。下载无签名 IPA 后，可用个人 Apple ID 配合 AltStore 或 SideStore 重签并侧载，也可在支持的系统上使用 TrollStore。
+- **Android 发布**使用 GitHub Actions Secrets `QUIETDESK_ANDROID_KEYSTORE_BASE64`（密钥库文件的 Base64）和 `QUIETDESK_ANDROID_KEYSTORE_PASS`（密钥库及签名私钥的口令）。Actions 变量 `QUIETDESK_ANDROID_KEY_ALIAS` 默认使用 `quietdesk`，`QUIETDESK_ANDROID_SIGNING_CERT_SHA256` 可指定预期的签名证书 SHA-256 指纹。发布流程使用同一个密钥库，后续版本才能覆盖安装。本地未提供密钥库时，构建脚本只生成供本机测试的临时签名 APK。请在仓库外保管密钥库和口令。
+- 四个平台的更新清单共用 `QUIETDESK_UPDATE_SIGNING_KEY`。移动端读取与安装包一同发布的 `QuietDesk-ios-update.json` 和 `QuietDesk-android-update.json`。架构与工作包说明见 [mobile-plan.md](mobile-plan.md)。

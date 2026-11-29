@@ -1,4 +1,4 @@
-name: Build and release macOS and Windows
+name: Build and release QuietDesk
 
 on:
   push:
@@ -19,28 +19,45 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  release-version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+      tag: ${{ steps.version.outputs.tag }}
+      latest: ${{ steps.version.outputs.latest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Allocate version
+        id: version
+        env:
+          INCREMENT: ${{ inputs.increment || 'auto' }}
+        run: python3 scripts/version.py next --increment "$INCREMENT" --github-output
+
   relay-docker:
     uses: ./.github/workflows/relay-docker.yml
   relay-image:
-    needs: [relay-docker, windows-portable]
+    needs: [release-version, relay-docker, windows-portable]
     permissions:
       contents: read
       packages: write
     uses: ./.github/workflows/relay-image.yml
     with:
-      version: ${{ needs.windows-portable.outputs.version }}
+      version: ${{ needs.release-version.outputs.version }}
   windows-portable:
+    needs: release-version
     if: github.ref == 'refs/heads/main'
     runs-on: macos-26
     timeout-minutes: 35
     permissions:
       contents: read
-    outputs:
-      version: ${{ steps.win-version.outputs.version }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          fetch-depth: 0
           persist-credentials: false
       - name: Select latest stable Xcode
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
@@ -56,11 +73,6 @@ jobs:
           channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt
           rustup target add --toolchain "$channel" x86_64-pc-windows-gnullvm aarch64-pc-windows-gnullvm
-      - name: Compute Windows release version
-        id: win-version
-        env:
-          INCREMENT: ${{ inputs.increment || 'auto' }}
-        run: python3 scripts/version.py next --increment "$INCREMENT" --github-output
       - name: Run Windows Rust and macOS interop checks
         run: |
           source scripts/windows-toolchain.sh
@@ -71,19 +83,19 @@ jobs:
           ./scripts/run-windows-interop-checks.sh
       - name: Build Windows x64 and ARM64 portable packages
         env:
-          QUIETDESK_VERSION: ${{ steps.win-version.outputs.version }}
-          QUIETDESK_BUILD_NUMBER: ${{ steps.win-version.outputs.build }}
+          QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
+          QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}
         run: ./scripts/build-windows.sh all
       - name: Upload Windows portable packages
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: QuietDesk-Windows-Portable-${{ steps.win-version.outputs.version }}
+          name: QuietDesk-Windows-Portable-${{ needs.release-version.outputs.version }}
           path: |
-            outputs/windows/QuietDesk-${{ steps.win-version.outputs.version }}-Windows-x64.zip
-            outputs/windows/QuietDesk-${{ steps.win-version.outputs.version }}-Windows-arm64.zip
+            outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-x64.zip
+            outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-arm64.zip
           if-no-files-found: error
   windows-installer:
-    needs: windows-portable
+    needs: [release-version, windows-portable]
     if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 20
@@ -93,31 +105,24 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Compute Windows installer version
-        id: win-ver
-        env:
-          INCREMENT: ${{ inputs.increment || 'auto' }}
-        shell: pwsh
-        run: python scripts/version.py next --increment "$env:INCREMENT" --github-output
       - name: Download cross-built Windows portable packages
         env:
           GH_TOKEN: ${{ github.token }}
-          WIN_VERSION: ${{ steps.win-ver.outputs.version }}
+          WIN_VERSION: ${{ needs.release-version.outputs.version }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path outputs/windows | Out-Null
           gh run download "$env:GITHUB_RUN_ID" --repo "$env:GITHUB_REPOSITORY" --name "QuietDesk-Windows-Portable-$env:WIN_VERSION" --dir outputs/windows
       - name: Build Windows x64 and ARM64 Setup installers
         env:
-          WIN_VERSION: ${{ steps.win-ver.outputs.version }}
-          WIN_BUILD: ${{ steps.win-ver.outputs.build }}
+          WIN_VERSION: ${{ needs.release-version.outputs.version }}
+          WIN_BUILD: ${{ needs.release-version.outputs.build }}
         shell: pwsh
         run: python scripts/package-windows-installer.py --dist-dir outputs/windows --version "$env:WIN_VERSION" --build "$env:WIN_BUILD"
       - name: Verify silent install and uninstall on Windows x64
         env:
-          WIN_VERSION: ${{ steps.win-ver.outputs.version }}
+          WIN_VERSION: ${{ needs.release-version.outputs.version }}
         shell: pwsh
         run: |
           $setup = Resolve-Path "outputs/windows/QuietDesk-$env:WIN_VERSION-Windows-x64-Setup.exe"
@@ -136,13 +141,97 @@ jobs:
       - name: Upload verified Windows packages and installers
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: QuietDesk-Windows-Packages-${{ steps.win-ver.outputs.version }}
+          name: QuietDesk-Windows-Packages-${{ needs.release-version.outputs.version }}
           path: |
-            outputs/windows/QuietDesk-${{ steps.win-ver.outputs.version }}-Windows-x64.zip
-            outputs/windows/QuietDesk-${{ steps.win-ver.outputs.version }}-Windows-x64-Setup.exe
-            outputs/windows/QuietDesk-${{ steps.win-ver.outputs.version }}-Windows-arm64.zip
-            outputs/windows/QuietDesk-${{ steps.win-ver.outputs.version }}-Windows-arm64-Setup.exe
-            outputs/windows/SHA256SUMS-${{ steps.win-ver.outputs.version }}-Windows.txt
+            outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-x64.zip
+            outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-x64-Setup.exe
+            outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-arm64.zip
+            outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-arm64-Setup.exe
+            outputs/windows/SHA256SUMS-${{ needs.release-version.outputs.version }}-Windows.txt
+          if-no-files-found: error
+  ios-package:
+    needs: release-version
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+        with:
+          xcode-version: latest-stable
+      - name: Set up Go for the embedded Tailscale node
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: tailnet/go.mod
+          cache-dependency-path: tailnet/go.sum
+      - name: Build unsigned iOS IPA
+        env:
+          QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
+          QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}
+        run: ./scripts/build-ios.sh ipa
+      - name: Upload iOS package
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: QuietDesk-iOS-Packages-${{ needs.release-version.outputs.version }}
+          path: |
+            outputs/ios/QuietDesk-${{ needs.release-version.outputs.version }}-iOS-unsigned.ipa
+            outputs/ios/SHA256SUMS-${{ needs.release-version.outputs.version }}-iOS.txt
+          if-no-files-found: error
+  android-package:
+    needs: release-version
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up Go for the embedded Tailscale node
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: tailnet/go.mod
+          cache-dependency-path: tailnet/go.sum
+      - name: Install pinned Rust toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt
+          rustup target add --toolchain "$channel" aarch64-linux-android x86_64-linux-android
+      - name: Build and sign Android APKs
+        env:
+          QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
+          QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}
+          QUIETDESK_ANDROID_PLATFORM: android-37.0
+          QUIETDESK_ANDROID_BUILD_TOOLS: 36.0.0
+          QUIETDESK_ANDROID_KEYSTORE_BASE64: ${{ secrets.QUIETDESK_ANDROID_KEYSTORE_BASE64 }}
+          QUIETDESK_ANDROID_KEYSTORE_PASS: ${{ secrets.QUIETDESK_ANDROID_KEYSTORE_PASS }}
+          QUIETDESK_ANDROID_KEY_ALIAS: ${{ vars.QUIETDESK_ANDROID_KEY_ALIAS || 'quietdesk' }}
+          QUIETDESK_ANDROID_SIGNING_CERT_SHA256: ${{ vars.QUIETDESK_ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          if [[ -z "$QUIETDESK_ANDROID_KEYSTORE_BASE64" || -z "$QUIETDESK_ANDROID_KEYSTORE_PASS" ]]; then
+            echo '::error::Set the QuietDesk Android release keystore and password in Actions Secrets.'
+            exit 1
+          fi
+          JAVA_HOME="$(/usr/libexec/java_home -v 21 -F)"
+          export JAVA_HOME
+          export PATH="$JAVA_HOME/bin:$PATH"
+          signing_dir="$(mktemp -d "$RUNNER_TEMP/quietdesk-android-signing.XXXXXX")"
+          trap 'rm -rf "$signing_dir"' EXIT
+          export QUIETDESK_ANDROID_KEYSTORE="$signing_dir/release.p12"
+          (umask 077; printf '%s' "$QUIETDESK_ANDROID_KEYSTORE_BASE64" | base64 -D > "$QUIETDESK_ANDROID_KEYSTORE")
+          unset QUIETDESK_ANDROID_KEYSTORE_BASE64
+          # SDK and Rust versions are explicit; let the build script install its checksum-pinned NDK.
+          env -u ANDROID_NDK_HOME -u ANDROID_NDK_ROOT ./scripts/build-android.sh all
+      - name: Upload Android packages
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: QuietDesk-Android-Packages-${{ needs.release-version.outputs.version }}
+          path: |
+            outputs/android/QuietDesk-${{ needs.release-version.outputs.version }}-Android-arm64-v8a.apk
+            outputs/android/QuietDesk-${{ needs.release-version.outputs.version }}-Android-universal.apk
+            outputs/android/SHA256SUMS-${{ needs.release-version.outputs.version }}-Android.txt
           if-no-files-found: error
   macos-checks:
     if: github.ref == 'refs/heads/main'
@@ -175,7 +264,7 @@ jobs:
       - name: Run project checks
         run: ./scripts/run-all-checks.sh
   release:
-    needs: [relay-docker, windows-installer, macos-checks]
+    needs: [release-version, relay-docker, windows-installer, macos-checks, ios-package, android-package]
     if: github.ref == 'refs/heads/main'
     runs-on: macos-26
     timeout-minutes: 45
@@ -201,11 +290,6 @@ jobs:
         with:
           go-version-file: tailnet/go.mod
           cache-dependency-path: tailnet/go.sum
-      - name: Allocate version
-        id: version
-        env:
-          INCREMENT: ${{ inputs.increment || 'auto' }}
-        run: python3 scripts/version.py next --increment "$INCREMENT" --github-output
       - name: Preflight update signing
         id: update-signing
         env:
@@ -244,8 +328,8 @@ jobs:
         run: ./scripts/import-ci-cert.sh
       - name: Build Universal application
         env:
-          QUIETDESK_VERSION: ${{ steps.version.outputs.version }}
-          QUIETDESK_BUILD_NUMBER: ${{ steps.version.outputs.build }}
+          QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
+          QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}
         run: |
           ./build-app.sh
           xcrun vtool -show-build dist/QuietDesk.app/Contents/MacOS/QuietDesk
@@ -256,23 +340,33 @@ jobs:
         run: ./scripts/cleanup-ci-cert.sh
       - name: Build Linux relay packages
         env:
-          QUIETDESK_VERSION: ${{ steps.version.outputs.version }}
+          QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
         run: ./scripts/build-relay.sh
       - name: Download verified Windows packages
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
         run: |
           mkdir -p outputs/windows
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "QuietDesk-Windows-Packages-$RELEASE_VERSION" --dir outputs/windows
           (cd outputs/windows && shasum -a 256 -c "SHA256SUMS-$RELEASE_VERSION-Windows.txt")
+      - name: Download verified mobile packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+        run: |
+          mkdir -p outputs/ios outputs/android
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "QuietDesk-iOS-Packages-$RELEASE_VERSION" --dir outputs/ios
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "QuietDesk-Android-Packages-$RELEASE_VERSION" --dir outputs/android
+          (cd outputs/ios && shasum -a 256 -c "SHA256SUMS-$RELEASE_VERSION-iOS.txt")
+          (cd outputs/android && shasum -a 256 -c "SHA256SUMS-$RELEASE_VERSION-Android.txt")
       - name: Create draft release and upload packages
         id: draft
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
-          RELEASE_BUILD: ${{ steps.version.outputs.build }}
-          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+          RELEASE_BUILD: ${{ needs.release-version.outputs.build }}
+          RELEASE_TAG: ${{ needs.release-version.outputs.tag }}
         run: |
           if ! git rev-parse --verify "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
             remote_head="$(git ls-remote origin refs/heads/main | cut -f1)"
@@ -301,15 +395,20 @@ jobs:
             "outputs/windows/QuietDesk-$RELEASE_VERSION-Windows-arm64.zip" \
             "outputs/windows/QuietDesk-$RELEASE_VERSION-Windows-arm64-Setup.exe" \
             "outputs/windows/SHA256SUMS-$RELEASE_VERSION-Windows.txt" \
+            "outputs/ios/QuietDesk-$RELEASE_VERSION-iOS-unsigned.ipa" \
+            "outputs/ios/SHA256SUMS-$RELEASE_VERSION-iOS.txt" \
+            "outputs/android/QuietDesk-$RELEASE_VERSION-Android-arm64-v8a.apk" \
+            "outputs/android/QuietDesk-$RELEASE_VERSION-Android-universal.apk" \
+            "outputs/android/SHA256SUMS-$RELEASE_VERSION-Android.txt" \
             outputs/relay/*.tar.gz outputs/relay/SHA256SUMS.txt
       - name: Sign update manifest
         if: steps.draft.outputs.skip != 'true' && steps.update-signing.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           QUIETDESK_UPDATE_SIGNING_KEY: ${{ secrets.QUIETDESK_UPDATE_SIGNING_KEY }}
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
-          RELEASE_BUILD: ${{ steps.version.outputs.build }}
-          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+          RELEASE_BUILD: ${{ needs.release-version.outputs.build }}
+          RELEASE_TAG: ${{ needs.release-version.outputs.tag }}
         run: |
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/quietdesk-release-notes.txt"
           revision="$(git rev-parse HEAD)"
@@ -331,19 +430,35 @@ jobs:
             --arm64-zip "outputs/windows/QuietDesk-$RELEASE_VERSION-Windows-arm64.zip" \
             --arm64-installer "outputs/windows/QuietDesk-$RELEASE_VERSION-Windows-arm64-Setup.exe" \
             --manifest dist/QuietDesk-windows-update.json
+          mobile_metadata=(--version "$RELEASE_VERSION" --build "$RELEASE_BUILD" --revision "$revision" --repository "$GITHUB_REPOSITORY")
+          ipa_archive=(--ipa "outputs/ios/QuietDesk-$RELEASE_VERSION-iOS-unsigned.ipa")
+          apk_archives=(--arm64-apk "outputs/android/QuietDesk-$RELEASE_VERSION-Android-arm64-v8a.apk"
+                        --universal-apk "outputs/android/QuietDesk-$RELEASE_VERSION-Android-universal.apk")
+          "$tool" sign-ios "${mobile_metadata[@]}" "${ipa_archive[@]}" --tag "$RELEASE_TAG" \
+            --notes-file "$RUNNER_TEMP/quietdesk-release-notes.txt" --out dist/QuietDesk-ios-update.json
+          "$tool" verify-ios "${mobile_metadata[@]}" "${ipa_archive[@]}" --manifest dist/QuietDesk-ios-update.json
+          "$tool" sign-android "${mobile_metadata[@]}" "${apk_archives[@]}" --tag "$RELEASE_TAG" \
+            --notes-file "$RUNNER_TEMP/quietdesk-release-notes.txt" --out dist/QuietDesk-android-update.json
+          "$tool" verify-android "${mobile_metadata[@]}" "${apk_archives[@]}" --manifest dist/QuietDesk-android-update.json
       - name: Save packages
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: QuietDesk-${{ steps.version.outputs.version }}
+          name: QuietDesk-${{ needs.release-version.outputs.version }}
           path: |
             dist/*.dmg
             dist/*.zip
             dist/QuietDesk-update.json
             dist/QuietDesk-windows-update.json
+            dist/QuietDesk-ios-update.json
+            dist/QuietDesk-android-update.json
             dist/SHA256SUMS-*.txt
             outputs/windows/*.zip
             outputs/windows/*-Setup.exe
             outputs/windows/SHA256SUMS-*.txt
+            outputs/ios/*.ipa
+            outputs/ios/SHA256SUMS-*.txt
+            outputs/android/*.apk
+            outputs/android/SHA256SUMS-*.txt
             outputs/relay/*.tar.gz
             outputs/relay/SHA256SUMS.txt
           if-no-files-found: error
@@ -351,14 +466,20 @@ jobs:
         if: steps.draft.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.version.outputs.tag }}
-          RELEASE_LATEST: ${{ steps.version.outputs.latest }}
+          RELEASE_TAG: ${{ needs.release-version.outputs.tag }}
+          RELEASE_LATEST: ${{ needs.release-version.outputs.latest }}
           UPDATE_SIGNING_ENABLED: ${{ steps.update-signing.outputs.enabled }}
         run: |
           if [[ "$UPDATE_SIGNING_ENABLED" == true ]]; then
             gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-              dist/QuietDesk-update.json dist/QuietDesk-windows-update.json
+              dist/QuietDesk-update.json dist/QuietDesk-windows-update.json \
+              dist/QuietDesk-ios-update.json dist/QuietDesk-android-update.json
           fi
           if [[ "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == true ]]; then
+            # Successful jobs may be reused on a retry after a newer release was tagged.
+            newest_tag="$(git tag --list 'v*' --sort=-version:refname | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sed -n '1p')"
+            if [[ "$RELEASE_TAG" != "$newest_tag" ]]; then
+              RELEASE_LATEST=false
+            fi
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$RELEASE_LATEST"
           fi

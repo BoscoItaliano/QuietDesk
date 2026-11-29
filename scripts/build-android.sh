@@ -19,11 +19,25 @@ work_root="${QUIETDESK_ANDROID_WORK_DIR:-$PWD/work/android-apk}"
 output="${QUIETDESK_ANDROID_DIST_DIR:-$PWD/outputs/android}"
 mkdir -p "$work_root" "$output"
 
-# Locate latest installed Android platform jar and build-tools.
-platform_jar="$(ls -1d "$ANDROID_HOME"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -n 1)"
-build_tools="$(ls -1d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
-if [[ -z "$platform_jar" || -z "$build_tools" ]]; then
-    echo "未找到 Android SDK platforms 或 build-tools（检查 ANDROID_HOME=$ANDROID_HOME）" >&2
+# Use explicitly selected Android SDK packages when provided, otherwise discover the latest installed tools.
+if [[ -n "${QUIETDESK_ANDROID_PLATFORM:-}" ]]; then
+    platform_jar="$ANDROID_HOME/platforms/$QUIETDESK_ANDROID_PLATFORM/android.jar"
+else
+    platform_jar="$(ls -1d "$ANDROID_HOME"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+if [[ -n "${QUIETDESK_ANDROID_BUILD_TOOLS:-}" ]]; then
+    build_tools="$ANDROID_HOME/build-tools/$QUIETDESK_ANDROID_BUILD_TOOLS"
+else
+    build_tools="$(ls -1d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+if [[ ! -f "$platform_jar" || ! -d "$build_tools" ]]; then
+    echo "未找到 Android SDK platforms 或 build-tools（检查 ANDROID_HOME=$ANDROID_HOME 与 SDK 版本配置）" >&2
+    exit 1
+fi
+
+expected_signer="$(printf '%s' "${QUIETDESK_ANDROID_SIGNING_CERT_SHA256:-}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+if [[ -n "${QUIETDESK_ANDROID_SIGNING_CERT_SHA256:-}" && ! "$expected_signer" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "QUIETDESK_ANDROID_SIGNING_CERT_SHA256 必须是 64 位十六进制 SHA-256 指纹" >&2
     exit 1
 fi
 
@@ -104,10 +118,10 @@ keystore_path="${QUIETDESK_ANDROID_KEYSTORE:-$work_root/local-build-debug.keysto
 keystore_pass="${QUIETDESK_ANDROID_KEYSTORE_PASS:-quietdesk-local-dev}"
 key_alias="${QUIETDESK_ANDROID_KEY_ALIAS:-quietdesk}"
 if [[ -z "${QUIETDESK_ANDROID_KEYSTORE:-}" && ! -f "$keystore_path" ]]; then
-    keytool -genkeypair \
+    QUIETDESK_ANDROID_KEYSTORE_PASS="$keystore_pass" keytool -genkeypair \
         -keystore "$keystore_path" \
-        -storepass "$keystore_pass" \
-        -keypass "$keystore_pass" \
+        -storepass:env QUIETDESK_ANDROID_KEYSTORE_PASS \
+        -keypass:env QUIETDESK_ANDROID_KEYSTORE_PASS \
         -alias "$key_alias" \
         -keyalg RSA \
         -keysize 2048 \
@@ -139,16 +153,26 @@ package_apk() {
     done
 
     "$zipalign" -P 16 -f 4 "$raw_apk" "$aligned_apk"
-    "$apksigner" sign \
+    QUIETDESK_ANDROID_KEYSTORE_PASS="$keystore_pass" "$apksigner" sign \
         --ks "$keystore_path" \
         --ks-key-alias "$key_alias" \
-        --ks-pass "pass:$keystore_pass" \
+        --ks-pass env:QUIETDESK_ANDROID_KEYSTORE_PASS \
         --v1-signing-enabled true \
         --v2-signing-enabled true \
         --v3-signing-enabled true \
         --out "$final_apk" \
         "$aligned_apk"
-    "$apksigner" verify --verbose "$final_apk" >/dev/null
+    "$zipalign" -c -P 16 4 "$final_apk"
+    local verification
+    verification="$("$apksigner" verify --print-certs "$final_apk")"
+    if [[ -n "$expected_signer" ]]; then
+        local actual_signer
+        actual_signer="$(sed -n -E 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$/\1/p' <<< "$verification" | tr '[:upper:]' '[:lower:]')"
+        if [[ "$actual_signer" != "$expected_signer" ]]; then
+            echo "APK 签名证书 SHA-256 指纹与配置不匹配：$variant_name" >&2
+            exit 1
+        fi
+    fi
 }
 
 if [[ "$arch_mode" == "all" ]]; then
