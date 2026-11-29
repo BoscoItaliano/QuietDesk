@@ -102,3 +102,29 @@ pub unsafe fn make_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> jbyteArray {
         array
     }
 }
+
+/// Copies a Java `byte[]` up to `max_len` bytes into a Rust `Vec<u8>`.
+///
+/// # Safety
+/// `env` must be a valid JNI thread pointer and `array` must be null or a valid `jbyteArray`.
+pub unsafe fn read_jbyte_array(
+    env: *mut JNIEnv,
+    array: jbyteArray,
+    max_len: usize,
+) -> Option<Vec<u8>> {
+    if env.is_null() || array.is_null() {
+        return None;
+    }
+    unsafe {
+        let table = &*(*env);
+        let len = (table.get_array_length)(env, array);
+        if len < 0 || (len as usize) > max_len {
+            return None;
+        }
+        let mut out = vec![0u8; len as usize];
+        if len > 0 {
+            (table.get_byte_array_region)(env, array, 0, len, out.as_mut_ptr() as *mut jbyte);
+        }
+        Some(out)
+    }
+}

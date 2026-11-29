@@ -1,64 +1,126 @@
 package local.quietdesk.mobile;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.text.Editable;
+import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
+import java.util.ArrayList;
+import java.util.List;
 import local.quietdesk.mobile.core.NativeBridge;
+import local.quietdesk.mobile.net.LanDiscovery;
+import local.quietdesk.mobile.net.WakeOnLan;
+import local.quietdesk.mobile.qr.QrScannerActivity;
+import local.quietdesk.mobile.session.SessionActivity;
+import local.quietdesk.mobile.storage.DeviceRecord;
+import local.quietdesk.mobile.storage.DeviceRecordStore;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
+    private static final int REQ_QR_SCAN = 2001;
+
+    private DeviceRecordStore store;
+    private LanDiscovery lanDiscovery;
+    private List<LanDiscovery.DiscoveredHost> discoveredHosts = new ArrayList<>();
+    private String searchQuery = "";
+
+    private LinearLayout discoveredSection;
+    private LinearLayout savedSection;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        store = new DeviceRecordStore(this);
+        lanDiscovery = new LanDiscovery(this, hosts -> {
+            discoveredHosts = hosts;
+            renderLists();
+        });
+        buildHomeUi();
+    }
 
+    @Override
+    protected void onStart() {
+        super.onStart();
+        lanDiscovery.start();
+        renderLists();
+    }
+
+    @Override
+    protected void onStop() {
+        lanDiscovery.stop();
+        super.onStop();
+    }
+
+    private void buildHomeUi() {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(Color.parseColor("#FBFCFE"));
+        scroll.setBackgroundColor(Color.parseColor("#F5F7FB"));
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(20);
-        root.setPadding(pad, dp(32), pad, pad);
+        int pad = dp(18);
+        root.setPadding(pad, dp(28), pad, pad);
 
+        // Header
         TextView title = new TextView(this);
         title.setText("QuietDesk");
-        title.setTextColor(Color.parseColor("#1C2839"));
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+        title.setTextColor(Color.parseColor("#182232"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
         TextView subtitle = new TextView(this);
         subtitle.setText("远程控制 Mac 与 Windows · 原生加密直连");
-        subtitle.setTextColor(Color.parseColor("#55647A"));
-        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        subtitle.setPadding(0, dp(4), 0, dp(20));
+        subtitle.setTextColor(Color.parseColor("#5B6B82"));
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        subtitle.setPadding(0, dp(4), 0, dp(14));
         root.addView(subtitle);
 
-        EditText inviteInput = new EditText(this);
-        inviteInput.setHint("粘贴 quietdesk:// 连接信息验证核心引擎");
-        inviteInput.setSingleLine(true);
-        inviteInput.setBackgroundColor(Color.WHITE);
-        inviteInput.setPadding(dp(12), dp(12), dp(12), dp(12));
-        root.addView(inviteInput);
+        // Action row: QR Scan + New Connection
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
 
-        final TextView statusView = new TextView(this);
-        statusView.setText("核心引擎已就绪");
-        statusView.setTextColor(Color.parseColor("#127A50"));
-        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        statusView.setGravity(Gravity.START);
-        statusView.setPadding(0, dp(12), 0, 0);
-        root.addView(statusView);
+        Button scanBtn = new Button(this);
+        scanBtn.setText("扫码连接");
+        scanBtn.setOnClickListener(v -> startQrScan());
+        LinearLayout.LayoutParams btnLp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        btnLp1.rightMargin = dp(8);
+        actions.addView(scanBtn, btnLp1);
 
-        inviteInput.addTextChangedListener(new TextWatcher() {
+        Button addBtn = new Button(this);
+        addBtn.setText("+ 新建连接");
+        addBtn.setOnClickListener(v -> showConnectionEditor(null, "", "", 5908, "", false, "", ""));
+        LinearLayout.LayoutParams btnLp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        actions.addView(addBtn, btnLp2);
+
+        root.addView(actions);
+
+        // Search input
+        EditText searchInput = new EditText(this);
+        searchInput.setHint("搜索设备名称或地址");
+        searchInput.setSingleLine(true);
+        searchInput.setBackground(cardBackground("#FFFFFF", dp(10)));
+        searchInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        searchLp.topMargin = dp(12);
+        searchLp.bottomMargin = dp(14);
+        searchInput.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
 
@@ -67,26 +129,377 @@ public final class MainActivity extends Activity {
 
             @Override
             public void afterTextChanged(Editable s) {
-                String raw = s.toString().trim();
-                if (raw.isEmpty()) {
-                    statusView.setText("核心引擎已就绪");
-                    return;
-                }
+                searchQuery = s.toString().trim().toLowerCase();
+                renderLists();
+            }
+        });
+        root.addView(searchInput, searchLp);
+
+        discoveredSection = new LinearLayout(this);
+        discoveredSection.setOrientation(LinearLayout.VERTICAL);
+        root.addView(discoveredSection);
+
+        savedSection = new LinearLayout(this);
+        savedSection.setOrientation(LinearLayout.VERTICAL);
+        root.addView(savedSection);
+
+        scroll.addView(root);
+        setContentView(scroll);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void startQrScan() {
+        Intent intent = new Intent(this, QrScannerActivity.class);
+        startActivityForResult(intent, REQ_QR_SCAN);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_QR_SCAN && resultCode == RESULT_OK && data != null) {
+            String address = data.getStringExtra(QrScannerActivity.EXTRA_ADDRESS);
+            int port = data.getIntExtra(QrScannerActivity.EXTRA_PORT, 5908);
+            String code = data.getStringExtra(QrScannerActivity.EXTRA_CODE);
+            showConnectionEditor(null, address, address, port, code, false, "", "");
+        }
+    }
+
+    private void renderLists() {
+        discoveredSection.removeAllViews();
+        if (!discoveredHosts.isEmpty()) {
+            discoveredSection.addView(sectionHeader("局域网在线设备"));
+            for (LanDiscovery.DiscoveredHost host : discoveredHosts) {
+                DeviceRecord matched = store.matchDiscovered(host);
+                discoveredSection.addView(buildDiscoveredCard(host, matched));
+            }
+        }
+
+        savedSection.removeAllViews();
+        savedSection.addView(sectionHeader("已保存的设备"));
+        List<DeviceRecord> records = store.list();
+        int shown = 0;
+        for (DeviceRecord rec : records) {
+            if (!searchQuery.isEmpty()
+                    && !rec.displayTitle().toLowerCase().contains(searchQuery)
+                    && !rec.address.toLowerCase().contains(searchQuery)) {
+                continue;
+            }
+            savedSection.addView(buildSavedCard(rec));
+            shown++;
+        }
+        if (shown == 0) {
+            TextView empty = new TextView(this);
+            empty.setText("暂无远程设备。点击上方「扫码连接」或「+ 新建连接」即可开始。");
+            empty.setTextColor(Color.parseColor("#6E7D92"));
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            empty.setPadding(dp(4), dp(12), dp(4), dp(20));
+            savedSection.addView(empty);
+        }
+    }
+
+    private View buildDiscoveredCard(LanDiscovery.DiscoveredHost host, DeviceRecord matched) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setBackground(cardBackground("#FFFFFF", dp(12)));
+        int p = dp(14);
+        card.setPadding(p, p, p, p);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(8);
+        card.setLayoutParams(lp);
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+
+        TextView name = new TextView(this);
+        name.setText(host.serviceName);
+        name.setTextColor(Color.parseColor("#182232"));
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        info.addView(name);
+
+        TextView ep = new TextView(this);
+        ep.setText(host.endpointLabel());
+        ep.setTextColor(Color.parseColor("#64748B"));
+        ep.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        info.addView(ep);
+
+        card.addView(info, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button action = new Button(this);
+        action.setText(matched != null ? "直连" : "配对");
+        action.setOnClickListener(v -> {
+            if (matched != null) {
+                store.updateEndpoint(matched.id, host.host, host.port);
+                launchSession(matched);
+            } else {
+                showConnectionEditor(null, host.serviceName, host.host, host.port, "", false, "", host.deviceId);
+            }
+        });
+        card.addView(action);
+        return card;
+    }
+
+    private View buildSavedCard(DeviceRecord rec) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(cardBackground("#FFFFFF", dp(12)));
+        int p = dp(14);
+        card.setPadding(p, p, p, p);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(10);
+        card.setLayoutParams(lp);
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+
+        TextView title = new TextView(this);
+        title.setText(rec.displayTitle());
+        title.setTextColor(Color.parseColor("#182232"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        info.addView(title);
+
+        String sub = rec.endpointLabel() + (rec.tcpOnly ? " · 仅 TCP" : "");
+        TextView endpoint = new TextView(this);
+        endpoint.setText(sub);
+        endpoint.setTextColor(Color.parseColor("#64748B"));
+        endpoint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        info.addView(endpoint);
+
+        topRow.addView(info, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button connectBtn = new Button(this);
+        connectBtn.setText("连接");
+        connectBtn.setOnClickListener(v -> launchSession(rec));
+        topRow.addView(connectBtn);
+
+        card.addView(topRow);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setPadding(0, dp(8), 0, 0);
+
+        if (!rec.wolMac.isEmpty()) {
+            Button wolBtn = new Button(this);
+            wolBtn.setText("网络唤醒");
+            wolBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            wolBtn.setOnClickListener(v -> triggerWakeOnLan(rec));
+            actions.addView(wolBtn);
+        }
+
+        Button editBtn = new Button(this);
+        editBtn.setText("编辑");
+        editBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        editBtn.setOnClickListener(v -> {
+            String existingCode = store.secrets.loadPairingCode(rec.id);
+            showConnectionEditor(
+                    rec.id,
+                    rec.name,
+                    rec.address,
+                    rec.port,
+                    existingCode == null ? "" : existingCode,
+                    rec.tcpOnly,
+                    rec.wolMac,
+                    rec.remoteDeviceId);
+        });
+        actions.addView(editBtn);
+
+        Button delBtn = new Button(this);
+        delBtn.setText("删除");
+        delBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        delBtn.setOnClickListener(v -> confirmDelete(rec));
+        actions.addView(delBtn);
+
+        card.addView(actions);
+        return card;
+    }
+
+    private void launchSession(DeviceRecord rec) {
+        String code = store.secrets.loadPairingCode(rec.id);
+        if (code == null || code.isEmpty()) {
+            Toast.makeText(this, "未找到安全配对码，请点击「编辑」重新填入或扫码导入", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent intent = new Intent(this, SessionActivity.class);
+        intent.putExtra(SessionActivity.EXTRA_RECORD_ID, rec.id);
+        startActivity(intent);
+    }
+
+    private void triggerWakeOnLan(DeviceRecord rec) {
+        new Thread(() -> {
+            try {
+                List<String> sent = WakeOnLan.send(rec.wolMac, 9);
+                runOnUiThread(() -> Toast.makeText(
+                        this,
+                        "已向 " + String.join("、", sent) + " 发送唤醒魔术包",
+                        Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(
+                        this,
+                        "唤醒发送失败：" + e.getMessage(),
+                        Toast.LENGTH_LONG).show());
+            }
+        }, "quietdesk-wol").start();
+    }
+
+    private void confirmDelete(DeviceRecord rec) {
+        new AlertDialog.Builder(this)
+                .setTitle("删除设备")
+                .setMessage("确认移除「" + rec.displayTitle() + "」及其安全存储中的配对码？")
+                .setPositiveButton("删除", (d, w) -> {
+                    store.remove(rec.id);
+                    renderLists();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showConnectionEditor(
+            String editingId,
+            String initialName,
+            String initialAddress,
+            int initialPort,
+            String initialCode,
+            boolean initialTcpOnly,
+            String initialWolMac,
+            String remoteDeviceId) {
+        ScrollView formScroll = new ScrollView(this);
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(18);
+        form.setPadding(pad, dp(12), pad, dp(8));
+
+        final EditText inviteField = new EditText(this);
+        inviteField.setHint("粘贴 quietdesk:// 邀请串自动识别");
+        inviteField.setSingleLine(true);
+        form.addView(inviteField);
+
+        final EditText nameField = new EditText(this);
+        nameField.setHint("备注名称（选填）");
+        nameField.setSingleLine(true);
+        nameField.setText(initialName == null ? "" : initialName);
+        form.addView(nameField);
+
+        final EditText addressField = new EditText(this);
+        addressField.setHint("IP / 域名 / tailscale:IP");
+        addressField.setSingleLine(true);
+        addressField.setText(initialAddress == null ? "" : initialAddress);
+        form.addView(addressField);
+
+        final EditText portField = new EditText(this);
+        portField.setHint("端口（默认 5908）");
+        portField.setInputType(InputType.TYPE_CLASS_NUMBER);
+        portField.setSingleLine(true);
+        portField.setText(String.valueOf(initialPort > 0 ? initialPort : 5908));
+        form.addView(portField);
+
+        final EditText codeField = new EditText(this);
+        codeField.setHint("64 位十六进制配对码");
+        codeField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        codeField.setSingleLine(true);
+        codeField.setText(initialCode == null ? "" : initialCode);
+        form.addView(codeField);
+
+        CheckBox showCodeBox = new CheckBox(this);
+        showCodeBox.setText("显示配对码明文");
+        showCodeBox.setOnCheckedChangeListener((btn, checked) -> codeField.setInputType(
+                checked
+                        ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                        : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)));
+        form.addView(showCodeBox);
+
+        final CheckBox tcpOnlyBox = new CheckBox(this);
+        tcpOnlyBox.setText("仅使用 TCP（禁用 UDP 低延迟通道）");
+        tcpOnlyBox.setChecked(initialTcpOnly);
+        form.addView(tcpOnlyBox);
+
+        final EditText wolField = new EditText(this);
+        wolField.setHint("局域网唤醒网卡 MAC（选填，如 AA:BB:CC:DD:EE:FF）");
+        wolField.setSingleLine(true);
+        wolField.setText(initialWolMac == null ? "" : initialWolMac);
+        form.addView(wolField);
+
+        inviteField.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
                 try {
-                    JSONObject parsed = new JSONObject(NativeBridge.parseInvitation(raw));
+                    JSONObject parsed = new JSONObject(NativeBridge.parseInvitation(s.toString()));
                     if (parsed.optBoolean("ok")) {
-                        statusView.setText("已识别连接目标：" + parsed.optString("address") + ":" + parsed.optInt("port"));
-                    } else {
-                        statusView.setText("未识别为完整连接邀请串");
+                        String addr = parsed.getString("address");
+                        addressField.setText(addr);
+                        portField.setText(String.valueOf(parsed.getInt("port")));
+                        codeField.setText(parsed.getString("code"));
+                        if (nameField.getText().toString().trim().isEmpty()) {
+                            nameField.setText(addr);
+                        }
                     }
-                } catch (Exception e) {
-                    statusView.setText("解析异常：" + e.getMessage());
+                } catch (Exception ignored) {
                 }
             }
         });
 
-        scroll.addView(root);
-        setContentView(scroll);
+        formScroll.addView(form);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(editingId == null ? "新建远程连接" : "编辑远程连接")
+                .setView(formScroll)
+                .setPositiveButton("保存并连接", null)
+                .setNegativeButton("取消", null)
+                .create();
+
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            try {
+                int parsedPort = Integer.parseInt(portField.getText().toString().trim());
+                DeviceRecord saved = store.upsert(
+                        editingId,
+                        nameField.getText().toString(),
+                        addressField.getText().toString(),
+                        parsedPort,
+                        codeField.getText().toString(),
+                        tcpOnlyBox.isChecked(),
+                        wolField.getText().toString(),
+                        remoteDeviceId);
+                dialog.dismiss();
+                renderLists();
+                launchSession(saved);
+            } catch (NumberFormatException nfe) {
+                Toast.makeText(this, "端口号格式无效", Toast.LENGTH_SHORT).show();
+            } catch (Exception e) {
+                Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        }));
+        dialog.show();
+    }
+
+    private TextView sectionHeader(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(Color.parseColor("#475569"));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(dp(2), dp(8), dp(2), dp(8));
+        return tv;
+    }
+
+    private GradientDrawable cardBackground(String hexColor, int radiusPx) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(Color.parseColor(hexColor));
+        d.setCornerRadius(radiusPx);
+        d.setStroke(dp(1), Color.parseColor("#E2E8F0"));
+        return d;
     }
 
     private int dp(int value) {

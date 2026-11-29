@@ -24,7 +24,12 @@ core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
 
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
-    "${core_objects[@]}" ios/QuietDeskMobile/MobileCoreSession.swift AppChecks/MobileInteropChecks.swift \
+    "${core_objects[@]}" \
+    ios/QuietDeskMobile/MobileCoreSession.swift \
+    ios/QuietDeskMobile/MobileCredentialStore.swift \
+    ios/QuietDeskMobile/MobileVideoCanvasView.swift \
+    ios/QuietDeskMobile/MobileViewerSession.swift \
+    AppChecks/MobileInteropChecks.swift \
     -o "$build_directory/MobileInteropChecks"
 
 "$build_directory/MobileInteropChecks" "$dylib"

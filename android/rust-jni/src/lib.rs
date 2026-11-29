@@ -9,7 +9,7 @@ pub mod jni_ffi;
 
 use jni_ffi::{
     JNIEnv, jboolean, jbyteArray, jclass, jint, jlong, jstring, make_jbyte_array, make_jstring,
-    read_jstring,
+    read_jbyte_array, read_jstring,
 };
 use quietdesk_core::invitation::ConnectionInvitation;
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId};
@@ -19,7 +19,8 @@ use quietdesk_core::messages::{
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::qr::QrMatrix;
-use quietdesk_core::reliability::{self, RetryStatus};
+use quietdesk_core::qr_decode;
+use quietdesk_core::reliability::{self, RetryStatus, ViewerControl};
 use quietdesk_core::tls;
 use quietdesk_core::video::VideoPacket;
 use quietdesk_core::viewer::{ViewerCommand, ViewerEvent, ViewerPlatform, read_initial_hello};
@@ -110,6 +111,13 @@ fn default_true() -> bool {
 #[serde(tag = "op", rename_all = "camelCase")]
 enum BridgeCommand {
     Disconnect,
+    Idle {
+        idle: bool,
+    },
+    RetryNow,
+    AutoReconnect {
+        enabled: bool,
+    },
     Pause {
         paused: bool,
     },
@@ -352,6 +360,24 @@ fn parse_invitation_json(text: &str) -> String {
     }
 }
 
+fn decode_qr_luminance_json(
+    y_plane: &[u8],
+    width: usize,
+    height: usize,
+    row_stride: usize,
+) -> String {
+    match qr_decode::decode_luminance(y_plane, width, height, row_stride) {
+        Some(text) => json!({ "ok": true, "text": text }).to_string(),
+        None => json!({ "ok": false }).to_string(),
+    }
+}
+
+fn normalize_pairing_code_str(raw: &str) -> String {
+    PairingKey::parse(raw)
+        .map(|key| key.code())
+        .unwrap_or_default()
+}
+
 fn encode_qr_json(text: &str) -> String {
     match QrMatrix::encode_bytes(text.as_bytes()) {
         Ok(matrix) => {
@@ -509,10 +535,13 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
     let Ok(parsed) = serde_json::from_str::<BridgeCommand>(cmd_json) else {
         return -2;
     };
-    let viewer_cmd = match parsed {
-        BridgeCommand::Disconnect => ViewerCommand::Disconnect,
-        BridgeCommand::Pause { paused } => ViewerCommand::Pause(paused),
-        BridgeCommand::ReleaseInput => ViewerCommand::ReleaseInput,
+    let control: ViewerControl = match parsed {
+        BridgeCommand::Disconnect => ViewerCommand::Disconnect.into(),
+        BridgeCommand::Idle { idle } => ViewerControl::Idle(idle),
+        BridgeCommand::RetryNow => ViewerControl::RetryNow,
+        BridgeCommand::AutoReconnect { enabled } => ViewerControl::AutoReconnect(enabled),
+        BridgeCommand::Pause { paused } => ViewerCommand::Pause(paused).into(),
+        BridgeCommand::ReleaseInput => ViewerCommand::ReleaseInput.into(),
         BridgeCommand::Quality {
             longest_edge,
             frames_per_second,
@@ -521,14 +550,17 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
             longest_edge,
             frames_per_second,
             megabits,
-        )),
-        BridgeCommand::SelectDisplay { display_id } => ViewerCommand::SelectDisplay(display_id),
-        BridgeCommand::RemoteAudio { enabled } => ViewerCommand::RemoteAudio(enabled),
-        BridgeCommand::SendClipboard { text } => ViewerCommand::SendClipboard(text),
-        BridgeCommand::RequestClipboard => ViewerCommand::RequestClipboard,
-        BridgeCommand::Input { input } => ViewerCommand::Input(input),
+        ))
+        .into(),
+        BridgeCommand::SelectDisplay { display_id } => {
+            ViewerCommand::SelectDisplay(display_id).into()
+        }
+        BridgeCommand::RemoteAudio { enabled } => ViewerCommand::RemoteAudio(enabled).into(),
+        BridgeCommand::SendClipboard { text } => ViewerCommand::SendClipboard(text).into(),
+        BridgeCommand::RequestClipboard => ViewerCommand::RequestClipboard.into(),
+        BridgeCommand::Input { input } => ViewerCommand::Input(input).into(),
     };
-    if session.command_tx.send(viewer_cmd.into()).is_ok() {
+    if session.command_tx.send(control).is_ok() {
         0
     } else {
         -3
@@ -605,6 +637,37 @@ pub unsafe extern "C" fn qd_mobile_encode_qr(ptr: *const u8, len: usize) -> *mut
         return into_c_string(json!({ "ok": false }).to_string());
     };
     into_c_string(encode_qr_json(text))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_decode_qr_luminance(
+    ptr: *const u8,
+    len: usize,
+    width: u32,
+    height: u32,
+    row_stride: u32,
+) -> *mut c_char {
+    if ptr.is_null() {
+        return into_c_string(json!({ "ok": false }).to_string());
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    into_c_string(decode_qr_luminance_json(
+        slice,
+        width as usize,
+        height as usize,
+        row_stride as usize,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_normalize_pairing_code(
+    ptr: *const u8,
+    len: usize,
+) -> *mut c_char {
+    let Some(text) = slice_str(ptr, len) else {
+        return into_c_string(String::new());
+    };
+    into_c_string(normalize_pairing_code_str(text))
 }
 
 #[unsafe(no_mangle)]
@@ -686,6 +749,36 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_enco
 ) -> jstring {
     let raw = unsafe { read_jstring(env, text) }.unwrap_or_default();
     unsafe { make_jstring(env, &encode_qr_json(&raw)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_normalizePairingCode(
+    env: *mut JNIEnv,
+    _class: jclass,
+    code: jstring,
+) -> jstring {
+    let raw = unsafe { read_jstring(env, code) }.unwrap_or_default();
+    unsafe { make_jstring(env, &normalize_pairing_code_str(&raw)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_decodeQrLuminance(
+    env: *mut JNIEnv,
+    _class: jclass,
+    y_plane: jbyteArray,
+    width: jint,
+    height: jint,
+    row_stride: jint,
+) -> jstring {
+    if width <= 0 || height <= 0 || row_stride < width {
+        return unsafe { make_jstring(env, &json!({ "ok": false }).to_string()) };
+    }
+    let Some(bytes) = (unsafe { read_jbyte_array(env, y_plane, 16 * 1024 * 1024) }) else {
+        return unsafe { make_jstring(env, &json!({ "ok": false }).to_string()) };
+    };
+    let result =
+        decode_qr_luminance_json(&bytes, width as usize, height as usize, row_stride as usize);
+    unsafe { make_jstring(env, &result) }
 }
 
 #[unsafe(no_mangle)]

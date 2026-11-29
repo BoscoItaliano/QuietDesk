@@ -1,0 +1,232 @@
+package local.quietdesk.mobile.storage;
+
+import android.content.Context;
+import android.os.Build;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.UUID;
+import local.quietdesk.mobile.net.LanDiscovery;
+import local.quietdesk.mobile.net.WakeOnLan;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public final class DeviceRecordStore {
+    private final File storageFile;
+    public final SecureCredentialStore secrets;
+    private String viewerDeviceId;
+    private final List<DeviceRecord> records = new ArrayList<>();
+
+    public DeviceRecordStore(Context context) {
+        Context app = context.getApplicationContext();
+        this.storageFile = new File(app.getFilesDir(), "devices.json");
+        this.secrets = new SecureCredentialStore(app);
+        load();
+    }
+
+    public synchronized String viewerDeviceId() {
+        return viewerDeviceId;
+    }
+
+    public String viewerDeviceName() {
+        String model = Build.MODEL != null ? Build.MODEL.trim() : "";
+        return model.isEmpty() ? "QuietDesk Android" : model;
+    }
+
+    public synchronized List<DeviceRecord> list() {
+        List<DeviceRecord> copy = new ArrayList<>(records);
+        Collections.sort(copy, (a, b) -> Long.compare(b.lastConnectedEpochMs, a.lastConnectedEpochMs));
+        return copy;
+    }
+
+    public synchronized DeviceRecord findById(String id) {
+        if (id == null) {
+            return null;
+        }
+        for (DeviceRecord rec : records) {
+            if (rec.id.equals(id)) {
+                return rec;
+            }
+        }
+        return null;
+    }
+
+    public synchronized DeviceRecord matchDiscovered(LanDiscovery.DiscoveredHost host) {
+        if (!host.deviceId.isEmpty()) {
+            for (DeviceRecord rec : records) {
+                if (host.deviceId.equalsIgnoreCase(rec.remoteDeviceId)) {
+                    return rec;
+                }
+            }
+        }
+        for (DeviceRecord rec : records) {
+            if (rec.port == host.port && rec.address.equalsIgnoreCase(host.host)) {
+                return rec;
+            }
+        }
+        return null;
+    }
+
+    public synchronized DeviceRecord upsert(
+            String editingId,
+            String name,
+            String address,
+            int port,
+            String pairingCode,
+            boolean tcpOnly,
+            String wolMac,
+            String remoteDeviceId) throws Exception {
+        String cleanAddr = address == null ? "" : address.trim();
+        if (cleanAddr.isEmpty() || port <= 0 || port > 65535) {
+            throw new IllegalArgumentException("请填写有效的地址与端口（1–65535）");
+        }
+        String normalizedWol = "";
+        if (wolMac != null && !wolMac.trim().isEmpty()) {
+            normalizedWol = WakeOnLan.formatMac(WakeOnLan.parseMac(wolMac));
+        }
+        long now = System.currentTimeMillis();
+        DeviceRecord target = null;
+        for (DeviceRecord rec : records) {
+            if (editingId != null && editingId.equals(rec.id)) {
+                target = rec;
+                break;
+            }
+            if (remoteDeviceId != null && !remoteDeviceId.isEmpty() && remoteDeviceId.equalsIgnoreCase(rec.remoteDeviceId)) {
+                target = rec;
+                break;
+            }
+            if (editingId == null && rec.port == port && rec.address.equalsIgnoreCase(cleanAddr)) {
+                target = rec;
+                break;
+            }
+        }
+
+        String recordId = target != null ? target.id : UUID.randomUUID().toString();
+        secrets.savePairingCode(recordId, pairingCode);
+
+        if (target != null) {
+            target.address = cleanAddr;
+            target.port = port;
+            if (name != null && !name.trim().isEmpty()) {
+                target.name = name.trim();
+            }
+            target.tcpOnly = tcpOnly;
+            target.wolMac = normalizedWol;
+            if (remoteDeviceId != null && !remoteDeviceId.isEmpty()) {
+                target.remoteDeviceId = remoteDeviceId;
+            }
+            target.lastConnectedEpochMs = now;
+        } else {
+            String resolvedName = (name == null || name.trim().isEmpty()) ? cleanAddr : name.trim();
+            target = new DeviceRecord(
+                    recordId,
+                    resolvedName,
+                    cleanAddr,
+                    port,
+                    remoteDeviceId,
+                    tcpOnly,
+                    1920,
+                    60,
+                    12,
+                    normalizedWol,
+                    now);
+            records.add(0, target);
+        }
+        persistLocked();
+        return target;
+    }
+
+    public synchronized void updateConfirmedHost(String recordId, String remoteName, String remoteDeviceId) {
+        DeviceRecord rec = findById(recordId);
+        if (rec == null) {
+            return;
+        }
+        if (remoteName != null && !remoteName.trim().isEmpty()) {
+            rec.name = remoteName.trim();
+        }
+        if (remoteDeviceId != null && !remoteDeviceId.trim().isEmpty()) {
+            rec.remoteDeviceId = remoteDeviceId.trim();
+        }
+        rec.lastConnectedEpochMs = System.currentTimeMillis();
+        persistLocked();
+    }
+
+    public synchronized void updateEndpoint(String recordId, String host, int port) {
+        DeviceRecord rec = findById(recordId);
+        if (rec == null) {
+            return;
+        }
+        rec.address = host;
+        rec.port = port;
+        rec.lastConnectedEpochMs = System.currentTimeMillis();
+        persistLocked();
+    }
+
+    public synchronized void remove(String recordId) {
+        records.removeIf(r -> r.id.equals(recordId));
+        secrets.deletePairingCode(recordId);
+        persistLocked();
+    }
+
+    private synchronized void load() {
+        records.clear();
+        if (storageFile.exists()) {
+            try (FileInputStream in = new FileInputStream(storageFile);
+                    ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+                JSONObject root = new JSONObject(new String(out.toByteArray(), StandardCharsets.UTF_8));
+                viewerDeviceId = root.optString("viewerDeviceId", "");
+                JSONArray arr = root.optJSONArray("records");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject item = arr.optJSONObject(i);
+                        if (item != null) {
+                            records.add(DeviceRecord.fromJson(item));
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (viewerDeviceId == null || viewerDeviceId.isEmpty()) {
+            viewerDeviceId = UUID.randomUUID().toString();
+            persistLocked();
+        }
+    }
+
+    private void persistLocked() {
+        try {
+            JSONObject root = new JSONObject();
+            root.put("viewerDeviceId", viewerDeviceId);
+            JSONArray arr = new JSONArray();
+            for (DeviceRecord rec : records) {
+                arr.put(rec.toJson());
+            }
+            root.put("records", arr);
+            byte[] bytes = root.toString().getBytes(StandardCharsets.UTF_8);
+            File tmp = new File(storageFile.getParentFile(), "devices.json.tmp");
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(bytes);
+                fos.getFD().sync();
+            }
+            if (!tmp.renameTo(storageFile)) {
+                try (FileOutputStream fos = new FileOutputStream(storageFile)) {
+                    fos.write(bytes);
+                    fos.getFD().sync();
+                }
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+}

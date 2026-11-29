@@ -29,6 +29,7 @@ pub mod pairing;
 pub mod peer;
 pub mod pixel;
 pub mod qr;
+pub mod qr_decode;
 pub mod reliability;
 pub mod tailnet;
 pub mod tls;

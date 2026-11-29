@@ -27,7 +27,11 @@ private func waitUntil(_ label: String, seconds: Double = 12, _ condition: () ->
     let deadline = Date().addingTimeInterval(seconds)
     while !condition() {
         guard Date() < deadline else { throw MobileCheckFailure("Timed out waiting for \(label)") }
-        usleep(5_000)
+        if Thread.isMainThread {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.005))
+        } else {
+            usleep(5_000)
+        }
     }
 }
 
@@ -81,26 +85,31 @@ private final class SyntheticMacHost {
         var waiting: Set<UInt32> = []
         var receiverLimit: Int?
         var commits: Int = 0
+        var releaseInputCount: Int = 0
+        var receivedDeviceID: UUID?
         var receivedInputs: [RemoteInput] = []
         var failures: [String] = []
     }
 
     let port: UInt16
+    let hostDeviceID: UUID
     let key: PairingKey
     let packets: [VideoPacket]
     let state: SharedBox<State>
     private let listener: NWListener
     private var timer: DispatchSourceTimer?
 
-    init(key: PairingKey, packets: [VideoPacket], width: Int = 320, height: Int = 240) throws {
+    init(key: PairingKey, packets: [VideoPacket], preferredPort: UInt16? = nil, hostDeviceID: UUID = UUID(), width: Int = 320, height: Int = 240) throws {
         self.key = key
         self.packets = packets
+        self.hostDeviceID = hostDeviceID
         let initialSettings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
         self.state = SharedBox(State(applied: VideoStreamState(settings: initialSettings, width: width, height: height)))
 
         let params = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
         params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let endpointPort = preferredPort.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: endpointPort)
         listener = try NWListener(using: params)
         let ready = DispatchSemaphore(value: 0)
         listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
@@ -168,7 +177,7 @@ private final class SyntheticMacHost {
                     liveSettings: true,
                     controlStatusUpdates: true,
                     extendedVideoSettings: true,
-                    deviceID: UUID(),
+                    deviceID: self.hostDeviceID,
                     deviceIdentityExchange: true,
                     highRefreshVideoSettings: true,
                     sessionPause: true,
@@ -211,7 +220,10 @@ private final class SyntheticMacHost {
                 case .sessionTermination:
                     break
                 case .deviceIdentity:
-                    _ = try Wire.readJSON(DeviceIdentity.self, message.payload)
+                    let ident = try Wire.readJSON(DeviceIdentity.self, message.payload)
+                    self.state.update { $0.receivedDeviceID = ident.id }
+                case .releaseInput:
+                    self.state.update { $0.releaseInputCount += 1 }
                 case .sessionPauseRequest:
                     let req = try Wire.readJSON(SessionPauseRequest.self, message.payload)
                     self.state.update { $0.paused = req.paused }
@@ -272,7 +284,9 @@ private final class AndroidNativeDylib {
 
     private let handle: UnsafeMutableRawPointer
     private let fnParseInvitation: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnNormalizeCode: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnEncodeQr: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnDecodeQrLuminance: @convention(c) (UnsafePointer<UInt8>, Int, UInt32, UInt32, UInt32) -> UnsafeMutablePointer<CChar>?
     private let fnViewerStart: @convention(c) (UnsafePointer<UInt8>, Int) -> UInt64
     private let fnViewerCommand: @convention(c) (UInt64, UnsafePointer<UInt8>, Int) -> Int32
     private let fnViewerPollEvents: @convention(c) (UInt64, UInt32) -> UnsafeMutablePointer<CChar>?
@@ -292,7 +306,9 @@ private final class AndroidNativeDylib {
             return unsafeBitCast(ptr, to: T.self)
         }
         fnParseInvitation = try sym("qd_mobile_parse_invitation")
+        fnNormalizeCode = try sym("qd_mobile_normalize_pairing_code")
         fnEncodeQr = try sym("qd_mobile_encode_qr")
+        fnDecodeQrLuminance = try sym("qd_mobile_decode_qr_luminance")
         fnViewerStart = try sym("qd_mobile_viewer_start")
         fnViewerCommand = try sym("qd_mobile_viewer_command")
         fnViewerPollEvents = try sym("qd_mobile_viewer_poll_events")
@@ -318,6 +334,22 @@ private final class AndroidNativeDylib {
         }
         guard let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any] else {
             throw MobileCheckFailure("Invalid JSON from qd_mobile_parse_invitation")
+        }
+        return obj
+    }
+
+    func normalizePairingCode(_ code: String) -> String {
+        Data(code.utf8).withUnsafeBytes { raw in
+            takeString(fnNormalizeCode(raw.bindMemory(to: UInt8.self).baseAddress!, raw.count))
+        }
+    }
+
+    func decodeQrLuminance(_ yPlane: [UInt8], width: Int, height: Int, rowStride: Int) throws -> [String: Any] {
+        let jsonStr = yPlane.withUnsafeBufferPointer { buf in
+            takeString(fnDecodeQrLuminance(buf.baseAddress!, buf.count, UInt32(width), UInt32(height), UInt32(rowStride)))
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any] else {
+            throw MobileCheckFailure("Invalid JSON from qd_mobile_decode_qr_luminance")
         }
         return obj
     }
@@ -485,6 +517,138 @@ private struct MobileInteropChecks {
             try require(try android.sendCommand(handle, ["op": "pause", "paused": false]) == 0, "Resume command failed")
             try waitUntil("host resumes from pause") { !host.state.get().paused }
             try require(host.state.get().failures.isEmpty, "Host recorded failures against Android JNI viewer: \(host.state.get().failures)")
+        }
+
+        checkCase("iOS MobileViewerSession + MobileDeviceStore + LatestMobileFrameMailbox handles pause, input release and auto-reconnect") {
+            let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("quietdesk-mwp2-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            let store = MobileDeviceStore(directory: tmpDir, secrets: InMemoryMobileSecretStore())
+            let hostDeviceID = UUID()
+            var host: SyntheticMacHost? = try SyntheticMacHost(key: key, packets: packets, hostDeviceID: hostDeviceID)
+            defer { host?.stop() }
+            let boundPort = host!.port
+
+            let saved = try store.upsert(address: "127.0.0.1", port: boundPort, name: "初始备注", code: key.code)
+            try require(store.secrets.loadPairingCode(for: saved.id) == key.code, "Secret store round-trip failed")
+
+            let viewer = MainActor.assumeIsolated { MobileViewerSession(store: store) }
+            defer { MainActor.assumeIsolated { viewer.disconnect() } }
+
+            MainActor.assumeIsolated {
+                viewer.start(MobileViewerSession.Target(
+                    recordID: saved.id,
+                    displayTitle: saved.displayName,
+                    host: "127.0.0.1",
+                    port: boundPort,
+                    key: key,
+                    autoReconnect: true
+                ))
+            }
+
+            try waitUntil("MobileViewerSession connects, exchanges identity and populates LatestMobileFrameMailbox") {
+                MainActor.assumeIsolated { viewer.phase == .connected && viewer.decodedFrameCount >= 4 }
+                    && host?.state.get().receivedDeviceID == store.localIdentity.id
+            }
+            try require(MainActor.assumeIsolated { viewer.mailbox.takeLatest() != nil }, "Mailbox had no sample buffer")
+            try require(store.records().first?.deviceID == hostDeviceID, "Confirmed host deviceID not persisted")
+
+            // ScenePhase backgrounding releases input and pauses host capture; foregrounding resumes.
+            MainActor.assumeIsolated { viewer.setSceneBackgrounded(true) }
+            try waitUntil("host receives releaseInput and pause") {
+                guard let s = host?.state.get() else { return false }
+                return s.paused && s.releaseInputCount >= 1
+            }
+            MainActor.assumeIsolated { viewer.setSceneBackgrounded(false) }
+            try waitUntil("host resumes after foregrounding") { host?.state.get().paused == false }
+
+            // Drop host, confirm viewer enters .reconnecting, then restart host on the same port and verify recovery.
+            host?.stop()
+            host = nil
+            try waitUntil("MobileViewerSession enters reconnecting state") {
+                MainActor.assumeIsolated {
+                    if case .reconnecting = viewer.phase { return true }
+                    return false
+                }
+            }
+            host = try SyntheticMacHost(key: key, packets: packets, preferredPort: boundPort, hostDeviceID: hostDeviceID)
+            MainActor.assumeIsolated { viewer.retryNow() }
+            let baselineFrames = MainActor.assumeIsolated { viewer.decodedFrameCount }
+            try waitUntil("MobileViewerSession reconnects and decodes fresh frames") {
+                MainActor.assumeIsolated { viewer.phase == .connected && viewer.decodedFrameCount >= baselineFrames + 3 }
+            }
+        }
+
+        checkCase("Android JNI offline QR luminance decoder scans Swift-encoded ConnectionInvitation QR images and reconnects via retryNow") {
+            let android = try AndroidNativeDylib(path: dylibPath)
+            try require(android.normalizePairingCode("  " + key.code.lowercased() + " ") == key.code, "Pairing code normalization failed")
+            try require(android.normalizePairingCode("not-a-valid-code").isEmpty, "Invalid pairing code was not rejected")
+
+            let invite = try ConnectionInvitation(address: "192.168.50.12", port: 5908, key: key)
+            guard let matrix = ConnectionQRCode.encodeMatrix(Data(invite.text.utf8)) else {
+                throw MobileCheckFailure("ConnectionQRCode.encodeMatrix returned nil")
+            }
+            let scale = 6
+            let quiet = 8
+            let width = (matrix.size + quiet * 2) * scale + 7
+            let height = (matrix.size + quiet * 2) * scale + 5
+            let stride = width + 24
+            var yPlane = [UInt8](repeating: 235, count: stride * height)
+            for py in 0..<height {
+                for px in 0..<width {
+                    let mx = px / scale - quiet
+                    let my = py / scale - quiet
+                    let dark = mx >= 0 && my >= 0 && mx < matrix.size && my >= 0 && my < matrix.size && matrix.modules[my * matrix.size + mx]
+                    yPlane[py * stride + px] = dark ? 22 : UInt8(205 + ((px + py) % 35))
+                }
+            }
+            let decodedQR = try android.decodeQrLuminance(yPlane, width: width, height: height, rowStride: stride)
+            try require(decodedQR["ok"] as? Bool == true && decodedQR["text"] as? String == invite.text,
+                        "Android JNI decodeQrLuminance failed: \(decodedQR)")
+
+            // Verify Android auto-reconnect + idle/retryNow control commands.
+            var host: SyntheticMacHost? = try SyntheticMacHost(key: key, packets: packets)
+            defer { host?.stop() }
+            let boundPort = host!.port
+            let handle = try android.startViewer(config: [
+                "host": "127.0.0.1",
+                "port": Int(boundPort),
+                "code": key.code,
+                "autoReconnect": true,
+                "allowUdp": true
+            ])
+            defer { android.stopViewer(handle) }
+
+            var initialConnected = false
+            try waitUntil("Android viewer establishes initial connection") {
+                for ev in (try? android.pollEvents(handle)) ?? [] where ev["event"] as? String == "connected" {
+                    initialConnected = true
+                }
+                while let (meta, _) = android.popFrame(handle) { _ = android.markDecoded(handle, sequence: meta.sequence) }
+                return initialConnected
+            }
+
+            host?.stop()
+            host = nil
+            var sawReconnecting = false
+            try waitUntil("Android viewer reports reconnecting event") {
+                for ev in (try? android.pollEvents(handle)) ?? [] where ev["event"] as? String == "reconnecting" {
+                    sawReconnecting = true
+                }
+                return sawReconnecting
+            }
+
+            host = try SyntheticMacHost(key: key, packets: packets, preferredPort: boundPort)
+            try require(try android.sendCommand(handle, ["op": "retryNow"]) == 0, "Android retryNow failed")
+            var reconnected = false
+            try waitUntil("Android viewer reconnects after retryNow") {
+                for ev in (try? android.pollEvents(handle)) ?? [] where ev["event"] as? String == "connected" {
+                    reconnected = true
+                }
+                while let (meta, _) = android.popFrame(handle) { _ = android.markDecoded(handle, sequence: meta.sequence) }
+                return reconnected
+            }
         }
 
         print("Mobile interop checks: \(passed) passed, \(failed) failed")

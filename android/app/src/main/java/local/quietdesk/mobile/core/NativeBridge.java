@@ -9,7 +9,11 @@ public final class NativeBridge {
 
     public static native String parseInvitation(String text);
 
+    public static native String normalizePairingCode(String code);
+
     public static native String encodeQr(String text);
+
+    public static native String decodeQrLuminance(byte[] yPlane, int width, int height, int rowStride);
 
     public static native long viewerStart(String configJson);
 
