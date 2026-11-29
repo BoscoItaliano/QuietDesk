@@ -1,5 +1,18 @@
 # 构建与检查记录
 
+## 移动端直连远控画布、离线扫码与硬件视频解码（2026-11-29，`50cdb91`）
+
+- **做了什么**：
+  - `windows/core/src/qr_decode.rs`、`android/rust-jni/src/{jni_ffi.rs,lib.rs}`：新增零外部依赖的纯离线灰度图像二维码检测与 Reed-Solomon 纠错解码器（支持 ISO/IEC 18004 版本 1–18 Byte 模式、自适应分块阈值、透视单应性采样与符号容错），以及配对码规范化校验与 `idle`/`retryNow`/`autoReconnect` 会话控制桥接。
+  - `ios/QuietDeskMobile/{MobileCredentialStore.swift,MobileQRScannerView.swift,MobileVideoCanvasView.swift,MobileViewerSession.swift,QuietDeskMobileApp.swift}`：实现默认应用钥匙串安全存储（零付费共享权限）、`BonjourLANScanner` 局域网发现与 `deviceID` 跨 DHCP 自动匹配、`WakeOnLANSender` 网络唤醒（如实报告系统受限广播结果）、`AVCaptureSession` + 相册 `VNDetectBarcodesRequest` 离线扫码、`VideoDecoder` + `LatestMobileFrameMailbox` + `AVSampleBufferDisplayLayer` 120Hz 画布、切后台自动 `releaseInput` + `sessionPauseRequest` 暂停及 `RetryBackoff` 断线自动重连。
+  - `android/app/src/main/java/local/quietdesk/mobile/{MainActivity.java,storage/*,net/*,qr/QrScannerActivity.java,session/*}`：实现 `AndroidKeyStore` AES-GCM 256 位凭据加密存储、`NsdManager` `_quietdesk._tcp.` 局域网发现、`WakeOnLan` 魔术包发送、Camera2 `YUV_420_888` Y 平面与相册离线二维码扫描，以及 `SurfaceView` + 硬件低延迟 `MediaCodec`（H.264/HEVC、`KEY_LOW_LATENCY`）解码回执与前后台暂停/重连界面。
+- **跑了什么与结果**：
+  - `(cd windows && cargo fmt --check)`、macOS 本机目标、`aarch64-linux-android` 与 `x86_64-linux-android` `cargo clippy --locked -p quietdesk-core -p quietdesk-mobile-jni -- -D warnings` 全部零警告通过；`qr_decode` 单元测试（含模块翻转纠错与不均匀光照梯度解码）通过。
+  - `./scripts/run-mobile-interop-checks.sh`：**`Mobile interop checks: 5 passed, 0 failed`**（新增 iOS `MobileViewerSession` + `MobileDeviceStore` + `LatestMobileFrameMailbox` 全链路身份交换、帧投递、切后台暂停/释放输入与恢复、主机重启自动重连，以及 Android JNI 离线扫描 Swift 生成的二维码灰度图与 `retryNow` 重连恢复）。
+  - `./scripts/build-ios.sh all`：模拟器应用与无签名 `QuietDesk-0.7.3-iOS-unsigned.ipa`（SHA-256 `70abb471...`）构建并校验零付费受限 Entitlement 通过；`./scripts/build-android.sh all`：产出并通过 `apksigner` 校验 `QuietDesk-0.7.3-Android-arm64-v8a.apk`（SHA-256 `3f45b875...`）与 `universal.apk`（SHA-256 `7c72fdb9...`）。
+- **没验证什么**：
+  - 尚未在真实 iPhone/iPad 与真实 Android 手机/平板物理设备上实测后置摄像头对屏扫码对焦速度、ProMotion/`SurfaceView` 实机显示效果与蜂窝/Wi-Fi 后台挂起时长。
+
 ## 移动端核心底座与构建互通脚手架（2026-11-29，`42a410d`）
 
 - **做了什么**：
