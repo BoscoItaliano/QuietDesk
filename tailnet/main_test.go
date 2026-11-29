@@ -28,14 +28,14 @@ func TestOutboundPeerRoutesRequireTheBridgedActivePeer(t *testing.T) {
 		peer.InNetworkMap = true
 		peer.InMagicSock = true
 		status.Peer[key.NewNode().Public()] = &peer
-		outbound[port] = outboundRoute{target: ip}
+		outbound[port] = outboundRoute{Target: ip}
 	}
 	add("100.100.0.1", 34001, ipnstate.PeerStatus{Active: true, CurAddr: "192.0.2.1:41641", Relay: "home"})
 	add("100.100.0.2", 34002, ipnstate.PeerStatus{Active: true, Relay: "test"})
 	add("100.100.0.3", 34003, ipnstate.PeerStatus{Relay: "unused"})
 	add("100.100.0.4", 34004, ipnstate.PeerStatus{Active: true, Relay: "home", PeerRelay: "192.0.2.9:41641:vni:1"})
 	add("100.100.0.5", 34005, ipnstate.PeerStatus{Active: true})
-	outbound[34006] = outboundRoute{target: netip.MustParseAddr("100.100.0.6")}
+	outbound[34006] = outboundRoute{Target: netip.MustParseAddr("100.100.0.6")}
 	got := outboundPeerRoutes(status, outbound)
 	if len(got) != 2 || got[34001] != (peerRoute{Path: "direct"}) || got[34002] != (peerRoute{Path: "derp", Relay: "test"}) {
 		t.Fatalf("route attribution included an inactive, unsupported, or unrelated peer: %+v", got)
@@ -249,7 +249,7 @@ func TestLookupResponse(t *testing.T) {
 			h := helper{}
 			if test.backend != "" {
 				status.BackendState = test.backend
-				h.local = &local.Client{OmitAuth: true, Transport: lookupStatusTransport(func(req *http.Request) (*http.Response, error) {
+				h.Local = &local.Client{OmitAuth: true, Transport: lookupStatusTransport(func(req *http.Request) (*http.Response, error) {
 					if req.Method != http.MethodGet || req.URL.RequestURI() != "/localapi/v0/status" {
 						t.Fatalf("unexpected daemon request: %s %s", req.Method, req.URL.RequestURI())
 					}
@@ -261,7 +261,7 @@ func TestLookupResponse(t *testing.T) {
 				})}
 			}
 			var out bytes.Buffer
-			serve(strings.NewReader(`{"id":81,"op":"lookup","host":"`+test.address+`"}`), &out, h.handle)
+			serve(strings.NewReader(`{"id":81,"op":"lookup","host":"`+test.address+`"}`), &out, h.Handle)
 			var got, want map[string]any
 			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
 				t.Fatal(err)

@@ -14,12 +14,15 @@ mkdir -p "$CLANG_MODULE_CACHE_PATH" "$CARGO_TARGET_DIR"
 
 dylib="$CARGO_TARGET_DIR/debug/libquietdesk_mobile_jni.dylib"
 relay_bin="$check_root/quietdesk-relay"
+tailnet_dylib="$check_root/libquietdesk_tailnet.dylib"
 if [[ "${1:-}" != "--run-only" ]]; then
     (cd windows && cargo build --locked -p quietdesk-mobile-jni)
     go -C relay build -o "$relay_bin" ./cmd/quietdesk-relay
+    ./scripts/build-tailnet-mobile.sh macos "$check_root"
 fi
 [[ -f "$dylib" ]] || { echo "Missing $dylib" >&2; exit 1; }
 [[ -x "$relay_bin" ]] || { echo "Missing $relay_bin" >&2; exit 1; }
+[[ -f "$tailnet_dylib" ]] || { echo "Missing $tailnet_dylib" >&2; exit 1; }
 
 swift_build=(swift build --scratch-path "$check_root" --disable-sandbox --cache-path "$check_root/cache" \
     --config-path "$check_root/configuration" --security-path "$check_root/security")
@@ -38,7 +41,9 @@ if [[ "${1:-}" != "--run-only" ]]; then
         ios/QuietDeskMobile/MobileCoreSession.swift \
         ios/QuietDeskMobile/MobileCredentialStore.swift \
         ios/QuietDeskMobile/MobileInputMapper.swift \
+        ios/QuietDeskMobile/MobilePortMappingManager.swift \
         ios/QuietDeskMobile/MobileRelayStore.swift \
+        ios/QuietDeskMobile/MobileTailnetManager.swift \
         ios/QuietDeskMobile/MobileVideoCanvasView.swift \
         ios/QuietDeskMobile/MobileViewerSession.swift \
         AppChecks/MobileInteropChecks.swift \
@@ -48,4 +53,4 @@ if [[ "${1:-}" == "--build-only" ]]; then
     exit 0
 fi
 
-"$build_directory/MobileInteropChecks" "$dylib" "$relay_bin"
+"$build_directory/MobileInteropChecks" "$dylib" "$relay_bin" "$tailnet_dylib"

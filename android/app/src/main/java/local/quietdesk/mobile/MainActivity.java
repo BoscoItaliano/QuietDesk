@@ -48,6 +48,7 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         store = new DeviceRecordStore(this);
+        NetworkTunnelDialogs.restoreEnabledNodesIfNeeded(this);
         lanDiscovery = new LanDiscovery(this, hosts -> {
             discoveredHosts = hosts;
             renderLists();
@@ -118,6 +119,31 @@ public final class MainActivity extends Activity {
         actions.addView(relayBtn, btnLp3);
 
         root.addView(actions);
+
+        // Secondary tunnel row: Tailscale / Headscale + TCP Port Mapping
+        LinearLayout tunnelActions = new LinearLayout(this);
+        tunnelActions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams tunnelRowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tunnelRowLp.topMargin = dp(6);
+
+        Button tailnetBtn = new Button(this);
+        tailnetBtn.setText("Tailscale / Headscale");
+        tailnetBtn.setAllCaps(false);
+        tailnetBtn.setOnClickListener(v -> NetworkTunnelDialogs.showTailnetDialog(
+                this, peerAddr -> showConnectionEditor(null, peerAddr, peerAddr, 5908, "", false, "", "", "direct", "", "")));
+        LinearLayout.LayoutParams tnLp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tnLp1.rightMargin = dp(6);
+        tunnelActions.addView(tailnetBtn, tnLp1);
+
+        Button mappingBtn = new Button(this);
+        mappingBtn.setText("TCP 端口映射");
+        mappingBtn.setAllCaps(false);
+        mappingBtn.setOnClickListener(v -> NetworkTunnelDialogs.showPortMappingDialog(this, store));
+        LinearLayout.LayoutParams tnLp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tunnelActions.addView(mappingBtn, tnLp2);
+
+        root.addView(tunnelActions, tunnelRowLp);
 
         // Search input
         EditText searchInput = new EditText(this);

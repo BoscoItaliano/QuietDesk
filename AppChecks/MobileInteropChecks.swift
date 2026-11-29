@@ -132,6 +132,8 @@ private final class SyntheticMacHost {
     let packets: [VideoPacket]
     let displays: [RemoteDisplayInfo]
     let state: SharedBox<State>
+    let allowedMappingTargets = SharedBox<Set<PortMappingTarget>?> (nil)
+    private var portMappingHost: PortMappingHost!
     private let listener: NWListener
     private var timer: DispatchSourceTimer?
     private let tempClipboardDir: URL
@@ -163,6 +165,14 @@ private final class SyntheticMacHost {
             throw MobileCheckFailure("SyntheticMacHost listener failed to bind")
         }
         self.port = boundPort
+        let allowedBox = self.allowedMappingTargets
+        self.portMappingHost = PortMappingHost { target, _, reply in
+            if let whitelist = allowedBox.get() {
+                reply(whitelist.contains(target))
+            } else {
+                reply(true)
+            }
+        }
         handler = { [weak self] conn in self?.accept(conn) }
     }
 
@@ -188,6 +198,7 @@ private final class SyntheticMacHost {
             return (all, p, m, c, r)
         }
         reg?.stop()
+        portMappingHost?.stop()
         clip?.stop()
         media?.stop()
         peer?.close("Host stopped")
@@ -213,6 +224,10 @@ private final class SyntheticMacHost {
             guard let self, let peer else { return }
             do {
                 let role = MediaSecureTransport.negotiatedRole(on: connection)
+                if role == .portMapping {
+                    self.portMappingHost.accept(peer)
+                    return
+                }
                 if let role, role == .video || role == .bulk {
                     guard let media = self.state.get().media else { peer.close("No media session"); return }
                     media.acceptAuxiliary(peer, role: role)
@@ -529,6 +544,8 @@ private final class AndroidNativeDylib {
     private let fnViewerStageClipboardPng: @convention(c) (UInt64, UnsafePointer<UInt8>, Int) -> Int32
     private let fnRelayProbeCert: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnRelayInspect: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnTailnetCmd: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnPortMappingCmd: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnViewerStop: @convention(c) (UInt64) -> Void
     private let fnStringFree: @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
 
@@ -557,6 +574,8 @@ private final class AndroidNativeDylib {
         fnViewerStageClipboardPng = try sym("qd_mobile_viewer_stage_clipboard_png")
         fnRelayProbeCert = try sym("qd_mobile_relay_probe_cert")
         fnRelayInspect = try sym("qd_mobile_relay_inspect")
+        fnTailnetCmd = try sym("qd_mobile_tailnet_command")
+        fnPortMappingCmd = try sym("qd_mobile_port_mapping_command")
         fnViewerStop = try sym("qd_mobile_viewer_stop")
         fnStringFree = try sym("qd_mobile_string_free")
     }
@@ -680,6 +699,137 @@ private final class AndroidNativeDylib {
         }
         return obj
     }
+
+    func tailnetCommand(_ cmd: [String: Any]) throws -> [String: Any] {
+        let data = try JSONSerialization.data(withJSONObject: cmd)
+        let jsonStr = data.withUnsafeBytes { raw in
+            takeString(fnTailnetCmd(raw.bindMemory(to: UInt8.self).baseAddress!, raw.count))
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any] else {
+            throw MobileCheckFailure("Invalid JSON from qd_mobile_tailnet_command: \(jsonStr)")
+        }
+        return obj
+    }
+
+    func portMappingCommand(_ cmd: [String: Any]) throws -> [String: Any] {
+        let data = try JSONSerialization.data(withJSONObject: cmd)
+        let jsonStr = data.withUnsafeBytes { raw in
+            takeString(fnPortMappingCmd(raw.bindMemory(to: UInt8.self).baseAddress!, raw.count))
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any] else {
+            throw MobileCheckFailure("Invalid JSON from qd_mobile_port_mapping_command: \(jsonStr)")
+        }
+        return obj
+    }
+}
+
+/// Simple POSIX loopback TCP echo server supporting clean half-close (`SHUT_WR` -> EOF).
+private final class LocalTCPEchoServer: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+    private let stopped = SharedBox(false)
+
+    init() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw MobileCheckFailure("socket() failed") }
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0, listen(fd, 16) == 0 else {
+            close(fd)
+            throw MobileCheckFailure("LocalTCPEchoServer bind/listen failed")
+        }
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: bound.sin_port)
+
+        DispatchQueue.global().async { [stopped = self.stopped] in
+            while !stopped.get() {
+                let client = accept(fd, nil, nil)
+                guard client >= 0 else { break }
+                DispatchQueue.global().async {
+                    var buf = [UInt8](repeating: 0, count: 16 * 1024)
+                    while true {
+                        let n = recv(client, &buf, buf.count, 0)
+                        if n <= 0 { break }
+                        var off = 0
+                        while off < n {
+                            let w = buf.withUnsafeBytes { raw in
+                                send(client, raw.baseAddress!.advanced(by: off), n - off, 0)
+                            }
+                            if w <= 0 { break }
+                            off += w
+                        }
+                    }
+                    _ = shutdown(client, SHUT_WR)
+                    close(client)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        stopped.update { $0 = true }
+        _ = shutdown(listenFD, SHUT_RDWR)
+        close(listenFD)
+    }
+}
+
+private func tcpEchoRoundTrip(port: UInt16, payload: Data) throws -> Data {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw MobileCheckFailure("client socket() failed") }
+    defer { close(fd) }
+    var tv = timeval(tv_sec: 8, tv_usec: 0)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let connRes = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard connRes == 0 else {
+        throw MobileCheckFailure("connect(127.0.0.1:\(port)) failed (\(errno))")
+    }
+    try payload.withUnsafeBytes { raw in
+        var off = 0
+        while off < payload.count {
+            let w = send(fd, raw.baseAddress!.advanced(by: off), payload.count - off, 0)
+            guard w > 0 else { throw MobileCheckFailure("send() failed (\(errno))") }
+            off += w
+        }
+    }
+    _ = shutdown(fd, SHUT_WR)
+
+    var out = Data()
+    var buf = [UInt8](repeating: 0, count: 16 * 1024)
+    while true {
+        let r = recv(fd, &buf, buf.count, 0)
+        if r == 0 { break }
+        guard r > 0 else { throw MobileCheckFailure("recv() failed (\(errno))") }
+        out.append(contentsOf: buf.prefix(r))
+    }
+    return out
 }
 
 /// Spawns a temporary self-hosted `quietdesk-relay` process on `127.0.0.1:0` with a self-signed X.509 SAN certificate.
@@ -822,11 +972,12 @@ private final class LocalRelayNodeProcess {
 @main
 private struct MobileInteropChecks {
     static func main() throws {
-        guard CommandLine.arguments.count >= 3 else {
-            throw MobileCheckFailure("Usage: MobileInteropChecks <path-to-libquietdesk_mobile_jni.dylib> <path-to-quietdesk-relay>")
+        guard CommandLine.arguments.count >= 4 else {
+            throw MobileCheckFailure("Usage: MobileInteropChecks <path-to-libquietdesk_mobile_jni.dylib> <path-to-quietdesk-relay> <path-to-libquietdesk_tailnet.dylib>")
         }
         let dylibPath = CommandLine.arguments[1]
         let relayBinPath = CommandLine.arguments[2]
+        let tailnetDylibPath = CommandLine.arguments[3]
         let packets = try encodeSyntheticFrames()
         let key = try PairingKey.generate()
         var passed = 0
@@ -1657,6 +1808,208 @@ private struct MobileInteropChecks {
             // Also verify networkChanged command executes cleanly while QDP1 is active
             try require(try android.sendCommand(handle, ["op": "networkChanged"]) == 0, "Android networkChanged command failed")
             try require(host.state.get().failures.isEmpty, "Host recorded failures during Android M-WP5 check: \(host.state.get().failures)")
+        }
+
+        checkCase("iOS MobileTailnetManager + MobilePortMappingManager M-WP6 validates Headscale HTTPS, tunnels multi-chunk TCP + half-close over quietdesk-mapping/1, and enforces host target authorization") {
+            let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("quietdesk-ios-mwp6-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            // 1. MobileTailnetManager loads Go c-shared dylib, enforces HTTPS for non-loopback Headscale, and starts/stops cleanly
+            let tnManager = MobileTailnetManager(directory: tmpDir, hostname: "ios-check", dylibPath: tailnetDylibPath, allowTestEnv: true)
+            defer { tnManager.stopAll() }
+            try require(!tnManager.isAnyNodeRunning, "Disabled MobileTailnetManager should not be running")
+            tnManager.setNodeEnabled(.custom, enabled: true, controlURL: "http://insecure.example.com")
+            try waitUntil("MobileTailnetManager rejects non-HTTPS remote Headscale URL") {
+                MainActor.assumeIsolated { tnManager.customSnapshot.state == "Error" }
+            }
+            tnManager.setNodeEnabled(.custom, enabled: false)
+
+            // 2. PortMappingViewer round-trip + half-close + host target whitelist enforcement
+            let echoServer = try LocalTCPEchoServer()
+            defer { echoServer.stop() }
+
+            let host = try SyntheticMacHost(key: key, packets: packets)
+            defer { host.stop() }
+            let allowedTarget = try PortMappingTarget(host: "127.0.0.1", port: echoServer.port)
+            host.allowedMappingTargets.update { $0 = [allowedTarget] }
+
+            let devStore = MobileDeviceStore(directory: tmpDir, secrets: InMemoryMobileSecretStore())
+            let savedRec = try devStore.upsert(address: "127.0.0.1", port: host.port, name: "端口映射主机", code: key.code)
+
+            let mappingMgr = MainActor.assumeIsolated {
+                MobilePortMappingManager(directory: tmpDir, deviceStore: devStore, tailnet: tnManager)
+            }
+            defer { MainActor.assumeIsolated { mappingMgr.stopAll() } }
+
+            let rule = try MainActor.assumeIsolated {
+                try mappingMgr.upsertRule(
+                    title: "本地回显服务",
+                    deviceRecordID: savedRec.id,
+                    targetHost: "127.0.0.1",
+                    targetPort: echoServer.port,
+                    localPort: 0
+                )
+            }
+            MainActor.assumeIsolated { mappingMgr.startRule(rule.id) }
+
+            var boundLocalPort: UInt16 = 0
+            try waitUntil("iOS MobilePortMappingManager enters .listening") {
+                MainActor.assumeIsolated {
+                    if case .listening(let p, _) = mappingMgr.states[rule.id], p > 0 {
+                        boundLocalPort = p
+                        return true
+                    }
+                    return false
+                }
+            }
+
+            var payloadBytes = [UInt8](repeating: 0, count: 48 * 1024)
+            for idx in payloadBytes.indices { payloadBytes[idx] = UInt8((idx * 7) & 0xFF) }
+            let payload = Data(payloadBytes)
+            let echoed = try tcpEchoRoundTrip(port: boundLocalPort, payload: payload)
+            try require(echoed == payload, "iOS PortMappingViewer echoed \(echoed.count) bytes, expected \(payload.count)")
+
+            // Unauthorized target port must be rejected with .failed("被控端未允许此目标")
+            let deniedRule = try MainActor.assumeIsolated {
+                try mappingMgr.upsertRule(
+                    title: "未授权端口",
+                    deviceRecordID: savedRec.id,
+                    targetHost: "127.0.0.1",
+                    targetPort: echoServer.port == 65000 ? 65001 : (echoServer.port + 1),
+                    localPort: 0
+                )
+            }
+            MainActor.assumeIsolated { mappingMgr.startRule(deniedRule.id) }
+            try waitUntil("iOS MobilePortMappingManager reports denied target") {
+                MainActor.assumeIsolated {
+                    if case .failed(let msg) = mappingMgr.states[deniedRule.id] {
+                        return msg.contains("未允许")
+                    }
+                    return false
+                }
+            }
+        }
+
+        checkCase("Android JNI M-WP6 binds libquietdesk_tailnet C ABI and tunnels Rust PortMappingViewer (direct + relayed) against Swift PortMappingHost") {
+            let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("quietdesk-android-mwp6-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            let android = try AndroidNativeDylib(path: dylibPath)
+            defer {
+                _ = try? android.portMappingCommand(["op": "stopAll"])
+                _ = try? android.tailnetCommand(["op": "stopAll"])
+            }
+
+            // 1. Bind libquietdesk_tailnet into Rust JNI & verify URL validation + node lifecycle
+            let loaded = try android.tailnetCommand(["op": "setLibraryPath", "path": tailnetDylibPath])
+            try require(loaded["ok"] as? Bool == true, "Rust JNI failed to load libquietdesk_tailnet: \(loaded)")
+
+            let badCtrl = try android.tailnetCommand([
+                "op": "configure",
+                "source": "custom",
+                "enabled": true,
+                "stateDir": tmpDir.path,
+                "controlURL": "http://evil.example.com",
+                "allowTestEnv": true
+            ])
+            try require(badCtrl["ok"] as? Bool == false, "Rust JNI accepted insecure non-loopback HTTP Headscale URL: \(badCtrl)")
+
+            let goodCtrl = try android.tailnetCommand([
+                "op": "configure",
+                "source": "custom",
+                "enabled": true,
+                "stateDir": tmpDir.path,
+                "controlURL": "http://127.0.0.1:1",
+                "allowTestEnv": true
+            ])
+            try require(goodCtrl["ok"] as? Bool == true, "Rust JNI loopback test Headscale configure failed: \(goodCtrl)")
+            let stoppedCtrl = try android.tailnetCommand(["op": "configure", "source": "custom", "enabled": false])
+            try require(stoppedCtrl["ok"] as? Bool == true, "Rust JNI tailnet stop failed")
+
+            // 2. Rust PortMappingViewer (`quietdesk-mapping/1` ALPN + `quietdesk-mapping-v1` HMAC PSK) -> Swift PortMappingHost
+            let echoServer = try LocalTCPEchoServer()
+            defer { echoServer.stop() }
+
+            let host = try SyntheticMacHost(key: key, packets: packets)
+            defer { host.stop() }
+            let onlineBox = SharedBox(false)
+            let registration = try RelayHostRegistration(
+                endpoint: relayProcess.endpoint,
+                accessKey: relayProcess.accessKey,
+                deviceID: host.hostDeviceID,
+                ownerKey: relayProcess.ownerKey,
+                localPort: host.port,
+                trustedCertificate: relayProcess.certificate,
+                peerAssist: .off
+            )
+            registration.onStatus = { if case .online = $0 { onlineBox.update { $0 = true } } }
+            host.attachRelayRegistration(registration)
+            registration.start()
+            try waitUntil("RelayHostRegistration online for Android M-WP6") { onlineBox.get() }
+
+            // 2a. Direct Rust PortMappingViewer -> Swift PortMappingHost
+            let directStart = try android.portMappingCommand([
+                "op": "start",
+                "id": "rule-direct",
+                "host": "127.0.0.1",
+                "port": Int(host.port),
+                "code": key.code,
+                "targetHost": "127.0.0.1",
+                "targetPort": Int(echoServer.port),
+                "localPort": 0,
+                "deviceId": UUID().uuidString
+            ])
+            try require(directStart["ok"] as? Bool == true, "Android direct portMapping start failed: \(directStart)")
+
+            var directBoundPort: UInt16 = 0
+            try waitUntil("Android direct PortMappingViewer reaches listening state") {
+                guard let res = try? android.portMappingCommand(["op": "status", "id": "rule-direct"]),
+                      let m = res["mapping"] as? [String: Any],
+                      m["state"] as? String == "listening",
+                      let p = m["boundPort"] as? Int, p > 0 else { return false }
+                directBoundPort = UInt16(p)
+                return true
+            }
+
+            var payloadBytes = [UInt8](repeating: 0, count: 64 * 1024)
+            for idx in payloadBytes.indices { payloadBytes[idx] = UInt8((idx * 13 + 3) & 0xFF) }
+            let payload = Data(payloadBytes)
+            let directEchoed = try tcpEchoRoundTrip(port: directBoundPort, payload: payload)
+            try require(directEchoed == payload, "Android direct PortMappingViewer payload mismatch (\(directEchoed.count) vs \(payload.count))")
+
+            // 2b. Relayed Rust PortMappingViewer -> quietdesk-relay -> Swift PortMappingHost
+            let relayedStart = try android.portMappingCommand([
+                "op": "start",
+                "id": "rule-relay",
+                "host": "",
+                "port": 5908,
+                "code": key.code,
+                "targetHost": "127.0.0.1",
+                "targetPort": Int(echoServer.port),
+                "localPort": 0,
+                "relayStrategy": "relay",
+                "relayEndpoint": relayProcess.endpoint.address,
+                "relayAccessKey": relayProcess.accessKeyHex,
+                "relayDeviceId": host.hostDeviceID.uuidString,
+                "relayPinnedCert": relayProcess.certificate.der.base64EncodedString()
+            ])
+            try require(relayedStart["ok"] as? Bool == true, "Android relayed portMapping start failed: \(relayedStart)")
+
+            var relayedBoundPort: UInt16 = 0
+            try waitUntil("Android relayed PortMappingViewer reaches listening state") {
+                guard let res = try? android.portMappingCommand(["op": "status", "id": "rule-relay"]),
+                      let m = res["mapping"] as? [String: Any],
+                      m["state"] as? String == "listening",
+                      let p = m["boundPort"] as? Int, p > 0 else { return false }
+                relayedBoundPort = UInt16(p)
+                return true
+            }
+            let relayedEchoed = try tcpEchoRoundTrip(port: relayedBoundPort, payload: Data("QuietDesk Relayed Port Mapping OK!".utf8))
+            try require(String(data: relayedEchoed, encoding: .utf8) == "QuietDesk Relayed Port Mapping OK!",
+                        "Android relayed PortMappingViewer echoed unexpected data")
         }
 
         print("Mobile interop checks: \(passed) passed, \(failed) failed")

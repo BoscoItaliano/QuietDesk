@@ -25,6 +25,8 @@ final class MobileHomeViewModel: ObservableObject {
 
     let store: MobileDeviceStore
     let relayStore: MobileRelayStore
+    let tailnet: MobileTailnetManager
+    let portMappings: MobilePortMappingManager
     private let scanner: BonjourLANScanner
 
     init(
@@ -33,6 +35,13 @@ final class MobileHomeViewModel: ObservableObject {
     ) {
         self.store = store
         self.relayStore = relayStore
+        let tn = MobileTailnetManager()
+        self.tailnet = tn
+        self.portMappings = MobilePortMappingManager(
+            deviceStore: store,
+            relayStore: relayStore,
+            tailnet: tn
+        )
         self.scanner = BonjourLANScanner(excludedDeviceID: store.localIdentity.id)
         self.savedRecords = store.records()
         self.relayNodes = relayStore.nodes()
@@ -88,7 +97,11 @@ final class MobileHomeViewModel: ObservableObject {
                 return
             }
         }
-        let session = MobileViewerSession(store: store)
+        let session = MobileViewerSession(
+            store: store,
+            tailnet: tailnet,
+            portMappingTraffic: portMappings.traffic
+        )
         activeSession = session
         session.start(MobileViewerSession.Target(
             recordID: record.id,
@@ -190,6 +203,8 @@ struct MobileRootView: View {
     @State private var showingEditor = false
     @State private var showingScanner = false
     @State private var showingRelaySettings = false
+    @State private var showingTailnetSettings = false
+    @State private var showingPortMapping = false
     @State private var editorDraft = ConnectionEditorDraft()
 
     var body: some View {
@@ -339,10 +354,24 @@ struct MobileRootView: View {
             .searchable(text: $viewModel.searchText, prompt: "搜索设备名称或地址")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        showingRelaySettings = true
+                    Menu {
+                        Button {
+                            showingTailnetSettings = true
+                        } label: {
+                            Label("Tailscale / Headscale", systemImage: "point.3.connected.trianglepath.dotted")
+                        }
+                        Button {
+                            showingRelaySettings = true
+                        } label: {
+                            Label("自建中继节点", systemImage: "server.rack")
+                        }
+                        Button {
+                            showingPortMapping = true
+                        } label: {
+                            Label("TCP 端口映射", systemImage: "arrow.left.arrow.right.square")
+                        }
                     } label: {
-                        Label("中继节点", systemImage: "server.rack")
+                        Label("网络与隧道", systemImage: "network")
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -365,6 +394,23 @@ struct MobileRootView: View {
                 MobileRelaySettingsSheet(relayStore: viewModel.relayStore) {
                     viewModel.reload()
                 }
+            }
+            .sheet(isPresented: $showingTailnetSettings) {
+                MobileTailnetSettingsSheet(tailnet: viewModel.tailnet) { peerAddress in
+                    editorDraft = ConnectionEditorDraft(
+                        name: peerAddress,
+                        address: peerAddress,
+                        port: "5908",
+                        relayEndpointAddress: viewModel.relayNodes.first?.endpoint.address ?? ""
+                    )
+                    showingEditor = true
+                }
+            }
+            .sheet(isPresented: $showingPortMapping) {
+                MobilePortMappingSheet(
+                    manager: viewModel.portMappings,
+                    savedRecords: viewModel.savedRecords
+                )
             }
             .sheet(isPresented: $showingScanner) {
                 MobileQRScannerSheet { invitation in

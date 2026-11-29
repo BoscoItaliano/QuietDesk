@@ -1,0 +1,4 @@
+module QuietDeskTailnet {
+    header "QuietDeskTailnet.h"
+    export *
+}

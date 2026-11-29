@@ -23,7 +23,7 @@ func TestBridgeTCPHalfCloseAndRevoke(t *testing.T) {
 	b := startBridge(tcp, udp, func(ctx context.Context, network string) (net.Conn, error) {
 		return d.DialContext(ctx, network, dest.Addr().String())
 	})
-	t.Cleanup(b.close)
+	t.Cleanup(b.Close)
 	client, err := net.Dial("tcp4", tcp.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +53,7 @@ func TestBridgeTCPHalfCloseAndRevoke(t *testing.T) {
 	if _, err := io.ReadFull(client, got); err != nil || string(got) != "reply" {
 		t.Fatalf("reply: %q %v", got, err)
 	}
-	b.close()
+	b.Close()
 	if _, err := client.Read(got); err == nil {
 		t.Fatal("live client after unshare")
 	}
@@ -73,7 +73,7 @@ func TestBridgeUDPKeepsSourcesSeparate(t *testing.T) {
 	b := startBridge(tcp, udp, func(ctx context.Context, network string) (net.Conn, error) {
 		return d.DialContext(ctx, network, dest.LocalAddr().String())
 	})
-	defer b.close()
+	defer b.Close()
 	dest.SetDeadline(time.Now().Add(5 * time.Second))
 	received := make(map[byte]net.Addr)
 	clients := make([]net.Conn, 2)
@@ -135,9 +135,9 @@ func TestWithdrawingUDPClosesAnEstablishedMapping(t *testing.T) {
 	}
 	upstream, backend := net.Pipe()
 	defer backend.Close()
-	h := helper{port: port, sharedTCP: startBridge(tcp, nil, nil),
-		sharedUDP: startBridge(nil, udp, func(context.Context, string) (net.Conn, error) { return upstream, nil })}
-	defer h.stopSharing()
+	h := helper{Port: port, SharedTCP: startBridge(tcp, nil, nil),
+		SharedUDP: startBridge(nil, udp, func(context.Context, string) (net.Conn, error) { return upstream, nil })}
+	defer h.StopSharing()
 	client, err := net.Dial("udp4", udp.LocalAddr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +151,7 @@ func TestWithdrawingUDPClosesAnEstablishedMapping(t *testing.T) {
 	if _, err := io.ReadFull(backend, packet[:]); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.share(context.Background(), port, false); err != nil {
+	if err := h.Share(context.Background(), port, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := backend.Read(packet[:]); err != io.EOF {

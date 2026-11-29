@@ -133,8 +133,13 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var usingRelayTransport: Bool = false
     @Published public private(set) var relayPeerPathState: RelayPeerPathState = .relay
 
+    // M-WP6 embedded Tailscale / Headscale state
+    @Published public private(set) var activeTailnetBridge: MobileTailnetManager.OpenedBridge?
+
     public let mailbox = LatestMobileFrameMailbox()
     private let store: MobileDeviceStore?
+    private let tailnet: MobileTailnetManager?
+    private let portMappingTraffic: PortMappingTraffic?
     private let audioPlayer: MobileAudioPlayer
     private let clipboardBaseDirectory: URL?
     private var clipboardCoordinator: MobileClipboardCoordinator?
@@ -174,10 +179,14 @@ public final class MobileViewerSession: ObservableObject {
 
     public init(
         store: MobileDeviceStore? = nil,
+        tailnet: MobileTailnetManager? = nil,
+        portMappingTraffic: PortMappingTraffic? = nil,
         enableHardwareAudioOutput: Bool = true,
         clipboardBaseDirectory: URL? = nil
     ) {
         self.store = store
+        self.tailnet = tailnet
+        self.portMappingTraffic = portMappingTraffic
         self.audioPlayer = MobileAudioPlayer(enableHardwareOutput: enableHardwareAudioOutput)
         self.clipboardBaseDirectory = clipboardBaseDirectory
     }
@@ -712,10 +721,50 @@ public final class MobileViewerSession: ObservableObject {
         }
 
         usingRelayTransport = false
-        mediaPathLabel = target.udpEnabled ? "TLS 控制 + DTLS 协商中" : "TLS 仅 TCP 模式"
         let directTimeout = (target.relay?.strategy == .automatic && target.relayAccessKey != nil)
             ? min(3.5, target.handshakeTimeout)
             : target.handshakeTimeout
+
+        if TailnetAddress.hasPrefix(trimmedHost) {
+            guard let tailnet else {
+                phase = .ended(reason: "当前会话未配置内置 Tailscale 管理器")
+                updateIdleTimer()
+                return
+            }
+            mediaPathLabel = "正在通过内置 Tailscale 建立隧道…"
+            let preferredSource = target.recordID.flatMap { id in
+                store?.records().first(where: { $0.id == id })?.tailnetSource
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.attemptGeneration == generation else { return }
+                do {
+                    let opened = try await tailnet.openBridge(
+                        address: trimmedHost,
+                        remotePort: target.port,
+                        preferredSource: preferredSource
+                    )
+                    guard self.attemptGeneration == generation else {
+                        tailnet.closeBridge(opened)
+                        return
+                    }
+                    self.activeTailnetBridge = opened
+                    self.mediaPathLabel = opened.routeLabel
+                    self.beginPeerConnection(
+                        host: "127.0.0.1",
+                        port: opened.localPort,
+                        handshakeTimeout: directTimeout,
+                        target: target,
+                        generation: generation
+                    )
+                } catch {
+                    guard self.attemptGeneration == generation else { return }
+                    self.handlePeerClosed(reason: error.localizedDescription, peerRetryable: true)
+                }
+            }
+            return
+        }
+
+        mediaPathLabel = target.udpEnabled ? "TLS 控制 + DTLS 协商中" : "TLS 仅 TCP 模式"
         beginPeerConnection(
             host: trimmedHost,
             port: target.port,
@@ -822,6 +871,7 @@ public final class MobileViewerSession: ObservableObject {
                 supportsDesktopActions = hello.desktopActionsV1 == true
                 supportsClipboardSync = hello.clipboardSync == true
                 phase = .connected
+                portMappingTraffic?.setDesktopActive(true)
                 updateIdleTimer()
 
                 if let recordID = target.recordID {
@@ -1360,10 +1410,12 @@ public final class MobileViewerSession: ObservableObject {
         let peer = controlPeer
         let clip = clipboardCoordinator
         let bridge = relayBridge
+        let tnBridge = activeTailnetBridge
         mediaSession = nil
         controlPeer = nil
         clipboardCoordinator = nil
         relayBridge = nil
+        activeTailnetBridge = nil
         tuning = nil
         pendingAudioRequestID = nil
         pendingDisplayRequestID = nil
@@ -1372,10 +1424,14 @@ public final class MobileViewerSession: ObservableObject {
         remoteAudioEnabled = false
         remoteAudioPending = false
         pendingFileOffer = nil
+        portMappingTraffic?.setDesktopActive(false)
         clip?.stop()
         media?.stop()
         peer?.close("会话结束")
         bridge?.stop()
+        if let tnBridge {
+            tailnet?.closeBridge(tnBridge)
+        }
         decoder.stop()
     }
 

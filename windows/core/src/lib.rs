@@ -28,6 +28,7 @@ pub mod messages;
 pub mod pairing;
 pub mod peer;
 pub mod pixel;
+pub mod port_mapping;
 pub mod qr;
 pub mod qr_decode;
 pub mod relay;

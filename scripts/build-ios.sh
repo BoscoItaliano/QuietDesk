@@ -26,6 +26,8 @@ output="${QUIETDESK_IOS_DIST_DIR:-$PWD/outputs/ios}"
 mkdir -p "$derived" "$output"
 
 if [[ "$mode" == "all" || "$mode" == "simulator" ]]; then
+    QUIETDESK_IOS_BUILD_DIR="$derived" ./scripts/build-tailnet-mobile.sh ios-sim
+    sim_tailnet_lib="$derived/tailnet/sim/libquietdesk_tailnet.a"
     xcodebuild -project ios/QuietDeskMobile.xcodeproj \
         -scheme QuietDeskMobile \
         -configuration Debug \
@@ -33,6 +35,8 @@ if [[ "$mode" == "all" || "$mode" == "simulator" ]]; then
         -derivedDataPath "$derived/sim" \
         MARKETING_VERSION="$version" \
         CURRENT_PROJECT_VERSION="$build" \
+        SWIFT_INCLUDE_PATHS="$PWD/ios/QuietDeskTailnet" \
+        OTHER_LDFLAGS="\$(inherited) $sim_tailnet_lib -framework Security -framework CoreFoundation -lresolv" \
         CODE_SIGNING_ALLOWED=NO \
         CODE_SIGNING_REQUIRED=NO \
         CODE_SIGN_IDENTITY="" \
@@ -44,6 +48,8 @@ if [[ "$mode" == "all" || "$mode" == "simulator" ]]; then
 fi
 
 if [[ "$mode" == "all" || "$mode" == "ipa" ]]; then
+    QUIETDESK_IOS_BUILD_DIR="$derived" ./scripts/build-tailnet-mobile.sh ios-device
+    dev_tailnet_lib="$derived/tailnet/device/libquietdesk_tailnet.a"
     xcodebuild -project ios/QuietDeskMobile.xcodeproj \
         -scheme QuietDeskMobile \
         -configuration Release \
@@ -53,6 +59,8 @@ if [[ "$mode" == "all" || "$mode" == "ipa" ]]; then
         ONLY_ACTIVE_ARCH=NO \
         MARKETING_VERSION="$version" \
         CURRENT_PROJECT_VERSION="$build" \
+        SWIFT_INCLUDE_PATHS="$PWD/ios/QuietDeskTailnet" \
+        OTHER_LDFLAGS="\$(inherited) $dev_tailnet_lib -framework Security -framework CoreFoundation -lresolv" \
         CODE_SIGNING_ALLOWED=NO \
         CODE_SIGNING_REQUIRED=NO \
         CODE_SIGN_IDENTITY="" \

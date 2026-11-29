@@ -30,9 +30,9 @@ func TestPairedNodesUseRelayedTailnet(t *testing.T) {
 		t.Helper()
 		s := &tsnet.Server{Hostname: name, ControlURL: control.HTTPTestServer.URL,
 			Dir: t.TempDir(), UserLogf: logger.Discard, Logf: logger.Discard}
-		h := &helper{server: s}
-		t.Cleanup(func() { h.closeRoutes(); s.Close() })
-		r, err := h.handle(request{Op: "login"})
+		h := &helper{Server: s}
+		t.Cleanup(func() { h.CloseRoutes(); s.Close() })
+		r, err := h.Handle(request{Op: "login"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -48,7 +48,7 @@ func TestPairedNodesUseRelayedTailnet(t *testing.T) {
 				return h, r.IP
 			}
 			time.Sleep(50 * time.Millisecond)
-			r, err = h.handle(request{Op: "status"})
+			r, err = h.Handle(request{Op: "status"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -58,7 +58,7 @@ func TestPairedNodesUseRelayedTailnet(t *testing.T) {
 	}
 	host, hostIP := node("quietdesk-host")
 	viewer, viewerIP := node("quietdesk-viewer")
-	if lookup, err := viewer.handle(request{Op: "lookup", Host: viewerIP}); err != nil || !lookup.SelfMatch || lookup.PeerFound || lookup.AuthURL != "" {
+	if lookup, err := viewer.Handle(request{Op: "lookup", Host: viewerIP}); err != nil || !lookup.SelfMatch || lookup.PeerFound || lookup.AuthURL != "" {
 		t.Fatalf("self lookup returned %+v, %v", lookup, err)
 	}
 	tcp, udp, port, err := listenLoopback()
@@ -67,7 +67,7 @@ func TestPairedNodesUseRelayedTailnet(t *testing.T) {
 	}
 	defer tcp.Close()
 	defer udp.Close()
-	if _, err := host.handle(request{Op: "share", Port: port}); err != nil {
+	if _, err := host.Handle(request{Op: "share", Port: port}); err != nil {
 		t.Fatal(err)
 	}
 	go func() {
@@ -89,7 +89,7 @@ func TestPairedNodesUseRelayedTailnet(t *testing.T) {
 	}()
 	var route response
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
-		route, err = viewer.handle(request{Op: "open", Host: hostIP, Port: port})
+		route, err = viewer.Handle(request{Op: "open", Host: hostIP, Port: port})
 		if err == nil {
 			break
 		}
@@ -116,7 +116,7 @@ func TestPairedNodesUseRelayedTailnet(t *testing.T) {
 		}
 	}
 	roundTrip(tcpClient, "paired control")
-	if _, err := host.handle(request{Op: "share", Port: port, UDP: true}); err != nil {
+	if _, err := host.Handle(request{Op: "share", Port: port, UDP: true}); err != nil {
 		t.Fatal(err)
 	}
 	udpClient, err := net.DialTimeout("udp", dest, 5*time.Second)
@@ -125,23 +125,23 @@ func TestPairedNodesUseRelayedTailnet(t *testing.T) {
 	}
 	defer udpClient.Close()
 	roundTrip(udpClient, "datagram")
-	for _, node := range []*helper{viewer, host} {
-		status, err := node.handle(request{Op: "status"})
+	for _, n := range []*helper{viewer, host} {
+		status, err := n.Handle(request{Op: "status"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if status.PeerPath != "derp" {
 			t.Fatalf("embedded node reported path %q and region %q with forced DERP", status.PeerPath, status.PeerRelay)
 		}
-		if node == viewer && status.BridgeRoutes[route.Port].Path != "derp" {
+		if n == viewer && status.BridgeRoutes[route.Port].Path != "derp" {
 			t.Fatalf("viewer bridge did not report its observed DERP route: %+v", status.BridgeRoutes)
 		}
 	}
-	lookup, err := viewer.handle(request{Op: "lookup", Host: hostIP})
+	lookup, err := viewer.Handle(request{Op: "lookup", Host: hostIP})
 	if err != nil || lookup.State != "Running" || !lookup.PeerFound || lookup.PeerHostName != "quietdesk-host" || lookup.PeerPath != "derp" || lookup.AuthURL != "" {
 		t.Fatalf("lookup did not find the active relayed peer: %+v, %v", lookup, err)
 	}
-	if _, err := host.handle(request{Op: "share", Port: port}); err != nil {
+	if _, err := host.Handle(request{Op: "share", Port: port}); err != nil {
 		t.Fatal(err)
 	}
 	roundTrip(tcpClient, "control after UDP closed")
@@ -152,13 +152,13 @@ func TestPairedNodesUseRelayedTailnet(t *testing.T) {
 	if n, err := udpClient.Read(make([]byte, 100)); n != 0 || err == nil {
 		t.Fatal("a disabled tailnet UDP route still forwarded a datagram")
 	}
-	if _, err := host.handle(request{Op: "share"}); err != nil {
+	if _, err := host.Handle(request{Op: "share"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := viewer.handle(request{Op: "close", Port: route.Port}); err != nil {
+	if _, err := viewer.Handle(request{Op: "close", Port: route.Port}); err != nil {
 		t.Fatal(err)
 	}
-	if status, err := viewer.handle(request{Op: "status"}); err != nil || status.PeerPath != "" || status.PeerRelay != "" || len(status.BridgeRoutes) != 0 {
+	if status, err := viewer.Handle(request{Op: "status"}); err != nil || status.PeerPath != "" || status.PeerRelay != "" || len(status.BridgeRoutes) != 0 {
 		t.Fatalf("closed route returned a peer path: %+v, %v", status, err)
 	}
 }

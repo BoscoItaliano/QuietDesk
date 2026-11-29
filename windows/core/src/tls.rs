@@ -16,9 +16,11 @@ use tokio_openssl::SslStream;
 pub type SecureStream = SslStream<TcpStream>;
 
 const IDENTITY: &[u8] = b"quietdesk-v1";
+const MAPPING_IDENTITY: &[u8] = b"quietdesk-mapping-v1";
 const CIPHER_SUITE: &str = "PSK-AES128-GCM-SHA256";
 /// The role a viewer may name for its control connection; a connection without ALPN is a control connection too.
 const CONTROL_PROTOCOL: &[u8] = b"\x13quietdesk-control/1";
+const MAPPING_PROTOCOL: &[u8] = b"\x13quietdesk-mapping/1";
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AuxiliaryRole {
     Video,
@@ -98,6 +100,31 @@ pub async fn connect_auxiliary(addr: SocketAddr, key: &PairingKey, role: Auxilia
     let stream = connect_to(addr, key, Some(role.protocol_list())).await?;
     if stream.ssl().selected_alpn_protocol() != Some(role.negotiated()) {
         return Err(DeskError::invalid("未协商所需的辅助连接角色"));
+    }
+    Ok(stream)
+}
+
+/// Opens a `quietdesk-mapping/1` ALPN TLS 1.2 stream using `HMAC-SHA256(key, "quietdesk-mapping-v1")`
+/// as PSK and `"quietdesk-mapping-v1"` as PSK identity, matching `MediaSecureTransport.tlsParameters`
+/// (`roles: [.portMapping]`) in `Sources/QuietDeskCore/MediaSecureTransport.swift`.
+pub async fn connect_port_mapping(host: &str, port: u16, key: &PairingKey) -> Result<SecureStream> {
+    let mut builder = context(SslMethod::tls_client()).map_err(configuration_error)?;
+    builder.set_alpn_protos(MAPPING_PROTOCOL).map_err(configuration_error)?;
+    let mapping_psk = crate::relay::hmac_sha256(key.bytes(), MAPPING_IDENTITY);
+    builder.set_psk_client_callback(move |_, _, identity, psk| {
+        identity[..MAPPING_IDENTITY.len()].copy_from_slice(MAPPING_IDENTITY);
+        identity[MAPPING_IDENTITY.len()] = 0;
+        psk[..mapping_psk.len()].copy_from_slice(&mapping_psk);
+        Ok(mapping_psk.len())
+    });
+    let context = builder.build();
+    let tcp = match tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect((host, port))).await {
+        Ok(connected) => connected?,
+        Err(_) => return Err(DeskError::Network("建立端口映射连接超时，请检查地址或远端状态".to_string())),
+    };
+    let stream = handshake(&context, tcp, false).await?;
+    if stream.ssl().selected_alpn_protocol() != Some(&MAPPING_PROTOCOL[1..]) {
+        return Err(DeskError::invalid("被控端未协商 TCP 端口映射通道"));
     }
     Ok(stream)
 }

@@ -2,6 +2,11 @@ package local.quietdesk.mobile.core;
 
 public final class NativeBridge {
     static {
+        try {
+            System.loadLibrary("quietdesk_tailnet");
+        } catch (UnsatisfiedLinkError ignored) {
+            // Optional when running stripped unit environments without Go c-shared.
+        }
         System.loadLibrary("quietdesk_mobile_jni");
     }
 
@@ -36,6 +41,10 @@ public final class NativeBridge {
     public static native String relayProbeCertificate(String endpoint);
 
     public static native String relayInspectNode(String configJson);
+
+    public static native String tailnetCommand(String cmdJson);
+
+    public static native String portMappingCommand(String cmdJson);
 
     public static native void viewerStop(long handle);
 }

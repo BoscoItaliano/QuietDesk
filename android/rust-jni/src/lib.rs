@@ -6,6 +6,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod jni_ffi;
+mod tailnet_bridge;
 
 use jni_ffi::{
     JNIEnv, jboolean, jbyteArray, jclass, jfloatArray, jint, jlong, jstring, make_jbyte_array,
@@ -1032,27 +1033,69 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                 let relay_opt = dial_relay.clone();
                 let ev_ref = dial_events_ref.clone();
                 async move {
+                    let dial_direct_or_tailnet = |target_host: String, target_port: u16, dial_key: PairingKey, ev_sink: Arc<ViewerBridgeSession>| async move {
+                        if quietdesk_core::tailnet::embedded_host(&target_host).is_some() {
+                            let th = target_host.clone();
+                            let opened = tokio::task::spawn_blocking(move || {
+                                tailnet_bridge::open_bridge_for_address(&th, target_port, None)
+                            })
+                            .await
+                            .map_err(|_| quietdesk_core::DeskError::platform("Tailscale 拨号线程中断"))??;
+                            match tls::connect("127.0.0.1", opened.local_port, &dial_key).await {
+                                Ok(mut stream) => match read_initial_hello(&mut stream).await {
+                                    Ok(hello) => {
+                                        ev_sink.shared.lock().unwrap().events.push_back(json!({
+                                            "event": "relayPath",
+                                            "state": opened.state_label(),
+                                            "viaRelay": false,
+                                            "viaTailnet": true,
+                                        }));
+                                        Ok((stream, Some(hello), Some(opened)))
+                                    }
+                                    Err(err) => {
+                                        tailnet_bridge::close_bridge(&opened);
+                                        Err(err)
+                                    }
+                                },
+                                Err(err) => {
+                                    tailnet_bridge::close_bridge(&opened);
+                                    Err(err)
+                                }
+                            }
+                        } else {
+                            let mut stream = tls::connect(&target_host, target_port, &dial_key).await?;
+                            let hello = read_initial_hello(&mut stream).await?;
+                            Ok((stream, Some(hello), None))
+                        }
+                    };
+
                     if strategy == RelayConnectionStrategy::Direct || relay_opt.is_none() {
-                        let mut stream = tls::connect(&host, port, &key).await?;
-                        let hello = read_initial_hello(&mut stream).await?;
-                        return Ok((stream, Some(hello), None));
+                        let (stream, hello, tn_opt) =
+                            dial_direct_or_tailnet(host, port, key, ev_ref).await?;
+                        return Ok((stream, hello, None, tn_opt));
                     }
                     if strategy == RelayConnectionStrategy::Automatic
                         && !host.trim().is_empty()
                         && port > 0
-                        && let Ok(Ok(mut stream)) = tokio::time::timeout(
+                        && let Ok(Ok((stream, hello, tn_opt))) = tokio::time::timeout(
                             std::time::Duration::from_millis(3500),
-                            tls::connect(&host, port, &key),
+                            dial_direct_or_tailnet(
+                                host.clone(),
+                                port,
+                                key.clone(),
+                                ev_ref.clone(),
+                            ),
                         )
                         .await
-                        && let Ok(hello) = read_initial_hello(&mut stream).await
                     {
-                        ev_ref.shared.lock().unwrap().events.push_back(json!({
-                            "event": "relayPath",
-                            "state": "direct",
-                            "viaRelay": false,
-                        }));
-                        return Ok((stream, Some(hello), None));
+                        if tn_opt.is_none() {
+                            ev_ref.shared.lock().unwrap().events.push_back(json!({
+                                "event": "relayPath",
+                                "state": "direct",
+                                "viaRelay": false,
+                            }));
+                        }
+                        return Ok((stream, hello, None, tn_opt));
                     }
 
                     let dial = relay_opt.expect("relay config present");
@@ -1088,7 +1131,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     match tls::connect("127.0.0.1", rb.local_port(), &key).await {
                         Ok(mut stream) => {
                             let hello = read_initial_hello(&mut stream).await?;
-                            Ok((stream, Some(hello), Some(rb)))
+                            Ok((stream, Some(hello), Some(rb), None))
                         }
                         Err(err) => {
                             let upstream = rb.last_error();
@@ -1106,7 +1149,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     }
                 }
             },
-            move |(stream, hello, relay_bridge), attempt| {
+            move |(stream, hello, relay_bridge, tailnet_bridge), attempt| {
                 let attempt = match stream.get_ref().peer_addr() {
                     Ok(addr) => {
                         let attempt = attempt.with_auxiliary(addr, run_key.clone());
@@ -1144,6 +1187,9 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         .await;
                     if let Some(rb) = relay_bridge {
                         rb.stop();
+                    }
+                    if let Some(tb) = tailnet_bridge {
+                        tailnet_bridge::close_bridge(&tb);
                     }
                     platform_ref.shared.lock().unwrap().relay_bridge = None;
                     peer.finished().await;
@@ -1698,6 +1744,24 @@ pub unsafe extern "C" fn qd_mobile_relay_inspect(ptr: *const u8, len: usize) -> 
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_tailnet_command(ptr: *const u8, len: usize) -> *mut c_char {
+    let Some(cmd_json) = slice_str(ptr, len) else {
+        return into_c_string(json!({ "ok": false, "error": "命令为空" }).to_string());
+    };
+    into_c_string(tailnet_bridge::execute_tailnet_command(cmd_json))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_port_mapping_command(ptr: *const u8, len: usize) -> *mut c_char {
+    let Some(cmd_json) = slice_str(ptr, len) else {
+        return into_c_string(json!({ "ok": false, "error": "命令为空" }).to_string());
+    };
+    into_c_string(tailnet_bridge::execute_port_mapping_command(
+        &RUNTIME, cmd_json,
+    ))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn qd_mobile_viewer_stop(handle: u64) {
     stop_viewer_internal(handle);
 }
@@ -1907,4 +1971,29 @@ pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_viewerStop(
     handle: jlong,
 ) {
     stop_viewer_internal(handle as u64);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_tailnetCommand(
+    env: *mut JNIEnv,
+    _class: jclass,
+    cmd_json: jstring,
+) -> jstring {
+    let raw = unsafe { read_jstring(env, cmd_json) }.unwrap_or_default();
+    unsafe { make_jstring(env, &tailnet_bridge::execute_tailnet_command(&raw)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_portMappingCommand(
+    env: *mut JNIEnv,
+    _class: jclass,
+    cmd_json: jstring,
+) -> jstring {
+    let raw = unsafe { read_jstring(env, cmd_json) }.unwrap_or_default();
+    unsafe {
+        make_jstring(
+            env,
+            &tailnet_bridge::execute_port_mapping_command(&RUNTIME, &raw),
+        )
+    }
 }

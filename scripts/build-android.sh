@@ -38,7 +38,10 @@ else
     targets=("$arch_mode")
 fi
 
-# 1. Cross-compile Rust JNI shared libraries with 16 KB ELF max-page-size alignment.
+# 1. Cross-compile embedded Tailscale (`libquietdesk_tailnet.so`) and Rust JNI (`libquietdesk_mobile_jni.so`)
+#    with 16 KB ELF max-page-size alignment.
+QUIETDESK_ANDROID_WORK_DIR="$work_root" ./scripts/build-tailnet-mobile.sh android "$arch_mode"
+
 jni_stage="$work_root/jni-libs"
 rm -rf "$jni_stage"
 for arch in "${targets[@]}"; do
