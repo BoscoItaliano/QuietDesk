@@ -1859,17 +1859,21 @@ public final class SessionActivity extends Activity implements TouchInputControl
         StringBuilder details = new StringBuilder("设备：").append(hudTitle.getText());
         if (connected) {
             details.append("\n状态：已连接");
+            details.append("\n本机型号：").append(Build.MODEL).append(" · Android ").append(Build.VERSION.RELEASE);
             details.append("\n实际线路：").append(liveRouteLabel());
             String latency = rttLabel();
             if (!latency.isEmpty()) {
-                details.append("\n往返延迟：").append(latency);
+                details.append("\n控制往返延迟：").append(latency);
             }
             details.append("\n视频尺寸：").append(videoWidth).append(" × ").append(videoHeight);
-            if (pictureReady && decoder != null) {
+            if (pictureReady && decoder != null && decoder.currentCodec() >= 0) {
                 details.append(" · ").append(decoder.currentCodec() == 1 ? "HEVC" : "H.264");
             }
             if (mediaCommitted) {
                 details.append("\n媒体流已就绪");
+            }
+            if (decoder != null) {
+                details.append("\n").append(decoder.diagnosticSummary());
             }
             details.append("\n输入：").append(canInjectControl() ? "可控制" : "仅观看");
             if (remoteAudioEnabled) {
