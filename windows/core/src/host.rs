@@ -15,8 +15,10 @@ use crate::media::window::{self, RoundTrips};
 use crate::media::{FeedbackKind, FragmentFeatures, MediaFrameHeader, MediaPath, MediaStreamId};
 use crate::media::{Gate, HostFrame, HostMedia, HostMediaEvent, MediaControl, MediaFeedback, MediaOperation};
 use crate::messages::{
-    ControlStatus, DeviceIdentity, HOST_ENDED_REASON, Hello, InputAction, InputFeedback, InputKind, RemoteInput, SessionPauseRequest, SessionPauseResult,
-    SessionTermination, StreamSettings, StreamSettingsRequest, StreamSettingsResult, TerminationOperation, VideoCodec, VideoStreamState, device_display_name,
+    ControlStatus, DesktopActionRequest, DesktopActionResult, DeviceIdentity, HOST_ENDED_REASON, Hello, InputAction, InputFeedback, InputKind,
+    RemoteDesktopAction, RemoteInput, SessionEffectsRequest, SessionEffectsResult, SessionEffectsState, SessionPauseRequest, SessionPauseResult,
+    SessionTermination, StreamSettings, StreamSettingsRequest, StreamSettingsResult, TerminationOperation, TypeTextRequest, TypeTextResult, VideoCodec,
+    VideoStreamState, device_display_name,
 };
 use crate::peer::{PeerEvent, PeerHandle};
 use crate::tls::AuxiliaryRole;
@@ -353,6 +355,24 @@ pub trait HostPlatform {
     fn start_audio_capture(&mut self, _epoch: std::num::NonZeroU32, _redundant: bool, _paused: bool) -> Result<AudioCapture> {
         Err(DeskError::platform("当前系统不支持回传声音"))
     }
+    fn supports_type_text(&self) -> bool {
+        false
+    }
+    fn type_text(&mut self, _text: &str, _submit_return: bool) -> Result<usize> {
+        Err(DeskError::platform("当前系统不支持直接输入文字"))
+    }
+    fn supports_session_lock(&self) -> bool {
+        false
+    }
+    fn lock_screen(&mut self) -> Result<()> {
+        Err(DeskError::platform("当前系统不支持远端锁屏"))
+    }
+    fn supports_desktop_actions(&self) -> bool {
+        false
+    }
+    fn desktop_action(&mut self, _action: RemoteDesktopAction) -> Result<()> {
+        Err(DeskError::platform("当前系统不支持远端桌面动作"))
+    }
     fn open_clipboard(&mut self, _enabled: bool) -> Option<SessionClipboard> {
         None
     }
@@ -452,6 +472,8 @@ struct HostSession<'a, P: HostPlatform> {
     paused: bool,
     control_subscribed: bool,
     termination_subscribed: bool,
+    lock_on_disconnect: bool,
+    peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -488,12 +510,27 @@ pub async fn run<P: HostPlatform>(
 /// Accepts additional authenticated media streams during this control session.
 pub async fn run_with_auxiliary<P: HostPlatform>(
     peer: PeerHandle,
+    incoming: mpsc::Receiver<PeerEvent>,
+    platform: &mut P,
+    options: HostOptions,
+    commands: mpsc::UnboundedReceiver<HostCommand>,
+    events: impl Fn(HostEvent),
+    connections: impl Into<HostConnections>,
+) -> DeskError {
+    run_with_relay_assist(peer, incoming, platform, options, commands, events, connections, None).await
+}
+
+/// Runs a host session with an optional callback notified when a DTLS media session derives its `QDP1` peer-assist secret.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_relay_assist<P: HostPlatform>(
+    peer: PeerHandle,
     mut incoming: mpsc::Receiver<PeerEvent>,
     platform: &mut P,
     options: HostOptions,
     mut commands: mpsc::UnboundedReceiver<HostCommand>,
     events: impl Fn(HostEvent),
     connections: impl Into<HostConnections>,
+    peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
 ) -> DeskError {
     let connections = connections.into();
     let translator = HostInputTranslator::new(options.modifiers);
@@ -540,10 +577,15 @@ pub async fn run_with_auxiliary<P: HostPlatform>(
         paused: false,
         control_subscribed: false,
         termination_subscribed: false,
+        lock_on_disconnect: false,
+        peer_assist_observer,
     };
     session.datagrams.host_observer = connections.datagram_observer;
     let reason = session.serve(&mut incoming, &mut commands, &events).await;
     session.release_input();
+    if session.lock_on_disconnect && session.platform.supports_session_lock() {
+        let _ = session.platform.lock_screen();
+    }
     session.platform.stop();
     peer.close();
     reason
@@ -676,14 +718,14 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 display_switching_v1: self.displays.as_ref().map(|_| true),
                 displays: self.displays.as_ref().map(|layout| layout.displays.clone()),
                 selected_display_id: self.displays.as_ref().map(|layout| layout.selected_display_id),
-                type_text_v1: None,
-                session_effects: None,
-                session_lock_v1: None,
+                type_text_v1: self.platform.supports_type_text().then_some(true),
+                session_effects: self.platform.supports_session_lock().then_some(true),
+                session_lock_v1: self.platform.supports_session_lock().then_some(true),
                 display_dimming_v1: None,
                 built_in_display_dimmable: None,
                 session_unlock_v1: None,
                 screen_locked: None,
-                desktop_actions_v1: None,
+                desktop_actions_v1: self.platform.supports_desktop_actions().then_some(true),
             },
         )?)?;
         Ok(initial)
@@ -892,6 +934,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
         }
         if control.operation == MediaOperation::Offer {
             let udp = self.datagrams.offer(&control, true);
+            if udp && let (Some(observer), Some(secret)) = (&self.peer_assist_observer, self.datagrams.peer_assist_secret()) {
+                observer(secret);
+            }
             self.media.set_udp_available(udp);
             if !udp {
                 control.datagram_interactive = None;
@@ -1388,6 +1433,61 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 self.termination_subscribed = true;
             }
             MessageKind::AudioControl if self.supports_audio => self.audio.control(&message, self.platform, self.paused, self.peer)?,
+            MessageKind::TypeTextRequest if self.platform.supports_type_text() => {
+                let mut req: TypeTextRequest = message.read_json()?;
+                if !req.cancel {
+                    req.text = req.text.replace("\r\n", "\n").replace('\r', "\n");
+                }
+                req.validate()?;
+                let reply = if req.cancel {
+                    TypeTextResult { id: req.id, typed_count: 0, cancelled: true, error: None }
+                } else if !self.options.allow_control || self.paused || self.state.is_none() {
+                    TypeTextResult { id: req.id, typed_count: 0, cancelled: false, error: Some("当前未允许远端控制或会话已暂停".into()) }
+                } else {
+                    match self.platform.type_text(&req.text, req.submit_return) {
+                        Ok(typed) => {
+                            TypeTextResult { id: req.id, typed_count: typed.min(TypeTextRequest::MAXIMUM_CHARACTER_COUNT), cancelled: false, error: None }
+                        }
+                        Err(err) => {
+                            let text: String = err.to_string().chars().filter(|c| !c.is_control()).take(240).collect();
+                            TypeTextResult {
+                                id: req.id,
+                                typed_count: 0,
+                                cancelled: false,
+                                error: Some(if text.is_empty() { "无法输入文字".into() } else { text }),
+                            }
+                        }
+                    }
+                };
+                self.peer.send(&Message::json(MessageKind::TypeTextResult, &reply)?)?;
+            }
+            MessageKind::SessionEffectsRequest if self.platform.supports_session_lock() => {
+                let req: SessionEffectsRequest = message.read_json()?;
+                let error = if !self.options.allow_control {
+                    Some("当前未允许远端控制".into())
+                } else {
+                    self.lock_on_disconnect = req.state.lock_on_disconnect;
+                    None
+                };
+                let reply = SessionEffectsResult {
+                    id: Some(req.id),
+                    state: SessionEffectsState { muted: false, privacy: false, lock_on_disconnect: self.lock_on_disconnect, dim_built_in_display: false },
+                    error,
+                };
+                self.peer.send(&Message::json(MessageKind::SessionEffectsResult, &reply)?)?;
+            }
+            MessageKind::DesktopActionRequest if self.platform.supports_desktop_actions() => {
+                let req: DesktopActionRequest = message.read_json()?;
+                let error = if !self.options.allow_control || self.paused {
+                    Some("当前未允许远端控制".into())
+                } else {
+                    self.platform.desktop_action(req.action).err().map(|e| {
+                        let s: String = e.to_string().chars().filter(|c| !c.is_control()).take(240).collect();
+                        if s.is_empty() { "无法执行远端动作".into() } else { s }
+                    })
+                };
+                self.peer.send(&Message::json(MessageKind::DesktopActionResult, &DesktopActionResult { id: req.id, error })?)?;
+            }
             kind if SessionClipboard::accepts(kind) => {
                 self.clipboard.as_ref().ok_or_else(|| DeskError::invalid("尚未协商自动剪贴板"))?.receive(message)?;
             }

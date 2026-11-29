@@ -23,6 +23,8 @@ import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.List;
 import local.quietdesk.mobile.core.NativeBridge;
+import local.quietdesk.mobile.host.HostCaptureService;
+import local.quietdesk.mobile.host.HostSharingActivity;
 import local.quietdesk.mobile.net.LanDiscovery;
 import local.quietdesk.mobile.net.WakeOnLan;
 import local.quietdesk.mobile.qr.QrScannerActivity;
@@ -44,6 +46,7 @@ public final class MainActivity extends Activity {
 
     private LinearLayout discoveredSection;
     private LinearLayout savedSection;
+    private Button shareThisDeviceBtn;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -60,6 +63,12 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (shareThisDeviceBtn != null) {
+            shareThisDeviceBtn.setText(
+                    HostCaptureService.isSharingActive()
+                            ? "● 正在共享本机屏幕（点击管理被控端）"
+                            : "共享此安卓屏幕（作为被控端）");
+        }
         lanDiscovery.start();
         renderLists();
         AndroidUpdater.maybeAutoCheckWhenIdle(this);
@@ -154,6 +163,20 @@ public final class MainActivity extends Activity {
         tunnelActions.addView(updateBtn, tnLp3);
 
         root.addView(tunnelActions, tunnelRowLp);
+
+        // Host Mode row: Share this Android device screen
+        shareThisDeviceBtn = new Button(this);
+        shareThisDeviceBtn.setAllCaps(false);
+        shareThisDeviceBtn.setText(
+                HostCaptureService.isSharingActive()
+                        ? "● 正在共享本机屏幕（点击管理被控端）"
+                        : "共享此安卓屏幕（作为被控端）");
+        shareThisDeviceBtn.setOnClickListener(
+                v -> startActivity(new Intent(this, HostSharingActivity.class)));
+        LinearLayout.LayoutParams hostRowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hostRowLp.topMargin = dp(6);
+        root.addView(shareThisDeviceBtn, hostRowLp);
 
         // Search input
         EditText searchInput = new EditText(this);

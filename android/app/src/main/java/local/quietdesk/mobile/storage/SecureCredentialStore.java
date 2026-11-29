@@ -134,6 +134,57 @@ public final class SecureCredentialStore {
         prefs.edit().remove("relay_" + endpointKey).apply();
     }
 
+    public void saveHostOwnerKeyBase64(String rawBase64) {
+        if (rawBase64 == null || rawBase64.trim().isEmpty()) {
+            return;
+        }
+        try {
+            byte[] raw = Base64.decode(rawBase64.trim(), Base64.DEFAULT);
+            if (raw.length != 32) {
+                return;
+            }
+            SecretKey key = getOrCreateSecretKey();
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, key);
+            byte[] iv = cipher.getIV();
+            if (iv == null || iv.length != GCM_IV_BYTES) {
+                return;
+            }
+            byte[] encrypted = cipher.doFinal(rawBase64.trim().getBytes(StandardCharsets.UTF_8));
+            byte[] combined = new byte[GCM_IV_BYTES + encrypted.length];
+            System.arraycopy(iv, 0, combined, 0, GCM_IV_BYTES);
+            System.arraycopy(encrypted, 0, combined, GCM_IV_BYTES, encrypted.length);
+            prefs.edit().putString("host_owner_key_v1", Base64.encodeToString(combined, Base64.NO_WRAP)).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    public String loadHostOwnerKeyBase64() {
+        String encoded = prefs.getString("host_owner_key_v1", null);
+        if (encoded == null || encoded.isEmpty()) {
+            return null;
+        }
+        try {
+            byte[] combined = Base64.decode(encoded, Base64.NO_WRAP);
+            if (combined.length <= GCM_IV_BYTES + 16) {
+                return null;
+            }
+            byte[] iv = new byte[GCM_IV_BYTES];
+            byte[] ciphertext = new byte[combined.length - GCM_IV_BYTES];
+            System.arraycopy(combined, 0, iv, 0, GCM_IV_BYTES);
+            System.arraycopy(combined, GCM_IV_BYTES, ciphertext, 0, ciphertext.length);
+
+            SecretKey key = getOrCreateSecretKey();
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
+            String candidate = new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8).trim();
+            byte[] decoded = Base64.decode(candidate, Base64.DEFAULT);
+            return decoded.length == 32 ? candidate : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private static synchronized SecretKey getOrCreateSecretKey() throws Exception {
         KeyStore ks = KeyStore.getInstance(KEYSTORE_PROVIDER);
         ks.load(null);

@@ -549,6 +549,13 @@ private final class AndroidNativeDylib {
     private let fnPortMappingCmd: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnVerifyAndroidUpdate: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnVerifyApkFile: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnHostStart: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnHostHasFrameCredit: @convention(c) (UInt64) -> Bool
+    private let fnHostSubmitH264: @convention(c) (UInt64, UnsafePointer<UInt8>, Int) -> Int32
+    private let fnHostSubmitAudioPcmI16: @convention(c) (UInt64, UnsafePointer<UInt8>, Int) -> Int32
+    private let fnHostPollEvents: @convention(c) (UInt64) -> UnsafeMutablePointer<CChar>?
+    private let fnHostCommand: @convention(c) (UInt64, UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnHostStop: @convention(c) (UInt64) -> Void
     private let fnViewerStop: @convention(c) (UInt64) -> Void
     private let fnStringFree: @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
 
@@ -581,6 +588,13 @@ private final class AndroidNativeDylib {
         fnPortMappingCmd = try sym("qd_mobile_port_mapping_command")
         fnVerifyAndroidUpdate = try sym("qd_mobile_verify_android_update")
         fnVerifyApkFile = try sym("qd_mobile_verify_apk_file")
+        fnHostStart = try sym("qd_mobile_host_start")
+        fnHostHasFrameCredit = try sym("qd_mobile_host_has_frame_credit")
+        fnHostSubmitH264 = try sym("qd_mobile_host_submit_h264")
+        fnHostSubmitAudioPcmI16 = try sym("qd_mobile_host_submit_audio_pcm_i16")
+        fnHostPollEvents = try sym("qd_mobile_host_poll_events")
+        fnHostCommand = try sym("qd_mobile_host_command")
+        fnHostStop = try sym("qd_mobile_host_stop")
         fnViewerStop = try sym("qd_mobile_viewer_stop")
         fnStringFree = try sym("qd_mobile_string_free")
     }
@@ -747,6 +761,55 @@ private final class AndroidNativeDylib {
             throw MobileCheckFailure("Invalid JSON from qd_mobile_verify_apk_file: \(jsonStr)")
         }
         return obj
+    }
+
+    func hostStart(_ req: [String: Any]) throws -> [String: Any] {
+        let data = try JSONSerialization.data(withJSONObject: req)
+        let jsonStr = data.withUnsafeBytes { raw in
+            takeString(fnHostStart(raw.bindMemory(to: UInt8.self).baseAddress!, raw.count))
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any] else {
+            throw MobileCheckFailure("Invalid JSON from qd_mobile_host_start: \(jsonStr)")
+        }
+        return obj
+    }
+
+    func hostHasFrameCredit(_ handle: UInt64) -> Bool {
+        fnHostHasFrameCredit(handle)
+    }
+
+    func hostSubmitH264(_ handle: UInt64, annexB: Data) -> Int32 {
+        annexB.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return -2 }
+            return fnHostSubmitH264(handle, ptr, annexB.count)
+        }
+    }
+
+    func hostSubmitAudioPcmI16(_ handle: UInt64, pcmBytes: Data) -> Int32 {
+        pcmBytes.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return -2 }
+            return fnHostSubmitAudioPcmI16(handle, ptr, pcmBytes.count)
+        }
+    }
+
+    func hostPollEvents(_ handle: UInt64) -> [[String: Any]] {
+        let raw = takeString(fnHostPollEvents(handle))
+        return (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [[String: Any]]) ?? []
+    }
+
+    func hostCommand(_ handle: UInt64, _ cmd: [String: Any]) throws -> [String: Any] {
+        let data = try JSONSerialization.data(withJSONObject: cmd)
+        let jsonStr = data.withUnsafeBytes { raw in
+            takeString(fnHostCommand(handle, raw.bindMemory(to: UInt8.self).baseAddress!, raw.count))
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any] else {
+            throw MobileCheckFailure("Invalid JSON from qd_mobile_host_command: \(jsonStr)")
+        }
+        return obj
+    }
+
+    func hostStop(_ handle: UInt64) {
+        fnHostStop(handle)
     }
 }
 
@@ -2290,6 +2353,199 @@ private struct MobileInteropChecks {
                 "expectedSha256": apkSha256
             ])
             try require(apkTampered["ok"] as? Bool == false, "Tampered APK passed SHA-256 check!")
+        }
+
+        checkCase("Android Host Mode M-WP8 registers on Relay, upgrades QDP1 hole-punching, streams H.264 + 48kHz Opus to iOS viewer, and gates gestures/typeText/actions") {
+            let android = try AndroidNativeDylib(path: dylibPath)
+            let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("quietdesk-mwp8-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            let hostDeviceUUID = UUID()
+            let hostPairingKey = try PairingKey.generate()
+            let certDerBase64 = relayProcess.certificate.der.base64EncodedString()
+
+            let started = try android.hostStart([
+                "deviceName": "Pixel 9 Pro 被控端",
+                "deviceId": hostDeviceUUID.uuidString,
+                "pairingCode": hostPairingKey.code,
+                "port": 0,
+                "allowEphemeralFallback": true,
+                "screenWidth": 320,
+                "screenHeight": 240,
+                "allowControl": true,
+                "audioEnabled": true,
+                "clipboardEnabled": true,
+                "storageDir": tmpDir.appendingPathComponent("host_clip", isDirectory: true).path,
+                "relays": [[
+                    "endpoint": relayProcess.endpoint.address,
+                    "accessKeyBase64": relayProcess.accessKey.base64EncodedString(),
+                    "pinnedCertDerBase64": certDerBase64,
+                    "pinnedCertSha256Hex": relayProcess.certificate.fingerprint,
+                    "peerAssist": "automatic"
+                ]]
+            ])
+            try require(started["ok"] as? Bool == true, "Android hostStart failed: \(started)")
+            guard let hostHandleNum = started["handle"] as? NSNumber else {
+                throw MobileCheckFailure("Missing host handle: \(started)")
+            }
+            let hostHandle = hostHandleNum.uint64Value
+            defer { android.hostStop(hostHandle) }
+
+            // Convert VideoToolbox H.264 VideoPackets into MediaCodec-style Annex-B byte streams
+            let annexBFrames: [Data] = try packets.map { pkt in
+                var out = Data()
+                let sc = Data([0x00, 0x00, 0x00, 0x01])
+                if !pkt.sps.isEmpty { out.append(sc); out.append(pkt.sps) }
+                if !pkt.pps.isEmpty { out.append(sc); out.append(pkt.pps) }
+                var reader = ByteReader(pkt.avcc)
+                while reader.remaining > 0 {
+                    let len: UInt32 = try reader.take()
+                    let nal = try reader.bytes(Int(len))
+                    out.append(sc)
+                    out.append(nal)
+                }
+                return out
+            }
+
+            // 20ms of 48kHz stereo signed 16-bit PCM (960 frames * 2 channels * 2 bytes = 3840 bytes)
+            var pcmChunk = Data(capacity: 3840)
+            for i in 0..<960 {
+                let val = Int16(sin(Double(i) * 2.0 * .pi * 440.0 / 48_000.0) * 10_000.0)
+                var le = val.littleEndian
+                withUnsafeBytes(of: &le) { pcmChunk.append(contentsOf: $0) }
+                withUnsafeBytes(of: &le) { pcmChunk.append(contentsOf: $0) }
+            }
+
+            let pumpEvents = SharedBox<[[String: Any]]>([])
+            let stopPump = SharedBox(false)
+            let pumpQueue = DispatchQueue(label: "mwp8.host.pump")
+            let pumpTimer = DispatchSource.makeTimerSource(queue: pumpQueue)
+            var frameCursor = 0
+            var audioCaptureRequested = false
+            var needIdrNext = true
+            pumpTimer.schedule(deadline: .now(), repeating: .milliseconds(15))
+            pumpTimer.setEventHandler {
+                guard !stopPump.get() else { return }
+                let evs = android.hostPollEvents(hostHandle)
+                if !evs.isEmpty {
+                    for ev in evs {
+                        let t = ev["event"] as? String
+                        if t == "encoderConfigure" || t == "requestKeyFrame" {
+                            needIdrNext = true
+                        } else if t == "audioCapture" {
+                            audioCaptureRequested = (ev["enabled"] as? Bool) == true
+                        }
+                    }
+                    pumpEvents.update { $0.append(contentsOf: evs) }
+                }
+                if needIdrNext || android.hostHasFrameCredit(hostHandle) {
+                    let idx = needIdrNext ? 0 : (frameCursor % annexBFrames.count)
+                    let res = android.hostSubmitH264(hostHandle, annexB: annexBFrames[idx])
+                    if res == 1 {
+                        needIdrNext = false
+                        frameCursor += 1
+                    }
+                }
+                if audioCaptureRequested {
+                    _ = android.hostSubmitAudioPcmI16(hostHandle, pcmBytes: pcmChunk)
+                }
+            }
+            pumpTimer.resume()
+            defer {
+                stopPump.update { $0 = true }
+                pumpTimer.cancel()
+            }
+
+            try waitUntil("Android Host registers online on local quietdesk-relay") {
+                pumpEvents.get().contains {
+                    ($0["event"] as? String) == "relayStatus" && ($0["state"] as? String) == "online"
+                }
+            }
+
+            // Connect iOS MobileViewerSession to Android Host over Self-Hosted Relay + QDP1 hole-punching
+            let relayInfo = try RelayConnectionInfo(
+                endpoint: relayProcess.endpoint,
+                deviceID: hostDeviceUUID,
+                strategy: .relay
+            )
+            let viewer = MainActor.assumeIsolated {
+                MobileViewerSession(
+                    enableHardwareAudioOutput: false,
+                    clipboardBaseDirectory: tmpDir.appendingPathComponent("ios_viewer", isDirectory: true)
+                )
+            }
+            defer { MainActor.assumeIsolated { viewer.disconnect() } }
+
+            MainActor.assumeIsolated {
+                viewer.start(MobileViewerSession.Target(
+                    displayTitle: "Pixel 9 Pro 被控端",
+                    host: "",
+                    port: 5908,
+                    key: hostPairingKey,
+                    autoReconnect: false,
+                    relay: relayInfo,
+                    relayAccessKey: relayProcess.accessKey,
+                    relayCertificate: relayProcess.certificate,
+                    relayPeerAssist: .automatic
+                ))
+            }
+
+            try waitUntil("iOS viewer connects to Android Host via Relay, upgrades QDP1 direct UDP, and hardware-decodes H.264", seconds: 18) {
+                MainActor.assumeIsolated {
+                    guard case .direct = viewer.relayPeerPathState else { return false }
+                    return viewer.phase == .connected
+                        && viewer.canControl
+                        && viewer.decodedFrameCount >= 4
+                }
+            }
+
+            // Enable 48kHz Opus system audio from Android Host -> iOS Viewer
+            MainActor.assumeIsolated { viewer.setRemoteAudioEnabled(true) }
+            try waitUntil("iOS viewer decodes 48kHz Opus audio streamed from Android Host") {
+                MainActor.assumeIsolated { viewer.remoteAudioEnabled && viewer.decodedAudioChunks >= 4 }
+            }
+
+            // Send tap, right-click long-press, scroll, Chinese typeTextV1, desktop MissionControl -> Recents, and lockOnDisconnect
+            MainActor.assumeIsolated {
+                viewer.click(button: 0, clicks: 1)
+                viewer.click(button: 1, clicks: 1)
+                viewer.sendScroll(deltaX: 0, deltaY: -48, phase: .began)
+                viewer.sendScroll(deltaX: 0, deltaY: -48, phase: .ended)
+                viewer.sendCommittedText("你好安卓无障碍输入")
+                viewer.sendDesktopAction(.missionControl)
+                viewer.setSessionEffects(SessionEffectsState(muted: false, privacy: false, lockOnDisconnect: true, dimBuiltInDisplay: false))
+            }
+
+            try waitUntil("Android Host receives touchUp, longPress, scroll, Chinese typeText, and recents globalAction") {
+                let evs = pumpEvents.get()
+                let hasTap = evs.contains { ($0["event"] as? String) == "injectGesture" && ($0["kind"] as? String) == "touchUp" }
+                let hasLongPress = evs.contains { ($0["event"] as? String) == "injectGesture" && ($0["kind"] as? String) == "longPress" }
+                let hasScroll = evs.contains { ($0["event"] as? String) == "injectGesture" && ($0["kind"] as? String) == "scroll" }
+                let hasText = evs.contains { ($0["event"] as? String) == "typeText" && ($0["text"] as? String) == "你好安卓无障碍输入" }
+                let hasRecents = evs.contains { ($0["event"] as? String) == "globalAction" && ($0["action"] as? String) == "recents" }
+                return hasTap && hasLongPress && hasScroll && hasText && hasRecents
+            }
+
+            // Live control revocation on Android Host must notify viewer and gate further input
+            let revokeResp = try android.hostCommand(hostHandle, ["cmd": "setAllowControl", "allowed": false])
+            try require(revokeResp["ok"] as? Bool == true, "setAllowControl(false) failed: \(revokeResp)")
+            try waitUntil("iOS viewer observes canControl == false after live revocation") {
+                MainActor.assumeIsolated { !viewer.canControl }
+            }
+
+            // Re-enable control so lockOnDisconnect executes when viewer disconnects, then disconnect viewer
+            _ = try android.hostCommand(hostHandle, ["cmd": "setAllowControl", "allowed": true])
+            try waitUntil("iOS viewer observes canControl == true") {
+                MainActor.assumeIsolated { viewer.canControl }
+            }
+            MainActor.assumeIsolated { viewer.disconnect() }
+            try waitUntil("Android Host triggers lockScreen globalAction on viewer disconnect") {
+                pumpEvents.get().contains {
+                    ($0["event"] as? String) == "globalAction" && ($0["action"] as? String) == "lockScreen"
+                }
+            }
         }
 
         print("Mobile interop checks: \(passed) passed, \(failed) failed")

@@ -5,6 +5,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+mod host_bridge;
 pub mod jni_ffi;
 mod tailnet_bridge;
 
@@ -1934,6 +1935,67 @@ pub unsafe extern "C" fn qd_mobile_verify_apk_file(ptr: *const u8, len: usize) -
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_host_start(ptr: *const u8, len: usize) -> *mut c_char {
+    let Some(req_json) = slice_str(ptr, len) else {
+        return into_c_string(json!({ "ok": false, "error": "参数为空" }).to_string());
+    };
+    into_c_string(host_bridge::start_host_json(&RUNTIME, req_json))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn qd_mobile_host_has_frame_credit(handle: u64) -> bool {
+    host_bridge::host_has_frame_credit(handle)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_host_submit_h264(
+    handle: u64,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    if ptr.is_null() || len == 0 {
+        return -2;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    host_bridge::host_submit_h264_annex_b(handle, slice)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_host_submit_audio_pcm_i16(
+    handle: u64,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    host_bridge::host_submit_audio_pcm_i16_le(handle, slice)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn qd_mobile_host_poll_events(handle: u64) -> *mut c_char {
+    into_c_string(host_bridge::host_poll_events_json(handle))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_host_command(
+    handle: u64,
+    ptr: *const u8,
+    len: usize,
+) -> *mut c_char {
+    let Some(cmd_json) = slice_str(ptr, len) else {
+        return into_c_string(json!({ "ok": false, "error": "命令为空" }).to_string());
+    };
+    into_c_string(host_bridge::host_command_json(handle, cmd_json))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn qd_mobile_host_stop(handle: u64) {
+    host_bridge::stop_host(handle);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn qd_mobile_viewer_stop(handle: u64) {
     stop_viewer_internal(handle);
 }
@@ -2188,4 +2250,101 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_veri
 ) -> jstring {
     let raw = unsafe { read_jstring(env, req_json) }.unwrap_or_default();
     unsafe { make_jstring(env, &verify_apk_file_json(&raw)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_formatInvitation(
+    env: *mut JNIEnv,
+    _class: jclass,
+    address: jstring,
+    port: jint,
+    pairing_code: jstring,
+) -> jstring {
+    let addr = unsafe { read_jstring(env, address) }.unwrap_or_default();
+    let code = unsafe { read_jstring(env, pairing_code) }.unwrap_or_default();
+    if !(1..=65_535).contains(&port) {
+        return unsafe { make_jstring(env, "") };
+    }
+    let formatted = PairingKey::parse(&code)
+        .and_then(|key| ConnectionInvitation::new(&addr, port as u16, &key))
+        .map(|inv| inv.text())
+        .unwrap_or_default();
+    unsafe { make_jstring(env, &formatted) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostStart(
+    env: *mut JNIEnv,
+    _class: jclass,
+    config_json: jstring,
+) -> jstring {
+    let raw = unsafe { read_jstring(env, config_json) }.unwrap_or_default();
+    unsafe { make_jstring(env, &host_bridge::start_host_json(&RUNTIME, &raw)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostHasFrameCredit(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) -> jboolean {
+    u8::from(host_bridge::host_has_frame_credit(handle as u64))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostSubmitH264AnnexB(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+    annex_b: jbyteArray,
+) -> jint {
+    const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+    let Some(bytes) = (unsafe { read_jbyte_array(env, annex_b, MAX_FRAME_BYTES) }) else {
+        return -2;
+    };
+    host_bridge::host_submit_h264_annex_b(handle as u64, &bytes)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostSubmitAudioPcm(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+    pcm_le_bytes: jbyteArray,
+) -> jint {
+    const MAX_PCM_BYTES: usize = 256 * 1024;
+    let Some(bytes) = (unsafe { read_jbyte_array(env, pcm_le_bytes, MAX_PCM_BYTES) }) else {
+        return -2;
+    };
+    host_bridge::host_submit_audio_pcm_i16_le(handle as u64, &bytes)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostPollEvents(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) -> jstring {
+    let events_json = host_bridge::host_poll_events_json(handle as u64);
+    unsafe { make_jstring(env, &events_json) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostCommand(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+    cmd_json: jstring,
+) -> jstring {
+    let raw = unsafe { read_jstring(env, cmd_json) }.unwrap_or_default();
+    unsafe { make_jstring(env, &host_bridge::host_command_json(handle as u64, &raw)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostStop(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) {
+    host_bridge::stop_host(handle as u64);
 }

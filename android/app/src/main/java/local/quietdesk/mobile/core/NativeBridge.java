@@ -50,5 +50,21 @@ public final class NativeBridge {
 
     public static native String verifyApkFile(String reqJson);
 
+    public static native String formatInvitation(String address, int port, String pairingCode);
+
+    public static native String hostStart(String configJson);
+
+    public static native boolean hostHasFrameCredit(long handle);
+
+    public static native int hostSubmitH264AnnexB(long handle, byte[] annexB);
+
+    public static native int hostSubmitAudioPcm(long handle, byte[] pcmLeBytes);
+
+    public static native String hostPollEvents(long handle);
+
+    public static native String hostCommand(long handle, String cmdJson);
+
+    public static native void hostStop(long handle);
+
     public static native void viewerStop(long handle);
 }

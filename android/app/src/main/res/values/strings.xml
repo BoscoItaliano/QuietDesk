@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">QuietDesk</string>
+    <string name="accessibility_service_label">QuietDesk 远端控制辅助服务</string>
+    <string name="accessibility_service_description">仅在您主动开启「共享本机屏幕」且勾选「允许远端控制」期间，代为执行经端到端加密认证的点击、滑动、返回与焦点文本框输入操作；停止共享后立即失效，绝不在后台读取或上传任何界面内容。</string>
 </resources>

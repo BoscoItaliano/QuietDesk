@@ -1,0 +1,1806 @@
+//! Android Host Mode (`M-WP8`) session bridge over `quietdesk_core::host` and `RelayHostRegistration`.
+//!
+//! Drives the full QuietDesk host state machine (TLS 1.2 PSK + DTLS 1.2 PSK UDP media + auxiliary
+//! TCP streams + 48 kHz Opus audio + `typeTextV1` + `sessionLockV1` + `desktopActionsV1` +
+//! self-hosted Relay registration with `QDP1` hole-punching) for Android `MediaProjection`,
+//! `AudioPlaybackCapture`, and `AccessibilityService`, as well as macOS `MobileInteropChecks`.
+
+use openssl::rand::rand_bytes;
+use quietdesk_core::audio::{AudioEncoder, INTERLEAVED_SAMPLES};
+use quietdesk_core::audio_session::{AudioCapture, CaptureEvent, CaptureWorker};
+use quietdesk_core::clipboard::{
+    Action as ClipAction, Exchange as ClipExchange, Input as ClipInput, Kind as ClipKind,
+    Payload as ClipPayload, Revision as ClipRevision, Role as ClipRole,
+};
+use quietdesk_core::clipboard_session::SessionClipboard;
+use quietdesk_core::error::{DeskError, Result};
+use quietdesk_core::host::{
+    self, FrameSink, FrameSubmission, HostCommand, HostConnections, HostEvent, HostOptions,
+    HostPlatform,
+};
+use quietdesk_core::input::{InjectOp, MouseButton};
+use quietdesk_core::keymap::{MacModifierMapping, PcKey, pc};
+use quietdesk_core::messages::{
+    RemoteDesktopAction, StreamSettings, VideoStreamState, device_display_name,
+};
+use quietdesk_core::pairing::PairingKey;
+use quietdesk_core::peer::{self, PeerConfig};
+use quietdesk_core::relay::{
+    self, RelayCandidateKind, RelayEndpoint, RelayHostConfig, RelayHostRegistration,
+    RelayHostStatus, RelayNodeCertificate, RelayPeerAssistMode, RelayPeerPathState,
+};
+use quietdesk_core::tls;
+use quietdesk_core::video::H264FrameAssembler;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket as StdUdpSocket};
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+static NEXT_HOST_HANDLE: AtomicU64 = AtomicU64::new(1);
+static HOSTS: LazyLock<Mutex<HashMap<u64, Arc<MobileHostInstance>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const MAX_HOST_EVENTS: usize = 512;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostRelaySpec {
+    endpoint: String,
+    access_key_base64: String,
+    #[serde(default)]
+    pinned_cert_der_base64: Option<String>,
+    #[serde(default)]
+    pinned_cert_sha256_hex: Option<String>,
+    #[serde(default)]
+    peer_assist: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostStartRequest {
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    owner_key_base64: Option<String>,
+    #[serde(default)]
+    pairing_code: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default = "default_true")]
+    allow_ephemeral_fallback: bool,
+    #[serde(default = "default_screen_width")]
+    screen_width: u32,
+    #[serde(default = "default_screen_height")]
+    screen_height: u32,
+    #[serde(default = "default_true")]
+    allow_control: bool,
+    #[serde(default)]
+    audio_enabled: bool,
+    #[serde(default = "default_true")]
+    clipboard_enabled: bool,
+    #[serde(default)]
+    storage_dir: Option<String>,
+    #[serde(default)]
+    relays: Vec<HostRelaySpec>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_screen_width() -> u32 {
+    1080
+}
+fn default_screen_height() -> u32 {
+    2400
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "cmd", rename_all = "camelCase")]
+enum HostBridgeCommand {
+    #[serde(rename_all = "camelCase")]
+    SetAllowControl {
+        allowed: bool,
+    },
+    DisconnectViewer,
+    #[serde(rename_all = "camelCase")]
+    RotatePairingCode {
+        #[serde(default)]
+        pairing_code: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetAudioEnabled {
+        enabled: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    UpdateScreenSize {
+        width: u32,
+        height: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetClipboardText {
+        text: String,
+    },
+    PullRemoteClipboard,
+    #[serde(rename_all = "camelCase")]
+    RespondFileOffer {
+        accept: bool,
+    },
+}
+
+enum ListenerControl {
+    AllowControl(bool),
+    DisconnectViewer,
+    RotateKey(PairingKey),
+    Stop,
+}
+
+struct ActiveAudioState {
+    encoder: AudioEncoder,
+    worker: CaptureWorker,
+    pcm_buf: Vec<f32>,
+    was_paused: bool,
+}
+
+struct HostSharedState {
+    events: VecDeque<Value>,
+    screen_width: u32,
+    screen_height: u32,
+    allow_control: bool,
+    audio_enabled: bool,
+    clipboard_enabled: bool,
+    pairing_code: String,
+    frame_sink: Option<FrameSink>,
+    assembler: H264FrameAssembler,
+    awaiting_keyframe: bool,
+    paused: bool,
+    audio: Option<ActiveAudioState>,
+    clipboard_text: Option<String>,
+    staged_clipboard: Option<ClipPayload>,
+    clipboard_tx: Option<mpsc::Sender<ClipInput>>,
+    local_clip_token: u64,
+    remote_manifest: Option<(ClipRevision, ClipKind)>,
+    pending_file_offer_rev: Option<ClipRevision>,
+}
+
+impl HostSharedState {
+    fn push_event(&mut self, event: Value) {
+        if self.events.len() >= MAX_HOST_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+}
+
+struct MobileHostInstance {
+    shared: Mutex<HostSharedState>,
+    control_tx: mpsc::UnboundedSender<ListenerControl>,
+    stop_tx: watch::Sender<bool>,
+    relays: Mutex<Vec<RelayHostRegistration>>,
+}
+
+impl MobileHostInstance {
+    fn emit(&self, event: Value) {
+        self.shared.lock().unwrap().push_event(event);
+    }
+}
+
+fn parse_peer_assist(raw: Option<&str>) -> RelayPeerAssistMode {
+    match raw.unwrap_or("automatic") {
+        "on" => RelayPeerAssistMode::On,
+        "off" => RelayPeerAssistMode::Off,
+        _ => RelayPeerAssistMode::Automatic,
+    }
+}
+
+fn discover_lan_ipv4() -> Vec<String> {
+    let mut out = Vec::new();
+    for target in ["192.0.2.1:80", "198.51.100.1:80", "8.8.8.8:80"] {
+        if let Ok(sock) = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            && sock.connect(target).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && let IpAddr::V4(v4) = local.ip()
+            && !v4.is_loopback()
+            && !v4.is_unspecified()
+        {
+            let txt = v4.to_string();
+            if !out.contains(&txt) {
+                out.push(txt);
+            }
+        }
+    }
+    out
+}
+
+pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
+    let req: HostStartRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => {
+            return json!({ "ok": false, "error": format!("被控端启动参数无效：{e}") }).to_string();
+        }
+    };
+
+    let device_id = match req.device_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => match Uuid::parse_str(raw.trim()) {
+            Ok(id) => id,
+            Err(_) => return json!({ "ok": false, "error": "设备 UUID 格式无效" }).to_string(),
+        },
+        None => Uuid::new_v4(),
+    };
+
+    let mut owner_key = [0u8; 32];
+    if let Some(b64) = req
+        .owner_key_base64
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        match relay::base64_decode(b64.trim()).filter(|v| v.len() == 32) {
+            Some(decoded) => owner_key.copy_from_slice(&decoded),
+            None => return json!({ "ok": false, "error": "中继归属密钥长度无效" }).to_string(),
+        }
+    } else if rand_bytes(&mut owner_key).is_err() {
+        return json!({ "ok": false, "error": "无法生成中继归属密钥" }).to_string();
+    }
+
+    let pairing_key = match req.pairing_code.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(code) => match PairingKey::parse(code) {
+            Ok(k) => k,
+            Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+        },
+        None => match PairingKey::generate() {
+            Ok(k) => k,
+            Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+        },
+    };
+    let pairing_code = pairing_key.code();
+
+    if let Err(e) = tls::Acceptor::new(&pairing_key) {
+        return json!({ "ok": false, "error": e.to_string() }).to_string();
+    }
+
+    let requested_port = req.port.unwrap_or(5908);
+    let listener_res = runtime.block_on(async {
+        match TcpListener::bind(("0.0.0.0", requested_port)).await {
+            Ok(l) => Ok(l),
+            Err(_) if requested_port != 0 && req.allow_ephemeral_fallback => {
+                TcpListener::bind(("0.0.0.0", 0)).await
+            }
+            Err(e) => Err(e),
+        }
+    });
+    let listener = match listener_res {
+        Ok(l) => l,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "error": format!("无法绑定被控端监听端口：{e}")
+            })
+            .to_string();
+        }
+    };
+    let local_port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(e) => {
+            return json!({ "ok": false, "error": format!("无法读取监听端口：{e}") }).to_string();
+        }
+    };
+
+    let mut parsed_relays = Vec::new();
+    for spec in &req.relays {
+        let endpoint = match RelayEndpoint::parse(&spec.endpoint) {
+            Ok(ep) => ep,
+            Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+        };
+        let Some(ak_vec) =
+            relay::base64_decode(spec.access_key_base64.trim()).filter(|v| v.len() == 32)
+        else {
+            return json!({ "ok": false, "error": "中继访问密钥无效（需 32 字节 Base64）" })
+                .to_string();
+        };
+        let mut access_key = [0u8; 32];
+        access_key.copy_from_slice(&ak_vec);
+
+        let pinned_cert = match spec
+            .pinned_cert_der_base64
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(der_b64) => {
+                let Some(der) = relay::base64_decode(der_b64.trim()) else {
+                    return json!({ "ok": false, "error": "中继固定证书 Base64 无效" }).to_string();
+                };
+                let cert = match RelayNodeCertificate::from_bytes(&der) {
+                    Ok(c) => c,
+                    Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+                };
+                if let Some(expected_hex) = spec
+                    .pinned_cert_sha256_hex
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let actual_clean = cert.fingerprint_sha256().replace(':', "");
+                    let expected_clean = expected_hex.trim().replace(':', "");
+                    if !actual_clean.eq_ignore_ascii_case(&expected_clean) {
+                        return json!({ "ok": false, "error": "中继固定证书 SHA-256 指纹不匹配" })
+                            .to_string();
+                    }
+                }
+                if let Err(e) = cert.validate_for(&endpoint) {
+                    return json!({ "ok": false, "error": e.to_string() }).to_string();
+                }
+                Some(cert)
+            }
+            None => None,
+        };
+        let peer_assist = parse_peer_assist(spec.peer_assist.as_deref());
+        parsed_relays.push((endpoint, access_key, pinned_cert, peer_assist));
+    }
+
+    let screen_w = req.screen_width.clamp(240, 8192);
+    let screen_h = req.screen_height.clamp(240, 8192);
+    let storage_dir = req
+        .storage_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let device_name = device_display_name(if req.device_name.trim().is_empty() {
+        "Android 设备"
+    } else {
+        &req.device_name
+    });
+
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    let instance = Arc::new(MobileHostInstance {
+        shared: Mutex::new(HostSharedState {
+            events: VecDeque::new(),
+            screen_width: screen_w,
+            screen_height: screen_h,
+            allow_control: req.allow_control,
+            audio_enabled: req.audio_enabled,
+            clipboard_enabled: req.clipboard_enabled,
+            pairing_code: pairing_code.clone(),
+            frame_sink: None,
+            assembler: H264FrameAssembler::default(),
+            awaiting_keyframe: true,
+            paused: false,
+            audio: None,
+            clipboard_text: None,
+            staged_clipboard: None,
+            clipboard_tx: None,
+            local_clip_token: 0,
+            remote_manifest: None,
+            pending_file_offer_rev: None,
+        }),
+        control_tx,
+        stop_tx,
+        relays: Mutex::new(Vec::new()),
+    });
+
+    let inst_for_relays = instance.clone();
+    runtime.block_on(async {
+        let mut regs = Vec::with_capacity(parsed_relays.len());
+        for (endpoint, access_key, pinned_cert, peer_assist) in parsed_relays {
+            let ep_label = endpoint.address();
+            let status_inst = inst_for_relays.clone();
+            let status_ep = ep_label.clone();
+            let path_inst = inst_for_relays.clone();
+            let path_ep = ep_label;
+            let reg = RelayHostRegistration::start(RelayHostConfig {
+                endpoint,
+                access_key,
+                device_id,
+                owner_key,
+                local_port,
+                pinned_cert,
+                peer_assist,
+                on_status: Some(Arc::new(move |st| {
+                    let (state_str, err_opt) = match st {
+                        RelayHostStatus::Connecting => ("connecting", None),
+                        RelayHostStatus::Online => ("online", None),
+                        RelayHostStatus::Failed(err) => ("failed", Some(err)),
+                    };
+                    status_inst.emit(json!({
+                        "event": "relayStatus",
+                        "endpoint": status_ep,
+                        "state": state_str,
+                        "error": err_opt,
+                    }));
+                })),
+                on_peer_path: Some(Arc::new(move |path| {
+                    let path_str = match path {
+                        RelayPeerPathState::Relay => "relay",
+                        RelayPeerPathState::Checking => "checking",
+                        RelayPeerPathState::Direct(RelayCandidateKind::Host) => "directLan",
+                        RelayPeerPathState::Direct(_) => "directP2p",
+                        RelayPeerPathState::RelayFaster => "relayFaster",
+                        RelayPeerPathState::Unreachable => "unreachable",
+                    };
+                    path_inst.emit(json!({
+                        "event": "relayPeerPath",
+                        "endpoint": path_ep,
+                        "path": path_str,
+                    }));
+                })),
+            });
+            regs.push(reg);
+        }
+        *inst_for_relays.relays.lock().unwrap() = regs;
+    });
+
+    let handle = NEXT_HOST_HANDLE.fetch_add(1, Ordering::Relaxed);
+    HOSTS.lock().unwrap().insert(handle, instance.clone());
+
+    runtime.spawn(serve_mobile_host(
+        instance,
+        listener,
+        pairing_key,
+        device_name,
+        device_id,
+        storage_dir,
+        control_rx,
+        stop_rx,
+    ));
+
+    json!({
+        "ok": true,
+        "handle": handle,
+        "localPort": local_port,
+        "deviceId": device_id.hyphenated().to_string(),
+        "pairingCode": pairing_code,
+        "ownerKeyBase64": relay::base64_encode(&owner_key),
+        "lanIpv4": discover_lan_ipv4(),
+    })
+    .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_mobile_host(
+    instance: Arc<MobileHostInstance>,
+    listener: TcpListener,
+    initial_key: PairingKey,
+    device_name: String,
+    device_id: Uuid,
+    storage_dir: Option<PathBuf>,
+    mut control_rx: mpsc::UnboundedReceiver<ListenerControl>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut acceptor = match tls::Acceptor::new(&initial_key) {
+        Ok(a) => a,
+        Err(e) => {
+            instance.emit(json!({ "event": "hostError", "error": e.to_string() }));
+            return;
+        }
+    };
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        let mut waiting = tls::PendingHandshakes::new(&acceptor);
+        let stream = loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() { return; }
+                }
+                accepted = listener.accept() => {
+                    if let Ok((tcp, _)) = accepted {
+                        let _ = tcp.set_nodelay(true);
+                        waiting.start(tcp);
+                    }
+                }
+                ctrl = control_rx.recv() => {
+                    match ctrl {
+                        Some(ListenerControl::AllowControl(allowed)) => {
+                            instance.shared.lock().unwrap().allow_control = allowed;
+                        }
+                        Some(ListenerControl::DisconnectViewer) => {}
+                        Some(ListenerControl::RotateKey(new_key)) => {
+                            if let Ok(new_acc) = tls::Acceptor::new(&new_key) {
+                                acceptor = new_acc;
+                                waiting = tls::PendingHandshakes::new(&acceptor);
+                            }
+                        }
+                        Some(ListenerControl::Stop) | None => return,
+                    }
+                }
+                secured = waiting.next() => {
+                    match secured {
+                        Ok((None, s)) => break s,
+                        Ok((Some(_), _)) => {}
+                        Err(_) => {}
+                    }
+                }
+            }
+        };
+        drop(waiting);
+
+        let (allow_control, clipboard_enabled) = {
+            let guard = instance.shared.lock().unwrap();
+            (guard.allow_control, guard.clipboard_enabled)
+        };
+        let options = HostOptions {
+            name: device_name.clone(),
+            device_id: Some(device_id),
+            allow_control,
+            clipboard: clipboard_enabled,
+            preferred: StreamSettings::new(1920, 30, 8),
+            limit: StreamSettings::new(2560, 60, 25),
+            modifiers: MacModifierMapping::default(),
+            preferred_display: None,
+        };
+
+        let mut active = tls::PendingHandshakes::new(&acceptor);
+        let (aux_tx, aux_rx) = mpsc::channel(4);
+        let local_addr = stream.get_ref().local_addr().ok();
+        let connections = HostConnections {
+            auxiliary: Some(aux_rx),
+            datagram: local_addr,
+            datagram_observer: None,
+        };
+
+        let relay_assist_inst = instance.clone();
+        let peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>> =
+            Some(Arc::new(move |secret| {
+                let regs = relay_assist_inst.relays.lock().unwrap();
+                for reg in regs.iter() {
+                    reg.enable_peer_assist(secret);
+                }
+            }));
+
+        instance.emit(json!({ "event": "viewerConnected" }));
+
+        let (peer, incoming) = peer::spawn(stream, PeerConfig::default());
+        let (session_cmd_tx, session_cmd_rx) = mpsc::unbounded_channel();
+        let mut platform = AndroidHostPlatform::new(instance.clone(), storage_dir.clone());
+        let evt_inst = instance.clone();
+
+        let session_fut = host::run_with_relay_assist(
+            peer.clone(),
+            incoming,
+            &mut platform,
+            options,
+            session_cmd_rx,
+            move |event| match event {
+                HostEvent::ViewerIdentity(id) => {
+                    evt_inst.emit(json!({
+                        "event": "viewerIdentity",
+                        "id": id.id.hyphenated().to_string(),
+                        "name": id.name,
+                    }));
+                }
+                HostEvent::Streaming(state) => {
+                    evt_inst.emit(json!({
+                        "event": "streaming",
+                        "width": state.width,
+                        "height": state.height,
+                        "fps": state.settings.frames_per_second,
+                        "megabits": state.settings.megabits,
+                    }));
+                }
+                HostEvent::Paused(paused) => {
+                    evt_inst.emit(json!({
+                        "event": "paused",
+                        "paused": paused,
+                    }));
+                }
+                HostEvent::RoundTrip(ms) => {
+                    evt_inst.emit(json!({
+                        "event": "rtt",
+                        "milliseconds": ms,
+                    }));
+                }
+                HostEvent::ClipboardStatus(status) => {
+                    evt_inst.emit(json!({
+                        "event": "clipboardStatus",
+                        "status": status,
+                    }));
+                }
+                HostEvent::Displays { .. } | HostEvent::LocalDisplaySelected(_) => {}
+            },
+            connections,
+            peer_assist_observer,
+        );
+        tokio::pin!(session_fut);
+
+        let mut stopping = false;
+        let reason = loop {
+            tokio::select! {
+                reason = &mut session_fut => break reason,
+                _ = stop_rx.changed(), if !stopping => {
+                    if *stop_rx.borrow() {
+                        stopping = true;
+                        let _ = session_cmd_tx.send(HostCommand::End);
+                    }
+                }
+                accepted = listener.accept(), if !stopping => {
+                    if let Ok((tcp, _)) = accepted {
+                        let _ = tcp.set_nodelay(true);
+                        active.start(tcp);
+                    }
+                }
+                secured = active.next(), if !stopping => {
+                    if let Ok((Some(role), s)) = secured {
+                        let _ = aux_tx.try_send((role, s));
+                    }
+                }
+                ctrl = control_rx.recv(), if !stopping => {
+                    match ctrl {
+                        Some(ListenerControl::AllowControl(allowed)) => {
+                            instance.shared.lock().unwrap().allow_control = allowed;
+                            let _ = session_cmd_tx.send(HostCommand::AllowControl(allowed));
+                        }
+                        Some(ListenerControl::DisconnectViewer) => {
+                            let _ = session_cmd_tx.send(HostCommand::End);
+                        }
+                        Some(ListenerControl::RotateKey(new_key)) => {
+                            if let Ok(new_acc) = tls::Acceptor::new(&new_key) {
+                                acceptor = new_acc;
+                            }
+                            let _ = session_cmd_tx.send(HostCommand::End);
+                        }
+                        Some(ListenerControl::Stop) | None => {
+                            stopping = true;
+                            let _ = session_cmd_tx.send(HostCommand::End);
+                        }
+                    }
+                }
+            }
+        };
+        drop(active);
+        peer.finished().await;
+        instance.emit(json!({
+            "event": "viewerDisconnected",
+            "reason": reason.to_string(),
+        }));
+        if stopping {
+            return;
+        }
+    }
+}
+
+struct AndroidHostPlatform {
+    instance: Arc<MobileHostInstance>,
+    storage_dir: Option<PathBuf>,
+    pointer_x: f64,
+    pointer_y: f64,
+    left_down: bool,
+    shift_down: bool,
+    last_tap_at: Option<Instant>,
+    last_tap_pos: (f64, f64),
+}
+
+impl AndroidHostPlatform {
+    fn new(instance: Arc<MobileHostInstance>, storage_dir: Option<PathBuf>) -> Self {
+        Self {
+            instance,
+            storage_dir,
+            pointer_x: 0.5,
+            pointer_y: 0.5,
+            left_down: false,
+            shift_down: false,
+            last_tap_at: None,
+            last_tap_pos: (0.5, 0.5),
+        }
+    }
+
+    fn map_pc_key_char(key: PcKey, shift: bool) -> Option<char> {
+        let PcKey::Scan {
+            code,
+            extended: false,
+        } = key
+        else {
+            return None;
+        };
+        let ch = match code {
+            0x02 => {
+                if shift {
+                    '!'
+                } else {
+                    '1'
+                }
+            }
+            0x03 => {
+                if shift {
+                    '@'
+                } else {
+                    '2'
+                }
+            }
+            0x04 => {
+                if shift {
+                    '#'
+                } else {
+                    '3'
+                }
+            }
+            0x05 => {
+                if shift {
+                    '$'
+                } else {
+                    '4'
+                }
+            }
+            0x06 => {
+                if shift {
+                    '%'
+                } else {
+                    '5'
+                }
+            }
+            0x07 => {
+                if shift {
+                    '^'
+                } else {
+                    '6'
+                }
+            }
+            0x08 => {
+                if shift {
+                    '&'
+                } else {
+                    '7'
+                }
+            }
+            0x09 => {
+                if shift {
+                    '*'
+                } else {
+                    '8'
+                }
+            }
+            0x0A => {
+                if shift {
+                    '('
+                } else {
+                    '9'
+                }
+            }
+            0x0B => {
+                if shift {
+                    ')'
+                } else {
+                    '0'
+                }
+            }
+            0x0C => {
+                if shift {
+                    '_'
+                } else {
+                    '-'
+                }
+            }
+            0x0D => {
+                if shift {
+                    '+'
+                } else {
+                    '='
+                }
+            }
+            0x10 => {
+                if shift {
+                    'Q'
+                } else {
+                    'q'
+                }
+            }
+            0x11 => {
+                if shift {
+                    'W'
+                } else {
+                    'w'
+                }
+            }
+            0x12 => {
+                if shift {
+                    'E'
+                } else {
+                    'e'
+                }
+            }
+            0x13 => {
+                if shift {
+                    'R'
+                } else {
+                    'r'
+                }
+            }
+            0x14 => {
+                if shift {
+                    'T'
+                } else {
+                    't'
+                }
+            }
+            0x15 => {
+                if shift {
+                    'Y'
+                } else {
+                    'y'
+                }
+            }
+            0x16 => {
+                if shift {
+                    'U'
+                } else {
+                    'u'
+                }
+            }
+            0x17 => {
+                if shift {
+                    'I'
+                } else {
+                    'i'
+                }
+            }
+            0x18 => {
+                if shift {
+                    'O'
+                } else {
+                    'o'
+                }
+            }
+            0x19 => {
+                if shift {
+                    'P'
+                } else {
+                    'p'
+                }
+            }
+            0x1A => {
+                if shift {
+                    '{'
+                } else {
+                    '['
+                }
+            }
+            0x1B => {
+                if shift {
+                    '}'
+                } else {
+                    ']'
+                }
+            }
+            0x1E => {
+                if shift {
+                    'A'
+                } else {
+                    'a'
+                }
+            }
+            0x1F => {
+                if shift {
+                    'S'
+                } else {
+                    's'
+                }
+            }
+            0x20 => {
+                if shift {
+                    'D'
+                } else {
+                    'd'
+                }
+            }
+            0x21 => {
+                if shift {
+                    'F'
+                } else {
+                    'f'
+                }
+            }
+            0x22 => {
+                if shift {
+                    'G'
+                } else {
+                    'g'
+                }
+            }
+            0x23 => {
+                if shift {
+                    'H'
+                } else {
+                    'h'
+                }
+            }
+            0x24 => {
+                if shift {
+                    'J'
+                } else {
+                    'j'
+                }
+            }
+            0x25 => {
+                if shift {
+                    'K'
+                } else {
+                    'k'
+                }
+            }
+            0x26 => {
+                if shift {
+                    'L'
+                } else {
+                    'l'
+                }
+            }
+            0x27 => {
+                if shift {
+                    ':'
+                } else {
+                    ';'
+                }
+            }
+            0x28 => {
+                if shift {
+                    '"'
+                } else {
+                    '\''
+                }
+            }
+            0x29 => {
+                if shift {
+                    '~'
+                } else {
+                    '`'
+                }
+            }
+            0x2B => {
+                if shift {
+                    '|'
+                } else {
+                    '\\'
+                }
+            }
+            0x2C => {
+                if shift {
+                    'Z'
+                } else {
+                    'z'
+                }
+            }
+            0x2D => {
+                if shift {
+                    'X'
+                } else {
+                    'x'
+                }
+            }
+            0x2E => {
+                if shift {
+                    'C'
+                } else {
+                    'c'
+                }
+            }
+            0x2F => {
+                if shift {
+                    'V'
+                } else {
+                    'v'
+                }
+            }
+            0x30 => {
+                if shift {
+                    'B'
+                } else {
+                    'b'
+                }
+            }
+            0x31 => {
+                if shift {
+                    'N'
+                } else {
+                    'n'
+                }
+            }
+            0x32 => {
+                if shift {
+                    'M'
+                } else {
+                    'm'
+                }
+            }
+            0x33 => {
+                if shift {
+                    '<'
+                } else {
+                    ','
+                }
+            }
+            0x34 => {
+                if shift {
+                    '>'
+                } else {
+                    '.'
+                }
+            }
+            0x35 => {
+                if shift {
+                    '?'
+                } else {
+                    '/'
+                }
+            }
+            0x39 => ' ',
+            _ => return None,
+        };
+        Some(ch)
+    }
+}
+
+impl HostPlatform for AndroidHostPlatform {
+    fn display_size(&mut self) -> Result<(u32, u32)> {
+        let guard = self.instance.shared.lock().unwrap();
+        Ok((guard.screen_width, guard.screen_height))
+    }
+
+    async fn configure(
+        &mut self,
+        settings: StreamSettings,
+        frames: FrameSink,
+    ) -> Result<VideoStreamState> {
+        let (width, height) = {
+            let mut guard = self.instance.shared.lock().unwrap();
+            let (w, h) = settings.dimensions(guard.screen_width, guard.screen_height);
+            guard.frame_sink = Some(frames);
+            guard.awaiting_keyframe = true;
+            guard.push_event(json!({
+                "event": "encoderConfigure",
+                "width": w,
+                "height": h,
+                "fps": settings.frames_per_second,
+                "megabits": settings.megabits,
+            }));
+            (w, h)
+        };
+        Ok(VideoStreamState {
+            width: i64::from(width),
+            height: i64::from(height),
+            settings,
+        })
+    }
+
+    fn supports_adaptive_video(&self) -> bool {
+        true
+    }
+
+    async fn set_bitrate(&mut self, megabits: i64) -> Result<()> {
+        self.instance.emit(json!({
+            "event": "encoderBitrate",
+            "megabits": megabits,
+        }));
+        Ok(())
+    }
+
+    async fn request_key_frame(&mut self) -> Result<()> {
+        let mut guard = self.instance.shared.lock().unwrap();
+        guard.awaiting_keyframe = true;
+        guard.push_event(json!({
+            "event": "requestKeyFrame",
+        }));
+        Ok(())
+    }
+
+    async fn set_paused(&mut self, paused: bool) -> Result<()> {
+        let mut guard = self.instance.shared.lock().unwrap();
+        guard.paused = paused;
+        guard.push_event(json!({
+            "event": "paused",
+            "paused": paused,
+        }));
+        Ok(())
+    }
+
+    fn inject(&mut self, operations: &[InjectOp]) -> bool {
+        let mut guard = self.instance.shared.lock().unwrap();
+        if !guard.allow_control || guard.paused {
+            return false;
+        }
+        let sw = guard.screen_width.max(1) as f64;
+        let sh = guard.screen_height.max(1) as f64;
+
+        for op in operations {
+            match *op {
+                InjectOp::Move { x, y } => {
+                    self.pointer_x = x.clamp(0.0, 1.0);
+                    self.pointer_y = y.clamp(0.0, 1.0);
+                    if self.left_down {
+                        guard.push_event(json!({
+                            "event": "injectGesture",
+                            "kind": "dragMove",
+                            "x": self.pointer_x,
+                            "y": self.pointer_y,
+                        }));
+                    }
+                }
+                InjectOp::RelativeMove { dx, dy } => {
+                    self.pointer_x = (self.pointer_x + (dx as f64) / sw).clamp(0.0, 1.0);
+                    self.pointer_y = (self.pointer_y + (dy as f64) / sh).clamp(0.0, 1.0);
+                    if self.left_down {
+                        guard.push_event(json!({
+                            "event": "injectGesture",
+                            "kind": "dragMove",
+                            "x": self.pointer_x,
+                            "y": self.pointer_y,
+                        }));
+                    }
+                }
+                InjectOp::CurrentPointer => {}
+                InjectOp::Button {
+                    button: MouseButton::Left,
+                    down: true,
+                } => {
+                    self.left_down = true;
+                    guard.push_event(json!({
+                        "event": "injectGesture",
+                        "kind": "touchDown",
+                        "x": self.pointer_x,
+                        "y": self.pointer_y,
+                    }));
+                }
+                InjectOp::Button {
+                    button: MouseButton::Left,
+                    down: false,
+                } => {
+                    if self.left_down {
+                        self.left_down = false;
+                        let now = Instant::now();
+                        let is_double = self.last_tap_at.is_some_and(|prev| {
+                            now.duration_since(prev) <= Duration::from_millis(280)
+                                && (self.pointer_x - self.last_tap_pos.0).abs() < 0.04
+                                && (self.pointer_y - self.last_tap_pos.1).abs() < 0.04
+                        });
+                        if is_double {
+                            self.last_tap_at = None;
+                        } else {
+                            self.last_tap_at = Some(now);
+                            self.last_tap_pos = (self.pointer_x, self.pointer_y);
+                        }
+                        guard.push_event(json!({
+                            "event": "injectGesture",
+                            "kind": "touchUp",
+                            "x": self.pointer_x,
+                            "y": self.pointer_y,
+                            "doubleTap": is_double,
+                        }));
+                    }
+                }
+                InjectOp::Button {
+                    button: MouseButton::Right,
+                    down: true,
+                } => {
+                    guard.push_event(json!({
+                        "event": "injectGesture",
+                        "kind": "longPress",
+                        "x": self.pointer_x,
+                        "y": self.pointer_y,
+                    }));
+                }
+                InjectOp::Button {
+                    button: MouseButton::X1,
+                    down: true,
+                } => {
+                    guard.push_event(json!({
+                        "event": "globalAction",
+                        "action": "back",
+                    }));
+                }
+                InjectOp::Button {
+                    button: MouseButton::X2,
+                    down: true,
+                } => {
+                    guard.push_event(json!({
+                        "event": "globalAction",
+                        "action": "home",
+                    }));
+                }
+                InjectOp::Button { .. } => {}
+                InjectOp::Wheel {
+                    vertical,
+                    horizontal,
+                } => {
+                    guard.push_event(json!({
+                        "event": "injectGesture",
+                        "kind": "scroll",
+                        "x": self.pointer_x,
+                        "y": self.pointer_y,
+                        "vertical": vertical,
+                        "horizontal": horizontal,
+                    }));
+                }
+                InjectOp::Key { key, down } => {
+                    if key == pc::LEFT_SHIFT || key == pc::RIGHT_SHIFT {
+                        self.shift_down = down;
+                        continue;
+                    }
+                    if !down {
+                        continue;
+                    }
+                    match key {
+                        PcKey::Scan {
+                            code: 0x01,
+                            extended: false,
+                        } => {
+                            guard.push_event(json!({ "event": "globalAction", "action": "back" }));
+                        }
+                        PcKey::Scan {
+                            code: 0x47,
+                            extended: true,
+                        } => {
+                            guard.push_event(json!({ "event": "globalAction", "action": "home" }));
+                        }
+                        PcKey::Scan {
+                            code: 0x3D,
+                            extended: false,
+                        } => {
+                            guard.push_event(
+                                json!({ "event": "globalAction", "action": "recents" }),
+                            );
+                        }
+                        PcKey::Scan {
+                            code: 0x3E,
+                            extended: false,
+                        } => {
+                            guard.push_event(
+                                json!({ "event": "globalAction", "action": "notifications" }),
+                            );
+                        }
+                        PcKey::Scan {
+                            code: 0x0E,
+                            extended: false,
+                        } => {
+                            guard
+                                .push_event(json!({ "event": "keyAction", "action": "backspace" }));
+                        }
+                        PcKey::Scan {
+                            code: 0x53,
+                            extended: true,
+                        } => {
+                            guard.push_event(
+                                json!({ "event": "keyAction", "action": "forwardDelete" }),
+                            );
+                        }
+                        PcKey::Scan {
+                            code: 0x1C,
+                            extended: _,
+                        } => {
+                            guard.push_event(json!({ "event": "keyAction", "action": "enter" }));
+                        }
+                        PcKey::Scan {
+                            code: 0x0F,
+                            extended: false,
+                        } => {
+                            guard.push_event(
+                                json!({ "event": "typeText", "text": "\t", "submitReturn": false }),
+                            );
+                        }
+                        other if other == pc::LEFT_WINDOWS || other == pc::RIGHT_WINDOWS => {
+                            guard.push_event(json!({ "event": "globalAction", "action": "home" }));
+                        }
+                        other => {
+                            if let Some(ch) = Self::map_pc_key_char(other, self.shift_down) {
+                                guard.push_event(json!({
+                                    "event": "typeText",
+                                    "text": ch.to_string(),
+                                    "submitReturn": false,
+                                }));
+                            }
+                        }
+                    }
+                }
+                InjectOp::CancelGestures => {
+                    self.left_down = false;
+                    guard.push_event(json!({
+                        "event": "injectGesture",
+                        "kind": "cancel",
+                    }));
+                }
+                InjectOp::Gesture { .. } | InjectOp::CapsLock(_) => {}
+            }
+        }
+        true
+    }
+
+    fn supports_relative_mouse(&self) -> bool {
+        true
+    }
+
+    fn supports_type_text(&self) -> bool {
+        true
+    }
+
+    fn type_text(&mut self, text: &str, submit_return: bool) -> Result<usize> {
+        let mut guard = self.instance.shared.lock().unwrap();
+        if !guard.allow_control || guard.paused {
+            return Err(DeskError::platform("当前未允许远端控制"));
+        }
+        let count = text.chars().count();
+        guard.push_event(json!({
+            "event": "typeText",
+            "text": text,
+            "submitReturn": submit_return,
+        }));
+        Ok(count)
+    }
+
+    fn supports_session_lock(&self) -> bool {
+        true
+    }
+
+    fn lock_screen(&mut self) -> Result<()> {
+        let mut guard = self.instance.shared.lock().unwrap();
+        if !guard.allow_control {
+            return Err(DeskError::platform("当前未允许远端控制"));
+        }
+        guard.push_event(json!({
+            "event": "globalAction",
+            "action": "lockScreen",
+        }));
+        Ok(())
+    }
+
+    fn supports_desktop_actions(&self) -> bool {
+        true
+    }
+
+    fn desktop_action(&mut self, action: RemoteDesktopAction) -> Result<()> {
+        let mut guard = self.instance.shared.lock().unwrap();
+        if !guard.allow_control || guard.paused {
+            return Err(DeskError::platform("当前未允许远端控制"));
+        }
+        let mapped = match action {
+            RemoteDesktopAction::PreviousSpace => "back",
+            RemoteDesktopAction::NextSpace => "home",
+            RemoteDesktopAction::MissionControl => "recents",
+        };
+        guard.push_event(json!({
+            "event": "globalAction",
+            "action": mapped,
+        }));
+        Ok(())
+    }
+
+    fn supports_audio_capture(&self) -> bool {
+        self.instance.shared.lock().unwrap().audio_enabled
+    }
+
+    fn start_audio_capture(
+        &mut self,
+        epoch: NonZeroU32,
+        redundant: bool,
+        paused: bool,
+    ) -> Result<AudioCapture> {
+        let mut guard = self.instance.shared.lock().unwrap();
+        if !guard.audio_enabled {
+            return Err(DeskError::platform("被控端未开启系统声音共享"));
+        }
+        let encoder = AudioEncoder::new(epoch, redundant)?;
+        let (capture, worker) = AudioCapture::channel(paused);
+        let _ = worker.events.try_send(CaptureEvent::Ready);
+        guard.audio = Some(ActiveAudioState {
+            encoder,
+            worker,
+            pcm_buf: Vec::with_capacity(INTERLEAVED_SAMPLES * 2),
+            was_paused: paused,
+        });
+        guard.push_event(json!({
+            "event": "audioCapture",
+            "enabled": true,
+        }));
+        Ok(capture)
+    }
+
+    fn open_clipboard(&mut self, enabled: bool) -> Option<SessionClipboard> {
+        let base_dir = self
+            .storage_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("quietdesk_android_host_clip"));
+        let staging_dir = base_dir.join("staging");
+        let received_dir = base_dir.join("received");
+        let _ = std::fs::create_dir_all(&staging_dir);
+        let _ = std::fs::create_dir_all(&received_dir);
+        let exchange = ClipExchange::start(ClipRole::Host, staging_dir, enabled, true).ok()?;
+        let input_tx = exchange.input.clone();
+        {
+            let mut guard = self.instance.shared.lock().unwrap();
+            guard.clipboard_tx = Some(input_tx.clone());
+            guard.remote_manifest = None;
+            guard.pending_file_offer_rev = None;
+        }
+        let inst = self.instance.clone();
+        Some(SessionClipboard::new(exchange, move |action| {
+            handle_host_clipboard_action(action, &inst, &input_tx, &received_dir);
+        }))
+    }
+
+    fn clipboard_text(&mut self) -> Option<String> {
+        self.instance.shared.lock().unwrap().clipboard_text.clone()
+    }
+
+    fn set_clipboard_text(&mut self, text: &str) -> Result<()> {
+        let mut guard = self.instance.shared.lock().unwrap();
+        guard.clipboard_text = Some(text.to_owned());
+        guard.push_event(json!({
+            "event": "clipboardText",
+            "text": text,
+        }));
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        let mut guard = self.instance.shared.lock().unwrap();
+        guard.frame_sink = None;
+        guard.audio = None;
+        guard.clipboard_tx = None;
+        guard.remote_manifest = None;
+        guard.pending_file_offer_rev = None;
+        if self.left_down {
+            self.left_down = false;
+            guard.push_event(json!({
+                "event": "injectGesture",
+                "kind": "cancel",
+            }));
+        }
+        guard.push_event(json!({
+            "event": "audioCapture",
+            "enabled": false,
+        }));
+    }
+}
+
+fn copy_host_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_host_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dst).map(|_| ())
+    }
+}
+
+fn handle_host_clipboard_action(
+    action: ClipAction,
+    instance: &Arc<MobileHostInstance>,
+    input_tx: &mpsc::Sender<ClipInput>,
+    received_dir: &Path,
+) {
+    match action {
+        ClipAction::CountFileRoots { token, .. } => {
+            let _ = input_tx.try_send(ClipInput::FileRootCount {
+                token,
+                include_names: false,
+                count: None,
+                names: None,
+            });
+        }
+        ClipAction::Read { token, kind } => {
+            let payload = {
+                let guard = instance.shared.lock().unwrap();
+                match (&guard.staged_clipboard, kind) {
+                    (Some(ClipPayload::Text(t)), ClipKind::Text) => {
+                        Some(ClipPayload::Text(t.clone()))
+                    }
+                    (Some(ClipPayload::Png(p)), ClipKind::Png) => Some(ClipPayload::Png(p.clone())),
+                    _ => None,
+                }
+            };
+            let _ = input_tx.try_send(ClipInput::Read { token, payload });
+        }
+        ClipAction::Advertise {
+            revision,
+            kind,
+            file_root_count,
+        } => {
+            let mut guard = instance.shared.lock().unwrap();
+            guard.remote_manifest = Some((revision, kind));
+            guard.push_event(json!({
+                "event": "clipboardManifest",
+                "kind": kind,
+                "fileRootCount": file_root_count,
+            }));
+        }
+        ClipAction::Clear | ClipAction::Status(_) => {
+            let mut guard = instance.shared.lock().unwrap();
+            if matches!(action, ClipAction::Clear) {
+                guard.remote_manifest = None;
+                guard.pending_file_offer_rev = None;
+            }
+        }
+        ClipAction::FileOffer(offer) => {
+            let mut guard = instance.shared.lock().unwrap();
+            guard.pending_file_offer_rev = Some(offer.revision);
+            guard.push_event(json!({
+                "event": "fileOffer",
+                "names": offer.names,
+                "roots": offer.roots,
+                "entries": offer.entries,
+                "bytes": offer.bytes,
+                "explicitDrop": offer.explicit_drop,
+            }));
+        }
+        ClipAction::Apply {
+            revision, payload, ..
+        } => match payload {
+            ClipPayload::Text(text) => {
+                let _ = input_tx.try_send(ClipInput::Applied {
+                    revision,
+                    success: true,
+                });
+                let mut guard = instance.shared.lock().unwrap();
+                guard.clipboard_text = Some(text.clone());
+                guard.push_event(json!({
+                    "event": "clipboardText",
+                    "text": text,
+                }));
+            }
+            ClipPayload::Png(png_bytes) => {
+                let file_name = format!("QuietDesk-Clipboard-{}.png", revision.counter);
+                let dst = received_dir.join(&file_name);
+                let ok = std::fs::write(&dst, &png_bytes).is_ok();
+                let _ = input_tx.try_send(ClipInput::Applied {
+                    revision,
+                    success: ok,
+                });
+                if ok {
+                    instance.emit(json!({
+                        "event": "clipboardImageSaved",
+                        "path": dst.to_string_lossy(),
+                        "bytes": png_bytes.len(),
+                    }));
+                }
+            }
+            ClipPayload::Files(paths) => {
+                let mut saved_paths = Vec::new();
+                let mut ok = true;
+                for src in &paths {
+                    if let Some(name) = src.file_name() {
+                        let dst = received_dir.join(name);
+                        if copy_host_path_recursive(src, &dst).is_ok() {
+                            saved_paths.push(dst.to_string_lossy().into_owned());
+                        } else {
+                            ok = false;
+                        }
+                    }
+                }
+                let _ = input_tx.try_send(ClipInput::Applied {
+                    revision,
+                    success: ok && !saved_paths.is_empty(),
+                });
+                if !saved_paths.is_empty() {
+                    instance.emit(json!({
+                        "event": "filesReceived",
+                        "paths": saved_paths,
+                    }));
+                }
+            }
+        },
+    }
+}
+
+pub fn host_has_frame_credit(handle: u64) -> bool {
+    let Some(inst) = HOSTS.lock().unwrap().get(&handle).cloned() else {
+        return false;
+    };
+    let guard = inst.shared.lock().unwrap();
+    !guard.paused && guard.frame_sink.as_ref().is_some_and(FrameSink::has_credit)
+}
+
+/// Submits an H.264 Annex-B buffer produced by `MediaCodec` (either `BUFFER_FLAG_CODEC_CONFIG`
+/// parameter sets or an encoded access unit).
+/// Returns: `0` = parameter sets cached, `1` = frame queued, `2` = dropped (backpressure / awaiting IDR),
+/// `-1` = no active stream, `-2` = invalid Annex-B data.
+pub fn host_submit_h264_annex_b(handle: u64, annex_b: &[u8]) -> i32 {
+    if annex_b.is_empty() {
+        return -2;
+    }
+    let Some(inst) = HOSTS.lock().unwrap().get(&handle).cloned() else {
+        return -1;
+    };
+    let mut guard = inst.shared.lock().unwrap();
+    let frame = match guard.assembler.assemble(annex_b) {
+        Ok(Some(f)) => f,
+        Ok(None) => return 0,
+        Err(_) => return -2,
+    };
+    if guard.paused {
+        return 2;
+    }
+    let Some(sink) = guard.frame_sink.clone() else {
+        return -1;
+    };
+    if guard.awaiting_keyframe && !frame.is_key_frame() {
+        return 2;
+    }
+    match sink.try_submit(frame) {
+        FrameSubmission::Queued => {
+            guard.awaiting_keyframe = false;
+            1
+        }
+        FrameSubmission::Dropped => 2,
+        FrameSubmission::Closed => {
+            guard.frame_sink = None;
+            -1
+        }
+    }
+}
+
+/// Submits interleaved 48 kHz stereo signed 16-bit little-endian PCM bytes from Android
+/// `AudioRecord` (`AudioPlaybackCapture`), encoding 20 ms Opus packets (`960` stereo frames).
+pub fn host_submit_audio_pcm_i16_le(handle: u64, pcm_le_bytes: &[u8]) -> i32 {
+    if pcm_le_bytes.len() < 4 {
+        return 0;
+    }
+    let Some(inst) = HOSTS.lock().unwrap().get(&handle).cloned() else {
+        return -1;
+    };
+    let mut guard = inst.shared.lock().unwrap();
+    let Some(audio) = guard.audio.as_mut() else {
+        return 0;
+    };
+    let run_state = *audio.worker.paused.borrow();
+    if run_state.paused {
+        audio.was_paused = true;
+        audio.pcm_buf.clear();
+        return 0;
+    }
+    if audio.was_paused {
+        audio.was_paused = false;
+        let _ = audio.encoder.reset_after_pause();
+    }
+    for &pair in pcm_le_bytes.as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes(pair);
+        audio.pcm_buf.push((sample as f32) / 32768.0);
+    }
+    let mut sent = 0i32;
+    while audio.pcm_buf.len() >= INTERLEAVED_SAMPLES {
+        let mut block = [0.0f32; INTERLEAVED_SAMPLES];
+        block.copy_from_slice(&audio.pcm_buf[..INTERLEAVED_SAMPLES]);
+        audio.pcm_buf.drain(..INTERLEAVED_SAMPLES);
+        match audio.encoder.encode(&block) {
+            Ok(pkt) => {
+                match audio
+                    .worker
+                    .events
+                    .try_send(CaptureEvent::Packet(pkt, run_state.revision))
+                {
+                    Ok(()) => sent += 1,
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        guard.audio = None;
+                        return -1;
+                    }
+                }
+            }
+            Err(_) => return -2,
+        }
+    }
+    sent
+}
+
+pub fn host_poll_events_json(handle: u64) -> String {
+    let Some(inst) = HOSTS.lock().unwrap().get(&handle).cloned() else {
+        return "[]".to_string();
+    };
+    let mut guard = inst.shared.lock().unwrap();
+    if guard.events.is_empty() {
+        return "[]".to_string();
+    }
+    let drained: Vec<Value> = guard.events.drain(..).collect();
+    serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
+}
+
+pub fn host_command_json(handle: u64, cmd_json: &str) -> String {
+    let Some(inst) = HOSTS.lock().unwrap().get(&handle).cloned() else {
+        return json!({ "ok": false, "error": "被控端实例不存在或已停止" }).to_string();
+    };
+    let parsed: HostBridgeCommand = match serde_json::from_str(cmd_json) {
+        Ok(c) => c,
+        Err(e) => return json!({ "ok": false, "error": format!("命令无效：{e}") }).to_string(),
+    };
+    match parsed {
+        HostBridgeCommand::SetAllowControl { allowed } => {
+            inst.shared.lock().unwrap().allow_control = allowed;
+            let _ = inst.control_tx.send(ListenerControl::AllowControl(allowed));
+            json!({ "ok": true, "allowControl": allowed }).to_string()
+        }
+        HostBridgeCommand::DisconnectViewer => {
+            let _ = inst.control_tx.send(ListenerControl::DisconnectViewer);
+            json!({ "ok": true }).to_string()
+        }
+        HostBridgeCommand::RotatePairingCode { pairing_code } => {
+            let next_key = match pairing_code.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(raw) => match PairingKey::parse(raw) {
+                    Ok(k) => k,
+                    Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+                },
+                None => match PairingKey::generate() {
+                    Ok(k) => k,
+                    Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+                },
+            };
+            let code = next_key.code();
+            inst.shared.lock().unwrap().pairing_code = code.clone();
+            let _ = inst.control_tx.send(ListenerControl::RotateKey(next_key));
+            json!({ "ok": true, "pairingCode": code }).to_string()
+        }
+        HostBridgeCommand::SetAudioEnabled { enabled } => {
+            inst.shared.lock().unwrap().audio_enabled = enabled;
+            json!({ "ok": true, "audioEnabled": enabled }).to_string()
+        }
+        HostBridgeCommand::UpdateScreenSize { width, height } => {
+            let mut guard = inst.shared.lock().unwrap();
+            guard.screen_width = width.clamp(240, 8192);
+            guard.screen_height = height.clamp(240, 8192);
+            json!({ "ok": true }).to_string()
+        }
+        HostBridgeCommand::SetClipboardText { text } => {
+            let (tx_opt, token) = {
+                let mut guard = inst.shared.lock().unwrap();
+                guard.clipboard_text = Some(text.clone());
+                guard.local_clip_token = guard.local_clip_token.wrapping_add(1);
+                let tok = guard.local_clip_token;
+                guard.staged_clipboard = Some(ClipPayload::Text(text));
+                (guard.clipboard_tx.clone(), tok)
+            };
+            if let Some(tx) = tx_opt {
+                let _ = tx.try_send(ClipInput::LocalChanged {
+                    token,
+                    kind: Some(ClipKind::Text),
+                });
+            }
+            json!({ "ok": true }).to_string()
+        }
+        HostBridgeCommand::PullRemoteClipboard => {
+            let (tx_opt, manifest_opt) = {
+                let guard = inst.shared.lock().unwrap();
+                (guard.clipboard_tx.clone(), guard.remote_manifest)
+            };
+            if let (Some(tx), Some((rev, _))) = (tx_opt, manifest_opt) {
+                let _ = tx.try_send(ClipInput::Paste(rev));
+            }
+            json!({ "ok": true }).to_string()
+        }
+        HostBridgeCommand::RespondFileOffer { accept } => {
+            let (tx_opt, rev_opt) = {
+                let mut guard = inst.shared.lock().unwrap();
+                (
+                    guard.clipboard_tx.clone(),
+                    guard.pending_file_offer_rev.take(),
+                )
+            };
+            if let (Some(tx), Some(revision)) = (tx_opt, rev_opt) {
+                let _ = tx.try_send(ClipInput::Decision { revision, accept });
+            }
+            json!({ "ok": true }).to_string()
+        }
+    }
+}
+
+pub fn stop_host(handle: u64) {
+    let Some(inst) = HOSTS.lock().unwrap().remove(&handle) else {
+        return;
+    };
+    let _ = inst.stop_tx.send(true);
+    let _ = inst.control_tx.send(ListenerControl::Stop);
+    let mut regs = inst.relays.lock().unwrap();
+    for reg in regs.drain(..) {
+        reg.stop();
+    }
+}

@@ -1,0 +1,743 @@
+package local.quietdesk.mobile.host;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.graphics.Rect;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.os.Looper;
+import android.util.Base64;
+import android.util.DisplayMetrics;
+import android.view.WindowManager;
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import local.quietdesk.mobile.core.NativeBridge;
+import local.quietdesk.mobile.storage.DeviceRecordStore;
+import local.quietdesk.mobile.storage.RelayNodeStore;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * Foreground MediaProjection service driving Android Host Mode (`M-WP8`).
+ */
+public final class HostCaptureService extends Service {
+    public static final String ACTION_START = "local.quietdesk.mobile.host.START";
+    public static final String ACTION_STOP = "local.quietdesk.mobile.host.STOP";
+    public static final String EXTRA_RESULT_CODE = "result_code";
+    public static final String EXTRA_RESULT_DATA = "result_data";
+    public static final String EXTRA_ALLOW_CONTROL = "allow_control";
+    public static final String EXTRA_AUDIO_ENABLED = "audio_enabled";
+    public static final String EXTRA_PAIRING_CODE = "pairing_code";
+
+    private static final String CHANNEL_ID = "quietdesk_host_sharing";
+    private static final int NOTIFICATION_ID = 5908;
+    private static final String HOST_PAIRING_RECORD_ID = "__android_local_host__";
+
+    public static final class HostSnapshot {
+        public final boolean sharing;
+        public final boolean allowControl;
+        public final boolean audioEnabled;
+        public final int localPort;
+        public final String deviceId;
+        public final String pairingCode;
+        public final List<String> lanAddresses;
+        public final String relaySummary;
+        public final boolean viewerConnected;
+        public final String viewerName;
+        public final String streamSummary;
+        public final String lastError;
+
+        HostSnapshot(
+                boolean sharing,
+                boolean allowControl,
+                boolean audioEnabled,
+                int localPort,
+                String deviceId,
+                String pairingCode,
+                List<String> lanAddresses,
+                String relaySummary,
+                boolean viewerConnected,
+                String viewerName,
+                String streamSummary,
+                String lastError) {
+            this.sharing = sharing;
+            this.allowControl = allowControl;
+            this.audioEnabled = audioEnabled;
+            this.localPort = localPort;
+            this.deviceId = deviceId;
+            this.pairingCode = pairingCode;
+            this.lanAddresses = Collections.unmodifiableList(new ArrayList<>(lanAddresses));
+            this.relaySummary = relaySummary;
+            this.viewerConnected = viewerConnected;
+            this.viewerName = viewerName;
+            this.streamSummary = streamSummary;
+            this.lastError = lastError;
+        }
+    }
+
+    public interface SnapshotListener {
+        void onSnapshot(HostSnapshot snapshot);
+    }
+
+    private static final CopyOnWriteArrayList<SnapshotListener> LISTENERS =
+            new CopyOnWriteArrayList<>();
+    private static volatile HostCaptureService sActiveService = null;
+    private static volatile HostSnapshot sLatestSnapshot = new HostSnapshot(
+            false, true, false, 5908, "", "", Collections.emptyList(), "未启用", false, "", "", "");
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private HandlerThread pollThread;
+    private Handler pollHandler;
+
+    private MediaProjection projection;
+    private ScreenSurfaceEncoder videoEncoder;
+    private HostAudioPlaybackCapture audioCapture;
+    private long hostHandle = 0L;
+
+    private volatile boolean allowControl = true;
+    private volatile boolean audioEnabled = false;
+    private int localPort = 5908;
+    private String deviceId = "";
+    private String pairingCode = "";
+    private final List<String> lanAddresses = new ArrayList<>();
+    private String relaySummary = "未配置";
+    private boolean viewerConnected = false;
+    private String viewerName = "";
+    private String streamSummary = "";
+    private String lastError = "";
+
+    public static boolean isSharingActive() {
+        HostCaptureService svc = sActiveService;
+        return svc != null && svc.hostHandle != 0L;
+    }
+
+    public static boolean isRemoteControlAllowed() {
+        HostCaptureService svc = sActiveService;
+        return svc != null && svc.allowControl;
+    }
+
+    public static HostSnapshot currentSnapshot() {
+        return sLatestSnapshot;
+    }
+
+    public static void addListener(SnapshotListener l) {
+        if (l != null && !LISTENERS.contains(l)) {
+            LISTENERS.add(l);
+            l.onSnapshot(sLatestSnapshot);
+        }
+    }
+
+    public static void removeListener(SnapshotListener l) {
+        if (l != null) {
+            LISTENERS.remove(l);
+        }
+    }
+
+    public static void setAllowControlLive(boolean allowed) {
+        HostCaptureService svc = sActiveService;
+        if (svc != null) {
+            svc.updateAllowControl(allowed);
+        }
+    }
+
+    public static void disconnectCurrentViewer() {
+        HostCaptureService svc = sActiveService;
+        if (svc != null && svc.hostHandle != 0L) {
+            NativeBridge.hostCommand(svc.hostHandle, "{\"cmd\":\"disconnectViewer\"}");
+        }
+    }
+
+    public static String rotatePairingCodeLive(Context ctx) {
+        DeviceRecordStore store = new DeviceRecordStore(ctx);
+        HostCaptureService svc = sActiveService;
+        if (svc != null && svc.hostHandle != 0L) {
+            String resp = NativeBridge.hostCommand(svc.hostHandle, "{\"cmd\":\"rotatePairingCode\"}");
+            try {
+                JSONObject obj = new JSONObject(resp);
+                if (obj.optBoolean("ok", false)) {
+                    String next = obj.optString("pairingCode", "");
+                    if (!next.isEmpty()) {
+                        store.secrets.savePairingCode(HOST_PAIRING_RECORD_ID, next);
+                        svc.pairingCode = next;
+                        svc.publishSnapshot();
+                        return next;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return loadOrGeneratePersistedPairingCode(store);
+    }
+
+    public static String loadOrGeneratePersistedPairingCode(DeviceRecordStore store) {
+        String saved = store.secrets.loadPairingCode(HOST_PAIRING_RECORD_ID);
+        if (saved != null && !saved.isEmpty()) {
+            return saved;
+        }
+        byte[] rnd = new byte[32];
+        new java.security.SecureRandom().nextBytes(rnd);
+        StringBuilder hex = new StringBuilder(64);
+        for (byte b : rnd) {
+            hex.append(String.format("%02x", b));
+        }
+        String normalized = NativeBridge.normalizePairingCode(hex.toString());
+        try {
+            store.secrets.savePairingCode(HOST_PAIRING_RECORD_ID, normalized);
+        } catch (Exception ignored) {
+        }
+        return normalized;
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null || ACTION_STOP.equals(intent.getAction())) {
+            stopSharingAndSelf();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_START.equals(intent.getAction())) {
+            int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
+            Intent resultData = getParcelableIntentExtra(intent, EXTRA_RESULT_DATA);
+            if (resultData == null) {
+                stopSharingAndSelf();
+                return START_NOT_STICKY;
+            }
+            this.allowControl = intent.getBooleanExtra(EXTRA_ALLOW_CONTROL, true);
+            this.audioEnabled = intent.getBooleanExtra(EXTRA_AUDIO_ENABLED, false);
+            String codeExtra = intent.getStringExtra(EXTRA_PAIRING_CODE);
+            startForegroundWithBanner("正在准备屏幕共享监听…");
+            startHostPipeline(resultCode, resultData, codeExtra);
+        }
+        return START_NOT_STICKY;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Intent getParcelableIntentExtra(Intent src, String key) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return src.getParcelableExtra(key, Intent.class);
+        }
+        return src.getParcelableExtra(key);
+    }
+
+    private void startHostPipeline(int resultCode, Intent resultData, String requestedCode) {
+        teardownPipeline();
+        sActiveService = this;
+
+        DeviceRecordStore store = new DeviceRecordStore(this);
+        String effectiveCode = (requestedCode != null && !requestedCode.isEmpty())
+                ? requestedCode
+                : loadOrGeneratePersistedPairingCode(store);
+
+        MediaProjectionManager mgr =
+                (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        if (mgr == null) {
+            failAndStop("系统不支持 MediaProjection 屏幕采集");
+            return;
+        }
+
+        try {
+            MediaProjection mp = mgr.getMediaProjection(resultCode, resultData);
+            if (mp == null) {
+                failAndStop("未获得屏幕录制授权");
+                return;
+            }
+            // Android 14 (API 34+) requires registering a callback BEFORE createVirtualDisplay.
+            mp.registerCallback(
+                    new MediaProjection.Callback() {
+                        @Override
+                        public void onStop() {
+                            mainHandler.post(HostCaptureService.this::stopSharingAndSelf);
+                        }
+                    },
+                    mainHandler);
+            this.projection = mp;
+        } catch (Throwable t) {
+            failAndStop("初始化屏幕共享失败：" + t.getMessage());
+            return;
+        }
+
+        int[] metrics = queryScreenMetrics();
+        int screenW = metrics[0];
+        int screenH = metrics[1];
+        int density = metrics[2];
+
+        try {
+            JSONObject cfg = new JSONObject();
+            cfg.put("deviceName", store.viewerDeviceName());
+            cfg.put("deviceId", store.viewerDeviceId());
+            String ownerKeyB64 = store.secrets.loadHostOwnerKeyBase64();
+            if (ownerKeyB64 != null && !ownerKeyB64.isEmpty()) {
+                cfg.put("ownerKeyBase64", ownerKeyB64);
+            }
+            cfg.put("pairingCode", effectiveCode);
+            cfg.put("port", 5908);
+            cfg.put("allowEphemeralFallback", true);
+            cfg.put("screenWidth", screenW);
+            cfg.put("screenHeight", screenH);
+            cfg.put("allowControl", allowControl);
+            cfg.put("audioEnabled", audioEnabled);
+            cfg.put("clipboardEnabled", true);
+            File clipRoot = new File(getFilesDir(), "host_clipboard");
+            cfg.put("storageDir", clipRoot.getAbsolutePath());
+
+            JSONArray relayArr = buildRelayConfigs(store);
+            cfg.put("relays", relayArr);
+            this.relaySummary = relayArr.length() > 0 ? ("连接中 (" + relayArr.length() + " 节点)") : "未配置";
+
+            String startResp = NativeBridge.hostStart(cfg.toString());
+            JSONObject resp = new JSONObject(startResp);
+            if (!resp.optBoolean("ok", false)) {
+                failAndStop(resp.optString("error", "启动被控端核心失败"));
+                return;
+            }
+
+            this.hostHandle = resp.getLong("handle");
+            this.localPort = resp.optInt("localPort", 5908);
+            this.deviceId = resp.optString("deviceId", store.viewerDeviceId());
+            this.pairingCode = resp.optString("pairingCode", effectiveCode);
+            String returnedOwner = resp.optString("ownerKeyBase64", "");
+            if (!returnedOwner.isEmpty()) {
+                store.secrets.saveHostOwnerKeyBase64(returnedOwner);
+            }
+            store.secrets.savePairingCode(HOST_PAIRING_RECORD_ID, this.pairingCode);
+
+            this.lanAddresses.clear();
+            JSONArray ips = resp.optJSONArray("lanIpv4");
+            if (ips != null) {
+                for (int i = 0; i < ips.length(); i++) {
+                    String ip = ips.optString(i, "");
+                    if (!ip.isEmpty()) {
+                        this.lanAddresses.add(ip);
+                    }
+                }
+            }
+
+            this.videoEncoder = new ScreenSurfaceEncoder(this.projection, this.hostHandle, density);
+            publishPortOnEmbeddedTailnet(this.localPort);
+            startEventPoller();
+            updateForegroundBanner();
+            publishSnapshot();
+        } catch (Exception e) {
+            failAndStop("启动被控端异常：" + e.getMessage());
+        }
+    }
+
+    private static JSONArray buildRelayConfigs(DeviceRecordStore store) {
+        JSONArray arr = new JSONArray();
+        for (RelayNodeStore.RelayNode node : store.relays.list()) {
+            String hexKey = store.relays.loadAccessKey(node.endpoint);
+            byte[] keyBytes = hexToBytes(hexKey);
+            if (keyBytes == null || keyBytes.length != 32) {
+                continue;
+            }
+            try {
+                JSONObject item = new JSONObject();
+                item.put("endpoint", node.endpoint);
+                item.put("accessKeyBase64", Base64.encodeToString(keyBytes, Base64.NO_WRAP));
+                if (!node.pinnedCertBase64.isEmpty()) {
+                    item.put("pinnedCertDerBase64", node.pinnedCertBase64);
+                }
+                if (!node.fingerprint.isEmpty()) {
+                    item.put("pinnedCertSha256Hex", node.fingerprint);
+                }
+                item.put("peerAssist", node.peerAssist);
+                arr.put(item);
+            } catch (Exception ignored) {
+            }
+        }
+        return arr;
+    }
+
+    private static byte[] hexToBytes(String hex) {
+        if (hex == null) {
+            return null;
+        }
+        String clean = hex.trim();
+        if (clean.length() != 64) {
+            return null;
+        }
+        byte[] out = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            int hi = Character.digit(clean.charAt(i * 2), 16);
+            int lo = Character.digit(clean.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) {
+                return null;
+            }
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    private void publishPortOnEmbeddedTailnet(final int port) {
+        new Thread(
+                        () -> {
+                            for (String src : new String[]{"official", "custom"}) {
+                                try {
+                                    JSONObject cmd = new JSONObject();
+                                    cmd.put("op", "share");
+                                    cmd.put("source", src);
+                                    cmd.put("port", port);
+                                    cmd.put("udp", port > 0);
+                                    NativeBridge.tailnetCommand(cmd.toString());
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        },
+                        "qd-host-tailnet-share")
+                .start();
+    }
+
+    private void startEventPoller() {
+        HandlerThread ht = new HandlerThread("qd-host-events");
+        ht.start();
+        this.pollThread = ht;
+        Handler h = new Handler(ht.getLooper());
+        this.pollHandler = h;
+        h.post(new Runnable() {
+            @Override
+            public void run() {
+                long handle = hostHandle;
+                if (handle == 0L) {
+                    return;
+                }
+                pollOnce(handle);
+                Handler next = pollHandler;
+                if (next != null && hostHandle != 0L) {
+                    next.postDelayed(this, 16L);
+                }
+            }
+        });
+    }
+
+    private void pollOnce(long handle) {
+        String raw = NativeBridge.hostPollEvents(handle);
+        if (raw == null || raw.length() <= 2) {
+            return;
+        }
+        boolean dirty = false;
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject ev = arr.optJSONObject(i);
+                if (ev == null) {
+                    continue;
+                }
+                String type = ev.optString("event", "");
+                switch (type) {
+                    case "encoderConfigure": {
+                        if (videoEncoder != null) {
+                            videoEncoder.configure(
+                                    ev.optInt("width", 1080),
+                                    ev.optInt("height", 1920),
+                                    ev.optInt("fps", 30),
+                                    ev.optInt("megabits", 8));
+                        }
+                        break;
+                    }
+                    case "encoderBitrate": {
+                        if (videoEncoder != null) {
+                            videoEncoder.setBitrate(ev.optInt("megabits", 8));
+                        }
+                        break;
+                    }
+                    case "requestKeyFrame": {
+                        if (videoEncoder != null) {
+                            videoEncoder.requestKeyFrame();
+                        }
+                        break;
+                    }
+                    case "audioCapture": {
+                        boolean want = ev.optBoolean("enabled", false);
+                        if (want && audioEnabled && projection != null) {
+                            if (audioCapture == null) {
+                                audioCapture = new HostAudioPlaybackCapture(projection, handle);
+                            }
+                            audioCapture.start();
+                        } else if (!want && audioCapture != null) {
+                            audioCapture.stop();
+                            audioCapture = null;
+                        }
+                        break;
+                    }
+                    case "viewerConnected": {
+                        viewerConnected = true;
+                        viewerName = "远端设备";
+                        dirty = true;
+                        mainHandler.post(this::updateForegroundBanner);
+                        break;
+                    }
+                    case "viewerIdentity": {
+                        viewerConnected = true;
+                        viewerName = ev.optString("name", "远端设备");
+                        dirty = true;
+                        mainHandler.post(this::updateForegroundBanner);
+                        break;
+                    }
+                    case "streaming": {
+                        streamSummary = ev.optInt("width", 0)
+                                + "×"
+                                + ev.optInt("height", 0)
+                                + " · "
+                                + ev.optInt("fps", 30)
+                                + " FPS · "
+                                + ev.optInt("megabits", 8)
+                                + " Mbps";
+                        dirty = true;
+                        break;
+                    }
+                    case "viewerDisconnected": {
+                        viewerConnected = false;
+                        viewerName = "";
+                        streamSummary = "";
+                        QuietDeskAccessibilityService.cancelActiveGesture();
+                        if (audioCapture != null) {
+                            audioCapture.stop();
+                            audioCapture = null;
+                        }
+                        dirty = true;
+                        mainHandler.post(this::updateForegroundBanner);
+                        break;
+                    }
+                    case "relayStatus": {
+                        String st = ev.optString("state", "");
+                        if ("online".equals(st)) {
+                            relaySummary = "在线 (" + ev.optString("endpoint", "") + ")";
+                        } else if ("connecting".equals(st)) {
+                            relaySummary = "连接中…";
+                        } else {
+                            relaySummary = "重连中：" + ev.optString("error", "");
+                        }
+                        dirty = true;
+                        break;
+                    }
+                    case "relayPeerPath": {
+                        String path = ev.optString("path", "");
+                        if ("directLan".equals(path) || "directP2p".equals(path)) {
+                            relaySummary = "在线 · 已升级 P2P 直连";
+                            dirty = true;
+                        }
+                        break;
+                    }
+                    case "injectGesture":
+                    case "globalAction":
+                    case "typeText":
+                    case "keyAction": {
+                        QuietDeskAccessibilityService.dispatchHostControlEvent(ev);
+                        break;
+                    }
+                    case "fileOffer": {
+                        // Automatically accept explicitly authorized incoming host files into app storage.
+                        NativeBridge.hostCommand(handle, "{\"cmd\":\"respondFileOffer\",\"accept\":true}");
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (dirty) {
+            publishSnapshot();
+        }
+    }
+
+    private void updateAllowControl(boolean allowed) {
+        this.allowControl = allowed;
+        if (!allowed) {
+            QuietDeskAccessibilityService.cancelActiveGesture();
+        }
+        if (hostHandle != 0L) {
+            NativeBridge.hostCommand(
+                    hostHandle,
+                    "{\"cmd\":\"setAllowControl\",\"allowed\":" + (allowed ? "true" : "false") + "}");
+        }
+        updateForegroundBanner();
+        publishSnapshot();
+    }
+
+    private int[] queryScreenMetrics() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int density = Math.max(120, dm.densityDpi);
+        WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        if (wm != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Rect b = wm.getCurrentWindowMetrics().getBounds();
+                if (b.width() > 0 && b.height() > 0) {
+                    return new int[]{b.width(), b.height(), density};
+                }
+            } else {
+                DisplayMetrics real = new DisplayMetrics();
+                wm.getDefaultDisplay().getRealMetrics(real);
+                if (real.widthPixels > 0 && real.heightPixels > 0) {
+                    return new int[]{real.widthPixels, real.heightPixels, real.densityDpi};
+                }
+            }
+        }
+        return new int[]{Math.max(480, dm.widthPixels), Math.max(800, dm.heightPixels), density};
+    }
+
+    private void startForegroundWithBanner(String text) {
+        ensureChannel();
+        Notification notif = buildNotification(text);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                    NOTIFICATION_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+        } else {
+            startForeground(NOTIFICATION_ID, notif);
+        }
+    }
+
+    private void updateForegroundBanner() {
+        if (hostHandle == 0L) {
+            return;
+        }
+        String text = viewerConnected
+                ? ("远端已连接：" + viewerName + (allowControl ? "（允许控制）" : "（仅观看）"))
+                : ("等待连接 · 端口 " + localPort);
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) {
+            nm.notify(NOTIFICATION_ID, buildNotification(text));
+        }
+    }
+
+    private Notification buildNotification(String subtitle) {
+        Intent openIntent = new Intent(this, HostSharingActivity.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent openPi = PendingIntent.getActivity(this, 1, openIntent, piFlags);
+
+        Intent stopIntent = new Intent(this, HostCaptureService.class);
+        stopIntent.setAction(ACTION_STOP);
+        PendingIntent stopPi = PendingIntent.getService(this, 2, stopIntent, piFlags);
+
+        return new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setContentTitle("QuietDesk 正在共享此安卓屏幕")
+                .setContentText(subtitle)
+                .setOngoing(true)
+                .setContentIntent(openPi)
+                .addAction(
+                        new Notification.Action.Builder(
+                                        null, "立即停止共享", stopPi)
+                                .build())
+                .build();
+    }
+
+    private void ensureChannel() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) {
+            return;
+        }
+        NotificationChannel ch = new NotificationChannel(
+                CHANNEL_ID,
+                "QuietDesk 屏幕共享服务",
+                NotificationManager.IMPORTANCE_LOW);
+        ch.setDescription("在共享安卓屏幕期间持续显示状态并提供一键断开入口");
+        nm.createNotificationChannel(ch);
+    }
+
+    private void failAndStop(String err) {
+        this.lastError = err == null ? "未知错误" : err;
+        teardownPipeline();
+        publishSnapshot();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    private void stopSharingAndSelf() {
+        this.lastError = "";
+        teardownPipeline();
+        publishSnapshot();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    private void teardownPipeline() {
+        QuietDeskAccessibilityService.cancelActiveGesture();
+        Handler ph = pollHandler;
+        pollHandler = null;
+        if (ph != null) {
+            ph.removeCallbacksAndMessages(null);
+        }
+        HandlerThread pt = pollThread;
+        pollThread = null;
+        if (pt != null) {
+            pt.quitSafely();
+        }
+        if (audioCapture != null) {
+            audioCapture.stop();
+            audioCapture = null;
+        }
+        if (videoEncoder != null) {
+            videoEncoder.releaseAll();
+            videoEncoder = null;
+        }
+        long handle = hostHandle;
+        hostHandle = 0L;
+        if (handle != 0L) {
+            NativeBridge.hostStop(handle);
+            publishPortOnEmbeddedTailnet(0);
+        }
+        if (projection != null) {
+            try {
+                projection.stop();
+            } catch (Exception ignored) {
+            }
+            projection = null;
+        }
+        viewerConnected = false;
+        viewerName = "";
+        streamSummary = "";
+        if (sActiveService == this) {
+            sActiveService = null;
+        }
+    }
+
+    private void publishSnapshot() {
+        HostSnapshot snap = new HostSnapshot(
+                hostHandle != 0L,
+                allowControl,
+                audioEnabled,
+                localPort,
+                deviceId,
+                pairingCode,
+                lanAddresses,
+                relaySummary,
+                viewerConnected,
+                viewerName,
+                streamSummary,
+                lastError);
+        sLatestSnapshot = snap;
+        mainHandler.post(() -> {
+            for (SnapshotListener l : LISTENERS) {
+                l.onSnapshot(snap);
+            }
+        });
+    }
+
+    @Override
+    public void onDestroy() {
+        teardownPipeline();
+        publishSnapshot();
+        super.onDestroy();
+    }
+}

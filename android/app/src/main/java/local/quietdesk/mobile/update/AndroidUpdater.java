@@ -33,6 +33,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import javax.net.ssl.HttpsURLConnection;
 import local.quietdesk.mobile.core.NativeBridge;
+import local.quietdesk.mobile.host.HostCaptureService;
 import local.quietdesk.mobile.session.SessionActivity;
 import org.json.JSONObject;
 
@@ -473,7 +474,7 @@ public final class AndroidUpdater {
     }
 
     private static boolean isIdleForUpdate() {
-        if (SessionActivity.isAnySessionActive()) {
+        if (SessionActivity.isAnySessionActive() || HostCaptureService.isSharingActive()) {
             return false;
         }
         long lastEnd = SessionActivity.lastSessionEndedElapsedMs();
