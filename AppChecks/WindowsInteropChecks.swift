@@ -1300,6 +1300,7 @@ private final class MacHost: @unchecked Sendable {
     private let fec: CheckFEC?
     private let legacyMedia: Bool
     private let cursorImage: CursorImage?
+    private let initialCursorNegotiation: Bool
     private let cursorID = UUID()
     private let listener: NWListener
     private let packets: [VideoPacket]
@@ -1320,7 +1321,7 @@ private final class MacHost: @unchecked Sendable {
     private var pump: DispatchSourceTimer?
 
     init(key: PairingKey, packets: [VideoPacket], size: (width: Int, height: Int), advertiseMedia: Bool, cursorImage: CursorImage?,
-         externalPackets: [VideoPacket] = [], inputActions: Bool = true, relativeMouse: Bool = true, trackpadGestures: Bool = true,
+         initialCursorNegotiation: Bool = true, externalPackets: [VideoPacket] = [], inputActions: Bool = true, relativeMouse: Bool = true, trackpadGestures: Bool = true,
          deviceID: UUID? = UUID(), identityExchange: Bool? = true, prepareHello: @escaping (Message) throws -> Message = { $0 },
          on port: NWEndpoint.Port = .any, clipboard: InteropClipboard? = nil, advertiseAudio: Bool = true, fec: CheckFEC? = nil, legacyMedia: Bool = false,
          datagramReadiness: (@Sendable (NWListener, Bool) -> Void)? = nil) throws {
@@ -1329,6 +1330,7 @@ private final class MacHost: @unchecked Sendable {
         self.advertiseAudio = advertiseAudio
         self.advertiseMedia = advertiseMedia
         self.cursorImage = cursorImage
+        self.initialCursorNegotiation = initialCursorNegotiation
         self.key = key
         self.packets = packets
         self.externalPackets = externalPackets
@@ -1446,7 +1448,7 @@ private final class MacHost: @unchecked Sendable {
                     displays: self.externalPackets.isEmpty ? nil : self.state.get().displays,
                     selectedDisplayID: self.externalPackets.isEmpty ? nil : self.state.get().selectedDisplay,
                     remoteAudioV1: self.advertiseAudio ? true : nil, relativeMouseV1: self.relativeMouse ? true : nil, trackpadGesturesV1: self.trackpadGestures ? true : nil,
-                    initialCursorNegotiationV1: self.cursorImage == nil ? nil : true, qualityProbeV1: true, typeTextV1: true,
+                    initialCursorNegotiationV1: self.cursorImage != nil && self.initialCursorNegotiation ? true : nil, qualityProbeV1: true, typeTextV1: true,
                     physicalFilePasteV1: self.clipboard?.physical == true ? true : nil))
                 peer.send(try self.prepareHello(hello))
                 // The application waits this long for the viewer's first settings before it starts capture.
@@ -1501,6 +1503,14 @@ private final class MacHost: @unchecked Sendable {
         if media.sendCursorPosition(position) { return true }
         peer.send(Message(.cursorPosition, position.encode()))
         return false
+    }
+
+    private func sendCursorState(_ request: CursorControl, image: CursorImage, to peer: Peer) throws {
+        peer.send(try CursorControl(.status, requestID: request.requestID, cursorID: cursorID, epoch: 1, enabled: request.enabled).message())
+        guard request.enabled else { return }
+        peer.send(Message(.cursorShape, try CursorShape(cursorID: cursorID, epoch: 1, revision: 1, image: image).encode()))
+        let position = try CursorPosition(cursorID: cursorID, epoch: 1, sequence: 1, insideDisplay: true, x: 0.25, y: 0.75)
+        peer.send(Message(.cursorPosition, position.encode()))
     }
 
     func sendFECFrame(source: VideoPacket, fullFragments: Int) throws -> VideoPacket {
@@ -1589,13 +1599,10 @@ private final class MacHost: @unchecked Sendable {
             let current = state.get()
             guard let cursorImage, let media = current.media, current.commits.count == 1, current.cursorRequest == nil,
                   request.operation == .request, request.enabled else { throw Failure("Unexpected cursor request or request before the first commit") }
-            media.suspendForConfiguration { [state, cursorID] in
+            media.suspendForConfiguration { [self] in
                 do {
                     state.update { $0.cursorRequest = request; $0.prepared = true }
-                    peer.send(try CursorControl(.status, requestID: request.requestID, cursorID: cursorID, epoch: 1, enabled: true).message())
-                    peer.send(Message(.cursorShape, try CursorShape(cursorID: cursorID, epoch: 1, revision: 1, image: cursorImage).encode()))
-                    let position = try CursorPosition(cursorID: cursorID, epoch: 1, sequence: 1, insideDisplay: true, x: 0.25, y: 0.75)
-                    peer.send(Message(.cursorPosition, position.encode()))
+                    try sendCursorState(request, image: cursorImage, to: peer)
                     media.resumeAfterConfiguration()
                 } catch {
                     state.update { $0.failures.append("cursor: \(error)") }
@@ -1618,6 +1625,14 @@ private final class MacHost: @unchecked Sendable {
             let request = try Wire.readJSON(StreamSettingsRequest.self, message.payload)
             try request.validate()
             let current = state.get()
+            if let id = request.cursorRequestID, let enabled = request.independentCursor {
+                guard let cursorImage, initialCursorNegotiation, current.requests.isEmpty else {
+                    throw Failure("Unexpected cursor request in stream settings")
+                }
+                let cursor = CursorControl(.request, requestID: id, enabled: enabled)
+                state.update { $0.cursorRequest = cursor }
+                try sendCursorState(cursor, image: cursorImage, to: peer)
+            }
             let display = current.displays.first { $0.id == current.selectedDisplay }
             let dimensions = request.settings.dimensions(width: display?.width ?? size.width, height: display?.height ?? size.height)
             let applied = VideoStreamState(settings: request.settings, width: dimensions.0, height: dimensions.1)
@@ -1627,7 +1642,7 @@ private final class MacHost: @unchecked Sendable {
                     state.applied.settings.longestEdge == applied.settings.longestEdge &&
                     state.applied.settings.framesPerSecond == applied.settings.framesPerSecond &&
                     state.applied.width == applied.width && state.applied.height == applied.height
-                let restart = state.streaming && state.applied != applied && !inPlace
+                let restart = state.streaming && request.cursorRequestID == nil && state.applied != applied && !inPlace
                 state.applied = applied
                 if restart {
                     state.next = 0
@@ -2737,11 +2752,11 @@ private struct WindowsInteropChecks {
             }
         }
 
-        func withMacHost(advertiseMedia: Bool = true, udp: Bool = false, route: ((UInt16) throws -> UInt16)? = nil, fec: CheckFEC? = nil, legacyMedia: Bool = false, cursorImage: CursorImage? = nil, twoDisplays: Bool = false, inputActions: Bool = true, relativeMouse: Bool = true,
+        func withMacHost(advertiseMedia: Bool = true, udp: Bool = false, route: ((UInt16) throws -> UInt16)? = nil, fec: CheckFEC? = nil, legacyMedia: Bool = false, cursorImage: CursorImage? = nil, initialCursorNegotiation: Bool = true, twoDisplays: Bool = false, inputActions: Bool = true, relativeMouse: Bool = true,
                          trackpadGestures: Bool = true, deviceID: UUID? = UUID(), identityExchange: Bool? = true, prepareHello: @escaping (Message) throws -> Message = { $0 },
                          viewerKey: PairingKey? = nil, quality: String = "1920,60,20", clipboard: InteropClipboard? = nil, advertiseAudio: Bool = true,
                          _ extra: [String] = [], _ body: (MacHost, Probe) throws -> Void) throws {
-            let host = try MacHost(key: key, packets: packets, size: size, advertiseMedia: advertiseMedia, cursorImage: cursorImage,
+            let host = try MacHost(key: key, packets: packets, size: size, advertiseMedia: advertiseMedia, cursorImage: cursorImage, initialCursorNegotiation: initialCursorNegotiation,
                                    externalPackets: twoDisplays ? externalPackets : [], inputActions: inputActions, relativeMouse: relativeMouse, trackpadGestures: trackpadGestures,
                                    deviceID: deviceID, identityExchange: identityExchange, prepareHello: prepareHello, clipboard: clipboard, advertiseAudio: advertiseAudio, fec: fec, legacyMedia: legacyMedia)
             defer { host.stop() }
@@ -2985,6 +3000,10 @@ private struct WindowsInteropChecks {
                 return proxy.port
             }, cursorImage: SyntheticCursor.image(), ["--synthetic-audio"]) { host, probe in
                 try until("the Mac has the cursor binding") { host.state.get().heldCursorPreparation != nil }
+                let initial = host.state.get()
+                try require(initial.requests.first?.cursorRequestID != nil && initial.requests.first?.independentCursor == true
+                            && initial.commits.isEmpty && !initial.received.contains(.cursorControl),
+                            "Windows did not negotiate its cursor before the first stream commit")
                 guard let binding = host.state.update({ state in
                     defer { state.heldCursorPreparation = nil }
                     return state.heldCursorPreparation
@@ -3314,7 +3333,7 @@ private struct WindowsInteropChecks {
         }
 
         run("A Windows viewer presents the Mac cursor image, hotspot and position only with its bound stream") {
-            try withMacHost(cursorImage: SyntheticCursor.image()) { host, probe in
+            try withMacHost(cursorImage: SyntheticCursor.image(), initialCursorNegotiation: false) { host, probe in
                 _ = try probe.next("mediaCommitted")
                 try until("the Mac has sent the cursor binding and is holding its ready") { host.state.get().heldCursorPreparation != nil }
                 let initial = host.state.get().requests.first
