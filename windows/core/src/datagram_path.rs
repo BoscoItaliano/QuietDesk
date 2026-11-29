@@ -186,6 +186,11 @@ impl DatagramPath {
         self.driver.as_ref().is_some_and(|io| io.send.authenticated())
     }
 
+    pub fn peer_assist_secret(&self) -> Option<[u8; 32]> {
+        let ep = self.credentials?;
+        Some(crate::relay::peer_assist_secret(&ep.key, ep.session))
+    }
+
     pub fn retire(&mut self) {
         if self.driver.take().is_some() {
             self.schedule_probe(Instant::now());

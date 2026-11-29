@@ -19,6 +19,7 @@ import org.json.JSONObject;
 public final class DeviceRecordStore {
     private final File storageFile;
     public final SecureCredentialStore secrets;
+    public final RelayNodeStore relays;
     private String viewerDeviceId;
     private final List<DeviceRecord> records = new ArrayList<>();
 
@@ -26,6 +27,7 @@ public final class DeviceRecordStore {
         Context app = context.getApplicationContext();
         this.storageFile = new File(app.getFilesDir(), "devices.json");
         this.secrets = new SecureCredentialStore(app);
+        this.relays = new RelayNodeStore(app, this.secrets);
         load();
     }
 
@@ -80,11 +82,34 @@ public final class DeviceRecordStore {
             String pairingCode,
             boolean tcpOnly,
             String wolMac,
-            String remoteDeviceId) throws Exception {
+            String remoteDeviceId,
+            String relayStrategy,
+            String relayEndpoint,
+            String relayDeviceId) throws Exception {
         String cleanAddr = address == null ? "" : address.trim();
-        if (cleanAddr.isEmpty() || port <= 0 || port > 65535) {
+        String cleanStrategy = (relayStrategy == null || relayStrategy.isEmpty()) ? "direct" : relayStrategy;
+        String cleanRelayEp = RelayNodeStore.normalizeEndpoint(relayEndpoint);
+        String cleanRelayDev = relayDeviceId == null ? "" : relayDeviceId.trim();
+        boolean relayOnly = "relay".equals(cleanStrategy);
+
+        if (!relayOnly && (cleanAddr.isEmpty() || port <= 0 || port > 65535)) {
             throw new IllegalArgumentException("请填写有效的地址与端口（1–65535）");
         }
+        if (!"direct".equals(cleanStrategy)) {
+            if (cleanRelayEp.isEmpty()) {
+                throw new IllegalArgumentException("请选择或填写自建中继节点地址");
+            }
+            try {
+                UUID.fromString(cleanRelayDev);
+            } catch (Exception e) {
+                throw new IllegalArgumentException("请填写目标设备在中继上的 36 位 UUID");
+            }
+        } else {
+            cleanRelayEp = "";
+            cleanRelayDev = "";
+        }
+
+        int effectivePort = (port > 0 && port <= 65535) ? port : 5908;
         String normalizedWol = "";
         if (wolMac != null && !wolMac.trim().isEmpty()) {
             normalizedWol = WakeOnLan.formatMac(WakeOnLan.parseMac(wolMac));
@@ -100,7 +125,11 @@ public final class DeviceRecordStore {
                 target = rec;
                 break;
             }
-            if (editingId == null && rec.port == port && rec.address.equalsIgnoreCase(cleanAddr)) {
+            if (!cleanRelayDev.isEmpty() && cleanRelayDev.equalsIgnoreCase(rec.relayDeviceId)) {
+                target = rec;
+                break;
+            }
+            if (editingId == null && !cleanAddr.isEmpty() && rec.port == effectivePort && rec.address.equalsIgnoreCase(cleanAddr)) {
                 target = rec;
                 break;
             }
@@ -111,29 +140,36 @@ public final class DeviceRecordStore {
 
         if (target != null) {
             target.address = cleanAddr;
-            target.port = port;
+            target.port = effectivePort;
             if (name != null && !name.trim().isEmpty()) {
                 target.name = name.trim();
             }
             target.tcpOnly = tcpOnly;
             target.wolMac = normalizedWol;
+            target.relayStrategy = cleanStrategy;
+            target.relayEndpoint = cleanRelayEp;
+            target.relayDeviceId = cleanRelayDev;
             if (remoteDeviceId != null && !remoteDeviceId.isEmpty()) {
                 target.remoteDeviceId = remoteDeviceId;
             }
             target.lastConnectedEpochMs = now;
         } else {
-            String resolvedName = (name == null || name.trim().isEmpty()) ? cleanAddr : name.trim();
+            String fallbackTitle = cleanAddr.isEmpty() ? ("中继设备 " + cleanRelayDev.substring(0, 8)) : cleanAddr;
+            String resolvedName = (name == null || name.trim().isEmpty()) ? fallbackTitle : name.trim();
             target = new DeviceRecord(
                     recordId,
                     resolvedName,
                     cleanAddr,
-                    port,
+                    effectivePort,
                     remoteDeviceId,
                     tcpOnly,
                     1920,
                     60,
                     12,
                     normalizedWol,
+                    cleanStrategy,
+                    cleanRelayEp,
+                    cleanRelayDev,
                     now);
             records.add(0, target);
         }

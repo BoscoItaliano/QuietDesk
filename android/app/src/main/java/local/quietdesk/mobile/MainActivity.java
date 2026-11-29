@@ -29,6 +29,8 @@ import local.quietdesk.mobile.qr.QrScannerActivity;
 import local.quietdesk.mobile.session.SessionActivity;
 import local.quietdesk.mobile.storage.DeviceRecord;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
+import local.quietdesk.mobile.storage.RelayNodeStore;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
@@ -91,7 +93,7 @@ public final class MainActivity extends Activity {
         subtitle.setPadding(0, dp(4), 0, dp(14));
         root.addView(subtitle);
 
-        // Action row: QR Scan + New Connection
+        // Action row: QR Scan + New Connection + Relay Nodes
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
 
@@ -99,14 +101,21 @@ public final class MainActivity extends Activity {
         scanBtn.setText("扫码连接");
         scanBtn.setOnClickListener(v -> startQrScan());
         LinearLayout.LayoutParams btnLp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        btnLp1.rightMargin = dp(8);
+        btnLp1.rightMargin = dp(6);
         actions.addView(scanBtn, btnLp1);
 
         Button addBtn = new Button(this);
         addBtn.setText("+ 新建连接");
-        addBtn.setOnClickListener(v -> showConnectionEditor(null, "", "", 5908, "", false, "", ""));
+        addBtn.setOnClickListener(v -> showConnectionEditor(null, "", "", 5908, "", false, "", "", "direct", "", ""));
         LinearLayout.LayoutParams btnLp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        btnLp2.rightMargin = dp(6);
         actions.addView(addBtn, btnLp2);
+
+        Button relayBtn = new Button(this);
+        relayBtn.setText("中继节点");
+        relayBtn.setOnClickListener(v -> showRelayNodesManagerDialog());
+        LinearLayout.LayoutParams btnLp3 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        actions.addView(relayBtn, btnLp3);
 
         root.addView(actions);
 
@@ -160,7 +169,7 @@ public final class MainActivity extends Activity {
             String address = data.getStringExtra(QrScannerActivity.EXTRA_ADDRESS);
             int port = data.getIntExtra(QrScannerActivity.EXTRA_PORT, 5908);
             String code = data.getStringExtra(QrScannerActivity.EXTRA_CODE);
-            showConnectionEditor(null, address, address, port, code, false, "", "");
+            showConnectionEditor(null, address, address, port, code, false, "", "", "direct", "", "");
         }
     }
 
@@ -234,7 +243,7 @@ public final class MainActivity extends Activity {
                 store.updateEndpoint(matched.id, host.host, host.port);
                 launchSession(matched);
             } else {
-                showConnectionEditor(null, host.serviceName, host.host, host.port, "", false, "", host.deviceId);
+                showConnectionEditor(null, host.serviceName, host.host, host.port, "", false, "", host.deviceId, "direct", "", host.deviceId);
             }
         });
         card.addView(action);
@@ -307,7 +316,10 @@ public final class MainActivity extends Activity {
                     existingCode == null ? "" : existingCode,
                     rec.tcpOnly,
                     rec.wolMac,
-                    rec.remoteDeviceId);
+                    rec.remoteDeviceId,
+                    rec.relayStrategy,
+                    rec.relayEndpoint,
+                    rec.relayDeviceId.isEmpty() ? rec.remoteDeviceId : rec.relayDeviceId);
         });
         actions.addView(editBtn);
 
@@ -369,7 +381,10 @@ public final class MainActivity extends Activity {
             String initialCode,
             boolean initialTcpOnly,
             String initialWolMac,
-            String remoteDeviceId) {
+            String remoteDeviceId,
+            String initialRelayStrategy,
+            String initialRelayEndpoint,
+            String initialRelayDeviceId) {
         ScrollView formScroll = new ScrollView(this);
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
@@ -388,7 +403,7 @@ public final class MainActivity extends Activity {
         form.addView(nameField);
 
         final EditText addressField = new EditText(this);
-        addressField.setHint("IP / 域名 / tailscale:IP");
+        addressField.setHint("IP / 域名 / tailscale:IP（仅中继可留空）");
         addressField.setSingleLine(true);
         addressField.setText(initialAddress == null ? "" : initialAddress);
         form.addView(addressField);
@@ -419,6 +434,65 @@ public final class MainActivity extends Activity {
         tcpOnlyBox.setText("仅使用 TCP（禁用 UDP 低延迟通道）");
         tcpOnlyBox.setChecked(initialTcpOnly);
         form.addView(tcpOnlyBox);
+
+        // Self-hosted Relay & NAT hole-punching section
+        final String[] strategies = new String[] {"direct", "automatic", "relay"};
+        final String[] strategyLabels = new String[] {"选路：仅直连", "选路：自动（直连优先+中继回退）", "选路：仅中继（含打洞）"};
+        final int[] selectedStrategyIdx = new int[] {
+            "automatic".equals(initialRelayStrategy) ? 1 : ("relay".equals(initialRelayStrategy) ? 2 : 0)
+        };
+        final Button strategyBtn = new Button(this);
+        strategyBtn.setText(strategyLabels[selectedStrategyIdx[0]]);
+        form.addView(strategyBtn);
+
+        final List<RelayNodeStore.RelayNode> configuredNodes = store.relays.list();
+        String defaultRelayEp = (initialRelayEndpoint != null && !initialRelayEndpoint.isEmpty())
+                ? initialRelayEndpoint
+                : (configuredNodes.isEmpty() ? "" : configuredNodes.get(0).endpoint);
+        final EditText relayEndpointField = new EditText(this);
+        relayEndpointField.setHint("自建中继地址（tls://IP或域名:端口）");
+        relayEndpointField.setSingleLine(true);
+        relayEndpointField.setText(defaultRelayEp);
+        form.addView(relayEndpointField);
+
+        final Button pickRelayNodeBtn = new Button(this);
+        pickRelayNodeBtn.setText("从已保存的中继节点选择…");
+        pickRelayNodeBtn.setVisibility(configuredNodes.isEmpty() ? View.GONE : View.VISIBLE);
+        pickRelayNodeBtn.setOnClickListener(v -> {
+            String[] items = new String[configuredNodes.size()];
+            for (int i = 0; i < configuredNodes.size(); i++) {
+                items[i] = configuredNodes.get(i).displayTitle();
+            }
+            new AlertDialog.Builder(this)
+                    .setTitle("选择中继节点")
+                    .setItems(items, (d, which) -> relayEndpointField.setText(configuredNodes.get(which).endpoint))
+                    .show();
+        });
+        form.addView(pickRelayNodeBtn);
+
+        final EditText relayDeviceField = new EditText(this);
+        relayDeviceField.setHint("远端中继设备 UUID（36 位）");
+        relayDeviceField.setSingleLine(true);
+        relayDeviceField.setText(initialRelayDeviceId == null ? "" : initialRelayDeviceId);
+        form.addView(relayDeviceField);
+
+        final Runnable syncRelayVisibility = () -> {
+            boolean showRelay = selectedStrategyIdx[0] != 0;
+            relayEndpointField.setVisibility(showRelay ? View.VISIBLE : View.GONE);
+            pickRelayNodeBtn.setVisibility(showRelay && !configuredNodes.isEmpty() ? View.VISIBLE : View.GONE);
+            relayDeviceField.setVisibility(showRelay ? View.VISIBLE : View.GONE);
+        };
+        syncRelayVisibility.run();
+
+        strategyBtn.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("选择连接选路方式")
+                .setSingleChoiceItems(strategyLabels, selectedStrategyIdx[0], (d, which) -> {
+                    selectedStrategyIdx[0] = which;
+                    strategyBtn.setText(strategyLabels[which]);
+                    syncRelayVisibility.run();
+                    d.dismiss();
+                })
+                .show());
 
         final EditText wolField = new EditText(this);
         wolField.setHint("局域网唤醒网卡 MAC（选填，如 AA:BB:CC:DD:EE:FF）");
@@ -462,7 +536,8 @@ public final class MainActivity extends Activity {
 
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             try {
-                int parsedPort = Integer.parseInt(portField.getText().toString().trim());
+                String rawPort = portField.getText().toString().trim();
+                int parsedPort = rawPort.isEmpty() ? 5908 : Integer.parseInt(rawPort);
                 DeviceRecord saved = store.upsert(
                         editingId,
                         nameField.getText().toString(),
@@ -471,12 +546,212 @@ public final class MainActivity extends Activity {
                         codeField.getText().toString(),
                         tcpOnlyBox.isChecked(),
                         wolField.getText().toString(),
-                        remoteDeviceId);
+                        remoteDeviceId,
+                        strategies[selectedStrategyIdx[0]],
+                        relayEndpointField.getText().toString(),
+                        relayDeviceField.getText().toString());
                 dialog.dismiss();
                 renderLists();
                 launchSession(saved);
             } catch (NumberFormatException nfe) {
                 Toast.makeText(this, "端口号格式无效", Toast.LENGTH_SHORT).show();
+            } catch (Exception e) {
+                Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        }));
+        dialog.show();
+    }
+
+    // MARK: - Self-Hosted Relay Node Manager
+
+    private void showRelayNodesManagerDialog() {
+        final List<RelayNodeStore.RelayNode> nodes = store.relays.list();
+        String[] items = new String[nodes.size() + 1];
+        for (int i = 0; i < nodes.size(); i++) {
+            RelayNodeStore.RelayNode n = nodes.get(i);
+            String pin = n.fingerprint.isEmpty() ? "系统根证书" : ("固定证书 " + n.fingerprint.substring(0, Math.min(14, n.fingerprint.length())) + "…");
+            items[i] = n.displayTitle() + " · " + pin;
+        }
+        items[nodes.size()] = "+ 添加自建中继节点…";
+
+        new AlertDialog.Builder(this)
+                .setTitle("自建中继节点管理")
+                .setItems(items, (d, which) -> {
+                    if (which == nodes.size()) {
+                        showRelayNodeEditorDialog(null);
+                    } else {
+                        showRelayNodeActionsDialog(nodes.get(which));
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void showRelayNodeActionsDialog(final RelayNodeStore.RelayNode node) {
+        String[] ops = new String[] {"测速与鉴权验活", "编辑节点与证书固定", "删除该中继节点"};
+        new AlertDialog.Builder(this)
+                .setTitle(node.displayTitle())
+                .setItems(ops, (d, which) -> {
+                    if (which == 0) {
+                        inspectRelayNodeAsync(node);
+                    } else if (which == 1) {
+                        showRelayNodeEditorDialog(node);
+                    } else if (which == 2) {
+                        store.relays.remove(node.endpoint);
+                        Toast.makeText(this, "已删除中继节点", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("返回", null)
+                .show();
+    }
+
+    private void inspectRelayNodeAsync(final RelayNodeStore.RelayNode node) {
+        final String ak = store.relays.loadAccessKey(node.endpoint);
+        if (ak == null || ak.isEmpty()) {
+            Toast.makeText(this, "未找到该中继节点的接入密钥", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "正在检测中继节点…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                JSONObject req = new JSONObject();
+                req.put("endpoint", node.endpoint);
+                req.put("accessKey", ak);
+                if (!node.pinnedCertBase64.isEmpty()) {
+                    req.put("pinnedCert", node.pinnedCertBase64);
+                }
+                JSONObject res = new JSONObject(NativeBridge.relayInspectNode(req.toString()));
+                if (res.optBoolean("ok")) {
+                    double ms = res.optDouble("latencyMs", 0.0);
+                    String ver = res.optString("serverVersion", "旧版");
+                    JSONArray caps = res.optJSONArray("capabilities");
+                    String capStr = caps != null ? caps.toString() : "[]";
+                    runOnUiThread(() -> new AlertDialog.Builder(this)
+                            .setTitle("中继节点在线")
+                            .setMessage(String.format("延迟：%.1f ms\n版本：%s\n能力：%s", ms, ver, capStr))
+                            .setPositiveButton("确定", null)
+                            .show());
+                } else {
+                    String err = res.optString("error", "检测失败");
+                    runOnUiThread(() -> Toast.makeText(this, "节点检测失败：" + err, Toast.LENGTH_LONG).show());
+                }
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "检测异常：" + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }, "quietdesk-relay-inspect").start();
+    }
+
+    private void showRelayNodeEditorDialog(final RelayNodeStore.RelayNode existing) {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(18);
+        form.setPadding(pad, dp(12), pad, dp(8));
+
+        final EditText nameField = new EditText(this);
+        nameField.setHint("备注名称（选填，如 深圳轻量云）");
+        nameField.setSingleLine(true);
+        nameField.setText(existing == null ? "" : existing.name);
+        form.addView(nameField);
+
+        final EditText endpointField = new EditText(this);
+        endpointField.setHint("节点地址（tls://IP或域名:端口）");
+        endpointField.setSingleLine(true);
+        endpointField.setText(existing == null ? "" : existing.endpoint);
+        form.addView(endpointField);
+
+        final EditText keyField = new EditText(this);
+        keyField.setHint("64 位十六进制中继服务密钥");
+        keyField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        keyField.setSingleLine(true);
+        if (existing != null) {
+            String ak = store.relays.loadAccessKey(existing.endpoint);
+            if (ak != null) keyField.setText(ak);
+        }
+        form.addView(keyField);
+
+        final String[] assistModes = new String[] {"automatic", "on", "off"};
+        final String[] assistLabels = new String[] {"打洞策略：自动", "打洞策略：强制开启", "打洞策略：关闭（纯中继）"};
+        final int[] assistIdx = new int[] {
+            existing == null ? 0 : ("on".equals(existing.peerAssist) ? 1 : ("off".equals(existing.peerAssist) ? 2 : 0))
+        };
+        final Button assistBtn = new Button(this);
+        assistBtn.setText(assistLabels[assistIdx[0]]);
+        assistBtn.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("QDP1 UDP 直连打洞策略")
+                .setSingleChoiceItems(assistLabels, assistIdx[0], (d, w) -> {
+                    assistIdx[0] = w;
+                    assistBtn.setText(assistLabels[w]);
+                    d.dismiss();
+                })
+                .show());
+        form.addView(assistBtn);
+
+        final TextView fingerprintView = new TextView(this);
+        final String[] pinnedDerB64 = new String[] {existing == null ? "" : existing.pinnedCertBase64};
+        final String[] pinnedFp = new String[] {existing == null ? "" : existing.fingerprint};
+        fingerprintView.setText(pinnedFp[0].isEmpty()
+                ? "当前未固定自签证书（公网域名使用系统 CA；IP 自建节点请点击下方探测固定）"
+                : ("已固定叶证书 SHA-256：\n" + pinnedFp[0]));
+        fingerprintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        fingerprintView.setPadding(dp(4), dp(8), dp(4), dp(6));
+        form.addView(fingerprintView);
+
+        Button probeCertBtn = new Button(this);
+        probeCertBtn.setText("探测并固定节点叶证书指纹");
+        probeCertBtn.setOnClickListener(v -> {
+            final String ep = endpointField.getText().toString().trim();
+            if (ep.isEmpty()) {
+                Toast.makeText(this, "请先输入节点地址", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            new Thread(() -> {
+                try {
+                    JSONObject res = new JSONObject(NativeBridge.relayProbeCertificate(ep));
+                    if (res.optBoolean("ok")) {
+                        final String fp = res.getString("fingerprint");
+                        final String der = res.getString("derBase64");
+                        runOnUiThread(() -> new AlertDialog.Builder(this)
+                                .setTitle("核对并固定节点证书")
+                                .setMessage("请与服务端证书指纹核对：\n\n" + fp)
+                                .setPositiveButton("确认信任此证书", (d2, w2) -> {
+                                    pinnedDerB64[0] = der;
+                                    pinnedFp[0] = fp;
+                                    fingerprintView.setText("已固定叶证书 SHA-256：\n" + fp);
+                                })
+                                .setNegativeButton("取消", null)
+                                .show());
+                    } else {
+                        final String err = res.optString("error", "证书探测失败");
+                        runOnUiThread(() -> Toast.makeText(this, err, Toast.LENGTH_LONG).show());
+                    }
+                } catch (Exception e) {
+                    runOnUiThread(() -> Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show());
+                }
+            }, "quietdesk-cert-probe").start();
+        });
+        form.addView(probeCertBtn);
+
+        scroll.addView(form);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(existing == null ? "添加中继节点" : "编辑中继节点")
+                .setView(scroll)
+                .setPositiveButton("保存", null)
+                .setNegativeButton("取消", null)
+                .create();
+
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            try {
+                store.relays.upsert(
+                        endpointField.getText().toString(),
+                        nameField.getText().toString(),
+                        keyField.getText().toString(),
+                        pinnedDerB64[0],
+                        pinnedFp[0],
+                        assistModes[assistIdx[0]]);
+                dialog.dismiss();
+                Toast.makeText(this, "中继节点已保存", Toast.LENGTH_SHORT).show();
             } catch (Exception e) {
                 Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
             }

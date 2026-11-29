@@ -219,6 +219,9 @@ pub trait ViewerPlatform {
         self.event(ViewerEvent::MediaCommitted(stream));
         Ok(())
     }
+    /// Called once a DTLS datagram path passes session-key authentication and bilateral challenge,
+    /// providing the 32-byte HKDF secret for `QDP1` relay-assisted direct UDP hole punching.
+    fn datagram_authenticated(&mut self, _secret: [u8; 32]) {}
     fn event(&mut self, event: ViewerEvent);
 }
 
@@ -733,7 +736,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
 
     fn datagram_event(&mut self, event: PathEvent) -> Result<()> {
         match event {
-            PathEvent::Verified => self.update_media(|media| media.set_udp_verified(true, Instant::now())),
+            PathEvent::Verified => {
+                if let Some(secret) = self.datagrams.peer_assist_secret() {
+                    self.platform.datagram_authenticated(secret);
+                }
+                self.update_media(|media| media.set_udp_verified(true, Instant::now()))
+            }
             PathEvent::Lost => self.lose_datagrams(),
             PathEvent::Record(6, mut data)
                 if self.hello.as_ref().is_some_and(|hello| hello.independent_cursor_v1 == Some(true))

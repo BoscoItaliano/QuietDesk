@@ -10,6 +10,8 @@ import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -49,6 +51,7 @@ import java.util.Locale;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.DeviceRecord;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
+import local.quietdesk.mobile.storage.RelayNodeStore;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -145,6 +148,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean effectLockOnDisconnect;
     private boolean effectDimBuiltIn;
     private String remoteClipboardKind = "";
+    private String relayPathStatus = "";
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private String activeNetworkKey = "";
     private final List<DisplayItem> remoteDisplays = new ArrayList<>();
     private long selectedDisplayId = -1;
     private boolean mediaCommitted;
@@ -578,11 +584,29 @@ public final class SessionActivity extends Activity implements TouchInputControl
             cfg.put("deviceName", store.viewerDeviceName());
             cfg.put("storageDir", clipStorage.getAbsolutePath());
 
+            if (record.relayStrategy != null && !"direct".equals(record.relayStrategy)) {
+                cfg.put("relayStrategy", record.relayStrategy);
+                cfg.put("relayEndpoint", record.relayEndpoint);
+                cfg.put("relayDeviceId", record.relayDeviceId);
+                String relayKey = store.relays.loadAccessKey(record.relayEndpoint);
+                if (relayKey != null && !relayKey.isEmpty()) {
+                    cfg.put("relayAccessKey", relayKey);
+                }
+                RelayNodeStore.RelayNode node = store.relays.find(record.relayEndpoint);
+                if (node != null) {
+                    cfg.put("relayPeerAssist", node.peerAssist);
+                    if (!node.pinnedCertBase64.isEmpty()) {
+                        cfg.put("relayPinnedCert", node.pinnedCertBase64);
+                    }
+                }
+            }
+
             sessionHandle = NativeBridge.viewerStart(cfg.toString());
             if (sessionHandle == 0) {
-                showOverlay("无法启动会话", "连接配置无效，请检查地址与配对码", false);
+                showOverlay("无法启动会话", "连接配置或中继密钥无效，请检查地址与配对码", false);
                 return;
             }
+            registerNetworkHandoffMonitor();
             polling = true;
             uiHandler.post(pollTask);
         } catch (Exception e) {
@@ -816,6 +840,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     protected void onDestroy() {
         polling = false;
         uiHandler.removeCallbacksAndMessages(null);
+        unregisterNetworkHandoffMonitor();
         stopAudioPlayer();
         stopDecoder();
         if (sessionHandle != 0) {
@@ -823,6 +848,39 @@ public final class SessionActivity extends Activity implements TouchInputControl
             sessionHandle = 0;
         }
         super.onDestroy();
+    }
+
+    private void registerNetworkHandoffMonitor() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null || networkCallback != null) {
+            return;
+        }
+        networkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                String nextKey = network.toString();
+                if (!activeNetworkKey.isEmpty() && !activeNetworkKey.equals(nextKey) && sessionHandle != 0) {
+                    uiHandler.post(() -> sendCommandJson("{\"op\":\"networkChanged\"}"));
+                }
+                activeNetworkKey = nextKey;
+            }
+        };
+        try {
+            cm.registerDefaultNetworkCallback(networkCallback);
+        } catch (Exception ignored) {
+            networkCallback = null;
+        }
+    }
+
+    private void unregisterNetworkHandoffMonitor() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm != null && networkCallback != null) {
+            try {
+                cm.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {
+            }
+            networkCallback = null;
+        }
     }
 
     private void pollEventsOnce() {
@@ -1042,6 +1100,33 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     }
                     case "mediaCommitted": {
                         mediaCommitted = true;
+                        updateHudMetrics();
+                        break;
+                    }
+                    case "relayPath": {
+                        String st = ev.optString("state", "");
+                        switch (st) {
+                            case "directHost":
+                                relayPathStatus = "打洞直连(LAN)";
+                                break;
+                            case "directSrflx":
+                            case "directPrflx":
+                                relayPathStatus = "打洞直连(P2P)";
+                                break;
+                            case "checking":
+                                relayPathStatus = "中继·打洞中";
+                                break;
+                            case "relayFaster":
+                            case "relay":
+                            case "unreachable":
+                                relayPathStatus = "中继转发";
+                                break;
+                            case "direct":
+                                relayPathStatus = "";
+                                break;
+                            default:
+                                break;
+                        }
                         updateHudMetrics();
                         break;
                     }
@@ -1543,7 +1628,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void updateHudMetrics() {
         String codecLabel = (decoder != null && decoder.currentCodec() == 1) ? "HEVC" : "H.264";
-        String transportLabel = record.tcpOnly ? "仅 TCP" : (mediaCommitted ? "媒体流已就绪" : "TLS 控制流");
+        String baseTransport = record.tcpOnly ? "仅 TCP" : (mediaCommitted ? "媒体流已就绪" : "TLS 控制流");
+        String transportLabel = relayPathStatus.isEmpty() ? baseTransport : (relayPathStatus + " · " + baseTransport);
         String audioPart = remoteAudioEnabled ? " · 音频" : "";
         String rttPart = latestRttMs >= 0 ? String.format(Locale.US, " · %.0f ms", latestRttMs) : "";
         hudMetrics.setText(videoWidth + "×" + videoHeight + " · " + codecLabel + " · " + transportLabel + audioPart + rttPart);

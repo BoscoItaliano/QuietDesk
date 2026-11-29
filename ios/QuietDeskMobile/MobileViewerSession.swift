@@ -30,6 +30,10 @@ public final class MobileViewerSession: ObservableObject {
         public let udpEnabled: Bool
         public let autoReconnect: Bool
         public let handshakeTimeout: TimeInterval
+        public let relay: RelayConnectionInfo?
+        public let relayAccessKey: Data?
+        public let relayCertificate: RelayNodeCertificate?
+        public let relayPeerAssist: RelayPeerAssistMode
 
         public init(
             recordID: UUID? = nil,
@@ -41,7 +45,11 @@ public final class MobileViewerSession: ObservableObject {
             preferredChroma: VideoChromaSubsampling? = nil,
             udpEnabled: Bool = true,
             autoReconnect: Bool = true,
-            handshakeTimeout: TimeInterval = 12
+            handshakeTimeout: TimeInterval = 12,
+            relay: RelayConnectionInfo? = nil,
+            relayAccessKey: Data? = nil,
+            relayCertificate: RelayNodeCertificate? = nil,
+            relayPeerAssist: RelayPeerAssistMode = .automatic
         ) {
             self.recordID = recordID
             self.displayTitle = displayTitle
@@ -53,6 +61,10 @@ public final class MobileViewerSession: ObservableObject {
             self.udpEnabled = udpEnabled
             self.autoReconnect = autoReconnect
             self.handshakeTimeout = handshakeTimeout
+            self.relay = relay
+            self.relayAccessKey = relayAccessKey
+            self.relayCertificate = relayCertificate
+            self.relayPeerAssist = relayPeerAssist
         }
     }
 
@@ -117,6 +129,10 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var savedFileURLs: [URL] = []
     @Published public private(set) var clipboardStatusMessage: String?
 
+    // M-WP5 self-hosted relay & QDP1 P2P hole-punching state
+    @Published public private(set) var usingRelayTransport: Bool = false
+    @Published public private(set) var relayPeerPathState: RelayPeerPathState = .relay
+
     public let mailbox = LatestMobileFrameMailbox()
     private let store: MobileDeviceStore?
     private let audioPlayer: MobileAudioPlayer
@@ -125,6 +141,12 @@ public final class MobileViewerSession: ObservableObject {
     private var effectsMemory = SessionEffectsMemory()
     private var pendingAudioRequestID: UUID?
     private var pendingDisplayRequestID: UUID?
+    private var relayBridge: RelayViewerBridge?
+    private var activeDialHost: String = ""
+    private var activeDialPort: UInt16 = 0
+    private var forceRelayNextAttempt = false
+    private var networkMonitor: NWPathMonitor?
+    private var lastNetworkSignature: String?
 
     private var target: Target?
     private var attemptGeneration: UInt64 = 0
@@ -178,6 +200,8 @@ public final class MobileViewerSession: ObservableObject {
         self.hostEndedExplicitly = false
         self.hostUpdateRestartStartedAt = nil
         self.deferredReconnectReason = nil
+        self.forceRelayNextAttempt = false
+        startNetworkMonitor()
         dialAttempt(attemptNumber: 1)
     }
 
@@ -601,7 +625,6 @@ public final class MobileViewerSession: ObservableObject {
         attemptGeneration &+= 1
         let generation = attemptGeneration
         phase = .connecting(attempt: attemptNumber)
-        mediaPathLabel = target.udpEnabled ? "TLS 控制 + DTLS 协商中" : "TLS 仅 TCP 模式"
         roundTripMilliseconds = nil
         connectedAtUptime = nil
         hostEndedExplicitly = false
@@ -614,14 +637,110 @@ public final class MobileViewerSession: ObservableObject {
         physicalModifierFlags = 0
         isDraggingButton = nil
         decoder = VideoDecoder()
+        relayPeerPathState = .relay
 
+        let trimmedHost = target.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDirectEndpoint = !trimmedHost.isEmpty && target.port > 0
+        let shouldDialViaRelay: Bool = {
+            guard let relay = target.relay, target.relayAccessKey != nil else { return false }
+            switch relay.strategy {
+            case .direct:
+                return false
+            case .relay:
+                return true
+            case .automatic:
+                return !hasDirectEndpoint || forceRelayNextAttempt
+            }
+        }()
+
+        if shouldDialViaRelay, let relay = target.relay, let accessKey = target.relayAccessKey {
+            usingRelayTransport = true
+            mediaPathLabel = "正在通过中继接通…"
+            do {
+                let bridge = try RelayViewerBridge(
+                    endpoint: relay.endpoint,
+                    accessKey: accessKey,
+                    deviceID: relay.deviceID,
+                    udpEnabled: target.udpEnabled,
+                    trustedCertificate: target.relayCertificate,
+                    peerAssist: target.relayPeerAssist
+                )
+                self.relayBridge = bridge
+                bridge.onPeerPath = { [weak self, weak bridge] pathState in
+                    Task { @MainActor [weak self, weak bridge] in
+                        guard let self, let bridge, self.relayBridge === bridge, self.attemptGeneration == generation else { return }
+                        self.relayPeerPathState = pathState
+                        self.refreshRelayPathLabel()
+                    }
+                }
+                bridge.onDatagramFailure = { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.attemptGeneration == generation else { return }
+                        self.mediaSession?.networkPathChanged()
+                    }
+                }
+                bridge.onReady = { [weak self, weak bridge] localPort in
+                    Task { @MainActor [weak self, weak bridge] in
+                        guard let self, let bridge, self.relayBridge === bridge, self.attemptGeneration == generation else { return }
+                        self.beginPeerConnection(
+                            host: "127.0.0.1",
+                            port: localPort,
+                            handshakeTimeout: target.handshakeTimeout,
+                            target: target,
+                            generation: generation
+                        )
+                    }
+                }
+                bridge.onClose = { [weak self, weak bridge] error in
+                    let setupFailed = bridge?.failedBeforeDesktopStream == true
+                    Task { @MainActor [weak self, weak bridge] in
+                        guard let self, let bridge, self.relayBridge === bridge, self.attemptGeneration == generation, setupFailed else { return }
+                        let retryable: Bool = {
+                            if let svc = error as? RelayServiceError { return svc.retryable }
+                            if let tr = error as? RelayTransportError { return tr.retryable }
+                            return true
+                        }()
+                        self.handlePeerClosed(reason: error.localizedDescription, peerRetryable: retryable)
+                    }
+                }
+                bridge.start()
+            } catch {
+                phase = .ended(reason: error.localizedDescription)
+                updateIdleTimer()
+            }
+            return
+        }
+
+        usingRelayTransport = false
+        mediaPathLabel = target.udpEnabled ? "TLS 控制 + DTLS 协商中" : "TLS 仅 TCP 模式"
+        let directTimeout = (target.relay?.strategy == .automatic && target.relayAccessKey != nil)
+            ? min(3.5, target.handshakeTimeout)
+            : target.handshakeTimeout
+        beginPeerConnection(
+            host: trimmedHost,
+            port: target.port,
+            handshakeTimeout: directTimeout,
+            target: target,
+            generation: generation
+        )
+    }
+
+    private func beginPeerConnection(
+        host: String,
+        port: UInt16,
+        handshakeTimeout: TimeInterval,
+        target: Target,
+        generation: UInt64
+    ) {
         do {
-            guard let nwPort = NWEndpoint.Port(rawValue: target.port) else {
+            guard !host.isEmpty, let nwPort = NWEndpoint.Port(rawValue: port) else {
                 throw DeskError.invalid("目标端口无效")
             }
+            activeDialHost = host
+            activeDialPort = port
             let tlsParams = try MediaSecureTransport.tlsParameters(key: target.key, roles: [.control])
-            let connection = NWConnection(host: NWEndpoint.Host(target.host), port: nwPort, using: tlsParams)
-            let peer = Peer(connection: connection, handshakeTimeout: target.handshakeTimeout)
+            let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: tlsParams)
+            let peer = Peer(connection: connection, handshakeTimeout: handshakeTimeout)
             self.controlPeer = peer
 
             peer.onRoundTripMilliseconds = { [weak self] ms in
@@ -635,6 +754,18 @@ public final class MobileViewerSession: ObservableObject {
                 let retryable = peer?.closeIsRetryable ?? false
                 Task { @MainActor [weak self] in
                     guard let self, self.attemptGeneration == generation else { return }
+                    if self.usingRelayTransport,
+                       let bridge = self.relayBridge,
+                       bridge.failedBeforeDesktopStream,
+                       let upstream = bridge.lastFailure {
+                        let upRetry: Bool = {
+                            if let svc = upstream as? RelayServiceError { return svc.retryable }
+                            if let tr = upstream as? RelayTransportError { return tr.retryable }
+                            return retryable
+                        }()
+                        self.handlePeerClosed(reason: upstream.localizedDescription, peerRetryable: upRetry)
+                        return
+                    }
                     self.handlePeerClosed(reason: reason, peerRetryable: retryable)
                 }
             }
@@ -694,7 +825,13 @@ public final class MobileViewerSession: ObservableObject {
                 updateIdleTimer()
 
                 if let recordID = target.recordID {
-                    store?.updateConfirmedHost(recordID: recordID, remoteName: hello.name, remoteDeviceID: hello.deviceID)
+                    store?.updateConfirmedHost(
+                        recordID: recordID,
+                        remoteName: hello.name,
+                        remoteDeviceID: hello.deviceID,
+                        remoteRelayDeviceID: hello.relayDeviceID,
+                        remoteRelayNodeDigests: hello.relayNodeDigests
+                    )
                 }
                 if hello.deviceIdentityExchange == true, let identity = store?.localIdentity {
                     peer.send(try Wire.json(.deviceIdentity, identity))
@@ -801,20 +938,45 @@ public final class MobileViewerSession: ObservableObject {
                 self.tuning = videoTuning
 
                 if hello.mediaTransportV1 == true {
+                    let viaRelay = self.usingRelayTransport
                     let media = try MediaSession.viewer(
                         control: peer,
                         key: target.key,
-                        host: target.host,
-                        port: target.port,
+                        host: self.activeDialHost,
+                        port: self.activeDialPort,
                         settings: initialDesired,
-                        udpEnabled: target.udpEnabled
+                        udpEnabled: target.udpEnabled,
+                        relayRouting: viaRelay,
+                        relayedDatagram: viaRelay && target.udpEnabled
                     )
                     let activeDecoder = self.decoder
                     let frameMailbox = self.mailbox
+                    let activeRelayBridge = self.relayBridge
+                    if viaRelay {
+                        media.onDatagramPathRetired = { [weak activeRelayBridge] in
+                            activeRelayBridge?.retireDatagramPath()
+                        }
+                        media.onRelayedDatagramAuthenticated = { [weak activeRelayBridge] endpoint, secret in
+                            activeRelayBridge?.enablePeerAssist(secret: secret, for: endpoint)
+                        }
+                        media.onPeerAssistCapability = { [weak activeRelayBridge, weak media] endpoint, supported in
+                            let sendCands: (Data, [RelayCandidate]) -> Void = { [weak media] id, cands in
+                                media?.sendPeerAssistCandidates(datagramID: id, candidates: cands)
+                            }
+                            activeRelayBridge?.setPeerControlSupported(supported, for: endpoint, onDirectCandidates: sendCands)
+                        }
+                        media.onPeerAssistCandidates = { [weak activeRelayBridge] id, cands in
+                            activeRelayBridge?.receiveDirectPeerCandidates(datagramID: id, candidates: cands)
+                        }
+                    }
                     media.onState = { [weak self] state in
                         Task { @MainActor [weak self] in
                             guard let self, self.attemptGeneration == generation else { return }
-                            self.mediaPathLabel = state
+                            if self.usingRelayTransport {
+                                self.refreshRelayPathLabel(baseMediaState: state)
+                            } else {
+                                self.mediaPathLabel = state
+                            }
                         }
                     }
                     media.onCommitStream = { [weak self] streamID, _ in
@@ -1087,6 +1249,10 @@ public final class MobileViewerSession: ObservableObject {
             backoff.reset()
         }
         let hadEstablishedSession = connectedAtUptime != nil
+        let failedDirectAutomaticAttempt = !hadEstablishedSession
+            && !usingRelayTransport
+            && target?.relay?.strategy == .automatic
+            && target?.relayAccessKey != nil
         teardownActiveTransport()
         updateIdleTimer()
 
@@ -1098,6 +1264,12 @@ public final class MobileViewerSession: ObservableObject {
             phase = .ended(reason: SessionTermination.hostEndedReason)
             return
         }
+        if failedDirectAutomaticAttempt {
+            forceRelayNextAttempt = true
+            dialAttempt(attemptNumber: max(1, backoff.attempt))
+            return
+        }
+        forceRelayNextAttempt = false
         let shouldRetry = target.autoReconnect && (peerRetryable || hadEstablishedSession || hostUpdateRestartStartedAt != nil)
         guard shouldRetry else {
             phase = .ended(reason: reason)
@@ -1137,13 +1309,61 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
+    private func refreshRelayPathLabel(baseMediaState: String? = nil) {
+        switch relayPeerPathState {
+        case .direct(.host):
+            mediaPathLabel = "打洞直连 · 局域网"
+        case .direct(.srflx), .direct(.prflx):
+            mediaPathLabel = "打洞直连 · P2P UDP"
+        case .checking:
+            mediaPathLabel = "中继 UDP · 正在打洞"
+        case .relayFaster:
+            mediaPathLabel = "中继 UDP · 速率更优"
+        case .relay, .unreachable:
+            if let base = baseMediaState {
+                mediaPathLabel = base.hasPrefix("中继") ? base : "中继 \(base)"
+            } else if !mediaPathLabel.hasPrefix("中继") && !mediaPathLabel.hasPrefix("打洞") {
+                mediaPathLabel = "中继 UDP 视频"
+            }
+        }
+    }
+
+    private func startNetworkMonitor() {
+        stopNetworkMonitor()
+        let monitor = NWPathMonitor()
+        networkMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            let sig = "\(path.status):" + path.availableInterfaces.map { "\($0.type)-\($0.name)" }.joined(separator: ",")
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let previous = self.lastNetworkSignature
+                self.lastNetworkSignature = sig
+                guard previous != nil, previous != sig, path.status == .satisfied else { return }
+                if self.phase == .connected {
+                    self.mediaSession?.networkPathChanged()
+                } else if case .reconnecting = self.phase, !self.isBackgrounded {
+                    self.retryNow()
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "quietdesk.mobile.pathmonitor"))
+    }
+
+    private func stopNetworkMonitor() {
+        networkMonitor?.cancel()
+        networkMonitor = nil
+        lastNetworkSignature = nil
+    }
+
     private func teardownActiveTransport() {
         let media = mediaSession
         let peer = controlPeer
         let clip = clipboardCoordinator
+        let bridge = relayBridge
         mediaSession = nil
         controlPeer = nil
         clipboardCoordinator = nil
+        relayBridge = nil
         tuning = nil
         pendingAudioRequestID = nil
         pendingDisplayRequestID = nil
@@ -1155,6 +1375,7 @@ public final class MobileViewerSession: ObservableObject {
         clip?.stop()
         media?.stop()
         peer?.close("会话结束")
+        bridge?.stop()
         decoder.stop()
     }
 
@@ -1165,6 +1386,7 @@ public final class MobileViewerSession: ObservableObject {
         deferredReconnectReason = nil
         if resetTarget {
             target = nil
+            stopNetworkMonitor()
         }
         stickyModifiers.clearAll()
         physicalModifierFlags = 0
@@ -1172,6 +1394,8 @@ public final class MobileViewerSession: ObservableObject {
         teardownActiveTransport()
         mailbox.clear()
         isPaused = false
+        usingRelayTransport = false
+        relayPeerPathState = .relay
         phase = reason.map { .ended(reason: $0) } ?? .idle
         updateIdleTimer()
     }

@@ -33,5 +33,9 @@ public final class NativeBridge {
 
     public static native int viewerStageClipboardPng(long handle, byte[] pngBytes);
 
+    public static native String relayProbeCertificate(String endpoint);
+
+    public static native String relayInspectNode(String configJson);
+
     public static native void viewerStop(long handle);
 }

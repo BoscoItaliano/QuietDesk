@@ -30,6 +30,10 @@ use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::qr::QrMatrix;
 use quietdesk_core::qr_decode;
+use quietdesk_core::relay::{
+    self, RelayConnectionStrategy, RelayEndpoint, RelayNodeCertificate, RelayPeerAssistMode,
+    RelayViewerBridge, RelayViewerConfig,
+};
 use quietdesk_core::reliability::{self, RetryStatus, ViewerControl};
 use quietdesk_core::tls;
 use quietdesk_core::video::VideoPacket;
@@ -89,6 +93,7 @@ struct ViewerSharedState {
     pending_file_offer: Option<ClipRevision>,
     received_png: Option<Vec<u8>>,
     received_files_dir: Option<PathBuf>,
+    relay_bridge: Option<Arc<RelayViewerBridge>>,
 }
 
 struct ViewerBridgeSession {
@@ -99,7 +104,9 @@ struct ViewerBridgeSession {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StartViewerConfig {
+    #[serde(default)]
     host: String,
+    #[serde(default)]
     port: u16,
     code: String,
     #[serde(default = "default_edge")]
@@ -115,6 +122,12 @@ struct StartViewerConfig {
     device_id: Option<String>,
     device_name: Option<String>,
     storage_dir: Option<String>,
+    relay_endpoint: Option<String>,
+    relay_access_key: Option<String>,
+    relay_device_id: Option<String>,
+    relay_strategy: Option<RelayConnectionStrategy>,
+    relay_peer_assist: Option<RelayPeerAssistMode>,
+    relay_pinned_cert: Option<String>,
 }
 
 fn default_edge() -> i64 {
@@ -224,12 +237,14 @@ enum BridgeCommand {
     RespondFileOffer {
         accept: bool,
     },
+    NetworkChanged,
 }
 
 struct BridgeViewerPlatform {
     shared: Arc<ViewerBridgeSession>,
     identity: Option<DeviceIdentity>,
     storage_dir: Option<PathBuf>,
+    relay_bridge: Option<Arc<RelayViewerBridge>>,
 }
 
 impl ViewerPlatform for BridgeViewerPlatform {
@@ -349,6 +364,12 @@ impl ViewerPlatform for BridgeViewerPlatform {
             receipt: DecodeReceipt::Media(stream, sequence),
         });
         Ok(())
+    }
+
+    fn datagram_authenticated(&mut self, secret: [u8; 32]) {
+        if let Some(bridge) = &self.relay_bridge {
+            bridge.enable_peer_assist(secret);
+        }
     }
 
     fn event(&mut self, event: ViewerEvent) {
@@ -757,6 +778,100 @@ fn encode_qr_json(text: &str) -> String {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayInspectRequest {
+    endpoint: String,
+    access_key: String,
+    pinned_cert: Option<String>,
+    device_id: Option<String>,
+}
+
+fn block_on_safe<F: std::future::Future<Output = T> + Send, T: Send>(fut: F) -> T {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| {
+            s.spawn(|| RUNTIME.block_on(fut))
+                .join()
+                .expect("relay op thread")
+        })
+    } else {
+        RUNTIME.block_on(fut)
+    }
+}
+
+fn relay_probe_cert_json(endpoint_str: &str) -> String {
+    let Ok(endpoint) = RelayEndpoint::parse(endpoint_str) else {
+        return json!({ "ok": false, "error": "中继地址格式无效" }).to_string();
+    };
+    match block_on_safe(relay::probe_relay_certificate(&endpoint)) {
+        Ok(cert) => json!({
+            "ok": true,
+            "endpoint": endpoint.address(),
+            "fingerprint": cert.fingerprint_sha256(),
+            "derBase64": relay::base64_encode(cert.der()),
+        })
+        .to_string(),
+        Err(err) => json!({ "ok": false, "error": err.to_string() }).to_string(),
+    }
+}
+
+fn relay_inspect_json(req_json: &str) -> String {
+    let Ok(req) = serde_json::from_str::<RelayInspectRequest>(req_json) else {
+        return json!({ "ok": false, "error": "检测参数格式无效" }).to_string();
+    };
+    let endpoint = match RelayEndpoint::parse(&req.endpoint) {
+        Ok(ep) => ep,
+        Err(err) => return json!({ "ok": false, "error": err.to_string() }).to_string(),
+    };
+    let access_key = match relay::parse_access_key(&req.access_key) {
+        Ok(k) => k,
+        Err(err) => return json!({ "ok": false, "error": err.to_string() }).to_string(),
+    };
+    let pinned_cert = match req
+        .pinned_cert
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match RelayNodeCertificate::from_base64_or_pem(raw) {
+            Ok(c) => Some(c),
+            Err(err) => return json!({ "ok": false, "error": err.to_string() }).to_string(),
+        },
+        None => None,
+    };
+    let target_dev = req
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    match block_on_safe(relay::inspect_relay_node(
+        &endpoint,
+        &access_key,
+        pinned_cert.as_ref(),
+        target_dev,
+    )) {
+        Ok(info) => json!({
+            "ok": true,
+            "latencyMs": info.latency_ms,
+            "serverVersion": info.server_version,
+            "capabilities": info.capabilities,
+            "deviceOnline": info.device_online,
+        })
+        .to_string(),
+        Err(err) => json!({ "ok": false, "error": err.to_string() }).to_string(),
+    }
+}
+
+#[derive(Clone)]
+struct ParsedRelayDial {
+    endpoint: RelayEndpoint,
+    access_key: [u8; 32],
+    device_id: Uuid,
+    pinned_cert: Option<RelayNodeCertificate>,
+    peer_assist: RelayPeerAssistMode,
+}
+
 fn start_viewer_internal(config_json: &str) -> u64 {
     let Ok(cfg) = serde_json::from_str::<StartViewerConfig>(config_json) else {
         return 0;
@@ -764,9 +879,74 @@ fn start_viewer_internal(config_json: &str) -> u64 {
     let Ok(key) = PairingKey::parse(&cfg.code) else {
         return 0;
     };
-    if cfg.host.trim().is_empty() || cfg.port == 0 {
+    let strategy = cfg
+        .relay_strategy
+        .unwrap_or(RelayConnectionStrategy::Direct);
+    let has_direct = !cfg.host.trim().is_empty() && cfg.port > 0;
+
+    let parsed_relay: Option<ParsedRelayDial> = if strategy != RelayConnectionStrategy::Direct {
+        if let Some(ep_str) = cfg
+            .relay_endpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let Ok(ep) = RelayEndpoint::parse(ep_str) else {
+                return 0;
+            };
+            let Some(ak_str) = cfg.relay_access_key.as_deref() else {
+                return 0;
+            };
+            let Ok(ak) = relay::parse_access_key(ak_str) else {
+                return 0;
+            };
+            let Some(dev_str) = cfg.relay_device_id.as_deref() else {
+                return 0;
+            };
+            let Ok(dev_id) = Uuid::parse_str(dev_str.trim()) else {
+                return 0;
+            };
+            let pinned = match cfg
+                .relay_pinned_cert
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => match RelayNodeCertificate::from_base64_or_pem(raw) {
+                    Ok(c) => Some(c),
+                    Err(_) => return 0,
+                },
+                None => None,
+            };
+            let assist = cfg
+                .relay_peer_assist
+                .unwrap_or(RelayPeerAssistMode::Automatic);
+            Some(ParsedRelayDial {
+                endpoint: ep,
+                access_key: ak,
+                device_id: dev_id,
+                pinned_cert: pinned,
+                peer_assist: assist,
+            })
+        } else {
+            if !has_direct {
+                return 0;
+            }
+            None
+        }
+    } else {
+        None
+    };
+
+    if strategy == RelayConnectionStrategy::Direct && !has_direct {
         return 0;
     }
+    if strategy == RelayConnectionStrategy::Relay && parsed_relay.is_none() {
+        return 0;
+    }
+    if strategy == RelayConnectionStrategy::Automatic && !has_direct && parsed_relay.is_none() {
+        return 0;
+    }
+
     let quality = StreamSettings::new(cfg.longest_edge, cfg.frames_per_second, cfg.megabits);
     let identity = cfg
         .device_id
@@ -796,6 +976,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
             pending_file_offer: None,
             received_png: None,
             received_files_dir: None,
+            relay_bridge: None,
         }),
     });
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
@@ -811,6 +992,8 @@ fn start_viewer_internal(config_json: &str) -> u64 {
         let status_ref = session_ref.clone();
         let dial_host = host.clone();
         let dial_key = key.clone();
+        let dial_relay = parsed_relay.clone();
+        let dial_events_ref = session_ref.clone();
         let run_key = key.clone();
         let run_ref = session_ref.clone();
         let run_identity = identity.clone();
@@ -846,13 +1029,84 @@ fn start_viewer_internal(config_json: &str) -> u64 {
             move || {
                 let host = dial_host.clone();
                 let key = dial_key.clone();
+                let relay_opt = dial_relay.clone();
+                let ev_ref = dial_events_ref.clone();
                 async move {
-                    let mut stream = tls::connect(&host, port, &key).await?;
-                    let hello = read_initial_hello(&mut stream).await?;
-                    Ok((stream, Some(hello)))
+                    if strategy == RelayConnectionStrategy::Direct || relay_opt.is_none() {
+                        let mut stream = tls::connect(&host, port, &key).await?;
+                        let hello = read_initial_hello(&mut stream).await?;
+                        return Ok((stream, Some(hello), None));
+                    }
+                    if strategy == RelayConnectionStrategy::Automatic
+                        && !host.trim().is_empty()
+                        && port > 0
+                        && let Ok(Ok(mut stream)) = tokio::time::timeout(
+                            std::time::Duration::from_millis(3500),
+                            tls::connect(&host, port, &key),
+                        )
+                        .await
+                        && let Ok(hello) = read_initial_hello(&mut stream).await
+                    {
+                        ev_ref.shared.lock().unwrap().events.push_back(json!({
+                            "event": "relayPath",
+                            "state": "direct",
+                            "viaRelay": false,
+                        }));
+                        return Ok((stream, Some(hello), None));
+                    }
+
+                    let dial = relay_opt.expect("relay config present");
+                    let ep_label = dial.endpoint.address();
+                    let cb_ref = ev_ref.clone();
+                    let cb_ep = ep_label.clone();
+                    let rb = Arc::new(
+                        RelayViewerBridge::start(RelayViewerConfig {
+                            endpoint: dial.endpoint,
+                            access_key: dial.access_key,
+                            device_id: dial.device_id,
+                            pinned_cert: dial.pinned_cert,
+                            udp_enabled: allow_udp,
+                            peer_assist: dial.peer_assist,
+                            on_peer_path: Some(Arc::new(move |st| {
+                                cb_ref.shared.lock().unwrap().events.push_back(json!({
+                                    "event": "relayPath",
+                                    "state": st.label(),
+                                    "viaRelay": true,
+                                    "endpoint": cb_ep,
+                                }));
+                            })),
+                        })
+                        .await?,
+                    );
+                    ev_ref.shared.lock().unwrap().events.push_back(json!({
+                        "event": "relayPath",
+                        "state": "relay",
+                        "viaRelay": true,
+                        "endpoint": ep_label,
+                    }));
+
+                    match tls::connect("127.0.0.1", rb.local_port(), &key).await {
+                        Ok(mut stream) => {
+                            let hello = read_initial_hello(&mut stream).await?;
+                            Ok((stream, Some(hello), Some(rb)))
+                        }
+                        Err(err) => {
+                            let upstream = rb.last_error();
+                            rb.stop();
+                            if let Some(msg) = upstream {
+                                if msg.contains("证书") || msg.contains("凭据") || msg.contains("不匹配") {
+                                    Err(quietdesk_core::DeskError::Pairing(msg))
+                                } else {
+                                    Err(quietdesk_core::DeskError::Network(msg))
+                                }
+                            } else {
+                                Err(err)
+                            }
+                        }
+                    }
                 }
             },
-            move |(stream, hello), attempt| {
+            move |(stream, hello, relay_bridge), attempt| {
                 let attempt = match stream.get_ref().peer_addr() {
                     Ok(addr) => {
                         let attempt = attempt.with_auxiliary(addr, run_key.clone());
@@ -877,15 +1131,21 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         guard.audio_pcm.clear();
                         guard.pending_receipts.clear();
                         guard.ack_sender = Some(ack_tx);
+                        guard.relay_bridge = relay_bridge.clone();
                     }
                     let mut platform = BridgeViewerPlatform {
                         shared: platform_ref.clone(),
                         identity,
                         storage_dir: attempt_storage,
+                        relay_bridge: relay_bridge.clone(),
                     };
                     let result = attempt
                         .run(peer.clone(), incoming, &mut platform, ack_rx)
                         .await;
+                    if let Some(rb) = relay_bridge {
+                        rb.stop();
+                    }
+                    platform_ref.shared.lock().unwrap().relay_bridge = None;
                     peer.finished().await;
                     result
                 }
@@ -1152,6 +1412,14 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
                 -3
             }
         }
+        BridgeCommand::NetworkChanged => {
+            let rb = session.shared.lock().unwrap().relay_bridge.clone();
+            if let Some(bridge) = rb {
+                bridge.notify_network_changed();
+            }
+            let _ = session.command_tx.send(ViewerControl::RetryNow);
+            0
+        }
     }
 }
 
@@ -1414,6 +1682,22 @@ pub unsafe extern "C" fn qd_mobile_viewer_stage_clipboard_png(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_relay_probe_cert(ptr: *const u8, len: usize) -> *mut c_char {
+    let Some(endpoint_str) = slice_str(ptr, len) else {
+        return into_c_string(json!({ "ok": false, "error": "地址为空" }).to_string());
+    };
+    into_c_string(relay_probe_cert_json(endpoint_str))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_relay_inspect(ptr: *const u8, len: usize) -> *mut c_char {
+    let Some(req_json) = slice_str(ptr, len) else {
+        return into_c_string(json!({ "ok": false, "error": "参数为空" }).to_string());
+    };
+    into_c_string(relay_inspect_json(req_json))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn qd_mobile_viewer_stop(handle: u64) {
     stop_viewer_internal(handle);
 }
@@ -1594,6 +1878,26 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_view
         return -2;
     };
     stage_viewer_clipboard_png_internal(handle as u64, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_relayProbeCertificate(
+    env: *mut JNIEnv,
+    _class: jclass,
+    endpoint: jstring,
+) -> jstring {
+    let raw = unsafe { read_jstring(env, endpoint) }.unwrap_or_default();
+    unsafe { make_jstring(env, &relay_probe_cert_json(&raw)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_relayInspectNode(
+    env: *mut JNIEnv,
+    _class: jclass,
+    config_json: jstring,
+) -> jstring {
+    let raw = unsafe { read_jstring(env, config_json) }.unwrap_or_default();
+    unsafe { make_jstring(env, &relay_inspect_json(&raw)) }
 }
 
 #[unsafe(no_mangle)]

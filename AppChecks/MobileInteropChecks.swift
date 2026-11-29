@@ -98,6 +98,7 @@ private final class SyntheticMacHost {
         var peer: Peer?
         var media: MediaSession?
         var clipboard: MobileClipboardCoordinator?
+        var relayRegistration: RelayHostRegistration?
         var applied: VideoStreamState
         var selectedDisplayID: UInt32 = 1
         var audioEnabled: Bool = false
@@ -173,15 +174,20 @@ private final class SyntheticMacHost {
         state.get().clipboard?.sendFiles(urls)
     }
 
+    func attachRelayRegistration(_ registration: RelayHostRegistration) {
+        state.update { $0.relayRegistration = registration }
+    }
+
     func stop() {
         timer?.cancel()
         timer = nil
         listener.cancel()
-        let (accepted, peer, media, clip) = state.update { s -> ([Peer], Peer?, MediaSession?, MobileClipboardCoordinator?) in
-            let all = s.accepted; let p = s.peer; let m = s.media; let c = s.clipboard
-            s.accepted.removeAll(); s.peer = nil; s.media = nil; s.clipboard = nil
-            return (all, p, m, c)
+        let (accepted, peer, media, clip, reg) = state.update { s -> ([Peer], Peer?, MediaSession?, MobileClipboardCoordinator?, RelayHostRegistration?) in
+            let all = s.accepted; let p = s.peer; let m = s.media; let c = s.clipboard; let r = s.relayRegistration
+            s.accepted.removeAll(); s.peer = nil; s.media = nil; s.clipboard = nil; s.relayRegistration = nil
+            return (all, p, m, c, r)
         }
+        reg?.stop()
         clip?.stop()
         media?.stop()
         peer?.close("Host stopped")
@@ -192,6 +198,17 @@ private final class SyntheticMacHost {
     private func accept(_ connection: NWConnection) {
         let peer = Peer(connection: connection)
         state.update { $0.accepted.append(peer) }
+        peer.onClose = { [weak self, weak peer] _ in
+            guard let self, let peer else { return }
+            let (media, clip) = self.state.update { s -> (MediaSession?, MobileClipboardCoordinator?) in
+                guard s.peer === peer else { return (nil, nil) }
+                let m = s.media; let c = s.clipboard
+                s.peer = nil; s.media = nil; s.clipboard = nil; s.streaming = false; s.waiting.removeAll()
+                return (m, c)
+            }
+            clip?.stop()
+            media?.stop()
+        }
         peer.onReady = { [weak self, weak peer] in
             guard let self, let peer else { return }
             do {
@@ -206,7 +223,27 @@ private final class SyntheticMacHost {
                     return
                 }
                 let applied = self.state.get().applied
-                let media = try MediaSession.host(control: peer, key: self.key, port: self.port, settings: applied.settings)
+                let relayReg = self.state.get().relayRegistration
+                let media = try MediaSession.host(
+                    control: peer,
+                    key: self.key,
+                    port: self.port,
+                    settings: applied.settings,
+                    relayRouting: relayReg != nil
+                )
+                if let relayReg {
+                    media.hostDatagramBinding = { [weak relayReg] endpoint in
+                        relayReg?.datagramBinding(for: endpoint)
+                    }
+                    media.onPeerAssistCapability = { [weak media, weak relayReg] endpoint, supported in
+                        relayReg?.setPeerControlSupported(supported, for: endpoint) { [weak media] id, candidates in
+                            media?.sendPeerAssistCandidates(datagramID: id, candidates: candidates)
+                        }
+                    }
+                    media.onPeerAssistCandidates = { [weak relayReg] id, candidates in
+                        relayReg?.receiveDirectPeerCandidates(datagramID: id, candidates: candidates)
+                    }
+                }
                 media.onPrepareStream = { [state = self.state] streamID, done in
                     state.update { $0.prepared = true; $0.activeStreamID = streamID; $0.waiting.removeAll() }
                     done(true)
@@ -247,6 +284,8 @@ private final class SyntheticMacHost {
                     sessionPause: true,
                     mediaTransportV1: true,
                     independentCursorV1: true,
+                    relayTransportV1: relayReg != nil ? true : nil,
+                    relayDeviceID: relayReg != nil ? self.hostDeviceID : nil,
                     sessionLockV1: true,
                     sessionUnlockV1: true,
                     screenLocked: true,
@@ -488,6 +527,8 @@ private final class AndroidNativeDylib {
     private let fnViewerPopAudioPcm: @convention(c) (UInt64, UnsafeMutablePointer<Float>, Int) -> Int
     private let fnViewerPopReceivedPng: @convention(c) (UInt64, UnsafeMutablePointer<UInt8>, Int) -> Int
     private let fnViewerStageClipboardPng: @convention(c) (UInt64, UnsafePointer<UInt8>, Int) -> Int32
+    private let fnRelayProbeCert: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnRelayInspect: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnViewerStop: @convention(c) (UInt64) -> Void
     private let fnStringFree: @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
 
@@ -514,6 +555,8 @@ private final class AndroidNativeDylib {
         fnViewerPopAudioPcm = try sym("qd_mobile_viewer_pop_audio_pcm")
         fnViewerPopReceivedPng = try sym("qd_mobile_viewer_pop_received_png")
         fnViewerStageClipboardPng = try sym("qd_mobile_viewer_stage_clipboard_png")
+        fnRelayProbeCert = try sym("qd_mobile_relay_probe_cert")
+        fnRelayInspect = try sym("qd_mobile_relay_inspect")
         fnViewerStop = try sym("qd_mobile_viewer_stop")
         fnStringFree = try sym("qd_mobile_string_free")
     }
@@ -616,15 +659,174 @@ private final class AndroidNativeDylib {
     func stopViewer(_ session: UInt64) {
         fnViewerStop(session)
     }
+
+    func relayProbeCert(_ endpoint: String) throws -> [String: Any] {
+        let jsonStr = Data(endpoint.utf8).withUnsafeBytes { raw in
+            takeString(fnRelayProbeCert(raw.bindMemory(to: UInt8.self).baseAddress!, raw.count))
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any] else {
+            throw MobileCheckFailure("Invalid JSON from qd_mobile_relay_probe_cert: \(jsonStr)")
+        }
+        return obj
+    }
+
+    func relayInspect(_ req: [String: Any]) throws -> [String: Any] {
+        let data = try JSONSerialization.data(withJSONObject: req)
+        let jsonStr = data.withUnsafeBytes { raw in
+            takeString(fnRelayInspect(raw.bindMemory(to: UInt8.self).baseAddress!, raw.count))
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any] else {
+            throw MobileCheckFailure("Invalid JSON from qd_mobile_relay_inspect: \(jsonStr)")
+        }
+        return obj
+    }
+}
+
+/// Spawns a temporary self-hosted `quietdesk-relay` process on `127.0.0.1:0` with a self-signed X.509 SAN certificate.
+private final class LocalRelayNodeProcess {
+    let endpoint: RelayEndpoint
+    let accessKey: Data
+    let accessKeyHex: String
+    let ownerKey: Data
+    let certificate: RelayNodeCertificate
+    let wrongCertificate: RelayNodeCertificate
+    private let rootDir: URL
+    private let process: Process
+
+    init(relayBinaryPath: String) throws {
+        self.rootDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("quietdesk-mobile-relay-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let opensslCandidates = [
+            "/opt/homebrew/opt/openssl@3/bin/openssl",
+            "/usr/local/opt/openssl@3/bin/openssl",
+            "/usr/bin/openssl"
+        ]
+        let opensslBin = opensslCandidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/env"
+
+        func runOpenSSL(_ args: [String]) throws {
+            let p = Process()
+            if opensslBin == "/usr/bin/env" {
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+                p.arguments = ["openssl"] + args
+            } else {
+                p.executableURL = URL(fileURLWithPath: opensslBin)
+                p.arguments = args
+            }
+            let errPipe = Pipe()
+            p.standardOutput = Pipe()
+            p.standardError = errPipe
+            try p.run()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else {
+                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                throw MobileCheckFailure("openssl failed (\(p.terminationStatus)): \(errText)")
+            }
+        }
+
+        let certPEM = rootDir.appendingPathComponent("cert.pem")
+        let keyPEM = rootDir.appendingPathComponent("key.pem")
+        let certDER = rootDir.appendingPathComponent("cert.der")
+        try runOpenSSL([
+            "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes", "-days", "30",
+            "-subj", "/CN=QuietDesk mobile interop relay",
+            "-addext", "subjectAltName=IP:127.0.0.1,IP:::1,DNS:localhost",
+            "-addext", "basicConstraints=critical,CA:FALSE",
+            "-addext", "keyUsage=critical,digitalSignature,keyEncipherment",
+            "-addext", "extendedKeyUsage=serverAuth",
+            "-keyout", keyPEM.path, "-out", certPEM.path
+        ])
+        try runOpenSSL(["x509", "-in", certPEM.path, "-outform", "DER", "-out", certDER.path])
+
+        let wrongPEM = rootDir.appendingPathComponent("wrong.pem")
+        let wrongKey = rootDir.appendingPathComponent("wrong.key")
+        let wrongDER = rootDir.appendingPathComponent("wrong.der")
+        try runOpenSSL([
+            "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes", "-days", "30",
+            "-subj", "/CN=QuietDesk mismatched relay",
+            "-addext", "subjectAltName=IP:127.0.0.1,IP:::1,DNS:localhost",
+            "-addext", "basicConstraints=critical,CA:FALSE",
+            "-addext", "keyUsage=critical,digitalSignature,keyEncipherment",
+            "-addext", "extendedKeyUsage=serverAuth",
+            "-keyout", wrongKey.path, "-out", wrongPEM.path
+        ])
+        try runOpenSSL(["x509", "-in", wrongPEM.path, "-outform", "DER", "-out", wrongDER.path])
+
+        self.certificate = try RelayNodeCertificate(data: Data(contentsOf: certDER))
+        self.wrongCertificate = try RelayNodeCertificate(data: Data(contentsOf: wrongDER))
+
+        let generatedAccess = try PairingKey.generate()
+        let generatedOwner = try PairingKey.generate()
+        self.accessKey = generatedAccess.data
+        self.accessKeyHex = generatedAccess.data.map { String(format: "%02x", $0) }.joined()
+        self.ownerKey = generatedOwner.data
+
+        let accessFile = rootDir.appendingPathComponent("access.key")
+        try Data((accessKeyHex + "\n").utf8).write(to: accessFile)
+        _ = chmod(accessFile.path, 0o600)
+
+        let stateFile = rootDir.appendingPathComponent("state.json")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: relayBinaryPath)
+        proc.arguments = [
+            "-listen", "127.0.0.1:0",
+            "-cert", certPEM.path,
+            "-key", keyPEM.path,
+            "-access-key-file", accessFile.path,
+            "-state", stateFile.path,
+            "-health", ""
+        ]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        let lineBox = SharedBox<String?>(nil)
+        outPipe.fileHandleForReading.readabilityHandler = { fh in
+            let chunk = fh.availableData
+            guard !chunk.isEmpty, let str = String(data: chunk, encoding: .utf8) else { return }
+            for line in str.split(whereSeparator: \.isNewline) where line.contains("QuietDesk relay listening on") {
+                lineBox.update { $0 = String(line) }
+            }
+        }
+        try proc.run()
+        self.process = proc
+
+        do {
+            try waitUntil("quietdesk-relay binds loopback TCP/UDP port", seconds: 8) {
+                lineBox.get() != nil || !proc.isRunning
+            }
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            guard let line = lineBox.get(),
+                  let addrPart = line.split(separator: " ").last else {
+                let stderrText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                throw MobileCheckFailure("quietdesk-relay exited early: \(stderrText)")
+            }
+            self.endpoint = try RelayEndpoint(address: String(addrPart))
+        } catch {
+            if proc.isRunning { proc.terminate() }
+            try? FileManager.default.removeItem(at: rootDir)
+            throw error
+        }
+    }
+
+    func stop() {
+        if process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+        }
+        try? FileManager.default.removeItem(at: rootDir)
+    }
 }
 
 @main
 private struct MobileInteropChecks {
     static func main() throws {
-        guard CommandLine.arguments.count >= 2 else {
-            throw MobileCheckFailure("Usage: MobileInteropChecks <path-to-libquietdesk_mobile_jni.dylib>")
+        guard CommandLine.arguments.count >= 3 else {
+            throw MobileCheckFailure("Usage: MobileInteropChecks <path-to-libquietdesk_mobile_jni.dylib> <path-to-quietdesk-relay>")
         }
         let dylibPath = CommandLine.arguments[1]
+        let relayBinPath = CommandLine.arguments[2]
         let packets = try encodeSyntheticFrames()
         let key = try PairingKey.generate()
         var passed = 0
@@ -1215,6 +1417,246 @@ private struct MobileInteropChecks {
             try require(try Data(contentsOf: URL(fileURLWithPath: receivedPaths[0])) == sampleContent,
                         "Saved Android file content mismatch")
             try require(host.state.get().failures.isEmpty, "Host recorded failures during Android M-WP4 check: \(host.state.get().failures)")
+        }
+
+        let relayProcess = try LocalRelayNodeProcess(relayBinaryPath: relayBinPath)
+        defer { relayProcess.stop() }
+
+        checkCase("iOS MobileViewerSession + MobileRelayStore M-WP5 pins relay cert, rejects mismatched cert, falls back from unreachable direct IP, and upgrades QDP1 hole-punching") {
+            let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("quietdesk-ios-mwp5-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            let host = try SyntheticMacHost(key: key, packets: packets)
+            defer { host.stop() }
+
+            let onlineBox = SharedBox(false)
+            let registration = try RelayHostRegistration(
+                endpoint: relayProcess.endpoint,
+                accessKey: relayProcess.accessKey,
+                deviceID: host.hostDeviceID,
+                ownerKey: relayProcess.ownerKey,
+                localPort: host.port,
+                trustedCertificate: relayProcess.certificate,
+                peerAssist: .automatic
+            )
+            registration.onStatus = { status in
+                if case .online = status { onlineBox.update { $0 = true } }
+            }
+            host.attachRelayRegistration(registration)
+            registration.start()
+            try waitUntil("RelayHostRegistration comes online on local quietdesk-relay") { onlineBox.get() }
+
+            // 1. Probe relay leaf certificate & persist pinned node in MobileRelayStore
+            let probedBox = SharedBox<Result<RelayNodeCertificate, Error>?>(nil)
+            Task {
+                do {
+                    let cert = try await MobileRelayStore.probeCertificate(endpoint: relayProcess.endpoint)
+                    probedBox.update { $0 = .success(cert) }
+                } catch {
+                    probedBox.update { $0 = .failure(error) }
+                }
+            }
+            try waitUntil("MobileRelayStore.probeCertificate completes") { probedBox.get() != nil }
+            let probedCert = try probedBox.get()!.get()
+            try require(probedCert.fingerprint == relayProcess.certificate.fingerprint, "Probed certificate fingerprint mismatch")
+
+            let relayStore = MobileRelayStore(directory: tmpDir, secrets: InMemoryMobileRelaySecretStore())
+            try relayStore.upsert(
+                endpoint: relayProcess.endpoint,
+                customName: "本地测试中继",
+                accessKeyHex: relayProcess.accessKeyHex,
+                pinnedCertificate: probedCert,
+                peerAssist: .automatic
+            )
+
+            // 2. Inspect node & confirm target host device is online with peerAssistV1
+            let inspectBox = SharedBox<Result<(measurement: RelayNodeProbe.Measurement, info: RelayNodeInspector.Info), Error>?>(nil)
+            let targetDev = host.hostDeviceID
+            Task {
+                do {
+                    let res = try await relayStore.inspectNode(endpoint: relayProcess.endpoint, targetDeviceID: targetDev)
+                    inspectBox.update { $0 = .success(res) }
+                } catch {
+                    inspectBox.update { $0 = .failure(error) }
+                }
+            }
+            try waitUntil("MobileRelayStore.inspectNode completes") { inspectBox.get() != nil }
+            let (_, nodeInfo) = try inspectBox.get()!.get()
+            try require(nodeInfo.deviceOnline == true, "Relay inspect did not report deviceOnline == true")
+            try require(nodeInfo.capabilities.contains("assist"), "Relay capabilities missing assist: \(nodeInfo.capabilities)")
+
+            // 3. Mismatched pinned certificate must be rejected before establishing session
+            let badViewer = MainActor.assumeIsolated { MobileViewerSession(enableHardwareAudioOutput: false) }
+            defer { MainActor.assumeIsolated { badViewer.disconnect() } }
+            let relayRoute = try RelayConnectionInfo(endpoint: relayProcess.endpoint, deviceID: host.hostDeviceID, strategy: .relay)
+            MainActor.assumeIsolated {
+                badViewer.start(MobileViewerSession.Target(
+                    displayTitle: "证书不匹配测试",
+                    host: "",
+                    port: 5908,
+                    key: key,
+                    autoReconnect: false,
+                    relay: relayRoute,
+                    relayAccessKey: relayProcess.accessKey,
+                    relayCertificate: relayProcess.wrongCertificate,
+                    relayPeerAssist: .automatic
+                ))
+            }
+            try waitUntil("Wrong-pinned-cert iOS viewer terminates with error") {
+                MainActor.assumeIsolated {
+                    if case .ended = badViewer.phase { return true }
+                    return false
+                }
+            }
+            MainActor.assumeIsolated { badViewer.disconnect() }
+
+            // 4. Automatic strategy falls back from unreachable direct port (127.0.0.1:1) to Relay + QDP1 direct UDP upgrade
+            let autoRoute = try RelayConnectionInfo(endpoint: relayProcess.endpoint, deviceID: host.hostDeviceID, strategy: .automatic)
+            let viewer = MainActor.assumeIsolated { MobileViewerSession(enableHardwareAudioOutput: false) }
+            defer { MainActor.assumeIsolated { viewer.disconnect() } }
+            MainActor.assumeIsolated {
+                viewer.start(MobileViewerSession.Target(
+                    displayTitle: "自动降级与打洞主机",
+                    host: "127.0.0.1",
+                    port: 1,
+                    key: key,
+                    autoReconnect: false,
+                    relay: autoRoute,
+                    relayAccessKey: relayProcess.accessKey,
+                    relayCertificate: probedCert,
+                    relayPeerAssist: .automatic
+                ))
+            }
+            try waitUntil("iOS viewer falls back to Relay, decodes frames, and upgrades QDP1 direct UDP path", seconds: 16) {
+                MainActor.assumeIsolated {
+                    guard case .direct = viewer.relayPeerPathState else { return false }
+                    return viewer.phase == .connected
+                        && viewer.usingRelayTransport
+                        && viewer.decodedFrameCount >= 6
+                }
+            }
+            try require(host.state.get().failures.isEmpty, "Host recorded failures during iOS M-WP5 check: \(host.state.get().failures)")
+        }
+
+        checkCase("Android JNI M-WP5 probes & pins relay cert, rejects mismatched cert, falls back via automatic strategy, and upgrades Rust QDP1 hole-punching against Swift host") {
+            let android = try AndroidNativeDylib(path: dylibPath)
+            let host = try SyntheticMacHost(key: key, packets: packets)
+            defer { host.stop() }
+
+            let onlineBox = SharedBox(false)
+            let registration = try RelayHostRegistration(
+                endpoint: relayProcess.endpoint,
+                accessKey: relayProcess.accessKey,
+                deviceID: host.hostDeviceID,
+                ownerKey: relayProcess.ownerKey,
+                localPort: host.port,
+                trustedCertificate: relayProcess.certificate,
+                peerAssist: .automatic
+            )
+            registration.onStatus = { status in
+                if case .online = status { onlineBox.update { $0 = true } }
+            }
+            host.attachRelayRegistration(registration)
+            registration.start()
+            try waitUntil("RelayHostRegistration comes online for Android M-WP5") { onlineBox.get() }
+
+            // 1. Probe certificate via Rust JNI C ABI
+            let probed = try android.relayProbeCert(relayProcess.endpoint.address)
+            try require(probed["ok"] as? Bool == true, "Android relayProbeCert failed: \(probed)")
+            try require(probed["fingerprint"] as? String == relayProcess.certificate.fingerprint,
+                        "Android relayProbeCert fingerprint mismatch")
+            guard let pinnedDerBase64 = probed["derBase64"] as? String, !pinnedDerBase64.isEmpty else {
+                throw MobileCheckFailure("Android relayProbeCert missing derBase64")
+            }
+
+            // 2. Inspect relay node & verify online status + capabilities
+            let inspected = try android.relayInspect([
+                "endpoint": relayProcess.endpoint.address,
+                "accessKey": relayProcess.accessKeyHex,
+                "pinnedCert": pinnedDerBase64,
+                "deviceId": host.hostDeviceID.uuidString
+            ])
+            try require(inspected["ok"] as? Bool == true && inspected["deviceOnline"] as? Bool == true,
+                        "Android relayInspect failed: \(inspected)")
+            let caps = (inspected["capabilities"] as? [String]) ?? []
+            try require(caps.contains("assist"), "Android relayInspect missing assist: \(caps)")
+
+            // 3. Reject mismatched pinned certificate
+            let wrongDerBase64 = relayProcess.wrongCertificate.der.base64EncodedString()
+            let badHandle = try android.startViewer(config: [
+                "host": "",
+                "port": 5908,
+                "code": key.code,
+                "autoReconnect": false,
+                "allowUdp": true,
+                "relayEndpoint": relayProcess.endpoint.address,
+                "relayAccessKey": relayProcess.accessKeyHex,
+                "relayDeviceId": host.hostDeviceID.uuidString,
+                "relayStrategy": "relay",
+                "relayPeerAssist": "automatic",
+                "relayPinnedCert": wrongDerBase64
+            ])
+            try require(badHandle > 0, "Wrong-cert viewer failed to start")
+            var badEnded = false
+            var badConnected = false
+            try waitUntil("Wrong-pinned-cert Android JNI viewer terminates without connecting") {
+                for ev in (try? android.pollEvents(badHandle)) ?? [] {
+                    if ev["event"] as? String == "connected" { badConnected = true }
+                    if ev["event"] as? String == "ended" { badEnded = true }
+                }
+                return badEnded
+            }
+            android.stopViewer(badHandle)
+            try require(!badConnected, "Android JNI viewer unexpectedly connected despite mismatched pinned certificate")
+
+            // 4. Automatic strategy falls back from unreachable 127.0.0.1:1 to Relay + upgrades QDP1 hole-punching
+            let handle = try android.startViewer(config: [
+                "host": "127.0.0.1",
+                "port": 1,
+                "code": key.code,
+                "autoReconnect": false,
+                "allowUdp": true,
+                "relayEndpoint": relayProcess.endpoint.address,
+                "relayAccessKey": relayProcess.accessKeyHex,
+                "relayDeviceId": host.hostDeviceID.uuidString,
+                "relayStrategy": "automatic",
+                "relayPeerAssist": "automatic",
+                "relayPinnedCert": pinnedDerBase64
+            ])
+            try require(handle > 0, "Android automatic relay viewer failed to start")
+            defer { android.stopViewer(handle) }
+
+            var sawConnected = false
+            var sawMediaCommitted = false
+            var sawDirectPeerPath = false
+            var decodedFrames = 0
+            try waitUntil("Android JNI viewer falls back to Relay, commits DTLS, decodes frames, and upgrades QDP1 directSrflx", seconds: 16) {
+                for ev in (try? android.pollEvents(handle)) ?? [] {
+                    switch ev["event"] as? String {
+                    case "connected":
+                        sawConnected = true
+                    case "mediaCommitted":
+                        sawMediaCommitted = true
+                    case "relayPath":
+                        if let st = ev["state"] as? String, st.hasPrefix("direct") {
+                            sawDirectPeerPath = true
+                        }
+                    default:
+                        break
+                    }
+                }
+                while let (meta, annexB) = android.popFrame(handle) {
+                    guard annexB.starts(with: [0, 0, 0, 1]) else { return false }
+                    _ = android.markDecoded(handle, sequence: meta.sequence)
+                    decodedFrames += 1
+                }
+                return sawConnected && sawMediaCommitted && sawDirectPeerPath && decodedFrames >= 8
+            }
+
+            // Also verify networkChanged command executes cleanly while QDP1 is active
+            try require(try android.sendCommand(handle, ["op": "networkChanged"]) == 0, "Android networkChanged command failed")
+            try require(host.state.get().failures.isEmpty, "Host recorded failures during Android M-WP5 check: \(host.state.get().failures)")
         }
 
         print("Mobile interop checks: \(passed) passed, \(failed) failed")

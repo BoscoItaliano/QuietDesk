@@ -82,6 +82,58 @@ public final class SecureCredentialStore {
         prefs.edit().remove("code_" + recordId).apply();
     }
 
+    public void saveRelayAccessKey(String endpointKey, String rawHex) throws Exception {
+        String normalized = NativeBridge.normalizePairingCode(rawHex == null ? "" : rawHex);
+        if (normalized.isEmpty()) {
+            throw new IllegalArgumentException("中继接入密钥必须为 64 位十六进制字符（256-bit）");
+        }
+        SecretKey key = getOrCreateSecretKey();
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, key);
+        byte[] iv = cipher.getIV();
+        if (iv == null || iv.length != GCM_IV_BYTES) {
+            throw new IllegalStateException("系统安全存储初始化向量长度异常");
+        }
+        byte[] encrypted = cipher.doFinal(normalized.getBytes(StandardCharsets.UTF_8));
+        byte[] combined = new byte[GCM_IV_BYTES + encrypted.length];
+        System.arraycopy(iv, 0, combined, 0, GCM_IV_BYTES);
+        System.arraycopy(encrypted, 0, combined, GCM_IV_BYTES, encrypted.length);
+
+        String encoded = Base64.encodeToString(combined, Base64.NO_WRAP);
+        prefs.edit().putString("relay_" + endpointKey, encoded).apply();
+    }
+
+    public String loadRelayAccessKey(String endpointKey) {
+        String encoded = prefs.getString("relay_" + endpointKey, null);
+        if (encoded == null || encoded.isEmpty()) {
+            return null;
+        }
+        try {
+            byte[] combined = Base64.decode(encoded, Base64.NO_WRAP);
+            if (combined.length <= GCM_IV_BYTES + 16) {
+                return null;
+            }
+            byte[] iv = new byte[GCM_IV_BYTES];
+            byte[] ciphertext = new byte[combined.length - GCM_IV_BYTES];
+            System.arraycopy(combined, 0, iv, 0, GCM_IV_BYTES);
+            System.arraycopy(combined, GCM_IV_BYTES, ciphertext, 0, ciphertext.length);
+
+            SecretKey key = getOrCreateSecretKey();
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
+            byte[] plain = cipher.doFinal(ciphertext);
+            String candidate = new String(plain, StandardCharsets.UTF_8);
+            String normalized = NativeBridge.normalizePairingCode(candidate);
+            return normalized.isEmpty() ? null : normalized;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public void deleteRelayAccessKey(String endpointKey) {
+        prefs.edit().remove("relay_" + endpointKey).apply();
+    }
+
     private static synchronized SecretKey getOrCreateSecretKey() throws Exception {
         KeyStore ks = KeyStore.getInstance(KEYSTORE_PROVIDER);
         ks.load(null);

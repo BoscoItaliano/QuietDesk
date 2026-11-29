@@ -1,0 +1,257 @@
+import Foundation
+import QuietDeskCore
+import Security
+
+/// Pluggable relay-access-key secret store. Production iOS uses the default app Keychain
+/// (`local.quietdesk.mobile.relay`, zero paid entitlements); automated checks use `InMemoryMobileRelaySecretStore`.
+public protocol MobileRelaySecretStoring: Sendable {
+    func saveAccessKey(_ keyData: Data, for account: String) throws
+    func loadAccessKey(for account: String) -> Data?
+    func deleteAccessKey(for account: String)
+}
+
+public final class KeychainMobileRelaySecretStore: MobileRelaySecretStoring, @unchecked Sendable {
+    private let service: String
+
+    public init(service: String = "local.quietdesk.mobile.relay") {
+        self.service = service
+    }
+
+    public func saveAccessKey(_ keyData: Data, for account: String) throws {
+        guard keyData.count == 32 else {
+            throw DeskError.invalid("中继接入密钥长度必须为 32 字节（64 位十六进制）")
+        }
+        let baseQuery: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account
+        ]
+        SecItemDelete(baseQuery as CFDictionary)
+
+        var insert = baseQuery
+        insert[kSecValueData] = keyData
+        insert[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(insert as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw DeskError.system("无法保存中继密钥到安全存储", status)
+        }
+    }
+
+    public func loadAccessKey(for account: String) -> Data? {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              data.count == 32 else {
+            return nil
+        }
+        return data
+    }
+
+    public func deleteAccessKey(for account: String) {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+public final class InMemoryMobileRelaySecretStore: MobileRelaySecretStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var map: [String: Data] = [:]
+
+    public init() {}
+
+    public func saveAccessKey(_ keyData: Data, for account: String) throws {
+        guard keyData.count == 32 else {
+            throw DeskError.invalid("中继接入密钥长度必须为 32 字节")
+        }
+        lock.withLock { map[account] = keyData }
+    }
+
+    public func loadAccessKey(for account: String) -> Data? {
+        lock.withLock { map[account] }
+    }
+
+    public func deleteAccessKey(for account: String) {
+        lock.withLock { _ = map.removeValue(forKey: account) }
+    }
+}
+
+public struct MobileRelayNodeRecord: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { endpoint.address }
+    public var endpoint: RelayEndpoint
+    public var customName: String
+    public var pinnedCertificateDER: Data?
+    public var peerAssist: RelayPeerAssistMode
+
+    public init(
+        endpoint: RelayEndpoint,
+        customName: String = "",
+        pinnedCertificateDER: Data? = nil,
+        peerAssist: RelayPeerAssistMode = .automatic
+    ) {
+        self.endpoint = endpoint
+        self.customName = RelayNodeNaming.sanitize(customName) ?? ""
+        self.pinnedCertificateDER = pinnedCertificateDER
+        self.peerAssist = peerAssist
+    }
+
+    public var displayTitle: String {
+        customName.isEmpty ? endpoint.address : "\(customName)（\(endpoint.host):\(endpoint.port)）"
+    }
+
+    public var pinnedFingerprint: String? {
+        guard let der = pinnedCertificateDER, let cert = try? RelayNodeCertificate(data: der) else { return nil }
+        return cert.fingerprint
+    }
+}
+
+/// Persists configured self-hosted Relay Nodes, leaf certificate pins, and `QDP1` hole-punching preferences.
+public final class MobileRelayStore: @unchecked Sendable {
+    private struct Envelope: Codable {
+        var nodes: [MobileRelayNodeRecord]
+    }
+
+    private let fileURL: URL
+    public let secrets: MobileRelaySecretStoring
+    private let lock = NSLock()
+    private var state: Envelope
+
+    public init(directory: URL? = nil, secrets: MobileRelaySecretStoring = KeychainMobileRelaySecretStore()) {
+        let baseDir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("QuietDeskMobile", isDirectory: true)
+        try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        self.fileURL = baseDir.appendingPathComponent("relay_nodes.json")
+        self.secrets = secrets
+        if let raw = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode(Envelope.self, from: raw) {
+            self.state = decoded
+        } else {
+            self.state = Envelope(nodes: [])
+            persistLocked()
+        }
+    }
+
+    public static func parseAccessKeyHex(_ raw: String) throws -> Data {
+        let key = try PairingKey(code: raw)
+        return key.data
+    }
+
+    public func nodes() -> [MobileRelayNodeRecord] {
+        lock.withLock { state.nodes }
+    }
+
+    public func node(for endpoint: RelayEndpoint) -> MobileRelayNodeRecord? {
+        lock.withLock { state.nodes.first { $0.endpoint == endpoint } }
+    }
+
+    public func loadAccessKeyData(for endpoint: RelayEndpoint) -> Data? {
+        secrets.loadAccessKey(for: endpoint.credentialAccount)
+    }
+
+    public func loadAccessKeyHex(for endpoint: RelayEndpoint) -> String? {
+        guard let data = loadAccessKeyData(for: endpoint) else { return nil }
+        return data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func loadCertificate(for endpoint: RelayEndpoint) throws -> RelayNodeCertificate? {
+        guard let rec = node(for: endpoint), let der = rec.pinnedCertificateDER else { return nil }
+        let cert = try RelayNodeCertificate(data: der)
+        try cert.validate(for: endpoint)
+        return cert
+    }
+
+    @discardableResult
+    public func upsert(
+        endpoint: RelayEndpoint,
+        customName: String = "",
+        accessKeyHex: String,
+        pinnedCertificate: RelayNodeCertificate? = nil,
+        peerAssist: RelayPeerAssistMode = .automatic
+    ) throws -> MobileRelayNodeRecord {
+        let keyData = try Self.parseAccessKeyHex(accessKeyHex)
+        if let pinnedCertificate {
+            try pinnedCertificate.validate(for: endpoint)
+        }
+        let record = MobileRelayNodeRecord(
+            endpoint: endpoint,
+            customName: customName,
+            pinnedCertificateDER: pinnedCertificate?.der,
+            peerAssist: peerAssist
+        )
+        lock.withLock {
+            if let idx = state.nodes.firstIndex(where: { $0.endpoint == endpoint }) {
+                state.nodes[idx] = record
+            } else {
+                state.nodes.append(record)
+            }
+            persistLocked()
+        }
+        try secrets.saveAccessKey(keyData, for: endpoint.credentialAccount)
+        return record
+    }
+
+    public func remove(_ endpoint: RelayEndpoint) {
+        lock.withLock {
+            state.nodes.removeAll { $0.endpoint == endpoint }
+            persistLocked()
+        }
+        secrets.deleteAccessKey(for: endpoint.credentialAccount)
+    }
+
+    public static func probeCertificate(endpoint: RelayEndpoint) async throws -> RelayNodeCertificate {
+        final class ProbeRetainer: @unchecked Sendable {
+            let lock = NSLock()
+            var probe: RelayCertificateProbe?
+        }
+        let retainer = ProbeRetainer()
+        return try await withCheckedThrowingContinuation { continuation in
+            let probe = RelayCertificateProbe(endpoint: endpoint) { result in
+                retainer.lock.withLock { retainer.probe = nil }
+                continuation.resume(with: result)
+            }
+            retainer.lock.withLock { retainer.probe = probe }
+            probe.start()
+        }
+    }
+
+    public func inspectNode(
+        endpoint: RelayEndpoint,
+        targetDeviceID: UUID? = nil,
+        currentAppVersion: String = "0.7.3"
+    ) async throws -> (measurement: RelayNodeProbe.Measurement, info: RelayNodeInspector.Info) {
+        guard let keyData = loadAccessKeyData(for: endpoint) else {
+            throw RelayServiceError.unauthorized
+        }
+        let cert = try loadCertificate(for: endpoint)
+        let measurement = await RelayNodeProbe.measure(endpoint, attempts: 2, timeout: 2.5)
+        let infoResult = await RelayNodeInspector.inspect(
+            endpoint: endpoint,
+            accessKey: keyData,
+            trustedCertificate: cert,
+            targetDeviceID: targetDeviceID,
+            currentAppVersion: currentAppVersion,
+            timeout: 4.0
+        )
+        let info = try infoResult.get()
+        return (measurement, info)
+    }
+
+    private func persistLocked() {
+        guard let encoded = try? JSONEncoder().encode(state) else { return }
+        #if os(iOS)
+        try? encoded.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try? encoded.write(to: fileURL, options: [.atomic])
+        #endif
+    }
+}

@@ -14,6 +14,9 @@ public final class DeviceRecord {
     public int framesPerSecond;
     public int megabits;
     public String wolMac;
+    public String relayStrategy; // "direct", "automatic", "relay"
+    public String relayEndpoint;
+    public String relayDeviceId;
     public long lastConnectedEpochMs;
 
     public DeviceRecord(
@@ -27,10 +30,13 @@ public final class DeviceRecord {
             int framesPerSecond,
             int megabits,
             String wolMac,
+            String relayStrategy,
+            String relayEndpoint,
+            String relayDeviceId,
             long lastConnectedEpochMs) {
         this.id = id;
         this.name = name;
-        this.address = address;
+        this.address = address == null ? "" : address;
         this.port = port;
         this.remoteDeviceId = remoteDeviceId == null ? "" : remoteDeviceId;
         this.tcpOnly = tcpOnly;
@@ -38,17 +44,33 @@ public final class DeviceRecord {
         this.framesPerSecond = framesPerSecond > 0 ? framesPerSecond : 60;
         this.megabits = megabits > 0 ? megabits : 12;
         this.wolMac = wolMac == null ? "" : wolMac;
+        this.relayStrategy = (relayStrategy == null || relayStrategy.isEmpty()) ? "direct" : relayStrategy;
+        this.relayEndpoint = relayEndpoint == null ? "" : relayEndpoint;
+        this.relayDeviceId = relayDeviceId == null ? "" : relayDeviceId;
         this.lastConnectedEpochMs = lastConnectedEpochMs;
     }
 
     public String displayTitle() {
-        return (name == null || name.trim().isEmpty()) ? address : name;
+        if (name != null && !name.trim().isEmpty()) {
+            return name;
+        }
+        return address.isEmpty() ? ("中继设备 " + relayDeviceId) : address;
     }
 
     public String endpointLabel() {
-        return address.contains(":") && !address.startsWith("tailscale:") && !address.startsWith("headscale:")
+        if (address.isEmpty() && !relayEndpoint.isEmpty()) {
+            return "仅中继 · " + relayEndpoint;
+        }
+        String base = address.contains(":") && !address.startsWith("tailscale:") && !address.startsWith("headscale:")
                 ? "[" + address + "]:" + port
                 : address + ":" + port;
+        if ("automatic".equals(relayStrategy)) {
+            return base + " · 自动中继";
+        }
+        if ("relay".equals(relayStrategy)) {
+            return base + " · 强制中继";
+        }
+        return base;
     }
 
     public JSONObject toJson() throws JSONException {
@@ -63,6 +85,9 @@ public final class DeviceRecord {
         obj.put("framesPerSecond", framesPerSecond);
         obj.put("megabits", megabits);
         obj.put("wolMac", wolMac);
+        obj.put("relayStrategy", relayStrategy);
+        obj.put("relayEndpoint", relayEndpoint);
+        obj.put("relayDeviceId", relayDeviceId);
         obj.put("lastConnectedEpochMs", lastConnectedEpochMs);
         return obj;
     }
@@ -71,7 +96,7 @@ public final class DeviceRecord {
         return new DeviceRecord(
                 obj.getString("id"),
                 obj.optString("name", ""),
-                obj.getString("address"),
+                obj.optString("address", ""),
                 obj.optInt("port", 5908),
                 obj.optString("remoteDeviceId", ""),
                 obj.optBoolean("tcpOnly", false),
@@ -79,6 +104,9 @@ public final class DeviceRecord {
                 obj.optInt("framesPerSecond", 60),
                 obj.optInt("megabits", 12),
                 obj.optString("wolMac", ""),
+                obj.optString("relayStrategy", "direct"),
+                obj.optString("relayEndpoint", ""),
+                obj.optString("relayDeviceId", ""),
                 obj.optLong("lastConnectedEpochMs", 0L));
     }
 }

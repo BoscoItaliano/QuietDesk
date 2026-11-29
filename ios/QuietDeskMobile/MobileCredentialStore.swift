@@ -146,27 +146,34 @@ public final class MobileDeviceStore: @unchecked Sendable {
         code: String,
         tcpOnly: Bool = false,
         videoSettings: StreamSettings? = nil,
+        relay: RelayConnectionInfo? = nil,
         deviceID: UUID? = nil,
         wakeOnLAN: WakeOnLANConfiguration? = nil
     ) throws -> ConnectionRecord {
         let normalizedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedAddress.isEmpty, port > 0 else {
-            throw DeskError.invalid("请填写有效的地址与端口")
+        let relayOnly = relay?.strategy == .relay
+        guard (!normalizedAddress.isEmpty && port > 0) || relayOnly else {
+            throw DeskError.invalid("请填写有效的直连地址与端口，或选择通过中继节点连接")
         }
+        let effectivePort: UInt16 = port > 0 ? port : 5908
         let key = try PairingKey(code: code)
 
         let saved: ConnectionRecord = lock.withLock {
             if let existingIndex = state.records.firstIndex(where: { rec in
                 if let id, rec.id == id { return true }
                 if let deviceID, rec.deviceID == deviceID { return true }
-                return rec.address.caseInsensitiveCompare(normalizedAddress) == .orderedSame && rec.port == port
+                if let r = relay, rec.relay?.deviceID == r.deviceID { return true }
+                return !normalizedAddress.isEmpty
+                    && rec.address.caseInsensitiveCompare(normalizedAddress) == .orderedSame
+                    && rec.port == effectivePort
             }) {
                 var updated = state.records[existingIndex]
                 updated.address = normalizedAddress
-                updated.port = port
+                updated.port = effectivePort
                 if !name.isEmpty { updated.name = name }
                 updated.lastConnected = Date()
                 if let videoSettings { updated.videoSettings = videoSettings }
+                updated.relay = relay
                 if let deviceID { updated.deviceID = deviceID }
                 if let wakeOnLAN { updated.wakeOnLAN = wakeOnLAN }
                 state.records[existingIndex] = updated
@@ -175,13 +182,17 @@ public final class MobileDeviceStore: @unchecked Sendable {
                 persistLocked()
                 return updated
             } else {
+                let fallbackTitle = normalizedAddress.isEmpty
+                    ? (relay.map { "中继设备 \($0.deviceID.uuidString.prefix(8))" } ?? "远程桌面")
+                    : normalizedAddress
                 let record = ConnectionRecord(
                     id: id ?? UUID(),
                     address: normalizedAddress,
-                    port: port,
-                    name: name.isEmpty ? normalizedAddress : name,
+                    port: effectivePort,
+                    name: name.isEmpty ? fallbackTitle : name,
                     lastConnected: Date(),
                     videoSettings: videoSettings,
+                    relay: relay,
                     deviceID: deviceID,
                     wakeOnLAN: wakeOnLAN
                 )
@@ -195,11 +206,19 @@ public final class MobileDeviceStore: @unchecked Sendable {
         return saved
     }
 
-    public func updateConfirmedHost(recordID: UUID, remoteName: String, remoteDeviceID: UUID?) {
+    public func updateConfirmedHost(
+        recordID: UUID,
+        remoteName: String,
+        remoteDeviceID: UUID?,
+        remoteRelayDeviceID: UUID? = nil,
+        remoteRelayNodeDigests: [String]? = nil
+    ) {
         lock.withLock {
             guard let idx = state.records.firstIndex(where: { $0.id == recordID }) else { return }
             if !remoteName.isEmpty { state.records[idx].name = remoteName }
             if let remoteDeviceID { state.records[idx].deviceID = remoteDeviceID }
+            if let remoteRelayDeviceID { state.records[idx].knownRelayDeviceID = remoteRelayDeviceID }
+            if let remoteRelayNodeDigests { state.records[idx].hostRelayNodeDigests = remoteRelayNodeDigests }
             state.records[idx].lastConnected = Date()
             persistLocked()
         }

@@ -17,18 +17,25 @@ struct QuietDeskMobileApp: App {
 @MainActor
 final class MobileHomeViewModel: ObservableObject {
     @Published var savedRecords: [ConnectionRecord] = []
+    @Published var relayNodes: [MobileRelayNodeRecord] = []
     @Published var discoveredHosts: [DiscoveredLANHost] = []
     @Published var searchText: String = ""
     @Published var alertMessage: String?
     @Published var activeSession: MobileViewerSession?
 
     let store: MobileDeviceStore
+    let relayStore: MobileRelayStore
     private let scanner: BonjourLANScanner
 
-    init(store: MobileDeviceStore = MobileDeviceStore()) {
+    init(
+        store: MobileDeviceStore = MobileDeviceStore(),
+        relayStore: MobileRelayStore = MobileRelayStore()
+    ) {
         self.store = store
+        self.relayStore = relayStore
         self.scanner = BonjourLANScanner(excludedDeviceID: store.localIdentity.id)
         self.savedRecords = store.records()
+        self.relayNodes = relayStore.nodes()
 
         scanner.onUpdate = { [weak self] hosts in
             Task { @MainActor [weak self] in
@@ -53,6 +60,7 @@ final class MobileHomeViewModel: ObservableObject {
 
     func reload() {
         savedRecords = store.records()
+        relayNodes = relayStore.nodes()
     }
 
     func connectSaved(_ record: ConnectionRecord) {
@@ -60,6 +68,25 @@ final class MobileHomeViewModel: ObservableObject {
               let key = try? PairingKey(code: code) else {
             alertMessage = "未找到该设备的配对码，请编辑连接并重新填入配对码或扫码导入"
             return
+        }
+        var relayAccess: Data?
+        var relayCert: RelayNodeCertificate?
+        var relayAssist: RelayPeerAssistMode = .automatic
+        if let relayInfo = record.relay {
+            relayAccess = relayStore.loadAccessKeyData(for: relayInfo.endpoint)
+            if relayInfo.strategy == .relay && relayAccess == nil {
+                alertMessage = "尚未配置中继节点 \(relayInfo.endpoint.address) 的接入密钥，请先在「中继节点」中添加"
+                return
+            }
+            if let node = relayStore.node(for: relayInfo.endpoint) {
+                relayAssist = node.peerAssist
+            }
+            do {
+                relayCert = try relayStore.loadCertificate(for: relayInfo.endpoint)
+            } catch {
+                alertMessage = "中继节点证书校验失败：\(error.localizedDescription)"
+                return
+            }
         }
         let session = MobileViewerSession(store: store)
         activeSession = session
@@ -72,7 +99,11 @@ final class MobileHomeViewModel: ObservableObject {
             preferredSettings: record.videoSettings,
             preferredChroma: record.chromaSubsampling,
             udpEnabled: !store.isTCPOnly(record.id),
-            autoReconnect: true
+            autoReconnect: true,
+            relay: record.relay,
+            relayAccessKey: relayAccess,
+            relayCertificate: relayCert,
+            relayPeerAssist: relayAssist
         ))
     }
 
@@ -84,11 +115,34 @@ final class MobileHomeViewModel: ObservableObject {
         code: String,
         tcpOnly: Bool,
         wolMAC: String,
-        deviceID: UUID?
+        deviceID: UUID?,
+        relayStrategy: RelayConnectionStrategy,
+        relayEndpointAddress: String,
+        relayDeviceIDText: String
     ) throws {
-        guard let port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)), port > 0 else {
-            throw DeskError.invalid("端口需为 1–65535 的整数")
+        let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedPort = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 5908
+        if relayStrategy != .relay {
+            guard !trimmedAddress.isEmpty, parsedPort > 0 else {
+                throw DeskError.invalid("直连或自动模式下请填写有效的目标地址与端口")
+            }
         }
+        let relayInfo: RelayConnectionInfo?
+        if relayStrategy != .direct {
+            let trimmedNode = relayEndpointAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedNode.isEmpty else {
+                throw DeskError.invalid("请选择要使用的自建中继节点")
+            }
+            let endpoint = try RelayEndpoint(address: trimmedNode)
+            let trimmedRelayDev = relayDeviceIDText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let relayDevUUID = UUID(uuidString: trimmedRelayDev) else {
+                throw DeskError.invalid("请填写目标设备在中继上的 36 位 UUID 标识")
+            }
+            relayInfo = try RelayConnectionInfo(endpoint: endpoint, deviceID: relayDevUUID, strategy: relayStrategy)
+        } else {
+            relayInfo = nil
+        }
+
         let wolConfig: WakeOnLANConfiguration?
         let trimmedMAC = wolMAC.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedMAC.isEmpty {
@@ -98,11 +152,12 @@ final class MobileHomeViewModel: ObservableObject {
         }
         let saved = try store.upsert(
             id: editingID,
-            address: address,
-            port: port,
+            address: trimmedAddress,
+            port: parsedPort,
             name: name,
             code: code,
             tcpOnly: tcpOnly,
+            relay: relayInfo,
             deviceID: deviceID,
             wakeOnLAN: wolConfig
         )
@@ -134,6 +189,7 @@ struct MobileRootView: View {
     @ObservedObject var viewModel: MobileHomeViewModel
     @State private var showingEditor = false
     @State private var showingScanner = false
+    @State private var showingRelaySettings = false
     @State private var editorDraft = ConnectionEditorDraft()
 
     var body: some View {
@@ -212,11 +268,21 @@ struct MobileRootView: View {
                                         Text(record.displayName)
                                             .font(.headline)
                                             .foregroundStyle(.primary)
-                                        Text("\(record.address):\(record.port)")
+                                        Text(record.address.isEmpty
+                                             ? (record.relay.map { "中继 · \($0.endpoint.host):\($0.endpoint.port)" } ?? "仅中继设备")
+                                             : "\(record.address):\(record.port)")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
+                                    if let relay = record.relay {
+                                        Text(relay.strategy.title)
+                                            .font(.caption2)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(.blue.opacity(0.15), in: Capsule())
+                                            .foregroundStyle(.blue)
+                                    }
                                     if viewModel.store.isTCPOnly(record.id) {
                                         Text("仅 TCP")
                                             .font(.caption2)
@@ -244,7 +310,10 @@ struct MobileRootView: View {
                                         code: viewModel.store.secrets.loadPairingCode(for: record.id) ?? "",
                                         tcpOnly: viewModel.store.isTCPOnly(record.id),
                                         wolMAC: record.wakeOnLAN?.macAddress.formatted ?? "",
-                                        deviceID: record.deviceID
+                                        deviceID: record.deviceID,
+                                        relayStrategy: record.relay?.strategy ?? .direct,
+                                        relayEndpointAddress: record.relay?.endpoint.address ?? (viewModel.relayNodes.first?.endpoint.address ?? ""),
+                                        relayDeviceIDText: (record.relay?.deviceID ?? record.knownRelayDeviceID ?? record.deviceID)?.uuidString ?? ""
                                     )
                                     showingEditor = true
                                 } label: {
@@ -269,6 +338,13 @@ struct MobileRootView: View {
             .navigationTitle("QuietDesk")
             .searchable(text: $viewModel.searchText, prompt: "搜索设备名称或地址")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showingRelaySettings = true
+                    } label: {
+                        Label("中继节点", systemImage: "server.rack")
+                    }
+                }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         showingScanner = true
@@ -276,11 +352,18 @@ struct MobileRootView: View {
                         Label("扫码连接", systemImage: "qrcode.viewfinder")
                     }
                     Button {
-                        editorDraft = ConnectionEditorDraft()
+                        editorDraft = ConnectionEditorDraft(
+                            relayEndpointAddress: viewModel.relayNodes.first?.endpoint.address ?? ""
+                        )
                         showingEditor = true
                     } label: {
                         Label("新建连接", systemImage: "plus")
                     }
+                }
+            }
+            .sheet(isPresented: $showingRelaySettings) {
+                MobileRelaySettingsSheet(relayStore: viewModel.relayStore) {
+                    viewModel.reload()
                 }
             }
             .sheet(isPresented: $showingScanner) {
@@ -289,13 +372,17 @@ struct MobileRootView: View {
                         name: invitation.address,
                         address: invitation.address,
                         port: String(invitation.port),
-                        code: invitation.code
+                        code: invitation.code,
+                        relayEndpointAddress: viewModel.relayNodes.first?.endpoint.address ?? ""
                     )
                     showingEditor = true
                 }
             }
             .sheet(isPresented: $showingEditor) {
-                ConnectionEditorSheet(draft: editorDraft) { submitted in
+                ConnectionEditorSheet(
+                    draft: editorDraft,
+                    relayNodes: viewModel.relayNodes
+                ) { submitted in
                     try viewModel.saveAndConnect(
                         editingID: submitted.editingID,
                         name: submitted.name,
@@ -304,7 +391,10 @@ struct MobileRootView: View {
                         code: submitted.code,
                         tcpOnly: submitted.tcpOnly,
                         wolMAC: submitted.wolMAC,
-                        deviceID: submitted.deviceID
+                        deviceID: submitted.deviceID,
+                        relayStrategy: submitted.relayStrategy,
+                        relayEndpointAddress: submitted.relayEndpointAddress,
+                        relayDeviceIDText: submitted.relayDeviceIDText
                     )
                 }
             }
@@ -346,11 +436,15 @@ private struct ConnectionEditorDraft {
     var tcpOnly: Bool = false
     var wolMAC: String = ""
     var deviceID: UUID?
+    var relayStrategy: RelayConnectionStrategy = .direct
+    var relayEndpointAddress: String = ""
+    var relayDeviceIDText: String = ""
 }
 
 private struct ConnectionEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State var draft: ConnectionEditorDraft
+    let relayNodes: [MobileRelayNodeRecord]
     @State private var invitePasteText = ""
     @State private var revealCode = false
     @State private var errorMessage: String?
@@ -407,6 +501,31 @@ private struct ConnectionEditorSheet: View {
                         .buttonStyle(.plain)
                     }
                     Toggle("仅使用 TCP（禁用 UDP 低延迟媒体通道）", isOn: $draft.tcpOnly)
+                }
+
+                Section("自建中继与 NAT 打洞") {
+                    Picker("选路方式", selection: $draft.relayStrategy) {
+                        ForEach(RelayConnectionStrategy.allCases, id: \.self) { s in
+                            Text(s.title).tag(s)
+                        }
+                    }
+                    if draft.relayStrategy != .direct {
+                        if relayNodes.isEmpty {
+                            Text("尚未添加中继节点，请返回首页左上角「中继节点」添加自建节点")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        } else {
+                            Picker("中继节点", selection: $draft.relayEndpointAddress) {
+                                ForEach(relayNodes) { node in
+                                    Text(node.displayTitle).tag(node.endpoint.address)
+                                }
+                            }
+                        }
+                        TextField("远端中继设备 UUID（36 位）", text: $draft.relayDeviceIDText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.footnote, design: .monospaced))
+                    }
                 }
 
                 Section("局域网唤醒（选填）") {
