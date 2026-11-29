@@ -1,5 +1,17 @@
 # 构建与检查记录
 
+## 移动端实施方案与桌面端纯本地连接二维码（2026-11-29，`a017783`、`c69e97a`）
+
+- **做了什么**（线上网络线格式、配对码格式与本地存储不变）：
+  - `a017783`（`docs/mobile-plan.md`）：制定 iOS/iPadOS（无签名 IPA、零付费受限权限、复用 `Sources/QuietDeskCore`）与 Android（GitHub Releases 签名 APK、内置 Ed25519 自更新、复用 `windows/core`）双端架构及 `M-WP0`–`M-WP8` 分阶段工作包方案，明确自托管中继与内置官方 Tailscale / 自建 Headscale 双必选及控制端优先、二期追加 Android 被控端的边界。
+  - `c69e97a`（`Sources/QuietDeskCore/ConnectionInvitation.swift`、`Sources/QuietDesk/ConnectionQRCodeView.swift`、`Sources/QuietDesk/SharingView.swift`、`windows/core/src/invitation.rs`、`windows/core/src/qr.rs`、`windows/app/src/win/qr_dialog.rs`、`windows/app/src/win/ui.rs`、`windows/app/src/win/workspace.rs` 及对应检查）：`ConnectionInvitation` 在保留原有 IPv4、`[IPv6]`、主机名规则的基础上扩展支持 `tailscale:100.x.y.z` 与 `headscale:100.x.y.z` CGNAT 地址；Swift 与 Rust 核心分别实现无网络、无外部依赖的纯 CPU ISO/IEC 18004 Level M 二维码编码器；macOS「本机共享 → 连接信息」与 Windows「本机共享 → 连接信息」新增本地离线渲染的“连接二维码”弹窗（支持在局域网地址与在线官方 Tailscale / 自建 Headscale 地址间切换，切出应用或离开页面自动关闭防窥），Windows 控制端新建连接输入框同步支持粘贴 `quietdesk://` 邀请串自动拆分填入地址、端口与配对码并切换线路模式。
+- **跑了什么与结果**：
+  - macOS 检查：`QuietDeskChecks` **`506 passed, 0 failed`**（扩充 `ConnectionInvitationChecks` 覆盖 Tailscale/Headscale 往返、候选去重与 `VNDetectBarcodesRequest` 光学解码）；`./scripts/run-connection-entry-checks.sh` `19 passed, 0 failed`（含 Headscale 邀请串自动切直连策略）及 `EmbeddedTailnetChecks` 通过。
+  - Rust 与跨端互通检查：未新增 `Cargo.lock` 第三方依赖；主机与 `x86_64` / `aarch64` Windows 目标 `cargo clippy --locked --all-targets -- -D warnings` 全部零警告通过；`./scripts/run-windows-interop-checks.sh` 全量通过（**`Windows interop checks: 63 passed, 0 failed`**，新增双端邀请串互解、Swift 与 Rust 二维码模块矩阵逐位一致及 Vision 光学扫码识别检查）。
+  - 构建产物校验：`./build-app.sh universal` 输出 `outputs/m-wp0-verification/QuietDesk.app`（`x86_64` + `arm64` Universal，`0.7.3` build `25`），通过 `codesign --verify --deep --strict` 与证书固定检查；`./scripts/build-windows.sh` 输出 `QuietDesk-0.7.3-Windows-x64.zip`（SHA-256 `75ff4062...`）与 `QuietDesk-0.7.3-Windows-arm64.zip`（SHA-256 `00b36bb9...`），通过 PE 头与 Windows 10/11 系统 DLL 导入表白名单检查。
+- **没验证什么**：
+  - 未启动或替换用户本机生产版 QuietDesk，未操作真实剪贴板或系统权限；Windows 二维码模态弹窗排版、切出前台自动关闭及输入框实际粘贴交互尚未在真实 Windows 10/11 桌面实测，待实机确认。
+
 ## 内置官方 Tailscale 与自建 Headscale（2026-11-28）
 
 - macOS 和 Windows 可同时运行两个内置节点。共享的 TCP 控制和 UDP 媒体可由两个节点转发。控制端按两个节点的设备表识别归属，同一 IPv4 在两边都出现时使用配对握手确认线路。Windows 远程窗口底栏显示实际网络来源和 P2P／DERP 状态。

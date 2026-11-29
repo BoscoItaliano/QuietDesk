@@ -9,7 +9,7 @@
 
 | WP | 内容 | 规模 | 状态 |
 | --- | --- | --- | --- |
-| M-WP0 | 桌面端纯本地 `quietdesk://` 连接二维码（macOS 与 Windows 共享页离线生成、支持局域网与 Tailscale/Headscale 地址切换、防窥自动收起，Windows 控制端支持粘贴邀请串） | 小 | 未开始 |
+| M-WP0 | 桌面端纯本地 `quietdesk://` 连接二维码（macOS 与 Windows 共享页离线生成、支持局域网与 Tailscale/Headscale 地址切换、防窥自动收起，Windows 控制端支持粘贴邀请串） | 小 | 已完成（`c69e97a`），双端互通与光学解码检查通过；真实 Windows 窗口表现待实机确认 |
 | M-WP1 | 双端核心底座与构建脚手架（`QuietDeskCore` iOS 编译适配、`ios/` 无签名 IPA 工程骨架、`android/` + `rust-jni` 工程骨架、macOS 双向互通检查夹具） | 中 | 未开始 |
 | M-WP2 | 直连远控画布与硬件解码（设备管理、凭据安全存储、相机离线扫码、Bonjour 发现；iOS `VideoDecoder` + `AVSampleBufferDisplayLayer`、Android `MediaCodec` + `SurfaceView` 低延迟硬解、断线自动重连、切后台自动暂停） | 大 | 未开始 |
 | M-WP3 | 触控交互、软键盘与平板外设（虚拟触控板模式 + 独立即时光标本地合成、直接触屏模式、画布捏合缩放；粘滞修饰键工具栏、`typeTextV1` 中文输入融合、安全键入密码；iPadOS 妙控键鼠与 Android 外接物理键鼠适配） | 大 | 未开始 |
