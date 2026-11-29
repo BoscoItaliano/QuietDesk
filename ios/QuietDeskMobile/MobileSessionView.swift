@@ -4,12 +4,6 @@ import SwiftUI
 import UIKit
 
 struct MobileSessionContainerView: View {
-    private enum Sheet: String, Identifiable {
-        case details, tools, password
-
-        var id: Self { self }
-    }
-
     private enum KeyboardMode: String, CaseIterable {
         case inputMethod = "输入法"
         case computer = "电脑键盘"
@@ -18,6 +12,7 @@ struct MobileSessionContainerView: View {
     @ObservedObject var session: MobileViewerSession
     let onClose: () -> Void
     @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var mapping = MobileStageMapping()
     @State private var immersive = false
     @State private var shortcutsVisible = false
     @State private var keyboardPresented = false
@@ -27,68 +22,62 @@ struct MobileSessionContainerView: View {
     @State private var showVirtualMouse = true
     @State private var virtualMouseExpanded = false
     @State private var showPointerButtons = true
+    @State private var operationsVisible = false
+    @State private var passwordSheet = false
     @State private var orientationMessage: String?
-    @State private var sheet: Sheet?
-    @State private var passwordQueued = false
     @State private var disconnectConfirmation = false
+    @State private var restartConfirmation = false
+    @State private var shutdownConfirmation = false
+    @State private var message: String?
+    @State private var messageColor = MobilePalette.Session.label
+    @State private var messageTask: Task<Void, Never>?
+    @ScaledMetric(relativeTo: .body) private var tabSize: CGFloat = 17
+    @ScaledMetric(relativeTo: .footnote) private var toolbarLabelSize: CGFloat = 13
+    @ScaledMetric(relativeTo: .body) private var statusTitleSize: CGFloat = 18
+    @ScaledMetric(relativeTo: .footnote) private var statusMessageSize: CGFloat = 14
 
     private var connected: Bool { session.phase == .connected }
     private var controlsHidden: Bool { connected && immersive }
     private var title: String { session.hostName.isEmpty ? "远程桌面" : session.hostName }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if !controlsHidden {
-                header
-            }
-
-            let dockOnSide = landscape && connected && !controlsHidden
-            let layout = dockOnSide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        GeometryReader { geometry in
+            let showToolbar = connected && !controlsHidden && keyboardMode == nil
+            let side = landscape && showToolbar
+            let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
             layout {
-                stageWithKeyboard
-                if connected {
-                    if controlsHidden {
-                        showControlsButton
-                    } else if dockOnSide {
-                        landscapeControls
-                    } else if keyboardMode == nil {
-                        portraitControls
-                    }
+                stageWithKeyboard(window: geometry.size)
+                if showToolbar {
+                    if side { landscapeToolbar }
+                    else { portraitToolbar }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(MobilePalette.session.ignoresSafeArea())
-        .foregroundStyle(.white)
+        .background(MobilePalette.Session.bg.ignoresSafeArea())
+        .foregroundStyle(MobilePalette.Session.label)
         .preferredColorScheme(.dark)
-        .statusBarHidden(controlsHidden)
-        .tint(MobilePalette.brand)
-        .sheet(item: $sheet, onDismiss: showQueuedPassword) { item in
-            switch item {
-            case .details:
-                detailsSheet
-            case .tools:
-                MobileSessionToolsSheet(
-                    session: session,
-                    showVirtualMouse: $showVirtualMouse,
-                    showPointerButtons: $showPointerButtons,
-                    onRotate: rotateSession,
-                    onHideControls: {
-                        setKeyboardMode(nil)
-                        immersive = true
-                    },
-                    onToggleShortcuts: { shortcutsVisible.toggle() },
-                    onOpenPassword: { passwordQueued = true }
-                )
-            case .password:
-                MobileSecurePasswordSheet(session: session)
-            }
-        }
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .tint(MobilePalette.Session.accent)
+        .sheet(isPresented: $passwordSheet) { MobileSecurePasswordSheet(session: session) }
         .confirmationDialog("结束远控会话？", isPresented: $disconnectConfirmation, titleVisibility: .visible) {
             Button("断开连接", role: .destructive, action: onClose)
             Button("取消", role: .cancel) {}
         } message: {
             Text("将结束与「\(title)」的连接。")
+        }
+        .alert("重启远端电脑？", isPresented: $restartConfirmation) {
+            Button("取消", role: .cancel) {}
+            Button("重启", role: .destructive) { sendSystemAction(.restartSystem) }
+        } message: {
+            Text("远端电脑会请求所有应用退出后重新启动，未保存的内容可能丢失。重启期间连接会中断，远端重新登录并运行 QuietDesk 后才能再次连接。")
+        }
+        .alert("关闭远端电脑？", isPresented: $shutdownConfirmation) {
+            Button("取消", role: .cancel) {}
+            Button("关机", role: .destructive) { sendSystemAction(.shutDownSystem) }
+        } message: {
+            Text("远端电脑会请求所有应用退出后关机，未保存的内容可能丢失。关机后需要在现场开机或使用网络唤醒，才能再次连接。")
         }
         .alert("旋转屏幕", isPresented: Binding(
             get: { orientationMessage != nil },
@@ -113,47 +102,91 @@ struct MobileSessionContainerView: View {
             let size = ByteCountFormatter.string(fromByteCount: Int64(offer.bytes), countStyle: .file)
             Text("远端请求发送 \(offer.count) 项（共 \(size)）：\(names)")
         }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase != .active { setKeyboardMode(nil) }
-            session.setSceneBackgrounded(newPhase != .active)
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { setKeyboardMode(nil) }
+            session.setSceneBackgrounded(phase != .active)
         }
         .onChange(of: session.effectiveCanControl) { _, canControl in
             if !canControl { setKeyboardMode(nil) }
         }
+        .onChange(of: connected) { _, isConnected in
+            if !isConnected { operationsVisible = false }
+        }
         .onChange(of: keyboardPresented) { _, presented in
             if !presented && keyboardMode == .inputMethod { setKeyboardMode(nil) }
         }
-        .onChange(of: session.touchMode) { _, _ in
-            virtualMouseExpanded = false
+        .onChange(of: session.touchMode) { _, _ in virtualMouseExpanded = false }
+        .onChange(of: session.lastDesktopActionError) { _, error in
+            if let error { showMessage("操作失败：\(error)", seconds: 5) }
         }
+        .onChange(of: session.lastUnlockResult) { _, result in
+            if let result {
+                let fallback = result.outcome == .unlocked ? "远端已成功解锁" :
+                    (result.outcome == .notLocked ? "远端当前未处于锁屏状态" : "远端解锁失败")
+                showMessage(result.error ?? fallback, seconds: 5)
+            }
+        }
+        .onChange(of: session.remoteAudioError) { _, error in
+            if let error { showMessage(error, seconds: 5) }
+        }
+        .onDisappear { messageTask?.cancel() }
     }
 
-    private var stageWithKeyboard: some View {
+    private func stageWithKeyboard(window: CGSize) -> some View {
         VStack(spacing: 0) {
             ZStack {
                 MobileInteractiveStageRepresentable(
                     session: session,
+                    mapping: mapping,
                     virtualMouseExpanded: virtualMouseExpanded && showVirtualMouse && !controlsHidden && keyboardMode == nil,
                     keyboardPresented: $keyboardPresented,
                     zoomScale: $zoomScale,
                     landscape: $landscape
                 )
+                if session.effectiveCanControl && !controlsHidden && keyboardMode == nil &&
+                    ((session.touchMode == .directTouch && showVirtualMouse) ||
+                     (session.touchMode == .trackpad && showPointerButtons)) {
+                    MobilePointerAids(session: session, mapping: mapping, landscape: landscape,
+                                      expanded: $virtualMouseExpanded, virtualMouse: showVirtualMouse)
+                }
                 connectionStatus
+                if operationsVisible {
+                    Color.clear.contentShape(Rectangle())
+                        .onTapGesture { operationsVisible = false }
+                    MobileOperationsPanel(
+                        session: session,
+                        showVirtualMouse: $showVirtualMouse,
+                        showPointerButtons: $showPointerButtons,
+                        shortcutsVisible: $shortcutsVisible,
+                        zoomScale: $zoomScale,
+                        onDisconnect: { disconnectConfirmation = true },
+                        onRotate: rotateSession,
+                        onFullscreen: { operationsVisible = false; immersive = true },
+                        onPassword: { operationsVisible = false; passwordSheet = true },
+                        onSystemAction: systemAction,
+                        onMessage: { showMessage($0, seconds: 5) }
+                    )
+                    .frame(width: landscape ? min(420, max(320, window.width * 0.34)) : nil,
+                           height: landscape ? nil : max(300, window.height * 0.36))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: landscape ? .trailing : .bottom)
+                    .transition(.opacity)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .topTrailing) { stageStatus }
-            .overlay(alignment: .trailing) {
-                if session.effectiveCanControl && !controlsHidden && keyboardMode == nil {
-                    mouseControls
-                        .padding(.trailing, 8)
+            .overlay(alignment: .bottomTrailing) {
+                if controlsHidden { showControlsButton }
+            }
+            .overlay(alignment: .bottom) {
+                if let message {
+                    SessionMessage(text: message, color: messageColor).padding(.bottom, 12)
                 }
             }
-
             if let keyboardMode {
                 keyboardPanel(keyboardMode)
             } else if shortcutsVisible && connected && !controlsHidden {
-                MobileKeyboardAccessoryBar(session: session) { sheet = .password }
-                    .padding(.horizontal, 10)
+                MobileKeyboardAccessoryBar(session: session) { passwordSheet = true }
             }
         }
     }
@@ -163,83 +196,94 @@ struct MobileSessionContainerView: View {
         if connected && !controlsHidden && (session.viewOnly || !session.canControl || session.isPaused || zoomScale > 1.02) {
             HStack(spacing: 8) {
                 if session.viewOnly || !session.canControl || session.isPaused {
-                    Label(
-                        session.isPaused ? "画面已暂停" : "仅观看",
-                        systemImage: session.isPaused ? "pause.circle" : "eye"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(MobilePalette.sessionMuted)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 5)
+                    Label(session.isPaused ? "画面已暂停" : "仅观看",
+                          systemImage: session.isPaused ? "pause.circle" : "eye")
+                        .font(.caption).padding(.horizontal, 6).padding(.vertical, 5)
                 }
                 if zoomScale > 1.02 {
                     Button(String(format: "%.1f× 重置", zoomScale)) { zoomScale = 1 }
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 44)
-                        .padding(.horizontal, 6)
+                        .font(.caption.weight(.semibold)).frame(minHeight: 44).padding(.horizontal, 6)
                 }
             }
-            .background(MobilePalette.sessionSurface, in: RoundedRectangle(cornerRadius: 9))
+            .foregroundStyle(MobilePalette.Session.toolbarItem)
+            .background(MobilePalette.Session.pointerDisc, in: RoundedRectangle(cornerRadius: 9))
             .padding(8)
         }
     }
 
-    @ViewBuilder
-    private var mouseControls: some View {
-        if session.touchMode == .trackpad && showPointerButtons {
-            MobileMouseControls(session: session, collapse: nil)
-        } else if session.touchMode == .directTouch && showVirtualMouse {
-            if virtualMouseExpanded {
-                MobileMouseControls(session: session) { virtualMouseExpanded = false }
-            } else {
-                Button { virtualMouseExpanded = true } label: {
-                    Image(systemName: "computermouse")
-                        .font(.system(size: 20, weight: .medium))
-                        .frame(width: 48, height: 48)
-                        .background(MobilePalette.sessionSurface.opacity(0.88), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("展开虚拟鼠标")
-            }
-        }
-    }
-
     private func keyboardPanel(_ mode: KeyboardMode) -> some View {
-        VStack(spacing: 1) {
-            HStack(spacing: 5) {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
                 ForEach(KeyboardMode.allCases, id: \.self) { item in
                     Button { setKeyboardMode(item) } label: {
-                        Text(item.rawValue)
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 42)
-                            .background(item == mode ? .white.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 9))
+                        VStack(spacing: 0) {
+                            Spacer()
+                            Text(item.rawValue).font(.system(size: tabSize))
+                                .foregroundStyle(item == mode ? MobilePalette.Session.keyboardAccent : .white)
+                            Spacer()
+                            if item == mode {
+                                Rectangle().fill(MobilePalette.Session.keyboardAccent).frame(height: 2)
+                            } else { Color.clear.frame(height: 2) }
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier(item.rawValue)
                     .accessibilityAddTraits(item == mode ? .isSelected : [])
                 }
-
                 Button { setKeyboardMode(nil) } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .frame(width: 44, height: 44)
+                    Image(systemName: "xmark").font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(MobilePalette.Session.keyboardTabs)
+                        .frame(width: 26, height: 26)
+                        .background(MobilePalette.Session.closeDisc, in: Circle())
+                        .frame(width: 58, height: 46)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("收起键盘")
+                .buttonStyle(.plain).accessibilityLabel("收起键盘")
             }
-            .padding(.horizontal, 8)
+            .frame(height: 46).background(MobilePalette.Session.keyboardTabs)
             if mode == .computer {
-                MobileComputerKeyboard(session: session, compact: landscape)
+                MobileComputerKeyboard(session: session, compact: landscape) {
+                    let names = session.usesWindowsKeyboard ? "Ctrl/Shift/Alt/Win" : "Control/Shift/Option/⌘"
+                    showMessage("组合键模式：选择\(names)来使用组合键",
+                                color: MobilePalette.Session.keyboardAccent, seconds: 2.5)
+                }
             } else if shortcutsVisible {
-                MobileKeyboardAccessoryBar(session: session) { sheet = .password }
-                    .padding(.horizontal, 8)
+                MobileKeyboardAccessoryBar(session: session) { passwordSheet = true }
             }
         }
-        .background(MobilePalette.sessionSurface)
     }
 
     private func setKeyboardMode(_ mode: KeyboardMode?) {
+        if mode != nil { operationsVisible = false }
         keyboardMode = mode
         keyboardPresented = mode == .inputMethod
+    }
+
+    private func showMessage(_ text: String, color: Color = MobilePalette.Session.label, seconds: Double) {
+        messageTask?.cancel()
+        message = text
+        messageColor = color
+        messageTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(seconds))
+            if !Task.isCancelled { message = nil }
+        }
+    }
+
+    private func systemAction(_ action: RemoteDesktopAction) {
+        switch action {
+        case .restartSystem: restartConfirmation = true
+        case .shutDownSystem: shutdownConfirmation = true
+        default: sendSystemAction(action)
+        }
+    }
+
+    private func sendSystemAction(_ action: RemoteDesktopAction) {
+        guard session.sendDesktopAction(action) else { return }
+        operationsVisible = false
+        if action == .restartSystem { showMessage("已发送重启请求", seconds: 2.5) }
+        if action == .shutDownSystem { showMessage("已发送关机请求", seconds: 2.5) }
     }
 
     private func rotateSession() {
@@ -248,189 +292,85 @@ struct MobileSessionContainerView: View {
             .first(where: { $0.activationState == .foregroundActive }) else { return }
         let target: UIInterfaceOrientationMask = scene.effectiveGeometry.interfaceOrientation.isLandscape ? .portrait : .landscape
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in
-            Task { @MainActor in
-                orientationMessage = "当前窗口无法切换方向。"
-            }
+            Task { @MainActor in orientationMessage = "当前窗口无法切换方向。" }
         }
     }
 
-    private var statusText: String {
-        switch session.phase {
-        case .idle: return "等待连接"
-        case .connecting: return "正在建立连接"
-        case .reconnecting: return "正在自动重连"
-        case .ended: return "连接已结束"
-        case .connected:
-            guard let rtt = session.roundTripMilliseconds else { return session.mediaPathLabel }
-            return "\(session.mediaPathLabel) · \(String(format: "%.0f ms", rtt))"
-        }
-    }
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            Button { sheet = .details } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: "desktopcomputer")
-                        .font(.system(size: 17, weight: .medium))
-                        .frame(width: 38, height: 38)
-                        .background(MobilePalette.sessionSurface, in: RoundedRectangle(cornerRadius: 10))
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(title)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                        Text(statusText)
-                            .font(.caption)
-                            .foregroundStyle(MobilePalette.sessionMuted)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 2)
-                    Image(systemName: "chevron.down")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(MobilePalette.sessionMuted)
-                        .accessibilityHidden(true)
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("连接详情")
-            .accessibilityValue(Text("\(title)，\(statusText)"))
-
-            Button(role: .destructive) {
-                if connected { disconnectConfirmation = true }
-                else { onClose() }
-            } label: {
-                Text(connected ? "断开" : "退出")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(MobilePalette.danger)
-                    .padding(.horizontal, 11)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .background(MobilePalette.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 11))
-                    .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(MobilePalette.danger.opacity(0.35)) }
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity)
-        .background(MobilePalette.session)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(.white.opacity(0.10)).frame(height: 1).allowsHitTesting(false)
-        }
-    }
-
-    private var portraitControls: some View {
-        HStack(spacing: 3) {
+    private var portraitToolbar: some View {
+        HStack(spacing: 0) {
             windowOverviewButton
             desktopButton
             keyboardButton
             operationButton
         }
-        .padding(4)
-        .background(MobilePalette.sessionSurface, in: RoundedRectangle(cornerRadius: 17))
-        .overlay { RoundedRectangle(cornerRadius: 17).strokeBorder(.white.opacity(0.14)).allowsHitTesting(false) }
-        .frame(maxWidth: 430)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity)
-        .background(MobilePalette.session)
+        .frame(maxWidth: 560).frame(maxWidth: .infinity).frame(height: 70)
+        .background(MobilePalette.Session.bg.ignoresSafeArea(edges: .bottom))
     }
 
-    private var landscapeControls: some View {
-        ScrollView {
-            VStack(spacing: 3) {
-                operationButton
-                keyboardButton
-                desktopButton
-                windowOverviewButton
-            }
-            .padding(5)
+    private var landscapeToolbar: some View {
+        VStack(spacing: 0) {
+            operationButton
+            keyboardButton
+            desktopButton
+            windowOverviewButton
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .scrollIndicators(.hidden)
-        .frame(width: 80)
-        .background(MobilePalette.sessionSurface)
+        .frame(width: 84).frame(maxHeight: .infinity)
+        .background(MobilePalette.Session.bg.ignoresSafeArea(edges: .trailing))
     }
 
-    @ViewBuilder
-    private var windowOverviewButton: some View {
-        if session.supportsDesktopActions {
-            dockButton("展示所有窗口", symbol: "rectangle.3.group") {
-                session.sendDesktopAction(.missionControl)
-            }
-            .disabled(!session.effectiveCanControl)
+    @ViewBuilder private var windowOverviewButton: some View {
+        if session.effectiveCanControl && session.supportsDesktopActions {
+            toolbarButton("展示所有窗口", symbol: "rectangle.3.group") { session.sendDesktopAction(.missionControl) }
         }
     }
-
-    @ViewBuilder
-    private var desktopButton: some View {
-        if session.supportsShowDesktop {
-            dockButton("显示桌面", symbol: "macwindow") {
-                session.sendDesktopAction(.showDesktop)
-            }
-            .disabled(!session.effectiveCanControl)
+    @ViewBuilder private var desktopButton: some View {
+        if session.effectiveCanControl && session.supportsShowDesktop {
+            toolbarButton("显示桌面", symbol: "macwindow") { session.sendDesktopAction(.showDesktop) }
         }
     }
-
     private var keyboardButton: some View {
-        dockButton("键盘", symbol: "keyboard", selected: keyboardMode != nil) {
-            setKeyboardMode(keyboardMode == nil ? .inputMethod : nil)
-        }
-        .disabled(!session.effectiveCanControl)
+        toolbarButton("键盘", symbol: "keyboard") { setKeyboardMode(.inputMethod) }
+            .disabled(!session.effectiveCanControl)
+            .opacity(session.effectiveCanControl ? 1 : 0.46)
     }
-
     private var operationButton: some View {
-        dockButton("操作", symbol: "slider.horizontal.3") {
+        toolbarButton("操作", symbol: "switch.2", selected: operationsVisible) {
             setKeyboardMode(nil)
-            sheet = .tools
+            withAnimation(.easeInOut(duration: 0.15)) { operationsVisible.toggle() }
         }
     }
 
-    private func dockButton(
-        _ title: LocalizedStringKey,
-        symbol: String,
-        selected: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
+    private func toolbarButton(_ title: String, symbol: String, selected: Bool = false,
+                               action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 3) {
-                Image(systemName: symbol)
-                    .font(.system(size: 17, weight: .medium))
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.caption2.weight(.semibold))
-                    .multilineTextAlignment(.center)
+            VStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 26)).accessibilityHidden(true)
+                Text(title).font(.system(size: toolbarLabelSize)).multilineTextAlignment(.center).lineLimit(2)
             }
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
-            .background(selected ? .white.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 11))
+            .background(selected ? MobilePalette.Session.toolbarActive : .clear,
+                        in: RoundedRectangle(cornerRadius: 6))
         }
-        .buttonStyle(.plain)
-        .modifier(SessionDockAvailability())
+        .buttonStyle(.plain).foregroundStyle(MobilePalette.Session.toolbarItem)
+        .accessibilityIdentifier(title)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var showControlsButton: some View {
         Button { immersive = false } label: {
-            Label("显示工具栏", systemImage: "rectangle.bottomthird.inset.filled")
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 12)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+            Image(systemName: "switch.2").font(.system(size: 24)).frame(width: 40, height: 40)
+                .background(MobilePalette.Session.launcher, in: Circle())
+                .frame(width: 48, height: 48)
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(MobilePalette.sessionMuted)
-        .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.horizontal, 8)
+        .buttonStyle(.plain).accessibilityLabel("显示工具栏")
+        .padding(.trailing, 8).padding(.bottom, 8)
     }
 
     @ViewBuilder
     private var connectionStatus: some View {
         switch session.phase {
-        case .idle, .connected:
-            EmptyView()
+        case .idle, .connected: EmptyView()
         case .connecting(let attempt):
             statusCard(
                 session.requestingConnectionApproval
@@ -442,17 +382,13 @@ struct MobileSessionContainerView: View {
             ) {
                 if session.comparisonCode != nil && !session.comparisonConfirmed {
                     Button("校验号一致", action: session.confirmConnectionComparisonCode)
-                        .buttonStyle(MobileActionStyle(prominent: true))
+                        .buttonStyle(SessionStatusButtonStyle(primary: true))
                 }
                 Button("取消连接", role: .cancel, action: onClose)
-                    .buttonStyle(MobileActionStyle())
+                    .buttonStyle(SessionStatusButtonStyle(primary: false))
             }
         case .reconnecting(let attempt, let secondsRemaining, let reason):
-            statusCard(
-                "连接中断，正在重连",
-                message: "\(secondsRemaining) 秒后自动尝试第 \(attempt) 次重连。\n\(reason)",
-                progress: true
-            ) {
+            statusCard("连接中断，正在重连", message: "\(secondsRemaining) 秒后自动尝试第 \(attempt) 次重连。\n\(reason)", progress: true) {
                 statusActions(retry: "立即重连", exit: "退出会话")
             }
         case .ended(let reason):
@@ -462,100 +398,45 @@ struct MobileSessionContainerView: View {
         }
     }
 
-    private func statusCard<Actions: View>(
-        _ title: String,
-        message: String,
-        progress: Bool,
-        @ViewBuilder actions: () -> Actions
-    ) -> some View {
+    private func statusCard<Actions: View>(_ title: String, message: String, progress: Bool,
+                                            @ViewBuilder actions: () -> Actions) -> some View {
         ViewThatFits(in: .vertical) {
-            statusCardBody(title: title, message: message, progress: progress, actions: actions)
-            ScrollView {
-                statusCardBody(title: title, message: message, progress: progress, actions: actions)
-            }
+            statusCardBody(title, message: message, progress: progress, actions: actions)
+            ScrollView { statusCardBody(title, message: message, progress: progress, actions: actions) }
         }
-        .frame(maxWidth: 338)
-        .padding(.horizontal, 18)
+        .frame(maxWidth: 338).padding(.horizontal, 18)
     }
 
-    private func statusCardBody<Actions: View>(
-        title: String,
-        message: String,
-        progress: Bool,
-        @ViewBuilder actions: () -> Actions
-    ) -> some View {
+    private func statusCardBody<Actions: View>(_ title: String, message: String, progress: Bool,
+                                                @ViewBuilder actions: () -> Actions) -> some View {
         VStack(spacing: 10) {
-            Group {
-                if progress {
-                    ProgressView().tint(.white)
-                } else {
-                    Image(systemName: "exclamationmark.circle").font(.title2).foregroundStyle(MobilePalette.danger)
-                }
-            }
-            .accessibilityHidden(true)
-            Text(title)
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
-            Text(message)
-                .font(.footnote)
-                .foregroundStyle(MobilePalette.sessionMuted)
+            if progress { ProgressView().tint(.white).accessibilityHidden(true) }
+            else { Image(systemName: "exclamationmark.circle").font(.title2).accessibilityHidden(true) }
+            Text(title).font(.system(size: statusTitleSize, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Text(message).font(.system(size: statusMessageSize)).foregroundStyle(MobilePalette.Session.secondary)
             actions()
         }
-        .multilineTextAlignment(.center)
-        .padding(16)
-        .frame(maxWidth: .infinity)
-        .background(MobilePalette.sessionSurface, in: RoundedRectangle(cornerRadius: 19))
-        .overlay { RoundedRectangle(cornerRadius: 19).strokeBorder(.white.opacity(0.14)).allowsHitTesting(false) }
+        .multilineTextAlignment(.center).padding(16).frame(maxWidth: .infinity)
+        .background(MobilePalette.Session.panel, in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func statusActions(retry: LocalizedStringKey, exit: LocalizedStringKey) -> some View {
         HStack(spacing: 8) {
-            Button(exit, role: .cancel, action: onClose)
-                .buttonStyle(MobileActionStyle())
-            Button(retry) { session.retryNow() }
-                .buttonStyle(MobileActionStyle(prominent: true))
-        }
-    }
-
-    private var detailsSheet: some View {
-        NavigationStack {
-            Form {
-                LabeledContent("设备", value: title)
-                LabeledContent("状态", value: connected ? (session.isPaused ? "已暂停" : "已连接") : statusText)
-                if connected {
-                    LabeledContent("线路", value: session.mediaPathLabel)
-                    if let rtt = session.roundTripMilliseconds {
-                        LabeledContent("往返延迟", value: String(format: "%.0f ms", rtt))
-                    }
-                    if session.decodedFrameCount > 0 {
-                        LabeledContent("视频", value: "\(session.videoWidth) × \(session.videoHeight) · \(session.appliedCodec == .hevc ? "HEVC" : "H.264")")
-                    }
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .background(MobilePalette.session)
-            .navigationTitle("连接详情")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { sheet = nil } }
-            }
-        }
-        .presentationDetents([.medium, .large])
-    }
-
-    private func showQueuedPassword() {
-        if passwordQueued {
-            passwordQueued = false
-            sheet = .password
+            Button(exit, role: .cancel, action: onClose).buttonStyle(SessionStatusButtonStyle(primary: false))
+            Button(retry) { session.retryNow() }.buttonStyle(SessionStatusButtonStyle(primary: true))
         }
     }
 }
 
-private struct SessionDockAvailability: ViewModifier {
-    @Environment(\.isEnabled) private var isEnabled
-
-    func body(content: Content) -> some View {
-        content.opacity(isEnabled ? 1 : 0.46)
+private struct SessionStatusButtonStyle: ButtonStyle {
+    let primary: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(primary ? MobilePalette.Session.accent : MobilePalette.Session.card,
+                        in: RoundedRectangle(cornerRadius: 10))
+            .opacity(configuration.isPressed ? 0.75 : 1)
     }
 }
 #endif

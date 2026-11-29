@@ -45,7 +45,7 @@ struct MobileQRScannerSheet: View {
                             }
                             .padding(20)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(MobilePalette.sessionSurface)
+                            .background(MobilePalette.qrScannerBackground)
                         } else {
                             RoundedRectangle(cornerRadius: 17)
                                 .strokeBorder(.white.opacity(0.8), lineWidth: 2)

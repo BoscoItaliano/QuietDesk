@@ -1603,7 +1603,7 @@ private struct MobileInteropChecks {
                     viewer.sessionEffects == desiredEffects && !viewer.remoteScreenLocked && viewer.lastUnlockResult?.outcome == .unlocked
                 } && host.state.get().desktopActions.contains(.missionControl)
             }
-            MainActor.assumeIsolated { viewer.sendDesktopAction(.showDesktop) }
+            MainActor.assumeIsolated { _ = viewer.sendDesktopAction(.showDesktop) }
             try waitUntil("iOS viewer sends the negotiated Show Desktop action") {
                 host.state.get().desktopActions.contains(.showDesktop)
             }

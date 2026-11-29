@@ -177,6 +177,9 @@ public final class MobileViewerSession: ObservableObject {
     private var mediaSession: MediaSession?
     private var decoder = VideoDecoder()
     private var tuning: VideoTuningSession?
+    public var desiredSettings: StreamSettings { tuning?.desired ?? appliedSettings }
+    public var desiredCodec: VideoCodec { tuning?.desiredCodec ?? appliedCodec }
+    public var desiredChroma: VideoChromaSubsampling { tuning?.desiredChroma ?? appliedChroma }
     private var cursorState = CursorPresentationState()
     private var pendingCursorRequestID: UUID?
     private var cursorRequested = false
@@ -189,7 +192,7 @@ public final class MobileViewerSession: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var connectedAtUptime: TimeInterval?
     private var hostSupportsPause = false
-    private var hostSupportsLiveSettings = false
+    @Published public private(set) var hostSupportsLiveSettings = false
     private var hostEndedExplicitly = false
     private var hostUpdateRestartStartedAt: TimeInterval?
     private var isBackgrounded = false
@@ -593,14 +596,15 @@ public final class MobileViewerSession: ObservableObject {
         supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem
     }
 
-    public func sendDesktopAction(_ action: RemoteDesktopAction) {
+    @discardableResult
+    public func sendDesktopAction(_ action: RemoteDesktopAction) -> Bool {
         guard effectiveCanControl, let peer = controlPeer,
-              supportsDesktopAction(action) else { return }
-        lastDesktopActionError = nil
+              supportsDesktopAction(action) else { return false }
         let req = DesktopActionRequest(action: action)
-        if let msg = try? Wire.json(.desktopActionRequest, req) {
-            peer.send(msg)
-        }
+        guard let msg = try? Wire.json(.desktopActionRequest, req) else { return false }
+        lastDesktopActionError = nil
+        peer.send(msg)
+        return true
     }
 
     public func pushClipboardText(_ text: String) {

@@ -10,6 +10,7 @@ import UIKit.UIGestureRecognizerSubclass
 /// and iPadOS GCKeyboard / GCMouse / UIPointerLockState peripherals.
 struct MobileInteractiveStageRepresentable: UIViewControllerRepresentable {
     @ObservedObject var session: MobileViewerSession
+    let mapping: MobileStageMapping
     let virtualMouseExpanded: Bool
     @Binding var keyboardPresented: Bool
     @Binding var zoomScale: CGFloat
@@ -17,6 +18,7 @@ struct MobileInteractiveStageRepresentable: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> MobileStageViewController {
         let vc = MobileStageViewController(session: session)
+        mapping.controller = vc
         vc.onZoomChanged = { scale in
             if abs(zoomScale - scale) > 0.01 {
                 zoomScale = scale
@@ -43,6 +45,15 @@ struct MobileInteractiveStageRepresentable: UIViewControllerRepresentable {
         if zoomScale == 1.0 && vc.currentZoomScale > 1.01 {
             vc.resetZoom()
         }
+    }
+}
+
+@MainActor
+final class MobileStageMapping: ObservableObject {
+    weak var controller: MobileStageViewController?
+
+    func move(_ point: CGPoint, dragging: Bool) -> CGPoint {
+        controller?.moveVirtualPointer(to: point, dragging: dragging) ?? point
     }
 }
 
@@ -79,6 +90,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     private var previousLandscape: Bool?
     private var lastTap: (position: CGPoint, time: TimeInterval, count: Int)?
     private var virtualMouseExpanded = false
+    private var keyboardRequested = false
     private var lastCursorPngCount: Int = -1
     private var pointerLocked = false
     private var gcObservers: [NSObjectProtocol] = []
@@ -98,11 +110,11 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = MobilePalette.sessionBackground
+        view.backgroundColor = .black
         view.clipsToBounds = true
         view.isMultipleTouchEnabled = true
 
-        zoomContainer.backgroundColor = MobilePalette.sessionBackground
+        zoomContainer.backgroundColor = .black
         view.addSubview(zoomContainer)
 
         videoView.attach(mailbox: session.mailbox)
@@ -129,6 +141,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         reportOrientation()
+        setKeyboardPresented(keyboardRequested)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -169,8 +182,12 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     }
 
     func setKeyboardPresented(_ wantVisible: Bool) {
+        keyboardRequested = wantVisible
+        guard isViewLoaded, view.window != nil else { return }
         if wantVisible && !hiddenInput.isFirstResponder {
-            hiddenInput.becomeFirstResponder()
+            if !hiddenInput.becomeFirstResponder() {
+                DispatchQueue.main.async { [weak self] in self?.onKeyboardVisibilityChanged?(false) }
+            }
         } else if !wantVisible && hiddenInput.isFirstResponder {
             hiddenInput.resignFirstResponder()
         }
@@ -293,6 +310,15 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         return (min(1.0, max(0.0, nx)), min(1.0, max(0.0, ny)))
     }
 
+    func moveVirtualPointer(to point: CGPoint, dragging: Bool) -> CGPoint {
+        guard let (x, y) = normalizedPoint(for: point, clamp: true) else { return point }
+        session.moveDirectTouch(normX: x, normY: y, dragging: dragging)
+        updateCursorOverlayPosition()
+        let rect = videoView.frame
+        let local = CGPoint(x: rect.minX + CGFloat(x) * rect.width, y: rect.minY + CGFloat(y) * rect.height)
+        return zoomContainer.convert(local, to: view)
+    }
+
     private func reportOrientation() {
         guard let orientation = view.window?.windowScene?.effectiveGeometry.interfaceOrientation,
               orientation != .unknown else { return }
@@ -304,9 +330,10 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
 
     private func configureDraggingLabel() {
         draggingLabel.text = "  拖动  "
-        draggingLabel.font = .preferredFont(forTextStyle: .caption1)
+        draggingLabel.font = UIFontMetrics.default.scaledFont(for: .systemFont(ofSize: 16, weight: .semibold))
+        draggingLabel.adjustsFontForContentSizeCategory = true
         draggingLabel.textColor = .white
-        draggingLabel.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+        draggingLabel.backgroundColor = UIColor(MobilePalette.Session.hint)
         draggingLabel.layer.cornerRadius = 6
         draggingLabel.clipsToBounds = true
         draggingLabel.isHidden = true
@@ -315,7 +342,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         NSLayoutConstraint.activate([
             draggingLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
             draggingLabel.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
-            draggingLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 24)
+            draggingLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 32)
         ])
     }
 
@@ -564,15 +591,6 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         hiddenInput.addTarget(self, action: #selector(hiddenTextDidChange), for: .editingChanged)
         view.addSubview(hiddenInput)
 
-        let hideObs = NotificationCenter.default.addObserver(
-            forName: UIResponder.keyboardWillHideNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self, self.hiddenInput.isFirstResponder else { return }
-            self.onKeyboardVisibilityChanged?(false)
-        }
-        gcObservers.append(hideObs)
     }
 
     @objc private func hiddenTextDidChange() {
@@ -794,7 +812,7 @@ struct MobileKeyboardAccessoryBar: View {
                     Image(systemName: "key.horizontal")
                         .font(.caption.weight(.semibold))
                         .frame(width: 44, height: 44)
-                        .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                        .background(MobilePalette.Session.keyboardBg, in: RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("模拟键入密码")
@@ -802,7 +820,7 @@ struct MobileKeyboardAccessoryBar: View {
             .padding(.horizontal, 5)
         }
         .padding(.vertical, 4)
-        .background(MobilePalette.sessionSurface, in: RoundedRectangle(cornerRadius: 13))
+        .background(MobilePalette.Session.keyboardTabs, in: RoundedRectangle(cornerRadius: 6))
         .disabled(!session.effectiveCanControl)
     }
 
@@ -811,7 +829,7 @@ struct MobileKeyboardAccessoryBar: View {
             .font(.system(.caption, design: .monospaced).weight(.semibold))
             .padding(.horizontal, 8)
             .frame(minWidth: 44, minHeight: 44)
-            .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            .background(MobilePalette.Session.keyboardBg, in: RoundedRectangle(cornerRadius: 8))
             .buttonStyle(.plain)
     }
 
@@ -832,8 +850,8 @@ struct MobileKeyboardAccessoryBar: View {
             .frame(minWidth: 44, minHeight: 44)
             .background(
                 state.wrappedValue == .off
-                    ? Color.white.opacity(0.14)
-                    : (state.wrappedValue == .locked ? Color.orange : Color.blue),
+                    ? MobilePalette.Session.keyboardBg
+                    : MobilePalette.Session.accent,
                 in: RoundedRectangle(cornerRadius: 7)
             )
             .foregroundStyle(.white)
@@ -844,159 +862,18 @@ struct MobileKeyboardAccessoryBar: View {
     }
 }
 
-struct MobileComputerKeyboard: View {
-    @ObservedObject var session: MobileViewerSession
-    let compact: Bool
-    @State private var combinationMode = false
-    @State private var functionKeys = false
-
-    private static let characterRows: [[MobileKeyMap.QuickKey]] = [
-        "`-=[]\\;',./", "1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"
-    ].map { row in
-        row.compactMap { character in
-            let letter = Character(String(character).lowercased())
-            guard let key = MobileKeyMap.asciiKey(for: letter) else { return nil }
-            let title = String(character)
-            return MobileKeyMap.QuickKey(title, title, keyCode: key.keyCode)
-        }
-    }
-
-    private var keyHeight: CGFloat { compact ? 27 : 37 }
-
-    var body: some View {
-        VStack(spacing: 3) {
-            HStack(spacing: 4) {
-                Button {
-                    combinationMode.toggle()
-                    if !combinationMode { session.stickyModifiers.clearAll() }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: combinationMode ? "checkmark.square.fill" : "square")
-                        Text("组合键")
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 34)
-                    .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(combinationMode ? .isSelected : [])
-                modifier(session.usesWindowsKeyboard ? "Ctrl" : "Control", code: 59, state: $session.stickyModifiers.control)
-                modifier("Shift", code: 56, state: $session.stickyModifiers.shift)
-                modifier(session.usesWindowsKeyboard ? "Alt" : "Option", code: 58, state: $session.stickyModifiers.option)
-                modifier(session.usesWindowsKeyboard ? "Win" : "⌘",
-                         code: session.usesWindowsKeyboard ? 54 : 55, state: $session.stickyModifiers.command)
-            }
-            if functionKeys {
-                let keys = MobileKeyMap.primaryQuickKeys
-                ForEach(0..<4) { row in
-                    keyRow(Array(keys.dropFirst(row * 7).prefix(7)))
-                }
-            } else {
-                ForEach(Self.characterRows.indices, id: \.self) { row in
-                    keyRow(Self.characterRows[row])
-                }
-            }
-            HStack(spacing: 4) {
-                keyboardKey(functionKeys ? "字符" : "功能键", minWidth: 49) { functionKeys.toggle() }
-                keyboardKey("⌫") { send(0x33) }
-                keyboardKey("空格", minWidth: 46) { send(0x31) }
-                keyboardKey("回车") { send(0x24) }
-            }
-        }
-        .padding(.horizontal, 5)
-        .padding(.bottom, 4)
-        .disabled(!session.effectiveCanControl)
-        .onDisappear {
-            if combinationMode { session.stickyModifiers.clearAll() }
-        }
-    }
-
-    private func keyRow(_ keys: [MobileKeyMap.QuickKey]) -> some View {
-        HStack(spacing: 3) {
-            ForEach(keys) { key in
-                keyboardKey(key.title) { session.tapQuickKey(key) }
-            }
-        }
-    }
-
-    private func modifier(_ title: String, code: UInt16, state: Binding<StickyModifierState>) -> some View {
-        keyboardKey(title, selected: state.wrappedValue.isActive) {
-            if combinationMode {
-                state.wrappedValue = state.wrappedValue.isActive ? .off : .oneShot
-            } else {
-                send(code)
-            }
-        }
-    }
-
-    private func keyboardKey(
-        _ title: String,
-        selected: Bool = false,
-        minWidth: CGFloat = 0,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Text(title)
-                .lineLimit(1)
-                .minimumScaleFactor(0.62)
-                .font(.system(.caption, design: .monospaced).weight(.semibold))
-                .frame(minWidth: minWidth, maxWidth: .infinity, minHeight: keyHeight)
-                .contentShape(Rectangle())
-                .background(selected ? Color.blue : .white.opacity(0.13), in: RoundedRectangle(cornerRadius: 6))
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func send(_ code: UInt16) {
-        session.tapKey(code)
-    }
-}
-
-struct MobileMouseControls: View {
-    let session: MobileViewerSession
-    let collapse: (() -> Void)?
-
-    var body: some View {
-        HStack(spacing: 4) {
-            VStack(spacing: 3) {
-                HStack(spacing: 3) {
-                    MobileMouseButton(session: session, button: 0, title: "左键", symbol: "l.circle")
-                    MobileMouseButton(session: session, button: 1, title: "右键", symbol: "r.circle")
-                }
-                HStack(spacing: 3) {
-                    MobileMouseButton(session: session, button: 2, title: "中键", symbol: "m.circle")
-                    if let collapse {
-                        Button(action: collapse) {
-                            Image(systemName: "xmark")
-                                .frame(width: 44, height: 44)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("收起虚拟鼠标")
-                    }
-                }
-            }
-            MobileMouseWheel(session: session)
-        }
-        .padding(4)
-        .background(MobilePalette.sessionSurface.opacity(0.86), in: RoundedRectangle(cornerRadius: 13))
-    }
-}
-
-private struct MobileMouseButton: View {
+struct MobileMouseButton: View {
     let session: MobileViewerSession
     let button: Int
     let title: String
-    let symbol: String
     @GestureState private var pressed = false
     @State private var lastTranslation: CGSize?
     @State private var lastTime: TimeInterval = 0
 
     var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: 21))
-            .frame(width: 44, height: 44)
+        MobilePointerGlyph(button: button)
             .contentShape(Rectangle())
-            .background(.white.opacity(pressed ? 0.21 : 0.09), in: RoundedRectangle(cornerRadius: 8))
+            .opacity(pressed ? 0.75 : 1)
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
                 .updating($pressed) { _, state, _ in state = true }
                 .onChanged { drag in
@@ -1029,48 +906,6 @@ private struct MobileMouseButton: View {
         guard lastTranslation != nil else { return }
         lastTranslation = nil
         session.setMouseDown(false, button: button)
-    }
-}
-
-private struct MobileMouseWheel: View {
-    let session: MobileViewerSession
-    @GestureState private var scrolling = false
-    @State private var lastY: CGFloat?
-
-    var body: some View {
-        VStack(spacing: 0) {
-            step("chevron.up", label: "向上滚动", delta: 48)
-            Image(systemName: "arrow.up.and.down")
-                .font(.caption2)
-                .frame(width: 44, height: 22)
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                    .updating($scrolling) { _, state, _ in state = true }
-                    .onChanged { drag in
-                        let next = drag.translation.height
-                        session.sendScroll(deltaX: 0, deltaY: Double((lastY ?? 0) - next) * 2)
-                        lastY = next
-                    }
-                    .onEnded { _ in lastY = nil }
-                )
-                .onChange(of: scrolling) { _, active in
-                    if !active { lastY = nil }
-                }
-                .accessibilityHidden(true)
-            step("chevron.down", label: "向下滚动", delta: -48)
-        }
-        .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private func step(_ symbol: String, label: String, delta: Double) -> some View {
-        Button { session.sendScroll(deltaX: 0, deltaY: delta) } label: {
-            Image(systemName: symbol)
-                .font(.caption.weight(.semibold))
-                .frame(width: 44, height: 30)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
     }
 }
 
