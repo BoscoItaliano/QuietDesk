@@ -206,9 +206,10 @@ func (w *Web) updateAccount(request *http.Request, session *Session, item accoun
 		return err
 	}
 	return store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
-		var priorIn, priorOut bool
+		var priorIn, priorOut, priorPersonal bool
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(json_extract(perms_json,'$.idConnectIn'),1),
-			COALESCE(json_extract(perms_json,'$.idConnectOut'),1) FROM accounts WHERE id=?`, item.ID).Scan(&priorIn, &priorOut); err != nil {
+			COALESCE(json_extract(perms_json,'$.idConnectOut'),1), COALESCE(json_extract(perms_json,'$.personalLines'),1)
+			FROM accounts WHERE id=?`, item.ID).Scan(&priorIn, &priorOut, &priorPersonal); err != nil {
 			return err
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE accounts SET role=?,max_devices=?,perms_json=json_patch(perms_json,?),updated_at=? WHERE id=? AND role=?`,
@@ -222,6 +223,11 @@ func (w *Web) updateAccount(request *http.Request, session *Session, item accoun
 		}
 		if count == 0 {
 			return badInput("账号已更新，请刷新页面后重试")
+		}
+		if priorPersonal != permissions.PersonalLines {
+			if err := w.Lines.PersonalPermissionChanged(ctx, tx, item.ID); err != nil {
+				return err
+			}
 		}
 		if priorIn != permissions.IDConnectIn || priorOut != permissions.IDConnectOut {
 			if err := w.Events.Publish(ctx, tx, events.Notification{AccountID: item.ID, Type: wire.EventPolicyChanged}); err != nil {

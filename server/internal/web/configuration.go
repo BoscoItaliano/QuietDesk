@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"quietdesk/account/wire"
+	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/devices"
 	"quietdesk/server/internal/events"
@@ -134,6 +136,7 @@ type settingsPage struct {
 	Platforms                 []string
 	RateLimits                []limitForm
 	CertDays                  int64
+	PersonalLineAllowlist     string
 }
 
 var platforms = []string{"macos", "windows", "ios", "android"}
@@ -188,6 +191,21 @@ func (w *Web) policyRecipients(ctx context.Context) ([]onlineRecipient, error) {
 func (w *Web) settings(response http.ResponseWriter, request *http.Request, session *Session) {
 	ctx := request.Context()
 	page := Page{Title: "服务设置", View: "settings", Session: session}
+	if request.Method == http.MethodPost && request.PostForm.Get("action") == "personal-lines" {
+		actor := auth.Actor{AccountID: session.Account.ID, IP: w.ClientIP(request)}
+		var allowlist []string
+		for _, item := range strings.Split(request.PostForm.Get("personalLineAllowlist"), "\n") {
+			if item = strings.TrimSpace(item); item != "" {
+				allowlist = append(allowlist, item)
+			}
+		}
+		if err := w.Lines.SetPersonalPolicy(ctx, actor, request.PostForm.Has("personalLines"), allowlist); err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+		http.Redirect(response, request, "/admin/settings", http.StatusSeeOther)
+		return
+	}
 	if request.Method == http.MethodPost {
 		if err := w.setSettings(request, session); err != nil {
 			_, page.Problem = displayError(err)
@@ -209,7 +227,11 @@ func (w *Web) settings(response http.ResponseWriter, request *http.Request, sess
 		smtp.Port = 587
 	}
 	settings.PublicURL = settings.Origin(w.PublicURL)
-	data := settingsPage{Settings: settings, SMTP: smtp, SMTPAvailable: w.Mail.Available(), SMTPStored: stored, Platforms: platforms, CertDays: settings.Policy.CertTTL / 86400}
+	data := settingsPage{
+		Settings: settings, SMTP: smtp, SMTPAvailable: w.Mail.Available(), SMTPStored: stored,
+		Platforms: platforms, CertDays: settings.Policy.CertTTL / 86400,
+		PersonalLineAllowlist: strings.Join(settings.PersonalLineAllowlist, "\n"),
+	}
 	for _, field := range limitFields {
 		data.RateLimits = append(data.RateLimits, limitForm{field.id, field.label, *field.selectValue(&settings.Limits)})
 	}

@@ -5,7 +5,7 @@
 <body>
 <header class="mast">
 <div class="mast-inner"><a class="brand" href="/">QuietDesk</a>{{if .Session}}
-<nav aria-label="账号导航"><a href="/me">概览</a><a href="/me/devices">我的设备</a><a href="/me/enroll">添加设备</a><a href="/me/security">账号安全</a><a href="/me/sessions">连接记录</a>{{if ne .Session.Account.Role "user"}}<a href="/admin">管理后台</a>{{end}}</nav>
+<nav aria-label="账号导航"><a href="/me">概览</a><a href="/me/devices">我的设备</a><a href="/me/enroll">添加设备</a><a href="/me/security">账号安全</a><a href="/me/sessions">连接记录</a><a href="/me/lines">个人线路</a>{{if ne .Session.Account.Role "user"}}<a href="/admin">管理后台</a>{{end}}</nav>
 <form method="post" action="/logout">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <button class="quiet" type="submit">退出</button></form>{{end}}</div></header>
@@ -19,5 +19,5 @@
 <form method="post" action="{{.Data}}" data-auto-submit>
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <button>进入个人中心</button></form>
-{{else if eq .View "overview"}}{{template "overview" .}}{{else if eq .View "devices"}}{{template "devices" .}}{{else if eq .View "enroll"}}{{template "enroll" .}}{{else if eq .View "security"}}{{template "security" .}}{{else if eq .View "accounts"}}{{template "accounts" .}}{{else if eq .View "account"}}{{template "account" .}}{{else if eq .View "networks"}}{{template "networks" .}}{{else if eq .View "invites"}}{{template "invites" .}}{{else if eq .View "settings"}}{{template "settings" .}}{{else if eq .View "relays"}}{{template "relays" .}}{{else if eq .View "sessions"}}{{template "sessions" .}}{{else if eq .View "audit"}}{{template "audit" .}}{{else}}<a href="/">返回账号服务</a>{{end}}
+{{else if eq .View "overview"}}{{template "overview" .}}{{else if eq .View "devices"}}{{template "devices" .}}{{else if eq .View "enroll"}}{{template "enroll" .}}{{else if eq .View "security"}}{{template "security" .}}{{else if eq .View "accounts"}}{{template "accounts" .}}{{else if eq .View "account"}}{{template "account" .}}{{else if eq .View "networks"}}{{template "networks" .}}{{else if eq .View "invites"}}{{template "invites" .}}{{else if eq .View "settings"}}{{template "settings" .}}{{else if eq .View "personal-lines"}}{{template "personal-lines" .}}{{else if eq .View "relays"}}{{template "relays" .}}{{else if eq .View "sessions"}}{{template "sessions" .}}{{else if eq .View "audit"}}{{template "audit" .}}{{else}}<a href="/">返回账号服务</a>{{end}}
 </main></body></html>{{end}}

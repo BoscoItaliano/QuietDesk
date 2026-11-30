@@ -169,13 +169,13 @@ label {
   font-weight: 550
 }
 
-input,select,button {
+input,select,textarea,button {
   font: inherit;
   min-height: 2.35rem;
   border-radius: .4rem
 }
 
-input,select {
+input,select,textarea {
   padding: .4rem .55rem;
   max-width: 100%;
   border: 1px solid #a9bfba;
@@ -183,7 +183,7 @@ input,select {
   color: var(--ink)
 }
 
-input:focus-visible,select:focus-visible,button:focus-visible,a:focus-visible {
+input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-visible,a:focus-visible {
   outline: 3px solid #54b5a1;
   outline-offset: 2px
 }

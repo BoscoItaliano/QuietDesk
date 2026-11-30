@@ -129,6 +129,8 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.protect(mux, "GET /me/security", "user", w.mySecurity)
 	w.protect(mux, "POST /me/security", "user", w.mySecurity)
 	w.protect(mux, "GET /me/sessions", "user", w.mySessions)
+	w.protect(mux, "GET /me/lines", "user", w.myPersonalLines)
+	w.protect(mux, "POST /me/lines", "user", w.myPersonalLines)
 	w.protect(mux, "GET /admin", "admin", w.admin)
 	w.protect(mux, "GET /admin/accounts", "admin", w.adminAccounts)
 	w.protect(mux, "POST /admin/accounts", "admin", w.adminAccounts)

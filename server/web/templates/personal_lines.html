@@ -1,0 +1,77 @@
+{{define "personal-lines"}}{{$page := .Data}}
+<section class="panel">
+{{if $page.CanCreate}}
+<p class="links"><a href="/me/lines?kind=headscale">新增个人 Headscale</a><a href="/me/lines?kind=tailscale">新增官方 Tailscale</a></p>
+{{else}}<p class="muted">当前账号暂时无法新增个人线路。</p>{{end}}
+{{if not $page.Items}}<p>暂无个人线路。</p>{{end}}
+</section>
+{{if $page.Items}}<div class="table-wrap">
+<table>
+<thead><tr><th>线路</th><th>接入方式</th><th>凭据</th><th>状态</th><th>操作</th></tr></thead>
+<tbody>{{range $page.Items}}
+<tr>
+<td>{{.Name}}<small>{{if eq .Kind "headscale"}}Headscale · {{.ControlURL}}{{else}}官方 Tailscale{{end}}</small></td>
+<td>{{if eq .Enrollment "managed"}}托管签发{{else if eq .Enrollment "shared_key"}}共享密钥{{else}}仅同步地址{{end}}</td>
+<td>{{if eq .Enrollment "interactive"}}无需配置{{else if .Configured}}已配置{{else}}待配置{{end}}
+{{if .CredentialExpiresAt}}<small>到期时间 {{formatTime .CredentialExpiresAt}}</small>{{end}}
+{{if .Expired}}<small>凭据已到期</small>{{else if .Expiring}}<small>凭据即将到期</small>{{end}}</td>
+<td>{{if not .Enabled}}已停用{{else if .Available}}可用{{else if eq .Reason "disabled"}}受账号或服务策略限制{{else}}暂不可用{{end}}</td>
+<td>
+<form method="post" action="/me/lines" class="inline">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="id" value="{{.ID}}">
+<a href="/me/lines?edit={{.ID}}">编辑</a>
+{{if .Enabled}}<button class="quiet" name="action" value="disable">停用</button>{{else}}<button class="quiet" name="action" value="enable">启用</button>{{end}}
+<button class="danger" name="action" value="delete" data-confirm="删除此个人线路？">删除</button>
+</form>
+</td>
+</tr>{{end}}</tbody>
+</table></div>{{end}}
+{{with $page.Form}}
+<section class="panel">
+<h2>{{if .ID}}编辑个人线路{{else}}新增个人线路{{end}}</h2>
+<form method="get" action="/me/lines" class="filters">
+{{if .ID}}<input type="hidden" name="edit" value="{{.ID}}">{{end}}
+<label>线路类型<select name="kind">
+<option value="headscale"{{if eq .Kind "headscale"}} selected{{end}}>个人 Headscale</option>
+<option value="tailscale"{{if eq .Kind "tailscale"}} selected{{end}}>官方 Tailscale</option>
+</select></label>
+<label>接入方式<select name="enrollment">
+<option value="interactive"{{if eq .Enrollment "interactive"}} selected{{end}}>仅同步地址</option>
+<option value="shared_key"{{if eq .Enrollment "shared_key"}} selected{{end}}>共享密钥</option>
+<option value="managed"{{if eq .Enrollment "managed"}} selected{{end}}>托管签发</option>
+</select></label>
+<button class="secondary">选择接入表单</button>
+</form>
+<form method="post" action="/me/lines" class="fields" autocomplete="off">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+{{if .ID}}<input type="hidden" name="id" value="{{.ID}}">{{end}}
+<input type="hidden" name="kind" value="{{.Kind}}">
+<input type="hidden" name="enrollment" value="{{.Enrollment}}">
+<label>线路名称<input name="name" value="{{.Name}}" required></label>
+{{if eq .Kind "headscale"}}<label>Headscale HTTPS 地址<input name="controlURL" type="url" value="{{.ControlURL}}" required></label>{{end}}
+{{if eq .Enrollment "managed"}}
+<fieldset><legend>托管签发</legend>
+<p>选择托管签发后，账号服务会持有该组网的管理凭据，并可为你的设备签发入网密钥。也可以使用共享密钥，或选择仅同步地址并在设备上登录组网。</p>
+<label class="checkbox"><input type="checkbox" name="managedConsent" value="yes" required>我同意由账号服务托管此组网的管理凭据</label>
+{{if eq .Kind "headscale"}}
+<label>Headscale 用户名<input name="user"></label>
+<label>Headscale API Key<input name="apiKey" type="password"></label>
+{{else}}
+<label>OAuth 客户端 ID<input name="clientID"></label>
+<label>OAuth 客户端密钥<input name="clientSecret" type="password"></label>
+<label>OAuth 授权标签<input name="tags"><small>填写 OAuth 客户端有权使用的标签，多个标签以空格分隔。</small></label>
+{{end}}
+</fieldset>
+{{else if eq .Enrollment "shared_key"}}
+<fieldset><legend>共享密钥</legend>
+<label>可复用的预授权密钥<input name="sharedKey" type="password"{{if not .ID}} required{{end}}></label>
+<label>密钥到期时间（UTC）<input name="credentialExpiresAt" type="datetime-local"{{if not .ID}} required{{end}}></label>
+{{if .ID}}<small>保留当前共享密钥时，可以更新到期时间。替换密钥时，请填写新密钥的到期时间。</small>{{end}}
+</fieldset>
+{{else}}<p class="muted">保存线路后，在各台设备上完成组网登录。</p>{{end}}
+{{if and .ID (ne .Enrollment "interactive")}}<p class="muted">编辑同一组网和接入方式时，凭据字段留空可沿用原配置。更换组网地址、类型或接入方式后，请填写所需的新凭据。</p>{{end}}
+<div class="links"><button name="action" value="save">保存线路</button><a href="/me/lines">取消</a></div>
+</form>
+</section>{{end}}
+{{end}}

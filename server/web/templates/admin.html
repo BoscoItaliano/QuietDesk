@@ -218,7 +218,16 @@
 <label>每账号并发会话数<input name="sessionConcurrent" type="number" min="1" max="100000" value="{{$d.Settings.Limits.SessionConcurrent}}" required></label>
 <label>自动暂停阈值（24 小时内验证失败次数）<input name="failureThreshold" type="number" min="1" max="100000" value="{{$d.Settings.Limits.SessionFailureThreshold}}" required></label>
 <label>自动暂停时长（秒）<input name="suspendSeconds" type="number" min="1" max="31536000" value="{{$d.Settings.Limits.SessionSuspendSeconds}}" required></label>
-<button name="action" value="id-policy">保存 ID 连接策略</button></form></section>{{end}}
+<button name="action" value="id-policy">保存 ID 连接策略</button></form></section>
+<section class="panel"><h2>个人线路策略</h2>
+<form method="post" class="fields">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label class="checkbox"><input type="checkbox" name="personalLines"{{if $d.Settings.PersonalLines}} checked{{end}}>开放个人线路</label>
+<label>个人 Headscale 出站允许名单
+<textarea name="personalLineAllowlist" rows="4">{{$d.PersonalLineAllowlist}}</textarea>
+<small>每行填一个 IP 地址或 CIDR。只对托管签发访问的解析地址生效，仍须使用有效的 HTTPS 连接。留空时使用默认出站限制。</small></label>
+<button name="action" value="personal-lines">保存个人线路策略</button>
+</form></section>{{end}}
 {{define "audit"}}{{$d:=.Data}}
 <form method="get" class="filters">
 <label>操作
