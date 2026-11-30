@@ -51,17 +51,30 @@ type lineFixture struct {
 	holdList     atomic.Bool
 	listStarted  chan struct{}
 	listCanceled chan struct{}
+
+	assignmentCommitted     chan struct{}
+	firstEnrollmentCanceled chan struct{}
 }
 
-func lineTestKernel(t *testing.T, legacy, failLogin bool) (*kernel.Kernel, *lineFixture) {
+type lineFixtureOptions struct {
+	legacy              bool
+	failLogin           bool
+	emitAssignmentEvent bool
+}
+
+func lineTestKernel(t *testing.T, options lineFixtureOptions) (*kernel.Kernel, *lineFixture) {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &lineFixture{public: public, private: private, legacy: legacy, nodes: nodetest.New("100.64.0.92"),
+	f := &lineFixture{public: public, private: private, legacy: options.legacy, nodes: nodetest.New("100.64.0.92"),
 		listStarted: make(chan struct{}, 1), listCanceled: make(chan struct{}, 1)}
-	if failLogin {
+	if options.emitAssignmentEvent {
+		f.assignmentCommitted = make(chan struct{})
+		f.firstEnrollmentCanceled = make(chan struct{})
+	}
+	if options.failLogin {
 		f.nodes.Fail("login", errors.New("fixture login failed"))
 	}
 	server := httptest.NewServer(http.HandlerFunc(f.serve))
@@ -114,6 +127,21 @@ func (f *lineFixture) serve(w http.ResponseWriter, r *http.Request) {
 			Device: wire.DeviceSummary{UUID: req.Device.UUID, NID: 123456789, Name: req.Device.Name}, Cert: cert, CertExp: now + 86400, ServerTime: now}
 	case "/api/v1/events":
 		value = wire.EventsResponse{Cursor: 0, Events: []wire.Event{}}
+		if f.assignmentCommitted != nil {
+			switch r.URL.Query().Get("cursor") {
+			case "0":
+				select {
+				case <-f.assignmentCommitted:
+					value = wire.EventsResponse{Cursor: 1, Events: []wire.Event{
+						{Seq: 1, Type: wire.EventLinesChanged, Data: json.RawMessage(`{"rev":2}`)},
+					}}
+				case <-r.Context().Done():
+					return
+				}
+			case "1":
+				value = wire.EventsResponse{Cursor: 1, Events: []wire.Event{}}
+			}
+		}
 	case "/api/v1/devices":
 		f.mu.Lock()
 		own := f.device
@@ -147,7 +175,17 @@ func (f *lineFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		value = wire.LinesResponse{Rev: 2, Lines: lines}
 	case "/api/v1/lines/platform/enroll":
-		f.enrolled.Add(1)
+		if f.enrolled.Add(1) == 1 && f.assignmentCommitted != nil {
+			var request wire.EmptyRequest
+			if json.NewDecoder(r.Body).Decode(&request) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			close(f.assignmentCommitted)
+			<-r.Context().Done()
+			close(f.firstEnrollmentCanceled)
+			return
+		}
 		reply := wire.LineEnrollResponse{Mode: "authKey", AuthKey: "synthetic fixture key", ExpiresAt: now + 600, ControlURL: assignedOrigin}
 		if f.legacy {
 			reply.ControlURL = ""
@@ -194,7 +232,7 @@ func called(f *lineFixture, operation string, check func(nodetest.Call) bool) bo
 }
 
 func TestLineAssignmentSharingAndNodeLifecycle(t *testing.T) {
-	k, f := lineTestKernel(t, false, false)
+	k, f := lineTestKernel(t, lineFixtureOptions{})
 	waitLineCheck(t, "enrollment and node reporting", func() bool { return lineState(k) == "running" && f.reported.Load() > 0 })
 	if !called(f, "login", func(c nodetest.Call) bool { return c.Origin == assignedOrigin }) ||
 		called(f, "login", func(c nodetest.Call) bool { return c.Origin == firstOrigin }) {
@@ -265,8 +303,29 @@ func TestLineAssignmentSharingAndNodeLifecycle(t *testing.T) {
 	waitLineCheck(t, "removed catalog line cleanup", func() bool { return lineState(k) == "" && called(f, "remove", nil) })
 }
 
+func TestAssignmentEventRetriesCanceledEnrollmentWithoutCooldown(t *testing.T) {
+	k, f := lineTestKernel(t, lineFixtureOptions{emitAssignmentEvent: true})
+	select {
+	case <-f.firstEnrollmentCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("assignment event did not cancel the first enrollment request")
+	}
+	waitLineCheck(t, "enrollment after assignment refresh without a clock advance", func() bool {
+		return f.enrolled.Load() == 2 && f.reported.Load() > 0 && lineState(k) == "running"
+	})
+	var logins []nodetest.Call
+	for _, call := range f.nodes.Calls() {
+		if call.Operation == "login" {
+			logins = append(logins, call)
+		}
+	}
+	if len(logins) != 1 || logins[0].Origin != assignedOrigin {
+		t.Fatal("only the refreshed enrollment should reach the assigned controller")
+	}
+}
+
 func TestEnrollmentCooldownFailureBackoffAndLegacyOrigin(t *testing.T) {
-	k, f := lineTestKernel(t, true, true)
+	k, f := lineTestKernel(t, lineFixtureOptions{legacy: true, failLogin: true})
 	waitLineCheck(t, "first failed login", func() bool { return f.enrolled.Load() == 1 && lineState(k) == "error" })
 	if !called(f, "login", func(c nodetest.Call) bool { return c.Origin == assignedOrigin }) {
 		t.Fatal("legacy enrollment did not refresh assigned control origin")
@@ -302,7 +361,7 @@ func TestEnrollmentCooldownFailureBackoffAndLegacyOrigin(t *testing.T) {
 }
 
 func TestAccountRoutesPreferLANAndRequireOnlineVerifiedPeer(t *testing.T) {
-	k, f := lineTestKernel(t, false, false)
+	k, f := lineTestKernel(t, lineFixtureOptions{})
 	waitLineCheck(t, "directory and running node", func() bool { return len(k.Snapshot().Devices) == 2 && lineState(k) == "running" })
 	ip := netip.MustParseAddr("100.64.0.51")
 	f.nodes.SetPeer(ip, false)

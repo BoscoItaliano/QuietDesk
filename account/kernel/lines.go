@@ -525,9 +525,15 @@ func (k *Kernel) ensureLine(r *lineRuntime, config LineConfig) error {
 
 func (k *Kernel) enrollLine(pass linePass, r *lineRuntime) (status NodeStatus, err error) {
 	started := k.clock.Now()
+	previousRetryAt := r.nextEnrollment
 	r.nextEnrollment = started.Add(time.Minute)
 	defer func() {
-		if err != nil {
+		switch {
+		case err == nil:
+		case errors.Is(err, context.Canceled) && pass.active.ctx.Err() != nil:
+			// A refresh can supersede a request after the server assigns its control URL.
+			r.nextEnrollment = previousRetryAt
+		default:
 			r.nextEnrollment = started.Add(enrollmentDelays[min(r.failures, len(enrollmentDelays)-1)])
 			r.failures++
 		}
@@ -554,8 +560,11 @@ func (k *Kernel) enrollLine(pass linePass, r *lineRuntime) (status NodeStatus, e
 			}
 		}
 	}
-	if !wire.ValidServerURL(origin, k.loopback) || !k.linePassCurrent(pass) {
+	if !wire.ValidServerURL(origin, k.loopback) {
 		return status, errLine
+	}
+	if !k.linePassCurrent(pass) {
+		return status, context.Canceled
 	}
 	if origin != r.line.ControlURL {
 		r.line.ControlURL = origin
@@ -565,6 +574,9 @@ func (k *Kernel) enrollLine(pass linePass, r *lineRuntime) (status NodeStatus, e
 		k.updateAssignedOrigin(pass, r.line)
 	}
 	err = k.nodes.call(func(c NodeController) error {
+		if err := pass.active.ctx.Err(); err != nil {
+			return err
+		}
 		status, err = c.Login(r.line.ID, result.AuthKey)
 		return err
 	})
