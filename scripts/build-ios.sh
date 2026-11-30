@@ -32,9 +32,11 @@ if [[ "$mode" == "all" || "$mode" == "simulator" ]]; then
         -scheme QuietDeskMobile \
         -configuration Debug \
         -sdk iphonesimulator \
+        -destination 'generic/platform=iOS Simulator' \
         -derivedDataPath "$derived/sim" \
         MARKETING_VERSION="$version" \
         CURRENT_PROJECT_VERSION="$build" \
+        QUIETDESK_ACCOUNT_SERVER="${QUIETDESK_ACCOUNT_SERVER:-}" \
         SWIFT_INCLUDE_PATHS="$PWD/ios/QuietDeskTailnet" \
         OTHER_LDFLAGS="\$(inherited) $sim_tailnet_lib -framework Security -framework CoreFoundation -lresolv" \
         CODE_SIGNING_ALLOWED=NO \
@@ -54,11 +56,13 @@ if [[ "$mode" == "all" || "$mode" == "ipa" ]]; then
         -scheme QuietDeskMobile \
         -configuration Release \
         -sdk iphoneos \
+        -destination 'generic/platform=iOS' \
         -derivedDataPath "$derived/device" \
         ARCHS=arm64 \
         ONLY_ACTIVE_ARCH=NO \
         MARKETING_VERSION="$version" \
         CURRENT_PROJECT_VERSION="$build" \
+        QUIETDESK_ACCOUNT_SERVER="${QUIETDESK_ACCOUNT_SERVER:-}" \
         SWIFT_INCLUDE_PATHS="$PWD/ios/QuietDeskTailnet" \
         OTHER_LDFLAGS="\$(inherited) $dev_tailnet_lib -framework Security -framework CoreFoundation -lresolv" \
         CODE_SIGNING_ALLOWED=NO \

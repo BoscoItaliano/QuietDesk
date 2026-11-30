@@ -26,6 +26,7 @@ final class MobileHomeViewModel: ObservableObject {
     let store: MobileDeviceStore
     let relayStore: MobileRelayStore
     let tailnet: MobileTailnetManager
+    let account: MobileAccountManager
     let portMappings: MobilePortMappingManager
     let updater: MobileUpdateManager
     private let scanner: BonjourLANScanner
@@ -37,11 +38,14 @@ final class MobileHomeViewModel: ObservableObject {
         self.store = store
         self.relayStore = relayStore
         let tn = MobileTailnetManager()
+        let account = MobileAccountManager()
         self.tailnet = tn
+        self.account = account
         self.portMappings = MobilePortMappingManager(
             deviceStore: store,
             relayStore: relayStore,
-            tailnet: tn
+            tailnet: tn,
+            account: account
         )
         self.updater = MobileUpdateManager()
         self.scanner = BonjourLANScanner(excludedDeviceID: store.localIdentity.id)
@@ -75,6 +79,15 @@ final class MobileHomeViewModel: ObservableObject {
     }
 
     func connectSaved(_ record: ConnectionRecord) {
+        if AccountAddress.hasPrefix(record.address) {
+            guard let address = try? AccountAddress.parsed(record.address),
+                  let peer = account.snapshot?.devices.first(where: { $0.nid == address.nid }) else {
+                alertMessage = "请先登录账号，并确认此设备在本账号目录中"
+                return
+            }
+            connectAccount(peer, record: record)
+            return
+        }
         let key: PairingKey?
         if store.usesConnectionApproval(record.id) {
             key = store.secrets.loadApprovedConnection(for: record.id)?.pairingKey
@@ -126,6 +139,30 @@ final class MobileHomeViewModel: ObservableObject {
         ))
     }
 
+    func connectAccount(_ peer: AccountPeerState, record: ConnectionRecord? = nil) {
+        guard account.snapshot?.phase == .loggedIn else {
+            alertMessage = "请先登录账号"
+            return
+        }
+        guard let address = try? AccountAddress(nid: peer.nid) else {
+            alertMessage = "账号设备 ID 无效"
+            return
+        }
+        let preferences = record ?? savedRecords.first(where: { matches($0, to: peer) })
+        let session = MobileViewerSession(store: store, tailnet: tailnet, portMappingTraffic: portMappings.traffic,
+                                          account: account)
+        activeSession = session
+        session.start(MobileViewerSession.Target(
+            displayTitle: peer.name, host: address.canonicalAddress, port: 5908, key: nil,
+            preferredSettings: preferences?.videoSettings, preferredChroma: preferences?.chromaSubsampling,
+            udpEnabled: preferences.map { !store.isTCPOnly($0.id) } ?? true, accountDeviceID: peer.uuid
+        ))
+    }
+
+    func matches(_ record: ConnectionRecord, to peer: AccountPeerState) -> Bool {
+        record.deviceID == peer.uuid || (try? AccountAddress.parsed(record.address))?.nid == peer.nid
+    }
+
     func saveAndConnect(
         editingID: UUID?,
         name: String,
@@ -141,6 +178,18 @@ final class MobileHomeViewModel: ObservableObject {
         resetApproval: Bool
     ) throws {
         let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let accountAddress = try AccountAddress.parsed(trimmedAddress) {
+            guard account.snapshot?.phase == .loggedIn,
+                  let peer = account.snapshot?.devices.first(where: { $0.nid == accountAddress.nid && !$0.isSelf }) else {
+                throw DeskError.invalid("请先登录账号，并确认此设备在本账号目录中")
+            }
+            let saved = try store.upsert(id: editingID, address: accountAddress.canonicalAddress, port: 5908,
+                                         name: name.isEmpty ? peer.name : name, code: "", tcpOnly: tcpOnly,
+                                         deviceID: peer.uuid)
+            reload()
+            connectAccount(peer, record: saved)
+            return
+        }
         let parsedPort = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 5908
         if relayStrategy != .relay {
             guard !trimmedAddress.isEmpty, parsedPort > 0 else {

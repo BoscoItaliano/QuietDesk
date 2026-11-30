@@ -6,8 +6,22 @@ import SwiftUI
 import UIKit
 import Vision
 
+enum MobileScannedCode {
+    case invitation(ConnectionInvitation)
+    case enrollment(MobileEnrollmentLink)
+
+    static func parse(_ text: String, accountOnly: Bool = false) -> Self? {
+        if MobileEnrollmentLink.recognizes(text) {
+            return MobileEnrollmentLink(text).map(Self.enrollment)
+        }
+        guard !accountOnly else { return nil }
+        return ConnectionInvitation(text: text).map(Self.invitation)
+    }
+}
+
 struct MobileQRScannerSheet: View {
-    let onDetected: (ConnectionInvitation) -> Void
+    var accountOnly = false
+    let onDetected: (MobileScannedCode) -> Void
     let onManualEntry: () -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -21,15 +35,16 @@ struct MobileQRScannerSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    MobilePageTitle(title: "对准连接二维码")
-                    Text("在远端设备的 QuietDesk 共享页面打开连接二维码。")
+                    MobilePageTitle(title: accountOnly ? "扫码登录" : "对准连接二维码")
+                    Text(accountOnly ? "在已登录设备或网页中打开 QuietDesk 登录二维码。"
+                         : "在远端设备的 QuietDesk 共享页面打开连接二维码。")
                         .font(.footnote)
                         .foregroundStyle(MobilePalette.muted)
 
                     ZStack {
                         CameraQRPreview(
                             active: scenePhase == .active,
-                            onInvitation: deliver,
+                            onCode: deliver,
                             onStatusMessage: { cameraMessage = $0 }
                         )
                         if let cameraMessage {
@@ -101,10 +116,12 @@ struct MobileQRScannerSheet: View {
         .preferredColorScheme(.dark)
     }
 
-    private func deliver(_ invitation: ConnectionInvitation) {
-        guard !delivered else { return }
+    @discardableResult
+    private func deliver(_ text: String) -> Bool {
+        guard !delivered, let result = MobileScannedCode.parse(text, accountOnly: accountOnly) else { return false }
         delivered = true
-        onDetected(invitation)
+        onDetected(result)
+        return true
     }
 
     @MainActor
@@ -122,13 +139,10 @@ struct MobileQRScannerSheet: View {
         do {
             try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
             for observation in request.results ?? [] {
-                if let raw = observation.payloadStringValue,
-                   let invitation = ConnectionInvitation(text: raw) {
-                    deliver(invitation)
-                    return
-                }
+                if let raw = observation.payloadStringValue, deliver(raw) { return }
             }
-            photoError = "未在图片中识别到有效的 QuietDesk 连接二维码"
+            photoError = accountOnly ? "未在图片中识别到有效的 QuietDesk 登录二维码"
+                                     : "未在图片中识别到有效的 QuietDesk 二维码"
         } catch {
             photoError = "离线识别失败：\(error.localizedDescription)"
         }
@@ -137,12 +151,12 @@ struct MobileQRScannerSheet: View {
 
 private struct CameraQRPreview: UIViewControllerRepresentable {
     let active: Bool
-    let onInvitation: (ConnectionInvitation) -> Void
+    let onCode: (String) -> Bool
     let onStatusMessage: (String?) -> Void
 
     func makeUIViewController(context: Context) -> ScannerViewController {
         let controller = ScannerViewController()
-        controller.onInvitation = onInvitation
+        controller.onCode = onCode
         controller.onStatusMessage = onStatusMessage
         return controller
     }
@@ -153,7 +167,7 @@ private struct CameraQRPreview: UIViewControllerRepresentable {
 }
 
 private final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
-    var onInvitation: ((ConnectionInvitation) -> Void)?
+    var onCode: ((String) -> Bool)?
     var onStatusMessage: ((String?) -> Void)?
 
     private let session = AVCaptureSession()
@@ -267,10 +281,9 @@ private final class ScannerViewController: UIViewController, AVCaptureMetadataOu
             guard let readable = obj as? AVMetadataMachineReadableCodeObject,
                   readable.type == .qr,
                   let text = readable.stringValue,
-                  let invitation = ConnectionInvitation(text: text) else { continue }
+                  onCode?(text) == true else { continue }
             delivered = true
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            onInvitation?(invitation)
             return
         }
     }
