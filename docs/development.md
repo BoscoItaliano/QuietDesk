@@ -90,6 +90,22 @@ go -C tailnet test -mod=readonly -tags ts_omit_logtail ./...
 | `android [all|arm64|x86_64]` | 各 ABI 的 16 KB 对齐 `libquietdesk_tailnet.so` |
 | `macos <输出目录>` | 回环测试用 `libquietdesk_tailnet.dylib` |
 
+## 账号服务与四端内核
+
+[server/](../server) 包含 Go HTTPS 服务、SQLite 模式、管理后台和隔离部署夹具。[account/wire](../account/wire) 定义共用线格式，[account/kernel](../account/kernel) 实现登录、目录、账号线路和 QDAX。桌面使用 `QuietDeskTailnet --account` 子进程。移动端在现有 Go 动态库或静态库中调用 `qd_account_*`。构建设置 `QUIETDESK_ACCOUNT_SERVER` 可填写默认 HTTPS 地址，空值保留首次配置流程。 [账号设计](account/README.md) · [部署和打包](../server/README.md)
+
+```sh
+./scripts/build-server.sh
+./scripts/run-account-go-checks.sh
+./scripts/run-account-headscale-checks.sh --connectivity
+./scripts/run-account-exchange-checks.sh
+./scripts/run-account-app-checks.sh
+./scripts/run-account-interop-checks.sh
+python3 scripts/check-server-docker.py
+```
+
+Headscale 检查使用固定版本，默认按发行校验值核验下载。已有核验过的本地二进制可通过 `QUIETDESK_HEADSCALE_BIN` 指定。互通检查使用短期测试账号、独立数据目录与回环服务。正式环境的权限、存储、部署和公网线路另行验收。
+
 ## 更新签名与发布
 
 系统代码签名、安装包校验与更新清单验签分别检查平台签名身份、下载字节和更新元数据。[QuietDeskUpdateTool](../Sources/QuietDeskUpdateTool/main.swift) 用 Ed25519 签发更新清单，并用版本、构建号、包大小和 SHA-256 等元数据核对归档。四个平台的签名上下文各自独立。

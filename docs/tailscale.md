@@ -4,6 +4,8 @@
 
 QuietDesk 的 macOS、Windows、iOS / iPadOS 与 Android 版内置两个独立的用户态节点。一个登录官方 Tailscale，另一个登录自建 Headscale。两个节点可以同时在线。QuietDesk 会通过所选节点接通本应用的会话或受支持的端口映射。
 
+QuietDesk 账号可自动加入部署者提供的公共 Headscale。该节点独立于本页的手动官方和自建节点，「我的设备」会在同账号目标可达时自动尝试这条线路。 [账号线路](account.md#账号线路)
+
 ## 在哪里设置
 
 | 平台 | 进入方式 | 角色 |

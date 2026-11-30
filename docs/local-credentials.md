@@ -28,6 +28,19 @@ Android 共享端的本机配对码及中继 owner key 也走本机安全存储�
 
 删除移动端设备记录会清理该记录的本机凭据。宿主信任列表可以单独撤销授权，使以该 ID 发起的后续握手失效。手动码原有连接方式继续可用。Android 被控端当前以共享配对码为入口。协议与界面实现见 [Swift 审批](../Sources/QuietDeskCore/ConnectionApproval.swift)、[Rust 审批](../windows/core/src/pairing_approval.rs) 和 [移动端实施状态](mobile-plan.md)。
 
+## QuietDesk 账号状态
+
+账号内核以本机生成的 32 字节存储密钥加密 `kernel.state`。该文件含设备私钥、证书、经过确认的服务器信息、账号线路状态及目录缓存。会话临时凭据留在内存。
+
+| 平台 | 存储密钥 | 内核目录 |
+| --- | --- | --- |
+| macOS | 私有凭据文件 `Credentials/session-secrets.json` 中的 `account.kernel.storage`，由本机账户文件权限保护 | `~/Library/Application Support/QuietDesk/Account/` |
+| Windows | `settings.json` 的账号存储字段，由当前 Windows 账户 DPAPI 保护 | `%LOCALAPPDATA%\QuietDesk\Account\` |
+| iOS / iPadOS | 应用自己的 `local.quietdesk.mobile.account` Keychain 项，首次解锁后仅限本机 | 应用容器下的 `Application Support/QuietDeskMobile/Account/` |
+| Android | 应用私有首选项中的加密值，由 AndroidKeyStore 密钥保护 | 应用私有的 `files/account/` |
+
+退出账号会清理账号状态和账号节点。手动连接数据继续留在原存储中。存储密钥丢失且无法解密时，内核保留旧密文，设备需重新登录。导出诊断时应排除账号目录和存储密钥。 [账号登录与退出](account.md#退出和移除设备)
+
 ## 验证边界
 
 [scripts/run-credential-checks.sh](../scripts/run-credential-checks.sh) 与 [首次审批检查](../scripts/run-connection-approval-checks.sh) 检查合成凭据、临时文件、权限与并发落盘、审批及撤销。移动端互通使用测试存储或桥接夹具。物理设备的系统 Keychain / Keystore 数据在重签、升级、首次解锁和重新安装后的行为，以及真实双端审批和拒绝，需要用独立测试记录验收。

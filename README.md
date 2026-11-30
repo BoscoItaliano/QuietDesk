@@ -46,6 +46,7 @@ QuietDesk 是原生跨平台远程桌面。用 Mac、Windows、iPhone、iPad 或
 ## 连接线路
 
 - **局域网直连。** Mac 可通过 Bonjour 广播共享，Mac、iOS 和 Android 可发现这类设备。支持的控制端可为已保存设备发送 Wake-on-LAN 唤醒包。[发现、直连与唤醒](docs/usage.md#发现直连与唤醒)
+- **QuietDesk 账号。** 登录同一账号后，可从「我的设备」连接已开启共享的设备，并自动尝试局域网或部署者提供的公共网络。 [账号使用指南](docs/account.md) · [服务部署](server/README.md)
 - **Tailscale 和 Headscale。** 四端内置两个可同时在线的节点。使用 `tailscale:100.x.y.z` 或 `headscale:100.x.y.z`，QuietDesk 根据对端可见性选择网络，界面显示可取得的 P2P 或 DERP 路径状态。[双网指南](docs/tailscale.md)
 - **自托管中继。** Mac、iOS 和 Android 可通过同一 Linux 节点连接，节点叶证书固定，支持分开的控制与媒体线路。支持的组合可尝试 QDP1 UDP 打洞，Mac 可实际测量、比较并保存线路质量。[客户端设置](docs/relay.md) · [节点部署](relay/README.md)
 - **TCP 端口映射。** Mac、iOS 和 Android 可通过 `quietdesk-mapping/1` 访问共享 Mac 允许的 TCP 服务，通过主控端的回环端口使用。[端口映射](docs/usage.md#tcp-端口映射)
