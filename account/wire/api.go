@@ -297,15 +297,16 @@ type LinesResponse struct {
 }
 
 type Line struct {
-	ID         string `json:"id"`
-	Kind       string `json:"kind"`
-	Name       string `json:"name"`
-	ControlURL string `json:"controlURL"`
-	Enrollment string `json:"enrollment"`
-	Priority   int    `json:"priority"`
-	Hostname   string `json:"hostname,omitempty"`
-	Available  bool   `json:"available"`
-	Reason     string `json:"reason"`
+	ID                  string `json:"id"`
+	Kind                string `json:"kind"`
+	Name                string `json:"name"`
+	ControlURL          string `json:"controlURL"`
+	Enrollment          string `json:"enrollment"`
+	Priority            int    `json:"priority"`
+	Hostname            string `json:"hostname,omitempty"`
+	CredentialExpiresAt *int64 `json:"credentialExpiresAt,omitempty"`
+	Available           bool   `json:"available"`
+	Reason              string `json:"reason"`
 }
 
 type LineEnrollResponse struct {
