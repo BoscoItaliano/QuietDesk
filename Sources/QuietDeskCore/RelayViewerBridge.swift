@@ -4,6 +4,7 @@ import Network
 // The private loopback endpoints carry inner desktop TLS/DTLS records unchanged.
 public final class RelayViewerBridge: @unchecked Sendable {
     public var onReady: ((UInt16) -> Void)?
+    /// Reports a route failure. Ticket circuit setup errors are available through `setupFailure`.
     public var onClose: ((Error) -> Void)?
     public var onDatagramFailure: ((Error) -> Void)?
     /// Outer path of the current assisted video lease; reported on the bridge queue.
@@ -14,9 +15,10 @@ public final class RelayViewerBridge: @unchecked Sendable {
     public let peerTraffic = RelayPeerTrafficCounter()
     public let endpoint: RelayEndpoint
     public let deviceID: UUID
-    private let accessKey: Data
+    private let credential: RelayAccessCredential
     private let authorities: [Data]
     private let trustedCertificate: RelayNodeCertificate?
+    private let leafPin: RelayLeafPin?
     private let udpEnabled: Bool
     private let preferredLoopbackPort: UInt16?
     private var bindAttempts = 0
@@ -25,6 +27,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
     private var peerPath = RelayPeerPathState.relay
     private var peerPathDiagnostic: RelayPeerPathDiagnostic?
     private let queue = DispatchQueue(label: "quietdesk.relay-viewer", qos: .userInteractive)
+    private var ticketPreflight: Task<Void, Never>?
     private var listener: NWListener?
     private var udpListener: NWListener?
     private var started = false
@@ -50,15 +53,30 @@ public final class RelayViewerBridge: @unchecked Sendable {
     public var lastFailure: Error? { failureLock.withLock { failure } }
     public var failedBeforeDesktopStream: Bool { failureLock.withLock { serviceSetupFailure } }
 
+    /// The latest failure before forwarding a TCP circuit, cleared when a subsequent ticket circuit begins forwarding.
+    public var setupFailure: Error? { failureLock.withLock { serviceSetupFailure ? failure : nil } }
+
     /// `preferredLoopbackPort` only chooses the first loopback port tried; a taken TCP or UDP number still moves to a free pair.
-    public init(endpoint: RelayEndpoint, accessKey: Data, deviceID: UUID, udpEnabled: Bool = true,
-                certificateAuthorities: [Data] = [], trustedCertificate: RelayNodeCertificate? = nil,
+    public convenience init(endpoint: RelayEndpoint, accessKey: Data, deviceID: UUID, udpEnabled: Bool = true,
+                            certificateAuthorities: [Data] = [], trustedCertificate: RelayNodeCertificate? = nil,
+                            preferredLoopbackPort: UInt16? = nil, peerAssist: RelayPeerAssistMode = .off,
+                            peerInterfaceCandidates: Bool = true) throws {
+        try self.init(endpoint: endpoint, credential: .accessKey(accessKey), deviceID: deviceID, udpEnabled: udpEnabled,
+                      certificateAuthorities: certificateAuthorities, trustedCertificate: trustedCertificate,
+                      preferredLoopbackPort: preferredLoopbackPort, peerAssist: peerAssist,
+                      peerInterfaceCandidates: peerInterfaceCandidates)
+    }
+
+    /// Ticket routes keep their listeners across the exchange, control and auxiliary TCP circuits.
+    public init(endpoint: RelayEndpoint, credential: RelayAccessCredential, deviceID: UUID, udpEnabled: Bool = true,
+                certificateAuthorities: [Data] = [], trustedCertificate: RelayNodeCertificate? = nil, leafPin: RelayLeafPin? = nil,
                 preferredLoopbackPort: UInt16? = nil, peerAssist: RelayPeerAssistMode = .off,
                 peerInterfaceCandidates: Bool = true) throws {
-        guard accessKey.count == 32 else { throw RelayServiceError.invalid }
-        self.endpoint = endpoint; self.accessKey = accessKey; self.deviceID = deviceID
+        try credential.validateConfiguration()
+        self.endpoint = endpoint; self.credential = credential; self.deviceID = deviceID
         self.udpEnabled = udpEnabled; authorities = certificateAuthorities
-        self.trustedCertificate = trustedCertificate; self.preferredLoopbackPort = preferredLoopbackPort
+        self.trustedCertificate = trustedCertificate; self.leafPin = leafPin
+        self.preferredLoopbackPort = preferredLoopbackPort
         self.peerAssist = peerAssist; self.peerInterfaceCandidates = peerInterfaceCandidates
     }
 
@@ -110,7 +128,30 @@ public final class RelayViewerBridge: @unchecked Sendable {
     public func start() {
         queue.async { [self] in
             guard !started, !stopped else { return }; started = true
-            startTCPListener()
+            if credential.usesTicket { confirmTicketSupport() }
+            else { startTCPListener() }
+        }
+    }
+
+    private func confirmTicketSupport() {
+        ticketPreflight = Task { [weak self, endpoint, credential, authorities, trustedCertificate, leafPin] in
+            let result: Result<RelayMessage, Error>
+            do {
+                result = .success(try await RelayNodeInspector.query(endpoint: endpoint, credential: credential,
+                    certificateAuthorities: authorities, trustedCertificate: trustedCertificate, leafPin: leafPin,
+                    targetDeviceID: nil, timeout: 12))
+            } catch { result = .failure(error) }
+            guard !Task.isCancelled, let self else { return }
+            self.queue.async { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.ticketPreflight = nil
+                switch result {
+                case .success(let reply):
+                    self.onServerInfo?(reply.serverVersion, reply.capabilities ?? [])
+                    self.startTCPListener()
+                case .failure(let error): self.fail(error)
+                }
+            }
         }
     }
 
@@ -188,15 +229,29 @@ public final class RelayViewerBridge: @unchecked Sendable {
         guard !stopped, forwarders.count < 16 else { connection.cancel(); return }
         do {
             let id = UUID()
-            if primary == nil { primary = id }
+            let routeOwned = credential.usesTicket
+            if !routeOwned, primary == nil { primary = id }
             let channel = try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
-                                              trustedCertificate: trustedCertificate)
+                                              trustedCertificate: trustedCertificate, leafPin: leafPin)
             let forwarder = RelayTCPForwarder(local: connection, channel: channel,
-                request: RelayMessage(.connect, accessKey: accessKey, deviceID: deviceID))
+                request: RelayMessage(.connect, deviceID: deviceID), credential: credential)
             forwarders[id] = forwarder
+            if routeOwned {
+                forwarder.onForwarding = { [weak self] in
+                    guard let self else { return }
+                    self.failureLock.withLock { self.failure = nil; self.serviceSetupFailure = false }
+                }
+            }
             forwarder.onClose = { [weak self, weak forwarder] error in
-                guard let self else { return }; self.forwarders.removeValue(forKey: id)
-                if self.primary == id, !self.stopped { self.fail(error, serviceSetup: forwarder?.hasForwarded != true) }
+                guard let self else { return }
+                self.forwarders.removeValue(forKey: id)
+                guard !self.stopped else { return }
+                let failedInSetup = forwarder?.hasForwarded != true
+                if self.primary == id {
+                    self.fail(error, serviceSetup: failedInSetup)
+                } else if routeOwned, failedInSetup {
+                    self.failureLock.withLock { self.failure = error; self.serviceSetupFailure = true }
+                }
             }
             forwarder.start()
         } catch { connection.cancel(); fail(error) }
@@ -217,13 +272,12 @@ public final class RelayViewerBridge: @unchecked Sendable {
         connection.start(queue: queue)
         do {
             let channel = try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
-                                              trustedCertificate: trustedCertificate)
+                                              trustedCertificate: trustedCertificate, leafPin: leafPin)
             datagramChannel = channel
             channel.onReady = { [weak self, weak channel] in
                 guard let self, let channel, self.datagramGeneration == token, !self.stopped else { return }
-                channel.send(RelayMessage(.datagram, accessKey: self.accessKey, deviceID: self.deviceID,
-                                          assist: self.peerAssist != .off ? true : nil))
-                channel.readMessage(timeout: 10) { [weak self, weak channel] result in
+                let request = RelayMessage(.datagram, deviceID: self.deviceID, assist: self.peerAssist != .off ? true : nil)
+                channel.request(request, credential: self.credential, timeout: 10) { [weak self, weak channel] result in
                     guard let self, let channel, self.datagramGeneration == token, self.datagramChannel === channel, !self.stopped else { return }
                     do {
                         let message = try result.get()
@@ -231,6 +285,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
                         guard message.op == .datagramReady, let id = message.datagramID, let key = message.datagramKey, message.udpPort != nil else {
                             throw RelayServiceError.invalid
                         }
+                        try self.credential.validateCapabilities(message)
                         self.onServerInfo?(message.serverVersion, message.capabilities ?? [])
                         // A node's listener port may be private behind NAT. Only the user-configured
                         // public service endpoint determines where routing datagrams are sent.
@@ -359,6 +414,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
 
     private func closeAll() {
         stopped = true
+        ticketPreflight?.cancel(); ticketPreflight = nil
         listener?.stateUpdateHandler = nil; listener?.cancel(); listener = nil
         udpListener?.stateUpdateHandler = nil; udpListener?.cancel(); udpListener = nil
         closeDatagram()
@@ -367,5 +423,5 @@ public final class RelayViewerBridge: @unchecked Sendable {
     }
 
     public func stop() { queue.async { [self] in closeAll() } }
-    deinit { listener?.cancel(); udpListener?.cancel(); datagramHeartbeat?.cancel(); datagramChannel?.close(); datagramLocal?.cancel() }
+    deinit { ticketPreflight?.cancel(); listener?.cancel(); udpListener?.cancel(); datagramHeartbeat?.cancel(); datagramChannel?.close(); datagramLocal?.cancel() }
 }

@@ -63,11 +63,12 @@ public final class RelayHostRegistration: @unchecked Sendable {
     public let peerTraffic = RelayPeerTrafficCounter()
     public let endpoint: RelayEndpoint
     public let deviceID: UUID
-    private let accessKey: Data
+    private let credential: RelayAccessCredential
     private let ownerKey: Data
     private let localPort: UInt16
     private let authorities: [Data]
     private let trustedCertificate: RelayNodeCertificate?
+    private let leafPin: RelayLeafPin?
     private let queue: DispatchQueue
     private var channel: RelayTLSChannel?
     private var heartbeat: DispatchSourceTimer?
@@ -89,15 +90,24 @@ public final class RelayHostRegistration: @unchecked Sendable {
     private var peerPathDiagnostic: RelayPeerPathDiagnostic?
     private weak var peerPathRoute: HostDatagramRoute?
 
-    public init(endpoint: RelayEndpoint, accessKey: Data, deviceID: UUID, ownerKey: Data, localPort: UInt16,
-                certificateAuthorities: [Data] = [], trustedCertificate: RelayNodeCertificate? = nil,
+    public convenience init(endpoint: RelayEndpoint, accessKey: Data, deviceID: UUID, ownerKey: Data, localPort: UInt16,
+                            certificateAuthorities: [Data] = [], trustedCertificate: RelayNodeCertificate? = nil,
+                            peerAssist: RelayPeerAssistMode = .off, peerInterfaceCandidates: Bool = true) throws {
+        try self.init(endpoint: endpoint, credential: .accessKey(accessKey), deviceID: deviceID, ownerKey: ownerKey,
+                      localPort: localPort, certificateAuthorities: certificateAuthorities, trustedCertificate: trustedCertificate,
+                      peerAssist: peerAssist, peerInterfaceCandidates: peerInterfaceCandidates)
+    }
+
+    public init(endpoint: RelayEndpoint, credential: RelayAccessCredential, deviceID: UUID, ownerKey: Data, localPort: UInt16,
+                certificateAuthorities: [Data] = [], trustedCertificate: RelayNodeCertificate? = nil, leafPin: RelayLeafPin? = nil,
                 peerAssist: RelayPeerAssistMode = .off, peerInterfaceCandidates: Bool = true) throws {
-        guard accessKey.count == 32, ownerKey.count == 32, localPort > 0 else { throw RelayServiceError.invalid }
+        try credential.validateConfiguration()
+        guard ownerKey.count == 32, localPort > 0 else { throw RelayServiceError.invalid }
         queue = DispatchQueue(label: "quietdesk.relay-host", qos: .userInitiated)
         datagramBindings = RelayHostDatagramBindings(queue: queue)
-        self.endpoint = endpoint; self.accessKey = accessKey; self.deviceID = deviceID
+        self.endpoint = endpoint; self.credential = credential; self.deviceID = deviceID
         self.ownerKey = ownerKey; self.localPort = localPort; authorities = certificateAuthorities
-        self.trustedCertificate = trustedCertificate; self.peerAssist = peerAssist
+        self.trustedCertificate = trustedCertificate; self.leafPin = leafPin; self.peerAssist = peerAssist
         self.peerInterfaceCandidates = peerInterfaceCandidates
     }
 
@@ -192,20 +202,22 @@ public final class RelayHostRegistration: @unchecked Sendable {
         onStatus?(.connecting)
         do {
             let connection = try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
-                                                 trustedCertificate: trustedCertificate)
+                                                 trustedCertificate: trustedCertificate, leafPin: leafPin)
             channel = connection
             connection.onReady = { [weak self, weak connection] in
                 guard let self, let connection, self.channel === connection, !self.stopped else { return }
                 let requestedAssist = self.peerAssist != .off
-                connection.send(RelayMessage(.register, accessKey: self.accessKey, deviceID: self.deviceID, ownerKey: self.ownerKey,
-                                             assist: requestedAssist ? true : nil))
-                connection.readMessage(timeout: 10) { [weak self, weak connection] result in
+                let request = RelayMessage(.register, deviceID: self.deviceID, ownerKey: self.ownerKey,
+                                           assist: requestedAssist ? true : nil)
+                connection.request(request, credential: self.credential, timeout: 10) { [weak self, weak connection] result in
                     guard let self, let connection, self.channel === connection else { return }
                     switch result {
                     case .success(let message):
                         guard message.op == .registered, let registration = message.registration else {
                             self.disconnected(message.error ?? .invalid, channel: connection); return
                         }
+                        do { try self.credential.validateCapabilities(message) }
+                        catch { self.disconnected(error, channel: connection); return }
                         self.registration = registration
                         self.registeredWithAssist = requestedAssist
                         self.relayAdvertisesAssist = message.capabilities?.contains("assist") == true
@@ -247,11 +259,11 @@ public final class RelayHostRegistration: @unchecked Sendable {
                     if self.forwarders.count < 16 {
                         let id = UUID()
                         let channel = try RelayTLSChannel(endpoint: self.endpoint, queue: self.queue, certificateAuthorities: self.authorities,
-                                                          trustedCertificate: self.trustedCertificate)
+                                                          trustedCertificate: self.trustedCertificate, leafPin: self.leafPin)
                         let local = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: self.localPort)!, using: .tcp)
                         let forwarder = RelayTCPForwarder(local: local, channel: channel,
-                            request: RelayMessage(.accept, accessKey: self.accessKey, deviceID: self.deviceID,
-                                                  registration: registration, circuitID: circuit))
+                            request: RelayMessage(.accept, deviceID: self.deviceID, registration: registration, circuitID: circuit),
+                            credential: self.credential)
                         self.forwarders[id] = forwarder
                         forwarder.onLocalReady = { [weak self] connection in
                             guard let self, let port = Self.localEndpointPort(of: connection) else { return }

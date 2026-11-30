@@ -170,6 +170,37 @@ public struct RelayNodeCertificate: Equatable, Sendable {
     }
 }
 
+public struct RelayLeafPin: Equatable, Sendable {
+    private let digest: [UInt8]
+
+    /// An absent account-server fingerprint selects system trust.
+    public init?(sha256: String?) throws {
+        guard let sha256, !sha256.isEmpty else { return nil }
+        let bytes = Array(sha256.utf8)
+        guard bytes.count == 64 else { throw RelayTransportError.certificate }
+        func nibble(_ byte: UInt8) throws -> UInt8 {
+            switch byte {
+            case 48...57: return byte - 48
+            case 65...70: return byte - 55
+            case 97...102: return byte - 87
+            default: throw RelayTransportError.certificate
+            }
+        }
+        digest = try stride(from: 0, to: bytes.count, by: 2).map { index in
+            try nibble(bytes[index]) * 16 + nibble(bytes[index + 1])
+        }
+    }
+
+    func evaluate(_ trust: SecTrust, endpoint: RelayEndpoint) -> Bool {
+        guard SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
+              let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first else { return false }
+        let der = SecCertificateCopyData(leaf) as Data
+        let difference = zip(SHA256.hash(data: der), digest).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) }
+        guard difference == 0, let certificate = try? RelayNodeCertificate(data: der) else { return false }
+        return certificate.evaluate(trust, endpoint: endpoint)
+    }
+}
+
 // Reads a candidate certificate, rejects the handshake, and never sends relay credentials.
 // Only the settings UI may confirm and persist the returned candidate.
 public final class RelayCertificateProbe: @unchecked Sendable {

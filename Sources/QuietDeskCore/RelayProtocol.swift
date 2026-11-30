@@ -228,6 +228,27 @@ public struct RelayCandidate: Codable, Hashable, Sendable {
     var wireValid: Bool { kind != .prflx && port > 0 && Self.canonicalAddress(address, allowLoopback: kind == .srflx) == address }
 }
 
+public enum RelayAccessCredential: Sendable {
+    case accessKey(Data)
+    case ticket(@Sendable () async throws -> String)
+
+    var usesTicket: Bool {
+        if case .ticket = self { return true }
+        return false
+    }
+
+    func validateConfiguration() throws {
+        if case .accessKey(let key) = self, key.count != 32 { throw RelayServiceError.invalid }
+    }
+
+    /// Call only on successful, authenticated responses that carry node metadata.
+    func validateCapabilities(_ reply: RelayMessage) throws {
+        if usesTicket && reply.capabilities?.contains("ticket") != true {
+            throw RelayTransportError.ticketUnsupported
+        }
+    }
+}
+
 public struct RelayMessage: Codable, Sendable {
     public enum Operation: String, Codable, Sendable {
         case register, registered, connect, accept, ready, datagram, datagramReady
@@ -237,9 +258,11 @@ public struct RelayMessage: Codable, Sendable {
         case assist, peerCandidates
     }
     public static let maximumBytes = 8_192
+    public static let maximumTicketBytes = 1_024
     public var version = 1
     public let op: Operation
     public var accessKey: Data?
+    public var ticket: String?
     public var deviceID: String?
     public var ownerKey: Data?
     public var registration: String?
@@ -255,12 +278,12 @@ public struct RelayMessage: Codable, Sendable {
     public var capabilities: [String]?
     public var deviceOnline: Bool?
 
-    public init(_ op: Operation, accessKey: Data? = nil, deviceID: UUID? = nil, ownerKey: Data? = nil,
+    public init(_ op: Operation, accessKey: Data? = nil, ticket: String? = nil, deviceID: UUID? = nil, ownerKey: Data? = nil,
                 registration: String? = nil, circuitID: String? = nil, datagramID: Data? = nil,
                 datagramKey: Data? = nil, udpPort: Int? = nil, probeUDPPort: Int? = nil, assist: Bool? = nil,
                 candidates: [RelayCandidate]? = nil, serverVersion: String? = nil,
                 capabilities: [String]? = nil, deviceOnline: Bool? = nil) {
-        self.op = op; self.accessKey = accessKey; self.deviceID = deviceID?.uuidString.lowercased()
+        self.op = op; self.accessKey = accessKey; self.ticket = ticket; self.deviceID = deviceID?.uuidString.lowercased()
         self.ownerKey = ownerKey; self.registration = registration; self.circuitID = circuitID
         self.datagramID = datagramID; self.datagramKey = datagramKey; self.udpPort = udpPort
         self.probeUDPPort = probeUDPPort
@@ -281,6 +304,7 @@ public struct RelayMessage: Codable, Sendable {
             value.map { $0.utf8.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } } ?? false
         }
         guard version == 1, accessKey.map({ $0.count == 32 }) ?? true, ownerKey.map({ $0.count == 32 }) ?? true,
+              ticket.map({ (1...Self.maximumTicketBytes).contains($0.utf8.count) }) ?? true,
               deviceID.map({ UUID(uuidString: $0) != nil }) ?? true,
               registration == nil || token(registration), circuitID == nil || token(circuitID),
               datagramID.map({ $0.count == 16 }) ?? true, datagramKey.map({ $0.count == 32 }) ?? true,
@@ -289,10 +313,11 @@ public struct RelayMessage: Codable, Sendable {
               candidates.map({ $0.count <= RelayCandidate.maximumPeer && $0.allSatisfy(\.wireValid) }) ?? true,
               serverVersion.map({ (1...64).contains($0.utf8.count) && $0.rangeOfCharacter(from: .controlCharacters) == nil }) ?? true,
               capabilities.map({ $0.count <= 16 && $0.allSatisfy(Self.validCapability) }) ?? true else { throw RelayServiceError.invalid }
+        let authenticated = accessKey != nil || ticket != nil
         switch op {
-        case .register: guard accessKey != nil, deviceID != nil, ownerKey != nil else { throw RelayServiceError.invalid }
-        case .connect, .datagram: guard accessKey != nil, deviceID != nil else { throw RelayServiceError.invalid }
-        case .accept: guard accessKey != nil, deviceID != nil, registration != nil, circuitID != nil else { throw RelayServiceError.invalid }
+        case .register: guard authenticated, deviceID != nil, ownerKey != nil else { throw RelayServiceError.invalid }
+        case .connect, .datagram: guard authenticated, deviceID != nil else { throw RelayServiceError.invalid }
+        case .accept: guard authenticated, deviceID != nil, registration != nil, circuitID != nil else { throw RelayServiceError.invalid }
         case .registered: guard registration != nil else { throw RelayServiceError.invalid }
         case .incoming: guard circuitID != nil else { throw RelayServiceError.invalid }
         case .incomingDatagram, .datagramReady:
@@ -303,7 +328,7 @@ public struct RelayMessage: Codable, Sendable {
             guard datagramID != nil, (candidates ?? []).count <= RelayCandidate.maximumLocal,
                   (candidates ?? []).allSatisfy({ $0.kind == .host }) else { throw RelayServiceError.invalid }
         case .peerCandidates: guard datagramID != nil, candidates != nil else { throw RelayServiceError.invalid }
-        case .info: guard accessKey != nil else { throw RelayServiceError.invalid }
+        case .info: guard authenticated else { throw RelayServiceError.invalid }
         case .nodeInfo, .ready, .ping, .pong: break
         }
     }
