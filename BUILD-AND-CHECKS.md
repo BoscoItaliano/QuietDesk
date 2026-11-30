@@ -1,5 +1,11 @@
 # 构建与检查记录
 
+## Platform relay ticket authentication (2026-11-30, WP-21, `3e610f1`, merged at `0e783ef`)
+
+- Added dependency-free QDT1 verification and ticket-only or mixed configuration. The first TLS frame is checked for size, encoding, signature, issuer, relay node, expiry and per-operation device permission. Mixed relay nodes have separate registration namespaces for access keys and tickets.
+- Go vet, race and fixture parity passed. The Swift relay connection checks passed 4 cases and relay interoperability passed 16. All 27 Python packaging, deployment, management and provisioning tests passed. The Docker check passed with a task-local Docker configuration. An independent OpenSSL-signed loopback test verified ticket-only CLI startup, public-key file validation and ticket health counters. Linux amd64 and arm64 archives passed checksum checks. The combined Go and relay server scripts passed again on `main`.
+- Security review under 08 § 8. (1) Ticket validation runs once at relay ingress. (2) The relay loads public verification keys, clears authentication fields before dispatch, and preserves existing secure registration-token and datagram-key handling. (3) Invalid or mismatched tickets return `unauthorized`. Online status is restricted to the ticket's own device or designated target. (4) Access-key-only relay behavior passed the legacy byte and interoperability regressions. (5) Account-service issuance, client ticket transport and usage limits follow in later work packages. The relay used synthetic credentials and local or Docker loopback.
+
 ## Account service foundation and signing key lifecycle (2026-11-30, WP-02, `e46ce54`)
 
 - The new `server/` module has an HTTP service with health and discovery endpoints, WAL-mode SQLite with foreign keys and consistent backups before migrations, encrypted signing seeds, live key rotation, persistent configuration, token buckets, and an audit write API. The discovery flags reflect the features registered by the server.
