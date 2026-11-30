@@ -1,5 +1,12 @@
 # 构建与检查记录
 
+## Account service foundation and signing key lifecycle (2026-11-30, WP-02, `e46ce54`)
+
+- The new `server/` module has an HTTP service with health and discovery endpoints, WAL-mode SQLite with foreign keys and consistent backups before migrations, encrypted signing seeds, live key rotation, persistent configuration, token buckets, and an audit write API. The discovery flags reflect the features registered by the server.
+- Passed the combined Go checks on the feature branch and merged `main` with Go 1.25.0, `go -C server test -race ./...`, CGO-disabled Linux builds for amd64 and arm64, and `git diff --check`. The isolated CLI and `curl` smoke check exercised repeatable `init`, `keys list`, live `keys rotate`, exact discovery and health fields, direct TLS with a pinned synthetic CA, and rejection of a publicly bound proxy listener or an overly permissive master key file.
+- New direct dependencies are [modernc.org/sqlite v1.59.0](https://pkg.go.dev/modernc.org/sqlite@v1.59.0) and [golang.org/x/time v0.15.0](https://pkg.go.dev/golang.org/x/time@v0.15.0/rate), both BSD-3-Clause and pinned with Go checksums. SQLite's Go driver was verified on Go 1.25 and supports the required CGO-disabled targets. The token bucket uses its clock-aware implementation from `x/time/rate`.
+- Security review under 08 § 8. (1) CLI validates bind mode, origin, TLS pair and master key file. HTTP middleware bounds body size, trusts forwarding addresses only from configured transport peers, and validates UTF-8 when reading a JSON body. (2) Signing seeds are generated with `crypto/rand`, stored in versioned AES-256-GCM ciphertext, and checked against their public keys with a constant-time comparison. HTTP logs record route templates and omit bodies, query strings and header content. (3) API failures return generic typed errors. (4) Existing client flows are unaffected. (5) Login, device authorization, revocation, public network integration and the web console follow in their own work packages. This check used local loopback and build-time target validation.
+
 ## Account wire formats and compatibility vectors (2026-11-30, WP-01, `97a6bdf`)
 
 - Added the dependency-free `quietdesk/account/wire` module for identifiers, certificates, signed HTTP requests, login links, proof of work, verification codes, QDAX1 and relay tickets. The shared stage-one API types are in `account/wire/api.go`.
