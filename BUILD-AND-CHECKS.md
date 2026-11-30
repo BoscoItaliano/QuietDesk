@@ -1,5 +1,48 @@
 # 构建与检查记录
 
+## 阶段三整体验收（WP-37，冻结源码 `df767d2`）
+
+| 验收命令 | 结果 |
+| --- | --- |
+| ./scripts/run-all-checks.sh | 检查点 `7d60a7b` 原命令退出 0，1,361 条 PASS。含 79 项 Python、42 项媒体、UDP 黑洞、九项弱网和六种中继模式。与冻结源码的差异仅为 Headscale 专用命令和两份带 headscale 构建标签的测试，默认全量的执行输入一致。 |
+| ./scripts/run-account-go-checks.sh | Go 1.25 默认命令退出 0，冻结源码。 |
+| ./scripts/run-account-headscale-checks.sh --connectivity --grants --personal | 冻结源码三个组合参数退出 0。公共首次入网 18.947 秒。按次授权回显 1.893 秒，撤销至重复不可达 2.655 秒。内核建连 1.24 秒，撤销本地转接和换码 108 毫秒。 |
+| ./scripts/run-account-exchange-checks.sh | 文档与生产源码检查点 `7d60a7b` 的默认命令退出 0，五组 Swift 交换通过。冻结源码仅新增带 headscale 构建标签的测试及其调用脚本。 |
+| ./scripts/run-account-app-checks.sh | 冻结源码的独立默认命令退出 0，覆盖账号和 ID、60 秒确认、同步接入码真实中继与真实 Headscale 回退。组合验收再验证受授权文件和映射数据。 |
+| ./scripts/run-account-interop-checks.sh | 冻结源码默认退出 0，含实际三种个人线路、受授权文件与映射的回环验证、Windows 与移动端账号回归、五组票据中继、自动暂停和注册限流。 |
+| ./scripts/run-mobile-interop-checks.sh | 冻结源码默认退出 0。主套件 21 项、独立 Android 签名账号、独立 Android ID 全通过，新增接入码中继回显及撤回。 |
+| ./scripts/run-windows-interop-checks.sh | 冻结源码默认退出 0。Rust 核心 251 + 31，既有互通 65，真实账号 3 与设备 ID 6 全部通过。 |
+
+| 需求 | 核验证据 |
+| --- | --- |
+| R-LINE-05 | 三种接入方式 全部通过。分组实测 20.39、18.56、34.18 秒，交互组包含实际回退和公共实例停机。首次 CLI 夹具按 REST 的到期时间读取，改用该版本实际 protobuf 秒字段后复验通过。真实 Headscale 分开使用两个实例。托管先试签再作废，分别为两端签发短效密钥。共享模式使用真实可复用密钥。交互模式通过 Headscale CLI 审批。两套真实内核按已认证的个人线路完成握手及回显。官方 Tailscale 的两个密钥模式使用本地 HTTPS 接口夹具和实际 OAuth 请求格式。 |
+| R-LINE-06 | 服务端 TestPersonalEnrollmentCombinations 与签名/网页检查验证每账号各一条 Headscale 和 Tailscale，第三方账号拿不到线路和入网凭据。 |
+| R-LINE-07 | 本机停用个人线路后实测公共线路与认证回显。真实公共实例停机后，服务健康检查移除公共路线，继续经个人线路完成认证回显。四端本机开关和状态通过 WP34/35 的原生测试及合成截图，iOS/Android 前台刷新与 Android 被控服务生命周期另有定向检查。 |
+| R-LINE-08 | 签名路由、目录和权限测试覆盖公共网络关闭、个人线路权限关闭、设置启停、节点移除和账号隔离。只关闭公共网络时，个人线路按自己的可用性选路。 |
+| R-LINE-09 | TestOwnRelayConfigsOnWebAndSignedDevices、TestRelayConfigsRefreshAndLogoutClearMemory、AccountRelaySyncAppChecks、MobileRelaySyncChecks。真实接入码中继、固定证书、删除、恢复、退出和同地址手动节点优先通过。macOS、iOS 和 Android 客户端使用同步节点。 |
+
+### 安全复查
+
+| 规范 | 验证 |
+| --- | --- |
+| T14 / 08 § 5.1 | HTTPS 且端口为 443 或 1024 以上。拒绝凭据、查询和片段，拒绝歧义地址。TestNormalizeHTTPSRejectsAmbiguousEndpoints。 |
+| T14 / 08 § 5.2 | 解析全部地址，任一不符合限制时拒绝连接。只拨通过校验的数字 IP，原域名继续做 TLS 校验。拒绝回环、私网、链路本地、运营商网段、IPv6 ULA、组播及指定转换地址。复验解析结果变化、混合结果与证书名称。TestBlockedAnswersPreventEveryDial、TestDialUsesOnlyTheValidatedAddressAndVerifiesOriginalName。 |
+| T14 / 08 § 5.3 | 禁用跳转与代理。实际 3xx 测试确认目标接收端未收到请求。TestAdminAllowlistAllowsLoopbackAndKeepsRedirectsAndProxiesOff。 |
+| T14 / 08 § 5.4 | 拨号含解析预算 10 秒，读写套接字预算 10 秒，响应体上限 1 MiB。固定长度、分块、慢读取和 DNS 阻塞通过。TestBodyBudgetBoundsStreamingAndStalledReads、TestConnectBudgetIncludesDNS。 |
+| T14 / 08 § 5.5 | 仅超级管理员可维护规范化 IP/CIDR。真实本地个人 Headscale 只加隔离夹具的 127.0.0.1/32，其他实例独立。官方 Tailscale 的 OAuth 和签钥只访问固定主机 api.tailscale.com。 |
+| T16 | AES-GCM 附加认证数据绑定账号和线路/中继 ID。跨账号解密失败，删除级联与失效引用通过。网页读取配置状态与共享有效期，签名设备才可获取所需凭据。原生接入码只留内存，日志、审计、UserDefaults 和私有设置的对照测试通过。 |
+
+### 官方 Tailscale 真实账号验证步骤
+
+当前 managed 与 shared_key 已用本地 HTTPS 接口夹具验证，实际官方租户未验证。记录对应功能与所需步骤如下。
+
+1. 在独立 tailnet 建立 OAuth 客户端，授权 auth_keys 写权限和实际标签。用托管模式保存，核对临时试签立即作废，再让同账号下两台全新登记的设备自动入网，各次签发一次性 10 分钟密钥。
+2. 改用另一个可复用预授权密钥，填写其真实 UTC 到期时间。新建两个未加入该线的本机节点，核对使用同一 Tailnet 入网并完成一次同账号桌面连接。保留实际线路名和入网结果，避免在日志、截图中记录凭据。
+3. 将短期共享密钥调整至七天内，核对首次提醒、关闭后去重与替换新到期时间。停用一个设备的个人线路，核对有公共网时回退。清理此次测试 tailnet 的节点和临时密钥。
+
+- 四端与 Linux 构建产物及 SHA-256 在 `outputs/account-wp37/build-matrix/df767d2581f2/`。macOS 主程序与助手均为 x86_64 和 arm64，最低 macOS 14。核对临时签名、DMG 和应用 ZIP。Windows 两种 PE、iOS 两种模拟器架构及 arm64 无签名 IPA、Android 两种 ABI 的 v3 与 16 KiB 对齐均通过。源码包逐一核对冻结提交的 955 个跟踪文件。隔离 Linux 容器中，两架构账号服务返回正确版本，两架构非 root 的票据专用中继通过健康检查。
+- 规范变更 在本工作包保留既有协议。更新十份用户文档，660 个本地链接与锚点通过。现场边界含实体 Mac/Windows 的系统操作、移动真机授权和真实运营网络。保留既有未登录与手动节点路径。
+
 ## 自托管中继配置同步（WP-36，`e748a36`）
 
 - 实现提交 `c75fb21`、`0b06e79`、`c9637e3`、`b881ac4`、`ac249d3`。个人中心管理每账号最多八个节点，设备签名接口同步，Go 内核在变更、全量同步与登出时更新完整快照。macOS、iOS、Android 把同步节点作为只读条目加入既有手动中继流程，同地址优先使用手动节点。
