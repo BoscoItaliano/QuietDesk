@@ -1863,11 +1863,31 @@ private func checkPhysicalClipboard(_ board: InteropClipboard, _ probe: Probe) t
 private struct AccountInteropKernel: AccountKernelBridge {
     let device: UUID
     let credential: AccountSessionCredential
+    let realBridge: UInt16?
+
+    func publishSharing(peer: String, port: UInt16, sharing: Bool = true) async throws {
+        guard let realBridge else { return }
+        let response = try await Self.send(to: realBridge, envelope: ["id": 10_000_000,
+            "fixturePeer": peer, "op": "account.host.set", "params": ["sharing": sharing, "port": sharing ? Int(port) : 0, "udp": false, "lan": []]])
+        guard let envelope = try JSONSerialization.jsonObject(with: response) as? [String: Any],
+              let result = envelope["result"] as? [String: Any], result["ok"] as? Bool == true else {
+            throw Failure("Real Go fixture did not publish active sharing")
+        }
+    }
+
+    func matches(_ candidate: AccountSessionCredential) -> Bool {
+        candidate.id == credential.id && candidate.key == credential.key && candidate.scope == .full &&
+            !candidate.persistent && (realBridge != nil || candidate.exp == credential.exp)
+    }
 
     func request(_ json: Data) async throws -> Data {
-        guard let request = try JSONSerialization.jsonObject(with: json) as? [String: Any],
+        guard var request = try JSONSerialization.jsonObject(with: json) as? [String: Any],
               let id = request["id"] as? Int, let op = request["op"] as? String,
               let params = request["params"] as? [String: Any] else { throw Failure("Invalid Swift bridge envelope") }
+        if let realBridge {
+            request["fixturePeer"] = "swift"
+            return try await Self.send(to: realBridge, envelope: request)
+        }
         let session = params["session"] as? String
         let frame = params["recv"] as? String
         let uuid = device.uuidString.lowercased()
@@ -1901,6 +1921,31 @@ private struct AccountInteropKernel: AccountKernelBridge {
         }
         return try JSONSerialization.data(withJSONObject: ["id": id, "result": result])
     }
+
+    private static func send(to port: UInt16, envelope: [String: Any]) async throws -> Data {
+        let connection = try accountInteropConnection(port: port, parameters: .tcp)
+        defer { connection.cancel() }
+        let request = try JSONSerialization.data(withJSONObject: envelope) + Data([10])
+        try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, Error>) in
+            connection.send(content: request, completion: .contentProcessed { error in
+                if let error { reply.resume(throwing: error) } else { reply.resume() }
+            })
+        }
+        var response = Data()
+        while response.count < 1 << 20 {
+            let part: Data = try await withCheckedThrowingContinuation { reply in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, error in
+                    if let error { reply.resume(throwing: error) }
+                    else if let data, !data.isEmpty { reply.resume(returning: data) }
+                    else { reply.resume(throwing: Failure("Go fixture response ended early")) }
+                }
+            }
+            response.append(part)
+            guard let newline = response.firstIndex(of: 10) else { continue }
+            return response.prefix(upTo: newline)
+        }
+        throw Failure("Go fixture response exceeds the account bridge limit")
+    }
 }
 
 private func accountInteropConnection(port: UInt16, parameters: NWParameters) throws -> NWConnection {
@@ -1924,13 +1969,22 @@ private func accountInteropConnection(port: UInt16, parameters: NWParameters) th
     return connection
 }
 
-private func checkRustAccountHost(probePath: String, kernel: AccountInteropKernel, arguments: [String]) async throws {
-    let probe = try Probe(probePath, ["account-host"] + arguments)
+private func checkRustAccountHost(probePath: String, kernel: AccountInteropKernel, arguments: [String], reject: Bool = false) async throws {
+    let probe = try Probe(probePath, ["account-host"] + arguments + (reject ? ["--expect-rejected", "true"] : []))
     defer { probe.stop() }
     guard let port = (try probe.next("listening")["port"] as? NSNumber)?.uint16Value else { throw Failure("Rust account listener port is missing") }
+    try await kernel.publishSharing(peer: "rust", port: port, sharing: !reject)
     let exchange = try accountInteropConnection(port: port, parameters: .tcp)
     let result = try await AccountExchange.request(connection: exchange, bridge: kernel, target: .account(kernel.device))
-    guard case .approved(let credential, let host) = result, host.uuid == kernel.device, credential == kernel.credential else {
+    if reject {
+        guard case .rejected(let failure) = result, failure.reason == "not_allowed" else {
+            throw Failure("Rust host did not forward the real Go denial")
+        }
+        _ = try probe.next("account-checked")
+        try require(try probe.exitStatus() == 0, "Rust account denial fixture failed")
+        return
+    }
+    guard case .approved(let credential, let host) = result, host.uuid == kernel.device, kernel.matches(credential) else {
         throw Failure("Swift viewer received an unexpected account result")
     }
     for role in [MediaChannelRole.control, .video, .bulk] {
@@ -1950,22 +2004,18 @@ private func checkRustAccountHost(probePath: String, kernel: AccountInteropKerne
     try require(try probe.exitStatus() == 0, "Rust account host failed")
 }
 
-private func checkSwiftAccountHost(probePath: String, kernel: AccountInteropKernel, arguments: [String]) throws {
-    let registered = Shared(false)
+private func checkSwiftAccountHost(probePath: String, kernel: AccountInteropKernel, arguments: [String]) async throws {
+    let registered = Shared<AccountSessionCredential?>(nil)
     let failures = Shared<[String]>([])
     let roles = Shared<[MediaChannelRole]>([])
     let parameters = try ConnectionApproval.serverParameters(legacyKey: PairingKey.generate()) { id in
-        registered.get() && id == kernel.credential.id ? kernel.credential.pairingKey : nil
+        let credential = registered.get()
+        return id == credential?.id ? credential?.pairingKey : nil
     }
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     let listener = try NWListener(using: parameters)
     defer { listener.cancel() }
     let queue = DispatchQueue(label: "quietdesk.account-interop-server")
-    let ready = DispatchSemaphore(value: 0)
-    listener.stateUpdateHandler = { state in
-        if case .ready = state { ready.signal() }
-        if case .failed(let error) = state { failures.update { $0.append(String(describing: error)) }; ready.signal() }
-    }
     listener.newConnectionHandler = { connection in
         connection.stateUpdateHandler = { state in
             guard case .ready = state else {
@@ -1990,10 +2040,12 @@ private func checkSwiftAccountHost(probePath: String, kernel: AccountInteropKern
                     do {
                         let result = try await AccountExchange.serve(connection: connection, bridge: kernel) { decision in
                             guard decision.action == .approve, decision.scope == .full else { return .deny }
-                            registered.update { $0 = true }
-                            return .allow(kernel.credential)
+                            guard let issued = try? AccountSessionCredential(id: kernel.credential.id, key: kernel.credential.key,
+                                scope: decision.scope, exp: decision.exp, persistent: false) else { return .deny }
+                            registered.update { $0 = issued }
+                            return .allow(issued)
                         }
-                        guard case .approved(let credential, _) = result, credential == kernel.credential else {
+                        guard case .approved(let credential, _) = result, kernel.matches(credential) else {
                             throw Failure("Swift host did not finish the account exchange")
                         }
                     } catch { failures.update { $0.append(String(describing: error)) } }
@@ -2002,10 +2054,15 @@ private func checkSwiftAccountHost(probePath: String, kernel: AccountInteropKern
         }
         connection.start(queue: queue)
     }
-    listener.start(queue: queue)
-    guard ready.wait(timeout: .now() + 10) == .success, let port = listener.port?.rawValue else {
-        throw Failure("Swift account listener did not start")
+    let port: UInt16 = try await CallbackOperation.run { finish in
+        listener.stateUpdateHandler = { state in
+            if case .ready = state, let port = listener.port?.rawValue { finish(.success(port)) }
+            if case .failed(let error) = state { finish(.failure(error)) }
+        }
+        queue.asyncAfter(deadline: .now() + 10) { finish(.failure(Failure("Swift account listener did not start"))) }
+        listener.start(queue: queue)
     }
+    try await kernel.publishSharing(peer: "swift", port: port)
     let probe = try Probe(probePath, ["account-viewer", "--port", String(port)] + arguments)
     defer { probe.stop() }
     do { _ = try probe.next("account-checked") }
@@ -2039,18 +2096,36 @@ private struct WindowsInteropChecks {
             catch { failed += 1; print("FAIL \(name): \(error)") }
         }
 
+        let environment = ProcessInfo.processInfo.environment
+        let realBridge = environment["QUIETDESK_REAL_ACCOUNT_BRIDGE"].flatMap(UInt16.init)
         for swiftHost in [false, true] {
-            let name = swiftHost ? "Rust exchanges account frames with a Swift host and opens full-scope mapping"
-                : "Swift exchanges account frames with a Rust host and opens trusted desktop channels"
+            let transport = realBridge == nil ? "account frames" : "a real Go account exchange"
+            let name = swiftHost ? "Rust performs \(transport) with a Swift host and opens full-scope mapping"
+                : "Swift performs \(transport) with a Rust host and opens trusted desktop channels"
             do {
                 let key = try PairingKey.generate()
                 let credential = try AccountSessionCredential(id: UUID(), key: key.data, scope: .full, exp: 1_999_000_000, persistent: false)
-                let kernel = AccountInteropKernel(device: UUID(), credential: credential)
+                let id: UUID
+                if realBridge != nil {
+                    let name = swiftHost ? "QUIETDESK_REAL_SWIFT_DEVICE" : "QUIETDESK_REAL_RUST_DEVICE"
+                    guard let device = environment[name].flatMap(UUID.init(uuidString:)) else {
+                        throw Failure("Real Go fixture is missing its installation identity")
+                    }
+                    id = device
+                } else {
+                    id = UUID()
+                }
+                let kernel = AccountInteropKernel(device: id, credential: credential, realBridge: realBridge)
                 let arguments = ["--code", key.code, "--device-id", kernel.device.uuidString, "--credential-id", credential.id.uuidString]
                 if swiftHost {
-                    try checkSwiftAccountHost(probePath: probePath, kernel: kernel, arguments: arguments)
+                    try await checkSwiftAccountHost(probePath: probePath, kernel: kernel, arguments: arguments)
                 } else {
                     try await checkRustAccountHost(probePath: probePath, kernel: kernel, arguments: arguments)
+                    if realBridge != nil {
+                        try await checkRustAccountHost(probePath: probePath, kernel: kernel, arguments: arguments, reject: true)
+                        passed += 1
+                        print("PASS Rust host forwards a reason-only Go denial to the Swift viewer")
+                    }
                 }
                 passed += 1
                 print("PASS \(name)")

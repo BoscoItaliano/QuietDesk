@@ -1,5 +1,7 @@
 //! Native controls and layout for the QuietDesk workspace.
 
+use super::account_ui::*;
+
 use super::device_table;
 use super::util::{from_wide, wide};
 use super::workspace_style::{ButtonKind, FontRole, NavigationIcon, Surface, TextTone, Theme};
@@ -156,6 +158,7 @@ pub(super) enum Page {
     Privacy,
     Updates,
     Tailscale,
+    Account,
 }
 
 impl Page {
@@ -182,6 +185,7 @@ impl Page {
             Self::Privacy => "设置  /  隐私偏好",
             Self::Updates => "设置  /  软件更新",
             Self::Tailscale => "网络与线路  /  Tailscale",
+            Self::Account => "账号",
         }
     }
 }
@@ -194,6 +198,10 @@ enum Area {
     NetworkTabs,
     SettingsTabs,
     DeviceList,
+    AccountDevices,
+    AccountOut,
+    AccountIn,
+    AccountSharing,
     DraftOptions,
     Page(Page),
     Left(Page),
@@ -210,6 +218,9 @@ impl Area {
             Self::NetworkTabs => page == Page::Tailscale,
             Self::SettingsTabs => page.is_settings(),
             Self::DeviceList => matches!(page, Page::Devices | Page::ManageRecords),
+            Self::AccountDevices => page == Page::Devices,
+            Self::AccountOut | Self::AccountIn => page == Page::Account,
+            Self::AccountSharing => page == Page::Sharing,
             Self::DraftOptions => matches!(page, Page::DraftDisplay | Page::DraftTransport),
             Self::Page(only) | Self::Left(only) | Self::Right(only) => page == only,
             Self::Overview => page == Page::Detail && options == DetailOptions::Overview,
@@ -296,6 +307,8 @@ pub(super) struct Workspace {
     all_records: Cell<bool>,
     tailscale_mode: Cell<bool>,
     sharing_active: Cell<bool>,
+    account_signed_in: Cell<bool>,
+    account_destination: Cell<bool>,
     controls: Vec<Control>,
 }
 
@@ -350,9 +363,10 @@ impl Workspace {
                 (Button, NAV_SHARING, "本机共享", 8, 145, -8, 33),
                 (Button, NAV_NETWORK, "网络与线路", 8, 181, -8, 33),
                 (Button, NAV_SETTINGS, "设置", 8, 217, -8, 33),
-                (sidebar_hint, 0, "最近设备", 16, 275, -12, 20),
-                (sidebar_hint, EMPTY_RECENT, "暂无已保存的设备", 16, 311, -12, 22),
-                (List, RECENT, "", 8, 301, -8, 104),
+                (Button, NAV_ACCOUNT, "账号", 8, 253, -8, 33),
+                (sidebar_hint, 0, "最近设备", 16, 311, -12, 20),
+                (sidebar_hint, EMPTY_RECENT, "暂无已保存的设备", 16, 347, -12, 22),
+                (List, RECENT, "", 8, 337, -8, 104),
                 (sidebar_hint, SHARING_SUMMARY, "共享未开启", 28, -28, -12, 20),
             ],
         )?;
@@ -372,6 +386,63 @@ impl Workspace {
                 (Button, ALL_SCOPE, "全部记录", -79, 128, 79, 32),
                 (Button, MANAGE_RECORDS, "管理记录", 0, -56, 91, 31),
             ],
+        )?;
+        add(
+            Area::AccountDevices,
+            &[
+                (section, 0, "我的设备", 0, 126, -111, 22),
+                (List, ACCOUNT_MINE, "", 0, 152, -111, 103),
+                (Button, ACCOUNT_CONNECT, "连接账号设备", -101, 152, 101, 30),
+            ],
+        )?;
+        add(
+            Area::Page(Account),
+            &[(title, 0, "账号", 0, 54, -10, 36), (MultilineLabel(FontRole::Small, Surface::Canvas, TextTone::Secondary), ACCOUNT_STATUS, "", 0, 94, 0, 46)],
+        )?;
+        add(
+            Area::AccountOut,
+            &[
+                (label, 0, "账号服务器 HTTPS 地址", 0, 147, -108, 22),
+                (entry, ACCOUNT_SERVER, "", 0, 170, -112, 28),
+                (Button, ACCOUNT_PROBE, "检查服务器", -102, 170, 102, 28),
+                (readonly, ACCOUNT_FINGERPRINT, "", 0, 204, -112, 28),
+                (Button, ACCOUNT_PIN, "确认指纹", -102, 204, 102, 28),
+                (label, 0, "账号", 0, 241, 142, 20),
+                (label, 0, "密码", 151, 241, 160, 20),
+                (label, 0, "两步验证码（如需）", 322, 241, 142, 20),
+                (entry, ACCOUNT_USERNAME, "", 0, 263, 142, 28),
+                (code_entry, ACCOUNT_PASSWORD, "", 151, 263, 160, 28),
+                (entry, ACCOUNT_TOTP, "", 322, 263, 121, 28),
+                (Button, ACCOUNT_LOGIN, "登录", 452, 263, 82, 28),
+                (label, 0, "登录链接", 0, 305, -112, 20),
+                (entry, ACCOUNT_LINK, "", 0, 328, -112, 28),
+                (Button, ACCOUNT_LINK_LOGIN, "链接登录", -102, 328, 102, 28),
+                (Button, ACCOUNT_CODE_LOGIN, "用设备码登录", 0, 374, 121, 28),
+                (Button, ACCOUNT_CANCEL_LOGIN, "取消登录", 130, 374, 82, 28),
+                (MultilineLabel(FontRole::Small, Surface::Canvas, TextTone::Secondary), ACCOUNT_CODE_STATUS, "", 0, 414, 0, 44),
+                (Button, ACCOUNT_REGISTER, "注册账号", 0, 466, 92, 28),
+                (Button, ACCOUNT_RESET, "忘记密码", 103, 466, 92, 28),
+            ],
+        )?;
+        add(
+            Area::AccountIn,
+            &[
+                (section, 0, "账号设备", 0, 144, 0, 25),
+                (List, ACCOUNT_DEVICES, "", 0, 173, 0, 141),
+                (entry, ACCOUNT_DEVICE_NAME, "", 0, 323, -219, 28),
+                (Button, ACCOUNT_RENAME, "设备改名", -210, 323, 96, 28),
+                (Button, ACCOUNT_REMOVE, "移除设备…", -106, 323, 106, 28),
+                (section, 0, "添加设备", 0, 365, 0, 24),
+                (Button, ACCOUNT_ENROLL, "登录链接二维码", 0, 393, 138, 28),
+                (entry, ACCOUNT_CODE, "", 147, 393, 179, 28),
+                (Button, ACCOUNT_LOOKUP, "核对设备码", 335, 393, 101, 28),
+                (Button, ACCOUNT_WEB, "网页管理", 0, 449, 105, 28),
+                (Button, ACCOUNT_LOGOUT, "退出登录…", 115, 449, 104, 28),
+            ],
+        )?;
+        add(
+            Area::AccountSharing,
+            &[(Check, ACCOUNT_DIRECT, "允许本账号设备直接连接", 14, 451, 246, 26), (Check, ACCOUNT_CONFIRM_DIRECT, "每次连接仍需本机确认", 268, 451, 238, 26)],
         )?;
         add(
             Area::DeviceList,
@@ -458,9 +529,9 @@ impl Workspace {
                 (section, 0, "连接信息", 14, 145, -14, 25),
                 (label, ENDPOINT_LABEL, "地址", 14, 192, -112, 20),
                 (entry, ADDRESS, "", 14, 217, -112, 31),
-                (label, 0, "端口", -96, 192, 80, 20),
+                (label, ACCOUNT_PORT_LABEL, "端口", -96, 192, 80, 20),
                 (port_entry, PORT, &port, -96, 217, 80, 31),
-                (label, 0, "配对码", 14, 272, -14, 20),
+                (label, ACCOUNT_PAIRING_LABEL, "配对码", 14, 272, -14, 20),
                 (code_entry, CODE, "", 14, 296, -14, 31),
                 (small, 0, "两种内置网络均可自动识别。", 14, 345, -14, 22),
             ],
@@ -656,6 +727,8 @@ impl Workspace {
             all_records: Cell::new(false),
             tailscale_mode: Cell::new(false),
             sharing_active: Cell::new(false),
+            account_signed_in: Cell::new(false),
+            account_destination: Cell::new(false),
             controls,
         };
         workspace.update_fonts();
@@ -673,6 +746,7 @@ impl Workspace {
             NAV_SHARING => self.sharing_page.get(),
             NAV_SETTINGS => self.settings_page.get(),
             NAV_NETWORK => Page::Tailscale,
+            NAV_ACCOUNT => Page::Account,
             TAB_SHARING => Page::Sharing,
             TAB_HOST_QUALITY => Page::HostQuality,
             TAB_BACKGROUND => Page::Background,
@@ -765,6 +839,8 @@ impl Workspace {
                 NAV_DEVICES
             } else if page == Page::Tailscale {
                 NAV_NETWORK
+            } else if page == Page::Account {
+                NAV_ACCOUNT
             } else if page.is_settings() {
                 NAV_SETTINGS
             } else {
@@ -775,6 +851,18 @@ impl Workspace {
             }
         }
         self.refresh_buttons();
+    }
+
+    pub(super) fn show_account(&self, signed_in: bool) {
+        if self.account_signed_in.replace(signed_in) != signed_in {
+            self.layout();
+        }
+    }
+
+    pub(super) fn account_destination(&self, account: bool) {
+        if self.account_destination.replace(account) != account {
+            self.layout();
+        }
     }
 
     pub(super) fn set_draft_available(&self, available: bool) {
@@ -878,8 +966,15 @@ impl Workspace {
         let client = self.client_rect();
         let page = self.page.get();
         for control in &self.controls {
+            let signed_in = self.account_signed_in.get();
             let visible = control.area.shows(page, self.options.get())
+                && match control.area {
+                    Area::AccountIn | Area::AccountDevices | Area::AccountSharing => signed_in,
+                    Area::AccountOut => !signed_in,
+                    _ => true,
+                }
                 && match control.id {
+                    PORT | CODE | ACCOUNT_PORT_LABEL | ACCOUNT_PAIRING_LABEL => !self.account_destination.get(),
                     RECENT => self.record_count.get() != 0,
                     DEVICE_TABLE | OPEN_DEVICE => self.device_count.get() != 0,
                     EMPTY_RECENT => self.record_count.get() == 0,
@@ -894,7 +989,10 @@ impl Workspace {
             let (x, y, width, height) = {
                 let theme = self.theme.borrow();
                 let (left, extent) = Self::area_geometry(control.area, &theme, client.right);
-                let (x, y, width, height) = control.bounds;
+                let (x, mut y, width, height) = control.bounds;
+                if signed_in && page == Page::Devices && y >= 128 && matches!(control.area, Area::Page(Page::Devices) | Area::DeviceList) {
+                    y += 137;
+                }
                 let x = if x < 0 { extent + theme.scale(x) } else { theme.scale(x) };
                 let y = if control.id == PREVIEW_CAPTION {
                     let preview = Self::preview_rect(&theme, client);
@@ -994,6 +1092,7 @@ impl Workspace {
                 full(261, 397);
             }
             Page::Tailscale => columns(160, 456),
+            Page::Account => {}
         }
         unsafe {
             let _ = EndPaint(self.window, &paint);
@@ -1035,6 +1134,7 @@ impl Workspace {
             NAV_DEVICES => nav(matches!(page, Page::Devices | Page::ManageRecords), Some(NavigationIcon::Devices)),
             NAV_SHARING => nav(page.is_sharing(), Some(NavigationIcon::Sharing)),
             NAV_NETWORK => nav(page == Page::Tailscale, Some(NavigationIcon::Network)),
+            NAV_ACCOUNT => nav(page == Page::Account, None),
             NAV_SETTINGS => nav(page.is_settings(), Some(NavigationIcon::Settings)),
             DIRECT_MODE => nav(!self.tailscale_mode.get(), Some(NavigationIcon::Devices)),
             TAILNET_MODE => nav(self.tailscale_mode.get(), Some(NavigationIcon::Network)),
@@ -1055,15 +1155,16 @@ impl Workspace {
             TAB_PRIVACY => ButtonKind::Tab { selected: page == Page::Privacy },
             TAB_UPDATES => ButtonKind::Tab { selected: page == Page::Updates },
             TAB_TAILSCALE => ButtonKind::Tab { selected: page == Page::Tailscale },
-            CONNECT | DETAIL_CONNECT | NEW_CONNECTION_PAGE | UPDATE_ACTION | TAILSCALE_LOGIN | HEADSCALE_LOGIN | RETURN_CONNECTION | FINISH_MANAGING => {
-                ButtonKind::Primary
-            }
+            CONNECT | DETAIL_CONNECT | NEW_CONNECTION_PAGE | UPDATE_ACTION | TAILSCALE_LOGIN | HEADSCALE_LOGIN | RETURN_CONNECTION | FINISH_MANAGING
+            | ACCOUNT_LOGIN | ACCOUNT_CONNECT => ButtonKind::Primary,
             SHARE if self.sharing_active.get() => ButtonKind::Danger,
             SHARE => ButtonKind::Primary,
             FORGET => ButtonKind::Danger,
             COPY_CODE | NEW_CODE | UPDATE_NOTES | TAILSCALE_LOGOUT | HEADSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_COPY | TAILSCALE_DISABLE
             | HEADSCALE_DISABLE | HEADSCALE_SAVE | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | CANCEL_CONNECTION | DETAIL_EDIT
-            | DETAIL_MENU | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | ABOUT | MANAGE_RECORDS | AUTHORIZED_DEVICES => ButtonKind::Secondary,
+            | DETAIL_MENU | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | ABOUT | MANAGE_RECORDS | AUTHORIZED_DEVICES | ACCOUNT_PROBE | ACCOUNT_PIN
+            | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CANCEL_LOGIN | ACCOUNT_RENAME | ACCOUNT_REMOVE | ACCOUNT_ENROLL | ACCOUNT_LOOKUP
+            | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER | ACCOUNT_RESET => ButtonKind::Secondary,
             _ => return false,
         };
         self.theme.borrow().draw_button(item, button);

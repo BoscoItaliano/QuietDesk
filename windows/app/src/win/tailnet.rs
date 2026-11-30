@@ -91,11 +91,37 @@ impl PeerRoute {
     }
 }
 
-struct Executable(PathBuf);
+pub(super) struct Executable(PathBuf);
 impl Drop for Executable {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+pub(super) fn helper_root() -> io::Result<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("QuietDesk"))
+        .ok_or_else(|| io::Error::other("缺少本地用户目录"))
+}
+
+pub(super) fn spawn_helper(root: &Path, configure: impl FnOnce(&mut Command)) -> io::Result<(Child, Executable)> {
+    fs::create_dir_all(root)?;
+    let path = root.join(format!("QuietDeskTailnet-{}.exe", Uuid::new_v4()));
+    let mut image = File::create_new(&path)?;
+    let executable = Executable(path);
+    image.write_all(include_bytes!(concat!(env!("OUT_DIR"), "/QuietDeskTailnet.exe")))?;
+    drop(image);
+    let mut command = Command::new(&executable.0);
+    configure(&mut command);
+    let child = command
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok((child, executable))
 }
 
 struct Process {
@@ -108,28 +134,16 @@ struct Process {
 
 impl Process {
     fn start(control_url: &str) -> io::Result<Self> {
-        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or_else(|| io::Error::other("缺少本地用户目录"))?;
-        Self::start_in(&local.join("QuietDesk"), control_url)
+        Self::start_in(&helper_root()?, control_url)
     }
 
     fn start_in(root: &Path, control_url: &str) -> io::Result<Self> {
-        fs::create_dir_all(root)?;
-        let path = root.join(format!("QuietDeskTailnet-{}.exe", Uuid::new_v4()));
-        let mut image = File::create_new(&path)?;
-        let executable = Executable(path);
-        image.write_all(include_bytes!(concat!(env!("OUT_DIR"), "/QuietDeskTailnet.exe")))?;
-        drop(image);
-        let mut command = Command::new(&executable.0);
-        command.arg("--state-dir").arg(root.join("Tailscale"));
-        if !control_url.is_empty() {
-            command.arg("--control-url").arg(control_url);
-        }
-        let mut child = command
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let (mut child, executable) = spawn_helper(root, |command| {
+            command.arg("--state-dir").arg(root.join("Tailscale"));
+            if !control_url.is_empty() {
+                command.arg("--control-url").arg(control_url);
+            }
+        })?;
         let input = child.stdin.take().expect("stdin is piped");
         let mut output = BufReader::new(child.stdout.take().expect("stdout is piped"));
         let (send, receive) = mpsc::channel();
@@ -555,6 +569,7 @@ pub(super) struct ViewerConnection {
     pub stream: SecureStream,
     pub tailnet: Option<(Bridge, PeerRoute)>,
     pub initial_hello: Option<Message>,
+    pub account: Option<super::account_routes::ViewerRoute>,
 }
 
 /// Preserve the entered host for history and allocate forwarding sockets for each TLS attempt.
@@ -562,6 +577,7 @@ pub struct ViewerTarget(Endpoint);
 
 enum Endpoint {
     Direct(String, u16),
+    Account(Box<super::account_routes::ViewerTarget>),
     Embedded { address: Ipv4Addr, port: u16, router: Router, preference: Mutex<RoutePreference> },
 }
 
@@ -578,6 +594,10 @@ impl From<(String, u16)> for ViewerTarget {
 }
 
 impl ViewerTarget {
+    pub(super) fn account(target: super::account_routes::ViewerTarget) -> Self {
+        Self(Endpoint::Account(Box::new(target)))
+    }
+
     pub(super) fn embedded_host(address: &str) -> Option<&str> {
         embedded_host(address).map(|(host, _)| host)
     }
@@ -607,16 +627,27 @@ impl ViewerTarget {
     pub(super) fn address_label(&self) -> String {
         match &self.0 {
             Endpoint::Direct(host, _) => host.clone(),
+            Endpoint::Account(target) => target.address(),
             Endpoint::Embedded { address, .. } => format!("tailscale:{address}"),
         }
     }
 
     pub(super) async fn connect(&self, key: &PairingKey) -> DeskResult<ViewerConnection> {
+        self.connect_prepared(Some(key)).await
+    }
+
+    pub(super) async fn connect_prepared(&self, key: Option<&PairingKey>) -> DeskResult<ViewerConnection> {
+        if let Endpoint::Account(target) = &self.0 {
+            let (stream, hello, account) = target.connect().await?;
+            return Ok(ViewerConnection { stream, tailnet: None, initial_hello: Some(hello), account: Some(account) });
+        }
+        let key = key.ok_or_else(|| DeskError::invalid("连接需要配对码"))?;
         let (address, port, router, preference) = match &self.0 {
             Endpoint::Direct(host, port) => {
-                return Ok(ViewerConnection { stream: tls::connect(host, *port, key).await?, tailnet: None, initial_hello: None });
+                return Ok(ViewerConnection { stream: tls::connect(host, *port, key).await?, tailnet: None, initial_hello: None, account: None });
             }
             Endpoint::Embedded { address, port, router, preference } => (*address, *port, router, preference),
+            Endpoint::Account(_) => unreachable!("handled above"),
         };
         let preferred = preference.lock().unwrap().clone();
         let candidates = router.candidates(address, preferred.source, preferred.control_url.as_deref()).await?;
@@ -639,7 +670,7 @@ impl ViewerTarget {
             match attempt {
                 Ok((stream, hello)) => {
                     *preference.lock().unwrap() = RoutePreference { source: Some(bridge.source), control_url: bridge.control_url.clone() };
-                    return Ok(ViewerConnection { stream, tailnet: Some((bridge, candidate.peer)), initial_hello: Some(hello) });
+                    return Ok(ViewerConnection { stream, tailnet: Some((bridge, candidate.peer)), initial_hello: Some(hello), account: None });
                 }
                 Err(error) => {
                     last_error = Some(error);
@@ -657,7 +688,7 @@ fn valid_auth_url(raw: &str, control_url: &str) -> Answer<String> {
     quietdesk_core::tailnet::valid_auth_url(raw, control_url).map_err(str::to_owned)
 }
 
-fn open_auth(raw: &str, control_url: &str) -> Answer<()> {
+pub(super) fn open_auth(raw: &str, control_url: &str) -> Answer<()> {
     let url = valid_auth_url(raw, control_url)?;
     let result = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide(&url).as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
     if (result.0 as isize) <= 32 {

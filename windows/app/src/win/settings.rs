@@ -3,6 +3,7 @@
 
 use super::util::failed;
 use quietdesk_core::PairingKey;
+use quietdesk_core::account::{account_address, parse_account_address};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::keymap::{MacModifierMapping, PcModifierMapping};
 use quietdesk_core::messages::StreamSettings;
@@ -50,6 +51,9 @@ pub struct Connection {
 
 impl Connection {
     pub fn route_label(&self) -> &'static str {
+        if parse_account_address(&self.address).is_ok_and(|device| device.is_some()) {
+            return "账号设备";
+        }
         match quietdesk_core::tailnet::embedded_host(&self.address) {
             Some((_, hint)) => self.tailnet_source.or(hint).map_or("Tailscale", TailnetSource::title),
             None => "地址直连",
@@ -114,6 +118,10 @@ pub struct Settings {
     pub last_failed_update_check: Option<u64>,
     pub mac_modifiers: MacModifierMapping,
     pub pc_modifiers: PcModifierMapping,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_storage_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_configured: bool,
     pub connections: Vec<Connection>,
 }
 
@@ -139,6 +147,8 @@ impl Default for Settings {
             last_failed_update_check: None,
             mac_modifiers: MacModifierMapping::default(),
             pc_modifiers: PcModifierMapping::default(),
+            account_storage_key: None,
+            account_configured: false,
             connections: Vec::new(),
         }
     }
@@ -230,12 +240,17 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::path();
+        self.save_to(&Self::path())
+    }
+
+    fn save_to(&self, path: &Path) -> Result<()> {
         let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(data_directory())?;
+            if let Some(directory) = path.parent() {
+                std::fs::create_dir_all(directory)?;
+            }
             let temporary = path.with_extension("json.new");
             std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
-            std::fs::rename(&temporary, &path)
+            std::fs::rename(&temporary, path)
         };
         write().map_err(|error| DeskError::platform(format!("无法保存设置：{error}")))
     }
@@ -250,6 +265,17 @@ impl Settings {
 
     /// Updates an endpoint on connection. Across endpoints, an identity matches only with the same pairing key.
     pub fn remember(&mut self, mut connection: Connection) {
+        if let Ok(Some(nid)) = parse_account_address(&connection.address) {
+            connection.address = account_address(nid);
+            connection.port = 5908;
+            connection.code.clear();
+            connection.tailnet_source = None;
+            connection.tailnet_control_url = None;
+            self.connections.retain(|known| parse_account_address(&known.address).ok().flatten() != Some(nid));
+            self.connections.insert(0, connection);
+            self.connections.truncate(12);
+            return;
+        }
         let read_key = |stored: &str| unprotect(stored).and_then(|code| PairingKey::parse(&code).ok());
         let key = read_key(&connection.code);
         let advertised = connection.device_id;
@@ -300,15 +326,71 @@ unsafe fn transform(input: &[u8], protect: bool) -> windows::core::Result<Vec<u8
     }
 }
 
-/// A pairing code encrypted for the current account, as hexadecimal text.
-pub fn protect(code: &str) -> Result<String> {
-    let protected = unsafe { transform(code.as_bytes(), true) }.map_err(failed("加密配对码"))?;
+fn protect_bytes(bytes: &[u8], purpose: &str) -> Result<String> {
+    let protected = unsafe { transform(bytes, true) }.map_err(failed(purpose))?;
     Ok(protected.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-pub fn unprotect(stored: &str) -> Option<String> {
+fn unprotect_bytes(stored: &str) -> Option<Vec<u8>> {
     let bytes: Option<Vec<u8>> = stored.as_bytes().chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect();
-    String::from_utf8(unsafe { transform(&bytes?, false) }.ok()?).ok()
+    unsafe { transform(&bytes?, false) }.ok()
+}
+
+/// A pairing code encrypted for the current account, as hexadecimal text.
+pub fn protect(code: &str) -> Result<String> {
+    protect_bytes(code.as_bytes(), "加密配对码")
+}
+
+pub fn unprotect(stored: &str) -> Option<String> {
+    String::from_utf8(unprotect_bytes(stored)?).ok()
+}
+
+impl Settings {
+    pub fn account_key(&mut self) -> Result<[u8; 32]> {
+        if let Some(mut plain) = self.account_storage_key.as_deref().and_then(unprotect_bytes) {
+            let key = plain.as_slice().try_into().ok();
+            plain.fill(0);
+            if let Some(key) = key {
+                return Ok(key);
+            }
+        }
+        let key = *PairingKey::generate()?.bytes();
+        let encrypted = protect_bytes(&key, "加密账号存储密钥")?;
+        let previous = self.account_storage_key.replace(encrypted);
+        if let Err(error) = self.save() {
+            self.account_storage_key = previous;
+            return Err(error);
+        }
+        Ok(key)
+    }
+}
+
+/// Verify DPAPI with a fresh test value in this process's Windows account.
+pub fn verify_account_storage() -> Result<()> {
+    let key = PairingKey::generate()?;
+    let initial = Settings::default();
+    let value = serde_json::to_value(&initial).map_err(|_| DeskError::platform("无法编码默认设置"))?;
+    if value.get("accountStorageKey").is_some() || value.get("accountConfigured").is_some() {
+        return Err(DeskError::platform("默认设置意外包含账号状态"));
+    }
+    let protected = protect_bytes(key.bytes(), "校验账号存储密钥")?;
+    let stored = Settings { account_storage_key: Some(protected), account_configured: true, ..initial };
+    let directory = std::env::temp_dir().join(format!("QuietDesk-AccountDPAPICheck-{}", Uuid::new_v4()));
+    let path = directory.join("settings.json");
+    let restored = (|| {
+        stored.save_to(&path)?;
+        let data = std::fs::read(&path)?;
+        let restored: Settings = serde_json::from_slice(&data).map_err(|_| DeskError::platform("无法读取隔离设置"))?;
+        let mut key_bytes = restored.account_storage_key.as_deref().and_then(unprotect_bytes).ok_or_else(|| DeskError::platform("无法解密测试存储密钥"))?;
+        let matches = key_bytes.as_slice() == key.bytes();
+        key_bytes.fill(0);
+        if !restored.account_configured || !matches {
+            return Err(DeskError::platform("账号存储密钥 DPAPI 往返不一致"));
+        }
+        Ok(())
+    })();
+    let cleanup = std::fs::remove_dir_all(directory);
+    restored.and_then(|()| cleanup.map_err(DeskError::from))
 }
 
 #[cfg(test)]

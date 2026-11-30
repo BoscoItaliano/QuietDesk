@@ -36,6 +36,19 @@ fn main() {
     let _logger = flexi_logger::Logger::try_with_str("info").and_then(|logger| logger.log_to_stderr().start());
     let _com = Com::enter();
     match arguments.first().map(String::as_str) {
+        Some("account") => {
+            quietdesk_windows::win::settings::verify_account_storage().unwrap_or_else(|error| fail("account DPAPI", error));
+            quietdesk_windows::win::app::verify_account_helper().unwrap_or_else(|error| fail("account helper", error));
+            println!("PASS account DPAPI, embedded helper, concurrent requests and restart");
+        }
+        Some("account-host") => {
+            let origin = option("--origin").unwrap_or_else(|| fail("account host", "missing loopback origin"));
+            let mut password = String::new();
+            std::io::stdin().read_line(&mut password).unwrap_or_else(|error| fail("account password input", error));
+            quietdesk_windows::win::app::verify_account_host(&origin, password.trim_end_matches(['\r', '\n']))
+                .unwrap_or_else(|error| fail("account host", error));
+            println!("PASS Windows host shared without a pairing code and disconnected after account revocation");
+        }
         Some("displays") => {
             use quietdesk_core::host::HostPlatform;
             use quietdesk_windows::win::{displays, pipeline::WindowsHost};

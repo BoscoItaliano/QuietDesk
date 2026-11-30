@@ -1,6 +1,12 @@
 //! The workspace owns connection, sharing and update state for the main window.
 
-use super::app::{ConnectionApproval, HostActivity, HostNotice, computer_name, network_runtime, serve_host, start_logging};
+use super::account::{Account, AccountSlot, DeviceStatus, Membership, Phase, ShareState, unix_time};
+use super::account_ui::*;
+use quietdesk_core::account::{DeviceId, account_address, parse_account_address};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::app::{ConnectionApproval, HostActivity, HostNotice, computer_name, network_runtime, serve_host_with_account, start_logging};
 use super::approved_connections::ApprovedConnections;
 use super::canvas::{self, WM_CANVAS_CLOSED, WM_CANVAS_CONNECTED, WM_CAPS_PREFERENCE};
 use super::clipboard;
@@ -61,6 +67,7 @@ struct ViewerHistory {
     connection: Connection,
     previous: Option<Connection>,
     confirmed: bool,
+    account: Option<(Membership, Uuid, bool)>,
 }
 
 fn same_saved_record(first: &Connection, second: &Connection) -> bool {
@@ -95,6 +102,29 @@ struct Main {
     viewers: Vec<(canvas::ViewerWindow, ViewerHistory)>,
     updater: super::update::WindowUpdater,
     tailnet: TailnetPanel,
+    account: AccountSlot,
+    account_ui: super::account_ui::Ui,
+    account_share: ShareState,
+}
+
+impl Drop for Main {
+    fn drop(&mut self) {
+        self.account.stop();
+    }
+}
+
+fn local_addresses() -> Vec<std::net::IpAddr> {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            // Choosing the local route does not send a datagram.
+            socket.connect("192.0.2.1:9")?;
+            socket.local_addr()
+        })
+        .ok()
+        .map(|address| address.ip())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .into_iter()
+        .collect()
 }
 
 impl Main {
@@ -102,10 +132,14 @@ impl Main {
         unsafe { GetDlgItem(Some(self.window), id as i32) }.unwrap_or_default()
     }
 
-    fn text(&self, id: usize) -> String {
+    fn raw_text(&self, id: usize) -> String {
         let mut buffer = [0u16; 512];
         let length = unsafe { GetWindowTextW(self.item(id), &mut buffer) };
-        from_wide(&buffer[..length.max(0) as usize]).trim().to_string()
+        from_wide(&buffer[..length.max(0) as usize])
+    }
+
+    fn text(&self, id: usize) -> String {
+        self.raw_text(id).trim().to_string()
     }
 
     fn set_text(&self, id: usize, text: &str) {
@@ -378,6 +412,11 @@ impl Main {
     fn refresh_device_list(&self) {
         let managing = self.workspace.page() == Page::ManageRecords;
         let query = if managing { String::new() } else { self.text(SEARCH_DEVICES).to_lowercase() };
+        let team = if self.workspace.page() == Page::Devices {
+            self.account.get().and_then(|account| account.snapshot()).filter(|state| state.membership().is_some())
+        } else {
+            None
+        };
         let total = self.settings.connections.len();
         let limit = if managing || self.workspace.all_records() || !query.is_empty() { total } else { total.min(3) };
         let rows = self
@@ -385,6 +424,9 @@ impl Main {
             .connections
             .iter()
             .enumerate()
+            .filter(|(_, connection)| {
+                !team.as_ref().is_some_and(|state| state.devices.iter().any(|device| !device.local && Some(device.device.uuid) == connection.device_id))
+            })
             .filter(|(_, connection)| {
                 query.is_empty()
                     || device_display_name(&connection.name).to_lowercase().contains(&query)
@@ -415,6 +457,391 @@ impl Main {
         for id in [OPEN_DEVICE, FORGET] {
             let _ = unsafe { EnableWindow(self.item(id), enabled) };
         }
+    }
+
+    fn ensure_account(&mut self) -> Option<Account> {
+        if let Some(account) = self.account.get() {
+            return Some(account);
+        }
+        let result = self.settings.account_key().map_err(|error| error.to_string()).and_then(|mut key| {
+            let result = self.account.start(key, device_display_name(&computer_name())).map_err(|error| error.message);
+            key.fill(0);
+            result
+        });
+        match result {
+            Ok(account) => {
+                self.set_text(ACCOUNT_SERVER, env!("QUIETDESK_ACCOUNT_SERVER"));
+                Some(account)
+            }
+            Err(error) => {
+                self.account_ui.message = error;
+                self.set_text(ACCOUNT_STATUS, &self.account_ui.message);
+                None
+            }
+        }
+    }
+
+    fn account_selected(&self, list: usize) -> Option<Uuid> {
+        let index: usize = self.message(list, LB_GETCURSEL, 0, 0).try_into().ok()?;
+        let rows = if list == ACCOUNT_MINE { &self.account_ui.rows } else { &self.account_ui.device_rows };
+        rows.get(index).copied()
+    }
+
+    fn refresh_account_connect(&self) {
+        let wanted = self.account_selected(ACCOUNT_MINE);
+        let ready = self
+            .account
+            .get()
+            .and_then(|account| account.snapshot())
+            .is_some_and(|state| state.devices.iter().any(|peer| Some(peer.device.uuid) == wanted && peer.status == DeviceStatus::Connectable));
+        let _ = unsafe { EnableWindow(self.item(ACCOUNT_CONNECT), ready) };
+    }
+
+    fn refresh_account(&mut self) {
+        let Some(account) = self.account.get() else { return };
+        account.foreground(!self.window_is_minimized_or_hidden());
+        if self.account_share.sharing {
+            let lan = local_addresses();
+            if lan != self.account_share.lan {
+                self.account_share.lan = lan;
+                self.account.share(self.account_share.clone());
+            }
+        }
+        if let Some((action, Ok(reply))) = self.account_ui.poll() {
+            match action {
+                Action::Update => {}
+                Action::Probe(url) => {
+                    self.account_ui.pin = reply["fingerprint"].as_str().filter(|_| reply["needsPin"] == true).map(|fingerprint| (url, fingerprint.to_owned()));
+                    self.account_ui.message = if self.account_ui.pin.is_some() {
+                        "请与管理员核对指纹，再选择「确认指纹」。".into()
+                    } else {
+                        "账号服务器已验证。".into()
+                    };
+                }
+                Action::Enrollment => {
+                    if let Some(link) = reply["link"].as_str() {
+                        match QrMatrix::encode_bytes(link.as_bytes()) {
+                            Ok(matrix) => {
+                                let seconds = reply["expiresAt"].as_i64().unwrap_or_else(unix_time).saturating_sub(unix_time());
+                                qr_dialog::show_modal(
+                                    self.window,
+                                    vec![qr_dialog::QrEndpointOption {
+                                        label: format!("添加设备 · 登录链接有效期 {} 秒", seconds.max(0)),
+                                        text: link.to_owned(),
+                                        matrix,
+                                    }],
+                                );
+                            }
+                            Err(error) => self.alert(&error.to_string()),
+                        }
+                    }
+                }
+                Action::Lookup(code) => {
+                    let device = &reply["device"];
+                    if let Some(name) = device["name"].as_str() {
+                        let details = format!(
+                            "将{}加入本账号吗？\n平台：{}\n型号：{}\n来源地址：{}",
+                            name,
+                            device["platform"].as_str().unwrap_or("未知"),
+                            device["model"].as_str().unwrap_or(""),
+                            device["ip"].as_str().unwrap_or("未知")
+                        );
+                        let approve = self.confirm_account_action(&details);
+                        self.account_ui.begin(account.clone(), "account.enroll.approve", json!({"userCode":code, "approve":approve}), Action::Update);
+                    }
+                }
+                Action::Web => {
+                    if let Some(url) = reply["url"].as_str()
+                        && let Some(snapshot) = account.snapshot()
+                    {
+                        let base = if snapshot.server.web_url.is_empty() { &snapshot.server.url } else { &snapshot.server.web_url };
+                        if let Err(error) = super::tailnet::open_auth(url, base) {
+                            self.alert(&error);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(state) = account.snapshot() else {
+            let error = account.error().unwrap_or_else(|| "正在启动账号辅助程序…".into());
+            self.set_text(ACCOUNT_STATUS, &error);
+            return;
+        };
+        let member = state.membership();
+        let signed_in = member.is_some();
+        self.workspace.show_account(signed_in);
+        let configured = !state.server.url.is_empty();
+        if self.settings.account_configured != configured {
+            self.settings.account_configured = configured;
+            self.save();
+        }
+        if !signed_in && self.account_share.sharing && self.settings.host_code.is_none() {
+            self.toggle_sharing();
+        }
+        let revision = Some((state.device.uuid, state.rev));
+        if self.account_ui.revision != revision {
+            let first_snapshot = self.account_ui.revision.is_none();
+            self.account_ui.revision = revision;
+            self.refresh_host_code();
+            if configured && (first_snapshot || self.text(ACCOUNT_SERVER).is_empty()) {
+                self.set_text(ACCOUNT_SERVER, &state.server.url);
+            }
+            for (list, omit_self) in [(ACCOUNT_MINE, true), (ACCOUNT_DEVICES, false)] {
+                let selected = self.account_selected(list);
+                self.message(list, LB_RESETCONTENT, 0, 0);
+                let mut rows = Vec::new();
+                if signed_in {
+                    for peer in state.devices.iter().filter(|peer| !omit_self || !peer.local) {
+                        let offline = if peer.status == DeviceStatus::Offline && peer.last_seen > 0 {
+                            format!(" · 最后在线于 {} 分钟前", unix_time().saturating_sub(peer.last_seen).max(0) / 60)
+                        } else {
+                            String::new()
+                        };
+                        let record = self.settings.connections.iter().find(|record| record.device_id == Some(peer.device.uuid));
+                        let label = format!(
+                            "{} · {} · {} · {}{}{}",
+                            peer.device.name,
+                            peer.device.platform,
+                            peer.device.nid.grouped(),
+                            peer.status.label(),
+                            offline,
+                            if record.is_some() { " · 已有连接记录" } else { "" }
+                        );
+                        self.message(list, LB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
+                        rows.push(peer.device.uuid);
+                    }
+                }
+                let row = selected.and_then(|selected| rows.iter().position(|id| *id == selected));
+                self.message(list, LB_SETCURSEL, row.unwrap_or(usize::MAX), 0);
+                if omit_self {
+                    self.account_ui.rows = rows;
+                } else {
+                    self.account_ui.device_rows = rows;
+                }
+            }
+            self.refresh_device_list();
+        }
+        self.message(ACCOUNT_DIRECT, BM_SETCHECK, usize::from(state.settings.account_direct), 0);
+        self.message(ACCOUNT_CONFIRM_DIRECT, BM_SETCHECK, usize::from(state.settings.confirm_account_direct), 0);
+        let title = if let Some(profile) = &state.account {
+            format!("{}（{}） · {} · 设备 ID {}", profile.name, profile.username, state.device.name, state.device.nid)
+        } else if state.phase == Phase::Suspended {
+            "账号已停用".into()
+        } else if !state.server.name.is_empty() {
+            format!("{} · {}", state.server.name, state.server.url)
+        } else {
+            "登录后可直接连接同一账号下已开启共享的设备。".into()
+        };
+        let helper_error = account.error();
+        let network_error = (configured && !state.server.reachable).then_some("无法连接账号服务，已登录的设备仍可互连。");
+        let details = helper_error
+            .as_deref()
+            .or_else(|| (!self.account_ui.message.is_empty()).then_some(self.account_ui.message.as_str()))
+            .or_else(|| state.login.error.as_ref().map(|error| error.message.as_str()))
+            .or(network_error)
+            .map_or_else(
+                || {
+                    state
+                        .lines
+                        .iter()
+                        .find(|line| line.id == "platform")
+                        .map(|line| if line.message.is_empty() { format!("{} · {}", line.name, line.state) } else { line.message.clone() })
+                        .unwrap_or_default()
+                },
+                str::to_owned,
+            );
+        self.set_text(ACCOUNT_STATUS, &format!("{title}\n{details}"));
+        let fingerprint = self.account_ui.pin.as_ref().map_or("如服务器使用自签证书，指纹会显示在这里。", |(_, fingerprint)| fingerprint);
+        self.set_text(ACCOUNT_FINGERPRINT, fingerprint);
+        let code = if state.login.stage == "deviceCode" {
+            format!("设备码 {} · 剩余 {} 秒\n请在已登录的账号页面输入设备码。", state.login.code, state.login.expiry.saturating_sub(unix_time()).max(0))
+        } else {
+            String::new()
+        };
+        self.set_text(ACCOUNT_CODE_STATUS, &code);
+        for id in [
+            ACCOUNT_PROBE,
+            ACCOUNT_LOGIN,
+            ACCOUNT_LINK_LOGIN,
+            ACCOUNT_CODE_LOGIN,
+            ACCOUNT_RENAME,
+            ACCOUNT_REMOVE,
+            ACCOUNT_ENROLL,
+            ACCOUNT_LOOKUP,
+            ACCOUNT_WEB,
+            ACCOUNT_LOGOUT,
+            ACCOUNT_DIRECT,
+            ACCOUNT_CONFIRM_DIRECT,
+        ] {
+            let _ = unsafe { EnableWindow(self.item(id), !self.account_ui.dirty) };
+        }
+        let _ = unsafe { EnableWindow(self.item(ACCOUNT_PIN), self.account_ui.pin.is_some() && !self.account_ui.dirty) };
+        let _ = unsafe { EnableWindow(self.item(ACCOUNT_REGISTER), !state.server.web_url.is_empty() && state.server.registration != "closed") };
+        let _ = unsafe { EnableWindow(self.item(ACCOUNT_RESET), !state.server.web_url.is_empty()) };
+        self.refresh_account_connect();
+    }
+
+    fn confirm_account_action(&self, text: &str) -> bool {
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let decision =
+            unsafe { MessageBoxW(Some(self.window), PCWSTR(wide(text).as_ptr()), w!("QuietDesk · 账号"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) };
+        self.modal_prompt_open.store(false, Ordering::Release);
+        decision == IDYES
+    }
+
+    fn open_account_device(&mut self, nid: DeviceId, remember: bool) {
+        let Some(account) = self.account.get() else {
+            self.workspace.navigate(NAV_ACCOUNT);
+            self.ensure_account();
+            return self.alert("请先登录账号");
+        };
+        let Some(state) = account.snapshot() else { return self.alert("账号辅助程序正在启动，请稍后再试") };
+        let Some(scope) = state.membership() else { return self.alert("请先登录账号") };
+        let Some(peer) = state.devices.iter().find(|peer| !peer.local && peer.device.nid == nid) else {
+            return self.alert("需要验证码，功能将在后续版本提供。");
+        };
+        if peer.status != DeviceStatus::Connectable {
+            return self.alert(&format!("无法连接「{}」：{}", peer.device.name, peer.status.label()));
+        }
+        let device = peer.device.clone();
+        if let Some((viewer, _)) =
+            self.viewers.iter().find(|(_, history)| history.account.as_ref().is_some_and(|(member, id, _)| member == &scope && *id == device.uuid))
+        {
+            unsafe {
+                let _ = ShowWindow(viewer.window, SW_RESTORE);
+                let _ = SetForegroundWindow(viewer.window);
+            }
+            return;
+        }
+        let connection = Connection {
+            address: account_address(nid),
+            port: 5908,
+            name: device.name.clone(),
+            code: String::new(),
+            device_id: Some(device.uuid),
+            tailnet_source: None,
+            tailnet_control_url: None,
+        };
+        let target = ViewerTarget::account(super::account_routes::ViewerTarget::new(account, scope.clone(), device.clone()));
+        match canvas::open(&self.runtime, self.window, target, None, &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
+            Ok(window) => {
+                self.viewers.push((window, ViewerHistory { connection, previous: None, confirmed: false, account: Some((scope, device.uuid, remember)) }))
+            }
+            Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
+        }
+    }
+
+    fn account_command(&mut self, id: usize) {
+        if id == ACCOUNT_CONNECT {
+            if let Some(uuid) = self.account_selected(ACCOUNT_MINE)
+                && let Some(state) = self.account.get().and_then(|account| account.snapshot())
+                && let Some(device) = state.devices.iter().find(|peer| peer.device.uuid == uuid)
+            {
+                self.open_account_device(device.device.nid, false);
+            }
+            return;
+        }
+        let Some(account) = self.ensure_account() else { return };
+        if self.account_ui.dirty {
+            return;
+        }
+        let checked = |id| self.message(id, BM_GETCHECK, 0, 0) == 1;
+        let (operation, params, action) = match id {
+            ACCOUNT_PROBE => {
+                let url = self.text(ACCOUNT_SERVER);
+                ("account.server.set", json!({"url":url}), Action::Probe(url))
+            }
+            ACCOUNT_PIN => {
+                let Some((url, fingerprint)) = self.account_ui.pin.take() else { return };
+                if self.text(ACCOUNT_SERVER) != url {
+                    return self.alert("服务器地址已改变，请重新检查指纹");
+                }
+                ("account.server.set", json!({"url":url,"fingerprint":fingerprint}), Action::Probe(url))
+            }
+            ACCOUNT_LOGIN => {
+                let password = self.raw_text(ACCOUNT_PASSWORD);
+                self.set_text(ACCOUNT_PASSWORD, "");
+                let code = self.text(ACCOUNT_TOTP);
+                self.set_text(ACCOUNT_TOTP, "");
+                ("account.login.password", json!({"username":self.text(ACCOUNT_USERNAME),"password":password,"totp":code}), Action::Update)
+            }
+            ACCOUNT_LINK_LOGIN => {
+                let link = self.text(ACCOUNT_LINK);
+                self.set_text(ACCOUNT_LINK, "");
+                ("account.login.link", json!({"link":link}), Action::Update)
+            }
+            ACCOUNT_CODE_LOGIN => ("account.login.deviceCode", json!({}), Action::Update),
+            ACCOUNT_CANCEL_LOGIN => ("account.login.cancel", json!({}), Action::Update),
+            ACCOUNT_RENAME => {
+                let Some(uuid) = self.account_selected(ACCOUNT_DEVICES) else { return self.alert("请先选择设备") };
+                ("account.devices.rename", json!({"uuid":uuid,"name":self.text(ACCOUNT_DEVICE_NAME)}), Action::Update)
+            }
+            ACCOUNT_REMOVE => {
+                let Some(uuid) = self.account_selected(ACCOUNT_DEVICES) else { return self.alert("请先选择设备") };
+                if account.snapshot().is_some_and(|state| state.device.uuid == uuid) {
+                    return self.alert("移除本机请使用退出登录");
+                }
+                if !self.confirm_account_action("移除选中的设备并断开它的账号连接吗？") {
+                    return;
+                }
+                ("account.devices.remove", json!({"uuid":uuid}), Action::Update)
+            }
+            ACCOUNT_ENROLL => ("account.enroll.createLink", json!({}), Action::Enrollment),
+            ACCOUNT_LOOKUP => {
+                let code = self.text(ACCOUNT_CODE);
+                ("account.enroll.lookup", json!({"userCode":code}), Action::Lookup(code))
+            }
+            ACCOUNT_WEB => ("account.webLink", json!({}), Action::Web),
+            ACCOUNT_LOGOUT => {
+                if !self.confirm_account_action("退出后，此设备将从账号中移除，账号线路停用。手动配对的连接和记录不受影响。")
+                {
+                    return;
+                }
+                ("account.logout", json!({}), Action::Update)
+            }
+            ACCOUNT_DIRECT => ("account.settings.set", json!({"accountDirect":checked(ACCOUNT_DIRECT)}), Action::Update),
+            ACCOUNT_CONFIRM_DIRECT => ("account.settings.set", json!({"confirmAccountDirect":checked(ACCOUNT_CONFIRM_DIRECT)}), Action::Update),
+            ACCOUNT_REGISTER | ACCOUNT_RESET => {
+                if let Some(state) = account.snapshot() {
+                    let origin = state.server.web_url.trim_end_matches('/');
+                    let page = if id == ACCOUNT_REGISTER { "register" } else { "forgot" };
+                    if !origin.is_empty()
+                        && let Err(error) = super::tailnet::open_auth(&format!("{origin}/{page}"), origin)
+                    {
+                        self.alert(&error);
+                    }
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.account_ui.begin(account, operation, params, action);
+        self.refresh_account();
+    }
+
+    fn show_account_approval(&self, request: super::account_host::Approval) {
+        if request.reply.is_closed() {
+            return;
+        }
+        let body = wide(&format!("「{}」（{}）请求连接此设备。它与此设备登录了同一账号。", request.name, request.nid));
+        let config = TASKDIALOGCONFIG {
+            cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: self.window,
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
+            dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+            pszWindowTitle: w!("QuietDesk · 账号连接"),
+            pszMainInstruction: w!("允许这台设备连接吗？"),
+            pszContent: PCWSTR(body.as_ptr()),
+            nDefaultButton: IDNO.0,
+            pfCallback: Some(connection_approval_event),
+            lpCallbackData: std::ptr::from_ref(&request.reply) as isize,
+            ..Default::default()
+        };
+        let mut button = 0;
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
+        self.modal_prompt_open.store(false, Ordering::Release);
+        let _ = request.reply.send(result.is_ok() && button == IDYES.0);
     }
 
     fn table_selection(&self) -> Option<usize> {
@@ -560,7 +987,7 @@ impl Main {
                 && let Ok(matrix) = QrMatrix::encode_bytes(invitation.text().as_bytes())
             {
                 let host_label = if addr.contains(':') { format!("[{addr}]") } else { addr };
-                options.push(qr_dialog::QrEndpointOption { label: format!("局域网 / 直连 · {host_label}:{port}"), invitation, matrix });
+                options.push(qr_dialog::QrEndpointOption { label: format!("局域网 / 直连 · {host_label}:{port}"), text: invitation.text(), matrix });
             }
         }
         for source in [TailnetSource::Official, TailnetSource::Custom] {
@@ -574,7 +1001,7 @@ impl Main {
             if let Ok(invitation) = ConnectionInvitation::new(&address, port, &key)
                 && let Ok(matrix) = QrMatrix::encode_bytes(invitation.text().as_bytes())
             {
-                options.push(qr_dialog::QrEndpointOption { label: format!("{} · {address}:{port}", source.title()), invitation, matrix });
+                options.push(qr_dialog::QrEndpointOption { label: format!("{} · {address}:{port}", source.title()), text: invitation.text(), matrix });
             }
         }
         if options.is_empty() {
@@ -644,7 +1071,13 @@ impl Main {
         let code = self.settings.host_code.as_deref().and_then(unprotect);
         let mask = if code.is_some() && !self.host_code_visible { '●' as usize } else { 0 };
         self.message(HOST_CODE, EM_SETPASSWORDCHAR, mask, 0);
-        let placeholder = if self.settings.host_code.is_some() { "配对码无法读取" } else { "首次开始共享时生成" };
+        let placeholder = if self.settings.host_code.is_some() {
+            "配对码无法读取"
+        } else if self.account.get().and_then(|a| a.snapshot()).is_some_and(|state| state.phase == Phase::LoggedIn) {
+            "待配置"
+        } else {
+            "首次开始共享时生成"
+        };
         self.set_text(HOST_CODE, code.as_deref().unwrap_or(placeholder));
         self.set_text(HOST_SHOW_CODE, if self.host_code_visible { "隐藏" } else { "显示" });
         unsafe {
@@ -655,6 +1088,11 @@ impl Main {
 
     fn connect(&mut self) {
         let mut address = self.text(ADDRESS);
+        match parse_account_address(&address) {
+            Ok(Some(nid)) => return self.open_account_device(nid, true),
+            Err(error) => return self.alert(&error.to_string()),
+            Ok(None) => {}
+        }
         if !address.is_empty() && self.workspace.tailscale_mode() && ViewerTarget::embedded_host(&address).is_none() {
             address = format!("tailscale:{address}");
         }
@@ -700,14 +1138,19 @@ impl Main {
             tailnet_control_url: None,
         };
         let previous = previous.filter(|record| unprotect(&record.code).and_then(|code| PairingKey::parse(&code).ok()).as_ref() == Some(&key));
-        match canvas::open(&self.runtime, self.window, target, key, &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
-            Ok(window) => self.viewers.push((window, ViewerHistory { connection, previous, confirmed: false })),
+        match canvas::open(&self.runtime, self.window, target, Some(key), &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
+            Ok(window) => self.viewers.push((window, ViewerHistory { connection, previous, confirmed: false, account: None })),
             Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
         }
     }
 
     fn connect_selected(&mut self) {
         let Some(connection) = self.selected().map(|index| self.settings.connections[index].clone()) else { return };
+        match parse_account_address(&connection.address) {
+            Ok(Some(nid)) => return self.open_account_device(nid, true),
+            Err(error) => return self.alert(&error.to_string()),
+            Ok(None) => {}
+        }
         let Some(code) = unprotect(&connection.code) else {
             self.alert("无法读取保存的配对码。请重新编辑连接并填写配对码。");
             return;
@@ -725,6 +1168,8 @@ impl Main {
         self.viewer_name = None;
         if self.sharing.take().is_some() {
             self.tailnet.share(None);
+            self.account_share = ShareState::default();
+            self.account.share(self.account_share.clone());
             self.active_display = None;
             self.refresh_displays();
             self.set_text(SHARE, "开始共享");
@@ -735,7 +1180,14 @@ impl Main {
             return;
         }
         let Ok(port) = self.text(HOST_PORT).parse::<u16>() else { return self.alert("端口应为 1 到 65535 的数字") };
-        let Some(key) = self.host_key() else { return };
+        let account_only =
+            self.settings.host_code.is_none() && self.account.get().and_then(|account| account.snapshot()).is_some_and(|state| state.phase == Phase::LoggedIn);
+        let key = if account_only {
+            None
+        } else {
+            let Some(key) = self.host_key() else { return };
+            Some(key)
+        };
         self.settings.port = port;
         self.save();
         let options = HostOptions {
@@ -755,7 +1207,7 @@ impl Main {
             notices.lock().unwrap().push_back(notice);
             let _ = unsafe { PostMessageW(Some(HWND(window as _)), WM_HOST_NOTICE, WPARAM(0), LPARAM(0)) };
         };
-        self.runtime.spawn(serve_host(port, key, Arc::new(Mutex::new(options)), queue, self.host_activity.clone(), notify));
+        self.runtime.spawn(serve_host_with_account(port, key, Arc::new(Mutex::new(options)), queue, self.host_activity.clone(), self.account.clone(), notify));
         self.sharing = Some(commands);
         self.set_text(SHARE, "停止共享");
         self.set_text(HOST_STATUS, "正在开启共享…");
@@ -769,14 +1221,23 @@ impl Main {
         }
         match notice {
             HostNotice::Approval(request) => self.show_connection_approval(request),
+            HostNotice::AccountApproval(request) => self.show_account_approval(request),
             HostNotice::Listening(listener) => {
                 let port = listener.local_addr().map_or(self.settings.port, |a| a.port());
                 self.tailnet.share(Some(listener));
+                self.account_share = ShareState { sharing: true, port, udp: false, lan: local_addresses() };
+                self.account.share(self.account_share.clone());
                 self.set_text(HOST_STATUS, &format!("等待连接 · 端口 {port}（首次共享时请在防火墙提示中允许访问）"));
             }
-            HostNotice::MediaSocket(active, socket) => self.tailnet.media_socket(active, socket),
+            HostNotice::MediaSocket(active, socket) => {
+                self.account_share.udp = active && socket.local_addr().is_ok_and(|addr| addr.port() == self.account_share.port);
+                self.account.share(self.account_share.clone());
+                self.tailnet.media_socket(active, socket);
+            }
             HostNotice::Failed(reason) => {
                 self.tailnet.share(None);
+                self.account_share = ShareState::default();
+                self.account.share(self.account_share.clone());
                 self.sharing = None;
                 self.set_text(SHARE, "开始共享");
                 self.set_text(HOST_STATUS, &format!("共享未开启：{reason}"));
@@ -918,6 +1379,33 @@ impl Main {
         let checked = |main: &Self, id: usize| main.message(id, BM_GETCHECK, 0, 0) == 1;
         let chosen = |main: &Self, id: usize| main.message(id, CB_GETCURSEL, 0, 0).max(0) as usize;
         match (id, notification) {
+            (NAV_ACCOUNT, BN_CLICKED) => {
+                self.workspace.navigate(NAV_ACCOUNT);
+                self.ensure_account();
+                self.refresh_account();
+            }
+            (
+                ACCOUNT_PROBE
+                | ACCOUNT_PIN
+                | ACCOUNT_LOGIN
+                | ACCOUNT_LINK_LOGIN
+                | ACCOUNT_CODE_LOGIN
+                | ACCOUNT_CANCEL_LOGIN
+                | ACCOUNT_RENAME
+                | ACCOUNT_REMOVE
+                | ACCOUNT_ENROLL
+                | ACCOUNT_LOOKUP
+                | ACCOUNT_WEB
+                | ACCOUNT_LOGOUT
+                | ACCOUNT_DIRECT
+                | ACCOUNT_CONFIRM_DIRECT
+                | ACCOUNT_CONNECT
+                | ACCOUNT_REGISTER
+                | ACCOUNT_RESET,
+                BN_CLICKED,
+            ) => self.account_command(id),
+            (ACCOUNT_MINE, LBN_DBLCLK) => self.account_command(ACCOUNT_CONNECT),
+            (ACCOUNT_MINE, LBN_SELCHANGE) => self.refresh_account_connect(),
             (NEW_CONNECTION | NEW_CONNECTION_PAGE, BN_CLICKED) => self.new_connection(),
             (CONTINUE_CONNECTION, BN_CLICKED) => self.show_connection_form(),
             (CANCEL_CONNECTION, BN_CLICKED) => {
@@ -925,7 +1413,12 @@ impl Main {
                 self.workspace.select(if self.selected().is_some() { Page::Detail } else { Page::Devices });
             }
             (DIRECT_MODE | TAILNET_MODE, BN_CLICKED) => self.select_connection_mode(id == TAILNET_MODE),
-            (ADDRESS | PORT | CODE, EN_CHANGE) => self.on_connection_field_changed(id),
+            (ADDRESS | PORT | CODE, EN_CHANGE) => {
+                self.on_connection_field_changed(id);
+                if id == ADDRESS {
+                    self.workspace.account_destination(self.text(ADDRESS).split_once(':').is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("qd")));
+                }
+            }
             (SEARCH_DEVICES, EN_CHANGE) => self.refresh_device_list(),
             (RECENT_SCOPE | ALL_SCOPE, BN_CLICKED) => {
                 self.workspace.set_all_records(id == ALL_SCOPE);
@@ -1240,6 +1733,7 @@ impl Main {
                     self.set_tailnet_enabled(source, false);
                 }
                 self.refresh_tailnet_controls();
+                self.refresh_account();
             }
             WM_DISPLAYCHANGE => {
                 self.refresh_displays();
@@ -1265,6 +1759,17 @@ impl Main {
         let mut selection = self.selected().map(|index| self.settings.connections[index].clone());
         let Some((viewer, history)) = self.viewers.iter_mut().find(|(viewer, _)| viewer.window.0 as usize == window) else { return };
         let Some(host) = viewer.connected.take() else { return };
+        if let Some((_, peer, remember)) = history.account.as_ref() {
+            if *remember && !history.confirmed {
+                history.connection.name = host.name;
+                history.connection.device_id = Some(*peer);
+                history.confirmed = true;
+                self.settings.remember(history.connection.clone());
+                self.save();
+                self.refresh_recent(selection.as_ref());
+            }
+            return;
+        }
         let connection = &mut history.connection;
         let route_changed = connection.tailnet_source != host.tailnet_source || connection.tailnet_control_url != host.tailnet_control_url;
         if history.confirmed && !route_changed {
@@ -1527,8 +2032,14 @@ unsafe fn run_window() -> windows::core::Result<()> {
             viewers: Vec::new(),
             updater,
             tailnet: TailnetPanel::default(),
+            account: AccountSlot::default(),
+            account_ui: super::account_ui::Ui::default(),
+            account_share: ShareState::default(),
         };
         main.initialize_controls();
+        if main.settings.account_configured {
+            main.ensure_account();
+        }
         if post_update_options.as_ref().is_some_and(|options| options.resume_host_sharing) {
             main.toggle_sharing();
         }
@@ -1578,11 +2089,12 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             DEVICE_TABLE => {
                 SendMessageW(window, WM_COMMAND, Some(WPARAM(DEVICE_TABLE)), Some(LPARAM(0)));
             }
-            NEW_CONNECTION | NEW_CONNECTION_PAGE | NAV_DEVICES | NAV_SHARING | NAV_NETWORK | NAV_SETTINGS | TAB_SHARING | TAB_HOST_QUALITY | TAB_BACKGROUND
-            | TAB_KEYBOARD | TAB_DEFAULTS | TAB_PRIVACY | TAB_UPDATES | TAB_TAILSCALE | TAILSCALE_LOGIN | TAILSCALE_DISABLE | TAILSCALE_LOGOUT
-            | TAILSCALE_COPY | HEADSCALE_SAVE | HEADSCALE_LOGIN | HEADSCALE_DISABLE | HEADSCALE_LOGOUT | HEADSCALE_COPY | CONTINUE_CONNECTION | CONNECT
-            | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE | DETAIL_CONNECT | DETAIL_OPTIONS
-            | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE | TAILNET_MODE | CANCEL_CONNECTION
+            NEW_CONNECTION | NEW_CONNECTION_PAGE | NAV_DEVICES | NAV_SHARING | NAV_NETWORK | NAV_SETTINGS | NAV_ACCOUNT | TAB_SHARING | TAB_HOST_QUALITY
+            | TAB_BACKGROUND | TAB_KEYBOARD | TAB_DEFAULTS | TAB_PRIVACY | TAB_UPDATES | TAB_TAILSCALE | TAILSCALE_LOGIN | TAILSCALE_DISABLE
+            | TAILSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_SAVE | HEADSCALE_LOGIN | HEADSCALE_DISABLE | HEADSCALE_LOGOUT | HEADSCALE_COPY
+            | CONTINUE_CONNECTION | CONNECT | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE
+            | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE
+            | TAILNET_MODE | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT
             | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING
             | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
