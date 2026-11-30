@@ -1,29 +1,33 @@
-# 配对码改用本机文件
+# 配对码、连接记录与设备信任
 
-本轮按用户选择停止使用钥匙串保存配对码，并采用手动补录旧码的迁移方式。
+QuietDesk 的地址、名称、画质和设备 ID 用于定位连接。身份验证用手动配对码，或移动控制端首次经宿主批准后取得的每设备凭据。中继接入和设备归属使用各自的本机凭据。连接记录留在设备上，平台各用自己的存储机制。协议边界见 [安全说明](security.md)。
 
-## 当前行为
+## 桌面
 
-- 不查询、添加、更新或删除旧钥匙串项目；不会自动迁移，也不需要为配对码输入 macOS 登录钥匙串密码。
-- 主机码与各条远端连接的码写入 `~/Library/Application Support/QuietDesk/Credentials/pairing-codes.json`。格式版本为 1，内容为明文 JSON；目录权限 `0700`，凭据文件和锁文件权限 `0600`。这属于当前账户的文件权限保护，不是加密，同账户的程序仍可能读取。
-- 原连接记录、地址、端口、名称和画质仍使用原结构。按选中的记录 UUID 保存补录后的凭据与画质；同地址多条记录不会串用，用户改地址/端口后也不会按旧 UUID 覆盖别的记录。
-- 主机缺码时只显示待配置状态，不自动生成、不监听端口、不安排后台重试；自动共享偏好保留。显示和复制按钮也不会生成新码。
-- 主机在共享页填入原码并点“保存原配对码”，再开启共享；也可以明确点击“生成新配对码”，此时旧码对新版主机失效。控制端点旧记录后若提示缺码，在主表单补录原码并连接，认证成功后保存。
-- 删除连接仅删除新文件中的对应码和原连接记录，不碰旧钥匙串。读取失败时不会使用上一条连接残留在输入框中的码。
+| 平台 | 数据位置与保护 |
+| --- | --- |
+| macOS | 生产路径 `~/Library/Application Support/QuietDesk/Credentials/`。 `pairing-codes.json` 存主机码、远端记录码及有关的配对密钥，按用途和记录 UUID 区分。其他会话秘密用 `session-secrets.json`，首次审批授权用 `approved-connections.json`。本机 JSON 由当前账户权限保护，目录 `0700`、凭据文件和锁文件 `0600`。同账户进程仍可能读取。隔离 bundle ID 有自己的应用数据目录。 |
+| Windows | `%APPDATA%\QuietDesk\settings.json` 保存设置和连接记录。主机码、远端码以当前账户 DPAPI 保护后转成十六进制，应用读取时用 `CryptUnprotectData`。本机为移动设备签发的信任记录另放在 `%LOCALAPPDATA%\QuietDesk\approved-connections\`，按授权 ID 存储，密钥也经 DPAPI。 |
 
-## 文件与失败处理
+macOS 的本机文件方案替换了早期配对码使用的登录钥匙串。原钥匙串项目保留，由用户在本机手动补录。主机缺码时共享待配置，显示、复制和自动共享不会代替用户生成。原码可在共享页保存后继续使用。明确生成新主机码后，旧手动码无法再认证该主机。控制端打开旧记录时可补录原码，配对成功后再保存到对应记录。地址、端口、别名和画质等元数据继续使用。实现见 [KeyStore.swift](../Sources/QuietDesk/KeyStore.swift)、[AppDataLocation.swift](../Sources/QuietDesk/AppDataLocation.swift)、[Windows 设置](../windows/app/src/win/settings.rs) 与 [Windows 授权记录](../windows/app/src/win/approved_connections.rs)。
 
-独立锁文件协调多个实例和进程，保存先写私有临时文件并同步，再在同目录原子替换；失败保留原值，不把残缺内容当作成功。目录和文件通过描述符访问，拒绝符号链接、硬链接、非普通文件和异常所有者。
+macOS 文件写入用同目录私有临时文件、写入后同步与原子替换，独立锁协调并发。检查异常路径、链接、所有者和文件格式。损坏、未知版本或不安全路径会产生错误并保留原文件。恢复时根据提示先备份受影响的凭据文件，再补录所需的码。维护或导出诊断时避免包含凭据目录。
 
-损坏、非法配对码或未知版本会明确报错并保留原文件，不自动清空重建。需要恢复时按错误提示备份并移走该凭据文件，再手动补录；这不会删除旧钥匙串或连接元信息。原子替换后的目录同步尽力执行，尚未验证突然断电、网络盘、特殊 ACL 或同账户恶意替换目录。
+## 移动端
 
-## 验证
+| 平台 | 元数据 | 手动码和已批准的设备凭据 |
+| --- | --- | --- |
+| iOS/iPadOS | 应用容器中 Application Support 下的 `QuietDeskMobile/devices.json` 保存记录、稳定本机 ID 和选项标记。 | 默认应用 Keychain 的 generic password，服务名 `local.quietdesk.mobile.pairing`。授权凭据用其 `.approved-connections` 服务。记录 UUID 为账户，`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` 限定本机首次解锁后读取。 |
+| Android | 应用私有文件 `files/devices.json` 和对应选项。应用配置关闭备份并声明数据抽取规则。 | `AndroidKeyStore` 生成 256 位 AES 密钥（`quietdesk_pairing_aes_v1`）。`AES/GCM/NoPadding` 使用 12 字节 IV、128 位认证标签。私有 `quietdesk_encrypted_secrets` 存放编码后的密文，手动码和批准记录各有独立键。硬件保护程度取决于设备。 |
 
-- 应用完整编译通过。
-- `scripts/run-credential-checks.sh`：15 项通过，0 失败；独立构建的同一检查另重复 10 轮均通过。
-- 覆盖主机/多连接往返、缺码不生成、明文格式及 `0700/0600` 权限、损坏/未知版本拒写、安全路径、80 个并发实例、8 个进程各 20 个账号、受控部分写失败保留原值、选中记录身份和旧 JSON 兼容。
-- 测试只使用临时目录和合成配对码，不访问真实凭据文件、系统钥匙串或真实 UserDefaults。未运行生产应用、安装候选包、改系统权限或中断连接。
-- 已静态检索调用链，缺码不会从共享、显示、复制或自动启动入口隐式生成；运行时 UI 的真实手动补录、重启和双机自动共享尚未实测。
-- 新凭据检查加入 PR 与发布工作流；本地仅解析 YAML 和核对脚本路径，没有触发远端工作流。
+Android 共享端的本机配对码及中继 owner key 也走本机安全存储。实现见 [iOS 本机存储](../ios/QuietDeskMobile/MobileCredentialStore.swift)、[Android 凭据存储](../android/app/src/main/java/local/quietdesk/mobile/storage/SecureCredentialStore.java) 和 [Android 设备记录](../android/app/src/main/java/local/quietdesk/mobile/storage/DeviceRecordStore.java)。
 
-网络协议、TLS 和两端配对方式不变；原配对码补录后可继续与旧端互连。本轮没有解决 TLS 1.2 PSK 的前向保密限制，也没有改变代码签名方式。
+## 首次连接审批与撤销
+
+移动端可对 macOS 或 Windows 宿主选择申请授权。独立的审批会话做临时密钥交换，双方核对屏幕上同一个八位校验号，再分别确认。宿主先持久化随机的设备授权 ID 与专用 PSK，再返回加密的授权凭据。移动端收到凭据且本地确认后，按该设备记录保存，并重新开启 TCP 路由做专用 PSK 的正常桌面握手。后续以授权 ID 选择凭据。审批会话本身不承载桌面画面或输入。
+
+删除移动端设备记录会清理该记录的本机凭据。宿主信任列表可以单独撤销授权，使以该 ID 发起的后续握手失效。手动码原有连接方式继续可用。Android 被控端当前以共享配对码为入口。协议与界面实现见 [Swift 审批](../Sources/QuietDeskCore/ConnectionApproval.swift)、[Rust 审批](../windows/core/src/pairing_approval.rs) 和 [移动端实施状态](mobile-plan.md)。
+
+## 验证边界
+
+[scripts/run-credential-checks.sh](../scripts/run-credential-checks.sh) 与 [首次审批检查](../scripts/run-connection-approval-checks.sh) 检查合成凭据、临时文件、权限与并发落盘、审批及撤销。移动端互通使用测试存储或桥接夹具。物理设备的系统 Keychain / Keystore 数据在重签、升级、首次解锁和重新安装后的行为，以及真实双端审批和拒绝，需要用独立测试记录验收。

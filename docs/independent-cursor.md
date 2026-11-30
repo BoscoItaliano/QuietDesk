@@ -1,28 +1,28 @@
-# 本地即时光标
+# 独立光标与首帧协商
 
-移动时出现两个清晰指针、停止后重合，通常是本机指针与视频内的远端指针叠加。视频指针必须经过采集、编码、网络、解码和显示，低 RTT 或使用 UDP 也不能消除这段跟随。
+视频内的指针要随整帧采集、编码、传输、解码和呈现。独立光标把指针从宿主视频中移除，控制端用本机即时位置与宿主提供的形状绘制。远端指针状态仍可用于校正位置。该能力与视频选用 UDP 或 TCP 分开协商，移动指针也不会把点击和按键改成不可靠消息。媒体路径见 [UDP / TCP 媒体](udp-tcp-transport.md)。
 
-新版双方默认启用“本地即时光标”，可在普通窗口或全屏的“画质与连接”中关闭。启用后，被控端从采集画面移除光标，控制端显示本机即时指针；远端形状、热点和位置通过已认证的可靠 TCP 控制连接独立传输。UDP/TCP 视频自动选择保持原有行为。
+## 首帧流程
 
-## 切换与兼容
+1. 宿主的 Hello 声明 `mediaTransportV1`、`independentCursorV1`。macOS 宿主还声明 `initialStreamNegotiationV1` 与 `initialCursorNegotiationV1`，短暂等待首条设置确认。
+2. macOS、Windows、iOS 与 Android 控制端识别这些能力。macOS 按用户的本地即时光标设置选择，Windows 与 Android 通过同一 Rust Viewer、iOS 经 Swift 发送。初始 `StreamSettingsRequest` 同时带 `cursorRequestID` 和 `independentCursor`，使支持的 Mac 宿主能以不含指针的 ScreenCaptureKit 配置开始采集。
+3. 宿主回 `CursorControl.status` 并以 `binding` 绑定会话 ID、媒体传输/编码代次和光标 epoch。接收端按实际提交的媒体代次接受形状与位置。Mac 画布在首帧已解码入队且画布挂载后应用绑定，已协商的首张静止画面也可生效。
+4. 宿主超出初始等待、拒绝请求或不支持首帧协商时，使用它可提供的设置。支持独立光标的旧宿主可按独立 `CursorControl.request` 在媒体就绪后切换。当前 Windows 宿主走后一条路径。Android 被控端的画面来自屏幕投影，Rust Host 未对该平台声明独立光标采样。iOS 只做控制端。缺少独立光标能力时保留兼容的视频路径。
 
-- Hello 的可选 `independentCursorV1` 能力与新媒体能力同时成立时才发起请求；旧端继续使用视频光标，不会收到新增消息。旧消息编号和协议版本保持不变，新增消息编号为 29–31。
-- 请求串行处理，快速操作仅保留最新选择。主机先暂停媒体配置事务，再切换 `showsCursor`，清除旧采集缓存并等待配置完成后的新样本。样本同时核对递增 PTS、目标尺寸和 Mach 时钟中的 SCK displayTime，防止缓存的旧光标画面成为恢复帧。
-- 每次新媒体事务在 Ready 前，通过控制连接发送该媒体流的精确光标绑定；首连协商时被控端采集直接以无系统光标模式启动，并在首帧（含完全静止桌面）解码入队及画布挂载后立即提交本地即时光标与光标矩形，无需连接后重新开关。候选解码完成、尚未收到首帧样本或显示层未就绪时均不提前切换。
-- 会话、光标代次、媒体代次及形状/位置序号隔离旧回调和旧消息；待处理绑定、图片大小及缓存数量均有限。位置必须有限且在归一化范围内；PNG 先检查长度与尺寸，再由 ImageIO 解码。
-- 暂停时保存目标模式，恢复后先应用配置并等待新帧；与画质、暂停和防窥采集调整按任务创建顺序协调。配置失败尝试恢复已确认的原模式，无法确认实际采集状态时关闭会话，按已有自动重连选择恢复。
-- 首次光标请求等待新媒体流已经提交，避免媒体协商前改变旧视频的光标模式。请求 25 秒未确认时重新建立会话。采集配置和新样本等待受同一 2 秒窗口约束；回退有独立的有限等待。静止桌面能否及时产生配置后的样本仍需双机验收，超时不会假装成功。
+源码见 [Mac 会话](../Sources/QuietDesk/DeskModel.swift)、[Rust Viewer](../windows/core/src/viewer.rs)、[Rust Host](../windows/core/src/host.rs) 和 [iOS 会话](../ios/QuietDeskMobile/MobileViewerSession.swift)。
 
-## 输入与形状
+## 形状、通道和重新配置
 
-移动消息使用单调时钟合并，目标上限为每秒 60 次，保留最新位置并定时补发停止前的最后位置。点击、拖拽、滚动和键盘边界先发出待处理移动；退出会话、失焦、权限失效或暂停会取消旧位置，避免恢复后补发过时输入。点击和拖拽沿用可靠输入协议。
+`cursorControl`、`cursorShape`、`cursorPosition` 是 Wire 消息 29–31。请求、状态、媒体绑定和 PNG 形状用可靠 TCP。支持互动数据报时，位置可走 DTLS UDP，按序号与已提交的流状态校验。指针移动合并并保留停止前的最后位置，点击、按键和其他有序操作沿用可靠路径。会话退出、失焦、失去权限或暂停时清理待处理输入。
 
-被控端每秒最多采样约 30 次，只有位置或形状变化时发送。采样基于共享显示器对应的 AppKit/Quartz 坐标，不假定主显示器位于固定原点。指针离开共享显示器时不读取形状。控制端正在远程画面内操作时使用原生本机指针；其他情况下可显示独立远端位置叠层，叠层不拦截输入，也不移动本机物理指针。
+形状以 PNG、逻辑宽高与热点传递，像素宽高各最多 256，PNG 最多 256 KiB。位置是共享显示器内的归一化坐标。控制端区分形状修订与位置序号，拒绝旧代次和无效坐标。平台取不到系统形状时用通用指针。Retina 或 DPI 缩放通过逻辑尺寸和热点对齐。协议定义见 [CursorProtocol.swift](../Sources/QuietDeskCore/CursorProtocol.swift) 与 [cursor.rs](../windows/core/src/cursor.rs)。
 
-系统允许时读取 `NSCursor.currentSystem` 的形状；此公开接口可能返回 nil，后续系统也可能始终无法提供。未知或无法解码时明确显示“通用指针”，不把未知解释为隐藏。图片按逻辑点尺寸及热点还原，Retina 像素不直接作为光标点尺寸。自定义、动画光标及打字时自动隐藏等行为未保证完全还原；需要原始行为时可关闭此选项。
+Mac 宿主在会话中改光标模式时协调暂停、画质与恢复，调整 `showsCursor` 后等待新采集样本，再用匹配代次的关键帧提交。旧样本或失效回调不能完成切换。暂停时可记住目标模式，恢复后再验证配置。Windows 在 [host_cursor.rs](../windows/app/src/win/host_cursor.rs) 采集形状，在 [viewer_cursor.rs](../windows/app/src/win/viewer_cursor.rs) 应用本机光标。
 
-## 验证边界
+## 移动控制端
 
-纯协议、移动调度、假光标提供者、合成图像、隔离画布以及真实 TLS/DTLS 回环检查覆盖主要边界。检查不录制真实屏幕、不注入真实输入、不修改权限、不启动生产应用。Universal 编译和安装包检查不等于 Intel 或 macOS 14 实机测试。
+- 虚拟触控板用指尖位移更新本地指针，支持轻点、拖动、滚动和手势，画布捏合/平移后仍按有效视频区域映射坐标。直触模式以点击位置为目标，可展开虚拟鼠标并通过其按键、指向和滚动操作。触控板模式也有按钮和滚轮辅助。仅观看、暂停或权限撤销时停止注入。
+- iOS 用 UIKit 叠加 PNG 或通用形状，将远端逻辑大小和热点对齐到画布。外接指针可走协商后的相对鼠标。参见 [MobileInteractiveOverlayView.swift](../ios/QuietDeskMobile/MobileInteractiveOverlayView.swift) 与 [MobilePointerAids.swift](../ios/QuietDeskMobile/MobilePointerAids.swift)。
+- Android 的 Rust Viewer 收到 Cursor 事件后，经 JNI 按形状序号获取 PNG。Java 的 `CursorOverlayView` 和 `TouchInputController` 更新画面叠层与本机交互。虚拟鼠标和按钮圆盘独立于解码 Surface。参见 [JNI](../android/rust-jni/src/lib.rs)、[CursorOverlayView.java](../android/app/src/main/java/local/quietdesk/mobile/session/CursorOverlayView.java)、[TouchInputController.java](../android/app/src/main/java/local/quietdesk/mobile/session/TouchInputController.java) 和 [VirtualMouseView.java](../android/app/src/main/java/local/quietdesk/mobile/session/VirtualMouseView.java)。
 
-两台 M2/M3 Mac 的真实静态/动态桌面、Wi-Fi、缩放、全屏、多屏布局、自定义光标及更新后的系统权限仍需验收。不能以本机合成检查承诺所有应用都无拖影，或宣称已经达到其他产品的完整体验。
+[光标检查](../scripts/run-cursor-checks.sh)、[Windows 互通](../scripts/run-windows-interop-checks.sh) 与 [移动互通](../scripts/run-mobile-interop-checks.sh) 覆盖初始请求、旧端回退、PNG 与流绑定等合成和回环路径。真实桌面静止首帧、不同 DPI、多屏/全屏、动画光标、物理触控和键鼠的观感需分别验收。参见 [构建与检查记录](../BUILD-AND-CHECKS.md)。
