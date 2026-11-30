@@ -545,13 +545,16 @@ func (k *Kernel) hostCodeProofLocked(ctx context.Context, id string, s *exchange
 	}
 	x := k.liveIDLocked(proof.SessionID, now.Unix())
 	bound := x != nil && x.incoming != nil && !x.claimed &&
-		x.incoming.Viewer.UUID == peer.DeviceUUID && x.incoming.Viewer.AccountID == peer.AccountID
+		x.incoming.Viewer.UUID == peer.DeviceUUID && x.incoming.Viewer.AccountID == peer.AccountID && x.incoming.Viewer.NID == peer.NID
 	if !bound {
 		return encryptedRejection(s, wire.ExchangeNoSession)
 	}
+	if !settings.Lists.allows(peer.AccountID, peer.NID) {
+		return k.rejectIDVisitLocked(s, x.incoming, visitBlocked, wire.ExchangeNotAllowed, wire.SessionDenied, 0, now.Unix())
+	}
 	if settings.LockedUntil > now.Unix() {
-		return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeLocked, wire.SessionLocked,
-			int(min(86400, settings.LockedUntil-now.Unix())))
+		return k.rejectIDVisitLocked(s, x.incoming, visitLocked, wire.ExchangeLocked, wire.SessionLocked,
+			int(min(86400, settings.LockedUntil-now.Unix())), now.Unix())
 	}
 	x.claimed = true
 	s.sessionID = proof.SessionID
@@ -569,19 +572,24 @@ func (k *Kernel) hostCodeProofLocked(ctx context.Context, id string, s *exchange
 		return ExchangeStep{}, err
 	}
 	current := k.state.idSettings()
-	if !k.codeConnectionAllowedLocked(current) ||
-		x.expires <= now.Unix() || !k.clock.Now().Before(s.until) {
-		return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeNotAllowed, wire.SessionDenied, 0)
+	if x.expires <= now.Unix() || !k.clock.Now().Before(s.until) {
+		return k.rejectIDVisitLocked(s, x.incoming, visitExpired, wire.ExchangeNotAllowed, wire.SessionTimeout, 0, now.Unix())
+	}
+	if !current.Lists.allows(peer.AccountID, peer.NID) {
+		return k.rejectIDVisitLocked(s, x.incoming, visitBlocked, wire.ExchangeNotAllowed, wire.SessionDenied, 0, now.Unix())
+	}
+	if !k.codeConnectionAllowedLocked(current) {
+		return k.rejectIDVisitLocked(s, x.incoming, visitDenied, wire.ExchangeNotAllowed, wire.SessionDenied, 0, now.Unix())
 	}
 	if current.LockedUntil > now.Unix() {
-		return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeLocked, wire.SessionLocked,
-			int(min(86400, current.LockedUntil-now.Unix())))
+		return k.rejectIDVisitLocked(s, x.incoming, visitLocked, wire.ExchangeLocked, wire.SessionLocked,
+			int(min(86400, current.LockedUntil-now.Unix())), now.Unix())
 	}
 	if !sameIDAuthentication(current, settings) {
-		return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeNotAllowed, wire.SessionDenied, 0)
+		return k.rejectIDVisitLocked(s, x.incoming, visitDenied, wire.ExchangeNotAllowed, wire.SessionDenied, 0, now.Unix())
 	}
 	if !matched {
-		err := k.recordIDFailureLocked(now.Unix())
+		err := k.recordIDFailureLocked(now.Unix(), x.incoming)
 		if err != nil {
 			return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeInternal, wire.SessionBadSecret, 0)
 		}
@@ -590,10 +598,14 @@ func (k *Kernel) hostCodeProofLocked(ctx context.Context, id string, s *exchange
 	exp := min(now.Add(credentialLifetime).Unix(), s.localExpiry, peer.ExpiresAt)
 	expiresInMS := time.Unix(exp, 0).Sub(now).Milliseconds()
 	if expiresInMS <= 0 {
-		return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeNotAllowed, wire.SessionFailed, 0)
+		return k.rejectIDVisitLocked(s, x.incoming, visitExpired, wire.ExchangeNotAllowed, wire.SessionFailed, 0, now.Unix())
+	}
+	if err := k.storeVisitLocked(x.incoming, visitPending, now.Unix()); err != nil {
+		return ExchangeStep{}, err
 	}
 	s.phase, s.peer, s.decisionExpiry = hostWaitDecision, peer, exp
-	s.sessionID, s.idBinding = proof.SessionID, current
+	s.sessionID = proof.SessionID
+	s.idBinding = idState{IDConnectSettings: current.IDConnectSettings, Code: current.Code, Hash: current.Hash, Salt: current.Salt}
 	s.confirmRequired = current.Permission == "confirm"
 	action := "approve"
 	if s.confirmRequired {
@@ -602,6 +614,15 @@ func (k *Kernel) hostCodeProofLocked(ctx context.Context, id string, s *exchange
 	return ExchangeStep{Decision: &ExchangeDecision{Mode: "code", Action: action, Scope: wire.ScopeDesktop,
 		ExpiresAt: exp, ExpiresInMS: expiresInMS, Session: proof.SessionID,
 		Peer: ExchangePeer{ExchangeTarget: targetFromCert(peer), Account: x.incoming.Viewer.Account, AccountID: peer.AccountID}}}, nil
+}
+
+func (k *Kernel) rejectIDVisitLocked(s *exchangeSession, offer *wire.SessionIncomingEvent, visit string,
+	reason wire.ExchangeReason, result wire.SessionResult, retry int, now int64) (ExchangeStep, error) {
+	if err := k.storeVisitLocked(offer, visit, now); err != nil {
+		k.rejectIDLocked(offer.Session, result, false)
+		return ExchangeStep{}, err
+	}
+	return k.rejectIDFrameLocked(s, offer.Session, reason, result, retry)
 }
 
 func (k *Kernel) rejectIDFrameLocked(s *exchangeSession, id string, reason wire.ExchangeReason, result wire.SessionResult, retry int) (ExchangeStep, error) {
@@ -689,8 +710,8 @@ func (k *Kernel) HostFinish(id string, allow bool, cred *ExchangeCredential) (Ex
 		}
 		var step ExchangeStep
 		var err error
-		if s.mode == wire.ExchangeSecret && k.liveIDLocked(s.sessionID, now.Unix()) != nil {
-			step, err = k.rejectIDFrameLocked(s, s.sessionID, wire.ExchangeDenied, wire.SessionDenied, 0)
+		if codeSession := k.liveIDLocked(s.sessionID, now.Unix()); s.mode == wire.ExchangeSecret && codeSession != nil {
+			step, err = k.rejectIDVisitLocked(s, codeSession.incoming, visitDenied, wire.ExchangeDenied, wire.SessionDenied, 0, now.Unix())
 		} else {
 			step, err = encryptedRejection(s, wire.ExchangeDenied)
 		}
@@ -703,9 +724,15 @@ func (k *Kernel) HostFinish(id string, allow bool, cred *ExchangeCredential) (Ex
 		scope = wire.ScopeDesktop
 		codeSession = k.liveIDLocked(s.sessionID, now.Unix())
 		current := k.state.idSettings()
-		if codeSession == nil || !k.codeConnectionAllowedLocked(current) || !sameIDAuthentication(current, s.idBinding) ||
-			current.LockedUntil > now.Unix() {
+		if codeSession == nil {
 			return ExchangeStep{}, errHandshake
+		}
+		if !current.Lists.allows(s.peer.AccountID, s.peer.NID) {
+			return k.rejectIDVisitLocked(s, codeSession.incoming, visitBlocked, wire.ExchangeNotAllowed, wire.SessionDenied, 0, now.Unix())
+		}
+		if !k.codeConnectionAllowedLocked(current) || !sameIDAuthentication(current, s.idBinding) ||
+			current.LockedUntil > now.Unix() {
+			return k.rejectIDVisitLocked(s, codeSession.incoming, visitDenied, wire.ExchangeNotAllowed, wire.SessionDenied, 0, now.Unix())
 		}
 	} else if !k.host.Sharing || !k.directAllowedLocked() ||
 		k.state.Settings.ConfirmAccountDirect && !s.confirmRequired || k.explicitlyRevokedLocked(s.peer) {
@@ -726,7 +753,7 @@ func (k *Kernel) HostFinish(id string, allow bool, cred *ExchangeCredential) (Ex
 		return ExchangeStep{}, ErrInternal
 	}
 	if codeSession != nil {
-		if err := k.recordIDSuccessLocked(); err != nil {
+		if err := k.recordIDSuccessLocked(now.Unix(), codeSession.incoming); err != nil {
 			return ExchangeStep{}, err
 		}
 		codeSession.authorized = true
