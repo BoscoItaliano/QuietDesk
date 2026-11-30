@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -25,7 +26,13 @@ type LineConfig struct {
 type NodeStatus struct {
 	State, IP, AuthURL string
 	Peers              int
+	Problem            string
 }
+
+const (
+	NodeProblemInvalidKey         = "invalidKey"
+	NodeProblemControlUnavailable = "controlUnavailable"
+)
 
 type NodeController interface {
 	Ensure(LineConfig) error
@@ -79,15 +86,16 @@ func (n *lineNodes) stopAll() error {
 }
 
 type lineRuntime struct {
-	line           wire.Line
-	config         LineConfig
-	ensured        bool
-	startAttempted bool
-	running        bool
-	registeredIP   string
-	failures       int
-	nextEnrollment time.Time
-	view           LineSnapshot
+	line               wire.Line
+	config             LineConfig
+	ensured            bool
+	startAttempted     bool
+	running            bool
+	registeredIP       string
+	failures           int
+	nextEnrollment     time.Time
+	view               LineSnapshot
+	interactiveStarted bool
 }
 
 type lineUpdate struct {
@@ -107,6 +115,7 @@ type linePass struct {
 	owner    lineOwner
 	lines    []wire.Line
 	disabled map[string]bool
+	logins   map[string]lineLoginRequest
 	host     HostStatus
 	epoch    uint64
 	refresh  bool
@@ -134,6 +143,7 @@ func (k *Kernel) linePassLocked() linePass {
 		pass.owner = lineOwner{k.client, k.state.Account.ID, k.generation}
 		pass.lines = slices.Clone(k.state.Lines)
 		pass.disabled = k.state.DisabledLines
+		pass.logins = maps.Clone(k.lineLogins)
 	}
 	if pass.owner.client != nil && k.phase == LoggedIn && k.maintenanceAllowed() {
 		ctx, stop := context.WithCancel(k.work)
@@ -173,6 +183,7 @@ func (k *Kernel) SetLineEnabled(line string, enabled bool) error {
 	if err := k.storeLocked(next); err != nil {
 		return err
 	}
+	delete(k.lineLogins, line)
 	k.invalidateLinesLocked()
 	k.notifyLocked()
 	return nil
@@ -225,11 +236,18 @@ func (k *Kernel) watchLines() {
 				r.startAttempted = false
 				r.running = false
 				r.registeredIP = ""
+				r.interactiveStarted = false
 			}
 			activePreviously = false
 		}
 		if pass.owner != previousOwner {
 			clear(runtime)
+			// Retain enough cached identity to remove old personal nodes after an app restart.
+			for _, line := range pass.lines {
+				if line.Kind != "platform" {
+					runtime[line.ID] = &lineRuntime{line: line, config: lineConfig(line)}
+				}
+			}
 			fetchAt = time.Time{}
 			previousOwner = pass.owner
 		}
@@ -252,11 +270,18 @@ func (k *Kernel) watchLines() {
 		} else {
 			k.publishLineUpdate(pass, pausedLines(pass, false))
 		}
+		next := lineInterval
+		for _, r := range runtime {
+			if r.interactiveStarted && r.view.State == "needsLogin" && r.view.AuthURL == "" {
+				next = time.Second
+				break
+			}
+		}
 		select {
 		case <-k.ctx.Done():
 			return
 		case <-changed:
-		case <-k.clock.After(lineInterval):
+		case <-k.clock.After(next):
 		}
 	}
 }
@@ -291,19 +316,31 @@ func (k *Kernel) fetchLines(active session) ([]wire.Line, error) {
 	seen := make(map[string]bool, len(output.Lines))
 	result := make([]wire.Line, 0, len(output.Lines))
 	k.mu.Lock()
-	expectedHostname := "qd-" + strconv.Itoa(k.state.Device.NID)
+	number, deviceName := k.state.Device.NID, k.state.Device.Name
 	k.mu.Unlock()
+	expectedHostname := "qd-" + strconv.Itoa(number)
+	personalHostname := personalLineHostname(deviceName, number)
+	kinds := make(map[string]bool, 2)
 	for _, line := range output.Lines {
 		if !wire.ValidLineID(line.ID) || seen[line.ID] {
 			return nil, ErrInternal
 		}
 		seen[line.ID] = true
-		if line.Kind != "platform" {
+		switch line.Kind {
+		case "platform":
+			if line.ID != "platform" || line.Enrollment != "managed" || !wire.ValidDeviceName(line.Name) ||
+				(line.Available && (!wire.ValidServerURL(line.ControlURL, k.loopback) || line.Hostname != expectedHostname)) {
+				return nil, ErrInternal
+			}
+		case "headscale", "tailscale":
+			if kinds[line.Kind] || !validPersonalLine(line, k.loopback) {
+				return nil, ErrInternal
+			}
+			kinds[line.Kind] = true
+			line.Hostname = personalHostname
+		default:
+			// An older kernel can still reach the public network when new line kinds are added.
 			continue
-		}
-		if line.ID != "platform" || line.Enrollment != "managed" || !wire.ValidDeviceName(line.Name) ||
-			(line.Available && (!wire.ValidServerURL(line.ControlURL, k.loopback) || line.Hostname != expectedHostname)) {
-			return nil, ErrInternal
 		}
 		result = append(result, line)
 	}
@@ -346,7 +383,10 @@ func (k *Kernel) lineFetchFailed(pass linePass) {
 }
 
 func newLineView(line wire.Line, enabled bool) LineSnapshot {
-	return LineSnapshot{ID: line.ID, Kind: line.Kind, Name: line.Name, Enrollment: line.Enrollment, Enabled: enabled}
+	return LineSnapshot{
+		ID: line.ID, Kind: line.Kind, Name: line.Name, Enrollment: line.Enrollment, Enabled: enabled,
+		ControlURL: line.ControlURL, CredentialExpiresAt: line.CredentialExpiresAt,
+	}
 }
 
 func lineReason(code string) string {
@@ -357,6 +397,8 @@ func lineReason(code string) string {
 		return "此线路已停用"
 	case "unhealthy":
 		return "组网服务暂不可用"
+	case "credential_expired":
+		return "共享接入密钥已过期"
 	default:
 		return "此线路暂不可用"
 	}
@@ -382,6 +424,18 @@ func (k *Kernel) reconcileLines(pass linePass, runtime map[string]*lineRuntime) 
 			r = &lineRuntime{}
 			runtime[line.ID] = r
 		}
+		if line.Kind != "platform" {
+			if line.CredentialExpiresAt != nil && *line.CredentialExpiresAt <= pass.active.client.now().Unix() && line.Available {
+				line.Available, line.Reason = false, "credential_expired"
+			}
+			changedConfig := line.ControlURL != r.line.ControlURL || line.Enrollment != r.line.Enrollment
+			if changedConfig {
+				r.interactiveStarted, r.registeredIP = false, ""
+			}
+			if pass.refresh || changedConfig || line.Available != r.line.Available || !sameLineExpiry(line, r.line) {
+				r.failures, r.nextEnrollment = 0, time.Time{}
+			}
+		}
 		r.line = line
 		r.view = newLineView(line, !pass.disabled[line.ID])
 		k.reconcileLine(pass, r)
@@ -398,6 +452,7 @@ func (k *Kernel) reconcileLines(pass linePass, runtime map[string]*lineRuntime) 
 	}
 	for id, r := range runtime {
 		if !known[id] {
+			k.takeLineLogin(pass, r.line)
 			if err := k.removeLine(id); err != nil {
 				lifecycleError = true
 				r.view.State, r.view.Message = "error", "账号线路清理失败，正在重试"
@@ -455,7 +510,18 @@ func (k *Kernel) reconcileLine(pass linePass, r *lineRuntime) {
 	view := &r.view
 	switch {
 	case !view.Enabled || !line.Available:
-		if r.startAttempted {
+		k.takeLineLogin(pass, line)
+		r.interactiveStarted = false
+		switch {
+		case line.Kind != "platform" && !line.Available && line.Reason == "disabled":
+			if r.config.ID != "" {
+				if err := k.removeLine(line.ID); err != nil {
+					view.State, view.Message = "error", "账号线路清理失败，正在重试"
+					return
+				}
+				r.config = LineConfig{}
+			}
+		case r.startAttempted:
 			if err := k.stopLine(line.ID); err != nil {
 				view.State, view.Message = "error", "账号线路停止失败，正在重试"
 				return
@@ -469,36 +535,42 @@ func (k *Kernel) reconcileLine(pass linePass, r *lineRuntime) {
 		}
 		return
 	}
-	config := LineConfig{line.ID, line.Kind, line.ControlURL, line.Hostname}
+	config := lineConfig(line)
 	if err := k.ensureLine(r, config); err != nil {
 		view.State, view.Message = "error", "无法启动账号线路"
 		return
 	}
-	var status NodeStatus
-	err := k.nodes.call(func(c NodeController) error {
-		var err error
-		status, err = c.Status(line.ID)
-		return err
-	})
+	status, err := k.lineStatus(pass, r)
 	if err != nil {
 		view.State, view.Message = "error", "无法读取账号线路状态"
+		if errors.Is(err, wire.ErrInvalidTailnetAuthURL) {
+			view.Message = wire.ErrInvalidTailnetAuthURL.Error()
+		} else if line.Kind != "platform" {
+			view.Message = "无法连接组网控制服务器"
+		}
 		r.running = false
 		return
 	}
-	if status.State == "NeedsLogin" {
+	if status.State == "NeedsLogin" && line.Enrollment != "interactive" {
 		r.running, r.registeredIP = false, ""
-		view.State, view.Message = "needsLogin", "正在等待账号入网"
 		if k.clock.Now().Before(r.nextEnrollment) {
+			view.State, view.Message = "needsLogin", "正在等待账号入网"
+			if line.Kind != "platform" && r.setProblem(status.Problem) {
+				return
+			}
 			if r.failures > 0 {
-				view.State, view.Message = "error", "账号入网失败，稍后自动重试"
+				view.State, view.Message = "error", r.enrollmentMessage()
 			}
 			return
 		}
 		status, err = k.enrollLine(pass, r)
 		if err != nil {
-			view.State, view.Message = "error", "账号入网失败，稍后自动重试"
+			view.State, view.Message = "error", r.enrollmentMessage()
 			return
 		}
+	}
+	if line.Kind != "platform" && status.State != "Running" && r.setProblem(status.Problem) {
+		return
 	}
 	k.setNodeStatus(pass, r, status)
 }
@@ -546,6 +618,13 @@ func (k *Kernel) enrollLine(pass linePass, r *lineRuntime) (status NodeStatus, e
 	if result.Mode != "authKey" || result.AuthKey == "" || len(result.AuthKey) > 1024 || result.ExpiresAt <= now {
 		return status, ErrInternal
 	}
+	if r.line.Kind != "platform" {
+		if result.ControlURL != "" && result.ControlURL != r.line.ControlURL ||
+			r.line.CredentialExpiresAt != nil && *r.line.CredentialExpiresAt != result.ExpiresAt {
+			return status, errLine
+		}
+		return k.applyLineKey(pass, r, result.AuthKey)
+	}
 	origin := result.ControlURL
 	if origin == "" {
 		var lines []wire.Line
@@ -573,11 +652,18 @@ func (k *Kernel) enrollLine(pass linePass, r *lineRuntime) (status NodeStatus, e
 		}
 		k.updateAssignedOrigin(pass, r.line)
 	}
+	return k.applyLineKey(pass, r, result.AuthKey)
+}
+
+func (k *Kernel) applyLineKey(pass linePass, r *lineRuntime, authKey string) (status NodeStatus, err error) {
+	if !k.linePassCurrent(pass) {
+		return status, context.Canceled
+	}
 	err = k.nodes.call(func(c NodeController) error {
 		if err := pass.active.ctx.Err(); err != nil {
 			return err
 		}
-		status, err = c.Login(r.line.ID, result.AuthKey)
+		status, err = c.Login(r.line.ID, authKey)
 		return err
 	})
 	return
@@ -605,6 +691,7 @@ func (k *Kernel) setNodeStatus(pass linePass, r *lineRuntime, status NodeStatus)
 	r.running = false
 	switch status.State {
 	case "Running":
+		r.interactiveStarted = false
 		ip, err := netip.ParseAddr(status.IP)
 		if err != nil || ip.Zone() != "" || !ip.IsGlobalUnicast() {
 			view.State, view.Message = "error", "账号线路未取得有效地址"
@@ -617,18 +704,29 @@ func (k *Kernel) setNodeStatus(pass linePass, r *lineRuntime, status NodeStatus)
 			var response wire.LineNodeResponse
 			err := k.deviceRequest(pass.active.ctx, pass.active, http.MethodPost, "/lines/"+r.line.ID+"/node",
 				wire.LineNodeRequest{IP: view.IP, Hostname: r.line.Hostname}, &response)
-			if err == nil && response.OK && response.Verified {
+			if err == nil && response.OK && (r.line.Kind != "platform" || response.Verified) {
 				r.registeredIP = view.IP
-			} else {
+			} else if r.line.Kind == "platform" {
 				view.Message = "线路已入网，正在核验本机地址"
+			} else {
+				view.Message = "线路已入网，正在上报本机地址"
 			}
 		}
 	case "NeedsMachineAuth":
+		r.interactiveStarted = false
 		view.State, view.Message = "needsApproval", "等待管理员批准设备"
 	case "NeedsLogin":
-		view.State, view.Message = "needsLogin", "正在等待账号入网"
+		if r.line.Enrollment == "interactive" {
+			k.setInteractiveView(r, status.AuthURL)
+		} else {
+			view.State, view.Message = "needsLogin", "正在等待账号入网"
+		}
 	case "Starting", "Stopped", "NoState":
-		view.State, view.Message = "starting", "正在启动账号线路"
+		if r.line.Enrollment == "interactive" && r.interactiveStarted && status.AuthURL != "" {
+			k.setInteractiveView(r, status.AuthURL)
+		} else {
+			view.State, view.Message = "starting", "正在启动账号线路"
+		}
 	default:
 		view.State, view.Message = "error", "无法读取账号线路状态"
 	}
@@ -651,11 +749,15 @@ func (k *Kernel) publishLineUpdate(pass linePass, update lineUpdate) {
 		k.signalPresence()
 	}
 	k.lineViews, k.lineRoutes = update.views, update.routes
+	if pass.active.ctx != nil {
+		_ = k.syncLineExpiryNoticesLocked(pass.lines, pass.active.client.now())
+	}
 	k.refreshLocked()
 }
 
 func (k *Kernel) resetLineStateLocked() error {
 	k.lineViews, k.lineRoutes, k.linePresence = nil, nil, nil
+	clear(k.lineLogins)
 	if k.nodes != nil {
 		return k.nodes.stopAll()
 	}

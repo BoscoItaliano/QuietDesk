@@ -308,6 +308,14 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, kernel.ErrInvalid
 		}
 		return ok{true}, k.SetHost(kernel.HostStatus{Sharing: *params.Sharing, Port: *params.Port, UDP: *params.UDP, LAN: *params.LAN})
+	case "account.line.login":
+		var params struct {
+			Line string `json:"line"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, kernel.ErrInvalid
+		}
+		return ok{true}, k.StartLineLogin(params.Line)
 	case "account.line.setEnabled":
 		var params struct {
 			Line    string `json:"line"`

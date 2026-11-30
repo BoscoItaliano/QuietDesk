@@ -65,6 +65,7 @@ type Kernel struct {
 	lineEpoch      uint64
 	cancelLinePass context.CancelFunc
 	lineRefresh    bool
+	lineLogins     map[string]lineLoginRequest
 	lineViews      []LineSnapshot
 	lineRoutes     []wire.Line
 	linePresence   []wire.PresenceLine
@@ -316,6 +317,9 @@ func (k *Kernel) SetForeground(active bool) error {
 	}
 	if k.foreground != active {
 		k.foreground = active
+		if !active {
+			clear(k.lineLogins)
+		}
 		if !k.maintenanceAllowed() && k.client != nil {
 			for id := range k.idSessions {
 				k.retireIDLocked(id, k.client.now().Unix())

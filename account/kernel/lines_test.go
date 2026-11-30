@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -38,19 +39,21 @@ func (c *lineClock) After(d time.Duration) <-chan time.Time {
 func (c *lineClock) advance(d time.Duration) { c.offset.Add(int64(d)) }
 
 type lineFixture struct {
-	clock        lineClock
-	nodes        *nodetest.Controller
-	public       ed25519.PublicKey
-	private      ed25519.PrivateKey
-	legacy       bool
-	mode         atomic.Int32
-	enrolled     atomic.Int32
-	reported     atomic.Int32
-	mu           sync.Mutex
-	device       wire.DeviceRegistration
-	holdList     atomic.Bool
-	listStarted  chan struct{}
-	listCanceled chan struct{}
+	clock            lineClock
+	nodes            *nodetest.Controller
+	public           ed25519.PublicKey
+	private          ed25519.PrivateKey
+	legacy           bool
+	mode             atomic.Int32
+	enrolled         atomic.Int32
+	reported         atomic.Int32
+	mu               sync.Mutex
+	device           wire.DeviceRegistration
+	personal         []wire.Line
+	personalReported map[string]int
+	holdList         atomic.Bool
+	listStarted      chan struct{}
+	listCanceled     chan struct{}
 
 	assignmentCommitted     chan struct{}
 	firstEnrollmentCanceled chan struct{}
@@ -61,6 +64,8 @@ type lineFixtureOptions struct {
 	failLogin           bool
 	emitAssignmentEvent bool
 	hideInterfaces      bool
+	personal            []wire.Line
+	nodeController      func(*nodetest.Controller) kernel.NodeController
 }
 
 func lineTestKernel(t *testing.T, options lineFixtureOptions) (*kernel.Kernel, *lineFixture) {
@@ -70,7 +75,8 @@ func lineTestKernel(t *testing.T, options lineFixtureOptions) (*kernel.Kernel, *
 		t.Fatal(err)
 	}
 	f := &lineFixture{public: public, private: private, legacy: options.legacy, nodes: nodetest.New("100.64.0.92"),
-		listStarted: make(chan struct{}, 1), listCanceled: make(chan struct{}, 1)}
+		listStarted: make(chan struct{}, 1), listCanceled: make(chan struct{}, 1),
+		personal: options.personal, personalReported: make(map[string]int)}
 	if options.emitAssignmentEvent {
 		f.assignmentCommitted = make(chan struct{})
 		f.firstEnrollmentCanceled = make(chan struct{})
@@ -88,8 +94,12 @@ func lineTestKernel(t *testing.T, options lineFixtureOptions) (*kernel.Kernel, *
 	if options.hideInterfaces {
 		addresses = func() []netip.Addr { return nil }
 	}
+	var controller kernel.NodeController = f.nodes
+	if options.nodeController != nil {
+		controller = options.nodeController(f.nodes)
+	}
 	k, err := kernel.Open(kernel.Options{StateDir: filepath.Join(t.TempDir(), "state"), StorageKey: storage[:], DefaultServer: server.URL,
-		AllowLoopbackHTTP: true, Foreground: true, Clock: &f.clock, Nodes: f.nodes,
+		AllowLoopbackHTTP: true, Foreground: true, Clock: &f.clock, Nodes: controller,
 		LocalAddresses: addresses,
 		Device:         kernel.DeviceMetadata{Name: "Fixture", Platform: "android", AppVersion: "0.8.0", Caps: []string{"viewer", "qdax1"}}})
 	if err != nil {
@@ -178,6 +188,9 @@ func (f *lineFixture) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			lines = append(lines, line)
 		}
+		f.mu.Lock()
+		lines = append(lines, f.personal...)
+		f.mu.Unlock()
 		value = wire.LinesResponse{Rev: 2, Lines: lines}
 	case "/api/v1/lines/platform/enroll":
 		if f.enrolled.Add(1) == 1 && f.assignmentCommitted != nil {
@@ -207,6 +220,13 @@ func (f *lineFixture) serve(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/presence":
 		value = wire.PresenceResponse{OK: true, Interval: 30}
 	default:
+		if id, action, found := strings.Cut(strings.TrimPrefix(r.URL.Path, "/api/v1/lines/"), "/"); strings.HasPrefix(r.URL.Path, "/api/v1/lines/") && found {
+			value = f.servePersonal(w, r, id, action, now)
+			if value != nil {
+				break
+			}
+			return
+		}
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}

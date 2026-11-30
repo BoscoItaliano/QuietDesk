@@ -150,6 +150,7 @@ void  qd_account_stop(uint64_t handle);
 | --- | --- | --- | --- |
 | `account.host.set` | `{"sharing", "port", "udp", "lan"}` | 成功 | 原生层在共享状态、端口或本机地址变化时调用。内核据此发布端口并上报在线状态 |
 | `account.line.setEnabled` | `{"line", "enabled"}` | 成功 | 仅影响本机 |
+| `account.line.login` | `{"line"}` | 成功 | 请求交互线路网页登录，登录地址由后续账号快照提供 |
 | `account.routes` | `{"uuid"}` | 线路计划，见下 | 同账号目标。阶段二接受 `{"nid"}` |
 | `account.line.open` | `{"line", "ip", "port"}` | `{"localPort"}` | 打开到对端的回环转接口，TCP 与 UDP 同端口 |
 | `account.line.path` | `{"localPort"}` | `{"path"?}` | 仅查询当前账号拥有的转接端口。已观测路径为 `p2p` 或 `derp`，未知时省略。 |
@@ -265,10 +266,10 @@ type NodeController interface {
    - `Running`：地址有变化时调用 `/lines/{id}/node`。
    - `NeedsLogin`：`managed` 与 `shared_key` 线路调用 `/lines/{id}/enroll` 取密钥后 `Login`。同一线路两次入网尝试之间至少间隔 60 秒，连续失败按 1、5、15 分钟退避。`interactive` 线路等待用户触发。
    - `NeedsMachineAuth`：状态显示"等待管理员批准设备"。
-3. 服务端列表里已不存在的线路调用 `Logout` 与 `Remove`。
+3. 服务端已删除或停用的个人线路调用 `Logout` 与 `Remove`。本机单独关闭时调用 `Stop`，下次启用可继续使用已有登记。
 4. 被控状态为共享中时调用 `Share(port, udp)`，否则 `Share(0, false)`。
 
-公共网络节点的主机名使用服务端下发的 `hostname`。入网密钥只能交给响应中指定的控制服务器。旧服务未附该地址时，先重新拉取线路；无法确定地址时放弃该密钥。节点密钥到期后 tsnet 回到 `NeedsLogin`，循环自动重新入网，满足 R-LINE-04。
+公共网络节点的主机名使用服务端下发的 `hostname`。公共入网密钥只能交给响应中指定的控制服务器。旧服务未附该地址时，先重新拉取线路；无法确定地址时放弃该密钥。个人线路节点主机名为 `quietdesk-` 加本机规范化设备名。本人上报的个人地址得到 `ok:true` 即登记成功，公共地址仍须 `verified:true`。个人密钥只交给当前线路配置的控制服务器。节点密钥到期后 tsnet 回到 `NeedsLogin`，循环自动重新入网，满足 R-LINE-04。
 
 ## 8. 选路
 
@@ -360,9 +361,9 @@ type NodeController interface {
 ## 10. 个人线路与配置同步（阶段三）
 
 - 个人线路出现在 `/lines` 列表里，与公共网络共用 [§ 7](#7-线路与节点控制器) 的协调循环。
-- `interactive` 线路：原生层调用 `account.line.login {"line"}`，内核调用 `Login(lineID, "")`，把校验过的登录地址写入 `lines[].authURL`，原生层用系统浏览器打开。
-- 登录地址校验沿用 `tailnet/internal/node.ValidAuthURL` 的规则：必须属于该线路的控制服务器。
-- 凭据即将到期时加入 `lineExpiring` 通知。
+- `interactive` 线路：原生层调用 `account.line.login {"line"}`，内核调用 `Login(lineID, "")`，把校验过的登录地址写入后续账号快照 `lines[].authURL`。原生层等待快照中本次申请线路出现有效地址，用系统浏览器打开。登录成功或线路停用时清除地址。
+- 登录地址校验沿用 `tailnet/internal/node.ValidAuthURL` 的规则：必须属于该线路的控制服务器。个人 Headscale 可配置部署路径，反向代理仍需转发 tsnet 在源站根路径的 `/ts2021` 升级请求。
+- 快照中的可选 `lines[].controlURL` 和 `lines[].credentialExpiresAt` 分别提供实际控制地址与共享密钥到期时间。按服务器校正时间，距同一线路的同一次到期七天以内时产生一条 `lineExpiring` 通知，`notices[].line` 指向线路 ID。用户可关闭提醒，已关闭的同一次提醒在重启后仍保持关闭。
 - 快照增加 `relayConfigs`：`[{"id", "name", "address", "accessKey", "certSHA256"}]`，内容来自 `/relay-configs`。原生层把它们作为只读条目并入现有中继设置，不写入用户手动配置的节点列表。
 
 ## 11. 桥接错误码
