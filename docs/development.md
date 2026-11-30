@@ -106,6 +106,12 @@ python3 scripts/check-server-docker.py
 
 Headscale 检查使用固定版本，默认按发行校验值核验下载。已有核验过的本地二进制可通过 `QUIETDESK_HEADSCALE_BIN` 指定。互通检查使用短期测试账号、独立数据目录与回环服务。正式环境的权限、存储、部署和公网线路另行验收。
 
+### 阶段四验收与运维构建
+
+- Headscale 有默认 API 检查及 `--connectivity`、`--grants`、`--personal`、`--migrate` 四个模式。默认检查单独运行，四种模式可以在一次命令里组合。中继客户端另有 `--ticket` 和 `--build-only`，真实票据和旧接入码场景均纳入回归。
+- 发布源码的版本与构建号应在干净检出中核对。账号服务构建后运行 `python3 scripts/package-server.py outputs/server`，再校验 Linux 两种架构的清单与 SHA-256。检查服务器与中继的 Docker 部署时使用独立项目名和数据卷。
+- 压测运行在隔离服务和专用数据库中。复测保留命令、运行时、配置、端到端延迟与过程日志，在输出记录中区分真实 Headscale、假节点和四端原生夹具。容量数字、证据与真机范围见[容量记录](account/10-capacity.md)和[最终核对](account/11-final-verification.md)。
+
 ## 更新签名与发布
 
 系统代码签名、安装包校验与更新清单验签分别检查平台签名身份、下载字节和更新元数据。[QuietDeskUpdateTool](../Sources/QuietDeskUpdateTool/main.swift) 用 Ed25519 签发更新清单，并用版本、构建号、包大小和 SHA-256 等元数据核对归档。四个平台的签名上下文各自独立。

@@ -45,6 +45,8 @@ QuietDesk 是原生跨平台远程桌面。用 Mac、Windows、iPhone、iPad 或
 
 两端登录同一 QuietDesk 账号服务后，可从「我的设备」连接同账号设备，也可用「通过设备 ID 连接」输入对方的设备 ID 与验证码或固定密码。[设备 ID、验证与信任](docs/account.md#通过设备-id-连接)
 
+可在个人中心开启两步验证、管理新设备批准及退出网页会话。Mac、Windows 和 Android 被控端还可管理跨账号来访名单和提交举报。[账号安全与设备批准](docs/account.md#账号安全与设备批准) · [来访名单与举报](docs/account.md#来访名单与举报)
+
 ## 连接线路
 
 - **局域网直连。** Mac 可通过 Bonjour 广播共享，Mac、iOS 和 Android 可发现这类设备。支持的控制端可为已保存设备发送 Wake-on-LAN 唤醒包。[发现、直连与唤醒](docs/usage.md#发现直连与唤醒)
