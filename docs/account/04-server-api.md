@@ -1,0 +1,288 @@
+# 04 账号服务接口
+
+[返回索引](README.md) · [线格式](03-wire-formats.md) · [服务端设计](05-server-design.md) · [内核](06-kernel.md)
+
+本文规定账号服务对设备开放的 HTTP 接口。数据结构定义在 `account/wire`，账号服务与账号内核共用。管理后台与个人中心是服务端渲染的网页，不在本文范围，见 [05-server-design.md § 9](05-server-design.md#9-管理后台与个人中心)。
+
+## 1. 约定
+
+- 基础路径 `/api/v1`。请求体与响应体均为 JSON，`Content-Type: application/json`。请求体上限 64 KiB。
+- 鉴权分三类：
+  - **公开**：无需签名。
+  - **引导**：按 [03 § 4](03-wire-formats.md#4-请求签名) 的引导规则，用请求体里的设备公钥验签。
+  - **设备**：按 [03 § 4](03-wire-formats.md#4-请求签名) 用已登记的设备公钥验签。
+- 成功返回 2xx。失败返回下面的结构，`message` 是可直接展示的中文：
+
+```json
+{"error": {"code": "rate_limited", "message": "操作过于频繁，请稍后再试", "retryAfter": 30}}
+```
+
+- 所有接口都可能返回 [§ 9](#9-错误码) 的通用错误。各接口只列出特有错误。
+- 标注"阶段二""阶段三"的接口在对应阶段之前返回 404。
+
+## 2. 服务信息与工作量证明
+
+### `GET /api/v1/server/info`（公开）
+
+```json
+{
+  "serverID": "<32 位 hex>", "name": "QuietDesk", "version": "0.1.0", "time": 1764460800,
+  "registration": "closed",
+  "webURL": "https://desk.example.com",
+  "features": {"platformNetwork": true, "platformRelay": false, "idConnect": false, "personalLines": false},
+  "certKeys": [{"kid": "c1", "pub": "<b64u>"}],
+  "ticketKeys": [{"kid": "t1", "pub": "<b64u>"}],
+  "policy": {"certTTL": 604800, "presenceInterval": 30,
+             "minClient": {"macos": "", "windows": "", "ios": "", "android": ""}}
+}
+```
+
+- `registration` 取 `closed`、`invite`、`open`。
+- `minClient` 为空串表示不限制。客户端版本低于要求时，登录返回 `client_too_old`。
+
+### `POST /api/v1/pow/challenge`（公开）
+
+请求 `{"purpose": "register"}`，`purpose` 取 `register`、`login`、`forgot`、`deviceCode`。响应 `{"id": "...", "salt": "<b64u>", "bits": 18, "expiresAt": 1764460920}`。
+
+## 3. 认证与设备登记
+
+设备信息对象 `device` 在本节各接口中相同：
+
+```json
+{"uuid": "<deviceUUID>", "name": "书房的 Mac", "platform": "macos", "model": "Mac14,2",
+ "appVersion": "0.8.0", "osVersion": "15.1", "signPub": "<b64u>",
+ "caps": ["host", "viewer", "qdax1", "scope-full1"]}
+```
+
+登记成功的响应在本节各接口中相同，下称**登录响应**：
+
+```json
+{
+  "account": {"id": "<accountID>", "username": "alice", "displayName": "Alice", "role": "user"},
+  "device": {"uuid": "<deviceUUID>", "nid": 123456789, "name": "书房的 Mac"},
+  "cert": "QDC1....", "certExp": 1765065600, "serverTime": 1764460800
+}
+```
+
+登记规则：
+
+- `uuid` 首次出现时分配新的设备 ID。同一 `uuid` 且公钥相同再次登录时沿用原设备 ID，即使换了账号。
+- `uuid` 已存在但公钥不同时返回 `device_conflict`，内核应生成新的 `uuid` 重试一次。
+- 账号的有效设备数达到上限时返回 `device_limit`。
+- 登记成功后向账号下其他设备推送 `notice.newDevice` 与 `directory.changed`。
+
+| 接口 | 鉴权 | 请求 | 响应 | 特有错误 |
+| --- | --- | --- | --- | --- |
+| `POST /auth/login` | 引导 | `{"username", "password", "totp"?, "pow"?, "device"}` | 登录响应 | `invalid_credentials`、`totp_required`、`totp_invalid`、`pow_required`、`account_disabled`、`email_unverified`、`device_limit`、`device_conflict`、`client_too_old` |
+| `POST /auth/enroll` | 引导 | `{"token", "device"}` | 登录响应 | `token_invalid`、`device_limit`、`device_conflict`、`client_too_old` |
+| `POST /auth/device-code` | 引导 | `{"device", "pow"}` | `{"userCode": "ABCD-2345", "pollToken": "...", "expiresAt", "interval": 3}` | `pow_required`、`pow_invalid`、`client_too_old` |
+| `POST /auth/device-code/poll` | 引导 | `{"pollToken"}` | 202 `{"status": "pending"}`，或 200 登录响应 | `expired`、`denied`、`device_limit` |
+| `POST /device/cert` | 设备 | 空对象 | `{"cert", "certExp"}` | 无 |
+
+- `username` 也接受已验证的邮箱。
+- `pow_required` 的错误体附带一个新挑战：`{"error": {...}, "challenge": {"id", "salt", "bits", "expiresAt"}}`。
+- `totp` 接受 6 位动态码或一个恢复码。
+- `/auth/device-code/poll` 的 `X-QD-Device` 必须是申请时的设备。
+
+注册、邮箱验证、找回密码、两步验证的开启都在网页完成，不提供设备接口。
+
+## 4. 设备、目录与在线状态
+
+| 接口 | 鉴权 | 请求 | 响应 |
+| --- | --- | --- | --- |
+| `GET /devices` | 设备 | 无 | 目录，见下 |
+| `PATCH /devices/{uuid}` | 设备 | `{"name"}` | `{"ok": true}` |
+| `DELETE /devices/{uuid}` | 设备 | 无 | `{"ok": true}` |
+| `POST /presence` | 设备 | 在线状态，见下 | `{"ok": true, "interval": 30, "rev": 43}` |
+| `POST /audit/sessions` | 设备 | 会话记录，见下 | `{"ok": true}` |
+
+- `{uuid}` 只能是本账号的设备，否则返回 `not_found`。删除自己等同退出登录。
+- 删除设备时，账号服务撤销该设备、删除其公共网络节点，并向账号下全部设备推送 `device.revoked` 与 `directory.changed`。
+
+**目录**
+
+```json
+{"rev": 42, "devices": [
+  {"uuid": "<deviceUUID>", "nid": 123456789, "name": "书房的 Mac", "platform": "macos", "model": "Mac14,2",
+   "appVersion": "0.8.0", "caps": ["host", "viewer", "qdax1", "scope-full1"],
+   "online": true, "lastSeen": 1764460790,
+   "sharing": true, "port": 5908, "udp": true, "accountDirect": true,
+   "lan": ["192.168.1.5"],
+   "lines": [{"line": "platform", "ip": "100.64.0.5"}],
+   "relay": {"node": "r1", "online": true},
+   "idConnect": {"accept": true}}
+]}
+```
+
+- 目录只包含本账号未撤销的设备，含请求方自己。
+- `online` 为真表示 90 秒内收到过在线上报。离线设备的 `sharing`、`lan`、`lines`、`relay`、`idConnect` 省略。
+- `lines[].ip` 对公共网络取账号服务向 Headscale 核实过的地址，对个人线路取设备上报的地址。
+
+**在线上报**
+
+```json
+{"sharing": true, "port": 5908, "udp": true, "accountDirect": true,
+ "lan": ["192.168.1.5"], "lines": [{"line": "platform", "ip": "100.64.0.5", "state": "running"}],
+ "relay": {"node": "r1", "online": true}, "idConnect": {"accept": true, "confirm": false},
+ "appVersion": "0.8.0", "caps": ["host", "viewer", "qdax1", "scope-full1"]}
+```
+
+- 设备每 `interval` 秒上报一次，状态变化时立即上报。`lan` 最多 4 项，只含单播地址。
+- 上报内容与上次不同，或设备由离线变在线时，目录版本号加一并推送 `directory.changed`。
+- `relay` 与 `idConnect` 在阶段二之前省略。
+
+**会话记录**
+
+```json
+{"peer": "<deviceUUID>", "role": "viewer", "mode": "account", "route": "line:platform",
+ "startedAt": 1764460800, "endedAt": 1764461400, "result": "ok", "reason": ""}
+```
+
+`route` 取 `lan`、`line:<线路 ID>`、`relay`。`result` 取 `ok`、`failed`、`denied`。同账号会话结束后尽力上报，失败不重试。
+
+## 5. 事件
+
+### `GET /api/v1/events?cursor=<n>&wait=<秒>`（设备）
+
+- 有游标之后的事件时立即返回，否则最多等待 `wait` 秒（上限 25）后返回空列表。
+- 首次调用不带 `cursor`，返回当前游标和空列表。
+
+```json
+{"cursor": 123, "events": [{"seq": 122, "type": "directory.changed", "data": {"rev": 43}}]}
+```
+
+- 游标过旧时返回 `{"reset": true, "cursor": 123}`，内核须重新拉取目录、线路和服务信息。
+- 事件保留 24 小时。
+
+| 事件 | 接收者 | 数据 | 内核的处理 |
+| --- | --- | --- | --- |
+| `directory.changed` | 账号下全部设备 | `{"rev"}` | 重新拉取目录 |
+| `device.revoked` | 账号下全部设备 | `{"uuid"}` | 是自己则清除本机账号数据；否则更新目录并通知原生层清理该设备的会话凭据 |
+| `account.signedOut` | 账号下全部设备 | `{"reason"}` | 清除本机账号数据 |
+| `lines.changed` | 账号下全部设备 | `{"rev"}` | 重新拉取线路 |
+| `policy.changed` | 全部在线设备 | 空对象 | 重新拉取服务信息 |
+| `notice.newDevice` | 账号下其他设备 | `{"uuid", "name", "platform", "at"}` | 放入通知列表 |
+| `session.incoming`（阶段二） | 被控设备 | 见 [§ 7](#7-会话牵线与中继票据阶段二) | 记录来访事件 |
+| `session.ended`（阶段二） | 会话双方 | `{"session", "reason"}` | 结束对应会话的心跳 |
+
+## 6. 线路
+
+| 接口 | 鉴权 | 请求 | 响应 | 特有错误 |
+| --- | --- | --- | --- | --- |
+| `GET /lines` | 设备 | 无 | 线路列表，见下 | 无 |
+| `POST /lines/{id}/enroll` | 设备 | 空对象 | `{"mode": "authKey", "authKey", "expiresAt"}` 或 `{"mode": "interactive"}` | `line_unavailable`、`capacity`、`upstream_error` |
+| `POST /lines/{id}/node` | 设备 | `{"ip", "hostname"}` | `{"ok": true, "verified": true}` | `line_unavailable` |
+
+```json
+{"rev": 7, "lines": [
+  {"id": "platform", "kind": "platform", "name": "公共网络", "controlURL": "https://hs1.example.com",
+   "enrollment": "managed", "priority": 20, "hostname": "qd-123456789", "available": true, "reason": ""},
+  {"id": "ln_ab12cd34ef56", "kind": "headscale", "name": "我的 Headscale", "controlURL": "https://hs.example.net",
+   "enrollment": "shared_key", "priority": 10, "available": true, "reason": ""}
+]}
+```
+
+- `priority` 越小越优先。个人线路默认 10，公共网络固定 20。
+- `available` 为假时 `reason` 取 `capacity`（容量已满）、`disabled`（账号无权使用）、`unhealthy`（实例异常）。此时不得调用 `enroll`。
+- `kind` 为 `tailscale` 时 `controlURL` 为空串。
+- 公共网络的账号在首次调用 `enroll` 时被分配到实例。分配后 `controlURL` 不再变化，除非管理员迁移账号并推送 `lines.changed`。
+- `enroll` 返回的密钥只能使用一次，10 分钟内有效。`shared_key` 方式返回用户保存的那一把密钥。
+- `/lines/{id}/node` 在节点上线或地址变化时调用。公共网络会向 Headscale 核实主机名为 `hostname` 的节点属于该账号且地址一致，核实失败时 `verified` 为假，目录里不出现该地址。
+- 个人线路在阶段三之前不出现在列表里。
+
+## 7. 会话牵线与中继票据（阶段二）
+
+| 接口 | 鉴权 | 请求 | 响应 | 特有错误 |
+| --- | --- | --- | --- | --- |
+| `POST /sessions` | 设备 | `{"target": 123456789}` | 会话与线路，见下 | `target_unavailable`、`not_allowed`、`no_route`、`quota_exceeded` |
+| `POST /sessions/{id}/heartbeat` | 设备 | `{"state": "active", "route": "relay"}` | `{"ok": true, "ttl": 90}` | `not_found` |
+| `POST /sessions/{id}/end` | 设备 | `{"result", "seconds"}` | `{"ok": true}` | `not_found` |
+| `POST /relay/tickets` | 设备 | 见下 | `{"node", "endpoint", "certSHA256", "deviceID", "ticket", "exp"}` | `relay_unavailable`、`not_allowed`、`not_found` |
+
+**申请会话**
+
+```json
+{"session": "s_...", "expiresAt": 1764460920,
+ "host": {"nid": 123456789, "name": "客厅电脑", "platform": "windows"},
+ "routes": [
+   {"kind": "line", "line": "platform", "ip": "100.64.0.9", "port": 5908},
+   {"kind": "relay", "node": "r1", "endpoint": "tls://relay.example.com:7443", "certSHA256": null,
+    "deviceID": "<被控端 deviceUUID>", "ticket": "QDT1....", "udp": true}
+ ]}
+```
+
+- 目标不存在、已撤销、离线、未共享、不接受 ID 连接、目标账号无权接受，都返回同一个 `target_unavailable`。
+- 目标与请求方属于同一账号时返回 `not_allowed`，内核应改走同账号流程。
+- `routes` 至少一项，按尝试顺序排列。`line` 项只在临时互通授权已写入并生效后才出现。
+- 会话在 `expiresAt` 之前未收到任何心跳即过期。收到心跳后，90 秒内没有新的心跳即结束。
+- 成功后向被控设备推送：
+
+```json
+{"session": "s_...", "expiresAt": 1764460920, "routes": ["line", "relay"],
+ "viewer": {"uuid": "<deviceUUID>", "nid": 987654321, "name": "小李的手机", "platform": "ios", "account": "小李"}}
+```
+
+**心跳与结束**
+
+- 主控与被控两端在握手通过后各自每 30 秒发一次心跳。`state` 取 `connecting`、`active`。
+- `result` 取 `ok`、`bad_secret`、`denied`、`locked`、`failed`、`timeout`。被控端在握手失败时也要上报，用于 [08 § 4](08-security.md#4-滥用防护) 的计数。
+- 会话结束时账号服务撤销临时互通授权，并向另一端推送 `session.ended`。
+
+**中继票据**
+
+| 请求 | 条件 |
+| --- | --- |
+| `{"kind": "host"}` | 本机可作被控。返回本机所属中继节点的 `host` 票据 |
+| `{"kind": "viewer", "target": "<deviceUUID>"}` | 目标与本机同账号 |
+| `{"kind": "viewer", "session": "s_..."}` | 本机是该会话的主控端，会话未结束 |
+
+`certSHA256` 为 `null` 表示节点使用系统可验证的证书。
+
+## 8. 其他
+
+| 接口 | 鉴权 | 请求 | 响应 | 说明 |
+| --- | --- | --- | --- | --- |
+| `POST /enroll/tokens` | 设备 | 空对象 | `{"token", "link", "expiresAt"}` | 生成登录链接，供新设备扫码 |
+| `GET /enroll/device-code/{userCode}` | 设备 | 无 | `{"device": {"name", "platform", "model", "ip", "createdAt"}}` | 查看待确认的设备，错误 `not_found` |
+| `POST /enroll/device-code/{userCode}/approve` | 设备 | `{"approve": true}` | `{"ok": true}` | 同意或拒绝 |
+| `POST /web/link` | 设备 | 空对象 | `{"url", "expiresAt"}` | 一次性网页登录链接，60 秒内有效 |
+| `GET /relay-configs`（阶段三） | 设备 | 无 | `{"rev", "nodes": [{"id", "name", "address", "accessKey", "certSHA256"}]}` | 账号同步的自托管中继节点 |
+
+## 9. 错误码
+
+| HTTP | `code` | 含义 |
+| --- | --- | --- |
+| 400 | `bad_request` | 请求格式或字段不合法 |
+| 400 | `clock_skew` | 设备时间偏差过大。错误体附 `serverTime` |
+| 401 | `bad_signature` | 请求签名无效或随机数重复 |
+| 401 | `device_revoked` | 设备已被移除。内核须清除本机账号数据 |
+| 401 | `invalid_credentials` | 用户名或密码错误 |
+| 401 | `totp_required` / `totp_invalid` | 需要或未通过两步验证 |
+| 403 | `account_disabled` / `email_unverified` | 账号被禁用或邮箱未验证 |
+| 403 | `not_allowed` | 账号或设备无权执行该操作 |
+| 403 | `denied` | 设备码被拒绝 |
+| 404 | `not_found` | 资源不存在或不属于本账号 |
+| 404 | `target_unavailable` | 目标设备不可连接 |
+| 409 | `device_conflict` / `device_limit` | 设备标识冲突，或设备数达到上限 |
+| 409 | `no_route` | 没有可用线路 |
+| 409 | `line_unavailable` / `capacity` | 线路不可用或容量已满 |
+| 410 | `expired` / `token_invalid` | 设备码或登录链接已失效 |
+| 426 | `client_too_old` | 客户端版本低于要求 |
+| 428 | `pow_required` / `pow_invalid` | 需要或未通过工作量证明 |
+| 429 | `rate_limited` / `quota_exceeded` | 触发限流或配额。带 `retryAfter` |
+| 502 | `upstream_error` | Headscale 或 Tailscale 接口调用失败 |
+| 503 | `relay_unavailable` / `unavailable` | 平台中继不可用，或服务暂不可用 |
+
+## 10. 限流默认值
+
+可在后台调整。按来源 IP 的限流在反向代理之后使用可信的转发头。
+
+| 对象 | 默认上限 |
+| --- | --- |
+| 登录失败 | 每账号 15 分钟 5 次，之后每次失败等待时间翻倍，上限 15 分钟。每 IP 每分钟 10 次 |
+| 注册 | 每 IP 每小时 5 次 |
+| 邮件验证码 | 每邮箱每小时 5 封 |
+| 设备码申请 | 每 IP 每小时 20 次 |
+| 设备接口 | 每设备每分钟 600 次 |
+| 申请会话（阶段二） | 每账号每小时 20 次；每账号对同一目标每小时 6 次；每账号并发 3 个 |
+| 入网密钥 | 每设备每线路每小时 12 次 |

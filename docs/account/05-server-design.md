@@ -1,0 +1,260 @@
+# 05 账号服务设计
+
+[返回索引](README.md) · [服务端接口](04-server-api.md) · [安全](08-security.md) · [工作包](09-work-packages.md)
+
+本文描述 `server/` 的内部设计。对外接口以 [04-server-api.md](04-server-api.md) 为准。模块划分和表结构是建议基线，实施时可在不改变对外行为的前提下调整，调整后更新本文。
+
+## 1. 运行形态
+
+- 单个 Go 程序 `quietdesk-server`，数据放在 `--data-dir`：SQLite 数据库 `quietdesk.db`（WAL 模式）和日志。
+- 对外只有一个 HTTPS 端口，同时提供 `/api/v1` 与网页。两种部署方式：
+  - 直接提供 TLS：`--tls-cert`、`--tls-key`。
+  - 位于反向代理之后：`--behind-proxy`，只监听回环或内网地址，从 `X-Forwarded-For` 最右侧的可信跳取来源 IP。
+- 主密钥由 `--master-key-file` 指定，文件内为 64 位 hex，权限须为 0600。缺失时拒绝启动。
+- `--public-url` 是设备和浏览器访问的地址，用于登录链接、网页链接和邮件。
+
+子命令：
+
+| 命令 | 用途 |
+| --- | --- |
+| `quietdesk-server serve` | 运行服务 |
+| `quietdesk-server init` | 初始化数据目录，生成 `serverID` 与两把签名密钥 |
+| `quietdesk-server admin create --username <名> --password-stdin` | 在无法使用网页向导时创建超级管理员 |
+| `quietdesk-server admin reset-password --username <名> --password-stdin` | 应急重置密码 |
+| `quietdesk-server keys list` / `keys rotate --kind cert\|ticket` | 查看与轮换签名密钥 |
+| `quietdesk-server version` | 输出版本 |
+
+## 2. 模块
+
+| 包 | 职责 |
+| --- | --- |
+| `internal/config` | 命令行与环境变量；运行期设置的读写（存于 `settings` 表） |
+| `internal/store` | SQLite 连接、内嵌迁移、事务辅助 |
+| `internal/secret` | 用主密钥做 AES-256-GCM 加解密。密文带版本字节 |
+| `internal/keys` | 证书与票据签名密钥的生成、加载、轮换 |
+| `internal/httpx` | 路由、JSON 错误、请求体上限、来源 IP、访问日志、恢复中间件 |
+| `internal/ratelimit` | 内存令牌桶与失败计数，键为 IP、账号、设备 |
+| `internal/auth` | 密码哈希、TOTP、工作量证明、请求签名校验中间件、设备码与登录链接 |
+| `internal/accounts` | 账号、邀请码、邮箱验证与找回密码 |
+| `internal/devices` | 设备登记、设备 ID 分配、证书签发、撤销 |
+| `internal/presence` | 在线状态的内存表与目录生成 |
+| `internal/events` | 事件表与长轮询 |
+| `internal/headscale` | Headscale 接口客户端 |
+| `internal/lines` | 公共网络实例池、账号分配、入网密钥、策略生成与写入、个人线路（阶段三） |
+| `internal/relay` | 平台中继节点与票据签发（阶段二） |
+| `internal/sessions` | 会话牵线、临时互通授权、心跳（阶段二） |
+| `internal/audit` | 审计写入与查询 |
+| `internal/mail` | SMTP 发送；未配置时把邮件写入日志并在后台显示"未配置邮件服务" |
+| `internal/web` | 管理后台与个人中心的处理器、会话、CSRF |
+| `web/` | `html/template` 模板与静态资源，用 `embed` 打进程序 |
+
+## 3. 数据表
+
+所有时间为 Unix 秒。标注"密"的列存主密钥加密后的密文。
+
+| 表 | 主要列 |
+| --- | --- |
+| `meta` | `key`、`value`。保存结构版本与 `serverID` |
+| `settings` | `key`、`value_json`。注册方式、邮件服务、证书有效期、限流、最低客户端版本等 |
+| `signing_keys` | `kid`、`kind`（`cert` / `ticket`）、`public`、`private`（密）、`created_at`、`retired_at` |
+| `accounts` | `id`、`username`（唯一）、`email`（唯一，可空）、`email_verified`、`display_name`、`password_hash`、`role`、`status`、`totp_secret`（密，可空）、`totp_enabled`、`recovery_codes`（哈希）、`max_devices`（可空）、`perms_json`、`created_at`、`updated_at`、`last_login_at` |
+| `email_codes` | `id`、`email`、`purpose`（`verify` / `reset`）、`code_hash`、`attempts`、`expires_at` |
+| `invites` | `code`、`created_by`、`max_uses`、`used`、`expires_at`、`note` |
+| `devices` | `uuid`、`account_id`、`nid`（唯一）、`name`、`platform`、`model`、`app_version`、`os_version`、`sign_pub`、`caps_json`、`status`（`active` / `revoked`）、`created_at`、`last_seen_at`、`last_ip`、`revoked_at` |
+| `enroll_tokens` | `token_hash`、`account_id`、`created_by`、`expires_at`、`used_at` |
+| `device_codes` | `user_code`、`poll_token_hash`、`device_json`、`sign_pub`、`status`、`account_id`（可空）、`ip`、`expires_at` |
+| `web_links` | `token_hash`、`account_id`、`expires_at`、`used_at` |
+| `web_sessions` | `id_hash`、`account_id`、`csrf`、`created_at`、`expires_at`、`ip`、`user_agent` |
+| `events` | `seq`（自增）、`account_id`、`device_uuid`（可空，空表示账号下全部设备）、`type`、`data_json`、`created_at` |
+| `hs_instances` | `id`、`name`、`control_url`、`api_key`（密）、`api_key_expires_at`（可空）、`max_accounts`、`max_nodes`、`isolation`、`grants_enabled`、`max_active_grants`、`enabled`、`health_json` |
+| `account_hs` | `account_id`、`instance_id`、`hs_user_id`、`hs_user_name` |
+| `device_nodes` | `device_uuid`、`line_id`、`ip`、`hostname`、`hs_node_id`（可空）、`verified`、`updated_at` |
+| `account_lines`（阶段三） | `id`、`account_id`、`kind`、`name`、`control_url`、`enrollment`、`secret`（密，可空）、`secret_expires_at`（可空）、`priority`、`enabled` |
+| `relay_nodes`（阶段二） | `id`、`name`、`address`、`cert_sha256`（可空）、`region`、`enabled`、`health_json` |
+| `sessions`（阶段二） | `id`、`viewer_device`、`viewer_account`、`host_device`、`host_account`、`routes_json`、`state`、`result`、`created_at`、`started_at`、`ended_at`、`last_heartbeat_at` |
+| `hs_grants`（阶段二） | `id`、`instance_id`、`session_id`、`src_ip`、`dst_ip`、`dst_port`、`expires_at` |
+| `account_relay_configs`（阶段三） | `id`、`account_id`、`name`、`address`、`access_key`（密）、`cert_sha256`（可空） |
+| `audit` | `id`、`at`、`actor_kind`、`actor_id`、`action`、`target`、`ip`、`detail_json` |
+
+- 在线状态保存在内存里，只把 `last_seen_at` 和 `last_ip` 定期写回 `devices`。服务重启后设备在下一次上报时恢复在线。
+- `perms_json` 的键：`platformNetwork`、`personalLines`、`idConnectOut`、`idConnectIn`，默认全为真。
+- 账号的 `role` 取 `user`、`admin`、`superadmin`；`status` 取 `active`、`disabled`、`pending`（待验证邮箱）。
+
+## 4. 认证实现要点
+
+- **密码。** Argon2id，内存 64 MiB、迭代 2、并行度 1、盐 16 字节、输出 32 字节。参数编码进哈希串，便于以后调整。
+- **TOTP。** RFC 6238，SHA-1、6 位、30 秒，允许前后各一个时间步。同一时间步的验证码只能用一次。恢复码 10 个，每个 10 位字母数字，只存哈希，用后作废。
+- **请求签名中间件。** 读取并缓存请求体，按 [03 § 4](03-wire-formats.md#4-请求签名) 校验。随机数去重用按设备分桶的内存集合，保留 300 秒。通过后把设备与账号放进请求上下文。
+- **设备 ID 分配。** 在 100000000 至 999999999 之间取随机数，以唯一约束重试，最多 20 次。
+- **改密与重置。** 更新密码哈希后撤销账号下全部设备和网页会话，推送 `account.signedOut`。
+- **账号禁用。** 禁用后设备接口返回 `account_disabled`，内核保留本机数据但进入"账号已停用"状态。重新启用后恢复。
+
+## 5. 公共网络池
+
+### 5.1 实例与分配
+
+- 管理员可登记多个 Headscale 实例。每个实例有 `max_accounts` 和 `max_nodes`。
+- 账号首次请求公共网络入网时分配实例：在已启用、健康、账号数与节点数都未达上限的实例中选账号数最少的。没有可选实例时线路的 `available` 为假、`reason` 为 `capacity`。
+- 分配后在该实例创建 Headscale 用户，用户名 `qd-` 加账号 ID 的前 12 位 hex。分配关系写入 `account_hs`，之后不变。
+- 管理员迁移账号（阶段四）时删除旧实例上的用户与节点，重新分配并推送 `lines.changed`。
+
+### 5.2 Headscale 接口
+
+实现前必须用目标实例的 `/api/v1/docs` 核对路径与字段。当前按 v0.29 系列设计，要求 Headscale 不低于 v0.29.8，并配置 `policy.mode: database`。
+
+| 用途 | 接口 |
+| --- | --- |
+| 版本 | `GET /version` |
+| 创建、查询、删除用户 | `POST /api/v1/user`、`GET /api/v1/user?name=`、`DELETE /api/v1/user/{id}` |
+| 签发预授权密钥 | `POST /api/v1/preauthkey`，`reusable` 为假、`ephemeral` 为假、`expiration` 为 10 分钟后 |
+| 列出、删除节点 | `GET /api/v1/node?user=`、`DELETE /api/v1/node/{id}` |
+| 读取、写入策略 | `GET /api/v1/policy`、`PUT /api/v1/policy` |
+
+- 客户端使用 Bearer API Key，超时 10 秒，不跟随重定向。
+- 接入实例时自检：版本达标；API Key 可用；能读取或写入策略（据此判断策略模式）。任何一项失败都不保存，并给出具体原因。
+- 账号服务独占该实例的策略文档。接入时如果实例已有非本服务生成的策略，要求管理员确认覆盖。
+
+### 5.3 策略生成
+
+每个实例一份策略，由账号服务整体生成并写入。
+
+```jsonc
+{
+  "acls": [
+    // 隔离规则。explicit 方式：每个已分配的账号一条
+    {"action": "accept", "src": ["qd-0123456789ab@"], "dst": ["qd-0123456789ab@:*"]},
+    // 临时互通授权（阶段二）：每条授权一条
+    {"action": "accept", "src": ["100.64.0.5"], "dst": ["100.64.0.9:5908"]}
+  ]
+}
+```
+
+- `isolation` 为 `explicit`（默认）时按上例逐账号生成。为 `autogroup_self` 时隔离规则只有一条 `{"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self:*"]}`，账号增减不触发写入。
+- 规则按账号用户名、再按授权 ID 排序，保证相同输入生成相同文档。内容未变化时不写入。
+- 每个实例一个写入协程，合并 500 毫秒内的变更后整体写入。失败按 1、2、4 秒退避重试并记录到健康状态。
+- 写入方提供"等待某一版本生效"的接口，供会话牵线使用，等待上限 3 秒。
+- 没有任何账号时写入一份 `acls` 为空数组的策略，即全部拒绝。
+
+### 5.4 节点核实与清理
+
+- 公共网络节点的主机名固定为 `qd-<设备 ID>`。设备调用 `/lines/platform/node` 时，账号服务在该账号的 Headscale 用户下查找这个主机名，以 Headscale 返回的地址为准写入 `device_nodes`。
+- 设备被撤销时删除其节点。账号被删除时删除节点与用户，并重新生成策略。
+- 每 10 分钟对账一次：实例上存在但 `device_nodes` 里没有、且属于 `qd-` 用户的节点记为孤儿，在后台列出，由管理员清理。
+
+### 5.5 健康检查
+
+每 60 秒检查每个实例的版本、接口可达性和节点数，结果写入 `health_json`。连续 3 次失败标记为不健康，此时不再向它分配新账号，已分配账号的线路 `reason` 为 `unhealthy`。
+
+## 6. 个人线路（阶段三）
+
+| `kind` | `enrollment` | 保存的凭据 | `enroll` 的处理 |
+| --- | --- | --- | --- |
+| `headscale` | `managed` | API Key、用户名 | 调用户的 Headscale 签一次性预授权密钥 |
+| `headscale` | `shared_key` | 可复用的预授权密钥、到期时间 | 原样返回 |
+| `headscale` | `interactive` | 无 | 返回 `{"mode": "interactive"}` |
+| `tailscale` | `managed` | OAuth 客户端 ID、密钥、标签列表 | 用客户端凭据换访问令牌，再调 `POST /api/v2/tailnet/-/keys` 签一次性、预授权、带标签、10 分钟有效的密钥 |
+| `tailscale` | `shared_key` | 预授权密钥、到期时间 | 原样返回 |
+| `tailscale` | `interactive` | 无 | 返回 `{"mode": "interactive"}` |
+
+- 访问用户提供的 Headscale 地址必须经过 [08 § 5](08-security.md#5-服务端出站请求) 的出站校验。
+- 凭据到期前 7 天在个人中心和应用的线路卡片上提醒。
+- 保存 `managed` 凭据前先试签一把密钥并立即作废，确认凭据可用。
+
+## 7. 平台中继与票据（阶段二）
+
+- 管理员登记中继节点：名称、`tls://` 地址、证书指纹（可空）、区域、启停。后台显示节点应使用的启动参数与票据公钥文件内容。
+- 设备的归属节点：v1 取已启用节点中 ID 最小的一个。阶段四可按区域或延迟选择。
+- 票据由 `internal/relay` 用当前票据私钥签发，格式见 [03 § 12](03-wire-formats.md#12-中继票据-qdt1-与中继协议扩展)。
+- 健康检查：每 60 秒用自签的 `viewer` 票据向节点发 `info`，记录版本与能力。节点不具备 `ticket` 能力时标记为不可用。
+
+## 8. 会话牵线（阶段二）
+
+申请会话的处理顺序：
+
+1. 校验请求方账号的 `idConnectOut` 权限与配额。
+2. 查找目标设备。要求：未撤销、在线、正在共享、`idConnect.accept` 为真、所属账号 `idConnectIn` 为真、与请求方不同账号。任何一项不满足都返回 `target_unavailable`，同账号返回 `not_allowed`。
+3. 生成会话，状态 `offered`，120 秒内有效。
+4. 准备线路：
+   - **临时互通授权。** 条件：双方的公共网络节点已核实且在同一实例；实例 `grants_enabled`；该实例的有效授权数小于 `max_active_grants`。满足时插入 `hs_grants`，触发策略写入并等待生效。等待超时则删除授权，不提供这条线路。
+   - **平台中继。** 条件：存在可用节点，目标设备上报已在该节点登记。满足时签发 `viewer` 票据。
+5. 没有任何线路时删除会话，返回 `no_route`。
+6. 向被控设备推送 `session.incoming`，把会话与线路返回请求方。
+
+生命周期：
+
+- 收到任一端的心跳后状态变为 `active`，并把对应授权的到期时间延到 90 秒后。
+- 清理协程每 5 秒运行一次：结束过期与心跳超时的会话，删除到期的授权并触发策略写入，推送 `session.ended`。
+- 任一端调用 `end` 立即结束。`result` 写入审计，并按 [08 § 4](08-security.md#4-滥用防护) 计入主控账号的失败计数。
+- 服务启动时先清理全部已过期的授权，再对每个实例重新生成一次策略。
+
+## 9. 管理后台与个人中心
+
+服务端渲染，`html/template` 加少量原生 JavaScript，不使用前端构建工具。界面语言为中文。
+
+**会话与安全**
+
+- 登录后签发随机会话 ID，Cookie 为 `HttpOnly`、`Secure`、`SameSite=Lax`，库里只存哈希。空闲 12 小时或绝对 7 天后失效。
+- 所有会改变状态的请求用 POST 并校验 CSRF 令牌。
+- 响应头包含 `Content-Security-Policy`（只允许同源脚本与样式）、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
+- 工作量证明在浏览器里用 Web Crypto 计算。
+
+**页面**
+
+| 路径 | 内容 | 阶段 |
+| --- | --- | --- |
+| `/setup` | 首次启动向导。仅在没有超级管理员时可访问 | 一 |
+| `/login`、`/register`、`/verify`、`/forgot`、`/reset` | 登录、注册、邮箱验证、找回密码 | 一 |
+| `/link/{token}` | 应用内"网页管理"入口的一次性登录 | 一 |
+| `/me` | 概览：账号信息、设备数、线路状态 | 一 |
+| `/me/devices` | 我的设备：改名、移除 | 一 |
+| `/me/enroll` | 生成登录链接二维码；输入设备码并确认 | 一 |
+| `/me/security` | 修改密码、开启或关闭两步验证、恢复码 | 一 |
+| `/me/sessions` | 我的连接记录 | 二 |
+| `/me/lines` | 个人线路与自托管中继配置 | 三 |
+| `/admin` | 概览：在线设备、今日登录、公共网络与中继健康 | 一 |
+| `/admin/accounts`、`/admin/accounts/{id}` | 账号列表、创建、禁用、删除、重置密码、角色、设备上限、权限开关 | 一 |
+| `/admin/devices` | 设备检索、强制下线、移除 | 一 |
+| `/admin/networks` | 公共 Headscale 实例：接入、自检、容量、隔离方式、健康、孤儿节点 | 一 |
+| `/admin/invites` | 邀请码 | 一 |
+| `/admin/settings` | 注册方式、邮件服务、证书有效期、限流、最低客户端版本 | 一 |
+| `/admin/audit` | 审计检索与导出 | 一 |
+| `/admin/relays` | 平台中继节点 | 二 |
+| `/admin/sessions` | 连接记录与进行中的会话 | 二 |
+| `/admin/abuse` | 封禁、IP 黑名单、举报、异常账号 | 四 |
+
+权限：`user` 只能访问 `/me`。`admin` 可访问 `/admin`，但不能管理管理员账号，也不能修改公共网络、中继和系统设置。`superadmin` 无限制。
+
+二维码用 `rsc.io/qr` 在服务端生成 PNG 并以内联数据嵌入页面。
+
+## 10. 邮件
+
+- 验证邮件与重置邮件各含一个 6 位数字码，10 分钟内有效，最多试 5 次。
+- 新设备登录提醒邮件属于阶段四。
+- 未配置邮件服务时，`open` 与 `invite` 注册方式不可选，后台明确提示。
+
+## 11. 部署
+
+`server/deploy/` 提供：
+
+| 文件 | 内容 |
+| --- | --- |
+| `Dockerfile` | 多阶段构建，`CGO_ENABLED=0`，以非 root 用户运行，带健康检查 |
+| `compose.yaml` | `quietdesk-server` 与 `headscale`（固定镜像版本）两个服务，各自的数据卷。Headscale 的 API 只在内部网络可达 |
+| `headscale/config.yaml` | Headscale 配置模板：`policy.mode: database`，启用内置 DERP |
+| `deploy.sh` | 生成主密钥、初始化数据目录、创建 Headscale API Key 并写入账号服务、等待健康检查 |
+| `README.md` | 部署、升级、备份、恢复、证书、反向代理示例 |
+
+- 备份对象：数据目录与主密钥文件。丢失主密钥等于丢失全部加密配置与签名私钥。
+- 升级：迁移内嵌在程序里，启动时自动执行。迁移前把数据库复制为带时间戳的备份。
+- 构建脚本 `scripts/build-server.sh` 产出 linux amd64 与 arm64 的程序到 `outputs/server/`。
+
+## 12. 测试策略
+
+| 层 | 做法 |
+| --- | --- |
+| 单元 | 每个包的行为测试。时间通过可注入的时钟控制 |
+| 接口 | `httptest` 起服务，用 `account/wire` 签名的测试客户端调用，覆盖成功路径与每个特有错误 |
+| Headscale | 默认用实现了所需接口的假服务。`scripts/run-account-headscale-checks.sh` 下载固定版本的 Headscale 程序到 `work/`（核对 SHA-256），对真实实例验证用户、密钥、策略写入与隔离 |
+| 端到端 | `server/e2e` 用真实账号内核连真实处理器，覆盖登录三方式、目录、事件、撤销 |
+| 网页 | 处理器测试覆盖登录、CSRF、角色越权。不做浏览器自动化 |
+| 部署 | `scripts/check-server-docker.py` 起 Compose 环境，检查健康与初始化流程 |
