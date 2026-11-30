@@ -257,7 +257,7 @@ private struct RemoteControlCommands: Commands {
             }
 
             Button("打开文件传输…") { models.openFileTransfer(for: activeViewer) }
-                .disabled(activeViewer.selectedFileTransferRecord == nil && activeViewer.activeFileTransferDraft == nil)
+                .disabled(activeViewer.activeAccountFileTransferTarget == nil && activeViewer.selectedFileTransferRecord == nil && activeViewer.activeFileTransferDraft == nil)
 
             Button("截取远端画面到剪贴板") { activeViewer.copyRemoteFrame() }
                 .keyboardShortcut("s", modifiers: [.control, .command])
@@ -848,7 +848,7 @@ struct DeskView: View {
             } label: {
                 Label("打开文件传输…", systemImage: "arrow.left.arrow.right.square")
             }
-            .disabled(model.selectedFileTransferRecord == nil && model.activeFileTransferDraft == nil)
+            .disabled(model.activeAccountFileTransferTarget == nil && model.selectedFileTransferRecord == nil && model.activeFileTransferDraft == nil)
 
             Button {
                 openPortMapping()

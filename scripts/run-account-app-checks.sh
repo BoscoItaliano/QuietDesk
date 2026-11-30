@@ -81,3 +81,12 @@ with tempfile.TemporaryDirectory(prefix="fixture.", dir=root) as temporary:
     if password in log or "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=" in log:
         raise RuntimeError("the account fixture wrote a secret to its logs")
 PYTHON
+
+
+swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+    -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+    "${core_objects[@]}" Sources/QuietDesk/AppDataLocation.swift Sources/QuietDesk/KeyStore.swift \
+    Sources/QuietDesk/AccountKernelProcess.swift Sources/QuietDesk/AccountRouteRunner.swift \
+    AppChecks/AccountViewerChecks.swift -o "$build_directory/AccountViewerChecks"
+QUIETDESK_MACOS_ACCOUNT_VIEWER_CHECK="$build_directory/AccountViewerChecks" \
+    ./scripts/run-account-headscale-checks.sh --connectivity

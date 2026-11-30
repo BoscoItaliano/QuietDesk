@@ -199,6 +199,46 @@ func (k *Kernel) lineEndpointAllowedLocked(line string, ip netip.Addr, port int)
 	return false
 }
 
+type ForwardPath struct {
+	Path string `json:"path,omitempty"`
+}
+
+// LinePath returns only the observed path of a live forward owned by this kernel.
+func (k *Kernel) LinePath(port int) (ForwardPath, error) {
+	if port < 1 || port > 65535 || k.nodes == nil {
+		return ForwardPath{}, ErrInvalid
+	}
+	k.mu.Lock()
+	active, err := k.lineSessionLocked()
+	k.mu.Unlock()
+	if err != nil {
+		return ForwardPath{}, err
+	}
+	local := uint16(port)
+	var result ForwardPath
+	err = k.nodes.call(func(controller NodeController) error {
+		if k.nodes.ports[local] == nil {
+			return ErrNotFound
+		}
+		if observer, ok := controller.(interface{ ForwardPath(uint16) (string, error) }); ok {
+			var err error
+			result.Path, err = observer.ForwardPath(local)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return ForwardPath{}, err
+	}
+	k.mu.Lock()
+	current := k.sessionCurrentLocked(active) && k.phase == LoggedIn && !k.loggingOut
+	k.mu.Unlock()
+	if !current {
+		return ForwardPath{}, ErrNotLogged
+	}
+	return result, nil
+}
+
 func (k *Kernel) LineClose(port int) error {
 	if port < 1 || port > 65535 {
 		return ErrInvalid

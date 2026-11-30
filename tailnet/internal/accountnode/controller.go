@@ -246,6 +246,31 @@ func (c *Controller) Open(id string, ip netip.Addr, port uint16) (uint16, error)
 	return response.Port, nil
 }
 
+func (c *Controller) ForwardPath(localPort uint16) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id, exists := c.forwards[localPort]
+	if !exists {
+		return "", nil
+	}
+	line, err := c.running(id)
+	if err != nil {
+		return "", err
+	}
+	response, err := c.request(line, node.Request{Op: "status"})
+	if err != nil {
+		return "", err
+	}
+	switch response.BridgeRoutes[localPort].Path {
+	case "direct":
+		return "p2p", nil
+	case "derp":
+		return "derp", nil
+	default:
+		return "", nil
+	}
+}
+
 func (c *Controller) Close(localPort uint16) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

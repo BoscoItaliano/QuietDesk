@@ -20,6 +20,15 @@ final class DeskServices {
     let portMappings: PortMappingManager
     let routeBenchmarkStore = RouteQualityBenchmarkStore()
     private var registeredModels: [WeakModel] = []
+    private var nativeIDsByAccountPeer: [UUID: UUID] = [:]
+
+    func rememberAccountPeer(_ peer: UUID, nativeID: UUID) {
+        guard nativeIDsByAccountPeer[peer] != nativeID else { return }
+        nativeIDsByAccountPeer[peer] = nativeID
+        notifyConnectionsChanged(excluding: nil)
+    }
+
+    func nativeID(forAccountPeer peer: UUID) -> UUID? { nativeIDsByAccountPeer[peer] }
 
     init() {
         portMappings = PortMappingManager(localDeviceID: trafficHistoryStore.localDeviceID)
@@ -83,8 +92,8 @@ final class DeskServices {
             allModels.contains { $0.active || $0.working || $0.mappingHosting || $0.fileTransferHosting || $0.isRunningRouteBenchmark }
     }
 
-    func notifyConnectionsChanged(excluding sender: DeskModel) {
-        for item in otherModels(excluding: sender) {
+    func notifyConnectionsChanged(excluding sender: DeskModel?) {
+        for item in allModels where item !== sender {
             item.reloadSavedConnections()
         }
     }
@@ -249,6 +258,12 @@ final class DeskModels: ObservableObject {
     }
 
     @discardableResult
+    func connectAccountDevice(_ peer: AccountPeerState) -> DeskModel? {
+        guard let launch = viewer.prepareAccountLaunch(peer) else { return nil }
+        return activateOrSpawnViewerSession(with: launch)
+    }
+
+    @discardableResult
     func quickConnect(_ record: ConnectionRecord) -> DeskModel? {
         if let existing = existingSession(for: record),
            existing.active || existing.working || existing.reconnecting {
@@ -264,7 +279,7 @@ final class DeskModels: ObservableObject {
     func connectSavedRecord(_ record: ConnectionRecord, viaRelayNode nodeAddress: String?) -> DeskModel? {
         guard let launch = viewer.prepareSavedRouteLaunch(record, viaRelayNode: nodeAddress) else { return nil }
         let exactSession = viewerSessions.first { $0.sessionTargetIdentity.recordID == record.id }
-        let expectedHost = launch.target.expectedSavedHostID
+        let expectedHost = launch.target?.expectedSavedHostID
         let verifiedRecordIDs = Set(viewer.connections.filter { expectedHost != nil && $0.deviceID == expectedHost }.map(\.id))
         let sameMacSession = viewerSessions.first {
             guard let id = $0.sessionTargetIdentity.recordID else { return false }
@@ -422,7 +437,9 @@ final class DeskModels: ObservableObject {
     func openFileTransfer(for model: DeskModel) {
         model.releaseControlForLocalUI()
         defer { model.resumeControlAfterLocalUI() }
-        if let record = model.selectedFileTransferRecord {
+        if let target = model.activeAccountFileTransferTarget {
+            showFileTransfer(target)
+        } else if let record = model.selectedFileTransferRecord {
             openFileTransfer(record)
         } else if let draft = model.activeFileTransferDraft {
             openFileTransfer(draft)

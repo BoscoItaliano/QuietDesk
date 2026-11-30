@@ -33,6 +33,11 @@ private struct ConnectionEntryChecks {
                                                                port: port, deviceID: deviceID, code: code)
         }
 
+        run("Canonical account addresses bypass legacy port, relay and pairing fields") {
+            try require(field(relay: true, strategy: .relay, address: "QD:123-456-789", port: "", code: "") == nil,
+                        "The account address required legacy fields")
+            try require(field(address: "qd:123", port: "", code: "") == .address, "Malformed account address was accepted")
+        }
         run("Collapsed recent records show three without changing saved order or identities") {
             try require(ConnectionEntryPresentation.visible(records, query: "", expanded: false) == Array(records.prefix(3)),
                         "Recent subset reordered or changed records")

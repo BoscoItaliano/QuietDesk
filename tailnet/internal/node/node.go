@@ -523,13 +523,17 @@ func (h *Helper) status(ctx context.Context) (Response, error) {
 				res.PeerPath, res.PeerRelay = "derp", peer.Relay
 			}
 		}
-		res.BridgeRoutes = OutboundPeerRoutes(st, h.Outbound)
+		res.BridgeRoutes = outboundPeerRoutes(st, h.Outbound, h.AccountIPv6)
 	}
 	res.Port, res.UDP = h.Port, h.SharedUDP != nil
 	return res, nil
 }
 
 func OutboundPeerRoutes(st *ipnstate.Status, outbound map[uint16]OutboundRoute) map[uint16]PeerRoute {
+	return outboundPeerRoutes(st, outbound, false)
+}
+
+func outboundPeerRoutes(st *ipnstate.Status, outbound map[uint16]OutboundRoute, includeIPv6 bool) map[uint16]PeerRoute {
 	if len(outbound) == 0 {
 		return nil
 	}
@@ -540,8 +544,8 @@ func OutboundPeerRoutes(st *ipnstate.Status, outbound map[uint16]OutboundRoute) 
 			continue
 		}
 		for _, ip := range peer.TailscaleIPs {
-			if ip.Is4() {
-				routes[ip] = route
+			if ip.Is4() || includeIPv6 && ip.Is6() {
+				routes[ip.Unmap()] = route
 			}
 		}
 	}

@@ -4,6 +4,7 @@ import QuietDeskCore
 struct ConnectionView: View {
     @ObservedObject var models: DeskModels
     @ObservedObject var model: DeskModel
+    @ObservedObject private var account: AccountModel
     @ObservedObject private var benchmarkStore: RouteQualityBenchmarkStore
     @ObservedObject private var portMappings: PortMappingManager
     @Binding var showOptions: Bool
@@ -39,6 +40,7 @@ struct ConnectionView: View {
     ) {
         self.models = models
         self.model = model
+        self._account = ObservedObject(wrappedValue: models.services.account)
         self._benchmarkStore = ObservedObject(wrappedValue: model.routeBenchmarkStore)
         self._portMappings = ObservedObject(wrappedValue: model.portMappings)
         self._showOptions = showOptions
@@ -82,9 +84,24 @@ struct ConnectionView: View {
         )
     }
 
+    private var accountDevices: [AccountPeerState]? {
+        guard let snapshot = account.snapshot, snapshot.phase == .loggedIn else { return nil }
+        return snapshot.devices.filter { !$0.isSelf }
+    }
+
+    private var displayedRecords: [ConnectionRecord] {
+        guard let accountDevices else { return model.connections }
+        return model.connections.filter { record in
+            !accountDevices.contains { peer in
+                record.address == "qd:\(peer.nid)" || record.deviceID == peer.uuid ||
+                    (record.deviceID != nil && record.deviceID == models.services.nativeID(forAccountPeer: peer.uuid))
+            }
+        }
+    }
+
     var body: some View {
         ConnectionEntryView(
-            records: model.connections,
+            records: displayedRecords,
             selectedRecord: selectedRecord,
             showNewConnection: $showNewConnection,
             openRecordRequest: $openRecordRequest,
@@ -154,7 +171,7 @@ struct ConnectionView: View {
             dismissLANScan: { model.stopLANScan(clearResults: true) },
             hasSavedCredentialForDiscovered: { model.hasSavedCredential(for: $0) },
             hasSavedCredentialForRecord: { record in
-                (try? KeyStore.load(account: "remote." + record.id.uuidString)) != nil
+                (try? AccountAddress.parsed(record.address)) != nil || (try? KeyStore.load(account: "remote." + record.id.uuidString)) != nil
             },
             selectDiscoveredHost: { discovered in
                 performAttempt {
@@ -227,7 +244,9 @@ struct ConnectionView: View {
             openFileTransferRecord: { models.openFileTransfer($0) },
             openFileTransferDraft: { models.openFileTransfer($0) },
             fileTransferRecordRequest: $fileTransferRecordRequest,
-            hasFileTransferCredential: models.canOpenFileTransferWithoutPrompt
+            hasFileTransferCredential: models.canOpenFileTransferWithoutPrompt,
+            accountDevices: accountDevices,
+            openAccountDevice: { peer in _ = performAttempt { models.connectAccountDevice(peer) != nil } }
         )
         .sheet(isPresented: $showRelaySettings) {
             RelaySettingsView(
