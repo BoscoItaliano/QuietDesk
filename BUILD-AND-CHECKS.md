@@ -1,5 +1,10 @@
 # 构建与检查记录
 
+## 首次线路分配后的入网重试（2026-11-30，`595811a`）
+
+- 真实 Headscale 联调发现，首次分配发出的 `lines.changed` 会取消旧的入网请求。内核现在保留真实失败的退避和成功后的冷却，取消的旧请求由刷新后的线路立即重试。
+- 失败用例在修复前复现，修复后与退避用例连续通过 8 次。本地 `main` 复跑同组 8 次通过。分支的 Go 全量账号检查和内核竞态检查通过，真实 Headscale 复验纳入 WP-09。
+
 ## 原生接入前的 macOS Universal 打包校验（2026-11-30，源码 `33c9005`）
 
 - 在干净的隔离工作树运行 `build-app.sh universal` 与 `scripts/package-app.py`，生成 macOS 0.7.3 build 25。应用与 QuietDeskTailnet 均含 arm64 和 x86_64，应用的两条切片均以 macOS 14.0 为最低版本。临时签名通过 `codesign --verify --deep --strict`。
