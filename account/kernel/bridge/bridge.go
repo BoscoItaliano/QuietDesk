@@ -1,0 +1,305 @@
+package bridge
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"strings"
+	"sync"
+
+	"quietdesk/account/kernel"
+	"quietdesk/account/wire"
+)
+
+const MaxRequestBytes = 1024 * 1024
+
+type Request struct {
+	ID     uint64          `json:"id"`
+	Op     string          `json:"op"`
+	Params json.RawMessage `json:"params"`
+}
+
+type Response struct {
+	ID     uint64        `json:"id"`
+	Result any           `json:"result,omitempty"`
+	Error  *kernel.Error `json:"error,omitempty"`
+}
+
+type Bridge struct {
+	mu      sync.Mutex
+	options kernel.Options
+	current *kernel.Kernel
+	closed  bool
+}
+
+func New(options kernel.Options) *Bridge {
+	options.StorageKey = nil
+	return &Bridge{options: options}
+}
+
+type StartParams struct {
+	StorageKey    string                `json:"storageKey"`
+	Device        kernel.DeviceMetadata `json:"device"`
+	DefaultServer string                `json:"defaultServer"`
+	Foreground    *bool                 `json:"foreground"`
+}
+
+type StartResult struct {
+	Rev uint64 `json:"rev"`
+}
+
+func (b *Bridge) Start(params StartParams) (StartResult, error) {
+	const paddedKeyLength = 44
+	if len(params.StorageKey) != paddedKeyLength || strings.ContainsAny(params.StorageKey, "\r\n") ||
+		params.Foreground == nil {
+		return StartResult{}, kernel.ErrInvalid
+	}
+	key, err := base64.StdEncoding.Strict().DecodeString(params.StorageKey)
+	if err != nil || len(key) != 32 {
+		return StartResult{}, kernel.ErrInvalid
+	}
+	defer clear(key)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.current != nil {
+		return StartResult{}, kernel.ErrInvalid
+	}
+	opts := b.options
+	opts.StorageKey, opts.Device = key, params.Device
+	opts.DefaultServer, opts.Foreground = params.DefaultServer, *params.Foreground
+	instance, err := kernel.Open(opts)
+	if err != nil {
+		return StartResult{}, err
+	}
+	b.current = instance
+	return StartResult{Rev: instance.Snapshot().Rev}, nil
+}
+
+func (b *Bridge) Close() {
+	b.mu.Lock()
+	current := b.current
+	b.closed = true
+	b.current = nil
+	b.mu.Unlock()
+	if current != nil {
+		current.Close()
+	}
+}
+
+func (b *Bridge) DispatchJSON(ctx context.Context, data []byte) []byte {
+	var request Request
+	if len(data) > MaxRequestBytes || json.Unmarshal(data, &request) != nil {
+		return marshalResponse(reply(request.ID, nil, kernel.ErrInvalid))
+	}
+	return marshalResponse(b.Dispatch(ctx, request))
+}
+
+func marshalResponse(response Response) []byte {
+	data, err := json.Marshal(response)
+	if err == nil {
+		return data
+	}
+	failure, _ := json.Marshal(reply(response.ID, nil, kernel.ErrInternal))
+	return failure
+}
+
+func reply(id uint64, result any, err error) Response {
+	if err != nil {
+		public := kernel.PublicError(err)
+		return Response{ID: id, Error: &public}
+	}
+	return Response{ID: id, Result: result}
+}
+
+func (b *Bridge) Dispatch(ctx context.Context, request Request) Response {
+	if request.ID == 0 || request.Op == "" {
+		return reply(request.ID, nil, kernel.ErrInvalid)
+	}
+	if request.Op == "account.start" {
+		var params StartParams
+		if err := read(request.Params, &params); err != nil {
+			return reply(request.ID, nil, err)
+		}
+		result, err := b.Start(params)
+		return reply(request.ID, result, err)
+	}
+
+	b.mu.Lock()
+	current := b.current
+	b.mu.Unlock()
+	if current == nil {
+		return reply(request.ID, nil, kernel.Error{Code: "not_started", Message: "账号内核尚未启动"})
+	}
+	result, err := dispatch(ctx, current, request)
+	return reply(request.ID, result, err)
+}
+
+type ok struct {
+	OK bool `json:"ok"`
+}
+
+type accepted struct {
+	Accepted bool `json:"accepted"`
+}
+
+func read(raw json.RawMessage, output any) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		raw = []byte("{}")
+	}
+	if raw[0] != '{' || json.Unmarshal(raw, output) != nil {
+		return kernel.ErrInvalid
+	}
+	return nil
+}
+
+func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, error) {
+	switch request.Op {
+	case "account.state":
+		var params struct {
+			Since *uint64 `json:"since"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		snapshot := k.Snapshot()
+		if params.Since != nil && *params.Since == snapshot.Rev {
+			return struct {
+				Rev       uint64 `json:"rev"`
+				Unchanged bool   `json:"unchanged"`
+			}{snapshot.Rev, true}, nil
+		}
+		return snapshot, nil
+	case "account.setForeground":
+		var params struct {
+			Foreground *bool `json:"foreground"`
+		}
+		if err := read(request.Params, &params); err != nil || params.Foreground == nil {
+			return nil, kernel.ErrInvalid
+		}
+		return ok{true}, k.SetForeground(*params.Foreground)
+	case "account.server.set":
+		var params struct {
+			URL         string `json:"url"`
+			Fingerprint string `json:"fingerprint"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.SetServer(ctx, params.URL, params.Fingerprint)
+	case "account.server.clear":
+		return empty(request, k.ClearServer)
+	case "account.login.password":
+		var params kernel.PasswordLogin
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return accepted{true}, k.LoginPassword(params)
+	case "account.login.link":
+		var params struct {
+			Link string `json:"link"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return accepted{true}, k.LoginLink(params.Link)
+	case "account.login.deviceCode":
+		if err := read(request.Params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return k.LoginDeviceCode(ctx)
+	case "account.login.cancel":
+		return empty(request, k.CancelLogin)
+	case "account.logout":
+		return empty(request, func() error { return k.Logout(ctx) })
+	case "account.devices.rename":
+		var params struct {
+			UUID string `json:"uuid"`
+			Name string `json:"name"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return ok{true}, k.RenameDevice(ctx, params.UUID, params.Name)
+	case "account.devices.remove":
+		var params struct {
+			UUID string `json:"uuid"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return ok{true}, k.RemoveDevice(ctx, params.UUID)
+	case "account.enroll.createLink":
+		if err := read(request.Params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return k.CreateEnrollmentLink(ctx)
+	case "account.enroll.lookup":
+		var params struct {
+			UserCode string `json:"userCode"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.LookupEnrollment(ctx, params.UserCode)
+	case "account.enroll.approve":
+		var params struct {
+			UserCode string `json:"userCode"`
+			Approve  *bool  `json:"approve"`
+		}
+		if err := read(request.Params, &params); err != nil || params.Approve == nil {
+			return nil, kernel.ErrInvalid
+		}
+		return ok{true}, k.ApproveEnrollment(ctx, params.UserCode, *params.Approve)
+	case "account.webLink":
+		if err := read(request.Params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		url, err := k.WebLink(ctx)
+		return struct {
+			URL string `json:"url"`
+		}{url}, err
+	case "account.settings.set":
+		var params kernel.SettingsPatch
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.SetSettings(params)
+	case "account.notices.dismiss":
+		var params struct {
+			ID string `json:"id"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return ok{true}, k.DismissNotice(params.ID)
+	case "account.host.set":
+		var params struct {
+			Sharing *bool     `json:"sharing"`
+			Port    *int      `json:"port"`
+			UDP     *bool     `json:"udp"`
+			LAN     *[]string `json:"lan"`
+		}
+		if err := read(request.Params, &params); err != nil || params.Sharing == nil || params.Port == nil ||
+			params.UDP == nil || params.LAN == nil {
+			return nil, kernel.ErrInvalid
+		}
+		return ok{true}, k.SetHost(kernel.HostStatus{Sharing: *params.Sharing, Port: *params.Port, UDP: *params.UDP, LAN: *params.LAN})
+	case "account.session.report":
+		var params wire.SessionAuditRequest
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return ok{true}, k.ReportSession(params)
+	default:
+		return nil, kernel.ErrInvalid
+	}
+}
+
+func empty(request Request, operation func() error) (any, error) {
+	if err := read(request.Params, &struct{}{}); err != nil {
+		return nil, err
+	}
+	return ok{true}, operation()
+}

@@ -1,0 +1,194 @@
+package kernel
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"time"
+
+	"quietdesk/account/wire"
+)
+
+type Clock interface {
+	Now() time.Time
+	After(time.Duration) <-chan time.Time
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time                         { return time.Now() }
+func (realClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+
+type DeviceMetadata struct {
+	Name       string   `json:"name"`
+	Platform   string   `json:"platform"`
+	Model      string   `json:"model"`
+	AppVersion string   `json:"appVersion"`
+	OSVersion  string   `json:"osVersion"`
+	Caps       []string `json:"caps"`
+}
+
+type Options struct {
+	StateDir          string
+	StorageKey        []byte
+	Device            DeviceMetadata
+	DefaultServer     string
+	Foreground        bool
+	Clock             Clock
+	Random            io.Reader
+	Transport         *http.Transport
+	AllowLoopbackHTTP bool
+}
+
+type Phase string
+
+const (
+	LoggedOut Phase = "loggedOut"
+	LoggingIn Phase = "loggingIn"
+	LoggedIn  Phase = "loggedIn"
+	Suspended Phase = "suspended"
+)
+
+type Error struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e Error) Error() string { return e.Code }
+
+var (
+	ErrInvalid   = Error{"invalid", "参数无效"}
+	ErrNoServer  = Error{"no_server", "请先配置账号服务器"}
+	ErrNotLogged = Error{"not_logged_in", "尚未登录账号"}
+	ErrInternal  = Error{"internal", "账号功能暂时不可用"}
+	ErrNetwork   = Error{"network", "无法连接账号服务"}
+	ErrNotFound  = Error{"not_found", "未找到指定设备"}
+)
+
+func PublicError(err error) Error {
+	var typed Error
+	if errors.As(err, &typed) {
+		return typed
+	}
+	var api *serviceError
+	if errors.As(err, &api) {
+		return Error{string(api.reply.Error.Code), api.reply.Error.Message}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ErrNetwork
+	}
+	return ErrInternal
+}
+
+type Settings struct {
+	AccountDirect        bool `json:"accountDirect"`
+	ConfirmAccountDirect bool `json:"confirmAccountDirect"`
+}
+
+type SettingsPatch struct {
+	AccountDirect        *bool `json:"accountDirect,omitempty"`
+	ConfirmAccountDirect *bool `json:"confirmAccountDirect,omitempty"`
+}
+
+type HostStatus struct {
+	Sharing bool     `json:"sharing"`
+	Port    int      `json:"port"`
+	UDP     bool     `json:"udp"`
+	LAN     []string `json:"lan"`
+}
+
+type ServerSnapshot struct {
+	URL          string              `json:"url"`
+	Name         string              `json:"name"`
+	Reachable    bool                `json:"reachable"`
+	Pinned       bool                `json:"pinned"`
+	Registration string              `json:"registration"`
+	WebURL       string              `json:"webURL"`
+	Features     wire.ServerFeatures `json:"features"`
+}
+
+type LoginSnapshot struct {
+	Stage     string `json:"stage"`
+	UserCode  string `json:"userCode"`
+	ExpiresAt int64  `json:"expiresAt"`
+	Error     *Error `json:"error"`
+}
+
+type AccountSnapshot struct {
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"displayName"`
+}
+
+type DeviceSnapshot struct {
+	UUID    string `json:"uuid"`
+	NID     int    `json:"nid"`
+	Name    string `json:"name"`
+	CertExp int64  `json:"certExp"`
+}
+
+type PeerSnapshot struct {
+	UUID       string `json:"uuid"`
+	NID        int    `json:"nid"`
+	Name       string `json:"name"`
+	Platform   string `json:"platform"`
+	Model      string `json:"model"`
+	AppVersion string `json:"appVersion"`
+	Self       bool   `json:"self"`
+	Online     bool   `json:"online"`
+	LastSeen   int64  `json:"lastSeen"`
+	Status     string `json:"status"`
+}
+
+type LineSnapshot struct {
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	Enrollment string `json:"enrollment"`
+	Enabled    bool   `json:"enabled"`
+	State      string `json:"state"`
+	IP         string `json:"ip"`
+	AuthURL    string `json:"authURL"`
+	Message    string `json:"message"`
+	Peers      int    `json:"peers"`
+}
+
+type Notice struct {
+	ID   string `json:"id"`
+	Type string `json:"type"`
+	Text string `json:"text"`
+	At   int64  `json:"at"`
+}
+
+type Snapshot struct {
+	Rev      uint64           `json:"rev"`
+	Phase    Phase            `json:"phase"`
+	Server   ServerSnapshot   `json:"server"`
+	Login    LoginSnapshot    `json:"login"`
+	Account  *AccountSnapshot `json:"account"`
+	Device   DeviceSnapshot   `json:"device"`
+	Lines    []LineSnapshot   `json:"lines"`
+	Devices  []PeerSnapshot   `json:"devices"`
+	Settings Settings         `json:"settings"`
+	Revoked  []string         `json:"revoked"`
+	Notices  []Notice         `json:"notices"`
+}
+
+type ServerProbe struct {
+	Name         string `json:"name,omitempty"`
+	Registration string `json:"registration,omitempty"`
+	NeedsPin     bool   `json:"needsPin"`
+	Fingerprint  string `json:"fingerprint,omitempty"`
+}
+
+type PasswordLogin struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	TOTP     string `json:"totp,omitempty"`
+}
+
+type DeviceCode struct {
+	UserCode  string `json:"userCode"`
+	ExpiresAt int64  `json:"expiresAt"`
+}

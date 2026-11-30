@@ -64,11 +64,12 @@ func RequestSigningBytes(method, requestURI, timeValue, nonce string, body []byt
 }
 
 func SignRequest(method, requestURI, deviceUUID string, body []byte, key ed25519.PrivateKey, now time.Time) (RequestHeaders, error) {
-	return signRequest(method, requestURI, deviceUUID, body, key, now, rand.Reader)
+	return SignRequestWithEntropy(method, requestURI, deviceUUID, body, key, now, rand.Reader)
 }
 
-func signRequest(method, requestURI, deviceUUID string, body []byte, key ed25519.PrivateKey, now time.Time, entropy io.Reader) (RequestHeaders, error) {
-	if !ValidDeviceUUID(deviceUUID) || len(key) != ed25519.PrivateKeySize || now.Unix() < 0 {
+// SignRequestWithEntropy uses the supplied source to generate the request nonce.
+func SignRequestWithEntropy(method, requestURI, deviceUUID string, body []byte, key ed25519.PrivateKey, now time.Time, entropy io.Reader) (RequestHeaders, error) {
+	if !ValidDeviceUUID(deviceUUID) || len(key) != ed25519.PrivateKeySize || now.Unix() < 0 || entropy == nil {
 		return RequestHeaders{}, ErrFormat
 	}
 	var nonce [12]byte
