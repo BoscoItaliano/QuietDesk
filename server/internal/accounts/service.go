@@ -173,6 +173,11 @@ func (s *Service) Register(ctx context.Context, input Registration) (wire.Accoun
 	if input.POW == nil || !s.Proofs.Consume(wire.POWRegister, *input.POW) {
 		return wire.AccountSummary{}, s.Proofs.Required(wire.POWRegister, settings.POWDifficulty(wire.POWRegister))
 	}
+	username := ratelimit.Key{Scope: "register-username", Value: account.Username}
+	email := ratelimit.Key{Scope: "register-email", Value: account.Email}
+	if delay := s.Limits.AllowPair(username, email, settings.Limits.RegisterIP); delay > 0 {
+		return wire.AccountSummary{}, auth.Limited(delay)
+	}
 	summary, err := s.create(ctx, account, "user", "pending", settings.Registration, input.Invite, input.IP, "")
 	if err != nil {
 		return wire.AccountSummary{}, err

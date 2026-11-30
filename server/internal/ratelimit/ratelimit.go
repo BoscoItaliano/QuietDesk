@@ -46,6 +46,32 @@ func (l *Limiter) Allow(key Key, policy config.Bucket) int {
 	defer l.mu.Unlock()
 	now := l.clock.Now()
 	l.trim(now)
+	limit := l.bucketAt(key, policy, now)
+	if limit.AllowN(now, 1) {
+		return 0
+	}
+	return waitForToken(limit, now)
+}
+
+// AllowPair charges distinct identity buckets together after both admit the request.
+func (l *Limiter) AllowPair(first, second Key, policy config.Bucket) int {
+	if first == second {
+		return l.Allow(first, policy)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.clock.Now()
+	l.trim(now)
+	one, two := l.bucketAt(first, policy, now), l.bucketAt(second, policy, now)
+	if wait := max(waitForToken(one, now), waitForToken(two, now)); wait > 0 {
+		return wait
+	}
+	one.AllowN(now, 1)
+	two.AllowN(now, 1)
+	return 0
+}
+
+func (l *Limiter) bucketAt(key Key, policy config.Bucket, now time.Time) *rate.Limiter {
 	entry := l.buckets[key]
 	if entry.limit == nil || entry.policy != policy {
 		entry.policy = policy
@@ -53,10 +79,15 @@ func (l *Limiter) Allow(key Key, policy config.Bucket) int {
 	}
 	entry.seen = now
 	l.buckets[key] = entry
-	if entry.limit.AllowN(now, 1) {
+	return entry.limit
+}
+
+func waitForToken(limit *rate.Limiter, now time.Time) int {
+	tokens := limit.TokensAt(now)
+	if tokens >= 1 {
 		return 0
 	}
-	seconds := (1 - entry.limit.TokensAt(now)) / float64(entry.limit.Limit())
+	seconds := (1 - tokens) / float64(limit.Limit())
 	return max(1, int(math.Ceil(seconds)))
 }
 
