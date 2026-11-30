@@ -808,11 +808,11 @@ private extension DiagnosticQuality {
 
 private extension DiagnosticRoute {
     var mediaTitle: String {
-        guard let tailnetSource else { return media.title }
+        guard let title = accountLineName ?? tailnetSource?.title else { return media.title }
         switch media {
-        case .tailnetUDP: return tailnetSource.title + " UDP 视频"
-        case .tailnetTCP: return tailnetSource.title + " TCP 视频"
-        case .tailnetCompatibleTCP: return tailnetSource.title + " TCP · 兼容模式"
+        case .tailnetUDP: return title + " UDP 视频"
+        case .tailnetTCP: return title + " TCP 视频"
+        case .tailnetCompatibleTCP: return title + " TCP · 兼容模式"
         default: return media.title
         }
     }
@@ -840,7 +840,7 @@ private extension DiagnosticRoute {
         case .direct: path = "控制通道直连"
         case .relay: path = "控制通道经中继"
         case .tailnet:
-            let title = tailnetSource?.title ?? "Tailscale"
+            let title = accountLineName ?? tailnetSource?.title ?? "Tailscale"
             switch tailnetPath {
             case "direct": path = "控制通道经 \(title) P2P 直连"
             case "derp": path = "控制通道经 \(title) DERP 中转"

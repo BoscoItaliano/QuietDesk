@@ -118,9 +118,12 @@ public struct AccountLineState: Codable, Equatable, Identifiable, Sendable {
     public let authURL: String
     public let message: String
     public let peers: Int
+    public let controlURL: String?
+    public let credentialExpiresAt: Int64?
 
     public init(id: String, kind: String, name: String, enrollment: String, enabled: Bool,
-                state: Phase, ip: String = "", authURL: String = "", message: String = "", peers: Int = 0) {
+                state: Phase, ip: String = "", authURL: String = "", message: String = "", peers: Int = 0,
+                controlURL: String? = nil, credentialExpiresAt: Int64? = nil) {
         self.id = id
         self.kind = kind
         self.name = name
@@ -131,6 +134,8 @@ public struct AccountLineState: Codable, Equatable, Identifiable, Sendable {
         self.authURL = authURL
         self.message = message
         self.peers = peers
+        self.controlURL = controlURL
+        self.credentialExpiresAt = credentialExpiresAt
     }
 }
 
@@ -191,12 +196,14 @@ public struct AccountNoticeState: Codable, Equatable, Identifiable, Sendable {
     public let type: String
     public let text: String
     public let at: Int64
+    public let line: String?
 
-    public init(id: String, type: String, text: String, at: Int64) {
+    public init(id: String, type: String, text: String, at: Int64, line: String? = nil) {
         self.id = id
         self.type = type
         self.text = text
         self.at = at
+        self.line = line
     }
 }
 

@@ -13,8 +13,10 @@ struct AccountKernelChecks {
 
     @MainActor
     static func main() async {
-        do { try await run() }
-        catch {
+        do {
+            try await checkAccountLineControls()
+            if CommandLine.arguments.dropFirst().first != "--line-ui-only" { try await run() }
+        } catch {
             print("FAIL account kernel process and desktop model: \(error.localizedDescription)")
             exit(1)
         }
@@ -94,6 +96,76 @@ struct AccountKernelChecks {
     }
 
     @MainActor
+    private static func checkAccountLineControls() async throws {
+        let account = AccountProfileState(id: UUID(), username: "fixture", displayName: "合成账号")
+        let device = AccountLocalDeviceState(uuid: UUID(), nid: 123456789, name: "合成设备")
+        let server = AccountServerState(url: "https://account.example.test", reachable: true)
+        let running = AccountLineState(id: "ln_0123456789ab", kind: "headscale", name: "合成办公线路",
+                                       enrollment: "shared_key", enabled: true, state: .running, ip: "100.64.0.2")
+        let waiting = AccountLineState(id: "ln_0123456789ac", kind: "headscale", name: "合成网页登录线路",
+                                       enrollment: "interactive", enabled: true, state: .needsLogin,
+                                       controlURL: "https://lines.example.test")
+        let initial = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: server, account: account,
+                                           device: device, lines: [running, waiting])
+        let loggedOut = AccountStateSnapshot(rev: 9, phase: .loggedOut, server: server, device: device)
+        try check(AccountLinePresentation.showsLines(initial) && !AccountLinePresentation.showsLines(loggedOut),
+                  "account lines appeared without a signed-in account")
+        try check(AccountLinePresentation.canLogin(waiting) && !AccountLinePresentation.canLogin(running),
+                  "the web login entry did not respect the interactive waiting state")
+        try check(AccountLinePresentation.manualNodeHint(for: waiting, officialEnabled: false,
+                  customControlURL: "https://LINES.example.test:443/") != nil,
+                  "the same configured Headscale network was not identified")
+
+        let bridge = LineFixture(initial)
+        var opened: [URL] = []
+        let model = AccountModel(bridge: bridge, remembersConfiguration: false, snapshot: initial, openAccountURL: {
+            opened.append($0)
+            return true
+        })
+        defer { model.stop() }
+        model.setLineEnabled(running.id, enabled: false)
+        try await until("the line toggle did not reflect the kernel snapshot") {
+            model.snapshot?.lines.first?.enabled == false && !model.busy
+        }
+        let mutation = await bridge.lineMutations()
+        try check(mutation == ["disabled:\(running.id)"], "line toggle did not send the expected typed command")
+
+        model.startLineLogin(running.id)
+        model.startLineLogin(waiting.id)
+        try await until("the login handoff did not wait for the kernel URL") {
+            model.lineLogin?.lineID == waiting.id && !model.busy
+        }
+        try check(opened.isEmpty, "browser opened before the kernel provided a login URL")
+        let authURL = "https://lines.example.test/authorize"
+        let ready = AccountLineState(id: waiting.id, kind: waiting.kind, name: waiting.name, enrollment: waiting.enrollment,
+                                     enabled: true, state: .needsLogin, authURL: authURL, controlURL: waiting.controlURL)
+        await bridge.publish(.init(rev: 4, phase: .loggedIn, server: server, account: account, device: device, lines: [ready]))
+        await model.refresh(force: true)
+        await model.refresh(force: true)
+        try check(opened.map(\.absoluteString) == [authURL] && model.lineLogin == nil,
+                  "the fresh kernel URL was not opened exactly once")
+        let requests = await bridge.lineMutations()
+        try check(requests == ["disabled:\(running.id)", "login:\(waiting.id)"],
+                  "a line without an interactive waiting state received a login command")
+
+        guard let pending = AccountLineLoginHandoff(lineID: waiting.id, snapshot: initial) else {
+            throw CheckFailure(text: "eligible interactive line could not create a handoff")
+        }
+        let moved = AccountLineState(id: waiting.id, kind: waiting.kind, name: waiting.name, enrollment: waiting.enrollment,
+                                     enabled: true, state: .needsLogin, authURL: "https://other.example.test/authorize",
+                                     controlURL: "https://other.example.test")
+        try check(pending.state(in: loggedOut) == .finished &&
+                   pending.state(in: .init(rev: 5, phase: .loggedIn, server: server, account: account, device: device, lines: [moved])) == .finished,
+                  "a stale handoff could open a URL after logout or line replacement")
+        let diagnostic = DiagnosticRoute(control: .tailnet, media: .tailnetUDP, tailnetPath: "derp",
+                                         accountLineName: running.name)
+        let decoded = try JSONDecoder().decode(DiagnosticRoute.self, from: JSONEncoder().encode(diagnostic))
+        try check(decoded.accountLineName == running.name && decoded.tailnetPath == "derp",
+                  "the diagnostic route lost its measured account line and DERP path")
+        print("PASS account-line visibility, kernel toggle, and one-shot interactive browser handoff")
+    }
+
+    @MainActor
     private static func until(_ failure: String, condition: () -> Bool) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(14))
@@ -108,5 +180,49 @@ struct AccountKernelChecks {
     private struct CheckFailure: LocalizedError {
         let text: String
         var errorDescription: String? { text }
+    }
+}
+
+private actor LineFixture: AccountKernelBridge {
+    private struct Request: Decodable {
+        struct Parameters: Decodable { let line: String?; let enabled: Bool? }
+        let id: UInt64
+        let op: String
+        let params: Parameters
+    }
+    private struct Reply<Result: Encodable>: Encodable {
+        let id: UInt64
+        let result: Result
+    }
+    private struct Acknowledgement: Encodable { let ok = true }
+    private var snapshot: AccountStateSnapshot
+    private var mutations: [String] = []
+
+    init(_ snapshot: AccountStateSnapshot) { self.snapshot = snapshot }
+    func publish(_ snapshot: AccountStateSnapshot) { self.snapshot = snapshot }
+    func lineMutations() -> [String] { mutations }
+
+    func request(_ json: Data) async throws -> Data {
+        let request = try JSONDecoder().decode(Request.self, from: json)
+        let encoder = JSONEncoder()
+        if request.op == "account.state" {
+            return try encoder.encode(Reply(id: request.id, result: snapshot))
+        }
+        guard let id = request.params.line, let line = snapshot.lines.first(where: { $0.id == id }) else {
+            throw AccountKernelError(code: "invalid", message: "Unexpected fixture request")
+        }
+        switch request.op {
+        case "account.line.setEnabled" where request.params.enabled == false:
+            mutations.append("disabled:" + id)
+            let disabled = AccountLineState(id: id, kind: line.kind, name: line.name, enrollment: line.enrollment,
+                                            enabled: false, state: .disabled)
+            snapshot = .init(rev: snapshot.rev + 1, phase: snapshot.phase, server: snapshot.server, account: snapshot.account,
+                             device: snapshot.device, lines: snapshot.lines.map { $0.id == id ? disabled : $0 })
+        case "account.line.login":
+            mutations.append("login:" + id)
+        default:
+            throw AccountKernelError(code: "invalid", message: "Unexpected fixture request")
+        }
+        return try encoder.encode(Reply(id: request.id, result: Acknowledgement()))
     }
 }

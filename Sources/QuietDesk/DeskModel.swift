@@ -665,6 +665,7 @@ final class DeskModel: ObservableObject, Identifiable {
         var work: Task<Void, Never>?
         var subscription: AnyCancellable?
         var startedAt: Date?
+        var lastPathProbe: ContinuousClock.Instant?
         var reusedCredential = false
         var serviceSession: String?
         var secret: String?
@@ -3538,7 +3539,9 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func accountToolCandidate(_ destination: AccountLaunchTarget, cached: AccountRouteRunner.Cache? = nil) -> PortMappingManager.RouteCandidate {
-        let label = cached.map { AccountRouteRunner.label($0.route) } ?? "账号自动选路"
+        let label = cached.map {
+            AccountRouteRunner.label($0.route, lines: services.account.snapshot?.lines ?? [])
+        } ?? "账号自动选路"
         return .init(label: label, classifiedOpen: { [weak self] ready, failed in
             guard let self, let peer = destination.peer, destination.matches(self.services.account.snapshot),
                   self.services.account.snapshot?.devices.contains(where: { $0.uuid == peer.uuid }) == true else {
@@ -4045,11 +4048,12 @@ final class DeskModel: ObservableObject, Identifiable {
                     return
                 }
                 attempt.lease = resolved.lease
+                attempt.lastPathProbe = nil
                 attempt.cache = resolved.cache
                 attempt.serviceSession = resolved.session
                 attempt.reusedCredential = resolved.reusedCredential
                 attempt.startedAt = Date()
-                attempt.label = AccountRouteRunner.label(resolved.lease.route)
+                attempt.label = AccountRouteRunner.label(resolved.lease.route, lines: services.account.snapshot?.lines ?? [])
                 let endpoint = try TrafficEndpoint(address: resolved.lease.host, port: resolved.lease.port)
                 let target = Target(address: requested.address, port: 5908, key: resolved.cache.credential.pairingKey,
                                     recordID: requested.recordID, trafficEndpoint: endpoint)
@@ -4930,8 +4934,10 @@ final class DeskModel: ObservableObject, Identifiable {
         let viewer = viewerSession
         viewer.usesRelayControl = viaRelay; viewer.transportHost = host; viewer.transportPort = port
         viewer.helloReceived = false
+        let accountLineName = accountAttempt.flatMap { $0.lease?.route.kind == .line ? $0.label : nil }
         connectionDiagnostics?.attach(channel, relayed: viaRelay, node: target.relay?.endpoint.address,
-                                      tailnet: target.tailnetHost != nil && !viaRelay, tailnetSource: viewer.tailnetBridge?.source)
+                                      tailnet: target.tailnetHost != nil && !viaRelay, tailnetSource: viewer.tailnetBridge?.source,
+                                      accountLineName: accountLineName)
         candidate.onRoundTripMilliseconds = { [weak self, weak candidate, weak viewer] milliseconds in
             DispatchQueue.main.async {
                 guard let self, let candidate, let viewer, self.peer === candidate, self.viewerSession === viewer else { return }
@@ -4941,6 +4947,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 let latency = String(format: milliseconds < 10 ? "%.1f ms" : "%.0f ms", milliseconds)
                 if self.latency != latency { self.latency = latency }
                 self.connectionDiagnostics?.recordControlRTT(milliseconds)
+                if viewer.helloReceived, let attempt = self.accountAttempt { self.refreshAccountPath(attempt) }
                 viewer.lastLatencyAt = SessionClock.now
                 viewer.media?.recordControlRoundTrip(milliseconds: milliseconds)
                 self.viewerQualityPolicy.observeRoundTrip(milliseconds)
@@ -5480,13 +5487,19 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func refreshAccountPath(_ attempt: AccountViewerAttempt) {
         guard let lease = attempt.lease, lease.forwardPort != nil else { return }
+        let now = ContinuousClock.now
+        if let previous = attempt.lastPathProbe, previous.duration(to: now) < .seconds(5) { return }
+        attempt.lastPathProbe = now
         let runner = AccountRouteRunner(bridge: services.account.bridge)
         Task { [weak self, weak attempt, weak lease] in
             guard let self, let attempt, let lease else { return }
             let path = await runner.actualPath(for: lease)
-            guard accountAttempt === attempt, attempt.lease === lease else { return }
-            attempt.label = AccountRouteRunner.label(lease.route, path: path)
-            controlTransportStatus = attempt.label + " 控制"
+            guard accountAttempt === attempt, attempt.lease === lease, attempt.lastPathProbe == now else { return }
+            connectionDiagnostics?.setTailnetPath(peerPath: path == "p2p" ? "direct" : path, relay: nil)
+            let label = AccountRouteRunner.label(lease.route, path: path, lines: services.account.snapshot?.lines ?? [])
+            guard attempt.label != label else { return }
+            attempt.label = label
+            controlTransportStatus = label + " 控制"
         }
     }
 

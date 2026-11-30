@@ -49,9 +49,11 @@ final class AccountModel: ObservableObject {
     @Published private(set) var enrollmentLink: EnrollmentLink?
     @Published private(set) var pendingDevice: PendingDevice?
     @Published private(set) var pendingCode: String?
+    @Published private(set) var lineLogin: AccountLineLoginHandoff?
 
     private let preferences: UserDefaults
     private let remembersConfiguration: Bool
+    private let openAccountURL: (URL) -> Bool
     private var foreground = true
     private var pollTask: Task<Void, Never>?
     private var hostUpdateTask: Task<Void, Never>?
@@ -76,11 +78,13 @@ final class AccountModel: ObservableObject {
     }
 
     init(bridge: any AccountKernelBridge, defaultServer: String = "", preferences: UserDefaults = .standard,
-         remembersConfiguration: Bool = true, snapshot: AccountStateSnapshot? = nil, transportError: String? = nil) {
+         remembersConfiguration: Bool = true, snapshot: AccountStateSnapshot? = nil, transportError: String? = nil,
+         openAccountURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         self.bridge = bridge
         self.defaultServer = defaultServer
         self.preferences = preferences
         self.remembersConfiguration = remembersConfiguration
+        self.openAccountURL = openAccountURL
         self.snapshot = snapshot
         self.transportError = transportError
         revision = snapshot?.rev
@@ -142,6 +146,7 @@ final class AccountModel: ObservableObject {
 
     func stop() {
         active = false
+        lineLogin = nil
         pollTask?.cancel()
         pollTask = nil
         hostUpdateTask?.cancel()
@@ -190,6 +195,7 @@ final class AccountModel: ObservableObject {
             case .unchanged(let rev):
                 revision = rev
             }
+            deliverLineLogin()
         } catch is CancellationError {
             return
         } catch {
@@ -296,6 +302,39 @@ final class AccountModel: ObservableObject {
         }
     }
 
+    func setLineEnabled(_ line: String, enabled: Bool) {
+        perform { owner in
+            try await AccountLineCommands.setEnabled(line, enabled: enabled, through: owner.bridge)
+        }
+    }
+
+    func startLineLogin(_ line: String) {
+        guard lineLogin == nil, let handoff = AccountLineLoginHandoff(lineID: line, snapshot: snapshot) else { return }
+        perform { owner in
+            try await AccountLineCommands.startLogin(line, through: owner.bridge)
+            guard owner.active else { return }
+            owner.lineLogin = handoff
+        }
+    }
+
+    func cancelLineLoginWait() { lineLogin = nil }
+
+    private func deliverLineLogin() {
+        guard let lineLogin else { return }
+        switch lineLogin.state(in: snapshot) {
+        case .waiting:
+            break
+        case .ready(let url):
+            self.lineLogin = nil
+            if !openAccountURL(url) { actionError = "无法打开线路网页登录" }
+        case .finished:
+            self.lineLogin = nil
+        case .invalidURL:
+            self.lineLogin = nil
+            actionError = "账号内核返回的线路登录地址无效"
+        }
+    }
+
     func openPublicPage(_ path: String) {
         guard let origin = snapshot?.server.webURL, !origin.isEmpty else { return }
         do { try openHTTP(origin + path) } catch { actionError = message(for: error) }
@@ -329,7 +368,7 @@ final class AccountModel: ObservableObject {
 
     private func openHTTP(_ address: String) throws {
         guard let url = URL(string: address), url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
-              NSWorkspace.shared.open(url) else {
+              openAccountURL(url) else {
             throw AccountKernelError(code: "web", message: "无法打开账号网页")
         }
     }

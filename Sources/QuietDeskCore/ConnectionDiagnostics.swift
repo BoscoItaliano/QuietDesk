@@ -23,13 +23,16 @@ public struct DiagnosticRoute: Codable, Hashable, Sendable {
     public let node: String?
     public let tailnetPath: String?
     public let tailnetSource: TailnetSource?
+    public let accountLineName: String?
 
-    public init(control: Control, media: Media, node: String? = nil, tailnetPath: String? = nil, tailnetSource: TailnetSource? = nil) {
+    public init(control: Control, media: Media, node: String? = nil, tailnetPath: String? = nil,
+                tailnetSource: TailnetSource? = nil, accountLineName: String? = nil) {
         self.control = control
         self.media = media
         self.node = node.map { DiagnosticReportText.clean($0, allowsRelayAddress: true) }
         self.tailnetPath = ["direct", "derp"].first { $0 == tailnetPath }
         self.tailnetSource = control == .tailnet ? tailnetSource : nil
+        self.accountLineName = control == .tailnet ? accountLineName.map { DiagnosticReportText.clean($0) } : nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -38,7 +41,8 @@ public struct DiagnosticRoute: Codable, Hashable, Sendable {
                       media: values.decode(Media.self, forKey: .media),
                       node: values.decodeIfPresent(String.self, forKey: .node),
                       tailnetPath: values.decodeIfPresent(String.self, forKey: .tailnetPath),
-                      tailnetSource: try? values.decodeIfPresent(TailnetSource.self, forKey: .tailnetSource))
+                      tailnetSource: try? values.decodeIfPresent(TailnetSource.self, forKey: .tailnetSource),
+                      accountLineName: values.decodeIfPresent(String.self, forKey: .accountLineName))
     }
 
     fileprivate var samplesFrames: Bool {
@@ -393,8 +397,8 @@ public struct DiagnosticTimeBucket: Codable, Equatable, Sendable {
         let pairs = routes.sorted { left, right in
             let l = left.key
             let r = right.key
-            return (l.control.rawValue, l.media.rawValue, l.node ?? "", l.tailnetPath ?? "")
-                < (r.control.rawValue, r.media.rawValue, r.node ?? "", r.tailnetPath ?? "")
+            return (l.control.rawValue, l.media.rawValue, l.node ?? "", l.tailnetPath ?? "", l.accountLineName ?? "")
+                < (r.control.rawValue, r.media.rawValue, r.node ?? "", r.tailnetPath ?? "", r.accountLineName ?? "")
         }
         try values.encode(pairs.map { RouteDuration(route: $0.key, seconds: $0.value) }, forKey: .routes)
         try values.encode(quality, forKey: .quality)
