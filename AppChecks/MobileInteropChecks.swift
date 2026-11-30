@@ -134,15 +134,20 @@ private final class SyntheticMacHost {
     let displays: [RemoteDisplayInfo]
     let state: SharedBox<State>
     let allowedMappingTargets = SharedBox<Set<PortMappingTarget>?> (nil)
+    let accountCredentials = SharedBox<[UUID: PairingKey]>([:])
+    private let accountBridge: (any AccountKernelBridge)?
     private var portMappingHost: PortMappingHost!
     private let listener: NWListener
     private var timer: DispatchSourceTimer?
     private let tempClipboardDir: URL
 
-    init(key: PairingKey, packets: [VideoPacket], preferredPort: UInt16? = nil, hostDeviceID: UUID = UUID(), width: Int = 320, height: Int = 240) throws {
+    init(key: PairingKey, packets: [VideoPacket], preferredPort: UInt16? = nil, hostDeviceID: UUID = UUID(),
+         width: Int = 320, height: Int = 240, localHost: NWEndpoint.Host = "127.0.0.1",
+         accountBridge: (any AccountKernelBridge)? = nil) throws {
         self.key = key
         self.packets = packets
         self.hostDeviceID = hostDeviceID
+        self.accountBridge = accountBridge
         self.displays = [
             RemoteDisplayInfo(id: 1, name: "内建视网膜显示器", width: width, height: height, isMain: true),
             RemoteDisplayInfo(id: 2, name: "Studio Display", width: 640, height: 480, isMain: false)
@@ -152,10 +157,16 @@ private final class SyntheticMacHost {
         let initialSettings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
         self.state = SharedBox(State(applied: VideoStreamState(settings: initialSettings, width: width, height: height)))
 
-        let params = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+        let params: NWParameters
+        if accountBridge != nil {
+            let credentials = accountCredentials
+            params = try ConnectionApproval.serverParameters(legacyKey: key, lookup: { credentials.get()[$0] })
+        } else {
+            params = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+        }
         params.allowLocalEndpointReuse = true
         let endpointPort = preferredPort.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any
-        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: endpointPort)
+        params.requiredLocalEndpoint = .hostPort(host: localHost, port: endpointPort)
         listener = try NWListener(using: params)
         let ready = DispatchSemaphore(value: 0)
         listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
@@ -193,6 +204,7 @@ private final class SyntheticMacHost {
         timer?.cancel()
         timer = nil
         listener.cancel()
+        accountCredentials.update { $0.removeAll() }
         let (accepted, peer, media, clip, reg) = state.update { s -> ([Peer], Peer?, MediaSession?, MobileClipboardCoordinator?, RelayHostRegistration?) in
             let all = s.accepted; let p = s.peer; let m = s.media; let c = s.clipboard; let r = s.relayRegistration
             s.accepted.removeAll(); s.peer = nil; s.media = nil; s.clipboard = nil; s.relayRegistration = nil
@@ -210,6 +222,27 @@ private final class SyntheticMacHost {
     private func accept(_ connection: NWConnection) {
         let peer = Peer(connection: connection)
         state.update { $0.accepted.append(peer) }
+        if let accountBridge {
+            let credentials = accountCredentials
+            peer.onUnsecuredReady = { connection in
+                Task {
+                    let issued = SharedBox<UUID?>(nil)
+                    do {
+                        try await AccountExchange.serve(connection: connection, bridge: accountBridge) { decision in
+                            guard decision.action == .approve, decision.scope == .full,
+                                  let secret = try? PairingKey.generate(),
+                                  let credential = try? AccountSessionCredential(id: UUID(), key: secret.data,
+                                      scope: decision.scope, exp: decision.exp, persistent: false) else { return .deny }
+                            credentials.update { $0[credential.id] = credential.pairingKey }
+                            issued.update { $0 = credential.id }
+                            return .allow(credential)
+                        }
+                    } catch {
+                        if let revoked = issued.get() { _ = credentials.update { $0.removeValue(forKey: revoked) } }
+                    }
+                }
+            }
+        }
         peer.onClose = { [weak self, weak peer] _ in
             guard let self, let peer else { return }
             let (media, clip) = self.state.update { s -> (MediaSession?, MobileClipboardCoordinator?) in
@@ -242,7 +275,7 @@ private final class SyntheticMacHost {
                 let relayReg = self.state.get().relayRegistration
                 let media = try MediaSession.host(
                     control: peer,
-                    key: self.key,
+                    key: self.accountBridge == nil ? self.key : (ConnectionApproval.authenticatedKey(on: connection) ?? self.key),
                     port: self.port,
                     settings: applied.settings,
                     relayRouting: relayReg != nil
@@ -1140,6 +1173,11 @@ private struct MobileInteropChecks {
         let dylibPath = CommandLine.arguments[1]
         let relayBinPath = CommandLine.arguments[2]
         let tailnetDylibPath = CommandLine.arguments[3]
+        if ProcessInfo.processInfo.environment["QUIETDESK_MOBILE_ACCOUNT_ONLY"] == "1" {
+            try runAccountMobileCheck(dylibPath: tailnetDylibPath)
+            print("Mobile account interop checks: 1 passed, 0 failed")
+            return
+        }
         let packets = try encodeSyntheticFrames()
         let key = try PairingKey.generate()
         var passed = 0
@@ -2616,7 +2654,225 @@ private struct MobileInteropChecks {
             }
         }
 
+        checkCase("iOS account link signs in through the real kernel, opens full scope, and reacts to removal") {
+            try runAccountMobileCheck(dylibPath: tailnetDylibPath)
+        }
+
         print("Mobile interop checks: \(passed) passed, \(failed) failed")
         if failed != 0 { exit(1) }
     }
+}
+
+private final class MobileInteropAccountHelper: AccountKernelBridge, @unchecked Sendable {
+    private let process = Process()
+    private let input = Pipe()
+    private let output = Pipe()
+    private let queue = DispatchQueue(label: "quietdesk.mobile.interop.account-host")
+    private var buffer = Data()
+
+    init(executable: String, directory: URL) throws {
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["--account", "--state-dir", directory.path]
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+    }
+
+    func stop() {
+        try? input.fileHandleForWriting.close()
+        if process.isRunning { process.waitUntilExit() }
+    }
+
+    func request(_ json: Data) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in
+                do {
+                    try input.fileHandleForWriting.write(contentsOf: json + Data([0x0a]))
+                    while !buffer.contains(0x0a) {
+                        let data = output.fileHandleForReading.availableData
+                        guard !data.isEmpty else {
+                            throw MobileCheckFailure("Account fixture helper stopped before replying")
+                        }
+                        buffer.append(data)
+                    }
+                    let end = buffer.firstIndex(of: 0x0a)!
+                    let response = Data(buffer[..<end])
+                    buffer.removeSubrange(...end)
+                    continuation.resume(returning: response)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+}
+
+private func mobileAccountFixtureLANAddress() throws -> String {
+    var addresses: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&addresses) == 0, let addresses else {
+        throw MobileCheckFailure("Cannot list the fixture machine's LAN addresses")
+    }
+    defer { freeifaddrs(addresses) }
+    for item in sequence(first: addresses, next: { $0.pointee.ifa_next }) {
+        guard let address = item.pointee.ifa_addr, Int32(address.pointee.sa_family) == AF_INET else { continue }
+        var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        guard getnameinfo(address, socklen_t(address.pointee.sa_len), &name, socklen_t(name.count),
+                          nil, 0, NI_NUMERICHOST) == 0 else { continue }
+        let raw = name.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        let octets = raw.split(separator: ".").compactMap { UInt8($0) }
+        guard octets.count == 4 else { continue }
+        if octets[0] == 10 || (octets[0] == 172 && (16...31).contains(octets[1]))
+            || (octets[0] == 192 && octets[1] == 168) { return raw }
+    }
+    throw MobileCheckFailure("The isolated account transport fixture requires a private IPv4 interface")
+}
+
+private func runAccountMobileCheck(dylibPath: String) throws {
+    let completion = SharedBox<Result<Void, Error>?>(nil)
+    let task = Task { @MainActor in
+        do {
+            try await checkMobileAccountFlow(dylibPath: dylibPath)
+            completion.update { $0 = .success(()) }
+        } catch {
+            completion.update { $0 = .failure(error) }
+        }
+    }
+    defer { task.cancel() }
+    try waitUntil("real iOS account interop", seconds: 50) { completion.get() != nil }
+    try completion.get()!.get()
+}
+
+@MainActor
+private func checkMobileAccountFlow(dylibPath: String) async throws {
+    let env = ProcessInfo.processInfo.environment
+    guard let server = env["QUIETDESK_MOBILE_ACCOUNT_URL"],
+          let fingerprint = env["QUIETDESK_MOBILE_ACCOUNT_FINGERPRINT"],
+          let username = env["QUIETDESK_MOBILE_ACCOUNT_USERNAME"],
+          let password = env["QUIETDESK_MOBILE_ACCOUNT_PASSWORD"],
+          let executable = env["QUIETDESK_MOBILE_ACCOUNT_HOST_BIN"] else {
+        throw MobileCheckFailure("Missing disposable account fixture")
+    }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ios-account-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let hostKernel = try MobileInteropAccountHelper(executable: executable, directory: directory.appendingPathComponent("host"))
+    defer { hostKernel.stop() }
+
+    struct Start: Encodable {
+        struct Device: Encodable {
+            let name = "Synthetic macOS account host"
+            let platform = "macos"
+            let model = "Fixture"
+            let appVersion = "0.8.0"
+            let osVersion = "14"
+            let caps = ["host", "viewer", "qdax1", "scope-full1"]
+        }
+        let storageKey: Data
+        let defaultServer = ""
+        let foreground = true
+        let device = Device()
+    }
+    struct Ack: Decodable {}
+    struct Sharing: Encodable { let sharing = true; let port: UInt16; let udp = false; let lan: [String] }
+
+    let _: Ack = try await hostKernel.call("account.start", params: Start(storageKey: try PairingKey.generate().data))
+    let pin: MobileAccountManager.ServerProbe = try await hostKernel.call("account.server.set", params: ["url": server])
+    try require(pin.needsPin && pin.fingerprint == fingerprint, "Synthetic account TLS did not ask for the actual fingerprint")
+    let acceptedPin: MobileAccountManager.ServerProbe = try await hostKernel.call("account.server.set",
+                                                                              params: ["url": server, "fingerprint": fingerprint])
+    try require(!acceptedPin.needsPin, "Synthetic account TLS pin was not accepted")
+    let _: Ack = try await hostKernel.call("account.login.password", params: ["username": username, "password": password])
+
+    func hostState() async throws -> AccountStateSnapshot {
+        let state: AccountStateSnapshot = try await hostKernel.call("account.state", params: AccountStateParameters())
+        if let error = state.login.error { throw error }
+        return state
+    }
+
+    let host = try await awaitAccountCondition("host account login") {
+        let state = try await hostState()
+        return state.phase == .loggedIn ? state : nil
+    }
+
+    let address = try mobileAccountFixtureLANAddress()
+    let mac = try SyntheticMacHost(key: PairingKey.generate(), packets: encodeSyntheticFrames(),
+                                   hostDeviceID: host.device.uuid, localHost: NWEndpoint.Host(address), accountBridge: hostKernel)
+    defer { mac.stop() }
+    let _: Ack = try await hostKernel.call("account.host.set", params: Sharing(port: mac.port, lan: [address]))
+    let link: MobileAccountManager.IssuedLink = try await hostKernel.call("account.enroll.createLink", params: ["unused": ""])
+    guard let scanned = MobileEnrollmentLink(link.link), scanned.server.absoluteString == server,
+          scanned.fingerprint == fingerprint else {
+        throw MobileCheckFailure("Fixture did not issue a reviewable pinned login link")
+    }
+    let account = try MobileAccountManager(dylibPath: dylibPath, directory: directory.appendingPathComponent("viewer"),
+                                            storageKey: PairingKey.generate().data)
+    try await account.activate()
+    try require(account.snapshot?.phase == .loggedOut, "A QR link was accepted before explicit login")
+    try await account.login(link: scanned.value)
+    let viewerState: AccountStateSnapshot = try await awaitAccountCondition("iOS account link and live directory") {
+        if let error = account.snapshot?.login.error { throw error }
+        guard let state = account.snapshot, state.phase == .loggedIn,
+              state.devices.contains(where: { $0.uuid == host.device.uuid && $0.status == .connectable }) else { return nil }
+        return state
+    }
+
+    let store = MobileDeviceStore(directory: directory, secrets: InMemoryMobileSecretStore())
+    let viewer = MobileViewerSession(store: store, enableHardwareAudioOutput: false, account: account)
+    defer { viewer.disconnect() }
+    viewer.start(.init(displayTitle: host.device.name,
+                       host: try AccountAddress(nid: host.device.nid).canonicalAddress,
+                       port: 5908, key: nil, udpEnabled: false, autoReconnect: true, accountDeviceID: host.device.uuid))
+    try await awaitAccountCondition("account desktop and H.264") {
+        if case .ended(let reason) = viewer.phase { throw MobileCheckFailure(reason) }
+        return viewer.phase == .connected && viewer.decodedFrameCount >= 3 ? true : nil
+    }
+    try require(viewer.accountLineLabel == "局域网直连" && mac.accountCredentials.get().values.contains(where: { $0.scope == .full }),
+                "Account route or granted credential did not reach the desktop connection")
+
+    let originalFrames = viewer.decodedFrameCount
+    mac.accountCredentials.update { $0.removeAll() }
+    viewer.retryNow()
+    try await awaitAccountCondition("rejected cached credential starts a fresh exchange") {
+        if case .ended(let reason) = viewer.phase { throw MobileCheckFailure(reason) }
+        return viewer.phase == .connected && viewer.decodedFrameCount > originalFrames && !mac.accountCredentials.get().isEmpty
+            ? true : nil
+    }
+
+    let echo = try LocalTCPEchoServer()
+    defer { echo.stop() }
+    let target = try PortMappingTarget(host: "127.0.0.1", port: echo.port)
+    mac.allowedMappingTargets.update { $0 = [target] }
+    let maps = MobilePortMappingManager(directory: directory, deviceStore: store, account: account)
+    defer { maps.stopAll() }
+    let rule = try maps.upsertRule(deviceRecordID: host.device.uuid, targetHost: target.host, targetPort: target.port,
+                                   localPort: 0, accountDeviceID: host.device.uuid)
+    maps.startRule(rule.id)
+    let localPort = try await awaitAccountCondition("full-scope port mapping") {
+        if case .failed(let error) = maps.states[rule.id] { throw MobileCheckFailure(error) }
+        if case .listening(let port, _) = maps.states[rule.id] { return port }
+        return nil
+    }
+    let payload = Data("synthetic full-scope mapping".utf8)
+    let echoed = try await Task.detached { try tcpEchoRoundTrip(port: localPort, payload: payload) }.value
+    try require(echoed == payload, "The scoped port mapping did not forward the real test bytes")
+
+    let _: Ack = try await hostKernel.call("account.devices.remove", params: ["uuid": viewerState.device.uuid.uuidString.lowercased()])
+    let _: Bool = try await awaitAccountCondition("remote removal signs out and stops account routes") {
+        guard let state = account.snapshot, state.phase == .loggedOut, state.account == nil,
+              case .ended = viewer.phase, !maps.isActive(rule.id) else { return nil }
+        try require(state.device.uuid == viewerState.device.uuid && state.server.url == server,
+                    "Device removal cleared locally retained identity or server settings")
+        return true
+    }
+}
+
+@MainActor @discardableResult
+private func awaitAccountCondition<T>(_ label: String, check: () async throws -> T?) async throws -> T {
+    let deadline = ContinuousClock.now + .seconds(12)
+    while ContinuousClock.now < deadline {
+        if let result = try await check() { return result }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    throw MobileCheckFailure("Timed out waiting for \(label)")
 }

@@ -6,11 +6,15 @@ import UIKit
 struct MobilePortMappingSheet: View {
     @ObservedObject var manager: MobilePortMappingManager
     let savedRecords: [ConnectionRecord]
+    @ObservedObject var account: MobileAccountManager
+    private enum Destination: Hashable {
+        case saved(UUID), account(UUID)
+    }
     @Environment(\.dismiss) private var dismiss
 
     @State private var showingEditor = false
     @State private var titleDraft = ""
-    @State private var selectedRecordID: UUID?
+    @State private var selectedDevice: Destination?
     @State private var targetHostDraft = "127.0.0.1"
     @State private var targetPortDraft = "3000"
     @State private var localPortDraft = "0"
@@ -27,7 +31,9 @@ struct MobilePortMappingSheet: View {
                     )
                 } else {
                     ForEach(manager.rules) { rule in
-                        let recordName = savedRecords.first(where: { $0.id == rule.deviceRecordID })?.displayName ?? "未知设备"
+                        let recordName = rule.accountDeviceID.flatMap { id in accountPeers.first(where: { $0.uuid == id })?.name }
+                            ?? savedRecords.first(where: { $0.id == rule.deviceRecordID })?.displayName
+                            ?? (rule.accountDeviceID != nil ? "账号设备" : "未知设备")
                         let state = manager.states[rule.id] ?? .stopped
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
@@ -79,7 +85,7 @@ struct MobilePortMappingSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        selectedRecordID = savedRecords.first?.id
+                        selectedDevice = initialDestination
                         titleDraft = ""
                         targetHostDraft = "127.0.0.1"
                         targetPortDraft = "3000"
@@ -88,16 +94,19 @@ struct MobilePortMappingSheet: View {
                     } label: {
                         Label("添加规则", systemImage: "plus")
                     }
-                    .disabled(savedRecords.isEmpty)
+                    .disabled(initialDestination == nil)
                 }
             }
             .sheet(isPresented: $showingEditor) {
                 NavigationStack {
                     Form {
                         Section("远端主机与目标服务") {
-                            Picker("远端设备", selection: $selectedRecordID) {
+                            Picker("远端设备", selection: $selectedDevice) {
                                 ForEach(savedRecords) { rec in
-                                    Text(rec.displayName).tag(Optional(rec.id))
+                                    Text(rec.displayName).tag(Optional(Destination.saved(rec.id)))
+                                }
+                                ForEach(accountPeers) { peer in
+                                    Text(peer.name + " · 账号设备").tag(Optional(Destination.account(peer.uuid)))
                                 }
                             }
                             TextField("规则备注（可选）", text: $titleDraft)
@@ -141,10 +150,25 @@ struct MobilePortMappingSheet: View {
         }
     }
 
+    private var accountPeers: [AccountPeerState] {
+        guard account.snapshot?.phase == .loggedIn else { return [] }
+        return account.snapshot?.devices.filter { !$0.isSelf && $0.status != .viewerOnly && $0.status != .needsUpgrade } ?? []
+    }
+
+    private var initialDestination: Destination? {
+        savedRecords.first.map { .saved($0.id) } ?? accountPeers.first.map { .account($0.uuid) }
+    }
+
     private func saveNewRule() {
-        guard let devID = selectedRecordID ?? savedRecords.first?.id else {
+        guard let selected = selectedDevice ?? initialDestination else {
             errorMessage = "请先添加至少一台远端设备"
             return
+        }
+        let devID: UUID
+        let accountDeviceID: UUID?
+        switch selected {
+        case .saved(let id): (devID, accountDeviceID) = (id, nil)
+        case .account(let id): (devID, accountDeviceID) = (id, id)
         }
         guard let tPort = UInt16(targetPortDraft.trimmingCharacters(in: .whitespacesAndNewlines)), tPort > 0 else {
             errorMessage = "请输入 1 至 65535 之间的远端目标端口"
@@ -157,7 +181,8 @@ struct MobilePortMappingSheet: View {
                 deviceRecordID: devID,
                 targetHost: targetHostDraft,
                 targetPort: tPort,
-                localPort: lPort
+                localPort: lPort,
+                accountDeviceID: accountDeviceID
             )
             showingEditor = false
             manager.startRule(rule.id)

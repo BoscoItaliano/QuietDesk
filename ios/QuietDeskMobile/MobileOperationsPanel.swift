@@ -406,7 +406,11 @@ struct MobileOperationsPanel: View {
             SessionDivider()
             SessionRow(title: "状态", value: session.isPaused ? "已暂停" : "已连接")
             SessionDivider()
-            SessionRow(title: "线路", value: session.mediaPathLabel)
+            SessionRow(title: "线路", value: session.accountLineLabel ?? session.mediaPathLabel)
+            if session.accountLineLabel != nil {
+                SessionDivider()
+                SessionRow(title: "媒体", value: session.mediaPathLabel)
+            }
             if let rtt = session.roundTripMilliseconds {
                 SessionDivider()
                 SessionRow(title: "往返延迟", value: String(format: "%.0f ms", rtt))

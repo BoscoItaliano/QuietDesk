@@ -6,6 +6,7 @@ public struct MobilePortMappingRule: Codable, Equatable, Identifiable, Sendable 
     public var id: UUID
     public var title: String
     public var deviceRecordID: UUID
+    public var accountDeviceID: UUID?
     public var targetHost: String
     public var targetPort: UInt16
     public var localPort: UInt16
@@ -16,11 +17,13 @@ public struct MobilePortMappingRule: Codable, Equatable, Identifiable, Sendable 
         deviceRecordID: UUID,
         targetHost: String,
         targetPort: UInt16,
-        localPort: UInt16
+        localPort: UInt16,
+        accountDeviceID: UUID? = nil
     ) {
         self.id = id
         self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         self.deviceRecordID = deviceRecordID
+        self.accountDeviceID = accountDeviceID
         self.targetHost = targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
         self.targetPort = targetPort
         self.localPort = localPort
@@ -43,15 +46,18 @@ public final class MobilePortMappingManager: ObservableObject {
         let viewer: PortMappingViewer
         var relayBridge: RelayViewerBridge?
         var tailnetBridge: MobileTailnetManager.OpenedBridge?
+        let accountRoute: MobileAccountRoute?
 
         init(
             viewer: PortMappingViewer,
             relayBridge: RelayViewerBridge? = nil,
-            tailnetBridge: MobileTailnetManager.OpenedBridge? = nil
+            tailnetBridge: MobileTailnetManager.OpenedBridge? = nil,
+            accountRoute: MobileAccountRoute? = nil
         ) {
             self.viewer = viewer
             self.relayBridge = relayBridge
             self.tailnetBridge = tailnetBridge
+            self.accountRoute = accountRoute
         }
     }
 
@@ -63,13 +69,18 @@ public final class MobilePortMappingManager: ObservableObject {
     private let deviceStore: MobileDeviceStore
     private let relayStore: MobileRelayStore?
     private let tailnet: MobileTailnetManager?
+    private let account: MobileAccountManager?
+    private var accountObservation: AnyCancellable?
+    private var knownAccountRevocations: Set<UUID> = []
+    private var pendingAccount: [UUID: (device: UUID, task: Task<Void, Never>)] = [:]
     private var active: [UUID: ActiveEntry] = [:]
 
     public init(
         directory: URL? = nil,
         deviceStore: MobileDeviceStore,
         relayStore: MobileRelayStore? = nil,
-        tailnet: MobileTailnetManager? = nil
+        tailnet: MobileTailnetManager? = nil,
+        account: MobileAccountManager? = nil
     ) {
         let baseDir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("QuietDeskMobile", isDirectory: true)
@@ -78,10 +89,18 @@ public final class MobilePortMappingManager: ObservableObject {
         self.deviceStore = deviceStore
         self.relayStore = relayStore
         self.tailnet = tailnet
+        self.account = account
         if let raw = try? Data(contentsOf: fileURL),
            let decoded = try? JSONDecoder().decode(Envelope.self, from: raw) {
             self.rules = decoded.rules
         }
+        accountObservation = account?.$snapshot.sink { [weak self] state in
+            Task { @MainActor [weak self] in self?.applyAccountState(state) }
+        }
+    }
+
+    deinit {
+        for request in pendingAccount.values { request.task.cancel() }
     }
 
     @discardableResult
@@ -91,7 +110,8 @@ public final class MobilePortMappingManager: ObservableObject {
         deviceRecordID: UUID,
         targetHost: String,
         targetPort: UInt16,
-        localPort: UInt16
+        localPort: UInt16,
+        accountDeviceID: UUID? = nil
     ) throws -> MobilePortMappingRule {
         let target = try PortMappingTarget(host: targetHost, port: targetPort)
         let rule = MobilePortMappingRule(
@@ -100,7 +120,8 @@ public final class MobilePortMappingManager: ObservableObject {
             deviceRecordID: deviceRecordID,
             targetHost: target.host,
             targetPort: target.port,
-            localPort: localPort
+            localPort: localPort,
+            accountDeviceID: accountDeviceID
         )
         if let idx = rules.firstIndex(where: { $0.id == rule.id }) {
             stopRule(rule.id)
@@ -120,10 +141,23 @@ public final class MobilePortMappingManager: ObservableObject {
     }
 
     public func startRule(_ id: UUID) {
-        guard active[id] == nil,
+        guard active[id] == nil, pendingAccount[id] == nil,
               let rule = rules.first(where: { $0.id == id }) else { return }
+        if let accountDevice = rule.accountDeviceID {
+            startAccountRule(rule, device: accountDevice)
+            return
+        }
         guard let record = deviceStore.records().first(where: { $0.id == rule.deviceRecordID }) else {
             states[id] = .failed("未找到关联的远端设备记录")
+            return
+        }
+        if AccountAddress.hasPrefix(record.address) {
+            guard let address = try? AccountAddress.parsed(record.address),
+                  let device = account?.snapshot?.devices.first(where: { $0.nid == address.nid }) else {
+                states[id] = .failed("未在本账号目录中找到该设备")
+                return
+            }
+            startAccountRule(rule, device: device.uuid)
             return
         }
         guard let code = deviceStore.secrets.loadPairingCode(for: record.id),
@@ -212,56 +246,113 @@ public final class MobilePortMappingManager: ObservableObject {
                     traffic: self.traffic,
                     deviceID: localDeviceID
                 )
-                viewer.onState = { [weak self] st in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        self.states[id] = st
-                        switch st {
-                        case .failed, .stopped:
-                            if let removed = self.active.removeValue(forKey: id) {
-                                removed.relayBridge?.stop()
-                                if let tb = removed.tailnetBridge {
-                                    self.tailnet?.closeBridge(tb)
-                                }
-                            }
-                        default:
-                            break
-                        }
-                    }
-                }
-                self.active[id] = ActiveEntry(
-                    viewer: viewer,
-                    relayBridge: relayBridge,
-                    tailnetBridge: tailnetBridge
-                )
-                viewer.start()
+                self.install(ActiveEntry(viewer: viewer, relayBridge: relayBridge, tailnetBridge: tailnetBridge), for: id)
             } catch {
                 self.states[id] = .failed(error.localizedDescription)
             }
         }
     }
 
+    private func startAccountRule(_ rule: MobilePortMappingRule, device: UUID) {
+        guard let account, account.snapshot?.phase == .loggedIn else {
+            states[rule.id] = .failed("请先登录账号")
+            return
+        }
+        let target: PortMappingTarget
+        do {
+            target = try PortMappingTarget(host: rule.targetHost, port: rule.targetPort)
+        } catch {
+            states[rule.id] = .failed(error.localizedDescription)
+            return
+        }
+        let id = rule.id
+        states[id] = .authorizing
+        let task = Task { @MainActor [weak self] in
+            do {
+                let route = try await account.openRoute(to: device)
+                guard let self, !Task.isCancelled, self.pendingAccount[id] != nil else {
+                    route.close()
+                    return
+                }
+                self.pendingAccount.removeValue(forKey: id)
+                do {
+                    let viewer = try PortMappingViewer(host: route.endpoint.host, port: route.endpoint.port,
+                                                       key: route.credential.pairingKey, target: target,
+                                                       localPort: rule.localPort, traffic: self.traffic,
+                                                       deviceID: self.deviceStore.localIdentity.id)
+                    self.install(ActiveEntry(viewer: viewer, accountRoute: route), for: id)
+                } catch {
+                    route.close()
+                    self.states[id] = .failed(error.localizedDescription)
+                }
+            } catch {
+                guard let self, !Task.isCancelled, self.pendingAccount.removeValue(forKey: id) != nil else { return }
+                self.states[id] = .failed(error.localizedDescription)
+            }
+        }
+        pendingAccount[id] = (device, task)
+    }
+
+    private func install(_ entry: ActiveEntry, for id: UUID) {
+        active[id] = entry
+        entry.viewer.onState = { [weak self, weak entry] state in
+            Task { @MainActor [weak self, weak entry] in
+                guard let self, let entry, self.active[id] === entry else { return }
+                self.states[id] = state
+                switch state {
+                case .failed, .stopped:
+                    self.active.removeValue(forKey: id)
+                    self.closeRoutes(entry)
+                default:
+                    break
+                }
+            }
+        }
+        entry.viewer.start()
+    }
+
+    private func closeRoutes(_ entry: ActiveEntry) {
+        entry.relayBridge?.stop()
+        if let route = entry.tailnetBridge { tailnet?.closeBridge(route) }
+        entry.accountRoute?.close()
+    }
+
+    private func applyAccountState(_ snapshot: AccountStateSnapshot?) {
+        guard let snapshot else { return }
+        let revoked = Set(snapshot.revoked)
+        let newlyRevoked = revoked.subtracting(knownAccountRevocations)
+        knownAccountRevocations = revoked
+        let present = Set(snapshot.devices.map(\.uuid))
+        func unavailable(_ id: UUID) -> Bool {
+            snapshot.phase != .loggedIn || newlyRevoked.contains(id) || !present.contains(id)
+        }
+        let pending = pendingAccount.filter { unavailable($0.value.device) }
+        let established = active.filter { item in
+            guard let route = item.value.accountRoute else { return false }
+            return unavailable(route.target.uuid)
+        }
+        for id in Set(pending.keys).union(established.keys) { stopRule(id) }
+    }
+
     public func stopRule(_ id: UUID) {
+        pendingAccount.removeValue(forKey: id)?.task.cancel()
         guard let entry = active.removeValue(forKey: id) else {
             states[id] = .stopped
             return
         }
         entry.viewer.stop()
-        entry.relayBridge?.stop()
-        if let tb = entry.tailnetBridge {
-            tailnet?.closeBridge(tb)
-        }
+        closeRoutes(entry)
         states[id] = .stopped
     }
 
     public func stopAll() {
-        for id in Array(active.keys) {
+        for id in Set(active.keys).union(pendingAccount.keys) {
             stopRule(id)
         }
     }
 
     public func isActive(_ id: UUID) -> Bool {
-        active[id] != nil
+        active[id] != nil || pendingAccount[id] != nil
     }
 
     private func persist() {
