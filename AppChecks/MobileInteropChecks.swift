@@ -16,7 +16,7 @@ func require(_ condition: @autoclosure () throws -> Bool, _ message: @autoclosur
     guard try condition() else { throw MobileCheckFailure(message()) }
 }
 
-private final class SharedBox<Value>: @unchecked Sendable {
+final class SharedBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Value
     init(_ value: Value) { self.value = value }
@@ -93,7 +93,7 @@ private func encodeSyntheticOpusPayloads(count: Int = 12) throws -> (magicCookie
 }
 
 /// Real `QuietDeskCore` host listener speaking TLS 1.2 PSK + ALPN + `MediaSession.host` over loopback.
-private final class SyntheticMacHost {
+final class SyntheticMacHost {
     struct State {
         var accepted: [Peer] = []
         var peer: Peer?
@@ -1216,6 +1216,14 @@ private struct MobileInteropChecks {
         let dylibPath = CommandLine.arguments[1]
         let relayBinPath = CommandLine.arguments[2]
         let tailnetDylibPath = CommandLine.arguments[3]
+        if CommandLine.arguments.dropFirst(4).first == "--android-id" {
+            try runMobileAccountInterop("Android device ID connection", timeout: 110) {
+                try await checkAndroidIDConnect(rustLibrary: dylibPath, tailnetLibrary: tailnetDylibPath,
+                                                packets: encodeSyntheticFrames())
+            }
+            print("PASS Android device ID relay, desktop scope, lockout, confirmation and rotation")
+            return
+        }
         if ProcessInfo.processInfo.environment["QUIETDESK_MOBILE_ID_ONLY"] == "1" {
             do {
                 try runMobileIDCheck(dylibPath: tailnetDylibPath)
@@ -2715,7 +2723,7 @@ private struct MobileInteropChecks {
     }
 }
 
-private final class MobileInteropAccountHelper: AccountKernelBridge, @unchecked Sendable {
+final class MobileInteropAccountHelper: AccountKernelBridge, @unchecked Sendable {
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
@@ -2954,7 +2962,7 @@ private func awaitAccountCondition<T>(_ label: String, check: () async throws ->
     throw MobileCheckFailure("Timed out waiting for \(label)")
 }
 
-private final class MobileIDHostAdmission: @unchecked Sendable {
+final class MobileIDHostAdmission: @unchecked Sendable {
     private struct Grant {
         let uuid: UUID
         let accountID: UUID

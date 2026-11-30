@@ -6,6 +6,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod account_bridge;
+mod account_session;
 mod account_viewer;
 mod host_bridge;
 pub mod jni_ffi;
@@ -174,6 +175,8 @@ struct StartViewerConfig {
     #[serde(default)]
     code: String,
     approved_id: Option<Uuid>,
+    account_secret: Option<String>,
+    account_approved: Option<account_viewer::SavedCredential>,
     #[serde(default = "default_edge")]
     longest_edge: i64,
     #[serde(default = "default_fps")]
@@ -1360,7 +1363,10 @@ fn start_viewer_internal(config_json: &str) -> u64 {
 
     let host = cfg.host;
     let port = cfg.port;
-    let auto_reconnect = cfg.auto_reconnect;
+    let auto_reconnect =
+        cfg.auto_reconnect && cfg.account_secret.is_none() && cfg.account_approved.is_none();
+    let account_secret = cfg.account_secret.map(Arc::<str>::from);
+    let account_approved = cfg.account_approved.map(Arc::new);
     let allow_udp = cfg.allow_udp;
     let session_ref = bridge;
 
@@ -1406,13 +1412,21 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                 let legacy = legacy.clone();
                 let ev_ref = dial_events_ref.clone();
                 let account_grant = account_grant.clone();
+                let account_secret = account_secret.clone();
+                let account_approved = account_approved.clone();
                 async move {
                     if let Some(nid) = account_target {
-                        let (stream, hello, route) = account_viewer::viewer(nid, &account_grant).await?;
+                        let (stream, hello, mut route) = account_viewer::viewer(
+                            nid, &account_grant, account_secret.as_deref(), account_approved.as_deref(), allow_udp,
+                            || ev_ref.shared.lock().unwrap().events.push_back(json!({"event":"accountWaiting"})),
+                        ).await?;
+                        if let Some(saved) = route.saved.take() {
+                            ev_ref.shared.lock().unwrap().events.push_back(saved);
+                        }
                         ev_ref.shared.lock().unwrap().events.push_back(json!({
-                            "event": "accountRoute", "label": &route.label
+                            "event": "accountRoute", "label": &route.label, "scope": route.credential.scope,
                         }));
-                        return Ok((stream, Some(hello), None, None, Some(route)));
+                        return Ok((stream, Some(hello), route.relay.clone(), None, Some(route)));
                     }
                     let (key, strategy, relay_opt) = legacy.expect("manual viewer configuration is parsed");
                     let dial_direct_or_tailnet = |target_host: String, target_port: u16, dial_key: PairingKey, ev_sink: Arc<ViewerBridgeSession>| async move {
@@ -1541,7 +1555,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         } else {
                             attempt
                         };
-                        if allow_udp {
+                        if account_route.as_ref().map_or(allow_udp, |route| route.allow_udp) {
                             attempt.with_datagrams(addr)
                         } else {
                             attempt
@@ -1575,15 +1589,15 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     let result = if let Some(route) = &account_route {
                         tokio::select! {
                             result = &mut run => result,
-                            _ = route.kernel.wait_removed(route.owner, route.peer) => {
+                            _ = route.invalidated() => {
                                 peer.close();
-                                quietdesk_core::viewer::ViewerEnd::from(quietdesk_core::DeskError::Pairing("设备已被移出账号，或此设备已退出登录".into()))
+                                quietdesk_core::viewer::ViewerEnd::from(quietdesk_core::DeskError::Pairing("账号会话已结束，或本机已退出登录".into()))
                             }
                         }
                     } else {
                         run.await
                     };
-                    if let Some(route) = account_route {
+                    if let Some(mut route) = account_route {
                         route.report(started_at, if result.retryable { "failed" } else { "ok" });
                     }
                     if let Some(rb) = relay_bridge {

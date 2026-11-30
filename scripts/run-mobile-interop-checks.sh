@@ -67,6 +67,7 @@ if [[ "${1:-}" != "--run-only" ]]; then
         ios/QuietDeskMobile/MobileViewerSession.swift \
         AppChecks/MobileInteropChecks.swift \
         AppChecks/AndroidAccountHostChecks.swift \
+        AppChecks/AndroidIDConnectChecks.swift \
         -o "$build_directory/MobileInteropChecks"
     swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
         -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
@@ -88,3 +89,4 @@ stop_mobile_account_fixture
 QUIETDESK_ANDROID_ACCOUNT_CHECK_DIR="$check_root" \
     QUIETDESK_ANDROID_ACCOUNT_RUST_TARGET_DIR="$CARGO_TARGET_DIR" \
     ./scripts/run-android-account-checks.sh --run-only
+"$build_directory/MobileInteropChecks" "$dylib" "$relay_bin" "$tailnet_dylib" --android-id

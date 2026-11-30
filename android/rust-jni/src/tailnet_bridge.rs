@@ -802,10 +802,7 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
                     let rule_id = id.clone();
                     let watch_route = route.clone();
                     let watch = runtime.spawn(async move {
-                        watch_route
-                            .kernel
-                            .wait_removed(watch_route.owner, watch_route.peer)
-                            .await;
+                        watch_route.invalidated().await;
                         let mut mappings = MAPPINGS.lock().unwrap();
                         if mappings
                             .get(&rule_id)

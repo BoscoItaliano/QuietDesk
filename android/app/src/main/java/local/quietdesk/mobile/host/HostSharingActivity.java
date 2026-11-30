@@ -16,13 +16,16 @@ import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PersistableBundle;
 import android.provider.Settings;
+import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.Switch;
 import android.widget.ImageView;
@@ -88,6 +91,13 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private Button qrButton;
     private Button rotateCodeButton;
     private LinearLayout accountPanel;
+    private LinearLayout idPanel;
+    private TextView idNumber;
+    private TextView idCode;
+    private TextView idStatus;
+    private Button idReveal;
+    private Button idCopy;
+    private boolean idCodeVisible;
     private Switch accountDirectSwitch;
     private Switch confirmAccountDirectSwitch;
     private boolean renderingAccountSettings;
@@ -239,6 +249,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         accountOptions.addView(confirmAccountDirectSwitch);
         accountPanel.addView(accountOptions);
         content.addView(accountPanel, spaced(12));
+        content.addView(buildIDPanel(), spaced(12));
         renderAccountSettings();
 
         addSectionTitle(content, "共享权限");
@@ -546,6 +557,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private void renderAccountSettings(JSONObject settings) {
         if (accountPanel == null) return;
         accountPanel.setVisibility(account.signedIn() ? View.VISIBLE : View.GONE);
+        renderIDPanel();
         if (settings == null || updatingAccountSettings) return;
         boolean direct = settings.optBoolean("accountDirect");
         renderingAccountSettings = true;
@@ -556,6 +568,167 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         renderingAccountSettings = false;
     }
 
+    private LinearLayout buildIDPanel() {
+        idPanel = card(16, 12);
+        idPanel.addView(ui.text("设备 ID 与验证码", 17, ui.text, true));
+        idNumber = ui.text("", 17, ui.text, true);
+        idPanel.addView(idNumber, spaced(8));
+        Button copyNumber = button("复制设备 ID", false);
+        copyNumber.setOnClickListener(view -> {
+            JSONObject device = account.state().optJSONObject("device");
+            if (device != null && device.optLong("nid") > 0) copyIDValue("设备 ID", String.valueOf(device.optLong("nid")), false);
+        });
+        idPanel.addView(copyNumber, spaced(4));
+        idCode = ui.text("", 18, ui.text, true);
+        idCode.setTypeface(Typeface.MONOSPACE);
+        idPanel.addView(idCode, spaced(8));
+        idReveal = button("显示验证码", false);
+        idReveal.setOnClickListener(view -> {
+            idCodeVisible = !idCodeVisible;
+            renderIDPanel();
+        });
+        idCopy = button("复制验证码", false);
+        idCopy.setOnClickListener(view -> {
+            JSONObject state = account.state().optJSONObject("idConnect");
+            if (state != null && !state.optString("code").isEmpty()) copyIDValue("验证码", state.optString("code"), true);
+        });
+        LinearLayout actions = ui.horizontal();
+        actions.addView(idReveal, new LinearLayout.LayoutParams(0, -2, 1f));
+        actions.addView(idCopy, new LinearLayout.LayoutParams(0, -2, 1f));
+        idPanel.addView(actions, spaced(4));
+        Button refresh = button("刷新验证码", false);
+        refresh.setOnClickListener(view -> account.call("idconnect.refreshCode", new JSONObject(), this::handleIDSetting));
+        idPanel.addView(refresh, spaced(4));
+        idStatus = ui.text("", 13, ui.muted, false);
+        idPanel.addView(idStatus, spaced(6));
+        Button settings = button("ID 连接设置", false);
+        settings.setOnClickListener(view -> showIDSettings());
+        idPanel.addView(settings, spaced(5));
+        return idPanel;
+    }
+
+    private void renderIDPanel() {
+        if (idPanel == null) return;
+        JSONObject state = account.state().optJSONObject("idConnect");
+        JSONObject device = account.state().optJSONObject("device");
+        if (state == null || device == null || !account.signedIn()) {
+            idCodeVisible = false;
+            idCode.setText("");
+            idPanel.setVisibility(View.GONE);
+            return;
+        }
+        idPanel.setVisibility(View.VISIBLE);
+        long nid = device.optLong("nid");
+        idNumber.setText(nid > 0 ? groupedID(nid) : "设备 ID 暂不可用");
+        String code = state.optString("code");
+        idCode.setText(code.isEmpty() ? "验证码准备中" : idCodeVisible ? code : "••••••");
+        idReveal.setText(idCodeVisible ? "隐藏验证码" : "显示验证码");
+        idReveal.setEnabled(!code.isEmpty());
+        idCopy.setEnabled(!code.isEmpty());
+        long seconds = state.optLong("lockedUntil") - System.currentTimeMillis() / 1000;
+        String info = seconds > 0 ? "暂时锁定 · 约 " + ((seconds + 59) / 60) + " 分钟后可重试"
+                : state.optBoolean("available") ? "" : state.optString("reason");
+        idStatus.setText(info);
+        idStatus.setVisibility(info.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    private static String groupedID(long nid) {
+        String id = String.format(java.util.Locale.ROOT, "%09d", nid);
+        return id.substring(0, 3) + " " + id.substring(3, 6) + " " + id.substring(6);
+    }
+
+    private void copyIDValue(String label, String value, boolean sensitive) {
+        ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+        if (clipboard == null) return;
+        ClipData clip = ClipData.newPlainText(label, value);
+        if (sensitive && Build.VERSION.SDK_INT >= 24) {
+            PersistableBundle extras = new PersistableBundle();
+            extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
+            clip.getDescription().setExtras(extras);
+        }
+        clipboard.setPrimaryClip(clip);
+        Toast.makeText(this, "已复制" + label, Toast.LENGTH_SHORT).show();
+    }
+
+    private void showIDSettings() {
+        JSONObject state = account.state().optJSONObject("idConnect");
+        if (state == null) return;
+        LinearLayout content = dialogContent();
+        addIDChoice(content, state, "谁可以连接本机", "permission",
+                new String[]{"其他人凭 ID + 验证码", "验证后仍需本机确认", "仅同账号", "全部禁止"},
+                new String[]{"all", "confirm", "accountOnly", "none"});
+        addIDChoice(content, state, "验证方式", "verify",
+                new String[]{"仅临时验证码", "仅固定密码", "两者皆可"}, new String[]{"temp", "fixed", "both"});
+        addIDChoice(content, state, "验证码形态", "codeStyle",
+                new String[]{"6 位数字", "6 位字母数字", "8 位字母数字"}, new String[]{"digits6", "alnum6", "alnum8"});
+        addIDChoice(content, state, "验证码更新", "rotate",
+                new String[]{"手动", "每次远控结束后", "每小时", "每 12 小时", "每天"},
+                new String[]{"manual", "afterSession", "hourly", "12h", "daily"});
+        Button password = button(state.optBoolean("hasPassword") ? "更新固定密码" : "设置固定密码", false);
+        password.setOnClickListener(view -> showFixedPassword(state.optBoolean("hasPassword")));
+        content.addView(password, spaced(8));
+        if (QuietDeskAccessibilityService.canLockScreen()) {
+            Switch lock = new Switch(this);
+            lock.setText("非同账号会话结束后自动锁屏");
+            lock.setTextColor(ui.text);
+            lock.setChecked(state.optBoolean("lockAfterSession"));
+            lock.setOnCheckedChangeListener((button, checked) -> setIDValue("lockAfterSession", checked));
+            content.addView(lock, spaced(8));
+        }
+        showDetails("ID 连接设置", content);
+    }
+
+    private void addIDChoice(LinearLayout content, JSONObject state, String title, String field, String[] labels, String[] values) {
+        int current = java.util.Arrays.asList(values).indexOf(state.optString(field));
+        Button button = button(title + (current >= 0 ? " · " + labels[current] : ""), false);
+        button.setOnClickListener(view -> new AlertDialog.Builder(this).setTitle(title)
+                .setSingleChoiceItems(labels, current, (dialog, selected) -> {
+                    dialog.dismiss();
+                    setIDValue(field, values[selected]);
+                    if (connectionInfoDialog != null) connectionInfoDialog.dismiss();
+                }).setNegativeButton("取消", null).show());
+        content.addView(button, spaced(7));
+    }
+
+    private void setIDValue(String field, Object value) {
+        try {
+            account.call("idconnect.set", new JSONObject().put(field, value), this::handleIDSetting);
+        } catch (org.json.JSONException e) {
+            Toast.makeText(this, "无法更新 ID 连接设置", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void handleIDSetting(JSONObject result, String error) {
+        if (!isDestroyed() && !error.isEmpty()) Toast.makeText(this, error, Toast.LENGTH_LONG).show();
+    }
+
+    private void showFixedPassword(boolean exists) {
+        LinearLayout content = dialogContent();
+        EditText password = ui.input("8 至 64 个字符", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        password.setSaveEnabled(false);
+        if (Build.VERSION.SDK_INT >= 26) password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        content.addView(password);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle("固定密码").setView(content)
+                .setNegativeButton("取消", null).setPositiveButton("保存", null);
+        if (exists) builder.setNeutralButton("清除", (dialog, which) -> setFixedPassword(""));
+        AlertDialog dialog = builder.create();
+        dialog.setOnDismissListener(ignored -> password.getText().clear());
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String value = password.getText().toString();
+            if (value.trim().isEmpty()) { password.setError("请输入固定密码"); return; }
+            dialog.dismiss();
+            setFixedPassword(value);
+        }));
+        dialog.show();
+    }
+
+    private void setFixedPassword(String value) {
+        try {
+            account.call("idconnect.setPassword", new JSONObject().put("password", value), this::handleIDSetting);
+        } catch (org.json.JSONException e) {
+            Toast.makeText(this, "无法更新固定密码", Toast.LENGTH_SHORT).show();
+        }
+    }
     private void showPendingApproval(HostCaptureService.HostSnapshot snap) {
         HostCaptureService.AccountApproval next = snap.accountApprovals.isEmpty()
                 ? null : snap.accountApprovals.get(0);
@@ -566,13 +739,14 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         if (next.id().equals(approvalId)) return;
         dismissApprovalDialog();
         approvalId = next.id();
-        String id = String.format(java.util.Locale.ROOT, "%09d", next.deviceId());
-        String deviceId = id.substring(0, 3) + " " + id.substring(3, 6) + " " + id.substring(6);
+        String deviceId = groupedID(next.deviceId());
+        boolean code = "code".equals(next.mode());
         accountApprovalDialog = new AlertDialog.Builder(this)
-                .setTitle("同账号设备请求连接")
-                .setMessage("「" + next.deviceName() + "」（" + deviceId
-                        + "）请求连接此设备。它与此设备登录了同一账号。")
-                .setPositiveButton("允许", (dialog, which) -> decideAccountViewer(next.id(), true))
+                .setTitle(code ? "验证设备 ID 连接" : "同账号设备请求连接")
+                .setMessage(code ? "「" + next.deviceName() + "」（账号 " + next.accountName() + "，设备 ID "
+                        + deviceId + "）请求远程此设备。验证码已核对正确。"
+                        : "「" + next.deviceName() + "」（" + deviceId + "）请求连接此设备。它与此设备登录了同一账号。")
+                .setPositiveButton(code ? "同意" : "允许", (dialog, which) -> decideAccountViewer(next.id(), true))
                 .setNegativeButton("拒绝", (dialog, which) -> decideAccountViewer(next.id(), false))
                 .setOnCancelListener(dialog -> decideAccountViewer(next.id(), false))
                 .show();
@@ -709,9 +883,18 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                 viewerBanner.setText(snap.lastError);
             } else if (account.signedIn() && pairingCode.isEmpty()) {
                 JSONObject settings = account.state().optJSONObject("settings");
-                viewerBanner.setText(settings != null && !settings.optBoolean("accountDirect")
-                        ? "账号直连已关闭。启用后，本账号设备可以连接。"
-                        : "仅本账号设备和已信任设备可以连接。如需让其他设备用配对码连接，请先设置配对码。");
+                JSONObject id = account.state().optJSONObject("idConnect");
+                JSONObject server = account.state().optJSONObject("server");
+                JSONObject features = server == null ? null : server.optJSONObject("features");
+                String permission = id == null ? "" : id.optString("permission");
+                if (features != null && features.optBoolean("idConnect")
+                        && ("all".equals(permission) || "confirm".equals(permission))) {
+                    viewerBanner.setText("其他设备可按 ID 连接设置请求远程。手动配对码尚未设置。");
+                } else {
+                    viewerBanner.setText(settings != null && !settings.optBoolean("accountDirect")
+                            ? "账号直连已关闭。启用后，本账号设备可以连接。"
+                            : "仅本账号设备和已信任设备可以连接。如需让其他设备用配对码连接，请先设置配对码。");
+                }
             } else {
                 viewerBanner.setText(snap.sharing
                         ? "使用下方连接信息从另一台设备接入。"

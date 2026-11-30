@@ -482,7 +482,10 @@ public final class NetworkTunnelDialogs {
     }
 
     private static List<DeviceRecord> mappingDevices(Activity activity, DeviceRecordStore store) {
-        List<DeviceRecord> result = new ArrayList<>(store.list());
+        List<DeviceRecord> result = new ArrayList<>();
+        for (DeviceRecord record : store.list()) {
+            if (!record.address.startsWith("qd:")) result.add(record);
+        }
         JSONObject state = AccountManager.get(activity).state();
         JSONObject account = state.optJSONObject("account");
         JSONArray devices = state.optJSONArray("devices");

@@ -171,7 +171,7 @@ private func closeAndroidFixtureAccount(_ android: AndroidNativeDylib) {
 }
 
 @MainActor
-private func pollAndroidAccountHost<Value>(_ label: String, timeout: Duration = .seconds(10),
+func pollAndroidAccountHost<Value>(_ label: String, timeout: Duration = .seconds(10),
                                            _ read: () async throws -> Value?) async throws -> Value {
     let deadline = ContinuousClock.now + timeout
     repeat {
@@ -183,6 +183,11 @@ private func pollAndroidAccountHost<Value>(_ label: String, timeout: Duration = 
 
 private func exchangeWithAndroidHost(_ viewer: any AccountKernelBridge, target: UUID,
                                      endpoint: NWEndpoint) async throws -> AccountExchangeResult {
+    try await exchangeWithAndroidHost(viewer, target: .account(target), endpoint: endpoint)
+}
+
+func exchangeWithAndroidHost(_ viewer: any AccountKernelBridge, target: AccountExchangeTarget,
+                             endpoint: NWEndpoint) async throws -> AccountExchangeResult {
     let connection = NWConnection(to: endpoint, using: .tcp)
     defer { connection.cancel() }
     let queue = DispatchQueue(label: "quietdesk.mobile.android-host-fixture")
@@ -201,7 +206,7 @@ private func exchangeWithAndroidHost(_ viewer: any AccountKernelBridge, target: 
         connection.start(queue: queue)
     }
     connection.stateUpdateHandler = nil
-    return try await AccountExchange.request(connection: connection, bridge: viewer, target: .account(target))
+    return try await AccountExchange.request(connection: connection, bridge: viewer, target: target)
 }
 
 private func androidHostCredential(_ result: AccountExchangeResult, target: UUID) throws -> PairingKey {
@@ -246,7 +251,7 @@ func framesForAndroidHost(_ packets: [VideoPacket]) throws -> [Data] {
 }
 
 @MainActor
-private func receiveAndroidHostVideo(_ viewer: MobileViewerSession, android: AndroidNativeDylib, handle: UInt64,
+func receiveAndroidHostVideo(_ viewer: MobileViewerSession, android: AndroidNativeDylib, handle: UInt64,
                                      frames: [Data]) async throws {
     var frameIndex = 0
     let _: Bool = try await pollAndroidAccountHost("Swift decodes real Android host H.264") {

@@ -42,6 +42,21 @@ public final class QuietDeskAccessibilityService extends AccessibilityService {
         return ACTIVE.get() != null;
     }
 
+    private boolean offersLockScreen() {
+        return Build.VERSION.SDK_INT >= 30
+                && getSystemActions().stream().anyMatch(action -> action.getId() == GLOBAL_ACTION_LOCK_SCREEN);
+    }
+
+    public static boolean canLockScreen() {
+        QuietDeskAccessibilityService service = ACTIVE.get();
+        return service != null && service.offersLockScreen();
+    }
+
+    static void lockScreenAfterIDSession() {
+        QuietDeskAccessibilityService service = ACTIVE.get();
+        if (service != null && service.offersLockScreen()) service.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
+    }
+
     public static boolean isSettingChecked(Context context) {
         if (context == null) {
             return false;

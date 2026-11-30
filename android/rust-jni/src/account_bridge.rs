@@ -1,7 +1,7 @@
 //! Android host for the account kernel in the existing embedded Go library.
 
 use crate::tailnet_bridge;
-use quietdesk_core::account::{AccountBridge, AccountBridgeError, DeviceId};
+use quietdesk_core::account::{AccountBridge, AccountBridgeError, DeviceId, SessionId};
 use quietdesk_core::error::{DeskError, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -81,8 +81,33 @@ pub struct AccountState {
     revoked_at: HashMap<Uuid, i64>,
     #[serde(default)]
     settings: AccountSettings,
+    #[serde(default)]
+    server: AccountServer,
+    id_connect: Option<IDConnectState>,
+    #[serde(default)]
+    ended_sessions: HashSet<SessionId>,
     #[serde(skip)]
     host_epoch: u64,
+    #[serde(skip)]
+    login_epoch: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct AccountServer {
+    #[serde(default)]
+    features: AccountFeatures,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountFeatures {
+    #[serde(default)]
+    platform_relay: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct IDConnectState {
+    available: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -116,6 +141,26 @@ impl AccountState {
 
     pub fn signed_in(&self) -> bool {
         self.account_id().is_some()
+    }
+
+    pub fn owner(&self) -> Option<(Uuid, u64)> {
+        self.account_id().map(|account| (account, self.login_epoch))
+    }
+
+    pub fn id_sharing(&self) -> bool {
+        self.signed_in()
+            && self
+                .id_connect
+                .as_ref()
+                .is_some_and(|state| state.available)
+    }
+
+    pub fn ended(&self, id: &SessionId) -> bool {
+        self.ended_sessions.contains(id)
+    }
+
+    pub fn platform_relay(&self) -> bool {
+        self.signed_in() && self.server.features.platform_relay
     }
 
     pub fn host_epoch(&self) -> Option<u64> {
@@ -197,7 +242,9 @@ impl Kernel {
             current.devices.clear();
             current.revoked.clear();
             current.revoked_at.clear();
+            current.ended_sessions.clear();
             current.host_epoch = current.host_epoch.wrapping_add(1);
+            current.login_epoch = current.login_epoch.wrapping_add(1);
         });
     }
 
@@ -219,6 +266,9 @@ impl Kernel {
         {
             self.state.send_if_modified(|current| {
                 if generation == self.generation.load(Ordering::Acquire) && next.rev > current.rev {
+                    next.login_epoch = current
+                        .login_epoch
+                        .wrapping_add(u64::from(next.account_id() != current.account_id()));
                     next.host_epoch = current.host_epoch.wrapping_add(u64::from(
                         next.account_id() != current.account_id()
                             || (current.settings.account_direct && !next.settings.account_direct),
@@ -232,19 +282,13 @@ impl Kernel {
         }
     }
 
-    pub fn target(&self, nid: DeviceId) -> Result<(Uuid, Uuid)> {
-        self.request("account.state", json!({}))
-            .map_err(account_error)?;
-        let state = self.state.borrow();
-        let account = state
-            .account_id()
-            .ok_or_else(|| DeskError::invalid("尚未登录账号"))?;
-        let peer = state
+    pub fn member(&self, nid: DeviceId) -> Option<Uuid> {
+        self.state
+            .borrow()
             .devices
             .iter()
             .find(|member| member.nid == nid)
-            .ok_or_else(|| DeskError::invalid("在我的设备中找不到对方"))?;
-        Ok((account, peer.uuid))
+            .map(|member| member.uuid)
     }
 
     pub fn permits(&self, account: Uuid, peer: Uuid) -> bool {

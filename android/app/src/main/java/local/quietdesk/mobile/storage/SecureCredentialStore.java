@@ -143,7 +143,32 @@ public final class SecureCredentialStore {
     }
 
     public void deleteApprovedConnection(String recordId) {
-        prefs.edit().remove("approved_" + recordId).apply();
+        prefs.edit().remove("approved_" + recordId).remove("id_approved_" + recordId).apply();
+    }
+
+    public void saveIDApproval(String recordId, int nid, JSONObject grant) throws Exception {
+        String code = NativeBridge.normalizePairingCode(grant.getString("code"));
+        if (code.isEmpty()) throw new IllegalArgumentException("被控端返回的连接凭据无效");
+        JSONObject data = new JSONObject()
+                .put("nid", nid)
+                .put("id", UUID.fromString(grant.getString("id")).toString())
+                .put("code", code)
+                .put("accountId", UUID.fromString(grant.getString("accountId")).toString())
+                .put("peer", UUID.fromString(grant.getString("peer")).toString());
+        if (!prefs.edit().putString("id_approved_" + recordId, encrypt(data.toString())).commit()) {
+            throw new IllegalStateException("无法保存已获准设备的凭据");
+        }
+    }
+
+    public JSONObject loadIDApproval(String recordId, int nid, String accountId) {
+        String plaintext = decrypt(prefs.getString("id_approved_" + recordId, null));
+        if (plaintext == null) return null;
+        try {
+            JSONObject data = new JSONObject(plaintext);
+            return data.optInt("nid") == nid && accountId.equals(data.optString("accountId")) ? data : null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     public void saveRelayAccessKey(String endpointKey, String rawHex) throws Exception {
