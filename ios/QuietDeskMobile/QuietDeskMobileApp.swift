@@ -80,12 +80,11 @@ final class MobileHomeViewModel: ObservableObject {
 
     func connectSaved(_ record: ConnectionRecord) {
         if AccountAddress.hasPrefix(record.address) {
-            guard let address = try? AccountAddress.parsed(record.address),
-                  let peer = account.snapshot?.devices.first(where: { $0.nid == address.nid }) else {
-                alertMessage = "请先登录账号，并确认此设备在本账号目录中"
+            guard let address = try? AccountAddress.parsed(record.address) else {
+                alertMessage = "账号设备 ID 无效"
                 return
             }
-            connectAccount(peer, record: record)
+            connectID(address, secret: nil, record: record)
             return
         }
         let key: PairingKey?
@@ -137,6 +136,25 @@ final class MobileHomeViewModel: ObservableObject {
             relayCertificate: relayCert,
             relayPeerAssist: relayAssist
         ))
+    }
+
+    func connectID(_ address: AccountAddress, secret: String?, record: ConnectionRecord? = nil) {
+        guard account.snapshot?.phase == .loggedIn else {
+            alertMessage = "请先登录账号"
+            return
+        }
+        let preferences = record.flatMap { $0.address == address.canonicalAddress ? $0 : nil }
+            ?? savedRecords.first { $0.address == address.canonicalAddress }
+        let session = MobileViewerSession(store: store, tailnet: tailnet, portMappingTraffic: portMappings.traffic,
+                                          account: account)
+        activeSession = session
+        session.startID(MobileViewerSession.Target(
+            recordID: preferences?.id, displayTitle: preferences?.displayName ?? address.displayName,
+            host: address.canonicalAddress, port: 5908, key: nil,
+            preferredSettings: preferences?.videoSettings, preferredChroma: preferences?.chromaSubsampling,
+            udpEnabled: preferences.map { !store.isTCPOnly($0.id) } ?? true,
+            autoReconnect: true
+        ), address: address, secret: secret)
     }
 
     func connectAccount(_ peer: AccountPeerState, record: ConnectionRecord? = nil) {

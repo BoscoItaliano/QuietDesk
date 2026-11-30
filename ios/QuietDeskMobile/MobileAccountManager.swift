@@ -405,16 +405,40 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
     }
 
     public func openRoute(to device: UUID, reuse: Bool = true) async throws -> MobileAccountRoute {
-        guard let state = snapshot, state.phase == .loggedIn, let identity = state.account?.id else {
+        guard let membership = MobileAccountMembership(snapshot) else {
             throw AccountKernelError(code: "not_logged_in", message: "请先登录账号")
         }
-        let route = try await executor.open(device: device, account: identity, reuse: reuse)
-        guard !Task.isCancelled, snapshot?.phase == .loggedIn, snapshot?.account?.id == identity,
-              snapshot?.devices.contains(where: { $0.uuid == device }) == true else {
-            route.close()
-            throw CancellationError()
-        }
+        let route = try await executor.open(device: device, membership: membership, reuse: reuse)
+        try validate(route)
         return route
+    }
+
+    func openIDRoute(to address: AccountAddress, secret: String?, approval: MobileIDApproval?,
+                     onAwaitingHostResult: @escaping @Sendable () async -> Void) async throws -> MobileAccountRoute {
+        guard let membership = MobileAccountMembership(snapshot) else {
+            throw AccountKernelError(code: "not_logged_in", message: "请先登录账号")
+        }
+        let route = try await executor.open(address: address, membership: membership, secret: secret,
+                                           approval: approval, onAwaitingHostResult: onAwaitingHostResult)
+        try validate(route)
+        return route
+    }
+
+    func validate(_ route: MobileAccountRoute) throws {
+        do {
+            try Task.checkCancellation()
+            guard MobileAccountMembership(snapshot) == route.membership else { throw CancellationError() }
+            if let offer = route.offer {
+                guard snapshot?.endedSessions?.contains(offer.id) != true else {
+                    throw AccountKernelError(code: "no_session", message: "连接已过期，请重新发起。")
+                }
+            } else if snapshot?.devices.contains(where: { $0.uuid == route.target.uuid }) != true {
+                throw AccountKernelError(code: "not_found", message: "对端设备已从账号中移除")
+            }
+        } catch {
+            route.close()
+            throw error
+        }
     }
 
     public func invalidateCredential(for device: UUID) {

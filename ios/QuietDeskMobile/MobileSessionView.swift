@@ -11,6 +11,7 @@ struct MobileSessionContainerView: View {
 
     @ObservedObject var session: MobileViewerSession
     let onClose: () -> Void
+    let onEnterIDCode: () -> Void
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var mapping = MobileStageMapping()
     @State private var immersive = false
@@ -373,11 +374,12 @@ struct MobileSessionContainerView: View {
         case .idle, .connected: EmptyView()
         case .connecting(let attempt):
             statusCard(
-                session.requestingConnectionApproval
+                session.awaitingIDConfirmation ? "等待对方确认" : session.requestingConnectionApproval
                     ? (session.comparisonCode != nil && !session.comparisonConfirmed ? "确认本次连接" : "等待对方同意连接")
                     : (attempt <= 1 ? "正在建立加密连接" : "正在尝试第 \(attempt) 次连接"),
                 message: session.comparisonCode.map { "校验号 \($0)\n请与被控端核对。号码一致时，双方分别确认。" }
-                    ?? (session.requestingConnectionApproval ? "正在向被控设备发起授权请求。" : "正在等待远端设备响应。"),
+                    ?? (session.awaitingIDConfirmation ? "请对方在被控设备上确认连接。"
+                        : session.requestingConnectionApproval ? "正在向被控设备发起授权请求。" : "正在等待远端设备响应。"),
                 progress: true
             ) {
                 if session.comparisonCode != nil && !session.comparisonConfirmed {
@@ -393,7 +395,16 @@ struct MobileSessionContainerView: View {
             }
         case .ended(let reason):
             statusCard("连接已结束", message: reason, progress: false) {
-                statusActions(retry: "重新连接", exit: "返回列表")
+                if session.needsIDCode && session.idAddress != nil {
+                    HStack(spacing: 8) {
+                        Button("返回列表", role: .cancel, action: onClose)
+                            .buttonStyle(SessionStatusButtonStyle(primary: false))
+                        Button("输入验证码", action: onEnterIDCode)
+                            .buttonStyle(SessionStatusButtonStyle(primary: true))
+                    }
+                } else {
+                    statusActions(retry: "重新连接", exit: "返回列表")
+                }
             }
         }
     }

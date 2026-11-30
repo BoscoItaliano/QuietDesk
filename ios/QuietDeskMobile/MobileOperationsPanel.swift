@@ -411,6 +411,17 @@ struct MobileOperationsPanel: View {
                 SessionDivider()
                 SessionRow(title: "媒体", value: session.mediaPathLabel)
             }
+            if session.canSaveIDConnection {
+                SessionDivider()
+                SessionRow(title: "保存设备", symbol: "bookmark") {
+                    do {
+                        try session.saveIDConnection()
+                        onMessage("设备已保存")
+                    } catch {
+                        onMessage(error.localizedDescription)
+                    }
+                }
+            }
             if let rtt = session.roundTripMilliseconds {
                 SessionDivider()
                 SessionRow(title: "往返延迟", value: String(format: "%.0f ms", rtt))

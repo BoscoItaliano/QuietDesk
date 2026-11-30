@@ -5,6 +5,25 @@ import Security
 import UIKit
 #endif
 
+struct MobileAccountMembership: Codable, Equatable, Sendable {
+    let server: String
+    let accountID: UUID
+    let installationID: UUID
+
+    init?(_ snapshot: AccountStateSnapshot?) {
+        guard let snapshot, snapshot.phase == .loggedIn, let accountID = snapshot.account?.id else { return nil }
+        server = snapshot.server.url
+        self.accountID = accountID
+        installationID = snapshot.device.uuid
+    }
+}
+
+public struct MobileIDApproval: Sendable {
+    let membership: MobileAccountMembership
+    let target: AccountDeviceIdentity
+    let credential: ApprovedConnectionCredential
+}
+
 /// Pluggable pairing-code secret backend. Production iOS uses the default app Keychain
 /// (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, zero paid Keychain Sharing entitlements);
 /// automated checks use `InMemoryMobileSecretStore` so host Keychain is never touched.
@@ -15,6 +34,8 @@ public protocol MobileSecretStoring: Sendable {
     func saveApprovedConnection(_ credential: ApprovedConnectionCredential, for recordID: UUID) throws
     func loadApprovedConnection(for recordID: UUID) -> ApprovedConnectionCredential?
     func deleteApprovedConnection(for recordID: UUID)
+    func saveIDApproval(_ approval: MobileIDApproval, for recordID: UUID) throws
+    func loadIDApproval(for recordID: UUID) -> MobileIDApproval?
 }
 
 public final class KeychainMobileSecretStore: MobileSecretStoring, @unchecked Sendable {
@@ -71,9 +92,15 @@ public final class KeychainMobileSecretStore: MobileSecretStoring, @unchecked Se
         SecItemDelete(query as CFDictionary)
     }
 
+    private struct IDBinding: Codable {
+        let membership: MobileAccountMembership
+        let target: AccountDeviceIdentity
+    }
+
     private struct StoredApproval: Codable {
         let id: UUID
         let code: String
+        var binding: IDBinding?
     }
 
     private func approvalQuery(_ recordID: UUID) -> [CFString: Any] {
@@ -85,7 +112,16 @@ public final class KeychainMobileSecretStore: MobileSecretStoring, @unchecked Se
     }
 
     public func saveApprovedConnection(_ credential: ApprovedConnectionCredential, for recordID: UUID) throws {
-        let data = try JSONEncoder().encode(StoredApproval(id: credential.id, code: credential.key.code))
+        try saveApproval(StoredApproval(id: credential.id, code: credential.key.code), for: recordID)
+    }
+
+    public func saveIDApproval(_ approval: MobileIDApproval, for recordID: UUID) throws {
+        try saveApproval(StoredApproval(id: approval.credential.id, code: approval.credential.key.code,
+                                        binding: IDBinding(membership: approval.membership, target: approval.target)), for: recordID)
+    }
+
+    private func saveApproval(_ approval: StoredApproval, for recordID: UUID) throws {
+        let data = try JSONEncoder().encode(approval)
         let query = approvalQuery(recordID)
         var status = SecItemUpdate(query as CFDictionary, [kSecValueData: data] as CFDictionary)
         if status == errSecItemNotFound {
@@ -100,15 +136,26 @@ public final class KeychainMobileSecretStore: MobileSecretStoring, @unchecked Se
     }
 
     public func loadApprovedConnection(for recordID: UUID) -> ApprovedConnectionCredential? {
+        guard let stored = loadApproval(for: recordID), stored.binding == nil,
+              let key = try? PairingKey(code: stored.code) else { return nil }
+        return ApprovedConnectionCredential(id: stored.id, key: key)
+    }
+
+    public func loadIDApproval(for recordID: UUID) -> MobileIDApproval? {
+        guard let stored = loadApproval(for: recordID), let binding = stored.binding,
+              let key = try? PairingKey(code: stored.code) else { return nil }
+        return MobileIDApproval(membership: binding.membership, target: binding.target,
+                                credential: .init(id: stored.id, key: key))
+    }
+
+    private func loadApproval(for recordID: UUID) -> StoredApproval? {
         var query = approvalQuery(recordID)
         query[kSecReturnData] = true
         query[kSecMatchLimit] = kSecMatchLimitOne
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let stored = try? JSONDecoder().decode(StoredApproval.self, from: data),
-              let key = try? PairingKey(code: stored.code) else { return nil }
-        return ApprovedConnectionCredential(id: stored.id, key: key)
+              let data = item as? Data else { return nil }
+        return try? JSONDecoder().decode(StoredApproval.self, from: data)
     }
 
     public func deleteApprovedConnection(for recordID: UUID) {
@@ -120,6 +167,7 @@ public final class InMemoryMobileSecretStore: MobileSecretStoring, @unchecked Se
     private let lock = NSLock()
     private var map: [UUID: String] = [:]
     private var approvals: [UUID: ApprovedConnectionCredential] = [:]
+    private var idApprovals: [UUID: MobileIDApproval] = [:]
 
     public init() {}
 
@@ -137,7 +185,10 @@ public final class InMemoryMobileSecretStore: MobileSecretStoring, @unchecked Se
     }
 
     public func saveApprovedConnection(_ credential: ApprovedConnectionCredential, for recordID: UUID) throws {
-        lock.withLock { approvals[recordID] = credential }
+        lock.withLock {
+            idApprovals.removeValue(forKey: recordID)
+            approvals[recordID] = credential
+        }
     }
 
     public func loadApprovedConnection(for recordID: UUID) -> ApprovedConnectionCredential? {
@@ -145,7 +196,21 @@ public final class InMemoryMobileSecretStore: MobileSecretStoring, @unchecked Se
     }
 
     public func deleteApprovedConnection(for recordID: UUID) {
-        lock.withLock { _ = approvals.removeValue(forKey: recordID) }
+        lock.withLock {
+            approvals.removeValue(forKey: recordID)
+            idApprovals.removeValue(forKey: recordID)
+        }
+    }
+
+    public func saveIDApproval(_ approval: MobileIDApproval, for recordID: UUID) throws {
+        lock.withLock {
+            approvals.removeValue(forKey: recordID)
+            idApprovals[recordID] = approval
+        }
+    }
+
+    public func loadIDApproval(for recordID: UUID) -> MobileIDApproval? {
+        lock.withLock { idApprovals[recordID] }
     }
 }
 

@@ -135,6 +135,7 @@ private final class SyntheticMacHost {
     let state: SharedBox<State>
     let allowedMappingTargets = SharedBox<Set<PortMappingTarget>?> (nil)
     let accountCredentials = SharedBox<[UUID: PairingKey]>([:])
+    private let idAdmission: MobileIDHostAdmission?
     private let accountBridge: (any AccountKernelBridge)?
     private var portMappingHost: PortMappingHost!
     private let listener: NWListener
@@ -143,11 +144,12 @@ private final class SyntheticMacHost {
 
     init(key: PairingKey, packets: [VideoPacket], preferredPort: UInt16? = nil, hostDeviceID: UUID = UUID(),
          width: Int = 320, height: Int = 240, localHost: NWEndpoint.Host = "127.0.0.1",
-         accountBridge: (any AccountKernelBridge)? = nil) throws {
+         accountBridge: (any AccountKernelBridge)? = nil, idAdmission: MobileIDHostAdmission? = nil) throws {
         self.key = key
         self.packets = packets
         self.hostDeviceID = hostDeviceID
         self.accountBridge = accountBridge
+        self.idAdmission = idAdmission
         self.displays = [
             RemoteDisplayInfo(id: 1, name: "内建视网膜显示器", width: width, height: height, isMain: true),
             RemoteDisplayInfo(id: 2, name: "Studio Display", width: 640, height: 480, isMain: false)
@@ -224,21 +226,31 @@ private final class SyntheticMacHost {
         state.update { $0.accepted.append(peer) }
         if let accountBridge {
             let credentials = accountCredentials
+            let idAdmission = self.idAdmission
             peer.onUnsecuredReady = { connection in
                 Task {
                     let issued = SharedBox<UUID?>(nil)
                     do {
                         try await AccountExchange.serve(connection: connection, bridge: accountBridge) { decision in
-                            guard decision.action == .approve, decision.scope == .full,
-                                  let secret = try? PairingKey.generate(),
+                            let persistent = decision.scope == .desktop
+                            if persistent {
+                                guard let idAdmission, decision.action == .confirm,
+                                      await idAdmission.confirm(decision) else { return .deny }
+                            } else if decision.action != .approve { return .deny }
+                            guard let secret = try? PairingKey.generate(),
                                   let credential = try? AccountSessionCredential(id: UUID(), key: secret.data,
-                                      scope: decision.scope, exp: decision.exp, persistent: false) else { return .deny }
+                                      scope: decision.scope, exp: persistent ? 0 : decision.exp,
+                                      persistent: persistent) else { return .deny }
+                            if persistent { idAdmission?.remember(credential.id, decision: decision) }
                             credentials.update { $0[credential.id] = credential.pairingKey }
                             issued.update { $0 = credential.id }
                             return .allow(credential)
                         }
                     } catch {
-                        if let revoked = issued.get() { _ = credentials.update { $0.removeValue(forKey: revoked) } }
+                        if let revoked = issued.get() {
+                            _ = credentials.update { $0.removeValue(forKey: revoked) }
+                            idAdmission?.remove(revoked)
+                        }
                     }
                 }
             }
@@ -254,7 +266,7 @@ private final class SyntheticMacHost {
             clip?.stop()
             media?.stop()
         }
-        peer.onReady = { [weak self, weak peer] in
+        let startDesktop = { [weak self, weak peer] in
             guard let self, let peer else { return }
             do {
                 let role = MediaSecureTransport.negotiatedRole(on: connection)
@@ -362,6 +374,23 @@ private final class SyntheticMacHost {
             } catch {
                 self.state.update { $0.failures.append("accept: \(error)") }
                 peer.close("\(error)")
+            }
+        }
+        peer.onReady = { [weak peer, idAdmission] in
+            let key = ConnectionApproval.authenticatedKey(on: connection)
+            if MediaSecureTransport.negotiatedRole(on: connection) == .control,
+               let idAdmission, let key, key.scope == .desktop, let id = key.approvedConnectionID {
+                Task {
+                    guard let peer else { return }
+                    do {
+                        try await idAdmission.begin(credentialID: id)
+                        peer.queue.async { startDesktop() }
+                    } catch {
+                        peer.close("Fixture refused ID session admission")
+                    }
+                }
+            } else {
+                startDesktop()
             }
         }
         peer.onMessage = { [weak self, weak peer] message in
@@ -1187,12 +1216,22 @@ private struct MobileInteropChecks {
         let dylibPath = CommandLine.arguments[1]
         let relayBinPath = CommandLine.arguments[2]
         let tailnetDylibPath = CommandLine.arguments[3]
+        if ProcessInfo.processInfo.environment["QUIETDESK_MOBILE_ID_ONLY"] == "1" {
+            do {
+                try runMobileIDCheck(dylibPath: tailnetDylibPath)
+            } catch {
+                print("FAIL iOS ID: \(error)")
+                exit(1)
+            }
+            return
+        }
         if ProcessInfo.processInfo.environment["QUIETDESK_MOBILE_ACCOUNT_ONLY"] == "1" {
             try runAccountMobileCheck(dylibPath: tailnetDylibPath)
             try runMobileAccountInterop("Android account host") {
                 try await checkAndroidAccountHost(rustLibrary: dylibPath, tailnetLibrary: tailnetDylibPath, packets: encodeSyntheticFrames())
             }
-            print("Mobile account interop checks: 2 passed, 0 failed")
+            try runMobileIDCheck(dylibPath: tailnetDylibPath)
+            print("Mobile account interop checks: 3 passed, 0 failed")
             return
         }
         let packets = try encodeSyntheticFrames()
@@ -2667,6 +2706,10 @@ private struct MobileInteropChecks {
             }
         }
 
+        checkCase("iOS cross-account ID over a pinned ticket relay, authenticated failure and persistent reconnect") {
+            try runMobileIDCheck(dylibPath: tailnetDylibPath)
+        }
+
         print("Mobile interop checks: \(passed) passed, \(failed) failed")
         if failed != 0 { exit(1) }
     }
@@ -2877,6 +2920,20 @@ private func checkMobileAccountFlow(dylibPath: String) async throws {
     let echoed = try await Task.detached { try tcpEchoRoundTrip(port: localPort, payload: payload) }.value
     try require(echoed == payload, "The scoped port mapping did not forward the real test bytes")
 
+    viewer.disconnect()
+    try await awaitAccountCondition("directory desktop closed before explicit ID entry") {
+        mac.state.get().peer == nil ? true : nil
+    }
+    let hostAddress = try AccountAddress(nid: host.device.nid)
+    viewer.startID(.init(displayTitle: host.device.name, host: hostAddress.canonicalAddress, port: 5908,
+                         key: nil, udpEnabled: false), address: hostAddress)
+    try await awaitAccountCondition("same-account device ID uses full access without a secret") {
+        if case .ended(let reason) = viewer.phase { throw MobileCheckFailure(reason) }
+        return viewer.phase == .connected && viewer.decodedFrameCount >= 3 ? true : nil
+    }
+    try require(viewer.accountLineLabel == "局域网直连", "Same-account entry did not retain its normal route")
+    print("PASS iOS device ID on the same account follows full account mode without a code")
+
     let _: Ack = try await hostKernel.call("account.devices.remove", params: ["uuid": viewerState.device.uuid.uuidString.lowercased()])
     let _: Bool = try await awaitAccountCondition("remote removal signs out and stops account routes") {
         guard let state = account.snapshot, state.phase == .loggedOut, state.account == nil,
@@ -2895,4 +2952,322 @@ private func awaitAccountCondition<T>(_ label: String, check: () async throws ->
         try await Task.sleep(for: .milliseconds(50))
     }
     throw MobileCheckFailure("Timed out waiting for \(label)")
+}
+
+private final class MobileIDHostAdmission: @unchecked Sendable {
+    private struct Grant {
+        let uuid: UUID
+        let accountID: UUID
+        var offer: String?
+    }
+
+    private let bridge: any AccountKernelBridge
+    private let grants = SharedBox<[UUID: Grant]>([:])
+    let exchangeOffers = SharedBox<[String]>([])
+    let confirmations = SharedBox(true)
+    let sessions = SharedBox<[String]>([])
+
+    init(bridge: any AccountKernelBridge) { self.bridge = bridge }
+
+    func confirm(_ decision: AccountExchangeDecision) async -> Bool {
+        guard let session = decision.session, decision.peer.accountID != nil else { return false }
+        exchangeOffers.update { $0.append(session) }
+        do { try await Task.sleep(for: .milliseconds(800)) }
+        catch { return false }
+        return confirmations.get()
+    }
+
+    func remember(_ id: UUID, decision: AccountExchangeDecision) {
+        guard let accountID = decision.peer.accountID else { return }
+        grants.update { $0[id] = Grant(uuid: decision.peer.uuid, accountID: accountID, offer: decision.session) }
+    }
+
+    func remove(_ id: UUID) {
+        _ = grants.update { $0.removeValue(forKey: id) }
+    }
+
+    func begin(credentialID: UUID) async throws {
+        guard let grant = grants.update({ grants -> Grant? in
+            let value = grants[credentialID]
+            grants[credentialID]?.offer = nil
+            return value
+        }) else { throw MobileCheckFailure("Missing persistent desktop grant") }
+        let session: String
+        if let offer = grant.offer { session = offer }
+        else { session = try await AccountIDConnection.claimTrusted(uuid: grant.uuid, accountID: grant.accountID, through: bridge) }
+        try await AccountIDConnection.begin(session, role: .host, route: .relay, through: bridge)
+        sessions.update { $0.append(session) }
+    }
+}
+
+private final class MobileIDFixture {
+    struct Ready: Decodable {
+        struct Accounts: Decodable { let host: String; let viewer: String; let lockout: String }
+        struct Relay: Decodable { let node: String; let endpoint: String; let certSHA256: String }
+
+        let type: String
+        let origin: String
+        let fingerprint: String
+        let accounts: Accounts
+        let relay: Relay
+    }
+
+    private let process = Process()
+    private let input = Pipe()
+    private let output = Pipe()
+    let hostPassword = UUID().uuidString
+    let viewerPassword = UUID().uuidString
+    let lockoutPassword = UUID().uuidString
+
+    init(executable: String) throws {
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["-test.run=^TestNativeIDConnectFixture$", "-test.timeout=0"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["QUIETDESK_IDCONNECT_FIXTURE"] = "1"
+        process.environment = environment
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.standardError
+        try process.run()
+    }
+
+    func ready() async throws -> Ready {
+        let write = input.fileHandleForWriting
+        let read = output.fileHandleForReading
+        let passwords = ["hostPassword": hostPassword, "viewerPassword": viewerPassword, "lockoutPassword": lockoutPassword]
+        return try await Task.detached {
+            try write.write(contentsOf: JSONEncoder().encode(passwords) + Data([0x0a]))
+            var buffer = Data()
+            while !buffer.contains(0x0a) && buffer.count < 8192 {
+                let chunk = read.availableData
+                guard !chunk.isEmpty else { break }
+                buffer.append(chunk)
+            }
+            guard let end = buffer.firstIndex(of: 0x0a),
+                  let ready = try? JSONDecoder().decode(Ready.self, from: buffer[..<end]),
+                  ready.type == "ready" else { throw MobileCheckFailure("Invalid readiness from disposable ID fixture") }
+            return ready
+        }.value
+    }
+
+    func stop() {
+        try? input.fileHandleForWriting.close()
+        if process.isRunning { process.waitUntilExit() }
+    }
+}
+
+private func runMobileIDCheck(dylibPath: String) throws {
+    try runMobileAccountInterop("real iOS ID connection", timeout: 90) {
+        try await checkMobileIDFlow(dylibPath: dylibPath)
+    }
+}
+
+@MainActor
+private func checkMobileIDFlow(dylibPath: String) async throws {
+    let env = ProcessInfo.processInfo.environment
+    guard let fixturePath = env["QUIETDESK_MOBILE_ID_FIXTURE_BIN"],
+          let hostPath = env["QUIETDESK_MOBILE_ACCOUNT_HOST_BIN"] else { throw MobileCheckFailure("Missing ID test executables") }
+    let fixture = try MobileIDFixture(executable: fixturePath)
+    defer { fixture.stop() }
+    let ready = try await fixture.ready()
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ios-id-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let hostKernel = try MobileInteropAccountHelper(executable: hostPath, directory: directory.appendingPathComponent("host"))
+    defer { hostKernel.stop() }
+
+    struct Start: Encodable {
+        struct Device: Encodable {
+            let name = "Synthetic macOS ID host"
+            let platform = "macos"
+            let model = "Fixture"
+            let appVersion = "0.8.0"
+            let osVersion = "14"
+            let caps = ["host", "viewer", "qdax1", "scope-full1"]
+        }
+        let storageKey: Data
+        let defaultServer = ""
+        let foreground = true
+        let device = Device()
+    }
+    struct Ack: Decodable {}
+    struct Sharing: Encodable { let sharing = true; let port: UInt16; let udp = true; let lan: [String] = [] }
+
+    let _: Ack = try await hostKernel.call("account.start", params: Start(storageKey: try PairingKey.generate().data))
+    let pin: MobileAccountManager.ServerProbe = try await hostKernel.call("account.server.set", params: ["url": ready.origin])
+    try require(pin.needsPin && pin.fingerprint == ready.fingerprint, "ID fixture account TLS pin is not the actual leaf")
+    let _: MobileAccountManager.ServerProbe = try await hostKernel.call("account.server.set",
+        params: ["url": ready.origin, "fingerprint": ready.fingerprint])
+    let _: Ack = try await hostKernel.call("account.login.password",
+        params: ["username": ready.accounts.host, "password": fixture.hostPassword])
+
+    func hostState() async throws -> AccountStateSnapshot {
+        let state: AccountStateSnapshot = try await hostKernel.call("account.state", params: AccountStateParameters())
+        if let error = state.login.error { throw error }
+        return state
+    }
+    let host = try await awaitAccountCondition("ID host login") {
+        let state = try await hostState()
+        return state.phase == .loggedIn ? state : nil
+    }
+    let admission = MobileIDHostAdmission(bridge: hostKernel)
+    let mac = try SyntheticMacHost(key: PairingKey.generate(), packets: encodeSyntheticFrames(),
+                                   hostDeviceID: host.device.uuid, accountBridge: hostKernel, idAdmission: admission)
+    defer { mac.stop() }
+    let _: Ack = try await hostKernel.call("account.host.set", params: Sharing(port: mac.port))
+    let settings = try await AccountIDConnection.set(.init(permission: .confirm, verify: .temp, rotate: .manual), through: hostKernel)
+    try require(settings.available && !settings.code.isEmpty, "ID host did not enable temporary verification")
+
+    let ticket = try await AccountIDConnection.hostTicket(through: hostKernel)
+    try require(ticket.route.node == ready.relay.node && ticket.route.endpoint == ready.relay.endpoint &&
+                ticket.route.certSHA256 == ready.relay.certSHA256, "ID host received an unexpected relay or pin")
+    let registration = try AccountIDConnection.hostRegistration(for: ticket, localPort: mac.port, through: hostKernel)
+    let registered = SharedBox<Result<Void, Error>?>(nil)
+    registration.onStatus = { status in
+        switch status {
+        case .connecting: break
+        case .online: registered.update { $0 = .success(()) }
+        case .failed(let error): registered.update { $0 = .failure(error) }
+        }
+    }
+    mac.attachRelayRegistration(registration)
+    registration.start()
+    let online = try await awaitAccountCondition("real ticket relay host registration") { registered.get() }
+    try online.get()
+    try await AccountIDConnection.hostStatus(node: ticket.route.node, online: true, through: hostKernel)
+
+    func signIn(_ username: String, _ password: String, slot: String) async throws -> MobileAccountManager {
+        let account = try MobileAccountManager(dylibPath: dylibPath, directory: directory.appendingPathComponent(slot),
+                                               storageKey: PairingKey.generate().data)
+        try await account.activate()
+        let pin = try await account.configureServer(ready.origin)
+        try require(pin.needsPin && pin.fingerprint == ready.fingerprint, "iOS kernel did not return the account leaf pin")
+        _ = try await account.configureServer(ready.origin, fingerprint: ready.fingerprint)
+        try await account.login(username: username, password: password)
+        let _: Bool = try await awaitAccountCondition("distinct iOS account login") {
+            if let error = account.snapshot?.login.error { throw error }
+            return account.snapshot?.phase == .loggedIn ? true : nil
+        }
+        return account
+    }
+    let account = try await signIn(ready.accounts.viewer, fixture.viewerPassword, slot: "viewer")
+    let lockout = try await signIn(ready.accounts.lockout, fixture.lockoutPassword, slot: "lockout")
+    try require(account.snapshot?.account?.id != host.account?.id && account.snapshot?.account?.id != lockout.snapshot?.account?.id,
+                "ID fixture accounts were not isolated")
+
+    let normalized = try AccountAddress(nid: host.device.nid)
+    let address = try AccountIDConnection.parseAddress(normalized.displayName.replacingOccurrences(of: " ", with: "- "))
+    try require(address == normalized, "iOS ID normalization did not accept separators")
+    let storePath = directory.appendingPathComponent("records")
+    let secrets = InMemoryMobileSecretStore()
+    let store = MobileDeviceStore(directory: storePath, secrets: secrets)
+    func target(recordID: UUID? = nil) -> MobileViewerSession.Target {
+        .init(recordID: recordID, displayTitle: "Synthetic ID host", host: address.canonicalAddress,
+              port: 5908, key: nil, autoReconnect: false)
+    }
+
+    let first = MobileViewerSession(store: store, enableHardwareAudioOutput: false, account: account)
+    defer { first.disconnect() }
+    first.startID(target(), address: address, secret: settings.code)
+    try await awaitAccountCondition("waiting for local confirmation") {
+        if case .ended(let reason) = first.phase { throw MobileCheckFailure(reason) }
+        return first.awaitingIDConfirmation ? true : nil
+    }
+    try await awaitAccountCondition("cross-account relay desktop and hardware-decoded video") {
+        if case .ended(let reason) = first.phase { throw MobileCheckFailure(reason) }
+        return first.phase == .connected && first.decodedFrameCount >= 3 ? true : nil
+    }
+    try require(first.accountLineLabel == "平台中继线路" && first.usingRelayTransport &&
+                mac.accountCredentials.get().values.contains(where: { $0.scope == .desktop }),
+                "ID desktop did not authenticate in desktop scope over the negotiated relay")
+    try require(first.canSaveIDConnection && store.records().isEmpty, "ID record was saved before explicit action")
+    try first.saveIDConnection()
+    guard let record = store.records().first, let persistent = store.secrets.loadIDApproval(for: record.id),
+          let session = admission.sessions.get().last else { throw MobileCheckFailure("The confirmed ID credential was not retained") }
+    try require(record.address == address.canonicalAddress && record.deviceID == host.device.uuid &&
+                secrets.loadPairingCode(for: record.id) == nil && secrets.loadApprovedConnection(for: record.id) == nil &&
+                persistent.target.nid == address.nid,
+                "Saved ID record leaked a code or could substitute a manual approval")
+    try require((try? MediaSecureTransport.tlsParameters(key: persistent.credential.pairingKey,
+                                                         roles: [.portMapping])) == nil,
+                "The desktop-only saved credential enabled port mapping")
+    first.disconnect()
+    try await awaitAccountCondition("viewer closes first scoped offer") {
+        let state = try await hostState()
+        return state.endedSessions?.contains(session) == true && mac.state.get().peer == nil ? true : nil
+    }
+    print("PASS iOS ID relayed desktop, confirmation wait, and explicit qd record")
+
+    let reloaded = MobileDeviceStore(directory: storePath, secrets: secrets)
+    let resumed = MobileViewerSession(store: reloaded, enableHardwareAudioOutput: false, account: account)
+    defer { resumed.disconnect() }
+    resumed.startID(target(recordID: record.id), address: address)
+    try await awaitAccountCondition("persistent QDPT reconnect over a new real offer") {
+        if case .ended(let reason) = resumed.phase { throw MobileCheckFailure(reason) }
+        return resumed.phase == .connected && resumed.decodedFrameCount >= 3 ? true : nil
+    }
+    try require(admission.exchangeOffers.get().count == 1 && admission.sessions.get().last != session &&
+                mac.accountCredentials.get()[persistent.credential.id]?.scope == .desktop,
+                "Persistent reconnect repeated the entry exchange or reused the old offer")
+    resumed.disconnect()
+    try await awaitAccountCondition("persistent route retired") { mac.state.get().peer == nil ? true : nil }
+    print("PASS iOS saved qd record opens a new offer using the existing desktop credential")
+
+    mac.accountCredentials.update { $0.removeAll() }
+    resumed.startID(target(recordID: record.id), address: address)
+    try await awaitAccountCondition("rejected saved credential returns to code entry") {
+        if case .ended(let reason) = resumed.phase {
+            try require(resumed.needsIDCode, "Persistent rejection did not request code entry: \(reason)")
+            return true
+        }
+        return nil
+    }
+    try require(store.secrets.loadIDApproval(for: record.id)?.credential.id == persistent.credential.id,
+                "A failed dial silently modified the saved credential")
+    print("PASS iOS a rejected stored credential returns to explicit code entry")
+
+    admission.confirmations.update { $0 = false }
+    let denied = MobileViewerSession(enableHardwareAudioOutput: false, account: account)
+    defer { denied.disconnect() }
+    denied.startID(target(), address: address, secret: settings.code)
+    let deniedText = try await awaitAccountCondition("ID host denial") {
+        if case .ended(let reason) = denied.phase { return reason }
+        return nil
+    }
+    try require(deniedText == "对方拒绝了连接。", "Authenticated denial was not shown: \(deniedText)")
+
+    let previousOffer = admission.exchangeOffers.get().last
+    denied.startID(target(), address: address, secret: settings.code)
+    let cancelledOffer: String = try await awaitAccountCondition("cancellable ID confirmation") {
+        if case .ended(let reason) = denied.phase { throw MobileCheckFailure(reason) }
+        guard denied.awaitingIDConfirmation, let offer = admission.exchangeOffers.get().last, offer != previousOffer else { return nil }
+        return offer
+    }
+    denied.disconnect()
+    try require(denied.phase == .ended(reason: "已断开连接") && !denied.awaitingIDConfirmation, "Cancelled ID request stayed active")
+    try await awaitAccountCondition("cancellation closes the real offer") {
+        let state = try await hostState()
+        return state.endedSessions?.contains(cancelledOffer) == true ? true : nil
+    }
+    print("PASS iOS confirmation can be denied by the host or cancelled by the viewer")
+
+    let failures = MobileViewerSession(enableHardwareAudioOutput: false, account: lockout)
+    defer { failures.disconnect() }
+    for attempt in 1...6 {
+        failures.startID(target(), address: address, secret: String(repeating: "X", count: 8))
+        let text = try await awaitAccountCondition("authenticated ID failure \(attempt)") {
+            if case .ended(let reason) = failures.phase { return reason }
+            return nil
+        }
+        if attempt <= 5 {
+            try require(text == "验证码不正确，请向对方确认后重试。" && failures.needsIDCode,
+                        "Wrong code returned unexpected feedback: \(text)")
+        } else {
+            try require(text.hasPrefix("对方因多次验证失败已暂时锁定") || text.hasPrefix("对方已暂时锁定"),
+                        "Lockout returned unexpected feedback: \(text)")
+        }
+    }
+    let locked = try await hostState()
+    try require((locked.idConnect?.lockedUntil ?? 0) > Int64(Date().timeIntervalSince1970), "Five host-verified failures did not lock the host")
+    print("PASS iOS presents five authenticated wrong-code results and a real sixth-attempt lockout")
 }

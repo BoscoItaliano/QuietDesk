@@ -154,6 +154,12 @@ public final class MobileViewerSession: ObservableObject {
     // M-WP6 embedded Tailscale / Headscale state
     @Published public private(set) var activeTailnetBridge: MobileTailnetManager.OpenedBridge?
     @Published public private(set) var accountLineLabel: String?
+    @Published public private(set) var awaitingIDConfirmation = false
+    @Published public private(set) var needsIDCode = false
+    @Published private var savedIDRecordID: UUID?
+
+    public private(set) var idAddress: AccountAddress?
+    var existingIDRecord: UUID? { target?.recordID }
 
     public let mailbox = LatestMobileFrameMailbox()
     private let store: MobileDeviceStore?
@@ -164,6 +170,9 @@ public final class MobileViewerSession: ObservableObject {
     private var accountTask: Task<Void, Never>?
     private var activeAccountRoute: MobileAccountRoute?
     private var accountSessionStartedAt: Int64?
+    private var idMembership: MobileAccountMembership?
+    private var idSecret: String?
+    private var idSessionStarting = false
     private var accountTargetID: UUID?
     private var accountSessionPreviouslyEstablished = false
     private var knownAccountRevocations: [UUID: Int64] = [:]
@@ -236,8 +245,17 @@ public final class MobileViewerSession: ObservableObject {
 
     var usesWindowsKeyboard: Bool { hostPlatform == "windows" }
 
-    public func start(_ target: Target) {
+    public func start(_ target: Target) { start(target, idAddress: nil, secret: nil) }
+
+    public func startID(_ target: Target, address: AccountAddress, secret: String? = nil) {
+        start(target, idAddress: address, secret: secret)
+    }
+
+    private func start(_ target: Target, idAddress: AccountAddress?, secret: String?) {
         stopInternal(reason: nil, resetTarget: true)
+        self.idAddress = idAddress
+        idMembership = idAddress == nil ? nil : MobileAccountMembership(account?.snapshot)
+        idSecret = secret
         self.target = target
         self.sessionPairingKey = target.key
         self.hostName = target.displayTitle
@@ -723,6 +741,7 @@ public final class MobileViewerSession: ObservableObject {
         attemptGeneration &+= 1
         let generation = attemptGeneration
         phase = .connecting(attempt: attemptNumber)
+        needsIDCode = false
         roundTripMilliseconds = nil
         connectedAtUptime = nil
         hostEndedExplicitly = false
@@ -738,7 +757,7 @@ public final class MobileViewerSession: ObservableObject {
         relayPeerPathState = .relay
 
         let trimmedHost = target.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if target.accountDeviceID != nil || AccountAddress.hasPrefix(trimmedHost) {
+        if idAddress != nil || target.accountDeviceID != nil || AccountAddress.hasPrefix(trimmedHost) {
             dialAccount(target: target, generation: generation)
             return
         }
@@ -868,26 +887,22 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func dialAccount(target: Target, generation: UInt64) {
+        let secret = idSecret
+        idSecret = nil
         guard let account, account.snapshot?.phase == .loggedIn else {
             phase = .ended(reason: account?.snapshot?.phase == .suspended ? "账号已停用" : "请先登录账号")
             return
         }
-        let deviceID: UUID
-        do {
-            if let supplied = target.accountDeviceID {
-                deviceID = supplied
-            } else if let address = try AccountAddress.parsed(target.host),
-                      let peer = account.snapshot?.devices.first(where: { $0.nid == address.nid }) {
-                deviceID = peer.uuid
-            } else {
-                throw DeskError.invalid("未在本账号目录中找到该设备")
-            }
-        } catch {
-            phase = .ended(reason: error.localizedDescription)
+        let address = idAddress
+        let directoryID = address == nil ? target.accountDeviceID ?? (try? AccountAddress.parsed(target.host)).flatMap { parsed in
+            account.snapshot?.devices.first(where: { $0.nid == parsed.nid })?.uuid
+        } : nil
+        guard address != nil || directoryID != nil else {
+            phase = .ended(reason: "未在本账号目录中找到该设备")
             return
         }
 
-        accountTargetID = deviceID
+        accountTargetID = address == nil ? directoryID : nil
         if accountObservation == nil {
             knownAccountRevocations = account.snapshot?.revocationCutoffs ?? [:]
             accountObservation = account.$snapshot.sink { [weak self] state in
@@ -897,27 +912,58 @@ public final class MobileViewerSession: ObservableObject {
         usingRelayTransport = false
         sessionPairingKey = nil
         mediaPathLabel = "正在建立账号连接…"
+        let approval = secret == nil ? (target.recordID ?? savedIDRecordID).flatMap { store?.secrets.loadIDApproval(for: $0) } : nil
+        let waitForHost: @Sendable () async -> Void = { @MainActor [weak self] in
+            guard let self, self.attemptGeneration == generation else { return }
+            self.awaitingIDConfirmation = true
+        }
+        openAccountRoute(target: target, generation: generation) {
+            if let address {
+                return try await account.openIDRoute(to: address, secret: secret, approval: approval,
+                                                     onAwaitingHostResult: waitForHost)
+            }
+            guard let directoryID else { throw CancellationError() }
+            return try await account.openRoute(to: directoryID)
+        }
+    }
+
+    private func openAccountRoute(target: Target, generation: UInt64,
+                                  open: @escaping @MainActor () async throws -> MobileAccountRoute) {
         accountTask = Task { @MainActor [weak self] in
             do {
-                let route = try await account.openRoute(to: deviceID)
+                let route = try await open()
                 guard let self, self.attemptGeneration == generation, !Task.isCancelled else {
                     route.close()
                     return
                 }
                 self.accountTask = nil
+                self.awaitingIDConfirmation = false
                 self.activeAccountRoute = route
+                if route.offer == nil { self.accountTargetID = route.target.uuid }
                 self.accountLineLabel = route.lineName
                 self.sessionPairingKey = route.credential.pairingKey
-                let handshakeTimeout = route.reusedCredential ? min(3.5, target.handshakeTimeout) : target.handshakeTimeout
+                self.relayBridge = route.relayBridge
+                self.usingRelayTransport = route.relayBridge != nil
+                route.relayBridge?.onDatagramFailure = { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.attemptGeneration == generation else { return }
+                        self.mediaSession?.networkPathChanged()
+                    }
+                }
+                let timeout = route.reusedCredential ? min(3.5, target.handshakeTimeout) : target.handshakeTimeout
                 self.beginPeerConnection(host: route.endpoint.host, port: route.endpoint.port,
-                                         handshakeTimeout: handshakeTimeout, target: target, generation: generation)
+                                         handshakeTimeout: timeout, target: target, generation: generation)
             } catch {
                 guard let self, self.attemptGeneration == generation, !Task.isCancelled else { return }
                 self.accountTask = nil
-                let retryable = (error as? AccountKernelError)?.code == "network"
-                if self.accountSessionPreviouslyEstablished && retryable {
+                self.awaitingIDConfirmation = false
+                let kernelError = error as? AccountKernelError
+                if self.accountSessionPreviouslyEstablished && kernelError?.code == "network" {
                     self.scheduleReconnect(reason: error.localizedDescription, hadEstablishedSession: true, peerRetryable: true)
                 } else {
+                    if error is MobileIDCodeRequired || kernelError?.code == "bad_secret" {
+                        self.needsIDCode = true
+                    }
                     self.phase = .ended(reason: error.localizedDescription)
                 }
             }
@@ -925,15 +971,64 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func handleAccountState(_ state: AccountStateSnapshot?) {
-        guard let id = accountTargetID, let state else { return }
-        let newlyRevoked = state.revocations(newerThan: knownAccountRevocations)
-        knownAccountRevocations = state.revocationCutoffs
-        if newlyRevoked.contains(id) || (state.phase == .loggedIn && !state.devices.contains(where: { $0.uuid == id })) {
-            stopInternal(reason: "对端设备已从账号中移除", resetTarget: true)
-        } else if state.phase == .loggedOut {
+        guard let state else { return }
+        if state.phase == .loggedOut {
             stopInternal(reason: "此设备已被移出账号，需要重新登录。", resetTarget: true)
         } else if state.phase == .suspended {
             stopInternal(reason: "账号已停用", resetTarget: true)
+        } else if let idMembership, MobileAccountMembership(state) != idMembership {
+            stopInternal(reason: "账号状态已更改，请重新发起连接。", resetTarget: true)
+        } else if let offer = activeAccountRoute?.offer, state.endedSessions?.contains(offer.id) == true {
+            stopInternal(reason: "连接已结束，请重新发起。", resetTarget: false)
+        } else if let id = accountTargetID {
+            let newlyRevoked = state.revocations(newerThan: knownAccountRevocations)
+            knownAccountRevocations = state.revocationCutoffs
+            if newlyRevoked.contains(id) || (state.phase == .loggedIn && !state.devices.contains(where: { $0.uuid == id })) {
+                stopInternal(reason: "对端设备已从账号中移除", resetTarget: true)
+            }
+        }
+    }
+
+    public var canSaveIDConnection: Bool {
+        phase == .connected && idAddress != nil && activeAccountRoute != nil && store != nil && savedIDRecordID == nil
+    }
+
+    public func saveIDConnection() throws {
+        guard canSaveIDConnection, let idAddress, let route = activeAccountRoute, let store else {
+            throw DeskError.invalid("此连接已经结束")
+        }
+        try account?.validate(route)
+        let existing = target?.recordID.flatMap { id in store.records().first { $0.id == id && $0.address == idAddress.canonicalAddress } }
+        let record = try store.upsert(id: existing?.id, address: idAddress.canonicalAddress, port: 5908,
+                                      name: existing?.name ?? hostName, code: "",
+                                      tcpOnly: existing.map { store.isTCPOnly($0.id) } ?? false,
+                                      deviceID: route.target.uuid)
+        if route.offer != nil && route.credential.persistent {
+            let credential = ApprovedConnectionCredential(id: route.credential.id, key: route.credential.pairingKey)
+            let approval = MobileIDApproval(membership: route.membership, target: route.target, credential: credential)
+            try store.secrets.saveIDApproval(approval, for: record.id)
+        } else if store.secrets.loadIDApproval(for: record.id) != nil {
+            store.secrets.deleteApprovedConnection(for: record.id)
+        }
+        savedIDRecordID = record.id
+    }
+
+    private func confirmIDControl(_ message: Message, hello: Hello, peer: Peer, target: Target, generation: UInt64,
+                                  route: MobileAccountRoute, offer: MobileIDOffer) {
+        guard !idSessionStarting else { return }
+        idSessionStarting = true
+        accountTask = Task { @MainActor [weak self] in
+            do {
+                try await offer.begin(route: route.relayBridge == nil ? .line : .relay)
+                guard let self, self.attemptGeneration == generation, self.activeAccountRoute === route,
+                      self.controlPeer === peer, !Task.isCancelled else { return }
+                self.accountTask = nil
+                self.handleControlMessage(message, peer: peer, target: target, generation: generation, validatedIDHello: hello)
+            } catch {
+                guard let self, self.attemptGeneration == generation, self.activeAccountRoute === route,
+                      self.controlPeer === peer, !Task.isCancelled else { return }
+                self.stopInternal(reason: error.localizedDescription, resetTarget: false)
+            }
         }
     }
 
@@ -966,10 +1061,16 @@ public final class MobileViewerSession: ObservableObject {
                 }
             }
 
+            var authenticatedControl = false
+            peer.onReady = { authenticatedControl = true }
             peer.onClose = { [weak self, weak peer] reason in
+                let authenticated = authenticatedControl
                 let retryable = peer?.closeIsRetryable ?? false
-                Task { @MainActor [weak self] in
-                    guard let self, self.attemptGeneration == generation else { return }
+                let allowsAlternate = peer?.closeAllowsAlternateRoute ?? false
+                Task { @MainActor [weak self, weak peer] in
+                    guard let self, let peer, self.attemptGeneration == generation, self.controlPeer === peer else { return }
+                    if self.handleIDControlFailure(reason: reason, retryable: retryable,
+                                                   authenticated: authenticated, allowsAlternate: allowsAlternate) { return }
                     if self.usingRelayTransport,
                        let bridge = self.relayBridge,
                        bridge.failedBeforeDesktopStream,
@@ -989,7 +1090,7 @@ public final class MobileViewerSession: ObservableObject {
             peer.onMessage = { [weak self, weak peer] message in
                 guard let self, let peer else { return }
                 Task { @MainActor [weak self, weak peer] in
-                    guard let self, let peer, self.attemptGeneration == generation else { return }
+                    guard let self, let peer, self.attemptGeneration == generation, self.controlPeer === peer else { return }
                     self.handleControlMessage(message, peer: peer, target: target, generation: generation)
                 }
             }
@@ -1054,16 +1155,27 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
-    private func handleControlMessage(_ message: Message, peer: Peer, target: Target, generation: UInt64) {
+    private func handleControlMessage(_ message: Message, peer: Peer, target: Target, generation: UInt64,
+                                      validatedIDHello: Hello? = nil) {
         if mediaSession?.receive(message) == true { return }
         if clipboardCoordinator?.receive(message) == true { return }
         do {
             switch message.kind {
             case .hello:
-                let hello = try Wire.readJSON(Hello.self, message.payload)
-                try hello.validate()
+                let hello: Hello
+                if let validatedIDHello {
+                    hello = validatedIDHello
+                } else {
+                    hello = try Wire.readJSON(Hello.self, message.payload)
+                    try hello.validate()
+                    if let route = activeAccountRoute, let offer = route.offer, phase != .connected {
+                        confirmIDControl(message, hello: hello, peer: peer, target: target,
+                                         generation: generation, route: route, offer: offer)
+                        return
+                    }
+                }
                 connectedAtUptime = SessionClock.uptime
-                if activeAccountRoute != nil {
+                if activeAccountRoute?.offer == nil && activeAccountRoute != nil {
                     accountSessionStartedAt = Int64(Date().timeIntervalSince1970)
                     accountSessionPreviouslyEstablished = true
                 }
@@ -1108,12 +1220,12 @@ public final class MobileViewerSession: ObservableObject {
                     store?.updateConfirmedHost(
                         recordID: recordID,
                         remoteName: hello.name,
-                        remoteDeviceID: hello.deviceID,
+                        remoteDeviceID: activeAccountRoute?.target.uuid ?? hello.deviceID,
                         remoteRelayDeviceID: hello.relayDeviceID,
                         remoteRelayNodeDigests: hello.relayNodeDigests
                     )
                 }
-                if hello.deviceIdentityExchange == true, let identity = store?.localIdentity {
+                if activeAccountRoute?.offer == nil, hello.deviceIdentityExchange == true, let identity = store?.localIdentity {
                     peer.send(try Wire.json(.deviceIdentity, identity))
                 }
                 if hello.sessionTerminationV1 == true {
@@ -1225,9 +1337,9 @@ public final class MobileViewerSession: ObservableObject {
                         host: self.activeDialHost,
                         port: self.activeDialPort,
                         settings: initialDesired,
-                        udpEnabled: target.udpEnabled,
+                        udpEnabled: (target.udpEnabled && activeAccountRoute?.udpEnabled != false),
                         relayRouting: viaRelay,
-                        relayedDatagram: viaRelay && target.udpEnabled
+                        relayedDatagram: viaRelay && (target.udpEnabled && activeAccountRoute?.udpEnabled != false)
                     )
                     let activeDecoder = self.decoder
                     let frameMailbox = self.mailbox
@@ -1525,6 +1637,29 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
+    private func handleIDControlFailure(reason: String, retryable: Bool, authenticated: Bool, allowsAlternate: Bool) -> Bool {
+        guard let route = activeAccountRoute, route.offer != nil, route.reusedCredential,
+              connectedAtUptime == nil, !idSessionStarting, let target else { return false }
+        let setupFailed = route.relayBridge?.setupFailure != nil
+        if !authenticated, allowsAlternate || setupFailed, let alternate = route.takeAlternate() {
+            teardownActiveTransport(result: "failed", reason: reason)
+            attemptGeneration &+= 1
+            openAccountRoute(target: target, generation: attemptGeneration) { [weak account] in
+                let route = try await alternate()
+                guard let account else { route.close(); throw CancellationError() }
+                try account.validate(route)
+                return route
+            }
+        } else if !setupFailed {
+            let message = retryable && !authenticated ? reason : MobileIDCodeRequired(previouslyAuthorized: true).localizedDescription
+            stopInternal(reason: message, resetTarget: false)
+            needsIDCode = true
+        } else {
+            return false
+        }
+        return true
+    }
+
     private func handlePeerClosed(reason: String, peerRetryable: Bool) {
         if let connectedSince = connectedAtUptime, SessionClock.uptime - connectedSince >= 30 {
             backoff.reset()
@@ -1534,7 +1669,8 @@ public final class MobileViewerSession: ObservableObject {
             && !usingRelayTransport
             && target?.relay?.strategy == .automatic
             && target?.relayAccessKey != nil
-        let reusedAccountCredential = activeAccountRoute?.reusedCredential == true
+        let idRoute = activeAccountRoute?.offer != nil
+        let reusedAccountCredential = !idRoute && activeAccountRoute?.reusedCredential == true
         teardownActiveTransport(result: hostEndedExplicitly ? "ok" : "failed", reason: reason)
         updateIdleTimer()
 
@@ -1556,6 +1692,11 @@ public final class MobileViewerSession: ObservableObject {
         }
         if hostEndedExplicitly {
             phase = .ended(reason: SessionTermination.hostEndedReason)
+            return
+        }
+        if idRoute, (target?.recordID ?? savedIDRecordID).flatMap({ store?.secrets.loadIDApproval(for: $0) }) == nil {
+            needsIDCode = true
+            phase = .ended(reason: reason)
             return
         }
         if failedDirectAutomaticAttempt {
@@ -1660,7 +1801,7 @@ public final class MobileViewerSession: ObservableObject {
         let accountRoute = activeAccountRoute
         activeAccountRoute = nil
         accountLineLabel = nil
-        if let accountRoute, let started = accountSessionStartedAt, let account {
+        if let accountRoute, accountRoute.offer == nil, let started = accountSessionStartedAt, let account {
             let report = MobileAccountSessionReport(peer: accountRoute.target.uuid.uuidString.lowercased(),
                                                     route: accountRoute.auditRoute, startedAt: started,
                                                     endedAt: max(started, Int64(Date().timeIntervalSince1970)),
@@ -1668,6 +1809,8 @@ public final class MobileViewerSession: ObservableObject {
             Task { let _: MobileAccountReportReply? = try? await account.call("account.session.report", params: report) }
         }
         accountSessionStartedAt = nil
+        idSessionStarting = false
+        awaitingIDConfirmation = false
         approvalTask?.cancel()
         approvalTask = nil
         pendingApprovedConnection = nil
@@ -1696,11 +1839,11 @@ public final class MobileViewerSession: ObservableObject {
         clip?.stop()
         media?.stop()
         peer?.close("会话结束")
-        bridge?.stop()
+        if accountRoute?.relayBridge == nil { bridge?.stop() }
         if let tnBridge {
             tailnet?.closeBridge(tnBridge)
         }
-        accountRoute?.close()
+        accountRoute?.close(result: result == "ok" && connectedAtUptime != nil ? .ok : .failed)
         decoder.stop()
     }
 
@@ -1710,6 +1853,11 @@ public final class MobileViewerSession: ObservableObject {
         reconnectTask = nil
         deferredReconnectReason = nil
         if resetTarget {
+            idAddress = nil
+            idMembership = nil
+            idSecret = nil
+            needsIDCode = false
+            savedIDRecordID = nil
             target = nil
             sessionPairingKey = nil
             accountTargetID = nil

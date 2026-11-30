@@ -38,6 +38,7 @@ struct MobileRootView: View {
     private enum Sheet: Hashable, Identifiable {
         case editor, invite, scanner, help, relay, tailnet, portMapping, update
         case account(MobileEnrollmentLink?)
+        case idConnection(AccountAddress?, recordID: UUID?)
 
         var id: Self { self }
     }
@@ -52,6 +53,7 @@ struct MobileRootView: View {
     @State private var queuedSheet: Sheet?
     @State private var sheetInFlight = false
     @State private var showingSession = false
+    @State private var codeSheetAfterSession: Sheet?
     @State private var editorDraft = ConnectionEditorDraft()
     @State private var deleteCandidate: ConnectionRecord?
 
@@ -78,9 +80,14 @@ struct MobileRootView: View {
             sheetContent(item)
                 .tint(MobilePalette.brand)
         }
-        .fullScreenCover(isPresented: $showingSession, onDismiss: closeSession) {
+        .fullScreenCover(isPresented: $showingSession, onDismiss: sessionDismissed) {
             if let session = viewModel.activeSession {
-                MobileSessionContainerView(session: session, onClose: closeSession)
+                MobileSessionContainerView(session: session, onClose: closeSession) {
+                    guard let address = session.idAddress else { return }
+                    let recordID = session.existingIDRecord
+                    codeSheetAfterSession = .idConnection(address, recordID: recordID)
+                    closeSession()
+                }
             }
         }
         .onAppear {
@@ -202,6 +209,16 @@ struct MobileRootView: View {
             VStack(alignment: .leading, spacing: 19) {
                 MobilePageTitle(title: "连接设备")
                 MobileAccountDevicesSection(account: account) { viewModel.connectAccount($0) }
+                Button { show(.idConnection(nil, recordID: nil)) } label: {
+                    MobileEntryRow(title: "通过设备 ID 连接",
+                                   subtitle: account.snapshot?.phase == .loggedIn ? nil : "请先登录账号",
+                                   symbol: "number", available: account.snapshot?.phase == .loggedIn,
+                                   accessory: "chevron.right")
+                }
+                .buttonStyle(.plain)
+                .disabled(account.snapshot?.phase != .loggedIn)
+                .opacity(account.snapshot?.phase == .loggedIn ? 1 : 0.6)
+                .accessibilityIdentifier("mobile.idConnection")
                 VStack(spacing: 9) {
                     Button { show(.scanner) } label: { scanCard }
                         .buttonStyle(.plain)
@@ -607,6 +624,11 @@ struct MobileRootView: View {
             MobileUpdateSheet(updater: viewModel.updater)
         case .account(let link):
             MobileAccountSheet(account: account, initialLink: link)
+        case .idConnection(let address, let recordID):
+            MobileIDConnectionSheet(address: address, loggedIn: account.snapshot?.phase == .loggedIn) { address, secret in
+                let record = recordID.flatMap { id in viewModel.savedRecords.first { $0.id == id } }
+                viewModel.connectID(address, secret: secret, record: record)
+            }
         }
     }
 
@@ -630,6 +652,14 @@ struct MobileRootView: View {
         editorDraft = ConnectionEditorDraft()
         if viewModel.activeSession != nil {
             showingSession = true
+        }
+    }
+
+    private func sessionDismissed() {
+        closeSession()
+        if let item = codeSheetAfterSession {
+            codeSheetAfterSession = nil
+            show(item)
         }
     }
 
@@ -752,6 +782,64 @@ private struct ConnectionEditorDraft {
         code = invitation.code
         if name.isEmpty { name = invitation.address }
         importSource = source
+    }
+}
+
+private struct MobileIDConnectionSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var deviceID: String
+    @State private var secret = ""
+    @State private var validationMessage: String?
+    let loggedIn: Bool
+    let onConnect: (AccountAddress, String?) -> Void
+
+    init(address: AccountAddress?, loggedIn: Bool, onConnect: @escaping (AccountAddress, String?) -> Void) {
+        _deviceID = State(initialValue: address?.displayName ?? "")
+        self.loggedIn = loggedIn
+        self.onConnect = onConnect
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("9 位设备 ID", text: $deviceID)
+                        .keyboardType(.numberPad)
+                        .textFieldStyle(.plain)
+                        .accessibilityIdentifier("mobile.deviceID")
+                    SecureField("验证码或访问密码", text: $secret)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("mobile.idSecret")
+                } footer: {
+                    Text(loggedIn ? "连接本账号的设备无需验证码。" : "请先登录账号")
+                }
+                if let validationMessage {
+                    Text(validationMessage).foregroundStyle(.red)
+                }
+                Button("连接") { connect() }
+                    .disabled(!loggedIn || deviceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .navigationTitle("通过设备 ID 连接")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", role: .cancel) { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func connect() {
+        do {
+            let address = try AccountIDConnection.parseAddress(deviceID)
+            let value = secret.isEmpty ? nil : secret
+            secret = ""
+            onConnect(address, value)
+            dismiss()
+        } catch {
+            validationMessage = "请输入 9 位设备 ID"
+        }
     }
 }
 

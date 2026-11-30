@@ -21,6 +21,7 @@ relay_bin="$check_root/quietdesk-relay"
 tailnet_dylib="$check_root/libquietdesk_tailnet.dylib"
 account_host="$check_root/QuietDeskTailnet-account-fixture"
 account_server="$check_root/quietdesk-account-fixture"
+id_fixture="$check_root/quietdesk-id-fixture"
 if [[ "${1:-}" != "--run-only" ]]; then
     (cd windows && cargo build --locked -p quietdesk-mobile-jni)
     if [[ "$account_only" == 0 ]]; then
@@ -29,13 +30,14 @@ if [[ "${1:-}" != "--run-only" ]]; then
     ./scripts/build-tailnet-mobile.sh macos "$check_root"
     CGO_ENABLED=0 go -C tailnet build -mod=readonly -tags ts_omit_logtail -o "$account_host" .
     go -C server build -o "$account_server" ./cmd/quietdesk-server
+    go -C server test -mod=readonly -c -o "$id_fixture" ./e2e
 fi
 [[ -f "$dylib" ]] || { echo "Missing $dylib" >&2; exit 1; }
 if [[ "$account_only" == 0 ]]; then
     [[ -x "$relay_bin" ]] || { echo "Missing $relay_bin" >&2; exit 1; }
 fi
 [[ -f "$tailnet_dylib" ]] || { echo "Missing $tailnet_dylib" >&2; exit 1; }
-[[ -x "$account_host" && -x "$account_server" ]] || { echo "Missing executable account fixtures" >&2; exit 1; }
+[[ -x "$account_host" && -x "$account_server" && -x "$id_fixture" ]] || { echo "Missing executable account fixtures" >&2; exit 1; }
 
 swift_build=(swift build --scratch-path "$check_root" --disable-sandbox --cache-path "$check_root/cache" \
     --config-path "$check_root/configuration" --security-path "$check_root/security")
@@ -77,6 +79,7 @@ fi
 export QUIETDESK_MOBILE_ACCOUNT_ONLY="$account_only"
 export QUIETDESK_MOBILE_ACCOUNT_HOST_BIN="$account_host"
 export QUIETDESK_MOBILE_ACCOUNT_SERVER_BIN="$account_server"
+export QUIETDESK_MOBILE_ID_FIXTURE_BIN="$id_fixture"
 source scripts/mobile-account-fixture.sh
 trap stop_mobile_account_fixture EXIT
 start_mobile_account_fixture "$check_root/account-fixture"
