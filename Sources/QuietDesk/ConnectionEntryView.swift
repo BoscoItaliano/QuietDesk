@@ -241,6 +241,9 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     var hasFileTransferCredential: (ConnectionRecord) -> Bool = { _ in true }
     var accountDevices: [AccountPeerState]? = nil
     var openAccountDevice: (AccountPeerState) -> Void = { _ in }
+    var openIDConnect: (() -> Void)? = nil
+    var idConnectUnavailable: String? = nil
+    var allowsStandaloneForRecord: (ConnectionRecord) -> Bool = { _ in true }
 
     @State private var sheet: Sheet?
     @State private var query = ""
@@ -438,6 +441,16 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     }
                 }
                 Spacer(minLength: 6)
+                if let openIDConnect {
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Button("通过设备 ID 连接", action: openIDConnect)
+                            .buttonStyle(DeskButtonStyle(.secondary))
+                            .disabled(locked || idConnectUnavailable != nil)
+                        if let idConnectUnavailable {
+                            Text(idConnectUnavailable).font(.caption).foregroundStyle(DeskPalette.secondary)
+                        }
+                    }
+                }
                 if !records.isEmpty {
                     Button("扫描局域网", action: openDiscovery)
                         .buttonStyle(DeskButtonStyle(.secondary))
@@ -768,7 +781,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         viewOnlyActive: Bool
     ) -> some View {
         HStack(spacing: 0) {
-            if openFileTransferRecord != nil {
+            if openFileTransferRecord != nil, allowsStandaloneForRecord(record) {
                 dockButton("文件传输", symbol: "arrow.left.arrow.right.square") { requestFileTransfer(record) }
             } else {
                 dockButton("文件接收", symbol: "folder", action: openReceivedFiles)
@@ -781,10 +794,12 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 action: { if let live { live.toggleViewOnly() } else { toggleViewerViewOnly() } }
             )
             dockDivider
-            dockButton("端口映射", symbol: "point.3.connected.trianglepath.dotted") {
-                openPortMappingRecord(record)
+            if allowsStandaloneForRecord(record) {
+                dockButton("端口映射", symbol: "point.3.connected.trianglepath.dotted") {
+                    openPortMappingRecord(record)
+                }
+                dockDivider
             }
-            dockDivider
             dockButton("连接选项", symbol: "slider.horizontal.3", highlighted: showOptions) {
                 if showOptions { showOptions = false } else { openOptions() }
             }
@@ -825,7 +840,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     private func deviceActions(_ record: ConnectionRecord, live: LiveDeviceSessionOverview?) -> some View {
         Menu {
             Button("打开接收文件目录", action: openReceivedFiles)
-            if openFileTransferRecord != nil {
+            if openFileTransferRecord != nil, allowsStandaloneForRecord(record) {
                 Button("文件传输…") { requestFileTransfer(record) }
             }
             Button("测试线路质量…") { benchmarkRecord(record) }
@@ -836,7 +851,9 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             } else {
                 Button("配置网络唤醒…") { configureWakeRecord(record) }
             }
-            Button("配置 TCP 端口映射…") { openPortMappingRecord(record) }
+            if allowsStandaloneForRecord(record) {
+                Button("配置 TCP 端口映射…") { openPortMappingRecord(record) }
+            }
             Button("连接前就绪状态…") { sheet = .readiness }
             if let live {
                 Divider()
@@ -895,7 +912,11 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     } else {
                         detailRow("默认画质", ConnectionEntryPresentation.savedQualityLabel(record))
                     }
-                    detailRow("配对记录", hasSavedCredentialForRecord(record) ? "已保存" : "缺少配对码")
+                    if (try? AccountAddress.parsed(record.address)) != nil {
+                        detailRow("连接凭据", hasSavedCredentialForRecord(record) ? "可直接连接" : "连接时需验证码")
+                    } else {
+                        detailRow("配对记录", hasSavedCredentialForRecord(record) ? "已保存" : "缺少配对码")
+                    }
                     if let badge = qualityBadge(record) {
                         DeskPillBadge(text: badge.text, tint: qualityTint(badge.tone), monospaced: true)
                     }
@@ -1001,6 +1022,8 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 ForEach(records) { record in
                     let session = sessionForRecord(record)
                     let credentialSaved = hasSavedCredentialForRecord(record)
+                    let accountRecord = (try? AccountAddress.parsed(record.address)) != nil
+                    let needsProof = accountRecord ? "需验证码" : "缺少配对码"
                     Divider()
                     HStack(spacing: 12) {
                         HStack(spacing: 9) {
@@ -1043,13 +1066,13 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                         if inManagementSheet {
-                            tableCell(credentialSaved ? "已保存" : "缺少配对码", width: 88)
+                            tableCell(credentialSaved ? "已保存" : needsProof, width: 88)
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(credentialSaved ? DeskPalette.secondary : DeskPalette.amber)
                         } else {
                             tableCell(
                                 record.lastConnected == .distantPast
-                                    ? (credentialSaved ? "尚未远控" : "缺少配对码")
+                                    ? (credentialSaved ? "尚未远控" : needsProof)
                                     : record.lastConnected.formatted(date: .abbreviated, time: .shortened),
                                 width: 162
                             )
@@ -1059,7 +1082,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                         }
 
                         HStack(spacing: 6) {
-                            Button(session != nil ? "切到窗口" : (credentialSaved ? "连接" : "输入配对码")) {
+                            Button(session != nil ? "切到窗口" : (credentialSaved ? "连接" : (accountRecord ? "输入验证码" : "输入配对码"))) {
                                 connectSavedDevice(record)
                             }
                             .buttonStyle(DeskButtonStyle(.secondary, compact: true))
@@ -1105,7 +1128,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
 
     @ViewBuilder
     private func recordMenuActions(_ record: ConnectionRecord, session: ActiveRemoteSessionSummary?, inManagementSheet: Bool) -> some View {
-        if openFileTransferRecord != nil {
+        if openFileTransferRecord != nil, allowsStandaloneForRecord(record) {
             Button("文件传输…") { performAfterManagement(inManagementSheet) { requestFileTransfer(record) } }
                 .disabled(locked)
         }
@@ -1119,8 +1142,10 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         }
         Button("测试线路质量…") { performAfterManagement(inManagementSheet) { benchmarkRecord(record) } }
             .disabled(locked)
-        Button("配置 TCP 端口映射…") { performAfterManagement(inManagementSheet) { openPortMappingRecord(record) } }
-            .disabled(locked)
+        if allowsStandaloneForRecord(record) {
+            Button("配置 TCP 端口映射…") { performAfterManagement(inManagementSheet) { openPortMappingRecord(record) } }
+                .disabled(locked)
+        }
         if let session {
             Button("断开连接", role: .destructive) { disconnectSession(session.id) }
         }
@@ -1798,7 +1823,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     }
 
     private func requestFileTransfer(_ record: ConnectionRecord) {
-        guard let openFileTransferRecord else { return }
+        guard allowsStandaloneForRecord(record), let openFileTransferRecord else { return }
         if hasFileTransferCredential(record) || openFileTransferDraft == nil {
             openFileTransferRecord(record)
             return

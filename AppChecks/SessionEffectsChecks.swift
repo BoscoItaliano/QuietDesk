@@ -640,6 +640,16 @@ enum SessionEffectsCancellationChecks {
             } else { failures += 1; print("FAIL an unrequested session lock was issued: \(lock.lockCalls)") }
         } catch { failures += 1; print("FAIL unrequested lock setup: \(error)") }
         do {
+            let lock = FakeScreenLock()
+            let effects = HostSessionEffects(audio: FakeSessionAudio(), privacy: FakeSessionPrivacy(), screenLock: lock, dimmer: FakeDisplayDimmer())
+            let completion = effects.endSession(lockRequested: true)
+            _ = effects.endSession(lockRequested: true)
+            let failure = await completion?.value
+            if completion != nil, failure == nil, lock.lockCalls == 1 {
+                print("PASS host ID policy requests one lock independently of viewer session effects")
+            } else { failures += 1; print("FAIL host ID policy lock count: \(lock.lockCalls)") }
+        }
+        do {
             let privacy = FakeSessionPrivacy()
             let effects = HostSessionEffects(audio: FakeSessionAudio(), privacy: privacy, screenLock: FakeScreenLock(), dimmer: FakeDisplayDimmer())
             var excluded: [CGWindowID] = []

@@ -5,6 +5,7 @@ final class AccountCredentialTable: @unchecked Sendable {
     struct Entry: Sendable {
         let credential: AccountSessionCredential
         let peer: AccountExchangeDecision.Peer
+        let session: String?
         let deadline: ContinuousClock.Instant
     }
 
@@ -26,14 +27,16 @@ final class AccountCredentialTable: @unchecked Sendable {
 
     deinit { removeAll(reason: "账号共享已停止") }
 
-    func register(_ decision: AccountExchangeDecision, startedAt: ContinuousClock.Instant) throws -> Entry? {
+    func register(_ decision: AccountExchangeDecision, startedAt: ContinuousClock.Instant,
+                  existing credential: AccountSessionCredential? = nil) throws -> Entry? {
         guard let lifetime = decision.expiresInMs, (1...Self.maximumLifetimeMS).contains(lifetime) else {
             throw DeskError.invalid("账号内核未返回有效的会话凭据期限")
         }
         let deadline = startedAt.advanced(by: .milliseconds(lifetime))
-        let credential = try AccountSessionCredential(id: UUID(), key: PairingKey.generate().data, scope: decision.scope,
-                                                      exp: decision.exp, persistent: false)
-        let entry = Entry(credential: credential, peer: decision.peer, deadline: deadline)
+        let credential = try credential ?? AccountSessionCredential(id: UUID(), key: PairingKey.generate().data, scope: decision.scope,
+                                                                    exp: decision.exp, persistent: false)
+        guard credential.scope == decision.scope else { return nil }
+        let entry = Entry(credential: credential, peer: decision.peer, session: decision.session, deadline: deadline)
         return lock.withLock {
             guard deadline > ContinuousClock.now, storage.count < Self.maximumCredentials else { return nil }
             let id = credential.id
@@ -72,7 +75,15 @@ final class AccountCredentialTable: @unchecked Sendable {
     }
 
     func removeDevices(_ devices: Set<UUID>, reason: String) {
-        removeEntries(reason: reason) { devices.contains($0.peer.uuid) }
+        removeEntries(reason: reason) { $0.session == nil && devices.contains($0.peer.uuid) }
+    }
+
+    func removeSessions(_ sessions: Set<String>, reason: String) {
+        removeEntries(reason: reason) { $0.session.map(sessions.contains) ?? false }
+    }
+
+    func removeMode(_ mode: AccountExchangeMode, reason: String) {
+        removeEntries(reason: reason) { mode == .account ? $0.session == nil : $0.session != nil }
     }
 
     func removeAll(reason: String) {

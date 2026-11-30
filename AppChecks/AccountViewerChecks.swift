@@ -118,7 +118,7 @@ struct AccountViewerChecks {
         guard let peer = clientState.devices.first(where: { $0.uuid == hostState.device.uuid }), let profile = clientState.account else {
             throw FixtureFailure(text: "real fixture host missing from directory")
         }
-        let target = AccountLaunchTarget(peer: peer, accountID: profile.id, installationID: clientState.device.uuid,
+        let target = AccountLaunchTarget(peer: peer, nid: peer.nid, accountID: profile.id, installationID: clientState.device.uuid,
                                          serverURL: server, recordID: nil, savesRecord: false)
         let runner = AccountRouteRunner(bridge: counting)
         let first = try await runner.connect(target, cached: nil)
@@ -246,9 +246,10 @@ struct AccountViewerChecks {
 
     private static func advertise(host: AccountKernelProcess, viewer: AccountKernelProcess, target: AccountLaunchTarget,
                                   address: String, port: UInt16) async throws {
+        guard let peer = target.peer else { throw FixtureFailure(text: "compatibility target is missing its directory identity") }
         let _: OK = try await host.call("account.host.set", params: Host(port: port, lan: [address]))
         let deadline = ContinuousClock.now + .seconds(16)
-        let id = PeerID(uuid: target.peer.uuid.uuidString.lowercased())
+        let id = PeerID(uuid: peer.uuid.uuidString.lowercased())
         while ContinuousClock.now < deadline {
             if let plan: AccountRoutePlan = try? await viewer.call("account.routes", params: id),
                plan.routes.count == 1, plan.routes.first?.kind == .lan, plan.routes.first?.port == port { return }

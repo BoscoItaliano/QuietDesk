@@ -16,6 +16,8 @@ final class AccountHostAccess {
 
     let credentials = AccountCredentialTable()
     private var allowedAccount: UUID?
+    private var accountDirect = false
+    private var idAllowed = false
     private var generation = UUID()
     private var change: UInt64 = 0
     private var previousRevocations: [UUID: Int64] = [:]
@@ -27,13 +29,24 @@ final class AccountHostAccess {
     }
 
     func permits(_ peer: UUID, for exchange: Exchange) -> Bool {
-        allowedAccount != nil && exchange.accountGeneration == generation
+        accountDirect && allowedAccount != nil && exchange.accountGeneration == generation
             && (invalidatedAt[peer] ?? 0) <= exchange.observedChange
+    }
+
+    func permits(_ decision: AccountExchangeDecision, for exchange: Exchange) -> Bool {
+        switch decision.mode {
+        case .account: permits(decision.peer.uuid, for: exchange)
+        case .code: idAllowed && allowedAccount != nil && exchange.accountGeneration == generation && decision.session != nil
+        }
     }
 
     @discardableResult
     func apply(_ state: AccountStateSnapshot?) -> Change {
-        let account = state?.phase == .loggedIn && state?.settings.accountDirect == true ? state?.account?.id : nil
+        let account = state?.phase == .loggedIn ? state?.account?.id : nil
+        let priorDirect = accountDirect
+        let priorID = idAllowed
+        accountDirect = account != nil && state?.settings.accountDirect == true
+        idAllowed = account != nil && state?.idConnect?.available == true
         let invalidatesEveryone = account != allowedAccount
         if invalidatesEveryone {
             allowedAccount = account
@@ -46,6 +59,9 @@ final class AccountHostAccess {
         guard let state, account != nil else {
             return Change(invalidatesEveryone: invalidatesEveryone, removedDevices: [])
         }
+        if priorDirect && !accountDirect { credentials.removeMode(.account, reason: "账号直连已停用") }
+        if priorID && !idAllowed { credentials.removeMode(.code, reason: "ID 连接已停用") }
+        if let ended = state.endedSessions { credentials.removeSessions(Set(ended), reason: "账号会话已结束") }
 
         let devices = Set(state.devices.map(\.uuid))
         let removed = state.revocations(newerThan: previousRevocations).union(previousDevices.subtracting(devices))
@@ -86,10 +102,10 @@ enum AccountHostChannelIdentity {
     static func authenticate(_ connection: NWConnection, peer: Peer, connectionID: UUID,
                              credentials: AccountCredentialTable) -> Self? {
         guard let source = ConnectionApproval.authenticatedCredential(on: connection) else { return .manual }
-        guard source.scope == .full else { return .trusted }
-        guard let entry = credentials.attach(connection: connectionID, credential: source.id, close: { [weak peer] reason in
+        let entry = credentials.attach(connection: connectionID, credential: source.id, close: { [weak peer] reason in
             peer?.close(reason, retryable: false)
-        }) else { return nil }
+        })
+        guard let entry else { return source.scope == .desktop ? .trusted : nil }
         peer.onTransportClosed = { credentials.detach(connection: connectionID, credential: source.id) }
         return .account(entry)
     }
@@ -140,8 +156,14 @@ struct AccountHostSession {
     let peer: AccountExchangeDecision.Peer
     let route: Route
     let startedAt: Date
+    var session: String? = nil
 
     func report(using bridge: any AccountKernelBridge, success: Bool) {
+        if let session {
+            let seconds = max(0, Int64(Date().timeIntervalSince(startedAt)))
+            Task.detached { try? await AccountIDConnection.end(session, result: success ? .ok : .failed, seconds: seconds, through: bridge) }
+            return
+        }
         let start = Int64(startedAt.timeIntervalSince1970)
         let report = Audit(peer: peer.uuid.uuidString.lowercased(), route: route, startedAt: start,
                            endedAt: max(start, Int64(Date().timeIntervalSince1970)), result: success ? "ok" : "failed")

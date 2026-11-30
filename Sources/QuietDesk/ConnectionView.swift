@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import QuietDeskCore
 
 struct ConnectionView: View {
@@ -21,6 +22,12 @@ struct ConnectionView: View {
     @Binding var fileTransferRecordRequest: UUID?
     @State private var showRelaySettings = false
     @State private var wakeConfigurationRecord: ConnectionRecord?
+    @State private var idConnectEntry: IDConnectEntry?
+
+    private struct IDConnectEntry: Identifiable {
+        let id = UUID()
+        let nid: Int?
+    }
 
     init(
         models: DeskModels,
@@ -170,9 +177,7 @@ struct ConnectionView: View {
             toggleLANScan: { model.toggleLANScan() },
             dismissLANScan: { model.stopLANScan(clearResults: true) },
             hasSavedCredentialForDiscovered: { model.hasSavedCredential(for: $0) },
-            hasSavedCredentialForRecord: { record in
-                (try? AccountAddress.parsed(record.address)) != nil || (try? KeyStore.load(account: "remote." + record.id.uuidString)) != nil
-            },
+            hasSavedCredentialForRecord: hasSavedCredential,
             selectDiscoveredHost: { discovered in
                 performAttempt {
                     model.viewerCode = ""
@@ -246,8 +251,26 @@ struct ConnectionView: View {
             fileTransferRecordRequest: $fileTransferRecordRequest,
             hasFileTransferCredential: models.canOpenFileTransferWithoutPrompt,
             accountDevices: accountDevices,
-            openAccountDevice: { peer in _ = performAttempt { models.connectAccountDevice(peer) != nil } }
+            openAccountDevice: { peer in _ = performAttempt { models.connectAccountDevice(peer) != nil } },
+            openIDConnect: { idConnectEntry = IDConnectEntry(nid: nil) },
+            idConnectUnavailable: account.snapshot?.phase == .loggedIn
+                ? (account.snapshot?.server.features.idConnect == true ? nil : "账号服务未开放 ID 连接") : "登录账号后可用",
+            allowsStandaloneForRecord: { record in
+                guard let address = try? AccountAddress.parsed(record.address) else { return true }
+                return accountDevices?.contains { $0.nid == address.nid } == true
+            }
         )
+        .sheet(item: $idConnectEntry) { entry in
+            IDConnectSheet(nid: entry.nid, account: account) { address, secret, save in
+                performAttempt { models.connectByID(address, secret: secret, save: save) != nil }?.message
+            }
+        }
+        .onChange(of: models.requestedIDCode, initial: true) { _, nid in
+            guard let nid, account.isLoggedIn else { return }
+            models.requestedIDCode = nil
+            idConnectEntry = IDConnectEntry(nid: nid)
+            NSApp.activate()
+        }
         .sheet(isPresented: $showRelaySettings) {
             RelaySettingsView(
                 enabled: model.relayEnabled, nodes: model.relayNodes, deviceID: model.relayDeviceID,
@@ -277,7 +300,19 @@ struct ConnectionView: View {
         .onReceive(NotificationCenter.default.publisher(for: SystemQuitHandler.dismissSheets)) { _ in
             showRelaySettings = false
             wakeConfigurationRecord = nil
+            idConnectEntry = nil
         }
+    }
+
+    private func hasSavedCredential(_ record: ConnectionRecord) -> Bool {
+        guard let address = try? AccountAddress.parsed(record.address) else {
+            return (try? KeyStore.load(account: "remote." + record.id.uuidString)) != nil
+        }
+        if accountDevices?.contains(where: { $0.nid == address.nid }) == true { return true }
+        guard let owner = AccountInstallationBinding(snapshot: account.snapshot), let trusted = try? TrustedIDHost.load(record: record.id) else {
+            return false
+        }
+        return trusted.peer.nid == address.nid && trusted.owner == owner
     }
 
     private func performAttempt(with draft: ConnectionEntryDraft? = nil, _ start: () -> Bool) -> ConnectionEntryAttemptFailure? {
@@ -320,6 +355,60 @@ struct ConnectionView: View {
             text: "历史 \(assessment.overallScore) \(assessment.overallGrade.title)\(rttSuffix)",
             tone: tone
         )
+    }
+}
+
+private struct IDConnectSheet: View {
+    @ObservedObject var account: AccountModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var address: String
+    @State private var secret = ""
+    @State private var save = true
+    @State private var failure: String?
+    private let connect: (AccountAddress, String?, Bool) -> String?
+
+    init(nid: Int?, account: AccountModel, connect: @escaping (AccountAddress, String?, Bool) -> String?) {
+        _address = State(initialValue: nid.map(String.init) ?? "")
+        self.account = account
+        self.connect = connect
+    }
+
+    private var target: AccountAddress? { try? AccountIDConnection.parseAddress(address) }
+    private var requiresProof: Bool {
+        target.map { candidate in account.snapshot?.devices.contains { $0.nid == candidate.nid && !$0.isSelf } != true } ?? true
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("通过设备 ID 连接").font(.title2.weight(.semibold))
+            TextField("9 位设备 ID", text: $address)
+                .accessibilityLabel("设备 ID")
+                .textFieldStyle(.roundedBorder)
+            if requiresProof {
+                SecureField("验证码或固定密码", text: $secret)
+                    .accessibilityLabel("验证码或固定密码")
+                    .textFieldStyle(.roundedBorder)
+            }
+            Toggle("连接成功后保存设备", isOn: $save)
+            if let failure { Text(failure).foregroundStyle(DeskPalette.amber).fixedSize(horizontal: false, vertical: true) }
+            HStack(spacing: 10) {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("连接") {
+                    guard let target else { return }
+                    let proof = secret.isEmpty ? nil : secret
+                    secret = ""
+                    failure = connect(target, proof, save)
+                    if failure == nil { dismiss() }
+                }.buttonStyle(DeskButtonStyle(.primary))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(target == nil || account.snapshot?.phase != .loggedIn || (requiresProof && secret.isEmpty))
+            }
+        }
+        .padding(24)
+        .frame(width: 410)
+        .deskSurface()
+        .onDisappear { secret = "" }
     }
 }
 
