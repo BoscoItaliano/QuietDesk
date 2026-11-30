@@ -211,6 +211,12 @@ func (k *Kernel) Snapshot() Snapshot {
 	}
 	state.Devices = slices.Clone(state.Devices)
 	state.Lines = slices.Clone(state.Lines)
+	for i := range state.Lines {
+		if expiry := state.Lines[i].CredentialExpiresAt; expiry != nil {
+			value := *expiry
+			state.Lines[i].CredentialExpiresAt = &value
+		}
+	}
 	state.Revoked = slices.Clone(state.Revoked)
 	if state.RevokedAt != nil {
 		state.RevokedAt = cloneRevocations(state.RevokedAt)
