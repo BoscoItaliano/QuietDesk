@@ -93,7 +93,7 @@ struct ConnectionView: View {
         guard let accountDevices else { return model.connections }
         return model.connections.filter { record in
             !accountDevices.contains { peer in
-                record.address == "qd:\(peer.nid)" || record.deviceID == peer.uuid ||
+                record.address == "qd:\(peer.nid)" || peer.matchesSavedDeviceID(record.deviceID) ||
                     (record.deviceID != nil && record.deviceID == models.services.nativeID(forAccountPeer: peer.uuid))
             }
         }

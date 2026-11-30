@@ -136,6 +136,7 @@ public struct AccountLineState: Codable, Equatable, Identifiable, Sendable {
 
 public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
     public let uuid: UUID
+    public let nativeDeviceID: UUID?
     public let nid: Int
     public let name: String
     public let platform: String
@@ -149,14 +150,15 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID { uuid }
 
     private enum CodingKeys: String, CodingKey {
-        case uuid, nid, name, platform, model, appVersion, online, lastSeen, status
+        case uuid, nativeDeviceID, nid, name, platform, model, appVersion, online, lastSeen, status
         case isSelf = "self"
     }
 
     public init(uuid: UUID, nid: Int, name: String, platform: String, model: String = "",
                 appVersion: String = "", isSelf: Bool = false, online: Bool, lastSeen: Int64 = 0,
-                status: AccountDeviceStatus) {
+                status: AccountDeviceStatus, nativeDeviceID: UUID? = nil) {
         self.uuid = uuid
+        self.nativeDeviceID = nativeDeviceID
         self.nid = nid
         self.name = name
         self.platform = platform
@@ -166,6 +168,11 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
         self.online = online
         self.lastSeen = lastSeen
         self.status = status
+    }
+
+    public func matchesSavedDeviceID(_ value: UUID?) -> Bool {
+        guard let value else { return false }
+        return value == uuid || value == nativeDeviceID
     }
 }
 

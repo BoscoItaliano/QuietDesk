@@ -462,14 +462,16 @@ public final class MainActivity extends Activity {
             if (device == null || device.optBoolean("self")) continue;
             String name = device.optString("name");
             String uuid = device.optString("uuid").toLowerCase(Locale.ROOT);
+            String nativeDeviceID = device.optString("nativeDeviceID");
             int nid = device.optInt("nid");
             String formatted = AccountActivity.formatDeviceId(nid);
             if (formatted.isEmpty() || uuid.isEmpty() || !matches(query, name, formatted)) continue;
             DeviceRecord retained = null;
             for (DeviceRecord record : saved) {
-                if (uuid.equalsIgnoreCase(record.remoteDeviceId)) { retained = record; break; }
+                if (uuid.equalsIgnoreCase(record.remoteDeviceId)
+                        || !nativeDeviceID.isEmpty() && nativeDeviceID.equalsIgnoreCase(record.remoteDeviceId)) { retained = record; break; }
             }
-            if (retained != null) merged.add(uuid);
+            if (retained != null) merged.add(retained.remoteDeviceId.toLowerCase(Locale.ROOT));
             final DeviceRecord legacyRecord = retained;
             String status = AccountActivity.deviceStatus(device);
             boolean connectable = "connectable".equals(device.optString("status"));

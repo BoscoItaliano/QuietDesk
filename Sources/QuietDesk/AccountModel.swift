@@ -62,7 +62,7 @@ final class AccountModel: ObservableObject {
     private var revision: UInt64?
     private static let configuredKey = "account.kernel.serverConfigured"
 
-    convenience init() {
+    convenience init(nativeDeviceID: UUID? = nil) {
         let defaults = UserDefaults.standard
         let bundled = (Bundle.main.object(forInfoDictionaryKey: "QuietDeskAccountServer") as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -70,7 +70,7 @@ final class AccountModel: ObservableObject {
         let directory = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/\(AppDataLocation.folderName())/Account", isDirectory: true)
         let process = AccountKernelProcess(executable: helper, stateDirectory: directory) {
-            try AccountKernelStart.desktop(defaultServer: bundled)
+            try AccountKernelStart.desktop(defaultServer: bundled, nativeDeviceID: nativeDeviceID)
         }
         self.init(bridge: process, defaultServer: bundled, preferences: defaults)
     }

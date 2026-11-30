@@ -105,6 +105,7 @@ void  qd_account_stop(uint64_t handle);
 | `devices[].status` | `connectable`、`notSharing`、`offline`、`needsUpgrade`、`viewerOnly`。由内核根据在线、共享、`accountDirect` 与能力标记计算 |
 | `revoked` | 最近 24 小时内被移出账号的设备。旧版原生层可据此清理凭据 |
 | `revokedAt` | 可选的设备 UUID 到最近一次撤销时间（Unix 秒）的本地映射。原生层按时间增量清理对应的已有会话和凭据，设备重新加入后仍保留旧凭据的撤销时间 |
+| `devices[].nativeDeviceID` | 可选的本机连接标识。只用于对应已经保存的配对记录，不用于选路或认证 |
 | `notices[].type` | `newDevice`、`signedOut`、`stateReset`、`clock`、`lineExpiring` |
 
 `devices[].status` 的判定顺序：离线为 `offline`；能力不含 `host` 为 `viewerOnly`；能力不含 `qdax1` 为 `needsUpgrade`；未共享或未开启「允许本账号设备直接连接」为 `notSharing`；其余为 `connectable`。

@@ -425,7 +425,7 @@ impl Main {
             .iter()
             .enumerate()
             .filter(|(_, connection)| {
-                !team.as_ref().is_some_and(|state| state.devices.iter().any(|device| !device.local && Some(device.device.uuid) == connection.device_id))
+                !team.as_ref().is_some_and(|state| state.devices.iter().any(|device| !device.local && device.matches_saved_device_id(connection.device_id)))
             })
             .filter(|(_, connection)| {
                 query.is_empty()
@@ -464,7 +464,10 @@ impl Main {
             return Some(account);
         }
         let result = self.settings.account_key().map_err(|error| error.to_string()).and_then(|mut key| {
-            let result = self.account.start(key, device_display_name(&computer_name())).map_err(|error| error.message);
+            let result = self
+                .account
+                .start(key, device_display_name(&computer_name()), self.local_identity.as_ref().map(|device| device.id))
+                .map_err(|error| error.message);
             key.fill(0);
             result
         });
@@ -597,7 +600,7 @@ impl Main {
                         } else {
                             String::new()
                         };
-                        let record = self.settings.connections.iter().find(|record| record.device_id == Some(peer.device.uuid));
+                        let record = self.settings.connections.iter().find(|record| peer.matches_saved_device_id(record.device_id));
                         let label = format!(
                             "{} · {} · {} · {}{}{}",
                             peer.device.name,

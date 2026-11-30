@@ -301,6 +301,59 @@ func TestEventRecipientsHistoryAndPollingDeadlines(t *testing.T) {
 	}
 }
 
+func TestNativeRecordIdentityFollowsThePrivateDirectoryAndSuppressesConflicts(t *testing.T) {
+	f := newFixture(t, false)
+	f.create("record-match")
+	f.create("record-outside")
+	host, viewer, outsider := f.device(), f.device(), f.device()
+	f.logIn(host, "record-match")
+	f.logIn(viewer, "record-match")
+	f.logIn(outsider, "record-outside")
+	const nativeID = "29e6781b-11a9-407b-84c9-62db0a533de6"
+	report := wire.PresenceRequest{AppVersion: "0.7.3", Caps: []string{"host", "qdax1"}, NativeDeviceID: nativeID}
+	signed[wire.PresenceResponse](t, host, http.MethodPost, "/presence", report, http.StatusOK)
+	dir := signed[wire.DirectoryResponse](t, viewer, http.MethodGet, "/devices", nil, http.StatusOK)
+	var confirmed bool
+	for _, row := range dir.Devices {
+		if row.UUID == host.Device.UUID && row.NativeDeviceID == nativeID && row.UUID != nativeID {
+			confirmed = true
+		}
+	}
+	if !confirmed {
+		t.Fatal("the same account did not see the host's own legacy identifier")
+	}
+	other := signed[wire.DirectoryResponse](t, outsider, http.MethodGet, "/devices", nil, http.StatusOK)
+	for _, row := range other.Devices {
+		if row.UUID == host.Device.UUID || row.NativeDeviceID == nativeID {
+			t.Fatal("the private account identifier leaked to another account")
+		}
+	}
+	report.NativeDeviceID = ""
+	signed[wire.PresenceResponse](t, host, http.MethodPost, "/presence", report, http.StatusOK)
+	dir = signed[wire.DirectoryResponse](t, viewer, http.MethodGet, "/devices", nil, http.StatusOK)
+	for _, row := range dir.Devices {
+		if row.UUID == host.Device.UUID && row.NativeDeviceID != nativeID {
+			t.Fatal("a legacy presence message erased the saved identity")
+		}
+	}
+	report.NativeDeviceID = nativeID
+	signed[wire.PresenceResponse](t, viewer, http.MethodPost, "/presence", report, http.StatusOK)
+	dir = signed[wire.DirectoryResponse](t, host, http.MethodGet, "/devices", nil, http.StatusOK)
+	for _, row := range dir.Devices {
+		if row.NativeDeviceID != "" {
+			t.Fatal("the directory assigned an ambiguous record identifier")
+		}
+	}
+	report.NativeDeviceID = viewer.Device.UUID
+	signed[wire.PresenceResponse](t, host, http.MethodPost, "/presence", report, http.StatusOK)
+	dir = signed[wire.DirectoryResponse](t, viewer, http.MethodGet, "/devices", nil, http.StatusOK)
+	for _, row := range dir.Devices {
+		if row.UUID == host.Device.UUID && row.NativeDeviceID != "" {
+			t.Fatal("an alias shadowed the account identity of another device")
+		}
+	}
+}
+
 func TestRemovalDeliversTerminalEventAndRejectsNextSignedRequest(t *testing.T) {
 	f := newFixture(t, false)
 	account := f.create("revoke-owner")

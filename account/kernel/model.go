@@ -22,12 +22,13 @@ func (realClock) Now() time.Time                         { return time.Now() }
 func (realClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
 
 type DeviceMetadata struct {
-	Name       string   `json:"name"`
-	Platform   string   `json:"platform"`
-	Model      string   `json:"model"`
-	AppVersion string   `json:"appVersion"`
-	OSVersion  string   `json:"osVersion"`
-	Caps       []string `json:"caps"`
+	Name           string   `json:"name"`
+	NativeDeviceID string   `json:"nativeDeviceID,omitempty"`
+	Platform       string   `json:"platform"`
+	Model          string   `json:"model"`
+	AppVersion     string   `json:"appVersion"`
+	OSVersion      string   `json:"osVersion"`
+	Caps           []string `json:"caps"`
 }
 
 type Options struct {
@@ -132,16 +133,17 @@ type DeviceSnapshot struct {
 }
 
 type PeerSnapshot struct {
-	UUID       string `json:"uuid"`
-	NID        int    `json:"nid"`
-	Name       string `json:"name"`
-	Platform   string `json:"platform"`
-	Model      string `json:"model"`
-	AppVersion string `json:"appVersion"`
-	Self       bool   `json:"self"`
-	Online     bool   `json:"online"`
-	LastSeen   int64  `json:"lastSeen"`
-	Status     string `json:"status"`
+	UUID           string `json:"uuid"`
+	NativeDeviceID string `json:"nativeDeviceID,omitempty"`
+	NID            int    `json:"nid"`
+	Name           string `json:"name"`
+	Platform       string `json:"platform"`
+	Model          string `json:"model"`
+	AppVersion     string `json:"appVersion"`
+	Self           bool   `json:"self"`
+	Online         bool   `json:"online"`
+	LastSeen       int64  `json:"lastSeen"`
+	Status         string `json:"status"`
 }
 
 type LineSnapshot struct {

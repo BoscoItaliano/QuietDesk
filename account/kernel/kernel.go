@@ -67,6 +67,7 @@ type Kernel struct {
 
 func Open(options Options) (*Kernel, error) {
 	if !wire.ValidDeviceName(options.Device.Name) || !wire.ValidPlatform(options.Device.Platform) ||
+		options.Device.NativeDeviceID != "" && !wire.ValidDeviceUUID(options.Device.NativeDeviceID) ||
 		options.DefaultServer != "" && !wire.ValidServerURL(options.DefaultServer, options.AllowLoopbackHTTP) {
 		return nil, ErrInvalid
 	}
@@ -232,7 +233,8 @@ func (k *Kernel) refreshLocked() {
 		next.Device.NID, next.Device.Name, next.Device.CertExp = s.Device.NID, s.Device.Name, s.CertExp
 		for _, device := range s.Directory.Devices {
 			next.Devices = append(next.Devices, PeerSnapshot{UUID: device.UUID, NID: device.NID, Name: device.Name,
-				Platform: device.Platform, Model: device.Model, AppVersion: device.AppVersion, Self: device.UUID == s.Identity.UUID,
+				NativeDeviceID: device.NativeDeviceID,
+				Platform:       device.Platform, Model: device.Model, AppVersion: device.AppVersion, Self: device.UUID == s.Identity.UUID,
 				Online: device.Online, LastSeen: device.LastSeen, Status: peerStatus(device)})
 			if device.UUID == s.Identity.UUID {
 				next.Device.Name = device.Name

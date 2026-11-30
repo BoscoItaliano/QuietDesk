@@ -6,6 +6,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -14,6 +15,7 @@ import java.util.UUID;
 import local.quietdesk.mobile.net.LanDiscovery;
 import local.quietdesk.mobile.net.WakeOnLan;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 public final class DeviceRecordStore {
@@ -33,6 +35,14 @@ public final class DeviceRecordStore {
 
     public synchronized String viewerDeviceId() {
         return viewerDeviceId;
+    }
+
+    public static String storedViewerDeviceId(Context context) {
+        try {
+            return readDocument(new File(context.getFilesDir(), "devices.json")).optString("viewerDeviceId", "");
+        } catch (IOException | JSONException unavailable) {
+            return "";
+        }
     }
 
     public String viewerDeviceName() {
@@ -230,14 +240,8 @@ public final class DeviceRecordStore {
     private synchronized void load() {
         records.clear();
         if (storageFile.exists()) {
-            try (FileInputStream in = new FileInputStream(storageFile);
-                    ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-                byte[] buf = new byte[4096];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    out.write(buf, 0, n);
-                }
-                JSONObject root = new JSONObject(new String(out.toByteArray(), StandardCharsets.UTF_8));
+            try {
+                JSONObject root = readDocument(storageFile);
                 viewerDeviceId = root.optString("viewerDeviceId", "");
                 JSONArray arr = root.optJSONArray("records");
                 if (arr != null) {
@@ -254,6 +258,18 @@ public final class DeviceRecordStore {
         if (viewerDeviceId == null || viewerDeviceId.isEmpty()) {
             viewerDeviceId = UUID.randomUUID().toString();
             persistLocked();
+        }
+    }
+
+    private static JSONObject readDocument(File path) throws IOException, JSONException {
+        try (FileInputStream in = new FileInputStream(path);
+                ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            return new JSONObject(new String(out.toByteArray(), StandardCharsets.UTF_8));
         }
     }
 

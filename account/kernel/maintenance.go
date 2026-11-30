@@ -134,6 +134,9 @@ func (k *Kernel) watchPresence(active session) {
 			Sharing: h.Sharing, Port: h.Port, UDP: h.UDP, LAN: slices.Clone(h.LAN), Lines: append([]wire.PresenceLine{}, k.linePresence...),
 			AccountDirect: k.state.Settings.AccountDirect, AppVersion: k.metadata.AppVersion, Caps: k.metadata.Caps,
 		}
+		if k.state.Info.Features.DeviceRecordID {
+			payload.NativeDeviceID = k.metadata.NativeDeviceID
+		}
 		k.mu.Unlock()
 		if payload.LAN == nil {
 			payload.LAN = []string{}
@@ -301,6 +304,7 @@ func (k *Kernel) fetchDirectory(active session) (wire.DirectoryResponse, error) 
 	seen := make(map[string]bool, len(directory.Devices))
 	for _, device := range directory.Devices {
 		if !wire.ValidDeviceUUID(device.UUID) || !wire.ValidNID(device.NID) || !wire.ValidDeviceName(device.Name) ||
+			device.NativeDeviceID != "" && !wire.ValidDeviceUUID(device.NativeDeviceID) ||
 			!wire.ValidPlatform(device.Platform) || seen[device.UUID] || device.LastSeen < 0 ||
 			device.Port < 0 || device.Port > 65535 || len(device.LAN) > 4 || len(device.Caps) > 64 {
 			return directory, ErrInternal

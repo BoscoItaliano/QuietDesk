@@ -34,6 +34,7 @@ type ServerFeatures struct {
 	PlatformRelay   bool `json:"platformRelay"`
 	IDConnect       bool `json:"idConnect"`
 	PersonalLines   bool `json:"personalLines"`
+	DeviceRecordID  bool `json:"deviceRecordID,omitempty"`
 }
 
 type SigningKey struct {
@@ -144,23 +145,24 @@ type DirectoryResponse struct {
 }
 
 type DirectoryDevice struct {
-	UUID          string              `json:"uuid"`
-	NID           int                 `json:"nid"`
-	Name          string              `json:"name"`
-	Platform      string              `json:"platform"`
-	Model         string              `json:"model"`
-	AppVersion    string              `json:"appVersion"`
-	Caps          []string            `json:"caps"`
-	Online        bool                `json:"online"`
-	LastSeen      int64               `json:"lastSeen"`
-	Sharing       *bool               `json:"sharing,omitempty"`
-	Port          int                 `json:"port,omitempty"`
-	UDP           *bool               `json:"udp,omitempty"`
-	AccountDirect *bool               `json:"accountDirect,omitempty"`
-	LAN           []string            `json:"lan,omitzero"`
-	Lines         []DirectoryLine     `json:"lines,omitzero"`
-	Relay         *RelayPresence      `json:"relay,omitempty"`
-	IDConnect     *DirectoryIDConnect `json:"idConnect,omitempty"`
+	UUID           string              `json:"uuid"`
+	NativeDeviceID string              `json:"nativeDeviceID,omitempty"`
+	NID            int                 `json:"nid"`
+	Name           string              `json:"name"`
+	Platform       string              `json:"platform"`
+	Model          string              `json:"model"`
+	AppVersion     string              `json:"appVersion"`
+	Caps           []string            `json:"caps"`
+	Online         bool                `json:"online"`
+	LastSeen       int64               `json:"lastSeen"`
+	Sharing        *bool               `json:"sharing,omitempty"`
+	Port           int                 `json:"port,omitempty"`
+	UDP            *bool               `json:"udp,omitempty"`
+	AccountDirect  *bool               `json:"accountDirect,omitempty"`
+	LAN            []string            `json:"lan,omitzero"`
+	Lines          []DirectoryLine     `json:"lines,omitzero"`
+	Relay          *RelayPresence      `json:"relay,omitempty"`
+	IDConnect      *DirectoryIDConnect `json:"idConnect,omitempty"`
 }
 
 type DirectoryLine struct {
@@ -177,16 +179,17 @@ type RenameDeviceRequest struct {
 }
 
 type PresenceRequest struct {
-	Sharing       bool               `json:"sharing"`
-	Port          int                `json:"port"`
-	UDP           bool               `json:"udp"`
-	AccountDirect bool               `json:"accountDirect"`
-	LAN           []string           `json:"lan"`
-	Lines         []PresenceLine     `json:"lines"`
-	Relay         *RelayPresence     `json:"relay,omitempty"`
-	IDConnect     *IDConnectPresence `json:"idConnect,omitempty"`
-	AppVersion    string             `json:"appVersion"`
-	Caps          []string           `json:"caps"`
+	NativeDeviceID string             `json:"nativeDeviceID,omitempty"`
+	Sharing        bool               `json:"sharing"`
+	Port           int                `json:"port"`
+	UDP            bool               `json:"udp"`
+	AccountDirect  bool               `json:"accountDirect"`
+	LAN            []string           `json:"lan"`
+	Lines          []PresenceLine     `json:"lines"`
+	Relay          *RelayPresence     `json:"relay,omitempty"`
+	IDConnect      *IDConnectPresence `json:"idConnect,omitempty"`
+	AppVersion     string             `json:"appVersion"`
+	Caps           []string           `json:"caps"`
 }
 
 type PresenceLine struct {

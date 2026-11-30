@@ -25,6 +25,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.SecureCredentialStore;
+import local.quietdesk.mobile.storage.DeviceRecordStore;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -117,6 +118,10 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
                 JSONObject metadata = new JSONObject().put("name", name).put("model", name).put("platform", "android")
                         .put("appVersion", info.versionName).put("osVersion", Build.VERSION.RELEASE)
                         .put("caps", new JSONArray().put("host").put("viewer").put("qdax1"));
+                String nativeID = DeviceRecordStore.storedViewerDeviceId(app);
+                if (nativeID.matches("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")) {
+                    metadata.put("nativeDeviceID", nativeID);
+                }
                 request("account.start", new JSONObject()
                         .put("storageKey", new SecureCredentialStore(app).accountStorageKey())
                         .put("stateDir", directory.getAbsolutePath()).put("device", metadata)

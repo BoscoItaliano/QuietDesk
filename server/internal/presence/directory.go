@@ -14,7 +14,7 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 	defer s.mu.RUnlock()
 	now := s.clock.Now()
 	rows, err := s.db.QueryContext(ctx, `SELECT a.directory_rev,d.uuid,d.nid,d.name,d.platform,d.model,d.app_version,
-		d.caps_json,COALESCE(d.last_seen_at,0),d.presence_epoch,n.line_id,n.ip
+		d.caps_json,d.native_device_id,COALESCE(d.last_seen_at,0),d.presence_epoch,n.line_id,n.ip
 		FROM accounts a JOIN devices d ON d.account_id=a.id AND d.status='active'
 		LEFT JOIN account_hs h ON h.account_id=d.account_id
 		LEFT JOIN device_nodes n ON n.device_uuid=d.uuid AND n.verified=1 AND n.account_id=d.account_id
@@ -33,7 +33,7 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 		var epoch int64
 		var line, ip sql.NullString
 		if err := rows.Scan(&reply.Rev, &device.UUID, &device.NID, &device.Name, &device.Platform, &device.Model,
-			&device.AppVersion, &caps, &device.LastSeen, &epoch, &line, &ip); err != nil {
+			&device.AppVersion, &caps, &device.NativeDeviceID, &device.LastSeen, &epoch, &line, &ip); err != nil {
 			return wire.DirectoryResponse{}, err
 		}
 		if last := len(reply.Devices) - 1; last >= 0 && reply.Devices[last].UUID == device.UUID {
@@ -66,6 +66,21 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 			err = auth.Reject(wire.CodeUnavailable, "服务暂不可用")
 		}
 		return wire.DirectoryResponse{}, err
+	}
+	nativeIDs := make(map[string]int, len(reply.Devices))
+	accountIDs := make(map[string]bool, len(reply.Devices))
+	for _, device := range reply.Devices {
+		accountIDs[device.UUID] = true
+		if device.NativeDeviceID != "" {
+			nativeIDs[device.NativeDeviceID]++
+		}
+	}
+	for i := range reply.Devices {
+		device := &reply.Devices[i]
+		id := device.NativeDeviceID
+		if nativeIDs[id] > 1 || id != device.UUID && accountIDs[id] {
+			device.NativeDeviceID = ""
+		}
 	}
 	return reply, nil
 }

@@ -10,6 +10,7 @@ struct AccountKernelStart: Encodable, Sendable {
         let appVersion: String
         let osVersion: String
         let caps: [String]
+        var nativeDeviceID: String? = nil
     }
 
     let storageKey: Data
@@ -17,7 +18,7 @@ struct AccountKernelStart: Encodable, Sendable {
     let defaultServer: String
     let foreground: Bool
 
-    static func desktop(defaultServer: String) throws -> Self {
+    static func desktop(defaultServer: String, nativeDeviceID: UUID?) throws -> Self {
         let keyAccount = "account.kernel.storage"
         let key: Data
         if let stored = try? KeyStore.loadSecret(account: keyAccount),
@@ -47,7 +48,7 @@ struct AccountKernelStart: Encodable, Sendable {
         return Self(storageKey: key, device: Device(
             name: name, platform: "macos", model: hardwareModel(), appVersion: version,
             osVersion: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
-            caps: ["host", "viewer", "qdax1", "scope-full1"]
+            caps: ["host", "viewer", "qdax1", "scope-full1"], nativeDeviceID: nativeDeviceID?.uuidString.lowercased()
         ), defaultServer: defaultServer, foreground: true)
     }
 

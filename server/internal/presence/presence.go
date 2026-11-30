@@ -56,6 +56,7 @@ func New(db *sql.DB, c clock.Clock, events events.Publisher) *Service {
 func normalize(request wire.PresenceRequest) (wire.PresenceRequest, error) {
 	bad := auth.Reject(wire.CodeBadRequest, "在线状态字段无效")
 	if request.Port < 0 || request.Port > 65535 || (request.Sharing && request.Port == 0) ||
+		request.NativeDeviceID != "" && !wire.ValidDeviceUUID(request.NativeDeviceID) ||
 		len(request.LAN) > 4 || len(request.Lines) > 3 || !devices.ValidUpdateMetadata(request.AppVersion, request.Caps) {
 		return wire.PresenceRequest{}, bad
 	}
@@ -130,8 +131,9 @@ func (s *Service) Report(ctx context.Context, actor auth.Actor, request wire.Pre
 			if err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE devices SET app_version=?,caps_json=? WHERE uuid=?`,
-				state.AppVersion, string(caps), actor.DeviceUUID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE devices SET app_version=?,caps_json=?,
+				native_device_id=COALESCE(NULLIF(?,''),native_device_id) WHERE uuid=?`,
+				state.AppVersion, string(caps), state.NativeDeviceID, actor.DeviceUUID); err != nil {
 				return err
 			}
 			if err := s.changed(ctx, tx, actor.AccountID); err != nil {

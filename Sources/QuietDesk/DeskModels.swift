@@ -31,7 +31,7 @@ final class DeskServices {
     func nativeID(forAccountPeer peer: UUID) -> UUID? { nativeIDsByAccountPeer[peer] }
 
     init(account: AccountModel? = nil) {
-        self.account = account ?? AccountModel()
+        self.account = account ?? AccountModel(nativeDeviceID: trafficHistoryStore.localDeviceID)
         portMappings = PortMappingManager(localDeviceID: trafficHistoryStore.localDeviceID)
         let feed = trafficHistory
         trafficHistoryStore.observe { [weak feed] records, legacyRecords, message in

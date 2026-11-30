@@ -160,7 +160,7 @@ final class MobileHomeViewModel: ObservableObject {
     }
 
     func matches(_ record: ConnectionRecord, to peer: AccountPeerState) -> Bool {
-        record.deviceID == peer.uuid || (try? AccountAddress.parsed(record.address))?.nid == peer.nid
+        peer.matchesSavedDeviceID(record.deviceID) || (try? AccountAddress.parsed(record.address))?.nid == peer.nid
     }
 
     func saveAndConnect(

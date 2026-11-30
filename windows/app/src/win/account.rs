@@ -89,6 +89,14 @@ pub(super) struct DirectoryDevice {
     #[serde(rename = "lastSeen")]
     pub last_seen: i64,
     pub status: DeviceStatus,
+    #[serde(default, rename = "nativeDeviceID")]
+    pub native_device_id: Option<Uuid>,
+}
+
+impl DirectoryDevice {
+    pub fn matches_saved_device_id(&self, id: Option<Uuid>) -> bool {
+        id.is_some_and(|id| id == self.device.uuid || Some(id) == self.native_device_id)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -213,13 +221,13 @@ impl AccountSlot {
         self.0.account.lock().unwrap().clone()
     }
 
-    pub fn start(&self, key: [u8; 32], name: String) -> std::result::Result<Account, AccountBridgeError> {
+    pub fn start(&self, key: [u8; 32], name: String, native_device_id: Option<Uuid>) -> std::result::Result<Account, AccountBridgeError> {
         let mut existing = self.0.account.lock().unwrap();
         if let Some(account) = &*existing {
             return Ok(account.clone());
         }
         let root = helper_root().map_err(|_| failure("storage", "找不到账号状态目录"))?;
-        let account = Account::new_in(root, key, name, env!("QUIETDESK_ACCOUNT_SERVER"), false, self.0.share.lock().unwrap().clone())?;
+        let account = Account::new_in(root, key, name, env!("QUIETDESK_ACCOUNT_SERVER"), false, self.0.share.lock().unwrap().clone(), native_device_id)?;
         *existing = Some(account.clone());
         Ok(account)
     }
@@ -277,6 +285,7 @@ impl Account {
         server: &str,
         test_loopback: bool,
         share: ShareState,
+        native_device_id: Option<Uuid>,
     ) -> std::result::Result<Self, AccountBridgeError> {
         let encoded = encode_key(&key);
         key.fill(0);
@@ -286,7 +295,7 @@ impl Account {
             startup: json!({
                 "storageKey": encoded?,
                 "device": {"name":name, "platform":"windows", "model":"", "appVersion":env!("QUIETDESK_VERSION"),
-                           "osVersion":"", "caps":["host","viewer","qdax1"]},
+                           "osVersion":"", "caps":["host","viewer","qdax1"], "nativeDeviceID":native_device_id},
                 "defaultServer":server, "foreground":true
             }),
             stopped: AtomicBool::new(false),
@@ -559,7 +568,7 @@ pub fn verify_helper() -> Result<(), String> {
     let root = std::env::temp_dir().join(format!("QuietDesk-AccountCheck-{}", Uuid::new_v4()));
     let key = *quietdesk_core::PairingKey::generate().map_err(|error| error.to_string())?.bytes();
     let result = (|| {
-        let account = Account::new_in(root.clone(), key, "账户辅助检查".into(), "", true, ShareState::default()).map_err(|error| error.to_string())?;
+        let account = Account::new_in(root.clone(), key, "账户辅助检查".into(), "", true, ShareState::default(), None).map_err(|error| error.to_string())?;
         let started = Instant::now();
         let snapshot = loop {
             if let Some(snapshot) = account.snapshot() {

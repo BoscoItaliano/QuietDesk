@@ -1011,7 +1011,7 @@ pub fn verify_account_host(origin: &str, password: &str) -> std::result::Result<
         let login = |role: &str| -> std::result::Result<Account, String> {
             let key = *PairingKey::generate().map_err(|error| error.to_string())?.bytes();
             let account =
-                Account::new_in(root.join(role), key, format!("{role} fixture"), origin, true, ShareState::default()).map_err(|error| error.message)?;
+                Account::new_in(root.join(role), key, format!("{role} fixture"), origin, true, ShareState::default(), None).map_err(|error| error.message)?;
             account.request("account.login.password", json!({"username":"fixture-account","password":password})).map_err(|error| error.message)?;
             account.wake();
             let deadline = std::time::Instant::now() + Duration::from_secs(25);

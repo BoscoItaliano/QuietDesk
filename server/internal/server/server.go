@@ -54,10 +54,12 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 			httpx.Error(w, wire.CodeUnavailable, "服务暂不可用")
 			return
 		}
+		features := options.Features
+		features.DeviceRecordID = true
 		httpx.JSON(w, http.StatusOK, wire.ServerInfo{
 			ServerID: options.ServerID, Name: options.Name, Version: options.Version,
 			Time: ring.Clock.Now().Unix(), Registration: settings.Registration, WebURL: settings.Origin(options.PublicURL),
-			Features: options.Features, CertKeys: certs, TicketKeys: tickets,
+			Features: features, CertKeys: certs, TicketKeys: tickets,
 			Policy: settings.Policy,
 		})
 	})
