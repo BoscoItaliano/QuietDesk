@@ -37,11 +37,81 @@ private final class UpdateCheckDefaults: UserDefaults {
     override func removeObject(forKey defaultName: String) { set(nil, forKey: defaultName) }
 }
 
+private final class CheckGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entered = false
+    private var released = false
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var cancelledWaiterIDs: Set<UUID> = []
+
+    var hasEntered: Bool { lock.withLock { entered } }
+
+    func enter() {
+        lock.withLock { entered = true }
+    }
+
+    func waitUntilEntered(timeout: Duration = .seconds(5), message: String) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while !hasEntered && clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try requireUpdate(hasEntered, message)
+    }
+
+    func waitUntilReleased(ignoreCancellation: Bool) async throws {
+        let id = UUID()
+        if ignoreCancellation {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let alreadyReleased = lock.withLock {
+                    guard !released else { return true }
+                    waiters[id] = continuation
+                    return false
+                }
+                if alreadyReleased { continuation.resume() }
+            }
+            return
+        }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let result: Result<Void, Error>? = lock.withLock {
+                    if cancelledWaiterIDs.remove(id) != nil || Task.isCancelled {
+                        return .failure(CancellationError())
+                    }
+                    if released { return .success(()) }
+                    waiters[id] = continuation
+                    return nil
+                }
+                if let result { continuation.resume(with: result) }
+            }
+        } onCancel: {
+            let waiter = lock.withLock {
+                let waiter = waiters.removeValue(forKey: id)
+                if waiter == nil && !released { cancelledWaiterIDs.insert(id) }
+                return waiter
+            }
+            waiter?.resume(throwing: CancellationError())
+        }
+    }
+
+    func release() {
+        let pending = lock.withLock {
+            released = true
+            let pending = waiters
+            waiters.removeAll()
+            cancelledWaiterIDs.removeAll()
+            return pending
+        }
+        for waiter in pending.values { waiter.resume() }
+    }
+}
+
 private actor UpdateCheckFeed {
     enum Response: Sendable {
         case data(Data)
         case failure
-        case delayed(Data)
+        case gated(Data, CheckGate)
     }
     private var responses: [Response]
     private(set) var requests = 0
@@ -52,7 +122,10 @@ private actor UpdateCheckFeed {
         switch responses.removeFirst() {
         case .data(let data): return data
         case .failure: throw URLError(.notConnectedToInternet)
-        case .delayed(let data): try await Task.sleep(for: .seconds(2)); return data
+        case .gated(let data, let gate):
+            gate.enter()
+            try await gate.waitUntilReleased(ignoreCancellation: false)
+            return data
         }
     }
 }
@@ -73,9 +146,24 @@ private final class UpdateCheckInstaller: UpdateInstalling, @unchecked Sendable 
     private var discards = 0
     private var aborts = 0
     private var result: UpdateInstaller.InstallationResult?
-    var manualReason: String?
-    var ignoresLaunchCancellation = false
-    var launchDelay: Duration = .milliseconds(150)
+    private typealias GateEntry = (gate: CheckGate, ignoreCancellation: Bool)
+    private var downloadGates: [GateEntry] = []
+    private var launchGates: [GateEntry] = []
+    private var storedManualReason: String?
+    private var storedIgnoresLaunchCancellation = false
+    private var storedLaunchDelay: Duration = .milliseconds(150)
+    var manualReason: String? {
+        get { lock.withLock { storedManualReason } }
+        set { lock.withLock { storedManualReason = newValue } }
+    }
+    var ignoresLaunchCancellation: Bool {
+        get { lock.withLock { storedIgnoresLaunchCancellation } }
+        set { lock.withLock { storedIgnoresLaunchCancellation = newValue } }
+    }
+    var launchDelay: Duration {
+        get { lock.withLock { storedLaunchDelay } }
+        set { lock.withLock { storedLaunchDelay = newValue } }
+    }
     private var recordedOptions: UpdateInstaller.LaunchOptions?
     var downloadCount: Int { lock.withLock { downloads } }
     var launchCount: Int { lock.withLock { launches } }
@@ -87,6 +175,18 @@ private final class UpdateCheckInstaller: UpdateInstalling, @unchecked Sendable 
         self.directory = directory; self.result = result
         self.progressCheckpoints = progressCheckpoints
     }
+    func pauseNextDownload(ignoreCancellation: Bool = false) -> CheckGate {
+        let gate = CheckGate()
+        lock.withLock { downloadGates.append((gate, ignoreCancellation)) }
+        return gate
+    }
+
+    func pauseNextLaunch(ignoreCancellation: Bool? = nil) -> CheckGate {
+        let gate = CheckGate()
+        lock.withLock { launchGates.append((gate, ignoreCancellation ?? storedIgnoresLaunchCancellation)) }
+        return gate
+    }
+
     func consumeResult() -> UpdateInstaller.InstallationResult? {
         lock.withLock { defer { result = nil }; return result }
     }
@@ -96,7 +196,12 @@ private final class UpdateCheckInstaller: UpdateInstalling, @unchecked Sendable 
         lock.withLock { downloads += 1; verifying = onVerifying }
         var checkpoints = progressCheckpoints?.makeAsyncIterator()
         progress(8, nil)
-        if checkpoints != nil {
+        let entry = lock.withLock { downloadGates.isEmpty ? nil : downloadGates.removeFirst() }
+        if let entry {
+            entry.gate.enter()
+            try await entry.gate.waitUntilReleased(ignoreCancellation: entry.ignoreCancellation)
+            try Task.checkCancellation()
+        } else if checkpoints != nil {
             guard await checkpoints?.next() != nil else { throw CancellationError() }
         } else {
             try await Task.sleep(for: .milliseconds(150))
@@ -116,8 +221,15 @@ private final class UpdateCheckInstaller: UpdateInstalling, @unchecked Sendable 
         try await launchInstaller(for: prepared, options: .init())
     }
     func launchInstaller(for prepared: UpdateInstaller.PreparedUpdate, options: UpdateInstaller.LaunchOptions) async throws {
-        lock.withLock { launches += 1; recordedOptions = options }
-        if ignoresLaunchCancellation {
+        let entry = lock.withLock {
+            launches += 1
+            recordedOptions = options
+            return launchGates.isEmpty ? nil : launchGates.removeFirst()
+        }
+        if let entry {
+            entry.gate.enter()
+            try await entry.gate.waitUntilReleased(ignoreCancellation: entry.ignoreCancellation)
+        } else if ignoresLaunchCancellation {
             await Task.detached { try? await Task.sleep(for: .milliseconds(150)) }.value
         } else { try await Task.sleep(for: launchDelay) }
     }
@@ -215,7 +327,9 @@ private struct UpdateControllerChecks {
         }
 
         await run("Checking, dismissing, failure and cancellation never manufacture or change a skip") { directory in
-            let fixture = try Fixture(directory: directory, responses: [.data(try signedManifest()), .failure, .delayed(try signedManifest())])
+            let cancelCheckGate = CheckGate()
+            defer { cancelCheckGate.release() }
+            let fixture = try Fixture(directory: directory, responses: [.data(try signedManifest()), .failure, .gated(try signedManifest(), cancelCheckGate)])
             fixture.defaults.set("0.7.1", forKey: "skippedUpdateVersion")
             let controller = fixture.controller()
             defer { controller.shutdown(); controller.later() }
@@ -228,18 +342,20 @@ private struct UpdateControllerChecks {
             try requireUpdate(controller.state == .failed, "Network failure was not reported")
             try requireUpdate(fixture.defaults.string(forKey: "skippedUpdateVersion") == "0.7.1", "Failure changed skipped version")
             controller.check(manual: false)
-            await drain()
+            try await cancelCheckGate.waitUntilEntered(message: "Check did not reach the feed before cancellation")
             controller.cancel()
-            await drain()
+            try await settled(controller)
             try requireUpdate(!controller.busy && fixture.defaults.string(forKey: "skippedUpdateVersion") == "0.7.1", "Cancellation changed skip or retained operation")
         }
 
         await run("One update check runs at a time and a cancelled check cannot overwrite its replacement") { directory in
-            let fixture = try Fixture(directory: directory, responses: [.delayed(try signedManifest()), .data(try signedManifest(version: "0.8.1", build: 32))])
+            let firstCheckGate = CheckGate()
+            defer { firstCheckGate.release() }
+            let fixture = try Fixture(directory: directory, responses: [.gated(try signedManifest(), firstCheckGate), .data(try signedManifest(version: "0.8.1", build: 32))])
             let controller = fixture.controller()
             defer { controller.shutdown(); controller.later() }
             for _ in 0..<10 { controller.check(manual: false) }
-            await drain()
+            try await firstCheckGate.waitUntilEntered(message: "First check did not reach the feed")
             try await requireRequests(fixture.feed, 1, "Concurrent triggers started multiple requests")
             controller.cancel()
             try await settled(controller)
@@ -283,11 +399,14 @@ private struct UpdateControllerChecks {
             defer { controller.shutdown(); controller.later() }
             controller.check(manual: false)
             try await settled(controller)
+            let downloadGate = installer.pauseNextDownload(ignoreCancellation: true)
+            defer { downloadGate.release() }
             controller.download()
-            await drain()
+            try await downloadGate.waitUntilEntered(message: "Download did not start before cancellation")
             controller.cancel()
             controller.download()
             try requireUpdate(installer.downloadCount == 1, "Replacement started before cancellation cleanup")
+            downloadGate.release()
             try await settled(controller)
             controller.download()
             try await settled(controller)
@@ -308,19 +427,25 @@ private struct UpdateControllerChecks {
             controller.install()
             try requireUpdate(installer.launchCount == 0 && controller.state == .ready, "Connected host started installer")
             context.hasHostConnection = false
-            installer.ignoresLaunchCancellation = true
+            let hostArrivalGate = installer.pauseNextLaunch(ignoreCancellation: true)
+            defer { hostArrivalGate.release() }
             controller.install()
-            await drain()
+            try await hostArrivalGate.waitUntilEntered(message: "Installer did not begin readiness before host arrival")
             context.hasHostConnection = true
+            hostArrivalGate.release()
             try await settled(controller)
             try requireUpdate(installer.launchCount == 1 && installer.abortCount > 0 && terminations == 0 && controller.state == .ready,
                               "Host connection arriving during readiness caused an application exit")
             context.hasHostConnection = false
+            let cancelGate = installer.pauseNextLaunch(ignoreCancellation: true)
+            defer { cancelGate.release() }
             controller.install()
-            await drain()
+            try await cancelGate.waitUntilEntered(message: "Installer did not begin readiness before cancellation")
             controller.cancel()
+            cancelGate.release()
             try await settled(controller)
-            try requireUpdate(terminations == 0 && controller.state == .available, "Cancelled installer still handed off")
+            try requireUpdate(installer.launchCount == 2 && terminations == 0 && controller.state == .available,
+                              "Cancelled installer still handed off or did not start")
         }
 
         await run("A prepared incoming host session checks once and presents only on the shared-screen path") { directory in
@@ -487,11 +612,12 @@ private struct UpdateControllerChecks {
             try requireUpdate(controller.state == .ready && installer.downloadCount == 1 && installer.launchCount == 0,
                               "A newly connected host inherited restart confirmation during download")
 
-            installer.launchDelay = .milliseconds(300)
+            let replacementGate = installer.pauseNextLaunch()
+            defer { replacementGate.release() }
             controller.installDisconnectingHost()
-            let launchDeadline = Date().addingTimeInterval(3)
-            while installer.launchCount == 0 && Date() < launchDeadline { await drain() }
+            try await replacementGate.waitUntilEntered(message: "Installer did not begin readiness before host replacement")
             context.hostConnectionID = UUID()
+            replacementGate.release()
             try await settled(controller)
             try requireUpdate(controller.state == .ready && installer.launchCount == 1
                 && installer.abortCount == 1 && preparations == 0 && terminations == 0,
@@ -824,7 +950,6 @@ private struct UpdateControllerChecks {
             fixture.defaults.set(true, forKey: "autoCheckUpdates")
             fixture.defaults.set(true, forKey: "autoInstallUpdates")
             let installer = UpdateCheckInstaller(directory: directory)
-            installer.ignoresLaunchCancellation = true
             var currentNow = fixture.now
             var context = UpdateSessionContext()
             var terminations = 0
@@ -839,10 +964,13 @@ private struct UpdateControllerChecks {
             )
             defer { controller.shutdown() }
 
+            let readinessGate = installer.pauseNextLaunch(ignoreCancellation: true)
+            defer { readinessGate.release() }
             controller.tick(now: currentNow)
-            let waitInstall = Date().addingTimeInterval(3)
-            while controller.state != .installing && Date() < waitInstall { await drain() }
+            try await readinessGate.waitUntilEntered(message: "Automatic installer did not begin readiness")
+            try requireUpdate(controller.state == .installing, "Automatic installer was not in the installing state")
             context.isControlling = true
+            readinessGate.release()
             try await settled(controller)
             try requireUpdate(installer.launchCount == 1 && installer.abortCount > 0 && terminations == 0 && controller.state == .ready,
                               "Viewer remote session starting during readiness still terminated the app")
@@ -852,7 +980,6 @@ private struct UpdateControllerChecks {
             context.isControlling = false
             currentNow = fixture.now.addingTimeInterval(21)
             controller.tick(now: currentNow)
-            installer.ignoresLaunchCancellation = false
             currentNow = fixture.now.addingTimeInterval(31)
             controller.tick(now: currentNow)
             let deadline = Date().addingTimeInterval(5)
@@ -924,8 +1051,9 @@ private struct UpdateControllerChecks {
     }
 
     private static func settled(_ controller: UpdateController, timeout: TimeInterval = 5) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while controller.busy && Date() < deadline { await drain() }
-        try requireUpdate(!controller.busy, "Update task did not settle")
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(timeout)
+        while controller.busy && clock.now < deadline { await drain() }
+        try requireUpdate(!controller.busy, "Update task did not settle (state: \(controller.state))")
     }
 }
