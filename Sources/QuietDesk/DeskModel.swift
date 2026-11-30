@@ -2466,7 +2466,9 @@ final class DeskModel: ObservableObject, Identifiable {
             await withCheckedContinuation { reply in
                 let panel: ConnectionApprovalPanel
                 if decision.mode == .code {
-                    panel = ConnectionApprovalPanel(idDeviceName: device.name, account: device.account, deviceID: address) {
+                    let visitActions = AccountIDLocalActions(account: services.account)?.actions(for: decision)
+                    panel = ConnectionApprovalPanel(idDeviceName: device.name, account: device.account, deviceID: address,
+                                                    visitActions: visitActions) {
                         [weak self] choice in self?.finishAccountApproval(id: id, choice: choice)
                     }
                 } else {
