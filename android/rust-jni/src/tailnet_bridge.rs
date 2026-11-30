@@ -9,8 +9,8 @@ use quietdesk_core::port_mapping::{
     PortMappingState, PortMappingTarget, PortMappingViewer, PortMappingViewerConfig,
 };
 use quietdesk_core::relay::{
-    self, RelayConnectionStrategy, RelayEndpoint, RelayNodeCertificate, RelayPeerAssistMode,
-    RelayViewerBridge, RelayViewerConfig,
+    self, RelayConnectionStrategy, RelayCredential, RelayEndpoint, RelayNodeCertificate,
+    RelayPeerAssistMode, RelayViewerBridge, RelayViewerConfig,
 };
 use quietdesk_core::tailnet::{TailnetSource, ordered_sources, parse_tailnet_address};
 use serde::Deserialize;
@@ -896,9 +896,9 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
                         s.spawn(|| {
                             runtime.block_on(RelayViewerBridge::start(RelayViewerConfig {
                                 endpoint: ep,
-                                access_key: ak,
+                                credential: RelayCredential::AccessKey(ak),
                                 device_id: rdev,
-                                pinned_cert: pinned,
+                                trust: pinned.into(),
                                 udp_enabled: false,
                                 peer_assist: RelayPeerAssistMode::Off,
                                 on_peer_path: None,
@@ -910,9 +910,9 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
                 } else {
                     runtime.block_on(RelayViewerBridge::start(RelayViewerConfig {
                         endpoint: ep,
-                        access_key: ak,
+                        credential: RelayCredential::AccessKey(ak),
                         device_id: rdev,
-                        pinned_cert: pinned,
+                        trust: pinned.into(),
                         udp_enabled: false,
                         peer_assist: RelayPeerAssistMode::Off,
                         on_peer_path: None,

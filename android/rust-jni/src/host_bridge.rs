@@ -29,8 +29,9 @@ use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::pairing_approval::{Incoming, classify};
 use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::relay::{
-    self, RelayCandidateKind, RelayEndpoint, RelayHostConfig, RelayHostRegistration,
-    RelayHostStatus, RelayNodeCertificate, RelayPeerAssistMode, RelayPeerPathState,
+    self, RelayCandidateKind, RelayCredential, RelayEndpoint, RelayHostConfig,
+    RelayHostRegistration, RelayHostStatus, RelayNodeCertificate, RelayPeerAssistMode,
+    RelayPeerPathState,
 };
 use quietdesk_core::tls;
 use quietdesk_core::video::H264FrameAssembler;
@@ -465,11 +466,11 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
             let path_ep = ep_label;
             let reg = RelayHostRegistration::start(RelayHostConfig {
                 endpoint,
-                access_key,
+                credential: RelayCredential::AccessKey(access_key),
                 device_id,
                 owner_key,
                 local_port,
-                pinned_cert,
+                trust: pinned_cert.into(),
                 peer_assist,
                 on_status: Some(Arc::new(move |st| {
                     let (state_str, err_opt) = match st {

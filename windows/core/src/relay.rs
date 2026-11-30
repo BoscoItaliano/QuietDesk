@@ -12,10 +12,12 @@ use openssl::sha::sha256;
 use openssl::sign::Signer;
 use openssl::ssl::{Ssl, SslContext, SslMethod, SslVerifyMode, SslVersion};
 use openssl::x509::store::X509StoreBuilder;
-use openssl::x509::verify::X509VerifyParam;
-use openssl::x509::{X509, X509StoreContext};
+use openssl::x509::verify::{X509VerifyFlags, X509VerifyParam, X509VerifyParamRef};
+use openssl::x509::{X509, X509PurposeId, X509Ref, X509StoreContext};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -35,6 +37,7 @@ pub const DATAGRAM_OVERHEAD: usize = 64;
 pub const MAX_LOCAL_CANDIDATES: usize = 4;
 pub const MAX_PEER_CANDIDATES: usize = 8;
 pub const MAX_CERT_BYTES: usize = 65_536;
+pub const MAX_RELAY_TICKET_BYTES: usize = 1_024;
 
 // MARK: - Minimal RFC 4648 Base64 for JSON byte fields
 
@@ -270,28 +273,42 @@ impl RelayNodeCertificate {
 
     pub fn validate_for(&self, endpoint: &RelayEndpoint) -> Result<()> {
         let cert = self.to_x509()?;
-        let now = Asn1Time::days_from_now(0).map_err(|_| DeskError::platform("无法读取当前系统时间"))?;
-        if cert.not_before() > now || now > cert.not_after() {
-            return Err(DeskError::Pairing("中继节点证书尚未生效或已过期".into()));
-        }
-        let mut store_builder = X509StoreBuilder::new().map_err(|e| DeskError::platform(format!("X509Store: {e}")))?;
-        store_builder.add_cert(cert.clone()).map_err(|_| DeskError::Pairing("无法锚定中继节点证书".into()))?;
-        let mut param = X509VerifyParam::new().map_err(|e| DeskError::platform(format!("VerifyParam: {e}")))?;
-        if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
-            param.set_ip(ip).map_err(|_| DeskError::Pairing("中继证书 IP 校验参数无效".into()))?;
-        } else {
-            param.set_host(&endpoint.host).map_err(|_| DeskError::Pairing("中继证书域名校验参数无效".into()))?;
-        }
-        store_builder.set_param(&param).map_err(|_| DeskError::Pairing("无法应用中继证书校验参数".into()))?;
-        let store = store_builder.build();
-        let chain = openssl::stack::Stack::new().map_err(|e| DeskError::platform(format!("Stack: {e}")))?;
-        let mut ctx = X509StoreContext::new().map_err(|e| DeskError::platform(format!("X509StoreContext: {e}")))?;
-        let ok = ctx.init(&store, &cert, &chain, |c| c.verify_cert()).map_err(|_| DeskError::Pairing("中继证书信任链校验异常".into()))?;
-        if !ok {
-            return Err(DeskError::Pairing("中继节点证书与目标 IP/域名不匹配或用途无效".into()));
-        }
-        Ok(())
+        validate_node_certificate(&cert, endpoint, false)
     }
+}
+
+fn set_relay_identity(param: &mut X509VerifyParamRef, endpoint: &RelayEndpoint) -> Result<()> {
+    if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
+        param.set_ip(ip).map_err(|_| DeskError::Pairing("中继证书 IP 校验参数无效".into()))
+    } else {
+        param.set_host(&endpoint.host).map_err(|_| DeskError::Pairing("中继证书域名校验参数无效".into()))
+    }
+}
+
+fn validate_node_certificate(cert: &X509Ref, endpoint: &RelayEndpoint, trust_leaf: bool) -> Result<()> {
+    let now = Asn1Time::days_from_now(0).map_err(|_| DeskError::platform("无法读取当前系统时间"))?;
+    if cert.not_before() > now || now > cert.not_after() {
+        return Err(DeskError::Pairing("中继节点证书尚未生效或已过期".into()));
+    }
+    let mut store_builder = X509StoreBuilder::new().map_err(|e| DeskError::platform(format!("X509Store: {e}")))?;
+    store_builder.add_cert(cert.to_owned()).map_err(|_| DeskError::Pairing("无法锚定中继节点证书".into()))?;
+    let mut param = X509VerifyParam::new().map_err(|e| DeskError::platform(format!("VerifyParam: {e}")))?;
+    set_relay_identity(&mut param, endpoint)?;
+    if trust_leaf {
+        param
+            .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
+            .and_then(|()| param.set_purpose(X509PurposeId::SSL_SERVER))
+            .map_err(|_| DeskError::Pairing("无法设置中继叶证书的校验用途".into()))?;
+    }
+    store_builder.set_param(&param).map_err(|_| DeskError::Pairing("无法应用中继证书校验参数".into()))?;
+    let store = store_builder.build();
+    let chain = openssl::stack::Stack::new().map_err(|e| DeskError::platform(format!("Stack: {e}")))?;
+    let mut ctx = X509StoreContext::new().map_err(|e| DeskError::platform(format!("X509StoreContext: {e}")))?;
+    let ok = ctx.init(&store, cert, &chain, |c| c.verify_cert()).map_err(|_| DeskError::Pairing("中继证书信任链校验异常".into()))?;
+    if !ok {
+        return Err(DeskError::Pairing("中继节点证书与目标 IP/域名不匹配或用途无效".into()));
+    }
+    Ok(())
 }
 
 // MARK: - Relay Protocol v1 Messages & Framing
@@ -407,12 +424,14 @@ pub enum RelayOp {
     PeerCandidates,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RelayMessage {
     pub version: u8,
     pub op: RelayOp,
     #[serde(rename = "accessKey", default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
     pub access_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
     #[serde(rename = "deviceID", default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
     #[serde(rename = "ownerKey", default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
@@ -443,12 +462,19 @@ pub struct RelayMessage {
     pub device_online: Option<bool>,
 }
 
+impl fmt::Debug for RelayMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayMessage").field("version", &self.version).field("op", &self.op).finish_non_exhaustive()
+    }
+}
+
 impl RelayMessage {
     pub fn new(op: RelayOp) -> Self {
         Self {
             version: RELAY_VERSION,
             op,
             access_key: None,
+            ticket: None,
             device_id: None,
             owner_key: None,
             registration: None,
@@ -483,6 +509,9 @@ impl RelayMessage {
 }
 
 async fn write_relay_message(stream: &mut SslStream<TcpStream>, msg: &RelayMessage) -> Result<()> {
+    if msg.ticket.as_ref().is_some_and(|ticket| !(1..=MAX_RELAY_TICKET_BYTES).contains(&ticket.len())) {
+        return Err(DeskError::invalid("账号中继票据长度无效"));
+    }
     let mut payload = serde_json::to_vec(msg).map_err(|_| DeskError::invalid("无法序列化中继消息"))?;
     if payload.is_empty() || payload.len() > MAX_RELAY_MESSAGE_BYTES {
         return Err(DeskError::invalid("中继控制消息超出大小限制"));
@@ -519,18 +548,116 @@ async fn read_relay_message(stream: &mut SslStream<TcpStream>, timeout_dur: Dura
 
 // MARK: - Service TLS Connection, Certificate Probe & Node Inspector
 
-pub async fn connect_relay_tls(endpoint: &RelayEndpoint, pinned_cert: Option<&RelayNodeCertificate>) -> Result<SslStream<TcpStream>> {
+pub type RelayTicketProvider = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<String>> + Send>> + Send + Sync>;
+
+#[derive(Clone)]
+pub enum RelayCredential {
+    AccessKey([u8; 32]),
+    Ticket(RelayTicketProvider),
+}
+
+impl RelayCredential {
+    /// Requests the current ticket once per new outer TLS connection, after authenticating the node.
+    pub fn ticket<F, Task>(provider: F) -> Self
+    where
+        F: Fn() -> Task + Send + Sync + 'static,
+        Task: Future<Output = Result<String>> + Send + 'static,
+    {
+        Self::Ticket(Arc::new(move || Box::pin(provider())))
+    }
+
+    fn uses_ticket(&self) -> bool {
+        matches!(self, Self::Ticket(_))
+    }
+
+    async fn open(
+        &self,
+        endpoint: &RelayEndpoint,
+        trust: &RelayTrust,
+        mut message: RelayMessage,
+        reply_timeout: Duration,
+    ) -> Result<(SslStream<TcpStream>, RelayMessage)> {
+        let mut stream = connect_relay_tls(endpoint, trust).await?;
+        match self {
+            Self::AccessKey(key) => message.access_key = Some(key.to_vec()),
+            Self::Ticket(provider) => {
+                let ticket = tokio::time::timeout(Duration::from_secs(10), provider())
+                    .await
+                    .map_err(|_| DeskError::Network("获取账号中继票据超时".into()))?
+                    .map_err(|_| DeskError::platform("无法取得账号中继票据"))?;
+                message.ticket = Some(ticket);
+            }
+        }
+        write_relay_message(&mut stream, &message).await?;
+        let response = read_relay_message(&mut stream, reply_timeout).await?;
+        Ok((stream, response))
+    }
+
+    fn require_capability(&self, reply: &RelayMessage) -> Result<()> {
+        if self.uses_ticket() && !reply.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "ticket")) {
+            return Err(DeskError::invalid("此中继节点不支持账号票据，请升级节点"));
+        }
+        Ok(())
+    }
+
+    fn rejection(&self, code: Option<&str>) -> DeskError {
+        let message = if self.uses_ticket() && code == Some("unauthorized") {
+            "中继节点不支持或未接受账号票据".to_string()
+        } else {
+            RelayMessage::error_description(code)
+        };
+        DeskError::Pairing(message)
+    }
+}
+
+#[derive(Clone)]
+pub enum RelayTrust {
+    System,
+    Certificate(RelayNodeCertificate),
+    Fingerprint([u8; 32]),
+}
+
+impl RelayTrust {
+    /// The account server encodes a leaf SHA-256 digest as 64 hexadecimal digits.
+    pub fn from_fingerprint(value: Option<&str>) -> Result<Self> {
+        let Some(value) = value.filter(|value| !value.is_empty()) else { return Ok(Self::System) };
+        let invalid = || DeskError::invalid("中继证书指纹必须是 64 位十六进制 SHA-256");
+        if value.len() != 64 {
+            return Err(invalid());
+        }
+        let mut digest = [0; 32];
+        for (byte, pair) in digest.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
+            let high = char::from(pair[0]).to_digit(16).ok_or_else(invalid)?;
+            let low = char::from(pair[1]).to_digit(16).ok_or_else(invalid)?;
+            *byte = (high * 16 + low) as u8;
+        }
+        Ok(Self::Fingerprint(digest))
+    }
+}
+
+impl From<Option<RelayNodeCertificate>> for RelayTrust {
+    fn from(certificate: Option<RelayNodeCertificate>) -> Self {
+        certificate.map_or(Self::System, Self::Certificate)
+    }
+}
+
+pub async fn connect_relay_tls(endpoint: &RelayEndpoint, trust: &RelayTrust) -> Result<SslStream<TcpStream>> {
     let mut builder = SslContext::builder(SslMethod::tls_client()).map_err(|e| DeskError::platform(format!("Relay TLS: {e}")))?;
     builder.set_min_proto_version(Some(SslVersion::TLS1_2)).map_err(|e| DeskError::platform(format!("Relay TLS version: {e}")))?;
     builder.set_verify(SslVerifyMode::PEER);
 
-    if let Some(pinned) = pinned_cert {
-        pinned.validate_for(endpoint)?;
-        let mut store = X509StoreBuilder::new().map_err(|e| DeskError::platform(format!("X509Store: {e}")))?;
-        store.add_cert(pinned.to_x509()?).map_err(|_| DeskError::Pairing("无法配置中继固定证书".into()))?;
-        builder.set_verify_cert_store(store.build()).map_err(|_| DeskError::Pairing("无法应用中继固定证书".into()))?;
-    } else {
-        builder.set_default_verify_paths().map_err(|_| DeskError::Pairing("无法加载系统根证书库".into()))?;
+    match trust {
+        RelayTrust::Certificate(pinned) => {
+            pinned.validate_for(endpoint)?;
+            let mut store = X509StoreBuilder::new().map_err(|e| DeskError::platform(format!("X509Store: {e}")))?;
+            store.add_cert(pinned.to_x509()?).map_err(|_| DeskError::Pairing("无法配置中继固定证书".into()))?;
+            builder.set_verify_cert_store(store.build()).map_err(|_| DeskError::Pairing("无法应用中继固定证书".into()))?;
+        }
+        RelayTrust::System => {
+            builder.set_default_verify_paths().map_err(|_| DeskError::Pairing("无法加载系统根证书库".into()))?;
+        }
+        // The negotiated stream stays private until the presented leaf passes the pin and identity checks below.
+        RelayTrust::Fingerprint(_) => builder.set_verify(SslVerifyMode::NONE),
     }
 
     let context = builder.build();
@@ -540,11 +667,11 @@ pub async fn connect_relay_tls(endpoint: &RelayEndpoint, pinned_cert: Option<&Re
     tcp.set_nodelay(true)?;
 
     let mut ssl = Ssl::new(&context).map_err(|e| DeskError::platform(format!("Ssl::new: {e}")))?;
-    if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
-        ssl.param_mut().set_ip(ip).map_err(|_| DeskError::Pairing("中继 IP 校验设置失败".into()))?;
-    } else {
+    if endpoint.host.parse::<IpAddr>().is_err() {
         ssl.set_hostname(&endpoint.host).map_err(|_| DeskError::Pairing("中继 SNI 设置失败".into()))?;
-        ssl.param_mut().set_host(&endpoint.host).map_err(|_| DeskError::Pairing("中继域名校验设置失败".into()))?;
+    }
+    if !matches!(trust, RelayTrust::Fingerprint(_)) {
+        set_relay_identity(ssl.param_mut(), endpoint)?;
     }
 
     let mut stream = SslStream::new(ssl, tcp).map_err(|e| DeskError::platform(format!("SslStream: {e}")))?;
@@ -556,11 +683,23 @@ pub async fn connect_relay_tls(endpoint: &RelayEndpoint, pinned_cert: Option<&Re
         Err(_) => return Err(DeskError::Network("中继 TLS 握手超时".into())),
     }
 
-    if let Some(pinned) = pinned_cert {
-        let leaf = stream.ssl().peer_certificate().ok_or_else(|| DeskError::Pairing("中继节点未提供证书".into()))?;
-        let leaf_der = leaf.to_der().map_err(|_| DeskError::Pairing("无法读取中继节点证书".into()))?;
-        if leaf_der != pinned.der() {
-            return Err(DeskError::Pairing("中继节点证书指纹与已固定证书不一致".into()));
+    let peer_leaf = || stream.ssl().peer_certificate().ok_or_else(|| DeskError::Pairing("中继节点未提供证书".into()));
+    let mismatch = || DeskError::Pairing("中继节点证书指纹与已固定证书不一致".into());
+    match trust {
+        RelayTrust::System => {}
+        RelayTrust::Certificate(pinned) => {
+            let leaf_der = peer_leaf()?.to_der().map_err(|_| DeskError::Pairing("无法读取中继节点证书".into()))?;
+            if leaf_der.len() != pinned.der().len() || !memcmp::eq(&leaf_der, pinned.der()) {
+                return Err(mismatch());
+            }
+        }
+        RelayTrust::Fingerprint(expected) => {
+            let leaf = peer_leaf()?;
+            let digest = leaf.digest(MessageDigest::sha256()).map_err(|_| DeskError::Pairing("无法读取中继节点证书指纹".into()))?;
+            if !memcmp::eq(digest.as_ref(), expected) {
+                return Err(mismatch());
+            }
+            validate_node_certificate(&leaf, endpoint, true)?;
         }
     }
 
@@ -608,29 +747,33 @@ pub struct RelayNodeInspection {
 
 pub async fn inspect_relay_node(
     endpoint: &RelayEndpoint,
-    access_key: &[u8; 32],
-    pinned_cert: Option<&RelayNodeCertificate>,
+    credential: &RelayCredential,
+    trust: &RelayTrust,
     target_device_id: Option<Uuid>,
 ) -> Result<RelayNodeInspection> {
     let started = Instant::now();
-    let mut stream = connect_relay_tls(endpoint, pinned_cert).await?;
     let mut req = RelayMessage::new(RelayOp::Info);
-    req.access_key = Some(access_key.to_vec());
-    req.device_id = Some(target_device_id.unwrap_or_else(Uuid::nil).hyphenated().to_string());
-    write_relay_message(&mut stream, &req).await?;
-    let resp = read_relay_message(&mut stream, Duration::from_secs(5)).await?;
+    req.device_id = if credential.uses_ticket() {
+        target_device_id.map(|id| id.hyphenated().to_string())
+    } else {
+        Some(target_device_id.unwrap_or_else(Uuid::nil).hyphenated().to_string())
+    };
+    let (_, resp) = credential.open(endpoint, trust, req, Duration::from_secs(5)).await?;
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
     match resp.op {
-        RelayOp::NodeInfo => Ok(RelayNodeInspection {
-            latency_ms,
-            server_version: resp.server_version,
-            capabilities: resp.capabilities.unwrap_or_default(),
-            device_online: if target_device_id.is_some() { resp.device_online } else { None },
-        }),
-        RelayOp::Error if resp.error.as_deref() == Some("unsupported") => {
+        RelayOp::NodeInfo => {
+            credential.require_capability(&resp)?;
+            Ok(RelayNodeInspection {
+                latency_ms,
+                server_version: resp.server_version,
+                capabilities: resp.capabilities.unwrap_or_default(),
+                device_online: if target_device_id.is_some() { resp.device_online } else { None },
+            })
+        }
+        RelayOp::Error if !credential.uses_ticket() && resp.error.as_deref() == Some("unsupported") => {
             Ok(RelayNodeInspection { latency_ms, server_version: None, capabilities: Vec::new(), device_online: None })
         }
-        RelayOp::Error => Err(DeskError::Pairing(RelayMessage::error_description(resp.error.as_deref()))),
+        RelayOp::Error => Err(credential.rejection(resp.error.as_deref())),
         _ => Err(DeskError::invalid("中继节点返回了未知响应")),
     }
 }
@@ -1411,9 +1554,9 @@ fn discover_local_host_candidates(local_udp_port: u16) -> Vec<RelayCandidate> {
 #[derive(Clone)]
 pub struct RelayViewerConfig {
     pub endpoint: RelayEndpoint,
-    pub access_key: [u8; 32],
+    pub credential: RelayCredential,
     pub device_id: Uuid,
-    pub pinned_cert: Option<RelayNodeCertificate>,
+    pub trust: RelayTrust,
     pub udp_enabled: bool,
     pub peer_assist: RelayPeerAssistMode,
     pub on_peer_path: Option<Arc<dyn Fn(RelayPeerPathState) + Send + Sync>>,
@@ -1433,6 +1576,9 @@ pub struct RelayViewerBridge {
 
 impl RelayViewerBridge {
     pub async fn start(config: RelayViewerConfig) -> Result<Self> {
+        if config.credential.uses_ticket() {
+            inspect_relay_node(&config.endpoint, &config.credential, &config.trust, None).await?;
+        }
         let mut bound_pair = None;
         for _ in 0..4 {
             let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -1525,17 +1671,12 @@ impl Drop for RelayViewerBridge {
 }
 
 async fn forward_viewer_tcp(mut local: TcpStream, cfg: &RelayViewerConfig) -> Result<()> {
-    let mut remote = connect_relay_tls(&cfg.endpoint, cfg.pinned_cert.as_ref()).await?;
     let mut req = RelayMessage::new(RelayOp::Connect);
-    req.access_key = Some(cfg.access_key.to_vec());
     req.device_id = Some(cfg.device_id.hyphenated().to_string());
-    write_relay_message(&mut remote, &req).await?;
-    let reply = read_relay_message(&mut remote, Duration::from_secs(12)).await?;
+    let (mut remote, reply) = cfg.credential.open(&cfg.endpoint, &cfg.trust, req, Duration::from_secs(12)).await?;
     match reply.op {
         RelayOp::Ready => {}
-        RelayOp::Error => {
-            return Err(DeskError::Pairing(RelayMessage::error_description(reply.error.as_deref())));
-        }
+        RelayOp::Error => return Err(cfg.credential.rejection(reply.error.as_deref())),
         _ => return Err(DeskError::invalid("中继连接握手返回意外状态")),
     }
     let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
@@ -1574,22 +1715,22 @@ async fn run_viewer_udp_lease(
     let net_udp = UdpSocket::bind(bind_addr).await?;
     let net_local_port = net_udp.local_addr().map(|a| a.port()).unwrap_or(0);
 
-    let mut tls = connect_relay_tls(&cfg.endpoint, cfg.pinned_cert.as_ref()).await?;
     let mut req = RelayMessage::new(RelayOp::Datagram);
-    req.access_key = Some(cfg.access_key.to_vec());
     req.device_id = Some(cfg.device_id.hyphenated().to_string());
     if cfg.peer_assist != RelayPeerAssistMode::Off {
         req.assist = Some(true);
     }
-    write_relay_message(&mut tls, &req).await?;
-
-    let ready = read_relay_message(&mut tls, Duration::from_secs(10)).await?;
+    let (mut tls, ready) = tokio::select! {
+        _ = stop_rx.changed() => return Ok(()),
+        reply = cfg.credential.open(&cfg.endpoint, &cfg.trust, req, Duration::from_secs(10)) => reply?,
+    };
     if ready.op == RelayOp::Error {
-        return Err(DeskError::Pairing(RelayMessage::error_description(ready.error.as_deref())));
+        return Err(cfg.credential.rejection(ready.error.as_deref()));
     }
     if ready.op != RelayOp::DatagramReady {
         return Err(DeskError::invalid("中继未返回 datagramReady"));
     }
+    cfg.credential.require_capability(&ready)?;
     let Some(id_vec) = ready.datagram_id.filter(|v| v.len() == 16) else {
         return Err(DeskError::invalid("中继 datagramID 无效"));
     };
@@ -1900,11 +2041,11 @@ pub enum RelayHostStatus {
 #[derive(Clone)]
 pub struct RelayHostConfig {
     pub endpoint: RelayEndpoint,
-    pub access_key: [u8; 32],
+    pub credential: RelayCredential,
     pub device_id: Uuid,
     pub owner_key: [u8; 32],
     pub local_port: u16,
-    pub pinned_cert: Option<RelayNodeCertificate>,
+    pub trust: RelayTrust,
     pub peer_assist: RelayPeerAssistMode,
     pub on_status: Option<Arc<dyn Fn(RelayHostStatus) + Send + Sync>>,
     pub on_peer_path: Option<Arc<dyn Fn(RelayPeerPathState) + Send + Sync>>,
@@ -1950,6 +2091,9 @@ impl RelayHostRegistration {
                 }
                 if let Err(err) = run_res {
                     report_host_status(&status_ref, config.on_status.as_ref(), RelayHostStatus::Failed(err.to_string()));
+                    if config.credential.uses_ticket() && matches!(err, DeskError::Invalid(_)) {
+                        break;
+                    }
                 }
                 tokio::select! {
                     _ = stop_rx.changed() => {
@@ -2003,26 +2147,30 @@ async fn run_host_registration_once(
     latest_secret: &mut Option<[u8; 32]>,
     status_slot: &Mutex<RelayHostStatus>,
 ) -> Result<()> {
-    let mut tls = connect_relay_tls(&cfg.endpoint, cfg.pinned_cert.as_ref()).await?;
     let mut reg_msg = RelayMessage::new(RelayOp::Register);
-    reg_msg.access_key = Some(cfg.access_key.to_vec());
     reg_msg.device_id = Some(cfg.device_id.hyphenated().to_string());
     reg_msg.owner_key = Some(cfg.owner_key.to_vec());
     if cfg.peer_assist != RelayPeerAssistMode::Off {
         reg_msg.assist = Some(true);
     }
-    write_relay_message(&mut tls, &reg_msg).await?;
-    let reply = read_relay_message(&mut tls, Duration::from_secs(12)).await?;
+    let (mut tls, reply) = tokio::select! {
+        _ = stop_rx.changed() => return Ok(()),
+        reply = cfg.credential.open(&cfg.endpoint, &cfg.trust, reg_msg, Duration::from_secs(12)) => reply?,
+    };
     if reply.op == RelayOp::Error {
-        return Err(DeskError::Pairing(RelayMessage::error_description(reply.error.as_deref())));
+        return Err(cfg.credential.rejection(reply.error.as_deref()));
     }
     if reply.op != RelayOp::Registered {
         return Err(DeskError::invalid("中继注册响应无效"));
     }
+    cfg.credential.require_capability(&reply)?;
     let Some(registration) = reply.registration.filter(|s| s.len() == 64) else {
         return Err(DeskError::invalid("中继注册令牌无效"));
     };
 
+    if *stop_rx.borrow() {
+        return Ok(());
+    }
     report_host_status(status_slot, cfg.on_status.as_ref(), RelayHostStatus::Online);
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
@@ -2129,7 +2277,7 @@ async fn run_host_registration_once(
                         }
                     }
                     RelayOp::Error => {
-                        break Err(DeskError::Pairing(RelayMessage::error_description(msg.error.as_deref())));
+                        break Err(cfg.credential.rejection(msg.error.as_deref()));
                     }
                     _ => {}
                 }
@@ -2145,15 +2293,15 @@ async fn run_host_registration_once(
 }
 
 async fn forward_host_tcp(cfg: RelayHostConfig, registration: String, circuit_id: String) -> Result<()> {
-    let mut remote = connect_relay_tls(&cfg.endpoint, cfg.pinned_cert.as_ref()).await?;
     let mut accept = RelayMessage::new(RelayOp::Accept);
-    accept.access_key = Some(cfg.access_key.to_vec());
     accept.device_id = Some(cfg.device_id.hyphenated().to_string());
     accept.registration = Some(registration);
     accept.circuit_id = Some(circuit_id);
-    write_relay_message(&mut remote, &accept).await?;
-    let reply = read_relay_message(&mut remote, Duration::from_secs(12)).await?;
+    let (mut remote, reply) = cfg.credential.open(&cfg.endpoint, &cfg.trust, accept, Duration::from_secs(12)).await?;
     if reply.op != RelayOp::Ready {
+        if cfg.credential.uses_ticket() && reply.op == RelayOp::Error {
+            return Err(cfg.credential.rejection(reply.error.as_deref()));
+        }
         return Err(DeskError::Network("中继电路握手未就绪".into()));
     }
     let mut local = TcpStream::connect((Ipv4Addr::LOCALHOST, cfg.local_port)).await?;
@@ -2396,6 +2544,23 @@ async fn run_host_udp_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_messages_omit_absent_tickets_and_redact_credential_fields() {
+        let mut request = RelayMessage::new(RelayOp::Info);
+        request.access_key = Some(vec![11; 32]);
+        let legacy = serde_json::to_value(&request).unwrap();
+        assert!(legacy.get("accessKey").is_some());
+        assert!(legacy.get("ticket").is_none());
+        assert!(serde_json::from_value::<RelayMessage>(legacy).unwrap().ticket.is_none());
+
+        request.access_key = None;
+        request.ticket = Some("synthetic-credential".into());
+        let ticket = serde_json::to_value(&request).unwrap();
+        assert!(ticket.get("accessKey").is_none());
+        assert_eq!(ticket["ticket"], "synthetic-credential");
+        assert!(!format!("{request:?}").contains("synthetic-credential"));
+    }
 
     #[test]
     fn base64_and_endpoint_roundtrip() {

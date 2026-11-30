@@ -1240,6 +1240,8 @@ async fn audio_encoded_before_a_pause_cannot_escape_after_the_same_epoch_resumes
 }
 
 mod account_exchange {
+    mod relay_ticket;
+
     use quietdesk_core::account::{AccountBridge, AccountBridgeError, AccountCredential, DecisionAction, ExchangeMode, ExchangeResult};
     use quietdesk_core::account_exchange::{self, ExchangeError, HostExchangeResult, ViewerExchangeError};
     use quietdesk_core::pairing::PairingKey;
@@ -1321,11 +1323,7 @@ mod account_exchange {
         assert_eq!(&payload, b"V1\0");
     }
 
-    #[tokio::test]
-    async fn opens_an_account_session_over_the_four_frames_and_returns_its_credential() {
-        let target = Uuid::new_v4();
-        let credential =
-            AccountCredential { id: Uuid::new_v4(), key: PairingKey::generate().unwrap(), scope: CredentialScope::Full, exp: EXP, persistent: false };
+    fn approved_exchange(target: Uuid, credential: &AccountCredential) -> (KernelScript, KernelScript) {
         let host = json!({"uuid": target, "nid": 987654321, "name": "Fake host", "platform": "windows"});
         let viewer_bridge = KernelScript::new(vec![
             viewer_start(target),
@@ -1342,6 +1340,15 @@ mod account_exchange {
             response_to_decide("approve"),
             ("qdax.host.finish", json!({"session": "host", "allow": true, "cred": credential}), Ok(json!({"done": true, "send": H2}))),
         ]);
+        (viewer_bridge, host_bridge)
+    }
+
+    #[tokio::test]
+    async fn opens_an_account_session_over_the_four_frames_and_returns_its_credential() {
+        let target = Uuid::new_v4();
+        let credential =
+            AccountCredential { id: Uuid::new_v4(), key: PairingKey::generate().unwrap(), scope: CredentialScope::Full, exp: EXP, persistent: false };
+        let (viewer_bridge, host_bridge) = approved_exchange(target, &credential);
         let (viewer, mut listener) = duplex(128);
         let accept = async {
             let mut prefix = [0; 5];

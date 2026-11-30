@@ -37,8 +37,8 @@ use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::qr::QrMatrix;
 use quietdesk_core::qr_decode;
 use quietdesk_core::relay::{
-    self, RelayConnectionStrategy, RelayEndpoint, RelayNodeCertificate, RelayPeerAssistMode,
-    RelayViewerBridge, RelayViewerConfig,
+    self, RelayConnectionStrategy, RelayCredential, RelayEndpoint, RelayNodeCertificate,
+    RelayPeerAssistMode, RelayViewerBridge, RelayViewerConfig,
 };
 use quietdesk_core::reliability::{self, RetryStatus, ViewerControl};
 use quietdesk_core::tls;
@@ -942,8 +942,8 @@ fn relay_inspect_json(req_json: &str) -> String {
         .and_then(|s| Uuid::parse_str(s).ok());
     match block_on_safe(relay::inspect_relay_node(
         &endpoint,
-        &access_key,
-        pinned_cert.as_ref(),
+        &RelayCredential::AccessKey(access_key),
+        &pinned_cert.into(),
         target_dev,
     )) {
         Ok(info) => json!({
@@ -1224,9 +1224,9 @@ async fn request_viewer_approval(
     let relay = relay.expect("relay route was parsed");
     let bridge = RelayViewerBridge::start(RelayViewerConfig {
         endpoint: relay.endpoint,
-        access_key: relay.access_key,
+        credential: RelayCredential::AccessKey(relay.access_key),
         device_id: relay.device_id,
-        pinned_cert: relay.pinned_cert,
+        trust: relay.pinned_cert.into(),
         udp_enabled: false,
         peer_assist: RelayPeerAssistMode::Off,
         on_peer_path: None,
@@ -1487,9 +1487,9 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     let rb = Arc::new(
                         RelayViewerBridge::start(RelayViewerConfig {
                             endpoint: dial.endpoint,
-                            access_key: dial.access_key,
+                            credential: RelayCredential::AccessKey(dial.access_key),
                             device_id: dial.device_id,
-                            pinned_cert: dial.pinned_cert,
+                            trust: dial.pinned_cert.into(),
                             udp_enabled: allow_udp,
                             peer_assist: dial.peer_assist,
                             on_peer_path: Some(Arc::new(move |st| {
