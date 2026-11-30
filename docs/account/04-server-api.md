@@ -86,6 +86,20 @@
 
 注册、邮箱验证、找回密码、两步验证的开启都在网页完成，不提供设备接口。
 
+### 新设备批准与两步验证策略（阶段四）
+
+要求开启两步验证的账号若尚未完成初始化，设备登录、链接入网和批准后的设备码登记返回 `totp_setup_required`。错误不会签发设备证书。网页登录后可进入个人中心的两步验证设置。现有认证成功的设备继续按原有续证和撤销规则。
+
+开启新设备批准后，密码登录和登录链接为未知或非活动的设备返回 HTTP 202 和 `{"status":"pending","approval":{…}}`。已有同账号活动设备持原私钥登录，或账号没有其他活动设备时，仍返回原有登录响应。设备码流程已经由当前账号活动设备或网页会话确认，沿用这次批准。
+
+| 接口 | 鉴权 | 请求 | 响应 |
+| --- | --- | --- | --- |
+| `POST /auth/device-approval/poll` | 新设备引导签名 | `{"pollToken"}` | 202 等待中，或 200 既有登录响应 |
+| `GET /enroll/approvals` | 活动设备 | 无 | `{"approvals":[{"id","name","platform","createdAt","expiresAt"}]}` |
+| `POST /enroll/approvals/{id}` | 活动设备 | `{"approve":true}` 或假 | `{"ok":true}` |
+
+初次等待响应的 `approval` 包含 `pollToken`、Unix 秒 `expiresAt` 与轮询间隔 `interval`。后续待处理轮询返回 HTTP 202 和 `{"status":"pending"}`。轮询绑定发起登记所用的设备签名。拒绝返回 `denied`，过期、消费或失效返回 `expired`。非当前账号的申请与未知申请统一返回 `not_found`。
+
 ## 4. 设备、目录与在线状态
 
 | 接口 | 鉴权 | 请求 | 响应 |
@@ -165,6 +179,7 @@
 | `lines.changed` | 账号下全部设备 | `{"rev"}` | 重新拉取线路 |
 | `policy.changed` | 全部在线设备 | 空对象 | 重新拉取服务信息 |
 | `notice.newDevice` | 账号下其他设备 | `{"uuid", "name", "platform", "at"}` | 放入通知列表 |
+| `notice.deviceApproval` | 账号下其他活动设备 | `{"id","name","platform","createdAt","expiresAt"}` | 待批准提示，网页可处理申请 |
 | `session.incoming`（阶段二） | 被控设备 | 见 [§ 7](#7-会话牵线与中继票据阶段二) | 记录来访事件 |
 | `session.ended`（阶段二） | 会话双方 | `{"session", "reason"}` | 结束对应会话的心跳 |
 
@@ -272,7 +287,8 @@
 | 401 | `totp_required` / `totp_invalid` | 需要或未通过两步验证 |
 | 403 | `account_disabled` / `email_unverified` | 账号被禁用或邮箱未验证 |
 | 403 | `not_allowed` | 账号或设备无权执行该操作 |
-| 403 | `denied` | 设备码被拒绝 |
+| 403 | `totp_setup_required` | 需先在网页个人中心开启两步验证 |
+| 403 | `denied` | 设备码或新设备批准被拒绝 |
 | 404 | `not_found` | 资源不存在或不属于本账号 |
 | 404 | `target_unavailable` | 目标设备不可连接 |
 | 409 | `device_conflict` / `device_limit` | 设备标识冲突，或设备数达到上限 |

@@ -5,7 +5,12 @@ public enum AccountPhase: String, Codable, Sendable {
 }
 
 public enum AccountLoginStage: String, Codable, Sendable {
-    case idle, working, deviceCode, failed
+    case idle, working, deviceCode, waitingApproval, failed, unknown
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self = Self(rawValue: try container.decode(String.self)) ?? .unknown
+    }
 }
 
 public enum AccountDeviceStatus: String, Codable, Sendable {
@@ -67,13 +72,17 @@ public struct AccountLoginState: Codable, Equatable, Sendable {
     public let userCode: String
     public let expiresAt: Int64
     public let error: AccountKernelError?
+    public let message: String?
+    public let webURL: String?
 
     public init(stage: AccountLoginStage = .idle, userCode: String = "", expiresAt: Int64 = 0,
-                error: AccountKernelError? = nil) {
+                error: AccountKernelError? = nil, message: String? = nil, webURL: String? = nil) {
         self.stage = stage
         self.userCode = userCode
         self.expiresAt = expiresAt
         self.error = error
+        self.message = message
+        self.webURL = webURL
     }
 }
 

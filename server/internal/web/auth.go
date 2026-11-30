@@ -147,10 +147,18 @@ func (w *Web) login(response http.ResponseWriter, request *http.Request, _ *Sess
 		return
 	}
 	var token string
+	location := "/me"
 	err = store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
 		account, err := w.Accounts.CompleteLogin(ctx, tx, grant)
 		if err != nil {
 			return err
+		}
+		only, err := w.setupOnly(ctx, tx, account)
+		if err != nil {
+			return err
+		}
+		if only {
+			location = "/me/security"
 		}
 		token, err = w.issueSession(ctx, tx, request, account)
 		return err
@@ -160,7 +168,7 @@ func (w *Web) login(response http.ResponseWriter, request *http.Request, _ *Sess
 		return
 	}
 	w.Accounts.LoginCommitted(grant)
-	enter(response, request, token, "/me")
+	enter(response, request, token, location)
 }
 
 func (w *Web) register(response http.ResponseWriter, request *http.Request, _ *Session) {
@@ -260,6 +268,7 @@ func (w *Web) webLink(response http.ResponseWriter, request *http.Request, _ *Se
 	}
 	ctx := request.Context()
 	var token string
+	location := "/me"
 	err = store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
 		var id string
 		now := w.Clock.Now().Unix()
@@ -274,6 +283,13 @@ func (w *Web) webLink(response http.ResponseWriter, request *http.Request, _ *Se
 		if err != nil {
 			return err
 		}
+		only, err := w.setupOnly(ctx, tx, account)
+		if err != nil {
+			return err
+		}
+		if only {
+			location = "/me/security"
+		}
 		token, err = w.issueSession(ctx, tx, request, account)
 		return err
 	})
@@ -281,5 +297,5 @@ func (w *Web) webLink(response http.ResponseWriter, request *http.Request, _ *Se
 		w.fail(response, request, nil, err)
 		return
 	}
-	enter(response, request, token, "/me")
+	enter(response, request, token, location)
 }

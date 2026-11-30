@@ -655,6 +655,9 @@ impl Main {
             .as_deref()
             .or_else(|| (!self.account_ui.message.is_empty()).then_some(self.account_ui.message.as_str()))
             .or_else(|| state.login.error.as_ref().map(|error| error.message.as_str()))
+            .or_else(|| {
+                state.notices.as_deref().unwrap_or_default().iter().rev().find(|notice| notice.kind == "deviceApproval").map(|notice| notice.text.as_str())
+            })
             .or(network_error)
             .map_or_else(
                 || {
@@ -672,8 +675,10 @@ impl Main {
         self.set_text(ACCOUNT_FINGERPRINT, fingerprint);
         let code = if state.login.stage == "deviceCode" {
             format!("设备码 {} · 剩余 {} 秒\n请在已登录的账号页面输入设备码。", state.login.code, state.login.expiry.saturating_sub(unix_time()).max(0))
+        } else if !state.login.message.is_empty() && state.login.expiry > 0 {
+            format!("{} · 剩余 {} 秒", state.login.message, state.login.expiry.saturating_sub(unix_time()).max(0))
         } else {
-            String::new()
+            state.login.message.clone()
         };
         self.set_text(ACCOUNT_CODE_STATUS, &code);
         for id in [
@@ -694,7 +699,8 @@ impl Main {
         }
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_PIN), self.account_ui.pin.is_some() && !self.account_ui.dirty) };
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_REGISTER), !state.server.web_url.is_empty() && state.server.registration != "closed") };
-        let _ = unsafe { EnableWindow(self.item(ACCOUNT_RESET), !state.server.web_url.is_empty()) };
+        self.set_text(ACCOUNT_RESET, if state.login.web_url.is_empty() { "忘记密码" } else { "开启两步验证" });
+        let _ = unsafe { EnableWindow(self.item(ACCOUNT_RESET), !state.login.web_url.is_empty() || !state.server.web_url.is_empty()) };
         self.refresh_account_connect();
     }
 
@@ -1066,10 +1072,17 @@ impl Main {
             ACCOUNT_REGISTER | ACCOUNT_RESET => {
                 if let Some(state) = account.snapshot() {
                     let origin = state.server.web_url.trim_end_matches('/');
-                    let page = if id == ACCOUNT_REGISTER { "register" } else { "forgot" };
-                    if !origin.is_empty()
-                        && let Err(error) = super::tailnet::open_auth(&format!("{origin}/{page}"), origin)
+                    let result = if id == ACCOUNT_RESET
+                        && let Some(base) = state.login.web_url.strip_suffix("/login")
                     {
+                        super::tailnet::open_auth(&state.login.web_url, base)
+                    } else if !origin.is_empty() {
+                        let page = if id == ACCOUNT_REGISTER { "register" } else { "forgot" };
+                        super::tailnet::open_auth(&format!("{origin}/{page}"), origin)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(error) = result {
                         self.alert(&error);
                     }
                 }

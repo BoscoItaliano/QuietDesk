@@ -88,7 +88,7 @@ public final class AccountActivity extends Activity {
         JSONObject error = object(login, "error");
         String phase = state.optString("phase");
         String key = phase + "|" + login.optString("stage") + "|" + login.optString("userCode") + "|" +
-                error.optString("code") + "|" + server.optString("url") + "|" + failure.isEmpty();
+                error.optString("code") + "|" + login.optString("message") + "|" + login.optString("webURL") + "|" + server.optString("url") + "|" + failure.isEmpty();
         if (phase.equals("loggedIn") || phase.equals("suspended")) {
             key += "|" + state.optJSONArray("devices") + "|" + state.optJSONArray("notices") + "|" + state.optJSONObject("account");
         }
@@ -152,7 +152,10 @@ public final class AccountActivity extends Activity {
                 add(ui.text("在已登录设备的账号页确认设备码。有效至 " +
                         date(login.optLong("expiresAt")), 14, ui.muted, false), 10);
             } else {
-                add(ui.text("正在登录…", 15, ui.text, true), 12);
+                String pending = login.optString("message", "正在登录…");
+                add(ui.text(pending, 15, ui.text, true), 12);
+                long expiry = login.optLong("expiresAt");
+                if (expiry > 0) add(ui.text("有效至 " + date(expiry), 14, ui.muted, false), 10);
             }
             button("取消", false, () -> act("account.login.cancel", new JSONObject()));
         } else {
@@ -176,6 +179,8 @@ public final class AccountActivity extends Activity {
             act("account.server.clear", new JSONObject());
         });
 
+        String setup = login.optString("webURL");
+        if (!setup.isEmpty()) button("在网页开启两步验证", false, () -> openAccountPage(setup));
         title("账号密码登录");
         usernameInput = ui.input("用户名或邮箱", user, TEXT);
         String error = object(login, "error").optString("code");
@@ -209,11 +214,17 @@ public final class AccountActivity extends Activity {
         if (!suspended) {
             button("添加其他设备", true, this::showEnrollmentQr);
             button("确认其他设备的设备码", false, () -> textDialog("确认另一台设备", "设备码", "", this::lookupCode));
-            button("网页管理", false, () -> account.call("account.webLink", new JSONObject(), (result, error) -> {
-                if (!error.isEmpty()) { message(error); return; }
-                try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(result.optString("url")))); }
-                catch (Exception ignored) { message("无法打开网页管理"); }
-            }));
+            button("网页管理", false, this::openWebManagement);
+            JSONArray notices = snapshot.optJSONArray("notices");
+            if (notices != null) {
+                for (int i = 0; i < notices.length(); i++) {
+                    JSONObject notice = notices.optJSONObject(i);
+                    if (notice == null || !"deviceApproval".equals(notice.optString("type"))) continue;
+                    add(ui.text(notice.optString("text"), 14, ui.text, false), 8);
+                    button("网页管理", false, this::openWebManagement);
+                    button("知道了", false, () -> act("account.notices.dismiss", data("id", notice.optString("id"))));
+                }
+            }
             title("设备管理");
             JSONArray devices = snapshot.optJSONArray("devices");
             if (devices != null) for (int i = 0; i < devices.length(); i++) {
@@ -229,6 +240,26 @@ public final class AccountActivity extends Activity {
         button("退出登录", false, () -> ui.alert().setTitle("退出登录")
                 .setMessage("退出后，此设备将从账号中移除，账号线路停用。手动配对的连接和记录不受影响。")
                 .setNegativeButton("取消", null).setPositiveButton("退出登录", (d, w) -> act("account.logout", new JSONObject())).show());
+    }
+
+    private void openWebManagement() {
+        account.call("account.webLink", new JSONObject(), (result, error) -> {
+            if (!error.isEmpty()) { message(error); return; }
+            openAccountPage(result.optString("url"));
+        });
+    }
+
+    private void openAccountPage(String address) {
+        Uri url = Uri.parse(address);
+        String host = url.getHost();
+        boolean loopback = "127.0.0.1".equals(host) || "::1".equals(host) || "[::1]".equals(host);
+        if (host == null || url.getUserInfo() != null || !("https".equals(url.getScheme()) ||
+                loopback && "http".equals(url.getScheme()))) {
+            message("无法打开账号网页");
+            return;
+        }
+        try { startActivity(new Intent(Intent.ACTION_VIEW, url)); }
+        catch (RuntimeException unavailable) { message("无法打开账号网页"); }
     }
 
     private void showDevice(JSONObject device, String uuid, String name) {

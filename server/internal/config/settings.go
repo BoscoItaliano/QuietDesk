@@ -53,14 +53,16 @@ type Settings struct {
 	IDConnect             bool              `json:"idConnect"`
 	PersonalLines         bool              `json:"personalLines"`
 	PersonalLineAllowlist []string          `json:"personalLineAllowlist,omitempty"`
+	TwoFactorPolicy       string            `json:"twoFactorPolicy,omitempty"`
 }
 
 func Defaults() Settings {
 	return Settings{
-		AuditDays:     90,
-		Registration:  wire.RegistrationClosed,
-		PlatformRelay: true,
-		IDConnect:     true,
+		AuditDays:       90,
+		TwoFactorPolicy: TwoFactorOff,
+		Registration:    wire.RegistrationClosed,
+		PlatformRelay:   true,
+		IDConnect:       true,
 		Policy: wire.ServerPolicy{
 			CertTTL:          DefaultCertTTL,
 			PresenceInterval: DefaultPresenceInterval,
@@ -129,6 +131,11 @@ func (s Settings) Origin(fallback string) string {
 }
 
 func (s Settings) validate() error {
+	switch s.TwoFactorPolicy {
+	case TwoFactorOff, TwoFactorAdmins, TwoFactorAll:
+	default:
+		return errors.New("invalid two-factor policy")
+	}
 	if s.PublicURL != "" && !wire.ValidServerURL(s.PublicURL, true) {
 		return errors.New("invalid public server origin")
 	}
@@ -163,4 +170,15 @@ func (s Settings) validate() error {
 		return errors.New("invalid session suspension policy")
 	}
 	return nil
+}
+
+const (
+	TwoFactorOff    = "off"
+	TwoFactorAdmins = "admins"
+	TwoFactorAll    = "all"
+)
+
+func (s Settings) RequireTOTP(role string) bool {
+	return s.TwoFactorPolicy == TwoFactorAll ||
+		s.TwoFactorPolicy == TwoFactorAdmins && (role == "admin" || role == "superadmin")
 }

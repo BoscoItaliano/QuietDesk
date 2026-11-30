@@ -21,6 +21,7 @@ import (
 type browserFixture struct {
 	f       *fixture
 	cookies map[string]*http.Cookie
+	agent   string
 }
 type webResponse struct {
 	status int
@@ -38,6 +39,9 @@ func (b *browserFixture) send(method, path string, values url.Values, status int
 	r, err := http.NewRequestWithContext(t.Context(), method, b.f.test.URL+path, strings.NewReader(values.Encode()))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if b.agent != "" {
+		r.Header.Set("User-Agent", b.agent)
 	}
 	if method == http.MethodPost {
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")

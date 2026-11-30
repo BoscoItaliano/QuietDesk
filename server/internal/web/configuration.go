@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"quietdesk/account/wire"
+	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/devices"
@@ -327,6 +328,28 @@ func (w *Web) setSettings(request *http.Request, session *Session) error {
 			}); err != nil {
 				return err
 			}
+		case "two-factor-policy":
+			policy := collected(request, "twoFactorPolicy")
+			switch policy {
+			case config.TwoFactorOff, config.TwoFactorAdmins, config.TwoFactorAll:
+			default:
+				return badInput("请选择有效的两步验证范围")
+			}
+			var role string
+			if err := tx.QueryRowContext(ctx, `SELECT role FROM accounts WHERE id=? AND status='active'`, session.Account.ID).Scan(&role); err != nil {
+				return err
+			}
+			if role != "superadmin" {
+				return auth.Reject(wire.CodeNotAllowed, "没有权限修改两步验证策略")
+			}
+			if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
+				settings.TwoFactorPolicy = policy
+				return nil
+			}); err != nil {
+				return err
+			}
+			return w.audit.Write(ctx, tx, audit.Entry{ActorKind: "admin", ActorID: session.Account.ID,
+				Action: "admin.settings.two-factor-policy", Target: "server", IP: w.ClientIP(request), Detail: map[string]any{"policy": policy}})
 		case "smtp":
 			port, err := inputNumber(request, "port", 1, 65535)
 			if err != nil {

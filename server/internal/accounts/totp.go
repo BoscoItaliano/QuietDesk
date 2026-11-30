@@ -7,11 +7,13 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/store"
 )
 
@@ -22,6 +24,14 @@ func invalidFactor() error {
 }
 
 func (s *Service) EnableTOTP(ctx context.Context, id, secretText, code string) ([]string, error) {
+	return s.enableTOTP(ctx, id, secretText, code, nil)
+}
+
+func (s *Service) EnableWebTOTP(ctx context.Context, id, secretText, code string, sessionDigest []byte) ([]string, error) {
+	return s.enableTOTP(ctx, id, secretText, code, sessionDigest)
+}
+
+func (s *Service) enableTOTP(ctx context.Context, id, secretText, code string, sessionDigest []byte) ([]string, error) {
 	secret, err := auth.DecodeTOTPSecret(secretText)
 	if err != nil {
 		return nil, invalidFactor()
@@ -46,19 +56,48 @@ func (s *Service) EnableTOTP(ctx context.Context, id, secretText, code string) (
 	}
 	sealed := s.Cipher.Seal(secret, totpDomain(id))
 	err = store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
-		result, err := tx.ExecContext(ctx, `UPDATE accounts SET totp_secret=?,totp_last_step=?,
+		now := s.Clock.Now().Unix()
+		if len(sessionDigest) != 0 {
+			var current bool
+			err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM web_sessions
+				WHERE account_id=? AND id_hash=? AND expires_at>?)`, id, sessionDigest, now).Scan(&current)
+			if err != nil {
+				return err
+			}
+			if !current {
+				return auth.Reject(wire.CodeNotAllowed, "网页会话已退出，请重新登录")
+			}
+		}
+		var role string
+		err := tx.QueryRowContext(ctx, `UPDATE accounts SET totp_secret=?,totp_last_step=?,
 			totp_enabled=1,recovery_codes=?,auth_generation=auth_generation+1,updated_at=?
-			WHERE id=? AND status='active' AND totp_enabled=0`,
-			sealed, step, string(hashesJSON), s.Clock.Now().Unix(), id)
+			WHERE id=? AND status='active' AND totp_enabled=0 RETURNING role`,
+			sealed, step, string(hashesJSON), now, id).Scan(&role)
+		if errors.Is(err, sql.ErrNoRows) {
+			return auth.Reject(wire.CodeNotAllowed, "无法启用两步验证")
+		}
 		if err != nil {
 			return err
 		}
-		if updated, err := result.RowsAffected(); err != nil {
+		settings, err := config.Read(ctx, tx)
+		if err != nil {
 			return err
-		} else if updated != 1 {
-			return auth.Reject(wire.CodeNotAllowed, "无法启用两步验证")
 		}
-		return s.Audit.Write(ctx, tx, audit.Entry{ActorKind: "account", ActorID: id, Action: "account.totp.enable", Target: id})
+		entry := audit.Entry{ActorKind: "account", ActorID: id, Action: "account.totp.enable", Target: id}
+		if settings.RequireTOTP(role) {
+			// Password-only sessions in other browsers must not inherit the stronger authentication.
+			result, err := tx.ExecContext(ctx, `DELETE FROM web_sessions WHERE account_id=? AND (? OR id_hash<>?)`,
+				id, len(sessionDigest) == 0, sessionDigest)
+			if err != nil {
+				return err
+			}
+			revoked, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			entry.Detail = map[string]any{"revokedWebSessions": revoked}
+		}
+		return s.Audit.Write(ctx, tx, entry)
 	})
 	if err != nil {
 		return nil, err
@@ -74,6 +113,13 @@ func (s *Service) DisableTOTP(ctx context.Context, id, code string) error {
 		}
 		if err := loginStatus(account); err != nil {
 			return err
+		}
+		settings, err := config.Read(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if settings.RequireTOTP(account.Role) {
+			return auth.Reject(wire.CodeNotAllowed, "服务要求此账号保持两步验证开启")
 		}
 		if !account.totp {
 			return nil

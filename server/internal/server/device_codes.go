@@ -173,7 +173,7 @@ func (s *Services) pollDeviceCode(w http.ResponseWriter, r *http.Request) {
 		s.reply(w, 0, nil, auth.Reject(wire.CodeDenied, "设备登录请求已被拒绝"))
 		return
 	}
-	var response wire.LoginResponse
+	var result deviceRegistrationResult
 	err = store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
 		var accountID string
 		err := tx.QueryRowContext(ctx, `UPDATE device_codes SET status='consumed'
@@ -189,14 +189,14 @@ func (s *Services) pollDeviceCode(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		response, err = s.Devices.Register(ctx, tx, account, devices.Registration{Device: device, Key: key}, ip)
+		result, err = s.registerDevice(ctx, tx, account, devices.Registration{Device: device, Key: key}, ip, true)
 		if err != nil {
 			return err
 		}
 		return s.Devices.Audit.Write(ctx, tx, audit.Entry{ActorKind: "device", ActorID: device.UUID,
 			Action: "auth.device_code", Target: accountID, IP: ip})
 	})
-	s.reply(w, http.StatusOK, response, err)
+	s.replyDeviceRegistration(w, r, result, err)
 }
 
 func (s *Services) DeviceCodeInfo(ctx context.Context, userCode string) (wire.DeviceCodeInfoResponse, error) {

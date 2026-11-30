@@ -160,9 +160,9 @@ func (k *Kernel) password(work loginWork, input PasswordLogin) error {
 		request := wire.LoginRequest{Username: input.Username, Password: input.Password,
 			TOTP: input.TOTP, POW: proof, Device: work.identity.register(work.metadata)}
 		proof = nil
-		_, err = work.client.request(work.ctx, http.MethodPost, "/auth/login", request, &work.identity, &response)
+		status, err := work.client.request(work.ctx, http.MethodPost, "/auth/login", request, &work.identity, &response)
 		if err == nil {
-			return k.loginComplete(work, info, response)
+			return k.registrationComplete(work, info, status, response)
 		}
 		switch serviceCode(err) {
 		case wire.CodePOWRequired:
@@ -186,7 +186,7 @@ func (k *Kernel) password(work loginWork, input PasswordLogin) error {
 				return err
 			}
 		default:
-			return err
+			return loginFactorError(info, err)
 		}
 	}
 }
@@ -236,12 +236,12 @@ func (k *Kernel) enroll(work loginWork, token string) error {
 	for attempt := range 2 {
 		var response wire.LoginResponse
 		request := wire.EnrollRequest{Token: token, Device: work.identity.register(work.metadata)}
-		_, err := work.client.request(work.ctx, http.MethodPost, "/auth/enroll", request, &work.identity, &response)
+		status, err := work.client.request(work.ctx, http.MethodPost, "/auth/enroll", request, &work.identity, &response)
 		if err == nil {
-			return k.loginComplete(work, info, response)
+			return k.registrationComplete(work, info, status, response)
 		}
 		if attempt != 0 || serviceCode(err) != wire.CodeDeviceConflict {
-			return err
+			return loginFactorError(info, err)
 		}
 		if err := k.rotateIdentity(&work); err != nil {
 			return err
@@ -333,15 +333,16 @@ func (k *Kernel) showDeviceCodeLocked(code wire.DeviceCodeResponse) {
 func (k *Kernel) pollDeviceCode(work loginWork, info wire.ServerInfo, code wire.DeviceCodeResponse) error {
 	delay := time.Duration(code.Interval) * time.Second
 	rotated := false
+	expired := Error{"expired", "设备码已失效"}
 	for {
 		remaining := time.Unix(code.ExpiresAt, 0).Sub(work.client.now())
 		if remaining <= 0 {
-			return Error{"expired", "设备码已失效"}
+			return expired
 		}
 		if !k.sleep(work.ctx, min(delay, remaining)) {
 			return work.ctx.Err()
 		}
-		if err := k.waitForForegroundPoll(work, code.ExpiresAt); err != nil {
+		if err := k.waitForForegroundPoll(work, code.ExpiresAt, expired); err != nil {
 			return err
 		}
 		var response json.RawMessage
@@ -390,16 +391,16 @@ func (k *Kernel) pollDeviceCode(work loginWork, info wire.ServerInfo, code wire.
 				delay = max(delay, time.Duration(service.reply.Error.RetryAfter)*time.Second)
 			}
 		default:
-			return err
+			return loginFactorError(info, err)
 		}
 	}
 }
 
-func (k *Kernel) waitForForegroundPoll(work loginWork, expires int64) error {
+func (k *Kernel) waitForForegroundPoll(work loginWork, expires int64, expired Error) error {
 	for {
 		remaining := time.Unix(expires, 0).Sub(work.client.now())
 		if remaining <= 0 {
-			return Error{"expired", "设备码已失效"}
+			return expired
 		}
 		k.mu.Lock()
 		if !k.workIsCurrentLocked(work) {
@@ -534,6 +535,11 @@ func (k *Kernel) loginFailed(work loginWork, err error) {
 	if k.workIsCurrentLocked(work) && k.phase == LoggingIn {
 		public := PublicError(err)
 		k.phase, k.login = LoggedOut, LoginSnapshot{Stage: "failed", Error: &public}
+		var setup loginSetupRequired
+		if errors.As(err, &setup) {
+			k.login.Error = &setup.public
+			k.login.WebURL = setup.webURL
+		}
 		k.refreshLocked()
 	}
 }

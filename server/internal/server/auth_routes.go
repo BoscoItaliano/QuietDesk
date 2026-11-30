@@ -101,6 +101,7 @@ func (s *Services) mountAuth(mux *http.ServeMux) {
 	mux.Handle("GET "+wire.APIPrefix+"/enroll/device-code/{userCode}", s.Guard.Device(http.HandlerFunc(s.deviceCodeInfo)))
 	mux.Handle("POST "+wire.APIPrefix+"/enroll/device-code/{userCode}/approve", s.Guard.Device(http.HandlerFunc(s.approveDeviceCode)))
 	mux.Handle("POST "+wire.APIPrefix+"/web/link", s.Guard.Device(http.HandlerFunc(s.webLink)))
+	s.mountDeviceApprovals(mux)
 }
 
 func (s *Services) reply(w http.ResponseWriter, status int, value any, err error) {
@@ -147,13 +148,13 @@ func (s *Services) login(w http.ResponseWriter, r *http.Request) {
 		s.reply(w, 0, nil, err)
 		return
 	}
-	var response wire.LoginResponse
+	var result deviceRegistrationResult
 	err = store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
 		account, err := s.Accounts.CompleteLogin(ctx, tx, grant)
 		if err != nil {
 			return err
 		}
-		response, err = s.Devices.Register(ctx, tx, account, registration, ip)
+		result, err = s.registerDevice(ctx, tx, account, registration, ip, false)
 		return err
 	})
 	if err != nil {
@@ -161,7 +162,7 @@ func (s *Services) login(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.Accounts.LoginCommitted(grant)
 	}
-	s.reply(w, http.StatusOK, response, err)
+	s.replyDeviceRegistration(w, r, result, err)
 }
 
 func invalidToken() error {
@@ -194,7 +195,7 @@ func (s *Services) enroll(w http.ResponseWriter, r *http.Request) {
 		s.reply(w, 0, nil, err)
 		return
 	}
-	var response wire.LoginResponse
+	var result deviceRegistrationResult
 	err = store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
 		var accountID string
 		now := s.ring.Clock.Now().Unix()
@@ -210,14 +211,14 @@ func (s *Services) enroll(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		response, err = s.Devices.Register(ctx, tx, account, device, ip)
+		result, err = s.registerDevice(ctx, tx, account, device, ip, false)
 		if err != nil {
 			return err
 		}
 		return s.Devices.Audit.Write(ctx, tx, audit.Entry{ActorKind: "device", ActorID: device.Device.UUID,
 			Action: "auth.enroll", Target: account.ID, IP: ip})
 	})
-	s.reply(w, http.StatusOK, response, err)
+	s.replyDeviceRegistration(w, r, result, err)
 }
 
 func (s *Services) renew(w http.ResponseWriter, r *http.Request) {
