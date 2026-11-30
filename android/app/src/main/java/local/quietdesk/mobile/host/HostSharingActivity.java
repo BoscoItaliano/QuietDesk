@@ -40,6 +40,7 @@ import java.util.List;
 import local.quietdesk.mobile.MainActivity;
 import local.quietdesk.mobile.MobileUi;
 import local.quietdesk.mobile.R;
+import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
 import org.json.JSONArray;
@@ -55,6 +56,12 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private static final int REQ_POST_NOTIFICATIONS = 4103;
 
     private DeviceRecordStore store;
+    private AccountManager account;
+    private final AccountManager.Listener accountListener = (state, failure) -> {
+        updateManualCode();
+        renderAccountSettings();
+        renderSnapshot(HostCaptureService.currentSnapshot());
+    };
     private MobileUi ui;
     private String pairingCode = "";
     private boolean codeRevealed = false;
@@ -76,6 +83,19 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private TextView relaySummaryText;
     private TextView deviceUuidText;
     private TextView pairingCodeText;
+    private Button revealCodeButton;
+    private Button copyInviteButton;
+    private Button qrButton;
+    private Button rotateCodeButton;
+    private LinearLayout accountPanel;
+    private Switch accountDirectSwitch;
+    private Switch confirmAccountDirectSwitch;
+    private boolean renderingAccountSettings;
+    private boolean updatingAccountSettings;
+    private boolean resumed;
+    private boolean pendingAccountSharing;
+    private String approvalId;
+    private AlertDialog accountApprovalDialog;
 
     private AlertDialog activeQrDialog;
     private AlertDialog connectionInfoDialog;
@@ -85,7 +105,11 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         store = new DeviceRecordStore(this);
-        pairingCode = HostCaptureService.loadOrGeneratePersistedPairingCode(store);
+        account = AccountManager.get(this);
+        pendingAccountSharing = savedInstanceState != null
+                && savedInstanceState.getBoolean(HostCaptureService.EXTRA_ACCOUNT_SHARING);
+        pairingCode = HostCaptureService.readPersistedPairingCode(store);
+        updateManualCode();
         HostCaptureService.HostSnapshot snap = HostCaptureService.currentSnapshot();
         desiredAllowControl = snap.allowControl;
         desiredAudioEnabled = snap.audioEnabled;
@@ -97,6 +121,8 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     protected void onStart() {
         super.onStart();
         HostCaptureService.addListener(this);
+        account.addListener(accountListener);
+        if (account.willRestore()) account.ensureStarted();
         refreshPermissionAndAddressState();
         refreshTailnetAddressesAsync();
     }
@@ -104,6 +130,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         renderSnapshot(HostCaptureService.currentSnapshot());
     }
 
@@ -118,6 +145,8 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
 
     @Override
     protected void onPause() {
+        resumed = false;
+        dismissApprovalDialog();
         // Anti-snooping: immediately dismiss any visible offline QR code when leaving foreground.
         dismissQrDialog();
         if (connectionInfoDialog != null) {
@@ -129,13 +158,22 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     @Override
     protected void onStop() {
         HostCaptureService.removeListener(this);
+        account.removeListener(accountListener);
         super.onStop();
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean(HostCaptureService.EXTRA_ACCOUNT_SHARING, pendingAccountSharing);
+    }
+
+    @Override
     public void onSnapshot(HostCaptureService.HostSnapshot snap) {
-        if (snap.pairingCode != null && !snap.pairingCode.isEmpty()) {
+        if (snap.sharing) {
             pairingCode = snap.pairingCode;
+        } else {
+            updateManualCode();
         }
         renderSnapshot(snap);
     }
@@ -190,6 +228,18 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         actions.addView(disconnectViewerBtn, disconnectParams);
         sharingCard.addView(actions, spaced(12));
         content.addView(sharingCard, spaced(16));
+
+        accountPanel = ui.vertical();
+        addSectionTitle(accountPanel, "账号直连");
+        LinearLayout accountOptions = card(17, 12);
+        accountOptions.setOrientation(LinearLayout.VERTICAL);
+        accountDirectSwitch = accountSwitch("允许本账号设备直接连接", "accountDirect");
+        confirmAccountDirectSwitch = accountSwitch("每次连接仍需本机确认", "confirmAccountDirect");
+        accountOptions.addView(accountDirectSwitch);
+        accountOptions.addView(confirmAccountDirectSwitch);
+        accountPanel.addView(accountOptions);
+        content.addView(accountPanel, spaced(12));
+        renderAccountSettings();
 
         addSectionTitle(content, "共享权限");
         LinearLayout permissions = card(17, 0);
@@ -337,20 +387,28 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         pairingCodeText.setBackground(ui.background(ui.page, 10, ui.line));
         content.addView(pairingCodeText, spaced(12));
 
-        Button reveal = button("显示配对码", false);
+        Button reveal = revealCodeButton = button("显示配对码", false);
         reveal.setOnClickListener(v -> {
             codeRevealed = !codeRevealed;
             updatePairingCodeDisplay();
             reveal.setText(codeRevealed ? "隐藏配对码" : "显示配对码");
         });
-        Button rotate = button("更换配对码", false);
+        Button rotate = rotateCodeButton = button("更换配对码", false);
         rotate.setOnClickListener(v -> {
             dismissQrDialog();
-            pairingCode = rotateCodeAndPersist();
+            String previous = pairingCode;
+            String next = rotateCodeAndPersist();
+            if (next.isEmpty() || next.equals(previous)) {
+                Toast.makeText(this, "无法设置配对码，请重试", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            pairingCode = next;
             codeRevealed = false;
             reveal.setText("显示配对码");
             updatePairingCodeDisplay();
-            Toast.makeText(this, "已更换配对码，旧连接信息已失效", Toast.LENGTH_SHORT).show();
+            renderSnapshot(HostCaptureService.currentSnapshot());
+            Toast.makeText(this, previous.isEmpty() ? "已设置配对码"
+                    : "已更换配对码，旧连接信息已失效", Toast.LENGTH_SHORT).show();
         });
         LinearLayout codeActions = new LinearLayout(this);
         codeActions.addView(reveal, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -359,10 +417,10 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         codeActions.addView(rotate, rotateParams);
         content.addView(codeActions, spaced(8));
 
-        Button copyInvite = button("复制连接信息", false);
+        Button copyInvite = copyInviteButton = button("复制连接信息", false);
         copyInvite.setOnClickListener(v -> copyFirstInvitationToClipboard());
         content.addView(copyInvite, spaced(8));
-        Button showQr = button("显示离线二维码", true);
+        Button showQr = qrButton = button("显示离线二维码", true);
         showQr.setOnClickListener(v -> showOfflineQrDialog());
         content.addView(showQr, spaced(8));
         codeRevealed = false;
@@ -375,6 +433,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             relaySummaryText = null;
             deviceUuidText = null;
             pairingCodeText = null;
+            revealCodeButton = copyInviteButton = qrButton = rotateCodeButton = null;
         });
         renderSnapshot(HostCaptureService.currentSnapshot());
     }
@@ -446,6 +505,92 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         button.setBackground(ui.ripple(background, 14, stroke));
     }
 
+    private void updateManualCode() {
+        if (HostCaptureService.isSharingActive() || !pairingCode.isEmpty() || account.signedIn()) return;
+        if (!account.willRestore() || "loggedOut".equals(account.state().optString("phase"))) {
+            pairingCode = HostCaptureService.loadOrGeneratePersistedPairingCode(store);
+        }
+    }
+
+    private Switch accountSwitch(String title, String setting) {
+        Switch toggle = new Switch(this);
+        toggle.setText(title);
+        toggle.setTextColor(ui.text);
+        toggle.setMinHeight(dp(48));
+        toggle.setOnCheckedChangeListener((button, value) -> {
+            if (renderingAccountSettings || updatingAccountSettings) return;
+            try {
+                updatingAccountSettings = true;
+                accountDirectSwitch.setEnabled(false);
+                confirmAccountDirectSwitch.setEnabled(false);
+                account.call("account.settings.set", new JSONObject().put(setting, value), (result, error) -> {
+                    updatingAccountSettings = false;
+                    if (isDestroyed()) return;
+                    renderAccountSettings(result == null ? account.state().optJSONObject("settings") : result);
+                    if (!error.isEmpty()) {
+                        Toast.makeText(this, error, Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (org.json.JSONException impossible) {
+                updatingAccountSettings = false;
+                renderAccountSettings();
+            }
+        });
+        return toggle;
+    }
+
+    private void renderAccountSettings() {
+        renderAccountSettings(account.state().optJSONObject("settings"));
+    }
+
+    private void renderAccountSettings(JSONObject settings) {
+        if (accountPanel == null) return;
+        accountPanel.setVisibility(account.signedIn() ? View.VISIBLE : View.GONE);
+        if (settings == null || updatingAccountSettings) return;
+        boolean direct = settings.optBoolean("accountDirect");
+        renderingAccountSettings = true;
+        accountDirectSwitch.setChecked(direct);
+        confirmAccountDirectSwitch.setChecked(settings.optBoolean("confirmAccountDirect"));
+        accountDirectSwitch.setEnabled(true);
+        confirmAccountDirectSwitch.setEnabled(direct);
+        renderingAccountSettings = false;
+    }
+
+    private void showPendingApproval(HostCaptureService.HostSnapshot snap) {
+        HostCaptureService.AccountApproval next = snap.accountApprovals.isEmpty()
+                ? null : snap.accountApprovals.get(0);
+        if (!resumed || next == null) {
+            dismissApprovalDialog();
+            return;
+        }
+        if (next.id().equals(approvalId)) return;
+        dismissApprovalDialog();
+        approvalId = next.id();
+        String id = String.format(java.util.Locale.ROOT, "%09d", next.deviceId());
+        String deviceId = id.substring(0, 3) + " " + id.substring(3, 6) + " " + id.substring(6);
+        accountApprovalDialog = new AlertDialog.Builder(this)
+                .setTitle("同账号设备请求连接")
+                .setMessage("「" + next.deviceName() + "」（" + deviceId
+                        + "）请求连接此设备。它与此设备登录了同一账号。")
+                .setPositiveButton("允许", (dialog, which) -> decideAccountViewer(next.id(), true))
+                .setNegativeButton("拒绝", (dialog, which) -> decideAccountViewer(next.id(), false))
+                .setOnCancelListener(dialog -> decideAccountViewer(next.id(), false))
+                .show();
+    }
+
+    private void decideAccountViewer(String id, boolean allow) {
+        dismissApprovalDialog();
+        if (!HostCaptureService.decideAccountViewer(id, allow)) {
+            Toast.makeText(this, "确认请求已结束", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void dismissApprovalDialog() {
+        if (accountApprovalDialog != null) accountApprovalDialog.dismiss();
+        accountApprovalDialog = null;
+        approvalId = null;
+    }
+
     private String rotateCodeAndPersist() {
         if (HostCaptureService.isSharingActive()) {
             return HostCaptureService.rotatePairingCodeLive(this);
@@ -465,6 +610,10 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     }
 
     private void requestStartSharing() {
+        if (pairingCode.isEmpty() && account.willRestore() && account.state().optString("phase").isEmpty()) {
+            Toast.makeText(this, "正在加载账号，请稍后重试，或先设置配对码", Toast.LENGTH_LONG).show();
+            return;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                         != PackageManager.PERMISSION_GRANTED) {
@@ -477,6 +626,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             Toast.makeText(this, "当前设备不支持屏幕共享（MediaProjection）", Toast.LENGTH_LONG).show();
             return;
         }
+        pendingAccountSharing = account.signedIn();
         startActivityForResult(mgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION);
     }
 
@@ -498,6 +648,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                 svc.putExtra(HostCaptureService.EXTRA_ALLOW_CONTROL, desiredAllowControl);
                 svc.putExtra(HostCaptureService.EXTRA_AUDIO_ENABLED, desiredAudioEnabled);
                 svc.putExtra(HostCaptureService.EXTRA_PAIRING_CODE, pairingCode);
+                svc.putExtra(HostCaptureService.EXTRA_ACCOUNT_SHARING, pendingAccountSharing);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     startForegroundService(svc);
                 } else {
@@ -506,6 +657,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             } else {
                 Toast.makeText(this, "未授予屏幕录制权限，未开始共享", Toast.LENGTH_SHORT).show();
             }
+            pendingAccountSharing = false;
         }
     }
 
@@ -545,7 +697,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         if (hasViewer) {
             String name = snap.viewerName == null ? "" : snap.viewerName.trim();
             sharingTitle.setText(name.isEmpty() ? "远端已连接" : name + " 已连接");
-            boolean controlLive = snap.allowControl && QuietDeskAccessibilityService.isServiceConnected();
+            boolean controlLive = HostCaptureService.isRemoteControlAllowed();
             String detail = controlLive ? "当前会话 · 允许控制" : "当前会话 · 仅观看";
             if (snap.streamSummary != null && !snap.streamSummary.isEmpty()) {
                 detail += "\n" + snap.streamSummary;
@@ -555,6 +707,11 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             sharingTitle.setText(snap.sharing ? "等待远端连接" : "共享这台 Android 设备");
             if (snap.lastError != null && !snap.lastError.isEmpty()) {
                 viewerBanner.setText(snap.lastError);
+            } else if (account.signedIn() && pairingCode.isEmpty()) {
+                JSONObject settings = account.state().optJSONObject("settings");
+                viewerBanner.setText(settings != null && !settings.optBoolean("accountDirect")
+                        ? "账号直连已关闭。启用后，本账号设备可以连接。"
+                        : "仅本账号设备和已信任设备可以连接。如需让其他设备用配对码连接，请先设置配对码。");
             } else {
                 viewerBanner.setText(snap.sharing
                         ? "使用下方连接信息从另一台设备接入。"
@@ -571,6 +728,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         }
         refreshPermissionAndAddressState();
         updatePairingCodeDisplay();
+        showPendingApproval(snap);
     }
 
     private void refreshPermissionAndAddressState() {
@@ -581,10 +739,12 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             a11yStatusText.setText(settingOn ? "未生效 · 等待无障碍服务连接" : "未生效 · 无障碍服务未开启");
         } else if (!(snap.sharing ? snap.allowControl : desiredAllowControl)) {
             a11yStatusText.setText("远端控制已关闭 · 仅观看");
+        } else if (snap.sharing && !HostCaptureService.isRemoteControlAllowed()) {
+            a11yStatusText.setText("本机确认期间暂停远端控制");
         } else {
             a11yStatusText.setText(snap.sharing ? "已生效 · 允许控制" : "无障碍服务已连接");
         }
-        boolean controlLive = snap.sharing && snap.allowControl && serviceLive;
+        boolean controlLive = snap.sharing && HostCaptureService.isRemoteControlAllowed();
         a11yStatusText.setTextColor(controlLive ? ui.success : ui.muted);
         updateAudioStatus(snap);
         if (addressSummaryText == null) {
@@ -628,10 +788,15 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             return;
         }
         if (pairingCode == null || pairingCode.isEmpty()) {
-            pairingCodeText.setText("配对码未生成");
+            pairingCodeText.setText("配对码待配置");
         } else {
             pairingCodeText.setText(codeRevealed ? "配对码：" + pairingCode : "配对码：••••••••");
         }
+        boolean configured = pairingCode != null && !pairingCode.isEmpty();
+        revealCodeButton.setEnabled(configured);
+        copyInviteButton.setEnabled(configured);
+        qrButton.setEnabled(configured);
+        rotateCodeButton.setText(configured ? "更换配对码" : "设置配对码");
     }
 
     private List<String> collectShareableAddresses() {

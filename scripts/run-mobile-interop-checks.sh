@@ -64,6 +64,7 @@ if [[ "${1:-}" != "--run-only" ]]; then
         ios/QuietDeskMobile/MobileVideoCanvasView.swift \
         ios/QuietDeskMobile/MobileViewerSession.swift \
         AppChecks/MobileInteropChecks.swift \
+        AppChecks/AndroidAccountHostChecks.swift \
         -o "$build_directory/MobileInteropChecks"
     swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
         -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \

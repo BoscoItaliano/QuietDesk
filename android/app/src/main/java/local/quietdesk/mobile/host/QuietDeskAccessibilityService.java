@@ -105,6 +105,7 @@ public final class QuietDeskAccessibilityService extends AccessibilityService {
         super.onServiceConnected();
         resetPointerState();
         ACTIVE.set(this);
+        HostCaptureService.refreshControlConnection();
     }
 
     @Override
@@ -121,14 +122,14 @@ public final class QuietDeskAccessibilityService extends AccessibilityService {
     @Override
     public boolean onUnbind(android.content.Intent intent) {
         resetPointerState();
-        ACTIVE.compareAndSet(this, null);
+        if (ACTIVE.compareAndSet(this, null)) HostCaptureService.refreshControlConnection();
         return super.onUnbind(intent);
     }
 
     @Override
     public void onDestroy() {
         resetPointerState();
-        ACTIVE.compareAndSet(this, null);
+        if (ACTIVE.compareAndSet(this, null)) HostCaptureService.refreshControlConnection();
         super.onDestroy();
     }
 

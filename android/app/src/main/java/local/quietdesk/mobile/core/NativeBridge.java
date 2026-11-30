@@ -75,7 +75,11 @@ public final class NativeBridge {
 
     public static native int hostSubmitAudioPcm(long handle, byte[] pcmLeBytes);
 
-    public static native String hostPollEvents(long handle);
+    private static native byte[] hostPollEventsUtf8(long handle);
+
+    public static String hostPollEvents(long handle) {
+        return new String(hostPollEventsUtf8(handle), StandardCharsets.UTF_8);
+    }
 
     public static native String hostCommand(long handle, String cmdJson);
 

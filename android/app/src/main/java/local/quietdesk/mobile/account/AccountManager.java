@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import java.io.File;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -51,12 +52,16 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
     private volatile boolean ready;
     private boolean starting;
     private int visibleActivities;
+    private boolean hostServiceRunning;
+    private boolean closeAfterHost;
     private volatile boolean foreground;
+    private record HostEndpoint(int port, boolean udp) {}
+    private volatile HostEndpoint host = new HostEndpoint(0, false);
     private long revision = -1;
-    private String publishedAddresses = "[]";
-    private long addressGeneration = -1;
+    private String publishedHost = "";
+    private long hostGeneration = -1;
     private final Runnable poll = this::pollState;
-    private final Runnable suspend = () -> setForeground(false);
+    private final Runnable suspend = this::refreshForeground;
 
     public static synchronized AccountManager get(Context context) {
         if (instance == null) instance = new AccountManager((Application) context.getApplicationContext());
@@ -70,6 +75,23 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
     }
 
     public JSONObject state() { return state; }
+
+    public boolean willRestore() { return preferences.getBoolean("start_on_launch", false); }
+
+    public boolean signedIn() { return "loggedIn".equals(state.optString("phase")); }
+
+    public void updateHostService(boolean running, int port, boolean udp) {
+        hostServiceRunning = running;
+        host = new HostEndpoint(port, udp);
+        if (running && willRestore()) ensureStarted();
+        refreshForeground();
+        schedulePoll(0);
+        if (!running && closeAfterHost) {
+            lifecycle.execute(() -> main.post(() -> {
+                if (closeAfterHost && !hostServiceRunning && visibleActivities == 0) stop();
+            }));
+        }
+    }
 
     public void addListener(Listener listener) {
         listeners.add(listener);
@@ -94,7 +116,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
                 if (name.codePointCount(0, name.length()) > 64) name = name.substring(0, name.offsetByCodePoints(0, 64));
                 JSONObject metadata = new JSONObject().put("name", name).put("model", name).put("platform", "android")
                         .put("appVersion", info.versionName).put("osVersion", Build.VERSION.RELEASE)
-                        .put("caps", new org.json.JSONArray().put("viewer").put("qdax1"));
+                        .put("caps", new JSONArray().put("host").put("viewer").put("qdax1"));
                 request("account.start", new JSONObject()
                         .put("storageKey", new SecureCredentialStore(app).accountStorageKey())
                         .put("stateDir", directory.getAbsolutePath()).put("device", metadata)
@@ -156,7 +178,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
         long generation = instanceGeneration.get();
         lifecycle.execute(() -> {
             try {
-                if (foreground) publishLocalAddresses(generation);
+                if (foreground) publishHost(generation);
                 JSONObject params = new JSONObject();
                 if (previous >= 0) params.put("since", previous);
                 JSONObject next = request("account.state", params);
@@ -190,7 +212,9 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
         });
     }
 
-    private void publishLocalAddresses(long generation) throws Exception {
+    private void publishHost(long generation) throws Exception {
+        HostEndpoint endpoint = host;
+        boolean sharing = endpoint.port() != 0;
         ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
         Set<String> local = new LinkedHashSet<>();
         if (manager != null) for (Network network : manager.getAllNetworks()) {
@@ -199,7 +223,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
             for (LinkAddress link : properties.getLinkAddresses()) {
                 InetAddress address = link.getAddress();
                 if (address.isAnyLocalAddress() || address.isLoopbackAddress() || address.isLinkLocalAddress()
-                        || address.isMulticastAddress()) continue;
+                        || address.isMulticastAddress() || (sharing && !(address instanceof Inet4Address))) continue;
                 String value = address.getHostAddress();
                 if (value != null) {
                     int zone = value.indexOf('%');
@@ -209,13 +233,13 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
             }
             if (local.size() == 4) break;
         }
-        JSONArray addresses = new JSONArray(local);
-        String serialized = addresses.toString();
-        if (generation == addressGeneration && publishedAddresses.equals(serialized)) return;
-        request("account.host.set", new JSONObject().put("sharing", false).put("port", 0)
-                .put("udp", false).put("lan", addresses));
-        addressGeneration = generation;
-        publishedAddresses = serialized;
+        JSONObject status = new JSONObject().put("sharing", sharing).put("port", endpoint.port())
+                .put("udp", endpoint.udp()).put("lan", new JSONArray(local));
+        String serialized = status.toString();
+        if (generation == hostGeneration && publishedHost.equals(serialized)) return;
+        request("account.host.set", status);
+        hostGeneration = generation;
+        publishedHost = serialized;
     }
 
     private void schedulePoll(long delay) {
@@ -227,7 +251,8 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
         for (Listener listener : new ArrayList<>(listeners)) listener.changed(state, failure);
     }
 
-    private void setForeground(boolean value) {
+    private void refreshForeground() {
+        boolean value = visibleActivities > 0 || hostServiceRunning;
         if (foreground != value) {
             foreground = value;
             syncForeground();
@@ -237,9 +262,16 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
 
     private void syncForeground() {
         if (!ready) return;
+        long generation = instanceGeneration.get();
         lifecycle.execute(() -> {
             try {
-                request("account.setForeground", new JSONObject().put("foreground", foreground));
+                if (generation != instanceGeneration.get()) return;
+                boolean current = foreground;
+                try {
+                    if (!current) publishHost(generation);
+                } finally {
+                    request("account.setForeground", new JSONObject().put("foreground", current));
+                }
             } catch (Exception e) {
                 main.post(() -> {
                     failure = visibleError(e, "无法切换账号线路状态");
@@ -271,9 +303,10 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
 
     @Override public void onActivityStarted(Activity activity) {
         visibleActivities++;
+        closeAfterHost = false;
         main.removeCallbacks(suspend);
-        setForeground(true);
-        if (preferences.getBoolean("start_on_launch", false)) ensureStarted();
+        refreshForeground();
+        if (willRestore()) ensureStarted();
     }
     @Override public void onActivityStopped(Activity activity) {
         if (--visibleActivities == 0) main.postDelayed(suspend, 200);
@@ -284,7 +317,11 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
     @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
     @Override public void onActivityDestroyed(Activity activity) {
         if (activity.isTaskRoot() && activity.isFinishing() && !activity.isChangingConfigurations()) {
-            main.postDelayed(() -> { if (visibleActivities == 0) stop(); }, 200);
+            main.postDelayed(() -> {
+                if (visibleActivities != 0) return;
+                if (hostServiceRunning) closeAfterHost = true;
+                else stop();
+            }, 200);
         }
     }
 }

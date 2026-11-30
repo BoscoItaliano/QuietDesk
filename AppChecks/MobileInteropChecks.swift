@@ -7,12 +7,12 @@ import Network
 import VideoToolbox
 import QuietDeskCore
 
-private struct MobileCheckFailure: Error, CustomStringConvertible {
+struct MobileCheckFailure: Error, CustomStringConvertible {
     let description: String
     init(_ description: String) { self.description = description }
 }
 
-private func require(_ condition: @autoclosure () throws -> Bool, _ message: @autoclosure () -> String) throws {
+func require(_ condition: @autoclosure () throws -> Bool, _ message: @autoclosure () -> String) throws {
     guard try condition() else { throw MobileCheckFailure(message()) }
 }
 
@@ -559,7 +559,7 @@ private final class SyntheticMacHost {
 }
 
 /// Dynamic loader for `libquietdesk_mobile_jni.dylib` built from `android/rust-jni`.
-private final class AndroidNativeDylib {
+final class AndroidNativeDylib: AccountKernelBridge, @unchecked Sendable {
     struct FrameMeta {
         var sequence: UInt32 = 0
         var codec: UInt32 = 0
@@ -583,6 +583,7 @@ private final class AndroidNativeDylib {
     private let fnViewerStageClipboardPng: @convention(c) (UInt64, UnsafePointer<UInt8>, Int) -> Int32
     private let fnRelayProbeCert: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnRelayInspect: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
+    private let fnAccountCmd: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnTailnetCmd: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnPortMappingCmd: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
     private let fnVerifyAndroidUpdate: @convention(c) (UnsafePointer<UInt8>, Int) -> UnsafeMutablePointer<CChar>?
@@ -622,6 +623,7 @@ private final class AndroidNativeDylib {
         fnViewerStageClipboardPng = try sym("qd_mobile_viewer_stage_clipboard_png")
         fnRelayProbeCert = try sym("qd_mobile_relay_probe_cert")
         fnRelayInspect = try sym("qd_mobile_relay_inspect")
+        fnAccountCmd = try sym("qd_mobile_account_command")
         fnTailnetCmd = try sym("qd_mobile_tailnet_command")
         fnPortMappingCmd = try sym("qd_mobile_port_mapping_command")
         fnVerifyAndroidUpdate = try sym("qd_mobile_verify_android_update")
@@ -799,6 +801,18 @@ private final class AndroidNativeDylib {
             throw MobileCheckFailure("Invalid JSON from qd_mobile_verify_apk_file: \(jsonStr)")
         }
         return obj
+    }
+
+    func request(_ json: Data) async throws -> Data { try rawAccountRequest(json) }
+
+    func rawAccountRequest(_ json: Data) throws -> Data {
+        try json.withUnsafeBytes { raw in
+            guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress,
+                  let response = fnAccountCmd(bytes, raw.count) else {
+                throw MobileCheckFailure("Missing Android account bridge reply")
+            }
+            return Data(takeString(response).utf8)
+        }
     }
 
     func hostStart(_ req: [String: Any]) throws -> [String: Any] {
@@ -1175,7 +1189,10 @@ private struct MobileInteropChecks {
         let tailnetDylibPath = CommandLine.arguments[3]
         if ProcessInfo.processInfo.environment["QUIETDESK_MOBILE_ACCOUNT_ONLY"] == "1" {
             try runAccountMobileCheck(dylibPath: tailnetDylibPath)
-            print("Mobile account interop checks: 1 passed, 0 failed")
+            try runMobileAccountInterop("Android account host") {
+                try await checkAndroidAccountHost(rustLibrary: dylibPath, tailnetLibrary: tailnetDylibPath, packets: encodeSyntheticFrames())
+            }
+            print("Mobile account interop checks: 2 passed, 0 failed")
             return
         }
         let packets = try encodeSyntheticFrames()
@@ -2499,21 +2516,7 @@ private struct MobileInteropChecks {
             let hostHandle = hostHandleNum.uint64Value
             defer { android.hostStop(hostHandle) }
 
-            // Convert VideoToolbox H.264 VideoPackets into MediaCodec-style Annex-B byte streams
-            let annexBFrames: [Data] = try packets.map { pkt in
-                var out = Data()
-                let sc = Data([0x00, 0x00, 0x00, 0x01])
-                if !pkt.sps.isEmpty { out.append(sc); out.append(pkt.sps) }
-                if !pkt.pps.isEmpty { out.append(sc); out.append(pkt.pps) }
-                var reader = ByteReader(pkt.avcc)
-                while reader.remaining > 0 {
-                    let len: UInt32 = try reader.take()
-                    let nal = try reader.bytes(Int(len))
-                    out.append(sc)
-                    out.append(nal)
-                }
-                return out
-            }
+            let annexBFrames = try framesForAndroidHost(packets)
 
             // 20ms of 48kHz stereo signed 16-bit PCM (960 frames * 2 channels * 2 bytes = 3840 bytes)
             var pcmChunk = Data(capacity: 3840)
@@ -2658,6 +2661,12 @@ private struct MobileInteropChecks {
             try runAccountMobileCheck(dylibPath: tailnetDylibPath)
         }
 
+        checkCase("Android account host streams without a pairing code, confirms access, and closes revoked sessions") {
+            try runMobileAccountInterop("Android account host") {
+                try await checkAndroidAccountHost(rustLibrary: dylibPath, tailnetLibrary: tailnetDylibPath, packets: packets)
+            }
+        }
+
         print("Mobile interop checks: \(passed) passed, \(failed) failed")
         if failed != 0 { exit(1) }
     }
@@ -2708,7 +2717,7 @@ private final class MobileInteropAccountHelper: AccountKernelBridge, @unchecked 
     }
 }
 
-private func mobileAccountFixtureLANAddress() throws -> String {
+func mobileAccountFixtureLANAddress() throws -> String {
     var addresses: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&addresses) == 0, let addresses else {
         throw MobileCheckFailure("Cannot list the fixture machine's LAN addresses")
@@ -2729,17 +2738,24 @@ private func mobileAccountFixtureLANAddress() throws -> String {
 }
 
 private func runAccountMobileCheck(dylibPath: String) throws {
+    try runMobileAccountInterop("real iOS account interop", timeout: 50) {
+        try await checkMobileAccountFlow(dylibPath: dylibPath)
+    }
+}
+
+private func runMobileAccountInterop(_ label: String, timeout: Double = 60,
+                                     check: @escaping @MainActor () async throws -> Void) throws {
     let completion = SharedBox<Result<Void, Error>?>(nil)
     let task = Task { @MainActor in
         do {
-            try await checkMobileAccountFlow(dylibPath: dylibPath)
+            try await check()
             completion.update { $0 = .success(()) }
         } catch {
             completion.update { $0 = .failure(error) }
         }
     }
     defer { task.cancel() }
-    try waitUntil("real iOS account interop", seconds: 50) { completion.get() != nil }
+    try waitUntil(label, seconds: timeout) { completion.get() != nil }
     try completion.get()!.get()
 }
 
