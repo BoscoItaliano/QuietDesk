@@ -327,6 +327,17 @@ func (w *Web) setSettings(request *http.Request, session *Session) error {
 			}); err != nil {
 				return err
 			}
+		case "relay-usage":
+			policy, err := relayUsageFields(request, false)
+			if err != nil {
+				return err
+			}
+			if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
+				settings.Relay = policy.Apply(settings.Relay)
+				return nil
+			}); err != nil {
+				return err
+			}
 		case "smtp":
 			port, err := inputNumber(request, "port", 1, 65535)
 			if err != nil {

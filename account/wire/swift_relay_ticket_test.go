@@ -42,11 +42,15 @@ func TestIssueSwiftRelayFixtureTickets(t *testing.T) {
 	host := os.Getenv("QUIETDESK_SWIFT_RELAY_HOST_ID")
 	viewer := os.Getenv("QUIETDESK_SWIFT_RELAY_VIEWER_ID")
 	other := os.Getenv("QUIETDESK_SWIFT_RELAY_OTHER_ID")
-	signed := func(kind TicketKind, device, target string, lifetime int64) string {
+	var kbps int64
+	if os.Getenv("QUIETDESK_RELAY_QUOTA_INTEROP") == "1" {
+		kbps = 1000
+	}
+	signed := func(kind TicketKind, device, target string, lifetime, rate int64) string {
 		t.Helper()
 		value, err := SignRelayTicket(RelayTicket{
 			Version: 1, KID: cfg.KID, Issuer: cfg.Issuer, Kind: kind, Node: cfg.Node,
-			DeviceUUID: device, Target: target, ExpiresAt: cfg.Start + lifetime,
+			DeviceUUID: device, Target: target, ExpiresAt: cfg.Start + lifetime, Kbps: rate,
 		}, key)
 		if err != nil {
 			t.Fatal(err)
@@ -54,10 +58,10 @@ func TestIssueSwiftRelayFixtureTickets(t *testing.T) {
 		return value
 	}
 	data, err := json.Marshal(map[string]string{
-		"host":        signed(TicketHost, host, "", 300),
-		"viewer":      signed(TicketViewer, viewer, host, 15),
-		"fresh":       signed(TicketViewer, viewer, host, 300),
-		"wrongTarget": signed(TicketViewer, viewer, other, 300),
+		"host":        signed(TicketHost, host, "", 300, 0),
+		"viewer":      signed(TicketViewer, viewer, host, 15, kbps),
+		"fresh":       signed(TicketViewer, viewer, host, 300, kbps),
+		"wrongTarget": signed(TicketViewer, viewer, other, 300, kbps),
 	})
 	if err != nil {
 		t.Fatal(err)

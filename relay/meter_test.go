@@ -1,0 +1,244 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func testMeterTickets(t *testing.T, viewerRate int64, usage bool) (Config, string, string) {
+	t.Helper()
+	pub, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{TicketIssuer: "0123456789abcdef0123456789abcdef", NodeID: "rquota", TicketKeys: map[string]ed25519.PublicKey{"fixture": pub}}
+	claims := relayTicket{
+		Version: 1, KID: "fixture", Issuer: cfg.TicketIssuer, Node: cfg.NodeID,
+		Kind: "host", Device: ticketHostDevice, Expires: time.Now().Add(time.Hour).Unix(), Kbps: new(int64),
+	}
+	sign := func() string {
+		value, err := json.Marshal(struct {
+			relayTicket
+			Target json.RawMessage `json:"tgt,omitempty"`
+		}{claims, claims.Target})
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof := ed25519.Sign(private, append([]byte(ticketLabel), value...))
+		return "QDT1." + ticketB64.EncodeToString(value) + "." + ticketB64.EncodeToString(proof)
+	}
+	host := sign()
+	claims.Kind, claims.Device, claims.Kbps = "viewer", ticketViewerDevice, &viewerRate
+	claims.Target, _ = json.Marshal(ticketHostDevice)
+	if usage {
+		claims.UsageID, err = NewUsageID()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cfg, host, sign()
+}
+
+func registerMeterHost(t *testing.T, f *fixture, token string) (net.Conn, string) {
+	t.Helper()
+	conn := f.dial(t)
+	t.Cleanup(func() { conn.Close() })
+	write(t, conn, Message{Op: "register", DeviceID: ticketHostDevice, Ticket: &token, OwnerKey: randomKey(t)})
+	return conn, read(t, conn, "registered").Registration
+}
+
+func openMeterCircuit(t *testing.T, f *fixture, host net.Conn, registration, hostToken, viewerToken string) (net.Conn, net.Conn) {
+	t.Helper()
+	viewer, peer := f.dial(t), f.dial(t)
+	t.Cleanup(func() { viewer.Close(); peer.Close() })
+	write(t, viewer, Message{Op: "connect", DeviceID: ticketHostDevice, Ticket: &viewerToken})
+	incoming := read(t, host, "incoming")
+	write(t, peer, Message{Op: "accept", DeviceID: ticketHostDevice, Ticket: &hostToken, Registration: registration, CircuitID: incoming.CircuitID})
+	read(t, viewer, "ready")
+	read(t, peer, "ready")
+	return viewer, peer
+}
+
+func TestSharedTicketLimitsDuplexTCPOverTenSeconds(t *testing.T) {
+	cfg, host, viewer := testMeterTickets(t, 1000, false)
+	f := newFixture(t, cfg)
+	reg, id := registerMeterHost(t, f, host)
+	v1, h1 := openMeterCircuit(t, f, reg, id, host, viewer)
+	v2, h2 := openMeterCircuit(t, f, reg, id, host, viewer)
+
+	connections := []net.Conn{v1, v2, h1, h2}
+	until := time.Now().Add(10 * time.Second)
+	var throughput [4]int64
+	var reads, writes sync.WaitGroup
+	for i, conn := range connections {
+		if err := conn.SetDeadline(until); err != nil {
+			t.Fatal(err)
+		}
+		writes.Go(func() {
+			chunk := make([]byte, 32*1024)
+			for {
+				if _, err := conn.Write(chunk); err != nil {
+					break
+				}
+			}
+		})
+		reads.Go(func() {
+			throughput[i], _ = io.Copy(io.Discard, conn)
+		})
+	}
+	reads.Wait()
+	for _, conn := range connections {
+		conn.Close()
+	}
+	writes.Wait()
+	for direction, count := range []int64{throughput[0] + throughput[1], throughput[2] + throughput[3]} {
+		t.Logf("direction %d, 10 seconds, two tunnels: %d bytes (%d kbps)", direction, count, count*8/10000)
+		if count < 1062500 || count > 1437500 {
+			t.Fatalf("direction %d exceeded the allowed throughput band: %d bytes", direction, count)
+		}
+	}
+}
+
+func TestUDPAndTCPShareDirectionBudgetWithoutDroppingReverseTraffic(t *testing.T) {
+	cfg, host, viewer := testMeterTickets(t, 1, false)
+	f := newFixture(t, cfg)
+	reg, id := registerMeterHost(t, f, host)
+	client, peer := openMeterCircuit(t, f, reg, id, host, viewer)
+	lease := f.dial(t)
+	t.Cleanup(func() { lease.Close() })
+	write(t, lease, Message{Op: "datagram", Ticket: &viewer, DeviceID: ticketHostDevice})
+	hostRoute := read(t, reg, "incomingDatagram")
+	hostSocket := dialTicketUDP(t, f)
+	sendTicketDatagram(t, hostSocket, hostRoute, 1, 1, nil)
+	viewerRoute := read(t, lease, "datagramReady")
+	viewerSocket := dialTicketUDP(t, f)
+	sendTicketDatagram(t, viewerSocket, viewerRoute, 0, 1, nil)
+	until(t, func() bool {
+		f.server.mu.RLock()
+		defer f.server.mu.RUnlock()
+		lease := f.server.datagrams[[16]byte(viewerRoute.DatagramID)]
+		if lease == nil {
+			return false
+		}
+		lease.mu.Lock()
+		defer lease.mu.Unlock()
+		return lease.addresses[0] != nil
+	})
+	// The reverse direction succeeds even though the forward bucket will be exhausted.
+	payload := bytes.Repeat([]byte("q"), MaxDatagramPayload)
+	sendTicketDatagram(t, hostSocket, hostRoute, 1, 2, payload)
+	buffer := make([]byte, MaxDatagramPayload+DatagramOverhead)
+	n, err := viewerSocket.Read(buffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := DecodeDatagram(buffer[:n], viewerRoute.DatagramKey)
+	if err != nil || !bytes.Equal(packet.Payload, payload) {
+		t.Fatal("reverse budget did not forward a complete datagram")
+	}
+	if _, err := client.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(peer, make([]byte, len(payload))); err != nil {
+		t.Fatal(err)
+	}
+	sendTicketDatagram(t, viewerSocket, viewerRoute, 0, 2, payload)
+	until(t, func() bool { return f.server.Snapshot().RateLimitedDatagrams == 1 })
+	if err := hostSocket.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hostSocket.Read(buffer); err == nil {
+		t.Fatal("an over-budget UDP packet passed using a separate TCP and UDP budget")
+	}
+}
+
+func TestUnlimitedTicketDoesNotThrottleOrReportWithoutConfiguration(t *testing.T) {
+	cfg, host, viewer := testMeterTickets(t, 0, true)
+	f := newFixture(t, cfg)
+	reg, id := registerMeterHost(t, f, host)
+	client, peer := openMeterCircuit(t, f, reg, id, host, viewer)
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Write(make([]byte, 512*1024))
+		done <- err
+	}()
+	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.CopyN(io.Discard, peer, 512*1024); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if f.server.reporter != nil || len(f.server.meters.snapshot(time.Now())) != 0 {
+		t.Fatal("unconfigured relay collected report state")
+	}
+}
+
+func TestUsageReporterRetainsCumulativeDataAfterFailedPush(t *testing.T) {
+	cfg, host, viewer := testMeterTickets(t, 0, true)
+	cfg.UsageKey = randomKey(t)
+	var attempts atomic.Int32
+	var initial UsageRecord
+	var firstNonce string
+	var received sync.Mutex
+	receiver := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		received.Lock()
+		defer received.Unlock()
+		data, err := io.ReadAll(req.Body)
+		auth, authErr := ReadUsageAuth(req.Header)
+		report, reportErr := DecodeUsageReport(data, auth)
+		if err != nil || authErr != nil || !auth.ValidAt(time.Now()) || !auth.Verify(cfg.UsageKey, data) || reportErr != nil || len(report.Records) != 1 {
+			t.Error("unverifiable usage report")
+			http.Error(w, "bad envelope", http.StatusBadRequest)
+			return
+		}
+		row := report.Records[0]
+		if attempts.Add(1) == 1 {
+			initial, firstNonce = row, auth.Nonce
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if row.TCP != initial.TCP || row.UID != initial.UID || auth.Nonce == firstNonce {
+			t.Error("retry lost cumulative state or reused its request nonce")
+		}
+		io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(receiver.Close)
+	cfg.UsageURL, cfg.usageClient = receiver.URL+UsagePath, receiver.Client()
+	f := newFixture(t, cfg)
+	reg, id := registerMeterHost(t, f, host)
+	client, peer := openMeterCircuit(t, f, reg, id, host, viewer)
+	payload := []byte("synthetic opaque byte sample")
+	if _, err := client.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(peer, make([]byte, len(payload))); err != nil {
+		t.Fatal(err)
+	}
+	until(t, func() bool {
+		rows := f.server.meters.snapshot(time.Now())
+		return len(rows) == 1 && rows[0].row.TCP == int64(len(payload))
+	})
+	if err := f.server.reporter.report(context.Background(), &f.server.meters); err == nil {
+		t.Fatal("failed receiver was incorrectly acknowledged")
+	}
+	if err := f.server.reporter.report(context.Background(), &f.server.meters); err != nil {
+		t.Fatal(err)
+	}
+	if attempts.Load() != 2 {
+		t.Fatal("cumulative snapshot was not delivered exactly twice")
+	}
+}

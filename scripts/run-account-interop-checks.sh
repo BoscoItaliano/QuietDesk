@@ -27,6 +27,6 @@ fi
 
 ./scripts/run-windows-interop-checks.sh --account-only
 ./scripts/run-mobile-interop-checks.sh --account-only
-./scripts/run-relay-client-checks.sh --ticket
+QUIETDESK_RELAY_QUOTA_INTEROP=1 ./scripts/run-relay-client-checks.sh --ticket
 go -C server test -mod=readonly ./e2e -run '^TestPhaseTwoAutoSuspensionFromKernelProofs$' -count=1 -v
 go -C server test -mod=readonly ./internal/server -run '^TestOpenRegistrationRejectsUnverifiedAndLimitsSameIP$' -count=1 -v

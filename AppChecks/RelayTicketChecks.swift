@@ -151,7 +151,8 @@ private enum RelayTicketChecks {
     static func main() async {
         do {
             try await run()
-            print("Relay ticket checks: 5 groups passed")
+            let count = ProcessInfo.processInfo.environment["QUIETDESK_RELAY_QUOTA_INTEROP"] == "1" ? 6 : 5
+            print("Relay ticket checks: \(count) groups passed")
         } catch {
             print("FAIL Relay ticket checks: \(error.localizedDescription)")
             exit(1)
@@ -187,6 +188,11 @@ private enum RelayTicketChecks {
             let mediaFixture = Fixture(address: fixture.address, accessKey: Data(), authorities: [])
             try exerciseAssistedRelay(mediaFixture, ticketCredentials: assist)
             print("PASS actual ticket UDP lease and authenticated peer assistance")
+            if env["QUIETDESK_RELAY_QUOTA_INTEROP"] == "1" {
+                try await waitUnregistered(endpoint: endpoint, pin: pin, hostID: hostID, credential: sources.viewer)
+                try exerciseRelay(mediaFixture, udp: false, ticketCredentials: assist)
+                print("PASS 1000 kbps ticket carried synthetic TCP video and reliable data")
+            }
         } catch {
             await host.stop()
             await viewer.stop()
@@ -349,6 +355,18 @@ private enum RelayTicketChecks {
         while !cancelled.read() && ContinuousClock.now < cancellationDeadline { try await Task.sleep(for: .milliseconds(20)) }
         try requireTicket(cancelled.read(), "Closing a ticket query did not cancel the pending provider")
         print("PASS cancelled ticket query promptly cancelled its credential fetch")
+    }
+
+    private static func waitUnregistered(endpoint: RelayEndpoint, pin: RelayLeafPin?, hostID: UUID,
+                                         credential: RelayAccessCredential) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+            let info = try await RelayNodeInspector.inspect(endpoint: endpoint, credential: credential, leafPin: pin,
+                                                            targetDeviceID: hostID, currentAppVersion: "0.8.0").get()
+            if info.deviceOnline == false { return }
+            try await Task.sleep(for: .milliseconds(25))
+        } while ContinuousClock.now < deadline
+        throw TicketCheckError("Previous relay fixture registration did not close")
     }
 
     private static func registered(_ host: RelayHostRegistration) async throws {

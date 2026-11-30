@@ -36,6 +36,7 @@ type relayTicket struct {
 	Target  json.RawMessage `json:"tgt"`
 	Expires int64           `json:"exp"`
 	Kbps    *int64          `json:"kbps"`
+	UsageID string          `json:"uid,omitempty"`
 
 	targetDevice string
 }
@@ -82,11 +83,12 @@ func verifyRelayTicket(text string, keys map[string]ed25519.PublicKey, issuer, n
 	}
 	switch ticket.Kind {
 	case "host":
-		if ticket.Target != nil {
+		if ticket.Target != nil || ticket.UsageID != "" {
 			return relayTicket{}, false
 		}
 	case "viewer":
-		if json.Unmarshal(ticket.Target, &ticket.targetDevice) != nil || !ticketDevicePattern.MatchString(ticket.targetDevice) {
+		if json.Unmarshal(ticket.Target, &ticket.targetDevice) != nil || !ticketDevicePattern.MatchString(ticket.targetDevice) ||
+			ticket.UsageID != "" && !ValidUsageID(ticket.UsageID) {
 			return relayTicket{}, false
 		}
 	default:

@@ -201,6 +201,7 @@
 | `POST /sessions/{id}/heartbeat` | 设备 | `{"state": "active", "route": "relay"}` | `{"ok": true, "ttl": 90}` | `not_found` |
 | `POST /sessions/{id}/end` | 设备 | `{"result", "seconds"}` | `{"ok": true}` | `not_found` |
 | `POST /relay/tickets` | 设备 | 见下 | `{"node", "endpoint", "certSHA256", "deviceID", "ticket", "exp"}` | `relay_unavailable`、`not_allowed`、`not_found` |
+| `POST /relay/usage` | 节点用量 HMAC | [03 § 12.4](03-wire-formats.md#124-中继限速与用量上报阶段四) 的累计上报 | `{"ok": true}` | `bad_signature`、`replay`、`bad_request` |
 
 **申请会话**
 
@@ -246,6 +247,9 @@
 
 `certSHA256` 为 `null` 表示节点使用系统可验证的证书。
 
+- 本账号当前 UTC 日用量达到有效上限时，新的 `viewer` 票据请求返回 `quota_exceeded`。`retryAfter` 为距下一 UTC 日的秒数。存在其他可用线路时计划省略平台中继并保留其他线路；只剩平台中继且因配额被拒时返回同一错误及中文说明。`host` 票据与既有电路不受此拒绝影响。
+- 用量请求仅接受当前时间前后 300 秒内的签名，重复的节点随机数返回 `replay`。接收方在同一事务中校验归属、记录随机数及累计增量。新随机数重发已提交的累计值，成功返回且不会增加已累计用量。不能将上报体的设备 ID 作为账号归属依据。
+
 ## 8. 其他
 
 | 接口 | 鉴权 | 请求 | 响应 | 说明 |
@@ -277,6 +281,7 @@
 | 404 | `target_unavailable` | 目标设备不可连接 |
 | 409 | `device_conflict` / `device_limit` | 设备标识冲突，或设备数达到上限 |
 | 409 | `no_route` | 没有可用线路 |
+| 409 | `replay` | 平台中继用量请求的节点随机数已经使用 |
 | 409 | `line_unavailable` / `capacity` | 线路不可用或容量已满 |
 | 410 | `expired` / `token_invalid` | 设备码或登录链接已失效 |
 | 426 | `client_too_old` | 客户端版本低于要求 |

@@ -59,6 +59,17 @@
 {{if $d.SuspendedUntil}}<p>发起 ID 连接已自动暂停至 {{formatTime $d.SuspendedUntil}}。</p>
 <form method="post" class="inline"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="secondary" name="action" value="clear-id-suspension">解除暂停</button></form>{{else}}
 <p class="muted">发起 ID 连接当前未自动暂停。</p>{{end}}</section>
+<section class="panel"><h2>平台中继用量</h2>
+<form method="post" class="form-grid">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>限速（kbps）<input type="number" min="0" name="relayKbps" value="{{with $d.RelayUsage.Overrides.Kbps}}{{.}}{{end}}" placeholder="继承默认值"></label>
+<label>每日上限（字节）<input type="number" min="0" name="relayDailyBytes" value="{{with $d.RelayUsage.Overrides.DailyBytes}}{{.}}{{end}}" placeholder="继承默认值"></label>
+<p>当前生效限速 {{if $d.RelayUsage.Effective.Kbps}}{{$d.RelayUsage.Effective.Kbps}} kbps{{else}}不限{{end}}，每日上限 {{if $d.RelayUsage.Effective.DailyBytes}}{{$d.RelayUsage.Effective.DailyBytes}} 字节{{else}}不限{{end}}。留空继承，填写 0 表示不限。</p>
+<button name="action" value="relay-usage">保存中继配额</button></form>
+<h3>近 30 日已上报用量（UTC）</h3>
+<table><thead><tr><th>日期</th><th>TCP 字节</th><th>UDP 字节</th><th>累计转接秒</th></tr></thead>
+<tbody>{{range $d.RelayUsage.History}}<tr><td>{{.Date}}</td><td>{{.TCP}}</td><td>{{.UDP}}</td><td>{{.Seconds}}</td></tr>{{else}}
+<tr><td colspan="4">暂无已上报用量</td></tr>{{end}}</tbody></table></section>
 <div class="cards">
 <section class="panel">
 <h2>重置密码</h2>
@@ -219,6 +230,12 @@
 <label>自动暂停阈值（24 小时内验证失败次数）<input name="failureThreshold" type="number" min="1" max="100000" value="{{$d.Settings.Limits.SessionFailureThreshold}}" required></label>
 <label>自动暂停时长（秒）<input name="suspendSeconds" type="number" min="1" max="31536000" value="{{$d.Settings.Limits.SessionSuspendSeconds}}" required></label>
 <button name="action" value="id-policy">保存 ID 连接策略</button></form></section>
+<section class="panel"><h2>平台中继策略</h2>
+<form method="post" class="form-grid"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>默认每方向限速（kbps）<input name="relayKbps" type="number" min="0" value="{{$d.Settings.Relay.Kbps}}" required></label>
+<label>默认每账号每日流量上限（字节）<input name="relayDailyBytes" type="number" min="0" value="{{$d.Settings.Relay.DailyBytes}}" required></label>
+<p>填写 0 表示不限。每日额度按 UTC 所在日的已上报流量计算。</p>
+<button name="action" value="relay-usage">保存平台中继策略</button></form></section>
 <section class="panel"><h2>个人线路策略</h2>
 <form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">

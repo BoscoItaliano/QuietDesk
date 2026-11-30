@@ -3,6 +3,12 @@
 {{end}}
 
 {{define "relays"}}{{$d:=.Data}}
+{{if $d.UsageKey}}<section class="panel"><h2>{{$d.UsageNode}} 的用量密钥</h2>
+<p>此密钥只显示一次。请保存到节点的私有用量密钥文件。</p>
+<label for="relay-usage-key">用量密钥</label>
+<textarea class="copy-source" id="relay-usage-key" readonly rows="2">{{$d.UsageKey}}</textarea>
+<button class="secondary" type="button" data-copy="relay-usage-key">复制密钥</button><small role="status"></small>
+</section>{{end}}
 <section class="panel"><h2>票据公钥文件</h2>{{if $d.CurrentKey}}
 <p>当前签名键 <code>{{$d.CurrentKey}}</code>。轮换后请将下面的公钥文件更新到各节点，重启中继后执行自检。仍有效的旧公钥也包含在文件中。</p>
 <label for="ticket-keys">公钥文件内容</label>
@@ -15,12 +21,14 @@
 <td>{{template "relay-state" .}}{{if .Health.Version}}<small>版本 {{.Health.Version}}</small>{{end}}
 {{if .Health.Capabilities}}<small>能力{{range .Health.Capabilities}} · <code>{{.}}</code>{{end}}</small>{{end}}
 {{if .Health.CheckedAt}}<small>上次探测 {{formatTime .Health.CheckedAt}}</small>{{end}}
-{{if .CheckCurrentKey}}<small>尚未验证当前签名键</small>{{end}}</td>
+{{if .CheckCurrentKey}}<small>尚未验证当前签名键</small>{{end}}
+{{if .UsageConfigured}}<small>今日 UTC 已上报 {{.Usage.Bytes}} 字节</small>{{else}}<small>用量密钥未配置</small>{{end}}</td>
 <td><textarea class="copy-source" id="relay-flags-{{.ID}}" aria-label="{{.Name}}启动参数" readonly rows="3">{{.Command}}</textarea>
 <button class="secondary" type="button" data-copy="relay-flags-{{.ID}}">复制参数</button><small role="status"></small></td>
 {{if $d.Super}}<td><form method="post" class="inline">
 <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
 <a href="/admin/relays?id={{.ID}}#edit-relay">编辑</a>
+{{if not .UsageConfigured}}<button class="secondary" name="action" value="provision-usage">生成用量密钥</button>{{end}}
 {{if .Enabled}}<button class="secondary" name="action" value="check">自检</button><button class="secondary" name="action" value="disable">停用</button>{{else}}<button name="action" value="enable">启用</button>{{end}}
 <button class="danger" name="action" value="delete" data-confirm="删除此平台中继节点？">删除</button></form></td>{{end}}
 </tr>{{else}}<tr><td colspan="{{if $d.Super}}4{{else}}3{{end}}">尚未登记中继节点</td></tr>{{end}}</tbody></table></div>

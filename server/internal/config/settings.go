@@ -50,9 +50,15 @@ type Settings struct {
 	Limits                Limits            `json:"limits"`
 	POWBits               int               `json:"powBits"`
 	PlatformRelay         bool              `json:"platformRelay"`
+	Relay                 RelayPolicy       `json:"relay"`
 	IDConnect             bool              `json:"idConnect"`
 	PersonalLines         bool              `json:"personalLines"`
 	PersonalLineAllowlist []string          `json:"personalLineAllowlist,omitempty"`
+}
+
+type RelayPolicy struct {
+	Kbps       int64 `json:"kbps"`
+	DailyBytes int64 `json:"dailyBytes"`
 }
 
 func Defaults() Settings {
@@ -145,6 +151,9 @@ func (s Settings) validate() error {
 	}
 	if s.POWBits < 8 || s.POWBits > 26 {
 		return errors.New("invalid proof-of-work difficulty")
+	}
+	if s.Relay.Kbps < 0 || s.Relay.DailyBytes < 0 {
+		return errors.New("invalid relay usage policy")
 	}
 	for _, bucket := range []Bucket{
 		s.Limits.LoginIP, s.Limits.LoginFailures, s.Limits.RegisterIP, s.Limits.MailPerAddress,
