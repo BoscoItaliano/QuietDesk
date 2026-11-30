@@ -28,6 +28,13 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     AppChecks/AccountHostChecks.swift -o "$build_directory/AccountHostChecks"
 
 "${swift_build[@]}" --product QuietDesk
+policy_check="$build_directory/AccountIDHostPolicyChecks"
+swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+    -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+    "${core_objects[@]}" "$build_directory"/QuietDesk.build/*.swift.o \
+    AppChecks/AccountIDHostPolicyChecks.swift -o "$policy_check"
+"$policy_check"
+
 host_check_bundle="$check_root/AccountDeskHostChecks.app"
 mkdir -p "$host_check_bundle/Contents/MacOS"
 cat > "$host_check_bundle/Contents/Info.plist" <<'PLIST'

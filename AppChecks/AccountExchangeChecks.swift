@@ -196,6 +196,7 @@ private struct AccountExchangeChecks {
         try checkIDRoutePlans()
         try await checkExchange(allow: true, code: true)
         try await checkExchange(allow: false, rejectedByKernel: true, code: true)
+        try await checkExchange(allow: false, code: true, rejectedOnFinish: true)
         print("PASS native ID plan compatibility, persistent desktop credentials, confirmation stage and encrypted rejection completion")
 
         try await checkViewerFailure(stage: .beforeHostReply, stall: false)
@@ -216,7 +217,8 @@ private struct AccountExchangeChecks {
     }
 
     private static func checkExchange(allow: Bool, rejectedByKernel: Bool = false,
-                                      confirmationTimeout: Bool = false, code: Bool = false) async throws {
+                                      confirmationTimeout: Bool = false, code: Bool = false,
+                                      rejectedOnFinish: Bool = false) async throws {
         let hostIdentity: [String: Any] = ["uuid": hostUUID.uuidString.lowercased(), "nid": 987654321,
                                            "name": "fixture host", "platform": "macos"]
         var peer: [String: Any] = ["uuid": viewerUUID.uuidString.lowercased(), "nid": 123456789, "name": "fixture viewer",
@@ -228,9 +230,9 @@ private struct AccountExchangeChecks {
         let credential = try AccountSessionCredential(id: UUID(), key: Data(repeating: 0xb7, count: 32), scope: scope,
                                                      exp: code ? 0 : expires, persistent: code)
         let grant = try JSONSerialization.jsonObject(with: JSONEncoder().encode(credential))
-        let reason = rejectedByKernel ? (code ? "locked" : "not_allowed") : "denied"
+        let reason = rejectedOnFinish ? "not_allowed" : (rejectedByKernel ? (code ? "locked" : "not_allowed") : "denied")
         var rejection: [String: Any] = ["ok": false, "reason": reason]
-        if code { rejection["retryAfter"] = 300 }
+        if reason == "locked" { rejection["retryAfter"] = 300 }
         let viewerResult: [String: Any] = allow ? ["ok": true, "host": hostIdentity, "cred": grant] : rejection
         var decision: [String: Any] = ["mode": code ? "code" : "account", "scope": scope.rawValue, "exp": expires, "peer": peer,
                                        "action": confirmationTimeout || code ? "confirm" : "approve"]
@@ -244,9 +246,11 @@ private struct AccountExchangeChecks {
             .init(op: "qdax.host.step", recv: Frames.v2, result: try reply(rejectedByKernel ? hostReject : hostDecision))
         ]
         if !rejectedByKernel {
-            hostSteps.append(.init(op: "qdax.host.finish", result: try reply(["send": Frames.h2.base64EncodedString(), "done": true]), allow: allow))
+            hostSteps.append(.init(op: "qdax.host.finish",
+                result: try reply(rejectedOnFinish ? hostReject : ["send": Frames.h2.base64EncodedString(), "done": true]),
+                allow: allow || rejectedOnFinish))
         }
-        if code && rejectedByKernel {
+        if code && (rejectedByKernel || rejectedOnFinish) {
             hostSteps.append(.init(op: "session.flushEnd", result: try reply(["ok": true])))
         }
         let hostBridge = ScriptedBridge(hostSteps)
@@ -265,7 +269,7 @@ private struct AccountExchangeChecks {
                     try? await Task.sleep(for: .seconds(10))
                     return .allow(credential)
                 }
-                return allow ? .allow(credential) : .deny
+                return allow || rejectedOnFinish ? .allow(credential) : .deny
             }
         }
         let connection = try await loopback.connect()
@@ -280,10 +284,10 @@ private struct AccountExchangeChecks {
             if code { try require(peer.accountID == viewerAccount && !peer.sameAccount, "Code approval lost the certified source account") }
         case (.rejected(let viewer), .rejected(let host)):
             try require(!allow && viewer.reason == reason && host.reason == reason, "Rejection lost its reason")
-            if code { try require(viewer.retryAfter == 300 && host.retryAfter == 300, "Locked rejection lost its retry time") }
+            if reason == "locked" { try require(viewer.retryAfter == 300 && host.retryAfter == 300, "Locked rejection lost its retry time") }
         default: throw CheckFailure("Peers disagreed on approval")
         }
-        if code && rejectedByKernel {
+        if code && (rejectedByKernel || rejectedOnFinish) {
             for _ in 0..<20 {
                 if await hostBridge.completed { break }
                 try await Task.sleep(for: .milliseconds(10))

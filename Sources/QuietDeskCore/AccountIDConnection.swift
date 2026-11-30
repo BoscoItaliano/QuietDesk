@@ -19,6 +19,15 @@ public struct AccountIDConnectState: Codable, Equatable, Sendable {
     public let hasPassword: Bool
     public let lockedUntil: Int64
     public let lockAfterSession: Bool
+    public let listMode: AccountIDListMode?
+    public let recentVisitors: [AccountIDVisit]?
+    public let restrictions: [AccountIDRestriction]?
+    public let minFixedPassword: Int?
+    public let allowsFixedPassword: Bool?
+
+    public func restriction(_ field: AccountIDRestriction.Field, _ value: String) -> AccountIDRestriction? {
+        restrictions?.first { $0.field == field && $0.value == value }
+    }
 }
 
 public struct AccountIDConnectPatch: Encodable, Sendable {

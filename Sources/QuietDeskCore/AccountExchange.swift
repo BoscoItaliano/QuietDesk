@@ -175,7 +175,7 @@ public enum AccountExchange {
             guard finish.done, let h2 = finish.send else { throw invalidBridgeStep }
             completed = true
             try await sendHostResult(h2, over: wire, ending: finish.endSession, bridge: bridge)
-            return result
+            return finish.rejected.map(AccountHostExchangeResult.rejected) ?? result
         } onCancel: { connection.cancel() }
     }
 

@@ -36,13 +36,15 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public let platformRelay: Bool
     public let idConnect: Bool
     public let personalLines: Bool
+    public let reports: Bool?
 
     public init(platformNetwork: Bool = false, platformRelay: Bool = false, idConnect: Bool = false,
-                personalLines: Bool = false) {
+                personalLines: Bool = false, reports: Bool? = nil) {
         self.platformNetwork = platformNetwork
         self.platformRelay = platformRelay
         self.idConnect = idConnect
         self.personalLines = personalLines
+        self.reports = reports
     }
 }
 
