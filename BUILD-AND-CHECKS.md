@@ -1,5 +1,11 @@
 # 构建与检查记录
 
+## 真实组网、桌面账号进程和移动端 C ABI（2026-11-30，WP-09，`9dfa1d4`，合并于 `89cccf1`）
+
+- 桌面以 `QuietDeskTailnet --account --state-dir <绝对路径>` 启动，先发 `account.start`，按 JSON `id` 匹配并发响应。关闭 stdin 后停止节点。移动端用 `qd_account_start` 创建句柄，`qd_account_request` 收发，`qd_tailnet_free_string` 释放字符串，`qd_account_stop` 停止。每条账号线路使用独立状态目录。
+- Go 1.25 账号检查、Go 1.27.4 Tailnet 只读构建与测试、定向竞态、macOS/Windows 辅助程序交叉构建通过。macOS 动态库实调用通过 50 次并发请求及收尾，iOS arm64 和 Android arm64 库构建并确认三个账号符号。原有组网模式测试通过。
+- 真实 Headscale v0.29.8 本机 `--connectivity` 在分支及本地 `main` 通过。合并后首次入网与隔离对端映射耗时 18.404 秒，整组 54.80 秒。验证同账号 TCP 和 UDP 回显、线路内 QDAX1、两方向跨账号隔离及重启后沿用原节点且不再领取密钥。0、1、2 条线路的 RSS 中位数为 18,832、33,808、34,896 KiB，双线路来自标注的合成配置。未接入原生应用或公网实机。
+
 ## 首次线路分配后的入网重试（2026-11-30，`595811a`）
 
 - 真实 Headscale 联调发现，首次分配发出的 `lines.changed` 会取消旧的入网请求。内核现在保留真实失败的退避和成功后的冷却，取消的旧请求由刷新后的线路立即重试。
