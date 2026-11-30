@@ -1,5 +1,11 @@
 # 构建与检查记录
 
+## Rust 账号握手、凭据作用域与 Swift 互通（2026-11-30，WP-15，`60a54e8`，合并于 `1bfeea3`）
+
+- Rust 协议核心支持 `qd:` 地址、`QDPX` 四帧握手、按失败阶段重试备用线路、凭据控制与媒体通道，以及 `full` 作用域凭据端口映射。旧客户端入口保留既有行为。应用后续使用 `account_exchange::request_account`、`account_exchange::serve`、`Attempt::with_trusted_auxiliary` 和 `PortMappingViewer::start_trusted`。
+- Rust 单元 247 项与回环 26 项通过，`cargo fmt --check`、本机及 Windows x64、Windows ARM64、Android ARM64 的 Clippy 通过。完整 `run-windows-interop-checks.sh` 在隔离工作树里通过 65 项，包含既有 63 项及新增账号双向互通。完整互通在沙箱外运行以启用 VideoToolbox。仓库的 Rust 锁文件未改动。
+- 合并后在 `main` 复验 Rust 核心测试 273 项与 `run-windows-interop-checks.sh --account-only` 双向 2 项。合成内核桥覆盖握手、兼容入口、凭据控制、视频、批量及端口映射。真实账号内核、Windows 与 Android 真机随后联调。协议规范无需修改。
+
 ## Swift 账号握手与会话凭据作用域（2026-11-30，WP-10，`77a7b55`，合并于 `230b63d`）
 
 - Swift 核心支持 `qd:` 地址、账号内核桥接、`QDAX1` 握手搬运和凭据作用域。主控能区分收到 `H1` 前的线路失败、`H1` 校验失败和握手结论。被控能关联已认证连接的凭据 ID 和作用域。
