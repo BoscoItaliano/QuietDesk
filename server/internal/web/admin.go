@@ -26,6 +26,7 @@ type overview struct {
 	Instances              []lines.Instance
 	Relays                 []relayRow
 	IDSessions, IDFailures int
+	RelayUsed, RelayLimit  int64
 }
 
 func (w *Web) admin(response http.ResponseWriter, request *http.Request, session *Session) {
@@ -125,6 +126,7 @@ type accountPage struct {
 	Limit          int
 	Permissions    accountPermissions
 	SuspendedUntil int64
+	RelayUsage     accountRelayUsage
 }
 
 func (w *Web) adminAccount(response http.ResponseWriter, request *http.Request, session *Session) {
@@ -158,6 +160,8 @@ func (w *Web) adminAccount(response http.ResponseWriter, request *http.Request, 
 			err = w.updateAccount(request, session, item)
 		case "clear-id-suspension":
 			err = w.Sessions.ClearSuspension(ctx, w.sessionOperator(request, session), id)
+		case "relay-usage":
+			err = w.updateRelayUsage(ctx, request, session, item)
 		default:
 			err = badInput("请选择账号操作")
 		}
@@ -182,8 +186,13 @@ func (w *Web) adminAccount(response http.ResponseWriter, request *http.Request, 
 		w.fail(response, request, session, err)
 		return
 	}
+	usage, err := w.relayUsageFor(ctx, id, 30)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
 	w.render(response, request, http.StatusOK, Page{Title: "账号设置", View: "account", Session: session,
-		Data: accountPage{Item: item, Super: super, Limit: limit, Permissions: permissions, SuspendedUntil: until}})
+		Data: accountPage{Item: item, Super: super, Limit: limit, Permissions: permissions, SuspendedUntil: until, RelayUsage: usage}})
 }
 
 func (w *Web) updateAccount(request *http.Request, session *Session, item accountItem) error {

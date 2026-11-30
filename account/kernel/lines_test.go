@@ -44,6 +44,7 @@ type lineFixture struct {
 	public           ed25519.PublicKey
 	private          ed25519.PrivateKey
 	legacy           bool
+	relayQuota       bool
 	mode             atomic.Int32
 	enrolled         atomic.Int32
 	reported         atomic.Int32
@@ -61,6 +62,7 @@ type lineFixture struct {
 
 type lineFixtureOptions struct {
 	legacy              bool
+	relayQuota          bool
 	failLogin           bool
 	emitAssignmentEvent bool
 	hideInterfaces      bool
@@ -74,7 +76,7 @@ func lineTestKernel(t *testing.T, options lineFixtureOptions) (*kernel.Kernel, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &lineFixture{public: public, private: private, legacy: options.legacy, nodes: nodetest.New("100.64.0.92"),
+	f := &lineFixture{public: public, private: private, legacy: options.legacy, relayQuota: options.relayQuota, nodes: nodetest.New("100.64.0.92"),
 		listStarted: make(chan struct{}, 1), listCanceled: make(chan struct{}, 1),
 		personal: options.personal, personalReported: make(map[string]int)}
 	if options.emitAssignmentEvent {
@@ -121,7 +123,7 @@ func (f *lineFixture) serve(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/server/info":
 		value = wire.ServerInfo{ServerID: lineIssuer, Name: "Fixture", Registration: "closed", Time: now,
 			WebURL: "http://" + r.Host, CertKeys: []wire.SigningKey{{KID: "key1", Pub: wire.EncodeB64U(f.public)}},
-			Policy: wire.ServerPolicy{CertTTL: 86400, PresenceInterval: 30}}
+			Policy: wire.ServerPolicy{CertTTL: 86400, PresenceInterval: 30}, Features: wire.ServerFeatures{PlatformRelay: f.relayQuota}}
 	case "/api/v1/auth/login":
 		var req wire.LoginRequest
 		if json.NewDecoder(r.Body).Decode(&req) != nil {
@@ -162,12 +164,23 @@ func (f *lineFixture) serve(w http.ResponseWriter, r *http.Request) {
 		own := f.device
 		f.mu.Unlock()
 		on := true
-		value = wire.DirectoryResponse{Rev: 2, Devices: []wire.DirectoryDevice{
+		directory := wire.DirectoryResponse{Rev: 2, Devices: []wire.DirectoryDevice{
 			{UUID: own.UUID, NID: 123456789, Name: own.Name, Platform: own.Platform},
 			{UUID: routePeer, NID: 987654321, Name: "Fixture host", Platform: "macos", Online: true, Sharing: &on, AccountDirect: &on, Port: 5908,
 				Caps: []string{"host", "qdax1"}, LAN: []string{"fd00::14", "192.168.3.4", "192.168.3.5", "192.168.3.6"},
 				Lines: []wire.DirectoryLine{{Line: "platform", IP: "100.64.0.51"}}},
 		}}
+		if f.relayQuota {
+			directory.Devices[1].Relay = &wire.RelayPresence{Node: "rquota", Online: true}
+		}
+		value = directory
+	case "/api/v1/relay/tickets":
+		if !f.relayQuota {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(wire.CodeQuotaExceeded.HTTPStatus())
+		value = wire.ErrorResponse{Error: wire.APIError{Code: wire.CodeQuotaExceeded, Message: "Synthetic account relay quota"}}
 	case "/api/v1/lines":
 		if f.holdList.Load() {
 			f.listStarted <- struct{}{}
@@ -437,5 +450,20 @@ func TestAccountRoutesUseValidatedNativeAddressesWhenInterfacesAreHidden(t *test
 	plan, err := k.Routes(routePeer)
 	if err != nil || len(plan.Routes) != 3 || plan.Routes[0].Kind != "lan" {
 		t.Fatalf("Native LAN evidence did not restore the ordered LAN route: %v", err)
+	}
+}
+
+func TestAccountRoutesKeepLocalCandidatesWhenRelayQuotaIsExhausted(t *testing.T) {
+	k, _ := lineTestKernel(t, lineFixtureOptions{hideInterfaces: true, relayQuota: true})
+	waitLineCheck(t, "authenticated directory", func() bool { return len(k.Snapshot().Devices) == 2 })
+	if _, err := k.RoutesWithTicket(t.Context(), routePeer, true); kernel.PublicError(err).Code != string(wire.CodeQuotaExceeded) {
+		t.Fatalf("relay-only route did not preserve quota result: %v", err)
+	}
+	if err := k.SetHost(kernel.HostStatus{LAN: []string{"192.168.3.1"}}); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := k.RoutesWithTicket(t.Context(), routePeer, true)
+	if err != nil || len(plan.Routes) != 3 || slices.ContainsFunc(plan.Routes, func(route kernel.Route) bool { return route.Kind != "lan" }) {
+		t.Fatalf("local candidates were lost with exhausted relay quota: %+v, %v", plan, err)
 	}
 }

@@ -121,8 +121,18 @@ func (w *Web) me(response http.ResponseWriter, request *http.Request, session *S
 	if network == "" {
 		network = "尚未加入公共网络"
 	}
+	usage, err := w.relayUsageFor(ctx, session.Account.ID, 1)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	var used int64
+	if len(usage.History) != 0 {
+		used = usage.History[0].Bytes()
+	}
 	w.render(response, request, http.StatusOK, Page{Title: "个人中心", View: "overview", Session: session,
-		Data: overview{Username: accountName, Devices: len(list.Items), Online: online, Network: network}})
+		Data: overview{Username: accountName, Devices: len(list.Items), Online: online, Network: network,
+			RelayUsed: used, RelayLimit: usage.Effective.DailyBytes}})
 }
 
 func (w *Web) myDevices(response http.ResponseWriter, request *http.Request, session *Session) {

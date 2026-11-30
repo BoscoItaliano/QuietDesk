@@ -14,10 +14,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,7 +37,10 @@ type Config struct {
 	HandshakeTimeout time.Duration
 	IdleTimeout      time.Duration
 	TunnelTimeout    time.Duration
+	UsageURL         string
+	UsageKey         []byte
 	ticketNow        func() time.Time
+	usageClient      *http.Client
 }
 
 type Snapshot struct {
@@ -49,6 +54,7 @@ type Snapshot struct {
 	AssistedLeases         int     `json:"assistedLeases"`
 	AcceptedTickets        *uint64 `json:"acceptedTickets,omitempty"`
 	RejectedTickets        *uint64 `json:"rejectedTickets,omitempty"`
+	RateLimitedDatagrams   uint64  `json:"rateLimitedDatagrams,omitempty"`
 }
 
 type Server struct {
@@ -73,6 +79,12 @@ type Server struct {
 	rejected        atomic.Uint64
 	acceptedTickets atomic.Uint64
 	rejectedTickets atomic.Uint64
+	rateDropped     atomic.Uint64
+	meters          meterBook
+	reporter        *usageReporter
+	lifetime        context.Context
+	cancel          context.CancelFunc
+	closedDone      chan struct{}
 	wg              sync.WaitGroup
 }
 
@@ -104,6 +116,7 @@ type datagramLease struct {
 	viewer    net.Conn
 	viewerMu  sync.Mutex
 	hostReady chan struct{}
+	meter     *ticketMeter
 	// Assisted direct paths: both endpoints must have negotiated the capability and,
 	// after authenticating their desktop session, consented before any address leaves the node.
 	assist         bool
@@ -181,9 +194,15 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, errors.New("invalid relay resource configuration")
 	}
 	cfg.AccessKey = append([]byte(nil), cfg.AccessKey...)
+	reporter, err := newUsageReporter(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg.UsageKey = nil
 	s := &Server{cfg: cfg, ticketTCPIdle: ticketTCPIdle, hosts: make(map[string]*host), ticketHosts: make(map[string]*host), owners: make(map[string]string), pendingOwners: make(map[string]bool),
 		circuits: make(map[string]*circuit), datagrams: make(map[[16]byte]*datagramLease), connections: make(map[net.Conn]struct{}),
-		slots: make(chan struct{}, cfg.MaxConnections)}
+		slots: make(chan struct{}, cfg.MaxConnections), reporter: reporter, closedDone: make(chan struct{}),
+		meters: meterBook{limit: max(1024, 4*cfg.MaxConnections), meters: make(map[[32]byte]*ticketMeter)}}
 	if len(cfg.AccessKey) != 0 && cfg.StatePath != "" {
 		info, err := os.Lstat(cfg.StatePath)
 		if err == nil {
@@ -212,6 +231,7 @@ func NewServer(cfg Config) (*Server, error) {
 			return nil, err
 		}
 	}
+	s.lifetime, s.cancel = context.WithCancel(context.Background())
 	return s, nil
 }
 
@@ -237,6 +257,9 @@ func (s *Server) ServeWithProbe(listener net.Listener, udp net.PacketConn, probe
 	}
 	if serveProbe {
 		s.wg.Add(1)
+	}
+	if s.reporter != nil {
+		s.wg.Go(func() { s.reporter.run(s.lifetime, &s.meters) })
 	}
 	s.mu.Unlock()
 	if udp != nil {
@@ -284,6 +307,7 @@ func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		<-s.closedDone
 		return nil
 	}
 	s.closed = true
@@ -293,6 +317,8 @@ func (s *Server) Close() error {
 		connections = append(connections, conn)
 	}
 	s.mu.Unlock()
+	s.cancel()
+	defer close(s.closedDone)
 	if listener != nil {
 		listener.Close()
 	}
@@ -306,6 +332,12 @@ func (s *Server) Close() error {
 		conn.Close()
 	}
 	s.wg.Wait()
+	if s.reporter != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.reporter.report(ctx, &s.meters)
+		s.reporter.client.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -327,6 +359,7 @@ func (s *Server) Snapshot() Snapshot {
 		Connections: len(s.connections), OnlineDevices: len(s.hosts) + len(s.ticketHosts), PendingTunnels: pending,
 		ActiveTunnels: s.activeTunnels, DatagramSessions: len(s.datagrams), ForwardedDatagramBytes: s.forwarded.Load(),
 		RejectedDatagrams: s.rejected.Load(), AssistedLeases: assisted,
+		RateLimitedDatagrams: s.rateDropped.Load(),
 	}
 	if len(s.cfg.TicketKeys) != 0 {
 		accepted, rejected := s.acceptedTickets.Load(), s.rejectedTickets.Load()
@@ -359,8 +392,10 @@ func (s *Server) handle(conn net.Conn) {
 	}
 	ticketAuth := message.Ticket != nil && len(s.cfg.TicketKeys) != 0
 	hosts := s.hosts
+	var meter *ticketMeter
 	if ticketAuth {
-		ticket, valid := verifyRelayTicket(*message.Ticket, s.cfg.TicketKeys, s.cfg.TicketIssuer, s.cfg.NodeID, s.cfg.ticketNow().Unix())
+		now := s.cfg.ticketNow().Unix()
+		ticket, valid := verifyRelayTicket(*message.Ticket, s.cfg.TicketKeys, s.cfg.TicketIssuer, s.cfg.NodeID, now)
 		if !valid || !ticket.allows(message) {
 			s.rejectedTickets.Add(1)
 			WriteMessage(conn, Message{Op: "error", Error: "unauthorized"})
@@ -368,6 +403,14 @@ func (s *Server) handle(conn net.Conn) {
 		}
 		s.acceptedTickets.Add(1)
 		hosts = s.ticketHosts
+		if message.Op == "connect" || message.Op == "datagram" {
+			meter, valid = s.meters.acquire(*message.Ticket, ticket, s.reporter != nil, now)
+			if !valid {
+				WriteMessage(conn, Message{Op: "error", Error: "capacity"})
+				return
+			}
+			defer meter.reference(-1)
+		}
 		if message.Op == "info" && !ticket.allowsOnlineStatus(message.DeviceID) {
 			message.DeviceID = ""
 		}
@@ -395,13 +438,13 @@ func (s *Server) handle(conn net.Conn) {
 		if ticketAuth {
 			idle = s.ticketTCPIdle
 		}
-		s.connect(conn, message, hosts, idle)
+		s.connect(conn, message, hosts, idle, meter)
 	case "accept":
 		s.accept(conn, message, hosts)
 	case "datagram":
-		s.openDatagram(conn, message, hosts)
+		s.openDatagram(conn, message, hosts, meter)
 	case "info":
-		s.nodeInfo(conn, message, hosts)
+		s.nodeInfo(conn, message, hosts, ticketAuth)
 	default:
 		WriteMessage(conn, Message{Op: "error", Error: "unsupported"})
 	}
@@ -423,8 +466,16 @@ func (s *Server) capabilities() []string {
 	return capabilities
 }
 
-func (s *Server) nodeInfo(conn net.Conn, request Message, hosts map[string]*host) {
+func (s *Server) nodeInfo(conn net.Conn, request Message, hosts map[string]*host, ticketAuth bool) {
 	response := Message{Op: "nodeInfo", ServerVersion: NormalizedServerVersion(), Capabilities: s.capabilities()}
+	if ticketAuth {
+		if slices.Contains(request.Capabilities, "rate1") {
+			response.Capabilities = append(response.Capabilities, "rate1")
+		}
+		if s.reporter != nil && slices.Contains(request.Capabilities, "usage1") {
+			response.Capabilities = append(response.Capabilities, "usage1")
+		}
+	}
 	if request.DeviceID != "" {
 		s.mu.RLock()
 		online := hosts[request.DeviceID] != nil
@@ -700,7 +751,7 @@ func (h *host) send(message Message) error {
 	return WriteMessage(h.conn, message)
 }
 
-func (s *Server) connect(conn net.Conn, message Message, hosts map[string]*host, idle time.Duration) {
+func (s *Server) connect(conn net.Conn, message Message, hosts map[string]*host, idle time.Duration, meter *ticketMeter) {
 	id, err := randomHex()
 	if err != nil {
 		return
@@ -734,14 +785,20 @@ func (s *Server) connect(conn net.Conn, message Message, hosts map[string]*host,
 		s.activeTunnels++
 		s.mu.Unlock()
 		defer func() { s.mu.Lock(); s.activeTunnels--; s.mu.Unlock() }()
+		meter.activeChange(1)
+		defer meter.activeChange(-1)
+		ctx, cancel := context.WithCancel(s.lifetime)
+		defer cancel()
 		done := make(chan struct{}, 1)
 		go func() {
-			copyWithIdleBudget(peer, conn, idle)
+			copyTicket(ctx, peer, conn, idle, meter, 0)
+			cancel()
 			peer.Close()
 			conn.Close()
 			done <- struct{}{}
 		}()
-		copyWithIdleBudget(conn, peer, idle)
+		copyTicket(ctx, conn, peer, idle, meter, 1)
+		cancel()
 		peer.Close()
 		conn.Close()
 		<-done
@@ -778,9 +835,9 @@ func (s *Server) accept(conn net.Conn, message Message, hosts map[string]*host) 
 	}
 }
 
-func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*host) {
+func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*host, meter *ticketMeter) {
 	var id [16]byte
-	lease := &datagramLease{viewer: conn, hostReady: make(chan struct{}), notify: make(chan struct{}, 1), done: make(chan struct{})}
+	lease := &datagramLease{viewer: conn, hostReady: make(chan struct{}), notify: make(chan struct{}, 1), done: make(chan struct{}), meter: meter}
 	if _, err := rand.Read(id[:]); err != nil {
 		return
 	}
@@ -832,6 +889,8 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 		ServerVersion: NormalizedServerVersion(), Capabilities: s.capabilities()}) != nil {
 		return
 	}
+	meter.activeChange(1)
+	defer meter.activeChange(-1)
 	if lease.assist {
 		go func() {
 			for {
@@ -1001,6 +1060,17 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 			}
 			continue
 		}
+		meter := lease.meter
+		if meter != nil && meter.dirs[side] != nil && meter.dirs[side].take(len(packet.Payload)) != 0 {
+			s.rateDropped.Add(1)
+			lease.mu.Unlock()
+			s.mu.RUnlock()
+			if shouldWake {
+				lease.wake()
+			}
+			continue
+		}
+		meter.reference(1)
 		lease.sequences[other]++
 		outSeq := lease.sequences[other]
 		otherKey := lease.keys[other]
@@ -1014,10 +1084,12 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		packet.Sequence = outSeq
 		outgoing, err := EncodeDatagram(packet, otherKey[:])
 		if err == nil {
-			if _, err = conn.WriteTo(outgoing, destination); err == nil {
+			if n, err := conn.WriteTo(outgoing, destination); err == nil && n == len(outgoing) {
 				s.forwarded.Add(uint64(len(packet.Payload)))
+				meter.record(true, len(packet.Payload))
 			}
 		}
+		meter.reference(-1)
 	}
 }
 

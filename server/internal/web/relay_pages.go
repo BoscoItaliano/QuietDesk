@@ -9,7 +9,9 @@ import (
 	"strings"
 
 	"quietdesk/account/wire"
+	protocol "quietdesk/relay"
 	"quietdesk/server/internal/audit"
+	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/relay"
 )
 
@@ -17,6 +19,7 @@ type relayRow struct {
 	relay.Node
 	State, Command  string
 	CheckCurrentKey bool
+	Usage           relay.DailyUsage
 }
 
 type relayPage struct {
@@ -24,6 +27,7 @@ type relayPage struct {
 	Form                relay.Node
 	Super, Editing      bool
 	KeyFile, CurrentKey string
+	UsageKey, UsageNode string
 }
 
 func (w *Web) relayRows(ctx context.Context, currentKey string) ([]relayRow, error) {
@@ -32,12 +36,26 @@ func (w *Web) relayRows(ctx context.Context, currentKey string) ([]relayRow, err
 		return nil, err
 	}
 	now := w.Clock.Now()
+	settings, err := config.Read(ctx, w.DB)
+	if err != nil {
+		return nil, err
+	}
+	origin := settings.Origin(w.PublicURL)
 	rows := make([]relayRow, 0, len(nodes))
 	for _, node := range nodes {
 		endpoint, _ := url.Parse(node.Address)
+		usage, err := w.Relay.NodeUsage(ctx, node.ID, protocol.UsageDay(now))
+		if err != nil {
+			return nil, err
+		}
+		command := fmt.Sprintf("quietdesk-relay --listen :%s --cert /path/relay.crt --key /path/relay.key --ticket-key-file /path/ticket-keys.txt --ticket-issuer %s --node-id %s",
+			endpoint.Port(), w.Relay.ServerID, node.ID)
+		if node.UsageConfigured && strings.HasPrefix(origin, "https://") {
+			urlArgument := "'" + strings.ReplaceAll(origin+protocol.UsagePath, "'", "'\\''") + "'"
+			command += " --usage-url " + urlArgument + " --usage-key-file /path/usage-key.txt"
+		}
 		rows = append(rows, relayRow{Node: node, State: node.State(now), CheckCurrentKey: node.Enabled && currentKey != "" && node.Health.SignerKID != currentKey,
-			Command: fmt.Sprintf("quietdesk-relay --listen :%s --cert /path/relay.crt --key /path/relay.key --ticket-key-file /path/ticket-keys.txt --ticket-issuer %s --node-id %s",
-				endpoint.Port(), w.Relay.ServerID, node.ID)})
+			Command: command, Usage: usage})
 	}
 	return rows, nil
 }
@@ -62,8 +80,12 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 				node.CertSHA256 = &pin
 			}
 			var saved relay.Node
-			saved, err = w.Relay.Upsert(ctx, node)
+			saved, data.UsageKey, err = w.Relay.Register(ctx, node)
+			data.UsageNode = id
 			shouldCheck = err == nil && saved.Enabled
+		case "provision-usage":
+			data.UsageKey, err = w.Relay.ProvisionUsage(ctx, id)
+			data.UsageNode = id
 		case "enable", "disable":
 			err = w.Relay.SetEnabled(ctx, id, action == "enable")
 			shouldCheck = err == nil && action == "enable"
@@ -76,6 +98,9 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 		}
 		if errors.Is(err, relay.ErrInvalidNode) {
 			err = badInput("请检查节点名称、TLS 地址及 SHA‑256 证书指纹")
+		}
+		if errors.Is(err, relay.ErrUsageKeyConfigured) {
+			err = badInput("中继不存在或已配置用量密钥")
 		}
 		if err != nil {
 			w.fail(response, request, session, err)

@@ -57,9 +57,12 @@ private func udpPortIsFree(_ port: UInt16) -> Bool {
     return ipv4 >= 0 && ipv6 >= 0 && free4 && free6
 }
 
-private func relayPacket(_ sequence: UInt32, idr: Bool) -> VideoPacket {
-    VideoPacket(sequence: sequence, sps: idr ? Data([0x67, 0x64]) : Data(), pps: idr ? Data([0x68]) : Data(),
-                avcc: Data([0, 0, 0, 2, idr ? 0x65 : 0x41, 0x88]))
+private func relayPacket(_ sequence: UInt32, idr: Bool, payloadBytes: Int = 2) -> VideoPacket {
+    var size = UInt32(payloadBytes).bigEndian
+    var avcc = withUnsafeBytes(of: &size) { Data($0) }
+    avcc.append(contentsOf: [idr ? 0x65 : 0x41, 0x88])
+    if payloadBytes > 2 { avcc.append(Data(repeating: 0xaa, count: payloadBytes - 2)) }
+    return VideoPacket(sequence: sequence, sps: idr ? Data([0x67, 0x64]) : Data(), pps: idr ? Data([0x68]) : Data(), avcc: avcc)
 }
 
 private func exerciseNodeInspection(_ fixture: Fixture) throws {
@@ -108,10 +111,13 @@ private func exerciseNodeInspection(_ fixture: Fixture) throws {
     }
 }
 
-private func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false, wrongPairing: Bool = false, pinned: Bool = false, testMapping: Bool = false) throws {
+func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false, wrongPairing: Bool = false,
+                   pinned: Bool = false, testMapping: Bool = false, ticketCredentials: RelayAssistedCredentials? = nil) throws {
     let queue = DispatchQueue(label: "checks.relay.host-listener")
-    let key = try PairingKey.generate(), device = UUID()
-    let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
+    let key = try PairingKey.generate(), device = ticketCredentials?.deviceID ?? UUID()
+    let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: ticketCredentials == nil ? 8 : 1)
+    // The ticket fixture keyframe exceeds the 1,000 kbps bucket's 12,500-byte burst.
+    let keyframeBytes = ticketCredentials == nil ? 2 : 32 * 1024
     let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     let hostPort = RelayBox<UInt16>(0)
@@ -141,7 +147,7 @@ private func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false,
                 hostMedia.update { $0 = media }
                 media.onPrepareRecovery = { $0(true) }
                 media.onProduceRecoveryFrame = { [weak media] in
-                    sequence.update { $0 += 1 }; media?.sendVideo(relayPacket(sequence.read(), idr: true))
+                    sequence.update { $0 += 1 }; media?.sendVideo(relayPacket(sequence.read(), idr: true, payloadBytes: keyframeBytes))
                 }
                 media.onResumeFrames = { [weak media] in
                     sequence.update { $0 += 1 }; media?.sendVideo(relayPacket(sequence.read(), idr: false))
@@ -158,16 +164,19 @@ private func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false,
     hostPort.update { $0 = listener.port!.rawValue }
     let certificate = pinned ? try RelayNodeCertificate(data: fixture.authorities[0]) : nil
     let authorities = pinned ? [] : fixture.authorities
-    let agent = try RelayHostRegistration(endpoint: fixture.endpoint, accessKey: fixture.accessKey, deviceID: device,
-        ownerKey: PairingKey.generate().data, localPort: listener.port!.rawValue, certificateAuthorities: authorities, trustedCertificate: certificate)
+    let agent = try RelayHostRegistration(endpoint: fixture.endpoint,
+        credential: ticketCredentials?.host ?? .accessKey(fixture.accessKey), deviceID: device,
+        ownerKey: PairingKey.generate().data, localPort: listener.port!.rawValue, certificateAuthorities: authorities,
+        trustedCertificate: certificate, leafPin: ticketCredentials?.leafPin)
     hostAgent.update { $0 = agent }
     agent.onStatus = { status in
         if case .online = status { online.signal() }
         if case .failed(let error) = status, !shuttingDown.read() { errors.update { $0.append("Registration failed: \(error.localizedDescription)") } }
     }
     agent.start()
-    let bridge = try RelayViewerBridge(endpoint: fixture.endpoint, accessKey: fixture.accessKey, deviceID: device,
-        udpEnabled: udp, certificateAuthorities: authorities, trustedCertificate: certificate)
+    let bridge = try RelayViewerBridge(endpoint: fixture.endpoint,
+        credential: ticketCredentials?.viewer ?? .accessKey(fixture.accessKey), deviceID: device,
+        udpEnabled: udp, certificateAuthorities: authorities, trustedCertificate: certificate, leafPin: ticketCredentials?.leafPin)
     bridge.onServerInfo = { version, capabilities in bridgeInfo.update { $0 = (version, Set(capabilities)) } }
     bridge.onReady = { port in bridgePort.update { $0 = port }; localReady.signal() }
     bridge.onClose = { error in if !shuttingDown.read() && !wrongPairing { errors.update { $0.append("Bridge failed: \(error.localizedDescription)") } } }

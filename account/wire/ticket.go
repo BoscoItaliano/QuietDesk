@@ -28,6 +28,7 @@ type RelayTicket struct {
 	Target     string     `json:"tgt,omitempty"`
 	ExpiresAt  int64      `json:"exp"`
 	Kbps       int64      `json:"kbps"`
+	UsageID    string     `json:"uid,omitempty"`
 }
 
 func (t RelayTicket) valid() bool {
@@ -37,12 +38,17 @@ func (t RelayTicket) valid() bool {
 	}
 	switch t.Kind {
 	case TicketHost:
-		return t.Target == ""
+		return t.Target == "" && t.UsageID == ""
 	case TicketViewer:
-		return ValidDeviceUUID(t.Target)
+		return ValidDeviceUUID(t.Target) && (t.UsageID == "" || validTicketUsageID(t.UsageID))
 	default:
 		return false
 	}
+}
+
+func validTicketUsageID(value string) bool {
+	id, err := DecodeB64U(value)
+	return err == nil && len(id) == 16
 }
 
 func SignRelayTicket(claims RelayTicket, key ed25519.PrivateKey) (string, error) {

@@ -38,7 +38,7 @@ func (s *Service) Ticket(ctx context.Context, actor auth.Actor, request wire.Rel
 			return err
 		}
 		var node relay.Node
-		var target string
+		var target auth.Actor
 		switch {
 		case request.Kind == wire.TicketHost:
 			local, err := findParty(ctx, tx, "WHERE d.uuid=?", actor.DeviceUUID)
@@ -91,7 +91,7 @@ func (s *Service) Ticket(ctx context.Context, actor auth.Actor, request wire.Rel
 			if err != nil {
 				return err
 			}
-			target = host.actor.DeviceUUID
+			target = host.actor
 		default:
 			x, err := readSession(ctx, tx, request.Session)
 			if err != nil {
@@ -121,9 +121,9 @@ func (s *Service) Ticket(ctx context.Context, actor auth.Actor, request wire.Rel
 			if err != nil {
 				return err
 			}
-			target = host.actor.DeviceUUID
+			target = host.actor
 		}
-		response, err = s.Relay.Issue(ctx, tx, node, request.Kind, actor.DeviceUUID, target)
+		response, err = s.Relay.Issue(ctx, tx, node, request.Kind, actor, target, settings.Relay)
 		return err
 	})
 	return response, err

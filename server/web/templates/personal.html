@@ -13,7 +13,9 @@
 <section class="panel"><h2>今日 ID 会话失败</h2><p class="metric">{{$d.IDFailures}}</p></section>{{else}}
 <section class="panel">
 <h2>公共网络</h2>
-<p>{{$d.Network}}</p></section>{{end}}</div>
+<p>{{$d.Network}}</p></section>
+<section class="panel"><h2>今日平台中继用量（UTC）</h2><p>{{$d.RelayUsed}} 字节已上报</p>
+<p>每日上限 {{if $d.RelayLimit}}{{$d.RelayLimit}} 字节{{else}}不限{{end}}</p></section>{{end}}</div>
 {{if $d.Admin}}
 <section class="panel">
 <h2>公共网络健康</h2>{{range $d.Instances}}

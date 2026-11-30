@@ -97,10 +97,13 @@ func (k *Kernel) RoutesWithTicket(ctx context.Context, uuid string, ticketRelay 
 			}
 		}
 	}
+	var relayQuota error
 	if useRelay {
 		ticket, err := k.ViewerTicket(ctx, uuid, "")
 		if err == nil && ticket.Node == target.Relay.Node {
 			result.Routes = append(result.Routes, Route{Kind: "relay", RelayRoute: &ticket.RelayRoute, UDP: target.UDP})
+		} else if serviceCode(err) == wire.CodeQuotaExceeded {
+			relayQuota = err
 		}
 	}
 	k.mu.Lock()
@@ -112,6 +115,9 @@ func (k *Kernel) RoutesWithTicket(ctx context.Context, uuid string, ticketRelay 
 		return RoutePlan{}, noRoute("线路状态已变化，请重试")
 	}
 	if len(result.Routes) == 0 {
+		if relayQuota != nil {
+			return RoutePlan{}, relayQuota
+		}
 		return RoutePlan{}, noRoute("双方没有共同的可用线路")
 	}
 	return result, nil

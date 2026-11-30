@@ -116,7 +116,8 @@ func (s *Service) probe(ctx context.Context, node Node) (Health, error) {
 	}
 	defer connection.Close()
 	deadline, _ := ctx.Deadline()
-	if connection.SetDeadline(deadline) != nil || protocol.WriteMessage(connection, protocol.Message{Op: "info", Ticket: &ticket.Ticket}) != nil {
+	if connection.SetDeadline(deadline) != nil || protocol.WriteMessage(connection, protocol.Message{Op: "info", Ticket: &ticket.Ticket,
+		Capabilities: []string{"rate1", "usage1"}}) != nil {
 		return Health{}, errProbe
 	}
 	info, err := protocol.ReadMessage(connection)

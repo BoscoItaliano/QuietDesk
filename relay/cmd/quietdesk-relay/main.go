@@ -26,19 +26,22 @@ func main() {
 	ticketFile := flag.String("ticket-key-file", "", "file containing ticket key IDs and base64url Ed25519 public keys")
 	ticketIssuer := flag.String("ticket-issuer", "", "32-character account service server ID")
 	nodeID := flag.String("node-id", "", "relay node ID used by the account service")
+	usageURL := flag.String("usage-url", "", "HTTPS account service relay usage endpoint")
+	usageKeyFile := flag.String("usage-key-file", "", "private file containing the 256-bit hexadecimal usage key")
 	state := flag.String("state", "relay-state/state.json", "private durable device ownership state")
 	health := flag.String("health", "127.0.0.1:9091", "loopback HTTP health address; empty disables")
 	maxConnections := flag.Int("max-connections", 1024, "technical socket resource bound")
 	maxDevices := flag.Int("max-devices", 4096, "technical durable owner and live ticket registration bounds")
 	check := flag.Bool("check-config", false, "validate certificates and authorization configuration without listening")
 	flag.Parse()
-	if err := run(*listen, *certificate, *privateKey, *accessFile, *ticketFile, *ticketIssuer, *nodeID, *state, *health, *maxConnections, *maxDevices, *check); err != nil {
+	if err := run(*listen, *certificate, *privateKey, *accessFile, *ticketFile, *ticketIssuer, *nodeID, *usageURL, *usageKeyFile,
+		*state, *health, *maxConnections, *maxDevices, *check); err != nil {
 		fmt.Fprintln(os.Stderr, "Relay stopped:", err)
 		os.Exit(1)
 	}
 }
 
-func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer, nodeID, state, health string, maxConnections, maxDevices int, check bool) error {
+func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer, nodeID, usageURL, usageKeyFile, state, health string, maxConnections, maxDevices int, check bool) error {
 	if certificate == "" || privateKey == "" {
 		return fmt.Errorf("cert and key are required")
 	}
@@ -71,9 +74,23 @@ func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer,
 	if err != nil {
 		return fmt.Errorf("cannot load server certificate/key: %w", err)
 	}
+	var usageKey []byte
+	if usageKeyFile != "" {
+		data, err := relay.ReadPrivateFile(usageKeyFile, 128)
+		if err != nil {
+			return fmt.Errorf("cannot read private usage key file")
+		}
+		usageKey, err = hex.DecodeString(strings.TrimSpace(string(data)))
+		clear(data)
+		defer clear(usageKey)
+		if err != nil || len(usageKey) != 32 {
+			return fmt.Errorf("usage key file must contain 64 hexadecimal characters")
+		}
+	}
 	server, err := relay.NewServer(relay.Config{
 		AccessKey: access, TicketKeys: keys, TicketIssuer: ticketIssuer, NodeID: nodeID,
 		StatePath: state, MaxConnections: maxConnections, MaxDevices: maxDevices,
+		UsageURL: usageURL, UsageKey: usageKey,
 	})
 	if err != nil {
 		return err

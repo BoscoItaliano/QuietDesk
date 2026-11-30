@@ -223,21 +223,32 @@ func (s *Service) Create(ctx context.Context, actor auth.Actor, target int) (off
 			}
 		}
 		var nodeID sql.NullString
+		var relayQuota error
 		if settings.PlatformRelay {
 			node, err := s.readyRelay(ctx, tx, status)
 			if err == nil {
-				ticket, err := s.Relay.Issue(ctx, tx, node, wire.TicketViewer, x.viewer.DeviceUUID, x.host.DeviceUUID)
-				if err != nil {
+				ticket, err := s.Relay.Issue(ctx, tx, node, wire.TicketViewer, x.viewer, x.host, settings.Relay)
+				var failure auth.Failure
+				switch {
+				case err == nil:
+					routes = append(routes, wire.SessionRoute{Kind: wire.SessionRelay, RelayRoute: &ticket.RelayRoute, UDP: &node.Health.UDP})
+					nodeID = sql.NullString{String: node.ID, Valid: true}
+				case !errors.As(err, &failure):
+					return err
+				case failure.Response.Error.Code == wire.CodeQuotaExceeded:
+					relayQuota = err
+				case failure.Response.Error.Code != wire.CodeRelayUnavailable:
 					return err
 				}
-				routes = append(routes, wire.SessionRoute{Kind: wire.SessionRelay, RelayRoute: &ticket.RelayRoute, UDP: &node.Health.UDP})
-				nodeID = sql.NullString{String: node.ID, Valid: true}
 			} else if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
 		}
 		if len(routes) == 0 {
 			declined = noRoute
+			if relayQuota != nil {
+				declined = relayQuota
+			}
 			_, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id=?`, id)
 			return err
 		}

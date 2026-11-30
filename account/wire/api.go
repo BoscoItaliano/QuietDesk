@@ -389,6 +389,7 @@ const (
 	CodePOWInvalid         ErrorCode = "pow_invalid"
 	CodeRateLimited        ErrorCode = "rate_limited"
 	CodeQuotaExceeded      ErrorCode = "quota_exceeded"
+	CodeReplay             ErrorCode = "replay"
 	CodeUpstreamError      ErrorCode = "upstream_error"
 	CodeRelayUnavailable   ErrorCode = "relay_unavailable"
 	CodeUnavailable        ErrorCode = "unavailable"
@@ -404,7 +405,7 @@ func (code ErrorCode) HTTPStatus() int {
 		return http.StatusForbidden
 	case CodeNotFound, CodeTargetUnavailable:
 		return http.StatusNotFound
-	case CodeDeviceConflict, CodeDeviceLimit, CodeNoRoute, CodeLineUnavailable, CodeCapacity:
+	case CodeDeviceConflict, CodeDeviceLimit, CodeNoRoute, CodeLineUnavailable, CodeCapacity, CodeReplay:
 		return http.StatusConflict
 	case CodeExpired, CodeTokenInvalid:
 		return http.StatusGone

@@ -1,0 +1,266 @@
+package relay
+
+import (
+	"context"
+	"crypto/sha256"
+	"io"
+	"math"
+	"net"
+	"sort"
+	"sync"
+	"time"
+)
+
+type bucket struct {
+	mu       sync.Mutex
+	rate     float64
+	capacity int
+	credit   float64
+	updated  time.Time
+}
+
+func newBucket(kbps int64) *bucket {
+	rate := float64(kbps) * 125
+	capacity := int(max(MaxDatagramPayload, min(rate/10, 32*1024)))
+	return &bucket{rate: rate, capacity: capacity, credit: float64(capacity), updated: time.Now()}
+}
+
+func (b *bucket) take(n int) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	b.credit = min(float64(b.capacity), b.credit+now.Sub(b.updated).Seconds()*b.rate)
+	b.updated = now
+	if b.credit >= float64(n) {
+		b.credit -= float64(n)
+		return 0
+	}
+	return max(time.Nanosecond, time.Duration(math.Ceil((float64(n)-b.credit)/b.rate*float64(time.Second))))
+}
+
+func (b *bucket) wait(ctx context.Context, n int) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		delay := b.take(n)
+		if delay == 0 {
+			return nil
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+type meterBook struct {
+	mu     sync.Mutex
+	limit  int
+	meters map[[32]byte]*ticketMeter
+}
+
+type ticketMeter struct {
+	book   *meterBook
+	ticket relayTicket
+	dirs   [2]*bucket
+	refs   int
+	active int
+	since  time.Time
+	days   map[int64]*meterDay
+}
+
+type meterDay struct {
+	row      UsageRecord
+	ack      UsageRecord
+	duration time.Duration
+}
+
+type pendingUsage struct {
+	row UsageRecord
+	day *meterDay
+}
+
+func (b *meterBook) acquire(raw string, ticket relayTicket, reporting bool, now int64) (*ticketMeter, bool) {
+	reporting = reporting && ticket.UsageID != ""
+	if *ticket.Kbps == 0 && !reporting {
+		return nil, true
+	}
+	id := sha256.Sum256([]byte(raw))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if meter := b.meters[id]; meter != nil {
+		meter.refs++
+		return meter, true
+	}
+	if len(b.meters) >= b.limit {
+		b.pruneLocked(now)
+		if len(b.meters) >= b.limit {
+			return nil, false
+		}
+	}
+	m := &ticketMeter{book: b, ticket: ticket, refs: 1}
+	if *ticket.Kbps != 0 {
+		m.dirs = [2]*bucket{newBucket(*ticket.Kbps), newBucket(*ticket.Kbps)}
+	}
+	if reporting {
+		m.days = make(map[int64]*meterDay)
+	}
+	b.meters[id] = m
+	return m, true
+}
+
+func (b *meterBook) pruneLocked(now int64) {
+	for id, meter := range b.meters {
+		if meter.refs != 0 || meter.ticket.Expires >= now {
+			continue
+		}
+		unconfirmed := false
+		for _, day := range meter.days {
+			unconfirmed = unconfirmed || day.row != day.ack
+		}
+		if !unconfirmed {
+			delete(b.meters, id)
+		}
+	}
+}
+
+func (m *ticketMeter) reference(change int) {
+	if m != nil {
+		m.book.mu.Lock()
+		m.refs += change
+		m.book.mu.Unlock()
+	}
+}
+
+func (m *ticketMeter) daysAt(day int64) *meterDay {
+	result := m.days[day]
+	if result == nil {
+		result = &meterDay{row: UsageRecord{UID: m.ticket.UsageID, Device: m.ticket.Device, Target: m.ticket.targetDevice, Day: day}}
+		result.ack = result.row
+		m.days[day] = result
+	}
+	return result
+}
+
+func (m *ticketMeter) activeChange(change int) {
+	if m == nil || m.days == nil {
+		return
+	}
+	m.book.mu.Lock()
+	defer m.book.mu.Unlock()
+	now := time.Now()
+	m.tickLocked(now)
+	m.active += change
+	if m.active > 0 && m.since.IsZero() {
+		m.since = now
+	}
+	if m.active == 0 {
+		m.since = time.Time{}
+	}
+}
+
+func (m *ticketMeter) tickLocked(now time.Time) {
+	if m.since.IsZero() || !now.After(m.since) {
+		return
+	}
+	for cursor := m.since; cursor.Before(now); {
+		day := UsageDay(cursor)
+		end := time.Unix((day+1)*86400, 0)
+		if now.Before(end) {
+			end = now
+		}
+		item := m.daysAt(day)
+		item.duration = min(24*time.Hour, item.duration+end.Sub(cursor))
+		item.row.Seconds = int64(item.duration / time.Second)
+		cursor = end
+	}
+	m.since = now
+}
+
+func (m *ticketMeter) record(udp bool, n int) {
+	if m == nil || m.days == nil || n == 0 {
+		return
+	}
+	m.book.mu.Lock()
+	defer m.book.mu.Unlock()
+	row := &m.daysAt(UsageDay(time.Now())).row
+	counter := &row.TCP
+	if udp {
+		counter = &row.UDP
+	}
+	*counter += min(int64(n), math.MaxInt64-*counter)
+}
+
+func (b *meterBook) snapshot(now time.Time) []pendingUsage {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var rows []pendingUsage
+	for _, meter := range b.meters {
+		meter.tickLocked(now)
+		for _, day := range meter.days {
+			if day.row != day.ack {
+				rows = append(rows, pendingUsage{day.row, day})
+			}
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].row.Day != rows[j].row.Day {
+			return rows[i].row.Day < rows[j].row.Day
+		}
+		return rows[i].row.UID < rows[j].row.UID
+	})
+	return rows
+}
+
+func (b *meterBook) acknowledge(sent []pendingUsage, now int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, row := range sent {
+		row.day.ack = row.row
+	}
+	b.pruneLocked(now)
+}
+
+type meterWriter struct {
+	idleWriter
+	ctx    context.Context
+	meter  *ticketMeter
+	bucket *bucket
+}
+
+func (w meterWriter) Write(data []byte) (int, error) {
+	written := 0
+	for len(data) != 0 {
+		size := len(data)
+		if w.bucket != nil {
+			size = min(size, w.bucket.capacity)
+			if err := w.bucket.wait(w.ctx, size); err != nil {
+				return written, err
+			}
+		}
+		n, err := w.idleWriter.Write(data[:size])
+		w.meter.record(false, n)
+		written += n
+		data = data[n:]
+		if err != nil {
+			return written, err
+		}
+		if n != size {
+			return written, io.ErrShortWrite
+		}
+	}
+	return written, nil
+}
+
+func copyTicket(ctx context.Context, destination, source net.Conn, idle time.Duration, meter *ticketMeter, direction byte) {
+	if meter == nil {
+		copyWithIdleBudget(destination, source, idle)
+		return
+	}
+	w := meterWriter{idleWriter{destination, idle}, ctx, meter, meter.dirs[direction]}
+	io.CopyBuffer(w, idleReader{source, idle}, make([]byte, 32*1024))
+}
