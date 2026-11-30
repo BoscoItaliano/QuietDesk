@@ -691,34 +691,34 @@ static MAPPINGS: LazyLock<Mutex<HashMap<String, ActivePortMapping>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PortMappingStart {
+    id: String,
+    host: String,
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    code: String,
+    target_host: String,
+    target_port: u16,
+    #[serde(default)]
+    local_port: u16,
+    device_id: Option<String>,
+    relay_endpoint: Option<String>,
+    relay_access_key: Option<String>,
+    relay_device_id: Option<String>,
+    relay_strategy: Option<RelayConnectionStrategy>,
+    relay_pinned_cert: Option<String>,
+    #[serde(rename = "relayCertSHA256")]
+    relay_cert_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum PortMappingCmd {
-    Start {
-        id: String,
-        host: String,
-        #[serde(default)]
-        port: u16,
-        #[serde(default)]
-        code: String,
-        target_host: String,
-        target_port: u16,
-        #[serde(default)]
-        local_port: u16,
-        device_id: Option<String>,
-        relay_endpoint: Option<String>,
-        relay_access_key: Option<String>,
-        relay_device_id: Option<String>,
-        relay_strategy: Option<RelayConnectionStrategy>,
-        relay_pinned_cert: Option<String>,
-        #[serde(rename = "relayCertSHA256")]
-        relay_cert_sha256: Option<String>,
-    },
-    Status {
-        id: Option<String>,
-    },
-    Stop {
-        id: String,
-    },
+    Start(Box<PortMappingStart>),
+    Status { id: Option<String> },
+    Stop { id: String },
     StopAll,
 }
 
@@ -755,22 +755,23 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
         }
     };
     match cmd {
-        PortMappingCmd::Start {
-            id,
-            host,
-            port,
-            code,
-            target_host,
-            target_port,
-            local_port,
-            device_id,
-            relay_endpoint,
-            relay_access_key,
-            relay_device_id,
-            relay_strategy,
-            relay_pinned_cert,
-            relay_cert_sha256,
-        } => {
+        PortMappingCmd::Start(request) => {
+            let PortMappingStart {
+                id,
+                host,
+                port,
+                code,
+                target_host,
+                target_port,
+                local_port,
+                device_id,
+                relay_endpoint,
+                relay_access_key,
+                relay_device_id,
+                relay_strategy,
+                relay_pinned_cert,
+                relay_cert_sha256,
+            } = *request;
             let target = match PortMappingTarget::new(&target_host, target_port) {
                 Ok(t) => t,
                 Err(err) => return json!({ "ok": false, "error": err.to_string() }).to_string(),
@@ -973,5 +974,34 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
             MAPPINGS.lock().unwrap().clear();
             json!({ "ok": true }).to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_start_keeps_both_relay_pin_encodings() {
+        let base = json!({
+            "op": "start", "id": "fixture", "host": "127.0.0.1",
+            "targetHost": "127.0.0.1", "targetPort": 9191,
+        });
+        let mut legacy = base.clone();
+        legacy["relayPinnedCert"] = json!("fixture-der");
+        let PortMappingCmd::Start(legacy) = serde_json::from_value(legacy).unwrap() else {
+            panic!("expected a legacy mapping start");
+        };
+        assert_eq!(legacy.relay_pinned_cert.as_deref(), Some("fixture-der"));
+        assert!(legacy.relay_cert_sha256.is_none());
+
+        let mut synced = base;
+        let pin = "aa".repeat(32);
+        synced["relayCertSHA256"] = json!(pin);
+        let PortMappingCmd::Start(synced) = serde_json::from_value(synced).unwrap() else {
+            panic!("expected an account relay mapping start");
+        };
+        assert!(synced.relay_pinned_cert.is_none());
+        assert_eq!(synced.relay_cert_sha256.as_deref(), Some(pin.as_str()));
     }
 }
