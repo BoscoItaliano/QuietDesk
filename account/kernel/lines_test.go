@@ -60,6 +60,7 @@ type lineFixtureOptions struct {
 	legacy              bool
 	failLogin           bool
 	emitAssignmentEvent bool
+	hideInterfaces      bool
 }
 
 func lineTestKernel(t *testing.T, options lineFixtureOptions) (*kernel.Kernel, *lineFixture) {
@@ -83,9 +84,13 @@ func lineTestKernel(t *testing.T, options lineFixtureOptions) (*kernel.Kernel, *
 	if _, err := rand.Read(storage[:]); err != nil {
 		t.Fatal(err)
 	}
+	addresses := func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("192.168.3.1")} }
+	if options.hideInterfaces {
+		addresses = func() []netip.Addr { return nil }
+	}
 	k, err := kernel.Open(kernel.Options{StateDir: filepath.Join(t.TempDir(), "state"), StorageKey: storage[:], DefaultServer: server.URL,
 		AllowLoopbackHTTP: true, Foreground: true, Clock: &f.clock, Nodes: f.nodes,
-		LocalAddresses: func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("192.168.3.1")} },
+		LocalAddresses: addresses,
 		Device:         kernel.DeviceMetadata{Name: "Fixture", Platform: "android", AppVersion: "0.8.0", Caps: []string{"viewer", "qdax1"}}})
 	if err != nil {
 		t.Fatal(err)
@@ -394,5 +399,23 @@ func TestAccountRoutesPreferLANAndRequireOnlineVerifiedPeer(t *testing.T) {
 	}
 	if _, err := k.LineOpen("platform", ip.String(), 2222); err == nil {
 		t.Fatal("accepted unadvertised destination port")
+	}
+}
+
+func TestAccountRoutesUseValidatedNativeAddressesWhenInterfacesAreHidden(t *testing.T) {
+	k, _ := lineTestKernel(t, lineFixtureOptions{hideInterfaces: true})
+	waitLineCheck(t, "authenticated directory", func() bool { return len(k.Snapshot().Devices) == 2 })
+	if _, err := k.Routes(routePeer); kernel.PublicError(err).Code != "no_route" {
+		t.Fatal("LAN route was manufactured without local addresses")
+	}
+	if err := k.SetHost(kernel.HostStatus{LAN: []string{"127.0.0.1"}}); err != kernel.ErrInvalid {
+		t.Fatal("Loopback address was accepted as native LAN evidence")
+	}
+	if err := k.SetHost(kernel.HostStatus{LAN: []string{"192.168.3.1"}}); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := k.Routes(routePeer)
+	if err != nil || len(plan.Routes) != 3 || plan.Routes[0].Kind != "lan" {
+		t.Fatalf("Native LAN evidence did not restore the ordered LAN route: %v", err)
 	}
 }

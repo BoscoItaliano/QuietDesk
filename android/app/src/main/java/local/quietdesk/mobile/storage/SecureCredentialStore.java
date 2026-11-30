@@ -7,6 +7,8 @@ import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.UUID;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -32,6 +34,8 @@ public final class SecureCredentialStore {
 
     private static final String KEYSTORE_PROVIDER = "AndroidKeyStore";
     private static final String KEY_ALIAS = "quietdesk_pairing_aes_v1";
+    private static final String ACCOUNT_ALIAS = "quietdesk_account_aes_v1";
+    private static final String ACCOUNT_KEY = "account_storage_key_v1";
     private static final String PREFS_NAME = "quietdesk_encrypted_secrets";
     private static final int GCM_IV_BYTES = 12;
     private static final int GCM_TAG_BITS = 128;
@@ -51,7 +55,11 @@ public final class SecureCredentialStore {
     }
 
     private String encrypt(String plaintext) throws Exception {
-        SecretKey key = getOrCreateSecretKey();
+        return encrypt(plaintext, KEY_ALIAS);
+    }
+
+    private String encrypt(String plaintext, String alias) throws Exception {
+        SecretKey key = getOrCreateSecretKey(alias);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key);
         byte[] iv = cipher.getIV();
@@ -74,6 +82,10 @@ public final class SecureCredentialStore {
     }
 
     private String decrypt(String encoded) {
+        return decrypt(encoded, KEY_ALIAS);
+    }
+
+    private String decrypt(String encoded, String alias) {
         if (encoded == null || encoded.isEmpty()) {
             return null;
         }
@@ -87,7 +99,7 @@ public final class SecureCredentialStore {
             System.arraycopy(combined, 0, iv, 0, GCM_IV_BYTES);
             System.arraycopy(combined, GCM_IV_BYTES, ciphertext, 0, ciphertext.length);
 
-            SecretKey key = getOrCreateSecretKey();
+            SecretKey key = getOrCreateSecretKey(alias);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
             byte[] plain = cipher.doFinal(ciphertext);
@@ -237,16 +249,55 @@ public final class SecureCredentialStore {
         }
     }
 
-    private static synchronized SecretKey getOrCreateSecretKey() throws Exception {
+    public synchronized String accountStorageKey() throws Exception {
+        String saved = decrypt(prefs.getString(ACCOUNT_KEY, null), ACCOUNT_ALIAS);
+        if (saved != null) {
+            byte[] decoded = null;
+            try {
+                decoded = Base64.decode(saved, Base64.NO_WRAP);
+                if (decoded.length == 32 && Base64.encodeToString(decoded, Base64.NO_WRAP).equals(saved)) return saved;
+            } catch (IllegalArgumentException ignored) {
+                // A new account key lets the kernel preserve and quarantine unreadable state.
+            } finally {
+                if (decoded != null) Arrays.fill(decoded, (byte) 0);
+            }
+        }
+        byte[] raw = new byte[32];
+        new SecureRandom().nextBytes(raw);
+        try {
+            String key = Base64.encodeToString(raw, Base64.NO_WRAP);
+            String encrypted;
+            try {
+                encrypted = encrypt(key, ACCOUNT_ALIAS);
+            } catch (android.security.keystore.KeyPermanentlyInvalidatedException error) {
+                KeyStore keystore = KeyStore.getInstance(KEYSTORE_PROVIDER);
+                keystore.load(null);
+                keystore.deleteEntry(ACCOUNT_ALIAS);
+                encrypted = encrypt(key, ACCOUNT_ALIAS);
+            }
+            if (!prefs.edit().putString(ACCOUNT_KEY, encrypted).commit()) {
+                throw new IllegalStateException("无法保存账号存储密钥");
+            }
+            return key;
+        } finally {
+            Arrays.fill(raw, (byte) 0);
+        }
+    }
+
+    private static SecretKey getOrCreateSecretKey() throws Exception {
+        return getOrCreateSecretKey(KEY_ALIAS);
+    }
+
+    private static synchronized SecretKey getOrCreateSecretKey(String alias) throws Exception {
         KeyStore ks = KeyStore.getInstance(KEYSTORE_PROVIDER);
         ks.load(null);
-        KeyStore.Entry existing = ks.getEntry(KEY_ALIAS, null);
+        KeyStore.Entry existing = ks.getEntry(alias, null);
         if (existing instanceof KeyStore.SecretKeyEntry) {
             return ((KeyStore.SecretKeyEntry) existing).getSecretKey();
         }
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER);
         KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
-                        KEY_ALIAS,
+                        alias,
                         KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)

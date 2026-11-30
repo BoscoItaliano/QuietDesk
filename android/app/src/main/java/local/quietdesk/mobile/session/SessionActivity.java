@@ -61,6 +61,7 @@ import java.util.List;
 import java.util.Locale;
 import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.core.NativeBridge;
+import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.storage.DeviceRecord;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
 import local.quietdesk.mobile.storage.RelayNodeStore;
@@ -76,6 +77,9 @@ import org.json.JSONObject;
  * multi-display switching, session effects/unlock, and on-demand clipboard/file transfer.
  */
 public final class SessionActivity extends Activity implements TouchInputController.Callback {
+    public static final String EXTRA_ACCOUNT_NID = "account_nid";
+    public static final String EXTRA_ACCOUNT_NAME = "account_name";
+    private boolean accountViewer;
     public static final String EXTRA_RECORD_ID = "record_id";
 
     private static volatile int activeSessionCount = 0;
@@ -271,10 +275,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         store = new DeviceRecordStore(this);
-        String recordId = getIntent().getStringExtra(EXTRA_RECORD_ID);
-        record = store.findById(recordId);
-        String pairingCode = record == null || record.requestApproval ? null : store.secrets.loadPairingCode(record.id);
-        if (record == null || (!record.requestApproval && pairingCode == null)) {
+        int nid = getIntent().getIntExtra(EXTRA_ACCOUNT_NID, 0);
+        accountViewer = nid >= 100000000 && nid <= 999999999;
+        if (accountViewer) {
+            record = new DeviceRecord("", getIntent().getStringExtra(EXTRA_ACCOUNT_NAME), "qd:" + nid, 5908, "",
+                    false, 1920, 60, 12, "", "direct", "", "", 0);
+        } else {
+            record = store.findById(getIntent().getStringExtra(EXTRA_RECORD_ID));
+        }
+        String pairingCode = accountViewer || record == null || record.requestApproval ? null : store.secrets.loadPairingCode(record.id);
+        if (record == null || (!accountViewer && !record.requestApproval && pairingCode == null)) {
             finish();
             return;
         }
@@ -1027,8 +1037,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
         cfg.put("host", record.address);
         cfg.put("port", record.port);
         cfg.put("allowUdp", !record.tcpOnly);
-        cfg.put("deviceId", store.viewerDeviceId());
-        cfg.put("deviceName", store.viewerDeviceName());
+        JSONObject accountDevice = accountViewer ? AccountManager.get(this).state().optJSONObject("device") : null;
+        cfg.put("deviceId", accountDevice != null ? accountDevice.optString("uuid") : store.viewerDeviceId());
+        cfg.put("deviceName", accountDevice != null ? accountDevice.optString("name") : store.viewerDeviceName());
 
         if (record.relayStrategy != null && !"direct".equals(record.relayStrategy)) {
             cfg.put("relayStrategy", record.relayStrategy);
@@ -1152,7 +1163,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
             sessionHandle = NativeBridge.viewerStart(cfg.toString());
             if (sessionHandle == 0) {
-                showOverlay("无法启动会话", "连接配置或中继密钥无效，请检查地址与配对码", null, null, "返回");
+                showOverlay("无法启动会话", accountViewer ? "无法初始化账号连接" : "连接配置或中继密钥无效，请检查地址与配对码", null, null, "返回");
                 return;
             }
             registerNetworkHandoffMonitor();
@@ -1571,7 +1582,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                             hostName = remoteName;
                         }
                         updateSessionChrome();
-                        store.updateConfirmedHost(record.id, remoteName, remoteId);
+                        if (!accountViewer) store.updateConfirmedHost(record.id, remoteName, remoteId);
                         applyAspectFitLayout();
                         updatePanelStatus();
                         refreshOperationsPage(true);
@@ -1755,6 +1766,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         updatePanelStatus();
                         break;
                     }
+                    case "accountRoute":
+                        relayPathStatus = ev.optString("label");
+                        updateSessionChrome();
+                        updatePanelStatus();
+                        refreshOperationsPage(true);
+                        break;
                     case "relayPath": {
                         updateRelayPath(ev.optString("state", ""), ev.optBoolean("viaTailnet", false));
                         updatePanelStatus();

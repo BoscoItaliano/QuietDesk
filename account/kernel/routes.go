@@ -39,6 +39,7 @@ func (k *Kernel) Routes(uuid string) (RoutePlan, error) {
 	}
 	generation := k.lineEpoch
 	target, ok := k.routeTargetLocked(uuid)
+	reportedLAN := len(k.host.LAN) > 0
 	var local []wire.Line
 	for _, line := range k.lineRoutes {
 		if !k.state.DisabledLines[line.ID] {
@@ -66,11 +67,9 @@ func (k *Kernel) Routes(uuid string) (RoutePlan, error) {
 		return RoutePlan{}, noRoute("对方尚未发布共享端口")
 	}
 	result := RoutePlan{Mode: "account", Target: ExchangeTarget{UUID: target.UUID, NID: target.NID, Name: target.Name, Platform: target.Platform}}
-	for _, address := range k.localAddresses() {
-		if address.IsGlobalUnicast() {
-			result.Routes = append(result.Routes, lanRoutes(target.LAN, target.Port)...)
-			break
-		}
+	// The native app may have access to local addresses that Go cannot enumerate.
+	if reportedLAN || slices.ContainsFunc(k.localAddresses(), netip.Addr.IsGlobalUnicast) {
+		result.Routes = append(result.Routes, lanRoutes(target.LAN, target.Port)...)
 	}
 	if k.nodes != nil {
 		for _, line := range local {

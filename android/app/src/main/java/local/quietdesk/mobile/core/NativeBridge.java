@@ -1,5 +1,7 @@
 package local.quietdesk.mobile.core;
 
+import java.nio.charset.StandardCharsets;
+
 public final class NativeBridge {
     static {
         try {
@@ -47,6 +49,13 @@ public final class NativeBridge {
     public static native String relayProbeCertificate(String endpoint);
 
     public static native String relayInspectNode(String configJson);
+
+    public static String accountCommand(String commandJson) {
+        byte[] reply = accountCommandUtf8(commandJson.getBytes(StandardCharsets.UTF_8));
+        return reply == null ? "" : new String(reply, StandardCharsets.UTF_8);
+    }
+
+    private static native byte[] accountCommandUtf8(byte[] commandJson);
 
     public static native String tailnetCommand(String cmdJson);
 

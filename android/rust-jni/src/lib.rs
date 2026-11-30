@@ -5,6 +5,8 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+mod account_bridge;
+mod account_viewer;
 mod host_bridge;
 pub mod jni_ffi;
 mod tailnet_bridge;
@@ -13,6 +15,7 @@ use jni_ffi::{
     JNIEnv, jboolean, jbyteArray, jclass, jfloatArray, jint, jlong, jstring, make_jbyte_array,
     make_jfloat_array, make_jstring, read_jbyte_array, read_jstring,
 };
+use quietdesk_core::account::parse_account_address;
 use quietdesk_core::audio::{AudioPlayout, INTERLEAVED_SAMPLES};
 use quietdesk_core::audio_session::{AudioPlayback, PlaybackEvent};
 use quietdesk_core::clipboard::{
@@ -1306,11 +1309,19 @@ fn start_viewer_internal(config_json: &str) -> u64 {
     let Ok(cfg) = serde_json::from_str::<StartViewerConfig>(config_json) else {
         return 0;
     };
-    let Ok(key) = PairingKey::parse(&cfg.code) else {
+    let Ok(account_target) = parse_account_address(&cfg.host) else {
         return 0;
     };
-    let Some((strategy, parsed_relay)) = parse_viewer_route(&cfg) else {
-        return 0;
+    let legacy = if account_target.is_none() {
+        let Ok(key) = PairingKey::parse(&cfg.code) else {
+            return 0;
+        };
+        let Some((strategy, relay)) = parse_viewer_route(&cfg) else {
+            return 0;
+        };
+        Some((key, strategy, relay))
+    } else {
+        None
     };
     let approved_id = cfg.approved_id;
     let quality = StreamSettings::new(cfg.longest_edge, cfg.frames_per_second, cfg.megabits);
@@ -1356,10 +1367,9 @@ fn start_viewer_internal(config_json: &str) -> u64 {
     RUNTIME.spawn(async move {
         let status_ref = session_ref.clone();
         let dial_host = host.clone();
-        let dial_key = key.clone();
-        let dial_relay = parsed_relay.clone();
         let dial_events_ref = session_ref.clone();
-        let run_key = key.clone();
+        let run_key = legacy.as_ref().map(|(key, _, _)| key.clone());
+        let account_grant = Arc::new(account_viewer::ReconnectGrant::default());
         let run_ref = session_ref.clone();
         let run_identity = identity.clone();
         let run_storage = storage_dir.clone();
@@ -1393,10 +1403,18 @@ fn start_viewer_internal(config_json: &str) -> u64 {
             },
             move || {
                 let host = dial_host.clone();
-                let key = dial_key.clone();
-                let relay_opt = dial_relay.clone();
+                let legacy = legacy.clone();
                 let ev_ref = dial_events_ref.clone();
+                let account_grant = account_grant.clone();
                 async move {
+                    if let Some(nid) = account_target {
+                        let (stream, hello, route) = account_viewer::viewer(nid, &account_grant).await?;
+                        ev_ref.shared.lock().unwrap().events.push_back(json!({
+                            "event": "accountRoute", "label": &route.label
+                        }));
+                        return Ok((stream, Some(hello), None, None, Some(route)));
+                    }
+                    let (key, strategy, relay_opt) = legacy.expect("manual viewer configuration is parsed");
                     let dial_direct_or_tailnet = |target_host: String, target_port: u16, dial_key: PairingKey, ev_sink: Arc<ViewerBridgeSession>| async move {
                         if quietdesk_core::tailnet::embedded_host(&target_host).is_some() {
                             let th = target_host.clone();
@@ -1436,7 +1454,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     if strategy == RelayConnectionStrategy::Direct || relay_opt.is_none() {
                         let (stream, hello, tn_opt) =
                             dial_direct_or_tailnet(host, port, key, ev_ref).await?;
-                        return Ok((stream, hello, None, tn_opt));
+                        return Ok((stream, hello, None, tn_opt, None));
                     }
                     if strategy == RelayConnectionStrategy::Automatic
                         && !host.trim().is_empty()
@@ -1459,7 +1477,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                                 "viaRelay": false,
                             }));
                         }
-                        return Ok((stream, hello, None, tn_opt));
+                        return Ok((stream, hello, None, tn_opt, None));
                     }
 
                     let dial = relay_opt.expect("relay config present");
@@ -1495,7 +1513,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     match connect_viewer_tls("127.0.0.1", rb.local_port(), &key, approved_id).await {
                         Ok(mut stream) => {
                             let hello = read_initial_hello(&mut stream).await?;
-                            Ok((stream, Some(hello), Some(rb), None))
+                            Ok((stream, Some(hello), Some(rb), None, None))
                         }
                         Err(err) => {
                             let upstream = rb.last_error();
@@ -1513,11 +1531,13 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     }
                 }
             },
-            move |(stream, hello, relay_bridge, tailnet_bridge), attempt| {
+            move |(stream, hello, relay_bridge, tailnet_bridge, account_route), attempt| {
                 let attempt = match stream.get_ref().peer_addr() {
                     Ok(addr) => {
-                        let attempt = if approved_id.is_none() {
-                            attempt.with_auxiliary(addr, run_key.clone())
+                        let attempt = if let Some(route) = &account_route {
+                            attempt.with_trusted_auxiliary(addr, route.credential.id, route.credential.key.clone())
+                        } else if let Some(key) = run_key.as_ref().filter(|_| approved_id.is_none()) {
+                            attempt.with_auxiliary(addr, key.clone())
                         } else {
                             attempt
                         };
@@ -1549,9 +1569,23 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         storage_dir: attempt_storage,
                         relay_bridge: relay_bridge.clone(),
                     };
-                    let result = attempt
-                        .run(peer.clone(), incoming, &mut platform, ack_rx)
-                        .await;
+                    let started_at = account_viewer::now();
+                    let run = attempt.run(peer.clone(), incoming, &mut platform, ack_rx);
+                    tokio::pin!(run);
+                    let result = if let Some(route) = &account_route {
+                        tokio::select! {
+                            result = &mut run => result,
+                            _ = route.kernel.wait_removed(route.owner, route.peer) => {
+                                peer.close();
+                                quietdesk_core::viewer::ViewerEnd::from(quietdesk_core::DeskError::Pairing("设备已被移出账号，或此设备已退出登录".into()))
+                            }
+                        }
+                    } else {
+                        run.await
+                    };
+                    if let Some(route) = account_route {
+                        route.report(started_at, if result.retryable { "failed" } else { "ok" });
+                    }
                     if let Some(rb) = relay_bridge {
                         rb.stop();
                     }
@@ -2126,6 +2160,16 @@ pub unsafe extern "C" fn qd_mobile_relay_inspect(ptr: *const u8, len: usize) -> 
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn qd_mobile_account_command(ptr: *const u8, len: usize) -> *mut c_char {
+    let input = if len <= account_bridge::MAX_REQUEST {
+        slice_str(ptr, len).unwrap_or("")
+    } else {
+        ""
+    };
+    into_c_string(account_bridge::execute(input))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn qd_mobile_tailnet_command(ptr: *const u8, len: usize) -> *mut c_char {
     let Some(cmd_json) = slice_str(ptr, len) else {
         return into_c_string(json!({ "ok": false, "error": "命令为空" }).to_string());
@@ -2460,6 +2504,20 @@ pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_viewerStop(
     handle: jlong,
 ) {
     stop_viewer_internal(handle as u64);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_accountCommandUtf8(
+    env: *mut JNIEnv,
+    _class: jclass,
+    input: jbyteArray,
+) -> jbyteArray {
+    let input = unsafe { read_jbyte_array(env, input, account_bridge::MAX_REQUEST) };
+    let text = input
+        .as_deref()
+        .and_then(|input| std::str::from_utf8(input).ok())
+        .unwrap_or("");
+    unsafe { make_jbyte_array(env, account_bridge::execute(text).as_bytes()) }
 }
 
 #[unsafe(no_mangle)]
