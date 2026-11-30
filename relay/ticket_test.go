@@ -20,6 +20,23 @@ const (
 	ticketViewerDevice = "e4144deb-5efc-4c0e-a5c5-8c813b005098"
 )
 
+func TestTicketCircuitIdleWindowSupportsLocalConfirmation(t *testing.T) {
+	vectors := loadTicketVectors(t)
+	cfg := ticketConfig(t, vectors, time.Now)
+	node, err := NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node.cfg.IdleTimeout != 45*time.Second || node.ticketTCPIdle != 90*time.Second {
+		t.Fatal("legacy and ticket defaults do not preserve the local confirmation window")
+	}
+	cfg.IdleTimeout = 350 * time.Millisecond
+	node, err = NewServer(cfg)
+	if err != nil || node.ticketTCPIdle != cfg.IdleTimeout || node.cfg.IdleTimeout != cfg.IdleTimeout {
+		t.Fatal("an explicit node timeout must remain in effect for both authentication modes")
+	}
+}
+
 type ticketVectors struct {
 	Issuer  string            `json:"issuer"`
 	Node    string            `json:"node"`

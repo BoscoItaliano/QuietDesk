@@ -53,6 +53,7 @@ type Snapshot struct {
 
 type Server struct {
 	cfg             Config
+	ticketTCPIdle   time.Duration
 	mu              sync.RWMutex
 	persistMu       sync.Mutex
 	hosts           map[string]*host
@@ -166,8 +167,12 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.HandshakeTimeout == 0 {
 		cfg.HandshakeTimeout = 5 * time.Second
 	}
+	ticketTCPIdle := cfg.IdleTimeout
 	if cfg.IdleTimeout == 0 {
 		cfg.IdleTimeout = 45 * time.Second
+		// A QDAX approval can be quiet for 60 seconds. Keep the ticket circuit
+		// alive without inspecting the encrypted desktop bytes.
+		ticketTCPIdle = 90 * time.Second
 	}
 	if cfg.TunnelTimeout == 0 {
 		cfg.TunnelTimeout = 10 * time.Second
@@ -176,7 +181,7 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, errors.New("invalid relay resource configuration")
 	}
 	cfg.AccessKey = append([]byte(nil), cfg.AccessKey...)
-	s := &Server{cfg: cfg, hosts: make(map[string]*host), ticketHosts: make(map[string]*host), owners: make(map[string]string), pendingOwners: make(map[string]bool),
+	s := &Server{cfg: cfg, ticketTCPIdle: ticketTCPIdle, hosts: make(map[string]*host), ticketHosts: make(map[string]*host), owners: make(map[string]string), pendingOwners: make(map[string]bool),
 		circuits: make(map[string]*circuit), datagrams: make(map[[16]byte]*datagramLease), connections: make(map[net.Conn]struct{}),
 		slots: make(chan struct{}, cfg.MaxConnections)}
 	if len(cfg.AccessKey) != 0 && cfg.StatePath != "" {
@@ -386,7 +391,11 @@ func (s *Server) handle(conn net.Conn) {
 	case "register":
 		s.register(conn, message, hosts, ticketAuth)
 	case "connect":
-		s.connect(conn, message, hosts)
+		idle := s.cfg.IdleTimeout
+		if ticketAuth {
+			idle = s.ticketTCPIdle
+		}
+		s.connect(conn, message, hosts, idle)
 	case "accept":
 		s.accept(conn, message, hosts)
 	case "datagram":
@@ -691,7 +700,7 @@ func (h *host) send(message Message) error {
 	return WriteMessage(h.conn, message)
 }
 
-func (s *Server) connect(conn net.Conn, message Message, hosts map[string]*host) {
+func (s *Server) connect(conn net.Conn, message Message, hosts map[string]*host, idle time.Duration) {
 	id, err := randomHex()
 	if err != nil {
 		return
@@ -727,12 +736,12 @@ func (s *Server) connect(conn net.Conn, message Message, hosts map[string]*host)
 		defer func() { s.mu.Lock(); s.activeTunnels--; s.mu.Unlock() }()
 		done := make(chan struct{}, 1)
 		go func() {
-			copyWithIdleBudget(peer, conn, s.cfg.IdleTimeout)
+			copyWithIdleBudget(peer, conn, idle)
 			peer.Close()
 			conn.Close()
 			done <- struct{}{}
 		}()
-		copyWithIdleBudget(conn, peer, s.cfg.IdleTimeout)
+		copyWithIdleBudget(conn, peer, idle)
 		peer.Close()
 		conn.Close()
 		<-done
