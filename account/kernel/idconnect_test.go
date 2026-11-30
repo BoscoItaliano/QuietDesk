@@ -196,6 +196,26 @@ func TestIDFailuresRotateAndEscalateLockThenResetOnSuccess(t *testing.T) {
 	}
 }
 
+func TestIDLockDetailsRequireASignedIncomingOffer(t *testing.T) {
+	p := newIDPair(t)
+	for range 5 {
+		p.reject(t, p.offer(t, true), "synthetic incorrect value", wire.ExchangeBadSecret)
+	}
+	code := p.host.Snapshot().IDConnect.Code
+	unbound := p.reject(t, p.offer(t, false), code, wire.ExchangeNoSession)
+	if unbound.RetryAfter != 0 {
+		t.Fatal("an unbound viewer learned the target's lockout duration")
+	}
+
+	bound := p.offer(t, false)
+	timer := time.AfterFunc(25*time.Millisecond, func() { p.deliver(bound) })
+	defer timer.Stop()
+	locked := p.reject(t, bound, code, wire.ExchangeLocked)
+	if locked.RetryAfter != 300 {
+		t.Fatal("the signed offer lost the current lockout duration")
+	}
+}
+
 func TestIDOfferIsBoundAndConsumedOnce(t *testing.T) {
 	p := newIDPair(t)
 	code := p.host.Snapshot().IDConnect.Code

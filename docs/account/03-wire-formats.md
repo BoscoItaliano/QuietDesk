@@ -246,8 +246,8 @@ H2  = AES-256-GCM.Seal(key = kH, nonce = 12 个零字节, aad = th2, plaintext)
 | 2 | 模式受支持 | `unsupported` |
 | 3 | 账号模式：证书 `acct` 等于本机账号，且已开启「允许本账号设备直接连接」 | `not_allowed` |
 | 4 | 验证码模式：本机「谁可以连接本机」允许其他人连接 | `not_allowed` |
-| 5 | 验证码模式：未处于锁定期 | `locked`，带 `retryAfter` |
-| 6 | 验证码模式：`sid` 对应一条未过期的来访事件，且事件里的主控设备等于证书 `dev` | `no_session` |
+| 5 | 验证码模式：`sid` 对应一条尚未认领、未过期的来访事件，且事件里的主控设备与账号对应证书 `dev` 与 `acct` | `no_session` |
+| 6 | 验证码模式：未处于锁定期 | `locked`，带 `retryAfter` |
 | 7 | 验证码模式：`secret` 与当前验证方式允许的验证码或固定密码一致 | `bad_secret` |
 | 8 | 需要现场确认时用户同意 | `denied` |
 

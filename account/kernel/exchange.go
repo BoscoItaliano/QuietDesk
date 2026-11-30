@@ -515,7 +515,8 @@ func (k *Kernel) HostStep(ctx context.Context, id string, frame []byte) (Exchang
 }
 
 func sameIDAuthentication(one, two idState) bool {
-	return one.Permission == two.Permission && one.Verify == two.Verify && one.Code == two.Code &&
+	return one.Permission == two.Permission && one.Verify == two.Verify &&
+		subtle.ConstantTimeCompare([]byte(one.Code), []byte(two.Code)) == 1 &&
 		subtle.ConstantTimeCompare(one.Hash, two.Hash) == 1 && slices.Equal(one.Salt, two.Salt)
 }
 
@@ -525,7 +526,7 @@ func (k *Kernel) hostCodeProofLocked(ctx context.Context, id string, s *exchange
 	if peer.AccountID == k.state.Account.ID || !k.codeConnectionAllowedLocked(settings) {
 		return encryptedRejection(s, wire.ExchangeNotAllowed)
 	}
-	if wire.ValidSessionID(proof.SessionID) && settings.LockedUntil <= now.Unix() {
+	if wire.ValidSessionID(proof.SessionID) {
 		k.waitIDOfferLocked(ctx, func() bool {
 			return k.idSessions[proof.SessionID] != nil || k.endedID[proof.SessionID] > k.client.now().Unix() || k.exchanges[id] != s
 		})
@@ -545,15 +546,12 @@ func (k *Kernel) hostCodeProofLocked(ctx context.Context, id string, s *exchange
 	x := k.liveIDLocked(proof.SessionID, now.Unix())
 	bound := x != nil && x.incoming != nil && !x.claimed &&
 		x.incoming.Viewer.UUID == peer.DeviceUUID && x.incoming.Viewer.AccountID == peer.AccountID
-	if settings.LockedUntil > now.Unix() {
-		if bound {
-			return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeLocked, wire.SessionLocked,
-				int(min(86400, settings.LockedUntil-now.Unix())))
-		}
-		return encryptedRejectionAfter(s, wire.ExchangeLocked, int(min(86400, settings.LockedUntil-now.Unix())))
-	}
 	if !bound {
 		return encryptedRejection(s, wire.ExchangeNoSession)
+	}
+	if settings.LockedUntil > now.Unix() {
+		return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeLocked, wire.SessionLocked,
+			int(min(86400, settings.LockedUntil-now.Unix())))
 	}
 	x.claimed = true
 	s.sessionID = proof.SessionID
