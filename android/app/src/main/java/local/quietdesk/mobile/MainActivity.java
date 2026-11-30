@@ -46,6 +46,7 @@ import local.quietdesk.mobile.host.HostSharingActivity;
 import local.quietdesk.mobile.net.LanDiscovery;
 import local.quietdesk.mobile.net.WakeOnLan;
 import local.quietdesk.mobile.account.AccountActivity;
+import local.quietdesk.mobile.account.AccountAddress;
 import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.qr.QrScannerActivity;
 import local.quietdesk.mobile.session.SessionActivity;
@@ -433,7 +434,7 @@ public final class MainActivity extends Activity {
                     query.isEmpty() ? "请确认手机和远端设备处于同一局域网。" : "试试其他设备名称或地址。");
         } else {
             for (DeviceRecord record : store.list()) {
-                if (mergedAccountDevices.contains(record.remoteDeviceId.toLowerCase(Locale.ROOT))) continue;
+                if (mergedAccountDevices.contains(record.id)) continue;
                 if (matches(query, record.displayTitle(), record.address)
                         || matches(query, record.displayTitle(), record.relayEndpoint)) {
                     addRow(rows, savedRow(record, true, discoveredRecordIds.contains(record.id)));
@@ -464,20 +465,28 @@ public final class MainActivity extends Activity {
             String uuid = device.optString("uuid").toLowerCase(Locale.ROOT);
             int nid = device.optInt("nid");
             String formatted = AccountActivity.formatDeviceId(nid);
-            if (formatted.isEmpty() || uuid.isEmpty() || !matches(query, name, formatted)) continue;
+            if (formatted.isEmpty() || uuid.isEmpty()) continue;
             DeviceRecord retained = null;
             for (DeviceRecord record : saved) {
-                if (uuid.equalsIgnoreCase(record.remoteDeviceId)) { retained = record; break; }
+                if (uuid.equalsIgnoreCase(record.remoteDeviceId) || AccountAddress.deviceId(record.address) == nid) {
+                    retained = record;
+                    break;
+                }
             }
-            if (retained != null) merged.add(uuid);
+            String title = retained == null ? name : retained.displayTitle();
+            if (!matches(query, name, formatted) && !matches(query, title, formatted)) continue;
+            if (retained != null) merged.add(retained.id);
             final DeviceRecord legacyRecord = retained;
             String status = AccountActivity.deviceStatus(device);
             boolean connectable = "connectable".equals(device.optString("status"));
-            View row = detailRow(Icon.MONITOR, name, formatted + " · " + status,
+            String subtitle = (name.equals(title) ? "" : name + " · ") + formatted + " · " + status;
+            View row = detailRow(Icon.MONITOR, title, subtitle,
                     connectable ? ui.success : ui.muted, Icon.CHEVRON, v -> {
-                        if (connectable) startActivity(new Intent(this, SessionActivity.class)
-                                .putExtra(SessionActivity.EXTRA_ACCOUNT_NID, nid)
-                                .putExtra(SessionActivity.EXTRA_ACCOUNT_NAME, name));
+                        if (connectable) {
+                            String recordId = legacyRecord != null && AccountAddress.deviceId(legacyRecord.address) == nid
+                                    ? legacyRecord.id : null;
+                            launchAccountSession(nid, title, recordId);
+                        }
                         else Toast.makeText(this, "needsUpgrade".equals(device.optString("status"))
                                 ? "对端需升级，可改用配对码连接。" : status, Toast.LENGTH_SHORT).show();
                     });
@@ -705,6 +714,16 @@ public final class MainActivity extends Activity {
     }
 
     private void launchSession(DeviceRecord rec) {
+        if (AccountAddress.hasPrefix(rec.address)) {
+            try {
+                int nid = AccountAddress.deviceId(rec.address);
+                requireConnectableAccountDevice(nid);
+                launchAccountSession(nid, rec.displayTitle(), rec.id);
+            } catch (IllegalArgumentException error) {
+                Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
         if (!rec.requestApproval && store.secrets.loadPairingCode(rec.id) == null) {
             Toast.makeText(this, "未找到安全配对码，请编辑设备重新填入，或扫码导入", Toast.LENGTH_LONG).show();
             return;
@@ -712,6 +731,29 @@ public final class MainActivity extends Activity {
         Intent intent = new Intent(this, SessionActivity.class);
         intent.putExtra(SessionActivity.EXTRA_RECORD_ID, rec.id);
         startActivity(intent);
+    }
+
+    private void launchAccountSession(int nid, String name, String recordId) {
+        startActivity(new Intent(this, SessionActivity.class)
+                .putExtra(SessionActivity.EXTRA_ACCOUNT_NID, nid)
+                .putExtra(SessionActivity.EXTRA_ACCOUNT_NAME, name)
+                .putExtra(SessionActivity.EXTRA_RECORD_ID, recordId));
+    }
+
+    private JSONObject requireConnectableAccountDevice(int nid) {
+        if (nid == 0) throw new IllegalArgumentException("设备 ID 应为 9 位数字，可用空格或连字符分隔");
+        JSONObject state = AccountManager.get(this).state();
+        if (!"loggedIn".equals(state.optString("phase"))) throw new IllegalArgumentException("请先登录 QuietDesk 账号");
+        JSONArray devices = state.optJSONArray("devices");
+        if (devices != null) for (int index = 0; index < devices.length(); index++) {
+            JSONObject peer = devices.optJSONObject(index);
+            if (peer == null || peer.optBoolean("self") || peer.optInt("nid") != nid) continue;
+            String status = peer.optString("status");
+            if ("connectable".equals(status)) return peer;
+            throw new IllegalArgumentException("needsUpgrade".equals(status)
+                    ? "对端需升级，可改用配对码连接。" : AccountActivity.deviceStatus(peer));
+        }
+        throw new IllegalArgumentException("连接其他账号设备需要验证码，功能将在后续版本提供");
     }
 
     private void triggerWakeOnLan(DeviceRecord rec) {
@@ -881,7 +923,8 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams addressWidth = new LinearLayout.LayoutParams(0, WRAP, 1f);
         addressWidth.setMarginEnd(dp(8));
         target.addView(field("主机地址", address), addressWidth);
-        target.addView(field("端口", port), new LinearLayout.LayoutParams(dp(92), WRAP));
+        View portField = field("端口", port);
+        target.addView(portField, new LinearLayout.LayoutParams(dp(92), WRAP));
         addSpaced(form, target, 12);
 
         EditText code = ui.input("64 位十六进制", orEmpty(initialCode),
@@ -902,8 +945,12 @@ public final class MainActivity extends Activity {
             reveal.setImageDrawable(ui.icon(hidden ? Icon.EYE_OFF : Icon.EYE, 20, ui.brand));
         });
         codeRow.addView(reveal, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END | Gravity.CENTER_VERTICAL));
-        addSpaced(form, field("配对码（可选）", code, codeRow), 12);
-        addSpaced(form, ui.text("留空时由对方在被控设备上确认。同意后，此设备可直接连接。", 12, ui.muted, false), 4);
+        View codeField = field("配对码（可选）", code, codeRow);
+        View codeHint = ui.text("留空时由对方在被控设备上确认。同意后，此设备可直接连接。", 12, ui.muted, false);
+        View accountHint = ui.text("账号设备会自动选择线路。", 12, ui.muted, false);
+        addSpaced(form, codeField, 12);
+        addSpaced(form, codeHint, 4);
+        addSpaced(form, accountHint, 4);
         CheckBox resetApproval = new CheckBox(this);
         if (editingId != null && store.secrets.loadApprovedConnection(editingId) != null) {
             resetApproval.setText("保存并连接时重新申请授权");
@@ -927,16 +974,16 @@ public final class MainActivity extends Activity {
                 : "relay".equals(initialRelayStrategy) ? 2 : 0};
 
         LinearLayout advanced = ui.vertical();
-        advanced.setVisibility(selectedStrategy[0] == 0 ? View.GONE : View.VISIBLE);
+        boolean[] advancedOpen = {selectedStrategy[0] != 0};
         LinearLayout advancedGroup = group();
         LinearLayout advancedHeader = detailRow(null, "高级连接选项", "中继 · 仅 TCP · 局域网唤醒",
                 ui.muted, null, view -> {});
         ImageView disclosure = ui.iconView(Icon.CHEVRON, 16, ui.muted);
         advancedHeader.addView(disclosure, new LinearLayout.LayoutParams(dp(22), dp(22)));
-        advancedHeader.setSelected(selectedStrategy[0] != 0);
-        disclosure.setRotation(selectedStrategy[0] == 0 ? 90 : -90);
+        advancedHeader.setSelected(advancedOpen[0]);
+        disclosure.setRotation(advancedOpen[0] ? -90 : 90);
         advancedHeader.setOnClickListener(view -> {
-            boolean open = advanced.getVisibility() != View.VISIBLE;
+            boolean open = advancedOpen[0] = !advancedOpen[0];
             advanced.setVisibility(open ? View.VISIBLE : View.GONE);
             disclosure.setRotation(open ? -90 : 90);
             view.setSelected(open);
@@ -974,10 +1021,19 @@ public final class MainActivity extends Activity {
         advanced.addView(relay, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         Runnable showRouteFields = () -> {
+            boolean accountAddress = AccountAddress.hasPrefix(address.getText().toString());
             relay.setVisibility(selectedStrategy[0] == 0 ? View.GONE : View.VISIBLE);
-            target.setVisibility(selectedStrategy[0] == 2 ? View.GONE : View.VISIBLE);
+            target.setVisibility(!accountAddress && selectedStrategy[0] == 2 ? View.GONE : View.VISIBLE);
+            portField.setVisibility(accountAddress ? View.GONE : View.VISIBLE);
+            codeField.setVisibility(accountAddress ? View.GONE : View.VISIBLE);
+            codeHint.setVisibility(accountAddress ? View.GONE : View.VISIBLE);
+            resetApproval.setVisibility(accountAddress ? View.GONE : View.VISIBLE);
+            accountHint.setVisibility(accountAddress ? View.VISIBLE : View.GONE);
+            advancedGroup.setVisibility(accountAddress ? View.GONE : View.VISIBLE);
+            advanced.setVisibility(!accountAddress && advancedOpen[0] ? View.VISIBLE : View.GONE);
         };
         showRouteFields.run();
+        address.addTextChangedListener(onTextChanged(showRouteFields));
         strategy.setOnClickListener(view -> ui.alert().setTitle("连接策略")
                 .setSingleChoiceItems(strategyLabels, selectedStrategy[0], (choice, which) -> {
                     selectedStrategy[0] = which;
@@ -1015,9 +1071,22 @@ public final class MainActivity extends Activity {
         save.setOnClickListener(view -> {
             error.setVisibility(View.GONE);
             try {
+                String targetAddress = address.getText().toString();
+                if (AccountAddress.hasPrefix(targetAddress)) {
+                    int nid = AccountAddress.deviceId(targetAddress);
+                    JSONObject peer = requireConnectableAccountDevice(nid);
+                    String requestedName = name.getText().toString().trim();
+                    DeviceRecord saved = store.saveAccount(editingId, nid,
+                            requestedName.isEmpty() ? peer.optString("name") : requestedName,
+                            tcpOnly.isChecked());
+                    dialog.dismiss();
+                    renderLists();
+                    launchAccountSession(nid, saved.displayTitle(), saved.id);
+                    return;
+                }
                 String rawPort = port.getText().toString().trim();
                 int parsedPort = rawPort.isEmpty() ? 5908 : Integer.parseInt(rawPort);
-                DeviceRecord saved = store.upsert(editingId, name.getText().toString(), address.getText().toString(),
+                DeviceRecord saved = store.upsert(editingId, name.getText().toString(), targetAddress,
                         parsedPort, code.getText().toString(), tcpOnly.isChecked(), wol.getText().toString(),
                         remoteDeviceId, strategies[selectedStrategy[0]], relayEndpoint.getText().toString(),
                         relayDevice.getText().toString(), resetApproval.isChecked());

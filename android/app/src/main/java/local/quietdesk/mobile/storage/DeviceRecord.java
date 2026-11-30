@@ -2,6 +2,7 @@ package local.quietdesk.mobile.storage;
 
 import org.json.JSONException;
 import org.json.JSONObject;
+import local.quietdesk.mobile.account.AccountAddress;
 
 public final class DeviceRecord {
     public final String id;
@@ -59,6 +60,7 @@ public final class DeviceRecord {
     }
 
     public String endpointLabel() {
+        if (AccountAddress.deviceId(address) != 0) return address;
         if (address.isEmpty() && !relayEndpoint.isEmpty()) {
             return "仅中继 · " + relayEndpoint;
         }

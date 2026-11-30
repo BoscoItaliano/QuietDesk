@@ -6,14 +6,19 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import local.quietdesk.mobile.account.AccountAddress;
 import local.quietdesk.mobile.net.LanDiscovery;
 import local.quietdesk.mobile.net.WakeOnLan;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 public final class DeviceRecordStore {
@@ -209,6 +214,49 @@ public final class DeviceRecordStore {
         persistLocked();
     }
 
+    public synchronized DeviceRecord saveAccount(String editingId, int nid, String name, boolean tcpOnly)
+            throws IOException, JSONException {
+        String address = "qd:" + nid;
+        DeviceRecord existing = findById(editingId);
+        if (existing == null || AccountAddress.deviceId(existing.address) == 0) {
+            existing = records.stream().filter(item -> AccountAddress.deviceId(item.address) == nid).findFirst().orElse(null);
+        }
+        long now = System.currentTimeMillis();
+        String title = name.trim();
+        DeviceRecord record = existing == null
+                ? new DeviceRecord(UUID.randomUUID().toString(), address, address, 5908, "",
+                        tcpOnly, 1920, 60, 12, "", "direct", "", "", now)
+                : DeviceRecord.fromJson(existing.toJson());
+        record.address = address;
+        if (!title.isEmpty()) record.name = title;
+        record.tcpOnly = tcpOnly;
+        record.lastConnectedEpochMs = now;
+        int index = existing == null ? 0 : records.indexOf(existing);
+        if (existing == null) {
+            records.add(0, record);
+        } else {
+            records.set(index, record);
+        }
+        try {
+            File temporary = File.createTempFile("devices-account-", ".tmp", storageFile.getParentFile());
+            try {
+                try (FileOutputStream output = new FileOutputStream(temporary)) {
+                    output.write(encodedRecords());
+                    output.getFD().sync();
+                }
+                Files.move(temporary.toPath(), storageFile.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                temporary.delete();
+            }
+        } catch (IOException | JSONException failure) {
+            if (existing == null) records.remove(index);
+            else records.set(index, existing);
+            throw failure;
+        }
+        return record;
+    }
+
     public synchronized void updateEndpoint(String recordId, String host, int port) {
         DeviceRecord rec = findById(recordId);
         if (rec == null) {
@@ -259,14 +307,7 @@ public final class DeviceRecordStore {
 
     private void persistLocked() {
         try {
-            JSONObject root = new JSONObject();
-            root.put("viewerDeviceId", viewerDeviceId);
-            JSONArray arr = new JSONArray();
-            for (DeviceRecord rec : records) {
-                arr.put(rec.toJson());
-            }
-            root.put("records", arr);
-            byte[] bytes = root.toString().getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = encodedRecords();
             File tmp = new File(storageFile.getParentFile(), "devices.json.tmp");
             try (FileOutputStream fos = new FileOutputStream(tmp)) {
                 fos.write(bytes);
@@ -282,5 +323,14 @@ public final class DeviceRecordStore {
             }
         } catch (Exception ignored) {
         }
+    }
+
+    private byte[] encodedRecords() throws JSONException {
+        JSONObject root = new JSONObject();
+        root.put("viewerDeviceId", viewerDeviceId);
+        JSONArray rows = new JSONArray();
+        for (DeviceRecord record : records) rows.put(record.toJson());
+        root.put("records", rows);
+        return root.toString().getBytes(StandardCharsets.UTF_8);
     }
 }
