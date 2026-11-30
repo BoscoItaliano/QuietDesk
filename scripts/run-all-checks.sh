@@ -10,6 +10,7 @@ mkdir -p "$CLANG_MODULE_CACHE_PATH"
 
 python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 go -C tailnet test -mod=readonly -tags ts_omit_logtail ./...
+./scripts/run-account-go-checks.sh
 swift_build=(swift build --scratch-path "$check_root" --disable-sandbox --cache-path "$check_root/cache" \
     --config-path "$check_root/configuration" --security-path "$check_root/security")
 "${swift_build[@]}" --product QuietDesk
@@ -20,6 +21,7 @@ for script in app file-result connection-entry session-tools connection-recovery
     "./scripts/run-$script-checks.sh"
 done
 ./scripts/run-update-controller-checks.sh
+./scripts/run-account-exchange-checks.sh
 ./scripts/run-relay-server-checks.sh
 ./scripts/run-relay-certificate-checks.sh
 ./scripts/run-relay-connection-checks.sh

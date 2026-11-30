@@ -1,0 +1,117 @@
+# QuietDesk 账号服务部署
+
+账号服务管理登录、设备目录和公共网络。桌面、输入、剪贴板和文件通过 QuietDesk 的连接传输。账号服务只承担认证和控制面操作。
+
+## 准备服务器
+
+- 使用 Linux amd64 或 arm64、Docker Engine 和支持 `up --wait` 的 Docker Compose 插件。使用独立部署账号和固定的 Compose 项目名。
+- 准备账号服务及 Headscale 的公开 HTTPS 地址，例如 `https://desk.example.com` 和 `https://mesh.example.com`。两个证书都需要覆盖各自的域名。准备用于账号服务的完整 PEM 证书链及未加密 PEM 私钥。
+- 为 Headscale 配置一个接入 Compose 网络的 HTTPS 反向代理。允许公网客户端到达代理的 TCP 端口和 Headscale 的 STUN UDP 端口（默认 `3478`）。
+- 在首次创建超级管理员期间，仅让管理员访问账号服务的 `/setup`。Compose 默认将账号端口绑定在回环地址。
+
+## 一键部署
+
+在 QuietDesk 源码目录运行：
+
+```sh
+export QUIETDESK_SERVER_PUBLIC_URL=https://desk.example.com
+export QUIETDESK_HEADSCALE_PUBLIC_URL=https://mesh.example.com
+./server/deploy/deploy.sh /path/to/desk-fullchain.pem /path/to/desk-privkey.pem
+```
+
+脚本构建本地账号镜像，以 UID 65532 初始化账号数据及权限为 `0600` 的主密钥。Headscale 就绪后，脚本会通过进程管道装载 API Key，将公共线路设置为显式账号隔离，并等待两项服务健康。新实例默认可分配 100 个账号、最多 1,000 个节点，可在后台调整。首次部署后打开脚本输出的 `/setup` 地址，创建超级管理员。在「公共网络」页面可以查看实例状态及运行自检。
+
+部署脚本可重复执行。相同实例继续使用数据卷内的主密钥、服务身份和 Headscale API Key。将更新后的账号证书链和私钥传给同一脚本即可更新证书。首次引入服务前，建议在反向代理中限制 `/setup`，创建管理员后再开放普通登录入口。
+
+| 环境变量 | 默认值及用途 |
+| --- | --- |
+| `QUIETDESK_SERVER_PUBLIC_URL` | 必填。账号服务的公开 HTTPS 地址 |
+| `QUIETDESK_HEADSCALE_PUBLIC_URL` | 必填。节点使用的 Headscale 公开 HTTPS 地址 |
+| `QUIETDESK_SERVER_BIND`、`QUIETDESK_SERVER_PORT` | `127.0.0.1`、`8443`。账号服务 TLS 入口 |
+| `QUIETDESK_HEADSCALE_STUN_BIND`、`QUIETDESK_HEADSCALE_STUN_PORT` | `0.0.0.0`、`3478`。Headscale STUN 的 UDP 地址和端口 |
+| `COMPOSE_PROJECT_NAME` | `quietdesk-account`。项目名决定数据卷和网络；升级时沿用原值 |
+
+下列命令可以查看状态：
+
+```sh
+export COMPOSE_FILE="$PWD/server/deploy/compose.yaml"
+docker compose ps
+docker compose logs --tail 50 quietdesk-server headscale
+```
+
+## HTTPS 和反向代理
+
+Headscale 管理服务位于 Compose 网络的 `http://headscale:8080`。公网代理容器加入 `quietdesk-account_default` 后，使用该上游转发控制与 DERP。保留 HTTP/1.1 升级头，并只允许节点需要的路径。以下 Nginx 配置中的域名及证书路径应换成实际值：
+
+```nginx
+map $http_upgrade $headscale_connection {
+    default upgrade;
+    '' close;
+}
+
+server {
+    listen 443 ssl;
+    server_name mesh.example.com;
+    ssl_certificate /etc/tls/mesh-fullchain.pem;
+    ssl_certificate_key /etc/tls/mesh-privkey.pem;
+
+    location ~ ^/(key|ts2021|derp|derp/probe|derp/latency-check|bootstrap-dns|machine/ping-response)$ {
+        proxy_pass http://headscale:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $headscale_connection;
+        proxy_read_timeout 3600s;
+    }
+    location / { return 404; }
+}
+```
+
+在同一宿主机部署代理容器时，可在其 Compose 配置中引用外部网络 `quietdesk-account_default`。Headscale 的管理 API、Swagger、指标和 gRPC 保持在内部；STUN 端口要求单独放行 UDP。 [Headscale 反向代理说明](https://github.com/juanfont/headscale/blob/v0.29.8/docs/ref/integration/reverse-proxy.md)
+
+账号服务可直接提供 TLS。已创建管理员且账号端口专用时，可用实际公网监听地址和端口重新部署。使用账号反向代理时，将外部域名的 HTTPS 路由转发到内部 TLS 服务 `quietdesk-server:8443`，并验证上游证书及域名。首次部署可对 `/setup` 单独设置管理网段限制。二者共用一个公网地址时，可用独立域名分流。使用源码程序的 `--behind-proxy` 模式时，在回环或私有 IP 上监听，并以 `--trusted-proxy` 配置可信代理网段。
+
+## 升级、备份和恢复
+
+升级前备份两个数据卷：`quietdesk-account_account-data` 和 `quietdesk-account_headscale-data`。前者包含主密钥、数据库、账号 TLS 文件和日志；后者包含 Headscale 数据库及节点身份。备份及其存放位置都应按密钥文件保管。丢失原主密钥会使账号服务无法解开原签名私钥和配置。
+
+在维护窗口停机后保存两个卷。以下命令假定使用默认项目名，并已沿用部署时的环境：
+
+```sh
+umask 077
+docker compose stop quietdesk-server headscale
+docker compose run --rm --no-deps -T --entrypoint tar quietdesk-server \
+  -C /var/lib/quietdesk-server -cf - . > account-state.tar
+docker run --rm -v quietdesk-account_headscale-data:/backup:ro alpine:3.23 \
+  tar -C /backup -cf - . > headscale-state.tar
+docker compose start headscale quietdesk-server
+```
+
+恢复时，在目标项目中准备同名、空的数据卷并保持服务停止。以账号容器的 UID 65532 解开账号卷归档，以可写 Headscale 卷的临时 Linux 容器解开 Headscale 归档。保留归档中的文件模式，确认主密钥仍为 `0600`，然后用原公开地址及证书运行部署脚本。启动前确认目标项目名称和归档日期。
+
+升级从新版本源码运行原部署命令。账号数据库迁移由程序在打开数据目录时执行，迁移前会在同一目录保留带时间戳的 SQLite 备份。涉及数据库版本回退时，应从对应升级前备份恢复两个卷。
+
+## 轮换密钥
+
+服务签名密钥和 Headscale API Key 各自轮换。轮换服务签名密钥：
+
+```sh
+docker compose exec -T quietdesk-server quietdesk-server keys rotate --kind cert
+docker compose exec -T quietdesk-server quietdesk-server keys list
+```
+
+旧签名公钥会保留到已签发凭据的有效期结束。Headscale 管理密钥由脚本首次签发，有效期为 90 天。到期前为当前实例签发新管理密钥，在超级管理员的「公共网络」中更换密钥和到期日并执行自检，再撤销旧密钥。通过私密管理渠道传递新密钥。
+
+## 常见故障
+
+| 现象 | 检查 |
+| --- | --- |
+| 账号容器没有通过健康检查 | 检查证书链与私钥是否匹配、数据卷中主密钥是否可读，以及容器日志 |
+| 提示 Headscale 已有策略 | 初次接入时会保留已有策略。请在已授权的管理后台确认由 QuietDesk 接管该实例 |
+| 公共网络自检失败 | 检查管理地址、API Key 到期时间和 Headscale 的数据库策略模式 |
+| 节点无法入网或使用 DERP | 检查公开控制域名、证书、HTTP/1.1 升级头以及 STUN UDP 端口 |
+| 部署后向导已关闭 | 已存在超级管理员时使用登录页。账号密码可由本机管理员通过命令行重置 |
+
+## 独立 Linux 程序
+
+`./scripts/build-server.sh` 从 `version.json` 取得版本，在 `outputs/server/` 生成 Linux amd64 和 arm64 二进制。使用有权读取主密钥的专用系统账号运行 `quietdesk-server init`，然后用 `serve` 及适当的 TLS 或反向代理参数启动。可用 `quietdesk-server serve --help` 查看参数。
