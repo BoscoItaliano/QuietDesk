@@ -210,18 +210,31 @@ func accountIDRelay(t *testing.T, f fixture) (string, *tls.Config) {
 	source := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	certificate := source.TLS.Certificates[0]
 	source.Close()
-	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}})
+	var listener net.Listener
+	var packets net.PacketConn
+	for range 6 {
+		listener, err = tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12})
+		if err != nil {
+			t.Fatal(err)
+		}
+		packets, err = net.ListenPacket("udp4", listener.Addr().String())
+		if err == nil {
+			break
+		}
+		_ = listener.Close()
+	}
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("could not bind a paired TCP/UDP relay port")
 	}
 	service, err := protocol.NewServer(protocol.Config{TicketKeys: keys, TicketIssuer: f.issuer, NodeID: node})
 	if err != nil {
-		listener.Close()
+		_ = listener.Close()
+		_ = packets.Close()
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
-	go func() { defer close(done); _ = service.Serve(listener, nil) }()
-	t.Cleanup(func() { _ = service.Close(); _ = listener.Close(); <-done })
+	go func() { defer close(done); _ = service.Serve(listener, packets) }()
+	t.Cleanup(func() { _ = service.Close(); _ = listener.Close(); _ = packets.Close(); <-done })
 	fingerprint := sha256.Sum256(certificate.Certificate[0])
 	pin := hex.EncodeToString(fingerprint[:])
 	address := listener.Addr().String()

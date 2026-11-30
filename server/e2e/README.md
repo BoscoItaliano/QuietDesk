@@ -1,0 +1,19 @@
+# 原生 ID 连接测试夹具
+
+WP‑26 至 WP‑29 的自动化检查可以共用真实账号服务与真实票据中继。服务只监听回环，TLS 两端使用测试证书，启动前实际执行中继身份和能力探测。账号、设备和会话仅存在于本次进程的临时数据库，客户端各自用正式内核接口登记设备。
+
+```sh
+mkdir -p work/idconnect-fixture
+go -C server test -mod=readonly -c -o "$PWD/work/idconnect-fixture/id-fixture" ./e2e
+QUIETDESK_IDCONNECT_FIXTURE=1 ./work/idconnect-fixture/id-fixture -test.run='^TestNativeIDConnectFixture$' -test.timeout=0
+```
+
+调用端启动进程时打开标准输入管道。第一行发送 JSON，字段为 `hostPassword`、`viewerPassword`、`lockoutPassword`。调用端为每种角色生成不同的合成密码，走私有管道，不回显输入。保持管道开启，测试结束时关闭输入并等待进程退出。也可发送 `SIGTERM`。Linux/Wine 可用同一测试入口交叉构建，例 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64`。
+
+就绪时读取 stdout 第一行 JSON：
+
+```json
+{"type":"ready","origin":"<HTTPS origin>","fingerprint":"<account leaf SHA-256>","serverID":"<issuer>","accounts":{"host":"<username>","viewer":"<username>","lockout":"<username>"},"relay":{"node":"<node ID>","endpoint":"<TLS endpoint>","certSHA256":"<relay leaf SHA-256>"}}
+```
+
+`origin` 用于 `account.server.set`，并以 `fingerprint` 校验。`accounts.*` 返回用户名，密码由调用端保留。先用被控端完成共享和真实中继登记，再让主控端发起 ID 连接。锁定流程用独立主控账号，保留真实的账号与目标配额。就绪行之后的 Go 测试退出提示可忽略。

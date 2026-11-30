@@ -6,8 +6,11 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -74,6 +77,11 @@ type fixture struct {
 
 func runServer(t *testing.T) fixture {
 	t.Helper()
+	return runAccountFixture(t, nil)
+}
+
+func runAccountFixture(t *testing.T, certificate *tls.Certificate) fixture {
+	t.Helper()
 	database, err := store.Open(t.Context(), t.TempDir(), true)
 	if err != nil {
 		t.Fatal(err)
@@ -102,12 +110,23 @@ func runServer(t *testing.T) fixture {
 	logs := &logBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, nil))
 	test := httptest.NewUnstartedServer(nil)
+	scheme, fingerprint := "http", ""
+	if certificate != nil {
+		test.TLS = &tls.Config{Certificates: []tls.Certificate{*certificate}, MinVersion: tls.VersionTLS12}
+		hash := sha256.Sum256(certificate.Certificate[0])
+		scheme, fingerprint = "https", hex.EncodeToString(hash[:])
+	}
 	lifecycle, stop := context.WithCancel(t.Context())
-	f := fixture{http: test, db: database, url: "http://" + test.Listener.Addr().String(), logs: logs, ring: ring, issuer: id}
+	f := fixture{http: test, db: database, url: scheme + "://" + test.Listener.Addr().String(), logs: logs, ring: ring, issuer: id}
 	options := server.Options{ServerID: id, Name: "QuietDesk fixture", Version: "0.1.0", PublicURL: f.url,
-		Lifecycle: lifecycle, Mount: func(_ *http.ServeMux, svc *server.Services) { f.service = svc }}
+		CertSHA256: fingerprint,
+		Lifecycle:  lifecycle, Mount: func(_ *http.ServeMux, svc *server.Services) { f.service = svc }}
 	test.Config.Handler = httpx.Handler(server.Routes(database, ring, options, logger), httpx.ProxyPolicy{}, logger)
-	test.Start()
+	if certificate == nil {
+		test.Start()
+	} else {
+		test.StartTLS()
+	}
 	t.Cleanup(test.Close)
 	t.Cleanup(stop)
 	return f
