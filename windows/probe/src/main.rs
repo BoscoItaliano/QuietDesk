@@ -4,6 +4,7 @@
 //! H.264 stream where the Windows application would capture and encode, the viewer role reports what it
 //! receives where the application would decode and draw. Everything in between is the code that ships.
 
+mod account_fixture;
 mod audio;
 mod clipboard;
 
@@ -914,6 +915,7 @@ fn main() -> ExitCode {
             "host" => run_host(&options).await.map(|()| ExitCode::SUCCESS),
             "viewer" => run_viewer(&options).await,
             "qr-invitation" => run_qr_invitation(&options),
+            "account-host" | "account-viewer" => account_fixture::run(&role, &options).await.map(|()| ExitCode::SUCCESS),
             _ => Err(DeskError::invalid("用法：quietdesk-probe host|viewer|qr-invitation --code <配对码> …")),
         }
     });

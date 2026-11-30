@@ -1,0 +1,261 @@
+//! Framing and transport for the account kernel's four-message QDAX1 exchange.
+
+use crate::account::{
+    AccountBridge, AccountBridgeError, AccountCredential, AccountDevice, DecisionAction, ExchangeDecision, ExchangeRejection, ExchangeResult,
+};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::future::Future;
+use std::io;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::timeout;
+use uuid::Uuid;
+
+pub const PREFIX: [u8; 5] = *b"QDPX\x01";
+const MAX_FRAME: usize = 8192;
+const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const VIEWER_RESULT_TIMEOUT: Duration = Duration::from_secs(75);
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExchangeError {
+    #[error("账号握手连接已断开：{0}")]
+    Io(#[from] io::Error),
+    #[error("等待账号握手超时")]
+    Timeout,
+    #[error("账号握手报文长度无效")]
+    FrameLength,
+    #[error(transparent)]
+    Bridge(#[from] AccountBridgeError),
+    #[error("账号内核返回的握手数据格式无效")]
+    InvalidReply,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ViewerExchangeError {
+    #[error(transparent)]
+    Start(ExchangeError),
+    #[error("{source}")]
+    BeforeHostReply { prefix_sent: bool, source: ExchangeError },
+    #[error(transparent)]
+    InvalidHostReply(ExchangeError),
+    #[error(transparent)]
+    AfterHostReply(ExchangeError),
+}
+
+impl ViewerExchangeError {
+    pub fn retry_next_route(&self) -> bool {
+        matches!(self, Self::BeforeHostReply { .. } | Self::InvalidHostReply(_))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostExchangeResult {
+    Approved,
+    Denied,
+    Rejected { reason: String },
+}
+
+#[derive(Deserialize)]
+struct ViewerStart {
+    session: String,
+    send: String,
+}
+
+#[derive(Deserialize)]
+struct HostStart {
+    session: String,
+}
+
+#[derive(Deserialize)]
+struct Step {
+    done: bool,
+    send: Option<String>,
+    result: Option<Value>,
+    decision: Option<ExchangeDecision>,
+    rejected: Option<HostRejection>,
+}
+
+#[derive(Deserialize)]
+struct HostRejection {
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct ViewerResult {
+    ok: bool,
+    cred: Option<AccountCredential>,
+    host: Option<AccountDevice>,
+    #[serde(flatten)]
+    rejection: Option<ExchangeRejection>,
+}
+
+fn request<T: DeserializeOwned>(bridge: &dyn AccountBridge, operation: &str, params: Value) -> Result<T, ExchangeError> {
+    serde_json::from_value(bridge.request(operation, params)?).map_err(|_| ExchangeError::InvalidReply)
+}
+
+struct Session<'a> {
+    bridge: &'a dyn AccountBridge,
+    id: String,
+    done: bool,
+}
+
+impl<'a> Session<'a> {
+    fn new(bridge: &'a dyn AccountBridge, id: String) -> Self {
+        Self { bridge, id, done: false }
+    }
+
+    fn step(&self, operation: &str, frame: &[u8]) -> Result<Step, ExchangeError> {
+        request(self.bridge, operation, json!({"session": self.id, "recv": openssl::base64::encode_block(frame)}))
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.bridge.request("qdax.cancel", json!({"session": self.id}));
+        }
+    }
+}
+
+/// Owns the already connected stream for one viewer exchange.
+pub async fn request_account<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    bridge: &dyn AccountBridge,
+    uuid: Uuid,
+) -> Result<ExchangeResult, ViewerExchangeError> {
+    use ViewerExchangeError::*;
+    let start: ViewerStart = request(bridge, "qdax.viewer.start", json!({"mode": "account", "uuid": uuid})).map_err(Start)?;
+    let mut session = Session::new(bridge, start.session);
+    let frame = decode_frame(&start.send).map_err(Start)?;
+    timeout(FRAME_TIMEOUT, stream.write_all(&PREFIX))
+        .await
+        .map_err(|_| ExchangeError::Timeout)
+        .and_then(|result| result.map_err(ExchangeError::from))
+        .map_err(|source| BeforeHostReply { prefix_sent: false, source })?;
+    let before_h1 = |source| BeforeHostReply { prefix_sent: true, source };
+    write_frame(&mut stream, &frame).await.map_err(before_h1)?;
+    let h1 = read_frame(&mut stream, FRAME_TIMEOUT).await.map_err(before_h1)?;
+    let v2 = session.step("qdax.viewer.step", &h1).map_err(|error| {
+        if matches!(&error, ExchangeError::Bridge(error) if error.code == "handshake") { InvalidHostReply(error) } else { AfterHostReply(error) }
+    })?;
+    write_frame(&mut stream, &v2.outbound(false).map_err(AfterHostReply)?).await.map_err(AfterHostReply)?;
+
+    let h2 = read_frame(&mut stream, VIEWER_RESULT_TIMEOUT).await.map_err(AfterHostReply)?;
+    let step = session.step("qdax.viewer.step", &h2).map_err(AfterHostReply)?;
+    let Step { done: true, send: None, result: Some(result), decision: None, rejected: None } = step else {
+        return Err(AfterHostReply(ExchangeError::InvalidReply));
+    };
+    let result: ViewerResult = serde_json::from_value(result).map_err(|_| AfterHostReply(ExchangeError::InvalidReply))?;
+    let result = match result {
+        ViewerResult { ok: true, cred: Some(credential), host: Some(host), rejection: None } => ExchangeResult::Approved { credential, host },
+        ViewerResult { ok: false, cred: None, host: None, rejection: Some(rejection) } => ExchangeResult::Rejected(rejection),
+        _ => return Err(AfterHostReply(ExchangeError::InvalidReply)),
+    };
+    session.done = true;
+    Ok(result)
+}
+
+/// Owns the stream after the listener has consumed the account prefix. The callback must register an
+/// allowed credential before returning it. A confirmation timeout finishes the exchange as denied.
+pub async fn serve<S, F, D>(mut stream: S, bridge: &dyn AccountBridge, decide: F) -> Result<HostExchangeResult, ExchangeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(ExchangeDecision) -> D,
+    D: Future<Output = Result<Option<AccountCredential>, ExchangeError>>,
+{
+    let start: HostStart = request(bridge, "qdax.host.start", json!({}))?;
+    let mut session = Session::new(bridge, start.session);
+    let v1 = read_frame(&mut stream, FRAME_TIMEOUT).await?;
+    let h1 = session.step("qdax.host.step", &v1)?.outbound(false)?;
+    write_frame(&mut stream, &h1).await?;
+
+    let v2 = read_frame(&mut stream, FRAME_TIMEOUT).await?;
+    let step = session.step("qdax.host.step", &v2)?;
+    let (frame, result) = match step {
+        Step { done: true, send: Some(send), result: None, decision: None, rejected: Some(rejection) } => {
+            (decode_frame(&send)?, HostExchangeResult::Rejected { reason: rejection.reason })
+        }
+        Step { done: false, send: None, result: None, decision: Some(decision), rejected: None } => {
+            let credential = match decision.action {
+                DecisionAction::Approve => decide(decision).await?,
+                DecisionAction::Confirm => timeout(CONFIRM_TIMEOUT, decide(decision)).await.unwrap_or(Ok(None))?,
+            };
+            let (params, result) = match credential {
+                Some(cred) => (json!({"session": session.id, "allow": true, "cred": cred}), HostExchangeResult::Approved),
+                None => (json!({"session": session.id, "allow": false}), HostExchangeResult::Denied),
+            };
+            let finish: Step = request(bridge, "qdax.host.finish", params)?;
+            (finish.outbound(true)?, result)
+        }
+        _ => return Err(ExchangeError::InvalidReply),
+    };
+    session.done = true;
+    write_frame(&mut stream, &frame).await?;
+    Ok(result)
+}
+
+impl Step {
+    fn outbound(self, expected_done: bool) -> Result<Vec<u8>, ExchangeError> {
+        match self {
+            Self { done, send: Some(send), result: None, decision: None, rejected: None } if done == expected_done => decode_frame(&send),
+            _ => Err(ExchangeError::InvalidReply),
+        }
+    }
+}
+
+fn decode_frame(frame: &str) -> Result<Vec<u8>, ExchangeError> {
+    if frame.is_empty() || frame.len() > MAX_FRAME.div_ceil(3) * 4 {
+        return Err(ExchangeError::FrameLength);
+    }
+    let bytes = crate::update::decode_base64_strict(frame).ok_or(ExchangeError::InvalidReply)?;
+    check_len(bytes.len())?;
+    Ok(bytes)
+}
+
+fn check_len(len: usize) -> Result<u16, ExchangeError> {
+    if (1..=MAX_FRAME).contains(&len) { Ok(len as u16) } else { Err(ExchangeError::FrameLength) }
+}
+
+async fn read_frame<S: AsyncRead + Unpin>(stream: &mut S, deadline: Duration) -> Result<Vec<u8>, ExchangeError> {
+    timeout(deadline, async {
+        let len = check_len(usize::from(stream.read_u16().await?))?;
+        let mut frame = vec![0; usize::from(len)];
+        stream.read_exact(&mut frame).await?;
+        Ok(frame)
+    })
+    .await
+    .map_err(|_| ExchangeError::Timeout)?
+}
+
+async fn write_frame<S: AsyncWrite + Unpin>(stream: &mut S, frame: &[u8]) -> Result<(), ExchangeError> {
+    timeout(FRAME_TIMEOUT, async {
+        stream.write_u16(frame.len() as u16).await?;
+        stream.write_all(frame).await?;
+        stream.flush().await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| ExchangeError::Timeout)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn inbound_frames_enforce_the_wire_length_before_reading_payload() {
+        for length in [0_u16, 8193] {
+            let (mut source, mut receive) = tokio::io::duplex(8);
+            source.write_u16(length).await.unwrap();
+            assert!(matches!(read_frame(&mut receive, FRAME_TIMEOUT).await, Err(ExchangeError::FrameLength)));
+        }
+
+        let (mut source, mut receive) = tokio::io::duplex(MAX_FRAME + 2);
+        let payload = vec![0x42; MAX_FRAME];
+        write_frame(&mut source, &payload).await.unwrap();
+        assert_eq!(read_frame(&mut receive, FRAME_TIMEOUT).await.unwrap(), payload);
+    }
+}

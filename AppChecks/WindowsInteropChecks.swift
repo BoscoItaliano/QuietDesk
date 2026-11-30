@@ -1859,6 +1859,162 @@ private func checkPhysicalClipboard(_ board: InteropClipboard, _ probe: Probe) t
     try require(fileMessages(board.sent.get()) == sentBeforeRefusal, "File contents followed the Windows refusal")
 }
 
+/// Exchanges fixed opaque frames and uses an ephemeral TLS key for the interoperable channels.
+private struct AccountInteropKernel: AccountKernelBridge {
+    let device: UUID
+    let credential: AccountSessionCredential
+
+    func request(_ json: Data) async throws -> Data {
+        guard let request = try JSONSerialization.jsonObject(with: json) as? [String: Any],
+              let id = request["id"] as? Int, let op = request["op"] as? String,
+              let params = request["params"] as? [String: Any] else { throw Failure("Invalid Swift bridge envelope") }
+        let session = params["session"] as? String
+        let frame = params["recv"] as? String
+        let uuid = device.uuidString.lowercased()
+        let encodedCredential = try JSONEncoder().encode(credential)
+        let credentialObject = try JSONSerialization.jsonObject(with: encodedCredential)
+        let result: [String: Any]
+        switch op {
+        case "qdax.host.start":
+            result = ["session": "host"]
+        case "qdax.host.step" where session == "host" && frame == "VjEA":
+            result = ["done": false, "send": "SDE="]
+        case "qdax.host.step" where session == "host" && frame == "VjI=":
+            result = ["done": false, "decision": ["mode": "account", "action": "approve", "scope": "full", "exp": credential.exp,
+                "peer": ["uuid": uuid, "nid": 987654321, "name": "Interop device", "platform": "windows",
+                         "account": "Fixture", "sameAccount": true]]]
+        case "qdax.host.finish" where session == "host" && params["allow"] as? Bool == true:
+            guard let actual = params["cred"] as? NSDictionary,
+                  actual == credentialObject as? NSDictionary else { throw Failure("Swift host passed the wrong credential") }
+            result = ["done": true, "send": "SDI="]
+        case "qdax.viewer.start" where params["mode"] as? String == "account" && params["uuid"] as? String == uuid:
+            result = ["session": "viewer", "send": "VjEA"]
+        case "qdax.viewer.step" where session == "viewer" && frame == "SDE=":
+            result = ["done": false, "send": "VjI="]
+        case "qdax.viewer.step" where session == "viewer" && frame == "SDI=":
+            result = ["done": true, "result": ["ok": true, "cred": credentialObject,
+                "host": ["uuid": uuid, "nid": 987654321, "name": "Interop device", "platform": "windows"]]]
+        case "qdax.cancel":
+            result = [:]
+        default:
+            throw Failure("Unexpected Swift bridge command \(op)")
+        }
+        return try JSONSerialization.data(withJSONObject: ["id": id, "result": result])
+    }
+}
+
+private func accountInteropConnection(port: UInt16, parameters: NWParameters) throws -> NWConnection {
+    guard let target = NWEndpoint.Port(rawValue: port) else { throw Failure("Invalid account fixture port") }
+    let connection = NWConnection(host: "127.0.0.1", port: target, using: parameters)
+    let ready = DispatchSemaphore(value: 0)
+    let failure = Shared<String?>(nil)
+    connection.stateUpdateHandler = { state in
+        switch state {
+        case .ready: ready.signal()
+        case .failed(let error): failure.update { $0 = String(describing: error) }; ready.signal()
+        default: break
+        }
+    }
+    connection.start(queue: DispatchQueue(label: "quietdesk.account-interop-client"))
+    guard ready.wait(timeout: .now() + 10) == .success, failure.get() == nil else {
+        connection.cancel()
+        throw Failure("Account fixture connection failed: \(failure.get() ?? "timeout")")
+    }
+    connection.stateUpdateHandler = nil
+    return connection
+}
+
+private func checkRustAccountHost(probePath: String, kernel: AccountInteropKernel, arguments: [String]) async throws {
+    let probe = try Probe(probePath, ["account-host"] + arguments)
+    defer { probe.stop() }
+    guard let port = (try probe.next("listening")["port"] as? NSNumber)?.uint16Value else { throw Failure("Rust account listener port is missing") }
+    let exchange = try accountInteropConnection(port: port, parameters: .tcp)
+    let result = try await AccountExchange.request(connection: exchange, bridge: kernel, target: .account(kernel.device))
+    guard case .approved(let credential, let host) = result, host.uuid == kernel.device, credential == kernel.credential else {
+        throw Failure("Swift viewer received an unexpected account result")
+    }
+    for role in [MediaChannelRole.control, .video, .bulk] {
+        let parameters = try MediaSecureTransport.tlsParameters(key: credential.pairingKey, roles: [role])
+        let connection = try accountInteropConnection(port: port, parameters: parameters)
+        defer { connection.cancel() }
+        try require(MediaSecureTransport.negotiatedRole(on: connection) == role, "Incorrect Swift viewer ALPN")
+        let marker = Shared<Data?>(nil)
+        let received = DispatchSemaphore(value: 0)
+        connection.receive(minimumIncompleteLength: 3, maximumLength: 3) { data, _, _, _ in
+            marker.update { $0 = data }
+            received.signal()
+        }
+        try require(received.wait(timeout: .now() + 5) == .success && marker.get() == Data("qd!".utf8), "Rust host did not send the account channel marker")
+    }
+    _ = try probe.next("account-checked")
+    try require(try probe.exitStatus() == 0, "Rust account host failed")
+}
+
+private func checkSwiftAccountHost(probePath: String, kernel: AccountInteropKernel, arguments: [String]) throws {
+    let registered = Shared(false)
+    let failures = Shared<[String]>([])
+    let roles = Shared<[MediaChannelRole]>([])
+    let parameters = try ConnectionApproval.serverParameters(legacyKey: PairingKey.generate()) { id in
+        registered.get() && id == kernel.credential.id ? kernel.credential.pairingKey : nil
+    }
+    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    let listener = try NWListener(using: parameters)
+    defer { listener.cancel() }
+    let queue = DispatchQueue(label: "quietdesk.account-interop-server")
+    let ready = DispatchSemaphore(value: 0)
+    listener.stateUpdateHandler = { state in
+        if case .ready = state { ready.signal() }
+        if case .failed(let error) = state { failures.update { $0.append(String(describing: error)) }; ready.signal() }
+    }
+    listener.newConnectionHandler = { connection in
+        connection.stateUpdateHandler = { state in
+            guard case .ready = state else {
+                if case .failed(let error) = state { failures.update { $0.append(String(describing: error)) } }
+                return
+            }
+            connection.stateUpdateHandler = nil
+            if let role = MediaSecureTransport.negotiatedRole(on: connection) {
+                let authenticated = ConnectionApproval.authenticatedCredential(on: connection)
+                guard authenticated?.id == kernel.credential.id, authenticated?.scope == .full else {
+                    failures.update { $0.append("Swift host attributed the channel to the wrong credential") }
+                    connection.cancel()
+                    return
+                }
+                roles.update { $0.append(role) }
+                connection.send(content: Data("qd!".utf8), completion: .contentProcessed { error in
+                    if let error { failures.update { $0.append(String(describing: error)) } }
+                    connection.cancel()
+                })
+            } else {
+                Task {
+                    do {
+                        let result = try await AccountExchange.serve(connection: connection, bridge: kernel) { decision in
+                            guard decision.action == .approve, decision.scope == .full else { return .deny }
+                            registered.update { $0 = true }
+                            return .allow(kernel.credential)
+                        }
+                        guard case .approved(let credential, _) = result, credential == kernel.credential else {
+                            throw Failure("Swift host did not finish the account exchange")
+                        }
+                    } catch { failures.update { $0.append(String(describing: error)) } }
+                }
+            }
+        }
+        connection.start(queue: queue)
+    }
+    listener.start(queue: queue)
+    guard ready.wait(timeout: .now() + 10) == .success, let port = listener.port?.rawValue else {
+        throw Failure("Swift account listener did not start")
+    }
+    let probe = try Probe(probePath, ["account-viewer", "--port", String(port)] + arguments)
+    defer { probe.stop() }
+    do { _ = try probe.next("account-checked") }
+    catch { throw Failure("Rust account viewer failed: \(failures.get()) \(probe.all("failed"))") }
+    try require(try probe.exitStatus() == 0, "Rust account viewer failed")
+    try require(failures.get().isEmpty, "Swift account listener failed: \(failures.get())")
+    try require(roles.get() == [.control, .video, .bulk, .portMapping], "Swift account listener missed a scoped TLS channel")
+}
+
 @main
 private struct WindowsInteropChecks {
     static func main() async {
@@ -1871,8 +2027,9 @@ private struct WindowsInteropChecks {
     }
 
     private nonisolated static func runChecks() async {
-        guard CommandLine.arguments.count == 3 else {
-            print("usage: WindowsInteropChecks <quietdesk-probe> <work directory>")
+        let accountOnly = CommandLine.arguments.count == 4 && CommandLine.arguments[3] == "--account-only"
+        guard CommandLine.arguments.count == 3 || accountOnly else {
+            print("usage: WindowsInteropChecks <quietdesk-probe> <work directory> [--account-only]")
             exit(2)
         }
         let probePath = CommandLine.arguments[1], work = CommandLine.arguments[2]
@@ -1880,6 +2037,32 @@ private struct WindowsInteropChecks {
         func run(_ name: String, _ body: () throws -> Void) {
             do { try body(); passed += 1; print("PASS \(name)") }
             catch { failed += 1; print("FAIL \(name): \(error)") }
+        }
+
+        for swiftHost in [false, true] {
+            let name = swiftHost ? "Rust exchanges account frames with a Swift host and opens full-scope mapping"
+                : "Swift exchanges account frames with a Rust host and opens trusted desktop channels"
+            do {
+                let key = try PairingKey.generate()
+                let credential = try AccountSessionCredential(id: UUID(), key: key.data, scope: .full, exp: 1_999_000_000, persistent: false)
+                let kernel = AccountInteropKernel(device: UUID(), credential: credential)
+                let arguments = ["--code", key.code, "--device-id", kernel.device.uuidString, "--credential-id", credential.id.uuidString]
+                if swiftHost {
+                    try checkSwiftAccountHost(probePath: probePath, kernel: kernel, arguments: arguments)
+                } else {
+                    try await checkRustAccountHost(probePath: probePath, kernel: kernel, arguments: arguments)
+                }
+                passed += 1
+                print("PASS \(name)")
+            } catch {
+                failed += 1
+                print("FAIL \(name): \(error)")
+            }
+        }
+
+        if accountOnly {
+            print("Windows account interop checks: \(passed) passed, \(failed) failed")
+            exit(failed == 0 ? 0 : 1)
         }
 
         let size = (width: 640, height: 360)
