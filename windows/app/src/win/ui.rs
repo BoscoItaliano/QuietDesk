@@ -1,9 +1,10 @@
 //! The workspace owns connection, sharing and update state for the main window.
 
-use super::account::{Account, AccountSlot, DeviceStatus, Membership, Phase, ShareState, Snapshot, unix_time};
+use super::account::{Account, AccountSlot, DeviceStatus, IdConnect, Membership, Phase, ShareState, Snapshot, unix_time};
+use super::account_id_ui::{self, ApprovalAction, ListChange, ListMode, ListName, Lists, Principal, REPORT_REASONS, RosterGroup, RosterKey};
 use super::account_lines::{self, Browser, Field, LINE_PAGE_STATUS, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
 use super::account_ui::*;
-use quietdesk_core::account::{DeviceId, account_address, parse_account_address};
+use quietdesk_core::account::{DeviceId, SessionId, account_address, parse_account_address};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -50,7 +51,6 @@ const WM_HOST_NOTICE: u32 = WM_APP + 10;
 const WM_UPDATE_EVENT: u32 = WM_APP + 40;
 const TIMER_UPDATE_TICK: usize = 1;
 const TIMER_TAILNET_TICK: usize = 2;
-const APPROVE_AND_TRUST: i32 = 141;
 
 struct TailnetDraft {
     host: Option<String>,
@@ -519,9 +519,34 @@ impl Main {
                 self.account.share(self.account_share.clone());
             }
         }
-        if let Some((action, Ok(reply))) = self.account_ui.poll() {
+        let account_reply = self.account_ui.poll();
+        if let Some((Action::IdReport(owner), Err(error))) = &account_reply
+            && account.snapshot().and_then(|state| state.membership()).as_ref() == Some(owner)
+        {
+            self.alert(&error.message);
+        }
+        if let Some((action, Ok(reply))) = account_reply {
             match action {
                 Action::Update | Action::IdSetting => {}
+                Action::IdLists { owner, updated } => {
+                    if account.snapshot().and_then(|state| state.membership()).as_ref() == Some(&owner) {
+                        match serde_json::from_value::<Lists>(reply) {
+                            Ok(lists) => {
+                                self.account_ui.id_lists = Some((owner, lists));
+                                if updated {
+                                    self.account_ui.id_message = "名单已更新".into();
+                                }
+                            }
+                            Err(_) => self.account_ui.id_message = "无法读取账号内核返回的名单".into(),
+                        }
+                    }
+                }
+                Action::IdReport(owner) => {
+                    if account.snapshot().and_then(|state| state.membership()).as_ref() == Some(&owner) {
+                        self.account_ui.id_message = "举报已提交".into();
+                        self.alert("举报已提交。");
+                    }
+                }
                 Action::Probe(url) => {
                     self.account_ui.pin = reply["fingerprint"].as_str().filter(|_| reply["needsPin"] == true).map(|fingerprint| (url, fingerprint.to_owned()));
                     self.account_ui.message = if self.account_ui.pin.is_some() {
@@ -792,6 +817,11 @@ impl Main {
         }
         if !signed_in {
             self.id_code_visible = false;
+            self.account_ui.id_lists = None;
+            self.account_ui.id_rows.clear();
+            self.message(ID_ROSTER, LB_RESETCONTENT, 0, 0);
+            self.set_text(ID_LIST_PRINCIPAL, "");
+            self.set_text(ID_LIST_LABEL, "");
             self.account_ui.id_message.clear();
             for id in [ID_SECRET, ID_FIXED, ID_HOST_NID, ID_HOST_CODE] {
                 self.set_text(id, "");
@@ -801,6 +831,7 @@ impl Main {
         let Some(state) = state else { return };
         let Some(id) = state.id_connect.as_ref() else {
             self.set_text(ID_HOST_STATUS, "账号内核暂未提供设备 ID 设置");
+            self.workspace.hide_id_security();
             for control in [
                 ID_COPY_NID,
                 ID_TOGGLE_CODE,
@@ -813,6 +844,8 @@ impl Main {
                 ID_SET_FIXED,
                 ID_CLEAR_FIXED,
                 ID_LOCK_AFTER,
+                ID_MANAGE_LISTS,
+                ID_POLICY_INFO,
             ] {
                 unsafe {
                     let _ = EnableWindow(self.item(control), false);
@@ -841,9 +874,25 @@ impl Main {
         } else {
             String::new()
         };
-        self.set_text(ID_HOST_STATUS, if self.account_ui.id_message.is_empty() { &reason } else { &self.account_ui.id_message });
-        self.set_text(ID_FIXED_STATUS, if id.has_password { "已设置固定密码" } else { "固定密码未设置" });
-        for ((control, _, choices), selected) in ID_CHOICES.iter().zip([&id.permission, &id.verify, &id.code_style, &id.rotate]) {
+        let policy_notice = state.notices.as_deref().unwrap_or_default().iter().rev().find(|notice| notice.kind == "idPolicy");
+        let status = if !self.account_ui.id_message.is_empty() {
+            self.account_ui.id_message.as_str()
+        } else if !reason.is_empty() {
+            &reason
+        } else {
+            policy_notice.map_or("", |notice| notice.text.as_str())
+        };
+        self.set_text(ID_HOST_STATUS, status);
+        let fixed = if id.has_password { "已设置固定密码" } else { "固定密码未设置" };
+        let fixed_status = id.min_fixed_password.map_or_else(|| fixed.to_owned(), |length| format!("{fixed} · 至少 {length} 位"));
+        self.set_text(ID_FIXED_STATUS, &fixed_status);
+        let can_set_fixed = id.allows_fixed_password.unwrap_or(true);
+        for ((control, field, choices), selected) in ID_CHOICES.iter().zip([&id.permission, &id.verify, &id.code_style, &id.rotate]) {
+            if *control != ID_PERMISSION {
+                for (index, (value, _)) in choices.iter().enumerate() {
+                    self.message(*control, CB_SETITEMDATA, index, isize::from(id.restriction(field, value).is_some()));
+                }
+            }
             let selection = choices.iter().position(|(key, _)| key == selected).unwrap_or(usize::MAX);
             self.message(*control, CB_SETCURSEL, selection, 0);
             unsafe {
@@ -856,14 +905,213 @@ impl Main {
             (ID_TOGGLE_CODE, !id.code.is_empty()),
             (ID_COPY_CODE, !id.code.is_empty()),
             (ID_REFRESH, !self.account_ui.dirty),
-            (ID_SET_FIXED, !self.account_ui.dirty),
+            (ID_FIXED, can_set_fixed && !self.account_ui.dirty),
+            (ID_SET_FIXED, can_set_fixed && !self.account_ui.dirty),
             (ID_CLEAR_FIXED, id.has_password && !self.account_ui.dirty),
             (ID_LOCK_AFTER, !self.account_ui.dirty),
+            (ID_MANAGE_LISTS, id.list_mode.is_some() && !self.account_ui.dirty),
+            (ID_POLICY_INFO, policy_notice.is_some() || !id.restrictions.is_empty() || id.min_fixed_password.is_some_and(|length| length > 8)),
         ] {
             unsafe {
                 let _ = EnableWindow(self.item(control), enabled);
             }
         }
+        if id.list_mode.is_none() {
+            self.workspace.hide_id_security();
+        }
+        self.refresh_id_roster(state, id);
+    }
+
+    fn show_id_policy(&self) {
+        let Some(state) = self.account.get().and_then(|account| account.snapshot()) else { return };
+        let Some(id) = state.id_connect.as_ref() else { return };
+        let mut messages = Vec::new();
+        if let Some(notice) = state.notices.as_deref().unwrap_or_default().iter().rev().find(|notice| notice.kind == "idPolicy") {
+            messages.push(notice.text.clone());
+        }
+        if let Some(length) = id.min_fixed_password {
+            messages.push(format!("固定密码至少 {length} 位。"));
+        }
+        for rule in &id.restrictions {
+            if let Some((_, _, values)) = ID_CHOICES.iter().find(|(_, field, _)| *field == rule.field)
+                && let Some((_, label)) = values.iter().find(|(value, _)| *value == rule.value)
+            {
+                messages.push(format!("{label} · {}", rule.reason));
+            }
+        }
+        if !messages.is_empty() {
+            self.alert(&messages.join("\n"));
+        }
+    }
+
+    fn roster_group(&self) -> RosterGroup {
+        RosterGroup::from_index(self.message(ID_ROSTER_GROUP, CB_GETCURSEL, 0, 0))
+    }
+
+    fn refresh_id_roster(&mut self, state: &Snapshot, id: &IdConnect) {
+        if self.workspace.page() != Page::IdSecurity {
+            return;
+        }
+        let owner = state.membership();
+        if self.account_ui.id_lists.as_ref().map(|(owner, _)| owner) != owner.as_ref() {
+            self.account_ui.id_lists = None;
+        }
+        let lists = self.account_ui.id_lists.as_ref().map(|(_, lists)| lists);
+        if let Some(mode) = id.list_mode {
+            self.message(ID_LIST_MODE, CB_SETCURSEL, lists.map_or(mode, |lists| lists.mode).index(), 0);
+        }
+        let now = unix_time();
+        let group = self.roster_group();
+        let rows: Vec<_> = match group {
+            RosterGroup::Recent => id.recent_visitors.iter().map(|visitor| (RosterKey::Visit(visitor.id.clone()), visitor.description(now))).collect(),
+            RosterGroup::List(name) => lists
+                .into_iter()
+                .flat_map(|lists| lists.entries(name))
+                .map(|entry| (RosterKey::Entry(entry.principal.clone()), entry.description(now)))
+                .collect(),
+        };
+        if rows != self.account_ui.id_rows {
+            let index = self.message(ID_ROSTER, LB_GETCURSEL, 0, 0) as usize;
+            let selected = self.account_ui.id_rows.get(index).and_then(|(key, _)| rows.iter().position(|(row, _)| row == key));
+            let top = self.message(ID_ROSTER, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+            self.message(ID_ROSTER, LB_RESETCONTENT, 0, 0);
+            for (_, row) in &rows {
+                self.message(ID_ROSTER, LB_ADDSTRING, 0, wide(row).as_ptr() as isize);
+            }
+            self.message(ID_ROSTER, LB_SETCURSEL, selected.unwrap_or(usize::MAX), 0);
+            self.message(ID_ROSTER, LB_SETTOPINDEX, top, 0);
+            self.account_ui.id_rows = rows;
+        }
+        let recent = matches!(group, RosterGroup::Recent);
+        let selected = self.message(ID_ROSTER, LB_GETCURSEL, 0, 0) >= 0;
+        let ready = !self.account_ui.dirty && owner.is_some();
+        let editable = ready && !recent && lists.is_some();
+        self.set_text(ID_LIST_ADD, if recent { "添加到名单…" } else { "添加条目" });
+        self.set_text(
+            ID_ROSTER_HINT,
+            if recent {
+                if self.account_ui.id_rows.is_empty() { "暂无已验证的来访记录" } else { "选择一条来访记录" }
+            } else {
+                "左栏填写九位设备 ID 或账号 UUID，右栏为选填备注。"
+            },
+        );
+        self.set_text(ID_LIST_STATUS, &self.account_ui.id_message);
+        for (control, enabled) in [
+            (ID_LIST_MODE, ready && lists.is_some()),
+            (ID_LIST_REFRESH, ready),
+            (ID_LIST_PRINCIPAL, editable),
+            (ID_LIST_LABEL, editable),
+            (ID_LIST_ADD, editable || ready && recent && selected),
+            (ID_LIST_REMOVE, editable && selected),
+            (ID_VISIT_BLOCK, ready && recent && selected),
+            (ID_VISIT_REPORT, ready && recent && selected && state.server.features.reports),
+        ] {
+            let _ = unsafe { EnableWindow(self.item(control), enabled) };
+        }
+    }
+
+    fn run_id_list_command(&mut self, owner: &Membership, operation: &'static str, params: serde_json::Value, updated: bool) {
+        if let Some(account) = self.account.get() {
+            self.account_ui.begin(account, operation, params, Action::IdLists { owner: owner.clone(), updated });
+        }
+    }
+
+    fn report_id_visitor(&mut self, owner: &Membership, id: &SessionId, name: &str) {
+        if self.account_ui.dirty
+            || !self
+                .account
+                .get()
+                .and_then(|account| account.snapshot())
+                .is_some_and(|state| state.membership().as_ref() == Some(owner) && state.server.features.reports)
+        {
+            return;
+        }
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let choice = account_id_ui::pick_option(self.window, w!("选择举报原因"), &REPORT_REASONS.map(|(_, label)| label));
+        self.modal_prompt_open.store(false, Ordering::Release);
+        if let Some(choice) = choice {
+            let (reason, label) = REPORT_REASONS[choice];
+            if self.confirm_account_action(&format!("以「{label}」为由举报「{name}」的本次来访吗？"))
+                && let Some(account) = self.account.get()
+            {
+                self.account_ui.begin(account, "report.submit", json!({"session":id,"reason":reason}), Action::IdReport(owner.clone()));
+            }
+        }
+    }
+
+    fn id_roster_command(&mut self, control: usize) {
+        let Some(state) = self.account.get().and_then(|account| account.snapshot()) else { return };
+        let Some(owner) = state.membership() else { return };
+        let Some(id) = state.id_connect.as_ref().filter(|id| id.list_mode.is_some()) else { return };
+        match control {
+            ID_MANAGE_LISTS | ID_LIST_REFRESH => {
+                self.workspace.select(Page::IdSecurity);
+                self.run_id_list_command(&owner, "idconnect.lists", json!({}), false);
+            }
+            ID_ROSTER_GROUP => {
+                self.account_ui.id_rows.clear();
+                self.message(ID_ROSTER, LB_RESETCONTENT, 0, 0);
+            }
+            _ if self.account_ui.dirty => return,
+            ID_LIST_MODE => {
+                let choice = self.message(ID_LIST_MODE, CB_GETCURSEL, 0, 0) as usize;
+                if let Some(mode) = ListMode::ALL.get(choice) {
+                    self.run_id_list_command(&owner, "idconnect.list.mode", json!({"mode":mode}), true);
+                }
+            }
+            _ => {
+                let selected = self.message(ID_ROSTER, LB_GETCURSEL, 0, 0) as usize;
+                let row = self.account_ui.id_rows.get(selected).map(|(key, _)| key.clone());
+                match self.roster_group() {
+                    RosterGroup::List(list) => {
+                        let (operation, principal, label) = match (control, row) {
+                            (ID_LIST_ADD, _) => {
+                                let Some(principal) = Principal::parse(&self.raw_text(ID_LIST_PRINCIPAL)) else {
+                                    return self.alert("请输入有效的九位设备 ID 或账号 UUID。");
+                                };
+                                ("idconnect.list.add", principal, Some(self.text(ID_LIST_LABEL)))
+                            }
+                            (ID_LIST_REMOVE, Some(RosterKey::Entry(principal))) => ("idconnect.list.remove", principal, None),
+                            _ => return,
+                        };
+                        self.run_id_list_command(&owner, operation, json!(ListChange { list, principal: &principal, label: label.as_deref() }), true);
+                    }
+                    RosterGroup::Recent => {
+                        let Some(RosterKey::Visit(session)) = row else { return };
+                        let Some(visit) = id.recent_visitors.iter().find(|visit| visit.id == session) else { return };
+                        match control {
+                            ID_VISIT_BLOCK => self.run_id_list_command(&owner, "idconnect.list.blockVisit", account_id_ui::block_visit(&session), true),
+                            ID_VISIT_REPORT => self.report_id_visitor(&owner, &session, &visit.device_name),
+                            ID_LIST_ADD => {
+                                self.modal_prompt_open.store(true, Ordering::Release);
+                                let selection = account_id_ui::pick_option(
+                                    self.window,
+                                    w!("选择名单与加入方式"),
+                                    &["将该设备加入黑名单", "将该账号加入黑名单", "将该设备加入白名单", "将该账号加入白名单"],
+                                );
+                                self.modal_prompt_open.store(false, Ordering::Release);
+                                if let Some(index) = selection {
+                                    let list = if index < 2 { ListName::Blacklist } else { ListName::Whitelist };
+                                    let (principal, label) = if index % 2 == 0 {
+                                        (Principal::Device { id: visit.device_id }, visit.device_name.as_str())
+                                    } else {
+                                        (Principal::Account { id: visit.account_id }, visit.account_name.as_str())
+                                    };
+                                    self.run_id_list_command(
+                                        &owner,
+                                        "idconnect.list.add",
+                                        json!(ListChange { list, principal: &principal, label: Some(label) }),
+                                        true,
+                                    );
+                                }
+                            }
+                            _ => return,
+                        }
+                    }
+                }
+            }
+        }
+        self.refresh_id_roster(&state, id);
     }
 
     fn id_setting(&mut self, control: usize) {
@@ -898,6 +1146,9 @@ impl Main {
         let (operation, params) = match control {
             ID_REFRESH => ("idconnect.refreshCode", json!({})),
             ID_SET_FIXED => {
+                if id.allows_fixed_password == Some(false) {
+                    return;
+                }
                 let password = self.raw_text(ID_FIXED);
                 self.set_text(ID_FIXED, "");
                 if password.trim().is_empty() {
@@ -913,6 +1164,10 @@ impl Main {
             _ => {
                 let Some((_, key, values)) = ID_CHOICES.iter().find(|(item, _, _)| *item == control) else { return };
                 let Some((value, _)) = values.get(self.message(control, CB_GETCURSEL, 0, 0) as usize) else { return };
+                if id.restriction(key, value).is_some() {
+                    self.refresh_id_connect(Some(snapshot));
+                    return;
+                }
                 ("idconnect.set", json!({(*key): value}))
             }
         };
@@ -1094,53 +1349,41 @@ impl Main {
         self.refresh_account();
     }
 
-    fn show_account_approval(&self, request: super::account_host::Approval) {
-        if request.reply.is_closed() {
-            return;
-        }
-        let Some(_consent) = self.host_activity.begin_account_consent() else {
+    fn show_account_approval(&mut self, request: super::account_host::Approval) {
+        let host_activity = self.host_activity.clone();
+        let Some(_consent) = host_activity.begin_account_consent() else {
             let _ = request.reply.send(ApprovalChoice::Deny);
             return;
         };
-        let body = wide(&request.account.as_ref().map_or_else(
-            || format!("「{}」（{}）请求连接此设备。它与此设备登录了同一账号。", request.name, request.nid),
-            |account| format!("「{}」（账号 {}，设备 ID {}）请求远程此设备。验证码已核对正确。", request.name, account, request.nid),
-        ));
-        let buttons = [
-            TASKDIALOG_BUTTON { nButtonID: IDYES.0, pszButtonText: w!("同意") },
-            TASKDIALOG_BUTTON { nButtonID: APPROVE_AND_TRUST, pszButtonText: w!("同意并信任") },
-            TASKDIALOG_BUTTON { nButtonID: IDNO.0, pszButtonText: w!("拒绝") },
-        ];
-        let mut config = TASKDIALOGCONFIG {
-            cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
-            hwndParent: self.window,
-            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
-            dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
-            pszWindowTitle: w!("QuietDesk · 账号连接"),
-            pszMainInstruction: w!("允许这台设备连接吗？"),
-            pszContent: PCWSTR(body.as_ptr()),
-            nDefaultButton: IDNO.0,
-            pfCallback: Some(account_approval_event),
-            lpCallbackData: std::ptr::from_ref(&request.reply) as isize,
-            ..Default::default()
-        };
-        if request.account.is_some() {
-            config.dwCommonButtons = Default::default();
-            config.cButtons = buttons.len() as u32;
-            config.pButtons = buttons.as_ptr();
+        while !request.reply.is_closed() {
+            let state = self.account.get().and_then(|account| account.snapshot());
+            let visitor = request.visitor.as_ref().filter(|visitor| {
+                !self.account_ui.dirty
+                    && state.as_ref().is_some_and(|state| {
+                        state.membership().as_ref() == Some(&visitor.owner) && state.id_connect.as_ref().is_some_and(|id| id.list_mode.is_some())
+                    })
+            });
+            let can_report = visitor.is_some() && state.is_some_and(|state| state.server.features.reports);
+            self.modal_prompt_open.store(true, Ordering::Release);
+            let selection = account_id_ui::approval_dialog(self.window, &request, visitor.is_some(), can_report);
+            self.modal_prompt_open.store(false, Ordering::Release);
+            match selection {
+                ApprovalAction::Decide(choice) => {
+                    let _ = request.reply.send(choice);
+                    return;
+                }
+                ApprovalAction::Block => {
+                    if let Some(visitor) = visitor {
+                        self.run_id_list_command(&visitor.owner, "idconnect.list.blockVisit", account_id_ui::block_visit(&visitor.session), true);
+                    }
+                }
+                ApprovalAction::Report => {
+                    if let Some(visitor) = visitor {
+                        self.report_id_visitor(&visitor.owner, &visitor.session, &request.name);
+                    }
+                }
+            }
         }
-        let mut button = 0;
-        self.modal_prompt_open.store(true, Ordering::Release);
-        let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
-        self.modal_prompt_open.store(false, Ordering::Release);
-        let choice = if result.is_ok() && button == IDYES.0 {
-            ApprovalChoice::Allow
-        } else if result.is_ok() && button == APPROVE_AND_TRUST && request.account.is_some() {
-            ApprovalChoice::Trust
-        } else {
-            ApprovalChoice::Deny
-        };
-        let _ = request.reply.send(choice);
     }
 
     fn table_selection(&self) -> Option<usize> {
@@ -1719,6 +1962,17 @@ impl Main {
                 self.workspace.select(Page::Devices);
             }
             (ID_CONNECT, BN_CLICKED) => self.connect_by_id(),
+            (ID_POLICY_INFO, BN_CLICKED) => self.show_id_policy(),
+            (ID_LIST_BACK, BN_CLICKED) => self.workspace.select(Page::IdSharing),
+            (ID_MANAGE_LISTS | ID_LIST_REFRESH | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT, BN_CLICKED)
+            | (ID_LIST_MODE | ID_ROSTER_GROUP, CBN_SELCHANGE) => self.id_roster_command(id),
+            (ID_ROSTER, LBN_SELCHANGE) => {
+                if let Some(state) = self.account.get().and_then(|account| account.snapshot())
+                    && let Some(settings) = &state.id_connect
+                {
+                    self.refresh_id_roster(&state, settings);
+                }
+            }
             (ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED | ID_LOCK_AFTER, BN_CLICKED) => self.id_setting(id),
             (ID_PERMISSION | ID_VERIFY | ID_STYLE | ID_ROTATE, CBN_SELCHANGE) => self.id_setting(id),
             (ACCOUNT_MINE, LBN_DBLCLK) => self.account_command(ACCOUNT_CONNECT),
@@ -2170,6 +2424,8 @@ impl Main {
         for (id, _, choices) in ID_CHOICES {
             fill(id, &choices.iter().map(|(_, label)| *label).collect::<Vec<_>>(), 0);
         }
+        fill(ID_LIST_MODE, &ListMode::ALL.map(ListMode::label), 0);
+        fill(ID_ROSTER_GROUP, &["最近来访", "黑名单", "白名单"], 0);
         for id in [ID_SECRET, ID_FIXED] {
             self.message(id, EM_SETPASSWORDCHAR, '•' as usize, 0);
         }
@@ -2253,15 +2509,6 @@ pub fn verify_account_lines_ui() -> Result<(), String> {
 
 unsafe extern "system" fn connection_approval_event(hwnd: HWND, notification: TASKDIALOG_NOTIFICATIONS, _: WPARAM, _: LPARAM, data: isize) -> HRESULT {
     if notification == TDN_TIMER && unsafe { &*(data as *const tokio::sync::oneshot::Sender<bool>) }.is_closed() {
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), TDM_CLICK_BUTTON.0 as u32, WPARAM(IDNO.0 as usize), LPARAM(0));
-        }
-    }
-    S_OK
-}
-
-unsafe extern "system" fn account_approval_event(hwnd: HWND, notification: TASKDIALOG_NOTIFICATIONS, _: WPARAM, _: LPARAM, data: isize) -> HRESULT {
-    if notification == TDN_TIMER && unsafe { &*(data as *const tokio::sync::oneshot::Sender<ApprovalChoice>) }.is_closed() {
         unsafe {
             let _ = PostMessageW(Some(hwnd), TDM_CLICK_BUTTON.0 as u32, WPARAM(IDNO.0 as usize), LPARAM(0));
         }
@@ -2516,7 +2763,8 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE
             | TAILNET_MODE | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT
             | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING
-            | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB => {
+            | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB | ID_MANAGE_LISTS
+            | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             id if account_lines::command(id).is_some() => {

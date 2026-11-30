@@ -13,7 +13,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS, SS_NOPREFIX};
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETMARGINS, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVS_SINGLESEL, ODT_LISTBOX, WC_LISTVIEWW,
+    LVS_SINGLESEL, ODS_DISABLED, ODT_COMBOBOX, ODT_LISTBOX, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
@@ -163,11 +163,12 @@ pub(super) enum Page {
     Account,
     IdConnect,
     IdSharing,
+    IdSecurity,
 }
 
 impl Page {
     fn is_sharing(self) -> bool {
-        matches!(self, Self::Sharing | Self::HostQuality | Self::Background | Self::IdSharing)
+        matches!(self, Self::Sharing | Self::HostQuality | Self::Background | Self::IdSharing | Self::IdSecurity)
     }
 
     fn is_settings(self) -> bool {
@@ -197,6 +198,7 @@ impl Page {
             Self::Account => "账号",
             Self::IdConnect => "设备记录  /  通过设备 ID 连接",
             Self::IdSharing => "本机共享  /  设备 ID 与验证码",
+            Self::IdSecurity => "本机共享  /  来访与名单",
         }
     }
 }
@@ -251,8 +253,10 @@ enum Kind {
     Button,
     Check,
     List,
+    RosterList,
     Table,
     Combo,
+    PolicyCombo,
 }
 
 impl Kind {
@@ -288,6 +292,8 @@ impl Kind {
                 tab | WS_VSCROLL.0 | LBS_NOTIFY as u32 | LBS_OWNERDRAWFIXED as u32 | LBS_HASSTRINGS as u32 | LBS_NOINTEGRALHEIGHT as u32,
                 WINDOW_EX_STYLE(0),
             ),
+            Self::RosterList => (w!("LISTBOX"), tab | WS_VSCROLL.0 | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32, edge),
+            Self::PolicyCombo => (w!("COMBOBOX"), tab | WS_VSCROLL.0 | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32, WINDOW_EX_STYLE(0)),
             Self::Table => (WC_LISTVIEWW, tab | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, edge),
             Self::Combo => (w!("COMBOBOX"), tab | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32, WINDOW_EX_STYLE(0)),
         };
@@ -632,8 +638,10 @@ impl Workspace {
             &[
                 (title, 0, "设备 ID 与验证码", 0, 88, 0, 36),
                 (section, 0, "本机设备 ID", 14, 143, 128, 22),
-                (code_label, ID_HOST_NID, "", 14, 170, 128, 24),
-                (Button, ID_COPY_NID, "复制 ID", 151, 166, 82, 30),
+                (code_label, ID_HOST_NID, "", 14, 170, 158, 24),
+                (Button, ID_COPY_NID, "复制 ID", 181, 166, 82, 30),
+                (Button, ID_MANAGE_LISTS, "来访与名单", 272, 166, 105, 30),
+                (Button, ID_POLICY_INFO, "查看策略", 386, 166, 85, 30),
                 (section, 0, "临时验证码", 14, 204, 128, 22),
                 (code_label, ID_HOST_CODE, "", 14, 230, 128, 22),
                 (Button, ID_TOGGLE_CODE, "显示", 151, 226, 60, 30),
@@ -648,7 +656,7 @@ impl Workspace {
                 (label, 0, "谁可以连接本机", 14, 298, -14, 20),
                 (Combo, ID_PERMISSION, "", 14, 321, -14, 150),
                 (label, 0, "验证方式", 14, 353, -14, 20),
-                (Combo, ID_VERIFY, "", 14, 374, -14, 122),
+                (Kind::PolicyCombo, ID_VERIFY, "", 14, 374, -14, 122),
                 (small, ID_FIXED_STATUS, "固定密码未设置", 14, 407, -14, 20),
                 (code_entry, ID_FIXED, "", 14, 429, -142, 28),
                 (Button, ID_SET_FIXED, "设置", -134, 429, 57, 28),
@@ -659,10 +667,30 @@ impl Workspace {
             Area::Right(IdSharing),
             &[
                 (label, 0, "临时验证码形态", 14, 298, -14, 20),
-                (Combo, ID_STYLE, "", 14, 321, -14, 122),
+                (Kind::PolicyCombo, ID_STYLE, "", 14, 321, -14, 122),
                 (label, 0, "临时验证码更新", 14, 353, -14, 20),
-                (Combo, ID_ROTATE, "", 14, 374, -14, 150),
+                (Kind::PolicyCombo, ID_ROTATE, "", 14, 374, -14, 150),
                 (Check, ID_LOCK_AFTER, "非同账号会话结束后自动锁屏", 14, 428, -14, 28),
+            ],
+        )?;
+        add(
+            Area::Page(IdSecurity),
+            &[
+                (title, 0, "来访与名单", 0, 88, 0, 36),
+                (Button, ID_LIST_BACK, "返回设置", -103, 92, 99, 27),
+                (label, 0, "生效模式", 14, 143, 72, 24),
+                (Combo, ID_LIST_MODE, "", 93, 138, 166, 135),
+                (Combo, ID_ROSTER_GROUP, "", 14, 177, 162, 125),
+                (Button, ID_LIST_REFRESH, "刷新", -93, 174, 79, 26),
+                (Kind::RosterList, ID_ROSTER, "", 14, 209, -14, 119),
+                (small, ID_ROSTER_HINT, "", 14, 333, -14, 18),
+                (code_entry, ID_LIST_PRINCIPAL, "", 14, 354, 224, 25),
+                (code_entry, ID_LIST_LABEL, "", 247, 354, -14, 25),
+                (Button, ID_LIST_ADD, "添加条目", 14, 388, 120, 28),
+                (Button, ID_LIST_REMOVE, "删除条目", 144, 388, 96, 28),
+                (Button, ID_VISIT_BLOCK, "加入黑名单", 250, 388, 105, 28),
+                (Button, ID_VISIT_REPORT, "举报…", 365, 388, 84, 28),
+                (small, ID_LIST_STATUS, "", 14, 428, -14, 22),
             ],
         )?;
         add(Area::Page(HostQuality), &[(title, 0, "默认画质", 0, 88, 0, 36), (subtitle, 0, "设置共享显示器与本机编码上限。", 0, 129, 0, 23)])?;
@@ -948,10 +976,10 @@ impl Workspace {
 
     pub(super) fn show_account(&self, signed_in: bool) {
         if self.account_signed_in.replace(signed_in) != signed_in {
-            if !signed_in && self.sharing_page.get() == Page::IdSharing {
+            if !signed_in && matches!(self.sharing_page.get(), Page::IdSharing | Page::IdSecurity) {
                 self.sharing_page.set(Page::Sharing);
             }
-            if !signed_in && self.page.get() == Page::IdSharing {
+            if !signed_in && matches!(self.page.get(), Page::IdSharing | Page::IdSecurity) {
                 self.select(Page::Sharing);
             } else if !signed_in && self.page.get() == Page::IdConnect {
                 self.select(Page::Devices);
@@ -960,6 +988,15 @@ impl Workspace {
             } else {
                 self.layout();
             }
+        }
+    }
+
+    pub(super) fn hide_id_security(&self) {
+        if self.sharing_page.get() == Page::IdSecurity {
+            self.sharing_page.set(Page::IdSharing);
+        }
+        if self.page.get() == Page::IdSecurity {
+            self.select(Page::IdSharing);
         }
     }
 
@@ -995,6 +1032,13 @@ impl Workspace {
             if matches!(control.kind, Kind::List) {
                 let height = self.theme.borrow().scale(34);
                 unsafe { SendMessageW(control.window, LB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(height as isize))) };
+            }
+            if matches!(control.kind, Kind::PolicyCombo) {
+                let height = self.theme.borrow().scale(23) as isize;
+                unsafe {
+                    SendMessageW(control.window, CB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(height)));
+                    SendMessageW(control.window, CB_SETITEMHEIGHT, Some(WPARAM(usize::MAX)), Some(LPARAM(height)));
+                }
             }
             if matches!(control.kind, Kind::Edit { .. }) {
                 let margin = self.theme.borrow().scale(7) as isize;
@@ -1214,6 +1258,7 @@ impl Workspace {
                 }
             }
             Page::IdConnect => full(132, 370),
+            Page::IdSecurity => full(132, 462),
             Page::IdSharing => {
                 full(137, 288);
                 columns(291, 472);
@@ -1236,6 +1281,26 @@ impl Workspace {
     }
 
     pub(super) fn draw_item(&self, item: &DRAWITEMSTRUCT) -> bool {
+        if item.CtlType == ODT_COMBOBOX && matches!(item.CtlID as usize, ID_VERIFY | ID_STYLE | ID_ROTATE) {
+            let mut item = *item;
+            let label = if item.itemID == u32::MAX {
+                String::new()
+            } else {
+                let index = WPARAM(item.itemID as usize);
+                let length = unsafe { SendMessageW(item.hwndItem, CB_GETLBTEXTLEN, Some(index), None) }.0;
+                if length < 0 {
+                    return false;
+                }
+                let mut buffer = vec![0; length as usize + 1];
+                unsafe { SendMessageW(item.hwndItem, CB_GETLBTEXT, Some(index), Some(LPARAM(buffer.as_mut_ptr() as isize))) };
+                if unsafe { SendMessageW(item.hwndItem, CB_GETITEMDATA, Some(index), None) }.0 == 1 {
+                    item.itemState.0 |= ODS_DISABLED.0;
+                }
+                from_wide(&buffer[..length as usize])
+            };
+            self.theme.borrow().draw_policy_choice(&item, &label);
+            return true;
+        }
         if item.CtlType == ODT_LISTBOX && item.CtlID as usize == RECENT {
             let label = if item.itemID == u32::MAX {
                 String::new()
@@ -1276,7 +1341,7 @@ impl Workspace {
             TAB_SHARING => ButtonKind::Tab { selected: page == Page::Sharing },
             TAB_HOST_QUALITY => ButtonKind::Tab { selected: page == Page::HostQuality },
             TAB_BACKGROUND => ButtonKind::Tab { selected: page == Page::Background },
-            TAB_ID_SHARING => ButtonKind::Tab { selected: page == Page::IdSharing },
+            TAB_ID_SHARING => ButtonKind::Tab { selected: matches!(page, Page::IdSharing | Page::IdSecurity) },
             TAB_KEYBOARD => ButtonKind::Tab { selected: page == Page::Keyboard },
             TAB_DEFAULTS => ButtonKind::Tab { selected: page == Page::Defaults },
             TAB_PRIVACY => ButtonKind::Tab { selected: page == Page::Privacy },
@@ -1286,16 +1351,18 @@ impl Workspace {
             LINE_WEB => ButtonKind::Secondary,
             id if account_lines::command(id).is_some() => ButtonKind::Secondary,
             CONNECT | DETAIL_CONNECT | NEW_CONNECTION_PAGE | UPDATE_ACTION | TAILSCALE_LOGIN | HEADSCALE_LOGIN | RETURN_CONNECTION | FINISH_MANAGING
-            | ACCOUNT_LOGIN | ACCOUNT_CONNECT | ID_CONNECT => ButtonKind::Primary,
+            | ACCOUNT_LOGIN | ACCOUNT_CONNECT | ID_CONNECT | ID_LIST_ADD => ButtonKind::Primary,
             SHARE if self.sharing_active.get() => ButtonKind::Danger,
             SHARE => ButtonKind::Primary,
-            FORGET => ButtonKind::Danger,
+            FORGET | ID_LIST_REMOVE | ID_VISIT_BLOCK => ButtonKind::Danger,
             COPY_CODE | NEW_CODE | UPDATE_NOTES | TAILSCALE_LOGOUT | HEADSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_COPY | TAILSCALE_DISABLE
             | HEADSCALE_DISABLE | HEADSCALE_SAVE | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | CANCEL_CONNECTION | DETAIL_EDIT
             | DETAIL_MENU | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | ABOUT | MANAGE_RECORDS | AUTHORIZED_DEVICES | ACCOUNT_PROBE | ACCOUNT_PIN
             | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CANCEL_LOGIN | ACCOUNT_RENAME | ACCOUNT_REMOVE | ACCOUNT_ENROLL | ACCOUNT_LOOKUP
             | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER | ACCOUNT_RESET | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE
-            | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED => ButtonKind::Secondary,
+            | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => {
+                ButtonKind::Secondary
+            }
             _ => return false,
         };
         self.theme.borrow().draw_button(item, button);

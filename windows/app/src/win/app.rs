@@ -1424,7 +1424,11 @@ pub fn verify_id_connection(manifest: &str, host_password: &str, viewer_password
                         notice = event.recv() => {
                             let Some(notice) = notice else { return Err("Windows 被控事件通道过早关闭".to_owned()); };
                             if let HostNotice::AccountApproval(approval) = notice {
-                                if approval.account.is_none() { return Err("ID 确认没有认证账号信息".to_owned()); }
+                                if approval.account.is_none() || approval.visitor.as_ref().is_none_or(|visit| {
+                                    host.snapshot().and_then(|state| state.membership()).as_ref() != Some(&visit.owner)
+                                }) {
+                                    return Err("ID 确认没有绑定本机账号和已验证来访".to_owned());
+                                }
                                 confirms += 1;
                                 let _ = approval.reply.send(ApprovalChoice::Trust);
                             }

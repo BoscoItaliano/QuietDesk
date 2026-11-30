@@ -1,4 +1,5 @@
 use super::account::{Account, AccountSlot, Membership, Snapshot};
+use super::account_id_ui::PendingVisitor;
 use super::approved_connections::{ApprovedConnections, IdOrigin};
 use super::id_session::IdSession;
 use quietdesk_core::PairingKey;
@@ -29,6 +30,7 @@ pub struct Approval {
     pub name: String,
     pub nid: String,
     pub account: Option<String>,
+    pub(super) visitor: Option<PendingVisitor>,
     pub reply: oneshot::Sender<ApprovalChoice>,
 }
 
@@ -195,6 +197,10 @@ impl Host {
                     name: decision.peer.device.name.clone(),
                     nid: decision.peer.device.nid.grouped(),
                     account: id_origin.as_ref().map(|_| decision.peer.account.clone()),
+                    visitor: match &origin {
+                        GrantOrigin::Code(session) => Some(PendingVisitor { owner: membership.clone(), session: session.clone() }),
+                        _ => None,
+                    },
                     reply,
                 });
                 answer.await.unwrap_or(ApprovalChoice::Deny)
