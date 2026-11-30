@@ -1,0 +1,351 @@
+//! Android host for the account kernel in the existing embedded Go library.
+
+use crate::tailnet_bridge;
+use quietdesk_core::account::{AccountBridge, AccountBridgeError, DeviceId};
+use quietdesk_core::error::{DeskError, Result};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+pub const MAX_REQUEST: usize = 1024 * 1024;
+
+unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+type Start = unsafe extern "C" fn(*const c_char) -> *mut c_char;
+type Request = unsafe extern "C" fn(u64, *const c_char) -> *mut c_char;
+type Stop = unsafe extern "C" fn(u64);
+type Free = unsafe extern "C" fn(*mut c_char);
+
+#[derive(Clone, Copy)]
+struct Abi {
+    start: Start,
+    request: Request,
+    stop: Stop,
+    free: Free,
+}
+
+impl Abi {
+    fn load() -> Result<Self> {
+        let lib = tailnet_bridge::mobile_library_handle()? as *mut c_void;
+        // A loaded Go shared library stays resident for the process lifetime.
+        unsafe {
+            let start = dlsym(lib, c"qd_account_start".as_ptr());
+            let request = dlsym(lib, c"qd_account_request".as_ptr());
+            let stop = dlsym(lib, c"qd_account_stop".as_ptr());
+            let free = dlsym(lib, c"qd_tailnet_free_string".as_ptr());
+            if [start, request, stop, free]
+                .iter()
+                .any(|symbol| symbol.is_null())
+            {
+                return Err(DeskError::platform("内置组网库缺少账号接口，请更新应用"));
+            }
+            Ok(Self {
+                start: std::mem::transmute::<*mut c_void, Start>(start),
+                request: std::mem::transmute::<*mut c_void, Request>(request),
+                stop: std::mem::transmute::<*mut c_void, Stop>(stop),
+                free: std::mem::transmute::<*mut c_void, Free>(free),
+            })
+        }
+    }
+
+    fn read(&self, response: *mut c_char) -> Result<String> {
+        if response.is_null() {
+            return Err(DeskError::platform("账号内核未返回结果"));
+        }
+        unsafe {
+            let result = CStr::from_ptr(response).to_str().map(str::to_owned);
+            (self.free)(response);
+            result.map_err(|_| DeskError::platform("账号内核返回了无效文本"))
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountState {
+    rev: u64,
+    phase: String,
+    account: Option<AccountIdentity>,
+    #[serde(default)]
+    devices: Vec<AccountMember>,
+    #[serde(default)]
+    revoked: HashSet<Uuid>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct AccountIdentity {
+    id: Uuid,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct AccountMember {
+    uuid: Uuid,
+    nid: DeviceId,
+}
+
+impl AccountState {
+    fn account_id(&self) -> Option<Uuid> {
+        self.account
+            .as_ref()
+            .filter(|_| self.phase == "loggedIn")
+            .map(|account| account.id)
+    }
+
+    fn permits(&self, account: Uuid, peer: Uuid) -> bool {
+        self.account_id() == Some(account) && self.devices.iter().any(|member| member.uuid == peer)
+    }
+}
+
+pub struct Kernel {
+    abi: Abi,
+    handle: u64,
+    stopped: AtomicBool,
+    generation: AtomicU64,
+    state: watch::Sender<AccountState>,
+}
+
+static INSTANCE: Mutex<Option<Arc<Kernel>>> = Mutex::new(None);
+static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+fn id() -> u64 {
+    REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub fn active() -> Result<Arc<Kernel>> {
+    INSTANCE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| DeskError::invalid("尚未登录账号"))
+}
+
+impl Kernel {
+    fn start(config: &Value) -> Result<Self> {
+        let abi = Abi::load()?;
+        let config =
+            CString::new(config.to_string()).map_err(|_| DeskError::invalid("账号配置格式无效"))?;
+        let response = abi.read(unsafe { (abi.start)(config.as_ptr()) })?;
+        let response: Value = serde_json::from_str(&response)
+            .map_err(|_| DeskError::platform("账号内核启动响应无效"))?;
+        let handle = response.get("handle").and_then(Value::as_u64).unwrap_or(0);
+        if response["ok"] != true || handle == 0 {
+            return Err(DeskError::platform(
+                response["error"].as_str().unwrap_or("账号内核启动失败"),
+            ));
+        }
+        let (state, _) = watch::channel(AccountState::default());
+        Ok(Self {
+            abi,
+            handle,
+            stopped: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            state,
+        })
+    }
+
+    fn stop(&self) {
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            self.invalidate();
+            unsafe { (self.abi.stop)(self.handle) };
+        }
+    }
+
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.state.send_modify(|current| {
+            current.phase = "loggedOut".into();
+            current.account = None;
+            current.devices.clear();
+            current.revoked.clear();
+        });
+    }
+
+    fn raw(&self, input: &str) -> Result<String> {
+        if input.len() > MAX_REQUEST || self.stopped.load(Ordering::Acquire) {
+            return Err(DeskError::invalid("账号内核尚未启动或请求过大"));
+        }
+        let input = CString::new(input).map_err(|_| DeskError::invalid("账号请求格式无效"))?;
+        self.abi
+            .read(unsafe { (self.abi.request)(self.handle, input.as_ptr()) })
+    }
+
+    fn observe(&self, operation: &str, result: &Value, generation: u64) {
+        if operation == "account.logout" {
+            self.invalidate();
+        } else if operation == "account.state"
+            && !self.stopped.load(Ordering::Acquire)
+            && let Ok(next) = serde_json::from_value::<AccountState>(result.clone())
+        {
+            self.state.send_if_modified(|current| {
+                if generation == self.generation.load(Ordering::Acquire) && next.rev > current.rev {
+                    *current = next;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    pub fn target(&self, nid: DeviceId) -> Result<(Uuid, Uuid)> {
+        self.request("account.state", json!({}))
+            .map_err(account_error)?;
+        let state = self.state.borrow();
+        let account = state
+            .account_id()
+            .ok_or_else(|| DeskError::invalid("尚未登录账号"))?;
+        let peer = state
+            .devices
+            .iter()
+            .find(|member| member.nid == nid)
+            .ok_or_else(|| DeskError::invalid("在我的设备中找不到对方"))?;
+        Ok((account, peer.uuid))
+    }
+
+    pub fn permits(&self, account: Uuid, peer: Uuid) -> bool {
+        self.state.borrow().permits(account, peer)
+    }
+
+    pub async fn wait_removed(&self, account: Uuid, peer: Uuid) {
+        let mut updates = self.state.subscribe();
+        let already_revoked = updates.borrow().revoked.contains(&peer);
+        let mut poll = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            let revision = {
+                let state = updates.borrow_and_update();
+                if !state.permits(account, peer)
+                    || !already_revoked && state.revoked.contains(&peer)
+                {
+                    return;
+                }
+                state.rev
+            };
+            tokio::select! {
+                _ = poll.tick() => {
+                    let _ = self.request("account.state", json!({ "since": revision }));
+                }
+                state = updates.changed() => if state.is_err() { return; },
+            }
+        }
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl AccountBridge for Kernel {
+    fn request(
+        &self,
+        operation: &str,
+        params: Value,
+    ) -> std::result::Result<Value, AccountBridgeError> {
+        let id = id();
+        let generation = self.generation.load(Ordering::Acquire);
+        let request = json!({ "id": id, "op": operation, "params": params }).to_string();
+        let raw = if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        }) {
+            tokio::task::block_in_place(|| self.raw(&request))
+        } else {
+            self.raw(&request)
+        }
+        .map_err(as_bridge_error)?;
+        let reply: Value = serde_json::from_str(&raw).map_err(|_| bad_reply())?;
+        if reply["id"].as_u64() != Some(id) {
+            return Err(bad_reply());
+        }
+        if let Some(error) = reply.get("error") {
+            return Err(serde_json::from_value(error.clone()).unwrap_or_else(|_| bad_reply()));
+        }
+        let result = reply.get("result").ok_or_else(bad_reply)?;
+        self.observe(operation, result, generation);
+        Ok(result.clone())
+    }
+}
+
+fn bad_reply() -> AccountBridgeError {
+    AccountBridgeError {
+        code: "internal".into(),
+        message: "账号内核响应格式无效".into(),
+    }
+}
+
+fn as_bridge_error(error: DeskError) -> AccountBridgeError {
+    AccountBridgeError {
+        code: "internal".into(),
+        message: error.to_string(),
+    }
+}
+
+pub fn account_error(error: AccountBridgeError) -> DeskError {
+    match error.code.as_str() {
+        "network" | "no_route" | "line" | "unavailable" => DeskError::Network(error.message),
+        _ => DeskError::Pairing(error.message),
+    }
+}
+
+fn error_response(id: u64, code: &str, message: impl ToString) -> String {
+    json!({ "id": id, "error": { "code": code, "message": message.to_string() } }).to_string()
+}
+
+pub fn execute(input: &str) -> String {
+    let Ok(request) = serde_json::from_str::<Value>(input) else {
+        return error_response(0, "invalid", "账号请求格式无效");
+    };
+    let Some(id) = request["id"].as_u64().filter(|id| *id > 0) else {
+        return error_response(0, "invalid", "账号请求编号无效");
+    };
+    let Some(operation) = request["op"].as_str().filter(|op| !op.is_empty()) else {
+        return error_response(id, "invalid", "账号请求格式无效");
+    };
+    if input.len() > MAX_REQUEST {
+        return error_response(id, "invalid", "账号请求过大");
+    }
+    if operation == "account.start" {
+        let mut instance = INSTANCE.lock().unwrap();
+        if instance.is_some() {
+            return error_response(id, "invalid", "账号内核已经启动");
+        }
+        return match Kernel::start(&request["params"]) {
+            Ok(kernel) => {
+                *instance = Some(Arc::new(kernel));
+                json!({ "id": id, "result": { "ok": true } }).to_string()
+            }
+            Err(error) => error_response(id, "internal", error),
+        };
+    }
+    if operation == "account.stop" {
+        let previous = INSTANCE.lock().unwrap().take();
+        if let Some(kernel) = previous {
+            kernel.stop();
+        }
+        return json!({ "id": id, "result": { "ok": true } }).to_string();
+    }
+    let Ok(kernel) = active() else {
+        return error_response(id, "not_started", "账号内核尚未启动");
+    };
+    let generation = kernel.generation.load(Ordering::Acquire);
+    match kernel.raw(input) {
+        Ok(raw) => {
+            if matches!(operation, "account.state" | "account.logout")
+                && let Ok(reply) = serde_json::from_str::<Value>(&raw)
+                && let Some(result) = reply.get("result")
+            {
+                kernel.observe(operation, result, generation);
+            }
+            raw
+        }
+        Err(error) => error_response(id, "internal", error),
+    }
+}

@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 account_only=0
 if [[ "${1:-}" == "--account-only" ]]; then account_only=1; fi
-if [[ "$account_only" == 0 && "${1:-}" != "--run-only" ]]; then
+if [[ "${1:-}" != "--run-only" ]]; then
     cmake_bin="$(bash scripts/windows-cmake.sh)"
     export PATH="$cmake_bin:$PATH"
 fi
@@ -22,16 +22,16 @@ tailnet_dylib="$check_root/libquietdesk_tailnet.dylib"
 account_host="$check_root/QuietDeskTailnet-account-fixture"
 account_server="$check_root/quietdesk-account-fixture"
 if [[ "${1:-}" != "--run-only" ]]; then
+    (cd windows && cargo build --locked -p quietdesk-mobile-jni)
     if [[ "$account_only" == 0 ]]; then
-        (cd windows && cargo build --locked -p quietdesk-mobile-jni)
         go -C relay build -o "$relay_bin" ./cmd/quietdesk-relay
     fi
     ./scripts/build-tailnet-mobile.sh macos "$check_root"
     CGO_ENABLED=0 go -C tailnet build -mod=readonly -tags ts_omit_logtail -o "$account_host" .
     go -C server build -o "$account_server" ./cmd/quietdesk-server
 fi
+[[ -f "$dylib" ]] || { echo "Missing $dylib" >&2; exit 1; }
 if [[ "$account_only" == 0 ]]; then
-    [[ -f "$dylib" ]] || { echo "Missing $dylib" >&2; exit 1; }
     [[ -x "$relay_bin" ]] || { echo "Missing $relay_bin" >&2; exit 1; }
 fi
 [[ -f "$tailnet_dylib" ]] || { echo "Missing $tailnet_dylib" >&2; exit 1; }
@@ -65,6 +65,9 @@ if [[ "${1:-}" != "--run-only" ]]; then
         ios/QuietDeskMobile/MobileViewerSession.swift \
         AppChecks/MobileInteropChecks.swift \
         -o "$build_directory/MobileInteropChecks"
+    swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+        -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+        "${core_objects[@]}" AppChecks/AndroidAccountChecks.swift -o "$check_root/AndroidAccountChecks"
 fi
 if [[ "${1:-}" == "--build-only" ]]; then
     exit 0
@@ -77,3 +80,7 @@ source scripts/mobile-account-fixture.sh
 trap stop_mobile_account_fixture EXIT
 start_mobile_account_fixture "$check_root/account-fixture"
 "$build_directory/MobileInteropChecks" "$dylib" "$relay_bin" "$tailnet_dylib"
+stop_mobile_account_fixture
+QUIETDESK_ANDROID_ACCOUNT_CHECK_DIR="$check_root" \
+    QUIETDESK_ANDROID_ACCOUNT_RUST_TARGET_DIR="$CARGO_TARGET_DIR" \
+    ./scripts/run-android-account-checks.sh --run-only

@@ -45,6 +45,8 @@ import local.quietdesk.mobile.host.HostCaptureService;
 import local.quietdesk.mobile.host.HostSharingActivity;
 import local.quietdesk.mobile.net.LanDiscovery;
 import local.quietdesk.mobile.net.WakeOnLan;
+import local.quietdesk.mobile.account.AccountActivity;
+import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.qr.QrScannerActivity;
 import local.quietdesk.mobile.session.SessionActivity;
 import local.quietdesk.mobile.storage.DeviceRecord;
@@ -75,6 +77,9 @@ public final class MainActivity extends Activity {
     private ScrollView scroll;
     private FrameLayout navigation;
     private LinearLayout deviceSection;
+    private LinearLayout accountSection;
+    private TextView devicesHeading;
+    private final AccountManager.Listener accountListener = (state, error) -> renderLists();
     private LinearLayout bottomBar;
     private final HostCaptureService.SnapshotListener sharingListener =
             snapshot -> runOnUiThread(this::refreshSharingStatus);
@@ -124,6 +129,7 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         lanDiscovery.start();
+        AccountManager.get(this).addListener(accountListener);
         renderLists();
         HostCaptureService.addListener(sharingListener);
         AndroidUpdater.maybeAutoCheckWhenIdle(this);
@@ -132,6 +138,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         HostCaptureService.removeListener(sharingListener);
+        AccountManager.get(this).removeListener(accountListener);
         lanDiscovery.stop();
         discoveredHosts = new ArrayList<>();
         super.onStop();
@@ -189,6 +196,8 @@ public final class MainActivity extends Activity {
         scroll.removeAllViews();
         navigation.removeAllViews();
         deviceSection = null;
+        accountSection = null;
+        devicesHeading = null;
 
         LinearLayout content = ui.vertical();
         content.setPadding(dp(20), 0, dp(20), dp(22));
@@ -294,7 +303,11 @@ public final class MainActivity extends Activity {
     }
 
     private void buildDevicesPage(LinearLayout content) {
-        addSpaced(content, pageHeading("我的设备"), 10);
+        devicesHeading = pageHeading("我的设备");
+        addSpaced(content, devicesHeading, 10);
+        accountSection = ui.vertical();
+        accountSection.setVisibility(View.GONE);
+        content.addView(accountSection);
         LinearLayout search = ui.horizontal();
         search.setBackground(ui.background(ui.surface, 13, ui.line));
         search.setPaddingRelative(dp(12), 0, dp(9), 0);
@@ -360,6 +373,8 @@ public final class MainActivity extends Activity {
 
         addSpaced(content, sectionTitle("应用"), 22);
         LinearLayout app = group();
+        addRow(app, detailRow(Icon.MONITOR, "账号", null, ui.muted, Icon.CHEVRON,
+                v -> startActivity(new Intent(this, AccountActivity.class))));
         addRow(app, detailRow(Icon.UPDATE, "检查更新", null,
                 ui.muted, Icon.CHEVRON, v -> AndroidUpdater.showUpdateDialog(this)));
         addSpaced(content, app, 8);
@@ -377,6 +392,11 @@ public final class MainActivity extends Activity {
         if (resultCode == QrScannerActivity.RESULT_MANUAL_ENTRY) {
             openManualEditor();
         } else if (resultCode == RESULT_OK && data != null) {
+            String accountLink = data.getStringExtra(QrScannerActivity.EXTRA_ACCOUNT_LINK);
+            if (accountLink != null) {
+                startActivity(new Intent(this, AccountActivity.class).putExtra(AccountActivity.EXTRA_LOGIN_LINK, accountLink));
+                return;
+            }
             showImportedConnection(new Invitation(
                     data.getStringExtra(QrScannerActivity.EXTRA_ADDRESS),
                     data.getIntExtra(QrScannerActivity.EXTRA_PORT, 5908),
@@ -389,6 +409,7 @@ public final class MainActivity extends Activity {
         deviceSection.removeAllViews();
         LinearLayout rows = group();
         String query = searchQuery.trim().toLowerCase(Locale.ROOT);
+        Set<String> mergedAccountDevices = renderAccountDevices(query);
 
         Set<String> discoveredRecordIds = new HashSet<>();
         if (CONNECT.equals(page) || !showNearby) {
@@ -412,6 +433,7 @@ public final class MainActivity extends Activity {
                     query.isEmpty() ? "请确认手机和远端设备处于同一局域网。" : "试试其他设备名称或地址。");
         } else {
             for (DeviceRecord record : store.list()) {
+                if (mergedAccountDevices.contains(record.remoteDeviceId.toLowerCase(Locale.ROOT))) continue;
                 if (matches(query, record.displayTitle(), record.address)
                         || matches(query, record.displayTitle(), record.relayEndpoint)) {
                     addRow(rows, savedRow(record, true, discoveredRecordIds.contains(record.id)));
@@ -420,6 +442,53 @@ public final class MainActivity extends Activity {
             showRows(rows, Icon.MONITOR, query.isEmpty() ? "暂无保存设备" : "未找到设备",
                     query.isEmpty() ? "从连接页扫码、粘贴邀请或手动添加。" : "试试其他设备名称或地址。");
         }
+    }
+
+    private Set<String> renderAccountDevices(String query) {
+        Set<String> merged = new HashSet<>();
+        if (accountSection == null) return merged;
+        accountSection.removeAllViews();
+        JSONObject state = AccountManager.get(this).state();
+        boolean active = "loggedIn".equals(state.optString("phase"));
+        accountSection.setVisibility(active ? View.VISIBLE : View.GONE);
+        if (devicesHeading != null) devicesHeading.setText(active ? "设备" : "我的设备");
+        if (!active) return merged;
+        addSpaced(accountSection, sectionTitle("我的设备"), 14);
+        LinearLayout rows = group();
+        JSONArray devices = state.optJSONArray("devices");
+        List<DeviceRecord> saved = store.list();
+        if (devices != null) for (int i = 0; i < devices.length(); i++) {
+            JSONObject device = devices.optJSONObject(i);
+            if (device == null || device.optBoolean("self")) continue;
+            String name = device.optString("name");
+            String uuid = device.optString("uuid").toLowerCase(Locale.ROOT);
+            int nid = device.optInt("nid");
+            String formatted = AccountActivity.formatDeviceId(nid);
+            if (formatted.isEmpty() || uuid.isEmpty() || !matches(query, name, formatted)) continue;
+            DeviceRecord retained = null;
+            for (DeviceRecord record : saved) {
+                if (uuid.equalsIgnoreCase(record.remoteDeviceId)) { retained = record; break; }
+            }
+            if (retained != null) merged.add(uuid);
+            final DeviceRecord legacyRecord = retained;
+            String status = AccountActivity.deviceStatus(device);
+            boolean connectable = "connectable".equals(device.optString("status"));
+            View row = detailRow(Icon.MONITOR, name, formatted + " · " + status,
+                    connectable ? ui.success : ui.muted, Icon.CHEVRON, v -> {
+                        if (connectable) startActivity(new Intent(this, SessionActivity.class)
+                                .putExtra(SessionActivity.EXTRA_ACCOUNT_NID, nid)
+                                .putExtra(SessionActivity.EXTRA_ACCOUNT_NAME, name));
+                        else Toast.makeText(this, status, Toast.LENGTH_SHORT).show();
+                    });
+            if (legacyRecord != null) {
+                row.setOnLongClickListener(v -> { showDeviceActions(legacyRecord); return true; });
+            }
+            addRow(rows, row);
+        }
+        if (rows.getChildCount() > 0) addSpaced(accountSection, rows, 6);
+        else addSpaced(accountSection, ui.text(query.isEmpty() ? "还没有其他账号设备" : "未找到匹配的账号设备",
+                14, ui.muted, false), 10);
+        return merged;
     }
 
     private static boolean matches(String query, String name, String address) {

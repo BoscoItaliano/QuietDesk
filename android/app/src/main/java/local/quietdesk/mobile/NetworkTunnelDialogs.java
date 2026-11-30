@@ -27,6 +27,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.DeviceRecord;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
@@ -358,7 +359,7 @@ public final class NetworkTunnelDialogs {
                 listContainer.removeAllViews();
                 JSONArray rules = loadRules(prefs);
                 JSONObject liveMap = fetchLiveMappings();
-                List<DeviceRecord> records = deviceStore.list();
+                List<DeviceRecord> records = mappingDevices(activity, deviceStore);
 
                 if (rules.length() == 0) {
                     LinearLayout empty = surfaceCard(ui);
@@ -480,13 +481,33 @@ public final class NetworkTunnelDialogs {
         dialog.show();
     }
 
+    private static List<DeviceRecord> mappingDevices(Activity activity, DeviceRecordStore store) {
+        List<DeviceRecord> result = new ArrayList<>(store.list());
+        JSONObject state = AccountManager.get(activity).state();
+        JSONObject account = state.optJSONObject("account");
+        JSONArray devices = state.optJSONArray("devices");
+        if (!"loggedIn".equals(state.optString("phase")) || account == null || devices == null) return result;
+        String owner = account.optString("id");
+        if (owner.isEmpty()) return result;
+        for (int i = 0; i < devices.length(); i++) {
+            JSONObject device = devices.optJSONObject(i);
+            if (device == null || device.optBoolean("self") || "viewerOnly".equals(device.optString("status"))) continue;
+            String uuid = device.optString("uuid");
+            int nid = device.optInt("nid");
+            if (uuid.isEmpty() || nid < 100000000 || nid > 999999999) continue;
+            result.add(new DeviceRecord("account:" + owner + ":" + uuid, device.optString("name"),
+                    "qd:" + nid, 5908, uuid, false, 1920, 60, 12, "", "direct", "", "", 0));
+        }
+        return result;
+    }
+
     private static void showAddMappingEditor(
             Activity activity,
             SharedPreferences prefs,
             DeviceRecordStore deviceStore,
             RelayNodeStore relayStore,
             Runnable onSaved) {
-        List<DeviceRecord> records = deviceStore.list();
+        List<DeviceRecord> records = mappingDevices(activity, deviceStore);
         if (records.isEmpty()) {
             Toast.makeText(activity, "请先添加至少一台远端设备", Toast.LENGTH_SHORT).show();
             return;
@@ -567,8 +588,9 @@ public final class NetworkTunnelDialogs {
             Toast.makeText(activity, "未找到关联的远端设备", Toast.LENGTH_SHORT).show();
             return;
         }
-        String code = deviceStore.secrets.loadPairingCode(rec.id);
-        if (code == null || code.isEmpty()) {
+        boolean accountDevice = rec.address.startsWith("qd:") && rec.id.startsWith("account:");
+        String code = accountDevice ? "" : deviceStore.secrets.loadPairingCode(rec.id);
+        if (!accountDevice && (code == null || code.isEmpty())) {
             Toast.makeText(activity, "缺少该设备的配对码", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -583,7 +605,8 @@ public final class NetworkTunnelDialogs {
                 cmd.put("targetHost", targetHost);
                 cmd.put("targetPort", targetPort);
                 cmd.put("localPort", localPort);
-                cmd.put("deviceId", deviceStore.viewerDeviceId());
+                JSONObject own = accountDevice ? AccountManager.get(activity).state().optJSONObject("device") : null;
+                cmd.put("deviceId", own == null ? deviceStore.viewerDeviceId() : own.optString("uuid"));
                 cmd.put("relayStrategy", rec.relayStrategy);
                 if (!"direct".equals(rec.relayStrategy) && !rec.relayEndpoint.isEmpty()) {
                     cmd.put("relayEndpoint", rec.relayEndpoint);

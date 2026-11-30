@@ -1,6 +1,8 @@
 //! Dynamic C ABI bindings to `tailnet/mobile` (`libquietdesk_tailnet.so` / `.dylib`) and
 //! `PortMappingViewer` session manager for Android & macOS interop checks.
 
+use crate::account_viewer::{self, AuthorizedRoute};
+use quietdesk_core::account::parse_account_address;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::port_mapping::{
@@ -33,6 +35,7 @@ type FnFree = unsafe extern "C" fn(*mut c_char);
 
 #[derive(Clone, Copy)]
 struct TailnetAbi {
+    library: usize,
     start: FnStart,
     request: FnRequest,
     stop: FnStop,
@@ -53,6 +56,7 @@ impl TailnetAbi {
                 return None;
             }
             Some(Self {
+                library: lib as usize,
                 start: std::mem::transmute::<*mut c_void, FnStart>(s_start),
                 request: std::mem::transmute::<*mut c_void, FnRequest>(s_req),
                 stop: std::mem::transmute::<*mut c_void, FnStop>(s_stop),
@@ -121,6 +125,10 @@ fn ensure_abi_locked(st: &mut TailnetState) -> Result<TailnetAbi> {
     Err(DeskError::platform(
         "未找到内置 Tailscale 动态库（libquietdesk_tailnet）",
     ))
+}
+
+pub(crate) fn mobile_library_handle() -> Result<usize> {
+    ensure_abi_locked(&mut TAILNET.lock().unwrap()).map(|abi| abi.library)
 }
 
 pub fn load_library_from_path(path: &str) -> Result<()> {
@@ -660,11 +668,16 @@ struct ActivePortMapping {
     viewer: PortMappingViewer,
     relay_bridge: Option<Arc<RelayViewerBridge>>,
     tailnet_bridge: Option<OpenedTailnetBridge>,
+    account_route: Option<Arc<AuthorizedRoute>>,
+    account_watch: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for ActivePortMapping {
     fn drop(&mut self) {
         self.viewer.stop();
+        if let Some(watch) = self.account_watch.take() {
+            watch.abort();
+        }
         if let Some(rb) = &self.relay_bridge {
             rb.stop();
         }
@@ -683,7 +696,9 @@ enum PortMappingCmd {
     Start {
         id: String,
         host: String,
+        #[serde(default)]
         port: u16,
+        #[serde(default)]
         code: String,
         target_host: String,
         target_port: u16,
@@ -753,9 +768,6 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
             relay_strategy,
             relay_pinned_cert,
         } => {
-            let Ok(key) = PairingKey::parse(&code) else {
-                return json!({ "ok": false, "error": "配对码无效" }).to_string();
-            };
             let target = match PortMappingTarget::new(&target_host, target_port) {
                 Ok(t) => t,
                 Err(err) => return json!({ "ok": false, "error": err.to_string() }).to_string(),
@@ -763,6 +775,65 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
             let dev_uuid = device_id
                 .as_deref()
                 .and_then(|s| Uuid::parse_str(s.trim()).ok());
+
+            match parse_account_address(&host) {
+                Ok(Some(nid)) => {
+                    let route = match runtime.block_on(account_viewer::mapping(nid)) {
+                        Ok(route) => Arc::new(route),
+                        Err(err) => {
+                            return json!({ "ok": false, "error": err.to_string() }).to_string();
+                        }
+                    };
+                    let _guard = runtime.enter();
+                    let viewer = PortMappingViewer::start_trusted(
+                        PortMappingViewerConfig {
+                            remote_host: route.endpoint.ip().to_string(),
+                            remote_port: route.endpoint.port(),
+                            key: route.credential.key.clone(),
+                            target: target.clone(),
+                            local_port,
+                            device_id: dev_uuid,
+                            on_state: None,
+                        },
+                        route.credential.id,
+                        route.credential.scope,
+                    );
+                    let mut mappings = MAPPINGS.lock().unwrap();
+                    let rule_id = id.clone();
+                    let watch_route = route.clone();
+                    let watch = runtime.spawn(async move {
+                        watch_route
+                            .kernel
+                            .wait_removed(watch_route.owner, watch_route.peer)
+                            .await;
+                        let mut mappings = MAPPINGS.lock().unwrap();
+                        if mappings
+                            .get(&rule_id)
+                            .and_then(|entry| entry.account_route.as_ref())
+                            .is_some_and(|owner| Arc::ptr_eq(owner, &watch_route))
+                        {
+                            mappings.remove(&rule_id);
+                        }
+                    });
+                    let active = ActivePortMapping {
+                        target_host: target.host().to_string(),
+                        target_port: target.port(),
+                        viewer,
+                        relay_bridge: None,
+                        tailnet_bridge: None,
+                        account_route: Some(route),
+                        account_watch: Some(watch),
+                    };
+                    let snapshot = mapping_entry_json(&id, &active);
+                    mappings.insert(id, active);
+                    return json!({ "ok": true, "mapping": snapshot }).to_string();
+                }
+                Ok(None) => {}
+                Err(err) => return json!({ "ok": false, "error": err.to_string() }).to_string(),
+            }
+            let Ok(key) = PairingKey::parse(&code) else {
+                return json!({ "ok": false, "error": "配对码无效" }).to_string();
+            };
 
             // Stop any prior mapping with the same rule ID before re-creating.
             MAPPINGS.lock().unwrap().remove(&id);
@@ -876,6 +947,8 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
                 viewer,
                 relay_bridge,
                 tailnet_bridge,
+                account_route: None,
+                account_watch: None,
             };
             let snap = mapping_entry_json(&id, &active);
             MAPPINGS.lock().unwrap().insert(id, active);

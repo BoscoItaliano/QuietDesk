@@ -43,6 +43,7 @@ import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
 import local.quietdesk.mobile.MobileUi;
 import local.quietdesk.mobile.MobileUi.Icon;
+import local.quietdesk.mobile.account.AccountActivity;
 import local.quietdesk.mobile.core.NativeBridge;
 import org.json.JSONObject;
 
@@ -55,6 +56,8 @@ public final class QrScannerActivity extends Activity {
     public static final String EXTRA_PORT = "port";
     public static final String EXTRA_CODE = "code";
     public static final String EXTRA_INVITATION = "invitation";
+    public static final String EXTRA_LOGIN_ONLY = "login_only";
+    public static final String EXTRA_ACCOUNT_LINK = "account_link";
     public static final int RESULT_MANUAL_ENTRY = RESULT_FIRST_USER;
 
     private static final int REQ_CAMERA = 1001;
@@ -79,6 +82,13 @@ public final class QrScannerActivity extends Activity {
     private static final int SCAN_MUTED = 0xFFAEBBD2;
     private static final String SCAN_HINT = "可使用相机扫描，或从相册导入二维码。";
 
+    private boolean loginOnly() { return getIntent().getBooleanExtra(EXTRA_LOGIN_ONLY, false); }
+
+    private String scanHint() {
+        return loginOnly() ? "用相机扫描或从相册导入账号登录二维码。" : SCAN_HINT;
+    }
+
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -93,7 +103,7 @@ public final class QrScannerActivity extends Activity {
         back.setImageDrawable(ui.icon(Icon.BACK, 20, SCAN_TEXT));
         back.setOnClickListener(view -> finish());
         header.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        header.addView(ui.text("扫码连接", 17, SCAN_TEXT, true));
+        header.addView(ui.text(loginOnly() ? "扫码登录" : "扫码连接", 17, SCAN_TEXT, true));
         root.addView(header, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         TextView heading = ui.text("对准连接二维码", 26, SCAN_TEXT, true);
@@ -134,7 +144,7 @@ public final class QrScannerActivity extends Activity {
         reticle.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         preview.addView(reticle, new FrameLayout.LayoutParams(MATCH, MATCH));
 
-        statusLabel = ui.text(SCAN_HINT, 13, SCAN_MUTED, false);
+        statusLabel = ui.text(scanHint(), 13, SCAN_MUTED, false);
         statusLabel.setGravity(Gravity.CENTER);
         statusLabel.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         addSpaced(root, statusLabel, 11);
@@ -212,7 +222,7 @@ public final class QrScannerActivity extends Activity {
 
     private void ensurePermissionAndOpenCamera() {
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            if (cameraSettings.getVisibility() == View.VISIBLE) statusLabel.setText(SCAN_HINT);
+            if (cameraSettings.getVisibility() == View.VISIBLE) statusLabel.setText(scanHint());
             cameraSettings.setVisibility(View.GONE);
             openBackCamera();
         } else if (!cameraPermissionRequested) {
@@ -449,6 +459,16 @@ public final class QrScannerActivity extends Activity {
                 return false;
             }
             String decodedText = qrRes.optString("text", "");
+            if (!AccountActivity.loginLinkOrigin(decodedText).isEmpty()) {
+                if (!delivered.compareAndSet(false, true)) return true;
+                runOnUiThread(() -> {
+                    vibrateBrief();
+                    setResult(RESULT_OK, new Intent().putExtra(EXTRA_ACCOUNT_LINK, decodedText));
+                    finish();
+                });
+                return true;
+            }
+            if (loginOnly()) return false;
             JSONObject inv = new JSONObject(NativeBridge.parseInvitation(decodedText));
             if (!inv.optBoolean("ok")) {
                 return false;
