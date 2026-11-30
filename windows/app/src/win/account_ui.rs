@@ -61,6 +61,21 @@ pub(super) const ID_FIXED: usize = 1459;
 pub(super) const ID_SET_FIXED: usize = 1460;
 pub(super) const ID_CLEAR_FIXED: usize = 1461;
 pub(super) const ID_LOCK_AFTER: usize = 1462;
+pub(super) const ID_MANAGE_LISTS: usize = 1663;
+pub(super) const ID_POLICY_INFO: usize = 1664;
+pub(super) const ID_LIST_MODE: usize = 1665;
+pub(super) const ID_ROSTER_GROUP: usize = 1666;
+pub(super) const ID_ROSTER: usize = 1667;
+pub(super) const ID_LIST_PRINCIPAL: usize = 1668;
+pub(super) const ID_LIST_LABEL: usize = 1669;
+pub(super) const ID_LIST_ADD: usize = 1670;
+pub(super) const ID_LIST_REMOVE: usize = 1671;
+pub(super) const ID_VISIT_BLOCK: usize = 1673;
+pub(super) const ID_VISIT_REPORT: usize = 1674;
+pub(super) const ID_LIST_STATUS: usize = 1675;
+pub(super) const ID_LIST_BACK: usize = 1676;
+pub(super) const ID_ROSTER_HINT: usize = 1677;
+pub(super) const ID_LIST_REFRESH: usize = 1678;
 
 type IdChoices = (usize, &'static str, &'static [(&'static str, &'static str)]);
 
@@ -79,12 +94,20 @@ pub(super) const ID_CHOICES: [IdChoices; 4] = [
 pub(super) enum Action {
     Update,
     IdSetting,
+    IdLists { owner: Membership, updated: bool },
+    IdReport(Membership),
     Probe(String),
     Enrollment,
     Lookup(String),
     Web,
     LineWeb(Membership),
     LineLogin(Login),
+}
+
+impl Action {
+    fn is_id(&self) -> bool {
+        matches!(self, Self::IdSetting | Self::IdLists { .. } | Self::IdReport(_))
+    }
 }
 
 type Done = (Action, Result<Value, AccountBridgeError>);
@@ -101,6 +124,8 @@ pub(super) struct Ui {
     pub line_login: Option<Login>,
     pub message: String,
     pub id_message: String,
+    pub id_lists: Option<(Membership, super::account_id_ui::Lists)>,
+    pub id_rows: Vec<(super::account_id_ui::RosterKey, String)>,
 }
 
 impl Default for Ui {
@@ -118,6 +143,8 @@ impl Default for Ui {
             line_login: None,
             message: String::new(),
             id_message: String::new(),
+            id_lists: None,
+            id_rows: Vec::new(),
         }
     }
 }
@@ -128,7 +155,7 @@ impl Ui {
             return;
         }
         self.dirty = true;
-        let id_action = matches!(action, Action::IdSetting);
+        let id_action = action.is_id();
         if id_action {
             self.id_message = "正在更新设备 ID 设置…".into();
         } else {
@@ -138,7 +165,15 @@ impl Ui {
         if thread::Builder::new()
             .name("quietdesk-account-command".into())
             .spawn(move || {
-                let response = account.request(operation, params);
+                let owner = match &action {
+                    Action::IdLists { owner, .. } | Action::IdReport(owner) => Some(owner),
+                    _ => None,
+                };
+                let response = if owner.is_some() && account.snapshot().and_then(|state| state.membership()).as_ref() != owner {
+                    Err(AccountBridgeError { code: "not_logged_in".into(), message: "本机账号会话已更换".into() })
+                } else {
+                    account.request(operation, params)
+                };
                 account.wake();
                 let _ = queue.send((action, response));
             })
@@ -153,7 +188,7 @@ impl Ui {
     pub fn poll(&mut self) -> Option<Done> {
         let reply = self.result.try_recv().ok()?;
         self.dirty = false;
-        let target = if matches!(reply.0, Action::IdSetting) { &mut self.id_message } else { &mut self.message };
+        let target = if reply.0.is_id() { &mut self.id_message } else { &mut self.message };
         *target = reply.1.as_ref().err().map(|error| error.message.clone()).unwrap_or_default();
         Some(reply)
     }

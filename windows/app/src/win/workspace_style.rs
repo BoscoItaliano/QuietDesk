@@ -288,6 +288,29 @@ impl Theme {
         self.paint_item(item, &mut label[..length], kind);
     }
 
+    pub(super) fn draw_policy_choice(&self, item: &DRAWITEMSTRUCT, label: &str) {
+        let mut bounds = item.rcItem;
+        let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
+        let highlighted = item.itemState.0 & ODS_SELECTED.0 != 0 && !disabled;
+        self.fill(item.hDC, &bounds, if highlighted { Surface::Selection } else { Surface::Card });
+        bounds.left += 4;
+        let mut text: Vec<u16> = label.encode_utf16().collect();
+        unsafe {
+            SetBkMode(item.hDC, TRANSPARENT);
+            SetTextColor(
+                item.hDC,
+                if disabled {
+                    self.palette.disabled
+                } else if highlighted && self.palette.high_contrast {
+                    self.palette.selection_text
+                } else {
+                    self.color(TextTone::Ink)
+                },
+            );
+            DrawTextW(item.hDC, &mut text, &mut bounds, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+    }
+
     pub(super) fn draw_device(&self, item: &DRAWITEMSTRUCT, label: &str) {
         if item.itemID == u32::MAX {
             self.fill(item.hDC, &item.rcItem, Surface::Sidebar);

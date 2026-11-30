@@ -116,6 +116,7 @@ pub(super) struct ServerState {
 pub(super) struct Features {
     pub platform_relay: bool,
     pub id_connect: bool,
+    pub reports: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -131,6 +132,22 @@ pub(super) struct IdConnect {
     pub has_password: bool,
     pub locked_until: i64,
     pub lock_after_session: bool,
+    #[serde(default)]
+    pub list_mode: Option<super::account_id_ui::ListMode>,
+    #[serde(default)]
+    pub recent_visitors: Vec<super::account_id_ui::RecentVisitor>,
+    #[serde(default)]
+    pub restrictions: Vec<super::account_id_ui::Restriction>,
+    #[serde(default)]
+    pub min_fixed_password: Option<usize>,
+    #[serde(default)]
+    pub allows_fixed_password: Option<bool>,
+}
+
+impl IdConnect {
+    pub(super) fn restriction(&self, field: &str, value: &str) -> Option<&str> {
+        self.restrictions.iter().find(|rule| rule.field == field && rule.value == value).map(|rule| rule.reason.as_str())
+    }
 }
 
 impl std::fmt::Debug for IdConnect {
