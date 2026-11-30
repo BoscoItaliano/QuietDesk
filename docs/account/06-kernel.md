@@ -376,7 +376,7 @@ type NodeController interface {
 | `idconnect.list.remove` | `{"list","kind","accountID"?,"deviceID"?}` | 更新后的名单状态 |
 | `idconnect.list.blockVisit` | `{"id"}` | 按来访设备 ID 加入黑名单，返回名单状态 |
 
-`idConnect` 快照可包含 `listMode`、`recentVisitors`、`restrictions` 和 `minFixedPassword`。最近至多 20 条来访按会话去重。条目为 `{"id","accountID","accountName","deviceID","deviceName","at","result"}`，其中 `id` 是已认证的会话 ID。已验证的现场确认可以先显示待处理，终止或过期刷新结果。账号证书与有效来访绑定前不保存记录。界面使用该会话 ID 调用 `report.submit`，服务端仍验证举报人参与关系。
+`idConnect` 快照可包含 `listMode`、`recentVisitors`、`restrictions`、`minFixedPassword` 和 `allowsFixedPassword`。`allowsFixedPassword` 缺省时允许编辑，只有服务策略禁止固定密码才为假。旧密码低于新下限时仍允许重新设置。最近至多 20 条来访按会话去重。条目为 `{"id","accountID","accountName","deviceID","deviceName","at","result"}`，其中 `id` 是已认证的会话 ID。已验证的现场确认可以先显示待处理，终止或过期刷新结果。账号证书与有效来访绑定前不保存记录。界面使用该会话 ID 调用 `report.submit`，服务端仍验证举报人参与关系。
 
 限制条目为 `{"field","value","reason"}`，指出不可选的验证码形态、`verify` 或 `rotate` 值。内核在首次登录和 `policy.changed` 后重新验证并原子更新策略。形态过弱时升级并换码，手动模式被禁用时转为 `afterSession`，固定密码或 `both` 不合规时改为 `temp`。保留旧密码加盐哈希供用户在合规时显式选择。旧哈希只证明长度符合原 8 码点下限。一次自动调整发布一条通知，后续放宽不会自动还原早先选项。`idconnect.refreshCode` 仍可立即换码。
 

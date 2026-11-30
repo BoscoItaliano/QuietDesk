@@ -170,6 +170,9 @@ func (s Settings) validate() error {
 	if s.Policy.CertTTL < 24*60*60 || s.Policy.CertTTL > 30*24*60*60 || s.Policy.PresenceInterval <= 0 {
 		return errors.New("invalid certificate or presence policy")
 	}
+	if s.Policy.IDConnect != nil && !s.Policy.IDConnect.Valid() {
+		return errors.New("invalid device ID security policy")
+	}
 	if !validPOWDifficulty(s.POWBits) || !s.POWOverrides.valid() {
 		return errors.New("invalid proof-of-work difficulty")
 	}
