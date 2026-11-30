@@ -4,8 +4,12 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-cmake_bin="$(bash scripts/windows-cmake.sh)"
-export PATH="$cmake_bin:$PATH"
+account_only=0
+if [[ "${1:-}" == "--account-only" ]]; then account_only=1; fi
+if [[ "$account_only" == 0 && "${1:-}" != "--run-only" ]]; then
+    cmake_bin="$(bash scripts/windows-cmake.sh)"
+    export PATH="$cmake_bin:$PATH"
+fi
 check_root="${QUIETDESK_CHECK_BUILD_DIR:-$PWD/work/mobile-interop-checks}"
 export CLANG_MODULE_CACHE_PATH="$check_root/ModuleCache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$CLANG_MODULE_CACHE_PATH"
@@ -15,14 +19,23 @@ mkdir -p "$CLANG_MODULE_CACHE_PATH" "$CARGO_TARGET_DIR"
 dylib="$CARGO_TARGET_DIR/debug/libquietdesk_mobile_jni.dylib"
 relay_bin="$check_root/quietdesk-relay"
 tailnet_dylib="$check_root/libquietdesk_tailnet.dylib"
+account_host="$check_root/QuietDeskTailnet-account-fixture"
+account_server="$check_root/quietdesk-account-fixture"
 if [[ "${1:-}" != "--run-only" ]]; then
-    (cd windows && cargo build --locked -p quietdesk-mobile-jni)
-    go -C relay build -o "$relay_bin" ./cmd/quietdesk-relay
+    if [[ "$account_only" == 0 ]]; then
+        (cd windows && cargo build --locked -p quietdesk-mobile-jni)
+        go -C relay build -o "$relay_bin" ./cmd/quietdesk-relay
+    fi
     ./scripts/build-tailnet-mobile.sh macos "$check_root"
+    CGO_ENABLED=0 go -C tailnet build -mod=readonly -tags ts_omit_logtail -o "$account_host" .
+    go -C server build -o "$account_server" ./cmd/quietdesk-server
 fi
-[[ -f "$dylib" ]] || { echo "Missing $dylib" >&2; exit 1; }
-[[ -x "$relay_bin" ]] || { echo "Missing $relay_bin" >&2; exit 1; }
+if [[ "$account_only" == 0 ]]; then
+    [[ -f "$dylib" ]] || { echo "Missing $dylib" >&2; exit 1; }
+    [[ -x "$relay_bin" ]] || { echo "Missing $relay_bin" >&2; exit 1; }
+fi
 [[ -f "$tailnet_dylib" ]] || { echo "Missing $tailnet_dylib" >&2; exit 1; }
+[[ -x "$account_host" && -x "$account_server" ]] || { echo "Missing executable account fixtures" >&2; exit 1; }
 
 swift_build=(swift build --scratch-path "$check_root" --disable-sandbox --cache-path "$check_root/cache" \
     --config-path "$check_root/configuration" --security-path "$check_root/security")
@@ -36,6 +49,9 @@ if [[ "${1:-}" != "--run-only" ]]; then
     swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
         -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
         "${core_objects[@]}" \
+        ios/QuietDeskMobile/MobileAccountManager.swift \
+        ios/QuietDeskMobile/MobileAccountRoute.swift \
+        ios/QuietDeskMobile/MobileEnrollmentLink.swift \
         ios/QuietDeskMobile/MobileAudioPlayer.swift \
         ios/QuietDeskMobile/MobileClipboardCoordinator.swift \
         ios/QuietDeskMobile/MobileCoreSession.swift \
@@ -54,4 +70,10 @@ if [[ "${1:-}" == "--build-only" ]]; then
     exit 0
 fi
 
+export QUIETDESK_MOBILE_ACCOUNT_ONLY="$account_only"
+export QUIETDESK_MOBILE_ACCOUNT_HOST_BIN="$account_host"
+export QUIETDESK_MOBILE_ACCOUNT_SERVER_BIN="$account_server"
+source scripts/mobile-account-fixture.sh
+trap stop_mobile_account_fixture EXIT
+start_mobile_account_fixture "$check_root/account-fixture"
 "$build_directory/MobileInteropChecks" "$dylib" "$relay_bin" "$tailnet_dylib"

@@ -35,13 +35,16 @@ struct MobileRootView: View {
         }
     }
 
-    private enum Sheet: String, Identifiable {
+    private enum Sheet: Hashable, Identifiable {
         case editor, invite, scanner, help, relay, tailnet, portMapping, update
+        case account(MobileEnrollmentLink?)
 
         var id: Self { self }
     }
 
     @ObservedObject var viewModel: MobileHomeViewModel
+    @ObservedObject private var account: MobileAccountManager
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var tab: Tab = .connect
     @State private var filter: DeviceFilter = .saved
@@ -51,6 +54,11 @@ struct MobileRootView: View {
     @State private var showingSession = false
     @State private var editorDraft = ConnectionEditorDraft()
     @State private var deleteCandidate: ConnectionRecord?
+
+    init(viewModel: MobileHomeViewModel) {
+        self.viewModel = viewModel
+        self.account = viewModel.account
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -76,7 +84,12 @@ struct MobileRootView: View {
             }
         }
         .onAppear {
+            account.setForeground(scenePhase != .background)
+            account.resumeIfConfigured()
             viewModel.updater.maybePerformAutomaticCheck(isSessionActive: viewModel.activeSession != nil)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .inactive { account.setForeground(phase == .active) }
         }
         .onChange(of: viewModel.activeSession != nil) { _, hasSession in
             if hasSession && !sheetInFlight {
@@ -188,6 +201,7 @@ struct MobileRootView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 19) {
                 MobilePageTitle(title: "连接设备")
+                MobileAccountDevicesSection(account: account) { viewModel.connectAccount($0) }
                 VStack(spacing: 9) {
                     Button { show(.scanner) } label: { scanCard }
                         .buttonStyle(.plain)
@@ -237,9 +251,9 @@ struct MobileRootView: View {
                             message: "完成首次配对后，可在这里一键连接。",
                             symbol: "desktopcomputer"
                         )
-                    } else {
+                    } else if !homeRecords.isEmpty {
                         VStack(spacing: 0) {
-                            let recent = Array(viewModel.savedRecords.prefix(2))
+                            let recent = Array(homeRecords.prefix(2))
                             ForEach(recent) { record in
                                 if record.id != recent.first?.id {
                                     Rectangle().fill(MobilePalette.line).frame(height: 1)
@@ -261,6 +275,15 @@ struct MobileRootView: View {
             .frame(maxWidth: .infinity)
         }
         .scrollIndicators(.hidden)
+    }
+
+    private var homeRecords: [ConnectionRecord] {
+        guard let state = account.snapshot, state.phase == .loggedIn || state.phase == .suspended else {
+            return viewModel.savedRecords
+        }
+        return viewModel.savedRecords.filter { record in
+            !state.devices.contains { !$0.isSelf && viewModel.matches(record, to: $0) }
+        }
     }
 
     private var scanCard: some View {
@@ -485,8 +508,12 @@ struct MobileRootView: View {
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     sectionTitle("应用")
-                    settingsRow("检查更新", symbol: "arrow.up.circle", item: .update)
-                        .mobileCard()
+                    VStack(spacing: 0) {
+                        settingsRow("账号", symbol: "person.crop.circle", item: .account(nil))
+                        Rectangle().fill(MobilePalette.line).frame(height: 1)
+                        settingsRow("检查更新", symbol: "arrow.up.circle", item: .update)
+                    }
+                    .mobileCard()
                 }
             }
             .padding(.horizontal, 20)
@@ -517,9 +544,13 @@ struct MobileRootView: View {
         if !compact {
             if !record.address.isEmpty {
                 let rawAddress = record.address
-                let needsBrackets = rawAddress.contains(":") && !TailnetAddress.hasPrefix(rawAddress)
-                let address = needsBrackets ? "[\(rawAddress)]" : rawAddress
-                details.append("\(address):\(record.port)")
+                if let accountAddress = try? AccountAddress.parsed(rawAddress) {
+                    details.append(accountAddress.displayName)
+                } else {
+                    let needsBrackets = rawAddress.contains(":") && !TailnetAddress.hasPrefix(rawAddress)
+                    let address = needsBrackets ? "[\(rawAddress)]" : rawAddress
+                    details.append("\(address):\(record.port)")
+                }
             } else if let relay = record.relay {
                 details.append(relay.endpoint.address)
             }
@@ -539,7 +570,7 @@ struct MobileRootView: View {
     private func sheetContent(_ item: Sheet) -> some View {
         switch item {
         case .editor:
-            ConnectionEditorSheet(draft: editorDraft, relayNodes: viewModel.relayNodes) { draft in
+            ConnectionEditorSheet(draft: editorDraft, relayNodes: viewModel.relayNodes, onAccountLink: openEnrollment) { draft in
                 try viewModel.saveAndConnect(
                     editingID: draft.editingID,
                     name: draft.name,
@@ -556,10 +587,10 @@ struct MobileRootView: View {
                 )
             }
         case .invite:
-            ConnectionInviteSheet { invitation in openImported(invitation, from: "邀请") }
+            ConnectionInviteSheet { handleScan($0, source: "邀请") }
         case .scanner:
             MobileQRScannerSheet(
-                onDetected: { openImported($0, from: "二维码") },
+                onDetected: { handleScan($0, source: "二维码") },
                 onManualEntry: { openEditor() }
             )
         case .help:
@@ -571,9 +602,11 @@ struct MobileRootView: View {
                 openEditor(ConnectionEditorDraft(name: peerAddress, address: peerAddress))
             }
         case .portMapping:
-            MobilePortMappingSheet(manager: viewModel.portMappings, savedRecords: viewModel.savedRecords)
+            MobilePortMappingSheet(manager: viewModel.portMappings, savedRecords: viewModel.savedRecords, account: account)
         case .update:
             MobileUpdateSheet(updater: viewModel.updater)
+        case .account(let link):
+            MobileAccountSheet(account: account, initialLink: link)
         }
     }
 
@@ -613,6 +646,17 @@ struct MobileRootView: View {
             editorDraft.relayEndpointAddress = viewModel.relayNodes.first?.endpoint.address ?? ""
         }
         show(.editor)
+    }
+
+    private func openEnrollment(_ link: MobileEnrollmentLink) {
+        show(.account(link))
+    }
+
+    private func handleScan(_ result: MobileScannedCode, source: String) {
+        switch result {
+        case .invitation(let invitation): openImported(invitation, from: source)
+        case .enrollment(let link): openEnrollment(link)
+        }
     }
 
     private func openImported(_ invitation: ConnectionInvitation, from source: String) {
@@ -716,12 +760,17 @@ private struct ConnectionEditorSheet: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State var draft: ConnectionEditorDraft
     let relayNodes: [MobileRelayNodeRecord]
+    let onAccountLink: (MobileEnrollmentLink) -> Void
     let onSaveAndConnect: (ConnectionEditorDraft) throws -> Void
     @State private var advanced = false
     @State private var inviteExpanded = false
     @State private var inviteText = ""
     @State private var revealCode = false
     @State private var errorMessage: String?
+
+    private var isAccountAddress: Bool {
+        AccountAddress.hasPrefix(draft.address.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
 
     private var title: LocalizedStringKey {
         if draft.editingID != nil { return "编辑连接" }
@@ -754,56 +803,65 @@ private struct ConnectionEditorSheet: View {
                                     .autocorrectionDisabled()
                                     .accessibilityLabel("主机地址")
                             }
-                            MobileField(label: "端口") {
-                                TextField("5908", text: $draft.port)
-                                    .keyboardType(.numberPad)
-                                    .accessibilityLabel("端口")
+                            if !isAccountAddress {
+                                MobileField(label: "端口") {
+                                    TextField("5908", text: $draft.port)
+                                        .keyboardType(.numberPad)
+                                        .accessibilityLabel("端口")
+                                }
+                                .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : 100)
                             }
-                            .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : 100)
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 5) {
-                        MobileField(label: "配对码（可选）") {
-                            HStack(spacing: 0) {
-                                Group {
-                                    if revealCode {
-                                        TextField("64 位十六进制", text: $draft.code)
-                                    } else {
-                                        SecureField("64 位十六进制", text: $draft.code)
+                    if !isAccountAddress {
+                        VStack(alignment: .leading, spacing: 5) {
+                            MobileField(label: "配对码（可选）") {
+                                HStack(spacing: 0) {
+                                    Group {
+                                        if revealCode {
+                                            TextField("64 位十六进制", text: $draft.code)
+                                        } else {
+                                            SecureField("64 位十六进制", text: $draft.code)
+                                        }
                                     }
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .font(.system(.body, design: .monospaced))
+                                    .accessibilityLabel("配对码")
+                                    Button { revealCode.toggle() } label: {
+                                        Image(systemName: revealCode ? "eye.slash" : "eye")
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(MobilePalette.brand)
+                                    .accessibilityLabel(revealCode ? "隐藏配对码" : "显示配对码")
                                 }
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.system(.body, design: .monospaced))
-                                .accessibilityLabel("配对码")
-                                Button { revealCode.toggle() } label: {
-                                    Image(systemName: revealCode ? "eye.slash" : "eye")
-                                        .frame(width: 44, height: 44)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(MobilePalette.brand)
-                                .accessibilityLabel(revealCode ? "隐藏配对码" : "显示配对码")
+                            }
+                            Text("留空时由对方在被控设备上确认。对方同意后，此设备可直接连接。")
+                                .font(.caption)
+                                .foregroundStyle(MobilePalette.muted)
+                            if draft.hasApprovedConnection && draft.code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Toggle("保存并连接时重新申请授权", isOn: $draft.resetApproval)
+                                    .font(.footnote)
                             }
                         }
-                        Text("留空时由对方在被控设备上确认。对方同意后，此设备可直接连接。")
-                            .font(.caption)
-                            .foregroundStyle(MobilePalette.muted)
-                        if draft.hasApprovedConnection && draft.code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Toggle("保存并连接时重新申请授权", isOn: $draft.resetApproval)
-                                .font(.footnote)
-                        }
+                        advancedOptions
                     }
-                    advancedOptions
 
                     DisclosureGroup("从邀请填入", isExpanded: $inviteExpanded) {
                         InvitationInput(text: $inviteText)
                             .padding(.top, 6)
                             .onChange(of: inviteText) { _, value in
-                                if let invitation = ConnectionInvitation(text: value) {
+                                switch MobileScannedCode.parse(value) {
+                                case .invitation(let invitation):
                                     draft.apply(invitation, source: "邀请")
                                     errorMessage = nil
+                                case .enrollment(let link):
+                                    onAccountLink(link)
+                                case nil:
+                                    break
                                 }
                             }
                     }
@@ -931,7 +989,7 @@ private struct InvitationInput: View {
 }
 
 private struct ConnectionInviteSheet: View {
-    let onImport: (ConnectionInvitation) -> Void
+    let onImport: (MobileScannedCode) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var inviteText = ""
     @State private var invalid = false
@@ -952,7 +1010,7 @@ private struct ConnectionInviteSheet: View {
                             .foregroundStyle(MobilePalette.danger)
                     }
                     Button("导入") {
-                        guard let invitation = ConnectionInvitation(text: inviteText) else {
+                        guard let invitation = MobileScannedCode.parse(inviteText) else {
                             invalid = true
                             return
                         }

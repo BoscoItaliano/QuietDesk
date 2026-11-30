@@ -149,6 +149,43 @@ public final class InMemoryMobileSecretStore: MobileSecretStoring, @unchecked Se
     }
 }
 
+enum MobileAccountStorageKey {
+    static func loadOrCreate() throws -> Data {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: "local.quietdesk.mobile.account",
+            kSecAttrAccount: "kernel.storage"
+        ]
+        var fetch = query
+        fetch[kSecReturnData] = true
+        fetch[kSecMatchLimit] = kSecMatchLimitOne
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(fetch as CFDictionary, &value)
+        if status == errSecSuccess, let data = value as? Data, data.count == 32 {
+            return data
+        }
+        if status == errSecInteractionNotAllowed || status == errSecNotAvailable {
+            throw DeskError.system("请先解锁设备以读取账号存储密钥", status)
+        }
+        var key = Data(count: 32)
+        let random = key.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
+        guard random == errSecSuccess else {
+            throw DeskError.system("无法生成账号存储密钥", random)
+        }
+        var saved = SecItemUpdate(query as CFDictionary, [kSecValueData: key] as CFDictionary)
+        if saved == errSecItemNotFound {
+            var entry = query
+            entry[kSecValueData] = key
+            entry[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            saved = SecItemAdd(entry as CFDictionary, nil)
+        }
+        guard saved == errSecSuccess else {
+            throw DeskError.system("无法保存账号存储密钥", saved)
+        }
+        return key
+    }
+}
+
 /// Persists non-secret `ConnectionRecord` entries and the viewer's stable `DeviceIdentity`.
 public final class MobileDeviceStore: @unchecked Sendable {
     private struct StoredEnvelope: Codable {
@@ -225,26 +262,30 @@ public final class MobileDeviceStore: @unchecked Sendable {
         wakeOnLAN: WakeOnLANConfiguration? = nil,
         resetApproval: Bool = false
     ) throws -> ConnectionRecord {
-        let normalizedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let accountAddress = try AccountAddress.parsed(trimmedAddress)
+        let normalizedAddress = accountAddress?.canonicalAddress ?? trimmedAddress
         let relayOnly = relay?.strategy == .relay
         guard (!normalizedAddress.isEmpty && port > 0) || relayOnly else {
             throw DeskError.invalid("请填写有效的直连地址与端口，或选择通过中继节点连接")
         }
-        let effectivePort: UInt16 = port > 0 ? port : 5908
+        let effectivePort: UInt16 = accountAddress != nil ? 5908 : (port > 0 ? port : 5908)
         let normalizedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = normalizedCode.isEmpty ? nil : try PairingKey(code: normalizedCode)
+        let key = accountAddress != nil || normalizedCode.isEmpty ? nil : try PairingKey(code: normalizedCode)
 
         return try lock.withLock {
             let existingIndex = state.records.firstIndex { rec in
                 if let id { return rec.id == id }
-                if let deviceID, rec.deviceID == deviceID { return true }
+                if accountAddress == nil, let deviceID, rec.deviceID == deviceID { return true }
                 if let r = relay, rec.relay?.deviceID == r.deviceID { return true }
                 return !normalizedAddress.isEmpty
                     && rec.address.caseInsensitiveCompare(normalizedAddress) == .orderedSame
                     && rec.port == effectivePort
             }
             let recordID = existingIndex.map { state.records[$0].id } ?? id ?? UUID()
-            if let key {
+            if accountAddress != nil {
+                state.approvalRecordIDs?.remove(recordID)
+            } else if let key {
                 try secrets.savePairingCode(key.code, for: recordID)
                 secrets.deleteApprovedConnection(for: recordID)
                 state.approvalRecordIDs?.remove(recordID)

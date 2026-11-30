@@ -1,5 +1,10 @@
 # 构建与检查记录
 
+## 账号部署包与 CI 分支验证（2026-11-30，WP-19，`678fe55` 待合并）
+
+- Linux amd64 与 arm64 静态产物在相应容器执行，均报告 0.7.3。Docker 镜像、隔离 Compose、首次管理员、公开 HTTPS 控制与管理路径隔离通过。连续部署保持同一服务 ID、主密钥指纹和 Headscale API Key 数量。Go、真实 Headscale、YAML/Python/shell 检查及 14 条后续回归命令均通过。
+- 两次运行 `run-all-checks.sh` 分别停在既有的 5% UDP 丢包与 UDP 黑洞场景。第一次解码 261/289 帧，阈值为 300 帧。另一次经历 5 次 UDP 准备后才回退 TCP，超出用例限制。此次高负载期间发现，原因尚未确认。分支保持独立，完整回归通过后再合并。远程 CI 待执行。
+
 ## 真实组网、桌面账号进程和移动端 C ABI（2026-11-30，WP-09，`9dfa1d4`，合并于 `89cccf1`）
 
 - 桌面以 `QuietDeskTailnet --account --state-dir <绝对路径>` 启动，先发 `account.start`，按 JSON `id` 匹配并发响应。关闭 stdin 后停止节点。移动端用 `qd_account_start` 创建句柄，`qd_account_request` 收发，`qd_tailnet_free_string` 释放字符串，`qd_account_stop` 停止。每条账号线路使用独立状态目录。
