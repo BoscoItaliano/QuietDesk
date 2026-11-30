@@ -157,6 +157,7 @@ struct AccountHostSession {
     let route: Route
     let startedAt: Date
     var session: String? = nil
+    var lockAfterSession = false
 
     func report(using bridge: any AccountKernelBridge, success: Bool) {
         if let session {

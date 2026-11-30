@@ -1898,9 +1898,13 @@ final class DeskModel: ObservableObject, Identifiable {
             (request.session.map { snapshot?.idConnect?.available != true || snapshot?.endedSessions?.contains($0) == true } ?? false) {
             finishAccountApproval(id: request.id, allowed: false)
         }
-        if let session = hostSession.accountConnection?.session,
-           changes.invalidatesEveryone || snapshot?.idConnect?.available != true || snapshot?.endedSessions?.contains(session) == true {
-            peer?.close("账号会话已结束", retryable: false)
+        if let session = hostSession.accountConnection?.session {
+            if !changes.invalidatesEveryone, let settings = snapshot?.idConnect {
+                hostSession.accountConnection?.lockAfterSession = settings.lockAfterSession
+            }
+            if changes.invalidatesEveryone || snapshot?.idConnect?.available != true || snapshot?.endedSessions?.contains(session) == true {
+                peer?.close("账号会话已结束", retryable: false)
+            }
         }
         reconcilePlatformRelay(snapshot)
         if deferredAccountAutoStart, snapshot != nil {
@@ -2521,7 +2525,8 @@ final class DeskModel: ObservableObject, Identifiable {
             throw error
         }
         return AccountHostSession(credentialID: credentialID, peer: attestedPeer,
-                                  route: route == .relay ? .relay : .line, startedAt: Date(), session: id)
+                                  route: route == .relay ? .relay : .line, startedAt: Date(), session: id,
+                                  lockAfterSession: services.account.snapshot?.idConnect?.lockAfterSession == true)
     }
 
     private func acceptStandalone(_ connection: NWConnection, admission: PendingHandshakeGate, id: UUID) {
@@ -8181,7 +8186,7 @@ final class DeskModel: ObservableObject, Identifiable {
             hosted.report(using: services.account.bridge, success: connected)
             if let session = hosted.session {
                 accountHost.credentials.removeSessions([session], reason: "账号会话已结束")
-                lockAfterID = connected && services.account.snapshot?.idConnect?.lockAfterSession == true
+                lockAfterID = connected && hosted.lockAfterSession
             }
         }
         if let attempt = accountAttempt {
