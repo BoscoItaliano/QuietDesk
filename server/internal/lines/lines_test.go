@@ -34,7 +34,8 @@ func serviceFixture(t *testing.T) (*Service, *sql.DB) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(ctx, db, cipher, clock.Func(time.Now), events.Log{}), db
+	clk := clock.Func(time.Now)
+	return New(ctx, db, cipher, clk, events.New(db, clk)), db
 }
 
 func addDevice(t *testing.T, db *sql.DB, n int) auth.Actor {

@@ -16,7 +16,7 @@ func (s *Services) mountLines(mux *http.ServeMux) {
 	mux.Handle("GET "+base, s.Guard.Device(http.HandlerFunc(s.listLines)))
 	mux.Handle("POST "+base+"/{line}/enroll", s.Guard.Device(http.HandlerFunc(s.enrollLine)))
 	mux.Handle("POST "+base+"/{line}/node", s.Guard.Device(http.HandlerFunc(s.reportLineNode)))
-	if s.options.LinesContext != nil {
+	if s.options.Lifecycle != nil {
 		go s.Lines.Run()
 	}
 }

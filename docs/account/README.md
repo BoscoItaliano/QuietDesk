@@ -154,7 +154,7 @@
 
 - [Headscale v0.29.8 发行说明](https://github.com/juanfont/headscale/releases/tag/v0.29.8)：最低支持的 Tailscale 客户端为 v1.80.0，并修复了与 v1.106 客户端的互通问题。本仓库内置节点使用 `tailscale.com v1.106.1`。
 - [Headscale v0.27.0 发行说明](https://github.com/juanfont/headscale/releases/tag/v0.27.0)：`autogroup:self` 为实验性功能，节点多时生成过滤规则代价高。
-- [Headscale API 文档](https://github.com/juanfont/headscale/blob/main/docs/ref/api.md)：REST 接口位于 `/api/v1`，以实例的 `/api/v1/docs` 为准。写入策略需要 `policy.mode: database`。
+- [Headscale v0.29.8 API 文档](https://github.com/juanfont/headscale/blob/v0.29.8/docs/ref/api.md)：REST 接口位于 `/api/v1`，该版本的规范位于实例的 `/swagger/v1/openapiv2.json`。写入策略需要 `policy.mode: database`。
 - [Tailscale 预授权密钥](https://tailscale.com/docs/features/access-control/auth-keys)：有效期 1 至 90 天。
 - [Tailscale OAuth 客户端](https://tailscale.com/docs/features/oauth-clients)：可通过接口签发预授权密钥，需要标签。
 - [tsnet 说明](https://github.com/tailscale/tailscale/blob/main/tsnet/README.md)：节点已登记时忽略预授权密钥。

@@ -1,0 +1,84 @@
+package presence
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/auth"
+)
+
+func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.DirectoryResponse, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := s.clock.Now()
+	rows, err := s.db.QueryContext(ctx, `SELECT a.directory_rev,d.uuid,d.nid,d.name,d.platform,d.model,d.app_version,
+		d.caps_json,COALESCE(d.last_seen_at,0),d.presence_epoch,n.line_id,n.ip
+		FROM accounts a JOIN devices d ON d.account_id=a.id AND d.status='active'
+		LEFT JOIN account_hs h ON h.account_id=d.account_id
+		LEFT JOIN device_nodes n ON n.device_uuid=d.uuid AND n.verified=1 AND n.account_id=d.account_id
+			AND (n.line_id<>'platform' OR n.hs_instance_id=h.instance_id)
+		WHERE a.id=? AND a.status='active' AND EXISTS(
+			SELECT 1 FROM devices source WHERE source.uuid=? AND source.account_id=a.id AND source.status='active'
+		) ORDER BY d.nid,n.line_id`, actor.AccountID, actor.DeviceUUID)
+	if err != nil {
+		return wire.DirectoryResponse{}, err
+	}
+	defer rows.Close()
+	reply := wire.DirectoryResponse{Devices: []wire.DirectoryDevice{}}
+	for rows.Next() {
+		var device wire.DirectoryDevice
+		var caps string
+		var epoch int64
+		var line, ip sql.NullString
+		if err := rows.Scan(&reply.Rev, &device.UUID, &device.NID, &device.Name, &device.Platform, &device.Model,
+			&device.AppVersion, &caps, &device.LastSeen, &epoch, &line, &ip); err != nil {
+			return wire.DirectoryResponse{}, err
+		}
+		if last := len(reply.Devices) - 1; last >= 0 && reply.Devices[last].UUID == device.UUID {
+			if reply.Devices[last].Online && line.Valid {
+				reply.Devices[last].Lines = append(reply.Devices[last].Lines, wire.DirectoryLine{Line: line.String, IP: ip.String})
+			}
+			continue
+		}
+		if err := json.Unmarshal([]byte(caps), &device.Caps); err != nil {
+			return wire.DirectoryResponse{}, err
+		}
+		if current, found := s.observations[member{actor.AccountID, device.UUID}]; found && current.epoch == epoch {
+			device.LastSeen = current.seen.Unix()
+			if current.online(now) {
+				updateOnline(&device, current.state)
+				if line.Valid {
+					device.Lines = []wire.DirectoryLine{{Line: line.String, IP: ip.String}}
+				}
+			}
+		}
+		reply.Devices = append(reply.Devices, device)
+	}
+	if err := rows.Err(); err != nil {
+		return wire.DirectoryResponse{}, err
+	}
+	if len(reply.Devices) == 0 {
+		rows.Close()
+		err := auth.RequireActive(ctx, s.db, actor)
+		if err == nil {
+			err = auth.Reject(wire.CodeUnavailable, "服务暂不可用")
+		}
+		return wire.DirectoryResponse{}, err
+	}
+	return reply, nil
+}
+
+func updateOnline(device *wire.DirectoryDevice, state wire.PresenceRequest) {
+	device.Online = true
+	device.Sharing = &state.Sharing
+	device.Port = state.Port
+	device.UDP = &state.UDP
+	device.AccountDirect = &state.AccountDirect
+	device.LAN = state.LAN
+	device.Relay = state.Relay
+	if state.IDConnect != nil {
+		device.IDConnect = &wire.DirectoryIDConnect{Accept: state.IDConnect.Accept}
+	}
+}

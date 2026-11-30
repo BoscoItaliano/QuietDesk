@@ -41,20 +41,26 @@ var capPattern = regexp.MustCompile(`^[a-z0-9_.-]{1,64}$`)
 
 func Validate(device wire.DeviceRegistration) (Registration, error) {
 	if !wire.ValidDeviceUUID(device.UUID) || !wire.ValidDeviceName(device.Name) || !wire.ValidPlatform(device.Platform) ||
-		!validDescription(device.Model) || !validDescription(device.AppVersion) || !validDescription(device.OSVersion) ||
-		len(device.Caps) > 64 {
+		!validDescription(device.Model) || !validDescription(device.OSVersion) || !ValidUpdateMetadata(device.AppVersion, device.Caps) {
 		return Registration{}, badRegistration()
-	}
-	for _, cap := range device.Caps {
-		if !capPattern.MatchString(cap) {
-			return Registration{}, badRegistration()
-		}
 	}
 	key, err := device.PublicKey()
 	if err != nil {
 		return Registration{}, badRegistration()
 	}
 	return Registration{device, key}, nil
+}
+
+func ValidUpdateMetadata(version string, caps []string) bool {
+	if !validDescription(version) || len(caps) > 64 {
+		return false
+	}
+	for _, cap := range caps {
+		if !capPattern.MatchString(cap) {
+			return false
+		}
+	}
+	return true
 }
 
 func validDescription(value string) bool {

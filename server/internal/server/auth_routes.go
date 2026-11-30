@@ -20,19 +20,21 @@ import (
 	"quietdesk/server/internal/keys"
 	"quietdesk/server/internal/lines"
 	"quietdesk/server/internal/mail"
+	"quietdesk/server/internal/presence"
 	"quietdesk/server/internal/ratelimit"
 	"quietdesk/server/internal/store"
 )
 
 type Services struct {
-	Accounts *accounts.Service
-	Devices  *devices.Service
-	Guard    *auth.Guard
-	Proofs   *auth.Proofs
-	Limiter  *ratelimit.Limiter
-	Events   events.Publisher
-
-	Lines *lines.Service
+	Accounts    *accounts.Service
+	Devices     *devices.Service
+	Guard       *auth.Guard
+	Proofs      *auth.Proofs
+	Limiter     *ratelimit.Limiter
+	Events      events.Publisher
+	EventStream *events.Stream
+	Presence    *presence.Service
+	Lines       *lines.Service
 
 	db      *sql.DB
 	ring    keys.Ring
@@ -43,25 +45,27 @@ type Services struct {
 func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *Services {
 	limits := ratelimit.New(ring.Clock)
 	proofs := auth.NewProofs(ring.Clock)
+	eventStream := events.New(db, ring.Clock)
 	eventSink := options.Events
 	if eventSink == nil {
-		eventSink = events.Log{Logger: logger}
+		eventSink = eventStream
 	}
 	sender := options.Mail
 	if sender == nil {
 		sender = mail.Log{Logger: logger}
 	}
 	log := audit.Log{Clock: ring.Clock}
-	linesContext := options.LinesContext
-	if linesContext == nil {
-		linesContext = context.Background()
+	lifecycle := options.Lifecycle
+	if lifecycle == nil {
+		lifecycle = context.Background()
 	}
 	return &Services{
 		Accounts: &accounts.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher,
 			Passwords: auth.NewPasswords(), Proofs: proofs, Limits: limits, Mail: sender, Events: eventSink, Audit: log, Logger: logger},
 		Devices: &devices.Service{DB: db, Clock: ring.Clock, Ring: ring, ServerID: options.ServerID, Events: eventSink, Audit: log},
 		Guard:   auth.NewGuard(db, ring.Clock, limits, options.Proxy), Proofs: proofs, Limiter: limits, Events: eventSink,
-		Lines: lines.New(linesContext, db, ring.Cipher, ring.Clock, eventSink),
+		EventStream: eventStream, Presence: presence.New(db, ring.Clock, eventStream),
+		Lines: lines.New(lifecycle, db, ring.Cipher, ring.Clock, eventSink),
 		db:    db, ring: ring, options: options, logger: logger,
 	}
 }

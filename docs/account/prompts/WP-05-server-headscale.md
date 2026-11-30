@@ -7,7 +7,7 @@
 1. 完整阅读 `AGENTS.md` 和 `docs/account/README.md`。后者的"7. 通用约束"对本任务全部生效。
 2. 阅读 `docs/account/05-server-design.md` 的 § 5、§ 12，`docs/account/04-server-api.md` 的 § 6。
 3. 阅读 `docs/account/01-requirements.md` 的 § 4、`docs/account/08-security.md` 的 T11、T12。
-4. 阅读 `docs/account/README.md` § 9 列出的 Headscale 资料。实现前用目标版本的 `/api/v1/docs` 核对每个接口的路径与字段，与 05 § 5.2 不一致时按规范变更流程修正文档。
+4. 阅读 `docs/account/README.md` § 9 列出的 Headscale 资料。实现前用目标版本的 `/swagger/v1/openapiv2.json`（v0.29.8） 核对每个接口的路径与字段，与 05 § 5.2 不一致时按规范变更流程修正文档。
 5. 在 `docs/account/09-work-packages.md` 确认 WP-03 已完成。未完成则停止并说明。
 
 ## 目标
