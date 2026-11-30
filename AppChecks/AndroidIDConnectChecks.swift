@@ -240,7 +240,10 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
         let viewer = try MobileAccountManager(dylibPath: tailnetLibrary, directory: directory.appendingPathComponent("swift-viewer"),
                                               storageKey: PairingKey.generate().data)
         try await viewer.activate()
-        _ = try await fixture.login(viewer, role: "viewer")
+        let viewerState = try await fixture.login(viewer, role: "viewer")
+        guard let viewerAccount = viewerState.account?.id else {
+            throw MobileCheckFailure("Signed-in Android ID fixture viewer lacks account identity")
+        }
         let target = try AccountIDConnection.parseAddress(String(host.device.nid))
 
         func attempt(_ bridge: any AccountKernelBridge, secret: String, decision: Bool? = nil) async throws
@@ -262,6 +265,11 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
                 }
                 try require(panel["mode"] as? String == "code" && !(panel["account"] as? String ?? "").isEmpty,
                             "Android did not show the certified ID viewer and account")
+                let visitor = panel["visitor"] as? [String: Any]
+                try require((visitor?["accountID"] as? String).flatMap(UUID.init(uuidString:)) == viewerAccount
+                            && (visitor?["deviceID"] as? NSNumber)?.intValue == viewerState.device.nid
+                            && visitor?["session"] as? String == sid,
+                            "Android did not expose the certified visitor bound to this ID offer")
                 guard let id = panel["id"] as? String else { throw MobileCheckFailure("Invalid Android ID confirmation") }
                 let reply = try android.hostCommand(handle, ["cmd": "decideAccountViewer", "id": id, "allow": decision])
                 try require(reply["ok"] as? Bool == true, "Android declined the live synthetic confirmation action")

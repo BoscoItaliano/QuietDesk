@@ -227,7 +227,7 @@ async fn confirm(
         .unwrap()
         .insert(id, respond);
     let _pending = PendingApproval { instance, id };
-    instance.emit(json!({
+    let mut event = json!({
         "event": "accountApproval",
         "id": id,
         "viewerId": decision.peer.device.uuid,
@@ -235,7 +235,17 @@ async fn confirm(
         "deviceName": decision.peer.device.name,
         "mode": decision.mode,
         "account": decision.peer.account,
-    }));
+    });
+    if let (Access::Code { session, .. }, Some(account_id)) =
+        (&permission.access, decision.peer.account_id)
+    {
+        event["visitor"] = json!({
+            "accountID": account_id,
+            "deviceID": decision.peer.device.nid,
+            "session": session,
+        });
+    }
+    instance.emit(event);
     tokio::select! {
         reply = answer => reply.unwrap_or(false),
         _ = permission.invalidated() => false,
