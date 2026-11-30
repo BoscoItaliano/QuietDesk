@@ -32,8 +32,9 @@ func IsNotFound(err error) bool {
 }
 
 type Client struct {
-	base string
-	key  string
+	base   string
+	key    string
+	client *http.Client
 }
 
 var transport = &http.Client{
@@ -58,6 +59,19 @@ func Origin(raw string) (string, error) {
 
 // New takes a validated management URL and its bearer credential.
 func New(base, key string) Client { return Client{base: base, key: key} }
+
+// NewWithHTTP uses a caller-provided HTTP client for management requests.
+func NewWithHTTP(base, key string, client *http.Client) Client {
+	return Client{base: base, key: key, client: client}
+}
+
+type requestError struct {
+	message string
+	cause   error
+}
+
+func (e *requestError) Error() string { return e.message }
+func (e *requestError) Unwrap() error { return e.cause }
 
 type User struct {
 	ID   string `json:"id"`
@@ -132,7 +146,10 @@ func (c Client) DeleteUser(ctx context.Context, id string) error {
 
 func (c Client) CreateKey(ctx context.Context, userID string, expiry time.Time) (Key, error) {
 	var reply struct {
-		Key Key `json:"preAuthKey"`
+		Key struct {
+			Key
+			Expiration json.RawMessage `json:"expiration"`
+		} `json:"preAuthKey"`
 	}
 	body := struct {
 		User       string    `json:"user"`
@@ -141,11 +158,16 @@ func (c Client) CreateKey(ctx context.Context, userID string, expiry time.Time) 
 		Expiration time.Time `json:"expiration"`
 	}{User: userID, Expiration: expiry.UTC()}
 	err := c.do(ctx, http.MethodPost, "/api/v1/preauthkey", body, &reply, true)
-	if err == nil && (!ValidID(reply.Key.ID) || reply.Key.Key == "" || len(reply.Key.Key) > 512 ||
-		!reply.Key.Expiration.Equal(expiry) || reply.Key.Reusable || reply.Key.Ephemeral) {
+	key := reply.Key.Key
+	// Retain the provider ID for cleanup even if the expiration cannot be decoded.
+	if err == nil && len(reply.Key.Expiration) > 0 && json.Unmarshal(reply.Key.Expiration, &key.Expiration) != nil {
+		err = errors.New("invalid Headscale JSON response")
+	}
+	if err == nil && (!ValidID(key.ID) || key.Key == "" || len(key.Key) > 512 ||
+		!key.Expiration.Equal(expiry) || key.Reusable || key.Ephemeral) {
 		err = errors.New("Headscale returned an invalid enrollment key")
 	}
-	return reply.Key, err
+	return key, err
 }
 
 func (c Client) DeleteKey(ctx context.Context, id string) error {
@@ -208,14 +230,22 @@ func (c Client) do(ctx context.Context, method, path string, request, result any
 	if request != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	res, err := transport.Do(req)
+	client := c.client
+	if client == nil {
+		client = transport
+	}
+	operation, _, _ := strings.Cut(path, "?")
+	res, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("Headscale %s request failed", strings.SplitN(path, "?", 2)[0])
+		return &requestError{fmt.Sprintf("Headscale %s request failed", operation), err}
 	}
 	defer res.Body.Close()
 	limit := int64(8 << 20)
 	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if err != nil || int64(len(raw)) > limit {
+	if err != nil {
+		return &requestError{"cannot read bounded Headscale response", err}
+	}
+	if int64(len(raw)) > limit {
 		return errors.New("cannot read bounded Headscale response")
 	}
 	if res.StatusCode < 200 || res.StatusCode > 299 {
@@ -228,7 +258,7 @@ func (c Client) do(ctx context.Context, method, path string, request, result any
 				return ErrPolicyMissing
 			}
 		}
-		return &ResponseError{Operation: strings.SplitN(path, "?", 2)[0], Status: res.StatusCode}
+		return &ResponseError{Operation: operation, Status: res.StatusCode}
 	}
 	if result != nil && json.Unmarshal(raw, result) != nil {
 		return errors.New("invalid Headscale JSON response")
