@@ -157,6 +157,7 @@ type settingsPage struct {
 	RateLimits                []limitForm
 	CertDays                  int64
 	PersonalLineAllowlist     string
+	IDSecurity                wire.IDSecurityPolicy
 }
 
 var platforms = []string{"macos", "windows", "ios", "android"}
@@ -251,6 +252,7 @@ func (w *Web) settings(response http.ResponseWriter, request *http.Request, sess
 		Settings: settings, SMTP: smtp, SMTPAvailable: w.Mail.Available(), SMTPStored: stored,
 		Platforms: platforms, CertDays: settings.Policy.CertTTL / 86400,
 		PersonalLineAllowlist: strings.Join(settings.PersonalLineAllowlist, "\n"),
+		IDSecurity:            settings.Policy.IDConnect.Effective(),
 	}
 	for _, field := range limitFields {
 		data.RateLimits = append(data.RateLimits, limitForm{field.id, field.label, *field.selectValue(&settings.Limits)})
@@ -358,6 +360,10 @@ func (w *Web) setSettings(request *http.Request, session *Session) error {
 			}); err != nil {
 				return err
 			}
+		case "id-security-policy":
+			if err := w.setIDSecurityPolicy(request, tx, session); err != nil {
+				return err
+			}
 		case "relay-usage":
 			policy, err := relayUsageFields(request, false)
 			if err != nil {
@@ -420,4 +426,61 @@ func (w *Web) setSettings(request *http.Request, session *Session) error {
 		}
 		return w.record(ctx, tx, session, request, "admin.settings."+action, "server")
 	})
+}
+
+func (w *Web) setIDSecurityPolicy(request *http.Request, tx *sql.Tx, session *Session) error {
+	ctx := request.Context()
+	length, err := inputNumber(request, "idMinFixedPassword", 8, 64)
+	if err != nil {
+		return err
+	}
+	policy := wire.IDSecurityPolicy{
+		MinCodeStyle: collected(request, "idMinCodeStyle"), MinFixedPassword: length,
+		AllowManual: request.PostForm.Has("idAllowManual"), AllowFixedPassword: request.PostForm.Has("idAllowFixedPassword"),
+	}
+	if !policy.Valid() {
+		return badInput("请选择有效的验证码最低形态")
+	}
+	var role string
+	if err := tx.QueryRowContext(ctx, `SELECT role FROM accounts WHERE id=? AND status='active'`, session.Account.ID).Scan(&role); err != nil {
+		return err
+	}
+	if role != "superadmin" {
+		return auth.Reject(wire.CodeNotAllowed, "没有权限修改 ID 连接最低策略")
+	}
+	var changed bool
+	if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
+		changed = settings.Policy.IDConnect.Effective() != policy
+		if changed {
+			settings.Policy.IDConnect = &policy
+		}
+		return nil
+	}); err != nil || !changed {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT a.id FROM accounts a
+		WHERE a.status='active' AND EXISTS (SELECT 1 FROM devices d WHERE d.account_id=a.id AND d.status='active')`)
+	if err != nil {
+		return err
+	}
+	var recipients []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		recipients = append(recipients, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, account := range recipients {
+		if err := w.Events.Publish(ctx, tx, events.Notification{AccountID: account, Type: wire.EventPolicyChanged}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

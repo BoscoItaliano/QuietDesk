@@ -302,6 +302,36 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return struct {
 			Code string `json:"code"`
 		}{code}, err
+	case "idconnect.lists":
+		if err := read(request.Params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return k.IDConnectLists()
+	case "idconnect.list.mode":
+		var params struct {
+			Mode string `json:"mode"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.SetIDListMode(params.Mode)
+	case "idconnect.list.add", "idconnect.list.remove":
+		var params kernel.IDListUpdate
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		if request.Op == "idconnect.list.add" {
+			return k.AddIDListEntry(params)
+		}
+		return k.RemoveIDListEntry(params)
+	case "idconnect.list.blockVisit":
+		var params struct {
+			ID string `json:"id"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.BlockIDVisitor(params.ID)
 	case "account.notices.dismiss":
 		var params struct {
 			ID string `json:"id"`

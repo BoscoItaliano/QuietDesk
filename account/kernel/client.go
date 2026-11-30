@@ -254,7 +254,8 @@ func (c *apiClient) info(ctx context.Context, allowLoopback bool) (wire.ServerIn
 		return wire.ServerInfo{}, err
 	}
 	if !wire.ValidServerID(info.ServerID) || !wire.ValidDeviceName(info.Name) || info.Time <= 0 ||
-		!wire.ValidServerURL(info.WebURL, allowLoopback) || info.Policy.PresenceInterval < 1 || info.Policy.PresenceInterval > 24*60*60 ||
+		!wire.ValidServerURL(info.WebURL, allowLoopback) || info.Policy.IDConnect != nil && !info.Policy.IDConnect.Valid() ||
+		info.Policy.PresenceInterval < 1 || info.Policy.PresenceInterval > 24*60*60 ||
 		info.Policy.CertTTL < int64((24*time.Hour).Seconds()) || info.Policy.CertTTL > int64((30*24*time.Hour).Seconds()) {
 		return wire.ServerInfo{}, ErrInternal
 	}

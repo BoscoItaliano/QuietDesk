@@ -423,6 +423,10 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirect
 			return Error{"network", "账号服务器身份已改变，请重新核对配置"}
 		}
 		next.Info = info
+		if err := k.applyIDPolicyLocked(&next, active.client.now().Unix()); err != nil {
+			k.setIDPolicyBlockedLocked(true)
+			return err
+		}
 	}
 	if len(notices) > 0 {
 		next.Notices = append(slices.Clone(next.Notices), notices...)
@@ -435,7 +439,14 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirect
 		next.LastRevocationSeq = 0
 	}
 	if err := k.storeLocked(next); err != nil {
+		if refreshInfo && next.Info.Policy.IDConnect.Effective() != k.state.Info.Policy.IDConnect.Effective() {
+			k.setIDPolicyBlockedLocked(true)
+		}
 		return err
+	}
+	if refreshInfo {
+		k.setIDPolicyBlockedLocked(false)
+		k.signalPresence()
 	}
 	if refreshRelays {
 		k.signalRelayRefreshLocked(active)

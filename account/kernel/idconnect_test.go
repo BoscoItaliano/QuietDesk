@@ -226,7 +226,7 @@ func TestIDLockPersistsEvenWhenCodeRotationFails(t *testing.T) {
 	p.host.mu.Lock()
 	random := p.host.random
 	p.host.random = iotest.ErrReader(ErrInvalid)
-	err := p.host.recordIDFailureLocked(now)
+	err := p.host.recordIDFailureLocked(now, nil)
 	p.host.random = random
 	p.host.mu.Unlock()
 	if err != ErrInternal {

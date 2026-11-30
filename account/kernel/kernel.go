@@ -52,6 +52,7 @@ type Kernel struct {
 	endedID            map[string]int64
 	pendingIDEnds      map[string]*pendingIDEnd
 	idWatch            bool
+	idPolicyBlocked    bool
 	hostRelayTicket    *wire.RelayTicketResponse
 	platformRelay      *wire.RelayPresence
 	relayConfigs       []wire.RelayConfig
@@ -140,6 +141,22 @@ func Open(options Options) (*Kernel, error) {
 		}
 	}
 	k.mu.Lock()
+	previousIDState := state.IDConnect
+	expireRestoredIDVisits(&state)
+	if k.client != nil {
+		if err := k.applyIDPolicyLocked(&state, k.client.now().Unix()); err != nil {
+			k.mu.Unlock()
+			k.stop()
+			return nil, err
+		}
+	}
+	if state.IDConnect != previousIDState {
+		if err := k.storeLocked(state); err != nil {
+			k.mu.Unlock()
+			k.stop()
+			return nil, err
+		}
+	}
 	k.refreshLocked()
 	k.restartMaintenanceLocked()
 	if k.nodes != nil {
@@ -194,6 +211,7 @@ func (k *Kernel) resetWorkLocked() {
 	}
 	k.generation++
 	k.idSessions, k.endedID, k.pendingIDEnds, k.idWatch = nil, nil, nil, false
+	k.idPolicyBlocked = false
 	k.hostRelayTicket, k.platformRelay = nil, nil
 	k.relayConfigs = nil
 	k.invalidateLinesLocked()
@@ -235,6 +253,8 @@ func (k *Kernel) Snapshot() Snapshot {
 	state.EndedSessions = slices.Clone(state.EndedSessions)
 	if state.IDConnect != nil {
 		value := *state.IDConnect
+		value.RecentVisitors = slices.Clone(value.RecentVisitors)
+		value.Restrictions = slices.Clone(value.Restrictions)
 		state.IDConnect = &value
 	}
 	return state

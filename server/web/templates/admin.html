@@ -243,6 +243,19 @@
 <label>自动暂停阈值（24 小时内验证失败次数）<input name="failureThreshold" type="number" min="1" max="100000" value="{{$d.Settings.Limits.SessionFailureThreshold}}" required></label>
 <label>自动暂停时长（秒）<input name="suspendSeconds" type="number" min="1" max="31536000" value="{{$d.Settings.Limits.SessionSuspendSeconds}}" required></label>
 <button name="action" value="id-policy">保存 ID 连接策略</button></form></section>
+<section class="panel"><h2>ID 连接最低安全策略</h2>
+<form method="post" class="form-grid">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>验证码最低形态<select name="idMinCodeStyle">
+<option value="digits6"{{if eq $d.IDSecurity.MinCodeStyle "digits6"}} selected{{end}}>6 位数字</option>
+<option value="alnum6"{{if eq $d.IDSecurity.MinCodeStyle "alnum6"}} selected{{end}}>6 位字母数字</option>
+<option value="alnum8"{{if eq $d.IDSecurity.MinCodeStyle "alnum8"}} selected{{end}}>8 位字母数字</option>
+</select></label>
+<label class="checkbox"><input type="checkbox" name="idAllowManual"{{if $d.IDSecurity.AllowManual}} checked{{end}}>允许只手动更新验证码</label>
+<label class="checkbox"><input type="checkbox" name="idAllowFixedPassword"{{if $d.IDSecurity.AllowFixedPassword}} checked{{end}}>允许固定密码</label>
+<label>固定密码最短长度<input name="idMinFixedPassword" type="number" min="8" max="64" value="{{$d.IDSecurity.MinFixedPassword}}" required></label>
+<button name="action" value="id-security-policy">保存最低安全策略</button>
+</form></section>
 {{template "abuse-settings" .}}
 <section class="panel"><h2>平台中继策略</h2>
 <form method="post" class="form-grid"><input type="hidden" name="csrf" value="{{.CSRF}}">
