@@ -73,10 +73,12 @@ if [[ "$prepare" == 1 ]]; then
 fi
 
 python3 - "$binary" "$work_root" "$PWD" "$connectivity" <<'PY'
+import contextlib
 import json
 import os
 import pathlib
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -92,76 +94,95 @@ tailnet = root / "tailnet"
 
 def build_helpers(state):
     helper = state / "QuietDeskTailnet"
-    rss_helper = state / "QuietDeskTailnet-rss-fixture"
     derp = state / "private-derp.test"
     tool = ["go", "-C", str(tailnet)]
     flags = ["-mod=readonly", "-tags", "ts_omit_logtail"]
     subprocess.run(tool + ["test", "-c", *flags, "-o", str(derp), "./internal/accountnode"], check=True)
-    subprocess.run(tool + ["build", *flags, "-o", str(helper), "."], check=True)
-    if grants:
-        return helper, None, derp
+    build = tool + ["build", *flags]
+    if not grants and not os.getenv("QUIETDESK_MACOS_ACCOUNT_VIEWER_CHECK"):
+        # Darwin's system roots ignore SSL_CERT_FILE. The fixture helper accepts
+        # a local CA file without modifying the production source or OS trust.
+        trust = state / "headscale-fixture-trust.go"
+        trust.write_text("""package main
 
-    # Phase one publishes only the platform line. Build a separately labeled
-    # fixture for measuring a second live node without enabling it in the app.
-    source = root / "account/kernel/lines.go"
-    original = source.read_text()
-    before = 'if line.Kind != "platform" {\n\t\t\tcontinue\n\t\t}\n\t\tif line.ID != "platform" ||'
-    after = ('synthetic := k.loopback && line.Kind == "headscale" && line.ID == "ln_wp09rss00001"\n'
-             '\t\tif line.Kind != "platform" && !synthetic {\n\t\t\tcontinue\n\t\t}\n'
-             '\t\tif (!synthetic && line.ID != "platform") ||')
-    if original.count(before) != 1:
-        sys.exit("Could not apply the isolated two-line RSS fixture")
-    override = state / "lines-rss-fixture.go"
-    override.write_text(original.replace(before, after, 1))
-    overlay = state / "rss-overlay.json"
-    overlay.write_text(json.dumps({"Replace": {str(source): str(override)}}))
-    subprocess.run(tool + ["build", *flags, "-overlay", str(overlay), "-o", str(rss_helper), "."], check=True)
-    return helper, rss_helper, derp
+import (
+    "crypto/x509"
+    "os"
+)
+
+func init() {
+    path := os.Getenv("QUIETDESK_ACCOUNT_HEADSCALE_FIXTURE_CA")
+    if path == "" {
+        return
+    }
+    pem, err := os.ReadFile(path)
+    roots := x509.NewCertPool()
+    if err != nil || !roots.AppendCertsFromPEM(pem) {
+        panic("could not load the Headscale fixture CA")
+    }
+    x509.SetFallbackRoots(roots)
+}
+""")
+        overlay = state / "headscale-fixture-trust.json"
+        virtual = tailnet / "headscale_fixture_trust.go"
+        overlay.write_text(json.dumps({"Replace": {str(virtual): str(trust)}}))
+        build += ["-overlay", str(overlay)]
+    subprocess.run(build + ["-o", str(helper), "."], check=True)
+    return helper, derp
 
 
-with tempfile.TemporaryDirectory(dir=scratch, prefix="fixture.") as folder:
-    state = pathlib.Path(folder)
-    derp_fixture = None
-    helper = rss_helper = None
-    if connectivity:
-        helper, rss_helper, derp_program = build_helpers(state)
-        ready = state / "derp-map.url"
-        derp_fixture = subprocess.Popen(
-            [str(derp_program), "-test.run", "^TestHeadscaleConnectivityDERPFixture$"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env=dict(os.environ, QUIETDESK_ACCOUNT_DERP_READY=str(ready)))
-        deadline = time.monotonic() + 10
-        while not ready.exists() and time.monotonic() < deadline and derp_fixture.poll() is None:
-            time.sleep(.05)
-        if not ready.exists():
-            derp_fixture.terminate()
-            derp_fixture.wait()
-            sys.exit("Private DERP fixture did not become ready")
-        derp_urls, derp_paths = [ready.read_text().strip()], []
-    else:
-        derp_urls, derp_paths = [], [str(state / "derp.yaml")]
+def stop_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def fixture_tls(state):
+    certificate = state / "control-ca.pem"
+    key = state / "control-key.pem"
+    config = state / "control-tls.cnf"
+    config.write_text("""[req]
+prompt = no
+distinguished_name = name
+x509_extensions = ext
+[name]
+CN = QuietDesk isolated Headscale fixture
+[ext]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = IP:127.0.0.1
+""")
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-config", str(config), "-keyout", str(key), "-out", str(certificate)],
+        check=True, capture_output=True,
+    )
+    return certificate, key
+
+
+@contextlib.contextmanager
+def headscale_fixture(state, derp_urls, derp_paths, tls=False):
+    state.mkdir()
+    certificate = None
+    tls_settings = ""
+    if tls:
+        certificate, key = fixture_tls(state)
+        tls_settings = (f"tls_cert_path: {json.dumps(str(certificate))}\n"
+                        f"tls_key_path: {json.dumps(str(key))}\n")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    origin = f"http://127.0.0.1:{port}"
-    (state / "derp.yaml").write_text("""regions:
-  999:
-    regionid: 999
-    regioncode: fixture
-    regionname: QuietDesk local test
-    nodes:
-      - name: local
-        regionid: 999
-        hostname: 127.0.0.1
-        ipv4: 127.0.0.1
-        ipv6: none
-        derpport: 1
-        stunport: -1
-""")
+    scheme = "https" if tls else "http"
+    origin = f"{scheme}://127.0.0.1:{port}"
     config = state / "headscale.yaml"
     config.write_text(f"""
 server_url: {origin}
-listen_addr: 127.0.0.1:{port}
+{tls_settings}listen_addr: 127.0.0.1:{port}
 metrics_listen_addr: ""
 grpc_allow_insecure: false
 unix_socket: hs.sock
@@ -193,11 +214,14 @@ log:
     command = [str(binary), "--config", str(config)]
     log_file = state / "headscale.log"
     with log_file.open("wb") as log:
-        headscale = subprocess.Popen(command + ["serve"], cwd=state, stdout=log, stderr=log)
+        process = subprocess.Popen(command + ["serve"], cwd=state, stdout=log, stderr=log)
         try:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            handlers = [urllib.request.ProxyHandler({})]
+            if certificate is not None:
+                handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(certificate))))
+            opener = urllib.request.build_opener(*handlers)
             start = time.monotonic()
-            while headscale.poll() is None and time.monotonic() < start + 15:
+            while process.poll() is None and time.monotonic() < start + 15:
                 try:
                     with opener.open(origin + "/version", timeout=1) as response:
                         if response.status == 200 and (state / "hs.sock").exists():
@@ -210,34 +234,74 @@ log:
             secret = subprocess.run(command + ["--output", "json", "apikeys", "create", "--expiration", "10m"],
                                     cwd=state, check=True, capture_output=True, text=True)
             minted = json.loads(secret.stdout)
-            key = minted if isinstance(minted, str) else minted["api_key"]
-            env = dict(os.environ, QUIETDESK_HEADSCALE_URL=origin, QUIETDESK_HEADSCALE_KEY=key)
-            if grants:
-                env.update(QUIETDESK_GRANT_NODE_FIXTURE=str(derp_program), QUIETDESK_ACCOUNT_HELPER=str(helper),
-                           TS_DEBUG_ALWAYS_USE_DERP="true", TS_DISABLE_PORTMAPPER="true")
-                package, test = "./e2e", "^TestRealHeadscaleSessionGrants$"
-            elif connectivity:
-                env.update(QUIETDESK_ACCOUNT_HELPER=str(helper), QUIETDESK_ACCOUNT_RSS_HELPER=str(rss_helper),
-                           TS_DEBUG_ALWAYS_USE_DERP="true", TS_DISABLE_PORTMAPPER="true")
-                package, test = "./e2e", "^TestRealHeadscaleAccountConnectivity$"
-                if env.get("QUIETDESK_MACOS_ACCOUNT_VIEWER_CHECK"):
-                    test = "^TestRealMacAccountViewer$"
-            else:
-                package, test = "./internal/lines", "^TestHeadscaleIntegration$"
-            subprocess.run(["go", "-C", str(server), "test", "-tags", "headscale", package,
-                            "-run", test, "-count=1", "-v"], env=env, check=True)
+            api_key = minted if isinstance(minted, str) else minted["api_key"]
+            yield origin, api_key, certificate
         finally:
-            headscale.terminate()
-            try:
-                headscale.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                headscale.kill()
-                headscale.wait()
-            if derp_fixture is not None:
-                derp_fixture.stdin.close()
-                try:
-                    derp_fixture.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    derp_fixture.kill()
-                    derp_fixture.wait()
+            stop_process(process)
+
+
+def stop_derp(process):
+    process.stdin.close()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+with tempfile.TemporaryDirectory(dir=scratch, prefix="fixture.") as folder, contextlib.ExitStack() as fixtures:
+    state = pathlib.Path(folder)
+    if connectivity:
+        helper, derp_program = build_helpers(state)
+        ready = state / "derp-map.url"
+        derp = subprocess.Popen(
+            [str(derp_program), "-test.run", "^TestHeadscaleConnectivityDERPFixture$"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=dict(os.environ, QUIETDESK_ACCOUNT_DERP_READY=str(ready)))
+        fixtures.callback(stop_derp, derp)
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline and derp.poll() is None:
+            time.sleep(.05)
+        if not ready.exists():
+            stop_process(derp)
+            sys.exit("Private DERP fixture did not become ready")
+        derp_urls, derp_paths = [ready.read_text().strip()], []
+    else:
+        derp = state / "derp.yaml"
+        derp.write_text("""regions:
+  999:
+    regionid: 999
+    regioncode: fixture
+    regionname: QuietDesk local test
+    nodes:
+      - name: local
+        regionid: 999
+        hostname: 127.0.0.1
+        ipv4: 127.0.0.1
+        ipv6: none
+        derpport: 1
+        stunport: -1
+""")
+        derp_urls, derp_paths = [], [str(derp)]
+    origin, key, _ = fixtures.enter_context(headscale_fixture(state / "public", derp_urls, derp_paths))
+    env = dict(os.environ, QUIETDESK_HEADSCALE_URL=origin, QUIETDESK_HEADSCALE_KEY=key)
+    if grants:
+        env.update(QUIETDESK_GRANT_NODE_FIXTURE=str(derp_program), QUIETDESK_ACCOUNT_HELPER=str(helper),
+                   TS_DEBUG_ALWAYS_USE_DERP="true", TS_DISABLE_PORTMAPPER="true")
+        package, test = "./e2e", "^TestRealHeadscaleSessionGrants$"
+    elif connectivity:
+        env.update(QUIETDESK_ACCOUNT_HELPER=str(helper),
+                   TS_DEBUG_ALWAYS_USE_DERP="true", TS_DISABLE_PORTMAPPER="true")
+        if env.get("QUIETDESK_MACOS_ACCOUNT_VIEWER_CHECK"):
+            package, test = "./e2e", "^TestRealMacAccountViewer$"
+        else:
+            personal_url, personal_key, personal_ca = fixtures.enter_context(
+                headscale_fixture(state / "personal", derp_urls, derp_paths, tls=True))
+            env.update(QUIETDESK_HEADSCALE_RSS_URL=personal_url, QUIETDESK_HEADSCALE_RSS_KEY=personal_key,
+                       QUIETDESK_ACCOUNT_HEADSCALE_FIXTURE_CA=str(personal_ca))
+            package, test = "./e2e", "^TestRealHeadscaleAccountConnectivity$"
+    else:
+        package, test = "./internal/lines", "^TestHeadscaleIntegration$"
+    subprocess.run(["go", "-C", str(server), "test", "-tags", "headscale", package,
+                    "-run", test, "-count=1", "-v"], env=env, check=True)
 PY

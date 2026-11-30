@@ -7,15 +7,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
-	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -31,8 +29,9 @@ import (
 	"quietdesk/account/kernel/bridge"
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/accounts"
+	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/headscale"
-	"quietdesk/server/internal/httpx"
 	"quietdesk/server/internal/lines"
 )
 
@@ -198,9 +197,9 @@ func platformOnline(view kernel.Snapshot, peerCount int) bool {
 }
 
 func TestRealHeadscaleAccountConnectivity(t *testing.T) {
-	helper, rssHelper := os.Getenv("QUIETDESK_ACCOUNT_HELPER"), os.Getenv("QUIETDESK_ACCOUNT_RSS_HELPER")
+	helper := os.Getenv("QUIETDESK_ACCOUNT_HELPER")
 	upstream, managementKey := os.Getenv("QUIETDESK_HEADSCALE_URL"), os.Getenv("QUIETDESK_HEADSCALE_KEY")
-	if helper == "" || rssHelper == "" || upstream == "" || managementKey == "" {
+	if helper == "" || upstream == "" || managementKey == "" {
 		t.Fatal("use run-account-headscale-checks.sh --connectivity")
 	}
 	f := runServer(t)
@@ -223,11 +222,17 @@ func TestRealHeadscaleAccountConnectivity(t *testing.T) {
 			MaxAccounts: 16, MaxNodes: 64, Enabled: true}}, false); err != nil {
 		t.Fatal(err)
 	}
-	for _, username := range []string{"connectivity-alice", "connectivity-bob", "connectivity-rss"} {
+	for _, username := range []string{"connectivity-alice", "connectivity-bob"} {
 		if _, err := f.service.Accounts.CreateAdmin(t.Context(), accounts.NewAccount{Username: username, Password: password}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	const rssUsername = "connectivity-rss"
+	rssAccount, err := f.service.Accounts.CreateAdmin(t.Context(), accounts.NewAccount{Username: rssUsername, Password: password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	personalID := secondLineFixture(t, f, rssAccount.ID)
 	host := startNative(t, helper, f.url, "Connectivity host")
 	none := measureRSS(t, host)
 	tcp, udp, port := openEchoListeners(t)
@@ -309,14 +314,15 @@ func TestRealHeadscaleAccountConnectivity(t *testing.T) {
 	}
 	t.Log("Real Headscale TCP, UDP, QDAX, cross-account isolation and registered restart verified")
 
-	rssOrigin := secondLineFixture(t, f, upstream, managementKey)
-	multi := startNative(t, rssHelper, rssOrigin, "Two-line RSS fixture")
-	multi.login(t, "connectivity-rss")
+	multi := startNative(t, helper, f.url, "Two-line RSS fixture")
+	multi.login(t, rssUsername)
 	awaitNative(t, multi, func(s kernel.Snapshot) bool {
-		return len(s.Lines) == 2 && s.Lines[0].State == "running" && s.Lines[1].State == "running"
+		return platformOnline(s, 0) && len(s.Lines) == 2 && slices.ContainsFunc(s.Lines, func(status kernel.LineSnapshot) bool {
+			return status.ID == personalID && status.State == "running" && status.IP != ""
+		})
 	})
 	two := measureRSS(t, multi)
-	t.Logf("Account helper RSS (KiB), median of 3 samples: 0=%d, 1=%d, 2=%d (second line uses a labeled test fixture)", none, one, two)
+	t.Logf("Account helper RSS (KiB), median of 3 samples: 0=%d, 1=%d, 2=%d (public and managed personal lines)", none, one, two)
 }
 
 func measureRSS(t *testing.T, process *nativeProcess) int {
@@ -515,62 +521,44 @@ func writeFrame(conn net.Conn, frame []byte) error {
 	return err
 }
 
-func secondLineFixture(t *testing.T, f fixture, upstream, managementKey string) string {
+func secondLineFixture(t *testing.T, f fixture, account string) string {
 	t.Helper()
-	const id = "ln_wp09rss00001"
-	origin, err := url.Parse(f.url)
-	if err != nil {
-		t.Fatal(err)
+	ctx := t.Context()
+	upstream, managementKey := os.Getenv("QUIETDESK_HEADSCALE_RSS_URL"), os.Getenv("QUIETDESK_HEADSCALE_RSS_KEY")
+	origin, err := url.Parse(upstream)
+	if err != nil || origin.Scheme != "https" || origin.Hostname() != "127.0.0.1" || managementKey == "" {
+		t.Fatal("managed RSS fixture requires its disposable HTTPS Headscale")
 	}
-	client := headscale.New(upstream, managementKey)
-	user, err := client.CreateUser(t.Context(), "wp09-rss-fixture")
-	if err != nil {
-		t.Fatal(err)
+	roots := x509.NewCertPool()
+	pem, err := os.ReadFile(os.Getenv("QUIETDESK_ACCOUNT_HEADSCALE_FIXTURE_CA"))
+	if err != nil || !roots.AppendCertsFromPEM(pem) {
+		t.Fatal("could not install fixture-local Headscale trust")
 	}
-	t.Cleanup(func() { _ = client.DeleteUser(context.Background(), user.ID) })
+	t.Setenv("GODEBUG", strings.TrimPrefix(os.Getenv("GODEBUG")+",x509usefallbackroots=1", ","))
+	x509.SetFallbackRoots(roots)
 
-	proxy := httputil.NewSingleHostReverseProxy(origin)
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		if resp.Request.URL.Path != wire.APIPrefix+"/lines" || resp.StatusCode != http.StatusOK {
-			return nil
-		}
-		var set wire.LinesResponse
-		err := json.NewDecoder(resp.Body).Decode(&set)
-		_ = resp.Body.Close()
-		if err != nil {
-			return err
-		}
-		if len(set.Lines) != 1 {
-			return errors.New("fixture expected one production platform line")
-		}
-		additional := set.Lines[0]
-		additional.ID, additional.Kind, additional.Name = id, "headscale", "Synthetic RSS measurement line"
-		set.Lines = append(set.Lines, additional)
-		updated, err := json.Marshal(set)
-		if err != nil {
-			return err
-		}
-		resp.Body = io.NopCloser(bytes.NewReader(updated))
-		resp.ContentLength = int64(len(updated))
-		resp.Header.Set("Content-Length", strconv.Itoa(len(updated)))
-		return nil
+	client := headscale.New(upstream, managementKey)
+	user, err := client.CreateUser(ctx, "wp09-rss-fixture")
+	if err != nil {
+		t.Fatal(err)
 	}
-	mux := http.NewServeMux()
-	mux.Handle("POST "+wire.APIPrefix+"/lines/"+id+"/enroll", f.service.Guard.Device(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		expiry := time.Now().Add(10 * time.Minute)
-		key, err := client.CreateKey(r.Context(), user.ID, expiry)
-		if err != nil {
-			httpx.Error(w, wire.CodeUpstreamError, "测试入网失败")
-			return
-		}
-		httpx.JSON(w, http.StatusOK, wire.LineEnrollResponse{Mode: "authKey", AuthKey: key.Key,
-			ControlURL: upstream, ExpiresAt: expiry.Unix()})
-	})))
-	mux.Handle("POST "+wire.APIPrefix+"/lines/"+id+"/node", f.service.Guard.Device(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		httpx.JSON(w, http.StatusOK, wire.LineNodeResponse{OK: true, Verified: true})
-	})))
-	mux.Handle("/", proxy)
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	return server.URL
+	if err := config.Update(ctx, f.db, func(settings *config.Settings) error {
+		settings.PersonalLines = true
+		settings.PersonalLineAllowlist = []string{"127.0.0.1/32"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err = f.service.Lines.PutPersonal(ctx, auth.Actor{AccountID: account}, lines.PersonalInput{
+		Kind: lines.PersonalHeadscale, Name: "Managed RSS fixture", ControlURL: upstream, Enrollment: "managed",
+		APIKey: managementKey, User: user.Name, ManagedConsent: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := f.service.Lines.ListPersonal(ctx, account)
+	if err != nil || len(list.Lines) != 1 || list.Lines[0].Enrollment != "managed" {
+		t.Fatal("managed RSS fixture did not publish its production personal line")
+	}
+	return list.Lines[0].ID
 }
