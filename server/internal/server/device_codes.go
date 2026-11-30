@@ -55,7 +55,7 @@ func (s *Services) deviceCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if request.POW == nil {
-		s.reply(w, 0, nil, s.Proofs.Required(wire.POWDeviceCode, settings.POWBits))
+		s.reply(w, 0, nil, s.Proofs.Required(wire.POWDeviceCode, settings.POWDifficulty(wire.POWDeviceCode)))
 		return
 	}
 	if !s.Proofs.Consume(wire.POWDeviceCode, *request.POW) {

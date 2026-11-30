@@ -40,6 +40,7 @@ type Limits struct {
 	SessionFailureThreshold int    `json:"sessionFailureThreshold"`
 	SessionSuspendSeconds   int    `json:"sessionSuspendSeconds"`
 	Enrollment              Bucket `json:"enrollment"`
+	ReportAccount           int    `json:"reportAccount"`
 }
 
 type Settings struct {
@@ -49,6 +50,7 @@ type Settings struct {
 	Policy                wire.ServerPolicy `json:"policy"`
 	Limits                Limits            `json:"limits"`
 	POWBits               int               `json:"powBits"`
+	POWOverrides          POWOverrides      `json:"powOverrides,omitzero"`
 	PlatformRelay         bool              `json:"platformRelay"`
 	IDConnect             bool              `json:"idConnect"`
 	PersonalLines         bool              `json:"personalLines"`
@@ -75,7 +77,7 @@ func Defaults() Settings {
 			SessionAccount: Bucket{20, 3600}, SessionTarget: Bucket{6, 3600}, SessionConcurrent: 3,
 			SessionDevice: Bucket{20, 3600}, SessionIP: Bucket{120, 3600},
 			SessionFailureThreshold: 10, SessionSuspendSeconds: 86400,
-			Enrollment: Bucket{12, 3600},
+			Enrollment: Bucket{12, 3600}, ReportAccount: 10,
 		},
 		POWBits: 18,
 	}
@@ -143,8 +145,11 @@ func (s Settings) validate() error {
 	if s.Policy.CertTTL < 24*60*60 || s.Policy.CertTTL > 30*24*60*60 || s.Policy.PresenceInterval <= 0 {
 		return errors.New("invalid certificate or presence policy")
 	}
-	if s.POWBits < 8 || s.POWBits > 26 {
+	if !validPOWDifficulty(s.POWBits) || !s.POWOverrides.valid() {
 		return errors.New("invalid proof-of-work difficulty")
+	}
+	if s.Limits.ReportAccount < 1 || s.Limits.ReportAccount > 100000 {
+		return errors.New("invalid daily report limit")
 	}
 	for _, bucket := range []Bucket{
 		s.Limits.LoginIP, s.Limits.LoginFailures, s.Limits.RegisterIP, s.Limits.MailPerAddress,

@@ -36,6 +36,7 @@ type ServerFeatures struct {
 	PersonalLines   bool `json:"personalLines"`
 	DeviceRecordID  bool `json:"deviceRecordID,omitempty"`
 	RelayConfigs    bool `json:"relayConfigs,omitempty"`
+	Reports         bool `json:"reports,omitempty"`
 }
 
 type SigningKey struct {

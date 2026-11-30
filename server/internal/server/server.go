@@ -34,14 +34,16 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 	services := NewServices(db, ring, options, logger)
 	services.mountAuth(mux)
 	services.mountDirectory(mux)
+	services.mountReports(mux)
 	services.mountLines(mux)
 	services.mountSessions(mux)
 	services.mountWeb(mux)
 	services.startDirectory(options.Lifecycle)
+	services.startAbuse(options.Lifecycle)
 	if options.Mount != nil {
 		options.Mount(mux, services)
 	}
-	mux.HandleFunc("GET "+wire.APIPrefix+"/server/info", func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("GET "+wire.APIPrefix+"/server/info", services.publicIngress(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		settings, err := config.Read(ctx, db)
 		if err != nil {
@@ -58,6 +60,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		features := options.Features
 		features.DeviceRecordID = true
 		features.RelayConfigs = true
+		features.Reports = true
 		features.PersonalLines = settings.PersonalLines
 		features.PlatformRelay, features.IDConnect = false, false
 		if settings.PlatformRelay {
@@ -80,7 +83,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 			Features: features, CertKeys: certs, TicketKeys: tickets,
 			Policy: settings.Policy,
 		})
-	})
+	})))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()

@@ -33,7 +33,7 @@ func (s *Service) RequestEmailCode(ctx context.Context, rawEmail string, purpose
 		return err
 	}
 	if purpose == mail.Reset && (proof == nil || !s.Proofs.Consume(wire.POWForgot, *proof)) {
-		return s.Proofs.Required(wire.POWForgot, settings.POWBits)
+		return s.Proofs.Required(wire.POWForgot, settings.POWDifficulty(wire.POWForgot))
 	}
 	if delay := s.Limits.Allow(ratelimit.Key{Scope: "email-address", Value: email}, settings.Limits.MailPerAddress); delay > 0 {
 		return auth.Limited(delay)

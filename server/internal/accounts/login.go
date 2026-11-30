@@ -76,7 +76,7 @@ func (s *Service) beginLogin(ctx context.Context, attempt LoginAttempt, verify f
 		return LoginGrant{}, auth.Limited(delay)
 	}
 	if failed && (attempt.POW == nil || !s.Proofs.Consume(wire.POWLogin, *attempt.POW)) {
-		return LoginGrant{}, s.Proofs.Required(wire.POWLogin, settings.POWBits)
+		return LoginGrant{}, s.Proofs.Required(wire.POWLogin, settings.POWDifficulty(wire.POWLogin))
 	}
 	grant := LoginGrant{account: account, totp: attempt.TOTP, ip: attempt.IP, key: key, limit: settings.Limits.LoginFailures}
 	known := account.ID != "" && (name == account.Username || account.EmailVerified)

@@ -255,10 +255,19 @@
 | `POST /enroll/device-code/{userCode}/approve` | 设备 | `{"approve": true}` | `{"ok": true}` | 同意或拒绝 |
 | `POST /web/link` | 设备 | 空对象 | `{"url", "expiresAt"}` | 一次性网页登录链接，60 秒内有效 |
 | `GET /relay-configs`（阶段三） | 设备 | 无 | `{"rev", "nodes": [{"id", "name", "address", "accessKey", "certSHA256"}]}` | 账号同步的自托管中继节点 |
+| `POST /reports`（阶段四） | 设备 | `{"targetNID"或"session", "reason", "note"?}` | `{"id"}` | 举报本设备有证据的会话对端 |
 
 - 支持同步的服务在 `/server/info` 可选功能中声明 `features.relayConfigs: true`。缺少该能力时客户端保留手动节点设置。
 - `/relay-configs` 仅返回已签名设备所属账号的节点。账号的 `personalLines` 权限关闭时返回空数组。节点与权限变化使用同一个 `lines.changed` 订阅信号。
 - `id` 为 `rc_` 加 16 字节随机值的无填充 Base64URL。服务返回标准化的 `tls://` 地址和 64 位小写十六进制接入码。可选的 `certSHA256` 为 64 位小写十六进制叶证书摘要，缺少时使用系统信任。响应带 `Cache-Control: no-store`。
+
+### 8.1 举报与滥用控制（阶段四）
+
+- `features.reports: true` 表示支持举报。请求恰好提供一个 `targetNID`（数字设备 ID）或 `session`（会话 ID）。`reason` 取 `spam`、`harassment`、`fraud`、`other`，可选 `note` 最长 500 个 Unicode 字符。返回的 `id` 是举报 UUID。
+- 账号和请求签名设备必须是会话一方，并且会话已经开始，或者存在该会话向主机签发的定向来访事件。只准备或已丢弃的会话不构成证据。设备 ID 形式按该记录解析实际对端。未知和无权访问使用同一个 `not_found`。
+- IP 黑名单覆盖公开账号接口、设备引导接口和网页认证入口。命中返回常规 `rate_limited`，重试提示按入口的普通限流配置生成。现有设备接口仍用原有设备签名和限流。域名黑名单对公开注册按规范化后的完整邮箱域名匹配，提示更换邮箱。
+- 封禁设备时撤销原登记。已撤销凭据调用已登记接口返回 `device_revoked`，相关 UUID 或公钥重新登记时返回 `account_disabled`。
+- 纪律性账号封禁发布 `account.signedOut`，`reason` 为 `account_banned`。在途已签名事件请求可以收到终止事件，后续使用已撤销设备凭据的请求仍按 `device_revoked` 拒绝。封禁到期后允许重新认证。
 
 ## 9. 错误码
 
@@ -299,3 +308,4 @@
 | 申请会话（阶段二） | 每账号每小时 20 次；每账号对同一目标每小时 6 次；每账号并发 3 个 |
 | ID 连接来源（阶段二） | 每设备每小时 20 次；每来源 IP 每小时 120 次。设备限额随设备 UUID 保留，来源 IP 使用可信代理策略 |
 | 入网密钥 | 每设备每线路每小时 12 次 |
+| 举报（阶段四） | 每账号滚动 24 小时 10 条已接受的举报 |

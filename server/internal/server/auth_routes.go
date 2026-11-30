@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"quietdesk/account/wire"
+	"quietdesk/server/internal/abuse"
 	"quietdesk/server/internal/accounts"
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
@@ -28,6 +29,7 @@ import (
 )
 
 type Services struct {
+	Abuse       *abuse.Service
 	Accounts    *accounts.Service
 	Devices     *devices.Service
 	Guard       *auth.Guard
@@ -68,11 +70,13 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 	presenceService := presence.New(db, ring.Clock, eventStream)
 	lineService := lines.New(lifecycle, db, ring.Cipher, ring.Clock, eventSink)
 	relayService := &relay.Service{DB: db, Ring: ring, ServerID: options.ServerID}
+	deviceService := &devices.Service{DB: db, Clock: ring.Clock, Ring: ring, ServerID: options.ServerID, Events: eventSink, Audit: log}
+	abuseService := &abuse.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher, Events: eventSink, Devices: deviceService}
 	return &Services{
 		Accounts: &accounts.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher,
 			Passwords: auth.NewPasswords(), Proofs: proofs, Limits: limits, Mail: sender, Events: eventSink, Audit: log, Logger: logger},
-		Devices: &devices.Service{DB: db, Clock: ring.Clock, Ring: ring, ServerID: options.ServerID, Events: eventSink, Audit: log},
-		Guard:   auth.NewGuard(db, ring.Clock, limits, options.Proxy), Proofs: proofs, Limiter: limits, Events: eventSink, Mail: sender,
+		Devices: deviceService, Abuse: abuseService,
+		Guard: auth.NewGuard(db, ring.Clock, limits, options.Proxy), Proofs: proofs, Limiter: limits, Events: eventSink, Mail: sender,
 		EventStream: eventStream, Presence: presenceService, Lines: lineService, Relay: relayService,
 		Sessions: &sessions.Service{DB: db, Clock: ring.Clock, Events: eventSink, Lines: lineService, Relay: relayService, Presence: presenceService, Logger: logger},
 		db:       db, ring: ring, options: options, logger: logger,
@@ -80,7 +84,7 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 }
 
 func (s *Services) mountAuth(mux *http.ServeMux) {
-	mux.Handle("POST "+wire.APIPrefix+"/pow/challenge", s.Proofs.Handler(func(r *http.Request) (int, error) {
+	mux.Handle("POST "+wire.APIPrefix+"/pow/challenge", s.publicIngress(s.Proofs.Handler(func(r *http.Request, purpose wire.POWPurpose) (int, error) {
 		settings, err := config.Read(r.Context(), s.db)
 		if err != nil {
 			return 0, err
@@ -88,12 +92,12 @@ func (s *Services) mountAuth(mux *http.ServeMux) {
 		if wait := s.Limiter.Allow(ratelimit.Key{Scope: "pow-ip", Value: s.Guard.IP(r)}, settings.Limits.LoginIP); wait > 0 {
 			return 0, auth.Limited(wait)
 		}
-		return settings.POWBits, nil
-	}))
-	mux.HandleFunc("POST "+wire.APIPrefix+"/auth/login", s.login)
-	mux.HandleFunc("POST "+wire.APIPrefix+"/auth/enroll", s.enroll)
-	mux.HandleFunc("POST "+wire.APIPrefix+"/auth/device-code", s.deviceCode)
-	mux.HandleFunc("POST "+wire.APIPrefix+"/auth/device-code/poll", s.pollDeviceCode)
+		return settings.POWDifficulty(purpose), nil
+	})))
+	mux.Handle("POST "+wire.APIPrefix+"/auth/login", s.publicIngress(http.HandlerFunc(s.login)))
+	mux.Handle("POST "+wire.APIPrefix+"/auth/enroll", s.publicIngress(http.HandlerFunc(s.enroll)))
+	mux.Handle("POST "+wire.APIPrefix+"/auth/device-code", s.publicIngress(http.HandlerFunc(s.deviceCode)))
+	mux.Handle("POST "+wire.APIPrefix+"/auth/device-code/poll", s.publicIngress(http.HandlerFunc(s.pollDeviceCode)))
 	mux.Handle("POST "+wire.APIPrefix+"/device/cert", s.Guard.Device(http.HandlerFunc(s.renew)))
 	mux.Handle("PATCH "+wire.APIPrefix+"/devices/{uuid}", s.Guard.Device(http.HandlerFunc(s.rename)))
 	mux.Handle("DELETE "+wire.APIPrefix+"/devices/{uuid}", s.Guard.Device(http.HandlerFunc(s.revoke)))

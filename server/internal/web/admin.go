@@ -324,9 +324,9 @@ type auditItem struct {
 	Kind, Actor, Action, Target, IP, Detail string
 }
 type auditPage struct {
-	Items        []auditItem
-	Query, Actor string
-	More         bool
+	Items                             []auditItem
+	Query, Actor, Account, Device, IP string
+	More                              bool
 }
 
 func spreadsheetCell(value string) string {
@@ -339,14 +339,23 @@ func spreadsheetCell(value string) string {
 
 func (w *Web) auditPage(response http.ResponseWriter, request *http.Request, session *Session) {
 	query := request.URL.Query()
-	data := auditPage{Query: strings.TrimSpace(query.Get("q")), Actor: strings.TrimSpace(query.Get("actor"))}
+	data := auditPage{Query: strings.TrimSpace(query.Get("q")), Actor: strings.TrimSpace(query.Get("actor")),
+		Account: strings.TrimSpace(query.Get("account")), Device: strings.TrimSpace(query.Get("device")), IP: strings.TrimSpace(query.Get("ip"))}
 	limit := 251
 	export := query.Get("format") == "csv"
 	if export {
 		limit = 10000
 	}
 	rows, err := w.DB.QueryContext(request.Context(), `SELECT at,actor_kind,actor_id,action,target,ip,detail_json FROM audit
-		WHERE (?='' OR instr(action,?)>0) AND (?='' OR actor_id=?) ORDER BY at DESC,id DESC LIMIT ?`, data.Query, data.Query, data.Actor, data.Actor, limit)
+		WHERE (?1='' OR instr(action,?1)>0) AND (?2='' OR actor_id=?2)
+		AND (?3='' OR account_id=?3 OR actor_id=?3 OR target=?3
+			OR (action LIKE 'abuse.report.%' AND EXISTS(SELECT 1 FROM reports r WHERE r.id=audit.target
+				AND (r.reporter_account=?3 OR r.target_account=?3))))
+		AND (?4='' OR actor_id=?4 OR target=?4
+			OR (action LIKE 'abuse.report.%' AND EXISTS(SELECT 1 FROM reports r WHERE r.id=audit.target
+				AND (r.reporter_device=?4 OR r.target_device=?4))))
+		AND (?5='' OR ip=?5 OR target=?5)
+		ORDER BY at DESC,id DESC LIMIT ?6`, data.Query, data.Actor, data.Account, data.Device, data.IP, limit)
 	if err != nil {
 		w.fail(response, request, session, err)
 		return

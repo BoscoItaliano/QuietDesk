@@ -71,6 +71,13 @@ func badRegistration() error { return auth.Reject(wire.CodeBadRequest, "设备�
 func notFound() error        { return auth.Reject(wire.CodeNotFound, "设备不存在") }
 
 func (s *Service) CheckClient(ctx context.Context, db store.DBTX, device wire.DeviceRegistration) error {
+	key, err := device.PublicKey()
+	if err != nil {
+		return badRegistration()
+	}
+	if err := auth.CheckDeviceBan(ctx, db, device.UUID, key); err != nil {
+		return err
+	}
 	settings, err := config.Read(ctx, db)
 	if err != nil {
 		return err
@@ -88,6 +95,9 @@ func checkClient(settings config.Settings, device wire.DeviceRegistration) error
 
 func (s *Service) Register(ctx context.Context, tx *sql.Tx, account wire.AccountSummary, input Registration, ip string) (wire.LoginResponse, error) {
 	device := input.Device
+	if err := auth.CheckDeviceBan(ctx, tx, device.UUID, input.Key); err != nil {
+		return wire.LoginResponse{}, err
+	}
 	settings, err := config.Read(ctx, tx)
 	if err != nil {
 		return wire.LoginResponse{}, err
@@ -289,20 +299,7 @@ func (s *Service) revoke(ctx context.Context, account, authenticatedDevice, uuid
 			}
 		}
 		revokedAt = s.Clock.Now().Unix()
-		result, err := tx.ExecContext(ctx, `UPDATE devices SET status='revoked',revoked_at=?
-			WHERE uuid=? AND account_id=? AND status='active'`, revokedAt, uuid, account)
-		if err != nil {
-			return err
-		}
-		if count, err := result.RowsAffected(); err != nil {
-			return err
-		} else if count == 0 {
-			return notFound()
-		}
-		if err := revokeEnrollmentLinks(ctx, tx, account, uuid); err != nil {
-			return err
-		}
-		if err := s.revocationEvent(ctx, tx, account, uuid, revokedAt); err != nil {
+		if err := s.RevokeInTransaction(ctx, tx, account, uuid, revokedAt); err != nil {
 			return err
 		}
 		kind, actor := "device", authenticatedDevice
@@ -312,6 +309,26 @@ func (s *Service) revoke(ctx context.Context, account, authenticatedDevice, uuid
 		return s.Audit.Write(ctx, tx, audit.Entry{ActorKind: kind, ActorID: actor, Action: "device.revoke", Target: uuid, IP: ip})
 	})
 	return revokedAt, err
+}
+
+func (s *Service) RevokeInTransaction(ctx context.Context, tx *sql.Tx, account, uuid string, revokedAt int64) error {
+	result, err := tx.ExecContext(ctx, `UPDATE devices SET status='revoked',revoked_at=?
+		WHERE uuid=? AND account_id=? AND status='active'`, revokedAt, uuid, account)
+	if err != nil {
+		return err
+	}
+	if count, err := result.RowsAffected(); err != nil {
+		return err
+	} else if count == 0 {
+		return notFound()
+	}
+	if err := revokeEnrollmentLinks(ctx, tx, account, uuid); err != nil {
+		return err
+	}
+	if err := s.revocationEvent(ctx, tx, account, uuid, revokedAt); err != nil {
+		return err
+	}
+	return nil
 }
 
 func revokeEnrollmentLinks(ctx context.Context, db store.DBTX, account, uuid string) error {

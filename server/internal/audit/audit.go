@@ -11,6 +11,7 @@ import (
 type Entry struct {
 	ActorKind string
 	ActorID   string
+	AccountID string
 	Action    string
 	Target    string
 	IP        string
@@ -41,7 +42,7 @@ func (l Log) Write(ctx context.Context, db store.DBTX, entry Entry) error {
 		return err
 	}
 	_, err = db.ExecContext(ctx, `INSERT INTO audit
-		(at, actor_kind, actor_id, action, target, ip, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		l.Clock.Now().Unix(), entry.ActorKind, entry.ActorID, entry.Action, entry.Target, entry.IP, string(encoded))
+		(at, actor_kind, actor_id, action, target, ip, detail_json, account_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		l.Clock.Now().Unix(), entry.ActorKind, entry.ActorID, entry.Action, entry.Target, entry.IP, string(encoded), entry.AccountID)
 	return err
 }
