@@ -73,7 +73,12 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var displayFallbackNotice: String?
     @Published private(set) var screens: [(id: CGDirectDisplayID, name: String)] = []
     @Published var active = false {
-        didSet { if mode == .host, active != oldValue { refreshFileTransferHost() } }
+        didSet {
+            if mode == .host, active != oldValue {
+                refreshFileTransferHost()
+                publishAccountHost()
+            }
+        }
     }
     @Published var working = false
     @Published var connected = false {
@@ -476,7 +481,10 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published var loginEnabled = LaunchSettings.enabled
     @Published var loginNeedsApproval = LaunchSettings.needsApproval
     @Published var autoStartSharing = UserDefaults.standard.bool(forKey: "autoStartSharing") {
-        didSet { UserDefaults.standard.set(autoStartSharing, forKey: "autoStartSharing") }
+        didSet {
+            UserDefaults.standard.set(autoStartSharing, forKey: "autoStartSharing")
+            if !autoStartSharing { deferredAccountAutoStart = false }
+        }
     }
     @Published var minimizeAtLogin = UserDefaults.standard.object(forKey: "minimizeAtLogin") as? Bool ?? true {
         didSet { UserDefaults.standard.set(minimizeAtLogin, forKey: "minimizeAtLogin") }
@@ -504,7 +512,26 @@ final class DeskModel: ObservableObject, Identifiable {
     weak var mainWindow: NSWindow?
     let canvas = RemoteCanvas()
 
-    private var hostListenerReady = false
+    private var hostListenerReady = false {
+        didSet { if hostListenerReady != oldValue { publishAccountHost() } }
+    }
+    private let accountHost = AccountHostAccess()
+    private var accountHostObservation: AnyCancellable?
+    private var hostNetworkMonitor: NWPathMonitor?
+    private var hostAccountAddresses: [String] = []
+    private var hostDatagramListener: NWListener?
+    private var deferredAccountAutoStart = false
+    private struct PendingAccountApproval {
+        let id: UUID
+        let peer: UUID
+        let panel: ConnectionApprovalPanel
+        let reply: CheckedContinuation<Bool, Never>
+    }
+    @Published private var pendingAccountApproval: PendingAccountApproval?
+    private var hostApprovalBlocksInput: Bool { pendingAccountApproval != nil || portMappings.hostApprovalPending }
+    private var hostApprovalBlockReason: String {
+        pendingAccountApproval != nil ? "本机正在确认账号连接" : "本机正在确认端口映射"
+    }
     private var mappingServer: PortMappingHost?
     private let fileTransferIngress = FileTransferHostIngress()
     private var fileTransferHostGeneration = UUID()
@@ -552,9 +579,10 @@ final class DeskModel: ObservableObject, Identifiable {
     private var permissionGuide: PermissionGuide?
     var updatePromptBlocked: Bool {
         permissionGuide?.isVisible == true || error != nil || pendingFileOffer != nil
-            || portMappings.hostApprovalPending || pendingConnectionApproval != nil
+            || hostApprovalBlocksInput || pendingConnectionApproval != nil
     }
     var hasIncomingControlConnection: Bool { mode == .host && peer != nil }
+    var accountControllerName: String? { hostSession.accountConnection?.peer.name }
     var currentHostConnectionID: UUID? { mode == .host ? hostSession.connectionID : nil }
     var isHostQualityProbeActive: Bool { mode == .host && hostSession.qualityProbeActive }
     var isHostUpdateCheckReady: Bool { mode == .host && hostSession.updateCheckReady && !hostSession.restartingForUpdate }
@@ -575,7 +603,9 @@ final class DeskModel: ObservableObject, Identifiable {
     private var hostRetryTask: Task<Void, Never>?
     private var retryBackoff = RetryBackoff()
     private var hostBackoff = RetryBackoff()
-    private var hostingRequested = false
+    private var hostingRequested = false {
+        didSet { if hostingRequested != oldValue { publishAccountHost() } }
+    }
     private var clipboardSync: ClipboardSync?
     private var supportsClipboard = false
     private var remoteClipboardEnabled = false
@@ -738,15 +768,9 @@ final class DeskModel: ObservableObject, Identifiable {
             powerMonitor.start()
             hostPowerMonitor = powerMonitor
             hostActivity = activityController
-            portMappings.onApprovalVisibilityChanged = { [weak self] pending in
-                guard let self else { return }
-                self.syncHostInputGate()
-                if pending {
-                    self.hostSession.desktopActionTask?.cancel()
-                    self.hostSession.desktopActions?.cancel()
-                    self.hostSession.unlockTask?.cancel()
-                    self.hostSession.injector?.releaseAll()
-                }
+            portMappings.onApprovalVisibilityChanged = { [weak self] _ in self?.refreshHostApprovalInputGate() }
+            accountHostObservation = services.account.$snapshot.sink { [weak self] snapshot in
+                self?.accountHostStateChanged(snapshot)
             }
         }
         refreshDisplays()
@@ -1192,7 +1216,10 @@ final class DeskModel: ObservableObject, Identifiable {
                 portMappings.selectHostPairingKey(key)
                 hostCodeNeedsSetup = false
             } else { hostCodeNeedsSetup = true }
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            hostCodeNeedsSetup = false
+            self.error = error.localizedDescription
+        }
     }
 
     func refreshApprovedConnectionDevices() {
@@ -1826,10 +1853,105 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    private var canShareWithoutManualCode: Bool {
+        hostCodeNeedsSetup && services.account.snapshot?.phase == .loggedIn
+    }
+
+    private func manualKeyForSharing() throws -> PairingKey? {
+        if !hostCode.isEmpty { return try PairingKey(code: hostCode) }
+        if canShareWithoutManualCode { return nil }
+        throw DeskError.invalid("请先设置本机配对码")
+    }
+
+    func restoreAutomaticSharing() {
+        prepareHostCode()
+        if hostCodeNeedsSetup && hostCode.isEmpty && services.account.hasSavedConfiguration
+            && services.account.snapshot == nil {
+            deferredAccountAutoStart = true
+            status = "正在恢复账号共享设置…"
+            return
+        }
+        startHosting(interactive: false)
+    }
+
+    private func accountHostStateChanged(_ snapshot: AccountStateSnapshot?) {
+        let changes = accountHost.apply(snapshot)
+        if let request = pendingAccountApproval,
+           changes.invalidatesEveryone || changes.removedDevices.contains(request.peer) {
+            finishAccountApproval(id: request.id, allowed: false)
+        }
+        if deferredAccountAutoStart, snapshot != nil {
+            Task { @MainActor [weak self] in
+                guard let self, self.deferredAccountAutoStart else { return }
+                self.startHosting(interactive: false)
+            }
+        }
+    }
+
+    var activeHostListenerPort: UInt16? {
+        active && hostingRequested && hostListenerReady ? listener?.port?.rawValue : nil
+    }
+
+    private func publishAccountHost() {
+        guard mode == .host else { return }
+        let port = activeHostListenerPort
+        let udp = port.map { hostDatagramListener?.port?.rawValue == $0 } ?? false
+        services.account.publishHost(AccountHostPublication(sharing: port != nil, port: port ?? 0,
+                                                            udp: udp, lan: hostAccountAddresses))
+    }
+
+    private func monitorHostAddresses() {
+        hostAccountAddresses = Array(ConnectionInvitation.localAddresses().prefix(4))
+        let monitor = NWPathMonitor()
+        hostNetworkMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] _ in
+            DispatchQueue.main.async { [weak self, weak monitor] in
+                guard let self, let monitor, self.hostNetworkMonitor === monitor else { return }
+                self.hostAccountAddresses = Array(ConnectionInvitation.localAddresses().prefix(4))
+                self.publishAccountHost()
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "quietdesk.account.host.network"))
+    }
+
+    private func updateAccountHostDatagram(_ listener: NWListener, ready: Bool) {
+        if ready { hostDatagramListener = listener }
+        else if hostDatagramListener === listener { hostDatagramListener = nil }
+        publishAccountHost()
+    }
+
+    struct HostListenerConfiguration {
+        let manualKey: PairingKey?
+        let port: NWEndpoint.Port
+    }
+
+    func hostListenerConfiguration() throws -> HostListenerConfiguration {
+        try HostListenerConfiguration(manualKey: manualKeyForSharing(), port: validPort(hostPort))
+    }
+
+    /// Called after the host preparation task has selected an allowed capture display.
+    func startPreparedHostListener(_ config: HostListenerConfiguration) throws {
+        if config.manualKey == nil && !canShareWithoutManualCode { throw DeskError.invalid("账号共享已停止") }
+        let requested = hostingRequested
+        hostingRequested = true
+        do {
+            try ensureHostListener(key: config.manualKey, port: config.port)
+        } catch {
+            hostingRequested = requested
+            throw error
+        }
+        active = true
+        updateHostBonjourService()
+        refreshHostActivity()
+        beginMetrics()
+        if hostListenerReady { desktopListenerReady() }
+    }
+
     func startHosting(interactive: Bool = true) {
         guard !active, !working, !systemSleeping else { return }
+        deferredAccountAutoStart = false
         prepareHostCode()
-        guard !hostCode.isEmpty else {
+        guard !hostCode.isEmpty || canShareWithoutManualCode else {
             hostingRequested = false
             status = hostCodeNeedsSetup ? "请先输入原配对码，或选择生成新配对码，再开启共享" : "配对码未能读取，请检查本机凭据文件"
             return
@@ -1838,8 +1960,7 @@ final class DeskModel: ObservableObject, Identifiable {
         DiagnosticLog.shared.record(.hostStarted, role: .host, state: .requested)
         hostRetryTask?.cancel()
         do {
-            let key = try PairingKey(code: hostCode)
-            let port = try validPort(hostPort)
+            let config = try hostListenerConfiguration()
             guard CGPreflightScreenCaptureAccess() else {
                 localScreenRecording = false
                 let failure = DeskError.invalid("请在系统设置中允许屏幕录制，权限实际生效后再开启共享")
@@ -1872,13 +1993,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.hostStartupPhase = .listener
                     await self.services.tailnet.waitForSharingChanges()
                     guard self.generation == token, self.hostingRequested, !Task.isCancelled else { return }
-                    try self.ensureHostListener(key: key, port: port)
-                    self.active = true
-                    self.updateHostBonjourService()
-                    // Keep hidden sharing responsive; prevent idle sleep only while connected to external power.
-                    self.refreshHostActivity()
-                    self.beginMetrics()
-                    if self.hostListenerReady { self.desktopListenerReady() }
+                    try self.startPreparedHostListener(config)
                 } catch {
                     guard self.generation == token, self.hostingRequested, !Task.isCancelled else { return }
                     self.hostStartupDeadline.cancel()
@@ -1915,8 +2030,7 @@ final class DeskModel: ObservableObject, Identifiable {
             guard let self, self.mappingHosting else { return }
             do {
                 self.prepareHostCode()
-                guard !self.hostCode.isEmpty else { throw DeskError.invalid("请先设置本机配对码") }
-                let key = try PairingKey(code: self.hostCode)
+                let key = try self.manualKeyForSharing()
                 try self.ensureHostListener(key: key, port: self.validPort(self.hostPort))
                 if self.mappingServer == nil { self.mappingServer = self.portMappings.makeHost(pairingKey: key) }
                 if self.hostListenerReady, let port = self.listener?.port {
@@ -1946,7 +2060,7 @@ final class DeskModel: ObservableObject, Identifiable {
             guard let self, self.fileTransferHosting else { return }
             do {
                 self.prepareHostCode()
-                let key = try PairingKey(code: self.hostCode)
+                let key = try self.manualKeyForSharing()
                 try self.ensureHostListener(key: key, port: self.validPort(self.hostPort))
                 self.refreshFileTransferHost()
                 if self.hostListenerReady, self.fileTransferIngress.host != nil, let port = self.listener?.port {
@@ -2009,9 +2123,17 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func closeHostListener() {
         cancelConnectionApproval()
+        cancelAccountApproval()
+        accountHost.stopSharing()
+        hostDatagramListener = nil
+        hostNetworkMonitor?.cancel()
+        hostNetworkMonitor = nil
+        hostAccountAddresses = []
         let previous = listener
         listener = nil
+        let advertised = hostListenerReady
         hostListenerReady = false
+        if !advertised { publishAccountHost() }
         if let previous {
             previous.service = nil
             services.tailnet.setSharing(port: 0) { previous.cancel() }
@@ -2027,14 +2149,16 @@ final class DeskModel: ObservableObject, Identifiable {
         relayHostStatus = relayEnabled ? "中继共享已停止" : "中继已关闭"
     }
 
-    private func ensureHostListener(key: PairingKey, port: NWEndpoint.Port) throws {
+    private func ensureHostListener(key: PairingKey?, port: NWEndpoint.Port) throws {
         if listener != nil {
             if mappingServer == nil, active || hostingRequested || mappingHosting { mappingServer = portMappings.makeHost(pairingKey: key) }
             return
         }
         let credentialStore = approvedConnectionStore
-        let parameters = try ConnectionApproval.serverParameters(legacyKey: key, lookup: { id in
-            try? credentialStore.credential(for: id)
+        let sessionCredentials = accountHost.credentials
+        let listenerKey = try key ?? PairingKey.generate()
+        let parameters = try ConnectionApproval.serverParameters(legacyKey: listenerKey, lookup: { id in
+            sessionCredentials.key(for: id) ?? (try? credentialStore.credential(for: id))
         })
         let server = try NWListener(using: parameters, on: port)
         let admission = PendingHandshakeGate()
@@ -2056,7 +2180,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     return
                 }
                 if self.active {
-                    self.accept(connection, generation: self.generation, admission: gate, id: id, listeningPort: port.rawValue)
+                    self.accept(connection, generation: self.generation, admission: gate, id: id,
+                                listeningPort: server.port?.rawValue ?? port.rawValue)
                 } else {
                     self.acceptStandalone(connection, admission: gate, id: id)
                 }
@@ -2067,14 +2192,18 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard let self, let server, self.listener === server else { return }
                 switch state {
                 case .ready:
+                    guard let boundPort = server.port?.rawValue else {
+                        self.hostListenerFailed("无法读取共享监听端口")
+                        return
+                    }
                     self.hostListenerReady = true
-                    if self.mappingHosting { self.mappingHostingStatus = "已监听 · TCP \(port.rawValue)" }
+                    if self.mappingHosting { self.mappingHostingStatus = "已监听 · TCP \(boundPort)" }
                     if self.fileTransferHosting {
-                        if self.fileTransferIngress.host != nil { self.fileTransferHostingStatus = "已监听 · TCP \(port.rawValue)" }
-                        if !self.active { self.services.tailnet.setSharing(port: port.rawValue) }
+                        if self.fileTransferIngress.host != nil { self.fileTransferHostingStatus = "已监听 · TCP \(boundPort)" }
+                        if !self.active { self.services.tailnet.setSharing(port: boundPort) }
                     }
                     if self.hostingRequested, self.active { self.desktopListenerReady() }
-                    self.startRelayRegistration(localPort: port.rawValue)
+                    self.startRelayRegistration(localPort: boundPort)
                 case .failed(let error):
                     self.recordDiagnosticFailure(.hostStopped, error: error)
                     self.hostListenerFailed("监听失败：\(error.localizedDescription)")
@@ -2099,6 +2228,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         if active || hostingRequested || mappingHosting { mappingServer = portMappings.makeHost(pairingKey: key) }
         listener = server
+        monitorHostAddresses()
         refreshFileTransferHost()
         updateHostBonjourService()
         server.start(queue: DispatchQueue(label: "quietdesk.listener"))
@@ -2129,8 +2259,57 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private var mayRequestConnectionApproval: Bool {
-        active && hostingRequested && hostListenerReady && !systemSleeping && peer == nil
-            && !hostSession.restartingForUpdate && !ScreenLockState.isLockedOnConsole
+        mayRequestAccountApproval && peer == nil && pendingAccountApproval == nil
+    }
+
+    private var mayAcceptAccountHandshake: Bool {
+        active && hostingRequested && hostListenerReady && !systemSleeping && !hostSession.restartingForUpdate
+    }
+
+    private var mayRequestAccountApproval: Bool {
+        mayAcceptAccountHandshake && !ScreenLockState.isLockedOnConsole
+    }
+
+    private func refreshHostApprovalInputGate() {
+        syncHostInputGate()
+        guard hostApprovalBlocksInput else { return }
+        hostSession.desktopActionTask?.cancel()
+        hostSession.desktopActions?.cancel()
+        hostSession.unlockTask?.cancel()
+        hostSession.typeTextTask?.cancel()
+        hostSession.injector?.releaseAll()
+    }
+
+    private func requestAccountApproval(id: UUID, generation token: UUID,
+                                        from device: AccountExchangeDecision.Peer) async -> Bool {
+        guard mayRequestAccountApproval, generation == token, pending[id] != nil,
+              pendingConnectionApproval == nil, !hostApprovalBlocksInput, !Task.isCancelled,
+              let address = try? AccountAddress(nid: device.nid) else { return false }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { reply in
+                let panel = ConnectionApprovalPanel(accountDeviceName: device.name, deviceID: address) { [weak self] allowed in
+                    self?.finishAccountApproval(id: id, allowed: allowed)
+                }
+                pendingAccountApproval = PendingAccountApproval(id: id, peer: device.uuid, panel: panel, reply: reply)
+                refreshHostApprovalInputGate()
+                panel.present()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.finishAccountApproval(id: id, allowed: false) }
+        }
+    }
+
+    private func finishAccountApproval(id: UUID, allowed: Bool) {
+        guard let request = pendingAccountApproval, request.id == id else { return }
+        pendingAccountApproval = nil
+        request.panel.dismiss()
+        refreshHostApprovalInputGate()
+        request.reply.resume(returning: allowed && mayRequestAccountApproval && pending[id] != nil)
+    }
+
+    private func cancelAccountApproval() {
+        guard let id = pendingAccountApproval?.id else { return }
+        finishAccountApproval(id: id, allowed: false)
     }
 
     private func requestConnectionApproval(id: UUID, generation token: UUID, deviceName: String,
@@ -2183,25 +2362,67 @@ final class DeskModel: ObservableObject, Identifiable {
         finishConnectionApproval(id: id, allowed: false)
     }
 
+    private func handleUnsecuredHostConnection(_ connection: NWConnection, candidate: Peer, generation token: UUID,
+                                               id: UUID, reservation: AccountHostHandshakeReservation) async {
+        var approved = false
+        defer {
+            reservation.finishRaw(approved: approved)
+            candidate.close()
+        }
+        guard generation == token, pending[id] === candidate else { return }
+        do {
+            let first = try await AccountHostExchange.firstUnsecuredByte(on: connection)
+            guard generation == token, pending[id] === candidate else { return }
+            if first == AccountExchange.prefix.first {
+                guard mayAcceptAccountHandshake, services.account.snapshot?.phase == .loggedIn else { return }
+                let exchange = accountHost.beginExchange()
+                let result = try await AccountHostExchange(credentials: accountHost.credentials)
+                    .serve(on: connection, firstByte: first, bridge: services.account.bridge,
+                           permits: { [weak self, weak candidate] device in
+                               guard let self, let candidate, self.generation == token,
+                                     self.pending[id] === candidate, self.mayAcceptAccountHandshake else { return false }
+                               return self.accountHost.permits(device.uuid, for: exchange)
+                           },
+                           confirm: { [weak self] device in
+                               await self?.requestAccountApproval(id: id, generation: token, from: device) ?? false
+                           })
+                if case .approved = result { approved = true }
+            } else if first == 0, mayRequestConnectionApproval {
+                try await ConnectionApproval.serve(connection: connection, name: Host.current().localizedName ?? "QuietDesk Mac",
+                                                   firstByte: first) { [weak self] name, number in
+                    await self?.requestConnectionApproval(id: id, generation: token, deviceName: name, verificationNumber: number)
+                }
+            }
+        } catch {
+            candidate.close(error.localizedDescription)
+        }
+    }
+
     /// Standalone service never installs desktop message handlers or creates a capture/input session.
     private func acceptStandalone(_ connection: NWConnection, admission: PendingHandshakeGate, id: UUID) {
         let candidate = Peer(connection: connection)
         let mapping = mappingHosting ? mappingServer : nil
         let files = fileTransferIngress
+        let credentials = accountHost.credentials
         candidate.onUnsecuredReady = { connection in connection.cancel() }
         candidate.onReady = { [weak self, weak candidate] in
             admission.authenticated(id)
             guard let candidate else { return }
             candidate.onReady = nil
-            let role = MediaSecureTransport.negotiatedRole(on: connection)
-            if role == .fileTransfer, let host = files.host,
-               ConnectionApproval.authenticatedKey(on: connection)?.approvedConnectionID == nil {
-                host.accept(candidate)
-            } else if let mapping, role == .portMapping,
-               ConnectionApproval.authenticatedKey(on: connection)?.approvedConnectionID == nil {
-                mapping.accept(candidate)
-            } else { candidate.close("桌面共享尚未开启") }
-            DispatchQueue.main.async { self?.pending.removeValue(forKey: id) }
+            defer { DispatchQueue.main.async { self?.pending.removeValue(forKey: id) } }
+            guard let identity = AccountHostChannelIdentity.authenticate(connection, peer: candidate, connectionID: id,
+                                                                         credentials: credentials), identity.permitsStandalone else {
+                candidate.close("独立服务凭据未获授权", retryable: false)
+                return
+            }
+            switch MediaSecureTransport.negotiatedRole(on: connection) {
+            case .fileTransfer:
+                if let host = files.host { host.accept(candidate) }
+                else { candidate.close("独立文件传输服务未开启") }
+            case .portMapping where mapping != nil:
+                mapping?.accept(candidate, accountCredentialID: identity.account?.credential.id)
+            default: candidate.close("桌面共享尚未开启")
+            }
         }
         candidate.onClose = { [weak self] _ in
             admission.release(id)
@@ -2223,9 +2444,11 @@ final class DeskModel: ObservableObject, Identifiable {
         let mapping = mappingServer
         let files = fileTransferIngress
         let auxiliarySession = hostSession.media
+        let controlCredentialID = hostSession.accountConnection?.credentialID
         let relayRegistrations = relayHostRegistrations
         let credentialStore = approvedConnectionStore
-        let desktopName = Host.current().localizedName ?? "QuietDesk Mac"
+        let credentials = accountHost.credentials
+        let reservation = AccountHostHandshakeReservation(gate: admission, id: id)
         let immediateInputs = HostImmediateInputQueue()
         let activeInputGate = hostSession.inputGate
         let inputQueue = hostInputQueue
@@ -2273,18 +2496,15 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         pending[id] = candidate
         candidate.onUnsecuredReady = { [weak self, weak candidate] connection in
+            reservation.takeRaw()
             Task { @MainActor in
-                guard let self, let candidate, self.mayRequestConnectionApproval, self.generation == token,
-                      self.pending[id] === candidate else { connection.cancel(); return }
-                do {
-                    try await ConnectionApproval.serve(connection: connection, name: desktopName) { [weak self] name, number in
-                        await self?.requestConnectionApproval(id: id, generation: token, deviceName: name,
-                                                              verificationNumber: number)
-                    }
-                    candidate.close()
-                } catch {
-                    candidate.close(error.localizedDescription)
+                guard let self, let candidate else {
+                    reservation.finishRaw(approved: false)
+                    connection.cancel()
+                    return
                 }
+                await self.handleUnsecuredHostConnection(connection, candidate: candidate, generation: token,
+                                                         id: id, reservation: reservation)
             }
         }
         candidate.onReady = { [weak self, weak candidate] in
@@ -2294,42 +2514,50 @@ final class DeskModel: ObservableObject, Identifiable {
             let relayed = relayRegistration != nil
             if relayed { candidate?.setTransportDiagnosticsSupported(false) }
             let role = MediaSecureTransport.negotiatedRole(on: connection)
-            let authenticatedKey = ConnectionApproval.authenticatedKey(on: connection)
+            guard let candidate,
+                  let identity = AccountHostChannelIdentity.authenticate(connection, peer: candidate, connectionID: id,
+                                                                         credentials: credentials) else {
+                candidate?.close("账号会话凭据已失效", retryable: false)
+                return
+            }
             if role == .fileTransfer {
-                if let candidate, let host = files.host, authenticatedKey?.approvedConnectionID == nil {
-                    host.accept(candidate)
-                } else { candidate?.close("此连接无法使用独立文件传输") }
+                if let host = files.host, identity.permitsStandalone { host.accept(candidate) }
+                else { candidate.close("此连接无法使用独立文件传输") }
                 DispatchQueue.main.async { self?.pending.removeValue(forKey: id) }
                 return
             }
             if role == .portMapping {
-                candidate?.onReady = nil
-                candidate?.onTraffic = nil
-                candidate?.trafficMeter.onUpdate = nil
-                if let candidate, let mapping, authenticatedKey?.approvedConnectionID == nil {
-                    mapping.accept(candidate)
-                } else { candidate?.close("此连接无法使用端口映射") }
+                candidate.onReady = nil
+                candidate.onTraffic = nil
+                candidate.trafficMeter.onUpdate = nil
+                if let mapping, identity.permitsStandalone {
+                    mapping.accept(candidate, accountCredentialID: identity.account?.credential.id)
+                } else { candidate.close("此连接无法使用端口映射") }
                 DispatchQueue.main.async { self?.pending.removeValue(forKey: id) }
                 return
             }
-            guard let key = authenticatedKey else {
-                candidate?.close("无法确认连接身份")
+            guard let key = ConnectionApproval.authenticatedKey(on: connection) else {
+                candidate.close("无法确认连接身份")
                 return
             }
-            if let credentialID = key.approvedConnectionID,
+            if case .trusted = identity, let credentialID = key.approvedConnectionID,
                (try? credentialStore.credential(for: credentialID))?.data != key.data {
-                candidate?.close("设备信任已撤销")
+                candidate.close("设备信任已撤销")
                 return
             }
             if let role, role != .control {
-                guard let candidate, let auxiliarySession else { candidate?.close("媒体控制会话不存在"); return }
+                guard let auxiliarySession else { candidate.close("媒体控制会话不存在"); return }
+                guard controlCredentialID == identity.account?.credential.id else {
+                    candidate.close("账号媒体凭据与控制连接不一致", retryable: false)
+                    return
+                }
                 auxiliarySession.acceptAuxiliary(candidate, role: role)
                 DispatchQueue.main.async { self?.pending.removeValue(forKey: id) }
                 return
             }
             DispatchQueue.main.async {
-                guard let self, let candidate, self.pending.removeValue(forKey: id) != nil,
-                      self.generation == token, self.active, self.hostingRequested else { candidate?.close("桌面共享尚未开启"); return }
+                guard let self, self.pending.removeValue(forKey: id) != nil,
+                      self.generation == token, self.active, self.hostingRequested else { candidate.close("桌面共享尚未开启"); return }
                 guard !self.hostSession.restartingForUpdate else {
                     candidate.close("被控端正在安装更新并重新启动", retryable: true)
                     return
@@ -2340,6 +2568,16 @@ final class DeskModel: ObservableObject, Identifiable {
                 ) else {
                     candidate.close("这台 Mac 当前已有控制连接")
                     return
+                }
+                if let account = identity.account {
+                    guard credentials.key(for: account.credential.id) != nil else {
+                        candidate.close("账号会话凭据已失效", retryable: false)
+                        return
+                    }
+                    self.hostSession.accountConnection = AccountHostSession(
+                        credentialID: account.credential.id, peer: account.peer,
+                        route: relayed ? .relay : (loopback ? .line : .lan), startedAt: Date()
+                    )
                 }
                 DiagnosticLog.shared.record(.connectionReady, role: .host, state: .ready,
                     values: relayed ? [.relayControl: 1] : ackStretchingDisabled.map { [.tcpAckStretchingDisabled: $0 ? 1 : 0] } ?? [:])
@@ -2356,6 +2594,9 @@ final class DeskModel: ObservableObject, Identifiable {
                     if relayed { self.trafficHistoryStatus = "按中继节点地址＋端口累计：\(endpoint.label)" }
                     else if loopback { self.trafficHistoryStatus = "按本机转接地址＋监听端口累计：\(endpoint.label)" }
                     else { self.trafficHistoryStatus = "按控制端来源 IP＋本机监听端口累计：\(endpoint.label)" }
+                    if let name = identity.account?.peer.name {
+                        self.trafficHistoryStatus = "\(name) · \(self.trafficHistoryStatus)"
+                    }
                 } catch {
                     self.trafficHistoryStatus = "当前连接的来源地址不可识别，未累计此连接的历史流量。"
                     history.reportCountingError(error.localizedDescription)
@@ -2420,10 +2661,14 @@ final class DeskModel: ObservableObject, Identifiable {
                             DispatchQueue.main.async {
                                 guard let self, self.hostSession === host else { return }
                                 tailnet.datagramReadiness(listener, ready: ready)
+                                self.updateAccountHostDatagram(listener, ready: ready)
                             }
                         }
-                        media.retireHostDatagramListener = { listener in
-                            DispatchQueue.main.async { tailnet.retireDatagram(listener) }
+                        media.retireHostDatagramListener = { [weak self] listener in
+                            DispatchQueue.main.async {
+                                tailnet.retireDatagram(listener)
+                                self?.updateAccountHostDatagram(listener, ready: false)
+                            }
                         }
                         // Video may arrive through any node, also when control came directly.
                         media.hostDatagramBinding = { endpoint in
@@ -2742,12 +2987,13 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         candidate.onClose = { [weak self, weak candidate] reason in
-            admission.release(id)
+            reservation.transportClosed()
             history.requestFlush()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.pending.removeValue(forKey: id)
                 self.finishConnectionApproval(id: id, allowed: false)
+                self.finishAccountApproval(id: id, allowed: false)
                 if let candidate, self.generation == token, self.peer === candidate {
                     self.recordDisconnect(reason)
                     self.clearSession()
@@ -5199,7 +5445,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 throw DeskError.invalid("连接中的设备标识发生变化")
             }
             hostSession.remoteDeviceID = identity.id
-            if !hostSession.qualityProbeRequested {
+            if !hostSession.qualityProbeRequested, hostSession.accountConnection == nil {
                 portMappings.recordRemoteDevice(identity)
             }
         case .controlStatus:
@@ -5216,7 +5462,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 try handleHostImmediateInput(input, peer: peer)
                 return
             }
-            if hostSession.desktopActionTask != nil || portMappings.hostApprovalPending { return }
+            if hostSession.desktopActionTask != nil || hostApprovalBlocksInput { return }
             let host = hostSession
             if canControl, !host.paused, host.pauseTask == nil, let feedback = try await host.injector?.receive(input),
                self.hostSession === host, self.peer === peer, canControl, !host.paused, host.pauseTask == nil {
@@ -5264,7 +5510,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func handleHostImmediateInput(_ input: RemoteInput, peer: Peer) throws {
-        if hostSession.desktopActionTask != nil || portMappings.hostApprovalPending { return }
+        if hostSession.desktopActionTask != nil || hostApprovalBlocksInput { return }
         // Keys from the viewer must not mix into the password or simulated text being typed on the host.
         if (hostSession.unlocker?.typing == true || hostSession.textTyper?.typing == true), [.keyDown, .keyUp, .flags].contains(input.kind) { return }
         if input.kind == .scroll {
@@ -6199,7 +6445,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         let rejection: String?
         if !canControl || host.injector == nil { rejection = "被控端尚不能接收控制输入" }
-        else if portMappings.hostApprovalPending { rejection = "本机正在确认端口映射" }
+        else if hostApprovalBlocksInput { rejection = hostApprovalBlockReason }
         else if host.paused || host.pauseTask != nil { rejection = "远端画面暂停或恢复中，请稍候" }
         else if host.unlockTask != nil { rejection = "远端正在解锁，请稍候" }
         else if host.desktopActionTask != nil { rejection = "正在发送上一次桌面操作，请稍候" }
@@ -6237,9 +6483,9 @@ final class DeskModel: ObservableObject, Identifiable {
             return
         }
         // A second request must not replace the running task, which clearSession has to be able to cancel.
-        if portMappings.hostApprovalPending {
+        if hostApprovalBlocksInput {
             if let reply = try? Wire.json(.sessionUnlockResult, SessionUnlockResult(id: request.id, outcome: .failed,
-                error: "本机正在确认端口映射")) { peer.send(reply) }
+                error: hostApprovalBlockReason)) { peer.send(reply) }
             return
         }
         guard host.unlockTask == nil else {
@@ -6381,8 +6627,8 @@ final class DeskModel: ObservableObject, Identifiable {
         let rejection: String?
         if !canControl || !hostAllowsRemoteControl || host.injector == nil {
             rejection = "被控端当前不允许接收键盘输入"
-        } else if portMappings.hostApprovalPending {
-            rejection = "本机正在确认端口映射"
+        } else if hostApprovalBlocksInput {
+            rejection = hostApprovalBlockReason
         } else if host.paused || host.pauseTask != nil {
             rejection = "远端画面暂停或恢复中，请稍候"
         } else if host.unlockTask != nil {
@@ -6409,7 +6655,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 && self.hostAllowsRemoteControl
                 && !host.paused
                 && host.pauseTask == nil
-                && !self.portMappings.hostApprovalPending
+                && !self.hostApprovalBlocksInput
         })
         host.textTyper = typer
         host.typeTextRequestID = request.id
@@ -6877,7 +7123,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let host = targetHost ?? hostSession
         guard mode == .host, host === hostSession else { return }
         let ready = connected && active && peer != nil
-        let allowed = ready && canControl && !host.paused && host.pauseTask == nil && !portMappings.hostApprovalPending
+        let allowed = ready && canControl && !host.paused && host.pauseTask == nil && !hostApprovalBlocksInput
         let desktopRunning = host.desktopActionTask != nil
         let injector = host.injector
         let unlocker = host.unlocker
@@ -7531,7 +7777,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         guard !initialLaunchHandled else { return }
         initialLaunchHandled = true
-        if autoStartSharing, mode == .host { startHosting(interactive: false) }
+        if autoStartSharing, mode == .host { restoreAutomaticSharing() }
     }
 
     func prepareShowWindow() {
@@ -7684,6 +7930,10 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func clearSession() {
+        if let hosted = hostSession.accountConnection {
+            hostSession.accountConnection = nil
+            hosted.report(using: services.account.bridge, success: connected)
+        }
         if let attempt = accountAttempt {
             attempt.work?.cancel()
             attempt.work = nil
@@ -7983,10 +8233,13 @@ final class DeskModel: ObservableObject, Identifiable {
         reconnectDeferredForIdle = false
         freshFrameRequiredOnReconnect = false
         sessionPauseStatus = ""
+        deferredAccountAutoStart = false
         hostingRequested = false
         if mode == .viewer { stopLANScan() }
         if mode == .host {
             cancelConnectionApproval()
+            cancelAccountApproval()
+            accountHost.stopSharing()
             if !mappingHosting && !fileTransferHosting { closeHostListener() }
             else if !fileTransferHosting { services.tailnet.setSharing(port: 0) }
             else if !mappingHosting { mappingServer = nil; portMappings.shutdownHost() }
@@ -8387,6 +8640,7 @@ final class DeskModel: ObservableObject, Identifiable {
         permissionTimer?.invalidate()
         displayRefreshTask?.cancel()
         hostPreparationTask?.cancel()
+        hostNetworkMonitor?.cancel()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         for observer in powerObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         focusRefreshTask?.cancel()

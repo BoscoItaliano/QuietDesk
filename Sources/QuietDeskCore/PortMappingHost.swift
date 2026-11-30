@@ -21,8 +21,13 @@ public final class PortMappingHost: @unchecked Sendable {
         }
         let id = UUID()
         let peer: Peer
+        let accountCredentialID: UUID?
         var phase = Phase.handshake
-        init(_ peer: Peer) { self.peer = peer }
+
+        init(_ peer: Peer, accountCredentialID: UUID?) {
+            self.peer = peer
+            self.accountCredentialID = accountCredentialID
+        }
     }
     private let queue = DispatchQueue(label: "quietdesk.mapping.host", qos: .utility)
     private let authorize: DeviceAuthorization
@@ -44,9 +49,9 @@ public final class PortMappingHost: @unchecked Sendable {
     public func noteVideoDeliveryDelay(_ milliseconds: Double) { traffic.noteVideoDeliveryDelay(milliseconds) }
 
     /// Call synchronously from the admitted peer's onReady callback, before its first receive.
-    public func accept(_ readyPeer: Peer) {
+    public func accept(_ readyPeer: Peer, accountCredentialID: UUID? = nil) {
         guard readyPeer.prepareForMapping() else { readyPeer.close("端口映射未协商"); return }
-        let entry = Entry(readyPeer)
+        let entry = Entry(readyPeer, accountCredentialID: accountCredentialID)
         let id = entry.id
         readyPeer.onMessage = nil
         readyPeer.onMessageHandled = { [weak self, weak entry] message, done in
@@ -76,7 +81,8 @@ public final class PortMappingHost: @unchecked Sendable {
         switch entry.phase {
         case .handshake:
             switch try PortMappingControl.read(message) {
-            case .authorize(let target, let deviceID): startAuthorization(target, deviceID: deviceID, entry: entry)
+            case .authorize(let target, let deviceID):
+                startAuthorization(target, deviceID: entry.accountCredentialID == nil ? deviceID : nil, entry: entry)
             case .attach(let token): openTarget(token: token, entry: entry)
             default: throw DeskError.invalid("无效的端口映射握手")
             }
@@ -115,7 +121,8 @@ public final class PortMappingHost: @unchecked Sendable {
         var connections = 0
         for other in entries.values {
             switch other.phase {
-            case .lease(let value, let service, _) where token == value: target = service
+            case .lease(let value, let service, _) where token == value && other.accountCredentialID == entry.accountCredentialID:
+                target = service
             case .connecting(let value, _) where token == value, .streaming(let value, _) where token == value:
                 connections += 1
             default: break

@@ -193,6 +193,13 @@ func TestPresenceDirectoryAndRevisionFollowOnlineTransitions(t *testing.T) {
 	report := wire.SessionAuditRequest{Peer: host.Device.UUID, Role: "viewer", Mode: "account",
 		Route: "line:platform", StartedAt: seen, EndedAt: seen + 60, Result: "ok"}
 	signed[map[string]bool](t, viewer, http.MethodPost, "/audit/sessions", report, http.StatusOK)
+	forwarded := report
+	forwarded.Route = "line"
+	fail(t, viewer, http.MethodPost, "/audit/sessions", forwarded, wire.CodeBadRequest)
+	forwarded.Role = "host"
+	forwarded.Peer = viewer.Device.UUID
+	signed[map[string]bool](t, host, http.MethodPost, "/audit/sessions", forwarded, http.StatusOK)
+
 	spoofed := report
 	spoofed.Peer = outsider.Device.UUID
 	fail(t, viewer, http.MethodPost, "/audit/sessions", spoofed, wire.CodeNotFound)

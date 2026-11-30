@@ -63,6 +63,7 @@ struct SharingView: View {
                         } trailing: {
                             VStack(alignment: .leading, spacing: 18) {
                                 permissionHealth
+                                AccountSharingSettings(account: model.services.account, hasManualCode: !model.hostCode.isEmpty)
                                 approvedConnections
                                 if locked { sharingLockedNoticeGroup }
                             }
@@ -228,7 +229,7 @@ struct SharingView: View {
                     Divider()
                     HStack(alignment: .top, spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("控制端").font(.system(size: 13, weight: .medium))
+                            Text(model.accountControllerName ?? "控制端").font(.system(size: 13, weight: .medium))
                             Text(model.status)
                                 .font(.callout)
                                 .foregroundStyle(DeskPalette.secondary)
@@ -486,7 +487,7 @@ struct SharingView: View {
     @ViewBuilder
     private var pairingCodeValue: some View {
         if model.hostCode.isEmpty {
-            Text("尚未生成")
+            AccountManualCodeStatus(account: model.services.account)
                 .font(.system(size: 13))
                 .foregroundStyle(DeskPalette.secondary)
         } else {
@@ -1018,5 +1019,60 @@ private struct SharingAutoUpdateToggleRow: View {
             ))
             .labelsHidden()
         }
+    }
+}
+
+private struct AccountSharingSettings: View {
+    @ObservedObject var account: AccountModel
+    let hasManualCode: Bool
+
+    var body: some View {
+        if let state = account.snapshot, state.phase == .loggedIn || state.phase == .suspended {
+            DeskSettingsGroup(title: "账号直连") {
+                Text("登录后，本账号的其他设备可以直接远程此设备，无需配对码。此设备需已开启共享。")
+                    .font(.caption)
+                    .foregroundStyle(DeskPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 8)
+                Divider()
+                DeskSettingsRow(title: "允许本账号设备直接连接") {
+                    Toggle("允许本账号设备直接连接", isOn: Binding(
+                        get: { state.settings.accountDirect },
+                        set: { account.updateSettings(accountDirect: $0) }
+                    )).labelsHidden()
+                }
+                Divider()
+                DeskSettingsRow(title: "每次连接仍需本机确认") {
+                    Toggle("每次连接仍需本机确认", isOn: Binding(
+                        get: { state.settings.confirmAccountDirect },
+                        set: { account.updateSettings(confirmAccountDirect: $0) }
+                    )).labelsHidden()
+                    .disabled(!state.settings.accountDirect)
+                }
+                if !hasManualCode {
+                    Divider()
+                    Text("仅本账号设备和已信任设备可以连接。如需让其他设备用配对码连接，请先设置配对码。")
+                        .font(.caption)
+                        .foregroundStyle(DeskPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.vertical, 8)
+                }
+                if let error = account.hostPublicationError ?? account.transportError ?? account.actionError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(DeskPalette.secondary)
+                        .padding(.bottom, 8)
+                }
+            }
+            .disabled(account.busy || state.phase == .suspended)
+        }
+    }
+}
+
+private struct AccountManualCodeStatus: View {
+    @ObservedObject var account: AccountModel
+
+    var body: some View {
+        Text(account.isLoggedIn ? "待配置" : "尚未生成")
     }
 }

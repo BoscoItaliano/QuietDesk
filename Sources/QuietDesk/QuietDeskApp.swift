@@ -55,7 +55,7 @@ struct QuietDeskApp: App {
                 models.minimizeForBackgroundLaunch()
             }
             if options.resumeHostSharing && !models.host.active && !models.host.working {
-                models.host.startHosting(interactive: false)
+                models.host.restoreAutomaticSharing()
             }
             if options.resumeMappingHosting && !models.host.mappingHosting {
                 models.host.setMappingHosting(true)

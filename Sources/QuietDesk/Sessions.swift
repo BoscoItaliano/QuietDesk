@@ -83,6 +83,7 @@ final class HostSession {
     var paused = false
     var deviceIdentityAdvertised = false
     var remoteDeviceID: UUID?
+    var accountConnection: AccountHostSession?
     var qualityProbeRequested = false
     var desktopActions: RemoteDesktopActionExecutor?
     var desktopActionTask: Task<Void, Never>?

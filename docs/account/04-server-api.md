@@ -138,7 +138,7 @@
  "startedAt": 1764460800, "endedAt": 1764461400, "result": "ok", "reason": ""}
 ```
 
-`route` 取 `lan`、`line:<线路 ID>`、`relay`。`result` 取 `ok`、`failed`、`denied`。同账号会话结束后尽力上报，失败不重试。
+`route` 取 `lan`、`line:<线路 ID>`、`relay`。被控端（`role: "host"`）确认连接来自本机线路转接、但转接层未提供线路 ID 时，可以上报 `line`。`result` 取 `ok`、`failed`、`denied`。同账号会话结束后尽力上报，失败不重试。
 
 ## 5. 事件
 

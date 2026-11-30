@@ -14,7 +14,7 @@ final class DeskServices {
     let connectionReportHistoryStore = ConnectionReportHistoryStore()
     let connectionReportHistory = ConnectionReportHistoryFeed()
     let tailnet = EmbeddedTailnet()
-    let account = AccountModel()
+    let account: AccountModel
     let fileTransferTraffic = PortMappingTraffic()
     let fileTransfers = FileTransferManager()
     let portMappings: PortMappingManager
@@ -30,7 +30,8 @@ final class DeskServices {
 
     func nativeID(forAccountPeer peer: UUID) -> UUID? { nativeIDsByAccountPeer[peer] }
 
-    init() {
+    init(account: AccountModel? = nil) {
+        self.account = account ?? AccountModel()
         portMappings = PortMappingManager(localDeviceID: trafficHistoryStore.localDeviceID)
         let feed = trafficHistory
         trafficHistoryStore.observe { [weak feed] records, legacyRecords, message in
@@ -401,8 +402,8 @@ final class DeskModels: ObservableObject {
 
     /// The host model owns launch handling: minimizing at login and starting automatic sharing.
     func initialLaunch(atLogin: Bool) {
-        host.initialLaunch(atLogin: atLogin)
         services.account.startIfConfigured()
+        host.initialLaunch(atLogin: atLogin)
     }
     func prepareShowWindow() { all.forEach { $0.prepareShowWindow() } }
     func minimizeForBackgroundLaunch() { host.minimizeForBackgroundLaunch() }

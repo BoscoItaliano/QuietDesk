@@ -98,9 +98,25 @@ public enum AccountExchange {
         try await serve(connection: connection, bridge: bridge, firstByte: firstByte, deadlines: Deadlines(), decide: decide)
     }
 
+    /// Supplies the monotonic start of host.step(V2) for deriving the local credential deadline.
     @discardableResult
+    public static func serve(connection: NWConnection, bridge: any AccountKernelBridge, firstByte: UInt8? = nil,
+                             decideWithStart: @escaping @Sendable (AccountExchangeDecision, ContinuousClock.Instant) async -> AccountExchangeAuthorization
+    ) async throws -> AccountHostExchangeResult {
+        try await serve(connection: connection, bridge: bridge, firstByte: firstByte, deadlines: Deadlines(),
+                        decideWithStart: decideWithStart)
+    }
+
     static func serve(connection: NWConnection, bridge: any AccountKernelBridge, firstByte: UInt8? = nil, deadlines: Deadlines,
                       decide: @escaping @Sendable (AccountExchangeDecision) async -> AccountExchangeAuthorization
+    ) async throws -> AccountHostExchangeResult {
+        try await serve(connection: connection, bridge: bridge, firstByte: firstByte, deadlines: deadlines) { decision, _ in
+            await decide(decision)
+        }
+    }
+
+    private static func serve(connection: NWConnection, bridge: any AccountKernelBridge, firstByte: UInt8?, deadlines: Deadlines,
+                              decideWithStart: @escaping @Sendable (AccountExchangeDecision, ContinuousClock.Instant) async -> AccountExchangeAuthorization
     ) async throws -> AccountHostExchangeResult {
         let wire = TCPByteStream(connection)
         defer { connection.cancel() }
@@ -114,6 +130,7 @@ public enum AccountExchange {
             try Task.checkCancellation()
             try await wire.send(frame(h1))
             let v2 = try await readFrame(wire, timeout: deadlines.viewerSecondFrame)
+            let startedAt = ContinuousClock.now
             let second: HostStep = try await bridge.call("qdax.host.step", params: Step(session: start.session, recv: v2))
             try Task.checkCancellation()
             if second.done, let h2 = second.send, let rejection = second.rejected {
@@ -124,8 +141,8 @@ public enum AccountExchange {
             guard !second.done, let decision = second.decision else { throw invalidBridgeStep }
             let authorization: AccountExchangeAuthorization
             switch decision.action {
-            case .approve: authorization = await decide(decision)
-            case .confirm: authorization = await confirm(for: deadlines.confirmation) { await decide(decision) }
+            case .approve: authorization = await decideWithStart(decision, startedAt)
+            case .confirm: authorization = await confirm(for: deadlines.confirmation) { await decideWithStart(decision, startedAt) }
             }
             try Task.checkCancellation()
             let params: HostFinish

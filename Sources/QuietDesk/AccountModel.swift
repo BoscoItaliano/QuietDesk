@@ -42,6 +42,7 @@ final class AccountModel: ObservableObject {
     @Published private(set) var snapshot: AccountStateSnapshot?
     @Published private(set) var transportError: String?
     @Published private(set) var actionError: String?
+    @Published private(set) var hostPublicationError: String?
     @Published private(set) var active = false
     @Published private(set) var busy = false
     @Published private(set) var pendingPin: ServerPin?
@@ -53,6 +54,9 @@ final class AccountModel: ObservableObject {
     private let remembersConfiguration: Bool
     private var foreground = true
     private var pollTask: Task<Void, Never>?
+    private var hostUpdateTask: Task<Void, Never>?
+    private var desiredHost: AccountHostPublication?
+    private var publishedHost: AccountHostPublication?
     private var requestSequence: UInt64 = 0
     private var appliedSequence: UInt64 = 0
     private var revision: UInt64?
@@ -85,14 +89,49 @@ final class AccountModel: ObservableObject {
     var isLoggedIn: Bool { snapshot?.phase == .loggedIn || snapshot?.phase == .suspended }
     var configuredServer: String { snapshot?.server.url ?? defaultServer }
 
+    var hasSavedConfiguration: Bool { preferences.bool(forKey: Self.configuredKey) }
+
     func startIfConfigured() {
-        if preferences.bool(forKey: Self.configuredKey) { activate() }
+        if hasSavedConfiguration { activate() }
+    }
+
+    func publishHost(_ publication: AccountHostPublication) {
+        desiredHost = publication
+        updateHostIfNeeded()
+    }
+
+    private func updateHostIfNeeded() {
+        guard active, hostUpdateTask == nil, desiredHost != publishedHost else { return }
+        hostUpdateTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.hostUpdateTask = nil }
+            while !Task.isCancelled, let value = self.desiredHost, value != self.publishedHost {
+                do {
+                    if let process = self.bridge as? AccountKernelProcess {
+                        try await process.setHost(value)
+                    } else {
+                        let response: Acknowledgement = try await self.bridge.call("account.host.set", params: value)
+                        guard response.ok else {
+                            throw AccountKernelError(code: "bridge", message: "账号共享状态上报失败")
+                        }
+                    }
+                    self.publishedHost = value
+                    self.hostPublicationError = nil
+                } catch is CancellationError {
+                    return
+                } catch {
+                    self.hostPublicationError = self.message(for: error)
+                    return
+                }
+            }
+        }
     }
 
     func activate() {
         guard !active else { return }
         active = true
         schedulePolling()
+        updateHostIfNeeded()
     }
 
     func setForeground(_ foreground: Bool) {
@@ -105,6 +144,8 @@ final class AccountModel: ObservableObject {
         active = false
         pollTask?.cancel()
         pollTask = nil
+        hostUpdateTask?.cancel()
+        hostUpdateTask = nil
         if let process = bridge as? AccountKernelProcess { Task { await process.stop() } }
     }
 
@@ -133,6 +174,7 @@ final class AccountModel: ObservableObject {
             guard !Task.isCancelled, sequence > appliedSequence else { return }
             appliedSequence = sequence
             transportError = nil
+            updateHostIfNeeded()
             switch result {
             case .changed(let state):
                 snapshot = state
