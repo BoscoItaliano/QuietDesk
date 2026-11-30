@@ -1,5 +1,12 @@
 # 构建与检查记录
 
+## Account wire formats and compatibility vectors (2026-11-30, WP-01, `97a6bdf`)
+
+- Added the dependency-free `quietdesk/account/wire` module for identifiers, certificates, signed HTTP requests, login links, proof of work, verification codes, QDAX1 and relay tickets. The shared stage-one API types are in `account/wire/api.go`.
+- The Go checks, the two-run wire test, and `git diff --check` passed. Vector regeneration produced the same bytes. An independent OpenSSL and Python check reproduced the Ed25519 signatures, X25519 shared secret, transcripts and HKDF keys. `go list -m all` reported only `quietdesk/account`.
+- Re-ran the Go checks on local `main` with Go 1.25.0. Verified that `main` contains `97a6bdf`. The prompt now puts the vector flag after the Go package path and tests host signatures separately from the transcript-bound ciphertext.
+- Certificate callers supply the trusted issuer and keys, then apply peer revocation. Signed request callers associate a public key with the device and record the verified nonce. The vector `tickets` object is available for the relay's independent verifier. Live service and native session checks belong to the integration work packages.
+
 ## 全库 Markdown 文档重写与合成 UI 截图更新（2026-11-30，`8dcd165`、`2f510f6`、`06302dc`）
 
 - 重写 23 篇用户、开发、协议和计划文档，并新建 `docs/mobile.md`。替换为 8 张脱敏合成 UI PNG，逐张目检并复核 OCR 与元数据，清除 10 张旧图。中英文首页共用 7 张图，后台共享图放在使用指南。
