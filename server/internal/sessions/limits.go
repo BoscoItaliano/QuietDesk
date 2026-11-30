@@ -63,6 +63,10 @@ func (s *Service) admit(ctx context.Context, tx *sql.Tx, actor auth.Actor, targe
 func (s *Service) badSecret(ctx context.Context, tx *sql.Tx, item session, actor auth.Actor, now int64) error {
 	const day = int64((24 * time.Hour) / time.Second)
 	const hour = int64(time.Hour / time.Second)
+	settings, err := config.Read(ctx, tx)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET bad_secret_at=? WHERE id=?`, now, item.id); err != nil {
 		return err
 	}
@@ -72,9 +76,10 @@ func (s *Service) badSecret(ctx context.Context, tx *sql.Tx, item session, actor
 		return err
 	}
 	log := audit.Log{Clock: s.Clock}
-	if count >= 10 {
+	if count >= settings.Limits.SessionFailureThreshold {
+		until := now + int64(settings.Limits.SessionSuspendSeconds)
 		updated, err := tx.ExecContext(ctx, `INSERT INTO session_blocks(account_id,until) SELECT id,? FROM accounts WHERE id=?
-			ON CONFLICT(account_id) DO UPDATE SET until=excluded.until WHERE session_blocks.until<=?`, now+day, item.viewer.AccountID, now)
+			ON CONFLICT(account_id) DO UPDATE SET until=excluded.until WHERE session_blocks.until<=?`, until, item.viewer.AccountID, now)
 		if err != nil {
 			return err
 		}
@@ -84,7 +89,7 @@ func (s *Service) badSecret(ctx context.Context, tx *sql.Tx, item session, actor
 		}
 		if n > 0 {
 			if err := log.Write(ctx, tx, audit.Entry{ActorKind: "service", Action: "session.viewer_suspended", Target: item.viewer.AccountID,
-				Detail: map[string]any{"until": now + day}}); err != nil {
+				Detail: map[string]any{"until": until}}); err != nil {
 				return err
 			}
 		}

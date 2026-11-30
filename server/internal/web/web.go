@@ -24,6 +24,8 @@ import (
 	"quietdesk/server/internal/lines"
 	"quietdesk/server/internal/mail"
 	"quietdesk/server/internal/presence"
+	"quietdesk/server/internal/relay"
+	"quietdesk/server/internal/sessions"
 	webassets "quietdesk/server/web"
 )
 
@@ -43,6 +45,8 @@ type Dependencies struct {
 	Devices           *devices.Service
 	Presence          *presence.Service
 	Lines             *lines.Service
+	Relay             *relay.Service
+	Sessions          *sessions.Service
 	Mail              *mail.Stored
 	Events            events.Publisher
 	IssueEnrollment   func(context.Context, *sql.Tx, string, string) (wire.EnrollmentTokenResponse, error)
@@ -124,6 +128,7 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.protect(mux, "POST /me/enroll", "user", w.enrollment)
 	w.protect(mux, "GET /me/security", "user", w.mySecurity)
 	w.protect(mux, "POST /me/security", "user", w.mySecurity)
+	w.protect(mux, "GET /me/sessions", "user", w.mySessions)
 	w.protect(mux, "GET /admin", "admin", w.admin)
 	w.protect(mux, "GET /admin/accounts", "admin", w.adminAccounts)
 	w.protect(mux, "POST /admin/accounts", "admin", w.adminAccounts)
@@ -133,6 +138,10 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.protect(mux, "POST /admin/devices", "admin", w.adminDevices)
 	w.protect(mux, "GET /admin/networks", "superadmin", w.networks)
 	w.protect(mux, "POST /admin/networks", "superadmin", w.networks)
+	w.protect(mux, "GET /admin/relays", "admin", w.relays)
+	w.protect(mux, "POST /admin/relays", "superadmin", w.relays)
+	w.protect(mux, "GET /admin/sessions", "admin", w.adminSessions)
+	w.protect(mux, "POST /admin/sessions", "admin", w.adminSessions)
 	w.protect(mux, "GET /admin/invites", "admin", w.invites)
 	w.protect(mux, "POST /admin/invites", "admin", w.invites)
 	w.protect(mux, "GET /admin/settings", "superadmin", w.settings)

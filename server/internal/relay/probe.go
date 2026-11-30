@@ -26,6 +26,7 @@ import (
 )
 
 var errProbe = errors.New("relay info probe failed")
+var ErrInvalidNode = errors.New("invalid relay node configuration")
 
 func verifyPinnedLeaf(leaf *x509.Certificate, pin []byte, host string, now time.Time) error {
 	actual := sha256.Sum256(leaf.Raw)
@@ -45,20 +46,20 @@ func normalize(node Node) (Node, error) {
 	node.Name, node.Region = strings.TrimSpace(node.Name), strings.TrimSpace(node.Region)
 	if !wire.ValidRelayNodeID(node.ID) || !wire.ValidDeviceName(node.Name) || len(node.Region) > 64 ||
 		strings.ContainsFunc(node.Region, unicode.IsControl) {
-		return Node{}, errors.New("invalid relay node metadata")
+		return Node{}, ErrInvalidNode
 	}
 	endpoint, err := url.Parse(node.Address)
 	if err != nil || endpoint.Scheme != "tls" || endpoint.User != nil || endpoint.Hostname() == "" ||
 		endpoint.Path != "" || endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" || len(node.Address) > 512 {
-		return Node{}, errors.New("invalid relay endpoint")
+		return Node{}, ErrInvalidNode
 	}
 	if port, err := strconv.ParseUint(endpoint.Port(), 10, 16); err != nil || port == 0 {
-		return Node{}, errors.New("invalid relay endpoint port")
+		return Node{}, ErrInvalidNode
 	}
 	if node.CertSHA256 != nil {
 		pin, err := hex.DecodeString(*node.CertSHA256)
 		if err != nil || len(pin) != sha256.Size {
-			return Node{}, errors.New("invalid relay certificate pin")
+			return Node{}, ErrInvalidNode
 		}
 		canonical := hex.EncodeToString(pin)
 		node.CertSHA256 = &canonical
@@ -85,9 +86,10 @@ func (s *Service) Check(ctx context.Context, id string) (Health, error) {
 func (s *Service) probe(ctx context.Context, node Node) (Health, error) {
 	const probeDevice = "00000000-0000-4000-8000-000000000000"
 	var ticket wire.RelayTicketResponse
+	var signer string
 	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		var err error
-		ticket, err = s.Issue(ctx, tx, node, wire.TicketViewer, probeDevice, probeDevice)
+		ticket, signer, err = s.issue(ctx, tx, node, wire.TicketViewer, probeDevice, probeDevice)
 		return err
 	})
 	if err != nil {
@@ -118,13 +120,20 @@ func (s *Service) probe(ctx context.Context, node Node) (Health, error) {
 		return Health{}, errProbe
 	}
 	info, err := protocol.ReadMessage(connection)
-	if err != nil || info.Op != "nodeInfo" || len(info.ServerVersion) > 64 || strings.ContainsFunc(info.ServerVersion, unicode.IsControl) {
+	if err != nil || info.Op != "nodeInfo" || len(info.ServerVersion) > 64 || strings.ContainsFunc(info.ServerVersion, unicode.IsControl) || len(info.Capabilities) > 32 {
 		return Health{}, errProbe
 	}
-	health := Health{Version: info.ServerVersion, Ticket: slices.Contains(info.Capabilities, "ticket"), UDP: slices.Contains(info.Capabilities, "udp")}
+	for _, capability := range info.Capabilities {
+		if len(capability) > 64 || capability == "" || strings.ContainsFunc(capability, unicode.IsControl) {
+			return Health{}, errProbe
+		}
+	}
+	health := Health{Version: info.ServerVersion, Ticket: slices.Contains(info.Capabilities, "ticket"), UDP: slices.Contains(info.Capabilities, "udp"),
+		Info: true, Capabilities: info.Capabilities}
 	if !health.Ticket {
 		return health, errProbe
 	}
+	health.SignerKID = signer
 	return health, nil
 }
 

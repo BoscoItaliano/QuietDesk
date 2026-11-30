@@ -172,17 +172,23 @@ func (s Ring) SignCertificate(ctx context.Context, tx *sql.Tx, claims wire.Certi
 }
 
 func (s Ring) SignTicket(ctx context.Context, tx *sql.Tx, claims wire.RelayTicket) (string, error) {
+	token, _, err := s.SignTicketWithKeyID(ctx, tx, claims)
+	return token, err
+}
+
+func (s Ring) SignTicketWithKeyID(ctx context.Context, tx *sql.Tx, claims wire.RelayTicket) (string, string, error) {
 	kid, private, err := s.active(ctx, tx, Ticket)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer clear(private)
 	claims.KID = kid
 	token, err := wire.SignRelayTicket(claims, private)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return keepUntil(ctx, tx, kid, token, claims.ExpiresAt)
+	token, err = keepUntil(ctx, tx, kid, token, claims.ExpiresAt)
+	return token, kid, err
 }
 
 func keepUntil(ctx context.Context, tx *sql.Tx, kid, token string, expiry int64) (string, error) {

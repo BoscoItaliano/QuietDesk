@@ -14,6 +14,7 @@ import (
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/config"
+	"quietdesk/server/internal/events"
 	"quietdesk/server/internal/lines"
 	"quietdesk/server/internal/store"
 )
@@ -23,6 +24,8 @@ type overview struct {
 	Username, Network      string
 	Devices, Online, Today int
 	Instances              []lines.Instance
+	Relays                 []relayRow
+	IDSessions, IDFailures int
 }
 
 func (w *Web) admin(response http.ResponseWriter, request *http.Request, session *Session) {
@@ -36,6 +39,15 @@ func (w *Web) admin(response http.ResponseWriter, request *http.Request, session
 	data := overview{Admin: true, Username: session.Account.Username, Devices: list.Total, Online: list.OnlineCount}
 	if err = w.DB.QueryRowContext(ctx, `SELECT count(*) FROM audit WHERE at>=? AND action='auth.login'`, now.Unix()).Scan(&data.Today); err == nil {
 		data.Instances, err = w.Lines.ListInstances(ctx)
+	}
+	if err == nil {
+		err = w.DB.QueryRowContext(ctx, `SELECT
+			(SELECT count(*) FROM sessions WHERE created_at>=? AND state<>'preparing'),
+			(SELECT count(*) FROM sessions WHERE ended_at>=? AND state='ended' AND result<>'ok' AND ended_by<>'admin')`,
+			now.Unix(), now.Unix()).Scan(&data.IDSessions, &data.IDFailures)
+	}
+	if err == nil {
+		data.Relays, err = w.relayRows(ctx, "")
 	}
 	if err != nil {
 		w.fail(response, request, session, err)
@@ -108,10 +120,11 @@ type accountPermissions struct {
 }
 
 type accountPage struct {
-	Item        accountItem
-	Super       bool
-	Limit       int
-	Permissions accountPermissions
+	Item           accountItem
+	Super          bool
+	Limit          int
+	Permissions    accountPermissions
+	SuspendedUntil int64
 }
 
 func (w *Web) adminAccount(response http.ResponseWriter, request *http.Request, session *Session) {
@@ -143,6 +156,8 @@ func (w *Web) adminAccount(response http.ResponseWriter, request *http.Request, 
 			err = w.Accounts.ResetByAdmin(ctx, item.Username, request.PostForm.Get("password"))
 		case "details":
 			err = w.updateAccount(request, session, item)
+		case "clear-id-suspension":
+			err = w.Sessions.ClearSuspension(ctx, w.sessionOperator(request, session), id)
 		default:
 			err = badInput("请选择账号操作")
 		}
@@ -162,7 +177,13 @@ func (w *Web) adminAccount(response http.ResponseWriter, request *http.Request, 
 		w.fail(response, request, session, err)
 		return
 	}
-	w.render(response, request, http.StatusOK, Page{Title: "账号设置", View: "account", Session: session, Data: accountPage{Item: item, Super: super, Limit: limit, Permissions: permissions}})
+	until, err := w.Sessions.SuspensionUntil(ctx, id)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	w.render(response, request, http.StatusOK, Page{Title: "账号设置", View: "account", Session: session,
+		Data: accountPage{Item: item, Super: super, Limit: limit, Permissions: permissions, SuspendedUntil: until}})
 }
 
 func (w *Web) updateAccount(request *http.Request, session *Session, item accountItem) error {
@@ -185,6 +206,11 @@ func (w *Web) updateAccount(request *http.Request, session *Session, item accoun
 		return err
 	}
 	return store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
+		var priorIn, priorOut bool
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(json_extract(perms_json,'$.idConnectIn'),1),
+			COALESCE(json_extract(perms_json,'$.idConnectOut'),1) FROM accounts WHERE id=?`, item.ID).Scan(&priorIn, &priorOut); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE accounts SET role=?,max_devices=?,perms_json=json_patch(perms_json,?),updated_at=? WHERE id=? AND role=?`,
 			requestedRole, limit, string(encoded), w.Clock.Now().Unix(), item.ID, item.Role)
 		if err != nil {
@@ -196,6 +222,11 @@ func (w *Web) updateAccount(request *http.Request, session *Session, item accoun
 		}
 		if count == 0 {
 			return badInput("账号已更新，请刷新页面后重试")
+		}
+		if priorIn != permissions.IDConnectIn || priorOut != permissions.IDConnectOut {
+			if err := w.Events.Publish(ctx, tx, events.Notification{AccountID: item.ID, Type: wire.EventPolicyChanged}); err != nil {
+				return err
+			}
 		}
 		return w.record(ctx, tx, session, request, "admin.account.settings", item.ID)
 	})

@@ -8,7 +8,9 @@
 <p class="metric">{{$d.Online}}</p></section>{{if $d.Admin}}
 <section class="panel">
 <h2>今日登录</h2>
-<p class="metric">{{$d.Today}}</p></section>{{else}}
+<p class="metric">{{$d.Today}}</p></section>
+<section class="panel"><h2>今日 ID 会话</h2><p class="metric">{{$d.IDSessions}}</p></section>
+<section class="panel"><h2>今日 ID 会话失败</h2><p class="metric">{{$d.IDFailures}}</p></section>{{else}}
 <section class="panel">
 <h2>公共网络</h2>
 <p>{{$d.Network}}</p></section>{{end}}</div>
@@ -16,7 +18,9 @@
 <section class="panel">
 <h2>公共网络健康</h2>{{range $d.Instances}}
 <p><strong>{{.Name}}</strong> · {{if not .Enabled}}已停用{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}异常{{else if eq .Health.CheckedAt 0}}待检查{{else}}正常{{end}} · {{.Health.Nodes}} / {{.MaxNodes}} 节点</p>{{else}}
-<p>尚未接入实例</p>{{end}}</section>{{else}}
+<p>尚未接入实例</p>{{end}}</section>
+<section class="panel"><h2>平台中继健康</h2>{{range $d.Relays}}<p><strong>{{.Name}}</strong> · {{template "relay-state" .}}</p>{{else}}
+<p>尚未登记中继节点</p>{{end}}</section>{{else}}
 <p class="muted">已登录 {{$d.Username}}</p>{{end}}{{end}}
 {{define "devices"}}{{$d := .Data}}{{if $d.Admin}}
 <form method="get" class="filters">

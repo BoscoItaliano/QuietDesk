@@ -165,3 +165,24 @@ func (s *Service) SyncSessionGrants(ctx context.Context, id string) (uint64, err
 	}
 	return version, nil
 }
+
+func (s *Service) ActiveGrantCounts(ctx context.Context) (map[string]int, error) {
+	now := s.clock.Now().Unix()
+	rows, err := s.db.QueryContext(ctx, `SELECT g.instance_id,count(*)`+liveSessionGrants+` AND x.state IN ('offered','active')
+		AND EXISTS(SELECT 1 FROM hs_instances i WHERE i.id=g.instance_id AND i.enabled=1 AND i.grants_enabled=1)
+		GROUP BY g.instance_id`, now, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[string]int)
+	for rows.Next() {
+		var id string
+		var count int
+		if err := rows.Scan(&id, &count); err != nil {
+			return nil, err
+		}
+		counts[id] = count
+	}
+	return counts, rows.Err()
+}

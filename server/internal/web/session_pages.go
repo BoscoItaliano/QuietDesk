@@ -1,0 +1,205 @@
+package web
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/sessions"
+)
+
+type resultOption struct {
+	Value wire.SessionResult
+	Label string
+}
+
+var sessionResults = []resultOption{
+	{wire.SessionOK, "成功"}, {wire.SessionBadSecret, "验证码错误"}, {wire.SessionDenied, "已拒绝"},
+	{wire.SessionLocked, "已锁定"}, {wire.SessionFailed, "失败"}, {wire.SessionTimeout, "超时"},
+}
+
+type sessionPage struct {
+	Admin, More               bool
+	Account, Device, From, To string
+	Result                    wire.SessionResult
+	Results                   []resultOption
+	Rows                      []sessionRow
+}
+
+type sessionRow struct {
+	ID, Viewer, Host, Direction, Status, Result, Route, Duration string
+	ViewerNID, HostNID, CounterpartNID                           int
+	Created, Ended                                               int64
+	CanEnd                                                       bool
+}
+
+func (w *Web) sessionOperator(r *http.Request, s *Session) sessions.Operator {
+	return sessions.Operator{AccountID: s.Account.ID, IP: w.ClientIP(r)}
+}
+
+func (w *Web) adminSessions(response http.ResponseWriter, request *http.Request, session *Session) {
+	page := Page{Title: "ID 连接会话", View: "sessions", Session: session}
+	if request.Method == http.MethodPost {
+		if request.PostForm.Get("action") != "end" {
+			w.fail(response, request, session, badInput("请选择会话操作"))
+			return
+		}
+		result, err := w.Sessions.EndByAdmin(request.Context(), w.sessionOperator(request, session), collected(request, "id"))
+		if err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+		if result.PolicyPending {
+			page.Problem = "会话已结束，公共网络策略更新尚未确认。"
+		} else {
+			page.Message = "会话已结束"
+		}
+	}
+	w.renderSessions(response, request, page, true)
+}
+
+func (w *Web) mySessions(response http.ResponseWriter, request *http.Request, session *Session) {
+	w.renderSessions(response, request, Page{Title: "我的连接记录", View: "sessions", Session: session}, false)
+}
+
+func sessionDate(raw string) (int64, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	date, err := time.Parse("2006-01-02", raw)
+	if err != nil {
+		return 0, badInput("请输入有效的日期范围（UTC）")
+	}
+	return date.Unix(), nil
+}
+
+func sessionResult(result wire.SessionResult) string {
+	for _, option := range sessionResults {
+		if option.Value == result {
+			return option.Label
+		}
+	}
+	return ""
+}
+
+func (w *Web) renderSessions(response http.ResponseWriter, r *http.Request, page Page, admin bool) {
+	ctx := r.Context()
+	data := sessionPage{Admin: admin, Results: sessionResults}
+	var owner string
+	var device int
+	var since, until int64
+	if admin {
+		query := r.URL.Query()
+		data.Account = strings.TrimSpace(query.Get("account"))
+		data.Device = strings.TrimSpace(query.Get("device"))
+		data.From, data.To = query.Get("from"), query.Get("to")
+		data.Result = wire.SessionResult(query.Get("result"))
+		if len(data.Account) > 128 || data.Result != "" && sessionResult(data.Result) == "" {
+			w.fail(response, r, page.Session, badInput("请输入有效的账号或结果筛选条件"))
+			return
+		}
+		var err error
+		if data.Device != "" {
+			device, err = wire.ParseNID(data.Device)
+			if err != nil {
+				w.fail(response, r, page.Session, badInput("请输入 9 位设备 ID"))
+				return
+			}
+		}
+		since, err = sessionDate(data.From)
+		if err != nil {
+			w.fail(response, r, page.Session, err)
+			return
+		}
+		until, err = sessionDate(data.To)
+		if err != nil || data.To != "" && data.From != "" && since > until {
+			w.fail(response, r, page.Session, badInput("请输入有效的日期范围（UTC）"))
+			return
+		}
+		if data.To != "" {
+			until += 86400
+		}
+	} else {
+		owner = page.Session.Account.ID
+	}
+	const limit = 251
+	now := w.Clock.Now().Unix()
+	rows, err := w.DB.QueryContext(ctx, `SELECT x.id,x.viewer_account,x.host_account,x.viewer_nid,x.host_nid,
+		COALESCE(v.username,''),COALESCE(h.username,''),COALESCE(v.role,'user'),COALESCE(h.role,'user'),
+		x.state,COALESCE(x.result,''),COALESCE(x.ended_by,''),x.route,x.created_at,COALESCE(x.started_at,0),COALESCE(x.ended_at,0),x.expires_at
+		FROM sessions x LEFT JOIN accounts v ON v.id=x.viewer_account LEFT JOIN accounts h ON h.id=x.host_account
+		WHERE x.state<>'preparing' AND (?='' OR x.viewer_account=? OR x.host_account=?)
+		AND (?='' OR x.viewer_account=? OR x.host_account=? OR v.username=? OR h.username=?)
+		AND (?=0 OR x.viewer_nid=? OR x.host_nid=?) AND (?='' OR x.created_at>=?) AND (?='' OR x.created_at<?)
+		AND (?='' OR x.result=?) ORDER BY (x.state<>'ended' AND x.expires_at>?) DESC,x.created_at DESC,x.id DESC LIMIT ?`,
+		owner, owner, owner, data.Account, data.Account, data.Account, data.Account, data.Account, device, device, device,
+		data.From, since, data.To, until, data.Result, data.Result, now, limit)
+	if err != nil {
+		w.fail(response, r, page.Session, err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var row sessionRow
+		var viewer, host, vrole, hrole, state, endedBy, route string
+		var result wire.SessionResult
+		var started, expires int64
+		if err := rows.Scan(&row.ID, &viewer, &host, &row.ViewerNID, &row.HostNID, &row.Viewer, &row.Host, &vrole, &hrole,
+			&state, &result, &endedBy, &route, &row.Created, &started, &row.Ended, &expires); err != nil {
+			w.fail(response, r, page.Session, err)
+			return
+		}
+		if row.Viewer == "" {
+			row.Viewer = viewer
+		}
+		if row.Host == "" {
+			row.Host = host
+		}
+		if owner == viewer {
+			row.Direction, row.CounterpartNID = "主控", row.HostNID
+		} else {
+			row.Direction, row.CounterpartNID = "被控", row.ViewerNID
+		}
+		row.Result = sessionResult(result)
+		switch {
+		case state == "ended":
+			row.Status = "已结束"
+		case expires <= now:
+			row.Status = "已超时，待清理"
+		case state == "active":
+			row.Status = "连接中"
+		default:
+			row.Status = "待连接"
+		}
+		if endedBy == "admin" {
+			row.Result = "管理员结束"
+		}
+		switch route {
+		case "line":
+			row.Route = "公共网络"
+		case "relay":
+			row.Route = "平台中继"
+		}
+		if started > 0 {
+			ending := row.Ended
+			if ending == 0 {
+				ending = min(now, expires)
+			}
+			row.Duration = fmt.Sprintf("%d 秒", max(0, ending-started))
+		}
+		row.CanEnd = admin && state != "ended" && expires > now && (page.Session.Account.Role == "superadmin" || vrole == "user" && hrole == "user")
+		data.Rows = append(data.Rows, row)
+	}
+	if err := rows.Err(); err != nil {
+		w.fail(response, r, page.Session, err)
+		return
+	}
+	if len(data.Rows) == limit {
+		data.Rows = data.Rows[:limit-1]
+		data.More = true
+	}
+	page.Data = data
+	w.render(response, r, http.StatusOK, page)
+}

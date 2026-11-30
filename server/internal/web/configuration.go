@@ -20,6 +20,7 @@ type networkPage struct {
 	Instances            []lines.Instance
 	Form                 lines.Instance
 	RequiresConfirmation bool
+	GrantCounts          map[string]int
 }
 
 func defaultInstance() lines.InstanceConfig {
@@ -97,6 +98,11 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 	}
 	var err error
 	data.Instances, err = w.Lines.ListInstances(ctx)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	data.GrantCounts, err = w.Lines.ActiveGrantCounts(ctx)
 	if err != nil {
 		w.fail(response, request, session, err)
 		return
@@ -216,7 +222,7 @@ func (w *Web) setSettings(request *http.Request, session *Session) error {
 	action := request.PostForm.Get("action")
 	var peers []onlineRecipient
 	var err error
-	if action == "policy" {
+	if action == "policy" || action == "id-policy" {
 		peers, err = w.policyRecipients(ctx)
 		if err != nil {
 			return err
@@ -274,10 +280,30 @@ func (w *Web) setSettings(request *http.Request, session *Session) error {
 			}); err != nil {
 				return err
 			}
-			for _, peer := range peers {
-				if err := w.Events.Publish(ctx, tx, events.Notification{AccountID: peer.account, DeviceUUID: peer.uuid, Type: wire.EventPolicyChanged}); err != nil {
-					return err
+		case "id-policy":
+			if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
+				settings.IDConnect = request.PostForm.Has("idConnect")
+				fields := []struct {
+					name    string
+					value   *int
+					ceiling int
+				}{
+					{"sessionAccount", &settings.Limits.SessionAccount.Count, 100000},
+					{"sessionTarget", &settings.Limits.SessionTarget.Count, 100000},
+					{"sessionConcurrent", &settings.Limits.SessionConcurrent, 100000},
+					{"failureThreshold", &settings.Limits.SessionFailureThreshold, 100000},
+					{"suspendSeconds", &settings.Limits.SessionSuspendSeconds, 365 * 86400},
 				}
+				for _, field := range fields {
+					value, err := inputNumber(request, field.name, 1, field.ceiling)
+					if err != nil {
+						return err
+					}
+					*field.value = value
+				}
+				return nil
+			}); err != nil {
+				return err
 			}
 		case "smtp":
 			port, err := inputNumber(request, "port", 1, 65535)
@@ -300,6 +326,11 @@ func (w *Web) setSettings(request *http.Request, session *Session) error {
 			}
 		default:
 			return badInput("请选择设置操作")
+		}
+		for _, peer := range peers {
+			if err := w.Events.Publish(ctx, tx, events.Notification{AccountID: peer.account, DeviceUUID: peer.uuid, Type: wire.EventPolicyChanged}); err != nil {
+				return err
+			}
 		}
 		return w.record(ctx, tx, session, request, "admin.settings."+action, "server")
 	})

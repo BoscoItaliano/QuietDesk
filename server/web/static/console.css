@@ -323,3 +323,14 @@ code {
     flex-basis: 100%
   }
 }
+
+.copy-source {
+  width: 100%;
+  min-width: 11rem;
+  padding: .5rem;
+  margin-bottom: .4rem;
+  border: 1px solid var(--line);
+  border-radius: .35rem;
+  font: .82rem/1.45 ui-monospace, monospace;
+  resize: vertical;
+}

@@ -5,12 +5,12 @@
 <body>
 <header class="mast">
 <div class="mast-inner"><a class="brand" href="/">QuietDesk</a>{{if .Session}}
-<nav aria-label="账号导航"><a href="/me">概览</a><a href="/me/devices">我的设备</a><a href="/me/enroll">添加设备</a><a href="/me/security">账号安全</a>{{if ne .Session.Account.Role "user"}}<a href="/admin">管理后台</a>{{end}}</nav>
+<nav aria-label="账号导航"><a href="/me">概览</a><a href="/me/devices">我的设备</a><a href="/me/enroll">添加设备</a><a href="/me/security">账号安全</a><a href="/me/sessions">连接记录</a>{{if ne .Session.Account.Role "user"}}<a href="/admin">管理后台</a>{{end}}</nav>
 <form method="post" action="/logout">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <button class="quiet" type="submit">退出</button></form>{{end}}</div></header>
-{{if .Session}}{{if and (ne .Session.Account.Role "user") (or (eq .View "accounts") (eq .View "account") (eq .View "networks") (eq .View "invites") (eq .View "settings") (eq .View "audit") (eq .Title "管理后台") (eq .Title "设备管理"))}}
-<nav class="admin-nav" aria-label="管理后台导航"><a href="/admin">运营概览</a><a href="/admin/accounts">账号</a><a href="/admin/devices">设备</a>{{if eq .Session.Account.Role "superadmin"}}<a href="/admin/networks">公共网络</a><a href="/admin/settings">服务设置</a>{{end}}<a href="/admin/invites">邀请码</a><a href="/admin/audit">审计</a></nav>{{end}}{{end}}
+{{if .Session}}{{if and (ne .Session.Account.Role "user") (or (eq .View "accounts") (eq .View "account") (eq .View "networks") (eq .View "relays") (eq .Title "ID 连接会话") (eq .View "invites") (eq .View "settings") (eq .View "audit") (eq .Title "管理后台") (eq .Title "设备管理"))}}
+<nav class="admin-nav" aria-label="管理后台导航"><a href="/admin">运营概览</a><a href="/admin/accounts">账号</a><a href="/admin/devices">设备</a><a href="/admin/relays">平台中继</a><a href="/admin/sessions">会话</a>{{if eq .Session.Account.Role "superadmin"}}<a href="/admin/networks">公共网络</a><a href="/admin/settings">服务设置</a>{{end}}<a href="/admin/invites">邀请码</a><a href="/admin/audit">审计</a></nav>{{end}}{{end}}
 <main class="{{if or (eq .View "auth") (eq .View "link") (eq .View "message")}}narrow{{end}}">
 <h1>{{.Title}}</h1>{{if .Message}}
 <p class="notice" role="status">{{.Message}}</p>{{end}}{{if .Problem}}
@@ -19,5 +19,5 @@
 <form method="post" action="{{.Data}}" data-auto-submit>
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <button>进入个人中心</button></form>
-{{else if eq .View "overview"}}{{template "overview" .}}{{else if eq .View "devices"}}{{template "devices" .}}{{else if eq .View "enroll"}}{{template "enroll" .}}{{else if eq .View "security"}}{{template "security" .}}{{else if eq .View "accounts"}}{{template "accounts" .}}{{else if eq .View "account"}}{{template "account" .}}{{else if eq .View "networks"}}{{template "networks" .}}{{else if eq .View "invites"}}{{template "invites" .}}{{else if eq .View "settings"}}{{template "settings" .}}{{else if eq .View "audit"}}{{template "audit" .}}{{else}}<a href="/">返回账号服务</a>{{end}}
+{{else if eq .View "overview"}}{{template "overview" .}}{{else if eq .View "devices"}}{{template "devices" .}}{{else if eq .View "enroll"}}{{template "enroll" .}}{{else if eq .View "security"}}{{template "security" .}}{{else if eq .View "accounts"}}{{template "accounts" .}}{{else if eq .View "account"}}{{template "account" .}}{{else if eq .View "networks"}}{{template "networks" .}}{{else if eq .View "invites"}}{{template "invites" .}}{{else if eq .View "settings"}}{{template "settings" .}}{{else if eq .View "relays"}}{{template "relays" .}}{{else if eq .View "sessions"}}{{template "sessions" .}}{{else if eq .View "audit"}}{{template "audit" .}}{{else}}<a href="/">返回账号服务</a>{{end}}
 </main></body></html>{{end}}

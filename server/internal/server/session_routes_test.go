@@ -42,6 +42,18 @@ func publishPresence(t *testing.T, client *testclient.Client, report wire.Presen
 
 func platformRelay(t *testing.T, f *fixture, id string) map[string]ed25519.PublicKey {
 	t.Helper()
+	address, pin, keys := startPlatformRelayFixture(t, f, id)
+	if _, err := f.service.Relay.Upsert(t.Context(), relay.Node{ID: id, Name: "Fixture relay", Address: address, CertSHA256: &pin, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if health, err := f.service.Relay.Check(t.Context(), id); err != nil || !health.Ticket || health.Version == "" {
+		t.Fatalf("signed info probe did not measure the real relay: %v", err)
+	}
+	return keys
+}
+
+func startPlatformRelayFixture(t *testing.T, f *fixture, id string) (string, string, map[string]ed25519.PublicKey) {
+	t.Helper()
 	_, active, err := f.ring.PublicKeys(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -70,14 +82,7 @@ func platformRelay(t *testing.T, f *fixture, id string) map[string]ed25519.Publi
 	go func() { defer close(finished); _ = upstream.Serve(listener, nil) }()
 	t.Cleanup(func() { upstream.Close(); listener.Close(); <-finished })
 	fingerprint := sha256.Sum256(certificate.Certificate[0])
-	pin := hex.EncodeToString(fingerprint[:])
-	if _, err := f.service.Relay.Upsert(t.Context(), relay.Node{ID: id, Name: "Fixture relay", Address: "tls://" + listener.Addr().String(), CertSHA256: &pin, Enabled: true}); err != nil {
-		t.Fatal(err)
-	}
-	if health, err := f.service.Relay.Check(t.Context(), id); err != nil || !health.Ticket || health.Version == "" {
-		t.Fatalf("signed info probe did not measure the real relay: %v", err)
-	}
-	return keys
+	return "tls://" + listener.Addr().String(), hex.EncodeToString(fingerprint[:]), keys
 }
 
 func TestSignedSessionsAndRelayTickets(t *testing.T) {

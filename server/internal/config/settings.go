@@ -26,18 +26,20 @@ type Bucket struct {
 func (b Bucket) Window() time.Duration { return time.Duration(b.Seconds) * time.Second }
 
 type Limits struct {
-	LoginIP           Bucket `json:"loginIP"`
-	LoginFailures     Bucket `json:"loginFailures"`
-	RegisterIP        Bucket `json:"registerIP"`
-	MailPerAddress    Bucket `json:"mailPerAddress"`
-	DeviceCodeIP      Bucket `json:"deviceCodeIP"`
-	DeviceAPI         Bucket `json:"deviceAPI"`
-	SessionAccount    Bucket `json:"sessionAccount"`
-	SessionTarget     Bucket `json:"sessionTarget"`
-	SessionDevice     Bucket `json:"sessionDevice"`
-	SessionIP         Bucket `json:"sessionIP"`
-	SessionConcurrent int    `json:"sessionConcurrent"`
-	Enrollment        Bucket `json:"enrollment"`
+	LoginIP                 Bucket `json:"loginIP"`
+	LoginFailures           Bucket `json:"loginFailures"`
+	RegisterIP              Bucket `json:"registerIP"`
+	MailPerAddress          Bucket `json:"mailPerAddress"`
+	DeviceCodeIP            Bucket `json:"deviceCodeIP"`
+	DeviceAPI               Bucket `json:"deviceAPI"`
+	SessionAccount          Bucket `json:"sessionAccount"`
+	SessionTarget           Bucket `json:"sessionTarget"`
+	SessionDevice           Bucket `json:"sessionDevice"`
+	SessionIP               Bucket `json:"sessionIP"`
+	SessionConcurrent       int    `json:"sessionConcurrent"`
+	SessionFailureThreshold int    `json:"sessionFailureThreshold"`
+	SessionSuspendSeconds   int    `json:"sessionSuspendSeconds"`
+	Enrollment              Bucket `json:"enrollment"`
 }
 
 type Settings struct {
@@ -70,6 +72,7 @@ func Defaults() Settings {
 			DeviceCodeIP: Bucket{20, 3600}, DeviceAPI: Bucket{600, 60},
 			SessionAccount: Bucket{20, 3600}, SessionTarget: Bucket{6, 3600}, SessionConcurrent: 3,
 			SessionDevice: Bucket{20, 3600}, SessionIP: Bucket{120, 3600},
+			SessionFailureThreshold: 10, SessionSuspendSeconds: 86400,
 			Enrollment: Bucket{12, 3600},
 		},
 		POWBits: 18,
@@ -152,6 +155,10 @@ func (s Settings) validate() error {
 	}
 	if s.Limits.SessionConcurrent < 1 {
 		return errors.New("invalid maximum of concurrent sessions")
+	}
+	if s.Limits.SessionFailureThreshold < 1 || s.Limits.SessionFailureThreshold > 100000 ||
+		s.Limits.SessionSuspendSeconds < 1 || s.Limits.SessionSuspendSeconds > 365*86400 {
+		return errors.New("invalid session suspension policy")
 	}
 	return nil
 }
