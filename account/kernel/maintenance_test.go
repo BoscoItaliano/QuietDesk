@@ -372,6 +372,62 @@ func TestOfflineRecoveryRefreshesRosterAndCursorResetKeepsRevocation(t *testing.
 	}
 }
 
+func TestEnrollmentCanBeRevokedAgainAfterTheFirstNoticeAgesOut(t *testing.T) {
+	f := newExchangeFixture(t)
+	k := f.kernel(t, fixtureAccount, 7*24*time.Hour)
+	k.mu.Lock()
+	active := k.sessionLocked(k.work)
+	k.mu.Unlock()
+	list := func() {
+		t.Helper()
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		next := k.state
+		dir := wire.DirectoryResponse{Rev: next.Directory.Rev + 1, Devices: []wire.DirectoryDevice{{UUID: fixturePeer}}}
+		k.updateDirectoryLocked(&next, dir, f.clock.Now().Unix())
+		if err := k.storeLocked(next); err != nil {
+			t.Fatal(err)
+		}
+		k.directoryCheckedAt = f.clock.Now()
+	}
+	revoke := func(mark revocation) {
+		t.Helper()
+		if err := k.markRevocations(active, []revocation{mark}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list()
+	first := f.clock.Now().Unix()
+	revoke(revocation{device: fixturePeer, at: first, seq: 1})
+	f.clock.advance(2 * time.Second)
+	intermediate := wire.Certificate{DeviceUUID: fixturePeer, IssuedAt: f.clock.Now().Unix()}
+	list()
+	f.clock.advance(25 * time.Hour)
+	if slices.Contains(k.Snapshot().Revoked, fixturePeer) {
+		t.Fatal("the first visible notice should have aged out")
+	}
+	second := f.clock.Now().Unix()
+	revoke(revocation{device: fixturePeer, seq: 4})
+	if view := k.Snapshot(); view.RevokedAt[fixturePeer] != second || !slices.Contains(view.Revoked, fixturePeer) || len(view.Devices) != 0 {
+		t.Fatal("the second removal did not publish a replacement marker")
+	}
+
+	f.clock.advance(time.Second)
+	list()
+	revoke(revocation{device: fixturePeer, seq: 4})
+	revoke(revocation{device: fixturePeer, at: first, seq: 1})
+	if view := k.Snapshot(); view.RevokedAt[fixturePeer] != second || len(view.Devices) != 1 {
+		t.Fatal("replaying an old event changed the cutoff or erased new membership")
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.explicitlyRevokedLocked(intermediate) || k.explicitlyRevokedLocked(wire.Certificate{
+		DeviceUUID: fixturePeer, IssuedAt: f.clock.Now().Unix(),
+	}) {
+		t.Fatal("the second cutoff did not distinguish the two certificates")
+	}
+}
+
 func TestSuspendedAccountRetainsIdentityAndRechecksAfterFiveMinutes(t *testing.T) {
 	f := newKernelFixture(t)
 	k, options := f.open(t)

@@ -15,7 +15,7 @@ pub(super) struct ViewerTarget {
     account: Account,
     membership: Membership,
     device: AccountDevice,
-    cached: Mutex<Option<(AccountRoute, AccountCredential)>>,
+    cached: Mutex<Option<(AccountRoute, AccountCredential, i64)>>,
 }
 
 pub(super) struct ViewerRoute {
@@ -26,6 +26,7 @@ pub(super) struct ViewerRoute {
     route: AccountRoute,
     _lease: Option<LineLease>,
     started: i64,
+    cutoff: i64,
 }
 
 struct Dial {
@@ -43,19 +44,20 @@ impl ViewerTarget {
     }
 
     pub(super) async fn connect(&self) -> Result<(SecureStream, Message, ViewerRoute)> {
-        if !self.account.permits(&self.membership, self.device.uuid) {
+        let Some(cutoff) = self.account.peer_cutoff(&self.membership, self.device.uuid) else {
             return Err(DeskError::invalid("此设备已被移出账号或本机登录已失效"));
-        }
+        };
         let cached = self.cached.lock().unwrap().clone();
-        if let Some((route, credential)) = cached
+        if let Some((route, credential, cached_cutoff)) = cached
+            && cutoff <= cached_cutoff
             && credential.exp > unix_time()
             && let Ok(dial) = self.prepare_route(&route).await
             && let Ok((stream, hello)) = trusted(dial.endpoint, &credential).await
         {
-            if !self.account.permits(&self.membership, self.device.uuid) {
+            if !self.current_at(cached_cutoff) {
                 return Err(DeskError::invalid("账号状态在重连期间发生变化"));
             }
-            return Ok((stream, hello, self.connection(route, credential, dial.lease)));
+            return Ok((stream, hello, self.connection(route, credential, dial.lease, cached_cutoff)));
         }
         self.cached.lock().unwrap().take();
 
@@ -104,11 +106,11 @@ impl ViewerTarget {
                 ExchangeResult::Rejected(rejection) => return Err(DeskError::invalid(rejection.message)),
             };
             let (stream, hello) = trusted(dial.endpoint, &credential).await?;
-            if !self.account.permits(&self.membership, self.device.uuid) {
+            if !self.current_at(cutoff) {
                 return Err(DeskError::invalid("账号状态在握手期间发生变化"));
             }
-            *self.cached.lock().unwrap() = Some((route.clone(), credential.clone()));
-            return Ok((stream, hello, self.connection(route, credential, dial.lease)));
+            *self.cached.lock().unwrap() = Some((route.clone(), credential.clone(), cutoff));
+            return Ok((stream, hello, self.connection(route, credential, dial.lease, cutoff)));
         }
         let error = if all_closed_after_prefix {
             "对端版本不支持账号直连，请升级对端或改用配对码连接。".into()
@@ -135,7 +137,11 @@ impl ViewerTarget {
         }
     }
 
-    fn connection(&self, route: AccountRoute, credential: AccountCredential, lease: Option<LineLease>) -> ViewerRoute {
+    fn current_at(&self, cutoff: i64) -> bool {
+        self.account.peer_cutoff(&self.membership, self.device.uuid).is_some_and(|current| current <= cutoff)
+    }
+
+    fn connection(&self, route: AccountRoute, credential: AccountCredential, lease: Option<LineLease>, cutoff: i64) -> ViewerRoute {
         ViewerRoute {
             credential,
             account: self.account.clone(),
@@ -144,6 +150,7 @@ impl ViewerTarget {
             route,
             _lease: lease,
             started: unix_time(),
+            cutoff,
         }
     }
 }
@@ -174,7 +181,7 @@ impl ViewerRoute {
     }
 
     pub fn valid(&self) -> bool {
-        self.credential.exp > unix_time() && self.account.permits(&self.membership, self.device.uuid)
+        self.credential.exp > unix_time() && self.account.peer_cutoff(&self.membership, self.device.uuid).is_some_and(|current| current <= self.cutoff)
     }
 
     pub fn revoked_result() -> ViewerEnd {

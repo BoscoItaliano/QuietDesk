@@ -205,11 +205,13 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
     public let settings: AccountSettingsState
     public let revoked: [UUID]
     public let notices: [AccountNoticeState]
+    private let revokedAt: [String: Int64]?
 
     public init(rev: UInt64, phase: AccountPhase, server: AccountServerState = .init(),
                 login: AccountLoginState = .init(), account: AccountProfileState? = nil,
                 device: AccountLocalDeviceState, lines: [AccountLineState] = [], devices: [AccountPeerState] = [],
-                settings: AccountSettingsState = .init(), revoked: [UUID] = [], notices: [AccountNoticeState] = []) {
+                settings: AccountSettingsState = .init(), revoked: [UUID] = [], notices: [AccountNoticeState] = [],
+                revokedAt: [String: Int64]? = nil) {
         self.rev = rev
         self.phase = phase
         self.server = server
@@ -221,6 +223,20 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
         self.settings = settings
         self.revoked = revoked
         self.notices = notices
+        self.revokedAt = revokedAt
+    }
+
+    public var revocationCutoffs: [UUID: Int64] {
+        if let revokedAt {
+            return revokedAt.reduce(into: [:]) { result, entry in
+                if let uuid = UUID(uuidString: entry.key) { result[uuid] = entry.value }
+            }
+        }
+        return revoked.reduce(into: [:]) { $0[$1] = 1 }
+    }
+
+    public func revocations(newerThan previous: [UUID: Int64]) -> Set<UUID> {
+        Set(revocationCutoffs.compactMap { $0.value > (previous[$0.key] ?? 0) ? $0.key : nil })
     }
 }
 

@@ -226,7 +226,7 @@ func (k *Kernel) pollEvents(active session) error {
 		return ErrInternal
 	}
 	var notices []Notice
-	var revoked []string
+	var revoked []revocation
 	refreshDirectory, refreshInfo, signOut := false, false, false
 	for _, event := range response.Events {
 		if event.Seq <= current || event.Seq > response.Cursor {
@@ -236,13 +236,14 @@ func (k *Kernel) pollEvents(active session) error {
 		switch event.Type {
 		case wire.EventDeviceRevoked:
 			var device wire.DeviceRevokedEvent
-			if json.Unmarshal(event.Data, &device) != nil || !wire.ValidDeviceUUID(device.UUID) {
+			if json.Unmarshal(event.Data, &device) != nil || !wire.ValidDeviceUUID(device.UUID) ||
+				!validRevocationTime(device.At, active.client.now()) {
 				return ErrInternal
 			}
 			if device.UUID == active.identity.UUID {
 				signOut = true
 			} else {
-				revoked = append(revoked, device.UUID)
+				revoked = append(revoked, revocation{device: device.UUID, at: device.At, seq: event.Seq})
 				refreshDirectory = true
 			}
 		case wire.EventAccountSignedOut:
@@ -370,6 +371,9 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirect
 		}
 	}
 	next.Cursor, next.ClockOffset = cursor, active.client.clockOffset()
+	if cursor != nil && next.LastRevocationSeq > *cursor {
+		next.LastRevocationSeq = 0
+	}
 	if err := k.storeLocked(next); err != nil {
 		return err
 	}
@@ -392,15 +396,25 @@ func (k *Kernel) updateDirectoryLocked(state *diskState, next wire.DirectoryResp
 		}
 	}
 	for _, before := range state.Directory.Devices {
-		if !membership[before.UUID] && retained[before.UUID] == 0 {
+		if !membership[before.UUID] && now > retained[before.UUID] {
 			retained[before.UUID] = now
 		}
 	}
 	state.Directory, state.Revocations = next, retained
 }
 
-func (k *Kernel) markRevocations(active session, ids []string) error {
-	if len(ids) == 0 {
+type revocation struct {
+	device string
+	at     int64
+	seq    int64
+}
+
+func validRevocationTime(at int64, now time.Time) bool {
+	return at >= 0 && at <= now.Add(wire.CertificateClockTolerance).Unix()
+}
+
+func (k *Kernel) markRevocations(active session, updates []revocation) error {
+	if len(updates) == 0 {
 		return nil
 	}
 	k.mu.Lock()
@@ -409,16 +423,35 @@ func (k *Kernel) markRevocations(active session, ids []string) error {
 		return context.Canceled
 	}
 	next := k.state
-	k.directoryEpoch++
 	next.Revocations = cloneRevocations(next.Revocations)
-	next.Directory.Devices = slices.DeleteFunc(slices.Clone(next.Directory.Devices), func(device wire.DirectoryDevice) bool {
-		return slices.Contains(ids, device.UUID)
-	})
+	removed := make(map[string]bool, len(updates))
 	now := active.client.now().Unix()
-	for _, id := range ids {
-		if next.Revocations[id] == 0 {
-			next.Revocations[id] = now
+	for _, update := range updates {
+		at := update.at
+		if at == 0 {
+			// Old servers omit the transaction time. Persist the event boundary before
+			// refreshing the directory so a retry cannot revoke the same device twice.
+			if update.seq != 0 {
+				if update.seq <= next.LastRevocationSeq {
+					continue
+				}
+				next.LastRevocationSeq = update.seq
+			}
+			at = now
 		}
+		if at > next.Revocations[update.device] {
+			next.Revocations[update.device] = at
+			removed[update.device] = true
+		}
+	}
+	if len(removed) == 0 && next.LastRevocationSeq == k.state.LastRevocationSeq {
+		return nil
+	}
+	if len(removed) > 0 {
+		k.directoryEpoch++
+		next.Directory.Devices = slices.DeleteFunc(slices.Clone(next.Directory.Devices), func(device wire.DirectoryDevice) bool {
+			return removed[device.UUID]
+		})
 	}
 	if err := k.storeLocked(next); err != nil {
 		k.state = next

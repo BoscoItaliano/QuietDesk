@@ -18,7 +18,7 @@ final class AccountHostAccess {
     private var allowedAccount: UUID?
     private var generation = UUID()
     private var change: UInt64 = 0
-    private var previousRevocations: Set<UUID> = []
+    private var previousRevocations: [UUID: Int64] = [:]
     private var previousDevices: Set<UUID> = []
     private var invalidatedAt: [UUID: UInt64] = [:]
 
@@ -47,10 +47,9 @@ final class AccountHostAccess {
             return Change(invalidatesEveryone: invalidatesEveryone, removedDevices: [])
         }
 
-        let revoked = Set(state.revoked)
         let devices = Set(state.devices.map(\.uuid))
-        let removed = revoked.subtracting(previousRevocations).union(previousDevices.subtracting(devices))
-        previousRevocations = revoked
+        let removed = state.revocations(newerThan: previousRevocations).union(previousDevices.subtracting(devices))
+        previousRevocations = state.revocationCutoffs
         previousDevices = devices
         if !removed.isEmpty {
             change &+= 1

@@ -3379,12 +3379,14 @@ final class DeskModel: ObservableObject, Identifiable {
                 throw PortMappingManager.RouteOpenFailure.terminal("账号设备已移除或登录已失效")
             }
             let runner = AccountRouteRunner(bridge: self.services.account.bridge)
+            let originalCutoff = self.services.account.snapshot?.revocationCutoffs[destination.peer.uuid] ?? 0
             var lease: AccountRouteLease?
             let work = Task { @MainActor [weak self] in
                 do {
                     let resolved = try await runner.connect(destination, cached: cached)
                     guard !Task.isCancelled, let self, destination.matches(self.services.account.snapshot),
-                          self.services.account.snapshot?.devices.contains(where: { $0.uuid == destination.peer.uuid }) == true else {
+                          self.services.account.snapshot?.devices.contains(where: { $0.uuid == destination.peer.uuid }) == true,
+                          (self.services.account.snapshot?.revocationCutoffs[destination.peer.uuid] ?? 0) <= originalCutoff else {
                         resolved.lease.close()
                         return
                     }
@@ -3405,7 +3407,8 @@ final class DeskModel: ObservableObject, Identifiable {
             let subscription = self.services.account.$snapshot.dropFirst().sink { snapshot in
                 Task { @MainActor in
                     guard !work.isCancelled else { return }
-                    if !destination.matches(snapshot) || snapshot?.devices.contains(where: { $0.uuid == destination.peer.uuid }) != true {
+                    if !destination.matches(snapshot) || snapshot?.devices.contains(where: { $0.uuid == destination.peer.uuid }) != true
+                        || (snapshot?.revocationCutoffs[destination.peer.uuid] ?? 0) > originalCutoff {
                         work.cancel()
                         lease?.close()
                         failed(.terminal("账号设备已移除或登录已失效"))
@@ -3802,11 +3805,13 @@ final class DeskModel: ObservableObject, Identifiable {
             beginConnection(target)
         case .account(let destination):
             let attempt = AccountViewerAttempt(destination)
+            let originalCutoff = services.account.snapshot?.revocationCutoffs[destination.peer.uuid] ?? 0
             accountAttempt = attempt
             attempt.subscription = services.account.$snapshot.sink { [weak self, weak attempt] snapshot in
                 Task { @MainActor in
                     guard let self, let attempt, self.accountAttempt === attempt else { return }
-                    if !attempt.destination.matches(snapshot) || snapshot?.devices.contains(where: { $0.uuid == destination.peer.uuid }) != true {
+                    if !attempt.destination.matches(snapshot) || snapshot?.devices.contains(where: { $0.uuid == destination.peer.uuid }) != true
+                        || (snapshot?.revocationCutoffs[destination.peer.uuid] ?? 0) > originalCutoff {
                         self.stop(reason: "账号设备已移除或会话登录已失效")
                         self.connectionError = "账号设备已移除或会话登录已失效"
                     }

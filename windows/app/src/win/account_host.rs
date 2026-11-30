@@ -33,6 +33,7 @@ struct Grant {
     account: Account,
     membership: Membership,
     peer: Uuid,
+    cutoff: i64,
     deadline: Instant,
 }
 
@@ -92,7 +93,8 @@ impl Host {
             return Err(DeskError::invalid("账号连接请求过于频繁"));
         }
         let account = self.slot.get().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
-        let membership = account.snapshot().and_then(|state| state.membership()).ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
+        let state = account.snapshot().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
+        let membership = state.membership().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
         let mut issued = None;
         let issued_id = &mut issued;
         let callback_account = account.clone();
@@ -127,6 +129,7 @@ impl Host {
                 account: callback_account,
                 membership,
                 peer,
+                cutoff: state.revocation_cutoff(peer),
                 deadline,
             };
             if !valid(&grant) || grants.len() >= 128 {
@@ -150,6 +153,6 @@ impl Host {
 fn valid(grant: &Grant) -> bool {
     grant.deadline > Instant::now()
         && grant.account.snapshot().is_some_and(|state| {
-            state.settings.account_direct && state.membership().as_ref() == Some(&grant.membership) && !state.revoked.contains(&grant.peer)
+            state.settings.account_direct && state.membership().as_ref() == Some(&grant.membership) && state.revocation_cutoff(grant.peer) <= grant.cutoff
         })
 }

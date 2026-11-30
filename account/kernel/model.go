@@ -165,17 +165,18 @@ type Notice struct {
 }
 
 type Snapshot struct {
-	Rev      uint64           `json:"rev"`
-	Phase    Phase            `json:"phase"`
-	Server   ServerSnapshot   `json:"server"`
-	Login    LoginSnapshot    `json:"login"`
-	Account  *AccountSnapshot `json:"account"`
-	Device   DeviceSnapshot   `json:"device"`
-	Lines    []LineSnapshot   `json:"lines"`
-	Devices  []PeerSnapshot   `json:"devices"`
-	Settings Settings         `json:"settings"`
-	Revoked  []string         `json:"revoked"`
-	Notices  []Notice         `json:"notices"`
+	Rev       uint64           `json:"rev"`
+	Phase     Phase            `json:"phase"`
+	Server    ServerSnapshot   `json:"server"`
+	Login     LoginSnapshot    `json:"login"`
+	Account   *AccountSnapshot `json:"account"`
+	Device    DeviceSnapshot   `json:"device"`
+	Lines     []LineSnapshot   `json:"lines"`
+	Devices   []PeerSnapshot   `json:"devices"`
+	Settings  Settings         `json:"settings"`
+	Revoked   []string         `json:"revoked"`
+	RevokedAt map[string]int64 `json:"revokedAt,omitempty"`
+	Notices   []Notice         `json:"notices"`
 }
 
 type ServerProbe struct {

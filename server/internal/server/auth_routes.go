@@ -241,8 +241,8 @@ func (s *Services) rename(w http.ResponseWriter, r *http.Request) {
 
 func (s *Services) revoke(w http.ResponseWriter, r *http.Request) {
 	actor, _ := auth.DeviceActor(r.Context())
-	err := s.Devices.Revoke(r.Context(), actor, r.PathValue("uuid"))
-	s.reply(w, http.StatusOK, wire.OKResponse{OK: true}, err)
+	at, err := s.Devices.Revoke(r.Context(), actor, r.PathValue("uuid"))
+	s.reply(w, http.StatusOK, wire.DeviceRemoveResponse{OK: true, RevokedAt: at}, err)
 }
 
 func (s *Services) enrollmentToken(w http.ResponseWriter, r *http.Request) {

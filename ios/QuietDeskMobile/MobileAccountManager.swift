@@ -318,7 +318,7 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         try Task.checkCancellation()
         runtimeError = nil
         guard case .changed(let next) = update, next.rev >= (snapshot?.rev ?? 0) else { return }
-        executor.reconcile(next, previouslyRevoked: Set(snapshot?.revoked ?? []))
+        executor.reconcile(next, previouslyRevoked: snapshot?.revocationCutoffs ?? [:])
         snapshot = next
         defaults?.set(!next.server.url.isEmpty || next.account != nil, forKey: Self.resumeKey)
     }

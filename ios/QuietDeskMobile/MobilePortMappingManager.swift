@@ -71,7 +71,7 @@ public final class MobilePortMappingManager: ObservableObject {
     private let tailnet: MobileTailnetManager?
     private let account: MobileAccountManager?
     private var accountObservation: AnyCancellable?
-    private var knownAccountRevocations: Set<UUID> = []
+    private var knownAccountRevocations: [UUID: Int64] = [:]
     private var pendingAccount: [UUID: (device: UUID, task: Task<Void, Never>)] = [:]
     private var active: [UUID: ActiveEntry] = [:]
 
@@ -319,9 +319,8 @@ public final class MobilePortMappingManager: ObservableObject {
 
     private func applyAccountState(_ snapshot: AccountStateSnapshot?) {
         guard let snapshot else { return }
-        let revoked = Set(snapshot.revoked)
-        let newlyRevoked = revoked.subtracting(knownAccountRevocations)
-        knownAccountRevocations = revoked
+        let newlyRevoked = snapshot.revocations(newerThan: knownAccountRevocations)
+        knownAccountRevocations = snapshot.revocationCutoffs
         let present = Set(snapshot.devices.map(\.uuid))
         func unavailable(_ id: UUID) -> Bool {
             snapshot.phase != .loggedIn || newlyRevoked.contains(id) || !present.contains(id)

@@ -163,6 +163,8 @@ pub(super) struct Snapshot {
     pub settings: Preferences,
     #[serde(default)]
     pub revoked: Vec<Uuid>,
+    #[serde(default, rename = "revokedAt")]
+    revoked_at: HashMap<Uuid, i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +175,10 @@ pub(super) struct Membership {
 }
 
 impl Snapshot {
+    pub fn revocation_cutoff(&self, peer: Uuid) -> i64 {
+        self.revoked_at.get(&peer).copied().unwrap_or_else(|| i64::from(self.revoked.contains(&peer)))
+    }
+
     pub fn membership(&self) -> Option<Membership> {
         if self.phase != Phase::LoggedIn {
             return None;
@@ -361,8 +367,9 @@ impl Account {
         self.0.process.lock().unwrap().process.take();
     }
 
-    pub fn permits(&self, membership: &Membership, peer: Uuid) -> bool {
-        self.snapshot().is_some_and(|state| state.membership().as_ref() == Some(membership) && !state.revoked.contains(&peer))
+    pub fn peer_cutoff(&self, membership: &Membership, peer: Uuid) -> Option<i64> {
+        let state = self.snapshot()?;
+        (state.membership().as_ref() == Some(membership) && state.devices.iter().any(|entry| entry.device.uuid == peer)).then(|| state.revocation_cutoff(peer))
     }
 
     fn channel(&self) -> std::result::Result<Arc<Channel>, AccountBridgeError> {

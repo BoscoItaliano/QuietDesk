@@ -55,17 +55,17 @@ struct Permission {
     states: watch::Receiver<AccountState>,
     epoch: u64,
     peer: Uuid,
-    already_revoked: bool,
+    cutoff: i64,
     listed: bool,
 }
 
 impl Permission {
     fn new(states: watch::Receiver<AccountState>, peer: Uuid) -> Option<Self> {
-        let (epoch, already_revoked, listed) = {
+        let (epoch, cutoff, listed) = {
             let state = states.borrow();
             (
                 state.host_epoch()?,
-                state.has_revocation(peer),
+                state.revocation_cutoff(peer),
                 state.lists(peer),
             )
         };
@@ -73,15 +73,15 @@ impl Permission {
             states,
             epoch,
             peer,
-            already_revoked,
+            cutoff,
             listed,
         })
     }
 
     fn valid_in(&self, state: &AccountState) -> bool {
         state.host_epoch() == Some(self.epoch)
-            && (!state.has_revocation(self.peer)
-                || self.already_revoked && (!self.listed || state.lists(self.peer)))
+            && state.revocation_cutoff(self.peer) <= self.cutoff
+            && (!self.listed || state.lists(self.peer))
     }
 
     async fn invalidated(&self) {
@@ -340,5 +340,31 @@ mod tests {
         updates.send(signed_in(vec![peer])).unwrap();
         expired.permission.invalidated().await;
         assert!(!expired.permission.valid_in(&states.borrow()));
+    }
+
+    #[tokio::test]
+    async fn a_second_revocation_invalidates_a_grant_even_if_the_peer_rejoins_before_polling() {
+        let account = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        let snapshot = |cutoff| {
+            serde_json::from_value::<AccountState>(json!({
+                "rev": cutoff, "phase": "loggedIn", "account": { "id": account },
+                "devices": [{ "uuid": peer, "nid": 123456789 }],
+                "settings": { "accountDirect": true },
+                "revoked": [peer], "revokedAt": { (peer.to_string()): cutoff }
+            }))
+            .unwrap()
+        };
+        let (updates, states) = watch::channel(snapshot(100));
+        let old = Permission::new(states.clone(), peer).unwrap();
+        assert!(old.valid_in(&states.borrow()));
+        updates.send(snapshot(200)).unwrap();
+        old.invalidated().await;
+        assert!(!old.valid_in(&states.borrow()));
+        assert!(
+            Permission::new(states.clone(), peer)
+                .unwrap()
+                .valid_in(&states.borrow())
+        );
     }
 }

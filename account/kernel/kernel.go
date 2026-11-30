@@ -202,6 +202,9 @@ func (k *Kernel) Snapshot() Snapshot {
 	state.Devices = slices.Clone(state.Devices)
 	state.Lines = slices.Clone(state.Lines)
 	state.Revoked = slices.Clone(state.Revoked)
+	if state.RevokedAt != nil {
+		state.RevokedAt = cloneRevocations(state.RevokedAt)
+	}
 	state.Notices = slices.Clone(state.Notices)
 	return state
 }
@@ -234,6 +237,9 @@ func (k *Kernel) refreshLocked() {
 			if device.UUID == s.Identity.UUID {
 				next.Device.Name = device.Name
 			}
+		}
+		if len(s.Revocations) > 0 {
+			next.RevokedAt = s.Revocations
 		}
 		for id, at := range s.Revocations {
 			if now.Sub(time.Unix(at, 0)) < visibleRevocations {

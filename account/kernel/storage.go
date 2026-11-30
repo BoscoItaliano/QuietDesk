@@ -86,6 +86,7 @@ type diskState struct {
 	Cursor              *int64                 `json:"cursor,omitempty"`
 	Settings            Settings               `json:"settings"`
 	Revocations         map[string]int64       `json:"revocations,omitempty"`
+	LastRevocationSeq   int64                  `json:"lastRevocationSeq,omitempty"`
 	Lines               []wire.Line            `json:"lines,omitempty"`
 	DisabledLines       map[string]bool        `json:"disabledLines,omitempty"`
 	LinesCleanupPending bool                   `json:"linesCleanupPending,omitempty"`

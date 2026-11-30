@@ -166,7 +166,7 @@ public final class MobileViewerSession: ObservableObject {
     private var accountSessionStartedAt: Int64?
     private var accountTargetID: UUID?
     private var accountSessionPreviouslyEstablished = false
-    private var knownAccountRevocations: Set<UUID> = []
+    private var knownAccountRevocations: [UUID: Int64] = [:]
     private let audioPlayer: MobileAudioPlayer
     private let clipboardBaseDirectory: URL?
     private var clipboardCoordinator: MobileClipboardCoordinator?
@@ -889,7 +889,7 @@ public final class MobileViewerSession: ObservableObject {
 
         accountTargetID = deviceID
         if accountObservation == nil {
-            knownAccountRevocations = Set(account.snapshot?.revoked ?? [])
+            knownAccountRevocations = account.snapshot?.revocationCutoffs ?? [:]
             accountObservation = account.$snapshot.sink { [weak self] state in
                 Task { @MainActor [weak self] in self?.handleAccountState(state) }
             }
@@ -926,9 +926,8 @@ public final class MobileViewerSession: ObservableObject {
 
     private func handleAccountState(_ state: AccountStateSnapshot?) {
         guard let id = accountTargetID, let state else { return }
-        let revoked = Set(state.revoked)
-        let newlyRevoked = revoked.subtracting(knownAccountRevocations)
-        knownAccountRevocations = revoked
+        let newlyRevoked = state.revocations(newerThan: knownAccountRevocations)
+        knownAccountRevocations = state.revocationCutoffs
         if newlyRevoked.contains(id) || (state.phase == .loggedIn && !state.devices.contains(where: { $0.uuid == id })) {
             stopInternal(reason: "对端设备已从账号中移除", resetTarget: true)
         } else if state.phase == .loggedOut {

@@ -139,7 +139,7 @@ func (s *Service) Register(ctx context.Context, tx *sql.Tx, account wire.Account
 				return wire.LoginResponse{}, err
 			}
 			if existing.status == "active" {
-				if err := s.revocationEvent(ctx, tx, existing.account, device.UUID); err != nil {
+				if err := s.revocationEvent(ctx, tx, existing.account, device.UUID, now); err != nil {
 					return wire.LoginResponse{}, err
 				}
 			}
@@ -268,26 +268,29 @@ func (s *Service) rename(ctx context.Context, actor auth.Actor, uuid, name strin
 	})
 }
 
-func (s *Service) Revoke(ctx context.Context, actor auth.Actor, uuid string) error {
+func (s *Service) Revoke(ctx context.Context, actor auth.Actor, uuid string) (int64, error) {
 	return s.revoke(ctx, actor.AccountID, actor.DeviceUUID, uuid, actor.IP)
 }
 
 func (s *Service) RevokeForAccount(ctx context.Context, account, uuid, ip string) error {
-	return s.revoke(ctx, account, "", uuid, ip)
+	_, err := s.revoke(ctx, account, "", uuid, ip)
+	return err
 }
 
-func (s *Service) revoke(ctx context.Context, account, authenticatedDevice, uuid, ip string) error {
+func (s *Service) revoke(ctx context.Context, account, authenticatedDevice, uuid, ip string) (int64, error) {
 	if !wire.ValidDeviceUUID(uuid) {
-		return notFound()
+		return 0, notFound()
 	}
-	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+	var revokedAt int64
+	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		if authenticatedDevice != "" {
 			if err := auth.RequireActive(ctx, tx, auth.Actor{AccountID: account, DeviceUUID: authenticatedDevice}); err != nil {
 				return err
 			}
 		}
+		revokedAt = s.Clock.Now().Unix()
 		result, err := tx.ExecContext(ctx, `UPDATE devices SET status='revoked',revoked_at=?
-			WHERE uuid=? AND account_id=? AND status='active'`, s.Clock.Now().Unix(), uuid, account)
+			WHERE uuid=? AND account_id=? AND status='active'`, revokedAt, uuid, account)
 		if err != nil {
 			return err
 		}
@@ -299,7 +302,7 @@ func (s *Service) revoke(ctx context.Context, account, authenticatedDevice, uuid
 		if err := revokeEnrollmentLinks(ctx, tx, account, uuid); err != nil {
 			return err
 		}
-		if err := s.revocationEvent(ctx, tx, account, uuid); err != nil {
+		if err := s.revocationEvent(ctx, tx, account, uuid, revokedAt); err != nil {
 			return err
 		}
 		kind, actor := "device", authenticatedDevice
@@ -308,6 +311,7 @@ func (s *Service) revoke(ctx context.Context, account, authenticatedDevice, uuid
 		}
 		return s.Audit.Write(ctx, tx, audit.Entry{ActorKind: kind, ActorID: actor, Action: "device.revoke", Target: uuid, IP: ip})
 	})
+	return revokedAt, err
 }
 
 func revokeEnrollmentLinks(ctx context.Context, db store.DBTX, account, uuid string) error {
@@ -315,9 +319,9 @@ func revokeEnrollmentLinks(ctx context.Context, db store.DBTX, account, uuid str
 	return err
 }
 
-func (s *Service) revocationEvent(ctx context.Context, tx *sql.Tx, account, uuid string) error {
+func (s *Service) revocationEvent(ctx context.Context, tx *sql.Tx, account, uuid string, at int64) error {
 	if err := s.Events.Publish(ctx, tx, events.Notification{AccountID: account,
-		Type: wire.EventDeviceRevoked, Data: wire.DeviceRevokedEvent{UUID: uuid}}); err != nil {
+		Type: wire.EventDeviceRevoked, Data: wire.DeviceRevokedEvent{UUID: uuid, At: at}}); err != nil {
 		return err
 	}
 	return s.changed(ctx, tx, account)

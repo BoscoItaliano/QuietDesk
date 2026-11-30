@@ -5,7 +5,7 @@ use quietdesk_core::account::{AccountBridge, AccountBridgeError, DeviceId};
 use quietdesk_core::error::{DeskError, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -78,6 +78,8 @@ pub struct AccountState {
     #[serde(default)]
     revoked: HashSet<Uuid>,
     #[serde(default)]
+    revoked_at: HashMap<Uuid, i64>,
+    #[serde(default)]
     settings: AccountSettings,
     #[serde(skip)]
     host_epoch: u64,
@@ -120,8 +122,11 @@ impl AccountState {
         (self.signed_in() && self.settings.account_direct).then_some(self.host_epoch)
     }
 
-    pub fn has_revocation(&self, peer: Uuid) -> bool {
-        self.revoked.contains(&peer)
+    pub fn revocation_cutoff(&self, peer: Uuid) -> i64 {
+        self.revoked_at
+            .get(&peer)
+            .copied()
+            .unwrap_or_else(|| i64::from(self.revoked.contains(&peer)))
     }
 
     pub fn lists(&self, peer: Uuid) -> bool {
@@ -191,6 +196,7 @@ impl Kernel {
             current.account = None;
             current.devices.clear();
             current.revoked.clear();
+            current.revoked_at.clear();
             current.host_epoch = current.host_epoch.wrapping_add(1);
         });
     }
@@ -258,14 +264,12 @@ impl Kernel {
 
     pub async fn wait_removed(&self, account: Uuid, peer: Uuid) {
         let mut updates = self.state.subscribe();
-        let already_revoked = updates.borrow().revoked.contains(&peer);
+        let cutoff = updates.borrow().revocation_cutoff(peer);
         let mut poll = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             let revision = {
                 let state = updates.borrow_and_update();
-                if !state.permits(account, peer)
-                    || !already_revoked && state.revoked.contains(&peer)
-                {
+                if !state.permits(account, peer) || state.revocation_cutoff(peer) > cutoff {
                     return;
                 }
                 state.rev

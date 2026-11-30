@@ -71,15 +71,15 @@ func (k *Kernel) RemoveDevice(ctx context.Context, uuid string) error {
 	if uuid == active.identity.UUID {
 		return ErrInvalid
 	}
-	var reply wire.OKResponse
+	var reply wire.DeviceRemoveResponse
 	err = k.deviceRequest(ctx, active, http.MethodDelete, "/devices/"+uuid, nil, &reply)
 	if err != nil {
 		return err
 	}
-	if !reply.OK {
+	if !reply.OK || !validRevocationTime(reply.RevokedAt, active.client.now()) {
 		return ErrInternal
 	}
-	return k.markRevocations(active, []string{uuid})
+	return k.markRevocations(active, []revocation{{device: uuid, at: reply.RevokedAt}})
 }
 
 type EnrollmentLink struct {

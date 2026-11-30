@@ -341,11 +341,12 @@ func TestRemovalDeliversTerminalEventAndRejectsNextSignedRequest(t *testing.T) {
 	cursor = currentCursor(t, other)
 	result = startPoll(t, other, cursor, 25)
 	waitForPolls(t, f.service.EventStream, 1)
-	signed[map[string]bool](t, owner, http.MethodDelete, "/devices/"+other.Device.UUID, nil, http.StatusOK)
+	removedReply := signed[wire.DeviceRemoveResponse](t, owner, http.MethodDelete, "/devices/"+other.Device.UUID, nil, http.StatusOK)
 	reply := decodeResponse[wire.EventsResponse](t, receivePoll(t, result, 2*time.Second), http.StatusOK)
 	var event wire.DeviceRevokedEvent
 	if len(reply.Events) != 1 || reply.Events[0].Type != wire.EventDeviceRevoked ||
-		json.Unmarshal(reply.Events[0].Data, &event) != nil || event.UUID != other.Device.UUID {
+		json.Unmarshal(reply.Events[0].Data, &event) != nil || event.UUID != other.Device.UUID ||
+		!removedReply.OK || removedReply.RevokedAt != f.clock().Unix() || event.At != removedReply.RevokedAt {
 		t.Fatalf("device removal failed to deliver its event: %+v", reply)
 	}
 	fail(t, other, http.MethodGet, "/events", nil, wire.CodeDeviceRevoked)

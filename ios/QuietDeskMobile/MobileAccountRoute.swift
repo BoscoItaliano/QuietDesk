@@ -66,12 +66,12 @@ final class MobileAccountRouteExecutor {
 
     func invalidate(_ device: UUID) { cache.removeValue(forKey: device) }
 
-    func reconcile(_ snapshot: AccountStateSnapshot, previouslyRevoked: Set<UUID>) {
+    func reconcile(_ snapshot: AccountStateSnapshot, previouslyRevoked: [UUID: Int64]) {
         guard snapshot.phase == .loggedIn, let account = snapshot.account?.id else {
             cache.removeAll()
             return
         }
-        let revoked = Set(snapshot.revoked).subtracting(previouslyRevoked)
+        let revoked = snapshot.revocations(newerThan: previouslyRevoked)
         let present = Set(snapshot.devices.map(\.uuid))
         let now = Date().timeIntervalSince1970
         cache = cache.filter { id, entry in

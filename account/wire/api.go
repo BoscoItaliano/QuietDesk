@@ -263,6 +263,12 @@ type RevisionEvent struct {
 
 type DeviceRevokedEvent struct {
 	UUID string `json:"uuid"`
+	At   int64  `json:"at,omitempty"`
+}
+
+type DeviceRemoveResponse struct {
+	OK        bool  `json:"ok"`
+	RevokedAt int64 `json:"revokedAt,omitempty"`
 }
 
 type AccountSignedOutEvent struct {
