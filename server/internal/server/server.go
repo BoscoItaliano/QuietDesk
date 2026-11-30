@@ -26,12 +26,15 @@ type Options struct {
 	Events     events.Publisher
 	CertSHA256 string
 	Mount      func(*http.ServeMux, *Services)
+	Lifecycle  context.Context
 }
 
 func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *http.ServeMux {
 	mux := http.NewServeMux()
 	services := NewServices(db, ring, options, logger)
 	services.mountAuth(mux)
+	services.mountDirectory(mux)
+	services.startDirectory(options.Lifecycle)
 	if options.Mount != nil {
 		options.Mount(mux, services)
 	}

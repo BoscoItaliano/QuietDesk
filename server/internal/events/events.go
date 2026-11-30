@@ -2,9 +2,13 @@ package events
 
 import (
 	"context"
-	"log/slog"
+	"database/sql"
+	"encoding/json"
+	"sync"
+	"time"
 
 	"quietdesk/account/wire"
+	"quietdesk/server/internal/clock"
 	"quietdesk/server/internal/store"
 )
 
@@ -20,11 +24,233 @@ type Publisher interface {
 	Publish(context.Context, store.DBTX, Notification) error
 }
 
-type Log struct{ Logger *slog.Logger }
+const (
+	retention     = 24 * time.Hour
+	watchInterval = 100 * time.Millisecond
+	pageSize      = 256
+)
 
-func (l Log) Publish(_ context.Context, _ store.DBTX, notice Notification) error {
-	if l.Logger != nil {
-		l.Logger.Debug("account event recorded", "type", notice.Type)
+type Stream struct {
+	DB    *sql.DB
+	Clock clock.Clock
+
+	mu          sync.Mutex
+	accounts    map[string]*subscription
+	waiters     int
+	watermark   int64
+	cancelWatch context.CancelFunc
+}
+
+type subscription struct {
+	count   int
+	changed chan struct{}
+}
+
+func New(db *sql.DB, c clock.Clock) *Stream {
+	return &Stream{DB: db, Clock: c, accounts: make(map[string]*subscription)}
+}
+
+// Publish stores a notification in the same transaction as its associated state change.
+func (s *Stream) Publish(ctx context.Context, db store.DBTX, notice Notification) error {
+	if notice.Type == wire.EventDirectoryChanged {
+		var rev int64
+		if err := db.QueryRowContext(ctx, `UPDATE accounts SET directory_rev=directory_rev+1
+			WHERE id=? RETURNING directory_rev`, notice.AccountID).Scan(&rev); err != nil {
+			return err
+		}
+		notice.Data = wire.RevisionEvent{Rev: rev}
 	}
-	return nil
+	if notice.Data == nil {
+		notice.Data = struct{}{}
+	}
+	data, err := json.Marshal(notice.Data)
+	if err != nil {
+		return err
+	}
+	now := s.Clock.Now().Unix()
+	if notice.ExcludeDevice != "" {
+		_, err = db.ExecContext(ctx, `INSERT INTO events (account_id,device_uuid,type,data_json,created_at)
+			SELECT account_id,uuid,?,?,? FROM devices
+			WHERE account_id=? AND status='active' AND uuid<>?`,
+			notice.Type, string(data), now, notice.AccountID, notice.ExcludeDevice)
+		return err
+	}
+	_, err = db.ExecContext(ctx, `INSERT INTO events (account_id,device_uuid,type,data_json,created_at)
+		VALUES (?,NULLIF(?,''),?,?,?)`, notice.AccountID, notice.DeviceUUID, notice.Type, string(data), now)
+	return err
+}
+
+func (s *Stream) Cleanup(ctx context.Context) error {
+	cutoff := s.Clock.Now().Add(-retention).Unix()
+	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO event_watermarks (account_id,device_uuid,seq)
+			SELECT account_id,COALESCE(device_uuid,''),MAX(seq) FROM events
+			WHERE created_at<=? GROUP BY account_id,device_uuid
+			ON CONFLICT (account_id,device_uuid) DO UPDATE SET seq=MAX(seq,excluded.seq)`, cutoff); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM events WHERE created_at<=?`, cutoff)
+		return err
+	})
+}
+
+func (s *Stream) read(ctx context.Context, account, device string, cursor *int64) (wire.EventsResponse, error) {
+	after := int64(0)
+	if cursor != nil {
+		after = *cursor
+	}
+	cutoff := s.Clock.Now().Add(-retention).Unix()
+	rows, err := s.DB.QueryContext(ctx, `WITH recorded AS (
+			SELECT seq,type,data_json,created_at FROM events
+			WHERE account_id=?1 AND (device_uuid IS NULL OR device_uuid=?2)
+		), head AS (
+			SELECT MAX(current) AS current, MAX(expired) AS expired FROM (
+				SELECT COALESCE(MAX(seq),0) AS current,
+					COALESCE(MAX(CASE WHEN created_at<=?3 THEN seq END),0) AS expired FROM recorded
+				UNION ALL
+				SELECT seq,seq FROM event_watermarks WHERE account_id=?1 AND device_uuid IN ('',?2)
+			)
+		), receiver AS (
+			SELECT EXISTS(SELECT 1 FROM devices d JOIN accounts a ON a.id=d.account_id
+				WHERE d.uuid=?2 AND d.account_id=?1 AND d.status='active' AND a.status='active') AS active
+		), page AS (
+			SELECT e.seq,e.type,e.data_json FROM recorded e,receiver r
+			WHERE ?4 AND e.seq>?5 AND e.created_at>?3
+			AND (r.active OR e.type='account.signedOut'
+				OR (e.type='device.revoked' AND json_extract(e.data_json,'$.uuid')=?2))
+			ORDER BY e.seq LIMIT ?6
+		)
+		SELECT head.current,head.expired,receiver.active,page.seq,page.type,page.data_json FROM head CROSS JOIN receiver LEFT JOIN page ON 1 ORDER BY page.seq`,
+		account, device, cutoff, cursor != nil, after, pageSize)
+	if err != nil {
+		return wire.EventsResponse{}, err
+	}
+	defer rows.Close()
+	reply := wire.EventsResponse{Cursor: after, Events: []wire.Event{}}
+	for rows.Next() {
+		var head, expired int64
+		var active bool
+		var seq sql.NullInt64
+		var eventType, data sql.NullString
+		if err := rows.Scan(&head, &expired, &active, &seq, &eventType, &data); err != nil {
+			return wire.EventsResponse{}, err
+		}
+		switch {
+		case cursor == nil:
+			reply.Cursor = head
+		case (after < expired || after > head) && (active || !seq.Valid):
+			return wire.EventsResponse{Cursor: head, Reset: true}, nil
+		case seq.Valid:
+			reply.Cursor = seq.Int64
+			reply.Events = append(reply.Events, wire.Event{Seq: seq.Int64, Type: wire.EventType(eventType.String), Data: json.RawMessage(data.String)})
+		}
+	}
+	return reply, rows.Err()
+}
+
+func (s *Stream) Poll(ctx context.Context, account, device string, cursor *int64, wait time.Duration) (wire.EventsResponse, error) {
+	if wait == 0 || cursor == nil {
+		return s.read(ctx, account, device, cursor)
+	}
+	sub, leave := s.subscribe(account)
+	defer leave()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		s.mu.Lock()
+		changed := sub.changed
+		s.mu.Unlock()
+		response, err := s.read(ctx, account, device, cursor)
+		if err != nil || response.Reset || len(response.Events) > 0 {
+			return response, err
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+			return response, nil
+		case <-ctx.Done():
+			return wire.EventsResponse{}, ctx.Err()
+		}
+	}
+}
+
+func (s *Stream) Waiting() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.waiters
+}
+
+func (s *Stream) subscribe(account string) (*subscription, func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.waiters == 0 {
+		ctx, cancel := context.WithCancel(context.Background())
+		s.cancelWatch = cancel
+		go s.watch(ctx)
+	}
+	sub := s.accounts[account]
+	if sub == nil {
+		sub = &subscription{changed: make(chan struct{})}
+		s.accounts[account] = sub
+	}
+	sub.count++
+	s.waiters++
+	return sub, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		sub.count--
+		s.waiters--
+		if sub.count == 0 {
+			delete(s.accounts, account)
+		}
+		if s.waiters == 0 {
+			s.cancelWatch()
+		}
+	}
+}
+
+// Watching committed rows keeps transaction rollbacks invisible even when callers publish before commit.
+func (s *Stream) watch(ctx context.Context) {
+	ticker := time.NewTicker(watchInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.wakeCommittedAccounts(ctx)
+		}
+	}
+}
+
+func (s *Stream) wakeCommittedAccounts(ctx context.Context) {
+	s.mu.Lock()
+	last := s.watermark
+	s.mu.Unlock()
+	rows, err := s.DB.QueryContext(ctx, `SELECT account_id,MAX(seq) FROM events WHERE seq>? GROUP BY account_id`, last)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	changed := map[string]int64{}
+	for rows.Next() {
+		var account string
+		var seq int64
+		if rows.Scan(&account, &seq) != nil {
+			return
+		}
+		changed[account] = seq
+	}
+	if rows.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for account, seq := range changed {
+		s.watermark = max(s.watermark, seq)
+		if sub := s.accounts[account]; sub != nil {
+			close(sub.changed)
+			sub.changed = make(chan struct{})
+		}
+	}
 }

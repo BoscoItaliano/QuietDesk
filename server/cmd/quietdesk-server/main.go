@@ -265,7 +265,9 @@ func serve(ctx context.Context, opts options, id string, ring keys.Ring, stderr 
 	if err != nil {
 		return err
 	}
-	app := server.Options{ServerID: id, Name: "QuietDesk", Version: version, PublicURL: opts.publicURL,
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	app := server.Options{Lifecycle: ctx, ServerID: id, Name: "QuietDesk", Version: version, PublicURL: opts.publicURL,
 		Proxy: opts.proxy, Mail: mailer, CertSHA256: opts.certSHA256}
 	handler := httpx.Handler(server.Routes(ring.DB, ring, app, logger), opts.proxy, logger)
 	listener, err := net.Listen("tcp", opts.listen)
@@ -273,8 +275,6 @@ func serve(ctx context.Context, opts options, id string, ring keys.Ring, stderr 
 		return err
 	}
 	defer listener.Close()
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
 	httpServer := &http.Server{
 		TLSConfig: tlsConfig,
 		Handler:   handler, BaseContext: func(net.Listener) context.Context { return ctx },
