@@ -41,7 +41,7 @@ struct SharingView: View {
     @FocusState private var portFocused: Bool
 
     private var locked: Bool { model.active || model.working }
-    private var listenerSettingsLocked: Bool { locked || model.mappingHosting }
+    private var listenerSettingsLocked: Bool { locked || model.mappingHosting || model.fileTransferHosting }
 
     var body: some View {
         DeskSettingsPageTabs(tabs: Page.allCases.map { ($0, $0.rawValue) }, selection: $page) {
@@ -82,6 +82,7 @@ struct SharingView: View {
                         } trailing: {
                             VStack(alignment: .leading, spacing: 18) {
                                 clipboardAndFiles
+                                standaloneFiles
                                 relaySettings
                             }
                         }
@@ -355,6 +356,31 @@ struct SharingView: View {
         .frame(minHeight: 40)
     }
 
+    private var standaloneFiles: some View {
+        DeskSettingsGroup(title: "独立文件传输") {
+            Toggle("允许配对设备使用独立文件传输", isOn: $model.hostFileTransferEnabled)
+            Divider()
+            Toggle(isOn: Binding(get: { model.fileTransferHosting }, set: model.setFileTransferHosting)) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("关闭桌面共享时仍接受文件传输")
+                    Text(model.fileTransferHostingStatus)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DeskPalette.secondary)
+                }
+            }
+            .disabled(!model.hostFileTransferEnabled)
+            Text("无需屏幕录制或辅助功能权限。")
+                .font(.system(size: 12))
+                .foregroundStyle(DeskPalette.secondary)
+            Divider()
+            Picker("远端可访问范围", selection: $model.hostFileTransferRestrictedToReceivedFiles) {
+                Text("本机个人目录与磁盘卷").tag(false)
+                Text("仅限接收文件目录").tag(true)
+            }
+            .disabled(!model.hostFileTransferEnabled)
+        }
+    }
+
     private var sharingLockedNoticeGroup: some View {
         VStack(alignment: .leading, spacing: 9) {
             DeskSettingsGroup(title: "共享期间锁定") {
@@ -370,8 +396,8 @@ struct SharingView: View {
                         .foregroundStyle(DeskPalette.secondary)
                 }
             }
-            Text(model.mappingHosting
-                 ? "停止共享后可调整默认编码。调整监听端口还需停止独立映射服务。"
+            Text(model.mappingHosting || model.fileTransferHosting
+                 ? "停止共享后可调整默认编码。调整监听端口还需关闭独立服务。"
                  : "停止共享后可修改以上设置。当前会话的画质调整不会回写默认值。")
                 .font(.system(size: 12))
                 .foregroundStyle(DeskPalette.secondary)
@@ -624,8 +650,8 @@ struct SharingView: View {
         if locked {
             DeskCalloutBox(
                 title: model.working ? "共享正在准备，设置已锁定" : "共享运行中，设置已锁定",
-                message: model.mappingHosting
-                    ? "停止共享后可调整默认编码。修改监听端口还需停止独立映射服务。"
+                message: model.mappingHosting || model.fileTransferHosting
+                    ? "停止共享后可调整默认编码。修改监听端口还需关闭独立服务。"
                     : "停止共享后可调整监听端口和默认编码设置。",
                 symbol: "lock",
                 tone: .warning
@@ -633,7 +659,7 @@ struct SharingView: View {
         } else {
             DeskCalloutBox(
                 title: "监听端口已锁定",
-                message: "停止独立端口映射服务后可调整监听端口。",
+                message: "关闭独立服务后可调整监听端口。",
                 symbol: "lock",
                 tone: .warning
             )

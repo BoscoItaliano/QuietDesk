@@ -17,6 +17,7 @@ struct ConnectionView: View {
     let selectRecord: ((ConnectionRecord) -> Void)?
     @Binding var showNewConnection: Bool
     @Binding var openRecordRequest: UUID?
+    @Binding var fileTransferRecordRequest: UUID?
     @State private var showRelaySettings = false
     @State private var wakeConfigurationRecord: ConnectionRecord?
 
@@ -33,7 +34,8 @@ struct ConnectionView: View {
         selectedRecord: ConnectionRecord? = nil,
         selectRecord: ((ConnectionRecord) -> Void)? = nil,
         showNewConnection: Binding<Bool> = .constant(false),
-        openRecordRequest: Binding<UUID?> = .constant(nil)
+        openRecordRequest: Binding<UUID?> = .constant(nil),
+        fileTransferRecordRequest: Binding<UUID?> = .constant(nil)
     ) {
         self.models = models
         self.model = model
@@ -50,6 +52,7 @@ struct ConnectionView: View {
         self.selectRecord = selectRecord
         self._showNewConnection = showNewConnection
         self._openRecordRequest = openRecordRequest
+        self._fileTransferRecordRequest = fileTransferRecordRequest
     }
 
     private var locked: Bool { model.active || model.working || model.isRunningRouteBenchmark }
@@ -220,7 +223,11 @@ struct ConnectionView: View {
             probeRelayOptions: model.probeRelayNodes(for:),
             connectViaRelayNode: { record, node in
                 performAttempt { models.connectSavedRecord(record, viaRelayNode: node) != nil }?.message
-            }
+            },
+            openFileTransferRecord: { models.openFileTransfer($0) },
+            openFileTransferDraft: { models.openFileTransfer($0) },
+            fileTransferRecordRequest: $fileTransferRecordRequest,
+            hasFileTransferCredential: models.canOpenFileTransferWithoutPrompt
         )
         .sheet(isPresented: $showRelaySettings) {
             RelaySettingsView(

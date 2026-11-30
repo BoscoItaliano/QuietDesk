@@ -37,6 +37,7 @@ final class UpdateInstaller: @unchecked Sendable {
         var minimizeWindowOnLaunch: Bool = false
         var resumeHostSharing: Bool = false
         var resumeMappingHosting: Bool = false
+        var resumeFileTransferHosting: Bool? = nil
     }
 
     struct InstallationResult: Codable, Sendable {

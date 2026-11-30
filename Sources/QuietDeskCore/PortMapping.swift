@@ -286,6 +286,8 @@ public final class PortMappingTraffic: @unchecked Sendable {
         queue.sync { desktopActive ? 4 * 1024 : Self.chunkBytes }
     }
 
+    var fileChunkBytes: Int { queue.sync { desktopActive ? 16 * 1024 : 128 * 1024 } }
+
     public func setDesktopActive(_ active: Bool) {
         queue.async { [self] in
             guard active != desktopActive else { return }
@@ -322,7 +324,7 @@ public final class PortMappingTraffic: @unchecked Sendable {
         }
     }
 
-    fileprivate func submit(owner: UUID, bytes: Int, incoming: Bool, release: @escaping () -> Void) {
+    func submit(owner: UUID, bytes: Int, incoming: Bool, release: @escaping () -> Void) {
         queue.async { [self] in
             let direction = incoming ? receiving : sending
             direction.waiting.append(Request(owner: owner, bytes: bytes, release: release))
@@ -330,7 +332,7 @@ public final class PortMappingTraffic: @unchecked Sendable {
         }
     }
 
-    fileprivate func cancel(owner: UUID) {
+    func cancel(owner: UUID) {
         queue.async { [self] in
             sending.waiting.removeAll { $0.owner == owner }
             receiving.waiting.removeAll { $0.owner == owner }

@@ -740,6 +740,7 @@ struct SessionControlsView: View {
     let openTraffic: () -> Void
     let openEffects: () -> Void
     let openPortMapping: () -> Void
+    var openFileTransfer: () -> Void = {}
     var endSession: (() -> Void)? = nil
 
     private var presentation: SessionToolsPresentation {
@@ -749,7 +750,8 @@ struct SessionControlsView: View {
             control: SessionControlPresentation(reconnecting: model.reconnecting, sessionPaused: model.sessionPaused,
                 inputSuspended: model.sessionInputSuspended, canControl: model.canControl, controlling: model.controlling,
                 localViewOnly: model.viewerViewOnlyLock),
-            keyboardSummary: "Caps Lock " + (!model.capsLockEnabled ? "关闭" : model.capsLockRunning ? "已就绪" : "待生效"))
+            keyboardSummary: "Caps Lock " + (!model.capsLockEnabled ? "关闭" : model.capsLockRunning ? "已就绪" : "待生效"),
+            fileTransferAvailable: model.selectedFileTransferRecord != nil || model.activeFileTransferDraft != nil)
     }
 
     var body: some View {
@@ -778,6 +780,7 @@ struct SessionControlsView: View {
             case .captureFrame: model.copyRemoteFrame()
             case .keyboard: model.refreshPermissions(checkScreenCapture: true, retryCapsLock: true)
             case .portMapping: openPortMapping()
+            case .fileTransfer: close(); openFileTransfer()
             case .privacy: openEffects()
             case .traffic: openTraffic()
             case .endSession:

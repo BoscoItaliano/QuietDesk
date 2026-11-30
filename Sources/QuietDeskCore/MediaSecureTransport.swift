@@ -4,7 +4,7 @@ import Network
 import Security
 
 public enum MediaChannelRole: String, Codable, CaseIterable, Hashable, Sendable {
-    case control, video, bulk, portMapping
+    case control, video, bulk, portMapping, fileTransfer
 
     var isMediaAuxiliary: Bool { self == .video || self == .bulk }
 
@@ -14,6 +14,7 @@ public enum MediaChannelRole: String, Codable, CaseIterable, Hashable, Sendable 
         case .video: return "quietdesk-media/1"
         case .bulk: return "quietdesk-bulk/1"
         case .portMapping: return "quietdesk-mapping/1"
+        case .fileTransfer: return "quietdesk-files/1"
         }
     }
 }
@@ -24,22 +25,35 @@ public enum MediaSecureTransport {
         guard key.approvedConnectionID == nil || !roles.contains(.portMapping) else {
             throw DeskError.invalid("端口映射需要单独的配对码")
         }
-        let mappingOnly = roles == [.portMapping]
-        let identity = Data("quietdesk-mapping-v1".utf8)
-        let mappingKey = roles.contains(.portMapping)
-            ? Data(HMAC<SHA256>.authenticationCode(for: identity, using: SymmetricKey(data: key.data))) : Data()
-        let parameters = mappingOnly
-            ? SecureTransport.parameters(psk: mappingKey, identity: identity, responsiveAcknowledgements: false)
-            : SecureTransport.parameters(key: key, responsiveAcknowledgements: responsiveAcknowledgements)
+        guard key.approvedConnectionID == nil || !roles.contains(.fileTransfer) else {
+            throw DeskError.invalid("独立文件传输需要完整配对码")
+        }
+        let standalone = [
+            (MediaChannelRole.portMapping, Data("quietdesk-mapping-v1".utf8)),
+            (.fileTransfer, Data("quietdesk-files-v1".utf8))
+        ].compactMap { role, identity -> (key: Data, identity: Data)? in
+            guard roles.contains(role) else { return nil }
+            return (Data(HMAC<SHA256>.authenticationCode(for: identity, using: SymmetricKey(data: key.data))), identity)
+        }
+        let standaloneOnly = roles.count == 1 ? standalone.first : nil
+        let parameters: NWParameters
+        if let standaloneOnly {
+            parameters = SecureTransport.parameters(psk: standaloneOnly.key, identity: standaloneOnly.identity,
+                                                    responsiveAcknowledgements: false)
+            parameters.serviceClass = .background
+        } else {
+            parameters = SecureTransport.parameters(key: key, responsiveAcknowledgements: responsiveAcknowledgements)
+        }
         guard let tls = parameters.defaultProtocolStack.applicationProtocols.first(where: { $0 is NWProtocolTLS.Options }) as? NWProtocolTLS.Options else {
             throw DeskError.invalid("媒体 TLS 配置不可用")
         }
-        if mappingOnly { parameters.serviceClass = .background }
-        else if roles.contains(.portMapping) {
-            mappingKey.withUnsafeBytes { secret in
-                identity.withUnsafeBytes { name in
-                    sec_protocol_options_add_pre_shared_key(tls.securityProtocolOptions,
-                        DispatchData(bytes: secret) as __DispatchData, DispatchData(bytes: name) as __DispatchData)
+        if standaloneOnly == nil {
+            for credential in standalone {
+                credential.key.withUnsafeBytes { secret in
+                    credential.identity.withUnsafeBytes { name in
+                        sec_protocol_options_add_pre_shared_key(tls.securityProtocolOptions,
+                            DispatchData(bytes: secret) as __DispatchData, DispatchData(bytes: name) as __DispatchData)
+                    }
                 }
             }
         }

@@ -13,6 +13,7 @@ struct UpdateSessionContext: Equatable {
     var isSharing = false
     var isHostDesktopSharing = false
     var isMappingHosting = false
+    var isFileTransferHosting = false
     var hasActiveConnection = false
     var autoStartSharing = false
     var hasOtherPrompt = false
@@ -647,7 +648,8 @@ final class UpdateController: ObservableObject {
             openInBackground: automatic && (!preInstallContext.applicationActive || !preInstallContext.mainWindowVisible),
             minimizeWindowOnLaunch: automatic && !preInstallContext.mainWindowVisible,
             resumeHostSharing: allowHostDisconnect || preInstallContext.isHostDesktopSharing || preInstallContext.isSharing,
-            resumeMappingHosting: preInstallContext.isMappingHosting
+            resumeMappingHosting: preInstallContext.isMappingHosting,
+            resumeFileTransferHosting: preInstallContext.isFileTransferHosting
         )
         let id = UUID(); operationID = id
         state = .installing

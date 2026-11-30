@@ -231,6 +231,10 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     var relayOptions: (ConnectionRecord) -> [RelaySwitchableNodeOption] = { _ in [] }
     var probeRelayOptions: (ConnectionRecord) -> Void = { _ in }
     var connectViaRelayNode: (ConnectionRecord, String?) -> String? = { _, _ in nil }
+    var openFileTransferRecord: ((ConnectionRecord) -> Void)? = nil
+    var openFileTransferDraft: ((ConnectionEntryDraft) -> Void)? = nil
+    var fileTransferRecordRequest: Binding<UUID?> = .constant(nil)
+    var hasFileTransferCredential: (ConnectionRecord) -> Bool = { _ in true }
 
     @State private var sheet: Sheet?
     @State private var query = ""
@@ -238,6 +242,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     @State private var draft = ConnectionEntryDraft()
     @State private var draftTitle: String?
     @State private var draftFailure: String?
+    @State private var fileTransferCredential = false
     @State private var relaySwitchFailure: String?
     @State private var discoveryFromComposer = false
     @State private var recordToRemove: ConnectionRecord?
@@ -350,6 +355,12 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             // The same path as the page's own button: it switches to a running session, or asks for what is missing.
             guard !locked, sheet == nil, let record = records.first(where: { $0.id == id }) else { return }
             connectSavedDevice(record)
+        }
+        .onChange(of: fileTransferRecordRequest.wrappedValue, initial: true) { _, id in
+            guard let id else { return }
+            fileTransferRecordRequest.wrappedValue = nil
+            guard let record = records.first(where: { $0.id == id }) else { return }
+            requestFileTransfer(record)
         }
         .onDisappear {
             showOptions = false
@@ -747,7 +758,11 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         viewOnlyActive: Bool
     ) -> some View {
         HStack(spacing: 0) {
-            dockButton("文件接收", symbol: "folder", action: openReceivedFiles)
+            if openFileTransferRecord != nil {
+                dockButton("文件传输", symbol: "arrow.left.arrow.right.square") { requestFileTransfer(record) }
+            } else {
+                dockButton("文件接收", symbol: "folder", action: openReceivedFiles)
+            }
             dockDivider
             dockButton(
                 viewOnlyActive ? "仅观看已开" : "仅观看",
@@ -800,6 +815,9 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     private func deviceActions(_ record: ConnectionRecord, live: LiveDeviceSessionOverview?) -> some View {
         Menu {
             Button("打开接收文件目录", action: openReceivedFiles)
+            if openFileTransferRecord != nil {
+                Button("文件传输…") { requestFileTransfer(record) }
+            }
             Button("测试线路质量…") { benchmarkRecord(record) }
                 .disabled(live != nil)
             if record.wakeOnLAN != nil {
@@ -1077,6 +1095,10 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
 
     @ViewBuilder
     private func recordMenuActions(_ record: ConnectionRecord, session: ActiveRemoteSessionSummary?, inManagementSheet: Bool) -> some View {
+        if openFileTransferRecord != nil {
+            Button("文件传输…") { performAfterManagement(inManagementSheet) { requestFileTransfer(record) } }
+                .disabled(locked)
+        }
         Button(record.wakeOnLAN == nil ? "配置网络唤醒…" : "编辑网络唤醒…") {
             performAfterManagement(inManagementSheet) { configureWakeRecord(record) }
         }
@@ -1259,6 +1281,15 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     Button("扫描局域网", action: openDiscovery)
                         .buttonStyle(DeskButtonStyle(.quiet))
                         .disabled(locked)
+                    if let openFileTransferDraft {
+                        Button("文件传输…") {
+                            let input = draft
+                            do { _ = try PairingKey(code: input.code); dismissSheet { openFileTransferDraft(input) } }
+                            catch { draftFailure = error.localizedDescription; focusedField = .code }
+                        }
+                        .buttonStyle(DeskButtonStyle(.quiet))
+                        .disabled(locked)
+                    }
                     if let openPortMappingDraft {
                         Button("用于端口映射…") {
                             let input = draft
@@ -1412,22 +1443,25 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         VStack(alignment: .leading, spacing: 15) {
             sheetHeading("输入配对码", detail: "\(title) · \(endpoint)")
             labeledField("粘贴被控 Mac 显示的完整配对码") { pairingField }
-            Text("这条记录还没有保存配对码，输入一次后会记住；QuietDesk 不读取钥匙串。配对码保存在本机私有文件中，未单独加密。")
+            Text(fileTransferCredential ? "独立文件传输需要共享端的完整配对码。本次输入用于当前文件传输窗口。"
+                 : "这条记录还没有保存配对码，输入一次后会记住；QuietDesk 不读取钥匙串。配对码保存在本机私有文件中，未单独加密。")
                 .font(.system(size: 12.5))
                 .foregroundStyle(DeskPalette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             if let draftFailure {
                 DeskCalloutBox(message: draftFailure, symbol: "exclamationmark.circle", tone: .danger) {
-                    Button("编辑连接") { sheet = .connection }
-                        .buttonStyle(DeskButtonStyle(.secondary))
+                    if !fileTransferCredential {
+                        Button("编辑连接") { sheet = .connection }
+                            .buttonStyle(DeskButtonStyle(.secondary))
+                    }
                 }
             }
 
             HStack(spacing: 10) {
                 Spacer()
                 cancelButton
-                Button("继续连接", action: submitConnection)
+                Button(fileTransferCredential ? "打开文件传输" : "继续连接", action: submitConnection)
                     .buttonStyle(DeskButtonStyle(.primary))
                     .keyboardShortcut(.defaultAction)
                     .disabled(locked)
@@ -1741,6 +1775,22 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         }
     }
 
+    private func requestFileTransfer(_ record: ConnectionRecord) {
+        guard let openFileTransferRecord else { return }
+        if hasFileTransferCredential(record) || openFileTransferDraft == nil {
+            openFileTransferRecord(record)
+            return
+        }
+        draft = ConnectionEntryDraft(address: record.address, port: String(record.port),
+            strategy: record.relay?.strategy ?? .direct, deviceID: record.effectiveRelayDeviceID?.uuidString ?? "",
+            recordID: record.id)
+        let title = ConnectionEntryPresentation.title(record)
+        draftTitle = title
+        draftFailure = nil
+        fileTransferCredential = true
+        sheet = .credentials(title: title, endpoint: ConnectionEntryPresentation.endpoint(record, relayNodeNames: relayNodeNames))
+    }
+
     private func connectSavedDevice(_ record: ConnectionRecord) {
         finishSavedAttempt(
             quickConnect(record),
@@ -1795,6 +1845,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         draft = ConnectionEntryDraft()
         draftTitle = nil
         draftFailure = nil
+        fileTransferCredential = false
         discoveryFromComposer = false
         recordToRemove = nil
     }
@@ -1820,6 +1871,12 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
 
     private func submitConnection() {
         guard !locked, sheet != nil else { return }
+        if fileTransferCredential, let openFileTransferDraft {
+            let input = draft
+            do { _ = try PairingKey(code: input.code); dismissSheet { openFileTransferDraft(input) } }
+            catch { draftFailure = error.localizedDescription; focusedField = .code }
+            return
+        }
         guard let attempt = connect(draft) else { dismissSheet(); return }
         draftFailure = attempt.message
         if sheet == .connection { focusIncompleteField() }

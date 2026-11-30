@@ -1,0 +1,372 @@
+import Foundation
+
+final class TransferFileSender {
+    let id: UUID
+    let source: TransferSource
+    let window: UInt64
+    let pacingID = UUID()
+    var pacingPending = false
+    private(set) var sent: UInt64
+    private(set) var acknowledged: UInt64
+
+    init(id: UUID, source: TransferSource, offset: UInt64, window: UInt32) throws {
+        guard offset <= source.size, window > 0, window <= FileTransferControl.windowBytes else {
+            throw DeskError.invalid("文件偏移或传输窗口无效")
+        }
+        self.id = id
+        self.source = source
+        self.window = UInt64(window)
+        sent = offset
+        acknowledged = offset
+    }
+
+    var available: Int {
+        Int(min(UInt64(128 * 1024), source.size - sent, window - (sent - acknowledged)))
+    }
+
+    var fullyAcknowledged: Bool { acknowledged == source.size }
+
+    func nextMessage(maximumBytes: Int = FileTransferDataFrame.maximumChunkBytes) throws -> Message {
+        let data = try source.read(offset: sent, count: min(available, maximumBytes))
+        let frame = FileTransferDataFrame(transferID: id, offset: sent, bytes: data)
+        sent += UInt64(frame.bytes.count)
+        return try frame.message()
+    }
+
+    func acknowledge(_ offset: UInt64) throws {
+        guard offset >= acknowledged, offset <= sent else { throw DeskError.invalid("文件确认偏移无效") }
+        acknowledged = offset
+    }
+}
+
+/// Admits only peers with the standalone ALPN. Policy and pairing admission are owned by the listener.
+public final class FileTransferHost: @unchecked Sendable {
+    private struct UploadRequest: Equatable {
+        let directory: String
+        let path: String
+        let size: UInt64
+        let modifiedAt: Double?
+        let overwrite: Bool
+    }
+
+    private final class Session {
+        let id = UUID()
+        let peer: Peer
+        var welcomed = false
+        var upload: (id: UUID, request: UploadRequest, partial: TransferPartial)?
+        var download: TransferFileSender?
+        var lastInactiveID: UUID?
+
+        init(_ peer: Peer) { self.peer = peer }
+    }
+
+    private let queue = DispatchQueue(label: "quietdesk.files.host", qos: .utility)
+    private let hostName: String
+    private let scope: FileTransferAccessScope
+    private let files: FileTransferFileSystem
+    private let traffic: PortMappingTraffic?
+    private let onActiveSessionsChanged: (@Sendable (Int) -> Void)?
+    private var sessions: [UUID: Session] = [:]
+    private var completed: [UUID: (request: UploadRequest, path: String)] = [:]
+    private var completedIDs: [UUID] = []
+    private let lifecycleLock = NSLock()
+    private var stopped = false
+    private var isStopped: Bool { lifecycleLock.withLock { stopped } }
+
+    public init(scope: FileTransferAccessScope, hostName: String = ProcessInfo.processInfo.hostName,
+                traffic: PortMappingTraffic? = nil, availableCapacity: (@Sendable (URL) -> UInt64?)? = nil,
+                onActiveSessionsChanged: (@Sendable (Int) -> Void)? = nil) {
+        self.hostName = String(hostName.prefix(128))
+        self.scope = scope
+        files = FileTransferFileSystem(scope: scope, availableCapacity: availableCapacity)
+        self.traffic = traffic
+        self.onActiveSessionsChanged = onActiveSessionsChanged
+    }
+
+    /// Call synchronously within the admitted peer's onReady.
+    public func accept(_ peer: Peer) {
+        guard peer.prepareForFileTransfer() else {
+            peer.close("未协商独立文件传输通道")
+            return
+        }
+        let session = Session(peer)
+        let id = session.id
+        peer.onMessage = nil
+        peer.onMessageHandled = { [weak self, weak session] message, done in
+            self?.queue.async { [weak self, weak session] in
+                guard let self, let session, self.sessions[id] === session, !self.isStopped else { return }
+                do {
+                    if try self.receive(message, session: session, processed: done) { done() }
+                } catch {
+                    self.remove(id, reason: error.localizedDescription)
+                }
+            }
+        }
+        peer.onClose = { [weak self] reason in
+            self?.queue.async { [weak self] in self?.remove(id, reason: reason) }
+        }
+        queue.async { [self, session] in
+            guard !isStopped, sessions.count < 16 else { peer.close("文件传输服务不可用或连接已满"); return }
+            sessions[id] = session
+            queue.asyncAfter(deadline: .now() + 10) { [weak self, weak session] in
+                guard let session, !session.welcomed else { return }
+                self?.remove(id, reason: "文件传输握手超时")
+            }
+        }
+    }
+
+    public func stop() {
+        let wasRunning = lifecycleLock.withLock {
+            let wasRunning = !stopped
+            stopped = true
+            return wasRunning
+        }
+        guard wasRunning else { return }
+        queue.async { [self] in
+            for id in Array(sessions.keys) { remove(id, reason: "文件传输服务已关闭") }
+        }
+    }
+
+    private func receive(_ message: Message, session: Session, processed: @escaping () -> Void) throws -> Bool {
+        if message.kind == .fileData, session.welcomed {
+            let frame = try FileTransferDataFrame.read(message)
+            if let upload = session.upload, upload.id == frame.transferID {
+                try transfer(frame.transferID, in: session) {
+                    try upload.partial.write(frame)
+                    try send(.uploadAck(transferID: upload.id, receivedOffset: upload.partial.offset), to: session)
+                }
+            } else if session.lastInactiveID != frame.transferID {
+                throw DeskError.invalid("未请求的上传数据")
+            }
+            return true
+        }
+        let control = try FileTransferControl.read(message, fromClient: true)
+        guard session.welcomed else {
+            guard case let .hello(version, name, _) = control, version == FileTransferControl.version,
+                  name.utf8.count <= 512 else {
+                let response = try FileTransferControl.rejected(reason: "文件传输协议版本不兼容").message()
+                session.peer.send(response) { [weak session] _ in session?.peer.close("文件传输握手失败") }
+                return false
+            }
+            session.welcomed = true
+            onActiveSessionsChanged?(sessions.values.filter(\.welcomed).count)
+            #if os(macOS)
+            let platform = "macOS"
+            #else
+            let platform = "iOS"
+            #endif
+            try send(.welcome(serverVersion: FileTransferControl.version, hostName: hostName, platform: platform,
+                              scopeTitle: scope.title), to: session)
+            return true
+        }
+        switch control {
+        case let .listDirectory(id, path):
+            try operation(id, in: session) {
+                let listing = try files.listDirectory(path)
+                try send(.directoryListing(requestID: id, path: listing.path, displayName: listing.displayName,
+                    parentPath: listing.parentPath, isVirtualRoot: listing.isVirtualRoot,
+                    entries: listing.entries, truncated: listing.truncated), to: session)
+            }
+        case let .createDirectory(id, parent, name):
+            try operation(id, in: session) {
+                let entry = try files.createDirectory(parentPath: parent, name: name)
+                try send(.directoryCreated(requestID: id, entry: entry), to: session)
+            }
+        case let .ensureDirectory(id, parent, name):
+            try operation(id, in: session) {
+                try files.ensureDirectory(parentPath: parent, name: name)
+                let entry = try FileTransferPath.appending(parent, relativePath: name)
+                try send(.directoryCreated(requestID: id, entry: .init(name: name, path: entry, kind: .directory,
+                                                                        typeLabel: "文件夹")), to: session)
+            }
+        case let .statTree(id, path):
+            do {
+                let manifest = try files.statTree(path)
+                try sendManifest(manifest, requestID: id, to: session, processed: processed)
+                return false
+            } catch {
+                try send(.operationFailed(requestID: id, message: error.localizedDescription), to: session)
+            }
+        case let .uploadBegin(id, directory, path, size, date, resume, overwrite):
+            let request = UploadRequest(directory: directory, path: path, size: size, modifiedAt: date, overwrite: overwrite)
+            try transfer(id, in: session) { try beginUpload(id, request: request, resume: resume, in: session) }
+        case let .uploadFinish(id):
+            try transfer(id, in: session) {
+                guard let upload = session.upload, upload.id == id else {
+                    if session.lastInactiveID == id { return }
+                    throw DeskError.invalid("找不到上传任务")
+                }
+                let path = try upload.partial.finish()
+                completed[id] = (upload.request, path)
+                completedIDs.append(id)
+                if completedIDs.count > 512 { completed.removeValue(forKey: completedIDs.removeFirst()) }
+                session.upload = nil
+                session.lastInactiveID = id
+                try send(.transferCompleted(transferID: id, finalPath: path, bytes: upload.partial.total), to: session)
+            }
+        case let .downloadBegin(id, path, offset, window):
+            try transfer(id, in: session) {
+                try requireIdle(session)
+                let source = try files.openRead(path)
+                let sender = try TransferFileSender(id: id, source: source, offset: offset, window: window)
+                session.download = sender
+                try send(.downloadReady(transferID: id, totalBytes: source.size, resumeOffset: offset,
+                                        modifiedAt: source.modifiedAt), to: session)
+                try pump(sender, in: session)
+            }
+        case let .downloadAck(id, offset):
+            try transfer(id, in: session) {
+                guard let sender = session.download, sender.id == id else {
+                    if session.lastInactiveID == id { return }
+                    throw DeskError.invalid("找不到下载任务")
+                }
+                try sender.acknowledge(offset)
+                try pump(sender, in: session)
+            }
+        case let .transferStop(id, delete):
+            var failure: String?
+            if let upload = session.upload, upload.id == id {
+                session.upload = nil
+                do { try upload.partial.stop(delete: delete) }
+                catch { failure = error.localizedDescription }
+            }
+            if let sender = session.download, sender.id == id { stopDownload(sender, in: session) }
+            session.lastInactiveID = id
+            try send(.transferStopped(transferID: id, failure: failure), to: session)
+        case let .discardUpload(id, directory, path):
+            try transfer(id, in: session) {
+                try requireIdle(session)
+                try files.discardPartial(id: id, directory: directory, relativePath: path)
+                try send(.transferStopped(transferID: id), to: session)
+            }
+        default:
+            throw DeskError.invalid("无效的文件传输请求")
+        }
+        return true
+    }
+
+    private func beginUpload(_ id: UUID, request: UploadRequest, resume: Bool, in session: Session) throws {
+        try requireIdle(session)
+        if let prior = completed[id] {
+            guard resume, prior.request == request else { throw DeskError.invalid("上传任务标识已使用") }
+            try send(.transferCompleted(transferID: id, finalPath: prior.path, bytes: request.size), to: session)
+            return
+        }
+        let partial = try files.openPartial(id: id, directory: request.directory, relativePath: request.path,
+                                            bytes: request.size, modifiedAt: request.modifiedAt, resume: resume,
+                                            overwrite: request.overwrite)
+        session.upload = (id, request, partial)
+        session.lastInactiveID = nil
+        try send(.uploadReady(transferID: id, resumeOffset: partial.offset, windowBytes: FileTransferControl.windowBytes), to: session)
+    }
+
+    private func requireIdle(_ session: Session) throws {
+        guard session.upload == nil, session.download == nil else { throw DeskError.invalid("此连接已有文件正在传输") }
+    }
+
+    private func pump(_ sender: TransferFileSender, in session: Session) throws {
+        if sender.fullyAcknowledged {
+            try sender.source.verifyUnchanged()
+            stopDownload(sender, in: session)
+            try send(.downloadEOF(transferID: sender.id), to: session)
+        } else if sender.available > 0, let traffic {
+            guard !sender.pacingPending else { return }
+            sender.pacingPending = true
+            let chunk = min(sender.available, traffic.fileChunkBytes)
+            traffic.submit(owner: sender.pacingID, bytes: chunk, incoming: false) { [weak self, weak session, weak sender] in
+                self?.queue.async { [weak self, weak session, weak sender] in
+                    guard let self, let session, let sender, session.download === sender, !self.isStopped else { return }
+                    sender.pacingPending = false
+                    do {
+                        try self.transfer(sender.id, in: session) {
+                            session.peer.send(try sender.nextMessage(maximumBytes: chunk))
+                            try self.pump(sender, in: session)
+                        }
+                    } catch { self.remove(session.id, reason: error.localizedDescription) }
+                }
+            }
+        } else {
+            while sender.available > 0 { session.peer.send(try sender.nextMessage()) }
+        }
+    }
+
+    private func stopDownload(_ sender: TransferFileSender, in session: Session) {
+        traffic?.cancel(owner: sender.pacingID)
+        session.download = nil
+        session.lastInactiveID = sender.id
+    }
+
+    private func sendManifest(_ manifest: FileTreeManifest, requestID: UUID, to session: Session,
+                              processed: @escaping () -> Void) throws {
+        let encoder = JSONEncoder()
+        var bounds: [Range<Int>] = []
+        var start = 0
+        var pageBytes = 0
+        for (index, entry) in manifest.entries.enumerated() {
+            let bytes = try encoder.encode(entry).count + 1
+            if pageBytes + bytes > FileTransferControl.maximumResponseBytes - 2048 {
+                bounds.append(start..<index)
+                start = index
+                pageBytes = 0
+            }
+            pageBytes += bytes
+        }
+        bounds.append(start..<manifest.entries.count)
+        if bounds.count == 1 {
+            let frame = try FileTransferControl.treeManifest(requestID: requestID, rootName: manifest.rootName,
+                                                             entries: manifest.entries).message()
+            session.peer.send(frame) { _ in processed() }
+            return
+        }
+        sendManifestPage(manifest, ranges: bounds, index: 0, requestID: requestID, to: session, processed: processed)
+    }
+
+    private func sendManifestPage(_ manifest: FileTreeManifest, ranges: [Range<Int>], index: Int, requestID: UUID,
+                                  to session: Session, processed: @escaping () -> Void) {
+        guard sessions[session.id] === session, !isStopped else { return }
+        let final = index == ranges.count - 1
+        do {
+            let frame = try FileTransferControl.treeManifestPage(requestID: requestID, rootName: manifest.rootName,
+                entries: Array(manifest.entries[ranges[index]]), final: final).message()
+            session.peer.send(frame) { [weak self, weak session] sent in
+                guard sent else { return }
+                if final { processed(); return }
+                self?.queue.async { [weak self, weak session] in
+                    guard let session else { return }
+                    self?.sendManifestPage(manifest, ranges: ranges, index: index + 1, requestID: requestID,
+                                           to: session, processed: processed)
+                }
+            }
+        } catch { remove(session.id, reason: error.localizedDescription) }
+    }
+
+    private func send(_ control: FileTransferControl, to session: Session) throws {
+        session.peer.send(try control.message())
+    }
+
+    private func operation(_ id: UUID, in session: Session, _ body: () throws -> Void) throws {
+        do { try body() }
+        catch { try send(.operationFailed(requestID: id, message: error.localizedDescription), to: session) }
+    }
+
+    private func transfer(_ id: UUID, in session: Session, _ body: () throws -> Void) throws {
+        do { try body() }
+        catch {
+            if let upload = session.upload, upload.id == id {
+                try? upload.partial.stop(delete: false)
+                session.upload = nil
+            }
+            if let sender = session.download, sender.id == id { stopDownload(sender, in: session) }
+            session.lastInactiveID = id
+            try send(.transferFailed(transferID: id, message: error.localizedDescription), to: session)
+        }
+    }
+
+    private func remove(_ id: UUID, reason: String) {
+        guard let session = sessions.removeValue(forKey: id) else { return }
+        if let upload = session.upload { try? upload.partial.stop(delete: false); session.upload = nil }
+        if let download = session.download { stopDownload(download, in: session) }
+        session.peer.close(reason)
+        if session.welcomed { onActiveSessionsChanged?(sessions.values.filter(\.welcomed).count) }
+    }
+}

@@ -77,7 +77,8 @@ private struct SessionToolsChecks {
                         "Wake reconnect was mislabeled as disconnected when input waits for a fresh frame")
         }
         run("Both surfaces use the same action set, labels and existing shortcuts") {
-            try require(SessionToolAction.allCases.count == 10 && SessionToolAction.allCases.contains(.portMapping),
+            try require(SessionToolAction.allCases.count == 11 && SessionToolAction.allCases.contains(.portMapping)
+                        && SessionToolAction.allCases.contains(.fileTransfer),
                         "Shared mapping action is missing")
             for action in SessionToolAction.allCases where action != .fullScreen {
                 try require(action.title(fullScreen: false) == action.title(fullScreen: true), "Window and full-screen names differ")

@@ -20,9 +20,11 @@ extension ConnectionApproval {
         return parameters
     }
 
-    /// Ingress installs a fresh TLS configuration with exactly one desktop PSK. The optional
-    /// legacy mapping identity is separate and cannot select the desktop connection secret.
+    /// Returns the single configured desktop PSK on an admitted desktop route.
+    /// Standalone roles use other identities and never return a desktop credential.
     public static func authenticatedKey(on connection: NWConnection) -> PairingKey? {
+        let role = MediaSecureTransport.negotiatedRole(on: connection)
+        guard role != .portMapping, role != .fileTransfer else { return nil }
         guard let metadata = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else { return nil }
         var key: PairingKey?
         _ = sec_protocol_metadata_access_pre_shared_keys(metadata.securityProtocolMetadata) { psk, identity in
@@ -86,8 +88,11 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
             case .pending(let length): return length
             case .invalid: return fail(framer)
             case .approval: break
-            case .legacy:
-                guard installTLS(framer, key: server.legacyKey, roles: MediaChannelRole.allCases) else { return fail(framer) }
+            case .legacy(let files):
+                // TLS 1.2 does not bind the selected PSK identity to ALPN. Give a file
+                // ClientHello only the file PSK, and keep it out of the desktop TLS options.
+                let roles: [MediaChannelRole] = files ? [.fileTransfer] : MediaChannelRole.allCases.filter { $0 != .fileTransfer }
+                guard installTLS(framer, key: server.legacyKey, roles: roles) else { return fail(framer) }
             case .trusted(let id):
                 guard let saved = server.lookup(id) else { return fail(framer) }
                 let key = ApprovedConnectionCredential(id: id, key: saved).pairingKey
@@ -109,7 +114,73 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
         }
     }
 
-    private enum Route { case legacy, approval, trusted(UUID), pending(Int), invalid }
+    private enum Route { case legacy(files: Bool), approval, trusted(UUID), pending(Int), invalid }
+
+    /// Inspect the bounded ClientHello without consuming it. It can span multiple TLS records.
+    private func legacyTLSRoute(_ framer: NWProtocolFramer.Instance) -> Route {
+        let maximumHello = 64 * 1024
+        var handshake = Data()
+        var offset = 0
+        for _ in 0..<16 {
+            let headerEnd = offset + 5
+            guard let prefix = peek(framer, count: headerEnd) else { return .pending(headerEnd) }
+            let header = Array(prefix.suffix(5))
+            let length = Int(header[3]) * 256 + Int(header[4])
+            guard header[0] == 22, length > 0, length <= 16 * 1024 else { return .invalid }
+            let recordEnd = headerEnd + length
+            guard recordEnd <= maximumHello + 16 * 1024 else { return .invalid }
+            guard let records = peek(framer, count: recordEnd) else { return .pending(recordEnd) }
+            handshake.append(records.suffix(length))
+            if handshake.count >= 4 {
+                let bytes = Array(handshake.prefix(4))
+                let helloLength = Int(bytes[1]) * 65_536 + Int(bytes[2]) * 256 + Int(bytes[3])
+                guard bytes[0] == 1, helloLength <= maximumHello else { return .invalid }
+                if handshake.count >= 4 + helloLength {
+                    do { return .legacy(files: try offersFileTransfer(handshake.dropFirst(4).prefix(helloLength))) }
+                    catch { return .invalid }
+                }
+            }
+            offset = recordEnd
+        }
+        return .invalid
+    }
+
+    private func peek(_ framer: NWProtocolFramer.Instance, count: Int) -> Data? {
+        var result: Data?
+        _ = framer.parseInput(minimumIncompleteLength: count, maximumLength: count) { buffer, _ in
+            if let buffer, buffer.count >= count { result = Data(buffer.prefix(count)) }
+            return 0
+        }
+        return result
+    }
+
+    private func offersFileTransfer(_ hello: Data) throws -> Bool {
+        var reader = ByteReader(hello)
+        try reader.skip(34) // Legacy TLS version and random.
+        let sessionBytes: UInt8 = try reader.take()
+        try reader.skip(Int(sessionBytes))
+        let cipherBytes: UInt16 = try reader.take()
+        try reader.skip(Int(cipherBytes))
+        let compressionBytes: UInt8 = try reader.take()
+        try reader.skip(Int(compressionBytes))
+        if reader.remaining == 0 { return false }
+        let extensionBytes: UInt16 = try reader.take()
+        guard reader.remaining == Int(extensionBytes) else { throw DeskError.invalid("TLS ClientHello 长度无效") }
+        while reader.remaining > 0 {
+            let type: UInt16 = try reader.take()
+            let length: UInt16 = try reader.take()
+            var value = ByteReader(try reader.bytes(Int(length)))
+            guard type == 16 else { continue } // Application-Layer Protocol Negotiation.
+            let protocolBytes: UInt16 = try value.take()
+            guard value.remaining == Int(protocolBytes) else { throw DeskError.invalid("TLS ALPN 长度无效") }
+            let files = Data(MediaChannelRole.fileTransfer.applicationProtocol.utf8)
+            while value.remaining > 0 {
+                let size: UInt8 = try value.take()
+                if try value.bytes(Int(size)) == files { return true }
+            }
+        }
+        return false
+    }
 
     private func chooseRoute(_ framer: NWProtocolFramer.Instance) -> Route {
         var first: UInt8?
@@ -119,7 +190,7 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
         }
         // The unchanged TLS 1.2 ClientHello begins with a TLS handshake record.
         guard let first else { return .pending(1) }
-        if first == 0x16 { return .legacy }
+        if first == 0x16 { return legacyTLSRoute(framer) }
         guard first == 0x51 else { return .invalid }
 
         var prefix: Data?

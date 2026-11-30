@@ -86,7 +86,11 @@ public final class Peer {
     private var closed = false
     private var started = false
     private var isMapping = false
-    private var maximumReceiveBytes: Int { isMapping ? PortMappingTraffic.chunkBytes + 1 : Wire.maximumMessageBytes }
+    private var isFileTransfer = false
+    private var maximumReceiveBytes: Int {
+        if isFileTransfer { return 512 * 1024 }
+        return isMapping ? PortMappingTraffic.chunkBytes + 1 : Wire.maximumMessageBytes
+    }
     private var sendContext = NWConnection.ContentContext.defaultMessage
     private var ready = false
     private var lastReceived = SessionClock.uptime
@@ -155,9 +159,9 @@ public final class Peer {
                 let now = SessionClock.uptime
                 let timeout = self.ready ? self.idleTimeout : self.handshakeTimeout
                 self.livenessGrace.observe(now: now, interval: self.heartbeatInterval, allowance: min(5, timeout))
-                // A full local TCP window pauses reads on a mapping stream, including
-                // its next pong. Keep sending heartbeats and supervise its separate lease.
-                let waitingForConsumer = self.isMapping && self.waitingForMessage
+                // A file write or full mapping window can delay the next read and pong.
+                // Keep sending heartbeats while the consumer handles its frame.
+                let waitingForConsumer = (self.isMapping || self.isFileTransfer) && self.waitingForMessage
                 if !waitingForConsumer, !self.livenessGrace.isActive(at: now), now - self.lastReceived > timeout {
                     self.closeAllowsAlternateRoute = !self.ready
                     self.finish(self.ready ? "连接超过 \(Int(self.idleTimeout)) 秒无数据" : "建立连接超时，请检查地址或远端状态")
@@ -418,17 +422,30 @@ public final class Peer {
     // Set from onReady, on the peer queue, before the first header can allocate a body.
     func prepareForMapping() -> Bool {
         guard MediaSecureTransport.negotiatedRole(on: connection) == .portMapping else { return false }
+        configureBackgroundTransport(identifier: "quietdesk-mapping")
+        isMapping = true
+        return true
+    }
+
+    /// Call synchronously from onReady before Peer receives its first framed message.
+    public func prepareForFileTransfer() -> Bool {
+        guard MediaSecureTransport.negotiatedRole(on: connection) == .fileTransfer else { return false }
+        configureBackgroundTransport(identifier: "quietdesk-files")
+        trafficMeter.onUpdate = nil
+        isFileTransfer = true
+        return true
+    }
+
+    private func configureBackgroundTransport(identifier: String) {
         let metadata = NWProtocolIP.Metadata()
         metadata.serviceClass = .background
-        sendContext = NWConnection.ContentContext(identifier: "quietdesk-mapping", metadata: [metadata])
+        sendContext = NWConnection.ContentContext(identifier: identifier, metadata: [metadata])
         onTraffic = nil
         onTrafficDelta = nil
         onRoundTripMilliseconds = nil
         onReady = nil
         transportDiagnosticsSupported = false
         updateTransportDiagnostics()
-        isMapping = true
-        return true
     }
 
     private func receiveHeader() {
@@ -473,7 +490,7 @@ public final class Peer {
                                               self.deliverySequence == sequence else { return }
                                         self.diagnostics?.record(.messageHandler, since: handlingStartedAt, kind: kind, identifier: identifier)
                                         self.waitingForMessage = false
-                                        if self.isMapping { self.lastReceived = SessionClock.uptime }
+                                        if self.isMapping || self.isFileTransfer { self.lastReceived = SessionClock.uptime }
                                         self.receiveHeader()
                                     }
                                 }

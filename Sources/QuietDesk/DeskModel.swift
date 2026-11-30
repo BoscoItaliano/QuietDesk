@@ -71,7 +71,9 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published var displayID = CGMainDisplayID()
     @Published private(set) var displayFallbackNotice: String?
     @Published private(set) var screens: [(id: CGDirectDisplayID, name: String)] = []
-    @Published var active = false
+    @Published var active = false {
+        didSet { if mode == .host, active != oldValue { refreshFileTransferHost() } }
+    }
     @Published var working = false
     @Published var connected = false {
         didSet {
@@ -80,6 +82,25 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     @Published private(set) var mappingHosting = false
     @Published private(set) var mappingHostingStatus = "独立映射服务已关闭"
+    @Published var hostFileTransferEnabled = UserDefaults.standard.object(forKey: "hostFileTransferEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(hostFileTransferEnabled, forKey: "hostFileTransferEnabled")
+            if !hostFileTransferEnabled { setFileTransferHosting(false) }
+            refreshFileTransferHost()
+        }
+    }
+    @Published var hostFileTransferRestrictedToReceivedFiles = UserDefaults.standard.bool(forKey: "hostFileTransferRestrictedToReceivedFiles") {
+        didSet {
+            guard hostFileTransferRestrictedToReceivedFiles != oldValue else { return }
+            UserDefaults.standard.set(hostFileTransferRestrictedToReceivedFiles, forKey: "hostFileTransferRestrictedToReceivedFiles")
+            disableFileTransferHost()
+            refreshFileTransferHost()
+        }
+    }
+    @Published private(set) var fileTransferHosting = false
+    @Published private(set) var fileTransferHostingStatus = "独立文件传输服务已关闭"
+    @Published private(set) var activeIncomingFileTransfers = 0
+
     /// When the current viewer connection received the host's hello; an automatic reconnect starts a new one.
     @Published private(set) var connectedSince: Date?
     @Published var controlling = false
@@ -483,6 +504,8 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private var hostListenerReady = false
     private var mappingServer: PortMappingHost?
+    private let fileTransferIngress = FileTransferHostIngress()
+    private var fileTransferHostGeneration = UUID()
     private var listener: NWListener?
     private let approvedConnectionStore = KeyStore.approvedConnections
     private struct PendingConnectionApproval {
@@ -1167,7 +1190,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func regenerateKey() {
-        guard !active, !working, !mappingHosting else { return }
+        guard !active, !working, !mappingHosting, !fileTransferHosting else { return }
         do {
             let key = try PairingKey.generate()
             try KeyStore.save(key)
@@ -1179,7 +1202,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func restoreHostCode(_ code: String) -> Bool {
-        guard !active, !working, !mappingHosting else { return false }
+        guard !active, !working, !mappingHosting, !fileTransferHosting else { return false }
         do {
             let key = try PairingKey(code: code)
             try KeyStore.save(key)
@@ -1714,7 +1737,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 registration.onStatus = { [weak self, weak registration] state in
                     DispatchQueue.main.async {
-                        guard let self, let registration, self.hostingRequested || self.mappingHosting,
+                        guard let self, let registration, self.hostingRequested || self.mappingHosting || self.fileTransferHosting,
                               self.relayHostRegistrations.contains(where: { $0 === registration }) else { return }
                         switch state {
                         case .connecting: DiagnosticLog.shared.record(.relayRegistration, role: .host, state: .requested)
@@ -1854,7 +1877,10 @@ final class DeskModel: ObservableObject, Identifiable {
         guard enabled else {
             mappingHosting = false
             mappingHostingStatus = "独立映射服务已关闭"
-            if !active { closeHostListener() }
+            if !active {
+                if !fileTransferHosting { closeHostListener() }
+                else { mappingServer = nil; portMappings.shutdownHost() }
+            }
             return
         }
         mappingHosting = true
@@ -1866,6 +1892,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard !self.hostCode.isEmpty else { throw DeskError.invalid("请先设置本机配对码") }
                 let key = try PairingKey(code: self.hostCode)
                 try self.ensureHostListener(key: key, port: self.validPort(self.hostPort))
+                if self.mappingServer == nil { self.mappingServer = self.portMappings.makeHost(pairingKey: key) }
                 if self.hostListenerReady, let port = self.listener?.port {
                     self.mappingHostingStatus = "已监听 · TCP \(port.rawValue)"
                 }
@@ -1874,6 +1901,74 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.mappingHostingStatus = "开启失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    func setFileTransferHosting(_ enabled: Bool) {
+        guard mode == .host, enabled != fileTransferHosting else { return }
+        guard enabled else {
+            fileTransferHosting = false
+            fileTransferHostingStatus = "独立文件传输服务已关闭"
+            refreshFileTransferHost()
+            if !active && !mappingHosting { closeHostListener() }
+            else if !active { services.tailnet.setSharing(port: 0) }
+            return
+        }
+        guard hostFileTransferEnabled else { return }
+        fileTransferHosting = true
+        fileTransferHostingStatus = "正在开启监听…"
+        services.tailnet.afterSharingChanges { [weak self] in
+            guard let self, self.fileTransferHosting else { return }
+            do {
+                self.prepareHostCode()
+                let key = try PairingKey(code: self.hostCode)
+                try self.ensureHostListener(key: key, port: self.validPort(self.hostPort))
+                self.refreshFileTransferHost()
+                if self.hostListenerReady, self.fileTransferIngress.host != nil, let port = self.listener?.port {
+                    self.fileTransferHostingStatus = "已监听 · TCP \(port.rawValue)"
+                    self.services.tailnet.setSharing(port: port.rawValue)
+                }
+            } catch {
+                self.fileTransferHosting = false
+                self.fileTransferHostingStatus = "开启失败：\(error.localizedDescription)"
+                self.refreshFileTransferHost()
+            }
+        }
+    }
+
+    private func refreshFileTransferHost() {
+        guard mode == .host else { return }
+        guard listener != nil, FileTransferHostIngress.permits(
+            enabled: hostFileTransferEnabled, desktopSharing: active, standalone: fileTransferHosting
+        ) else { disableFileTransferHost(); return }
+        guard fileTransferIngress.host == nil else { return }
+        let scope: FileTransferAccessScope
+        if hostFileTransferRestrictedToReceivedFiles {
+            let path = (ClipboardSync.receivingDirectory as NSString).expandingTildeInPath
+            let url = URL(fileURLWithPath: path, isDirectory: true)
+            do { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+            catch {
+                fileTransferHostingStatus = "无法创建接收目录：\(error.localizedDescription)"
+                return
+            }
+            scope = .directoryOnly(url)
+        } else {
+            scope = .userAndVolumes
+        }
+        let generation = fileTransferHostGeneration
+        let host = FileTransferHost(scope: scope, hostName: Host.current().localizedName ?? "QuietDesk Mac",
+                                    traffic: services.fileTransferTraffic, onActiveSessionsChanged: { [weak self] count in
+            DispatchQueue.main.async {
+                guard let self, self.fileTransferHostGeneration == generation else { return }
+                self.activeIncomingFileTransfers = count
+            }
+        })
+        fileTransferIngress.replace(with: host)
+    }
+
+    private func disableFileTransferHost() {
+        fileTransferHostGeneration = UUID()
+        fileTransferIngress.replace(with: nil)
+        activeIncomingFileTransfers = 0
     }
 
     private func desktopListenerReady() {
@@ -1896,6 +1991,7 @@ final class DeskModel: ObservableObject, Identifiable {
             services.tailnet.setSharing(port: 0) { previous.cancel() }
         }
         mappingServer = nil
+        disableFileTransferHost()
         portMappings.shutdownHost()
         for candidate in pending.values { candidate.close() }
         pending.removeAll()
@@ -1906,7 +2002,10 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func ensureHostListener(key: PairingKey, port: NWEndpoint.Port) throws {
-        guard listener == nil else { return }
+        if listener != nil {
+            if mappingServer == nil, active || hostingRequested || mappingHosting { mappingServer = portMappings.makeHost(pairingKey: key) }
+            return
+        }
         let credentialStore = approvedConnectionStore
         let parameters = try ConnectionApproval.serverParameters(legacyKey: key, lookup: { id in
             try? credentialStore.credential(for: id)
@@ -1925,7 +2024,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 return
             }
             DispatchQueue.main.async {
-                guard let self, let server, self.listener === server, self.active || self.mappingHosting else {
+                guard let self, let server, self.listener === server, self.active || self.mappingHosting || self.fileTransferHosting else {
                     gate.release(id)
                     connection.cancel()
                     return
@@ -1933,7 +2032,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 if self.active {
                     self.accept(connection, generation: self.generation, admission: gate, id: id, listeningPort: port.rawValue)
                 } else {
-                    self.acceptMappingOnly(connection, admission: gate, id: id)
+                    self.acceptStandalone(connection, admission: gate, id: id)
                 }
             }
         }
@@ -1944,6 +2043,10 @@ final class DeskModel: ObservableObject, Identifiable {
                 case .ready:
                     self.hostListenerReady = true
                     if self.mappingHosting { self.mappingHostingStatus = "已监听 · TCP \(port.rawValue)" }
+                    if self.fileTransferHosting {
+                        if self.fileTransferIngress.host != nil { self.fileTransferHostingStatus = "已监听 · TCP \(port.rawValue)" }
+                        if !self.active { self.services.tailnet.setSharing(port: port.rawValue) }
+                    }
                     if self.hostingRequested, self.active { self.desktopListenerReady() }
                     self.startRelayRegistration(localPort: port.rawValue)
                 case .failed(let error):
@@ -1953,6 +2056,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.services.tailnet.setSharing(port: 0)
                     self.hostListenerReady = false
                     if self.mappingHosting { self.mappingHostingStatus = "监听正在等待网络…" }
+                    if self.fileTransferHosting { self.fileTransferHostingStatus = "监听正在等待网络…" }
                     guard self.hostingRequested, !self.hostStartupDeadline.isArmed else { return }
                     self.hostStartupPhase = .listener
                     self.hostStartupDeadline.arm { [weak self, weak server] in
@@ -1967,8 +2071,9 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
             }
         }
-        mappingServer = portMappings.makeHost(pairingKey: key)
+        if active || hostingRequested || mappingHosting { mappingServer = portMappings.makeHost(pairingKey: key) }
         listener = server
+        refreshFileTransferHost()
         updateHostBonjourService()
         server.start(queue: DispatchQueue(label: "quietdesk.listener"))
     }
@@ -1989,6 +2094,10 @@ final class DeskModel: ObservableObject, Identifiable {
         if mappingHosting {
             mappingHosting = false
             mappingHostingStatus = reason
+        }
+        if fileTransferHosting {
+            fileTransferHosting = false
+            fileTransferHostingStatus = reason
         }
         if hostingRequested { restartHostAfterFailure(reason) } else { closeHostListener() }
     }
@@ -2049,15 +2158,20 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     /// Standalone service never installs desktop message handlers or creates a capture/input session.
-    private func acceptMappingOnly(_ connection: NWConnection, admission: PendingHandshakeGate, id: UUID) {
+    private func acceptStandalone(_ connection: NWConnection, admission: PendingHandshakeGate, id: UUID) {
         let candidate = Peer(connection: connection)
-        let mapping = mappingServer
+        let mapping = mappingHosting ? mappingServer : nil
+        let files = fileTransferIngress
         candidate.onUnsecuredReady = { connection in connection.cancel() }
         candidate.onReady = { [weak self, weak candidate] in
             admission.authenticated(id)
             guard let candidate else { return }
             candidate.onReady = nil
-            if let mapping, MediaSecureTransport.negotiatedRole(on: connection) == .portMapping,
+            let role = MediaSecureTransport.negotiatedRole(on: connection)
+            if role == .fileTransfer, let host = files.host,
+               ConnectionApproval.authenticatedKey(on: connection)?.approvedConnectionID == nil {
+                host.accept(candidate)
+            } else if let mapping, role == .portMapping,
                ConnectionApproval.authenticatedKey(on: connection)?.approvedConnectionID == nil {
                 mapping.accept(candidate)
             } else { candidate.close("桌面共享尚未开启") }
@@ -2081,6 +2195,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let session = makeTrafficSession(for: candidate)
         let history = trafficHistoryStore
         let mapping = mappingServer
+        let files = fileTransferIngress
         let auxiliarySession = hostSession.media
         let relayRegistrations = relayHostRegistrations
         let credentialStore = approvedConnectionStore
@@ -2154,6 +2269,13 @@ final class DeskModel: ObservableObject, Identifiable {
             if relayed { candidate?.setTransportDiagnosticsSupported(false) }
             let role = MediaSecureTransport.negotiatedRole(on: connection)
             let authenticatedKey = ConnectionApproval.authenticatedKey(on: connection)
+            if role == .fileTransfer {
+                if let candidate, let host = files.host, authenticatedKey?.approvedConnectionID == nil {
+                    host.accept(candidate)
+                } else { candidate?.close("此连接无法使用独立文件传输") }
+                DispatchQueue.main.async { self?.pending.removeValue(forKey: id) }
+                return
+            }
             if role == .portMapping {
                 candidate?.onReady = nil
                 candidate?.onTraffic = nil
@@ -2297,7 +2419,11 @@ final class DeskModel: ObservableObject, Identifiable {
                             }
                         }
                         media.diagnostics = diagnostics
-                        media.onVideoDeliveryDelay = { [weak mapping] delay in mapping?.noteVideoDeliveryDelay(delay) }
+                        let fileTraffic = self.services.fileTransferTraffic
+                        media.onVideoDeliveryDelay = { [weak mapping] delay in
+                            mapping?.noteVideoDeliveryDelay(delay)
+                            fileTraffic.noteVideoDeliveryDelay(delay)
+                        }
                         media.onVideoSendBacklog = { [weak streamer] limited in streamer?.setVideoSendBacklogLimited(limited) }
                         media.hasRecentMappedPayload = { [weak mapping] in mapping?.hasRecentPayload == true }
                         streamer.onFrameCreditWait = { [weak media] in media?.recordFrameCreditWait() }
@@ -2902,18 +3028,98 @@ final class DeskModel: ObservableObject, Identifiable {
         if rule.scope == .session, sessions.isEmpty {
             throw DeskError.invalid("请先连接此设备的远控会话，或选择独立运行")
         }
+        let candidates = try standaloneRouteCandidates(for: group, preferredRecordID: rule.deviceID,
+            automatic: rule.routeMode == .automatic, sessions: sessions)
+        try portMappings.start(rule, candidates: candidates)
+    }
+
+    var selectedFileTransferRecord: ConnectionRecord? {
+        let id = currentMappingRecordID ?? target?.recordID ?? selectedConnectionID
+        return connections.first { $0.id == id }
+    }
+
+    var activeFileTransferDraft: ConnectionEntryDraft? {
+        guard mode == .viewer, let target, target.key.approvedConnectionID == nil else { return nil }
+        return .init(address: target.address, port: String(target.port), code: target.key.code,
+                     strategy: target.relay?.strategy ?? .direct, deviceID: target.relay?.deviceID.uuidString ?? "",
+                     recordID: target.recordID)
+    }
+
+    func hasFileTransferPairing(for record: ConnectionRecord) -> Bool {
+        guard let group = portMappingMachineGroups().first(where: { $0.contains(recordID: record.id) }) else { return false }
+        let live = desktopSessions(forMachine: group).first { $0.currentMappingRecordID == record.id }
+        guard let key = try? portMappingPairingKey(for: record, in: group, currentSession: live) else { return false }
+        return key.approvedConnectionID == nil
+    }
+
+    func fileTransferTarget(for record: ConnectionRecord, enteredKey: PairingKey? = nil) throws -> FileTransferTarget {
+        guard let group = portMappingMachineGroups().first(where: { $0.contains(recordID: record.id) }) else {
+            throw DeskError.invalid("找不到此设备的连接记录")
+        }
+        let identities = Set(group.recordIDs.map(\.uuidString)).union([group.id])
+        return FileTransferTarget(identities: identities, title: ConnectionEntryPresentation.title(record)) { [weak self] in
+            guard let self else { throw DeskError.invalid("连接记录不可用") }
+            let current = self.portMappingMachineGroups().first { $0.contains(recordID: record.id) } ?? group
+            return try self.standaloneRouteCandidates(for: current, preferredRecordID: record.id, automatic: true,
+                sessions: self.desktopSessions(forMachine: current), fileTransfer: true, enteredKey: enteredKey)
+        }
+    }
+
+    func fileTransferTarget(for draft: ConnectionEntryDraft) throws -> FileTransferTarget {
+        let key = try PairingKey(code: draft.code)
+        if let record = connections.first(where: { $0.id == draft.recordID }) {
+            return try fileTransferTarget(for: record, enteredKey: key)
+        }
+        let address = draft.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tailnet = draft.strategy == .relay ? nil : try TailnetAddress.parsed(address)
+        let port = draft.strategy == .relay ? 5908 : try validPort(draft.port).rawValue
+        let routes: [RelayRoute]
+        if draft.strategy != .direct {
+            guard relayEnabled, tailnet == nil, let id = UUID(uuidString: draft.deviceID.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                throw DeskError.invalid("请核对中继设置和设备标识")
+            }
+            routes = try relayRoutes(deviceID: id, strategy: draft.strategy, preferred: nil)
+        } else { routes = [] }
+        guard draft.strategy == .relay || (!address.isEmpty && !address.contains("://") && !address.contains("/")) else {
+            throw DeskError.invalid("请输入域名或 IP，端口填在单独的端口栏")
+        }
+        let name = draft.strategy == .relay ? "中继设备" : address
+        let identity = draft.strategy == .relay ? "relay:" + draft.deviceID.lowercased() : "endpoint:\(address.lowercased()):\(port)"
+        let record = ConnectionRecord(address: address, port: port, name: name, tailnetSource: tailnet?.explicitSource)
+        return FileTransferTarget(identities: [identity], title: name) { [weak self] in
+            guard let self else { throw DeskError.invalid("连接配置不可用") }
+            if let tailnet { return [self.mappingTailnetCandidate(record, host: tailnet.host, key: key)] }
+            var result: [PortMappingManager.RouteCandidate] = []
+            if draft.strategy != .relay {
+                result.append(.init(label: RemoteMachineGroup.routeShortLabel(for: record), open: { ready, _ in
+                    ready(record.address, record.port, key)
+                    return {}
+                }))
+            }
+            for route in routes {
+                if let candidate = try self.mappingRelayCandidate(route.info, key: key, session: nil) {
+                    result.append(candidate)
+                }
+            }
+            guard !result.isEmpty else { throw DeskError.invalid("没有可用的文件传输线路") }
+            return result
+        }
+    }
+
+    private func standaloneRouteCandidates(for group: RemoteMachineGroup, preferredRecordID: UUID,
+        automatic: Bool, sessions: [DeskModel], fileTransfer: Bool = false, enteredKey: PairingKey? = nil
+    ) throws -> [PortMappingManager.RouteCandidate] {
         let activeIDs = Set(sessions.compactMap(\.currentMappingRecordID))
         let tailnet = services.tailnet
         let tailnetRunning = tailnet.hasAnyRunningNode
-        let automatic = rule.routeMode == .automatic
         let records: [ConnectionRecord]
         if automatic {
             records = PortMappingMachineResolver.orderedCandidateRecords(
-                for: group, preferredRecordID: rule.deviceID, activeConnectedRecordIDs: activeIDs,
+                for: group, preferredRecordID: preferredRecordID, activeConnectedRecordIDs: activeIDs,
                 tailnetRunning: tailnetRunning, relayEnabled: relayEnabled
             )
         } else {
-            guard let record = group.routes.first(where: { $0.id == rule.deviceID }) else {
+            guard let record = group.routes.first(where: { $0.id == preferredRecordID }) else {
                 throw DeskError.invalid("原指定线路已移除，请重新选择连接线路")
             }
             records = [record]
@@ -2926,11 +3132,13 @@ final class DeskModel: ObservableObject, Identifiable {
         var missingRelayAccess = false
         for record in records {
             let live = sessions.first { $0.currentMappingRecordID == record.id }
-            guard let key = try portMappingPairingKey(for: record, in: group, currentSession: live) else {
+            let key = record.id == preferredRecordID ? try enteredKey ?? portMappingPairingKey(for: record, in: group, currentSession: live)
+                : try portMappingPairingKey(for: record, in: group, currentSession: live)
+            guard let key, !fileTransfer || key.approvedConnectionID == nil else {
                 missingPairing = true
                 continue
             }
-            let prioritize = activeIDs.contains(record.id) || record.id == rule.deviceID
+            let prioritize = activeIDs.contains(record.id) || record.id == preferredRecordID
             if let host = try TailnetAddress.host(in: record.address) {
                 let candidate = mappingTailnetCandidate(record, host: host, key: key)
                 if automatic, !tailnetRunning, !prioritize { inactiveTailnet.append(candidate) }
@@ -2968,14 +3176,14 @@ final class DeskModel: ObservableObject, Identifiable {
         candidates.append(contentsOf: relayFallbacks)
         candidates.append(contentsOf: inactiveTailnet)
         if candidates.isEmpty {
-            if missingPairing { throw DeskError.invalid("此设备缺少配对码，请在连接页面输入") }
+            if missingPairing { throw DeskError.invalid(fileTransfer ? "独立文件传输需要完整配对码" : "此设备缺少配对码，请在连接页面输入") }
             if missingRelayAccess { throw DeskError.invalid("缺少此中继的接入码，请检查中继设置") }
             if !relayEnabled, group.routes.contains(where: { $0.relay != nil }) {
                 throw DeskError.invalid("请先启用此设备使用的中继服务")
             }
-            throw DeskError.invalid("此设备没有可用的映射线路")
+            throw DeskError.invalid(fileTransfer ? "此设备没有可用的文件传输线路" : "此设备没有可用的映射线路")
         }
-        try portMappings.start(rule, candidates: candidates)
+        return candidates
     }
 
     private func mappingTailnetCandidate(_ record: ConnectionRecord, host: String, key: PairingKey,
@@ -3315,7 +3523,10 @@ final class DeskModel: ObservableObject, Identifiable {
             DispatchQueue.main.async {
                 // Network reductions from the media session follow a keyframe that UDP could not deliver.
                 guard let self, let viewer, self.viewerSession === viewer else { return }
-                if cause == .network { self.portMappings.noteVideoPressure() }
+                if cause == .network {
+                    self.portMappings.noteVideoPressure()
+                    self.services.fileTransferTraffic.noteVideoPressure()
+                }
                 guard let next = viewer.mediaQuality?.reduceLoad(for: cause, severe: cause == .network, now: SessionClock.now) else { return }
                 self.applyAutomaticMediaSettings(next)
             }
@@ -7447,8 +7658,9 @@ final class DeskModel: ObservableObject, Identifiable {
         if mode == .viewer { stopLANScan() }
         if mode == .host {
             cancelConnectionApproval()
-            if !mappingHosting { closeHostListener() }
-            else { services.tailnet.setSharing(port: 0); updateHostBonjourService() }
+            if !mappingHosting && !fileTransferHosting { closeHostListener() }
+            else if !fileTransferHosting { services.tailnet.setSharing(port: 0) }
+            else if !mappingHosting { mappingServer = nil; portMappings.shutdownHost() }
         }
         relaySelectedForTarget = false
         relayFallbackAttempted = false
@@ -7465,6 +7677,7 @@ final class DeskModel: ObservableObject, Identifiable {
         if exitFullScreen, mode == .viewer, isFullScreen { canvas.window?.toggleFullScreen(nil) }
         generation = UUID()
         active = false
+        if mode == .host { updateHostBonjourService() }
         peer?.close()
         clearSession()
         clipboardHandledChange = nil

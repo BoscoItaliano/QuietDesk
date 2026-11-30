@@ -43,6 +43,8 @@ public enum MessageKind: UInt8, Sendable {
     case typeTextRequest = 46, typeTextResult = 47
     // Sent only to viewers that subscribe with supportsUpdateRestart.
     case hostUpdateRestart = 48
+    // Exchanged only on the standalone file transfer ALPN.
+    case fileControl = 49, fileData = 50
 }
 
 public struct Message: Sendable {

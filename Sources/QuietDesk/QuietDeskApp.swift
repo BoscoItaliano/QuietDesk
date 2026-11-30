@@ -32,10 +32,11 @@ struct QuietDeskApp: App {
                 isControlling: models.hasActiveViewerSession || viewer.isRunningRouteBenchmark,
                 isFullScreen: models.anyViewerFullScreen,
                 hasHostConnection: host.hasIncomingControlConnection,
-                isSharing: host.active || host.working || host.mappingHosting,
+                isSharing: host.active || host.working || host.mappingHosting || host.fileTransferHosting,
                 isHostDesktopSharing: host.active || host.working,
                 isMappingHosting: host.mappingHosting,
-                hasActiveConnection: models.hasConnectedViewerSession || host.connected || viewer.portMappings.hasRunningMappings || host.portMappings.hasIncomingMappings,
+                isFileTransferHosting: host.fileTransferHosting,
+                hasActiveConnection: models.hasConnectedViewerSession || host.connected || viewer.portMappings.hasRunningMappings || host.portMappings.hasIncomingMappings || host.activeIncomingFileTransfers > 0 || models.fileTransfers.hasWindowsOrTasks,
                 autoStartSharing: host.autoStartSharing,
                 hasOtherPrompt: models.updatePromptBlocked,
                 hostConnectionID: host.currentHostConnectionID,
@@ -58,6 +59,9 @@ struct QuietDeskApp: App {
             }
             if options.resumeMappingHosting && !models.host.mappingHosting {
                 models.host.setMappingHosting(true)
+            }
+            if options.resumeFileTransferHosting == true && !models.host.fileTransferHosting {
+                models.host.setFileTransferHosting(true)
             }
         }
         _updates = StateObject(wrappedValue: updater)
@@ -96,6 +100,10 @@ struct QuietDeskApp: App {
         }
         .defaultSize(width: 1220, height: 800)
         .windowToolbarStyle(.unified)
+        WindowGroup("文件传输", id: "file-transfer", for: UUID.self) { $sessionID in
+            FileTransferScene(manager: models.fileTransfers, sessionID: sessionID)
+        }
+        .defaultSize(width: 1080, height: 720)
         Window("关于 QuietDesk", id: "about") {
             QuietDeskAboutView(version: updates.currentVersion, build: updates.currentBuild)
         }
@@ -103,6 +111,24 @@ struct QuietDeskApp: App {
         MenuBarExtra("QuietDesk", systemImage: "display.2") {
             TrayView(models: models, viewer: models.viewer, host: models.host, updates: updates)
         }
+    }
+}
+
+private struct FileTransferScene: View {
+    @ObservedObject var manager: FileTransferManager
+    let sessionID: UUID?
+    @Environment(\.dismissWindow) private var dismissWindow
+
+    var body: some View {
+        Group {
+            if let session = manager.session(sessionID) {
+                FileTransferView(session: session)
+            } else {
+                Text("文件传输会话已结束")
+                    .onAppear { if let sessionID { dismissWindow(id: "file-transfer", value: sessionID) } }
+            }
+        }
+        .onDisappear { if let sessionID { manager.dismiss(sessionID) } }
     }
 }
 
@@ -230,6 +256,9 @@ private struct RemoteControlCommands: Commands {
                 Button("停止模拟键入") { activeViewer.cancelRemoteTypedText() }
             }
 
+            Button("打开文件传输…") { models.openFileTransfer(for: activeViewer) }
+                .disabled(activeViewer.selectedFileTransferRecord == nil && activeViewer.activeFileTransferDraft == nil)
+
             Button("截取远端画面到剪贴板") { activeViewer.copyRemoteFrame() }
                 .keyboardShortcut("s", modifiers: [.control, .command])
                 .disabled(!activeViewer.connected)
@@ -295,7 +324,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         guard let models else { return true }
         let host = models.host
-        return !(models.hasActiveViewerSession || host.active || host.working || host.autoStartSharing || host.mappingHosting || host.portMappings.hasRunningMappings)
+        return !(models.hasActiveViewerSession || host.active || host.working || host.autoStartSharing || host.mappingHosting
+                  || host.fileTransferHosting || models.fileTransfers.hasWindowsOrTasks || host.portMappings.hasRunningMappings)
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         launchedAtLogin = launchedAtLogin || NSAppleEventManager.shared().currentAppleEvent?
@@ -346,6 +376,15 @@ struct DeskRootView: View {
                 models.openSessionWindow = { id in
                     open(id: "remote-session", value: id)
                 }
+                models.openFileTransferWindow = { id in open(id: "file-transfer", value: id) }
+            }
+            .alert("文件传输", isPresented: Binding(
+                get: { models.fileTransferError != nil },
+                set: { if !$0 { models.fileTransferError = nil } }
+            )) {
+                Button("好") { models.fileTransferError = nil }
+            } message: {
+                Text(models.fileTransferError ?? "")
             }
     }
 }
@@ -374,6 +413,7 @@ struct DeskView: View {
     @State private var workspaceDeviceListInitialized = false
     @State private var showNewConnection = false
     @State private var openDeviceRequest: UUID?
+    @State private var openFileTransferRequest: UUID?
     @State private var recordToRename: ConnectionRecord?
     @State private var sidebarCollapsed = false
     @State private var dismissedClipboardStatus = ""
@@ -513,6 +553,7 @@ struct DeskView: View {
                             openTraffic: openTrafficStatistics,
                             openEffects: openSessionEffects,
                             openPortMapping: openPortMapping,
+                            openFileTransfer: { models.openFileTransfer(for: model) },
                             endSession: endCurrentSessionAction
                         )
                     }
@@ -615,6 +656,16 @@ struct DeskView: View {
         .onChange(of: model.controlling) { _, controlling in if controlling { showFullScreenMenu = false; showOptions = false } }
         .onChange(of: fullScreenToolbarCanvas, initial: true) { _, canvas in
             if canvas != nil { fullScreenToolbar.start(canvas: model.canvas) } else { fullScreenToolbar.stop() }
+        }
+        .onAppear {
+            if !isDedicatedSessionWindow {
+                models.requestFileTransferCredentials = { id in
+                    workspaceDeviceID = id
+                    models.workspaceSection = .connect
+                    openFileTransferRequest = id
+                    models.mainWindow?.makeKeyAndOrderFront(nil)
+                }
+            }
         }
         .onChange(of: showOptions || showCapsSettings || showTrafficStatistics || showSessionEffects || showPortMapping || showTypeTextSheet || showFullScreenMenu || showNewConnection || recordToRename != nil || routeBenchmarkRunner != nil) { _, presented in
             updates.interfacePromptVisible = presented
@@ -789,6 +840,13 @@ struct DeskView: View {
             } label: {
                 Label("被控端隐私与安全…", systemImage: "lock.shield")
             }
+
+            Button {
+                models.openFileTransfer(for: model)
+            } label: {
+                Label("打开文件传输…", systemImage: "arrow.left.arrow.right.square")
+            }
+            .disabled(model.selectedFileTransferRecord == nil && model.activeFileTransferDraft == nil)
 
             Button {
                 openPortMapping()
@@ -1024,6 +1082,7 @@ struct DeskView: View {
                             SessionControlsView(model: model, close: { showFullScreenMenu = false },
                                                 openTraffic: openTrafficStatistics, openEffects: openSessionEffects,
                                                 openPortMapping: openPortMapping,
+                                                openFileTransfer: { models.openFileTransfer(for: model) },
                                                 endSession: endCurrentSessionAction)
                                 .frame(height: min(708, max(0, geometry.size.height - 32)))
                                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1233,7 +1292,8 @@ struct DeskView: View {
                 selectedRecord: models.viewer.connections.first { $0.id == workspaceDeviceID },
                 selectRecord: { workspaceDeviceID = $0.id },
                 showNewConnection: $showNewConnection,
-                openRecordRequest: $openDeviceRequest
+                openRecordRequest: $openDeviceRequest,
+                fileTransferRecordRequest: $openFileTransferRequest
             )
         case .sharing:
             SharingView(
@@ -1644,6 +1704,7 @@ private struct DeskWorkspaceSidebar: View {
         if host.connected { return "正在被控制" }
         if host.working { return "正在准备共享" }
         if host.active { return "本机共享已开启" }
+        if host.fileTransferHosting { return "独立文件传输已开" }
         if host.mappingHosting { return "独立映射服务已开" }
         return "共享未开启"
     }
@@ -1807,6 +1868,7 @@ private struct DeskWorkspaceSidebar: View {
         if let record = viewer.connections.first(where: { ids.contains($0.id) }) {
             let session = models.existingSession(for: record).flatMap { $0.active || $0.working || $0.reconnecting ? $0 : nil }
             Button(session == nil ? "连接" : "切到窗口") { openDevice(record.id) }
+            Button("文件传输…") { models.openFileTransfer(record) }
             if let session {
                 Button("断开连接", role: .destructive) { models.disconnectViewerSession(id: session.sessionID) }
             }
@@ -1880,7 +1942,7 @@ private struct DeskWorkspaceSidebar: View {
             }
         } label: {
             HStack(spacing: 7) {
-                if host.active || host.working || host.mappingHosting {
+                if host.active || host.working || host.mappingHosting || host.fileTransferHosting {
                     Circle()
                         .fill(host.connected || host.working ? DeskPalette.amber : DeskPalette.emerald)
                         .frame(width: 6.5, height: 6.5)

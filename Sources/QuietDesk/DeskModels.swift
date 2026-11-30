@@ -14,6 +14,8 @@ final class DeskServices {
     let connectionReportHistoryStore = ConnectionReportHistoryStore()
     let connectionReportHistory = ConnectionReportHistoryFeed()
     let tailnet = EmbeddedTailnet()
+    let fileTransferTraffic = PortMappingTraffic()
+    let fileTransfers = FileTransferManager()
     let portMappings: PortMappingManager
     let routeBenchmarkStore = RouteQualityBenchmarkStore()
     private var registeredModels: [WeakModel] = []
@@ -64,12 +66,9 @@ final class DeskServices {
     func refreshDesktopActiveOnPortMappings() {
         let hostActive = allModels.contains { $0.mode == .host && $0.hasActivePeerConnection }
         let viewerCount = allModels.filter { $0.mode == .viewer && $0.hasActivePeerConnection }.count
-        portMappings.setDesktopActive(
-            MultiSessionPolicy.isDesktopTrafficActive(
-                hostPeerActive: hostActive,
-                viewerPeersActiveCount: viewerCount
-            )
-        )
+        let active = MultiSessionPolicy.isDesktopTrafficActive(hostPeerActive: hostActive, viewerPeersActiveCount: viewerCount)
+        portMappings.setDesktopActive(active)
+        fileTransferTraffic.setDesktopActive(active)
     }
 
     func notifyMappingSessionsChanged(excluding sender: DeskModel) {
@@ -79,7 +78,8 @@ final class DeskServices {
     }
 
     var anyModelBlocksRelaySettings: Bool {
-        allModels.contains { $0.active || $0.working || $0.mappingHosting || $0.isRunningRouteBenchmark }
+        fileTransfers.hasWindowsOrTasks ||
+            allModels.contains { $0.active || $0.working || $0.mappingHosting || $0.fileTransferHosting || $0.isRunningRouteBenchmark }
     }
 
     func notifyConnectionsChanged(excluding sender: DeskModel) {
@@ -131,6 +131,11 @@ final class DeskModels: ObservableObject {
     @Published private(set) var deviceOrder: [UUID] =
         (UserDefaults.standard.stringArray(forKey: "deviceListOrder") ?? []).compactMap { UUID(uuidString: $0) }
 
+    var fileTransfers: FileTransferManager { services.fileTransfers }
+    var openFileTransferWindow: ((UUID) -> Void)?
+    var requestFileTransferCredentials: ((UUID) -> Void)?
+    @Published var fileTransferError: String?
+
     var openSessionWindow: ((UUID) -> Void)?
     var onConnectionDiagnosticReport: ((ConnectionDiagnosticReport) -> Void)? {
         didSet {
@@ -166,6 +171,7 @@ final class DeskModels: ObservableObject {
             viewer.portMappings.objectWillChange,
             sessionChangeRelay
         )
+        .merge(with: fileTransfers.objectWillChange)
         .eraseToAnyPublisher()
     }
 
@@ -382,9 +388,52 @@ final class DeskModels: ObservableObject {
     func setPerformanceDiagnosticsEnabled(_ enabled: Bool) { all.forEach { $0.setPerformanceDiagnosticsEnabled(enabled) } }
     func flushPerformanceDiagnostics() { all.forEach { $0.flushPerformanceDiagnostics() } }
 
+    func canOpenFileTransferWithoutPrompt(_ record: ConnectionRecord) -> Bool {
+        if let target = try? viewer.fileTransferTarget(for: record), fileTransfers.session(for: target.identities) != nil {
+            return true
+        }
+        return viewer.hasFileTransferPairing(for: record)
+    }
+
+    func openFileTransfer(_ record: ConnectionRecord) {
+        do {
+            let target = try viewer.fileTransferTarget(for: record)
+            if let existing = fileTransfers.session(for: target.identities) {
+                openFileTransferWindow?(fileTransfers.focus(existing))
+            } else if viewer.hasFileTransferPairing(for: record) {
+                showFileTransfer(target)
+            } else {
+                requestFileTransferCredentials?(record.id)
+            }
+        } catch { fileTransferError = error.localizedDescription }
+    }
+
+    func openFileTransfer(_ draft: ConnectionEntryDraft) {
+        do { showFileTransfer(try viewer.fileTransferTarget(for: draft)) }
+        catch { fileTransferError = error.localizedDescription }
+    }
+
+    func openFileTransfer(for model: DeskModel) {
+        model.releaseControlForLocalUI()
+        defer { model.resumeControlAfterLocalUI() }
+        if let record = model.selectedFileTransferRecord {
+            openFileTransfer(record)
+        } else if let draft = model.activeFileTransferDraft {
+            openFileTransfer(draft)
+        }
+    }
+
+    private func showFileTransfer(_ target: FileTransferTarget) {
+        let id = fileTransfers.open(target, deviceID: services.trafficHistoryStore.localDeviceID,
+                                    traffic: services.fileTransferTraffic)
+        openFileTransferWindow?(id)
+    }
+
     func stopAll() {
         viewer.portMappings.stopAllMappings()
         host.setMappingHosting(false)
+        host.setFileTransferHosting(false)
+        fileTransfers.shutdown()
         for session in viewerSessions {
             session.stop()
             services.unregister(session)
