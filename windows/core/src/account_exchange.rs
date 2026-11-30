@@ -208,9 +208,7 @@ where
     let v2 = read_frame(&mut stream, FRAME_TIMEOUT).await?;
     let step = session.step("qdax.host.step", &v2)?;
     let (frame, result, end_session) = match step {
-        Step { done: true, send: Some(send), result: None, decision: None, rejected: Some(rejection), end_session } => {
-            (decode_frame(&send)?, HostExchangeResult::Rejected { reason: rejection.reason }, end_session)
-        }
+        step if step.done => step.host_result(None)?,
         Step { done: false, send: None, result: None, decision: Some(decision), rejected: None, end_session: None } => {
             let credential = match decision.action {
                 DecisionAction::Approve => decide(decision).await?,
@@ -220,12 +218,8 @@ where
                 Some(cred) => (json!({"session": session.id, "allow": true, "cred": cred}), HostExchangeResult::Approved),
                 None => (json!({"session": session.id, "allow": false}), HostExchangeResult::Denied),
             };
-            let mut finish: Step = request(bridge, "qdax.host.finish", params)?;
-            let end_session = finish.end_session.take();
-            if result == HostExchangeResult::Approved && end_session.is_some() {
-                return Err(ExchangeError::InvalidReply);
-            }
-            (finish.outbound(true)?, result, end_session)
+            let finish: Step = request(bridge, "qdax.host.finish", params)?;
+            finish.host_result(Some(result))?
         }
         _ => return Err(ExchangeError::InvalidReply),
     };
@@ -239,6 +233,19 @@ where
 }
 
 impl Step {
+    fn host_result(self, local: Option<HostExchangeResult>) -> Result<(Vec<u8>, HostExchangeResult, Option<SessionId>), ExchangeError> {
+        let Self { done: true, send: Some(send), result: None, decision: None, rejected, end_session } = self else {
+            return Err(ExchangeError::InvalidReply);
+        };
+        let result = match (rejected, local) {
+            (Some(rejection), _) if !rejection.reason.is_empty() => HostExchangeResult::Rejected { reason: rejection.reason },
+            (None, Some(HostExchangeResult::Denied)) => HostExchangeResult::Denied,
+            (None, Some(HostExchangeResult::Approved)) if end_session.is_none() => HostExchangeResult::Approved,
+            _ => return Err(ExchangeError::InvalidReply),
+        };
+        Ok((decode_frame(&send)?, result, end_session))
+    }
+
     fn outbound(self, expected_done: bool) -> Result<Vec<u8>, ExchangeError> {
         match self {
             Self { done, send: Some(send), result: None, decision: None, rejected: None, end_session: None } if done == expected_done => decode_frame(&send),

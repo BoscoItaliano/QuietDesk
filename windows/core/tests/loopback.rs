@@ -1484,6 +1484,51 @@ mod account_exchange {
     }
 
     #[tokio::test]
+    async fn kernel_finish_rejection_overrides_a_provisional_native_grant() {
+        let nid = DeviceId::try_from(987654321).unwrap();
+        let sid = SessionId::try_from("s_AAAAAAAAAAAAAAAAAAAAAA".to_owned()).unwrap();
+        let credential =
+            AccountCredential { id: Uuid::new_v4(), key: PairingKey::generate().unwrap(), scope: CredentialScope::Desktop, exp: EXP, persistent: false };
+        let viewer_bridge = KernelScript::new(vec![
+            ("qdax.viewer.start", json!({"mode": "code", "nid": nid, "secret": "synthetic", "session": sid}), Ok(json!({"session": "viewer", "send": V1}))),
+            viewer_next(),
+            ("qdax.viewer.step", json!({"session": "viewer", "recv": H2}), Ok(json!({"done": true, "result": {"ok": false, "reason": "not_allowed"}}))),
+        ]);
+        let host_bridge = KernelScript::new(vec![
+            host_start(),
+            host_next(),
+            (
+                "qdax.host.step",
+                json!({"session": "host", "recv": V2}),
+                Ok(json!({"done": false, "decision": {
+                    "mode": "code", "action": "confirm", "scope": "desktop", "exp": EXP, "session": sid,
+                    "peer": {"uuid": Uuid::new_v4(), "nid": 123456789, "name": "Synthetic viewer", "platform": "android",
+                        "account": "Synthetic account", "accountID": Uuid::new_v4(), "sameAccount": false}
+                }})),
+            ),
+            (
+                "qdax.host.finish",
+                json!({"session": "host", "allow": true, "cred": credential}),
+                Ok(json!({"done": true, "send": H2, "rejected": {"reason": "not_allowed"}, "endSession": sid})),
+            ),
+            ("session.flushEnd", json!({"session": sid}), Ok(json!({"ok": true}))),
+        ]);
+        let (viewer, mut listener) = duplex(128);
+        let accept = async {
+            let mut prefix = [0; 5];
+            listener.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(prefix, account_exchange::PREFIX);
+            account_exchange::serve(listener, &host_bridge, async |_| Ok(Some(credential))).await
+        };
+        let (viewer_result, host_result) = tokio::join!(account_exchange::request_code(viewer, &viewer_bridge, nid, "synthetic", &sid), accept);
+        assert_eq!(host_result.unwrap(), HostExchangeResult::Rejected { reason: "not_allowed".into() });
+        let ExchangeResult::Rejected(rejection) = viewer_result.unwrap() else { panic!("kernel refusal was lost") };
+        assert_eq!(rejection.reason, "not_allowed");
+        viewer_bridge.verify();
+        host_bridge.verify();
+    }
+
+    #[tokio::test]
     async fn invalid_host_hello_closes_the_route_before_the_viewer_sends_a_second_frame() {
         let target = Uuid::new_v4();
         let bridge = KernelScript::new(vec![
