@@ -43,10 +43,12 @@ QuietDesk 是原生跨平台远程桌面。用 Mac、Windows、iPhone、iPad 或
 2. 两端在同一局域网时，在主控端新建连接，填写被控端地址、共享端口（默认 `5908`）和配对码。也可粘贴 `quietdesk://` 邀请，或用 iOS / Android 的 QuietDesk 扫描被控端本地生成的连接二维码。
 3. 用移动端连接支持审批的 Mac 或 Windows 时，可以留空配对码。比对两端显示的校验数字，在被控端选择同意并信任，再在手机或平板上确认。此后可使用该设备的独立授权连接。[连接审批](docs/security.md#连接审批与设备信任)
 
+两端登录同一 QuietDesk 账号服务后，可从「我的设备」连接同账号设备，也可用「通过设备 ID 连接」输入对方的设备 ID 与验证码或固定密码。[设备 ID、验证与信任](docs/account.md#通过设备-id-连接)
+
 ## 连接线路
 
 - **局域网直连。** Mac 可通过 Bonjour 广播共享，Mac、iOS 和 Android 可发现这类设备。支持的控制端可为已保存设备发送 Wake-on-LAN 唤醒包。[发现、直连与唤醒](docs/usage.md#发现直连与唤醒)
-- **QuietDesk 账号。** 登录同一账号后，可从「我的设备」连接已开启共享的设备，并自动尝试局域网或部署者提供的公共网络。 [账号使用指南](docs/account.md) · [服务部署](server/README.md)
+- **QuietDesk 账号。** 同账号设备可从「我的设备」互连，应用自动尝试可用的局域网和账号线路。跨账号设备 ID 会话可以使用部署者提供的临时公共网络授权或平台中继。[账号使用指南](docs/account.md) · [服务部署](server/README.md)
 - **Tailscale 和 Headscale。** 四端内置两个可同时在线的节点。使用 `tailscale:100.x.y.z` 或 `headscale:100.x.y.z`，QuietDesk 根据对端可见性选择网络，界面显示可取得的 P2P 或 DERP 路径状态。[双网指南](docs/tailscale.md)
 - **自托管中继。** Mac、iOS 和 Android 可通过同一 Linux 节点连接，节点叶证书固定，支持分开的控制与媒体线路。支持的组合可尝试 QDP1 UDP 打洞，Mac 可实际测量、比较并保存线路质量。[客户端设置](docs/relay.md) · [节点部署](relay/README.md)
 - **TCP 端口映射。** Mac、iOS 和 Android 可通过 `quietdesk-mapping/1` 访问共享 Mac 允许的 TCP 服务，通过主控端的回环端口使用。[端口映射](docs/usage.md#tcp-端口映射)
@@ -60,5 +62,5 @@ QuietDesk 是原生跨平台远程桌面。用 Mac、Windows、iPhone、iPad 或
 ## 指南
 
 - [完整使用指南](docs/usage.md) · [Windows](docs/windows.md) · [iOS / iPadOS 与 Android](docs/mobile.md)
-- [Tailscale / Headscale](docs/tailscale.md) · [自托管中继](docs/relay.md) · [节点部署](relay/README.md) · [安全与隐私](docs/security.md)
+- [账号与设备 ID](docs/account.md) · [Tailscale / Headscale](docs/tailscale.md) · [平台与自托管中继](docs/relay.md) · [节点部署](relay/README.md) · [安全与隐私](docs/security.md)
 - [开发文档](docs/development.md) · [构建与验证记录](BUILD-AND-CHECKS.md) · [MIT 许可证](LICENSE)
