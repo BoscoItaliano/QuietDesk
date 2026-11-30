@@ -19,6 +19,7 @@ public final class DeviceRecord {
     public String relayStrategy; // "direct", "automatic", "relay"
     public String relayEndpoint;
     public String relayDeviceId;
+    public String accountRelayID = "";
     public long lastConnectedEpochMs;
 
     public DeviceRecord(
@@ -92,6 +93,7 @@ public final class DeviceRecord {
         obj.put("relayStrategy", relayStrategy);
         obj.put("relayEndpoint", relayEndpoint);
         obj.put("relayDeviceId", relayDeviceId);
+        if (!accountRelayID.isEmpty()) obj.put("accountRelayID", accountRelayID);
         obj.put("lastConnectedEpochMs", lastConnectedEpochMs);
         return obj;
     }
@@ -113,6 +115,7 @@ public final class DeviceRecord {
                 obj.optString("relayDeviceId", ""),
                 obj.optLong("lastConnectedEpochMs", 0L));
         record.requestApproval = obj.optBoolean("requestApproval", false);
+        record.accountRelayID = obj.optString("accountRelayID", "");
         return record;
     }
 }

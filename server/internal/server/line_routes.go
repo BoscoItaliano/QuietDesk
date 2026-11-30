@@ -14,6 +14,7 @@ import (
 func (s *Services) mountLines(mux *http.ServeMux) {
 	base := wire.APIPrefix + "/lines"
 	mux.Handle("GET "+base, s.Guard.Device(http.HandlerFunc(s.listLines)))
+	mux.Handle("GET "+wire.APIPrefix+"/relay-configs", s.Guard.Device(http.HandlerFunc(s.listRelayConfigs)))
 	mux.Handle("POST "+base+"/{line}/enroll", s.Guard.Device(http.HandlerFunc(s.enrollLine)))
 	mux.Handle("POST "+base+"/{line}/node", s.Guard.Device(http.HandlerFunc(s.reportLineNode)))
 	if s.options.Lifecycle != nil {
@@ -24,6 +25,17 @@ func (s *Services) mountLines(mux *http.ServeMux) {
 func (s *Services) listLines(w http.ResponseWriter, r *http.Request) {
 	actor, _ := auth.DeviceActor(r.Context())
 	result, err := s.Lines.List(r.Context(), actor)
+	s.reply(w, http.StatusOK, result, err)
+}
+
+func (s *Services) listRelayConfigs(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if len(auth.RequestBody(r.Context())) != 0 {
+		s.reply(w, 0, nil, badRequest())
+		return
+	}
+	actor, _ := auth.DeviceActor(r.Context())
+	result, err := s.Lines.ListRelayConfigs(r.Context(), actor)
 	s.reply(w, http.StatusOK, result, err)
 }
 

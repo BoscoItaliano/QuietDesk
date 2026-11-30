@@ -1,4 +1,5 @@
 #if os(iOS)
+import Combine
 import QuietDeskCore
 import SwiftUI
 import UIKit
@@ -30,6 +31,7 @@ final class MobileHomeViewModel: ObservableObject {
     let portMappings: MobilePortMappingManager
     let updater: MobileUpdateManager
     private let scanner: BonjourLANScanner
+    private var accountRelayObservation: AnyCancellable?
 
     init(
         store: MobileDeviceStore = MobileDeviceStore(),
@@ -51,6 +53,9 @@ final class MobileHomeViewModel: ObservableObject {
         self.scanner = BonjourLANScanner(excludedDeviceID: store.localIdentity.id)
         self.savedRecords = store.records()
         self.relayNodes = relayStore.nodes()
+        accountRelayObservation = account.$snapshot.sink { [weak self] snapshot in
+            self?.applyAccountRelays(snapshot)
+        }
 
         scanner.onUpdate = { [weak self] hosts in
             Task { @MainActor [weak self] in
@@ -71,6 +76,12 @@ final class MobileHomeViewModel: ObservableObject {
             rec.displayName.localizedCaseInsensitiveContains(query)
                 || rec.address.localizedCaseInsensitiveContains(query)
         }
+    }
+
+    private func applyAccountRelays(_ snapshot: AccountStateSnapshot?) {
+        relayStore.replaceAccountNodes(snapshot?.relayConfigs ?? [], scope: RelayAccountScope(snapshot))
+        let nodes = relayStore.nodes()
+        if nodes != relayNodes { relayNodes = nodes }
     }
 
     func reload() {
@@ -96,29 +107,25 @@ final class MobileHomeViewModel: ObservableObject {
             alertMessage = "未找到该设备的配对码，请编辑连接并重新填入配对码或扫码导入"
             return
         }
-        var relayAccess: Data?
-        var relayCert: RelayNodeCertificate?
+        var relayCredentials: RelayConfiguredCredentials?
         var relayAssist: RelayPeerAssistMode = .automatic
         if let relayInfo = record.relay {
-            relayAccess = relayStore.loadAccessKeyData(for: relayInfo.endpoint)
-            if relayInfo.strategy == .relay && relayAccess == nil {
-                alertMessage = "尚未配置中继节点 \(relayInfo.endpoint.address) 的接入密钥，请先在「中继节点」中添加"
-                return
-            }
-            if let node = relayStore.node(for: relayInfo.endpoint) {
-                relayAssist = node.peerAssist
-            }
             do {
-                relayCert = try relayStore.loadCertificate(for: relayInfo.endpoint)
+                relayCredentials = try relayStore.credentials(for: relayInfo.endpoint, requiring: record.accountRelayID)
+                if relayInfo.strategy == .relay && relayCredentials == nil {
+                    throw DeskError.invalid("尚未配置中继节点 \(relayInfo.endpoint.address) 的接入密钥")
+                }
+                relayAssist = relayStore.node(for: relayInfo.endpoint)?.peerAssist ?? .automatic
             } catch {
-                alertMessage = "中继节点证书校验失败：\(error.localizedDescription)"
+                alertMessage = error.localizedDescription
                 return
             }
         }
         let session = MobileViewerSession(
             store: store,
             tailnet: tailnet,
-            portMappingTraffic: portMappings.traffic
+            portMappingTraffic: portMappings.traffic,
+            relayStore: relayStore
         )
         activeSession = session
         session.start(MobileViewerSession.Target(
@@ -132,8 +139,10 @@ final class MobileHomeViewModel: ObservableObject {
             udpEnabled: !store.isTCPOnly(record.id),
             autoReconnect: true,
             relay: record.relay,
-            relayAccessKey: relayAccess,
-            relayCertificate: relayCert,
+            relayAccessKey: relayCredentials?.accessKey,
+            relayCertificate: relayCredentials?.certificate,
+            relayLeafPin: relayCredentials?.leafPin,
+            accountRelayID: record.accountRelayID ?? relayCredentials?.accountRelayID,
             relayPeerAssist: relayAssist
         ))
     }
@@ -237,6 +246,10 @@ final class MobileHomeViewModel: ObservableObject {
         } else {
             wolConfig = nil
         }
+        let accountRelayID = relayInfo.flatMap { relay in
+            let saved = savedRecords.first { $0.id == editingID && $0.relay?.endpoint == relay.endpoint }?.accountRelayID
+            return saved ?? relayStore.node(for: relay.endpoint)?.accountRelayID
+        }
         let saved = try store.upsert(
             id: editingID,
             address: trimmedAddress,
@@ -247,7 +260,8 @@ final class MobileHomeViewModel: ObservableObject {
             relay: relayInfo,
             deviceID: deviceID,
             wakeOnLAN: wolConfig,
-            resetApproval: resetApproval
+            resetApproval: resetApproval,
+            accountRelayID: accountRelayID
         )
         reload()
         connectSaved(saved)

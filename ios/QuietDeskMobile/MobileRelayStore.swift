@@ -92,24 +92,32 @@ public struct MobileRelayNodeRecord: Codable, Equatable, Identifiable, Sendable 
     public var customName: String
     public var pinnedCertificateDER: Data?
     public var peerAssist: RelayPeerAssistMode
+    public let accountRelayID: String?
+    private let accountCertSHA256: String?
 
     public init(
         endpoint: RelayEndpoint,
         customName: String = "",
         pinnedCertificateDER: Data? = nil,
-        peerAssist: RelayPeerAssistMode = .automatic
+        peerAssist: RelayPeerAssistMode = .automatic,
+        accountRelayID: String? = nil,
+        accountCertSHA256: String? = nil
     ) {
         self.endpoint = endpoint
         self.customName = RelayNodeNaming.sanitize(customName) ?? ""
         self.pinnedCertificateDER = pinnedCertificateDER
         self.peerAssist = peerAssist
+        self.accountRelayID = accountRelayID
+        self.accountCertSHA256 = accountCertSHA256
     }
 
     public var displayTitle: String {
-        customName.isEmpty ? endpoint.address : "\(customName)（\(endpoint.host):\(endpoint.port)）"
+        let title = customName.isEmpty ? endpoint.address : "\(customName)（\(endpoint.host):\(endpoint.port)）"
+        return accountRelayID == nil ? title : title + " · 来自账号"
     }
 
     public var pinnedFingerprint: String? {
+        if let accountCertSHA256 { return accountCertSHA256 }
         guard let der = pinnedCertificateDER, let cert = try? RelayNodeCertificate(data: der) else { return nil }
         return cert.fingerprint
     }
@@ -125,6 +133,11 @@ public final class MobileRelayStore: @unchecked Sendable {
     public let secrets: MobileRelaySecretStoring
     private let lock = NSLock()
     private var state: Envelope
+    private struct AccountNode {
+        let record: MobileRelayNodeRecord
+        let credentials: RelayConfiguredCredentials
+    }
+    private var accountNodes: [AccountNode] = []
 
     public init(directory: URL? = nil, secrets: MobileRelaySecretStoring = KeychainMobileRelaySecretStore()) {
         let baseDir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -146,16 +159,51 @@ public final class MobileRelayStore: @unchecked Sendable {
         return key.data
     }
 
+    public func replaceAccountNodes(_ configs: [AccountRelayConfig], scope: RelayAccountScope?) {
+        guard let scope else {
+            lock.withLock { accountNodes = [] }
+            return
+        }
+        var seen = Set<RelayEndpoint>()
+        let prepared = configs.compactMap { config -> AccountNode? in
+            guard let endpoint = try? config.endpoint(), let credentials = try? config.credentials(scopedTo: scope),
+                  seen.insert(endpoint).inserted else { return nil }
+            let record = MobileRelayNodeRecord(endpoint: endpoint, customName: config.name,
+                                             accountRelayID: credentials.accountRelayID, accountCertSHA256: config.certSHA256)
+            return AccountNode(record: record, credentials: credentials)
+        }
+        lock.withLock { accountNodes = prepared }
+    }
+
     public func nodes() -> [MobileRelayNodeRecord] {
-        lock.withLock { state.nodes }
+        lock.withLock {
+            let manual = Set(state.nodes.map(\.endpoint))
+            return state.nodes + accountNodes.map(\.record).filter { !manual.contains($0.endpoint) }
+        }
     }
 
     public func node(for endpoint: RelayEndpoint) -> MobileRelayNodeRecord? {
-        lock.withLock { state.nodes.first { $0.endpoint == endpoint } }
+        lock.withLock {
+            state.nodes.first { $0.endpoint == endpoint } ?? accountNodes.first { $0.record.endpoint == endpoint }?.record
+        }
+    }
+
+    public func credentials(for endpoint: RelayEndpoint, requiring accountRelayID: String? = nil) throws -> RelayConfiguredCredentials? {
+        let (manual, synced) = lock.withLock {
+            (state.nodes.first { $0.endpoint == endpoint }, accountNodes.first { $0.record.endpoint == endpoint })
+        }
+        if let accountRelayID, synced?.record.accountRelayID != accountRelayID {
+            throw DeskError.invalid("来自账号的中继节点已不可用")
+        }
+        if manual == nil, let synced { return synced.credentials }
+        guard let key = secrets.loadAccessKey(for: endpoint.credentialAccount) else { return nil }
+        let cert = try manual?.pinnedCertificateDER.map { try RelayNodeCertificate(data: $0) }
+        try cert?.validate(for: endpoint)
+        return RelayConfiguredCredentials(accessKey: key, certificate: cert)
     }
 
     public func loadAccessKeyData(for endpoint: RelayEndpoint) -> Data? {
-        secrets.loadAccessKey(for: endpoint.credentialAccount)
+        try? credentials(for: endpoint)?.accessKey
     }
 
     public func loadAccessKeyHex(for endpoint: RelayEndpoint) -> String? {
@@ -164,7 +212,8 @@ public final class MobileRelayStore: @unchecked Sendable {
     }
 
     public func loadCertificate(for endpoint: RelayEndpoint) throws -> RelayNodeCertificate? {
-        guard let rec = node(for: endpoint), let der = rec.pinnedCertificateDER else { return nil }
+        let manual = lock.withLock { state.nodes.first { $0.endpoint == endpoint } }
+        guard let der = manual?.pinnedCertificateDER else { return nil }
         let cert = try RelayNodeCertificate(data: der)
         try cert.validate(for: endpoint)
         return cert
@@ -226,18 +275,19 @@ public final class MobileRelayStore: @unchecked Sendable {
 
     public func inspectNode(
         endpoint: RelayEndpoint,
+        requiring accountRelayID: String? = nil,
         targetDeviceID: UUID? = nil,
         currentAppVersion: String = "0.7.3"
     ) async throws -> (measurement: RelayNodeProbe.Measurement, info: RelayNodeInspector.Info) {
-        guard let keyData = loadAccessKeyData(for: endpoint) else {
+        let measurement = await RelayNodeProbe.measure(endpoint, attempts: 2, timeout: 2.5)
+        guard let credentials = try credentials(for: endpoint, requiring: accountRelayID) else {
             throw RelayServiceError.unauthorized
         }
-        let cert = try loadCertificate(for: endpoint)
-        let measurement = await RelayNodeProbe.measure(endpoint, attempts: 2, timeout: 2.5)
         let infoResult = await RelayNodeInspector.inspect(
             endpoint: endpoint,
-            accessKey: keyData,
-            trustedCertificate: cert,
+            credential: .accessKey(credentials.accessKey),
+            trustedCertificate: credentials.certificate,
+            leafPin: credentials.leafPin,
             targetDeviceID: targetDeviceID,
             currentAppVersion: currentAppVersion,
             timeout: 4.0

@@ -289,10 +289,10 @@ struct NetworkWorkspaceView: View {
                         )
                         RelaySettingsView(
                             enabled: viewer.relayEnabled,
-                            nodes: viewer.relayNodes,
+                            nodes: viewer.manualRelayNodes,
                             deviceID: viewer.relayDeviceID,
                             locked: viewer.relaySettingsLocked,
-                            nodeNames: viewer.relayNodeNames,
+                            nodeNames: viewer.manualRelayNodeNames, accountNodes: viewer.accountRelayNodes,
                             measurements: viewer.relayNodeMeasurements,
                             nodeInfos: viewer.relayNodeInfos,
                             probing: viewer.relayProbing,

@@ -304,9 +304,23 @@ func accountIDRelay(t *testing.T, f fixture) (string, *tls.Config) {
 		}
 		keys[key.KID] = value
 	}
+	address, pin, trust := startRelayFixture(t, protocol.Config{TicketKeys: keys, TicketIssuer: f.issuer, NodeID: node})
+	if _, err := f.service.Relay.Upsert(t.Context(), relay.Node{ID: node, Name: "Synthetic ID relay", Address: "tls://" + address,
+		CertSHA256: &pin, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if health, err := f.service.Relay.Check(t.Context(), node); err != nil || !health.Ticket {
+		t.Fatal("relay fixture failed signed health check")
+	}
+	return address, trust
+}
+
+func startRelayFixture(t *testing.T, cfg protocol.Config) (string, string, *tls.Config) {
+	t.Helper()
 	source := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	certificate := source.TLS.Certificates[0]
 	source.Close()
+	var err error
 	var listener net.Listener
 	var packets net.PacketConn
 	for range 6 {
@@ -323,7 +337,7 @@ func accountIDRelay(t *testing.T, f fixture) (string, *tls.Config) {
 	if err != nil {
 		t.Fatal("could not bind a paired TCP/UDP relay port")
 	}
-	service, err := protocol.NewServer(protocol.Config{TicketKeys: keys, TicketIssuer: f.issuer, NodeID: node})
+	service, err := protocol.NewServer(cfg)
 	if err != nil {
 		_ = listener.Close()
 		_ = packets.Close()
@@ -335,20 +349,13 @@ func accountIDRelay(t *testing.T, f fixture) (string, *tls.Config) {
 	fingerprint := sha256.Sum256(certificate.Certificate[0])
 	pin := hex.EncodeToString(fingerprint[:])
 	address := listener.Addr().String()
-	if _, err := f.service.Relay.Upsert(t.Context(), relay.Node{ID: node, Name: "Synthetic ID relay", Address: "tls://" + address,
-		CertSHA256: &pin, Enabled: true}); err != nil {
-		t.Fatal(err)
-	}
-	if health, err := f.service.Relay.Check(t.Context(), node); err != nil || !health.Ticket {
-		t.Fatal("relay fixture failed signed health check")
-	}
 	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(leaf)
-	return address, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1"}
+	return address, pin, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12}
 }
 
 func waitIDCondition(t *testing.T, name string, condition func() bool) {

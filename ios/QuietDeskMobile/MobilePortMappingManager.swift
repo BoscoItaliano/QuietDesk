@@ -199,16 +199,16 @@ public final class MobilePortMappingManager: ObservableObject {
                     dialPort = opened.localPort
                 } else if let relay = record.relay, (relay.strategy == .relay || record.address.isEmpty) {
                     guard let relayStore = self.relayStore,
-                          let accessKey = relayStore.loadAccessKeyData(for: relay.endpoint) else {
+                          let credentials = try relayStore.credentials(for: relay.endpoint, requiring: record.accountRelayID) else {
                         throw DeskError.invalid("未配置中继节点 \(relay.endpoint.address) 的接入密钥")
                     }
-                    let pinned = try relayStore.loadCertificate(for: relay.endpoint)
                     let rb = try RelayViewerBridge(
                         endpoint: relay.endpoint,
-                        accessKey: accessKey,
+                        credential: .accessKey(credentials.accessKey),
                         deviceID: relay.deviceID,
                         udpEnabled: false,
-                        trustedCertificate: pinned,
+                        trustedCertificate: credentials.certificate,
+                        leafPin: credentials.leafPin,
                         peerAssist: .off
                     )
                     final class OnceBox: @unchecked Sendable {

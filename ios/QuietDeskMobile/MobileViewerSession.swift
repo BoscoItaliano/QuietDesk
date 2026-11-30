@@ -33,6 +33,8 @@ public final class MobileViewerSession: ObservableObject {
         public let relay: RelayConnectionInfo?
         public let relayAccessKey: Data?
         public let relayCertificate: RelayNodeCertificate?
+        public let relayLeafPin: RelayLeafPin?
+        public let accountRelayID: String?
         public let relayPeerAssist: RelayPeerAssistMode
         public let accountDeviceID: UUID?
 
@@ -50,6 +52,8 @@ public final class MobileViewerSession: ObservableObject {
             relay: RelayConnectionInfo? = nil,
             relayAccessKey: Data? = nil,
             relayCertificate: RelayNodeCertificate? = nil,
+            relayLeafPin: RelayLeafPin? = nil,
+            accountRelayID: String? = nil,
             relayPeerAssist: RelayPeerAssistMode = .automatic,
             accountDeviceID: UUID? = nil
         ) {
@@ -66,6 +70,8 @@ public final class MobileViewerSession: ObservableObject {
             self.relay = relay
             self.relayAccessKey = relayAccessKey
             self.relayCertificate = relayCertificate
+            self.relayLeafPin = relayLeafPin
+            self.accountRelayID = accountRelayID
             self.relayPeerAssist = relayPeerAssist
             self.accountDeviceID = accountDeviceID
         }
@@ -166,6 +172,7 @@ public final class MobileViewerSession: ObservableObject {
     private let tailnet: MobileTailnetManager?
     private let portMappingTraffic: PortMappingTraffic?
     private let account: MobileAccountManager?
+    private let relayStore: MobileRelayStore?
     private var accountObservation: AnyCancellable?
     private var accountTask: Task<Void, Never>?
     private var activeAccountRoute: MobileAccountRoute?
@@ -225,12 +232,14 @@ public final class MobileViewerSession: ObservableObject {
         portMappingTraffic: PortMappingTraffic? = nil,
         enableHardwareAudioOutput: Bool = true,
         clipboardBaseDirectory: URL? = nil,
-        account: MobileAccountManager? = nil
+        account: MobileAccountManager? = nil,
+        relayStore: MobileRelayStore? = nil
     ) {
         self.store = store
         self.tailnet = tailnet
         self.portMappingTraffic = portMappingTraffic
         self.account = account
+        self.relayStore = relayStore
         self.audioPlayer = MobileAudioPlayer(enableHardwareOutput: enableHardwareAudioOutput)
         self.clipboardBaseDirectory = clipboardBaseDirectory
     }
@@ -778,12 +787,23 @@ public final class MobileViewerSession: ObservableObject {
             usingRelayTransport = true
             mediaPathLabel = "正在通过中继接通…"
             do {
+                let current: RelayConfiguredCredentials
+                if let id = target.accountRelayID {
+                    guard let found = try relayStore?.credentials(for: relay.endpoint, requiring: id) else {
+                        throw DeskError.invalid("来自账号的中继节点已不可用")
+                    }
+                    current = found
+                } else {
+                    current = RelayConfiguredCredentials(accessKey: accessKey, certificate: target.relayCertificate,
+                                                        leafPin: target.relayLeafPin)
+                }
                 let bridge = try RelayViewerBridge(
                     endpoint: relay.endpoint,
-                    accessKey: accessKey,
+                    credential: .accessKey(current.accessKey),
                     deviceID: relay.deviceID,
                     udpEnabled: target.udpEnabled,
-                    trustedCertificate: target.relayCertificate,
+                    trustedCertificate: current.certificate,
+                    leafPin: current.leafPin,
                     peerAssist: target.relayPeerAssist
                 )
                 self.relayBridge = bridge

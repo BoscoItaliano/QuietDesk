@@ -364,7 +364,8 @@ type NodeController interface {
 - `interactive` 线路：原生层调用 `account.line.login {"line"}`，内核调用 `Login(lineID, "")`，把校验过的登录地址写入后续账号快照 `lines[].authURL`。原生层等待快照中本次申请线路出现有效地址，用系统浏览器打开。登录成功或线路停用时清除地址。
 - 登录地址校验沿用 `tailnet/internal/node.ValidAuthURL` 的规则：必须属于该线路的控制服务器。个人 Headscale 可配置部署路径，反向代理仍需转发 tsnet 在源站根路径的 `/ts2021` 升级请求。
 - 快照中的可选 `lines[].controlURL` 和 `lines[].credentialExpiresAt` 分别提供实际控制地址与共享密钥到期时间。按服务器校正时间，距同一线路的同一次到期七天以内时产生一条 `lineExpiring` 通知，`notices[].line` 指向线路 ID。用户可关闭提醒，已关闭的同一次提醒在重启后仍保持关闭。
-- 快照增加 `relayConfigs`：`[{"id", "name", "address", "accessKey", "certSHA256"}]`，内容来自 `/relay-configs`。原生层把它们作为只读条目并入现有中继设置，不写入用户手动配置的节点列表。
+- 支持 `features.relayConfigs` 时，内核在全量同步、事件游标重置和 `lines.changed` 发生后签名拉取 `/relay-configs`。维护任务独立重试此接口，并按当前登录会话发布结果。
+- `relayConfigs` 为可选的完整快照数组 `[{"id", "name", "address", "accessKey", "certSHA256"}]`，缺省视为空。中继配置和接入码仅保存在登录会话内存中，退出、设备撤销或账号停用时清除。原生层把它们作为只读条目并入现有中继设置，按节点 ID 保存引用。
 
 ## 11. 桥接错误码
 

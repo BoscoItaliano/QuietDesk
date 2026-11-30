@@ -221,6 +221,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
     public let notices: [AccountNoticeState]
     public let idConnect: AccountIDConnectState?
     public let endedSessions: [String]?
+    public let relayConfigs: [AccountRelayConfig]?
     private let revokedAt: [String: Int64]?
 
     public init(rev: UInt64, phase: AccountPhase, server: AccountServerState = .init(),
@@ -228,7 +229,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
                 device: AccountLocalDeviceState, lines: [AccountLineState] = [], devices: [AccountPeerState] = [],
                 settings: AccountSettingsState = .init(), revoked: [UUID] = [], notices: [AccountNoticeState] = [],
                 revokedAt: [String: Int64]? = nil, idConnect: AccountIDConnectState? = nil,
-                endedSessions: [String]? = nil) {
+                endedSessions: [String]? = nil, relayConfigs: [AccountRelayConfig]? = nil) {
         self.rev = rev
         self.phase = phase
         self.server = server
@@ -243,6 +244,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
         self.revokedAt = revokedAt
         self.idConnect = idConnect
         self.endedSessions = endedSessions
+        self.relayConfigs = relayConfigs
     }
 
     public var revocationCutoffs: [UUID: Int64] {

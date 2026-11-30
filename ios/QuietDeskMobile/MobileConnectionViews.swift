@@ -618,7 +618,7 @@ struct MobileRootView: View {
         case .help:
             ConnectionHelpSheet()
         case .relay:
-            MobileRelaySettingsSheet(relayStore: viewModel.relayStore) { viewModel.reload() }
+            MobileRelaySettingsSheet(relayStore: viewModel.relayStore, currentNodes: viewModel.relayNodes) { viewModel.reload() }
         case .tailnet:
             MobileTailnetSettingsSheet(tailnet: viewModel.tailnet) { peerAddress in
                 openEditor(ConnectionEditorDraft(name: peerAddress, address: peerAddress))

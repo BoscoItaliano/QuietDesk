@@ -177,6 +177,7 @@ type Snapshot struct {
 	Account       *AccountSnapshot            `json:"account"`
 	Device        DeviceSnapshot              `json:"device"`
 	Lines         []LineSnapshot              `json:"lines"`
+	RelayConfigs  []wire.RelayConfig          `json:"relayConfigs,omitempty"`
 	Devices       []PeerSnapshot              `json:"devices"`
 	Settings      Settings                    `json:"settings"`
 	Revoked       []string                    `json:"revoked"`

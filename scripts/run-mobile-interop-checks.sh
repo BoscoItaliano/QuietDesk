@@ -66,6 +66,8 @@ if [[ "${1:-}" != "--run-only" ]]; then
         ios/QuietDeskMobile/MobileVideoCanvasView.swift \
         ios/QuietDeskMobile/MobileViewerSession.swift \
         AppChecks/MobileInteropChecks.swift \
+        AppChecks/RelaySyncLiveFixture.swift \
+        AppChecks/MobileRelaySyncChecks.swift \
         AppChecks/AndroidAccountHostChecks.swift \
         AppChecks/AndroidIDConnectChecks.swift \
         -o "$build_directory/MobileInteropChecks"

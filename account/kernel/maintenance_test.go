@@ -90,6 +90,7 @@ type kernelFixture struct {
 
 	mu            sync.Mutex
 	device        wire.DeviceRegistration
+	override      func(http.ResponseWriter, *http.Request, wire.DeviceRegistration) bool
 	login         func(w http.ResponseWriter, req wire.LoginRequest) bool
 	blockLogin    chan struct{}
 	loginStarted  chan struct{}
@@ -153,6 +154,12 @@ func (f *kernelFixture) handle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Date", at.UTC().Format(http.TimeFormat))
 	if f.offline.Load() {
 		http.Error(w, "synthetic network outage", http.StatusBadGateway)
+		return
+	}
+	f.mu.Lock()
+	override, registered := f.override, f.device
+	f.mu.Unlock()
+	if override != nil && override(w, r, registered) {
 		return
 	}
 	if r.URL.Path == "/api/v1/server/info" {

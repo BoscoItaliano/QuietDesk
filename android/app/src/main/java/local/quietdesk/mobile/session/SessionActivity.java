@@ -270,6 +270,23 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private int stickyOpt;
     private int stickyShift;
 
+    private AccountManager relaySessionAccount;
+    private String effectiveAccountRelayID = "";
+    private final AccountManager.Listener relayMembership = (state, failure) -> {
+        if (record == null || effectiveAccountRelayID.isEmpty() || (sessionHandle == 0 && approvalHandle == 0)
+                || store.relays.resolve(record.relayEndpoint, effectiveAccountRelayID) != null) return;
+        polling = false;
+        stopApproval();
+        unregisterNetworkHandoffMonitor();
+        stopAudioPlayer();
+        stopDecoder();
+        if (sessionHandle != 0) {
+            NativeBridge.viewerStop(sessionHandle);
+            sessionHandle = 0;
+        }
+        showOverlay("中继节点不可用", "来自账号的中继节点已不可用", null, null, "返回");
+    };
+
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable pollTask = new Runnable() {
         @Override
@@ -323,6 +340,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
             } else {
                 startApproval();
             }
+        }
+        if (!accountViewer && !effectiveAccountRelayID.isEmpty()) {
+            relaySessionAccount = AccountManager.get(this);
+            relaySessionAccount.addListener(relayMembership);
         }
     }
 
@@ -1067,12 +1088,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
             cfg.put("relayStrategy", record.relayStrategy);
             cfg.put("relayEndpoint", record.relayEndpoint);
             cfg.put("relayDeviceId", record.relayDeviceId);
-            String relayKey = store.relays.loadAccessKey(record.relayEndpoint);
-            if (relayKey != null && !relayKey.isEmpty()) cfg.put("relayAccessKey", relayKey);
-            RelayNodeStore.RelayNode node = store.relays.find(record.relayEndpoint);
-            if (node != null) {
-                cfg.put("relayPeerAssist", node.peerAssist);
-                if (!node.pinnedCertBase64.isEmpty()) cfg.put("relayPinnedCert", node.pinnedCertBase64);
+            String required = effectiveAccountRelayID.isEmpty() ? record.accountRelayID : effectiveAccountRelayID;
+            RelayNodeStore.Resolved relay = store.relays.resolve(record.relayEndpoint, required);
+            if (relay == null && !required.isEmpty()) {
+                throw new IllegalArgumentException("来自账号的中继节点已不可用");
+            }
+            if (relay != null) {
+                effectiveAccountRelayID = !required.isEmpty() ? required : relay.node == null ? "" : relay.node.accountRelayID;
+                relay.addViewerCredentials(cfg);
             }
         }
         return cfg;
@@ -1090,6 +1113,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
             pendingApprovedConnection = null;
             showOverlay("等待对方同意连接", "正在向被控设备发起授权请求。", null, null, "取消连接");
             uiHandler.post(approvalPollTask);
+        } catch (IllegalArgumentException e) {
+            showOverlay("中继节点不可用", e.getMessage(), null, null, "返回");
         } catch (JSONException e) {
             showOverlay("无法发起授权", "连接设置无效。", null, null, "返回");
         }
@@ -1510,6 +1535,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onDestroy() {
+        if (relaySessionAccount != null) relaySessionAccount.removeListener(relayMembership);
         polling = false;
         uiHandler.removeCallbacksAndMessages(null);
         stopApproval();

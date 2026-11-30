@@ -19,9 +19,12 @@ type personalLineItem struct {
 }
 
 type personalLinesPage struct {
-	Items     []personalLineItem
-	CanCreate bool
-	Form      *lines.PersonalLine
+	Items       []personalLineItem
+	CanCreate   bool
+	Form        *lines.PersonalLine
+	Relays      lines.RelayConfigListing
+	RelayForm   *lines.RelayConfigMetadata
+	CanAddRelay bool
 }
 
 func (w *Web) myPersonalLines(response http.ResponseWriter, request *http.Request, session *Session) {
@@ -43,6 +46,16 @@ func (w *Web) myPersonalLines(response http.ResponseWriter, request *http.Reques
 			err = w.Lines.SetPersonalEnabled(ctx, actor, id, false)
 		case "delete":
 			err = w.Lines.DeletePersonal(ctx, actor, id)
+		case "save-relay":
+			err = w.Lines.PutRelayConfig(ctx, actor, lines.RelayConfigInput{
+				RelayConfigMetadata: lines.RelayConfigMetadata{
+					ID: id, Name: collected(request, "name"), Address: collected(request, "address"),
+					CertSHA256: collected(request, "certSHA256"),
+				},
+				AccessKey: request.PostForm.Get("accessKey"),
+			})
+		case "delete-relay":
+			err = w.Lines.DeleteRelayConfig(ctx, actor, id)
 		default:
 			err = badInput("请选择个人线路操作")
 		}
@@ -64,8 +77,23 @@ func (w *Web) myPersonalLines(response http.ResponseWriter, request *http.Reques
 		w.fail(response, request, session, err)
 		return
 	}
+	relays, err := w.Lines.ListRelayConfigMetadata(ctx, session.Account.ID)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
 	now := w.Clock.Now()
-	data := personalLinesPage{CanCreate: list.CanCreate, Form: form}
+	data := personalLinesPage{
+		CanCreate: list.CanCreate, Form: form, Relays: relays,
+		CanAddRelay: relays.Allowed && len(relays.Nodes) < wire.MaxRelayConfigs,
+	}
+	if id := request.URL.Query().Get("relay"); id != "" {
+		data.RelayForm, err = relayConfigForm(id, relays, data.CanAddRelay)
+		if err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+	}
 	for _, line := range list.Lines {
 		entry := personalLineItem{PersonalLine: line}
 		if line.CredentialExpiresAt != nil {
@@ -76,6 +104,24 @@ func (w *Web) myPersonalLines(response http.ResponseWriter, request *http.Reques
 		data.Items = append(data.Items, entry)
 	}
 	w.render(response, request, http.StatusOK, Page{Title: "个人线路", View: "personal-lines", Session: session, Data: data})
+}
+
+func relayConfigForm(id string, relays lines.RelayConfigListing, canAdd bool) (*lines.RelayConfigMetadata, error) {
+	if !relays.Allowed {
+		return nil, auth.Reject(wire.CodeNotAllowed, "当前账号不能配置自托管中继")
+	}
+	if id == "new" {
+		if !canAdd {
+			return nil, badInput("每个账号最多配置 8 个自托管中继节点")
+		}
+		return &lines.RelayConfigMetadata{}, nil
+	}
+	for _, item := range relays.Nodes {
+		if item.ID == id {
+			return &item, nil
+		}
+	}
+	return nil, sql.ErrNoRows
 }
 
 func personalLineForm(query url.Values, list lines.PersonalListing) (*lines.PersonalLine, error) {

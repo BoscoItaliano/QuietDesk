@@ -5,7 +5,14 @@ import SwiftUI
 struct MobileRelaySettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     let relayStore: MobileRelayStore
+    let currentNodes: [MobileRelayNodeRecord]?
     let onChanged: () -> Void
+
+    init(relayStore: MobileRelayStore, currentNodes: [MobileRelayNodeRecord]? = nil, onChanged: @escaping () -> Void) {
+        self.relayStore = relayStore
+        self.currentNodes = currentNodes
+        self.onChanged = onChanged
+    }
 
     @State private var nodes: [MobileRelayNodeRecord] = []
     @State private var showingAddSheet = false
@@ -68,16 +75,19 @@ struct MobileRelaySettingsSheet: View {
                             }
                             .contentShape(Rectangle())
                             .onTapGesture {
+                                guard node.accountRelayID == nil else { return }
                                 editingNode = node
                                 showingAddSheet = true
                             }
                             .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    relayStore.remove(node.endpoint)
-                                    reloadNodes()
-                                    onChanged()
-                                } label: {
-                                    Label("删除", systemImage: "trash")
+                                if node.accountRelayID == nil {
+                                    Button(role: .destructive) {
+                                        relayStore.remove(node.endpoint)
+                                        reloadNodes()
+                                        onChanged()
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
                                 }
                             }
                         }
@@ -106,6 +116,7 @@ struct MobileRelaySettingsSheet: View {
             .onAppear {
                 reloadNodes()
             }
+            .onChange(of: currentNodes) { _, _ in reloadNodes() }
             .sheet(isPresented: $showingAddSheet) {
                 MobileRelayNodeEditorSheet(
                     relayStore: relayStore,
@@ -126,17 +137,19 @@ struct MobileRelaySettingsSheet: View {
         probingNodeID = node.id
         Task {
             do {
-                let (measurement, info) = try await relayStore.inspectNode(endpoint: node.endpoint)
+                let (measurement, info) = try await relayStore.inspectNode(endpoint: node.endpoint, requiring: node.accountRelayID)
                 let rttText = measurement.milliseconds.map { String(format: "%.0f ms", $0) } ?? "未测出"
                 let caps = RelayNodeNaming.capabilityLabel(info.capabilities)
                 let ver = info.versionStatus.badgeText
                 await MainActor.run {
-                    probingNodeID = nil
+                    if probingNodeID == node.id { probingNodeID = nil }
+                    guard relayStore.node(for: node.endpoint) == node else { return }
                     probeStatusByNode[node.id] = "在线 · \(rttText) · \(ver) · \(caps)"
                 }
             } catch {
                 await MainActor.run {
-                    probingNodeID = nil
+                    if probingNodeID == node.id { probingNodeID = nil }
+                    guard relayStore.node(for: node.endpoint) == node else { return }
                     probeStatusByNode[node.id] = "检测失败：\(error.localizedDescription)"
                 }
             }

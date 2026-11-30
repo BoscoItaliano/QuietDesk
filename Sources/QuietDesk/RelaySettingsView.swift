@@ -60,6 +60,7 @@ struct RelaySettingsView: View {
     @FocusState private var editorFocus: EditorField?
 
     let locked: Bool
+    let accountNodes: [AccountRelayConfig]
     let measurements: [String: RelayNodeProbe.Measurement]
     let nodeInfos: [String: (versionStatus: RelayNodeVersionStatus, serverVersion: String?, capabilities: Set<String>)]
     let probing: Bool
@@ -70,7 +71,7 @@ struct RelaySettingsView: View {
     var embedded: Bool = false
 
     init(enabled: Bool, nodes: [String], deviceID: String, locked: Bool,
-         nodeNames: [String: String] = [:],
+         nodeNames: [String: String] = [:], accountNodes: [AccountRelayConfig] = [],
          measurements: [String: RelayNodeProbe.Measurement] = [:],
          nodeInfos: [String: (versionStatus: RelayNodeVersionStatus, serverVersion: String?, capabilities: Set<String>)] = [:],
          probing: Bool = false, measure: @escaping () -> Void = {},
@@ -82,8 +83,9 @@ struct RelaySettingsView: View {
         _nodes = State(initialValue: nodes)
         _nodeNames = State(initialValue: nodeNames)
         _deviceID = State(initialValue: deviceID.isEmpty ? UUID().uuidString.lowercased() : deviceID)
-        _editing = State(initialValue: nodes.isEmpty && enabled ? "" : nil)
+        _editing = State(initialValue: nodes.isEmpty && accountNodes.isEmpty && enabled ? "" : nil)
         self.locked = locked
+        self.accountNodes = accountNodes
         self.measurements = measurements
         self.nodeInfos = nodeInfos
         self.probing = probing
@@ -204,7 +206,7 @@ struct RelaySettingsView: View {
         .onChange(of: address) { _, _ in if editing != nil { reloadTrust() } }
         .onChange(of: enabled) { _, value in
             if !value { cancelEditing() }
-            else if nodes.isEmpty, editing == nil { beginEditing("") }
+            else if nodes.isEmpty, accountNodes.isEmpty, editing == nil { beginEditing("") }
         }
         .onChange(of: locked) { _, value in
             if value { requestID = UUID(); probe?.cancel(); probe = nil; candidate = nil }
@@ -232,7 +234,7 @@ struct RelaySettingsView: View {
                     Label(probing ? "检测中…" : "检测节点", systemImage: "waveform.path")
                 }
                 .buttonStyle(DeskButtonStyle(.secondary))
-                .disabled(probing || nodes.isEmpty)
+                .disabled(probing || (nodes.isEmpty && accountNodes.isEmpty))
                 .help("检测已保存节点的连接延迟、版本及能力")
                 if editing == nil {
                     Button { beginEditing("") } label: {
@@ -256,7 +258,7 @@ struct RelaySettingsView: View {
                     .background(DeskPalette.insetBackground)
                     .accessibilityHidden(true)
 
-                    if nodes.isEmpty {
+                    if nodes.isEmpty && accountNodes.isEmpty {
                         Divider()
                         Text("尚未添加中继节点。点按右上角「添加节点…」配置自建服务。")
                             .font(.system(size: 13))
@@ -268,10 +270,36 @@ struct RelaySettingsView: View {
                             Divider()
                             nodeRow(node)
                         }
+                        ForEach(accountNodes) { node in
+                            if let endpoint = try? node.endpoint(), !nodes.contains(endpoint.address) {
+                                Divider()
+                                accountNodeRow(node, endpoint: endpoint)
+                            }
+                        }
                     }
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    private func accountNodeRow(_ node: AccountRelayConfig, endpoint: RelayEndpoint) -> some View {
+        let info = nodeInfos[endpoint.address]
+        return nodeColumns {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(node.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                Text(endpoint.address).font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(DeskPalette.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            RelayNodeStatusBadge(status: info?.versionStatus ?? .unknown, capabilities: info?.capabilities ?? [])
+                .frame(width: 138, alignment: .leading)
+            Text(measurements[endpoint.address]?.milliseconds.map { String(format: "%.0f ms", $0) } ?? "—")
+                .font(.system(size: 12)).foregroundStyle(DeskPalette.secondary)
+                .frame(width: 104, alignment: .leading)
+            Text("来自账号").font(.system(size: 12)).foregroundStyle(DeskPalette.secondary)
+                .frame(width: 112, alignment: .leading)
+                .accessibilityHint("请在账号个人中心管理")
         }
     }
 

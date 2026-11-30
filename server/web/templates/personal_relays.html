@@ -1,0 +1,42 @@
+{{define "personal-relays"}}{{$page := .Data}}
+<section class="panel" id="personal-relays">
+<h2>自托管中继节点</h2>
+{{if not $page.Relays.Allowed}}
+<p class="muted">当前账号不能配置自托管中继。</p>
+{{else}}
+<p>同步到当前账号下支持此功能的设备。</p>
+{{if $page.CanAddRelay}}<p class="links"><a href="/me/lines?relay=new#relay-form">新增中继节点</a></p>
+{{else}}<p class="muted">已达到 8 个节点的上限。</p>{{end}}
+{{if not $page.Relays.Nodes}}<p>暂无自托管中继节点。</p>{{end}}
+{{end}}
+</section>
+{{if $page.Relays.Nodes}}<div class="table-wrap"><table>
+<thead><tr><th>名称</th><th>地址</th><th>证书</th><th>操作</th></tr></thead>
+<tbody>{{range $page.Relays.Nodes}}<tr>
+<td>{{.Name}}</td><td><code>{{.Address}}</code></td>
+<td>{{if .CertSHA256}}<code>{{.CertSHA256}}</code>{{else}}系统信任{{end}}</td>
+<td><form method="post" action="/me/lines" class="inline">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="id" value="{{.ID}}">
+<a href="/me/lines?relay={{.ID}}#relay-form">编辑</a>
+<button class="danger" name="action" value="delete-relay" data-confirm="删除此自托管中继节点？">删除</button>
+</form></td>
+</tr>{{end}}</tbody>
+</table></div>{{end}}
+{{with $page.RelayForm}}
+<section class="panel" id="relay-form">
+<h2>{{if .ID}}编辑自托管中继{{else}}新增自托管中继{{end}}</h2>
+<form method="post" action="/me/lines" class="fields" autocomplete="off">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+{{if .ID}}<input type="hidden" name="id" value="{{.ID}}">{{end}}
+<label>名称<input name="name" value="{{.Name}}" maxlength="40" required></label>
+<label>中继地址<input name="address" value="{{.Address}}" placeholder="tls://relay.example.com:7443" required></label>
+<label>接入码<input name="accessKey" type="password"{{if not .ID}} required{{end}}>
+<small>{{if .ID}}同一地址下留空可保留接入码。更换地址时须填写接入码。{{else}}输入节点的 64 位十六进制接入码。{{end}}</small></label>
+<label>叶证书 SHA-256 指纹<input name="certSHA256" value="{{.CertSHA256}}">
+<small>填写已核实的完整指纹，或留空使用系统信任。</small></label>
+<div class="links"><button name="action" value="save-relay">保存节点</button><a href="/me/lines#personal-relays">取消</a></div>
+</form>
+</section>
+{{end}}
+{{end}}
