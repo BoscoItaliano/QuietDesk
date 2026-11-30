@@ -208,6 +208,8 @@ pub struct ExchangeDecision {
     pub action: DecisionAction,
     pub scope: CredentialScope,
     pub exp: i64,
+    #[serde(default, rename = "expiresInMs", skip_serializing_if = "Option::is_none")]
+    pub expires_in_ms: Option<u64>,
     pub peer: ExchangePeer,
 }
 

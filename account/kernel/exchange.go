@@ -55,11 +55,12 @@ type ExchangePeer struct {
 }
 
 type ExchangeDecision struct {
-	Mode      string               `json:"mode"`
-	Action    string               `json:"action"`
-	Scope     wire.CredentialScope `json:"scope"`
-	ExpiresAt int64                `json:"exp"`
-	Peer      ExchangePeer         `json:"peer"`
+	Mode        string               `json:"mode"`
+	Action      string               `json:"action"`
+	Scope       wire.CredentialScope `json:"scope"`
+	ExpiresAt   int64                `json:"exp"`
+	ExpiresInMS int64                `json:"expiresInMs,omitempty"`
+	Peer        ExchangePeer         `json:"peer"`
 }
 
 type ExchangeRejection struct {
@@ -416,7 +417,8 @@ func (k *Kernel) HostStep(ctx context.Context, id string, frame []byte) (Exchang
 	}
 	now = k.client.now()
 	scopeEnd := min(now.Add(credentialLifetime).Unix(), s.localExpiry, peer.ExpiresAt)
-	if scopeEnd <= now.Unix() || !k.clock.Now().Before(s.until) ||
+	expiresInMS := time.Unix(scopeEnd, 0).Sub(now).Milliseconds()
+	if expiresInMS <= 0 || !k.clock.Now().Before(s.until) ||
 		!k.host.Sharing || !k.state.Settings.AccountDirect {
 		return encryptedRejection(s, wire.ExchangeNotAllowed)
 	}
@@ -427,8 +429,10 @@ func (k *Kernel) HostStep(ctx context.Context, id string, frame []byte) (Exchang
 	s.phase, s.peer, s.decisionExpiry = hostWaitDecision, peer, scopeEnd
 	s.confirmRequired = k.state.Settings.ConfirmAccountDirect
 	k.exchanges[id], keep = s, true
-	return ExchangeStep{Decision: &ExchangeDecision{Mode: "account", Action: action, Scope: wire.ScopeFull, ExpiresAt: scopeEnd,
-		Peer: ExchangePeer{ExchangeTarget: targetFromCert(peer), Account: k.state.Account.DisplayName, SameAccount: true}}}, nil
+	return ExchangeStep{Decision: &ExchangeDecision{
+		Mode: "account", Action: action, Scope: wire.ScopeFull, ExpiresAt: scopeEnd, ExpiresInMS: expiresInMS,
+		Peer: ExchangePeer{ExchangeTarget: targetFromCert(peer), Account: k.state.Account.DisplayName, SameAccount: true},
+	}}, nil
 }
 
 func (k *Kernel) makeHostReplyLocked(s *exchangeSession, frame []byte) ([]byte, error) {

@@ -197,11 +197,13 @@ void  qd_account_stop(uint64_t handle);
 
 ```json
 {"done": false, "decision": {"mode": "account", "action": "approve", "scope": "full", "exp": 1765065600,
+  "expiresInMs": 43198000,
   "peer": {"uuid": "<deviceUUID>", "nid": 123456789, "name": "书房的 Mac", "platform": "macos",
            "account": "Alice", "sameAccount": true}}}
 ```
 
 - `action` 为 `approve` 时原生层直接放行，为 `confirm` 时先弹出确认面板。
+- `expiresInMs` 是可选的本地桥接字段。内核校验通过后，用服务端校正时钟计算距 `exp` 的剩余时间，向下取整为毫秒。内核只为至少剩余 1 毫秒的凭据返回放行决定。原生层从提交 `V2` 给 `qdax.host.step` 前记录的单调时钟起点计时。发送给对端的 `H2` 保留原 `exp`，不携带 `expiresInMs`。旧桥接响应可以省略此字段。
 - 放行：原生层生成凭据 ID 与 32 字节密钥，以 `decision.scope` 与 `decision.exp` 登记到会话凭据表，再调用 `qdax.host.finish`，`allow` 为真并带上 `cred`。
 - 拒绝或确认超时：调用 `qdax.host.finish`，`allow` 为假。
 - `qdax.host.finish` 返回的 `send` 是 `H2`，原生层发出后关闭连接。如果等待确认期间设置、登录或撤销状态发生变化，内核可以结束握手并返回错误，原生层应移除本次尚未交付的凭据。
