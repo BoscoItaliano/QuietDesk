@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"time"
 
+	"quietdesk/account/wire"
+
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
@@ -147,59 +149,14 @@ func NormalizedControlURL(value string) (string, error) {
 }
 
 func ValidAuthURL(raw, controlURL string) (string, error) {
-	const invalidMsg = "Tailscale 返回的网页登录地址不属于当前控制服务器"
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if strings.TrimSpace(raw) == "" {
 		return "", nil
-	}
-	for i := 0; i < len(raw); i++ {
-		b := raw[i]
-		if b <= 0x20 || b >= 0x7F || b == '\\' {
-			return "", errors.New(invalidMsg)
-		}
-	}
-	withoutFrag, _, _ := strings.Cut(raw, "#")
-	parsed, err := url.Parse(withoutFrag)
-	if err != nil || parsed.Host == "" || parsed.User != nil {
-		return "", errors.New(invalidMsg)
-	}
-	authHost := strings.ToLower(parsed.Hostname())
-	authPort := parsed.Port()
-	if authPort == "" {
-		if parsed.Scheme == "https" {
-			authPort = "443"
-		} else if parsed.Scheme == "http" {
-			authPort = "80"
-		}
-	}
-	if strings.TrimSpace(controlURL) == "" {
-		if parsed.Scheme == "https" && authPort == "443" &&
-			(authHost == "login.tailscale.com" || authHost == "controlplane.tailscale.com") {
-			return raw, nil
-		}
-		return "", errors.New(invalidMsg)
 	}
 	norm, err := NormalizedControlURL(controlURL)
 	if err != nil {
-		return "", errors.New(invalidMsg)
+		return "", wire.ErrInvalidTailnetAuthURL
 	}
-	ctrl, err := url.Parse(norm)
-	if err != nil {
-		return "", errors.New(invalidMsg)
-	}
-	ctrlHost := strings.ToLower(ctrl.Hostname())
-	ctrlPort := ctrl.Port()
-	if ctrlPort == "" {
-		if ctrl.Scheme == "https" {
-			ctrlPort = "443"
-		} else if ctrl.Scheme == "http" {
-			ctrlPort = "80"
-		}
-	}
-	if parsed.Scheme == ctrl.Scheme && authHost == ctrlHost && authPort == ctrlPort {
-		return raw, nil
-	}
-	return "", errors.New(invalidMsg)
+	return wire.ValidTailnetAuthURL(raw, norm)
 }
 
 func NodeStateDir(stateDir, controlURL string) string {

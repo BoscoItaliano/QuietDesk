@@ -47,8 +47,12 @@ func (c *Controller) Ensure(config kernel.LineConfig) error {
 		return kernel.ErrInvalid
 	}
 	switch config.Kind {
-	case "platform", "headscale":
+	case "platform":
 		if !wire.ValidServerURL(config.ControlURL, c.allowLoopback) {
+			return kernel.ErrInvalid
+		}
+	case "headscale":
+		if !wire.ValidTailnetControlURL(config.ControlURL, c.allowLoopback) {
 			return kernel.ErrInvalid
 		}
 	case "tailscale":
@@ -131,15 +135,23 @@ func (c *Controller) Login(id, authKey string) (kernel.NodeStatus, error) {
 	if err != nil {
 		return kernel.NodeStatus{}, err
 	}
+	ctx, cancel := context.WithTimeout(c.lifetime, 5*time.Second)
+	defer cancel()
 	if authKey == "" {
-		status, err := c.request(line, node.Request{Op: "login"})
+		status, err := line.helper.HandleContext(ctx, node.Request{Op: "status"})
+		if err != nil {
+			return kernel.NodeStatus{}, err
+		}
+		if status.State == ipn.Running.String() {
+			status.AuthURL = ""
+			return nodeStatus(line, status)
+		}
+		status, err = line.helper.HandleContext(ctx, node.Request{Op: "login"})
 		if err != nil {
 			return kernel.NodeStatus{}, err
 		}
 		return nodeStatus(line, status)
 	}
-	ctx, cancel := context.WithTimeout(c.lifetime, 5*time.Second)
-	defer cancel()
 	local := line.helper.Local
 	before, err := local.StatusWithoutPeers(ctx)
 	if err != nil {
@@ -184,11 +196,19 @@ func (c *Controller) Status(id string) (kernel.NodeStatus, error) {
 		}
 		status.Peers = peers.Peers
 	}
-	return nodeStatus(line, status)
+	result, err := nodeStatus(line, status)
+	if err != nil {
+		return kernel.NodeStatus{}, err
+	}
+	if line.config.Kind != "platform" && result.AuthURL == "" &&
+		(result.State == "NeedsLogin" || result.State == "Starting") {
+		result.Problem = c.nodeProblem(line)
+	}
+	return result, nil
 }
 
 func nodeStatus(line *entry, response node.Response) (kernel.NodeStatus, error) {
-	authURL, err := node.ValidAuthURL(response.AuthURL, line.config.ControlURL)
+	authURL, err := wire.ValidTailnetAuthURL(response.AuthURL, line.config.ControlURL)
 	if err != nil {
 		return kernel.NodeStatus{}, err
 	}
