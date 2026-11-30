@@ -92,11 +92,7 @@ impl Host {
             return Err(DeskError::invalid("账号连接请求过于频繁"));
         }
         let account = self.slot.get().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
-        let membership = account
-            .snapshot()
-            .filter(|state| state.settings.account_direct)
-            .and_then(|state| state.membership())
-            .ok_or_else(|| DeskError::invalid("本机未启用账号连接"))?;
+        let membership = account.snapshot().and_then(|state| state.membership()).ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
         let mut issued = None;
         let issued_id = &mut issued;
         let callback_account = account.clone();

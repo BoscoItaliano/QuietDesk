@@ -701,7 +701,11 @@ impl Main {
             return self.alert("需要验证码，功能将在后续版本提供。");
         };
         if peer.status != DeviceStatus::Connectable {
-            return self.alert(&format!("无法连接「{}」：{}", peer.device.name, peer.status.label()));
+            let reason = match peer.status {
+                DeviceStatus::NeedsUpgrade => "对端需升级，可改用配对码连接。",
+                status => status.label(),
+            };
+            return self.alert(&format!("无法连接「{}」：{reason}", peer.device.name));
         }
         let device = peer.device.clone();
         if let Some((viewer, _)) =

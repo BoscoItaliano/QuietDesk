@@ -25,12 +25,19 @@ public struct AccountExchangeFailure: LocalizedError, Sendable {
     public let underlyingError: any Error
 
     public var allowsAlternateRoute: Bool { stage != .afterHostReply }
+    public var closedAfterPrefix: Bool {
+        guard sentPrefix, stage == .beforeHostReply else { return false }
+        if case .invalid(AccountExchange.incompleteMessage) = underlyingError as? DeskError { return true }
+        if case .posix(.ECONNRESET) = underlyingError as? NWError { return true }
+        return false
+    }
     public var errorDescription: String? { underlyingError.localizedDescription }
 }
 
 public enum AccountExchange {
     public static let prefix = Data([0x51, 0x44, 0x50, 0x58, 0x01])
     static let maximumFrameSize = 8192
+    fileprivate static let incompleteMessage = "账号握手连接已中断"
 
     struct Deadlines {
         var hostFirstFrame: Duration = .seconds(10)
@@ -174,7 +181,7 @@ public enum AccountExchange {
         try await withThrowingTaskGroup(of: Data.self) { group in
             group.addTask {
                 try await withTaskCancellationHandler {
-                    let incomplete = DeskError.invalid("账号握手连接已中断")
+                    let incomplete = DeskError.invalid(incompleteMessage)
                     if expectPrefix {
                         let received: Data
                         if let firstByte {

@@ -5,7 +5,7 @@ use quietdesk_core::account::{
     AccountBridge, AccountCredential, AccountRoute, DeviceId, ExchangeMode, ExchangeResult,
     RoutePlan,
 };
-use quietdesk_core::account_exchange::{self, ExchangeError, ViewerExchangeError};
+use quietdesk_core::account_exchange;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
 use quietdesk_core::viewer::read_initial_hello;
@@ -261,11 +261,7 @@ async fn authorize(
                 return Err(DeskError::Pairing(rejection.message));
             }
             Err(error) if error.retry_next_route() => {
-                if matches!(&error, ViewerExchangeError::BeforeHostReply {
-                    prefix_sent: true,
-                    source: ExchangeError::Io(io),
-                } if matches!(io.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe))
-                {
+                if error.closed_after_prefix() {
                     closed_after_prefix += 1;
                 }
                 last_network_error = Some(DeskError::Network(error.to_string()));

@@ -118,7 +118,7 @@ struct AccountRouteRunner {
                 lease.close()
                 if !failure.allowsAlternateRoute { throw failure }
                 lastFailure = failure
-                if failure.sentPrefix, failure.stage == .beforeHostReply { closedAfterPrefix += 1 }
+                if failure.closedAfterPrefix { closedAfterPrefix += 1 }
             } catch let refusal as AccountKernelError where refusal.code != "no_route" {
                 lease.close()
                 throw refusal

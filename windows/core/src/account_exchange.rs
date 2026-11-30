@@ -49,6 +49,13 @@ impl ViewerExchangeError {
     pub fn retry_next_route(&self) -> bool {
         matches!(self, Self::BeforeHostReply { .. } | Self::InvalidHostReply(_))
     }
+
+    pub fn closed_after_prefix(&self) -> bool {
+        matches!(self, Self::BeforeHostReply {
+            prefix_sent: true,
+            source: ExchangeError::Io(error),
+        } if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -248,6 +255,17 @@ async fn write_frame<S: AsyncWrite + Unpin>(stream: &mut S, frame: &[u8]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_connection_closed_after_the_prefix_suggests_a_legacy_host() {
+        let eof = || ExchangeError::Io(io::ErrorKind::UnexpectedEof.into());
+        let legacy = ViewerExchangeError::BeforeHostReply { prefix_sent: true, source: eof() };
+        assert!(legacy.closed_after_prefix());
+        let no_prefix = ViewerExchangeError::BeforeHostReply { prefix_sent: false, source: eof() };
+        assert!(!no_prefix.closed_after_prefix());
+        let deadline = ViewerExchangeError::BeforeHostReply { prefix_sent: true, source: ExchangeError::Timeout };
+        assert!(!deadline.closed_after_prefix());
+    }
 
     #[tokio::test]
     async fn inbound_frames_enforce_the_wire_length_before_reading_payload() {

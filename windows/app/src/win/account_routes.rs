@@ -1,6 +1,6 @@
 use super::account::{Account, LineLease, Membership, unix_time};
 use quietdesk_core::account::{AccountBridge, AccountCredential, AccountDevice, AccountRoute, ExchangeMode, ExchangeResult, RoutePlan};
-use quietdesk_core::account_exchange::{ViewerExchangeError, request_account};
+use quietdesk_core::account_exchange::request_account;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
 use quietdesk_core::viewer::{ViewerEnd, read_initial_hello};
@@ -89,7 +89,7 @@ impl ViewerTarget {
             let exchange = match request_account(tcp, &self.account, self.device.uuid).await {
                 Ok(result) => result,
                 Err(error) if error.retry_next_route() => {
-                    all_closed_after_prefix &= matches!(error, ViewerExchangeError::BeforeHostReply { prefix_sent: true, .. });
+                    all_closed_after_prefix &= error.closed_after_prefix();
                     continue;
                 }
                 Err(error) => return Err(DeskError::invalid(error.to_string())),

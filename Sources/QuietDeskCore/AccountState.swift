@@ -20,6 +20,10 @@ public enum AccountDeviceStatus: String, Codable, Sendable {
         case .viewerOnly: "仅主控设备"
         }
     }
+
+    public var connectionMessage: String {
+        self == .needsUpgrade ? "对端需升级，可改用配对码连接。" : title
+    }
 }
 
 public struct AccountServerFeatures: Codable, Equatable, Sendable {

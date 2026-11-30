@@ -59,7 +59,7 @@ func (k *Kernel) Routes(uuid string) (RoutePlan, error) {
 	case "viewerOnly":
 		return RoutePlan{}, noRoute("对方设备不支持被控")
 	case "needsUpgrade":
-		return RoutePlan{}, noRoute("对方需要升级后才能使用账号连接")
+		return RoutePlan{}, noRoute("对端需升级，可改用配对码连接。")
 	case "notSharing":
 		return RoutePlan{}, noRoute("对方未共享或未允许本账号设备连接")
 	}

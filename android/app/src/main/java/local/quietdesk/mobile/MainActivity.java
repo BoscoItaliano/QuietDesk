@@ -478,7 +478,8 @@ public final class MainActivity extends Activity {
                         if (connectable) startActivity(new Intent(this, SessionActivity.class)
                                 .putExtra(SessionActivity.EXTRA_ACCOUNT_NID, nid)
                                 .putExtra(SessionActivity.EXTRA_ACCOUNT_NAME, name));
-                        else Toast.makeText(this, status, Toast.LENGTH_SHORT).show();
+                        else Toast.makeText(this, "needsUpgrade".equals(device.optString("status"))
+                                ? "对端需升级，可改用配对码连接。" : status, Toast.LENGTH_SHORT).show();
                     });
             if (legacyRecord != null) {
                 row.setOnLongClickListener(v -> { showDeviceActions(legacyRecord); return true; });

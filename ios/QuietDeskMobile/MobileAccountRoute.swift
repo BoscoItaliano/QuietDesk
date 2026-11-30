@@ -158,17 +158,10 @@ final class MobileAccountRouteExecutor {
                 failure = error
             }
         }
-        if stages.count == plan.routes.count, stages.allSatisfy(closedBeforeHostReply) {
+        if stages.count == plan.routes.count, stages.allSatisfy(\.closedAfterPrefix) {
             throw DeskError.invalid("对端版本不支持账号直连，请升级对端或改用配对码连接。")
         }
         throw DeskError.invalid("无法连接「\(plan.target.name)」：\(failure?.localizedDescription ?? "没有可用线路")")
-    }
-
-    private func closedBeforeHostReply(_ failure: AccountExchangeFailure) -> Bool {
-        guard failure.stage == .beforeHostReply && failure.sentPrefix else { return false }
-        if case .invalid("账号握手连接已中断") = failure.underlyingError as? DeskError { return true }
-        if case .posix(.ECONNRESET) = failure.underlyingError as? NWError { return true }
-        return false
     }
 
     private func readyConnection(_ endpoint: MobileAccountRoute.Endpoint) async throws -> NWConnection {

@@ -3017,7 +3017,7 @@ final class DeskModel: ObservableObject, Identifiable {
             throw DeskError.invalid("连接其他账号设备需要验证码，功能将在后续版本提供")
         }
         guard peer.status == .connectable else {
-            throw DeskError.invalid("无法连接「\(peer.name)」：\(peer.status.title)")
+            throw DeskError.invalid("无法连接「\(peer.name)」：\(peer.status.connectionMessage)")
         }
         return AccountLaunchTarget(peer: peer, accountID: account.id, installationID: state.device.uuid,
                                    serverURL: state.server.url, recordID: recordID, savesRecord: savesRecord)

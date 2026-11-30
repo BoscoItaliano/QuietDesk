@@ -307,6 +307,8 @@ private struct AccountExchangeChecks {
         } catch let error as AccountExchangeFailure {
             try require(error.stage == stage && error.sentPrefix && error.allowsAlternateRoute == (stage != .afterHostReply),
                         "Viewer assigned the wrong fallback classification")
+            try require(error.closedAfterPrefix == (stage == .beforeHostReply && !stall),
+                        "Only a closed peer after the prefix can suggest a legacy host")
             if stall { try require(error.localizedDescription == "账号握手超时", "Viewer stall didn't reach its deadline") }
         }
         try await host.value
