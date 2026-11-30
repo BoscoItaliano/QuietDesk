@@ -1,0 +1,139 @@
+//! Synthetic account-kernel responses for the Swift/Rust wire checks.
+
+use crate::emit;
+use quietdesk_core::PairingKey;
+use quietdesk_core::account::{AccountBridge, AccountBridgeError, AccountCredential, DecisionAction, ExchangeResult};
+use quietdesk_core::account_exchange::{self, HostExchangeResult};
+use quietdesk_core::error::{DeskError, Result};
+use quietdesk_core::pairing_approval::{self, Incoming};
+use quietdesk_core::tls::{self, AuxiliaryRole, CredentialScope, SecureStream};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
+
+const EXPIRY: i64 = 1_999_000_000;
+
+struct Kernel {
+    device: Uuid,
+    credential: AccountCredential,
+}
+
+impl AccountBridge for Kernel {
+    fn request(&self, op: &str, params: Value) -> std::result::Result<Value, AccountBridgeError> {
+        let received = params["recv"].as_str().unwrap_or("");
+        let session = params["session"].as_str().unwrap_or("");
+        let identity = json!({"uuid": self.device, "nid": 987654321, "name": "Interop device", "platform": "windows"});
+        let reply = match op {
+            "qdax.host.start" => json!({"session": "host"}),
+            "qdax.host.step" if session == "host" && received == "VjEA" => json!({"done": false, "send": "SDE="}),
+            "qdax.host.step" if session == "host" && received == "VjI=" => json!({
+                "done": false,
+                "decision": {"mode": "account", "action": "approve", "scope": "full", "exp": EXPIRY,
+                    "peer": {"uuid": self.device, "nid": 987654321, "name": "Interop device", "platform": "macos",
+                        "account": "Fixture", "sameAccount": true}},
+            }),
+            "qdax.host.finish"
+                if session == "host"
+                    && params["allow"] == true
+                    && serde_json::from_value::<AccountCredential>(params["cred"].clone()).as_ref().is_ok_and(|credential| credential == &self.credential) =>
+            {
+                json!({"done": true, "send": "SDI="})
+            }
+            "qdax.viewer.start" if params == json!({"mode": "account", "uuid": self.device}) => {
+                json!({"session": "viewer", "send": "VjEA"})
+            }
+            "qdax.viewer.step" if session == "viewer" && received == "SDE=" => json!({"done": false, "send": "VjI="}),
+            "qdax.viewer.step" if session == "viewer" && received == "SDI=" => {
+                json!({"done": true, "result": {"ok": true, "cred": self.credential, "host": identity}})
+            }
+            "qdax.cancel" => json!({}),
+            _ => return Err(AccountBridgeError { code: "internal".into(), message: format!("Unexpected fixture command {op}") }),
+        };
+        Ok(reply)
+    }
+}
+
+pub async fn run(role: &str, options: &HashMap<String, String>) -> Result<()> {
+    let id = |name| options.get(name).and_then(|text| Uuid::parse_str(text).ok()).ok_or_else(|| DeskError::invalid("Missing interop fixture ID"));
+    let key = PairingKey::parse(options.get("code").map_or("", String::as_str))?;
+    let kernel = Kernel {
+        device: id("device-id")?,
+        credential: AccountCredential { id: id("credential-id")?, key, scope: CredentialScope::Full, exp: EXPIRY, persistent: false },
+    };
+    let port = options.get("port").and_then(|text| text.parse::<u16>().ok()).unwrap_or(0);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        match role {
+            "account-host" => host(&kernel).await,
+            "account-viewer" => viewer(&kernel, port).await,
+            _ => Err(DeskError::invalid("Invalid interop fixture role")),
+        }
+    })
+    .await
+    .map_err(|_| DeskError::invalid("Account interoperability fixture timed out"))?
+}
+
+async fn host(kernel: &Kernel) -> Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    emit(json!({"event": "listening", "port": listener.local_addr()?.port()}));
+    let (mut exchange, _) = listener.accept().await?;
+    if pairing_approval::classify(&mut exchange).await? != Incoming::Exchange {
+        return Err(DeskError::invalid("Account preface did not reach the Rust exchange route"));
+    }
+    let result = account_exchange::serve(exchange, kernel, async |decision| {
+        if decision.action != DecisionAction::Approve || decision.scope != CredentialScope::Full {
+            return Err(account_exchange::ExchangeError::InvalidReply);
+        }
+        Ok(Some(kernel.credential.clone()))
+    })
+    .await
+    .map_err(|error| DeskError::invalid(error.to_string()))?;
+    if result != HostExchangeResult::Approved {
+        return Err(DeskError::invalid("Rust host did not finish account approval"));
+    }
+
+    let acceptor = tls::Acceptor::new_trusted(kernel.credential.id, &kernel.credential.key)?;
+    for expected in [None, Some(AuxiliaryRole::Video), Some(AuxiliaryRole::Bulk)] {
+        let (mut connection, _) = listener.accept().await?;
+        if pairing_approval::classify(&mut connection).await? != Incoming::Trusted(kernel.credential.id) {
+            return Err(DeskError::invalid("Rust host did not receive the granted TLS prefix"));
+        }
+        let (role, mut tls) = acceptor.accept_role(connection).await?;
+        if role != expected {
+            return Err(DeskError::invalid("Unexpected Rust host TLS role"));
+        }
+        tls.write_all(b"qd!").await?;
+    }
+    emit(json!({"event": "account-checked"}));
+    Ok(())
+}
+
+async fn viewer(kernel: &Kernel, port: u16) -> Result<()> {
+    let dial = || TcpStream::connect(("127.0.0.1", port));
+    let result = account_exchange::request_account(dial().await?, kernel, kernel.device).await.map_err(|error| DeskError::invalid(error.to_string()))?;
+    let ExchangeResult::Approved { credential, host } = result else {
+        return Err(DeskError::invalid("Swift host did not return an approved credential"));
+    };
+    if host.uuid != kernel.device || credential != kernel.credential {
+        return Err(DeskError::invalid("Rust viewer did not decode the expected account credential"));
+    }
+
+    read_marker(tls::connect_trusted_on(dial().await?, credential.id, &credential.key).await?).await?;
+    for role in [AuxiliaryRole::Video, AuxiliaryRole::Bulk] {
+        read_marker(tls::connect_trusted_auxiliary_on(dial().await?, credential.id, &credential.key, role).await?).await?;
+    }
+    read_marker(tls::connect_trusted_port_mapping_on(dial().await?, credential.id, &credential.key, credential.scope).await?).await?;
+    emit(json!({"event": "account-checked"}));
+    Ok(())
+}
+
+async fn read_marker(mut stream: SecureStream) -> Result<()> {
+    let mut bytes = [0; 3];
+    stream.read_exact(&mut bytes).await?;
+    if &bytes != b"qd!" {
+        return Err(DeskError::invalid("Unexpected account fixture marker"));
+    }
+    Ok(())
+}

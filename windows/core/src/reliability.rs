@@ -1,5 +1,6 @@
 //! Reconnects a viewer to the same target while its window or probe remains open.
 
+use crate::auxiliary::ViewerTarget;
 use crate::error::Result;
 use crate::media::DecodeReceipt;
 use crate::messages::StreamSettings;
@@ -66,7 +67,7 @@ pub(crate) struct AttemptProgress {
 
 /// The command queue and negotiated lifetime of one authenticated connection.
 pub struct Attempt {
-    pub(crate) auxiliary: Option<(std::net::SocketAddr, crate::PairingKey)>,
+    pub(crate) auxiliary: Option<ViewerTarget>,
     pub(crate) datagram: Option<std::net::SocketAddr>,
     pub(crate) quality: StreamSettings,
     pub(crate) commands: mpsc::UnboundedReceiver<ViewerCommand>,
@@ -80,7 +81,13 @@ impl Attempt {
 
     /// Dials media connections back to the endpoint authenticated by this control attempt.
     pub fn with_auxiliary(mut self, endpoint: std::net::SocketAddr, key: crate::PairingKey) -> Self {
-        self.auxiliary = Some((endpoint, key));
+        self.auxiliary = Some(ViewerTarget { address: endpoint, key, credential_id: None });
+        self
+    }
+
+    /// Opens the auxiliary sockets on the same route as the trusted control connection.
+    pub fn with_trusted_auxiliary(mut self, endpoint: std::net::SocketAddr, id: uuid::Uuid, key: crate::PairingKey) -> Self {
+        self.auxiliary = Some(ViewerTarget { address: endpoint, key, credential_id: Some(id) });
         self
     }
 

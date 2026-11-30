@@ -3,7 +3,7 @@
 
 use crate::error::{DeskError, Result};
 use crate::pairing::PairingKey;
-use crate::tls::{self, SecureStream};
+use crate::tls::{self, CredentialScope, SecureStream};
 use crate::wire::{self, Message, MessageKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -206,6 +206,23 @@ pub struct PortMappingViewerConfig {
     pub on_state: Option<Arc<dyn Fn(PortMappingState) + Send + Sync>>,
 }
 
+#[derive(Clone)]
+struct MappingEndpoint {
+    host: String,
+    port: u16,
+    key: PairingKey,
+    credential: Option<(Uuid, CredentialScope)>,
+}
+
+impl MappingEndpoint {
+    async fn connect(&self) -> Result<SecureStream> {
+        match self.credential {
+            Some((id, scope)) => tls::connect_trusted_port_mapping(&self.host, self.port, id, &self.key, scope).await,
+            None => tls::connect_port_mapping(&self.host, self.port, &self.key).await,
+        }
+    }
+}
+
 pub struct PortMappingViewer {
     local_port: Arc<AtomicU16>,
     active_connections: Arc<AtomicUsize>,
@@ -215,6 +232,15 @@ pub struct PortMappingViewer {
 
 impl PortMappingViewer {
     pub fn start(cfg: PortMappingViewerConfig) -> Self {
+        Self::start_with(cfg, None)
+    }
+
+    /// Uses the account key in the configuration for both the authorization and attached flows.
+    pub fn start_trusted(cfg: PortMappingViewerConfig, id: Uuid, scope: CredentialScope) -> Self {
+        Self::start_with(cfg, Some((id, scope)))
+    }
+
+    fn start_with(cfg: PortMappingViewerConfig, credential: Option<(Uuid, CredentialScope)>) -> Self {
         let (stop_tx, stop_rx) = watch::channel(false);
         let local_port = Arc::new(AtomicU16::new(cfg.local_port));
         let active_connections = Arc::new(AtomicUsize::new(0));
@@ -224,7 +250,7 @@ impl PortMappingViewer {
         let ac = active_connections.clone();
         let st = state.clone();
         tokio::spawn(async move {
-            run_viewer(cfg, lp, ac, st, stop_rx).await;
+            run_viewer(cfg, credential, lp, ac, st, stop_rx).await;
         });
 
         Self { local_port, active_connections, state, stop_tx }
@@ -269,6 +295,7 @@ fn publish_state(slot: &Mutex<PortMappingState>, cb: Option<&Arc<dyn Fn(PortMapp
 
 async fn run_viewer(
     cfg: PortMappingViewerConfig,
+    credential: Option<(Uuid, CredentialScope)>,
     local_port_atomic: Arc<AtomicU16>,
     active_connections: Arc<AtomicUsize>,
     state_slot: Arc<Mutex<PortMappingState>>,
@@ -281,12 +308,13 @@ async fn run_viewer(
 
     publish_state(&state_slot, cfg.on_state.as_ref(), PortMappingState::Authorizing);
 
+    let endpoint = MappingEndpoint { host: cfg.remote_host, port: cfg.remote_port, key: cfg.key, credential };
     let mut lease_stream = tokio::select! {
         _ = stop_rx.changed() => {
             publish_state(&state_slot, cfg.on_state.as_ref(), PortMappingState::Stopped);
             return;
         }
-        res = tls::connect_port_mapping(&cfg.remote_host, cfg.remote_port, &cfg.key) => {
+        res = endpoint.connect() => {
             match res {
                 Ok(s) => s,
                 Err(err) => {
@@ -394,9 +422,7 @@ async fn run_viewer(
                     drop(local_tcp);
                     continue;
                 };
-                let remote_host = cfg.remote_host.clone();
-                let remote_port = cfg.remote_port;
-                let key = cfg.key.clone();
+                let endpoint = endpoint.clone();
                 let gate = handshake_gate.clone();
                 let active_ref = active_connections.clone();
                 let state_ref = state_slot.clone();
@@ -406,9 +432,7 @@ async fn run_viewer(
                     let _permit = permit;
                     handle_local_flow(
                         local_tcp,
-                        remote_host,
-                        remote_port,
-                        key,
+                        endpoint,
                         token,
                         bound_port,
                         gate,
@@ -428,9 +452,7 @@ async fn run_viewer(
 #[allow(clippy::too_many_arguments)]
 async fn handle_local_flow(
     local_tcp: TcpStream,
-    remote_host: String,
-    remote_port: u16,
-    key: PairingKey,
+    endpoint: MappingEndpoint,
     token: Uuid,
     bound_port: u16,
     handshake_gate: Arc<tokio::sync::Mutex<()>>,
@@ -446,7 +468,7 @@ async fn handle_local_flow(
             return;
         }
         let open_res = tokio::time::timeout(Duration::from_secs(25), async {
-            let mut tls = tls::connect_port_mapping(&remote_host, remote_port, &key).await?;
+            let mut tls = endpoint.connect().await?;
             let attach = PortMappingControl::Attach(token).to_message()?;
             write_wire_message(&mut tls, &attach).await?;
             match wire::read_message(&mut tls).await? {

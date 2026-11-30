@@ -1238,3 +1238,287 @@ async fn audio_encoded_before_a_pause_cannot_escape_after_the_same_epoch_resumes
         .await
         .unwrap();
 }
+
+mod account_exchange {
+    use quietdesk_core::account::{AccountBridge, AccountBridgeError, AccountCredential, DecisionAction, ExchangeMode, ExchangeResult};
+    use quietdesk_core::account_exchange::{self, ExchangeError, HostExchangeResult, ViewerExchangeError};
+    use quietdesk_core::pairing::PairingKey;
+    use quietdesk_core::tls::CredentialScope;
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+    use std::future::pending;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio::time::Instant;
+    use uuid::Uuid;
+
+    const V1: &str = "VjEA";
+    const H1: &str = "SDE=";
+    const V2: &str = "VjI=";
+    const H2: &str = "SDI=";
+    const EXP: i64 = 1_999_000_000;
+    type Reply = Result<Value, AccountBridgeError>;
+    type Call = (&'static str, Value, Reply);
+
+    struct KernelScript(Mutex<VecDeque<Call>>);
+
+    impl KernelScript {
+        fn new(calls: Vec<Call>) -> Self {
+            Self(Mutex::new(calls.into()))
+        }
+
+        fn verify(&self) {
+            assert!(self.0.lock().unwrap().is_empty(), "remaining kernel calls");
+        }
+    }
+
+    impl AccountBridge for KernelScript {
+        fn request(&self, operation: &str, params: Value) -> Reply {
+            let (expected_op, expected_params, reply) = self.0.lock().unwrap().pop_front().expect("unexpected kernel call");
+            assert_eq!(operation, expected_op);
+            assert_eq!(params, expected_params);
+            reply
+        }
+    }
+
+    fn viewer_start(target: Uuid) -> Call {
+        ("qdax.viewer.start", json!({"mode": "account", "uuid": target}), Ok(json!({"session": "viewer", "send": V1})))
+    }
+
+    fn viewer_next() -> Call {
+        ("qdax.viewer.step", json!({"session": "viewer", "recv": H1}), Ok(json!({"done": false, "send": V2})))
+    }
+
+    fn host_start() -> Call {
+        ("qdax.host.start", json!({}), Ok(json!({"session": "host"})))
+    }
+
+    fn host_next() -> Call {
+        ("qdax.host.step", json!({"session": "host", "recv": V1}), Ok(json!({"done": false, "send": H1})))
+    }
+
+    fn cancel(session: &'static str) -> Call {
+        ("qdax.cancel", json!({"session": session}), Ok(json!({})))
+    }
+
+    fn response_to_decide(action: &str) -> Call {
+        let decision = json!({
+            "mode": "account", "action": action, "scope": "full", "exp": EXP,
+            "peer": {"uuid": Uuid::new_v4(), "nid": 123456789, "name": "Fake viewer",
+                "platform": "android", "account": "Fake account", "sameAccount": true},
+        });
+        ("qdax.host.step", json!({"session": "host", "recv": V2}), Ok(json!({"done": false, "decision": decision})))
+    }
+
+    async fn read_opening(peer: &mut DuplexStream) {
+        let mut prefix = [0; 5];
+        peer.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, b"QDPX\x01");
+        assert_eq!(peer.read_u16().await.unwrap(), 3);
+        let mut payload = [0; 3];
+        peer.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"V1\0");
+    }
+
+    #[tokio::test]
+    async fn opens_an_account_session_over_the_four_frames_and_returns_its_credential() {
+        let target = Uuid::new_v4();
+        let credential =
+            AccountCredential { id: Uuid::new_v4(), key: PairingKey::generate().unwrap(), scope: CredentialScope::Full, exp: EXP, persistent: false };
+        let host = json!({"uuid": target, "nid": 987654321, "name": "Fake host", "platform": "windows"});
+        let viewer_bridge = KernelScript::new(vec![
+            viewer_start(target),
+            viewer_next(),
+            ("qdax.viewer.step", json!({"session": "viewer", "recv": H2}), Ok(json!({"done": true, "result": {"ok": true, "cred": credential, "host": host}}))),
+        ]);
+        let host_bridge = KernelScript::new(vec![
+            host_start(),
+            host_next(),
+            response_to_decide("approve"),
+            ("qdax.host.finish", json!({"session": "host", "allow": true, "cred": credential}), Ok(json!({"done": true, "send": H2}))),
+        ]);
+        let (viewer, mut listener) = duplex(128);
+        let accept = async {
+            let mut prefix = [0; 5];
+            listener.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(&prefix, b"QDPX\x01");
+            account_exchange::serve(listener, &host_bridge, async |decision| {
+                assert_eq!(decision.mode, ExchangeMode::Account);
+                assert_eq!(decision.action, DecisionAction::Approve);
+                assert_eq!(decision.scope, CredentialScope::Full);
+                assert_eq!(decision.exp, EXP);
+                assert!(decision.peer.same_account);
+                Ok(Some(credential.clone()))
+            })
+            .await
+        };
+        let (viewer_result, host_result) = tokio::join!(account_exchange::request_account(viewer, &viewer_bridge, target), accept);
+        assert_eq!(host_result.unwrap(), HostExchangeResult::Approved);
+        let ExchangeResult::Approved { credential: grant, host } = viewer_result.unwrap() else { panic!("grant was not delivered") };
+        assert_eq!(grant, credential);
+        assert_eq!(host.uuid, target);
+        viewer_bridge.verify();
+        host_bridge.verify();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_confirmation_returns_an_explicit_denial() {
+        let target = Uuid::new_v4();
+        let viewer_bridge = KernelScript::new(vec![
+            viewer_start(target),
+            viewer_next(),
+            (
+                "qdax.viewer.step",
+                json!({"session": "viewer", "recv": H2}),
+                Ok(json!({"done": true, "result": {"ok": false, "reason": "denied", "message": "对方拒绝了连接"}})),
+            ),
+        ]);
+        let host_bridge = KernelScript::new(vec![
+            host_start(),
+            host_next(),
+            response_to_decide("confirm"),
+            ("qdax.host.finish", json!({"session": "host", "allow": false}), Ok(json!({"done": true, "send": H2}))),
+        ]);
+        let (viewer, mut listener) = duplex(128);
+        let started = Instant::now();
+        let accept = async {
+            let mut prefix = [0; 5];
+            listener.read_exact(&mut prefix).await.unwrap();
+            account_exchange::serve(listener, &host_bridge, |decision| {
+                assert_eq!(decision.action, DecisionAction::Confirm);
+                pending()
+            })
+            .await
+        };
+        let (viewer_result, host_result) = tokio::join!(account_exchange::request_account(viewer, &viewer_bridge, target), accept);
+        assert_eq!(started.elapsed(), Duration::from_secs(60));
+        assert_eq!(host_result.unwrap(), HostExchangeResult::Denied);
+        let ExchangeResult::Rejected(rejection) = viewer_result.unwrap() else { panic!("denial was not delivered") };
+        assert_eq!(rejection.reason, "denied");
+        assert_eq!(rejection.retry_after, 0);
+        viewer_bridge.verify();
+        host_bridge.verify();
+    }
+
+    #[tokio::test]
+    async fn a_kernel_rejection_is_sent_without_invoking_the_host_decision() {
+        let target = Uuid::new_v4();
+        let viewer_bridge = KernelScript::new(vec![
+            viewer_start(target),
+            viewer_next(),
+            (
+                "qdax.viewer.step",
+                json!({"session": "viewer", "recv": H2}),
+                Ok(json!({"done": true, "result": {"ok": false, "reason": "locked", "message": "对方已暂时锁定，稍后再试", "retryAfter": 300}})),
+            ),
+        ]);
+        let host_bridge = KernelScript::new(vec![
+            host_start(),
+            host_next(),
+            ("qdax.host.step", json!({"session": "host", "recv": V2}), Ok(json!({"done": true, "send": H2, "rejected": {"reason": "locked"}}))),
+        ]);
+        let (viewer, mut listener) = duplex(128);
+        let accept = async {
+            let mut prefix = [0; 5];
+            listener.read_exact(&mut prefix).await.unwrap();
+            account_exchange::serve(listener, &host_bridge, async |_| panic!("kernel already rejected the exchange")).await
+        };
+        let (viewer_result, host_result) = tokio::join!(account_exchange::request_account(viewer, &viewer_bridge, target), accept);
+        assert_eq!(host_result.unwrap(), HostExchangeResult::Rejected { reason: "locked".into() });
+        let ExchangeResult::Rejected(rejection) = viewer_result.unwrap() else { panic!("rejection was not delivered") };
+        assert_eq!(rejection.reason, "locked");
+        assert_eq!(rejection.retry_after, 300);
+        viewer_bridge.verify();
+        host_bridge.verify();
+    }
+
+    #[tokio::test]
+    async fn invalid_host_hello_closes_the_route_before_the_viewer_sends_a_second_frame() {
+        let target = Uuid::new_v4();
+        let bridge = KernelScript::new(vec![
+            viewer_start(target),
+            (
+                "qdax.viewer.step",
+                json!({"session": "viewer", "recv": H1}),
+                Err(AccountBridgeError { code: "handshake".into(), message: "对端证书校验失败".into() }),
+            ),
+            cancel("viewer"),
+        ]);
+        let (viewer, mut peer) = duplex(128);
+        let invalid_host = async {
+            read_opening(&mut peer).await;
+            peer.write_all(b"\0\x02H1").await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        };
+        let (result, ()) = tokio::join!(account_exchange::request_account(viewer, &bridge, target), invalid_host);
+        let error = result.unwrap_err();
+        assert!(matches!(error, ViewerExchangeError::InvalidHostReply(ExchangeError::Bridge(_))));
+        assert!(error.retry_next_route());
+        bridge.verify();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn viewer_distinguishes_the_h1_and_h2_deadlines() {
+        let target = Uuid::new_v4();
+        for host_answers in [false, true] {
+            let mut calls = vec![viewer_start(target)];
+            if host_answers {
+                calls.push(viewer_next());
+            }
+            calls.push(cancel("viewer"));
+            let bridge = KernelScript::new(calls);
+            let (viewer, mut peer) = duplex(128);
+            let silent_host = async {
+                read_opening(&mut peer).await;
+                if host_answers {
+                    peer.write_all(b"\0\x02H1").await.unwrap();
+                    let mut data = [0; 4];
+                    peer.read_exact(&mut data).await.unwrap();
+                    assert_eq!(&data, b"\0\x02V2");
+                }
+                assert_eq!(peer.read_u8().await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+            };
+            let started = Instant::now();
+            let (result, ()) = tokio::join!(account_exchange::request_account(viewer, &bridge, target), silent_host);
+            let error = result.unwrap_err();
+            if host_answers {
+                assert!(matches!(error, ViewerExchangeError::AfterHostReply(ExchangeError::Timeout)));
+                assert!(!error.retry_next_route());
+                assert_eq!(started.elapsed(), Duration::from_secs(75));
+            } else {
+                assert!(matches!(error, ViewerExchangeError::BeforeHostReply { prefix_sent: true, source: ExchangeError::Timeout }));
+                assert!(error.retry_next_route());
+                assert_eq!(started.elapsed(), Duration::from_secs(10));
+            }
+            bridge.verify();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_times_out_waiting_for_either_viewer_frame() {
+        for viewer_starts in [false, true] {
+            let mut calls = vec![host_start()];
+            if viewer_starts {
+                calls.push(host_next());
+            }
+            calls.push(cancel("host"));
+            let bridge = KernelScript::new(calls);
+            let (host, mut peer) = duplex(128);
+            let silent_viewer = async {
+                if viewer_starts {
+                    peer.write_all(b"\0\x03V1\0").await.unwrap();
+                    let mut data = [0; 4];
+                    peer.read_exact(&mut data).await.unwrap();
+                    assert_eq!(&data, b"\0\x02H1");
+                }
+                assert_eq!(peer.read_u8().await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+            };
+            let started = Instant::now();
+            let (result, ()) = tokio::join!(account_exchange::serve(host, &bridge, async |_| panic!("the viewer never sent V2")), silent_viewer);
+            assert!(matches!(result, Err(ExchangeError::Timeout)));
+            assert_eq!(started.elapsed(), Duration::from_secs(10));
+            bridge.verify();
+        }
+    }
+}

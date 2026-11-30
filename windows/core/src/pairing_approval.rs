@@ -46,6 +46,7 @@ pub enum Incoming {
     Legacy,
     Approval,
     Trusted(Uuid),
+    Exchange,
 }
 
 /// Distinguishes a new transport prefix from a legacy TLS ClientHello. Leaves
@@ -63,6 +64,7 @@ pub async fn classify(stream: &mut TcpStream) -> Result<Incoming> {
         stream.read_exact(&mut prefix).await?;
         match prefix {
             APPROVAL_PREFIX => Ok(Incoming::Approval),
+            crate::account_exchange::PREFIX => Ok(Incoming::Exchange),
             TRUSTED_PREFIX => {
                 let mut id = [0; 16];
                 stream.read_exact(&mut id).await?;
@@ -321,6 +323,29 @@ fn crypto(error: openssl::error::ErrorStack) -> DeskError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn classifies_the_four_entry_points_without_consuming_their_payloads() {
+        use tokio::net::TcpListener;
+
+        let id = Uuid::new_v4();
+        let mut trusted = TRUSTED_PREFIX.to_vec();
+        trusted.extend_from_slice(id.as_bytes());
+        for (header, route) in [
+            (vec![], Incoming::Legacy),
+            (APPROVAL_PREFIX.to_vec(), Incoming::Approval),
+            (trusted, Incoming::Trusted(id)),
+            (crate::account_exchange::PREFIX.to_vec(), Incoming::Exchange),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            client.write_all(&header).await.unwrap();
+            client.write_u8(0x16).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            assert_eq!(classify(&mut server).await.unwrap(), route);
+            assert_eq!(server.read_u8().await.unwrap(), 0x16);
+        }
+    }
 
     #[test]
     fn commitment_rejects_changed_opening_and_wrong_role() {

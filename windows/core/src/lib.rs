@@ -7,6 +7,8 @@
 //! Windows dependencies, so the same code runs in the Windows application and in the
 //! interoperability checks on macOS.
 
+pub mod account;
+pub mod account_exchange;
 pub mod audio;
 pub mod audio_session;
 mod auxiliary;

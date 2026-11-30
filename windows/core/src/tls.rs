@@ -6,6 +6,7 @@ use crate::error::{DeskError, Result};
 use crate::pairing::PairingKey;
 use openssl::error::ErrorStack;
 use openssl::ssl::{AlpnError, ErrorCode, Ssl, SslContext, SslContextBuilder, SslMethod, SslOptions, SslSessionCacheMode, SslVersion};
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::Duration;
@@ -22,6 +23,15 @@ const CIPHER_SUITE: &str = "PSK-AES128-GCM-SHA256";
 /// The role a viewer may name for its control connection; a connection without ALPN is a control connection too.
 const CONTROL_PROTOCOL: &[u8] = b"\x13quietdesk-control/1";
 const MAPPING_PROTOCOL: &[u8] = b"\x13quietdesk-mapping/1";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CredentialScope {
+    #[default]
+    Desktop,
+    Full,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AuxiliaryRole {
     Video,
@@ -102,16 +112,34 @@ pub async fn connect_trusted(host: &str, port: u16, id: Uuid, key: &PairingKey) 
 }
 
 /// Uses an existing TCP bridge without changing its authenticated destination.
-pub async fn connect_trusted_on(mut tcp: TcpStream, id: Uuid, key: &PairingKey) -> Result<SecureStream> {
+pub async fn connect_trusted_on(tcp: TcpStream, id: Uuid, key: &PairingKey) -> Result<SecureStream> {
+    let context = client_context(key, Some(CONTROL_PROTOCOL), approved_identity(id).as_bytes())?;
+    connect_prefixed(tcp, id, &context).await
+}
+
+async fn connect_prefixed(mut tcp: TcpStream, id: Uuid, context: &SslContext) -> Result<SecureStream> {
     tcp.set_nodelay(true)?;
     crate::pairing_approval::write_trusted_prefix(&mut tcp, id).await?;
-    let context = client_context(key, Some(CONTROL_PROTOCOL), approved_identity(id).as_bytes())?;
-    handshake(&context, tcp, false).await
+    handshake(context, tcp, false).await
 }
 
 /// Authenticate the same endpoint as the established control socket; an omitted ALPN is not an auxiliary connection.
 pub async fn connect_auxiliary(addr: SocketAddr, key: &PairingKey, role: AuxiliaryRole) -> Result<SecureStream> {
     let stream = connect_to(addr, key, Some(role.protocol_list())).await?;
+    require_auxiliary_role(stream, role)
+}
+
+pub async fn connect_trusted_auxiliary(addr: SocketAddr, id: Uuid, key: &PairingKey, role: AuxiliaryRole) -> Result<SecureStream> {
+    connect_trusted_auxiliary_on(dial(addr).await?, id, key, role).await
+}
+
+pub async fn connect_trusted_auxiliary_on(tcp: TcpStream, id: Uuid, key: &PairingKey, role: AuxiliaryRole) -> Result<SecureStream> {
+    let context = client_context(key, Some(role.protocol_list()), approved_identity(id).as_bytes())?;
+    let stream = connect_prefixed(tcp, id, &context).await?;
+    require_auxiliary_role(stream, role)
+}
+
+fn require_auxiliary_role(stream: SecureStream, role: AuxiliaryRole) -> Result<SecureStream> {
     if stream.ssl().selected_alpn_protocol() != Some(role.negotiated()) {
         return Err(DeskError::invalid("未协商所需的辅助连接角色"));
     }
@@ -122,21 +150,44 @@ pub async fn connect_auxiliary(addr: SocketAddr, key: &PairingKey, role: Auxilia
 /// as PSK and `"quietdesk-mapping-v1"` as PSK identity, matching `MediaSecureTransport.tlsParameters`
 /// (`roles: [.portMapping]`) in `Sources/QuietDeskCore/MediaSecureTransport.swift`.
 pub async fn connect_port_mapping(host: &str, port: u16, key: &PairingKey) -> Result<SecureStream> {
-    let mut builder = context(SslMethod::tls_client()).map_err(configuration_error)?;
-    builder.set_alpn_protos(MAPPING_PROTOCOL).map_err(configuration_error)?;
-    let mapping_psk = crate::relay::hmac_sha256(key.bytes(), MAPPING_IDENTITY);
-    builder.set_psk_client_callback(move |_, _, identity, psk| {
-        identity[..MAPPING_IDENTITY.len()].copy_from_slice(MAPPING_IDENTITY);
-        identity[MAPPING_IDENTITY.len()] = 0;
-        psk[..mapping_psk.len()].copy_from_slice(&mapping_psk);
-        Ok(mapping_psk.len())
-    });
-    let context = builder.build();
-    let tcp = match tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect((host, port))).await {
-        Ok(connected) => connected?,
-        Err(_) => return Err(DeskError::Network("建立端口映射连接超时，请检查地址或远端状态".to_string())),
-    };
-    let stream = handshake(&context, tcp, false).await?;
+    let context = mapping_context(key)?;
+    let stream = handshake(&context, dial_mapping(host, port).await?, false).await?;
+    require_mapping_role(stream)
+}
+
+pub async fn connect_trusted_port_mapping(host: &str, port: u16, id: Uuid, key: &PairingKey, scope: CredentialScope) -> Result<SecureStream> {
+    let context = trusted_mapping_context(key, scope)?;
+    let stream = connect_prefixed(dial_mapping(host, port).await?, id, &context).await?;
+    require_mapping_role(stream)
+}
+
+/// Uses the established TCP route for a full-scope mapping channel.
+pub async fn connect_trusted_port_mapping_on(tcp: TcpStream, id: Uuid, key: &PairingKey, scope: CredentialScope) -> Result<SecureStream> {
+    let context = trusted_mapping_context(key, scope)?;
+    let stream = connect_prefixed(tcp, id, &context).await?;
+    require_mapping_role(stream)
+}
+
+fn trusted_mapping_context(key: &PairingKey, scope: CredentialScope) -> Result<SslContext> {
+    if scope != CredentialScope::Full {
+        return Err(DeskError::invalid("该连接凭据不支持 TCP 端口映射"));
+    }
+    mapping_context(key)
+}
+
+fn mapping_context(key: &PairingKey) -> Result<SslContext> {
+    let key = PairingKey::from_bytes(crate::relay::hmac_sha256(key.bytes(), MAPPING_IDENTITY));
+    client_context(&key, Some(MAPPING_PROTOCOL), MAPPING_IDENTITY)
+}
+
+async fn dial_mapping(host: &str, port: u16) -> Result<TcpStream> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| DeskError::Network("建立端口映射连接超时，请检查地址或远端状态".to_string()))?
+        .map_err(DeskError::from)
+}
+
+fn require_mapping_role(stream: SecureStream) -> Result<SecureStream> {
     if stream.ssl().selected_alpn_protocol() != Some(&MAPPING_PROTOCOL[1..]) {
         return Err(DeskError::invalid("被控端未协商 TCP 端口映射通道"));
     }
@@ -215,7 +266,7 @@ impl Acceptor {
         let expected = identity.to_vec();
         builder.set_psk_server_callback(move |_, identity, psk| {
             // Zero tells OpenSSL the identity is unknown; the handshake then fails.
-            if identity != Some(expected.as_slice()) {
+            if !identity.is_some_and(|identity| identity.len() == expected.len() && openssl::memcmp::eq(identity, &expected)) {
                 return Ok(0);
             }
             psk[..secret.len()].copy_from_slice(&secret);
@@ -341,6 +392,44 @@ mod tests {
                 assert_eq!(stream.ssl().selected_alpn_protocol(), Some(&CONTROL_PROTOCOL[1..]));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn full_scope_mapping_uses_a_credential_prefix_and_separate_psk() {
+        use crate::pairing_approval::{Incoming, classify};
+
+        let id = Uuid::new_v4();
+        let key = PairingKey::generate().unwrap();
+        let mapping_key = PairingKey::from_bytes(crate::relay::hmac_sha256(key.bytes(), b"quietdesk-mapping-v1"));
+        let mut server = Acceptor::server_context_with_identity(&mapping_key, b"quietdesk-mapping-v1").unwrap();
+        server.set_alpn_select_callback(|_, offered| openssl::ssl::select_next_proto(MAPPING_PROTOCOL, offered).ok_or(AlpnError::ALERT_FATAL));
+        let server = server.build();
+        for (offered_id, offered_key, valid) in [(id, key.clone(), true), (id, PairingKey::generate().unwrap(), false), (Uuid::new_v4(), key.clone(), false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let host = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if classify(&mut stream).await.unwrap() != Incoming::Trusted(id) {
+                    return Err(DeskError::invalid("找不到映射凭据"));
+                }
+                let mut stream = handshake(&server, stream, true).await?;
+                stream.write_all(b"map").await?;
+                Ok(())
+            };
+            let viewer = async {
+                let tcp = TcpStream::connect(address).await?;
+                let mut stream = connect_trusted_port_mapping_on(tcp, offered_id, &offered_key, CredentialScope::Full).await?;
+                let mut received = [0; 3];
+                stream.read_exact(&mut received).await?;
+                assert_eq!(&received, b"map");
+                Ok::<(), DeskError>(())
+            };
+            let (host, viewer) = tokio::join!(host, viewer);
+            assert_eq!(host.is_ok(), valid);
+            assert_eq!(viewer.is_ok(), valid);
+        }
+        let result = connect_trusted_port_mapping("127.0.0.1", 0, id, &key, CredentialScope::Desktop).await;
+        assert!(matches!(result, Err(DeskError::Invalid(_))));
     }
 
     #[tokio::test]

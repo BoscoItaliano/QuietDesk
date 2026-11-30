@@ -56,9 +56,25 @@ impl Grant {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ViewerTarget {
+    pub(crate) address: SocketAddr,
+    pub(crate) key: PairingKey,
+    pub(crate) credential_id: Option<Uuid>,
+}
+
+impl ViewerTarget {
+    async fn connect(&self, role: AuxiliaryRole) -> Result<SecureStream> {
+        match self.credential_id {
+            Some(id) => tls::connect_trusted_auxiliary(self.address, id, &self.key, role).await,
+            None => tls::connect_auxiliary(self.address, &self.key, role).await,
+        }
+    }
+}
+
 enum Side {
     Host(Option<Accepted>),
-    Viewer(Option<(SocketAddr, PairingKey)>),
+    Viewer(Option<ViewerTarget>),
 }
 
 pub(crate) enum AuxiliaryEvent {
@@ -83,7 +99,7 @@ impl Auxiliary {
     pub fn host(incoming: Option<Accepted>) -> Self {
         Self::new(Side::Host(incoming))
     }
-    pub fn viewer(target: Option<(SocketAddr, PairingKey)>) -> Self {
+    pub fn viewer(target: Option<ViewerTarget>) -> Self {
         Self::new(Side::Viewer(target))
     }
     pub fn enabled(&self) -> bool {
@@ -96,12 +112,11 @@ impl Auxiliary {
         }
         let (Some(session), Some(token)) = (offer.session_id, offer.token.as_deref().and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())) else { return };
         self.grant = Some(Grant { session, token, expires: Instant::now() + Duration::from_secs(15), video_used: false, bulk_used: false });
-        if let Side::Viewer(Some((addr, key))) = &self.side {
+        if let Side::Viewer(Some(target)) = &self.side {
             for role in [AuxiliaryRole::Video, AuxiliaryRole::Bulk] {
-                let (addr, key) = (*addr, key.clone());
+                let target = target.clone();
                 self.pending.spawn(async move {
-                    let mut stream =
-                        timeout(BIND_TIMEOUT, tls::connect_auxiliary(addr, &key, role)).await.map_err(|_| DeskError::invalid("辅助通道连接超时"))??;
+                    let mut stream = timeout(BIND_TIMEOUT, target.connect(role)).await.map_err(|_| DeskError::invalid("辅助通道连接超时"))??;
                     let binding = MediaControl::binding(MediaOperation::Bind, session, &token, role.as_str());
                     stream.write_all(&binding.message()?.framed()?).await?;
                     let bound = read_binding(&mut stream).await?;

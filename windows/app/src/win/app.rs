@@ -73,6 +73,7 @@ async fn open_host_connection(mut tcp: TcpStream, acceptor: tls::Acceptor, appro
             let pending = pairing_approval::accept(tcp, &host_name).await?;
             Ok(HostOpening::Approval { pending: Box::new(pending), address, store })
         }
+        Incoming::Exchange => Err(DeskError::invalid("本机未启用账号连接")),
         Incoming::Trusted(id) => {
             let store = approved.ok_or_else(|| DeskError::Pairing("此设备的连接授权不存在".into()))?;
             let key = store.lookup(id)?.ok_or_else(|| DeskError::Pairing("此设备的连接授权不存在".into()))?;
