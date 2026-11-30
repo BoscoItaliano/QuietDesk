@@ -2,6 +2,11 @@ import Foundation
 import Network
 import Security
 
+public struct AuthenticatedConnectionCredential: Equatable, Sendable {
+    public let id: UUID
+    public let scope: ConnectionCredentialScope
+}
+
 extension ConnectionApproval {
     public static func serverParameters(
         legacyKey: PairingKey,
@@ -20,6 +25,14 @@ extension ConnectionApproval {
         return parameters
     }
 
+    /// Reads the credential attribution after TLS is ready, including on standalone channels.
+    public static func authenticatedCredential(on connection: NWConnection) -> AuthenticatedConnectionCredential? {
+        guard connection.metadata(definition: NWProtocolTLS.definition) != nil else { return nil }
+        if let credential = ApprovalTransportFramer.fullCredential(on: connection) { return credential }
+        guard let id = authenticatedKey(on: connection)?.approvedConnectionID else { return nil }
+        return AuthenticatedConnectionCredential(id: id, scope: .desktop)
+    }
+
     /// Returns the single configured desktop PSK on an admitted desktop route.
     /// Standalone roles use other identities and never return a desktop credential.
     public static func authenticatedKey(on connection: NWConnection) -> PairingKey? {
@@ -35,7 +48,8 @@ extension ConnectionApproval {
                 key = PairingKey(data: bytes)
             } else if name.hasPrefix(tlsIdentityPrefix),
                       let id = UUID(uuidString: String(name.dropFirst(tlsIdentityPrefix.count))) {
-                key = PairingKey(data: bytes, approvedConnectionID: id)
+                let scope = ApprovalTransportFramer.fullCredential(on: connection)?.scope ?? .desktop
+                key = PairingKey(data: bytes, approvedConnectionID: id, scope: scope)
             }
         }
         return key
@@ -46,14 +60,53 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
     static let label = "quietdesk-approval-ingress"
     static let definition = NWProtocolFramer.Definition(implementation: ApprovalTransportFramer.self)
 
-    private struct ServerConfiguration {
+    private struct Endpoints: Hashable {
+        let local: NWEndpoint
+        let remote: NWEndpoint
+    }
+
+    private final class ServerConfiguration: @unchecked Sendable {
         let legacyKey: PairingKey
         let lookup: @Sendable (UUID) -> PairingKey?
+        private let lock = NSLock()
+        private var fullRoutes: [Endpoints: (credential: AuthenticatedConnectionCredential, token: UUID)] = [:]
+
+        init(legacyKey: PairingKey, lookup: @escaping @Sendable (UUID) -> PairingKey?) {
+            self.legacyKey = legacyKey
+            self.lookup = lookup
+        }
+
+        // Standalone TLS identities are shared across credentials. Retain the consumed prefix
+        // attribution for the lifetime of this accepted TCP flow.
+        func record(_ credential: AuthenticatedConnectionCredential, endpoints: Endpoints, token: UUID) {
+            lock.withLock { fullRoutes[endpoints] = (credential, token) }
+        }
+
+        func remove(endpoints: Endpoints, token: UUID) {
+            lock.withLock {
+                if fullRoutes[endpoints]?.token == token { fullRoutes.removeValue(forKey: endpoints) }
+            }
+        }
+
+        func credential(endpoints: Endpoints) -> AuthenticatedConnectionCredential? {
+            lock.withLock { fullRoutes[endpoints]?.credential }
+        }
     }
 
     private let server: ServerConfiguration?
     private let outgoingPrefix: Data?
     private var routeReady = false
+    private var fullKey: PairingKey?
+    private var recordedEndpoints: Endpoints?
+    private let token = UUID()
+
+    static func fullCredential(on connection: NWConnection) -> AuthenticatedConnectionCredential? {
+        guard let local = connection.currentPath?.localEndpoint, let remote = connection.currentPath?.remoteEndpoint,
+              let server = connection.parameters.defaultProtocolStack.applicationProtocols.lazy
+                .compactMap({ ($0 as? NWProtocolFramer.Options)?["server"] as? ServerConfiguration }).first
+        else { return nil }
+        return server.credential(endpoints: Endpoints(local: local, remote: remote))
+    }
 
     static func serverOptions(legacyKey: PairingKey, lookup: @escaping @Sendable (UUID) -> PairingKey?) -> NWProtocolFramer.Options {
         let options = NWProtocolFramer.Options(definition: definition)
@@ -84,19 +137,37 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
     func handleInput(framer: NWProtocolFramer.Instance) -> Int {
         if !routeReady {
             guard let server else { return fail(framer) }
-            switch chooseRoute(framer) {
-            case .pending(let length): return length
-            case .invalid: return fail(framer)
-            case .approval: break
-            case .legacy(let files):
-                // TLS 1.2 does not bind the selected PSK identity to ALPN. Give a file
-                // ClientHello only the file PSK, and keep it out of the desktop TLS options.
-                let roles: [MediaChannelRole] = files ? [.fileTransfer] : MediaChannelRole.allCases.filter { $0 != .fileTransfer }
-                guard installTLS(framer, key: server.legacyKey, roles: roles) else { return fail(framer) }
-            case .trusted(let id):
-                guard let saved = server.lookup(id) else { return fail(framer) }
-                let key = ApprovedConnectionCredential(id: id, key: saved).pairingKey
-                guard installTLS(framer, key: key, roles: [.control, .video, .bulk]) else { return fail(framer) }
+            if fullKey == nil {
+                switch chooseRoute(framer) {
+                case .pending(let length): return length
+                case .invalid: return fail(framer)
+                case .approval, .exchange: break
+                case .legacy(let files):
+                    guard installTLS(framer, key: server.legacyKey, roles: Self.roles(offersFiles: files)) else {
+                        return fail(framer)
+                    }
+                case .trusted(let id):
+                    guard let saved = server.lookup(id) else { return fail(framer) }
+                    let key = PairingKey(data: saved.data, approvedConnectionID: id, scope: saved.scope)
+                    if key.scope == .full {
+                        fullKey = key
+                    } else if !installTLS(framer, key: key, roles: [.control, .video, .bulk]) {
+                        return fail(framer)
+                    }
+                }
+            }
+            if let key = fullKey {
+                switch tlsRoute(framer) {
+                case .pending(let length): return length
+                case .legacy(let files):
+                    guard let local = framer.local, let remote = framer.remote, let id = key.approvedConnectionID,
+                          installTLS(framer, key: key, roles: Self.roles(offersFiles: files)) else { return fail(framer) }
+                    let endpoints = Endpoints(local: local, remote: remote)
+                    server.record(AuthenticatedConnectionCredential(id: id, scope: .full), endpoints: endpoints, token: token)
+                    recordedEndpoints = endpoints
+                    fullKey = nil
+                default: return fail(framer)
+                }
             }
             routeReady = true
             framer.markReady()
@@ -114,10 +185,15 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
         }
     }
 
-    private enum Route { case legacy(files: Bool), approval, trusted(UUID), pending(Int), invalid }
+    private enum Route { case legacy(files: Bool), approval, exchange, trusted(UUID), pending(Int), invalid }
+
+    private static func roles(offersFiles: Bool) -> [MediaChannelRole] {
+        // TLS 1.2 does not bind the PSK identity to ALPN. Keep the file PSK in a separate TLS configuration.
+        offersFiles ? [.fileTransfer] : MediaChannelRole.allCases.filter { $0 != .fileTransfer }
+    }
 
     /// Inspect the bounded ClientHello without consuming it. It can span multiple TLS records.
-    private func legacyTLSRoute(_ framer: NWProtocolFramer.Instance) -> Route {
+    private func tlsRoute(_ framer: NWProtocolFramer.Instance) -> Route {
         let maximumHello = 64 * 1024
         var handshake = Data()
         var offset = 0
@@ -190,7 +266,7 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
         }
         // The unchanged TLS 1.2 ClientHello begins with a TLS handshake record.
         guard let first else { return .pending(1) }
-        if first == 0x16 { return legacyTLSRoute(framer) }
+        if first == 0x16 { return tlsRoute(framer) }
         guard first == 0x51 else { return .invalid }
 
         var prefix: Data?
@@ -201,6 +277,7 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
         }
         guard let prefix else { return .pending(5) }
         if prefix == ConnectionApproval.approvalPrefix { return .approval }
+        if prefix == AccountExchange.prefix { return .exchange }
         guard prefix == ConnectionApproval.trustedPrefix else { return .invalid }
 
         var route = Route.pending(21)
@@ -233,5 +310,7 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
 
     func wakeup(framer: NWProtocolFramer.Instance) {}
     func stop(framer: NWProtocolFramer.Instance) -> Bool { true }
-    func cleanup(framer: NWProtocolFramer.Instance) {}
+    func cleanup(framer: NWProtocolFramer.Instance) {
+        if let recordedEndpoints { server?.remove(endpoints: recordedEndpoints, token: token) }
+    }
 }

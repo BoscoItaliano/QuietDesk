@@ -90,9 +90,14 @@ public enum Wire {
     }
 }
 
+public enum ConnectionCredentialScope: String, Codable, Sendable {
+    case desktop, full
+}
+
 public struct PairingKey: Sendable {
     public let data: Data
     public let approvedConnectionID: UUID?
+    public let scope: ConnectionCredentialScope
     public var code: String {
         let hex = data.map { String(format: "%02X", $0) }.joined()
         return stride(from: 0, to: hex.count, by: 8).map { offset in
@@ -126,9 +131,10 @@ public struct PairingKey: Sendable {
         return PairingKey(data: Data(bytes))
     }
 
-    init(data: Data, approvedConnectionID: UUID? = nil) {
+    init(data: Data, approvedConnectionID: UUID? = nil, scope: ConnectionCredentialScope = .desktop) {
         self.data = data
         self.approvedConnectionID = approvedConnectionID
+        self.scope = scope
     }
 }
 

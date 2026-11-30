@@ -22,14 +22,12 @@ public enum SecureTransport {
 
     public static func parameters(key: PairingKey, responsiveAcknowledgements: Bool = false) -> NWParameters {
         let identity = key.approvedConnectionID.map { ConnectionApproval.tlsIdentityPrefix + $0.uuidString.lowercased() } ?? "quietdesk-v1"
-        let value = parameters(psk: key.data, identity: Data(identity.utf8), responsiveAcknowledgements: responsiveAcknowledgements)
-        if let id = key.approvedConnectionID {
-            value.defaultProtocolStack.applicationProtocols.append(ApprovalTransportFramer.clientOptions(id: id))
-        }
-        return value
+        return parameters(psk: key.data, identity: Data(identity.utf8), responsiveAcknowledgements: responsiveAcknowledgements,
+                          approvedConnectionID: key.approvedConnectionID)
     }
 
-    static func parameters(psk: Data, identity: Data, responsiveAcknowledgements: Bool) -> NWParameters {
+    static func parameters(psk: Data, identity: Data, responsiveAcknowledgements: Bool,
+                           approvedConnectionID: UUID? = nil) -> NWParameters {
         let tls = NWProtocolTLS.Options()
         psk.withUnsafeBytes { keyBytes in
             identity.withUnsafeBytes { identityBytes in
@@ -54,6 +52,9 @@ public enum SecureTransport {
         tcp.connectionTimeout = 10
         let parameters = NWParameters(tls: tls, tcp: tcp)
         parameters.allowLocalEndpointReuse = true
+        if let approvedConnectionID {
+            parameters.defaultProtocolStack.applicationProtocols.append(ApprovalTransportFramer.clientOptions(id: approvedConnectionID))
+        }
         return parameters
     }
 }
@@ -62,7 +63,7 @@ public enum SecureTransport {
 public final class Peer {
     public let queue: DispatchQueue
     public var onReady: (() -> Void)?
-    /// Takes over the raw byte stream on listeners that explicitly route connection-approval requests.
+    /// Takes over the raw byte stream on listeners that route approval or account exchanges.
     public var onUnsecuredReady: ((NWConnection) -> Void)?
     public var onMessage: ((Message) -> Void)?
     public var onMessageHandled: ((Message, @escaping () -> Void) -> Void)?

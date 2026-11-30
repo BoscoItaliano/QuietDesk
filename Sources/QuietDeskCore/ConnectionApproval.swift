@@ -7,10 +7,11 @@ public struct ApprovedConnectionCredential: Sendable {
     public let id: UUID
     public let key: PairingKey
     public var pairingKey: PairingKey { key }
+    public var scope: ConnectionCredentialScope { key.scope }
 
-    public init(id: UUID, key: PairingKey) {
+    public init(id: UUID, key: PairingKey, scope: ConnectionCredentialScope = .desktop) {
         self.id = id
-        self.key = PairingKey(data: key.data, approvedConnectionID: id)
+        self.key = PairingKey(data: key.data, approvedConnectionID: id, scope: scope)
     }
 }
 
@@ -29,7 +30,7 @@ public enum ConnectionApproval {
         tcp.noDelay = true
         tcp.connectionTimeout = 10
         let connection = NWConnection(to: endpoint, using: NWParameters(tls: nil, tcp: tcp))
-        let wire = ApprovalWire(connection)
+        let wire = TCPByteStream(connection)
         let deadline = wire.cancelAfter(seconds: 85)
         defer { deadline.cancel(); connection.cancel() }
         return try await withTaskCancellationHandler {
@@ -56,13 +57,14 @@ public enum ConnectionApproval {
     public static func serve(
         connection: NWConnection,
         name: String,
+        firstByte: UInt8? = nil,
         decide: @escaping @Sendable (String, String) async -> ApprovedConnectionCredential?
     ) async throws {
-        let wire = ApprovalWire(connection)
+        let wire = TCPByteStream(connection)
         let deadline = wire.cancelAfter(seconds: 85)
         let handshakeDeadline = wire.cancelAfter(seconds: 12)
         defer { handshakeDeadline.cancel(); deadline.cancel(); connection.cancel() }
-        let keys = try await ApprovalExchange(role: .host, name: name).negotiate(wire)
+        let keys = try await ApprovalExchange(role: .host, name: name).negotiate(wire, firstByte: firstByte)
         handshakeDeadline.cancel()
         try Task.checkCancellation()
         let credential = await decide(keys.remoteName, keys.comparison)
@@ -120,7 +122,7 @@ private struct ApprovalExchange {
         Data(SHA256.hash(data: Data("QuietDesk Approval Commit v1".utf8) + Data([role.rawValue]) + opening))
     }
 
-    func negotiate(_ wire: ApprovalWire) async throws -> Keys {
+    func negotiate(_ wire: TCPByteStream, firstByte: UInt8? = nil) async throws -> Keys {
         let localCommitment = Self.commitment(role: role, opening: opening)
         let remoteCommitment: Data
         let remoteOpening: Data
@@ -132,7 +134,7 @@ private struct ApprovalExchange {
             try await wire.sendFrame(opening)
             remoteOpening = try await wire.readFrame()
         case .host:
-            remoteCommitment = try await wire.readFrame()
+            remoteCommitment = try await wire.readFrame(firstByte: firstByte)
             guard remoteCommitment.count == 32 else { throw DeskError.invalid("连接确认握手无效") }
             try await wire.sendFrame(localCommitment)
             remoteOpening = try await wire.readFrame()
@@ -151,7 +153,7 @@ private struct ApprovalExchange {
         let client = role == .requester ? opening : remoteOpening
         let server = role == .host ? opening : remoteOpening
         let transcript = Data(SHA256.hash(data: Data("QuietDesk Approval Transcript v1".utf8)
-            + ApprovalWire.framed(client) + ApprovalWire.framed(server)))
+            + TCPByteStream.framed(client) + TCPByteStream.framed(server)))
         let sas = secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: transcript,
                                                 sharedInfo: Data("QuietDesk Approval SAS v1".utf8), outputByteCount: 4)
         let digits = sas.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) % 100_000_000 }
@@ -161,7 +163,7 @@ private struct ApprovalExchange {
     }
 }
 
-private struct ApprovalWire: Sendable {
+struct TCPByteStream: Sendable {
     let connection: NWConnection
 
     init(_ connection: NWConnection) { self.connection = connection }
@@ -193,8 +195,13 @@ private struct ApprovalWire: Sendable {
         Data([UInt8(data.count >> 8), UInt8(truncatingIfNeeded: data.count)]) + data
     }
 
-    func readFrame() async throws -> Data {
-        let header = try await read(count: 2)
+    fileprivate func readFrame(firstByte: UInt8? = nil) async throws -> Data {
+        let header: Data
+        if let firstByte {
+            header = Data([firstByte]) + (try await read(count: 1))
+        } else {
+            header = try await read(count: 2)
+        }
         let length = header.reduce(0) { ($0 << 8) | Int($1) }
         guard (1...ConnectionApproval.maximumFrame).contains(length) else {
             throw DeskError.invalid("连接确认数据长度无效")
@@ -202,7 +209,7 @@ private struct ApprovalWire: Sendable {
         return try await read(count: length)
     }
 
-    func sendFrame(_ data: Data) async throws { try await send(Self.framed(data)) }
+    fileprivate func sendFrame(_ data: Data) async throws { try await send(Self.framed(data)) }
 
     func send(_ data: Data) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
@@ -213,12 +220,12 @@ private struct ApprovalWire: Sendable {
         }
     }
 
-    private func read(count: Int) async throws -> Data {
+    func read(count: Int, incomplete: DeskError = .invalid("连接确认已中断")) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             connection.receive(minimumIncompleteLength: count, maximumLength: count) { data, _, _, error in
                 if let error { continuation.resume(throwing: error) }
                 else if let data, data.count == count { continuation.resume(returning: data) }
-                else { continuation.resume(throwing: DeskError.invalid("连接确认已中断")) }
+                else { continuation.resume(throwing: incomplete) }
             }
         }
     }

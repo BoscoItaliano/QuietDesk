@@ -22,10 +22,10 @@ public enum MediaChannelRole: String, Codable, CaseIterable, Hashable, Sendable 
 public enum MediaSecureTransport {
     public static func tlsParameters(key: PairingKey, roles: [MediaChannelRole], responsiveAcknowledgements: Bool = true) throws -> NWParameters {
         guard !roles.isEmpty, Set(roles).count == roles.count else { throw DeskError.invalid("媒体通道角色无效") }
-        guard key.approvedConnectionID == nil || !roles.contains(.portMapping) else {
+        guard key.approvedConnectionID == nil || key.scope == .full || !roles.contains(.portMapping) else {
             throw DeskError.invalid("端口映射需要单独的配对码")
         }
-        guard key.approvedConnectionID == nil || !roles.contains(.fileTransfer) else {
+        guard key.approvedConnectionID == nil || key.scope == .full || !roles.contains(.fileTransfer) else {
             throw DeskError.invalid("独立文件传输需要完整配对码")
         }
         let standalone = [
@@ -39,7 +39,7 @@ public enum MediaSecureTransport {
         let parameters: NWParameters
         if let standaloneOnly {
             parameters = SecureTransport.parameters(psk: standaloneOnly.key, identity: standaloneOnly.identity,
-                                                    responsiveAcknowledgements: false)
+                                                    responsiveAcknowledgements: false, approvedConnectionID: key.approvedConnectionID)
             parameters.serviceClass = .background
         } else {
             parameters = SecureTransport.parameters(key: key, responsiveAcknowledgements: responsiveAcknowledgements)
