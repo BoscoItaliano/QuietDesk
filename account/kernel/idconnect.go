@@ -9,6 +9,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
+
+	"quietdesk/account/wire"
 )
 
 const (
@@ -36,25 +38,33 @@ type IDConnectPatch struct {
 
 type IDConnectSnapshot struct {
 	IDConnectSettings
-	Available    bool   `json:"available"`
-	Reason       string `json:"reason"`
-	Code         string `json:"code"`
-	CodeIssuedAt int64  `json:"codeIssuedAt"`
-	HasPassword  bool   `json:"hasPassword"`
-	LockedUntil  int64  `json:"lockedUntil"`
+	Available           bool            `json:"available"`
+	Reason              string          `json:"reason"`
+	Code                string          `json:"code"`
+	CodeIssuedAt        int64           `json:"codeIssuedAt"`
+	HasPassword         bool            `json:"hasPassword"`
+	LockedUntil         int64           `json:"lockedUntil"`
+	ListMode            string          `json:"listMode,omitempty"`
+	RecentVisitors      []IDVisitor     `json:"recentVisitors,omitempty"`
+	Restrictions        []IDRestriction `json:"restrictions,omitempty"`
+	MinFixedPassword    int             `json:"minFixedPassword,omitempty"`
+	AllowsFixedPassword bool            `json:"allowsFixedPassword"`
 }
 
 type idState struct {
 	IDConnectSettings
-	Code         string `json:"code"`
-	CodeIssuedAt int64  `json:"codeIssuedAt"`
-	Hash         []byte `json:"hash,omitempty"`
-	Salt         []byte `json:"salt,omitempty"`
-	OwnerKey     []byte `json:"ownerKey,omitempty"`
-	Failures     int    `json:"failures,omitempty"`
-	LastFailure  int64  `json:"lastFailure,omitempty"`
-	LockLevel    int    `json:"lockLevel,omitempty"`
-	LockedUntil  int64  `json:"lockedUntil,omitempty"`
+	Code           string      `json:"code"`
+	CodeIssuedAt   int64       `json:"codeIssuedAt"`
+	Hash           []byte      `json:"hash,omitempty"`
+	Salt           []byte      `json:"salt,omitempty"`
+	OwnerKey       []byte      `json:"ownerKey,omitempty"`
+	Failures       int         `json:"failures,omitempty"`
+	LastFailure    int64       `json:"lastFailure,omitempty"`
+	LockLevel      int         `json:"lockLevel,omitempty"`
+	LockedUntil    int64       `json:"lockedUntil,omitempty"`
+	PasswordLength int         `json:"passwordLength,omitempty"`
+	Lists          IDLists     `json:"lists,omitzero"`
+	RecentVisitors []IDVisitor `json:"recentVisitors,omitempty"`
 }
 
 func (s diskState) idSettings() idState {
@@ -80,21 +90,27 @@ func (k *Kernel) idConnectSnapshotLocked(now int64) *IDConnectSnapshot {
 		return nil
 	}
 	state := k.state.idSettings()
+	policy := k.state.Info.Policy.IDConnect.Effective()
 	snapshot := IDConnectSnapshot{IDConnectSettings: state.IDConnectSettings, Code: state.Code,
-		CodeIssuedAt: state.CodeIssuedAt, HasPassword: len(state.Hash) == passwordHashBytes}
+		CodeIssuedAt: state.CodeIssuedAt, HasPassword: state.knownPasswordLength() >= policy.MinFixedPassword,
+		ListMode: state.Lists.mode(), RecentVisitors: state.RecentVisitors,
+		Restrictions: idRestrictions(state, policy), MinFixedPassword: policy.MinFixedPassword,
+		AllowsFixedPassword: policy.AllowFixedPassword}
 	if state.LockedUntil > now {
 		snapshot.LockedUntil = state.LockedUntil
 	}
 	switch {
 	case !k.state.Info.Features.IDConnect:
 		snapshot.Reason = "账号服务未开启设备 ID 连接"
+	case k.idPolicyBlocked:
+		snapshot.Reason = "未能应用服务器的 ID 连接安全策略"
 	case !k.allowedIDInLocked():
 		snapshot.Reason = "此账号无权接受设备 ID 连接"
 	case !k.host.Sharing:
 		snapshot.Reason = "请先开启本机共享"
 	case state.Permission != "all" && state.Permission != "confirm":
 		snapshot.Reason = "本机设置不接受设备 ID 连接"
-	case state.Verify == "fixed" && len(state.Hash) != passwordHashBytes:
+	case state.Verify == "fixed" && !snapshot.HasPassword:
 		snapshot.Reason = "请先设置固定密码"
 	default:
 		snapshot.Available = true
@@ -194,6 +210,9 @@ func (k *Kernel) SetIDConnect(patch IDConnectPatch) (*IDConnectSnapshot, error) 
 		next.Rotate != "manual" && next.Rotate != "afterSession" && rotateInterval(next.Rotate) == 0 {
 		return nil, ErrInvalid
 	}
+	if k.idPolicyBlocked || !next.meetsIDPolicy(k.state.Info.Policy.IDConnect.Effective()) {
+		return nil, idPolicyError()
+	}
 	now := k.client.now().Unix()
 	if next.Code == "" || previousStyle != next.CodeStyle {
 		if err := k.rotateIDCodeLocked(&next, now); err != nil {
@@ -212,6 +231,9 @@ func (k *Kernel) RefreshIDCode() (string, error) {
 	defer k.mu.Unlock()
 	if !k.canSetIDLocked() {
 		return "", ErrNotLogged
+	}
+	if k.idPolicyBlocked {
+		return "", idPolicyError()
 	}
 	next := k.state.idSettings()
 	if err := k.rotateIDCodeLocked(&next, k.client.now().Unix()); err != nil {
@@ -237,12 +259,17 @@ func (k *Kernel) SetIDPassword(raw string) error {
 		return ErrInvalid
 	}
 	k.mu.Lock()
+	length := utf8.RuneCountInString(password)
 	generation := k.generation
-	allowed := k.canSetIDLocked()
-	k.mu.Unlock()
-	if !allowed {
+	if !k.canSetIDLocked() {
+		k.mu.Unlock()
 		return ErrNotLogged
 	}
+	if length != 0 && !k.maySetIDPasswordLocked(length) {
+		k.mu.Unlock()
+		return idPolicyError()
+	}
+	k.mu.Unlock()
 	var salt, hash []byte
 	if password != "" {
 		salt = make([]byte, passwordSaltBytes)
@@ -257,14 +284,23 @@ func (k *Kernel) SetIDPassword(raw string) error {
 		clear(hash)
 		return ErrNotLogged
 	}
+	if length != 0 && !k.maySetIDPasswordLocked(length) {
+		clear(hash)
+		return idPolicyError()
+	}
 	next := k.state.idSettings()
-	next.Salt, next.Hash = salt, hash
+	next.Salt, next.Hash, next.PasswordLength = salt, hash, length
 	if err := k.setIDLocked(next); err != nil {
 		clear(hash)
 		return err
 	}
 	k.signalPresence()
 	return nil
+}
+
+func (k *Kernel) maySetIDPasswordLocked(length int) bool {
+	policy := k.state.Info.Policy.IDConnect.Effective()
+	return !k.idPolicyBlocked && policy.AllowFixedPassword && length >= policy.MinFixedPassword
 }
 
 func idSecretMatches(state idState, input string) bool {
@@ -299,8 +335,11 @@ func resetQuietFailures(state *idState, now int64) {
 	}
 }
 
-func (k *Kernel) recordIDFailureLocked(now int64) error {
+func (k *Kernel) recordIDFailureLocked(now int64, offer *wire.SessionIncomingEvent) error {
 	state := k.state.idSettings()
+	if offer != nil {
+		state.setVisit(offer, visitBadSecret, now)
+	}
 	resetQuietFailures(&state, now)
 	state.LastFailure = now
 	state.Failures++
@@ -322,17 +361,15 @@ func (k *Kernel) recordIDFailureLocked(now int64) error {
 	return rotationErr
 }
 
-func (k *Kernel) recordIDSuccessLocked() error {
+func (k *Kernel) recordIDSuccessLocked(now int64, offer *wire.SessionIncomingEvent) error {
 	state := k.state.idSettings()
-	if state.Failures == 0 && state.LockLevel == 0 && state.LockedUntil == 0 {
-		return nil
-	}
+	state.setVisit(offer, visitApproved, now)
 	state.Failures, state.LockLevel, state.LastFailure, state.LockedUntil = 0, 0, 0, 0
 	return k.setIDLocked(state)
 }
 
 func (k *Kernel) maintainIDCodeLocked(now int64) {
-	if !k.canSetIDLocked() || !k.state.Info.Features.IDConnect {
+	if !k.canSetIDLocked() || !k.state.Info.Features.IDConnect || k.idPolicyBlocked {
 		return
 	}
 	state := k.state.idSettings()

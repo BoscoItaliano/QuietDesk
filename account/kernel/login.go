@@ -509,6 +509,9 @@ func (k *Kernel) loginComplete(work loginWork, info wire.ServerInfo, response wi
 	next.ServerURL, next.Fingerprint, next.Info, next.ClockOffset = work.client.origin, work.client.fingerprint, info, work.client.clockOffset()
 	next.Account, next.Device, next.Certificate = &response.Account, response.Device, response.Cert
 	next.CertIssuedAt, next.CertExp = claims.IssuedAt, claims.ExpiresAt
+	if err := k.applyIDPolicyLocked(&next, work.client.now().Unix()); err != nil {
+		return err
+	}
 	if absDuration(next.ClockOffset) >= wire.RequestClockTolerance {
 		k.addNoticeLocked(&next, "clock", "设备与服务器时间不同步，已校正账号连接时间", work.client.now().Unix())
 	}

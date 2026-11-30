@@ -161,7 +161,7 @@ func (s *stateStore) load() (diskState, error) {
 	defer clear(plaintext)
 	var state diskState
 	if json.Unmarshal(plaintext, &state) != nil || len(state.Identity.Seed) != ed25519.SeedSize ||
-		!wire.ValidDeviceUUID(state.Identity.UUID) {
+		!wire.ValidDeviceUUID(state.Identity.UUID) || !validStoredIDSecurity(state) {
 		return diskState{}, errCorruptState
 	}
 	return state, nil

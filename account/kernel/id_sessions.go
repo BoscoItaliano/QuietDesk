@@ -131,6 +131,14 @@ func (k *Kernel) retireIDLocked(id string, now int64) {
 	x := k.idSessions[id]
 	delete(k.idSessions, id)
 	if x != nil {
+		if x.incoming != nil {
+			for _, visit := range k.state.idSettings().RecentVisitors {
+				if visit.ID == id && visit.Result == visitPending {
+					_ = k.storeVisitLocked(x.incoming, visitExpired, now)
+					break
+				}
+			}
+		}
 		k.closeIDForwardsLocked(id)
 		if x.incoming != nil && x.active {
 			state := k.state.idSettings()
@@ -235,15 +243,46 @@ func (k *Kernel) ClaimTrustedID(ctx context.Context, uuid, accountID string) (st
 	if id == "" || ctx.Err() != nil || k.closed || k.generation != generation || !k.codeConnectionAllowedLocked(k.state.idSettings()) {
 		return "", ErrNotFound
 	}
-	k.idSessions[id].claimed = true
-	k.idSessions[id].authorized = true
+	x := k.idSessions[id]
+	now := k.client.now().Unix()
+	if x == nil || x.expires <= now {
+		return "", ErrNotFound
+	}
+	if denial := k.idHostDenialLocked(x.incoming); denial != "" {
+		return "", k.rejectNewIDHostLocked(x.incoming, denial, now)
+	}
+	if err := k.storeVisitLocked(x.incoming, visitPending, now); err != nil {
+		k.rejectIDLocked(id, wire.SessionFailed, false)
+		return "", err
+	}
+	x.claimed, x.authorized = true, true
 	k.refreshLocked()
 	return id, nil
 }
 
 func (k *Kernel) codeConnectionAllowedLocked(state idState) bool {
-	return k.state.Info.Features.IDConnect && k.allowedIDInLocked() && k.host.Sharing &&
+	return !k.idPolicyBlocked && k.state.Info.Features.IDConnect && k.allowedIDInLocked() && k.host.Sharing &&
 		(state.Permission == "all" || state.Permission == "confirm")
+}
+
+func (k *Kernel) idHostDenialLocked(offer *wire.SessionIncomingEvent) string {
+	state := k.state.idSettings()
+	if !state.Lists.allows(offer.Viewer.AccountID, offer.Viewer.NID) {
+		return visitBlocked
+	}
+	if !k.codeConnectionAllowedLocked(state) {
+		return visitDenied
+	}
+	return ""
+}
+
+func (k *Kernel) rejectNewIDHostLocked(offer *wire.SessionIncomingEvent, denial string, now int64) error {
+	err := k.storeVisitLocked(offer, denial, now)
+	k.rejectIDLocked(offer.Session, wire.SessionDenied, false)
+	if err != nil {
+		return err
+	}
+	return ErrNotFound
 }
 
 func (k *Kernel) BeginIDSession(ctx context.Context, id, role, route string) error {
@@ -266,6 +305,13 @@ func (k *Kernel) BeginIDSession(ctx context.Context, id, role, route string) err
 		k.mu.Unlock()
 		return ErrNotFound
 	}
+	if x.incoming != nil && !x.active {
+		if denial := k.idHostDenialLocked(x.incoming); denial != "" {
+			err := k.rejectNewIDHostLocked(x.incoming, denial, active.client.now().Unix())
+			k.mu.Unlock()
+			return err
+		}
+	}
 	k.mu.Unlock()
 
 	ttl, err := k.sendIDHeartbeat(ctx, active, id, kind)
@@ -277,7 +323,22 @@ func (k *Kernel) BeginIDSession(ctx context.Context, id, role, route string) err
 	if !k.sessionCurrentLocked(active) || k.idSessions[id] != x {
 		return ErrNotFound
 	}
-	x.expires = active.client.now().Unix() + int64(ttl)
+	now := active.client.now().Unix()
+	expired := x.expires <= now
+	x.expires = now + int64(ttl)
+	if x.incoming != nil && !x.active {
+		denial := k.idHostDenialLocked(x.incoming)
+		if expired {
+			denial = visitExpired
+		}
+		if denial != "" {
+			return k.rejectNewIDHostLocked(x.incoming, denial, now)
+		}
+		if err := k.storeVisitLocked(x.incoming, visitApproved, now); err != nil {
+			k.rejectIDLocked(id, wire.SessionFailed, false)
+			return err
+		}
+	}
 	x.route = kind
 	if !x.active {
 		x.active = true
