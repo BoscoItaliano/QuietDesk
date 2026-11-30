@@ -52,6 +52,7 @@ type ServerPolicy struct {
 	CertTTL          int64             `json:"certTTL"`
 	PresenceInterval int               `json:"presenceInterval"`
 	MinClient        map[string]string `json:"minClient"`
+	IDConnect        *IDSecurityPolicy `json:"idConnect,omitempty"`
 }
 
 type POWPurpose string

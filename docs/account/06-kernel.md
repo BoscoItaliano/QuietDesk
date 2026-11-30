@@ -364,6 +364,24 @@ type NodeController interface {
 
 锁定触发的更新与上表无关，总是执行。
 
+### 9.5 被控端名单与服务器最低策略（阶段四）
+
+本机按当前账号保存名单。模式为 `none`、`blacklist` 或 `whitelist`。两份名单各最多 200 项，条目为 `{"kind":"account","accountID":"<UUID>","label":"备注","addedAt":1764460800}` 或 `{"kind":"device","deviceID":123456789,"label":"备注","addedAt":1764460800}`。型号和显示名称不用于匹配。黑名单模式拒绝任一匹配，白名单模式要求至少一项匹配。两个列表和最近来访记录保存在已加密的账号状态里，用户退出时清除。
+
+| 桥接操作 | 参数 | 结果 |
+| --- | --- | --- |
+| `idconnect.lists` | 空对象 | `{"mode","blacklist","whitelist"}` |
+| `idconnect.list.mode` | `{"mode"}` | 更新后的名单状态 |
+| `idconnect.list.add` | `{"list","kind","accountID"?,"deviceID"?,"label"?}` | 更新后的名单状态 |
+| `idconnect.list.remove` | `{"list","kind","accountID"?,"deviceID"?}` | 更新后的名单状态 |
+| `idconnect.list.blockVisit` | `{"id"}` | 按来访设备 ID 加入黑名单，返回名单状态 |
+
+`idConnect` 快照可包含 `listMode`、`recentVisitors`、`restrictions` 和 `minFixedPassword`。最近至多 20 条来访按会话去重。条目为 `{"id","accountID","accountName","deviceID","deviceName","at","result"}`，其中 `id` 是已认证的会话 ID。已验证的现场确认可以先显示待处理，终止或过期刷新结果。账号证书与有效来访绑定前不保存记录。界面使用该会话 ID 调用 `report.submit`，服务端仍验证举报人参与关系。
+
+限制条目为 `{"field","value","reason"}`，指出不可选的验证码形态、`verify` 或 `rotate` 值。内核在首次登录和 `policy.changed` 后重新验证并原子更新策略。形态过弱时升级并换码，手动模式被禁用时转为 `afterSession`，固定密码或 `both` 不合规时改为 `temp`。保留旧密码加盐哈希供用户在合规时显式选择。旧哈希只证明长度符合原 8 码点下限。一次自动调整发布一条通知，后续放宽不会自动还原早先选项。`idconnect.refreshCode` 仍可立即换码。
+
+被控端在真实来访证书核对后、读取本机锁定状态前检查名单。名单拒绝用 `not_allowed`，不增加验证失败计数。验证口令或等待本机确认期间的更新在接受前生效，且不结束已经进入桌面会话的连接。同账号连接沿用独立流程。
+
 ## 10. 个人线路与配置同步（阶段三）
 
 - 个人线路出现在 `/lines` 列表里，与公共网络共用 [§ 7](#7-线路与节点控制器) 的协调循环。

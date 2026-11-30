@@ -40,6 +40,9 @@
 - `registration` 取 `closed`、`invite`、`open`。
 - `minClient` 为空串表示不限制。客户端版本低于要求时，登录返回 `client_too_old`。
 
+- 阶段四可选 `policy.idConnect` 为 `{"minCodeStyle":"alnum6","allowManual":false,"allowFixedPassword":true,"minFixedPassword":12}`。形态强度由低至高为 `digits6`、`alnum6`、`alnum8`。固定密码最短长度为 8 至 64 个 Unicode 码点。对象缺省时，最低形态为 `digits6`，允许手动更新和固定密码，最短长度为 8。对象存在时须提供合法的形态和长度，缺省的允许开关视为关闭。
+- 仅超级管理员可在服务设置更改这项策略。更新提交时向存在活动设备的账号发布 `policy.changed`。客户端重新读取服务信息，按内核规范应用限制。
+
 ### `POST /api/v1/pow/challenge`（公开）
 
 请求 `{"purpose": "register"}`，`purpose` 取 `register`、`login`、`forgot`、`deviceCode`。响应 `{"id": "...", "salt": "<b64u>", "bits": 18, "expiresAt": 1764460920}`。
