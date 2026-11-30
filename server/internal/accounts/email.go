@@ -32,8 +32,13 @@ func (s *Service) RequestEmailCode(ctx context.Context, rawEmail string, purpose
 	if err != nil {
 		return err
 	}
-	if purpose == mail.Reset && (proof == nil || !s.Proofs.Consume(wire.POWForgot, *proof)) {
-		return s.Proofs.Required(wire.POWForgot, settings.POWBits)
+	if purpose == mail.Reset {
+		if delay := s.Limits.Allow(ratelimit.Key{Scope: "recovery-ip", Value: ip}, settings.Limits.LoginIP); delay > 0 {
+			return auth.Limited(delay)
+		}
+		if proof == nil || !s.Proofs.Consume(wire.POWForgot, *proof) {
+			return s.Proofs.Required(wire.POWForgot, settings.POWDifficulty(wire.POWForgot))
+		}
 	}
 	if delay := s.Limits.Allow(ratelimit.Key{Scope: "email-address", Value: email}, settings.Limits.MailPerAddress); delay > 0 {
 		return auth.Limited(delay)

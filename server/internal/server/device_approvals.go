@@ -32,7 +32,7 @@ type deviceRegistrationResult struct {
 }
 
 func (s *Services) mountDeviceApprovals(mux *http.ServeMux) {
-	mux.HandleFunc("POST "+wire.APIPrefix+"/auth/device-approval/poll", s.pollDeviceApproval)
+	mux.Handle("POST "+wire.APIPrefix+"/auth/device-approval/poll", s.publicIngress(http.HandlerFunc(s.pollDeviceApproval)))
 	mux.Handle("GET "+wire.APIPrefix+"/enroll/approvals", s.Guard.Device(http.HandlerFunc(s.listDeviceApprovals)))
 	mux.Handle("POST "+wire.APIPrefix+"/enroll/approvals/{id}", s.Guard.Device(http.HandlerFunc(s.decideDeviceApproval)))
 }

@@ -55,11 +55,17 @@ func (s *Services) deviceCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if request.POW == nil {
-		s.reply(w, 0, nil, s.Proofs.Required(wire.POWDeviceCode, settings.POWBits))
+		s.reply(w, 0, nil, s.Proofs.Required(wire.POWDeviceCode, settings.POWDifficulty(wire.POWDeviceCode)))
 		return
 	}
 	if !s.Proofs.Consume(wire.POWDeviceCode, *request.POW) {
 		s.reply(w, 0, nil, auth.Reject(wire.CodePOWInvalid, "安全验证已失效，请重试"))
+		return
+	}
+	fingerprint := sha256.Sum256(device.Key)
+	if delay := s.Limiter.Allow(ratelimit.Key{Scope: "device-code-key", Value: hex.EncodeToString(fingerprint[:])},
+		settings.Limits.DeviceCodeIP); delay > 0 {
+		s.reply(w, 0, nil, auth.Limited(delay))
 		return
 	}
 	response, err := s.issueDeviceCode(ctx, device, ip)
@@ -244,6 +250,16 @@ func (s *Services) ApproveDeviceCode(ctx context.Context, tx *sql.Tx, actor auth
 		return err
 	} else if count == 0 {
 		return missingCode()
+	}
+	if approve {
+		settings, err := config.Read(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if delay := s.Limiter.Allow(ratelimit.Key{Scope: "device-code-account", Value: actor.AccountID},
+			settings.Limits.DeviceCodeIP); delay > 0 {
+			return auth.Limited(delay)
+		}
 	}
 	return s.Devices.Audit.Write(ctx, tx, audit.Entry{ActorKind: "device", ActorID: actor.DeviceUUID,
 		Action: "auth.device_code." + status, Target: actor.AccountID, IP: actor.IP})

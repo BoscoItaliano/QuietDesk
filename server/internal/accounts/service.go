@@ -171,7 +171,12 @@ func (s *Service) Register(ctx context.Context, input Registration) (wire.Accoun
 		return wire.AccountSummary{}, auth.Reject(wire.CodeBadRequest, "请输入邮箱地址")
 	}
 	if input.POW == nil || !s.Proofs.Consume(wire.POWRegister, *input.POW) {
-		return wire.AccountSummary{}, s.Proofs.Required(wire.POWRegister, settings.POWBits)
+		return wire.AccountSummary{}, s.Proofs.Required(wire.POWRegister, settings.POWDifficulty(wire.POWRegister))
+	}
+	username := ratelimit.Key{Scope: "register-username", Value: account.Username}
+	email := ratelimit.Key{Scope: "register-email", Value: account.Email}
+	if delay := s.Limits.AllowPair(username, email, settings.Limits.RegisterIP); delay > 0 {
+		return wire.AccountSummary{}, auth.Limited(delay)
 	}
 	summary, err := s.create(ctx, account, "user", "pending", settings.Registration, input.Invite, input.IP, "")
 	if err != nil {
@@ -244,6 +249,15 @@ func (s *Service) create(ctx context.Context, input NewAccount, role, status, re
 			}
 			if settings.Registration != registration {
 				return auth.Reject(wire.CodeNotAllowed, "注册方式已更新，请重试")
+			}
+			domain := strings.TrimSuffix(input.Email[strings.LastIndexByte(input.Email, '@')+1:], ".")
+			var blocked bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM email_domain_blocks WHERE domain=?)",
+				domain).Scan(&blocked); err != nil {
+				return err
+			}
+			if blocked {
+				return auth.Reject(wire.CodeBadRequest, "请更换邮箱地址")
 			}
 			if registration == wire.RegistrationInvite {
 				if err := s.useInvite(ctx, tx, invite); err != nil {
@@ -321,6 +335,17 @@ func (s *Service) useInvite(ctx context.Context, db store.DBTX, code string) err
 
 func (s *Service) SetDisabled(ctx context.Context, id string, disabled bool, ip string) error {
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		if !disabled {
+			var banned bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM account_bans WHERE account_id=?)", id).Scan(&banned); err != nil {
+				return err
+			}
+			if banned {
+				return auth.Reject(wire.CodeAccountDisabled, "请先在滥用管理中解除封禁")
+			}
+		} else if _, err := tx.ExecContext(ctx, "UPDATE account_bans SET was_disabled=1 WHERE account_id=?", id); err != nil {
+			return err
+		}
 		status := "disabled"
 		if !disabled {
 			status = "active"

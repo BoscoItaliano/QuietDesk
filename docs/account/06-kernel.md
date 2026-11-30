@@ -373,6 +373,11 @@ type NodeController interface {
 - 支持 `features.relayConfigs` 时，内核在全量同步、事件游标重置和 `lines.changed` 发生后签名拉取 `/relay-configs`。维护任务独立重试此接口，并按当前登录会话发布结果。
 - `relayConfigs` 为可选的完整快照数组 `[{"id", "name", "address", "accessKey", "certSHA256"}]`，缺省视为空。中继配置和接入码仅保存在登录会话内存中，退出、设备撤销或账号停用时清除。原生层把它们作为只读条目并入现有中继设置，按节点 ID 保存引用。
 
+### 10.1 举报提交（阶段四）
+
+- 登录且服务声明 `features.reports` 时，`report.submit {"targetNID"或"session", "reason", "note"?}` 使用当前设备签名提交，成功返回 `{"id"}`。目标、分类与说明按 04 § 8.1 校验。请求内容和返回结果中的举报 ID 不写入本地状态文件。旧服务器保留其他功能。
+- 收到账号封禁登出事件或 `device_revoked` 时清除登录材料。封禁到期后重新登录；设备仍使用原本机标识。
+
 ## 11. 桥接错误码
 
 | `code` | 含义 |

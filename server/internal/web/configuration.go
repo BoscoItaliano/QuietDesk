@@ -253,6 +253,13 @@ func (w *Web) setSettings(request *http.Request, session *Session) error {
 	}
 	return store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
 		switch action {
+		case "abuse-policy":
+			if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
+				return updateAbuseSettings(request, settings)
+			}); err != nil {
+				return err
+			}
+			return w.record(ctx, tx, session, request, "abuse.settings", "server")
 		case "policy":
 			if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
 				settings.Registration = collected(request, "registration")

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"quietdesk/account/wire"
+	"quietdesk/server/internal/abuse"
 	"quietdesk/server/internal/accounts"
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
@@ -41,6 +42,8 @@ type Dependencies struct {
 	Logger               *slog.Logger
 	PublicURL            string
 	ClientIP             func(*http.Request) string
+	PublicLimit          func(*http.Request) error
+	Abuse                *abuse.Service
 	Accounts             *accounts.Service
 	Devices              *devices.Service
 	Presence             *presence.Service
@@ -152,6 +155,8 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.protect(mux, "GET /admin/settings", "superadmin", w.settings)
 	w.protect(mux, "POST /admin/settings", "superadmin", w.settings)
 	w.protect(mux, "GET /admin/audit", "admin", w.auditPage)
+	w.protect(mux, "GET /admin/abuse", "admin", w.abuse)
+	w.protect(mux, "POST /admin/abuse", "admin", w.abuse)
 	if lifecycle != nil {
 		go w.prune(lifecycle)
 	}
@@ -176,6 +181,22 @@ func (w *Web) public(mux *http.ServeMux, pattern string, handler pageHandler) {
 		if request.Method == http.MethodPost && !validForm(response, request, cookieValue(request, csrfCookie)) {
 			w.errorPage(response, request, nil, http.StatusForbidden, "表单已失效，请刷新页面后重试")
 			return
+		}
+		if w.PublicLimit != nil && request.URL.Path != "/" && request.URL.Path != "/setup" {
+			if err := w.PublicLimit(request); err != nil {
+				if request.URL.Path == "/login" && request.Method == http.MethodPost {
+					settings, settingsErr := config.Read(request.Context(), w.DB)
+					if settingsErr != nil {
+						w.fail(response, request, nil, settingsErr)
+						return
+					}
+					w.authError(response, request, authForm{Mode: "login", Registration: settings.Registration,
+						Username: collected(request, "username")}, err)
+				} else {
+					w.fail(response, request, nil, err)
+				}
+				return
+			}
 		}
 		handler(response, request, nil)
 	})))

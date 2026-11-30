@@ -10,7 +10,7 @@ func (s *Services) mountWeb(mux *http.ServeMux) {
 	web.Mount(mux, web.Dependencies{
 		DB: s.db, Clock: s.ring.Clock, Logger: s.logger, PublicURL: s.options.PublicURL,
 		ClientIP: s.Guard.IP, Accounts: s.Accounts, Devices: s.Devices, Presence: s.Presence, Lines: s.Lines, Mail: s.Mail, Events: s.Events,
-		Relay: s.Relay, Sessions: s.Sessions,
+		Relay: s.Relay, Sessions: s.Sessions, Abuse: s.Abuse, PublicLimit: s.publicLimit,
 		IssueEnrollment: s.IssueEnrollment, DeviceCodeInfo: s.DeviceCodeInfo, ApproveDeviceCode: s.ApproveDeviceCode,
 		DeviceApprovals: s.DeviceApprovals, DecideDeviceApproval: s.DecideDeviceApproval,
 	}, s.options.Lifecycle)

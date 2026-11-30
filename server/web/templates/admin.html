@@ -230,6 +230,7 @@
 <label>自动暂停阈值（24 小时内验证失败次数）<input name="failureThreshold" type="number" min="1" max="100000" value="{{$d.Settings.Limits.SessionFailureThreshold}}" required></label>
 <label>自动暂停时长（秒）<input name="suspendSeconds" type="number" min="1" max="31536000" value="{{$d.Settings.Limits.SessionSuspendSeconds}}" required></label>
 <button name="action" value="id-policy">保存 ID 连接策略</button></form></section>
+{{template "abuse-settings" .}}
 <section class="panel"><h2>个人线路策略</h2>
 <form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -245,6 +246,9 @@
 <input name="q" value="{{$d.Query}}"></label>
 <label>操作者 ID
 <input name="actor" value="{{$d.Actor}}"></label>
+<label>账号 UUID<input name="account" value="{{$d.Account}}"></label>
+<label>设备 UUID<input name="device" value="{{$d.Device}}"></label>
+<label>IP 或已记录网段<input name="ip" value="{{$d.IP}}"></label>
 <button>查询</button>
 <button class="secondary" name="format" value="csv">导出 CSV</button></form>
 <div class="table-wrap">

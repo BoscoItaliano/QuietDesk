@@ -511,6 +511,12 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		k.CancelExchange(params.Session)
 		return ok{true}, nil
 
+	case "report.submit":
+		var params wire.ReportRequest
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.SubmitReport(ctx, params)
 	case "account.session.report":
 		var params wire.SessionAuditRequest
 		if err := read(request.Params, &params); err != nil {

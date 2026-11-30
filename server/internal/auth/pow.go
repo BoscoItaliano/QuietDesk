@@ -86,14 +86,14 @@ func (p *Proofs) Required(purpose wire.POWPurpose, bits int) error {
 	}}
 }
 
-func (p *Proofs) Handler(policy func(*http.Request) (int, error)) http.HandlerFunc {
+func (p *Proofs) Handler(policy func(*http.Request, wire.POWPurpose) (int, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var request wire.POWChallengeRequest
 		if httpx.ReadJSON(r, &request) != nil || !ValidPurpose(request.Purpose) {
 			httpx.Error(w, wire.CodeBadRequest, "验证请求无效")
 			return
 		}
-		bits, err := policy(r)
+		bits, err := policy(r, request.Purpose)
 		var challenge wire.POWChallenge
 		if err == nil {
 			challenge, err = p.New(request.Purpose, bits)
