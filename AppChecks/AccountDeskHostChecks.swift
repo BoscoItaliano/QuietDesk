@@ -1,7 +1,8 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Network
-import QuietDeskCore
+@testable import QuietDeskCore
 @testable import QuietDesk
 
 private struct DeskHostCheckError: LocalizedError {
@@ -16,6 +17,13 @@ private final class FileChannelClosure: @unchecked Sendable {
     private var ended = false
     var closed: Bool { lock.withLock { ended } }
     func finish() { lock.withLock { ended = true } }
+}
+
+private final class PendingMappingPeers: @unchecked Sendable {
+    private let lock = NSLock()
+    private var peers: [UUID: Peer] = [:]
+    func put(_ peer: Peer, id: UUID) { lock.withLock { peers[id] = peer } }
+    func take(_ id: UUID) -> Peer? { lock.withLock { peers.removeValue(forKey: id) } }
 }
 
 @main
@@ -116,6 +124,10 @@ struct AccountDeskHostChecks {
             try await wait("The actual DeskModel file service never accepted the authenticated session") {
                 model.activeIncomingFileTransfers == 1 && !closed.closed
             }
+            if ProcessInfo.processInfo.environment["QUIETDESK_ACCOUNT_INTEROP"] == "1" {
+                try await checkFileBytes(file, root: fixtureRoot)
+                try await checkMappedTCP(port: port.rawValue, credential: credential, manager: services.portMappings)
+            }
 
             let viewerState: AccountStateSnapshot = try await viewer.call("account.state", params: AccountStateParameters())
             let deadline = ContinuousClock.now + .seconds(10)
@@ -145,6 +157,137 @@ struct AccountDeskHostChecks {
         await host.stop()
         await viewer.stop()
         print("PASS real DeskModel code-free listener, explicit startup, authenticated file channel and ten-second revocation")
+    }
+
+    private static func checkFileBytes(_ client: FileTransferClient, root: URL) async throws {
+        let source = root.appendingPathComponent("account-source.bin")
+        let destination = root.appendingPathComponent("account-received", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let payload = Data((0..<128 * 1024).map { UInt8(truncatingIfNeeded: $0 % 229) })
+        try payload.write(to: source, options: .atomic)
+        let result = try await client.upload(id: UUID(), sourcePath: source.path, destinationDirectory: destination.path,
+                                             relativePath: "verified.bin", expectedSize: UInt64(payload.count), expectedModifiedAt: nil)
+        let received = try Data(contentsOf: destination.appendingPathComponent("verified.bin"))
+        guard result.bytes == UInt64(payload.count), SHA256.hash(data: received) == SHA256.hash(data: payload) else {
+            throw DeskHostCheckError("The full-scope account file service changed the payload")
+        }
+        print("PASS account-only standalone file upload matches SHA-256")
+    }
+
+    @MainActor
+    private static func checkMappedTCP(port: UInt16, credential: AccountSessionCredential, manager: PortMappingManager) async throws {
+        let queue = DispatchQueue(label: "quietdesk.wp20.mapping-target")
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let service = try NWListener(using: parameters)
+        defer { service.cancel() }
+        let input = Data("ping".utf8)
+        let reply = Data("pong over mapping".utf8)
+        service.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            connection.receive(minimumIncompleteLength: input.count, maximumLength: 64) { data, _, _, error in
+                guard data == input, error == nil else { connection.cancel(); return }
+                connection.send(content: reply, contentContext: .finalMessage, isComplete: true,
+                                completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        let targetPort: UInt16 = try await CallbackOperation.run { finish in
+            service.stateUpdateHandler = {
+                switch $0 {
+                case .ready:
+                    if let port = service.port?.rawValue { finish(.success(port)) }
+                case .failed(let error): finish(.failure(error))
+                default: break
+                }
+            }
+            service.start(queue: queue)
+        }
+        let target = try PortMappingTarget(host: "127.0.0.1", port: targetPort)
+        let restricted = try PortMappingViewer(host: "127.0.0.1", port: port, key: credential.pairingKey,
+                                               target: target, localPort: 0, traffic: PortMappingTraffic())
+        let authorization = Task { @MainActor in
+            try await wait("The existing mapping target authorization did not run") { manager.pendingTargets.contains(target) }
+            manager.decide(target, allow: false)
+        }
+        defer { restricted.stop(); authorization.cancel() }
+        let rejection: String = try await CallbackOperation.run { finish in
+            restricted.onState = { state in
+                switch state {
+                case .failed(let reason): finish(.success(reason))
+                case .listening: finish(.failure(DeskHostCheckError("An unapproved mapping bound a listening port")))
+                default: break
+                }
+            }
+            restricted.start()
+            queue.asyncAfter(deadline: .now() + 12) {
+                finish(.failure(DeskHostCheckError("The actual DeskModel did not resolve the denied mapping")))
+            }
+        }
+        try await authorization.value
+        guard rejection == PortMappingControl.Rejection.denied.explanation else {
+            throw DeskHostCheckError("The actual DeskModel did not preserve the mapping target denial")
+        }
+
+        // The app requires a physical approval to permit a new target. This loopback
+        // fixture authorizes its own synthetic target at the same protocol boundary.
+        let host = PortMappingHost { request, _, finish in finish(request == target) }
+        defer { host.stop() }
+        let ingress = try ConnectionApproval.serverParameters(legacyKey: PairingKey.generate()) { id in
+            id == credential.id ? credential.pairingKey : nil
+        }
+        let listener = try NWListener(using: ingress, on: .any)
+        defer { listener.cancel() }
+        let pending = PendingMappingPeers()
+        listener.newConnectionHandler = { connection in
+            let peer = Peer(connection: connection)
+            let id = UUID()
+            pending.put(peer, id: id)
+            peer.onReady = {
+                guard let peer = pending.take(id) else { return }
+                peer.onReady = nil
+                host.accept(peer, accountCredentialID: credential.id)
+            }
+            peer.onClose = { _ in _ = pending.take(id) }
+            peer.start()
+        }
+        let fixturePort: UInt16 = try await CallbackOperation.run { finish in
+            listener.stateUpdateHandler = {
+                switch $0 {
+                case .ready:
+                    if let port = listener.port?.rawValue { finish(.success(port)) }
+                case .failed(let error): finish(.failure(error))
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+        }
+        let mapping = try PortMappingViewer(host: "127.0.0.1", port: fixturePort, key: credential.pairingKey,
+                                            target: target, localPort: 0, traffic: PortMappingTraffic())
+        defer { mapping.stop() }
+        let localPort: UInt16 = try await CallbackOperation.run { finish in
+            mapping.onState = { state in
+                switch state {
+                case .listening(let port, _): finish(.success(port))
+                case .failed(let reason): finish(.failure(DeskHostCheckError(reason)))
+                default: break
+                }
+            }
+            mapping.start()
+            queue.asyncAfter(deadline: .now() + 12) {
+                finish(.failure(DeskHostCheckError("The authorized account mapping did not bind")))
+            }
+        }
+        let flow = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: localPort)!, using: .tcp)
+        defer { flow.cancel() }
+        try await ready(flow)
+        let wire = TCPByteStream(flow)
+        let deadline = wire.cancelAfter(seconds: 5)
+        defer { deadline.cancel() }
+        try await wire.send(input)
+        guard try await wire.read(count: reply.count) == reply else {
+            throw DeskHostCheckError("The account-scoped mapped TCP flow did not carry the target response")
+        }
+        print("PASS DeskModel denies an unapproved account mapping and the scoped fixture transports authorized TCP data")
     }
 
     private static func signIn(_ process: AccountKernelProcess, server: String, name: String, password: String) async throws {

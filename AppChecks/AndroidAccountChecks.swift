@@ -397,6 +397,7 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
         _ = try android.call("account.start", config(localPath + "/android", url: url, name: "Android 工具 🧪",
                 caps: ["viewer", "qdax1"]))
         defer { _ = try? android.call("account.stop") }
+        let enrollmentStarted = ContinuousClock.now
         _ = try android.call("account.login.link", ["link": link])
         let androidID: String = try await awaitCondition("Android link login and account directory") {
             let state = try android.call("account.state")
@@ -407,6 +408,9 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
             try require(own["name"] as? String == "Android 工具 🧪", "Account name did not round-trip in UTF-8")
             return own["uuid"] as? String
         }
+        let enrollmentElapsed = enrollmentStarted.duration(to: .now)
+        try require(enrollmentElapsed <= .seconds(30), "The Android enrollment link missed the directory target")
+        print("PASS Android enrollment link reached the live directory in \(enrollmentElapsed)")
 
         let viewer = try android.open(nid: nid)
         defer { android.close(viewer) }

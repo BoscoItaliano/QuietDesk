@@ -3,12 +3,16 @@
 package e2e
 
 import (
+	"bytes"
+	"context"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"quietdesk/server/internal/accounts"
 	"quietdesk/server/internal/lines"
@@ -46,11 +50,45 @@ func TestRealMacAccountViewer(t *testing.T) {
 	if !address.IsValid() {
 		t.Fatal("account LAN fixture requires a usable private IPv4 interface")
 	}
-	command := exec.CommandContext(t.Context(), fixture, helper, t.TempDir(), f.url, address.String())
+	root := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	command := exec.CommandContext(ctx, fixture, helper, root, f.url, address.String())
 	command.Stdin = strings.NewReader(password + "\n")
-	logs, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatalf("macOS account viewer fixture: %v\n%s", err, logs)
+	var logs bytes.Buffer
+	command.Stdout, command.Stderr = &logs, &logs
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("%s", logs)
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	if os.Getenv("QUIETDESK_ACCOUNT_INTEROP") == "1" {
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case err := <-done:
+				t.Fatalf("macOS fixture quit before the outage: %v\n%s", err, logs.String())
+			case <-ticker.C:
+				if _, err := os.Stat(filepath.Join(root, "request-outage")); os.IsNotExist(err) {
+					continue
+				} else if err != nil {
+					cancel()
+					<-done
+					t.Fatal(err)
+				}
+				f.http.CloseClientConnections()
+				f.http.Close()
+			case <-ctx.Done():
+				<-done
+				t.Fatalf("macOS fixture did not request the outage: %v\n%s", ctx.Err(), logs.String())
+			}
+			break
+		}
+	}
+	err = <-done
+	if err != nil {
+		t.Fatalf("macOS account viewer fixture: %v\n%s", err, logs.String())
+	}
+	t.Logf("%s", logs.String())
 }

@@ -64,6 +64,7 @@ func (quickPoll) After(delay time.Duration) <-chan time.Time {
 
 type fixture struct {
 	service *server.Services
+	http    *httptest.Server
 	db      *sql.DB
 	url     string
 	logs    *logBuffer
@@ -100,7 +101,7 @@ func runServer(t *testing.T) fixture {
 	logger := slog.New(slog.NewJSONHandler(logs, nil))
 	test := httptest.NewUnstartedServer(nil)
 	lifecycle, stop := context.WithCancel(t.Context())
-	f := fixture{db: database, url: "http://" + test.Listener.Addr().String(), logs: logs}
+	f := fixture{http: test, db: database, url: "http://" + test.Listener.Addr().String(), logs: logs}
 	options := server.Options{ServerID: id, Name: "QuietDesk fixture", Version: "0.1.0", PublicURL: f.url,
 		Lifecycle: lifecycle, Mount: func(_ *http.ServeMux, svc *server.Services) { f.service = svc }}
 	test.Config.Handler = httpx.Handler(server.Routes(database, ring, options, logger), httpx.ProxyPolicy{}, logger)

@@ -2,12 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+prepare=0
 case "${1:-}" in
     "") connectivity=0 ;;
     --connectivity) connectivity=1 ;;
-    *) echo "Usage: $0 [--connectivity]" >&2; exit 2 ;;
+    --prepare) connectivity=0; prepare=1 ;;
+    *) echo "Usage: $0 [--connectivity|--prepare]" >&2; exit 2 ;;
 esac
-[[ "$#" -le 1 ]] || { echo "Usage: $0 [--connectivity]" >&2; exit 2; }
+[[ "$#" -le 1 ]] || { echo "Usage: $0 [--connectivity|--prepare]" >&2; exit 2; }
 
 version=0.29.8
 work_root="$PWD/work/account-headscale"
@@ -30,11 +32,11 @@ else
     binary="$work_root/$asset"
     checksums="$work_root/checksums-$version.txt"
     if [[ ! -f "$checksums" ]]; then
-        curl --fail --silent --show-error --location --max-time 180 "$release/checksums.txt" --output "${checksums}.download"
+        curl --fail --silent --show-error --location --max-time 180 "$release/checksums.txt" --output "${checksums}.download" || exit 75
         mv "${checksums}.download" "$checksums"
     fi
     if [[ ! -f "$binary" ]]; then
-        curl --fail --silent --show-error --location --max-time 180 "$release/$asset" --output "${binary}.download"
+        curl --fail --silent --show-error --location --max-time 180 "$release/$asset" --output "${binary}.download" || exit 75
         mv "${binary}.download" "$binary"
     fi
     python3 - "$binary" "$checksums" "$asset" <<'PY'
@@ -58,6 +60,10 @@ fi
 if [[ ! -x "$binary" ]] || [[ "$("$binary" version --output json | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])')" != "v$version" ]]; then
     echo "Expected executable Headscale v$version" >&2
     exit 1
+fi
+if [[ "$prepare" == 1 ]]; then
+    python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$binary"
+    exit 0
 fi
 
 python3 - "$binary" "$work_root" "$PWD" "$connectivity" <<'PY'
