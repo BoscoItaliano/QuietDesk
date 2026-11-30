@@ -1,5 +1,26 @@
 # 构建与检查记录
 
+## 平台中继限速与用量配额（WP-39，`e08a414`）
+
+主控票据按方向共用 TCP 与 UDP 限速预算。TCP 等额度，超额 UDP 丢弃并计数。账号服务按 UTC 日计量和执行新票据配额，支持全局默认、账号覆盖、节点当日与账号近 30 天用量。存在其他可用线路时保持这些线路，仅剩平台中继时将配额原因传给内核。主要改动在 `relay/`、`server/internal/{relay,sessions,web}/`、`account/{kernel,wire}/` 与迁移 `010_relay_usage.sql`。
+
+| 命令 | 结果 |
+| --- | --- |
+| `./scripts/run-relay-server-checks.sh` | 通过，含中继 vet 与竞态。两条双向电路共用 1,000 kbps 票据，10 秒内每方向转发 1,241,300 字节，实测 993.04 kbps。UDP 丢弃和反向预算、无限制、上报重试及未配置不上报通过。 |
+| `go -C relay list -m all` | 只列本模块 `quietdesk/relay`。 |
+| `./scripts/run-account-go-checks.sh`、`go -C server test -race ./internal/server -run TestRelayUsage` | 通过。覆盖签名、重放、幂等增量、UTC 跨日、账号覆盖、匿名化节点汇总和密钥一次性显示。 |
+| `./scripts/run-relay-client-checks.sh` 及模式 `--build-only`、`--ticket`、`--mixed`、`--mixed-blocked`、`--udp-blocked`、`--ipv6-udp`、`--private-udp-port` | 通过。最终默认 16/0，票据 5/0，混合 4/0，后四模式各 1/0。一次中间默认复验有旧证书用例选 TCP，保留波动日志，同一源码及原阈值最终复验通过。 |
+| `QUIETDESK_RELAY_QUOTA_INTEROP=1 ./scripts/run-relay-client-checks.sh --ticket` | 账号联调脚本的新增限速场景 6/0。实际 Go 服务完成 QDAX 与 QDPT，受限 TCP 承载越过突发额度的 32 KiB 合成关键帧、后续帧和可靠数据。公网拥塞自动换路或降码率待现场。 |
+| `go -C server test ./internal/server -run 'TestRelayUsage\|TestAbuseSettingsPOW\|TestDeviceCodeLimits' -count=1 -v` | 本地 `main` 四项通过。 |
+
+安全自查对应 08 § 8。
+
+1. 转发前验证票据签名、签发方、节点、目标和有效期。用量入口验证请求大小、批次、HMAC、时间、随机数和签发归属。网页设置仍要求角色和 CSRF。
+2. 用量密钥由服务端按节点生成，绑定 ID 做 AES-GCM 加密，后台只在生成时显示。中继验证私有密钥文件和恒定时间 HMAC。定向扫描日志和 CLI 错误无票据、签名头及合成用量密钥。
+3. 拒绝路径仅提供必要错误和重试信息。历史用量按签发归属聚合，已删账号的节点计数用去标识汇总。
+4. 未登录接入码和旧节点沿用默认协议。非零限速或配额要求节点提供相应已认证能力。
+5. 配额依据实际收到的上报，计量依赖已登记节点诚实。未确认用量在内存重试，异常进程退出可能丢失该部分。规范见 03 § 12.3–12.4、04 § 7/9、05 § 7.1。
+
 ## 账号入口多维限流（R-OPS-01，`29ad284`）
 
 注册按来源 IP、规范化用户名和邮箱限流。找回密码按来源 IP 和规范化邮箱限流。匿名设备码申请按来源 IP 和已验证的设备公钥限流。设备码被同意时，真实登录账号只计费一次。行为与限额见 04 § 3/10 和 08 § 4，采用现有默认阈值。
