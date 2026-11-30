@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"strings"
 
 	"quietdesk/tailnet/internal/node"
 
@@ -34,6 +33,13 @@ var (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--account" {
+		if err := runAccount(os.Args[2:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		return
+	}
 	stateDir := flag.String("state-dir", "", "private node state directory")
 	controlURL := flag.String("control-url", "", "custom HTTPS control server URL")
 	listenPort := flag.Uint("listen-port", 0, "WireGuard UDP port (0 reuses a port in the state directory)")
@@ -48,12 +54,7 @@ func main() {
 	}
 	log.SetOutput(io.Discard)
 	// Enrollment uses the identity and login explicitly selected inside QuietDesk.
-	for _, env := range os.Environ() {
-		key, _, _ := strings.Cut(env, "=")
-		if strings.HasPrefix(key, "TS_") || strings.HasPrefix(key, "TSNET_") {
-			os.Unsetenv(key)
-		}
-	}
+	clearTailnetEnvironment(false)
 	machine, _ := os.Hostname()
 	nodeDir, enrollmentURL := enrolledNodeState(*stateDir, control)
 	srv := tsnet.Server{Dir: nodeDir, Hostname: dnsname.SanitizeHostname("quietdesk-" + machine),

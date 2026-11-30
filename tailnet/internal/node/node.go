@@ -86,6 +86,7 @@ type Helper struct {
 	Outbound     map[uint16]OutboundRoute
 	LastPeerIP   netip.Addr
 	LastPeerPort uint16
+	AccountIPv6  bool
 }
 
 func NormalizedControlURL(value string) (string, error) {
@@ -357,9 +358,16 @@ func Serve(in io.Reader, out io.Writer, handle func(Request) (Response, error)) 
 }
 
 func (h *Helper) Handle(req Request) (Response, error) {
+	return h.HandleContext(context.Background(), req)
+}
+
+func (h *Helper) HandleContext(parent context.Context, req Request) (Response, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var res Response
+	if err := parent.Err(); err != nil {
+		return res, err
+	}
 	if h.Local == nil && req.Op != "lookup" {
 		if h.Server.Port == 0 && h.PortStateDir != "" {
 			port, err := PersistedListenPort(h.PortStateDir)
@@ -377,7 +385,7 @@ func (h *Helper) Handle(req Request) (Response, error) {
 		}
 		h.Local = lc
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 	switch req.Op {
 	case "lookup":
@@ -427,7 +435,10 @@ func (h *Helper) Handle(req Request) (Response, error) {
 func (h *Helper) lookup(ctx context.Context, req Request) (Response, error) {
 	res := Response{ID: req.ID}
 	ip, err := netip.ParseAddr(req.Host)
-	if err != nil || !tsaddr.IsTailscaleIPv4(ip) {
+	if err != nil || !h.validPeerIP(ip) {
+		if h.AccountIPv6 {
+			return res, errors.New("请输入有效的 Tailscale 地址")
+		}
 		return res, errors.New("请输入有效的 Tailscale IPv4 地址（100.64.0.0/10）")
 	}
 	if h.Local == nil {
@@ -458,30 +469,19 @@ func (h *Helper) peers(ctx context.Context) (Response, error) {
 		return Response{}, fmt.Errorf("无法读取 Tailscale 设备列表：%w", err)
 	}
 	res := Response{State: st.BackendState, AuthURL: st.AuthURL}
-	for _, ip := range st.TailscaleIPs {
-		if ip.Is4() {
-			res.IP = ip.String()
-			break
-		}
-	}
+	res.IP = h.preferredAddress(st.TailscaleIPs, false)
 	var list []PeerSummary
 	for _, peer := range st.Peer {
 		if peer == nil || !peer.InNetworkMap {
 			continue
 		}
-		var v4 string
-		for _, ip := range peer.TailscaleIPs {
-			if ip.Is4() && tsaddr.IsTailscaleIPv4(ip) {
-				v4 = ip.String()
-				break
-			}
-		}
-		if v4 == "" {
+		address := h.preferredAddress(peer.TailscaleIPs, true)
+		if address == "" {
 			continue
 		}
 		route := routeSummary(peer)
 		list = append(list, PeerSummary{
-			IP:       v4,
+			IP:       address,
 			HostName: peer.HostName,
 			Online:   peer.Online,
 			Path:     route.Path,
@@ -511,12 +511,7 @@ func (h *Helper) status(ctx context.Context) (Response, error) {
 		return Response{}, fmt.Errorf("无法读取 Tailscale 状态：%w", err)
 	}
 	res := Response{State: st.BackendState, AuthURL: st.AuthURL}
-	for _, ip := range st.TailscaleIPs {
-		if ip.Is4() {
-			res.IP = ip.String()
-			break
-		}
-	}
+	res.IP = h.preferredAddress(st.TailscaleIPs, false)
 	if h.SharedTCP != nil && (res.State != ipn.Running.String() || res.IP != h.BoundIP) {
 		h.StopSharing()
 	}
@@ -650,7 +645,7 @@ func (h *Helper) Share(ctx context.Context, port uint16, udp bool) error {
 		if st.State != ipn.Running.String() || st.IP == "" {
 			return errors.New("Tailscale 节点尚未联网")
 		}
-		listener, err := h.Server.Listen("tcp4", net.JoinHostPort(st.IP, p))
+		listener, err := h.Server.Listen(addressFamily("tcp", st.IP), net.JoinHostPort(st.IP, p))
 		if err != nil {
 			return fmt.Errorf("无法共享 Tailscale TCP 端口：%w", err)
 		}
@@ -660,7 +655,7 @@ func (h *Helper) Share(ctx context.Context, port uint16, udp bool) error {
 	if !udp {
 		h.stopUDP()
 	} else if h.SharedUDP == nil {
-		listener, err := h.Server.ListenPacket("udp4", net.JoinHostPort(h.BoundIP, p))
+		listener, err := h.Server.ListenPacket(addressFamily("udp", h.BoundIP), net.JoinHostPort(h.BoundIP, p))
 		if err != nil {
 			return fmt.Errorf("无法共享 Tailscale UDP 端口：%w", err)
 		}
@@ -671,7 +666,10 @@ func (h *Helper) Share(ctx context.Context, port uint16, udp bool) error {
 
 func (h *Helper) open(ctx context.Context, host string, port uint16) (uint16, error) {
 	ip, err := netip.ParseAddr(host)
-	if err != nil || !tsaddr.IsTailscaleIPv4(ip) || port == 0 {
+	if err != nil || !h.validPeerIP(ip) || port == 0 {
+		if h.AccountIPv6 {
+			return 0, errors.New("请输入对端的 Tailscale 地址与共享端口")
+		}
 		return 0, errors.New("请输入对端的 Tailscale IPv4 地址与共享端口")
 	}
 	if len(h.Outbound) >= 64 {
@@ -705,4 +703,31 @@ func (h *Helper) open(ctx context.Context, host string, port uint16) (uint16, er
 	h.Outbound[bound] = OutboundRoute{Bridge: b, Target: ip}
 	h.LastPeerIP, h.LastPeerPort = ip, bound
 	return bound, nil
+}
+
+func (h *Helper) validPeerIP(ip netip.Addr) bool {
+	return ip.Zone() == "" && (tsaddr.IsTailscaleIPv4(ip) || h.AccountIPv6 && tsaddr.IsTailscaleIP(ip))
+}
+
+func (h *Helper) preferredAddress(addresses []netip.Addr, peer bool) string {
+	for _, ip := range addresses {
+		if ip.Is4() && (!peer || h.validPeerIP(ip)) {
+			return ip.String()
+		}
+	}
+	if h.AccountIPv6 {
+		for _, ip := range addresses {
+			if h.validPeerIP(ip) {
+				return ip.String()
+			}
+		}
+	}
+	return ""
+}
+
+func addressFamily(network, ip string) string {
+	if strings.Contains(ip, ":") {
+		return network + "6"
+	}
+	return network + "4"
 }
