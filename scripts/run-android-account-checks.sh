@@ -6,7 +6,6 @@ cd "$(dirname "$0")/.."
 check_root="${QUIETDESK_ANDROID_ACCOUNT_CHECK_DIR:-$PWD/work/android-account-checks}"
 mkdir -p "$check_root"
 check_root="$(cd "$check_root" && pwd)"
-export PATH="$(bash scripts/windows-cmake.sh):$PATH"
 export CARGO_TARGET_DIR="${QUIETDESK_ANDROID_ACCOUNT_RUST_TARGET_DIR:-$check_root/rust}"
 export CLANG_MODULE_CACHE_PATH="$check_root/ModuleCache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$CLANG_MODULE_CACHE_PATH"
@@ -14,6 +13,7 @@ mkdir -p "$CLANG_MODULE_CACHE_PATH"
 
 mode="${1:-}"
 if [[ "$mode" != "--run-only" && "$mode" != "--serve-only" ]]; then
+    export PATH="$(bash scripts/windows-cmake.sh):$PATH"
     (cd windows && cargo build --locked -p quietdesk-mobile-jni)
     ./scripts/build-tailnet-mobile.sh macos "$check_root"
     swift_build=(swift build --scratch-path "$check_root/swift" --disable-sandbox --cache-path "$check_root/cache"
