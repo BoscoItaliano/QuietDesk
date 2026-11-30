@@ -158,7 +158,9 @@ mod tests {
         if trusted {
             assert!(result.is_ok(), "{chain} on {host}: {:?}", result.err());
         } else {
-            let error = result.err().expect("untrusted relay must reject before requesting a ticket");
+            let Err(error) = result else {
+                panic!("untrusted relay must reject before requesting a ticket");
+            };
             assert_eq!(error.to_string(), trust_error().to_string(), "{chain} on {host}");
         }
         assert_eq!(calls.load(Ordering::SeqCst), usize::from(trusted));
