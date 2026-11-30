@@ -1,5 +1,24 @@
 # 构建与检查记录
 
+## 封禁、黑名单与举报处置（WP-38，`8c3dd96`）
+
+服务端新增设备 UUID 与公钥封禁、限时账号停用、IPv4/IPv6 与邮箱域名黑名单、举报队列、滥用面板和分用途 PoW 难度。账号内核新增签名 `report.submit`。对应源码在 `server/internal/abuse/`、`server/internal/server/abuse_routes.go`、`server/internal/web/abuse.go`、`account/kernel/reports.go` 和 `account/wire/reports.go`，迁移为 `009_abuse.sql`。
+
+| 命令 | 结果 |
+| --- | --- |
+| `./scripts/run-account-go-checks.sh` | Go 1.25 退出 0。 |
+| `go -C account test -race ./kernel -run TestSubmitReportUsesCurrentDeviceSignatureAndServerCapability -count=3` | 三轮通过。 |
+| `QUIETDESK_ABUSE_CURL_CHECK=1 go -C server test -race ./internal/server -run 'TestAbuse|TestDeviceBan|TestAccountBan|TestIPBlocks|TestReports'` | 六组通过。两台设备在 108 毫秒内收到登出事件，隔离 Headscale 夹具在 125 毫秒内清除公共节点与密钥。 |
+| `QUIETDESK_ABUSE_CURL_CHECK=1 go -C server test ./internal/server -run 'TestAbuseCurlFixture\|TestReportsRequireAnOwnedVisit' -count=1 -v` | 本地 `main` 复验通过。真实 curl 顺序为 `POST /admin/abuse` 封禁设备 303、同路径加入 CIDR 303、`POST /api/v1/reports` 签名举报 200、`POST /admin/abuse` 处置 303。携带的 CSRF、Cookie 和签名只来自临时夹具。 |
+
+安全自查对应 08 § 8。
+
+1. 公开、引导与网页的 IP 通过既有可信代理规则解析。签名举报校验签名、设备活动状态、原因、说明上限及已参加的会话或来访，事务校验配额。网页处置要求已认证角色、CSRF，并重新校验目标、名单与期限。
+2. 举报说明使用服务现有主密钥加密并绑定随机举报 ID。记录只写举报者所需身份、IP 与举报 ID，核对日志与审计未出现合成说明、签名请求会话或凭据。公钥与设备标识用于分别匹配封禁。
+3. 黑名单命中与普通限流的状态和响应形状一致。不存在或越权的举报目标共用资源错误。普通管理员能处置举报，系统设置只由超级管理员变更。
+4. 未登录的公开入口应用 IP 和邮箱域名规则。初次口令及现有设备常规撤销行为按既有协议运行。来自已封禁标识或公钥的新登记被拒绝。
+5. 规范补充见 04 § 8/10、05 § 3/9、06 § 10.1、08 § 4。封禁后的事件与清理通过隔离夹具，公网时延留待现场验证。注册、恢复与匿名设备码的既有多维限流缺口在阶段四整体验收复查。
+
 ## 阶段三整体验收（WP-37，冻结源码 `df767d2`）
 
 | 验收命令 | 结果 |
