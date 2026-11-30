@@ -41,7 +41,7 @@ use quietdesk_core::qr::QrMatrix;
 use quietdesk_core::qr_decode;
 use quietdesk_core::relay::{
     self, RelayConnectionStrategy, RelayCredential, RelayEndpoint, RelayNodeCertificate,
-    RelayPeerAssistMode, RelayViewerBridge, RelayViewerConfig,
+    RelayPeerAssistMode, RelayTrust, RelayViewerBridge, RelayViewerConfig,
 };
 use quietdesk_core::reliability::{self, RetryStatus, ViewerControl};
 use quietdesk_core::tls;
@@ -198,6 +198,8 @@ struct StartViewerConfig {
     relay_strategy: Option<RelayConnectionStrategy>,
     relay_peer_assist: Option<RelayPeerAssistMode>,
     relay_pinned_cert: Option<String>,
+    #[serde(rename = "relayCertSHA256")]
+    relay_cert_sha256: Option<String>,
 }
 
 enum ApprovalOutcome {
@@ -884,6 +886,8 @@ struct RelayInspectRequest {
     endpoint: String,
     access_key: String,
     pinned_cert: Option<String>,
+    #[serde(rename = "certSHA256")]
+    cert_sha256: Option<String>,
     device_id: Option<String>,
 }
 
@@ -927,17 +931,10 @@ fn relay_inspect_json(req_json: &str) -> String {
         Ok(k) => k,
         Err(err) => return json!({ "ok": false, "error": err.to_string() }).to_string(),
     };
-    let pinned_cert = match req
-        .pinned_cert
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let trust = match configured_relay_trust(req.pinned_cert.as_deref(), req.cert_sha256.as_deref())
     {
-        Some(raw) => match RelayNodeCertificate::from_base64_or_pem(raw) {
-            Ok(c) => Some(c),
-            Err(err) => return json!({ "ok": false, "error": err.to_string() }).to_string(),
-        },
-        None => None,
+        Ok(trust) => trust,
+        Err(err) => return json!({ "ok": false, "error": err.to_string() }).to_string(),
     };
     let target_dev = req
         .device_id
@@ -948,7 +945,7 @@ fn relay_inspect_json(req_json: &str) -> String {
     match block_on_safe(relay::inspect_relay_node(
         &endpoint,
         &RelayCredential::AccessKey(access_key),
-        &pinned_cert.into(),
+        &trust,
         target_dev,
     )) {
         Ok(info) => json!({
@@ -1116,12 +1113,35 @@ fn verify_apk_file_json(req_json: &str) -> String {
     }
 }
 
+pub(crate) fn configured_relay_trust(
+    pinned_cert: Option<&str>,
+    fingerprint: Option<&str>,
+) -> quietdesk_core::error::Result<RelayTrust> {
+    let fingerprint = fingerprint.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(encoded) = pinned_cert.map(str::trim).filter(|value| !value.is_empty()) {
+        let cert = RelayNodeCertificate::from_base64_or_pem(encoded)?;
+        if let Some(pin) = fingerprint
+            && !cert
+                .fingerprint_sha256()
+                .replace(':', "")
+                .eq_ignore_ascii_case(&pin.replace(':', ""))
+        {
+            return Err(quietdesk_core::error::DeskError::invalid(
+                "中继固定证书 SHA-256 指纹不匹配",
+            ));
+        }
+        Ok(RelayTrust::Certificate(cert))
+    } else {
+        RelayTrust::from_fingerprint(fingerprint)
+    }
+}
+
 #[derive(Clone)]
 struct ParsedRelayDial {
     endpoint: RelayEndpoint,
     access_key: [u8; 32],
     device_id: Uuid,
-    pinned_cert: Option<RelayNodeCertificate>,
+    trust: RelayTrust,
     peer_assist: RelayPeerAssistMode,
 }
 
@@ -1142,15 +1162,11 @@ fn parse_viewer_route(
             let ep = RelayEndpoint::parse(ep_str).ok()?;
             let ak = relay::parse_access_key(cfg.relay_access_key.as_deref()?).ok()?;
             let dev_id = Uuid::parse_str(cfg.relay_device_id.as_deref()?.trim()).ok()?;
-            let pinned = match cfg
-                .relay_pinned_cert
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(raw) => Some(RelayNodeCertificate::from_base64_or_pem(raw).ok()?),
-                None => None,
-            };
+            let trust = configured_relay_trust(
+                cfg.relay_pinned_cert.as_deref(),
+                cfg.relay_cert_sha256.as_deref(),
+            )
+            .ok()?;
             let assist = cfg
                 .relay_peer_assist
                 .unwrap_or(RelayPeerAssistMode::Automatic);
@@ -1158,7 +1174,7 @@ fn parse_viewer_route(
                 endpoint: ep,
                 access_key: ak,
                 device_id: dev_id,
-                pinned_cert: pinned,
+                trust,
                 peer_assist: assist,
             })
         } else {
@@ -1231,7 +1247,7 @@ async fn request_viewer_approval(
         endpoint: relay.endpoint,
         credential: RelayCredential::AccessKey(relay.access_key),
         device_id: relay.device_id,
-        trust: relay.pinned_cert.into(),
+        trust: relay.trust,
         udp_enabled: false,
         peer_assist: RelayPeerAssistMode::Off,
         on_peer_path: None,
@@ -1505,7 +1521,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                             endpoint: dial.endpoint,
                             credential: RelayCredential::AccessKey(dial.access_key),
                             device_id: dial.device_id,
-                            trust: dial.pinned_cert.into(),
+                            trust: dial.trust,
                             udp_enabled: allow_udp,
                             peer_assist: dial.peer_assist,
                             on_peer_path: Some(Arc::new(move |st| {

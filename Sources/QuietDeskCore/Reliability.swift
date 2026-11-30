@@ -34,6 +34,7 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
     public var videoSettings: StreamSettings?
     public var chromaSubsampling: VideoChromaSubsampling?
     public var relay: RelayConnectionInfo?
+    public var accountRelayID: String?
     public var deviceID: UUID?
     public var knownRelayDeviceID: UUID?
     public var hostRelayNodeDigests: [String]?
@@ -43,11 +44,12 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
     public var sustainedVideoSize: SustainedVideoSize?
     public var tailnetSource: TailnetSource?
     public var tailnetControlURL: String?
-    public init(id: UUID = UUID(), address: String, port: UInt16, name: String, lastConnected: Date = Date(), videoSettings: StreamSettings? = nil, chromaSubsampling: VideoChromaSubsampling? = nil, relay: RelayConnectionInfo? = nil, deviceID: UUID? = nil, wakeOnLAN: WakeOnLANConfiguration? = nil, sustainedVideoSize: SustainedVideoSize? = nil, knownRelayDeviceID: UUID? = nil, hostRelayNodeDigests: [String]? = nil, tailnetSource: TailnetSource? = nil, tailnetControlURL: String? = nil) {
+    public init(id: UUID = UUID(), address: String, port: UInt16, name: String, lastConnected: Date = Date(), videoSettings: StreamSettings? = nil, chromaSubsampling: VideoChromaSubsampling? = nil, relay: RelayConnectionInfo? = nil, deviceID: UUID? = nil, wakeOnLAN: WakeOnLANConfiguration? = nil, sustainedVideoSize: SustainedVideoSize? = nil, knownRelayDeviceID: UUID? = nil, hostRelayNodeDigests: [String]? = nil, tailnetSource: TailnetSource? = nil, tailnetControlURL: String? = nil, accountRelayID: String? = nil) {
         self.id = id; self.address = address; self.port = port; self.name = name; self.lastConnected = lastConnected
         self.videoSettings = videoSettings
         self.chromaSubsampling = chromaSubsampling
         self.relay = relay
+        self.accountRelayID = accountRelayID
         self.deviceID = deviceID
         self.knownRelayDeviceID = knownRelayDeviceID
         self.hostRelayNodeDigests = hostRelayNodeDigests
@@ -58,7 +60,7 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
     }
     private enum CodingKeys: String, CodingKey {
         case id, address, port, name, lastConnected, videoSettings, chromaSubsampling, relay, higherFrameRateVideoSettings, deviceID, wakeOnLAN
-        case sustainedVideoSize, customName, knownRelayDeviceID, hostRelayNodeDigests, tailnetSource, tailnetControlURL
+        case sustainedVideoSize, customName, knownRelayDeviceID, hostRelayNodeDigests, tailnetSource, tailnetControlURL, accountRelayID
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -73,6 +75,7 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
         videoSettings = try values.decodeIfPresent(StreamSettings.self, forKey: .videoSettings)
         chromaSubsampling = try? values.decode(VideoChromaSubsampling.self, forKey: .chromaSubsampling)
         relay = try values.decodeIfPresent(RelayConnectionInfo.self, forKey: .relay)
+        accountRelayID = try? values.decodeIfPresent(String.self, forKey: .accountRelayID)
         deviceID = try? values.decode(UUID.self, forKey: .deviceID)
         knownRelayDeviceID = try? values.decodeIfPresent(UUID.self, forKey: .knownRelayDeviceID)
         if let digests = try? values.decodeIfPresent([String].self, forKey: .hostRelayNodeDigests),
@@ -100,6 +103,7 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
         try values.encodeIfPresent(videoSettings?.highRefreshCompatible, forKey: .videoSettings)
         try values.encodeIfPresent(chromaSubsampling, forKey: .chromaSubsampling)
         try values.encodeIfPresent(relay, forKey: .relay)
+        try values.encodeIfPresent(accountRelayID, forKey: .accountRelayID)
         try values.encodeIfPresent(deviceID, forKey: .deviceID)
         try values.encodeIfPresent(knownRelayDeviceID, forKey: .knownRelayDeviceID)
         try values.encodeIfPresent(hostRelayNodeDigests, forKey: .hostRelayNodeDigests)

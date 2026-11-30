@@ -20,8 +20,26 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var relayEnabled = UserDefaults.standard.bool(forKey: "relayEnabled")
     /// Relay nodes this Mac registers on while sharing and may connect through. The first is also kept
     /// under the single-node key, so an older version still finds a node.
-    @Published private(set) var relayNodes = DeskModel.loadRelayNodes()
-    @Published private(set) var relayNodeNames = DeskModel.loadRelayNodeNames()
+    @Published private(set) var manualRelayNodes = DeskModel.loadRelayNodes()
+    @Published private(set) var manualRelayNodeNames = DeskModel.loadRelayNodeNames()
+    @Published private var syncedRelayNodes: [AccountRelayConfig] = []
+    private var relayAccountScope: RelayAccountScope?
+    var accountRelayNodes: [AccountRelayConfig] {
+        syncedRelayNodes.filter { config in
+            guard let endpoint = try? config.endpoint() else { return false }
+            return !manualRelayNodes.contains(endpoint.address)
+        }
+    }
+    var relayNodes: [String] {
+        manualRelayNodes + accountRelayNodes.compactMap { try? $0.endpoint().address }
+    }
+    var relayNodeNames: [String: String] {
+        accountRelayNodes.reduce(into: manualRelayNodeNames) { result, config in
+            if let endpoint = try? config.endpoint() {
+                result[endpoint.address] = RelayNodeNaming.sanitize(config.name)
+            }
+        }
+    }
     typealias RelayNodeInformation = (versionStatus: RelayNodeVersionStatus, serverVersion: String?, capabilities: Set<String>)
     @Published private(set) var relayNodeInfos: [String: RelayNodeInformation] = [:]
     @Published private(set) var targetRelayOnlineByNode: [UUID: [String: Bool?]] = [:]
@@ -32,7 +50,10 @@ final class DeskModel: ObservableObject, Identifiable {
     var relayAddress: String { relayNodes.first ?? "" }
     /// The viewer's node choice: empty picks the node with the best measured connection.
     @Published var relayNodeChoice = UserDefaults.standard.string(forKey: "relayNodeChoice") ?? "" {
-        didSet { UserDefaults.standard.set(relayNodeChoice, forKey: "relayNodeChoice") }
+        didSet {
+            let manualChoice = manualRelayNodes.contains(relayNodeChoice) ? relayNodeChoice : ""
+            UserDefaults.standard.set(manualChoice, forKey: "relayNodeChoice")
+        }
     }
     @Published private(set) var relayNodeMeasurements: [String: RelayNodeProbe.Measurement] = [:]
     @Published private(set) var relayProbing = false
@@ -518,6 +539,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     private let accountHost = AccountHostAccess()
     private var accountHostObservation: AnyCancellable?
+    private var accountRelayObservation: AnyCancellable?
     private var hostNetworkMonitor: NWPathMonitor?
     private var hostAccountAddresses: [String] = []
     private var hostDatagramListener: NWListener?
@@ -688,6 +710,8 @@ final class DeskModel: ObservableObject, Identifiable {
         var relay: RelayConnectionInfo?
         var relayAccessKey: Data?
         var relayCertificate: RelayNodeCertificate?
+        var relayLeafPin: RelayLeafPin?
+        var accountRelayID: String?
         /// Every node this connection may use, best first; `relay` is the one in use.
         var relayRoutes: [RelayRoute] = []
         var relayRoutesOrdered = false
@@ -698,7 +722,11 @@ final class DeskModel: ObservableObject, Identifiable {
 
         func using(_ route: RelayRoute) -> Target {
             var next = self
-            next.relay = route.info; next.relayAccessKey = route.accessKey; next.relayCertificate = route.certificate
+            next.relay = route.info
+            next.relayAccessKey = route.credentials.accessKey
+            next.relayCertificate = route.credentials.certificate
+            next.relayLeafPin = route.credentials.leafPin
+            next.accountRelayID = route.credentials.accountRelayID
             if address.isEmpty, let endpoint = try? TrafficEndpoint(address: route.info.endpoint.host, port: route.info.endpoint.port) {
                 next.trafficEndpoint = endpoint
             }
@@ -707,8 +735,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     struct RelayRoute {
         let info: RelayConnectionInfo
-        let accessKey: Data
-        let certificate: RelayNodeCertificate?
+        let credentials: RelayConfiguredCredentials
     }
     private var target: Target?
     private(set) var selectedConnectionID: UUID?
@@ -785,6 +812,9 @@ final class DeskModel: ObservableObject, Identifiable {
             accountHostObservation = services.account.$snapshot.sink { [weak self] snapshot in
                 self?.accountHostStateChanged(snapshot)
             }
+        }
+        accountRelayObservation = services.account.$snapshot.sink { [weak self] snapshot in
+            self?.applyAccountRelayConfiguration(snapshot)
         }
         refreshDisplays()
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
@@ -1488,6 +1518,52 @@ final class DeskModel: ObservableObject, Identifiable {
         try RelayCertificateStore(defaults: .standard).load(for: endpoint)
     }
 
+    func relayCredentials(for endpoint: RelayEndpoint, requiring accountRelayID: String? = nil) throws -> RelayConfiguredCredentials? {
+        let synced = syncedRelayNodes.first { (try? $0.endpoint()) == endpoint }
+        if let accountRelayID,
+           synced.flatMap({ relayAccountScope?.reference(to: $0.id) }) != accountRelayID {
+            throw DeskError.invalid("来自账号的中继节点已不可用")
+        }
+        if !manualRelayNodes.contains(endpoint.address), let synced, let relayAccountScope {
+            return try synced.credentials(scopedTo: relayAccountScope)
+        }
+        guard let access = try KeyStore.load(account: endpoint.credentialAccount) else {
+            if accountRelayID != nil { throw RelayServiceError.unauthorized }
+            return nil
+        }
+        return RelayConfiguredCredentials(accessKey: access.data, certificate: try relayCertificate(for: endpoint))
+    }
+
+    private func applyAccountRelayConfiguration(_ snapshot: AccountStateSnapshot?) {
+        let oldNodes = accountRelayNodes
+        let scope = RelayAccountScope(snapshot)
+        let configs = scope == nil ? [] : snapshot?.relayConfigs ?? []
+        var seen = Set<RelayEndpoint>()
+        let next = configs.filter { config in
+            guard let endpoint = try? config.endpoint(), (try? config.credentials()) != nil else { return false }
+            return seen.insert(endpoint).inserted
+        }
+        let scopeChanged = scope != relayAccountScope
+        guard scopeChanged || next != syncedRelayNodes else { return }
+        relayAccountScope = scope
+        syncedRelayNodes = next
+        let updatedNodes = accountRelayNodes
+        let changedNodes = scopeChanged ? oldNodes + updatedNodes : oldNodes.filter { !updatedNodes.contains($0) } +
+            updatedNodes.filter { !oldNodes.contains($0) }
+        let changed = Set(changedNodes.compactMap { try? $0.endpoint() })
+        guard !changed.isEmpty else { return }
+        if !relayNodeChoice.isEmpty, !relayNodes.contains(relayNodeChoice) { relayNodeChoice = "" }
+        resetRelayMeasurements()
+        if mode == .host, hostListenerReady, let port = listener?.port?.rawValue {
+            for registration in relayHostRegistrations where changed.contains(registration.endpoint) {
+                registration.stop()
+                relayRegistrationStates.removeValue(forKey: registration.endpoint)
+            }
+            relayHostRegistrations.removeAll { changed.contains($0.endpoint) }
+            startRelayRegistration(localPort: port)
+        }
+    }
+
     /// The relay settings serve all roles and sessions, so they change only while none is sharing or connected.
     var relaySettingsLocked: Bool {
         services.anyModelBlocksRelaySettings
@@ -1528,11 +1604,11 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func saveRelayNode(address: String, name: String?, accessCode: String, certificate: RelayNodeCertificate?) throws -> String {
         let normalized = try saveRelayNodeCredentials(address: address, accessCode: accessCode, certificate: certificate)
-        if relayNodes.contains(normalized) {
-            var names = relayNodeNames
+        if manualRelayNodes.contains(normalized) {
+            var names = manualRelayNodeNames
             names[normalized] = RelayNodeNaming.sanitize(name)
             UserDefaults.standard.set(names, forKey: "relayNodeNames")
-            for model in services.allModels { model.relayNodeNames = names }
+            for model in services.allModels { model.manualRelayNodeNames = names }
         }
         return normalized
     }
@@ -1562,7 +1638,7 @@ final class DeskModel: ObservableObject, Identifiable {
         var seen = Set<String>()
         let endpoints = try nodes.map { try RelayEndpoint(address: $0) }.filter { seen.insert($0.address).inserted }
         if enabled {
-            guard !endpoints.isEmpty else { throw DeskError.invalid("请至少添加一个自托管中继节点") }
+            guard !endpoints.isEmpty || !accountRelayNodes.isEmpty else { throw DeskError.invalid("请至少添加一个自托管中继节点") }
             for endpoint in endpoints where try KeyStore.load(account: endpoint.credentialAccount) == nil {
                 throw DeskError.invalid("节点 \(endpoint.address) 尚未保存接入码")
             }
@@ -1586,8 +1662,16 @@ final class DeskModel: ObservableObject, Identifiable {
     func reloadRelayConfiguration() {
         let defaults = UserDefaults.standard
         relayEnabled = defaults.bool(forKey: "relayEnabled")
-        relayNodes = Self.loadRelayNodes()
-        relayNodeNames = Self.loadRelayNodeNames()
+        manualRelayNodes = Self.loadRelayNodes()
+        manualRelayNodeNames = Self.loadRelayNodeNames()
+        resetRelayMeasurements()
+        relayDeviceID = defaults.string(forKey: "relayDeviceID") ?? ""
+        relayStrategy = RelayConnectionStrategy(rawValue: defaults.string(forKey: "relayStrategy") ?? "") ?? .direct
+        relayNodeChoice = defaults.string(forKey: "relayNodeChoice") ?? ""
+        relayHostStatus = relayEnabled ? "下次开启共享时连接中继" : "中继已关闭"
+    }
+
+    private func resetRelayMeasurements() {
         relayConfigurationRevision = UUID()
         relayProbeRequests.removeAll()
         relayProbing = false
@@ -1595,12 +1679,9 @@ final class DeskModel: ObservableObject, Identifiable {
         targetRelayOnlineByNode.removeAll()
         targetRelayInspectionErrors.removeAll()
         targetRelayMeasuredAt.removeAll()
-        relayDeviceID = defaults.string(forKey: "relayDeviceID") ?? ""
-        relayStrategy = RelayConnectionStrategy(rawValue: defaults.string(forKey: "relayStrategy") ?? "") ?? .direct
-        relayNodeChoice = defaults.string(forKey: "relayNodeChoice") ?? ""
-        relayNodeMeasurements = relayNodeMeasurements.filter { relayNodes.contains($0.key) }
-        relayNodeInfos = relayNodeInfos.filter { relayNodes.contains($0.key) }
-        relayHostStatus = relayEnabled ? "下次开启共享时连接中继" : "中继已关闭"
+        let addresses = Set(relayNodes)
+        relayNodeMeasurements = relayNodeMeasurements.filter { addresses.contains($0.key) }
+        relayNodeInfos = relayNodeInfos.filter { addresses.contains($0.key) }
     }
 
     func measureRelayNodesIfStale() {
@@ -1675,12 +1756,12 @@ final class DeskModel: ObservableObject, Identifiable {
         guard !relayProbeRequests.contains(targetDeviceID) else { return }
         let endpoints = relayNodes.compactMap { try? RelayEndpoint(address: $0) }
         guard !endpoints.isEmpty else { return }
-        let inputs: [(RelayEndpoint, Result<(Data, RelayNodeCertificate?), Error>)] = endpoints.map { endpoint in
+        let inputs: [(RelayEndpoint, Result<RelayConfiguredCredentials, Error>)] = endpoints.map { endpoint in
             (endpoint, Result {
-                guard let key = try KeyStore.load(account: endpoint.credentialAccount) else {
+                guard let credentials = try relayCredentials(for: endpoint) else {
                     throw DeskError.invalid("本机缺少此节点的中继接入码")
                 }
-                return (key.data, try relayCertificate(for: endpoint))
+                return credentials
             })
         }
         relayProbeRequests.insert(targetDeviceID)
@@ -1694,9 +1775,10 @@ final class DeskModel: ObservableObject, Identifiable {
                     group.addTask {
                         switch credentials {
                         case .failure(let error): return (endpoint, .failure(error))
-                        case .success(let (key, certificate)):
-                            return (endpoint, await RelayNodeInspector.inspect(endpoint: endpoint, accessKey: key,
-                                trustedCertificate: certificate, targetDeviceID: targetDeviceID, currentAppVersion: appVersion))
+                        case .success(let credentials):
+                            return (endpoint, await RelayNodeInspector.inspect(endpoint: endpoint,
+                                credential: .accessKey(credentials.accessKey), trustedCertificate: credentials.certificate,
+                                leafPin: credentials.leafPin, targetDeviceID: targetDeviceID, currentAppVersion: appVersion))
                         }
                     }
                 }
@@ -1768,24 +1850,27 @@ final class DeskModel: ObservableObject, Identifiable {
 
     /// Registers on every configured node, so another Mac can reach this one through whichever node suits it.
     private func startRelayRegistration(localPort: UInt16) {
-        guard relayHostRegistrations.isEmpty else { return }
         guard relayEnabled else { relayHostStatus = "中继已关闭"; return }
-        relayRegistrationStates = [:]
+        let existing = Set(relayHostRegistrations.map(\.endpoint))
+        var added: [RelayHostRegistration] = []
         var failures: [String] = []
         for address in relayNodes {
             do {
                 let endpoint = try RelayEndpoint(address: address)
-                guard let deviceID = UUID(uuidString: relayDeviceID), let access = try KeyStore.load(account: endpoint.credentialAccount) else {
+                guard !existing.contains(endpoint) else { continue }
+                guard let deviceID = UUID(uuidString: relayDeviceID), let credentials = try relayCredentials(for: endpoint) else {
                     throw DeskError.invalid("请先保存中继地址、接入码和本机设备标识")
                 }
                 let account = endpoint.credentialAccount + ".owner." + deviceID.uuidString.lowercased()
                 let owner: PairingKey
                 if let saved = try KeyStore.load(account: account) { owner = saved }
                 else { owner = try PairingKey.generate(); try KeyStore.save(owner, account: account) }
-                let registration = try RelayHostRegistration(endpoint: endpoint, accessKey: access.data, deviceID: deviceID,
-                                                            ownerKey: owner.data, localPort: localPort,
-                                                            trustedCertificate: relayCertificate(for: endpoint), peerAssist: relayPeerAssist)
+                let registration = try RelayHostRegistration(endpoint: endpoint, credential: .accessKey(credentials.accessKey),
+                                                            deviceID: deviceID, ownerKey: owner.data, localPort: localPort,
+                                                            trustedCertificate: credentials.certificate, leafPin: credentials.leafPin,
+                                                            peerAssist: relayPeerAssist)
                 relayHostRegistrations.append(registration)
+                added.append(registration)
                 registration.onPeerPath = { [weak self, weak registration] state in
                     DispatchQueue.main.async {
                         guard let self, let registration, self.relayHostRegistrations.contains(where: { $0 === registration }) else { return }
@@ -1826,7 +1911,7 @@ final class DeskModel: ObservableObject, Identifiable {
             return
         }
         publishRelayHostStatus()
-        relayHostRegistrations.forEach { $0.start() }
+        added.forEach { $0.start() }
     }
 
     var registeredRelayNodeAddresses: [String] {
@@ -3206,8 +3291,9 @@ final class DeskModel: ObservableObject, Identifiable {
         let routes: [RelayRoute]
         if let savedRelayRoute {
             guard relayEnabled else { throw DeskError.invalid("此记录需要中继，请先在中继设置中启用服务") }
+            let accountRelayID = connections.first { $0.id == selectedConnectionID }?.accountRelayID
             routes = try relayRoutes(deviceID: savedRelayRoute.deviceID, strategy: savedRelayRoute.strategy,
-                                     preferred: savedRelayRoute.endpoint)
+                                     preferred: savedRelayRoute.endpoint, requiring: accountRelayID)
         } else if relayEnabled, relayStrategy != .direct {
             guard let id = UUID(uuidString: targetRelayDeviceID.trimmingCharacters(in: .whitespacesAndNewlines)) else {
                 throw DeskError.invalid("请填写被控端显示的完整中继设备标识")
@@ -3232,8 +3318,9 @@ final class DeskModel: ObservableObject, Identifiable {
                             trafficEndpoint: endpoint, tailnetHost: tailnetHost,
                             preferredTailnetSource: tailnet?.explicitSource ?? (tailnetHost == nil ? nil : record?.tailnetSource),
                             preferredTailnetControlURL: tailnet?.explicitSource == nil && tailnetHost != nil ? record?.tailnetControlURL : nil,
-                            relay: relay, relayAccessKey: routes.first?.accessKey,
-                            relayCertificate: routes.first?.certificate)
+                            relay: relay, relayAccessKey: routes.first?.credentials.accessKey,
+                            relayCertificate: routes.first?.credentials.certificate, relayLeafPin: routes.first?.credentials.leafPin,
+                            accountRelayID: routes.first?.credentials.accountRelayID)
         target.relayRoutes = routes
         if tailnetHost != nil, record?.id == selectedConnectionID { target.expectedSavedHostID = record?.deviceID }
         return target
@@ -3473,6 +3560,7 @@ final class DeskModel: ObservableObject, Identifiable {
             records[index].address = target.address
             records[index].port = target.port
             records[index].relay = target.relay
+            records[index].accountRelayID = target.accountRelayID
             if let source = target.preferredTailnetSource, source != records[index].tailnetSource {
                 records[index].tailnetSource = source
                 records[index].tailnetControlURL = target.preferredTailnetControlURL
@@ -3493,7 +3581,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let name = target.address.isEmpty ? (target.relay?.deviceID.uuidString ?? "") : target.address
         let record = ConnectionRecord(address: target.address, port: target.port, name: name,
                                       lastConnected: .distantPast, relay: target.relay, tailnetSource: target.preferredTailnetSource,
-                                      tailnetControlURL: target.preferredTailnetControlURL)
+                                      tailnetControlURL: target.preferredTailnetControlURL, accountRelayID: target.accountRelayID)
         let account = "remote." + record.id.uuidString
         let records = connections + [record]
         try KeyStore.save(target.key, account: account)
@@ -3658,7 +3746,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 }))
             }
             for route in routes {
-                if let candidate = try self.mappingRelayCandidate(route.info, key: key, session: nil) {
+                if let candidate = try self.mappingRelayCandidate(route.info, key: key, session: nil,
+                                                                    requiring: route.credentials.accountRelayID) {
                     result.append(candidate)
                 }
             }
@@ -3729,7 +3818,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             var relayCandidate: PortMappingManager.RouteCandidate?
             if relayEnabled, let relay, relay.endpoint != activeRelay?.endpoint || relay.deviceID != activeRelay?.deviceID {
-                relayCandidate = try mappingRelayCandidate(relay, key: key, session: live?.target)
+                relayCandidate = try mappingRelayCandidate(relay, key: key, session: live?.target, requiring: record.accountRelayID)
                 if relayCandidate == nil { missingRelayAccess = true }
             }
             let relayOnly = record.address.isEmpty || relay?.strategy == .relay
@@ -3794,13 +3883,13 @@ final class DeskModel: ObservableObject, Identifiable {
         return shared
     }
 
-    private func mappingRelayCandidate(_ relay: RelayConnectionInfo, key: PairingKey,
-                                       session: Target?) throws -> PortMappingManager.RouteCandidate? {
+    private func mappingRelayCandidate(_ relay: RelayConnectionInfo, key: PairingKey, session: Target?,
+                                       requiring accountRelayID: String? = nil) throws -> PortMappingManager.RouteCandidate? {
         let endpoint = relay.endpoint
         let active = session?.relay?.endpoint == endpoint ? session : nil
-        guard let access = try active?.relayAccessKey ?? KeyStore.load(account: endpoint.credentialAccount)?.data else {
-            return nil
-        }
+        let required = accountRelayID ?? active?.accountRelayID
+        let configured = try relayCredentials(for: endpoint, requiring: required)
+        guard let access = active?.relayAccessKey ?? configured?.accessKey else { return nil }
         var openedBridge: RelayViewerBridge?
         return .init(label: "中继 · \(relayNodeDisplayName(endpoint.address))", viewerNetworkFailure: { message in
             // A loopback socket can report its closure before the bridge's upstream error reaches the main actor.
@@ -3810,9 +3899,13 @@ final class DeskModel: ObservableObject, Identifiable {
             return Self.mappingRelayFailure(failure)
         }, classifiedOpen: { [weak self] ready, failed in
             guard let self, self.relayEnabled else { throw DeskError.invalid("请先启用此设备使用的中继服务") }
-            let certificate = try active?.relayCertificate ?? self.relayCertificate(for: endpoint)
-            let bridge = try RelayViewerBridge(endpoint: endpoint, accessKey: access, deviceID: relay.deviceID,
-                                               udpEnabled: false, trustedCertificate: certificate)
+            let current = try required.map { id in
+                try self.relayCredentials(for: endpoint, requiring: id)
+            } ?? nil
+            let bridge = try RelayViewerBridge(endpoint: endpoint, credential: .accessKey(current?.accessKey ?? access),
+                deviceID: relay.deviceID, udpEnabled: false,
+                trustedCertificate: current == nil ? active?.relayCertificate ?? configured?.certificate : current?.certificate,
+                leafPin: current == nil ? active?.relayLeafPin ?? configured?.leafPin : current?.leafPin)
             openedBridge = bridge
             bridge.onReady = { localPort in DispatchQueue.main.async { ready("127.0.0.1", localPort, key) } }
             bridge.onClose = { [weak bridge] error in
@@ -4262,8 +4355,14 @@ final class DeskModel: ObservableObject, Identifiable {
                         guard let self, let viewer, self.viewerSession === viewer, self.active else { completion(nil); return }
                         do {
                             viewer.mediaRelayBridge?.stop()
-                            let bridge = try RelayViewerBridge(endpoint: relay.endpoint, accessKey: access, deviceID: relay.deviceID,
-                                                              trustedCertificate: target.relayCertificate, peerAssist: self.effectiveRelayPeerAssist)
+                            let scoped = try target.accountRelayID.map { id in
+                                try self.relayCredentials(for: relay.endpoint, requiring: id)
+                            } ?? nil
+                            let bridge = try RelayViewerBridge(endpoint: relay.endpoint,
+                                credential: .accessKey(scoped?.accessKey ?? access), deviceID: relay.deviceID,
+                                trustedCertificate: scoped == nil ? target.relayCertificate : scoped?.certificate,
+                                leafPin: scoped == nil ? target.relayLeafPin : scoped?.leafPin,
+                                peerAssist: self.effectiveRelayPeerAssist)
                             viewer.mediaRelayBridge = bridge
                             self.connectionDiagnostics?.attachRelayTrafficCounter(bridge.peerTraffic)
                             self.observePeerPath(bridge, viewer: viewer)
@@ -4730,15 +4829,19 @@ final class DeskModel: ObservableObject, Identifiable {
 
     /// The nodes a relayed connection may use: the node picked in the form, or every node with a saved
     /// access code, starting with the record's last node until a measurement orders them.
-    private func relayRoutes(deviceID: UUID, strategy: RelayConnectionStrategy, preferred: RelayEndpoint?) throws -> [RelayRoute] {
+    private func relayRoutes(deviceID: UUID, strategy: RelayConnectionStrategy, preferred: RelayEndpoint?,
+                             requiring accountRelayID: String? = nil) throws -> [RelayRoute] {
+        if let preferred, let accountRelayID {
+            _ = try relayCredentials(for: preferred, requiring: accountRelayID)
+        }
         var endpoints = relayNodes.compactMap { try? RelayEndpoint(address: $0) }
         if let choice = endpoints.first(where: { $0.address == relayNodeChoice }) { endpoints = [choice] }
         else if let preferred { endpoints.removeAll { $0 == preferred }; endpoints.insert(preferred, at: 0) }
         var routes: [RelayRoute] = []
         for endpoint in endpoints {
-            guard let access = try KeyStore.load(account: endpoint.credentialAccount) else { continue }
+            guard let credentials = try relayCredentials(for: endpoint) else { continue }
             routes.append(RelayRoute(info: try RelayConnectionInfo(endpoint: endpoint, deviceID: deviceID, strategy: strategy),
-                                     accessKey: access.data, certificate: try relayCertificate(for: endpoint)))
+                                     credentials: credentials))
         }
         guard !routes.isEmpty else { throw DeskError.invalid("此中继节点尚未保存接入码，请打开中继设置") }
         return routes
@@ -4807,8 +4910,13 @@ final class DeskModel: ObservableObject, Identifiable {
             guard viewer.relayBridge == nil else { return }
             connectionDiagnostics?.waiting(.negotiating, node: relay.endpoint.address)
             do {
-                let bridge = try RelayViewerBridge(endpoint: relay.endpoint, accessKey: access, deviceID: relay.deviceID, udpEnabled: !effectiveMediaTCPOnly,
-                                                  trustedCertificate: target.relayCertificate, peerAssist: effectiveRelayPeerAssist)
+                let scoped = try target.accountRelayID.map { id in
+                    try relayCredentials(for: relay.endpoint, requiring: id)
+                } ?? nil
+                let bridge = try RelayViewerBridge(endpoint: relay.endpoint, credential: .accessKey(scoped?.accessKey ?? access),
+                    deviceID: relay.deviceID, udpEnabled: !effectiveMediaTCPOnly,
+                    trustedCertificate: scoped == nil ? target.relayCertificate : scoped?.certificate,
+                    leafPin: scoped == nil ? target.relayLeafPin : scoped?.leafPin, peerAssist: effectiveRelayPeerAssist)
                 viewer.relayBridge = bridge; viewer.usesRelayControl = true
                 connectionDiagnostics?.attachRelayTrafficCounter(bridge.peerTraffic)
                 observePeerPath(bridge, viewer: viewer)
@@ -5276,9 +5384,15 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         let endpoints: [RelayEndpoint]
         if nodeAddress.isEmpty {
+            if let endpoint = record.relay?.endpoint, let id = record.accountRelayID {
+                _ = try relayCredentials(for: endpoint, requiring: id)
+            }
             endpoints = relayNodes.compactMap { try? RelayEndpoint(address: $0) }
         } else {
             let picked = try RelayEndpoint(address: nodeAddress)
+            if picked == record.relay?.endpoint, let id = record.accountRelayID {
+                _ = try relayCredentials(for: picked, requiring: id)
+            }
             guard relayNodes.contains(picked.address) else { throw DeskError.invalid("此节点已从中继设置中移除") }
             endpoints = [picked]
         }
@@ -5287,11 +5401,11 @@ final class DeskModel: ObservableObject, Identifiable {
         var firstFailure: Error?
         for endpoint in endpoints {
             do {
-                guard let access = try KeyStore.load(account: endpoint.credentialAccount) else {
+                guard let credentials = try relayCredentials(for: endpoint) else {
                     throw DeskError.invalid("此中继节点尚未保存接入码，请打开中继设置")
                 }
                 let info = try RelayConnectionInfo(endpoint: endpoint, deviceID: identity.deviceID, strategy: .relay)
-                candidates.append(RelayRoute(info: info, accessKey: access.data, certificate: try relayCertificate(for: endpoint)))
+                candidates.append(RelayRoute(info: info, credentials: credentials))
             } catch {
                 if firstFailure == nil { firstFailure = error }
             }
@@ -5312,7 +5426,8 @@ final class DeskModel: ObservableObject, Identifiable {
         })
         let endpoint = try TrafficEndpoint(address: first.info.endpoint.host, port: first.info.endpoint.port)
         return Target(address: "", port: record.port, key: key, recordID: record.id, trafficEndpoint: endpoint,
-                      relay: first.info, relayAccessKey: first.accessKey, relayCertificate: first.certificate,
+                      relay: first.info, relayAccessKey: first.credentials.accessKey, relayCertificate: first.credentials.certificate,
+                      relayLeafPin: first.credentials.leafPin, accountRelayID: first.credentials.accountRelayID,
                       relayRoutes: candidates, reuseSavedRecord: true, expectedSavedHostID: record.deviceID, relayNodePriority: priority)
     }
 
@@ -5420,11 +5535,13 @@ final class DeskModel: ObservableObject, Identifiable {
             if target.reuseSavedRecord {
                 if let previous = record.relay, let relay = target.relay {
                     record.relay = try RelayConnectionInfo(endpoint: relay.endpoint, deviceID: relay.deviceID, strategy: previous.strategy)
+                    record.accountRelayID = target.accountRelayID
                 }
             } else {
                 record.address = target.address
                 record.port = target.port
                 record.relay = target.relay
+                record.accountRelayID = target.accountRelayID
             }
             if let bridge {
                 record.tailnetSource = bridge.source
@@ -8578,7 +8695,8 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         var credentialed = Set<String>()
         for endpoint in configured {
-            if (try? KeyStore.load(account: endpoint.credentialAccount)) != nil {
+            let requiredID = record?.relay?.endpoint == endpoint ? record?.accountRelayID : nil
+            if (try? relayCredentials(for: endpoint, requiring: requiredID)) != nil {
                 credentialed.insert(endpoint.address)
             }
         }
@@ -8750,12 +8868,12 @@ final class DeskModel: ObservableObject, Identifiable {
             guard let relayEndpoint = candidate.relayEndpoint, let deviceID = candidate.relayDeviceID else {
                 throw DeskError.invalid("中继候选线路缺少节点或设备标识")
             }
-            guard let access = try KeyStore.load(account: relayEndpoint.credentialAccount) else {
+            let requiredID = recordPreference?.relay?.endpoint == relayEndpoint ? recordPreference?.accountRelayID : nil
+            guard let credentials = try relayCredentials(for: relayEndpoint, requiring: requiredID) else {
                 throw DeskError.invalid("中继节点 \(relayEndpoint.host) 尚未保存节点接入码")
             }
             let info = try RelayConnectionInfo(endpoint: relayEndpoint, deviceID: deviceID, strategy: .relay)
-            let certificate = try relayCertificate(for: relayEndpoint)
-            let route = RelayRoute(info: info, accessKey: access.data, certificate: certificate)
+            let route = RelayRoute(info: info, credentials: credentials)
             let traffic = try TrafficEndpoint(address: relayEndpoint.host, port: relayEndpoint.port)
             attemptTarget = Target(
                 address: "",
@@ -8764,8 +8882,10 @@ final class DeskModel: ObservableObject, Identifiable {
                 recordID: recordPreference?.id,
                 trafficEndpoint: traffic,
                 relay: info,
-                relayAccessKey: access.data,
-                relayCertificate: certificate,
+                relayAccessKey: credentials.accessKey,
+                relayCertificate: credentials.certificate,
+                relayLeafPin: credentials.leafPin,
+                accountRelayID: credentials.accountRelayID,
                 relayRoutes: [route],
                 relayRoutesOrdered: true
             )

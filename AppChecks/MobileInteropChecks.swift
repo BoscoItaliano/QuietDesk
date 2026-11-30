@@ -1216,6 +1216,12 @@ private struct MobileInteropChecks {
         let dylibPath = CommandLine.arguments[1]
         let relayBinPath = CommandLine.arguments[2]
         let tailnetDylibPath = CommandLine.arguments[3]
+        if CommandLine.arguments.dropFirst(4).first == "--relay-sync" {
+            try runMobileAccountInterop("synchronized mobile relay") {
+                try await checkMobileRelaySync(rustLibrary: dylibPath, tailnetLibrary: tailnetDylibPath)
+            }
+            return
+        }
         if CommandLine.arguments.dropFirst(4).first == "--android-id" {
             try runMobileAccountInterop("Android device ID connection", timeout: 110) {
                 try await checkAndroidIDConnect(rustLibrary: dylibPath, tailnetLibrary: tailnetDylibPath,
@@ -2716,6 +2722,12 @@ private struct MobileInteropChecks {
 
         checkCase("iOS cross-account ID over a pinned ticket relay, authenticated failure and persistent reconnect") {
             try runMobileIDCheck(dylibPath: tailnetDylibPath)
+        }
+
+        checkCase("iOS and Android synchronize a real access-key relay without persisting account keys") {
+            try runMobileAccountInterop("synchronized mobile relay") {
+                try await checkMobileRelaySync(rustLibrary: dylibPath, tailnetLibrary: tailnetDylibPath)
+            }
         }
 
         print("Mobile interop checks: \(passed) passed, \(failed) failed")

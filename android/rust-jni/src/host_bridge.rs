@@ -33,8 +33,7 @@ use quietdesk_core::pairing_approval::{Incoming, classify};
 use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::relay::{
     self, RelayCandidateKind, RelayCredential, RelayEndpoint, RelayHostConfig,
-    RelayHostRegistration, RelayHostStatus, RelayNodeCertificate, RelayPeerAssistMode,
-    RelayPeerPathState,
+    RelayHostRegistration, RelayHostStatus, RelayPeerAssistMode, RelayPeerPathState, RelayTrust,
 };
 use quietdesk_core::tls;
 use quietdesk_core::video::H264FrameAssembler;
@@ -48,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::runtime::Runtime;
+use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -59,7 +58,7 @@ static HOSTS: LazyLock<Mutex<HashMap<u64, Arc<MobileHostInstance>>>> =
 
 const MAX_HOST_EVENTS: usize = 512;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct HostRelaySpec {
     endpoint: String,
@@ -70,6 +69,56 @@ struct HostRelaySpec {
     pinned_cert_sha256_hex: Option<String>,
     #[serde(default)]
     peer_assist: Option<String>,
+}
+
+struct ParsedHostRelay {
+    spec: HostRelaySpec,
+    endpoint: RelayEndpoint,
+    access_key: [u8; 32],
+    trust: RelayTrust,
+    peer_assist: RelayPeerAssistMode,
+}
+
+struct HostRelayBinding {
+    spec: HostRelaySpec,
+    registration: RelayHostRegistration,
+}
+
+struct HostRelayIdentity {
+    runtime: Handle,
+    device_id: Uuid,
+    owner_key: [u8; 32],
+    local_port: u16,
+}
+
+fn parse_relay_specs(
+    specs: Vec<HostRelaySpec>,
+    verify_certificate: bool,
+) -> Result<Vec<ParsedHostRelay>> {
+    specs
+        .into_iter()
+        .map(|spec| {
+            let endpoint = RelayEndpoint::parse(&spec.endpoint)?;
+            let access_key = relay::base64_decode(spec.access_key_base64.trim())
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| DeskError::invalid("中继访问密钥无效（需 32 字节 Base64）"))?;
+            let trust = crate::configured_relay_trust(
+                spec.pinned_cert_der_base64.as_deref(),
+                spec.pinned_cert_sha256_hex.as_deref(),
+            )?;
+            if verify_certificate && let RelayTrust::Certificate(cert) = &trust {
+                cert.validate_for(&endpoint)?;
+            }
+            let peer_assist = parse_peer_assist(spec.peer_assist.as_deref());
+            Ok(ParsedHostRelay {
+                spec,
+                endpoint,
+                access_key,
+                trust,
+                peer_assist,
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -118,6 +167,9 @@ fn default_screen_height() -> u32 {
 #[derive(Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase")]
 enum HostBridgeCommand {
+    ReplaceRelays {
+        relays: Vec<HostRelaySpec>,
+    },
     #[serde(rename_all = "camelCase")]
     SetAllowControl {
         allowed: bool,
@@ -240,12 +292,90 @@ struct MobileHostInstance {
     shared: Mutex<HostSharedState>,
     control_tx: mpsc::UnboundedSender<ListenerControl>,
     stop_tx: watch::Sender<bool>,
-    relays: Mutex<Vec<RelayHostRegistration>>,
+    relays: Mutex<Vec<HostRelayBinding>>,
+    relay_identity: Option<HostRelayIdentity>,
     platform_relay: Mutex<Option<Arc<RelayHostRegistration>>>,
     accounts: account::Accounts,
 }
 
 impl MobileHostInstance {
+    fn replace_relays(self: &Arc<Self>, next: Vec<ParsedHostRelay>) -> Result<()> {
+        let Some(identity) = &self.relay_identity else {
+            return if next.is_empty() {
+                Ok(())
+            } else {
+                Err(DeskError::invalid("传统配对未启用，无法登记自托管中继"))
+            };
+        };
+        let mut bindings = self.relays.lock().unwrap();
+        if *self.stop_tx.borrow() {
+            return Err(DeskError::invalid("被控端已停止"));
+        }
+        let _runtime = identity.runtime.enter();
+        let mut previous = std::mem::take(&mut *bindings);
+        for relay in next {
+            if let Some(index) = previous.iter().position(|old| old.spec == relay.spec) {
+                bindings.push(previous.swap_remove(index));
+            } else {
+                bindings.push(self.start_relay(relay, identity));
+            }
+        }
+        for old in previous {
+            old.registration.stop();
+        }
+        Ok(())
+    }
+
+    fn start_relay(
+        self: &Arc<Self>,
+        relay: ParsedHostRelay,
+        identity: &HostRelayIdentity,
+    ) -> HostRelayBinding {
+        let status_inst = Arc::downgrade(self);
+        let path_inst = status_inst.clone();
+        let status_ep = relay.endpoint.address();
+        let path_ep = status_ep.clone();
+        let registration = RelayHostRegistration::start(RelayHostConfig {
+            endpoint: relay.endpoint,
+            credential: RelayCredential::AccessKey(relay.access_key),
+            device_id: identity.device_id,
+            owner_key: identity.owner_key,
+            local_port: identity.local_port,
+            trust: relay.trust,
+            peer_assist: relay.peer_assist,
+            on_status: Some(Arc::new(move |status| {
+                let (state, error) = match status {
+                    RelayHostStatus::Connecting => ("connecting", None),
+                    RelayHostStatus::Online => ("online", None),
+                    RelayHostStatus::Failed(error) => ("failed", Some(error)),
+                };
+                if let Some(instance) = status_inst.upgrade() {
+                    instance.emit(json!({"event": "relayStatus", "endpoint": status_ep,
+                                        "state": state, "error": error}));
+                }
+            })),
+            on_peer_path: Some(Arc::new(move |path| {
+                let route = match path {
+                    RelayPeerPathState::Relay => "relay",
+                    RelayPeerPathState::Checking => "checking",
+                    RelayPeerPathState::Direct(RelayCandidateKind::Host) => "directLan",
+                    RelayPeerPathState::Direct(_) => "directP2p",
+                    RelayPeerPathState::RelayFaster => "relayFaster",
+                    RelayPeerPathState::Unreachable => "unreachable",
+                };
+                if let Some(instance) = path_inst.upgrade() {
+                    instance.emit(
+                        json!({"event": "relayPeerPath", "endpoint": path_ep, "path": route}),
+                    );
+                }
+            })),
+        });
+        HostRelayBinding {
+            spec: relay.spec,
+            registration,
+        }
+    }
+
     fn account_route(&self, peer: SocketAddr) -> Option<RouteKind> {
         if self
             .platform_relay
@@ -261,7 +391,7 @@ impl MobileHostInstance {
             .lock()
             .unwrap()
             .iter()
-            .any(|relay| relay.owns_local_endpoint(peer));
+            .any(|relay| relay.registration.owns_local_endpoint(peer));
         (peer.ip().is_loopback() && !manual).then_some(RouteKind::Line)
     }
 
@@ -384,56 +514,14 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
     };
     let udp = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, local_port)).is_ok();
 
-    let mut parsed_relays = Vec::new();
-    for spec in req.relays.iter().filter(|_| acceptor.is_some()) {
-        let endpoint = match RelayEndpoint::parse(&spec.endpoint) {
-            Ok(ep) => ep,
-            Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
-        };
-        let Some(ak_vec) =
-            relay::base64_decode(spec.access_key_base64.trim()).filter(|v| v.len() == 32)
-        else {
-            return json!({ "ok": false, "error": "中继访问密钥无效（需 32 字节 Base64）" })
-                .to_string();
-        };
-        let mut access_key = [0u8; 32];
-        access_key.copy_from_slice(&ak_vec);
-
-        let pinned_cert = match spec
-            .pinned_cert_der_base64
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(der_b64) => {
-                let Some(der) = relay::base64_decode(der_b64.trim()) else {
-                    return json!({ "ok": false, "error": "中继固定证书 Base64 无效" }).to_string();
-                };
-                let cert = match RelayNodeCertificate::from_bytes(&der) {
-                    Ok(c) => c,
-                    Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
-                };
-                if let Some(expected_hex) = spec
-                    .pinned_cert_sha256_hex
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    let actual_clean = cert.fingerprint_sha256().replace(':', "");
-                    let expected_clean = expected_hex.trim().replace(':', "");
-                    if !actual_clean.eq_ignore_ascii_case(&expected_clean) {
-                        return json!({ "ok": false, "error": "中继固定证书 SHA-256 指纹不匹配" })
-                            .to_string();
-                    }
-                }
-                if let Err(e) = cert.validate_for(&endpoint) {
-                    return json!({ "ok": false, "error": e.to_string() }).to_string();
-                }
-                Some(cert)
-            }
-            None => None,
-        };
-        let peer_assist = parse_peer_assist(spec.peer_assist.as_deref());
-        parsed_relays.push((endpoint, access_key, pinned_cert, peer_assist));
-    }
+    let parsed_relays = if acceptor.is_some() {
+        match parse_relay_specs(req.relays, true) {
+            Ok(relays) => relays,
+            Err(err) => return json!({ "ok": false, "error": err.to_string() }).to_string(),
+        }
+    } else {
+        Vec::new()
+    };
 
     let screen_w = req.screen_width.clamp(240, 8192);
     let screen_h = req.screen_height.clamp(240, 8192);
@@ -475,60 +563,19 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
         control_tx,
         stop_tx,
         relays: Mutex::new(Vec::new()),
+        relay_identity: acceptor.as_ref().map(|_| HostRelayIdentity {
+            runtime: runtime.handle().clone(),
+            device_id,
+            owner_key,
+            local_port,
+        }),
         platform_relay: Mutex::new(None),
         accounts: account::Accounts::default(),
     });
 
-    let inst_for_relays = instance.clone();
-    runtime.block_on(async {
-        let mut regs = Vec::with_capacity(parsed_relays.len());
-        for (endpoint, access_key, pinned_cert, peer_assist) in parsed_relays {
-            let ep_label = endpoint.address();
-            let status_inst = inst_for_relays.clone();
-            let status_ep = ep_label.clone();
-            let path_inst = inst_for_relays.clone();
-            let path_ep = ep_label;
-            let reg = RelayHostRegistration::start(RelayHostConfig {
-                endpoint,
-                credential: RelayCredential::AccessKey(access_key),
-                device_id,
-                owner_key,
-                local_port,
-                trust: pinned_cert.into(),
-                peer_assist,
-                on_status: Some(Arc::new(move |st| {
-                    let (state_str, err_opt) = match st {
-                        RelayHostStatus::Connecting => ("connecting", None),
-                        RelayHostStatus::Online => ("online", None),
-                        RelayHostStatus::Failed(err) => ("failed", Some(err)),
-                    };
-                    status_inst.emit(json!({
-                        "event": "relayStatus",
-                        "endpoint": status_ep,
-                        "state": state_str,
-                        "error": err_opt,
-                    }));
-                })),
-                on_peer_path: Some(Arc::new(move |path| {
-                    let path_str = match path {
-                        RelayPeerPathState::Relay => "relay",
-                        RelayPeerPathState::Checking => "checking",
-                        RelayPeerPathState::Direct(RelayCandidateKind::Host) => "directLan",
-                        RelayPeerPathState::Direct(_) => "directP2p",
-                        RelayPeerPathState::RelayFaster => "relayFaster",
-                        RelayPeerPathState::Unreachable => "unreachable",
-                    };
-                    path_inst.emit(json!({
-                        "event": "relayPeerPath",
-                        "endpoint": path_ep,
-                        "path": path_str,
-                    }));
-                })),
-            });
-            regs.push(reg);
-        }
-        *inst_for_relays.relays.lock().unwrap() = regs;
-    });
+    if let Err(err) = instance.replace_relays(parsed_relays) {
+        return json!({ "ok": false, "error": err.to_string() }).to_string();
+    }
 
     let handle = NEXT_HOST_HANDLE.fetch_add(1, Ordering::Relaxed);
     HOSTS.lock().unwrap().insert(handle, instance.clone());
@@ -793,8 +840,8 @@ async fn serve_mobile_host(
         let peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>> =
             Some(Arc::new(move |secret| {
                 let regs = relay_assist_inst.relays.lock().unwrap();
-                for reg in regs.iter() {
-                    reg.enable_peer_assist(secret);
+                for bound in regs.iter() {
+                    bound.registration.enable_peer_assist(secret);
                 }
                 if let Some(reg) = relay_assist_inst.platform_relay.lock().unwrap().as_ref() {
                     reg.enable_peer_assist(secret);
@@ -2016,6 +2063,13 @@ pub fn host_command_json(handle: u64, cmd_json: &str) -> String {
         Err(e) => return json!({ "ok": false, "error": format!("命令无效：{e}") }).to_string(),
     };
     match parsed {
+        HostBridgeCommand::ReplaceRelays { relays } => {
+            match parse_relay_specs(relays, false).and_then(|configs| inst.replace_relays(configs))
+            {
+                Ok(()) => json!({ "ok": true }).to_string(),
+                Err(err) => json!({ "ok": false, "error": err.to_string() }).to_string(),
+            }
+        }
         HostBridgeCommand::SetAllowControl { allowed } => {
             inst.shared.lock().unwrap().allow_control = allowed;
             let _ = inst.control_tx.send(ListenerControl::AllowControl(allowed));
@@ -2115,8 +2169,8 @@ pub fn stop_host(handle: u64) {
         reg.stop();
     }
     let mut regs = inst.relays.lock().unwrap();
-    for reg in regs.drain(..) {
-        reg.stop();
+    for bound in regs.drain(..) {
+        bound.registration.stop();
     }
 }
 

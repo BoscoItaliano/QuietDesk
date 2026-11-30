@@ -20,7 +20,10 @@ import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.view.WindowManager;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -133,12 +136,16 @@ public final class HostCaptureService extends Service {
     private String streamSummary = "";
     private String lastError = "";
     private AccountManager account;
+    private DeviceRecordStore relayStore;
+    private byte[] relayConfigurationHash;
     private final LinkedHashMap<String, AccountApproval> accountApprovals = new LinkedHashMap<>();
     private final AccountManager.Listener accountListener = (state, failure) -> {
         String phase = state.optString("phase");
         if (hostHandle != 0 && pairingCode.isEmpty()
                 && ("loggedOut".equals(phase) || "suspended".equals(phase))) {
             stopSharingAndSelf();
+        } else {
+            reconcileRelayNodes();
         }
     };
 
@@ -360,6 +367,8 @@ public final class HostCaptureService extends Service {
             cfg.put("storageDir", clipRoot.getAbsolutePath());
 
             JSONArray relayArr = effectiveCode.isEmpty() ? new JSONArray() : buildRelayConfigs(store);
+            relayStore = store;
+            relayConfigurationHash = relayDigest(relayArr);
             cfg.put("relays", relayArr);
             this.relaySummary = relayArr.length() > 0 ? ("连接中 (" + relayArr.length() + " 节点)") : "未配置";
 
@@ -408,11 +417,34 @@ public final class HostCaptureService extends Service {
         }
     }
 
+    private static byte[] relayDigest(JSONArray nodes) throws Exception {
+        return MessageDigest.getInstance("SHA-256").digest(nodes.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void reconcileRelayNodes() {
+        if (hostHandle == 0 || pairingCode.isEmpty() || relayStore == null) return;
+        try {
+            JSONArray relays = buildRelayConfigs(relayStore);
+            byte[] digest = relayDigest(relays);
+            if (Arrays.equals(digest, relayConfigurationHash)) return;
+            JSONObject request = new JSONObject().put("cmd", "replaceRelays").put("relays", relays);
+            JSONObject response = new JSONObject(NativeBridge.hostCommand(hostHandle, request.toString()));
+            if (response.optBoolean("ok")) {
+                relayConfigurationHash = digest;
+                relaySummary = relays.length() == 0 ? "未配置" : "连接中 (" + relays.length() + " 节点)";
+                updateForegroundBanner();
+                publishSnapshot();
+            }
+        } catch (Exception ignored) {
+            // The next account snapshot retries without exposing relay configuration.
+        }
+    }
+
     private static JSONArray buildRelayConfigs(DeviceRecordStore store) {
         JSONArray arr = new JSONArray();
-        for (RelayNodeStore.RelayNode node : store.relays.list()) {
-            String hexKey = store.relays.loadAccessKey(node.endpoint);
-            byte[] keyBytes = hexToBytes(hexKey);
+        for (RelayNodeStore.Resolved entry : store.relays.resolvedNodes()) {
+            RelayNodeStore.RelayNode node = entry.node;
+            byte[] keyBytes = hexToBytes(entry.accessKey);
             if (keyBytes == null || keyBytes.length != 32) {
                 continue;
             }

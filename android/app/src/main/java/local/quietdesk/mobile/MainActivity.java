@@ -1269,7 +1269,9 @@ public final class MainActivity extends Activity {
     }
 
     private void showRelayNodeActionsDialog(final RelayNodeStore.RelayNode node) {
-        String[] ops = new String[] {"测速与鉴权验活", "编辑节点与证书固定", "删除该中继节点"};
+        String[] ops = node.accountRelayID.isEmpty()
+                ? new String[] {"测速与鉴权验活", "编辑节点与证书固定", "删除该中继节点"}
+                : new String[] {"测速与鉴权验活"};
         ui.alert()
                 .setTitle(node.displayTitle())
                 .setItems(ops, (d, which) -> {
@@ -1287,19 +1289,19 @@ public final class MainActivity extends Activity {
     }
 
     private void inspectRelayNodeAsync(final RelayNodeStore.RelayNode node) {
-        final String ak = store.relays.loadAccessKey(node.endpoint);
-        if (ak == null || ak.isEmpty()) {
-            Toast.makeText(this, "未找到该中继节点的接入密钥", Toast.LENGTH_SHORT).show();
-            return;
-        }
         Toast.makeText(this, "正在检测中继节点…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             try {
+                RelayNodeStore.Resolved relay = store.relays.resolve(node.endpoint, node.accountRelayID);
+                if (relay == null) throw new IllegalArgumentException("中继节点未配置或已不可用");
                 JSONObject req = new JSONObject();
                 req.put("endpoint", node.endpoint);
-                req.put("accessKey", ak);
-                if (!node.pinnedCertBase64.isEmpty()) {
-                    req.put("pinnedCert", node.pinnedCertBase64);
+                req.put("accessKey", relay.accessKey);
+                if (relay.node != null && !relay.node.pinnedCertBase64.isEmpty()) {
+                    req.put("pinnedCert", relay.node.pinnedCertBase64);
+                }
+                if (relay.node != null && !relay.node.accountRelayID.isEmpty() && !relay.node.fingerprint.isEmpty()) {
+                    req.put("certSHA256", relay.node.fingerprint);
                 }
                 JSONObject res = new JSONObject(NativeBridge.relayInspectNode(req.toString()));
                 if (res.optBoolean("ok")) {
@@ -1323,6 +1325,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showRelayNodeEditorDialog(final RelayNodeStore.RelayNode existing) {
+        if (existing != null && !existing.accountRelayID.isEmpty()) return;
         ScrollView scroll = new ScrollView(this);
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);

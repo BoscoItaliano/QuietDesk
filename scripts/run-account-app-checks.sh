@@ -168,6 +168,36 @@ with tempfile.TemporaryDirectory(prefix="macos-id.", dir=root) as temporary:
         raise RuntimeError("native ID fixture did not stop cleanly")
 PYTHON
 
+relay_check_bundle="$check_root/AccountRelaySyncAppChecks.app"
+mkdir -p "$relay_check_bundle/Contents/MacOS"
+cat > "$relay_check_bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>local.quietdesk.account.wp36-relay-checks</string>
+    <key>CFBundleExecutable</key><string>AccountRelaySyncAppChecks</string>
+    <key>CFBundleName</key><string>QuietDesk Synthetic Relay Sync Checks</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>LSBackgroundOnly</key><true/>
+</dict></plist>
+PLIST
+relay_sync_check="$relay_check_bundle/Contents/MacOS/AccountRelaySyncAppChecks"
+swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+    -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+    "${core_objects[@]}" "$build_directory"/QuietDesk.build/*.swift.o \
+    AppChecks/{RelaySyncLiveFixture,AccountRelaySyncAppChecks}.swift -o "$relay_sync_check"
+python3 - "$check_root" "$relay_sync_check" <<'PYTHON'
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+root, executable = map(Path, sys.argv[1:])
+with tempfile.TemporaryDirectory(prefix="macos-relay-sync.", dir=root) as temporary:
+    subprocess.run([executable, root / "QuietDeskTailnet", root / "native-id-fixture", temporary],
+                   check=True, timeout=90)
+PYTHON
+
 if [[ "${QUIETDESK_ACCOUNT_SKIP_HEADSCALE:-0}" == 1 ]]; then
     echo "SKIP real Headscale Swift viewer fixture (account service and host checks ran)"
     exit 0

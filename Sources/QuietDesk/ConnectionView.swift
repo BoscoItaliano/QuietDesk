@@ -273,8 +273,8 @@ struct ConnectionView: View {
         }
         .sheet(isPresented: $showRelaySettings) {
             RelaySettingsView(
-                enabled: model.relayEnabled, nodes: model.relayNodes, deviceID: model.relayDeviceID,
-                locked: model.relaySettingsLocked, nodeNames: model.relayNodeNames,
+                enabled: model.relayEnabled, nodes: model.manualRelayNodes, deviceID: model.relayDeviceID,
+                locked: model.relaySettingsLocked, nodeNames: model.manualRelayNodeNames, accountNodes: model.accountRelayNodes,
                 measurements: model.relayNodeMeasurements, nodeInfos: model.relayNodeInfos,
                 probing: model.relayProbing, measure: { model.measureRelayNodes() },
                 loadTrust: model.relayCertificate,

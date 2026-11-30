@@ -132,10 +132,10 @@ struct SharingView: View {
         .sheet(isPresented: $showRelaySettings) {
             RelaySettingsView(
                 enabled: model.relayEnabled,
-                nodes: model.relayNodes,
+                nodes: model.manualRelayNodes,
                 deviceID: model.relayDeviceID,
                 locked: model.relaySettingsLocked,
-                nodeNames: model.relayNodeNames,
+                nodeNames: model.manualRelayNodeNames, accountNodes: model.accountRelayNodes,
                 measurements: model.relayNodeMeasurements,
                 nodeInfos: model.relayNodeInfos,
                 probing: model.relayProbing,

@@ -5,7 +5,14 @@ import SwiftUI
 struct MobileRelaySettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     let relayStore: MobileRelayStore
+    let currentNodes: [MobileRelayNodeRecord]?
     let onChanged: () -> Void
+
+    init(relayStore: MobileRelayStore, currentNodes: [MobileRelayNodeRecord]? = nil, onChanged: @escaping () -> Void) {
+        self.relayStore = relayStore
+        self.currentNodes = currentNodes
+        self.onChanged = onChanged
+    }
 
     @State private var nodes: [MobileRelayNodeRecord] = []
     @State private var showingAddSheet = false
@@ -68,16 +75,19 @@ struct MobileRelaySettingsSheet: View {
                             }
                             .contentShape(Rectangle())
                             .onTapGesture {
+                                guard node.accountRelayID == nil else { return }
                                 editingNode = node
                                 showingAddSheet = true
                             }
                             .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    relayStore.remove(node.endpoint)
-                                    reloadNodes()
-                                    onChanged()
-                                } label: {
-                                    Label("删除", systemImage: "trash")
+                                if node.accountRelayID == nil {
+                                    Button(role: .destructive) {
+                                        relayStore.remove(node.endpoint)
+                                        reloadNodes()
+                                        onChanged()
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
                                 }
                             }
                         }
@@ -106,6 +116,7 @@ struct MobileRelaySettingsSheet: View {
             .onAppear {
                 reloadNodes()
             }
+            .onChange(of: currentNodes) { _, _ in reloadNodes() }
             .sheet(isPresented: $showingAddSheet) {
                 MobileRelayNodeEditorSheet(
                     relayStore: relayStore,

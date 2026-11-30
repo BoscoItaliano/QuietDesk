@@ -614,12 +614,11 @@ public final class NetworkTunnelDialogs {
                 if (!"direct".equals(rec.relayStrategy) && !rec.relayEndpoint.isEmpty()) {
                     cmd.put("relayEndpoint", rec.relayEndpoint);
                     cmd.put("relayDeviceId", rec.relayDeviceId);
-                    String ak = relayStore.loadAccessKey(rec.relayEndpoint);
-                    if (ak != null) cmd.put("relayAccessKey", ak);
-                    RelayNodeStore.RelayNode node = relayStore.find(rec.relayEndpoint);
-                    if (node != null && !node.pinnedCertBase64.isEmpty()) {
-                        cmd.put("relayPinnedCert", node.pinnedCertBase64);
+                    RelayNodeStore.Resolved relay = relayStore.resolve(rec.relayEndpoint, rec.accountRelayID);
+                    if (relay == null && !rec.accountRelayID.isEmpty()) {
+                        throw new IllegalArgumentException("来自账号的中继节点已不可用");
                     }
+                    if (relay != null) relay.addViewerCredentials(cmd);
                 }
                 JSONObject res = new JSONObject(NativeBridge.portMappingCommand(cmd.toString()));
                 activity.runOnUiThread(() -> {

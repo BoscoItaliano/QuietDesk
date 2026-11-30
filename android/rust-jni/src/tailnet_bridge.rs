@@ -9,8 +9,8 @@ use quietdesk_core::port_mapping::{
     PortMappingState, PortMappingTarget, PortMappingViewer, PortMappingViewerConfig,
 };
 use quietdesk_core::relay::{
-    self, RelayConnectionStrategy, RelayCredential, RelayEndpoint, RelayNodeCertificate,
-    RelayPeerAssistMode, RelayViewerBridge, RelayViewerConfig,
+    self, RelayConnectionStrategy, RelayCredential, RelayEndpoint, RelayPeerAssistMode,
+    RelayViewerBridge, RelayViewerConfig,
 };
 use quietdesk_core::tailnet::{TailnetSource, ordered_sources, parse_tailnet_address};
 use serde::Deserialize;
@@ -710,6 +710,8 @@ enum PortMappingCmd {
         relay_device_id: Option<String>,
         relay_strategy: Option<RelayConnectionStrategy>,
         relay_pinned_cert: Option<String>,
+        #[serde(rename = "relayCertSHA256")]
+        relay_cert_sha256: Option<String>,
     },
     Status {
         id: Option<String>,
@@ -767,6 +769,7 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
             relay_device_id,
             relay_strategy,
             relay_pinned_cert,
+            relay_cert_sha256,
         } => {
             let target = match PortMappingTarget::new(&target_host, target_port) {
                 Ok(t) => t,
@@ -874,18 +877,14 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
                 else {
                     return json!({ "ok": false, "error": "缺少目标设备中继标识" }).to_string();
                 };
-                let pinned = match relay_pinned_cert
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => match RelayNodeCertificate::from_base64_or_pem(raw) {
-                        Ok(c) => Some(c),
-                        Err(err) => {
-                            return json!({ "ok": false, "error": err.to_string() }).to_string();
-                        }
-                    },
-                    None => None,
+                let trust = match crate::configured_relay_trust(
+                    relay_pinned_cert.as_deref(),
+                    relay_cert_sha256.as_deref(),
+                ) {
+                    Ok(trust) => trust,
+                    Err(err) => {
+                        return json!({ "ok": false, "error": err.to_string() }).to_string();
+                    }
                 };
 
                 let rb_res = if tokio::runtime::Handle::try_current().is_ok() {
@@ -895,7 +894,7 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
                                 endpoint: ep,
                                 credential: RelayCredential::AccessKey(ak),
                                 device_id: rdev,
-                                trust: pinned.into(),
+                                trust,
                                 udp_enabled: false,
                                 peer_assist: RelayPeerAssistMode::Off,
                                 on_peer_path: None,
@@ -909,7 +908,7 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
                         endpoint: ep,
                         credential: RelayCredential::AccessKey(ak),
                         device_id: rdev,
-                        trust: pinned.into(),
+                        trust,
                         udp_enabled: false,
                         peer_assist: RelayPeerAssistMode::Off,
                         on_peer_path: None,

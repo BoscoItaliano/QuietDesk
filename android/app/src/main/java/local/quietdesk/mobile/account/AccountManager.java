@@ -48,7 +48,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
     private final AtomicLong nextID = new AtomicLong(1);
     private final AtomicLong instanceGeneration = new AtomicLong();
     private final Set<Listener> listeners = new HashSet<>();
-    private JSONObject state = new JSONObject();
+    private volatile JSONObject state = new JSONObject();
     private String failure = "";
     private volatile boolean ready;
     private boolean starting;
