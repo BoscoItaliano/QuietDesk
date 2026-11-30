@@ -275,13 +275,14 @@ public final class MobileRelayStore: @unchecked Sendable {
 
     public func inspectNode(
         endpoint: RelayEndpoint,
+        requiring accountRelayID: String? = nil,
         targetDeviceID: UUID? = nil,
         currentAppVersion: String = "0.7.3"
     ) async throws -> (measurement: RelayNodeProbe.Measurement, info: RelayNodeInspector.Info) {
-        guard let credentials = try credentials(for: endpoint) else {
+        let measurement = await RelayNodeProbe.measure(endpoint, attempts: 2, timeout: 2.5)
+        guard let credentials = try credentials(for: endpoint, requiring: accountRelayID) else {
             throw RelayServiceError.unauthorized
         }
-        let measurement = await RelayNodeProbe.measure(endpoint, attempts: 2, timeout: 2.5)
         let infoResult = await RelayNodeInspector.inspect(
             endpoint: endpoint,
             credential: .accessKey(credentials.accessKey),

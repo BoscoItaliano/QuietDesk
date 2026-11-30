@@ -1531,7 +1531,8 @@ final class DeskModel: ObservableObject, Identifiable {
             if accountRelayID != nil { throw RelayServiceError.unauthorized }
             return nil
         }
-        return RelayConfiguredCredentials(accessKey: access.data, certificate: try relayCertificate(for: endpoint))
+        return RelayConfiguredCredentials(accessKey: access.data, certificate: try relayCertificate(for: endpoint),
+                                          accountRelayID: accountRelayID)
     }
 
     private func applyAccountRelayConfiguration(_ snapshot: AccountStateSnapshot?) {
@@ -3559,8 +3560,10 @@ final class DeskModel: ObservableObject, Identifiable {
             var records = connections
             records[index].address = target.address
             records[index].port = target.port
+            if records[index].relay?.endpoint != target.relay?.endpoint || records[index].accountRelayID == nil {
+                records[index].accountRelayID = target.accountRelayID
+            }
             records[index].relay = target.relay
-            records[index].accountRelayID = target.accountRelayID
             if let source = target.preferredTailnetSource, source != records[index].tailnetSource {
                 records[index].tailnetSource = source
                 records[index].tailnetControlURL = target.preferredTailnetControlURL
@@ -3889,6 +3892,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let active = session?.relay?.endpoint == endpoint ? session : nil
         let required = accountRelayID ?? active?.accountRelayID
         let configured = try relayCredentials(for: endpoint, requiring: required)
+        let scopedID = required ?? configured?.accountRelayID
         guard let access = active?.relayAccessKey ?? configured?.accessKey else { return nil }
         var openedBridge: RelayViewerBridge?
         return .init(label: "中继 · \(relayNodeDisplayName(endpoint.address))", viewerNetworkFailure: { message in
@@ -3899,7 +3903,7 @@ final class DeskModel: ObservableObject, Identifiable {
             return Self.mappingRelayFailure(failure)
         }, classifiedOpen: { [weak self] ready, failed in
             guard let self, self.relayEnabled else { throw DeskError.invalid("请先启用此设备使用的中继服务") }
-            let current = try required.map { id in
+            let current = try scopedID.map { id in
                 try self.relayCredentials(for: endpoint, requiring: id)
             } ?? nil
             let bridge = try RelayViewerBridge(endpoint: endpoint, credential: .accessKey(current?.accessKey ?? access),
@@ -4839,7 +4843,8 @@ final class DeskModel: ObservableObject, Identifiable {
         else if let preferred { endpoints.removeAll { $0 == preferred }; endpoints.insert(preferred, at: 0) }
         var routes: [RelayRoute] = []
         for endpoint in endpoints {
-            guard let credentials = try relayCredentials(for: endpoint) else { continue }
+            let required = endpoint == preferred ? accountRelayID : nil
+            guard let credentials = try relayCredentials(for: endpoint, requiring: required) else { continue }
             routes.append(RelayRoute(info: try RelayConnectionInfo(endpoint: endpoint, deviceID: deviceID, strategy: strategy),
                                      credentials: credentials))
         }
@@ -5401,7 +5406,8 @@ final class DeskModel: ObservableObject, Identifiable {
         var firstFailure: Error?
         for endpoint in endpoints {
             do {
-                guard let credentials = try relayCredentials(for: endpoint) else {
+                let required = endpoint == record.relay?.endpoint ? record.accountRelayID : nil
+                guard let credentials = try relayCredentials(for: endpoint, requiring: required) else {
                     throw DeskError.invalid("此中继节点尚未保存接入码，请打开中继设置")
                 }
                 let info = try RelayConnectionInfo(endpoint: endpoint, deviceID: identity.deviceID, strategy: .relay)
@@ -5532,16 +5538,18 @@ final class DeskModel: ObservableObject, Identifiable {
                 Self.setAutoUnlock(Self.autoUnlocks(source), for: record.id)
             }
             let oldRelayID = record.effectiveRelayDeviceID
+            let relayScope = record.relay?.endpoint == target.relay?.endpoint
+                ? record.accountRelayID ?? target.accountRelayID : target.accountRelayID
             if target.reuseSavedRecord {
                 if let previous = record.relay, let relay = target.relay {
                     record.relay = try RelayConnectionInfo(endpoint: relay.endpoint, deviceID: relay.deviceID, strategy: previous.strategy)
-                    record.accountRelayID = target.accountRelayID
+                    record.accountRelayID = relayScope
                 }
             } else {
                 record.address = target.address
                 record.port = target.port
                 record.relay = target.relay
-                record.accountRelayID = target.accountRelayID
+                record.accountRelayID = relayScope
             }
             if let bridge {
                 record.tailnetSource = bridge.source

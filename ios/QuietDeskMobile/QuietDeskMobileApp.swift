@@ -142,7 +142,7 @@ final class MobileHomeViewModel: ObservableObject {
             relayAccessKey: relayCredentials?.accessKey,
             relayCertificate: relayCredentials?.certificate,
             relayLeafPin: relayCredentials?.leafPin,
-            accountRelayID: record.accountRelayID,
+            accountRelayID: record.accountRelayID ?? relayCredentials?.accountRelayID,
             relayPeerAssist: relayAssist
         ))
     }
@@ -247,8 +247,8 @@ final class MobileHomeViewModel: ObservableObject {
             wolConfig = nil
         }
         let accountRelayID = relayInfo.flatMap { relay in
-            if let node = relayStore.node(for: relay.endpoint) { return node.accountRelayID }
-            return savedRecords.first { $0.id == editingID && $0.relay?.endpoint == relay.endpoint }?.accountRelayID
+            let saved = savedRecords.first { $0.id == editingID && $0.relay?.endpoint == relay.endpoint }?.accountRelayID
+            return saved ?? relayStore.node(for: relay.endpoint)?.accountRelayID
         }
         let saved = try store.upsert(
             id: editingID,

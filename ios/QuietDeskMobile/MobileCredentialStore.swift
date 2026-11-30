@@ -377,8 +377,9 @@ public final class MobileDeviceStore: @unchecked Sendable {
                 if !name.isEmpty { updated.name = name }
                 updated.lastConnected = Date()
                 if let videoSettings { updated.videoSettings = videoSettings }
+                let existingScope = relay != nil && updated.relay?.endpoint == relay?.endpoint ? updated.accountRelayID : nil
                 updated.relay = relay
-                updated.accountRelayID = accountRelayID
+                updated.accountRelayID = existingScope ?? accountRelayID
                 if let deviceID { updated.deviceID = deviceID }
                 if let wakeOnLAN { updated.wakeOnLAN = wakeOnLAN }
                 state.records[existingIndex] = updated

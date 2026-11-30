@@ -137,17 +137,19 @@ struct MobileRelaySettingsSheet: View {
         probingNodeID = node.id
         Task {
             do {
-                let (measurement, info) = try await relayStore.inspectNode(endpoint: node.endpoint)
+                let (measurement, info) = try await relayStore.inspectNode(endpoint: node.endpoint, requiring: node.accountRelayID)
                 let rttText = measurement.milliseconds.map { String(format: "%.0f ms", $0) } ?? "未测出"
                 let caps = RelayNodeNaming.capabilityLabel(info.capabilities)
                 let ver = info.versionStatus.badgeText
                 await MainActor.run {
-                    probingNodeID = nil
+                    if probingNodeID == node.id { probingNodeID = nil }
+                    guard relayStore.node(for: node.endpoint) == node else { return }
                     probeStatusByNode[node.id] = "在线 · \(rttText) · \(ver) · \(caps)"
                 }
             } catch {
                 await MainActor.run {
-                    probingNodeID = nil
+                    if probingNodeID == node.id { probingNodeID = nil }
+                    guard relayStore.node(for: node.endpoint) == node else { return }
                     probeStatusByNode[node.id] = "检测失败：\(error.localizedDescription)"
                 }
             }

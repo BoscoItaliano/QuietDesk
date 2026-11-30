@@ -271,9 +271,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private int stickyShift;
 
     private AccountManager relaySessionAccount;
+    private String effectiveAccountRelayID = "";
     private final AccountManager.Listener relayMembership = (state, failure) -> {
-        if (record == null || record.accountRelayID.isEmpty() || (sessionHandle == 0 && approvalHandle == 0)
-                || store.relays.resolve(record.relayEndpoint, record.accountRelayID) != null) return;
+        if (record == null || effectiveAccountRelayID.isEmpty() || (sessionHandle == 0 && approvalHandle == 0)
+                || store.relays.resolve(record.relayEndpoint, effectiveAccountRelayID) != null) return;
         polling = false;
         stopApproval();
         unregisterNetworkHandoffMonitor();
@@ -340,7 +341,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 startApproval();
             }
         }
-        if (!accountViewer && !record.accountRelayID.isEmpty()) {
+        if (!accountViewer && !effectiveAccountRelayID.isEmpty()) {
             relaySessionAccount = AccountManager.get(this);
             relaySessionAccount.addListener(relayMembership);
         }
@@ -1087,11 +1088,15 @@ public final class SessionActivity extends Activity implements TouchInputControl
             cfg.put("relayStrategy", record.relayStrategy);
             cfg.put("relayEndpoint", record.relayEndpoint);
             cfg.put("relayDeviceId", record.relayDeviceId);
-            RelayNodeStore.Resolved relay = store.relays.resolve(record.relayEndpoint, record.accountRelayID);
-            if (relay == null && !record.accountRelayID.isEmpty()) {
+            String required = effectiveAccountRelayID.isEmpty() ? record.accountRelayID : effectiveAccountRelayID;
+            RelayNodeStore.Resolved relay = store.relays.resolve(record.relayEndpoint, required);
+            if (relay == null && !required.isEmpty()) {
                 throw new IllegalArgumentException("来自账号的中继节点已不可用");
             }
-            if (relay != null) relay.addViewerCredentials(cfg);
+            if (relay != null) {
+                effectiveAccountRelayID = !required.isEmpty() ? required : relay.node == null ? "" : relay.node.accountRelayID;
+                relay.addViewerCredentials(cfg);
+            }
         }
         return cfg;
     }

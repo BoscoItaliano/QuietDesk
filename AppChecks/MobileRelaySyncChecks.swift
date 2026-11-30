@@ -44,6 +44,16 @@ func checkMobileRelaySync(rustLibrary: String, tailnetLibrary: String) async thr
           try store.credentials(for: endpoint)?.accessKey == manual.data else {
         throw RelaySyncCheckFailure("The manual mobile relay did not take precedence")
     }
+    let deviceStore = MobileDeviceStore(directory: directory.appendingPathComponent("records"), secrets: InMemoryMobileSecretStore())
+    let pairing = try PairingKey.generate()
+    let relay = try RelayConnectionInfo(endpoint: endpoint, deviceID: UUID(), strategy: .relay)
+    let scopedRecord = try deviceStore.upsert(address: "", port: 5908, name: "Scoped relay", code: pairing.code,
+                                               relay: relay, accountRelayID: reference)
+    let editedRecord = try deviceStore.upsert(id: scopedRecord.id, address: "", port: 5908, name: "Renamed relay",
+                                               code: pairing.code, relay: relay)
+    guard editedRecord.accountRelayID == reference else {
+        throw RelaySyncCheckFailure("Editing a same-address record removed the account relay scope")
+    }
     store.remove(endpoint)
     let persisted = try String(contentsOf: directory.appendingPathComponent("settings/relay_nodes.json"), encoding: .utf8)
     guard !persisted.contains(synced.accessKey), !persisted.contains(reference),

@@ -153,8 +153,9 @@ public final class DeviceRecordStore {
         }
 
         RelayNodeStore.RelayNode selectedRelay = cleanRelayEp.isEmpty() ? null : relays.find(cleanRelayEp);
-        String accountRelayID = selectedRelay != null ? selectedRelay.accountRelayID
-                : target != null && target.relayEndpoint.equals(cleanRelayEp) ? target.accountRelayID : "";
+        String accountRelayID = target != null && !cleanRelayEp.isEmpty()
+                && target.relayEndpoint.equals(cleanRelayEp) && !target.accountRelayID.isEmpty()
+                ? target.accountRelayID : selectedRelay != null ? selectedRelay.accountRelayID : "";
         String recordId = target != null ? target.id : UUID.randomUUID().toString();
         boolean requestApproval = pairingCode == null || pairingCode.trim().isEmpty();
         if (requestApproval) {
