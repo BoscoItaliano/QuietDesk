@@ -1,5 +1,24 @@
 # 构建与检查记录
 
+## Mobile session screens rebuilt around a toolbar and operations panel; remote lock / restart / shut down (2026-11-30, `e841bf5`, `a9fbe53`, `7de4a96`)
+
+- **What changed**
+  - `e841bf5` (protocol and hosts): `RemoteDesktopAction` gains `lockScreen`, `restartSystem` and `shutDownSystem` on the existing desktop action messages (35/36). Each is negotiated by its own optional hello field (`lockScreenActionV1`, `restartSystemV1`, `shutDownSystemV1`); a viewer sends only what the host advertised, and a host answers an unsupported action with an error result. Released hosts and viewers are unaffected.
+    - macOS host: lock uses the existing screen lock. Restart and shut down are graceful Apple events to loginwindow and are refused while the Mac is locked. They need a one-time Automation consent on the host Mac: the first request starts the system prompt and returns an explanatory error, later requests go through. `build-app.sh` adds `NSAppleEventsUsageDescription`; the Developer ID branch of `scripts/sign.sh` adds the `com.apple.security.automation.apple-events` entitlement.
+    - Windows host: `LockWorkStation`, and `ExitWindowsEx` (`EWX_REBOOT` / `EWX_POWEROFF`, no force flags) after enabling `SeShutdownPrivilege`. Android host: lock only.
+    - The macOS and Windows viewers get no new UI.
+  - `a9fbe53` (Android) and `7de4a96` (iOS): the session screen has no header any more. It is a black stage with a flat toolbar (bottom in portrait, right in landscape) and an in-window operations panel: connection row, tile strip (disconnect, rotate, sound, view only, full screen), touch-mode switch, and the pages Display, Security, More, System quick actions and Connection details. Every control is bound to session state and hidden when the host lacks the capability. The keyboard panel has an input-method tab and a two-page computer keyboard with a combination-key mode; pointer aids are a mouse-shaped virtual mouse in screen-touch mode and button discs plus a wheel slider in pointer mode. Restart and shut down ask for confirmation; host errors are shown in the session.
+- **What ran**
+  - `./scripts/run-all-checks.sh`: exit 0, 1,343 PASS, 0 FAIL, 0 SKIP (core checks `507 passed`, remote desktop action checks `16 passed`, Python tests `71`).
+  - `./scripts/run-mobile-interop-checks.sh`: `17 passed, 0 failed`; `./scripts/run-windows-interop-checks.sh`: `63 passed, 0 failed`.
+  - Rust: `cargo fmt --check`; `cargo clippy --locked -- -D warnings` on the host, `x86_64-pc-windows-gnullvm` and `aarch64-linux-android`; `cargo test --locked -p quietdesk-core` (242 unit and 20 loopback tests); `scripts/check-cargo-lock-age.py` (99 packages, lockfile unchanged).
+  - Packages built into `outputs/mobile-uu-alignment-20261129/final/` and checked by their scripts: Android arm64 and universal APK (16 KB zipalign, apksigner, local development key), unsigned iOS IPA, Windows x64 and arm64 ZIP (PE and DLL import checks), macOS Universal app (ad-hoc signature verified, `0.7.3` build `25`).
+  - Runtime walkthroughs on an Android emulator and an iOS simulator against a synthetic loopback host that logs requests and executes nothing: screenshots of 16 session states per platform in `outputs/mobile-uu-alignment-20261129/after/`, plus behaviour checks read from the host log (toolbar actions, the three system actions including a rejected request, keyboard keys and combinations, direct touch, virtual mouse, pointer controls, display, security and "more" pages, and capability gating against a host without the optional capabilities).
+- **Not verified**
+  - No real machine was locked, restarted or shut down. The macOS Apple event path and its consent prompt, the Windows calls and the Android host lock ran only through injected fakes or the synthetic host. The Developer ID signing branch was not exercised.
+  - No physical phone or tablet. The iOS simulator showed no software keyboard (a hardware keyboard was attached), so the input-method state was checked by typing through the focused field only. The earlier report of the iOS input-method panel closing at once was not reproduced; the code that closed it on a keyboard-hide notification is gone.
+  - The iOS IPA is unsigned, so its entitlement audit inspects no signature.
+
 ## 移动端全栈闭环（M-WP4–M-WP8）与四端跨平台回归审计（2026-11-29，`79cde11`、`96a309d`、`3f074a4`、`e3ee816`、`0a8176f`）
 
 - **做了什么**：
