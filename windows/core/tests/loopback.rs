@@ -1242,7 +1242,7 @@ async fn audio_encoded_before_a_pause_cannot_escape_after_the_same_epoch_resumes
 mod account_exchange {
     mod relay_ticket;
 
-    use quietdesk_core::account::{AccountBridge, AccountBridgeError, AccountCredential, DecisionAction, ExchangeMode, ExchangeResult};
+    use quietdesk_core::account::{AccountBridge, AccountBridgeError, AccountCredential, DecisionAction, DeviceId, ExchangeMode, ExchangeResult, SessionId};
     use quietdesk_core::account_exchange::{self, ExchangeError, HostExchangeResult, ViewerExchangeError};
     use quietdesk_core::pairing::PairingKey;
     use quietdesk_core::tls::CredentialScope;
@@ -1440,6 +1440,45 @@ mod account_exchange {
         let ExchangeResult::Rejected(rejection) = viewer_result.unwrap() else { panic!("rejection was not delivered") };
         assert_eq!(rejection.reason, "locked");
         assert_eq!(rejection.retry_after, 300);
+        viewer_bridge.verify();
+        host_bridge.verify();
+    }
+
+    #[tokio::test]
+    async fn id_exchange_passes_local_secret_to_the_kernel_and_flushes_the_rejected_session() {
+        let nid = DeviceId::try_from(987654321).unwrap();
+        let sid = SessionId::try_from("s_AAAAAAAAAAAAAAAAAAAAAA".to_owned()).unwrap();
+        let secret = "合成密码 Abcde";
+        let viewer_bridge = KernelScript::new(vec![
+            ("qdax.viewer.start", json!({"mode": "code", "nid": nid, "secret": secret, "session": sid}), Ok(json!({"session": "viewer", "send": V1}))),
+            viewer_next(),
+            (
+                "qdax.viewer.step",
+                json!({"session": "viewer", "recv": H2}),
+                Ok(json!({"done": true, "result": {"ok": false, "reason": "bad_secret", "message": "验证码不正确"}})),
+            ),
+        ]);
+        let host_bridge = KernelScript::new(vec![
+            host_start(),
+            host_next(),
+            (
+                "qdax.host.step",
+                json!({"session": "host", "recv": V2}),
+                Ok(json!({"done": true, "send": H2, "rejected": {"reason": "bad_secret"}, "endSession": sid})),
+            ),
+            ("session.flushEnd", json!({"session": sid}), Ok(json!({"ok": true}))),
+        ]);
+        let (viewer, mut listener) = duplex(128);
+        let accept = async {
+            let mut prefix = [0; 5];
+            listener.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(prefix, account_exchange::PREFIX);
+            account_exchange::serve(listener, &host_bridge, async |_| panic!("kernel already rejected the exchange")).await
+        };
+        let (viewer_result, host_result) = tokio::join!(account_exchange::request_code(viewer, &viewer_bridge, nid, secret, &sid), accept);
+        assert_eq!(host_result.unwrap(), HostExchangeResult::Rejected { reason: "bad_secret".into() });
+        let ExchangeResult::Rejected(rejection) = viewer_result.unwrap() else { panic!("rejection was not delivered") };
+        assert_eq!(rejection.reason, "bad_secret");
         viewer_bridge.verify();
         host_bridge.verify();
     }

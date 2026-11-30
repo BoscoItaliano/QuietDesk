@@ -19,7 +19,7 @@ use quietdesk_core::tls::{self, AuxiliaryRole, CredentialScope};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -164,16 +164,25 @@ fn start_relay(directory: &FixtureDir, identity: &Identity, signer: Option<&PKey
             command.arg("--access-key-file").arg(access).arg("--state").arg(directory.0.join("state.json"));
         }
     }
-    let mut child = RelayChild(command.stdout(Stdio::piped()).spawn().expect("start isolated Go relay"));
-    let output = child.0.stdout.take().unwrap();
-    let (ready, listening) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        let _ = ready.send(BufReader::new(output).read_line(&mut line).map(|_| line));
-    });
-    let reply = listening.recv_timeout(WAIT).expect("Go relay did not report its loopback listener").unwrap();
-    let endpoint = RelayEndpoint::parse(reply.trim().strip_prefix("QuietDesk relay listening on ").expect("Go relay listener address missing")).unwrap();
-    (child, endpoint)
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    for _ in 0..8 {
+        let mut child = RelayChild(command.spawn().expect("start isolated Go relay"));
+        let output = child.0.stdout.take().unwrap();
+        let (ready, listening) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = ready.send(BufReader::new(output).read_line(&mut line).map(|_| line));
+        });
+        let reply = listening.recv_timeout(WAIT).expect("Go relay did not report its loopback listener").unwrap();
+        if let Some(address) = reply.trim().strip_prefix("QuietDesk relay listening on ") {
+            return (child, RelayEndpoint::parse(address).unwrap());
+        }
+        assert!(reply.is_empty(), "Go relay listener address missing");
+        let mut error = String::new();
+        child.0.stderr.take().unwrap().read_to_string(&mut error).unwrap();
+        assert!(error.contains("address already in use"), "Go relay exited without opening its listener");
+    }
+    panic!("could not bind the Go relay's paired TCP and UDP ports");
 }
 
 fn base64url(bytes: &[u8]) -> String {
@@ -279,8 +288,35 @@ async fn go_relay_ticket_renews_circuits_on_the_same_qdax_route_without_interrup
         let (viewer_kernel, host_kernel) = approved_exchange(host_id, &grant);
         let host_grant = grant.clone();
         let local_port = listener.local_addr().unwrap().port();
+        let udp_host = tokio::spawn(async move {
+            let mut buffer = [0; 128];
+            while let Ok((count, sender)) = udp.recv_from(&mut buffer).await {
+                if count > 0 {
+                    udp.send_to(&buffer[..count], sender).await.unwrap();
+                }
+            }
+        });
+        host.use_next(NextTicket::Expired);
+        let registration = Arc::new(RelayHostRegistration::start(RelayHostConfig {
+            endpoint: endpoint.clone(),
+            credential: host.credential.clone(),
+            trust: identity.pin(),
+            device_id: host_id,
+            owner_key: [19; 32],
+            local_port,
+            peer_assist: RelayPeerAssistMode::On,
+            on_status: None,
+            on_peer_path: None,
+        }));
+        let direct = TcpStream::connect((Ipv4Addr::LOCALHOST, local_port)).await.unwrap();
+        let (accepted, address) = listener.accept().await.unwrap();
+        assert!(!registration.owns_local_endpoint(address));
+        drop((direct, accepted));
+        let host_registration = registration.clone();
         let tcp_host = tokio::spawn(async move {
-            let (mut exchange, _) = listener.accept().await.unwrap();
+            let (mut exchange, address) = listener.accept().await.unwrap();
+            assert!(host_registration.owns_local_endpoint(address));
+            let mut addresses = vec![address];
             assert_eq!(classify(&mut exchange).await.unwrap(), Incoming::Exchange);
             let response = serve(exchange, &host_kernel, async |_| Ok(Some(host_grant.clone()))).await.unwrap();
             assert_eq!(response, HostExchangeResult::Approved);
@@ -288,7 +324,9 @@ async fn go_relay_ticket_renews_circuits_on_the_same_qdax_route_without_interrup
             let acceptor = tls::Acceptor::new_trusted(host_grant.id, &host_grant.key).unwrap();
             let mut echoes = JoinSet::new();
             for role in [None, Some(AuxiliaryRole::Video)] {
-                let (mut local, _) = listener.accept().await.unwrap();
+                let (mut local, address) = listener.accept().await.unwrap();
+                assert!(host_registration.owns_local_endpoint(address));
+                addresses.push(address);
                 assert_eq!(classify(&mut local).await.unwrap(), Incoming::Trusted(host_grant.id));
                 let (negotiated, stream) = acceptor.accept_role(local).await.unwrap();
                 assert_eq!(negotiated, role);
@@ -300,26 +338,7 @@ async fn go_relay_ticket_renews_circuits_on_the_same_qdax_route_without_interrup
             while let Some(result) = echoes.join_next().await {
                 result.unwrap();
             }
-        });
-        let udp_host = tokio::spawn(async move {
-            let mut buffer = [0; 128];
-            while let Ok((count, sender)) = udp.recv_from(&mut buffer).await {
-                if count > 0 {
-                    udp.send_to(&buffer[..count], sender).await.unwrap();
-                }
-            }
-        });
-        host.use_next(NextTicket::Expired);
-        let registration = RelayHostRegistration::start(RelayHostConfig {
-            endpoint: endpoint.clone(),
-            credential: host.credential.clone(),
-            trust: identity.pin(),
-            device_id: host_id,
-            owner_key: [19; 32],
-            local_port,
-            peer_assist: RelayPeerAssistMode::On,
-            on_status: None,
-            on_peer_path: None,
+            addresses
         });
         loop {
             match registration.status() {
@@ -344,7 +363,7 @@ async fn go_relay_ticket_renews_circuits_on_the_same_qdax_route_without_interrup
         assert_eq!(credential, grant);
         viewer_kernel.verify();
 
-        let mut control = tls::connect_trusted("127.0.0.1", bridge.local_port(), credential.id, &credential.key).await.unwrap();
+        let mut control = tls::connect_trusted_on(bridge.connect_tcp().await.unwrap(), credential.id, &credential.key).await.unwrap();
         echo(&mut control, b"account control").await;
 
         let media = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -363,7 +382,8 @@ async fn go_relay_ticket_renews_circuits_on_the_same_qdax_route_without_interrup
         let mut video = tls::connect_trusted_auxiliary(bridge_addr, credential.id, &credential.key, AuxiliaryRole::Video).await.unwrap();
         echo(&mut video, b"new video circuit").await;
         viewer.use_next(NextTicket::WrongTarget);
-        reject_circuit(&bridge).await;
+        let error = bridge.connect_tcp().await.unwrap_err();
+        assert_eq!(error.to_string(), "中继节点不支持或未接受账号票据");
         media.send(b"lease still open").await.unwrap();
         let count = media.recv(&mut received).await.unwrap();
         assert_eq!(&received[..count], b"lease still open");
@@ -374,7 +394,10 @@ async fn go_relay_ticket_renews_circuits_on_the_same_qdax_route_without_interrup
         drop(control);
         bridge.stop();
         registration.stop();
-        tcp_host.await.unwrap();
+        let addresses = tcp_host.await.unwrap();
+        while addresses.iter().any(|address| registration.owns_local_endpoint(*address)) {
+            sleep(Duration::from_millis(5)).await;
+        }
         udp_host.abort();
     })
     .await

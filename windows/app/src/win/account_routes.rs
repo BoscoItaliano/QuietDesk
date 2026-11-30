@@ -1,5 +1,5 @@
 use super::account::{Account, LineLease, Membership, unix_time};
-use quietdesk_core::account::{AccountBridge, AccountCredential, AccountDevice, AccountRoute, ExchangeMode, ExchangeResult, RoutePlan};
+use quietdesk_core::account::{AccountBridge, AccountCredential, AccountDevice, AccountRoute, ExchangeResult, RoutePlan};
 use quietdesk_core::account_exchange::request_account;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
@@ -68,12 +68,13 @@ impl ViewerTarget {
             .map_err(|_| DeskError::platform("无法读取账号线路"))?
             .map_err(|error| DeskError::invalid(format!("无法连接「{}」：{error}", self.device.name)))?;
         let plan: RoutePlan = serde_json::from_value(response).map_err(|_| DeskError::invalid("账号线路计划无效"))?;
-        if plan.mode != ExchangeMode::Account || plan.target.uuid != self.device.uuid || plan.routes.is_empty() {
-            return Err(DeskError::invalid(format!("无法连接「{}」：没有可用线路", self.device.name)));
-        }
+        let routes = match plan {
+            RoutePlan::Account { target, routes } if target.uuid == self.device.uuid && !routes.is_empty() => routes,
+            _ => return Err(DeskError::invalid(format!("无法连接「{}」：没有可用线路", self.device.name))),
+        };
 
         let mut all_closed_after_prefix = true;
-        for route in plan.routes {
+        for route in routes {
             let dial = match self.prepare_route(&route).await {
                 Ok(dial) => dial,
                 Err(_) => {
@@ -177,6 +178,7 @@ impl ViewerRoute {
                 .snapshot()
                 .and_then(|snapshot| snapshot.lines.iter().find(|item| item.id == *line).map(|item| item.name.clone()))
                 .unwrap_or_else(|| if line == "platform" { "公共网络".into() } else { "账号线路".into() }),
+            AccountRoute::Relay(_) => "平台中继".into(),
         }
     }
 
@@ -192,6 +194,7 @@ impl ViewerRoute {
         let route = match &self.route {
             AccountRoute::Lan { .. } => "lan".into(),
             AccountRoute::Line { line, .. } => format!("line:{line}"),
+            AccountRoute::Relay(_) => "relay".into(),
         };
         let result = if end.host_ended || end.local_stop { "ok" } else { "failed" };
         let params = json!({"peer":self.device.uuid,"role":"viewer","mode":"account","route":route,

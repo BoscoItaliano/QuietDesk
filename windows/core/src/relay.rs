@@ -15,7 +15,7 @@ use openssl::x509::store::X509StoreBuilder;
 use openssl::x509::verify::{X509VerifyFlags, X509VerifyParam, X509VerifyParamRef};
 use openssl::x509::{X509, X509PurposeId, X509Ref, X509StoreContext};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -23,8 +23,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
-use tokio::sync::{mpsc, watch};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket, lookup_host};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_openssl::SslStream;
@@ -1567,11 +1567,31 @@ enum LeaseSignal {
     NetworkChanged,
 }
 
+type ViewerSetups = Mutex<HashMap<SocketAddr, oneshot::Sender<Result<()>>>>;
+
+struct ViewerSetup<'a> {
+    address: SocketAddr,
+    pending: &'a ViewerSetups,
+}
+
+impl Drop for ViewerSetup<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.address);
+    }
+}
+
+fn bound_loopback_tcp() -> Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    Ok(socket)
+}
+
 pub struct RelayViewerBridge {
     local_port: u16,
     signal_tx: mpsc::UnboundedSender<LeaseSignal>,
     stop_tx: watch::Sender<bool>,
     last_error: Arc<Mutex<Option<String>>>,
+    setups: Arc<ViewerSetups>,
 }
 
 impl RelayViewerBridge {
@@ -1599,9 +1619,11 @@ impl RelayViewerBridge {
         let (signal_tx, signal_rx) = mpsc::unbounded_channel();
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let last_error = Arc::new(Mutex::new(None));
+        let setups = Arc::new(ViewerSetups::default());
 
         let cfg_tcp = config.clone();
         let err_tcp = last_error.clone();
+        let pending = setups.clone();
         tokio::spawn(async move {
             let mut forwarders = JoinSet::new();
             loop {
@@ -1610,18 +1632,19 @@ impl RelayViewerBridge {
                         if *stop_rx.borrow() { break; }
                     }
                     accepted = tcp_listener.accept() => {
-                        let Ok((local_stream, _)) = accepted else { break };
+                        let Ok((local_stream, address)) = accepted else { break };
+                        let setup = pending.lock().unwrap().remove(&address);
                         let _ = local_stream.set_nodelay(true);
                         if forwarders.len() >= 16 {
-                            drop(local_stream);
+                            if let Some(setup) = setup {
+                                let _ = setup.send(Err(DeskError::Network("中继桥接连接过多".into())));
+                            }
                             continue;
                         }
                         let c = cfg_tcp.clone();
                         let e = err_tcp.clone();
                         forwarders.spawn(async move {
-                            if let Err(err) = forward_viewer_tcp(local_stream, &c).await {
-                                *e.lock().unwrap() = Some(err.to_string());
-                            }
+                            forward_viewer_tcp(local_stream, &c, setup, &e).await;
                         });
                     }
                     Some(_) = forwarders.join_next(), if !forwarders.is_empty() => {}
@@ -1640,11 +1663,30 @@ impl RelayViewerBridge {
             });
         }
 
-        Ok(Self { local_port, signal_tx, stop_tx, last_error })
+        Ok(Self { local_port, signal_tx, stop_tx, last_error, setups })
     }
 
     pub fn local_port(&self) -> u16 {
         self.local_port
+    }
+
+    /// Opens a connection at the same loopback port and returns the upstream circuit's setup result.
+    pub async fn connect_tcp(&self) -> Result<TcpStream> {
+        let socket = bound_loopback_tcp()?;
+        let address = socket.local_addr()?;
+        let (reply, ready) = oneshot::channel();
+        self.setups.lock().unwrap().insert(address, reply);
+        let _setup = ViewerSetup { address, pending: &self.setups };
+        let stopped = || DeskError::Network("中继桥接已关闭".into());
+        let mut stop = self.stop_tx.subscribe();
+        tokio::select! {
+            _ = stop.wait_for(|stopped| *stopped) => Err(stopped()),
+            result = async {
+                let tcp = socket.connect(SocketAddr::from((Ipv4Addr::LOCALHOST, self.local_port))).await?;
+                ready.await.map_err(|_| stopped())??;
+                Ok(tcp)
+            } => result,
+        }
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -1670,17 +1712,40 @@ impl Drop for RelayViewerBridge {
     }
 }
 
-async fn forward_viewer_tcp(mut local: TcpStream, cfg: &RelayViewerConfig) -> Result<()> {
+async fn open_viewer_tcp(cfg: &RelayViewerConfig) -> Result<SslStream<TcpStream>> {
     let mut req = RelayMessage::new(RelayOp::Connect);
     req.device_id = Some(cfg.device_id.hyphenated().to_string());
-    let (mut remote, reply) = cfg.credential.open(&cfg.endpoint, &cfg.trust, req, Duration::from_secs(12)).await?;
+    let (remote, reply) = cfg.credential.open(&cfg.endpoint, &cfg.trust, req, Duration::from_secs(12)).await?;
     match reply.op {
-        RelayOp::Ready => {}
-        RelayOp::Error => return Err(cfg.credential.rejection(reply.error.as_deref())),
-        _ => return Err(DeskError::invalid("中继连接握手返回意外状态")),
+        RelayOp::Ready => Ok(remote),
+        RelayOp::Error => Err(cfg.credential.rejection(reply.error.as_deref())),
+        _ => Err(DeskError::invalid("中继连接握手返回意外状态")),
     }
-    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
-    Ok(())
+}
+
+async fn forward_viewer_tcp(mut local: TcpStream, cfg: &RelayViewerConfig, mut setup: Option<oneshot::Sender<Result<()>>>, last_error: &Mutex<Option<String>>) {
+    let opening = open_viewer_tcp(cfg);
+    let result = if let Some(waiter) = &mut setup {
+        tokio::select! {
+            _ = waiter.closed() => return,
+            result = opening => result,
+        }
+    } else {
+        opening.await
+    };
+    match result {
+        Ok(mut remote) => {
+            if setup.is_none_or(|reply| reply.send(Ok(())).is_ok()) {
+                let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+            }
+        }
+        Err(err) => {
+            *last_error.lock().unwrap() = Some(err.to_string());
+            if let Some(setup) = setup {
+                let _ = setup.send(Err(err));
+            }
+        }
+    }
 }
 
 async fn resolve_relay_udp_addr(endpoint: &RelayEndpoint) -> Result<SocketAddr> {
@@ -2067,6 +2132,7 @@ pub struct RelayHostRegistration {
     ctrl_tx: mpsc::UnboundedSender<HostControlSignal>,
     stop_tx: watch::Sender<bool>,
     status: Arc<Mutex<RelayHostStatus>>,
+    local_endpoints: Arc<Mutex<HashSet<SocketAddr>>>,
 }
 
 impl RelayHostRegistration {
@@ -2076,6 +2142,8 @@ impl RelayHostRegistration {
         let status = Arc::new(Mutex::new(RelayHostStatus::Connecting));
         let status_ref = status.clone();
         let ctrl_sender = ctrl_tx.clone();
+        let local_endpoints = Arc::new(Mutex::new(HashSet::new()));
+        let forward_endpoints = local_endpoints.clone();
 
         tokio::spawn(async move {
             let mut backoff_ms: u64 = 1_000;
@@ -2085,7 +2153,8 @@ impl RelayHostRegistration {
                     break;
                 }
                 report_host_status(&status_ref, config.on_status.as_ref(), RelayHostStatus::Connecting);
-                let run_res = run_host_registration_once(&config, &ctrl_sender, &mut ctrl_rx, &mut stop_rx, &mut latest_secret, &status_ref).await;
+                let run_res =
+                    run_host_registration_once(&config, &ctrl_sender, &mut ctrl_rx, &mut stop_rx, &mut latest_secret, &status_ref, &forward_endpoints).await;
                 if *stop_rx.borrow() {
                     break;
                 }
@@ -2105,11 +2174,16 @@ impl RelayHostRegistration {
             }
         });
 
-        Self { ctrl_tx, stop_tx, status }
+        Self { ctrl_tx, stop_tx, status, local_endpoints }
     }
 
     pub fn status(&self) -> RelayHostStatus {
         self.status.lock().unwrap().clone()
+    }
+
+    /// Checks the peer address of an accepted local TCP stream against this registration's live forwards.
+    pub fn owns_local_endpoint(&self, address: SocketAddr) -> bool {
+        self.local_endpoints.lock().unwrap().contains(&address)
     }
 
     pub fn enable_peer_assist(&self, secret: [u8; 32]) {
@@ -2146,6 +2220,7 @@ async fn run_host_registration_once(
     stop_rx: &mut watch::Receiver<bool>,
     latest_secret: &mut Option<[u8; 32]>,
     status_slot: &Mutex<RelayHostStatus>,
+    local_endpoints: &Arc<Mutex<HashSet<SocketAddr>>>,
 ) -> Result<()> {
     let mut reg_msg = RelayMessage::new(RelayOp::Register);
     reg_msg.device_id = Some(cfg.device_id.hyphenated().to_string());
@@ -2225,8 +2300,9 @@ async fn run_host_registration_once(
                         {
                             let c = cfg.clone();
                             let reg_tok = registration.clone();
+                            let local_endpoints = local_endpoints.clone();
                             tcp_circuits.spawn(async move {
-                                let _ = forward_host_tcp(c, reg_tok, circuit_id).await;
+                                let _ = forward_host_tcp(c, reg_tok, circuit_id, &local_endpoints).await;
                             });
                         }
                     }
@@ -2292,7 +2368,18 @@ async fn run_host_registration_once(
     outcome
 }
 
-async fn forward_host_tcp(cfg: RelayHostConfig, registration: String, circuit_id: String) -> Result<()> {
+struct LocalCircuit<'a> {
+    address: SocketAddr,
+    endpoints: &'a Mutex<HashSet<SocketAddr>>,
+}
+
+impl Drop for LocalCircuit<'_> {
+    fn drop(&mut self) {
+        self.endpoints.lock().unwrap().remove(&self.address);
+    }
+}
+
+async fn forward_host_tcp(cfg: RelayHostConfig, registration: String, circuit_id: String, local_endpoints: &Mutex<HashSet<SocketAddr>>) -> Result<()> {
     let mut accept = RelayMessage::new(RelayOp::Accept);
     accept.device_id = Some(cfg.device_id.hyphenated().to_string());
     accept.registration = Some(registration);
@@ -2304,7 +2391,11 @@ async fn forward_host_tcp(cfg: RelayHostConfig, registration: String, circuit_id
         }
         return Err(DeskError::Network("中继电路握手未就绪".into()));
     }
-    let mut local = TcpStream::connect((Ipv4Addr::LOCALHOST, cfg.local_port)).await?;
+    let socket = bound_loopback_tcp()?;
+    let address = socket.local_addr()?;
+    local_endpoints.lock().unwrap().insert(address);
+    let _circuit = LocalCircuit { address, endpoints: local_endpoints };
+    let mut local = socket.connect(SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.local_port))).await?;
     let _ = local.set_nodelay(true);
     let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
     Ok(())

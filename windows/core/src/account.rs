@@ -97,10 +97,53 @@ pub struct AccountDevice {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RoutePlan {
-    pub mode: ExchangeMode,
-    pub target: AccountDevice,
-    pub routes: Vec<AccountRoute>,
+pub struct AccountTarget {
+    pub nid: DeviceId,
+    pub name: String,
+    pub platform: String,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct SessionId(String);
+
+impl SessionId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for SessionId {
+    type Error = DeskError;
+
+    fn try_from(id: String) -> Result<Self> {
+        if let Some(encoded) = id.strip_prefix("s_")
+            && encoded.len() == 22
+            && encoded.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            && matches!(encoded.as_bytes()[21], b'A' | b'Q' | b'g' | b'w')
+        {
+            return Ok(Self(id));
+        }
+        Err(DeskError::invalid("账号会话标识无效"))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum RoutePlan {
+    Account { target: AccountDevice, routes: Vec<AccountRoute> },
+    Code { session: SessionId, target: AccountTarget, routes: Vec<AccountRoute> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AccountRelayRoute {
+    pub node: String,
+    pub endpoint: String,
+    #[serde(rename = "certSHA256")]
+    pub cert_sha256: Option<String>,
+    #[serde(rename = "deviceID")]
+    pub device_id: Uuid,
+    pub udp: Option<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -108,6 +151,7 @@ pub struct RoutePlan {
 pub enum AccountRoute {
     Lan { host: IpAddr, port: u16 },
     Line { line: String, ip: IpAddr, port: u16 },
+    Relay(AccountRelayRoute),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -199,6 +243,8 @@ pub struct ExchangePeer {
     #[serde(flatten)]
     pub device: AccountDevice,
     pub account: String,
+    #[serde(rename = "accountID", skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<Uuid>,
     #[serde(rename = "sameAccount")]
     pub same_account: bool,
 }
@@ -211,6 +257,8 @@ pub struct ExchangeDecision {
     pub exp: i64,
     #[serde(default, rename = "expiresInMs", skip_serializing_if = "Option::is_none")]
     pub expires_in_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
     pub peer: ExchangePeer,
 }
 
@@ -240,7 +288,30 @@ mod tests {
             ]
         }))
         .unwrap();
-        assert_eq!(plan.target.nid.grouped(), "987 654 321");
-        assert!(matches!(plan.routes.as_slice(), [AccountRoute::Lan { port: 5908, .. }, AccountRoute::Line { port: 5908, .. }]));
+        let RoutePlan::Account { target, routes } = plan else { panic!("expected an account plan") };
+        assert_eq!(target.nid.grouped(), "987 654 321");
+        assert!(matches!(routes.as_slice(), [AccountRoute::Lan { port: 5908, .. }, AccountRoute::Line { port: 5908, .. }]));
+    }
+
+    #[test]
+    fn decodes_an_id_plan_before_the_host_certificate_is_known() {
+        let session = "s_AAAAAAAAAAAAAAAAAAAAAA";
+        let reply = serde_json::json!({
+            "mode": "code",
+            "session": session,
+            "target": {"uuid": "", "nid": 987654321, "name": "客厅电脑", "platform": "windows"},
+            "routes": [{
+                "kind": "relay", "node": "r1", "endpoint": "tls://127.0.0.1:7443", "certSHA256": null,
+                "deviceID": "226f289c-1bb9-43b9-b96f-c56287ecaf60", "ticket": "synthetic-ticket", "udp": true
+            }]
+        });
+        let plan: RoutePlan = serde_json::from_value(reply).unwrap();
+        assert!(!format!("{plan:?}").contains("synthetic-ticket"));
+        let RoutePlan::Code { session: id, target, routes } = plan else { panic!("expected an ID plan") };
+        assert_eq!(id.as_str(), session);
+        assert_eq!(serde_json::to_value(id).unwrap(), session);
+        assert_eq!(target.nid.grouped(), "987 654 321");
+        assert!(matches!(routes.as_slice(), [AccountRoute::Relay(AccountRelayRoute { udp: Some(true), .. })]));
+        assert!(SessionId::try_from("s_AAAAAAAAAAAAAAAAAAAAAB".to_owned()).is_err());
     }
 }
