@@ -22,6 +22,7 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
     private var tailnet = false
     private var tailnetPath: String?
     private var tailnetSource: TailnetSource?
+    private var accountLineName: String?
     private var node: String?
     private var videoPath = MediaSession.DiagnosticVideoPath.preparing
     private var peerPath = RelayPeerPathState.relay
@@ -38,13 +39,15 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
         lock.withLock { changeRoute(DiagnosticRoute(control: .unavailable, media: media, node: node)) }
     }
 
-    func attach(_ channel: SessionDataChannel, relayed: Bool, node: String?, tailnet: Bool = false, tailnetSource: TailnetSource? = nil) {
+    func attach(_ channel: SessionDataChannel, relayed: Bool, node: String?, tailnet: Bool = false,
+                tailnetSource: TailnetSource? = nil, accountLineName: String? = nil) {
         lock.withLock {
             let now = clock()
             sample(at: now)
             self.channel = nil
             controlRelayed = relayed
-            self.tailnet = tailnet
+            self.tailnet = tailnet || accountLineName != nil
+            self.accountLineName = accountLineName
             self.tailnetSource = tailnetSource
             tailnetPath = nil
             self.node = node
@@ -226,6 +229,7 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
             } else { media = tailnet ? .tailnetUDP : .directUDP }
         }
         changeRoute(DiagnosticRoute(control: tailnet ? .tailnet : (controlRelayed ? .relay : .direct),
-            media: paused ? .paused : media, node: usesNode ? node : nil, tailnetPath: tailnetPath, tailnetSource: tailnetSource))
+            media: paused ? .paused : media, node: usesNode ? node : nil, tailnetPath: tailnetPath,
+            tailnetSource: tailnetSource, accountLineName: accountLineName))
     }
 }

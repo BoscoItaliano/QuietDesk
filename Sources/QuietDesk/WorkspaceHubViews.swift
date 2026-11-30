@@ -174,6 +174,7 @@ struct DeskSettingsPageHeading: View {
 enum NetworkWorkspaceSubTab: String, CaseIterable, Hashable {
     case viewerMappings
     case tailnet
+    case accountLines
     case relayNodes
     case hostApprovals
 }
@@ -209,6 +210,7 @@ struct NetworkWorkspaceView: View {
     @ObservedObject var host: DeskModel
     @ObservedObject var portMappings: PortMappingManager
     @ObservedObject private var benchmarkStore: RouteQualityBenchmarkStore
+    @ObservedObject private var account: AccountModel
     @Binding var subTab: NetworkWorkspaceSubTab
     @Binding var preferredDeviceID: UUID?
     let openBenchmarkForRecord: (ConnectionRecord?) -> Void
@@ -227,17 +229,32 @@ struct NetworkWorkspaceView: View {
         self.host = host
         self.portMappings = portMappings
         self._benchmarkStore = ObservedObject(wrappedValue: viewer.routeBenchmarkStore)
+        self._account = ObservedObject(wrappedValue: viewer.services.account)
         self._subTab = subTab
         self._preferredDeviceID = preferredDeviceID
         self.openBenchmarkForRecord = openBenchmarkForRecord
         self.openDiagnostics = openDiagnostics
     }
 
+    private var showsAccountLines: Bool { AccountLinePresentation.showsLines(account.snapshot) }
+
+    private var visibleSubTab: NetworkWorkspaceSubTab {
+        subTab == .accountLines && !showsAccountLines ? .tailnet : subTab
+    }
+
+    private var visiblePages: [(id: NetworkWorkspacePage, title: String)] {
+        var pages = NetworkWorkspacePage.tabs
+        if showsAccountLines {
+            pages.insert((.network(.accountLines), "账号线路"), at: 3)
+        }
+        return pages
+    }
+
     var body: some View {
         DeskSettingsPageTabs(
-            tabs: NetworkWorkspacePage.tabs,
+            tabs: visiblePages,
             selection: Binding(
-                get: { .network(subTab) },
+                get: { .network(visibleSubTab) },
                 set: { page in
                     switch page {
                     case .network(let tab): subTab = tab
@@ -254,7 +271,7 @@ struct NetworkWorkspaceView: View {
         ) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    switch subTab {
+                    switch visibleSubTab {
                     case .viewerMappings:
                         PortMappingView(
                             model: viewer,
@@ -287,6 +304,8 @@ struct NetworkWorkspaceView: View {
                         )
                     case .tailnet:
                         TailnetSettingsView(tailnet: viewer.services.tailnet)
+                    case .accountLines:
+                        AccountNetworkLinesView(account: account, tailnet: viewer.services.tailnet)
                     case .hostApprovals:
                         DeskSettingsPageHeading(title: "本机映射授权")
                         PortMappingHostView(

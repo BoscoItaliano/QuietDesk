@@ -224,10 +224,11 @@ struct AccountRouteRunner {
         return path?.path
     }
 
-    static func label(_ route: AccountRoutePlan.Route, path: String? = nil) -> String {
+    static func label(_ route: AccountRoutePlan.Route, path: String? = nil, lines: [AccountLineState] = []) -> String {
         if route.kind == .lan { return "局域网直连" }
         if route.kind == .relay { return "平台中继" }
-        let title = route.line == "platform" ? "公共网络" : "个人线路"
+        let name = lines.first(where: { $0.id == route.line })?.name
+        let title = name ?? (route.line == "platform" ? "公共网络" : "个人线路")
         if path == "p2p" { return title + " · P2P" }
         if path == "derp" { return title + " · DERP" }
         return title

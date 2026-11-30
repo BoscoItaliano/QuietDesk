@@ -389,6 +389,16 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         return link.url
     }
 
+    public func setLineEnabled(_ line: String, enabled: Bool) async throws {
+        try await AccountLineCommands.setEnabled(line, enabled: enabled, through: self)
+        try await refresh()
+    }
+
+    public func startLineLogin(_ line: String) async throws {
+        try await AccountLineCommands.startLogin(line, through: self)
+        try await refresh()
+    }
+
     public func dismissNotice(_ id: String) async throws {
         try await checked("account.notices.dismiss", params: ["id": id])
         try await refresh()

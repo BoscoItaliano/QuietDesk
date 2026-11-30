@@ -38,6 +38,7 @@ struct MobileRootView: View {
     private enum Sheet: Hashable, Identifiable {
         case editor, invite, scanner, help, relay, tailnet, portMapping, update
         case account(MobileEnrollmentLink?)
+        case accountLines
         case idConnection(AccountAddress?, recordID: UUID?)
 
         var id: Self { self }
@@ -500,6 +501,10 @@ struct MobileRootView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     sectionTitle("网络")
                     VStack(spacing: 0) {
+                        if AccountLinePresentation.showsLines(account.snapshot) {
+                            settingsRow("账号线路", symbol: "point.3.connected.trianglepath.dotted", item: .accountLines)
+                            Rectangle().fill(MobilePalette.line).frame(height: 1)
+                        }
                         settingsRow(
                             "Tailscale / Headscale",
                             subtitle: "组网登录与连接状态",
@@ -624,6 +629,8 @@ struct MobileRootView: View {
             MobileUpdateSheet(updater: viewModel.updater)
         case .account(let link):
             MobileAccountSheet(account: account, initialLink: link)
+        case .accountLines:
+            MobileAccountLinesSheet(account: account, tailnet: viewModel.tailnet)
         case .idConnection(let address, let recordID):
             MobileIDConnectionSheet(address: address, loggedIn: account.snapshot?.phase == .loggedIn) { address, secret in
                 let record = recordID.flatMap { id in viewModel.savedRecords.first { $0.id == id } }

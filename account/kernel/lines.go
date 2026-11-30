@@ -296,7 +296,7 @@ func pausedLines(pass linePass, failed bool) lineUpdate {
 		case !view.Enabled:
 			view.State, view.Message = "disabled", "本机已停用此线路"
 		case !line.Available:
-			view.State, view.Message = "unavailable", lineReason(line.Reason)
+			view.State, view.Message = "unavailable", lineReason(line)
 		default:
 			view.State, view.Message = "disabled", "账号线路已暂停"
 		}
@@ -389,13 +389,22 @@ func newLineView(line wire.Line, enabled bool) LineSnapshot {
 	}
 }
 
-func lineReason(code string) string {
-	switch code {
+func lineReason(line wire.Line) string {
+	switch line.Reason {
 	case "capacity":
 		return "公共网络容量已满"
 	case "disabled":
+		if line.Kind == "platform" {
+			if line.ControlURL == "" {
+				return "账号无权使用公共网络"
+			}
+			return "公共网络实例已停用"
+		}
 		return "此线路已停用"
 	case "unhealthy":
+		if line.Kind == "platform" {
+			return "公共网络实例暂不可用"
+		}
 		return "组网服务暂不可用"
 	case "credential_expired":
 		return "共享接入密钥已过期"
@@ -531,7 +540,7 @@ func (k *Kernel) reconcileLine(pass linePass, r *lineRuntime) {
 		if !view.Enabled {
 			view.State, view.Message = "disabled", "本机已停用此线路"
 		} else {
-			view.State, view.Message = "unavailable", lineReason(line.Reason)
+			view.State, view.Message = "unavailable", lineReason(line)
 		}
 		return
 	}
