@@ -334,6 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updates?.start()
     }
     func applicationDidBecomeActive(_ notification: Notification) {
+        models?.services.account.setForeground(true)
         for model in models?.all ?? [] {
             model.refreshLoginStatus()
             model.refreshPermissions(checkScreenCapture: true, retryCapsLock: true)
@@ -343,6 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updates?.tick()
     }
     func applicationDidResignActive(_ notification: Notification) {
+        models?.services.account.setForeground(false)
         for model in models?.all ?? [] {
             model.refreshClipboardFocus()
             model.sessionAttentionChanged()
@@ -1245,6 +1247,7 @@ struct DeskView: View {
                     }
                     Button("本机共享") { models.workspaceSection = .sharing }
                     Button("网络与线路") { models.workspaceSection = .network }
+                    Button("账号") { models.workspaceSection = .account }
                     Button("设置") { models.workspaceSection = .preferences }
                 } label: {
                     Label(models.workspaceSection.title, systemImage: models.workspaceSection.symbol)
@@ -1334,6 +1337,8 @@ struct DeskView: View {
                     models.workspaceSection = .network
                 }
             )
+        case .account:
+            AccountView(model: models.services.account)
         case .preferences:
             PreferencesWorkspaceView(
                 viewer: models.viewer,
@@ -1759,6 +1764,7 @@ private struct DeskWorkspaceSidebar: View {
                     tint: DeskPalette.amber,
                     action: showNetwork
                 )
+                navigationRow(.account) { models.workspaceSection = .account }
                 navigationRow(
                     .preferences,
                     accessory: updates.manifest != nil || updates.manualReleaseURL != nil ? "有更新" : nil,

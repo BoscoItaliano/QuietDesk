@@ -1,0 +1,309 @@
+import AppKit
+import Combine
+import QuietDeskCore
+
+@MainActor
+final class AccountModel: ObservableObject {
+    struct EnrollmentLink: Decodable, Sendable {
+        let link: String
+        let expiresAt: Int64
+    }
+    struct PendingDevice: Decodable, Sendable {
+        let name: String
+        let platform: String
+        let model: String
+        let ip: String
+        let createdAt: Int64
+    }
+    struct ServerPin: Equatable, Sendable {
+        let url: String
+        let fingerprint: String
+    }
+
+    private struct Empty: Encodable {}
+    private struct Acknowledgement: Decodable { let ok: Bool }
+    private struct Accepted: Decodable { let accepted: Bool }
+    private struct ServerRequest: Encodable { let url: String; let fingerprint: String? }
+    private struct ServerReply: Decodable { let needsPin: Bool; let fingerprint: String? }
+    private struct PasswordRequest: Encodable { let username: String; let password: String; let totp: String? }
+    private struct LinkRequest: Encodable { let link: String }
+    private struct DeviceCode: Decodable { let userCode: String; let expiresAt: Int64 }
+    private struct DeviceKey: Encodable { let uuid: String }
+    private struct Rename: Encodable { let uuid: String; let name: String }
+    private struct CodeLookup: Encodable { let userCode: String }
+    private struct CodeApproval: Encodable { let userCode: String; let approve: Bool }
+    private struct LookupReply: Decodable { let device: PendingDevice }
+    private struct WebReply: Decodable { let url: String }
+    private struct Settings: Encodable { let accountDirect: Bool?; let confirmAccountDirect: Bool? }
+    private struct NoticeKey: Encodable { let id: String }
+
+    let bridge: any AccountKernelBridge
+    let defaultServer: String
+    @Published private(set) var snapshot: AccountStateSnapshot?
+    @Published private(set) var transportError: String?
+    @Published private(set) var actionError: String?
+    @Published private(set) var active = false
+    @Published private(set) var busy = false
+    @Published private(set) var pendingPin: ServerPin?
+    @Published private(set) var enrollmentLink: EnrollmentLink?
+    @Published private(set) var pendingDevice: PendingDevice?
+    @Published private(set) var pendingCode: String?
+
+    private let preferences: UserDefaults
+    private let remembersConfiguration: Bool
+    private var foreground = true
+    private var pollTask: Task<Void, Never>?
+    private var requestSequence: UInt64 = 0
+    private var appliedSequence: UInt64 = 0
+    private var revision: UInt64?
+    private static let configuredKey = "account.kernel.serverConfigured"
+
+    convenience init() {
+        let defaults = UserDefaults.standard
+        let bundled = (Bundle.main.object(forInfoDictionaryKey: "QuietDeskAccountServer") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let helper = EmbeddedTailnetExecutable.accountURL
+        let directory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/\(AppDataLocation.folderName())/Account", isDirectory: true)
+        let process = AccountKernelProcess(executable: helper, stateDirectory: directory) {
+            try AccountKernelStart.desktop(defaultServer: bundled)
+        }
+        self.init(bridge: process, defaultServer: bundled, preferences: defaults)
+    }
+
+    init(bridge: any AccountKernelBridge, defaultServer: String = "", preferences: UserDefaults = .standard,
+         remembersConfiguration: Bool = true, snapshot: AccountStateSnapshot? = nil, transportError: String? = nil) {
+        self.bridge = bridge
+        self.defaultServer = defaultServer
+        self.preferences = preferences
+        self.remembersConfiguration = remembersConfiguration
+        self.snapshot = snapshot
+        self.transportError = transportError
+        revision = snapshot?.rev
+    }
+
+    var isLoggedIn: Bool { snapshot?.phase == .loggedIn || snapshot?.phase == .suspended }
+    var configuredServer: String { snapshot?.server.url ?? defaultServer }
+
+    func startIfConfigured() {
+        if preferences.bool(forKey: Self.configuredKey) { activate() }
+    }
+
+    func activate() {
+        guard !active else { return }
+        active = true
+        schedulePolling()
+    }
+
+    func setForeground(_ foreground: Bool) {
+        guard foreground != self.foreground else { return }
+        self.foreground = foreground
+        if active { schedulePolling() }
+    }
+
+    func stop() {
+        active = false
+        pollTask?.cancel()
+        pollTask = nil
+        if let process = bridge as? AccountKernelProcess { Task { await process.stop() } }
+    }
+
+    func retry() {
+        transportError = nil
+        revision = nil
+        if active { schedulePolling() } else { activate() }
+    }
+
+    private func schedulePolling() {
+        pollTask?.cancel()
+        let interval: Duration = .seconds(foreground ? 1 : 5)
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refresh()
+                do { try await Task.sleep(for: interval) } catch { return }
+            }
+        }
+    }
+
+    func refresh(force: Bool = false) async {
+        requestSequence &+= 1
+        let sequence = requestSequence
+        do {
+            let result: AccountStateUpdate = try await bridge.call("account.state", params: AccountStateParameters(since: force ? nil : revision))
+            guard !Task.isCancelled, sequence > appliedSequence else { return }
+            appliedSequence = sequence
+            transportError = nil
+            switch result {
+            case .changed(let state):
+                snapshot = state
+                revision = state.rev
+                if remembersConfiguration {
+                    preferences.set(!state.server.url.isEmpty, forKey: Self.configuredKey)
+                }
+                if state.account == nil {
+                    enrollmentLink = nil
+                    pendingDevice = nil
+                    pendingCode = nil
+                }
+            case .unchanged(let rev):
+                revision = rev
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, sequence > appliedSequence else { return }
+            appliedSequence = sequence
+            revision = nil
+            transportError = message(for: error)
+        }
+    }
+
+    func setServer(_ url: String) { configure(url, fingerprint: nil) }
+    func rejectServerPin() { pendingPin = nil }
+
+    func trustServer() {
+        guard let pin = pendingPin else { return }
+        configure(pin.url, fingerprint: pin.fingerprint)
+    }
+
+    func clearServer() {
+        perform { owner in
+            let _: Acknowledgement = try await owner.bridge.call("account.server.clear", params: Empty())
+            owner.pendingPin = nil
+        }
+    }
+
+    private func configure(_ url: String, fingerprint: String?) {
+        perform { owner in
+            let response: ServerReply = try await owner.bridge.call("account.server.set", params: ServerRequest(url: url, fingerprint: fingerprint))
+            owner.pendingPin = response.needsPin ? response.fingerprint.map { ServerPin(url: url, fingerprint: $0) } : nil
+        }
+    }
+
+    func login(username: String, password: String, totp: String) {
+        perform { owner in
+            let _: Accepted = try await owner.bridge.call("account.login.password", params: PasswordRequest(
+                username: username, password: password, totp: totp.isEmpty ? nil : totp
+            ))
+        }
+    }
+
+    func login(link: String) {
+        perform { owner in
+            let _: Accepted = try await owner.bridge.call("account.login.link", params: LinkRequest(link: link))
+        }
+    }
+
+    func startDeviceCode() {
+        perform { owner in
+            let _: DeviceCode = try await owner.bridge.call("account.login.deviceCode", params: Empty())
+        }
+    }
+
+    func cancelLogin() {
+        perform { owner in
+            let _: Acknowledgement = try await owner.bridge.call("account.login.cancel", params: Empty())
+        }
+    }
+
+    func logout() {
+        perform { owner in
+            let _: Acknowledgement = try await owner.bridge.call("account.logout", params: Empty())
+        }
+    }
+
+    func rename(_ uuid: UUID, to name: String) {
+        perform { owner in
+            let _: Acknowledgement = try await owner.bridge.call("account.devices.rename", params: Rename(uuid: uuid.uuidString.lowercased(), name: name))
+        }
+    }
+
+    func remove(_ uuid: UUID) {
+        perform { owner in
+            let _: Acknowledgement = try await owner.bridge.call("account.devices.remove", params: DeviceKey(uuid: uuid.uuidString.lowercased()))
+        }
+    }
+
+    func createEnrollmentLink() {
+        perform { owner in
+            owner.enrollmentLink = try await owner.bridge.call("account.enroll.createLink", params: Empty())
+        }
+    }
+
+    func lookupDeviceCode(_ code: String) {
+        perform { owner in
+            let response: LookupReply = try await owner.bridge.call("account.enroll.lookup", params: CodeLookup(userCode: code))
+            owner.pendingDevice = response.device
+            owner.pendingCode = code
+        }
+    }
+
+    func approveDeviceCode(_ approve: Bool) {
+        guard let code = pendingCode else { return }
+        perform { owner in
+            let _: Acknowledgement = try await owner.bridge.call("account.enroll.approve", params: CodeApproval(userCode: code, approve: approve))
+            owner.pendingDevice = nil
+            owner.pendingCode = nil
+        }
+    }
+
+    func openWeb() {
+        perform { owner in
+            let response: WebReply = try await owner.bridge.call("account.webLink", params: Empty())
+            try owner.openHTTP(response.url)
+        }
+    }
+
+    func openPublicPage(_ path: String) {
+        guard let origin = snapshot?.server.webURL, !origin.isEmpty else { return }
+        do { try openHTTP(origin + path) } catch { actionError = message(for: error) }
+    }
+
+    func updateSettings(accountDirect: Bool? = nil, confirmAccountDirect: Bool? = nil) {
+        perform { owner in
+            let _: AccountSettingsState = try await owner.bridge.call("account.settings.set", params: Settings(
+                accountDirect: accountDirect, confirmAccountDirect: confirmAccountDirect
+            ))
+        }
+    }
+
+    func dismissNotice(_ id: String) {
+        perform { owner in
+            let _: Acknowledgement = try await owner.bridge.call("account.notices.dismiss", params: NoticeKey(id: id))
+        }
+    }
+
+    private func openHTTP(_ address: String) throws {
+        guard let url = URL(string: address), url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
+              NSWorkspace.shared.open(url) else {
+            throw AccountKernelError(code: "web", message: "无法打开账号网页")
+        }
+    }
+
+    private func perform(_ operation: @escaping @MainActor (AccountModel) async throws -> Void) {
+        guard !busy else { return }
+        activate()
+        actionError = nil
+        busy = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.busy = false }
+            do {
+                try await operation(self)
+                await self.refresh(force: true)
+            } catch {
+                self.actionError = self.message(for: error)
+            }
+        }
+    }
+
+    private func message(for error: Error) -> String {
+        (error as? AccountKernelError)?.message ?? "账号功能暂时不可用，请重试"
+    }
+}
+
+private enum EmbeddedTailnetExecutable {
+    static var accountURL: URL {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/QuietDeskTailnet")
+    }
+}
