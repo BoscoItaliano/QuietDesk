@@ -74,6 +74,8 @@ pub struct AccountState {
     phase: String,
     account: Option<AccountIdentity>,
     #[serde(default)]
+    lines: Vec<AccountLine>,
+    #[serde(default)]
     devices: Vec<AccountMember>,
     #[serde(default)]
     revoked: HashSet<Uuid>,
@@ -122,6 +124,12 @@ struct AccountIdentity {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+struct AccountLine {
+    id: String,
+    name: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 struct AccountMember {
     uuid: Uuid,
     nid: DeviceId,
@@ -141,6 +149,14 @@ impl AccountState {
 
     pub fn signed_in(&self) -> bool {
         self.account_id().is_some()
+    }
+
+    pub fn line_name(&self, id: &str) -> Option<&str> {
+        self.signed_in()
+            .then(|| self.lines.iter().find(|line| line.id == id))
+            .flatten()
+            .map(|line| line.name.as_str())
+            .filter(|name| !name.is_empty())
     }
 
     pub fn owner(&self) -> Option<(Uuid, u64)> {
@@ -447,5 +463,23 @@ pub fn execute(input: &str) -> String {
             raw
         }
         Err(error) => error_response(id, "internal", error),
+    }
+}
+
+#[cfg(test)]
+mod account_line_tests {
+    use super::*;
+
+    #[test]
+    fn active_account_route_uses_the_named_line_from_its_snapshot() {
+        let mut state: AccountState = serde_json::from_value(json!({
+            "rev": 1, "phase": "loggedIn", "account": {"id": Uuid::new_v4()},
+            "lines": [{"id":"ln_fixture00000", "name":"合成个人线路"}]
+        }))
+        .unwrap();
+        assert_eq!(state.line_name("ln_fixture00000"), Some("合成个人线路"));
+        assert_eq!(state.line_name("platform"), None);
+        state.phase = "loggedOut".into();
+        assert_eq!(state.line_name("ln_fixture00000"), None);
     }
 }

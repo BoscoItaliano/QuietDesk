@@ -1,6 +1,7 @@
 //! The workspace owns connection, sharing and update state for the main window.
 
-use super::account::{Account, AccountSlot, DeviceStatus, Membership, Phase, ShareState, unix_time};
+use super::account::{Account, AccountSlot, DeviceStatus, Membership, Phase, ShareState, Snapshot, unix_time};
+use super::account_lines::{self, Browser, Field, LINE_PAGE_STATUS, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
 use super::account_ui::*;
 use quietdesk_core::account::{DeviceId, account_address, parse_account_address};
 use serde_json::json;
@@ -561,9 +562,11 @@ impl Main {
                         self.account_ui.begin(account.clone(), "account.enroll.approve", json!({"userCode":code, "approve":approve}), Action::Update);
                     }
                 }
-                Action::Web => {
+                Action::LineLogin(login) => self.account_ui.line_login = Some(login),
+                Action::Web | Action::LineWeb(_) => {
                     if let Some(url) = reply["url"].as_str()
                         && let Some(snapshot) = account.snapshot()
+                        && !matches!(action, Action::LineWeb(ref owner) if snapshot.membership().as_ref() != Some(owner))
                     {
                         let base = if snapshot.server.web_url.is_empty() { &snapshot.server.url } else { &snapshot.server.web_url };
                         if let Err(error) = super::tailnet::open_auth(url, base) {
@@ -582,6 +585,7 @@ impl Main {
         let member = state.membership();
         let signed_in = member.is_some();
         self.workspace.show_account(signed_in);
+        self.refresh_account_lines(&state, account.error().as_deref());
         self.refresh_id_connect(Some(&state));
         let configured = !state.server.url.is_empty();
         if self.settings.account_configured != configured {
@@ -692,6 +696,87 @@ impl Main {
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_REGISTER), !state.server.web_url.is_empty() && state.server.registration != "closed") };
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_RESET), !state.server.web_url.is_empty()) };
         self.refresh_account_connect();
+    }
+
+    fn refresh_account_lines(&mut self, state: &Snapshot, helper_error: Option<&str>) {
+        if let Some(login) = self.account_ui.line_login.take() {
+            match login.browser(state) {
+                Browser::Waiting => self.account_ui.line_login = Some(login),
+                Browser::Open { address, control_url } => {
+                    if let Err(error) = super::tailnet::open_auth(address, control_url) {
+                        self.account_ui.message = error;
+                    }
+                }
+                Browser::Done => {}
+            }
+        }
+        if self.workspace.page() != Page::AccountLines {
+            return;
+        }
+        let manual = self.settings.headscale_enabled.then(|| super::tailnet::normalized_control_url(&self.settings.headscale_control_url).ok()).flatten();
+        let mut visibility = [Visibility::default(); LINE_ROWS];
+        self.account_ui.line_rows.clear();
+        for (row, (line, visibility)) in state.lines.iter().zip(&mut visibility).enumerate() {
+            self.account_ui.line_rows.push(line.id.clone());
+            *visibility = account_lines::visibility(line, state);
+            let id = |field| account_lines::control(row, field);
+            self.set_text(id(Field::Name), &account_lines::title(line));
+            self.set_text(id(Field::Status), &account_lines::status(line));
+            self.set_text(id(Field::Detail), &account_lines::detail(line, state, manual.as_deref()));
+            self.message(id(Field::Toggle), BM_SETCHECK, usize::from(line.enabled), 0);
+            let available = !self.account_ui.dirty;
+            let waiting = self.account_ui.line_login.as_ref().is_some_and(|pending| pending.line == line.id);
+            unsafe {
+                let _ = EnableWindow(self.item(id(Field::Toggle)), available);
+                let _ = EnableWindow(self.item(id(Field::Login)), available && !waiting);
+                let _ = EnableWindow(self.item(id(Field::Dismiss)), available);
+            }
+        }
+        self.workspace.show_account_lines(visibility);
+        unsafe {
+            let _ = EnableWindow(self.item(LINE_WEB), !self.account_ui.dirty);
+        }
+        let message = helper_error.unwrap_or_else(|| {
+            if self.account_ui.message.is_empty() && self.account_ui.line_rows.is_empty() { "暂无账号线路" } else { &self.account_ui.message }
+        });
+        self.set_text(LINE_PAGE_STATUS, message);
+    }
+
+    fn line_command(&mut self, id: usize) {
+        if self.workspace.page() != Page::AccountLines || self.account_ui.dirty {
+            return;
+        }
+        let Some(account) = self.account.get() else { return };
+        let Some(state) = account.snapshot() else { return };
+        let Some(owner) = state.membership() else { return };
+        let (operation, params, action) = if id == LINE_WEB {
+            ("account.webLink", json!({}), Action::LineWeb(owner))
+        } else {
+            let Some((row, field)) = account_lines::command(id) else { return };
+            let Some(line_id) = self.account_ui.line_rows.get(row) else { return };
+            let Some(line) = state.lines.iter().find(|line| &line.id == line_id) else { return };
+            match field {
+                Field::Toggle => ("account.line.setEnabled", json!({"line":line.id,"enabled":self.message(id, BM_GETCHECK, 0, 0) == 1}), Action::Update),
+                Field::Copy => {
+                    if !line.ip.is_empty()
+                        && let Err(error) = clipboard::set_text(&line.ip)
+                    {
+                        self.alert(&error.to_string());
+                    }
+                    return;
+                }
+                Field::Login if account_lines::eligible_for_browser(line) => {
+                    ("account.line.login", json!({"line":line.id}), Action::LineLogin(account_lines::Login::new(owner, line)))
+                }
+                Field::Dismiss => {
+                    let Some(notice) = account_lines::notice(line, &state) else { return };
+                    ("account.notices.dismiss", json!({"id":notice.id}), Action::Update)
+                }
+                _ => return,
+            }
+        };
+        self.account_ui.begin(account, operation, params, action);
+        self.refresh_account();
     }
 
     fn refresh_id_connect(&mut self, state: Option<&super::account::Snapshot>) {
@@ -1610,6 +1695,11 @@ impl Main {
                 self.workspace.navigate(TAB_ID_SHARING);
                 self.refresh_account();
             }
+            (TAB_ACCOUNT_LINES, BN_CLICKED) => {
+                self.workspace.navigate(TAB_ACCOUNT_LINES);
+                self.refresh_account();
+            }
+            (id, BN_CLICKED) if id == LINE_WEB || account_lines::command(id).is_some() => self.line_command(id),
             (ID_OPEN, BN_CLICKED) => self.show_id_connection(None),
             (ID_CANCEL, BN_CLICKED) => {
                 self.set_text(ID_SECRET, "");
@@ -2107,6 +2197,47 @@ impl Main {
     }
 }
 
+/// Checks signed-in and signed-out line controls without starting a production app.
+pub fn verify_account_lines_ui() -> Result<(), String> {
+    let state = account_lines::verification_snapshot();
+    account_lines::verify_browser_and_presentation(&state)?;
+    let window =
+        unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk synthetic account lines"), WS_POPUP, 0, 0, 760, 492, None, None, None, None) }
+            .map_err(|error| error.to_string())?;
+    let result = (|| {
+        let workspace = Workspace::new(window, 96, 5908, "").map_err(|error| error.to_string())?;
+        workspace.select(Page::Tailscale);
+        let shown = |id| {
+            let control = unsafe { GetDlgItem(Some(window), id as i32) }.unwrap_or_default();
+            unsafe { GetWindowLongPtrW(control, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 }
+        };
+        if shown(TAB_ACCOUNT_LINES) || !shown(TAB_TAILSCALE) {
+            return Err("signed-out network controls changed".into());
+        }
+        workspace.show_account(true);
+        workspace.navigate(TAB_ACCOUNT_LINES);
+        let rows = std::array::from_fn(|index| account_lines::visibility(&state.lines[index], &state));
+        workspace.show_account_lines(rows);
+        let id = account_lines::control;
+        if !shown(TAB_ACCOUNT_LINES)
+            || !shown(id(1, Field::Login))
+            || shown(id(0, Field::Login))
+            || !shown(id(2, Field::Copy))
+            || !shown(id(2, Field::Dismiss))
+            || shown(TAILSCALE_LOGIN)
+        {
+            return Err("account line controls disagree with the synthetic snapshot".into());
+        }
+        workspace.show_account(false);
+        if workspace.page() != Page::Tailscale || shown(TAB_ACCOUNT_LINES) || !shown(TAILSCALE_LOGIN) {
+            return Err("logout did not restore the baseline manual network controls".into());
+        }
+        Ok(())
+    })();
+    let _ = unsafe { DestroyWindow(window) };
+    result
+}
+
 unsafe extern "system" fn connection_approval_event(hwnd: HWND, notification: TASKDIALOG_NOTIFICATIONS, _: WPARAM, _: LPARAM, data: isize) -> HRESULT {
     if notification == TDN_TIMER && unsafe { &*(data as *const tokio::sync::oneshot::Sender<bool>) }.is_closed() {
         unsafe {
@@ -2372,7 +2503,10 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE
             | TAILNET_MODE | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT
             | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING
-            | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET => {
+            | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB => {
+                SendMessageW(message.hwnd, BM_CLICK, None, None);
+            }
+            id if account_lines::command(id).is_some() => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             _ => return false,

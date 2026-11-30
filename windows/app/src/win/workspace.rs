@@ -1,5 +1,6 @@
 //! Native controls and layout for the QuietDesk workspace.
 
+use super::account_lines::{self, Field, LINE_PAGE_STATUS, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
 use super::account_ui::*;
 
 use super::device_table;
@@ -158,6 +159,7 @@ pub(super) enum Page {
     Privacy,
     Updates,
     Tailscale,
+    AccountLines,
     Account,
     IdConnect,
     IdSharing,
@@ -170,6 +172,10 @@ impl Page {
 
     fn is_settings(self) -> bool {
         matches!(self, Self::Keyboard | Self::Defaults | Self::Privacy | Self::Updates)
+    }
+
+    fn is_network(self) -> bool {
+        matches!(self, Self::Tailscale | Self::AccountLines)
     }
 
     fn crumb(self) -> &'static str {
@@ -187,6 +193,7 @@ impl Page {
             Self::Privacy => "设置  /  隐私偏好",
             Self::Updates => "设置  /  软件更新",
             Self::Tailscale => "网络与线路  /  Tailscale",
+            Self::AccountLines => "网络与线路  /  账号线路",
             Self::Account => "账号",
             Self::IdConnect => "设备记录  /  通过设备 ID 连接",
             Self::IdSharing => "本机共享  /  设备 ID 与验证码",
@@ -206,6 +213,7 @@ enum Area {
     AccountOut,
     AccountIn,
     AccountSharing,
+    AccountLine(usize),
     DraftOptions,
     Page(Page),
     Left(Page),
@@ -219,12 +227,13 @@ impl Area {
         match self {
             Self::Sidebar | Self::Header => true,
             Self::SharingTabs => page.is_sharing(),
-            Self::NetworkTabs => page == Page::Tailscale,
+            Self::NetworkTabs => page.is_network(),
             Self::SettingsTabs => page.is_settings(),
             Self::DeviceList => matches!(page, Page::Devices | Page::ManageRecords),
             Self::AccountDevices => page == Page::Devices,
             Self::AccountOut | Self::AccountIn => page == Page::Account,
             Self::AccountSharing => page == Page::Sharing,
+            Self::AccountLine(_) => page == Page::AccountLines,
             Self::DraftOptions => matches!(page, Page::DraftDisplay | Page::DraftTransport),
             Self::Page(only) | Self::Left(only) | Self::Right(only) => page == only,
             Self::Overview => page == Page::Detail && options == DetailOptions::Overview,
@@ -313,6 +322,7 @@ pub(super) struct Workspace {
     sharing_active: Cell<bool>,
     account_signed_in: Cell<bool>,
     account_destination: Cell<bool>,
+    account_lines: Cell<[Visibility; LINE_ROWS]>,
     controls: Vec<Control>,
 }
 
@@ -673,7 +683,27 @@ impl Workspace {
                 (Check, ALLOW_CLIPBOARD, "允许同步剪贴板文字、图片和文件", 14, 217, -14, 27),
             ],
         )?;
-        add(Area::NetworkTabs, &[(Button, TAB_TAILSCALE, "Tailscale", 0, 40, 101, 33)])?;
+        add(Area::NetworkTabs, &[(Button, TAB_TAILSCALE, "Tailscale", 0, 40, 101, 33), (Button, TAB_ACCOUNT_LINES, "账号线路", 105, 40, 105, 33)])?;
+        add(
+            Area::Page(AccountLines),
+            &[(title, 0, "账号线路", 0, 87, -164, 36), (Button, LINE_WEB, "管理个人线路", -137, 93, 130, 32), (small, LINE_PAGE_STATUS, "", 0, 457, 0, 23)],
+        )?;
+        for row in 0..LINE_ROWS {
+            let y = 135 + row as i32 * 107;
+            let id = |field| account_lines::control(row, field);
+            add(
+                Area::AccountLine(row),
+                &[
+                    (section, id(Field::Name), "", 14, y + 7, -183, 24),
+                    (small, id(Field::Status), "", 14, y + 34, -183, 20),
+                    (multiline, id(Field::Detail), "", 14, y + 54, -183, 47),
+                    (Check, id(Field::Toggle), "本机启用", -170, y + 7, 154, 27),
+                    (Button, id(Field::Copy), "复制地址", -170, y + 40, 72, 27),
+                    (Button, id(Field::Login), "网页登录", -90, y + 40, 75, 27),
+                    (Button, id(Field::Dismiss), "关闭提醒", -90, y + 71, 75, 27),
+                ],
+            )?;
+        }
         add(
             Area::SettingsTabs,
             &[
@@ -786,6 +816,7 @@ impl Workspace {
             sharing_active: Cell::new(false),
             account_signed_in: Cell::new(false),
             account_destination: Cell::new(false),
+            account_lines: Cell::new([Visibility::default(); LINE_ROWS]),
             controls,
         };
         workspace.update_fonts();
@@ -813,6 +844,7 @@ impl Workspace {
             TAB_PRIVACY => Page::Privacy,
             TAB_UPDATES => Page::Updates,
             TAB_TAILSCALE => Page::Tailscale,
+            TAB_ACCOUNT_LINES if self.account_signed_in.get() => Page::AccountLines,
             _ => return,
         };
         self.select(page);
@@ -898,7 +930,7 @@ impl Workspace {
                 Page::Devices | Page::ManageRecords | Page::Detail | Page::Connection | Page::DraftDisplay | Page::DraftTransport | Page::IdConnect
             ) {
                 NAV_DEVICES
-            } else if page == Page::Tailscale {
+            } else if page.is_network() {
                 NAV_NETWORK
             } else if page == Page::Account {
                 NAV_ACCOUNT
@@ -923,9 +955,17 @@ impl Workspace {
                 self.select(Page::Sharing);
             } else if !signed_in && self.page.get() == Page::IdConnect {
                 self.select(Page::Devices);
+            } else if !signed_in && self.page.get() == Page::AccountLines {
+                self.select(Page::Tailscale);
             } else {
                 self.layout();
             }
+        }
+    }
+
+    pub(super) fn show_account_lines(&self, rows: [Visibility; LINE_ROWS]) {
+        if self.account_lines.replace(rows) != rows && self.page.get() == Page::AccountLines {
+            self.layout();
         }
     }
 
@@ -1040,6 +1080,7 @@ impl Workspace {
             let visible = control.area.shows(page, self.options.get())
                 && match control.area {
                     Area::AccountIn | Area::AccountDevices | Area::AccountSharing => signed_in,
+                    Area::AccountLine(row) => signed_in && self.account_lines.get()[row].shows(control.id),
                     Area::AccountOut => !signed_in,
                     _ => true,
                 }
@@ -1050,7 +1091,7 @@ impl Workspace {
                     EMPTY_RECENT => self.record_count.get() == 0,
                     EMPTY_DEVICES => self.device_count.get() == 0,
                     CONTINUE_CONNECTION => self.draft_available.get(),
-                    TAB_ID_SHARING => signed_in,
+                    TAB_ID_SHARING | TAB_ACCOUNT_LINES => signed_in,
                     ID_OPEN_REASON => !signed_in,
                     _ => true,
                 };
@@ -1114,7 +1155,7 @@ impl Workspace {
         let header = theme.scale(34);
         theme.fill(dc, &RECT { left: sidebar, right: client.right, bottom: header, ..Default::default() }, Surface::Card);
         theme.fill(dc, &RECT { left: sidebar, top: header, right: client.right, bottom: header + 1 }, Surface::Hairline);
-        if page.is_sharing() || page.is_settings() || page == Page::Tailscale {
+        if page.is_sharing() || page.is_settings() || page.is_network() {
             let top = theme.scale(73);
             theme.fill(dc, &RECT { left, top, right: left + width, bottom: top + 1 }, Surface::Hairline);
         }
@@ -1164,6 +1205,14 @@ impl Workspace {
                 full(261, 397);
             }
             Page::Tailscale => columns(160, 456),
+            Page::AccountLines => {
+                for (row, visibility) in self.account_lines.get().iter().enumerate() {
+                    if visibility.row {
+                        let top = 135 + row as i32 * 107;
+                        full(top, top + 103);
+                    }
+                }
+            }
             Page::IdConnect => full(132, 370),
             Page::IdSharing => {
                 full(137, 288);
@@ -1210,7 +1259,7 @@ impl Workspace {
             NEW_CONNECTION => ButtonKind::SidebarAction,
             NAV_DEVICES => nav(matches!(page, Page::Devices | Page::ManageRecords | Page::IdConnect), Some(NavigationIcon::Devices)),
             NAV_SHARING => nav(page.is_sharing(), Some(NavigationIcon::Sharing)),
-            NAV_NETWORK => nav(page == Page::Tailscale, Some(NavigationIcon::Network)),
+            NAV_NETWORK => nav(page.is_network(), Some(NavigationIcon::Network)),
             NAV_ACCOUNT => nav(page == Page::Account, None),
             NAV_SETTINGS => nav(page.is_settings(), Some(NavigationIcon::Settings)),
             DIRECT_MODE => nav(!self.tailscale_mode.get(), Some(NavigationIcon::Devices)),
@@ -1233,6 +1282,9 @@ impl Workspace {
             TAB_PRIVACY => ButtonKind::Tab { selected: page == Page::Privacy },
             TAB_UPDATES => ButtonKind::Tab { selected: page == Page::Updates },
             TAB_TAILSCALE => ButtonKind::Tab { selected: page == Page::Tailscale },
+            TAB_ACCOUNT_LINES => ButtonKind::Tab { selected: page == Page::AccountLines },
+            LINE_WEB => ButtonKind::Secondary,
+            id if account_lines::command(id).is_some() => ButtonKind::Secondary,
             CONNECT | DETAIL_CONNECT | NEW_CONNECTION_PAGE | UPDATE_ACTION | TAILSCALE_LOGIN | HEADSCALE_LOGIN | RETURN_CONNECTION | FINISH_MANAGING
             | ACCOUNT_LOGIN | ACCOUNT_CONNECT | ID_CONNECT => ButtonKind::Primary,
             SHARE if self.sharing_active.get() => ButtonKind::Danger,
