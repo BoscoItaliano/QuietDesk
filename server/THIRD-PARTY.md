@@ -1,0 +1,25 @@
+# Third-party notices for QuietDesk Server
+
+The service uses the following Go modules. The versioned module sources contain the license texts and copyright notices.
+
+| Module | Pinned version | License |
+| --- | --- | --- |
+| [golang.org/x/crypto](https://go.googlesource.com/crypto/+/refs/tags/v0.55.0/LICENSE) | v0.55.0 | BSD-3-Clause |
+| [golang.org/x/time](https://go.googlesource.com/time/+/refs/tags/v0.15.0/LICENSE) | v0.15.0 | BSD-3-Clause |
+| [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite@v1.59.0?tab=licenses) | v1.59.0 | BSD-3-Clause. Upstream SQLite is in the public domain. |
+| [github.com/dustin/go-humanize](https://github.com/dustin/go-humanize/blob/v1.0.1/LICENSE) | v1.0.1 | MIT |
+| [github.com/google/uuid](https://github.com/google/uuid/blob/v1.6.0/LICENSE) | v1.6.0 | BSD-3-Clause |
+| [github.com/mattn/go-isatty](https://github.com/mattn/go-isatty/blob/v0.0.24/LICENSE) | v0.0.24 | MIT |
+| [github.com/ncruces/go-strftime](https://github.com/ncruces/go-strftime/blob/v1.0.0/LICENSE) | v1.0.0 | MIT |
+| [github.com/remyoudompheng/bigfft](https://github.com/remyoudompheng/bigfft/blob/24d4a6f8daec/LICENSE) | v0.0.0-20230129092748-24d4a6f8daec | BSD-3-Clause |
+| [golang.org/x/sys](https://go.googlesource.com/sys/+/refs/tags/v0.47.0/LICENSE) | v0.47.0 | BSD-3-Clause |
+| [modernc.org/libc](https://pkg.go.dev/modernc.org/libc@v1.75.7?tab=licenses) | v1.75.7 | BSD-3-Clause |
+| [modernc.org/mathutil](https://pkg.go.dev/modernc.org/mathutil@v1.7.1?tab=licenses) | v1.7.1 | BSD-3-Clause |
+| [modernc.org/memory](https://pkg.go.dev/modernc.org/memory@v1.12.1?tab=licenses) | v1.12.1 | BSD-3-Clause |
+| [rsc.io/qr](https://pkg.go.dev/rsc.io/qr@v0.2.0?tab=licenses) | v0.2.0 | BSD-3-Clause |
+
+The account service also uses the Go standard library. Its license and compiled-in third-party notices ship with the corresponding [Go source](https://go.dev/src/go/).
+
+The account container uses the [Alpine Linux 3.23 image and packages](https://alpinelinux.org/) under their respective licenses. Compose runs [Headscale v0.29.8](https://github.com/juanfont/headscale/blob/v0.29.8/LICENSE) as a separate container under BSD-3-Clause.
+
+The Docker integration check uses [NGINX 1.30.7](https://nginx.org/) under BSD-2-Clause for its temporary HTTPS proxy.

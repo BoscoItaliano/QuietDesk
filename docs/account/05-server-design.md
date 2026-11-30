@@ -246,9 +246,10 @@ Headscale 须为 v0.29.8 或更新版本，并使用 `policy.mode: database`。v
 | `compose.yaml` | `quietdesk-server` 与 `headscale`（固定镜像版本）两个服务，各自的数据卷。Headscale 的 API 只在内部网络可达 |
 | `headscale/config.yaml` | Headscale 配置模板：`policy.mode: database`，启用内置 DERP |
 | `deploy.sh` | 生成主密钥、初始化数据目录、创建 Headscale API Key 并写入账号服务、等待健康检查 |
-| `README.md` | 部署、升级、备份、恢复、证书、反向代理示例 |
+| `server/README.md` | 部署、升级、备份、恢复、证书、反向代理示例 |
 
-- 备份对象：数据目录与主密钥文件。丢失主密钥等于丢失全部加密配置与签名私钥。
+- 部署脚本用本地 `networks status` 与 `networks ensure` 接入公共网络。命令需打开数据库和主密钥，通过标准输入读取新实例的管理密钥，沿用已有实例。首次管理员仍由网页向导创建。
+- 备份对象：账号数据目录、主密钥文件以及 Headscale 数据目录。丢失主密钥等于丢失全部加密配置与签名私钥。
 - 升级：迁移内嵌在程序里，启动时自动执行。迁移前把数据库复制为带时间戳的备份。
 - 构建脚本 `scripts/build-server.sh` 产出 linux amd64 与 arm64 的程序到 `outputs/server/`。
 

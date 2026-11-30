@@ -1,0 +1,47 @@
+# Set QUIETDESK_HEADSCALE_PUBLIC_URL to the reachable HTTPS client URL in Compose.
+# Your TLS proxy must forward the Headscale control upgrade and DERP, excluding management paths.
+server_url: https://headscale.example.invalid
+listen_addr: 0.0.0.0:8080
+metrics_listen_addr: ""
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: false
+tls_cert_path: ""
+tls_key_path: ""
+trusted_proxies: []
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0600"
+
+noise:
+  private_key_path: /var/lib/headscale/noise.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+
+derp:
+  server:
+    enabled: true
+    region_id: 999
+    region_code: quietdesk
+    region_name: QuietDesk
+    verify_clients: true
+    private_key_path: /var/lib/headscale/derp.key
+    # Publish the same UDP port configured here. Compose sets it from QUIETDESK_HEADSCALE_STUN_PORT.
+    stun_listen_addr: 0.0.0.0:3478
+    automatically_add_embedded_derp_region: true
+  urls: []
+  paths: []
+  auto_update_enabled: false
+
+dns:
+  magic_dns: false
+  override_local_dns: false
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/headscale.db
+policy:
+  mode: database
+disable_check_updates: true
+log:
+  level: info

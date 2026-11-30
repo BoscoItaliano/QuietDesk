@@ -63,9 +63,10 @@ type options struct {
 	certSHA256       string
 	smtpConfig       mail.SMTP
 	smtpPasswordFile string
+	network          networkOptions
 }
 
-const usage = "usage: quietdesk-server serve | init | version | keys list | keys rotate | admin create | admin reset-password [options]"
+const usage = "usage: quietdesk-server serve | init | version | keys list | keys rotate | admin create | admin reset-password | networks status | networks ensure [options]"
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
@@ -90,6 +91,11 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return errors.New(usage)
 		}
 		command, args = "admin-"+args[0], args[1:]
+	} else if command == "networks" {
+		if len(args) == 0 || (args[0] != "status" && args[0] != "ensure") {
+			return errors.New(usage)
+		}
+		command, args = "networks-"+args[0], args[1:]
 	} else if command != "serve" && command != "init" {
 		return errors.New(usage)
 	}
@@ -126,6 +132,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return fmt.Errorf("load server signing keys: %w", err)
 	}
 	switch command {
+	case "networks-status", "networks-ensure":
+		return bootstrapNetwork(ctx, command, opts.network, ring, stdin, stdout)
 	case "admin-create", "admin-reset-password":
 		return admin(ctx, command, opts, id, ring, stdin, stdout)
 	case "list":
@@ -183,6 +191,9 @@ func parseOptions(command string, args []string, stderr io.Writer) (options, err
 	if strings.HasPrefix(command, "admin-") {
 		flags.StringVar(&opts.username, "username", "", "admin account username")
 		flags.BoolVar(&opts.passwordStdin, "password-stdin", false, "read the password from standard input")
+	}
+	if strings.HasPrefix(command, "networks-") {
+		opts.network.flags(flags, command == "networks-ensure")
 	}
 	if command == "rotate" {
 		flags.StringVar(&opts.kind, "kind", "", "signing key kind: cert or ticket")
