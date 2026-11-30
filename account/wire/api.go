@@ -140,8 +140,14 @@ type CertificateResponse struct {
 }
 
 type DirectoryResponse struct {
-	Rev     int64             `json:"rev"`
-	Devices []DirectoryDevice `json:"devices"`
+	Rev         int64                 `json:"rev"`
+	Devices     []DirectoryDevice     `json:"devices"`
+	Permissions *IDConnectPermissions `json:"permissions,omitempty"`
+}
+
+type IDConnectPermissions struct {
+	In  bool `json:"idConnectIn"`
+	Out bool `json:"idConnectOut"`
 }
 
 type DirectoryDevice struct {

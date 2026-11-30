@@ -266,6 +266,28 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, err
 		}
 		return k.SetSettings(params)
+	case "idconnect.set":
+		var params kernel.IDConnectPatch
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.SetIDConnect(params)
+	case "idconnect.setPassword":
+		var params struct {
+			Password *string `json:"password"`
+		}
+		if err := read(request.Params, &params); err != nil || params.Password == nil {
+			return nil, kernel.ErrInvalid
+		}
+		return ok{true}, k.SetIDPassword(*params.Password)
+	case "idconnect.refreshCode":
+		if err := read(request.Params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		code, err := k.RefreshIDCode()
+		return struct {
+			Code string `json:"code"`
+		}{code}, err
 	case "account.notices.dismiss":
 		var params struct {
 			ID string `json:"id"`
@@ -297,22 +319,31 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return ok{true}, k.SetLineEnabled(params.Line, *params.Enabled)
 	case "account.routes":
 		var params struct {
-			UUID string `json:"uuid"`
+			UUID        string `json:"uuid"`
+			NID         *int   `json:"nid"`
+			TicketRelay bool   `json:"ticketRelay"`
 		}
 		if err := read(request.Params, &params); err != nil {
 			return nil, err
 		}
-		return k.Routes(params.UUID)
+		if (params.UUID == "") == (params.NID == nil) {
+			return nil, kernel.ErrInvalid
+		}
+		if params.NID != nil {
+			return k.RoutesByNID(ctx, *params.NID, params.TicketRelay)
+		}
+		return k.RoutesWithTicket(ctx, params.UUID, params.TicketRelay)
 	case "account.line.open":
 		var params struct {
-			Line string `json:"line"`
-			IP   string `json:"ip"`
-			Port int    `json:"port"`
+			Line    string `json:"line"`
+			IP      string `json:"ip"`
+			Port    int    `json:"port"`
+			Session string `json:"session"`
 		}
 		if err := read(request.Params, &params); err != nil {
 			return nil, err
 		}
-		return k.LineOpen(params.Line, params.IP, params.Port)
+		return k.LineOpenForSession(params.Line, params.IP, params.Port, params.Session)
 	case "account.line.path":
 		var params struct {
 			LocalPort int `json:"localPort"`
@@ -331,13 +362,88 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return ok{true}, k.LineClose(params.LocalPort)
 	case "qdax.viewer.start":
 		var params struct {
-			Mode string `json:"mode"`
-			UUID string `json:"uuid"`
+			Mode    string `json:"mode"`
+			UUID    string `json:"uuid"`
+			NID     int    `json:"nid"`
+			Secret  string `json:"secret"`
+			Session string `json:"session"`
 		}
 		if err := read(request.Params, &params); err != nil {
 			return nil, err
 		}
+		if params.Mode == "code" {
+			if params.UUID != "" {
+				return nil, kernel.ErrInvalid
+			}
+			return k.ViewerStartID(params.NID, params.Secret, params.Session)
+		}
+		if params.NID != 0 || params.Secret != "" || params.Session != "" {
+			return nil, kernel.ErrInvalid
+		}
 		return k.ViewerStart(params.Mode, params.UUID)
+	case "session.begin":
+		var params struct {
+			Session string `json:"session"`
+			Role    string `json:"role"`
+			Route   string `json:"route"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return ok{true}, k.BeginIDSession(ctx, params.Session, params.Role, params.Route)
+	case "session.claimTrusted":
+		var params struct {
+			UUID      string `json:"uuid"`
+			AccountID string `json:"accountID"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		session, err := k.ClaimTrustedID(ctx, params.UUID, params.AccountID)
+		return struct {
+			Session string `json:"session"`
+		}{session}, err
+	case "session.end":
+		var params struct {
+			Session string             `json:"session"`
+			Result  wire.SessionResult `json:"result"`
+			Seconds int64              `json:"seconds"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return ok{true}, k.EndIDSession(ctx, params.Session, params.Result, params.Seconds)
+	case "session.flushEnd":
+		var params struct {
+			Session string `json:"session"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return ok{true}, k.CompleteIDRejection(params.Session)
+	case "relay.hostTicket":
+		if err := read(request.Params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return k.HostTicket(ctx)
+	case "relay.viewerTicket":
+		var params struct {
+			UUID    string `json:"uuid"`
+			Session string `json:"session"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.ViewerTicket(ctx, params.UUID, params.Session)
+	case "relay.hostStatus":
+		var params struct {
+			Node   string `json:"node"`
+			Online *bool  `json:"online"`
+		}
+		if err := read(request.Params, &params); err != nil || params.Online == nil {
+			return nil, kernel.ErrInvalid
+		}
+		return ok{true}, k.RelayHostStatus(params.Node, *params.Online)
 	case "qdax.host.start":
 		if err := read(request.Params, &struct{}{}); err != nil {
 			return nil, err

@@ -13,7 +13,8 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	now := s.clock.Now()
-	rows, err := s.db.QueryContext(ctx, `SELECT a.directory_rev,d.uuid,d.nid,d.name,d.platform,d.model,d.app_version,
+	rows, err := s.db.QueryContext(ctx, `SELECT a.directory_rev,COALESCE(json_extract(a.perms_json,'$.idConnectIn'),1),
+		COALESCE(json_extract(a.perms_json,'$.idConnectOut'),1),d.uuid,d.nid,d.name,d.platform,d.model,d.app_version,
 		d.caps_json,d.native_device_id,COALESCE(d.last_seen_at,0),d.presence_epoch,n.line_id,n.ip
 		FROM accounts a JOIN devices d ON d.account_id=a.id AND d.status='active'
 		LEFT JOIN account_hs h ON h.account_id=d.account_id
@@ -29,12 +30,16 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 	reply := wire.DirectoryResponse{Devices: []wire.DirectoryDevice{}}
 	for rows.Next() {
 		var device wire.DirectoryDevice
+		var permissions wire.IDConnectPermissions
 		var caps string
 		var epoch int64
 		var line, ip sql.NullString
-		if err := rows.Scan(&reply.Rev, &device.UUID, &device.NID, &device.Name, &device.Platform, &device.Model,
+		if err := rows.Scan(&reply.Rev, &permissions.In, &permissions.Out, &device.UUID, &device.NID, &device.Name, &device.Platform, &device.Model,
 			&device.AppVersion, &caps, &device.NativeDeviceID, &device.LastSeen, &epoch, &line, &ip); err != nil {
 			return wire.DirectoryResponse{}, err
+		}
+		if reply.Permissions == nil {
+			reply.Permissions = &permissions
 		}
 		if last := len(reply.Devices) - 1; last >= 0 && reply.Devices[last].UUID == device.UUID {
 			if reply.Devices[last].Online && line.Valid {

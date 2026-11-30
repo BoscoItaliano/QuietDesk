@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"context"
 	"net/netip"
 	"slices"
 
@@ -8,9 +9,10 @@ import (
 )
 
 type RoutePlan struct {
-	Mode   string         `json:"mode"`
-	Target ExchangeTarget `json:"target"`
-	Routes []Route        `json:"routes"`
+	Mode    string         `json:"mode"`
+	Session string         `json:"session,omitempty"`
+	Target  ExchangeTarget `json:"target"`
+	Routes  []Route        `json:"routes"`
 }
 
 type Route struct {
@@ -18,7 +20,9 @@ type Route struct {
 	Host string `json:"host,omitempty"`
 	Line string `json:"line,omitempty"`
 	IP   string `json:"ip,omitempty"`
-	Port int    `json:"port"`
+	Port int    `json:"port,omitempty"`
+	*wire.RelayRoute
+	UDP *bool `json:"udp,omitempty"`
 }
 
 type OpenedLine struct {
@@ -28,6 +32,10 @@ type OpenedLine struct {
 func noRoute(message string) error { return Error{"no_route", message} }
 
 func (k *Kernel) Routes(uuid string) (RoutePlan, error) {
+	return k.RoutesWithTicket(context.Background(), uuid, false)
+}
+
+func (k *Kernel) RoutesWithTicket(ctx context.Context, uuid string, ticketRelay bool) (RoutePlan, error) {
 	if !wire.ValidDeviceUUID(uuid) {
 		return RoutePlan{}, ErrInvalid
 	}
@@ -39,6 +47,7 @@ func (k *Kernel) Routes(uuid string) (RoutePlan, error) {
 	}
 	generation := k.lineEpoch
 	target, ok := k.routeTargetLocked(uuid)
+	useRelay := ticketRelay && k.state.Info.Features.PlatformRelay && target.Relay != nil && target.Relay.Online
 	reportedLAN := len(k.host.LAN) > 0
 	var local []wire.Line
 	for _, line := range k.lineRoutes {
@@ -88,11 +97,18 @@ func (k *Kernel) Routes(uuid string) (RoutePlan, error) {
 			}
 		}
 	}
+	if useRelay {
+		ticket, err := k.ViewerTicket(ctx, uuid, "")
+		if err == nil && ticket.Node == target.Relay.Node {
+			result.Routes = append(result.Routes, Route{Kind: "relay", RelayRoute: &ticket.RelayRoute, UDP: target.UDP})
+		}
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	current, stillListed := k.routeTargetLocked(uuid)
 	if !k.sessionCurrentLocked(active) || !k.maintenanceAllowed() || k.loggingOut || k.phase != LoggedIn || generation != k.lineEpoch ||
-		!stillListed || peerStatus(current) != "connectable" || current.Port != target.Port || !slices.Equal(current.LAN, target.LAN) || !slices.Equal(current.Lines, target.Lines) {
+		!stillListed || peerStatus(current) != "connectable" || current.Port != target.Port || !slices.Equal(current.LAN, target.LAN) || !slices.Equal(current.Lines, target.Lines) ||
+		useRelay && (current.Relay == nil || !current.Relay.Online || current.Relay.Node != target.Relay.Node) {
 		return RoutePlan{}, noRoute("线路状态已变化，请重试")
 	}
 	if len(result.Routes) == 0 {
@@ -139,8 +155,13 @@ func (k *Kernel) linePeerOnline(line string, ip netip.Addr) bool {
 }
 
 func (k *Kernel) LineOpen(line, address string, port int) (OpenedLine, error) {
+	return k.LineOpenForSession(line, address, port, "")
+}
+
+func (k *Kernel) LineOpenForSession(line, address string, port int, sessionID string) (OpenedLine, error) {
 	ip, err := netip.ParseAddr(address)
-	if !wire.ValidLineID(line) || err != nil || ip.Zone() != "" || !ip.IsGlobalUnicast() || port < 1 || port > 65535 {
+	if !wire.ValidLineID(line) || err != nil || ip.Zone() != "" || !ip.IsGlobalUnicast() || port < 1 || port > 65535 ||
+		sessionID != "" && !wire.ValidSessionID(sessionID) {
 		return OpenedLine{}, ErrInvalid
 	}
 	k.mu.Lock()
@@ -150,13 +171,13 @@ func (k *Kernel) LineOpen(line, address string, port int) (OpenedLine, error) {
 		return OpenedLine{}, err
 	}
 	epoch := k.lineEpoch
-	allowed := k.lineEndpointAllowedLocked(line, ip, port)
+	allowed := k.lineEndpointAllowedLocked(line, ip, port, sessionID)
 	k.mu.Unlock()
 	if !allowed || !k.linePeerOnline(line, ip) {
 		return OpenedLine{}, noRoute("对方不在线路的可连接设备中")
 	}
 	var local uint16
-	lease := &lineForward{line: line}
+	lease := &lineForward{line: line, session: sessionID}
 	err = k.nodes.call(func(c NodeController) error {
 		var err error
 		local, err = c.Open(line, ip, uint16(port))
@@ -173,7 +194,7 @@ func (k *Kernel) LineOpen(line, address string, port int) (OpenedLine, error) {
 		return OpenedLine{}, errLine
 	}
 	k.mu.Lock()
-	current := k.sessionCurrentLocked(active) && epoch == k.lineEpoch && k.lineEndpointAllowedLocked(line, ip, port)
+	current := k.sessionCurrentLocked(active) && epoch == k.lineEpoch && k.lineEndpointAllowedLocked(line, ip, port, sessionID)
 	k.mu.Unlock()
 	if !current {
 		_ = k.closeForward(local, lease)
@@ -182,10 +203,20 @@ func (k *Kernel) LineOpen(line, address string, port int) (OpenedLine, error) {
 	return OpenedLine{LocalPort: local}, nil
 }
 
-func (k *Kernel) lineEndpointAllowedLocked(line string, ip netip.Addr, port int) bool {
-	if k.nodes == nil || k.phase != LoggedIn || k.loggingOut || !k.maintenanceAllowed() || k.state.DisabledLines[line] ||
-		!slices.ContainsFunc(k.lineRoutes, func(r wire.Line) bool { return r.ID == line }) {
+func (k *Kernel) lineConfiguredLocked(line string) bool {
+	return k.nodes != nil && k.phase == LoggedIn && !k.loggingOut && k.maintenanceAllowed() &&
+		!k.state.DisabledLines[line] && slices.ContainsFunc(k.lineRoutes, func(r wire.Line) bool { return r.ID == line })
+}
+
+func (k *Kernel) lineEndpointAllowedLocked(line string, ip netip.Addr, port int, sessionID string) bool {
+	if !k.lineConfiguredLocked(line) {
 		return false
+	}
+	if sessionID != "" {
+		x := k.liveIDLocked(sessionID, k.client.now().Unix())
+		return x != nil && x.incoming == nil && slices.ContainsFunc(x.routes, func(route Route) bool {
+			return route.Kind == "line" && route.Line == line && route.IP == ip.String() && route.Port == port
+		})
 	}
 	for _, peer := range k.state.Directory.Devices {
 		if peer.UUID != k.state.Identity.UUID && peer.Port == port && peerStatus(peer) == "connectable" {
@@ -197,6 +228,25 @@ func (k *Kernel) lineEndpointAllowedLocked(line string, ip netip.Addr, port int)
 		}
 	}
 	return false
+}
+
+func (k *Kernel) closeIDForwardsLocked(sessionID string) {
+	nodes := k.nodes
+	if nodes == nil {
+		return
+	}
+	k.startLocked(func() {
+		_ = nodes.call(func(c NodeController) error {
+			for port, lease := range nodes.ports {
+				if lease.session == sessionID {
+					if err := c.Close(port); err == nil {
+						delete(nodes.ports, port)
+					}
+				}
+			}
+			return nil
+		})
+	})
 }
 
 type ForwardPath struct {

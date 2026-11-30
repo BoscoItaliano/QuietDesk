@@ -48,6 +48,12 @@ type Kernel struct {
 	exchanges          map[string]*exchangeSession
 	exchangeSweeping   bool
 	roster             *rosterCheck
+	idSessions         map[string]*idSession
+	endedID            map[string]int64
+	pendingIDEnds      map[string]*pendingIDEnd
+	idWatch            bool
+	hostRelayTicket    *wire.RelayTicketResponse
+	platformRelay      *wire.RelayPresence
 
 	generation     uint64
 	work           context.Context
@@ -182,6 +188,8 @@ func (k *Kernel) resetWorkLocked() {
 		k.stopMaint = nil
 	}
 	k.generation++
+	k.idSessions, k.endedID, k.pendingIDEnds, k.idWatch = nil, nil, nil, false
+	k.hostRelayTicket, k.platformRelay = nil, nil
 	k.invalidateLinesLocked()
 	k.pruneExchangesLocked()
 	k.work, k.cancelWork = context.WithCancel(k.ctx)
@@ -207,6 +215,15 @@ func (k *Kernel) Snapshot() Snapshot {
 		state.RevokedAt = cloneRevocations(state.RevokedAt)
 	}
 	state.Notices = slices.Clone(state.Notices)
+	state.Incoming = slices.Clone(state.Incoming)
+	for i := range state.Incoming {
+		state.Incoming[i].Routes = slices.Clone(state.Incoming[i].Routes)
+	}
+	state.EndedSessions = slices.Clone(state.EndedSessions)
+	if state.IDConnect != nil {
+		value := *state.IDConnect
+		state.IDConnect = &value
+	}
 	return state
 }
 
@@ -231,6 +248,9 @@ func (k *Kernel) refreshLocked() {
 		next.Lines = append(next.Lines, k.lineViews...)
 		next.Account = &AccountSnapshot{ID: s.Account.ID, Username: s.Account.Username, DisplayName: s.Account.DisplayName}
 		next.Device.NID, next.Device.Name, next.Device.CertExp = s.Device.NID, s.Device.Name, s.CertExp
+		next.Settings.AccountDirect = k.directAllowedLocked()
+		next.IDConnect = k.idConnectSnapshotLocked(now.Unix())
+		next.Incoming, next.EndedSessions = k.idSnapshotsLocked(now.Unix())
 		for _, device := range s.Directory.Devices {
 			next.Devices = append(next.Devices, PeerSnapshot{UUID: device.UUID, NID: device.NID, Name: device.Name,
 				NativeDeviceID: device.NativeDeviceID,
@@ -296,6 +316,11 @@ func (k *Kernel) SetForeground(active bool) error {
 	}
 	if k.foreground != active {
 		k.foreground = active
+		if !k.maintenanceAllowed() && k.client != nil {
+			for id := range k.idSessions {
+				k.retireIDLocked(id, k.client.now().Unix())
+			}
+		}
 		k.invalidateLinesLocked()
 		if active {
 			k.lineRefresh = true
@@ -327,6 +352,9 @@ func (k *Kernel) SetHost(host HostStatus) error {
 	}
 	if !reflect.DeepEqual(host, k.host) {
 		k.host = host
+		if !host.Sharing {
+			k.platformRelay = nil
+		}
 		k.invalidateLinesLocked()
 		k.notifyLocked()
 		k.signalPresence()
@@ -368,7 +396,9 @@ func (k *Kernel) SetSettings(patch SettingsPatch) (Settings, error) {
 		}
 		k.signalPresence()
 	}
-	return next.Settings, nil
+	settings := next.Settings
+	settings.AccountDirect = k.directAllowedLocked()
+	return settings, nil
 }
 
 func (k *Kernel) DismissNotice(id string) error {

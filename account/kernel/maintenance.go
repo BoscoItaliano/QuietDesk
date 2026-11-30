@@ -33,6 +33,7 @@ func (k *Kernel) sessionCurrentLocked(s session) bool {
 }
 
 func (k *Kernel) restartMaintenanceLocked() {
+	k.idWatch = false
 	if k.stopMaint != nil {
 		k.stopMaint()
 		k.stopMaint = nil
@@ -50,6 +51,7 @@ func (k *Kernel) restartMaintenanceLocked() {
 	k.startLocked(func() { k.watchEvents(active) })
 	k.startLocked(func() { k.watchPresence(active) })
 	k.startLocked(func() { k.watchCertificate(active) })
+	k.ensureIDWatchLocked(active)
 }
 
 func (k *Kernel) sleep(ctx context.Context, delay time.Duration) bool {
@@ -136,6 +138,15 @@ func (k *Kernel) watchPresence(active session) {
 		}
 		if k.state.Info.Features.DeviceRecordID {
 			payload.NativeDeviceID = k.metadata.NativeDeviceID
+		}
+		payload.AccountDirect = k.directAllowedLocked()
+		if k.state.Info.Features.IDConnect {
+			settings := k.state.idSettings()
+			payload.IDConnect = &wire.IDConnectPresence{Accept: k.codeConnectionAllowedLocked(settings) &&
+				(settings.Verify != "fixed" || len(settings.Hash) == passwordHashBytes), Confirm: settings.Permission == "confirm"}
+		}
+		if k.state.Info.Features.PlatformRelay && h.Sharing {
+			payload.Relay = k.platformRelay
 		}
 		k.mu.Unlock()
 		if payload.LAN == nil {
@@ -230,6 +241,8 @@ func (k *Kernel) pollEvents(active session) error {
 	}
 	var notices []Notice
 	var revoked []revocation
+	var incoming []wire.SessionIncomingEvent
+	var ended []string
 	refreshDirectory, refreshInfo, signOut := false, false, false
 	for _, event := range response.Events {
 		if event.Seq <= current || event.Seq > response.Cursor {
@@ -256,6 +269,7 @@ func (k *Kernel) pollEvents(active session) error {
 		case wire.EventPolicyChanged:
 			k.signalLineRefresh(active)
 			refreshInfo = true
+			refreshDirectory = true
 		case wire.EventLinesChanged:
 			k.signalLineRefresh(active)
 		case wire.EventNewDevice:
@@ -268,6 +282,18 @@ func (k *Kernel) pollEvents(active session) error {
 				notices = append(notices, Notice{ID: "event-" + strconv.FormatInt(event.Seq, 10), Type: "newDevice",
 					Text: "新设备「" + details.Name + "」已登录", At: details.At})
 			}
+		case wire.EventSessionIncoming:
+			var offer wire.SessionIncomingEvent
+			if json.Unmarshal(event.Data, &offer) != nil {
+				return ErrInternal
+			}
+			incoming = append(incoming, offer)
+		case wire.EventSessionEnded:
+			var result wire.SessionEndedEvent
+			if json.Unmarshal(event.Data, &result) != nil || !wire.ValidSessionID(result.Session) || !validSessionResult(result.Reason) {
+				return ErrInternal
+			}
+			ended = append(ended, result.Session)
 		}
 	}
 	if signOut {
@@ -280,6 +306,23 @@ func (k *Kernel) pollEvents(active session) error {
 	}
 	if err := k.markRevocations(active, revoked); err != nil {
 		return err
+	}
+	if len(incoming)+len(ended) > 0 {
+		k.mu.Lock()
+		if !k.sessionCurrentLocked(active) {
+			k.mu.Unlock()
+			return context.Canceled
+		}
+		now := active.client.now().Unix()
+		for _, id := range ended {
+			k.retireIDLocked(id, now)
+		}
+		for _, offer := range incoming {
+			k.addIncomingLocked(offer, now)
+		}
+		k.ensureIDWatchLocked(active)
+		k.refreshLocked()
+		k.mu.Unlock()
 	}
 	if refreshDirectory || refreshInfo || len(notices) > 0 || response.Cursor != current || len(response.Events) > 0 {
 		if err := k.commitSynchronized(active, &response.Cursor, refreshDirectory, refreshInfo, notices); err != nil {
@@ -381,6 +424,7 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirect
 	if err := k.storeLocked(next); err != nil {
 		return err
 	}
+	k.ensureIDWatchLocked(active)
 	if refreshDirectory {
 		k.directoryCheckedAt = k.clock.Now()
 	}

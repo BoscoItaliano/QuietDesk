@@ -277,7 +277,7 @@ type NodeController interface {
 1. 目标必须在目录里、在线、`status` 为 `connectable`。否则返回 `no_route` 并说明原因。
 2. `lan`：目标上报的局域网地址，最多 3 个，IPv4 在前。本机没有任何非回环地址时省略。
 3. `line`：本机节点为 `running` 且目标在该线路有地址的线路，按 `priority` 升序。对每条线路调用 `PeerOnline`，只保留网络视图里存在且在线的对端。
-4. `relay`（阶段二）：平台中继可用且目标已登记时附在最后。
+4. `relay`（阶段二）：本地桥接请求明确支持票据线路、平台中继可用且目标已登记时附在最后。旧请求省略标志时沿用原线路种类。
 
 原生层的执行规则见 [02 § 6](02-architecture.md#6-选路)。
 
@@ -306,6 +306,8 @@ type NodeController interface {
 
 `permission` 为 `none` 时同账号直连也被拒绝，等同关闭 `accountDirect`。
 
+已结束或过期的已知会话 ID 短时保存在本地快照的可选 `endedSessions`。原生层据此停止对应的活动会话与原生中继，账号内核关闭它持有的会话转接口。列表仅包含本机当前登录的会话。
+
 ### 9.2 操作
 
 | 操作 | 参数 | 结果 | 说明 |
@@ -313,10 +315,13 @@ type NodeController interface {
 | `idconnect.set` | `{"permission"?, "verify"?, "codeStyle"?, "rotate"?, "lockAfterSession"?}` | 新的 `idConnect` | 改变 `codeStyle` 时立即换码 |
 | `idconnect.setPassword` | `{"password"}`，空串表示清除 | 成功 | 只存哈希 |
 | `idconnect.refreshCode` | 空对象 | `{"code"}` | |
-| `account.routes` | `{"nid"}` | 线路计划 | 目标属于本账号时等同 `{"uuid"}`；否则向账号服务申请会话，`mode` 为 `code` 并带 `session` |
+| `account.routes` | `{"nid","ticketRelay"?}` 或 `{"uuid","ticketRelay"?}` | 线路计划 | 目标属于本账号时沿用同账号选路；否则向账号服务申请会话，`mode` 为 `code` 并带 `session`。启用 `ticketRelay` 表示调用方支持票据线路 |
+| `account.line.open` | `{"line","ip","port","session"?}` | 回环端口 | 跨账号时提供会话 ID，且只能打开该计划授予的确切线路、地址和端口 |
 | `qdax.viewer.start` | `{"mode": "code", "nid", "secret", "session"}` | 同 [§ 5.4](#54-握手) | |
 | `session.begin` | `{"session", "role", "route"}` | 成功 | 握手通过后调用。内核开始每 30 秒发送心跳 |
+| `session.claimTrusted` | `{"uuid","accountID"}` | `{"session"}` | 被控端用已经认证的长期 ID 凭据对应设备及账号，认领唯一有效来访。若没有唯一匹配，须重新申请会话 |
 | `session.end` | `{"session", "result", "seconds"}` | 成功 | 会话结束或握手失败时调用。被控端据此按策略换码 |
+| `session.flushEnd` | `{"session"}` | 成功 | 发出拒绝 H2 或确认发送失败后，用本地桥接回复的 `endSession` 提交。不调用也会在短暂等待后上报，网络失败在会话期限内重试 |
 | `relay.hostTicket` | 空对象 | `{"node", "endpoint", "certSHA256", "deviceID", "ticket", "exp", "ownerKey"}` | 内核缓存票据，剩余不足 12 小时时换新 |
 | `relay.viewerTicket` | `{"uuid"}` 或 `{"session"}` | `{"node", "endpoint", "certSHA256", "deviceID", "ticket", "exp"}` | |
 | `relay.hostStatus` | `{"node", "online"}` | 成功 | 原生层上报本机在平台中继的登记状态 |
@@ -335,7 +340,7 @@ type NodeController interface {
 
 ### 9.3 被控端校验与锁定
 
-- 来访事件保存在 `incoming`，到期自动移除。验证码握手的 `sid` 必须命中其中一条，且主控设备一致。
+- 来访事件保存在 `incoming`，到期自动移除。验证码握手的 `sid` 必须命中其中一条，且主控设备与账号都要匹配实际签名证书。同一来访只授权一次验证码证明。合法来访先在其他线路抵达时，可以短暂等待事件同步。被控侧的握手决定附带可选的会话 ID 及主控 `accountID`，供原生层接入和授权记录使用。
 - 现场确认：`permission` 为 `confirm` 时 `decision.action` 为 `confirm`，否则为 `approve`。确认面板的「同意并信任」由原生层处理：把凭据写入现有的已信任设备存储，`cred.persistent` 为真、`exp` 为 0。
 - 校验 `secret`：`verify` 为 `temp` 只比对临时验证码，为 `fixed` 只比对固定密码，为 `both` 两者任一匹配即可。
 - 锁定：连续 5 次 `bad_secret` 后，立即更换临时验证码并进入锁定。锁定时长为 5 分钟乘以 3 的"锁定级别"次方，上限 24 小时。每次锁定后级别加一。一次成功握手把失败计数与级别清零。24 小时内没有失败时级别清零。
