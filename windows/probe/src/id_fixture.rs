@@ -16,7 +16,7 @@ use quietdesk_core::update::decode_base64_strict;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -45,10 +45,16 @@ pub async fn run(role: &str) -> Result<()> {
         .ok()
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| DeskError::invalid("Missing real ID fixture bridge"))?;
-    let kernel = Kernel { port, peer: if role == "id-lock-host" { "rustlock" } else { "rust" } };
-    tokio::time::timeout(Duration::from_secs(130), async { if role == "id-viewer" { viewer(kernel).await } else { host(kernel).await } })
-        .await
-        .map_err(|_| DeskError::invalid("ID fixture timed out"))?
+    tokio::time::timeout(Duration::from_secs(130), async {
+        match role {
+            "id-viewer" => viewer(Kernel { port, peer: "rust" }, "swift").await,
+            "id-rust-viewer" => viewer(Kernel { port, peer: "rustviewer" }, "rust").await,
+            "id-lock-host" => host(Kernel { port, peer: "rustlock" }).await,
+            _ => host(Kernel { port, peer: "rust" }).await,
+        }
+    })
+    .await
+    .map_err(|_| DeskError::invalid("ID fixture timed out"))?
 }
 
 fn bound_ticket(kernel: Kernel, op: &'static str, params: Value, expected: &AccountRelayRoute) -> Result<String> {
@@ -164,10 +170,13 @@ async fn host(kernel: Kernel) -> Result<()> {
                 if let Some(session) = session {
                     let mut ack = [0];
                     tls.read_exact(&mut ack).await?;
-                    if ack != [1] {
+                    if !matches!(ack, [1] | [2]) {
                         return Err(DeskError::invalid("Invalid interop acknowledgement"));
                     }
                     kernel.call("session.end", json!({"session":session,"result":"ok","seconds":1}))?;
+                    if ack == [2] {
+                        tls.write_all(&[2]).await?;
+                    }
                 }
             }
             _ => return Err(DeskError::invalid("Unexpected Rust ID fixture transport")),
@@ -175,11 +184,12 @@ async fn host(kernel: Kernel) -> Result<()> {
     }
 }
 
-async fn viewer(kernel: Kernel) -> Result<()> {
-    let host = Kernel { port: kernel.port, peer: "swift" }.call("account.state", json!({}))?;
+async fn viewer(kernel: Kernel, target_peer: &'static str) -> Result<()> {
+    let host = Kernel { port: kernel.port, peer: target_peer }.call("account.state", json!({}))?;
     let nid = host["device"]["nid"].clone();
     let secret =
-        host["idConnect"]["code"].as_str().filter(|code| !code.is_empty()).ok_or_else(|| DeskError::invalid("Swift ID fixture host has no temporary code"))?;
+        host["idConnect"]["code"].as_str().filter(|code| !code.is_empty()).ok_or_else(|| DeskError::invalid("ID fixture host has no temporary code"))?;
+    let started = Instant::now();
     let plan = kernel.call("account.routes", json!({"nid":nid,"ticketRelay":true}))?;
     let RoutePlan::Code { session, target, routes } = serde_json::from_value(plan).map_err(|_| DeskError::invalid("Invalid Rust ID route plan"))? else {
         return Err(DeskError::invalid("Rust viewer expected a cross-account route"));
@@ -206,7 +216,7 @@ async fn viewer(kernel: Kernel) -> Result<()> {
         .await
         .map_err(|error| DeskError::invalid(error.to_string()))?;
     let ExchangeResult::Approved { credential, host } = result else {
-        return Err(DeskError::invalid("Rust ID viewer was rejected by the Swift host"));
+        return Err(DeskError::invalid("Rust ID viewer was rejected by the host"));
     };
     if host.uuid != route.device_id || credential.scope != CredentialScope::Desktop || credential.persistent {
         return Err(DeskError::invalid("Rust viewer accepted the wrong ID credential scope"));
@@ -216,15 +226,17 @@ async fn viewer(kernel: Kernel) -> Result<()> {
     let mut marker = [0; 3];
     tls.read_exact(&mut marker).await?;
     if &marker != b"qd!" {
-        return Err(DeskError::invalid("Rust viewer did not receive Swift's trusted marker"));
+        return Err(DeskError::invalid("Rust viewer did not receive the trusted host's marker"));
     }
+    let control_millis = started.elapsed().as_millis();
     kernel.call("session.begin", json!({"session":session,"role":"viewer","route":"relay"}))?;
-    tls.write_all(&[1]).await?;
+    let ack = if target_peer == "rust" { 2 } else { 1 };
+    tls.write_all(&[ack]).await?;
     let mut receipt = [0];
     tls.read_exact(&mut receipt).await?;
     if receipt != [2] {
-        return Err(DeskError::invalid("Swift host did not confirm the authorized session end"));
+        return Err(DeskError::invalid("The host did not confirm the authorized session end"));
     }
-    emit(json!({"event":"id-viewer-checked"}));
+    emit(json!({"event":"id-viewer-checked","controlMillis":control_millis}));
     Ok(())
 }

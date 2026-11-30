@@ -13,7 +13,7 @@ mkdir -p "$check_root"
 
 if headscale="$(./scripts/run-account-headscale-checks.sh --prepare)"; then
     export QUIETDESK_HEADSCALE_BIN="$headscale"
-    ./scripts/run-account-headscale-checks.sh --connectivity
+    ./scripts/run-account-headscale-checks.sh --connectivity --grants
     QUIETDESK_ACCOUNT_INTEROP=1 ./scripts/run-account-app-checks.sh
 else
     status=$?
@@ -25,4 +25,6 @@ fi
 
 ./scripts/run-windows-interop-checks.sh --account-only
 ./scripts/run-mobile-interop-checks.sh --account-only
+./scripts/run-relay-client-checks.sh --ticket
+go -C server test -mod=readonly ./e2e -run '^TestPhaseTwoAutoSuspensionFromKernelProofs$' -count=1 -v
 go -C server test -mod=readonly ./internal/server -run '^TestOpenRegistrationRejectsUnverifiedAndLimitsSameIP$' -count=1 -v

@@ -917,7 +917,7 @@ fn main() -> ExitCode {
             "viewer" => run_viewer(&options).await,
             "qr-invitation" => run_qr_invitation(&options),
             "account-host" | "account-viewer" => account_fixture::run(&role, &options).await.map(|()| ExitCode::SUCCESS),
-            "id-host" | "id-lock-host" | "id-viewer" => id_fixture::run(&role).await.map(|()| ExitCode::SUCCESS),
+            "id-host" | "id-lock-host" | "id-viewer" | "id-rust-viewer" => id_fixture::run(&role).await.map(|()| ExitCode::SUCCESS),
             _ => Err(DeskError::invalid("用法：quietdesk-probe host|viewer|qr-invitation --code <配对码> …")),
         }
     });

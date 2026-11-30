@@ -2,15 +2,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if [[ "$#" -eq 2 && "$1" == "--connectivity" && "$2" == "--grants" ]]; then
+    "$0" --connectivity
+    exec "$0" --grants
+fi
+
 prepare=0
 case "${1:-}" in
     "") connectivity=0 ;;
     --connectivity) connectivity=1 ;;
     --grants) connectivity=2 ;;
     --prepare) connectivity=0; prepare=1 ;;
-    *) echo "Usage: $0 [--connectivity|--grants|--prepare]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--connectivity [--grants]|--grants|--prepare]" >&2; exit 2 ;;
 esac
-[[ "$#" -le 1 ]] || { echo "Usage: $0 [--connectivity|--grants|--prepare]" >&2; exit 2; }
+[[ "$#" -le 1 ]] || { echo "Usage: $0 [--connectivity [--grants]|--grants|--prepare]" >&2; exit 2; }
 
 version=0.29.8
 work_root="$PWD/work/account-headscale"
@@ -92,9 +97,9 @@ def build_helpers(state):
     tool = ["go", "-C", str(tailnet)]
     flags = ["-mod=readonly", "-tags", "ts_omit_logtail"]
     subprocess.run(tool + ["test", "-c", *flags, "-o", str(derp), "./internal/accountnode"], check=True)
-    if grants:
-        return None, None, derp
     subprocess.run(tool + ["build", *flags, "-o", str(helper), "."], check=True)
+    if grants:
+        return helper, None, derp
 
     # Phase one publishes only the platform line. Build a separately labeled
     # fixture for measuring a second live node without enabling it in the app.
@@ -208,8 +213,8 @@ log:
             key = minted if isinstance(minted, str) else minted["api_key"]
             env = dict(os.environ, QUIETDESK_HEADSCALE_URL=origin, QUIETDESK_HEADSCALE_KEY=key)
             if grants:
-                env.update(QUIETDESK_GRANT_NODE_FIXTURE=str(derp_program), TS_DEBUG_ALWAYS_USE_DERP="true",
-                           TS_DISABLE_PORTMAPPER="true")
+                env.update(QUIETDESK_GRANT_NODE_FIXTURE=str(derp_program), QUIETDESK_ACCOUNT_HELPER=str(helper),
+                           TS_DEBUG_ALWAYS_USE_DERP="true", TS_DISABLE_PORTMAPPER="true")
                 package, test = "./e2e", "^TestRealHeadscaleSessionGrants$"
             elif connectivity:
                 env.update(QUIETDESK_ACCOUNT_HELPER=str(helper), QUIETDESK_ACCOUNT_RSS_HELPER=str(rss_helper),

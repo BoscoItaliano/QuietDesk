@@ -229,10 +229,12 @@ private struct AccountIDAppChecks {
         let viewerState = try await snapshot(viewer)
         let runner = AccountRouteRunner(bridge: viewer)
         let target = try makeTarget(viewerState, nid: address)
+        let started = ContinuousClock.now
         let first = try await runner.connect(target, cached: nil, secret: id.code)
         try check(first.lease.route.kind == .relay && first.session != nil && first.cache.credential.scope == .desktop,
                   "ID connection did not choose the signed platform relay and desktop scope")
         try await control(first, kernel: viewer)
+        print("TIMING AC-09 Swift viewer to Swift host route request to authenticated QDPT: \(started.duration(to: .now))")
         for role: MediaChannelRole in [.portMapping, .fileTransfer] {
             let prohibited = try? MediaSecureTransport.tlsParameters(key: first.cache.credential.pairingKey, roles: [role])
             try check(prohibited == nil, "Desktop credentials enabled a standalone service")

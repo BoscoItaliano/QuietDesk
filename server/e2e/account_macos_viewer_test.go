@@ -10,11 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"quietdesk/account/kernel"
 	"quietdesk/server/internal/accounts"
+	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/lines"
 )
 
@@ -54,6 +57,36 @@ func TestRealMacAccountViewer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	command := exec.CommandContext(ctx, fixture, helper, root, f.url, address.String())
+	interop := os.Getenv("QUIETDESK_ACCOUNT_INTEROP") == "1"
+	if interop {
+		if err := config.Update(t.Context(), f.db, func(s *config.Settings) error {
+			s.IDConnect, s.PlatformRelay = true, true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		const username = "synthetic-outage-other-account"
+		if _, err := f.service.Accounts.CreateAdmin(t.Context(), accounts.NewAccount{Username: username, Password: password}); err != nil {
+			t.Fatal(err)
+		}
+		relayAddress, trust := accountIDRelay(t, f)
+		other := openKernel(t, f.url, "Synthetic cross-account outage target")
+		if err := other.LoginPassword(kernel.PasswordLogin{Username: username, Password: password}); err != nil {
+			t.Fatal(err)
+		}
+		state := waitSnapshot(t, other.Kernel, func(s kernel.Snapshot) bool {
+			return s.Phase == kernel.LoggedIn && s.Server.Features.IDConnect && s.Server.Features.PlatformRelay
+		})
+		if err := other.SetHost(kernel.HostStatus{Sharing: true, Port: 5908}); err != nil {
+			t.Fatal(err)
+		}
+		ticket, err := other.HostTicket(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		publishRelayHost(t, f, other, ticket, relayAddress, trust)
+		command.Env = append(os.Environ(), "QUIETDESK_OUTAGE_OTHER_NID="+strconv.Itoa(state.Device.NID))
+	}
 	command.Stdin = strings.NewReader(password + "\n")
 	var logs bytes.Buffer
 	command.Stdout, command.Stderr = &logs, &logs
@@ -62,7 +95,7 @@ func TestRealMacAccountViewer(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- command.Wait() }()
-	if os.Getenv("QUIETDESK_ACCOUNT_INTEROP") == "1" {
+	if interop {
 		ticker := time.NewTicker(25 * time.Millisecond)
 		defer ticker.Stop()
 		for {

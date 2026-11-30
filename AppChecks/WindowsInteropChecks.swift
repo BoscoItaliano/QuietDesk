@@ -2146,7 +2146,8 @@ private func windowsIDAttempt(_ viewer: WindowsIDKernel, nid: Int, secret: Strin
 }
 
 private func windowsIDConnect(_ viewer: WindowsIDKernel, nid: Int, secret: String? = nil,
-                              saved: AccountSessionCredential? = nil) async throws -> AccountSessionCredential {
+                              saved: AccountSessionCredential? = nil, timing: String? = nil) async throws -> AccountSessionCredential {
+    let started = ContinuousClock.now
     let (plan, route) = try await windowsIDRoute(viewer, nid: nid)
     let (relay, port) = try await AccountIDConnection.openRelay(route, session: plan.session, through: viewer)
     defer { relay.stop() }
@@ -2171,6 +2172,7 @@ private func windowsIDConnect(_ viewer: WindowsIDKernel, nid: Int, secret: Strin
     defer { control.cancel() }
     let marker = try await windowsIDReceive(3, over: control)
     try require(marker == Data("qd!".utf8), "QDPT did not follow the preceding QDAX on the original relay port")
+    if let timing { print("TIMING AC-09 \(timing) route request to authenticated QDPT: \(started.duration(to: .now))") }
     if let sid = plan.session {
         try await AccountIDConnection.begin(sid, role: .viewer, route: .relay, through: viewer)
         try await windowsIDSend(Data([1]), over: control)
@@ -2251,8 +2253,11 @@ private func windowsSwiftIDHost(_ host: WindowsIDKernel, probePath: String) asyn
     _ = try await windowsIDCode(host)
     let probe = try Probe(probePath, ["id-viewer"])
     defer { probe.stop() }
-    do { _ = try probe.next("id-viewer-checked") }
+    let timing: [String: Any]
+    do { timing = try probe.next("id-viewer-checked") }
     catch { throw Failure("Rust ID viewer failed: \(errors.get()) \(probe.all("failed"))") }
+    guard let controlMillis = timing["controlMillis"] as? Int else { throw Failure("missing Rust to Swift authenticated relay timing") }
+    print("TIMING AC-09 Rust viewer to Swift host route request to authenticated QDPT: \(controlMillis) ms")
     let exit = try probe.exitStatus()
     try require(exit == 0 && errors.get().isEmpty, "Swift fixture did not complete Rust's desktop session: exit \(exit), host errors \(errors.get())")
 }
@@ -2267,9 +2272,17 @@ private func runWindowsIDChecks(probePath: String, port: UInt16) async throws {
     _ = try rustHost.next("id-host-ready")
     let nid = try await host.state().device.nid
     let temporary = try await windowsIDCode(host)
-    let direct = try await windowsIDConnect(viewer, nid: nid, secret: temporary)
+    let direct = try await windowsIDConnect(viewer, nid: nid, secret: temporary, timing: "Swift viewer to Rust host")
     try require(!direct.persistent, "Automatically approved ID connection was unexpectedly persistent")
     print("PASS Swift ID viewer reached the Rust host through a real ticket relay")
+
+    let rustViewer = try Probe(probePath, ["id-rust-viewer"])
+    defer { rustViewer.stop() }
+    let rustTiming = try rustViewer.next("id-viewer-checked")
+    guard let controlMillis = rustTiming["controlMillis"] as? Int else { throw Failure("missing Rust to Rust authenticated relay timing") }
+    try require(try rustViewer.exitStatus() == 0, "Rust viewer did not complete its actual Rust host session")
+    print("TIMING AC-09 Rust viewer to Rust host route request to authenticated QDPT: \(controlMillis) ms")
+    print("PASS Rust ID viewer reached the Rust host through a real ticket relay")
 
     let full = try await windowsIDConnect(same, nid: nid)
     try require(full.scope == .full && !full.persistent, "Same-account ID did not keep account scope")
@@ -2296,7 +2309,11 @@ private func runWindowsIDChecks(probePath: String, port: UInt16) async throws {
             throw Failure("The real ID host did not report a wrong code")
         }
     }
-    let locked = try await windowsIDAttempt(lockout, nid: lockNID, secret: actual)
+    let lockState = try await lockHost.state()
+    guard let refreshed = lockState.idConnect, !refreshed.code.isEmpty, refreshed.code != actual, refreshed.lockedUntil > 0 else {
+        throw Failure("The Rust host did not rotate the code when it locked")
+    }
+    let locked = try await windowsIDAttempt(lockout, nid: lockNID, secret: refreshed.code)
     guard case .rejected(let denial) = locked, denial.reason == "locked", (denial.retryAfter ?? 0) > 0 else {
         throw Failure("The real ID host did not lock after five denied attempts")
     }
@@ -2325,7 +2342,7 @@ private struct WindowsInteropChecks {
                     throw Failure("Missing ID fixture bridge")
                 }
                 try await runWindowsIDChecks(probePath: CommandLine.arguments[1], port: port)
-                print("Windows device ID interop checks: 5 passed, 0 failed")
+                print("Windows device ID interop checks: 6 passed, 0 failed")
                 exit(0)
             } catch {
                 print("FAIL Windows device ID interoperability: \(error)")

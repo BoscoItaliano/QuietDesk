@@ -122,7 +122,7 @@ def id_fixture(check_root, executable, probe, fixture, helper):
         kernels = {}
         for peer, platform, role in [("rust", "windows", "host"), ("swift", "macos", "viewer"),
                                      ("same", "macos", "host"), ("lockout", "macos", "lockout"),
-                                     ("rustlock", "windows", "host")]:
+                                     ("rustlock", "windows", "host"), ("rustviewer", "windows", "viewer")]:
             kernels[peer] = Kernel(helper, state / peer, description["origin"], passwords[role], platform, stack,
                                    description["accounts"][role], description["fingerprint"])
         run_bridge(kernels, executable, probe, fixture, "--id-only")

@@ -2,12 +2,9 @@ package e2e
 
 import (
 	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/signal"
 	"syscall"
@@ -67,15 +64,10 @@ func TestNativeIDConnectFixture(t *testing.T) {
 	}
 	clear(line)
 
-	source := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	certificate := source.TLS.Certificates[0]
-	source.Close()
-	f := runAccountFixture(t, &certificate)
+	f, fingerprint := pinnedAccountFixture(t)
 	defer f.http.CloseClientConnections()
-	manifest := nativeIDFixtureManifest{Type: "ready", Origin: f.url, ServerID: f.issuer,
+	manifest := nativeIDFixtureManifest{Type: "ready", Origin: f.url, ServerID: f.issuer, Fingerprint: fingerprint,
 		Accounts: nativeIDAccounts{Host: "fixture-id-host", Viewer: "fixture-id-viewer", Lockout: "fixture-id-lockout"}}
-	fingerprint := sha256.Sum256(f.http.Certificate().Raw)
-	manifest.Fingerprint = hex.EncodeToString(fingerprint[:])
 	for _, account := range []struct{ username, password string }{
 		{manifest.Accounts.Host, credentials.Host}, {manifest.Accounts.Viewer, credentials.Viewer}, {manifest.Accounts.Lockout, credentials.Lockout},
 	} {

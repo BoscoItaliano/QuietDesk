@@ -128,43 +128,48 @@ func TestRealHeadscaleSessionGrants(t *testing.T) {
 	if binary == "" || origin == "" || key == "" {
 		t.Fatal("use run-account-headscale-checks.sh --grants")
 	}
-	f := runServer(t)
+	f, fingerprint := pinnedAccountFixture(t)
 	if _, err := f.service.Lines.UpsertInstance(t.Context(), lines.InstanceConfig{APIKey: key, Instance: lines.Instance{
 		Name: "Real session grant fixture", ControlURL: origin, ManagementURL: origin, Enabled: true, MaxAccounts: 12, MaxNodes: 20,
 		GrantsEnabled: true, MaxActiveGrants: 3}}, false); err != nil {
 		t.Fatal(err)
 	}
-	viewer, source, _ := enrollGrantNode(t, f, binary, origin, "grant-test-viewer")
-	host, target, identity := enrollGrantNode(t, f, binary, origin, "grant-test-host")
-	_ = signedSessionRequest[wire.PresenceResponse](t, host, "/presence", wire.PresenceRequest{Sharing: true, Port: 5908,
-		AppVersion: "0.8.0", Caps: host.Device.Caps, IDConnect: &wire.IDConnectPresence{Accept: true}})
-	if source.dial(t, target.ip, 5908) || target.dial(t, source.ip, 5908) {
-		t.Fatal("default policy allowed a new cross-account flow")
-	}
-	requested := time.Now()
-	offer := signedSessionRequest[wire.SessionOffer](t, viewer, "/sessions", wire.CreateSessionRequest{Target: identity.Device.NID})
-	if len(offer.Routes) != 1 || offer.Routes[0].Kind != wire.SessionLine || offer.Routes[0].IP != target.ip || offer.Routes[0].Port != 5908 {
-		t.Fatal("server did not offer only the verified exact Headscale route")
-	}
-	for !source.dial(t, target.ip, 5908) {
-		if time.Since(requested) >= 15*time.Second {
-			t.Fatal("the exact temporary grant did not become reachable within 15 seconds")
+	t.Run("exact overlay grant and revocation", func(t *testing.T) {
+		viewer, source, _ := enrollGrantNode(t, f, binary, origin, "grant-test-viewer")
+		host, target, identity := enrollGrantNode(t, f, binary, origin, "grant-test-host")
+		_ = signedSessionRequest[wire.PresenceResponse](t, host, "/presence", wire.PresenceRequest{Sharing: true, Port: 5908,
+			AppVersion: "0.8.0", Caps: host.Device.Caps, IDConnect: &wire.IDConnectPresence{Accept: true}})
+		if source.dial(t, target.ip, 5908) || target.dial(t, source.ip, 5908) {
+			t.Fatal("default policy allowed a new cross-account flow")
 		}
-	}
-	t.Logf("request to first successful overlay echo: %s", time.Since(requested).Truncate(time.Millisecond))
-	if source.dial(t, target.ip, 5909) || target.dial(t, source.ip, 5908) {
-		t.Fatal("temporary authorization allowed another port or reverse connection")
-	}
-	ended := time.Now()
-	_ = signedSessionRequest[wire.OKResponse](t, viewer, "/sessions/"+offer.Session+"/end", wire.EndSessionRequest{Result: wire.SessionOK})
-	for source.dial(t, target.ip, 5908) {
-		if time.Since(ended) >= 15*time.Second {
-			t.Fatal("the terminated grant saved a routable flow beyond the observation window")
+		requested := time.Now()
+		offer := signedSessionRequest[wire.SessionOffer](t, viewer, "/sessions", wire.CreateSessionRequest{Target: identity.Device.NID})
+		if len(offer.Routes) != 1 || offer.Routes[0].Kind != wire.SessionLine || offer.Routes[0].IP != target.ip || offer.Routes[0].Port != 5908 {
+			t.Fatal("server did not offer only the verified exact Headscale route")
 		}
-		time.Sleep(40 * time.Millisecond)
-	}
-	if source.dial(t, target.ip, 5908) {
-		t.Fatal("a second fresh flow succeeded after grant deletion")
-	}
-	t.Logf("end to repeatable overlay denial: %s", time.Since(ended).Truncate(time.Millisecond))
+		for !source.dial(t, target.ip, 5908) {
+			if time.Since(requested) >= 15*time.Second {
+				t.Fatal("the exact temporary grant did not become reachable within 15 seconds")
+			}
+		}
+		t.Logf("request to first successful overlay echo: %s", time.Since(requested).Truncate(time.Millisecond))
+		if source.dial(t, target.ip, 5909) || target.dial(t, source.ip, 5908) {
+			t.Fatal("temporary authorization allowed another port or reverse connection")
+		}
+		ended := time.Now()
+		_ = signedSessionRequest[wire.OKResponse](t, viewer, "/sessions/"+offer.Session+"/end", wire.EndSessionRequest{Result: wire.SessionOK})
+		for source.dial(t, target.ip, 5908) {
+			if time.Since(ended) >= 15*time.Second {
+				t.Fatal("the terminated grant saved a routable flow beyond the observation window")
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		if source.dial(t, target.ip, 5908) {
+			t.Fatal("a second fresh flow succeeded after grant deletion")
+		}
+		t.Logf("end to repeatable overlay denial: %s", time.Since(ended).Truncate(time.Millisecond))
+	})
+	t.Run("native account ID grant", func(t *testing.T) {
+		verifyHeadscaleKernelIDSession(t, f, fingerprint, os.Getenv("QUIETDESK_ACCOUNT_HELPER"))
+	})
 }

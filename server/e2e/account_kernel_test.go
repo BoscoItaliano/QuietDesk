@@ -80,6 +80,16 @@ func runServer(t *testing.T) fixture {
 	return runAccountFixture(t, nil)
 }
 
+func pinnedAccountFixture(t *testing.T) (fixture, string) {
+	t.Helper()
+	source := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	certificate := source.TLS.Certificates[0]
+	source.Close()
+	f := runAccountFixture(t, &certificate)
+	fingerprint := sha256.Sum256(certificate.Certificate[0])
+	return f, hex.EncodeToString(fingerprint[:])
+}
+
 func runAccountFixture(t *testing.T, certificate *tls.Certificate) fixture {
 	t.Helper()
 	database, err := store.Open(t.Context(), t.TempDir(), true)

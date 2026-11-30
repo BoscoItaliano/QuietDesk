@@ -231,6 +231,14 @@ struct AccountViewerChecks {
         let stream = try await openEcho(host: live.lease.host, port: live.lease.port, key: live.cache.credential.pairingKey,
                                         role: .control, queue: queue)
         defer { stream.cancel() }
+        guard let rawNID = ProcessInfo.processInfo.environment["QUIETDESK_OUTAGE_OTHER_NID"],
+              let nid = Int(rawNID) else { throw FixtureFailure(text: "missing real cross-account fixture identity") }
+        let other = try AccountAddress(nid: nid)
+        let online = try await AccountIDConnection.routes(for: other, through: viewer)
+        guard online.mode == .code, let session = online.session, online.routes.contains(where: { $0.kind == .relay }) else {
+            throw FixtureFailure(text: "the enrolled cross-account target did not receive a real relay offer before outage")
+        }
+        try await AccountIDConnection.end(session, result: .failed, through: viewer)
         try Data().write(to: root.appendingPathComponent("request-outage"), options: .atomic)
         _ = try await waitState(viewer) { !$0.server.reachable && $0.phase == .loggedIn }
         _ = try await waitState(host) { !$0.server.reachable && $0.phase == .loggedIn }
@@ -239,6 +247,13 @@ struct AccountViewerChecks {
         defer { offline.lease.close() }
         try require(offline.lease.route.kind == .lan, "offline account connection did not use its cached LAN")
         try await echo(offline, role: .control, queue: queue)
+        do {
+            _ = try await AccountIDConnection.routes(for: other, through: viewer)
+            throw FixtureFailure(text: "offline service issued a new cross-account ID offer")
+        } catch let error as AccountKernelError {
+            try require(error.code == "network", "offline cross-account ID did not surface the account service outage")
+        }
+        print("PASS fresh same-account LAN QDAX works offline while an enrolled cross-account ID reports network failure")
         let manualOffline = try await openEcho(host: hostAddress, port: legacyPort, key: legacyKey, role: .control, queue: queue)
         manualOffline.cancel()
         print("PASS established account control survives service shutdown; fresh offline QDAX and manual pairing still work")

@@ -88,39 +88,8 @@ func TestKernelsCompleteIDSessionWithLiveServiceAndRelay(t *testing.T) {
 	if err != nil || again.Ticket != ticket.Ticket || !slices.Equal(again.OwnerKey, ticket.OwnerKey) {
 		t.Fatal("host did not reuse its cached role ticket and owner key")
 	}
-	conn, err := tls.Dial("tcp", address, trust)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-	if err := protocol.WriteMessage(conn, protocol.Message{Op: "register", DeviceID: ticket.DeviceID,
-		Ticket: &ticket.Ticket, OwnerKey: ticket.OwnerKey}); err != nil {
-		t.Fatal(err)
-	}
-	registered, err := protocol.ReadMessage(conn)
-	if err != nil || registered.Op != "registered" {
-		t.Fatal("real relay rejected the kernel's host ticket")
-	}
-	_ = conn.SetDeadline(time.Time{})
-	if err := host.RelayHostStatus(ticket.Node, true); err != nil {
-		t.Fatal(err)
-	}
+	publishRelayHost(t, f, host, ticket, address, trust)
 	device := host.Snapshot().Device
-	hostAccount := host.Snapshot().Account.ID
-	var epoch int64
-	if err := f.db.QueryRow(`SELECT presence_epoch FROM devices WHERE uuid=?`, device.UUID).Scan(&epoch); err != nil {
-		t.Fatal(err)
-	}
-	waitIDCondition(t, "real host presence", func() bool {
-		var ready bool
-		_ = f.service.Presence.WithOnline(func(lookup presence.Lookup) error {
-			status, ok := lookup(hostAccount, device.UUID, epoch)
-			ready = ok && status.Sharing && status.IDConnect && status.Relay != nil && status.Relay.Online
-			return nil
-		})
-		return ready
-	})
 
 	plan, err := viewer.RoutesByNID(t.Context(), device.NID, true)
 	if err != nil {
@@ -190,6 +159,134 @@ func TestKernelsCompleteIDSessionWithLiveServiceAndRelay(t *testing.T) {
 	if strings.Contains(f.logs.String(), before.Code) || strings.Contains(f.logs.String(), ticket.Ticket) {
 		t.Fatal("session log included local code or ticket")
 	}
+}
+
+func publishRelayHost(t *testing.T, f fixture, host installation, ticket kernel.HostRelayTicket, address string, trust *tls.Config) {
+	t.Helper()
+	conn, err := tls.Dial("tcp", address, trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := protocol.WriteMessage(conn, protocol.Message{Op: "register", DeviceID: ticket.DeviceID,
+		Ticket: &ticket.Ticket, OwnerKey: ticket.OwnerKey}); err != nil {
+		t.Fatal(err)
+	}
+	registered, err := protocol.ReadMessage(conn)
+	if err != nil || registered.Op != "registered" {
+		t.Fatal("real relay rejected the kernel's host ticket")
+	}
+	_ = conn.SetDeadline(time.Time{})
+	if err := host.RelayHostStatus(ticket.Node, true); err != nil {
+		t.Fatal(err)
+	}
+	device := host.Snapshot().Device
+	hostAccount := host.Snapshot().Account.ID
+	var epoch int64
+	if err := f.db.QueryRow(`SELECT presence_epoch FROM devices WHERE uuid=?`, device.UUID).Scan(&epoch); err != nil {
+		t.Fatal(err)
+	}
+	waitIDCondition(t, "real host presence", func() bool {
+		var ready bool
+		_ = f.service.Presence.WithOnline(func(lookup presence.Lookup) error {
+			status, ok := lookup(hostAccount, device.UUID, epoch)
+			ready = ok && status.Sharing && status.IDConnect && status.Relay != nil && status.Relay.Online
+			return nil
+		})
+		return ready
+	})
+
+}
+
+func TestPhaseTwoAutoSuspensionFromKernelProofs(t *testing.T) {
+	f, fingerprint := pinnedAccountFixture(t)
+	if err := config.Update(t.Context(), f.db, func(s *config.Settings) error {
+		s.IDConnect, s.PlatformRelay = true, true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	address, trust := accountIDRelay(t, f)
+	for _, username := range []string{"synthetic-suspension-viewer", "synthetic-suspension-targets"} {
+		if _, err := f.service.Accounts.CreateAdmin(t.Context(), accounts.NewAccount{Username: username, Password: password}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	signIn := func(name, username string) installation {
+		t.Helper()
+		device := openKernel(t, "", name)
+		if _, err := device.SetServer(t.Context(), f.url, fingerprint); err != nil {
+			t.Fatal(err)
+		}
+		if err := device.LoginPassword(kernel.PasswordLogin{Username: username, Password: password}); err != nil {
+			t.Fatal(err)
+		}
+		waitSnapshot(t, device.Kernel, func(s kernel.Snapshot) bool {
+			return s.Phase == kernel.LoggedIn && s.Server.Features.IDConnect && s.Server.Features.PlatformRelay
+		})
+		return device
+	}
+	const viewerName = "synthetic-suspension-viewer"
+	const hostName = "synthetic-suspension-targets"
+	viewer := signIn("Synthetic requesting device", viewerName)
+	sibling := signIn("Synthetic sibling device", viewerName)
+	targets := []installation{
+		signIn("Synthetic suspension target A", hostName),
+		signIn("Synthetic suspension target B", hostName),
+	}
+	for index, host := range targets {
+		if err := host.SetHost(kernel.HostStatus{Sharing: true, Port: 5908 + index}); err != nil {
+			t.Fatal(err)
+		}
+		before, err := host.SetIDConnect(kernel.IDConnectPatch{})
+		if err != nil || before.Code == "" {
+			t.Fatal("host did not initialize a temporary code")
+		}
+		ticket, err := host.HostTicket(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		publishRelayHost(t, f, host, ticket, address, trust)
+		for attempt := range 5 {
+			plan, err := viewer.RoutesByNID(t.Context(), host.Snapshot().Device.NID, true)
+			if err != nil {
+				t.Fatalf("target %d proof %d: %v", index+1, attempt+1, err)
+			}
+			result, end := exchangeIDOverPipe(t, viewer.Kernel, host.Kernel, plan, "synthetic incorrect verification")
+			if result.OK || result.Reason != wire.ExchangeBadSecret || end != plan.Session {
+				t.Fatal("genuine host did not authenticate and reject a wrong proof")
+			}
+			if err := host.CompleteIDRejection(end); err != nil {
+				t.Fatal(err)
+			}
+			waitSnapshot(t, viewer.Kernel, func(snapshot kernel.Snapshot) bool {
+				return slices.Contains(snapshot.EndedSessions, plan.Session)
+			})
+		}
+		after := host.Snapshot().IDConnect
+		if after == nil || after.Code == before.Code || after.LockedUntil <= time.Now().Unix() {
+			t.Fatal("five actual bad proofs did not rotate and lock the host")
+		}
+	}
+	nid := targets[0].Snapshot().Device.NID
+	if _, err := sibling.RoutesByNID(t.Context(), nid, true); kernel.PublicError(err).Code != string(wire.CodeQuotaExceeded) {
+		t.Fatalf("a second device belonging to the suspended account did not receive quota_exceeded: %v", err)
+	}
+	if _, err := viewer.RoutesByNID(t.Context(), nid, true); kernel.PublicError(err).Code != string(wire.CodeQuotaExceeded) {
+		t.Fatalf("the original device could still start an ID session: %v", err)
+	}
+	var attempts, audited int
+	if err := f.db.QueryRow("SELECT count(*) FROM sessions WHERE result='bad_secret' AND bad_secret_at IS NOT NULL").Scan(&attempts); err != nil || attempts != 10 {
+		t.Fatal("service did not count exactly ten signed host failures")
+	}
+	if err := f.db.QueryRow("SELECT count(*) FROM audit WHERE action='session.viewer_suspended'").Scan(&audited); err != nil || audited != 1 {
+		t.Fatal("automatic account-wide suspension was not audited once")
+	}
+	if sibling.Snapshot().Phase != kernel.LoggedIn {
+		t.Fatal("ID suspension incorrectly removed the device's account access")
+	}
+	t.Log("PASS ten authenticated failures on two targets rotate and lock each code, audit one account-wide ID suspension, and leave the account logged in")
 }
 
 func accountIDRelay(t *testing.T, f fixture) (string, *tls.Config) {

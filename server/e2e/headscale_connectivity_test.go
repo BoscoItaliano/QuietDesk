@@ -382,7 +382,7 @@ func receiveConnectivityTCP(listener net.Listener, host *nativeProcess, exchange
 				return
 			}
 			if string(head[:]) == wire.ExchangePrefix {
-				exchanges <- exchangeHost(conn, host)
+				exchanges <- exchangeHost(conn, host, wire.ScopeFull, "")
 				return
 			}
 			if _, err := conn.Write(head[:]); err == nil {
@@ -410,7 +410,7 @@ func assertEcho(t *testing.T, network, address string) {
 	}
 }
 
-func exchangeHost(conn net.Conn, host *nativeProcess) error {
+func exchangeHost(conn net.Conn, host *nativeProcess, scope wire.CredentialScope, session string) error {
 	var start kernel.ExchangeStart
 	if err := host.call("qdax.host.start", nil, &start); err != nil {
 		return err
@@ -430,8 +430,8 @@ func exchangeHost(conn net.Conn, host *nativeProcess) error {
 			}
 		}
 	}
-	if step.Decision == nil || step.Decision.Scope != wire.ScopeFull || step.Decision.Action != "approve" {
-		return errors.New("host did not grant expected same-account scope")
+	if step.Decision == nil || step.Decision.Scope != scope || step.Decision.Session != session || step.Decision.Action != "approve" {
+		return errors.New("host granted a different session or credential scope")
 	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
@@ -449,6 +449,16 @@ func exchangeHost(conn net.Conn, host *nativeProcess) error {
 
 func assertQDAX(t *testing.T, viewer *nativeProcess, target, address string) {
 	t.Helper()
+	result := exchangeViewer(t, viewer, address, map[string]string{"mode": "account", "uuid": target})
+	if result.Credential.Scope != wire.ScopeFull || result.Credential.ID != "26459b6c-4d94-49bc-93f5-9989dbb0f984" ||
+		len(result.Credential.Key) != 32 {
+		t.Fatal("account exchange over the verified tailnet did not grant the session credential")
+	}
+	clear(result.Credential.Key)
+}
+
+func exchangeViewer(t *testing.T, viewer *nativeProcess, address string, input any) *kernel.ExchangeResult {
+	t.Helper()
 	conn, err := net.DialTimeout("tcp4", address, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -459,7 +469,7 @@ func assertQDAX(t *testing.T, viewer *nativeProcess, target, address string) {
 		t.Fatal(err)
 	}
 	var start kernel.ExchangeStart
-	viewer.require(t, "qdax.viewer.start", map[string]string{"mode": "account", "uuid": target}, &start)
+	viewer.require(t, "qdax.viewer.start", input, &start)
 	if err := writeFrame(conn, start.Send); err != nil {
 		t.Fatal(err)
 	}
@@ -476,12 +486,10 @@ func assertQDAX(t *testing.T, viewer *nativeProcess, target, address string) {
 			}
 		}
 	}
-	if !step.Done || step.Result == nil || !step.Result.OK || step.Result.Credential == nil ||
-		step.Result.Credential.Scope != wire.ScopeFull || step.Result.Credential.ID != "26459b6c-4d94-49bc-93f5-9989dbb0f984" ||
-		len(step.Result.Credential.Key) != 32 {
-		t.Fatal("account exchange over the verified tailnet did not grant the session credential")
+	if !step.Done || step.Result == nil || !step.Result.OK || step.Result.Credential == nil {
+		t.Fatal("native viewer did not receive an authenticated credential")
 	}
-	clear(step.Result.Credential.Key)
+	return step.Result
 }
 
 func readFrame(conn net.Conn) ([]byte, error) {
