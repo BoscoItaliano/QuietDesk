@@ -14,7 +14,11 @@ import (
 )
 
 func (s *Service) PersonalPermissionChanged(ctx context.Context, tx *sql.Tx, account string) error {
-	if _, err := tx.ExecContext(ctx, "UPDATE account_lines SET revision=revision+1 WHERE account_id=?", account); err != nil {
+	result, err := tx.ExecContext(ctx, "UPDATE account_lines SET revision=revision+1 WHERE account_id=?", account)
+	if err != nil {
+		return err
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed == 0 {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM device_nodes WHERE account_id=?
