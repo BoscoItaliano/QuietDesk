@@ -1,95 +1,63 @@
 # QuietDesk
 
-**简体中文** · [English](README.en.md)
+[English](README.en.md) · [下载 QuietDesk](https://github.com/nXiaoK/QuietDesk/releases) · [使用指南](docs/usage.md)
 
-原生 macOS 远程桌面，让两台 Mac 共用一张书桌。无需账号或中转服务，支持局域网直连与自行配置的公网连接。
+QuietDesk 是原生跨平台远程桌面。用 Mac、Windows、iPhone、iPad 或 Android 设备控制电脑，也可以把 Mac、Windows 电脑和 Android 设备设为共享端。局域网可直接连接，跨网可使用内置 Tailscale、Headscale 或自托管中继，具体取决于两端支持的线路。
 
-**macOS 14+ · Apple 芯片与 Intel · MIT**
+<p align="center">
+  <img src="docs/images/macos-devices.png" width="980" alt="QuietDesk macOS 主窗口，显示设备列表、设备详情、快捷操作和合成线路评估">
+</p>
 
-[下载发行版](https://github.com/nXiaoK/QuietDesk/releases/latest) · [构建状态](https://github.com/nXiaoK/QuietDesk/actions) · [使用指南](docs/usage.md)
+## 界面预览
 
-> 以下功能与截图对应当前源码，已发布安装包以 Releases 为准。截图使用演示数据，应用界面目前为中文。
+所有截图均使用合成演示数据。移动端连接的是回环测试主机。
 
-![连接与最近使用的设备](docs/images/connection.png)
-
-## 功能
-
-| 功能 | 说明 |
+| macOS · 本机共享 | macOS · 网络与线路 |
 | --- | --- |
-| 远程控制 | 鼠标（含第 4/5 侧键与 3D 相对鼠标视角锁定）、键盘、拖拽、滚动、触控板双指缩放/旋转/智能缩放手势、主被控双向「仅观看」控制锁定、全屏悬浮设置与顶部悬停工具条 |
-| 自托管中继 | 单节点全会话转发，设备标识连接；支持直连控制与中继视频分开选择 |
-| 内置 Tailscale | Mac 和 Windows 均可在 QuietDesk 内发起登录。两端加入同一 Tailscale 网络后，使用共享端显示的 `tailscale:100.x.x.x` 地址、共享端口和配对码连接，无需单独安装 VPN 客户端 |
-| 线路质量实测 | 连接前可对直连（UDP/TCP）及各中继节点（打洞优先、纯中继 UDP、纯中继 TCP）执行 15 秒 / 30 秒（默认） / 1 分钟实际视频流质量与丢包对比，自动保留历次测速记录并生成历史总质量评估与长期推荐线路 |
-| TCP 端口映射 | 在首页、远控窗口或全屏中将本地端口映射到远端 TCP 服务；曾远控过本机的设备可直接开启免确认，未曾远控的设备仍需被控端确认；支持单独开启，远控期间下载会限速 |
-| 视频传输 | 新版双方优先加密 UDP（内置分块 Reed-Solomon 多包自适应 FEC 抗突发丢包），自动恢复或回退 TCP，键鼠控制始终可靠传输 |
-| 即时光标 | 新版双方在首连启动时一次性协商分离视频与光标，首帧（含静止桌面）即刻生效，减少首连二次切流与双指针跟随；支持关闭 |
-| 画质调节 | 手动选择作为新版自动调节上限；帧率最高可选 240 fps、目标码率最高 100 Mbps，支持原始 1:1 缩放、HEVC 4:4:4 真彩模式（硬件支持时）、弱网自动恢复原分辨率与静止画面渐进精修；高于 60 fps 需两端更新 |
-| 复制粘贴与文件 | 文字与图片在按 `⌘V` 或右键粘贴时按需拉取传输，复制本身不占流量；支持画布直接拖入文件或剪贴板发送，文件走独立分片通道不阻塞文本复制，接收端逐次确认后落盘 |
-| 远端音频与多屏 | 新版双方支持会话内无缝切换显示器，并可通过 ScreenCaptureKit 低延迟回传远端系统音频（48 kHz 双声道 Opus，含前序帧抗丢包冗余与波形丢包隐藏补偿，控制端独立开关） |
-| 键盘与权限 | 系统快捷键转发（全屏，窗口模式可选）、Caps Lock 切换输入法、模拟键入文字/密码（不经过远端剪贴板）、被控端/控制端独立仅观看控制开关、拖拽应用图标授权引导 |
-| 连接与省流 | 局域网零配置发现（Bonjour，可选开启）与网络唤醒（Wake-on-LAN 魔术包）、最近连接、断线重连、离开窗口 10 分钟后空闲暂停（窗口在前台且可见时不暂停，返回窗口恢复；支持开关关闭自动暂停省流模式，默认关闭以保持自动暂停） |
-| 后台共享 | 登录后启动、后台共享、显示器变化自动恢复 |
-| 应用内更新 | 支持 Ed25519 签名清单校验、按需检查更新，以及「非远程控制时自动更新」开关（空闲时后台下载校验、自动替换重启并恢复本机共享） |
-| 地址流量 | 按网址/IP＋端口累计发送与接收，不同地址或端口分别统计 |
-| 会话设置 | 被控端静音、屏幕黑色遮罩、笔记本内建屏幕亮度归零与断开后立即锁屏，默认关闭；开启后记住，新连接自动开启 |
+| <img src="docs/images/macos-sharing.png" width="420" alt="本机地址、隐藏的配对码、连接二维码按钮与后台设置入口"> | <img src="docs/images/macos-network.png" width="420" alt="同时在线的官方 Tailscale 和自建 Headscale，以及中继、端口映射与线路实测入口"> |
 
-<details>
-<summary>展开更多功能截图</summary>
-
-| 共享与后台设置 | 全屏控制 |
+| iOS · 操作面板 | iOS · 电脑键盘 |
 | --- | --- |
-| <img src="docs/images/sharing.png" width="420" alt="共享端的权限、显示器和后台设置"> | <img src="docs/images/fullscreen.png" width="420" alt="全屏画面与悬浮控制菜单"> |
-| **画质与连接** | **文件接收确认** |
-| <img src="docs/images/quality.png" width="420" alt="原分辨率、60 fps 与 100 Mbps 设置"> | <img src="docs/images/clipboard.png" width="420" alt="文件名称、大小及接收确认"> |
-| **键盘与快捷键** | **历史流量（截图为旧版界面）** |
-| <img src="docs/images/keyboard.png" width="420" alt="系统快捷键与 Caps Lock 设置"> | <img src="docs/images/traffic.png" width="420" alt="历史流量（旧版按设备统计界面）"> |
-| **静音与黑屏遮罩** | **空闲暂停** |
-| <img src="docs/images/effects.png" width="420" alt="被控端静音与软件黑屏遮罩开关"> | <img src="docs/images/idle.png" width="420" alt="空闲暂停与恢复画面入口"> |
-| **拖拽授权引导** | |
-| <img src="docs/images/permissions.png" width="420" alt="将应用图标拖入系统权限列表的引导"> | |
+| <img src="docs/images/ios-operations.png" width="240" alt="黑底远程画面、底部工具栏和窗内操作面板"> | <img src="docs/images/ios-keyboard.png" width="240" alt="双页电脑键盘的字母页及组合键模式开关"> |
 
-截图展示界面与演示状态，不代表真实双机性能或权限测试。
+| Android · 横屏指针控制 | Android · 系统快捷操作 |
+| --- | --- |
+| <img src="docs/images/android-landscape.png" width="480" alt="横屏画面、右侧工具栏、鼠标键和滚轮"> | <img src="docs/images/android-system-actions.png" width="210" alt="连接到演示主机时显示的锁定桌面、重启和关机操作"> |
 
-</details>
+## 平台与下载
+
+从 [GitHub Releases](https://github.com/nXiaoK/QuietDesk/releases) 选同一发行版中的对应资产。
+
+| 平台 | 角色 | 下载与安装 |
+| --- | --- | --- |
+| macOS 14+ · Apple 芯片与 Intel | 主控、被控 | Universal `-macOS-universal.dmg` 或 `-macOS-universal.zip`，把 QuietDesk 放入「应用程序」 |
+| Windows 10 / 11 · x64 与 ARM64 | 主控、被控 | 原生 Rust / Win32，选对应架构的 `-Setup.exe` 或便携 ZIP。[Windows 指南](docs/windows.md) |
+| iOS / iPadOS 17.0+ | 主控 | `-iOS-unsigned.ipa`。应用无需付费开发者专属权限，可用个人 Apple ID 重签，或在系统版本兼容时使用 TrollStore。[移动端指南](docs/mobile.md) |
+| Android 10 / API 29+ | 主控、免 Root 被控 | 签名 `-Android-arm64-v8a.apk` 或包含 arm64-v8a、x86_64 的 `-Android-universal.apk`，支持应用内验签更新。[移动端指南](docs/mobile.md) |
+
+四端用 Ed25519 验证各自的发布清单。iOS 在应用内查验清单，IPA 由所选安装工具安装。[更新安全](docs/security.md#应用内更新)
 
 ## 快速开始
 
-1. 两台 Mac 均安装 QuietDesk，并先移到“应用程序”。
-2. **被控 Mac**：选择“共享这台 Mac”，授予屏幕录制和辅助功能权限，开启共享并复制配对码。
-3. 需要免 Mac 入站映射时，可先用[一键脚本部署中继](relay/README.md#一键脚本推荐)，再按[中继指南](docs/relay.md)使用设备标识连接；原有直连步骤如下。
-4. **控制 Mac**：填写被控端地址、端口和配对码后连接。局域网直接填内网 IP，默认端口 `5908`；公网映射需将同一个外部端口的 TCP、UDP 都转发到被控端同一个监听端口。只有 TCP 可达时自动使用 TCP。
-5. 点按画面开始操作。`⌃⌥Esc` 释放控制，`⌃⌘F` 切换全屏，`⌃⌘S` 截取远端画面到剪贴板；系统快捷键与 Caps Lock 功能还需控制端的辅助功能、输入监控权限。
+1. 在被控设备打开「本机共享」并开启共享。Mac 需要屏幕录制权限，远端键鼠另需辅助功能。Android 需要确认本次屏幕采集，允许远端控制时还需实际启用无障碍服务。[权限说明](docs/usage.md#permissions)
+2. 两端在同一局域网时，在主控端新建连接，填写被控端地址、共享端口（默认 `5908`）和配对码。也可粘贴 `quietdesk://` 邀请，或用 iOS / Android 的 QuietDesk 扫描被控端本地生成的连接二维码。
+3. 用移动端连接支持审批的 Mac 或 Windows 时，可以留空配对码。比对两端显示的校验数字，在被控端选择同意并信任，再在手机或平板上确认。此后可使用该设备的独立授权连接。[连接审批](docs/security.md#连接审批与设备信任)
 
-配对码等同控制凭据，请仅通过可信渠道传递。[权限与常见问题 →](docs/usage.md#permissions)
+## 连接线路
 
-**Mac 与 Windows 互控**：GitHub Releases 同时提供 macOS Universal 安装包与 Windows `x64` / `ARM64` 安装程序（`Setup.exe`）及绿色便携包（`.zip`），支持 Mac 控制 Windows 与 Windows 控制 Mac，共用同一套配对码。范围与限制见 [Windows 版说明](docs/windows.md)。
+- **局域网直连。** Mac 可通过 Bonjour 广播共享，Mac、iOS 和 Android 可发现这类设备。支持的控制端可为已保存设备发送 Wake-on-LAN 唤醒包。[发现、直连与唤醒](docs/usage.md#发现直连与唤醒)
+- **Tailscale 和 Headscale。** 四端内置两个可同时在线的节点。使用 `tailscale:100.x.y.z` 或 `headscale:100.x.y.z`，QuietDesk 根据对端可见性选择网络，界面显示可取得的 P2P 或 DERP 路径状态。[双网指南](docs/tailscale.md)
+- **自托管中继。** Mac、iOS 和 Android 可通过同一 Linux 节点连接，节点叶证书固定，支持分开的控制与媒体线路。支持的组合可尝试 QDP1 UDP 打洞，Mac 可实际测量、比较并保存线路质量。[客户端设置](docs/relay.md) · [节点部署](relay/README.md)
+- **TCP 端口映射。** Mac、iOS 和 Android 可通过 `quietdesk-mapping/1` 访问共享 Mac 允许的 TCP 服务，通过主控端的回环端口使用。[端口映射](docs/usage.md#tcp-端口映射)
 
-**iOS / iPadOS 与 Android 移动端**：仓库同时提供原生 iOS/iPadOS（17.0+，无签名 `.ipa`，零付费受限 Entitlement，兼容 TrollStore 与个人免费 Apple ID 重签）与原生 Android（Android 10 / API 29+，签名 `.apk`，内置 Ed25519 自更新与免 Root 被控端）实现，支持纯本地离线扫描桌面端 `quietdesk://` 连接二维码、自托管中继 + `QDP1` 打洞及进程内双节点 Tailscale / Headscale。详见 [iOS 与 Android 实施方案](docs/mobile-plan.md)。
+## 会话功能
 
-## 更新应用
+- **画面和声音。** 优先使用加密 UDP，支持 Cauchy RS 自适应纠错、发送积压刹车和 TCP 回退。H.264 作为兼容编码，支持的组合可使用 HEVC 或 HEVC 4:4:4 真彩。Mac 对 Mac 的设置上限为 240 fps、100 Mbps，实际表现取决于两端硬件、屏幕和线路。支持时可限制编码到视口像素尺寸、精修静止画面、切换远端显示器，并回放 48 kHz 双声道 Opus 系统音频。
+- **控制与文件。** 首连协商独立光标，支持仅观看锁定、按需拉取剪贴板文字／图片、经接收端逐次确认的分片文件传输，以及由被控端能力决定的模拟键入、锁屏、重启和关机。[完整使用指南](docs/usage.md) · [安全模型](docs/security.md)
+- **触控与实体键鼠。** 手机和平板使用无顶栏黑底画面、竖屏底栏或横屏右栏，以及窗内操作面板。可在屏幕触控与鼠标指针之间切换，使用输入法、双页电脑键盘和组合键。iPadOS 与 Android 支持外接键鼠，系统和对端允许时可锁定相对鼠标。[移动端操作](docs/mobile.md#远控会话)
 
-首次安装请从 [Releases](https://github.com/nXiaoK/QuietDesk/releases/latest) 下载对应系统的安装包。仓库已在 `Resources/update-feed.json` 内置 Ed25519 更新验签公钥；GitHub Actions 发布时会自动签发 `QuietDesk-update.json`（macOS）与 `QuietDesk-windows-update.json`（Windows），后续升级可直接在软件内完成，无需手动前往 GitHub 下载。
+## 指南
 
-- **macOS**：首次启动可选择自动检查或直接开启自动更新；也可随时在「键盘、防窥与偏好 → 软件更新」、「本机共享」、应用菜单或菜单栏切换「自动检查更新」与「非远程控制时自动更新」。开启自动更新后，发现新版本会在不处于远程控制或活动连接时自动下载校验、替换应用并重启（原已开启的本机共享在重启后自动恢复；若正处于远程控制中，则推迟到会话结束稳定空闲后再执行）。无法直接替换时提供手动安装入口。[更新与权限说明 →](docs/usage.md#应用内更新)
-- **Windows**：主窗口的「设置 → 软件更新」支持手动检查更新、一键下载升级、每天自动检查，以及开启「非远程控制空闲时自动下载并安装」（自动识别 `x64` / `ARM64` 与安装版 / 绿色版，空闲时完成验签替换重启并自动恢复原共享状态）。[Windows 安装与更新说明 →](docs/windows.md#安装与应用内更新)
-
-发布版继续使用临时签名，**每次更新后都需要在本机重新授予屏幕录制、辅助功能和输入监控权限**，请安排能在被控 Mac 本机操作时更新。
-
-## 需要知道
-
-- 新功能需两端支持；同一时刻传输当前选定显示器画面（支持会话内实时切换显示器）、接受一个控制连接，可选开启远端系统音频回传。应用运行于用户态，不支持登录窗口或 FileVault 解锁。
-- 画面使用有损 H.264，两端都有 HEVC 硬件编解码时自动改用 HEVC（默认 4:2:0，两端硬件均支持时可选开启 HEVC 4:4:4 真彩模式）；实际帧率受设备与网络影响。黑屏为软件遮罩，不保证覆盖系统安全界面等内容。[安全与边界 →](docs/security.md)
-- 窗口与全屏共用“控制与设置”，显示真实控制状态、实际传输方式和生效画质，可选择“仅使用 TCP（下次连接生效）”。界面 RTT 是控制链路往返时间，FPS 也不等于实际上屏帧率。[UDP/TCP 传输说明 →](docs/udp-tcp-transport.md)
-- 默认构建使用临时签名，未经过 Apple 公证；授权后可能需重开，每次更新后需要重新授权，以应用检测到的实际状态为准。
-
-## 文档与开发
-
-[详细使用](docs/usage.md) · [Windows 版（第一版）](docs/windows.md) · [iOS 与 Android 端](docs/mobile-plan.md) · [UDP/TCP 传输](docs/udp-tcp-transport.md) · [自托管中继](docs/relay.md) · [安全说明](docs/security.md) · [构建与检查](docs/development.md)
-
-构建需要 Apple 命令行开发工具、Swift 5.9+、Python 3 和 Go（内置 Tailscale 所需工具链版本见 `tailnet/go.mod`）。
-
-```sh
-./build-app.sh universal
-```
-
-输出：`dist/QuietDesk.app`。采用 [MIT 许可证](LICENSE)。
+- [完整使用指南](docs/usage.md) · [Windows](docs/windows.md) · [iOS / iPadOS 与 Android](docs/mobile.md)
+- [Tailscale / Headscale](docs/tailscale.md) · [自托管中继](docs/relay.md) · [节点部署](relay/README.md) · [安全与隐私](docs/security.md)
+- [开发文档](docs/development.md) · [构建与验证记录](BUILD-AND-CHECKS.md) · [MIT 许可证](LICENSE)

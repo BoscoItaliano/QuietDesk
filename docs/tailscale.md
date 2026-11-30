@@ -1,27 +1,57 @@
-# Connecting QuietDesk over Tailscale
+# 内置 Tailscale 与 Headscale
 
-QuietDesk can join a tailnet as an embedded device. Both computers only need QuietDesk installed. The feature is opt-in. Regular LAN connections work without a Tailscale account.
+[返回首页](../README.md) · [完整使用指南](usage.md) · [自托管中继](relay.md) · [安全与隐私](security.md)
 
-1. On both computers, open Tailscale in QuietDesk settings and sign in to at least one common network. If the network requires device approval, wait for your administrator to approve each QuietDesk node.
-2. On the host, start QuietDesk sharing. The Tailscale settings show an IPv4 address for each online node and the shared port. Give the controller an address from a common network, the port and the QuietDesk pairing code.
-3. On the controller, enter the host’s address as `tailscale:100.x.x.x`, replacing the example with its actual address. On macOS you can also select the built-in Tailscale option and enter just the IP. Use the host’s QuietDesk port (default `5908`) and pairing code. The network’s access policy must allow TCP on this port for the session and UDP for datagram media.
+QuietDesk 的 macOS、Windows、iOS / iPadOS 与 Android 版内置两个独立的用户态节点。一个登录官方 Tailscale，另一个登录自建 Headscale。两个节点可以同时在线。QuietDesk 会通过所选节点接通本应用的会话或受支持的端口映射。
 
-## Official Tailscale and Headscale on macOS
+## 在哪里设置
 
-The official Tailscale and self-hosted Headscale panels have separate sign-in, disable and sign-out controls. Both nodes can stay online and publish the same QuietDesk sharing port. A node that is waiting for sign-in or approval starts sharing automatically once it comes online.
+| 平台 | 进入方式 | 角色 |
+| --- | --- | --- |
+| macOS | 主窗口「网络与线路 → Tailscale」 | 连接和共享，也可作为 TCP 端口映射服务端 |
+| Windows | 主窗口「网络与线路 → Tailscale」 | 连接和共享 |
+| iOS / iPadOS | 「设置 → Tailscale / Headscale」 | 连接和 TCP 端口映射主控 |
+| Android | 「设置 → Tailscale / Headscale」 | 连接、共享和 TCP 端口映射主控 |
 
-To configure Headscale, enter the control server’s HTTPS URL in the self-hosted panel, save it and sign in. The URL can include a port and path. Credentials, query parameters and fragments are disallowed. Changing or clearing this URL affects the self-hosted node only. Set the DERP map on the Headscale server to publish custom DERP regions to the embedded nodes.
+桌面节点由随应用分发的组件运行，移动端节点在 QuietDesk 进程内运行。系统级 Tailscale 客户端、VPN 配置或默认路由无需参与。应用节点主要服务于 QuietDesk，系统其他应用仍使用原有网络。需要给同一设备上的其他应用访问远端 TCP 服务时，可使用受支持的 [端口映射](usage.md#tcp-端口映射)。
 
-QuietDesk looks up the entered IPv4 address in both enabled networks. If it finds a peer in only one, it connects through that network. If both networks know the same address, a valid saved preference or a pasted `headscale:100.x.x.x` hint takes priority. Otherwise an online peer takes priority, with official Tailscale first when both peers have the same online status. If the first network fails before the desktop or port mapping handshake completes, QuietDesk closes that bridge and tries the other network once. A successful handshake records the confirmed network alongside the canonical `tailscale:` address.
+## 登录官方 Tailscale
 
-## Connection path
+1. 在两端的 QuietDesk 打开「官方 Tailscale」，启用节点并发起网页登录。在浏览器登录需要使用的 tailnet。若管理员要求批准设备，等待该节点获批。
+2. 回到 QuietDesk 检查卡片显示已连接，并记录对应的 `tailscale:100.x.y.z` 地址。网络策略须允许主控设备访问被控设备的共享端口。
+3. 保持官方节点在线。如另有 Headscale 网络，可继续配置第二个节点，分别查看状态。
 
-The active node reports **P2P 直连** for a direct path or **DERP 中继** for a relay, with a region when available, such as **DERP 中继 (hkg)**. The label appears after Tailscale identifies a path. DERP can limit video throughput. The separate TCP/UDP indicators describe QuietDesk’s application transport. Either transport can traverse DERP. [Tailscale connection types](https://tailscale.com/docs/reference/connection-types)
+## 登录自建 Headscale
 
-The official node retains its existing `wg-port` in the Tailscale state directory. Each custom server keeps its enrollment and its own `wg-port` in a `control-<sha256>` subdirectory. QuietDesk reuses each local WireGuard UDP port when available and automatically persists a replacement if it is occupied. Desktop sessions still use the sharing port shown on the host.
+1. 向管理员取得可访问的 HTTPS 控制服务器地址，例如 `https://headscale.example.com`。这是 Headscale 的控制面地址。使用系统能验证的 HTTPS 证书，地址字段应避免包含用户名、密码、查询串或片段。
+2. 在「自建 Tailscale（Headscale）」保存控制服务器地址，再选登录自建网络或「保存并网页登录」。打开应用提供的登录链接，按该 Headscale 实例的注册流程完成授权。管理员可按部署使用浏览器注册、OIDC 或相应的批准流程。[Headscale 注册指南](https://headscale.net/stable/usage/getting-started/)
+3. 返回 QuietDesk，等待该卡片显示已连接并出现组网 IPv4。两端节点须加入能互访的同一个 Headscale 网络。官方账号和自建账号的状态分别管理。
 
-## Troubleshooting
+停用某个节点会关闭它的连接，保留可重新启用的登录状态。退出账号会清除该节点的登录状态。修改自建控制服务器地址后，在对应服务器重新确认节点注册，已保存的设备记录也需核对目标地址和网络。
 
-If the target cannot be found, check that both QuietDesk nodes have joined the intended tailnet and that its access policy permits the connection. Use the address displayed by QuietDesk. A separately installed system Tailscale client has its own node identity and address. If authentication fails after connecting, check the QuietDesk pairing code on the sharing computer.
+## 让远控走组网线路
 
-Stopping sharing closes the published QuietDesk port. Quitting QuietDesk stops its embedded nodes. Enabled nodes restore each private state from the current user’s application data on launch. Use **停用** to keep an enrollment for later or **退出账号** to sign out. Tailnet membership and the QuietDesk pairing credential are separate.
+1. 在 Mac、Windows 或 Android 被控端开启共享。在对应网络卡片或共享页查看组网地址和共享的端口。QuietDesk 共享与该节点登录状态均需就绪。移动系统还可能限制应用退到后台后的连接时长。
+2. 在主控端建立连接，填入对端显示的 `tailscale:100.x.y.z`、QuietDesk 共享端口（默认 `5908`）和配对码。支持审批的 Mac／Windows 被控端也可以通过移动端留空配对码发起请求。端口单独填写。移动端可从组网设备列表创建连接，或扫码使用共享端为该网络生成的二维码。
+3. 打开会话状态或移动端「连接详情」，查看实际使用的官方／自建线路和可取得的 P2P、DERP 信息。若只看到了 UDP 或 TCP，仍可从设备详情和节点卡片核实网络来源。
+
+### 两个网络都在线时怎么选
+
+- QuietDesk 接受来自 `100.64.0.0/10` 的规范 IPv4 地址。复制按钮可能为官方和自建网络都生成 `tailscale:` 地址，`tailscale:` 可自动查找对应的组网节点。
+- 只有一个网络找到该对端时，使用该网络。两个网络均有相同地址时，可输入 `headscale:100.x.y.z` 优先尝试当前自建网络。已成功配对的记录可能已有首选来源，其次按节点可见性、在线状态和平台选路策略尝试。两个节点都不可达时，检查配置或用明确属于目标网络的地址重新建连。
+- 候选失败时，客户端会按所在平台和失败阶段决定是否试另一条线路。桌面端可在候选未完成会话握手时尝试另一候选，移动端在建桥阶段可尝试备用候选。确认实际配对对象后再使用。节点登录、组网 IP 可见与 QuietDesk 被控端已开始共享是不同状态。
+- 在同一条组网线路中，Tailscale 本身可使用 P2P 或 DERP。DERP 是组网传输的中转，QuietDesk 会在其上独立协商会话控制、加密 UDP 媒体或 TCP 回退。QuietDesk 自托管节点使用另一套接入码、证书和设备标识。两种中继各有自己的配置。[DERP 路径](https://tailscale.com/docs/reference/derp-servers) · [QuietDesk 自托管中继](relay.md)
+
+## 排障
+
+| 现象 | 检查 |
+| --- | --- |
+| 节点等待登录或管理员批准 | 从对应卡片重新打开登录链接，核对登录网络，等管理员批准后回到 QuietDesk 刷新状态 |
+| Headscale 地址无法保存或打开 | 检查 HTTPS 地址、DNS、证书完整链、主机名与系统时钟。从管理者提供的入口开始注册 |
+| 节点在线却找不到目标 | 确认双方登录同一可互访的网络，核对 ACL 和被控端当前 IP。官方与自建没有共用设备目录 |
+| 两个网络上的地址冲突 | 用目标设备当前卡片上的地址，需优先自建时使用 `headscale:`。也可短时停用不需要的节点以确认来源 |
+| 能查到目标，连接仍超时 | 确认被控端真正开启共享，端口与卡片所示一致。可先在同一 LAN 试直连以区分共享与组网问题 |
+| 经 DERP 或只走 TCP | 先确认画面能稳定显示，再排查双方 UDP 可达性、网络策略和会话媒体状态。DERP 路线会随网络改变 |
+| iOS / Android 切到后台后中断 | 回到前台检查节点状态与会话。Android 被控端同时检查前台共享通知及屏幕采集是否仍在运行 |
+
+组网节点成员资格和 QuietDesk 配对是两层校验。只将共享端口开放给需要连接的设备，确认审批数字或配对码后再进入桌面会话。[安全模型](security.md#中继与组网边界)
