@@ -1,5 +1,11 @@
 # 构建与检查记录
 
+## iOS 账号、扫码与同账号主控（2026-11-30，WP-14，`1964c38`，合并于 `c5e9298`）
+
+- iOS 与 iPadOS 接入 Go C ABI 和应用 Keychain，随前后台切换更新内核。扫码先显示对外地址和指纹确认，随后登录。设备目录、密码与两步验证、设备码、添加设备、网页管理和登出均使用账号状态。账号会话显示真实线路，支持 `full` 凭据和端口映射，设备被移除时清理账号会话和映射。
+- `build-ios.sh all` 构建及校验通过，包含模拟器应用与未签名 arm64 IPA。`run-mobile-interop-checks.sh` 18 项通过，保留 17 项原场景，新增真实 TLS 固定、链接登录、H.264、旧会话凭据失效重连、TCP 转发和撤销。Swift 核心构建与四组账号交换通过。合并后在本地 `main` 的 `run-mobile-interop-checks.sh --account-only` 通过。
+- 预览数据明确标为合成。六张独立模拟器截图位于 `work/account-worktrees/wp14/outputs/wp14-ios/screenshots/`，涵盖未登录、扫码确认、已登录及设备状态、连接中、连接详情。专用模拟器已关闭。物理相机、重签后 Keychain 读取及 iPad 真机尚未验证。
+
 ## 账号部署包与 CI 分支验证（2026-11-30，WP-19，`678fe55` 待合并）
 
 - Linux amd64 与 arm64 静态产物在相应容器执行，均报告 0.7.3。Docker 镜像、隔离 Compose、首次管理员、公开 HTTPS 控制与管理路径隔离通过。连续部署保持同一服务 ID、主密钥指纹和 Headscale API Key 数量。Go、真实 Headscale、YAML/Python/shell 检查及 14 条后续回归命令均通过。
