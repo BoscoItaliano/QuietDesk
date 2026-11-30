@@ -122,6 +122,7 @@ func checkAndroidAccountHost(rustLibrary: String, tailnetLibrary: String, packet
         try require(approval["deviceName"] as? String == viewerState.device.name
                     && (approval["deviceId"] as? NSNumber)?.intValue == viewerState.device.nid,
                     "Android approval did not display the certified device name and ID")
+        try require(approval["visitor"] == nil, "Same-account approval exposed ID visitor actions")
         let accepted = try android.hostCommand(handle, ["cmd": "decideAccountViewer", "id": id, "allow": allow])
         try require(accepted["ok"] as? Bool == true, "Android host did not accept the current panel decision")
         return try await pending.value
