@@ -36,6 +36,8 @@ def resolve(reference):
 
 def identity(command):
     text = " ".join(command)
+    if command == ["/usr/local/bin/relay-entrypoint", "--auth-metadata"] and state.get("ticket_only"):
+        return print("ticket-only", "a" * 32, "rfixture")
     if command[0] == "cat" and command[-1] == "/var/lib/quietdesk-relay/access.key":
         return print(state["key"])
     if command[0] == "openssl" and "-fingerprint" in command:
@@ -109,7 +111,9 @@ elif command == "run":
     tail = arguments[arguments.index("--entrypoint") + 2:]
     image_index = next(index for index, value in enumerate(tail) if not value.startswith("-") and (index == 0 or tail[index - 1] not in ("-v",)))
     command_arguments = tail[image_index + 1:]
-    if entry == "sh" and "tar" in command_arguments[1]:
+    if entry == "/bin/sh" and command_arguments == ["-c", "test -x /usr/local/bin/relay-entrypoint"]:
+        sys.exit(0 if resolve(tail[image_index]) in state.get("ticket_images", []) else 1)
+    elif entry == "sh" and "tar" in command_arguments[1]:
         if state.get("fail_backup"): sys.exit(1)
         Path(volumes["/backup"], "relay-" + command_arguments[-1] + ".tar.gz").write_text("backup")
     else:
@@ -329,6 +333,21 @@ class RelayManagerTests(unittest.TestCase):
         self.state["revisions"]["sha256:prior"] = "1234567"
         self.run_manager("rollback", success=False)
         self.assertEqual(self.state["container"]["image"], "sha256:old")
+        self.run_manager("rollback", "--yes")
+        self.assertEqual(self.state["container"]["image"], "sha256:prior")
+
+    def test_ticket_only_info_omits_the_legacy_key_and_blocks_unsupported_rollback(self):
+        self.installed(port="7443")
+        self.state["ticket_only"] = True
+        self.state["images"]["quietdesk-relay:previous"] = "sha256:prior"
+        output, _ = self.run_manager("info")
+        self.assertIn("仅账号票据", output)
+        self.assertNotIn(KEY, output)
+        output, calls = self.run_manager("rollback", "--yes", success=False)
+        self.assertIn("现有服务未更改", output)
+        self.assertFalse(self.compose(calls, "up"))
+        self.assertEqual(self.state["container"]["image"], "sha256:old")
+        self.state["ticket_images"] = ["sha256:prior"]
         self.run_manager("rollback", "--yes")
         self.assertEqual(self.state["container"]["image"], "sha256:prior")
 

@@ -71,6 +71,20 @@ server {
 
 账号服务可直接提供 TLS。已创建管理员且账号端口专用时，可用实际公网监听地址和端口重新部署。使用账号反向代理时，将外部域名的 HTTPS 路由转发到内部 TLS 服务 `quietdesk-server:8443`，并验证上游证书及域名。首次部署可对 `/setup` 单独设置管理网段限制。二者共用一个公网地址时，可用独立域名分流。使用源码程序的 `--behind-proxy` 模式时，在回环或私有 IP 上监听，并以 `--trusted-proxy` 配置可信代理网段。
 
+## 可选平台中继
+
+账号 Compose 支持通过 `relay` profile 加入平台中继，账号和 Headscale 的常规部署命令独立运行。先完成账号部署，在管理后台的「平台中继」复制公钥文件内容并取得 `serverID`。在源码目录运行下方命令，沿用原来的账号 Compose 项目名和公开地址环境变量。
+
+```sh
+./relay/deploy.sh --account-compose --ticket-key-file /path/to/ticket-public-keys.txt \
+  --ticket-issuer '<账号服务 serverID>' --node-id r1 --no-access-key \
+  /path/to/relay-fullchain.pem /path/to/relay-privkey.pem
+```
+
+脚本安全地将节点证书和公钥交给一次性初始化容器，并启动中继服务。中继证书和鉴权配置保存在 `relay-tls` 卷，接入码方式的设备登记保存在 `relay-state` 卷。启用中继后，将这两个卷加入项目备份。可用 `QUIETDESK_RELAY_PORT` 修改对外 TCP 和 UDP 端口，默认均为 `7443`。为账号服务和各端选择均能到达的中继域名或地址，并按需放行相应端口。
+
+部署后在「平台中继」添加相同节点 ID、可达的 `tls://地址:端口` 和所需的叶证书 SHA-256 指纹。执行健康检查，确认节点可用且支持票据。票据专用与双鉴权、独立部署和公钥更新的用法见中继说明。 [平台中继票据](../relay/README.md#平台中继票据)
+
 ## 升级、备份和恢复
 
 升级前备份两个数据卷：`quietdesk-account_account-data` 和 `quietdesk-account_headscale-data`。前者包含主密钥、数据库、账号 TLS 文件和日志；后者包含 Headscale 数据库及节点身份。备份及其存放位置都应按密钥文件保管。丢失原主密钥会使账号服务无法解开原签名私钥和配置。
@@ -101,6 +115,8 @@ docker compose exec -T quietdesk-server quietdesk-server keys list
 ```
 
 旧签名公钥会保留到已签发凭据的有效期结束。Headscale 管理密钥由脚本首次签发，有效期为 90 天。到期前为当前实例签发新管理密钥，在超级管理员的「公共网络」中更换密钥和到期日并执行自检，再撤销旧密钥。通过私密管理渠道传递新密钥。
+
+轮换平台中继票据密钥时，执行 `docker compose exec -T quietdesk-server quietdesk-server keys rotate --kind ticket`。账号服务立即开始使用新密钥，随后从「平台中继」复制当前的公钥文件内容并更新每个节点。在旧票据有效期内保留对应的旧公钥。用后台的节点探测核对最新签发密钥已生效。 [公钥更新步骤](../relay/README.md#更新票据公钥)
 
 ## 常见故障
 

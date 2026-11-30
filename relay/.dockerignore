@@ -6,3 +6,4 @@
 !cmd/quietdesk-relay/*.go
 !docker/
 !docker/provision.sh
+!docker/entrypoint.sh

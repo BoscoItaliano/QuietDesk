@@ -23,7 +23,7 @@ class RelayPackageTests(unittest.TestCase):
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             (root / "work").mkdir()
             (root / "output").mkdir()
-            names = ["Dockerfile", ".dockerignore", "compose.yaml", "compose.image.yaml", "deploy.sh", "quietdesk-relay.sh", "docker/provision.sh", "README.md", "go.mod",
+            names = ["Dockerfile", ".dockerignore", "compose.yaml", "compose.image.yaml", "deploy.sh", "quietdesk-relay.sh", "docker/entrypoint.sh", "docker/provision.sh", "README.md", "go.mod",
                      "cmd/quietdesk-relay/main.go", "server.go", "privatefile.go", "protocol.go", "server_test.go"]
             for name in names:
                 path = root / "relay" / name

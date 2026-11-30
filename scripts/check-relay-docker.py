@@ -15,10 +15,14 @@ import ssl
 import struct
 import subprocess
 import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEVICE = "672d6104-a890-4c4c-8862-c8f28f55953a"
+VIEWER = "4e62e848-75ec-4179-9f6e-74615cd8183b"
+ISSUER = "a" * 32
+NODE = "rfixture"
 
 
 def require(condition, message):
@@ -42,6 +46,48 @@ def read_message(connection, operation):
     message = json.loads(receive(connection, size))
     require(message.get("op") == operation, "Unexpected relay operation")
     return message
+
+
+def b64u(value):
+    return base64.urlsafe_b64encode(value).rstrip(b"=")
+
+
+def generate_ticket_signer(directory, kid):
+    private = directory / f"{kid}.pem"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(private)], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    private.chmod(0o600)
+    der = subprocess.check_output(["openssl", "pkey", "-in", str(private), "-pubout", "-outform", "DER"])
+    require(len(der) == 44, "Invalid synthetic relay signing key")
+    public = kid.encode() + b" " + b64u(der[-32:]) + b"\n"
+
+    def sign(kind):
+        claims = {"v": 1, "kid": kid, "iss": ISSUER, "k": kind, "node": NODE,
+                  "dev": DEVICE if kind == "host" else VIEWER, "exp": int(time.time()) + 240, "kbps": 0}
+        if kind == "viewer":
+            claims["tgt"] = DEVICE
+        payload = json.dumps(claims, separators=(",", ":")).encode()
+        source = directory / f"{kid}.payload"
+        source.write_bytes(b"QuietDesk relay ticket v1\n" + payload)
+        signature = subprocess.check_output(
+            ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(private), "-in", str(source)])
+        return (b"QDT1." + b64u(payload) + b"." + b64u(signature)).decode()
+
+    return public, sign
+
+
+def relay_tls_context(certificate, automatic):
+    if not automatic:
+        return ssl.create_default_context(cafile=str(certificate)), None
+    # The appliance's self-signed leaf has CA:FALSE. Verify its provisioned
+    # endpoint identity once, then compare the actual DER before sending credentials.
+    for condition in (["-checkip", "127.0.0.1"], ["-checkend", "0"]):
+        subprocess.run(["openssl", "x509", "-in", str(certificate), "-noout", *condition], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context, ssl.PEM_cert_to_DER_cert(certificate.read_text())
 
 
 def main():
@@ -80,9 +126,9 @@ def main():
             return subprocess.run(["docker", "compose", "-f", str(configuration), *arguments],
                                   env=environment, check=True, text=True, capture_output=True, timeout=180, **options).stdout
 
-        def deploy(success=True, manual=False, ip="127.0.0.1"):
-            arguments = ["--ip", ip] if automatic and not manual else [str(certificate), str(key)]
-            result = subprocess.run(["sh", str(deployment / "deploy.sh"), *arguments],
+        def deploy(success=True, ip="127.0.0.1", ticket_options=()):
+            arguments = ["--ip", ip] if automatic else [str(certificate), str(key)]
+            result = subprocess.run(["sh", str(deployment / "deploy.sh"), *ticket_options, *arguments],
                                     env=environment, text=True, capture_output=True, timeout=600)
             if (result.returncode == 0) != success:
                 raise RuntimeError("Unexpected deployment result:\n" + result.stdout[-4000:] + result.stderr[-4000:])
@@ -107,14 +153,19 @@ def main():
             inspect = json.loads(subprocess.check_output(["docker", "inspect", container], text=True))[0]
             require(inspect["HostConfig"]["ReadonlyRootfs"], "Root filesystem is writable")
             require(set(inspect["HostConfig"]["PortBindings"]) == {"7443/tcp", "7443/udp"}, "Unexpected published ports")
-            context = ssl.create_default_context(cafile=str(certificate))
+            context, expected_leaf = relay_tls_context(certificate, automatic)
             owner = base64.b64encode(secrets.token_bytes(32)).decode()
 
-            def connect(stack, operation, **fields):
+            def connect(stack, operation, *, with_access=True, **fields):
                 raw = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5))
                 connection = stack.enter_context(context.wrap_socket(raw, server_hostname="127.0.0.1" if automatic else "localhost"))
-                data = json.dumps({"version": 1, "op": operation, "deviceID": DEVICE,
-                                   "accessKey": base64.b64encode(bytes.fromhex(access)).decode(), **fields}).encode()
+                if expected_leaf is not None:
+                    require(hmac.compare_digest(connection.getpeercert(binary_form=True), expected_leaf),
+                            "Relay did not present the provisioned TLS leaf")
+                message = {"version": 1, "op": operation, "deviceID": DEVICE}
+                if with_access:
+                    message["accessKey"] = base64.b64encode(bytes.fromhex(access)).decode()
+                data = json.dumps({**message, **fields}).encode()
                 connection.sendall(struct.pack("!I", len(data)) + data)
                 return connection
 
@@ -177,13 +228,65 @@ def main():
                 require(read_message(wrong, "error").get("error") == "owner_mismatch", "Device identity was lost")
                 read_message(connect(stack, "register", ownerKey=owner), "registered")
             installed = compose("exec", "-T", "relay", "sha256sum", "/etc/quietdesk-relay/privkey.pem")
-            subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(key)],
+            replacement = directory / "mismatched.pem"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(replacement)],
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            deploy(success=False, manual=True)
+            result = subprocess.run(["sh", str(deployment / "deploy.sh"), str(certificate), str(replacement)],
+                                    env=environment, text=True, capture_output=True, timeout=180)
+            require(result.returncode != 0, "Invalid certificate deployment succeeded")
             require(compose("exec", "-T", "relay", "sha256sum", "/etc/quietdesk-relay/privkey.pem") == installed,
                     "Invalid certificate deployment replaced the installed private key")
             json.loads(compose("exec", "-T", "relay", "wget", "-qO-", "http://127.0.0.1:9091/healthz"))
-            print("Docker checks passed: non-root, TLS/auth, TCP/UDP, persistent identities, invalid certificate rejection.")
+
+            old_public, old_sign = generate_ticket_signer(directory, "oldkey")
+            new_public, new_sign = generate_ticket_signer(directory, "newkey")
+            key_file = directory / "ticket-public-keys.txt"
+            ticket_opts = ("--ticket-key-file", str(key_file), "--ticket-issuer", ISSUER, "--node-id", NODE)
+            key_file.write_bytes(old_public)
+            deploy(ticket_options=ticket_opts)
+            with ExitStack() as stack:
+                read_message(connect(stack, "info"), "nodeInfo")
+                host = connect(stack, "register", with_access=False, ticket=old_sign("host"), ownerKey=owner)
+                registered = read_message(host, "registered")
+                require("ticket" in registered["capabilities"], "Ticket registration omitted authentication capability")
+                viewer = connect(stack, "connect", with_access=False, ticket=old_sign("viewer"))
+                circuit = read_message(host, "incoming")["circuitID"]
+                accepted = connect(stack, "accept", with_access=False, ticket=old_sign("host"),
+                                   circuitID=circuit, registration=registered["registration"])
+                read_message(viewer, "ready")
+                read_message(accepted, "ready")
+                viewer.sendall(b"synthetic ticket circuit")
+                require(receive(accepted, len(b"synthetic ticket circuit")) == b"synthetic ticket circuit",
+                        "Ticket circuit did not forward the original data")
+
+            key_file.write_bytes(old_public + new_public)
+            deploy(ticket_options=(*ticket_opts, "--no-access-key"))
+            compose("exec", "-T", "relay", "sh", "-c", "test ! -e /var/lib/quietdesk-relay/access.key")
+            require(compose("exec", "-T", "relay", "cat", "/var/lib/quietdesk-relay/access.key.disabled").strip() == access,
+                    "Ticket-only transition replaced the legacy access key")
+            require(compose("exec", "-T", "relay", "cat", "/var/lib/quietdesk-relay/devices.json") == state,
+                    "Ticket-only transition changed the legacy registry")
+            with ExitStack() as stack:
+                require(read_message(connect(stack, "info"), "error").get("error") == "unauthorized",
+                        "Ticket-only node accepted the former access key")
+                for sign in (old_sign, new_sign):
+                    read_message(connect(stack, "info", with_access=False, ticket=sign("viewer")), "nodeInfo")
+
+            key_file.write_bytes(new_public)
+            deploy(ticket_options=ticket_opts)
+            with ExitStack() as stack:
+                require(read_message(connect(stack, "info", with_access=False, ticket=old_sign("viewer")), "error").get("error") == "unauthorized",
+                        "Retired signing key remained authorized")
+                read_message(connect(stack, "info", with_access=False, ticket=new_sign("viewer")), "nodeInfo")
+                require(read_message(connect(stack, "info"), "error").get("error") == "unauthorized",
+                        "Rotation re-enabled access key authentication")
+            current = compose("ps", "-q", "relay")
+            key_file.write_bytes(b"invalid ticket material\n")
+            deploy(success=False, ticket_options=ticket_opts)
+            require(compose("ps", "-q", "relay") == current, "Invalid key file replaced the running node")
+            with ExitStack() as stack:
+                read_message(connect(stack, "info", with_access=False, ticket=new_sign("viewer")), "nodeInfo")
+            print("Docker checks passed: legacy TLS/TCP/UDP, dual authentication, ticket-only deployment and key rotation.")
         finally:
             # Only this randomly named fixture project may have its volumes removed.
             compose("--profile", "tools", "down", "--volumes", "--remove-orphans")

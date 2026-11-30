@@ -29,6 +29,7 @@ services:
     profiles: [tools]
     entrypoint: [/usr/local/bin/provision-relay]
     command: []
+    network_mode: none
     healthcheck:
       disable: true
     volumes:

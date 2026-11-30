@@ -286,7 +286,22 @@ backup_volumes() {
         -c 'umask 077 && tar -czf "/backup/relay-$1.tar.gz" -C /backup-source state tls' sh "$stamp" \
         || die '数据备份失败，节点未做任何改动'
     printf '%s\n' "$1" > "$directory/backups/relay-$stamp.image"
-    say "已备份接入码、证书和设备登记：$directory/backups/relay-$stamp.tar.gz"
+    say "已备份鉴权配置、证书和设备登记：$directory/backups/relay-$stamp.tar.gz"
+}
+
+ticket_only() {
+    case "$(in_relay /usr/local/bin/relay-entrypoint --auth-metadata 2>/dev/null || :)" in
+        'ticket-only '*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+require_compatible_image() {
+    if ticket_only; then
+        docker run --rm --pull never --network none --entrypoint /bin/sh "$1" \
+            -c 'test -x /usr/local/bin/relay-entrypoint' >/dev/null 2>&1 \
+            || die '票据专用节点需要支持票据部署的镜像，现有服务未更改'
+    fi
 }
 
 show_info() {
@@ -306,7 +321,11 @@ show_info() {
     say "运行状态  $status"
     say "节点版本  $revision"
     say "服务地址  $url"
-    if [ "${1:-}" = full ]; then
+    mode=legacy
+    if ticket_only; then
+        mode=ticket-only
+        say '鉴权      仅账号票据'
+    elif [ "${1:-}" = full ]; then
         say "接入码    $(in_relay cat /var/lib/quietdesk-relay/access.key)"
     else
         say '接入码    未变化（运行 info 可再次查看）'
@@ -330,7 +349,9 @@ show_info() {
     if ! in_relay openssl x509 -in /etc/quietdesk-relay/fullchain.pem -noout -checkend 2592000 >/dev/null 2>&1; then
         warn '节点证书 30 天内到期或已过期，到期后两台 Mac 将无法连接'
     fi
-    if [ "${1:-}" = full ]; then
+    if [ "${mode:-}" = ticket-only ]; then
+        say '在账号服务管理后台登记此节点的地址与证书指纹。'
+    elif [ "${1:-}" = full ]; then
         say '在两台 Mac 的 QuietDesk“中继设置”中：启用中继，填写上面的服务地址和接入码；'
         say '再点“获取并核对指纹…”，与上面的证书指纹逐项核对一致后勾选信任并保存。'
         say "云服务器还需在安全组或防火墙放行 TCP 和 UDP $port 端口。"
@@ -367,7 +388,7 @@ cmd_install() {
         if [ -n "$ip" ]; then say "发现保留的节点证书，沿用原地址 $ip 和原接入码"; else choose_public_ip; fi
     fi
     write_env
-    say '正在生成证书和接入码……'
+    say '正在准备证书与鉴权配置……'
     compose run --rm --no-deps --pull never -T provision --ip "$ip" < /dev/null \
         || die '证书或接入码初始化失败。若保留的证书属于其他 IP，请用 --ip 指定原地址，或运行 uninstall --purge 后重新安装（两台 Mac 需重新填写接入码并核对指纹）'
     say '正在启动节点……'
@@ -400,6 +421,7 @@ cmd_upgrade() {
         show_info
         return
     fi
+    require_compatible_image "$new"
     backup_volumes "$old"
     docker tag "$old" "$previous"
     say '正在启动新版本（当前中继连接会断开，两台 Mac 会自动或手动重新连接）……'
@@ -420,6 +442,7 @@ cmd_rollback() {
     container="$(relay_container)"
     [ -n "$container" ] || die '未找到已安装的中继节点'
     docker image inspect "$previous" >/dev/null 2>&1 || die '没有可回退的版本：只有通过本脚本升级后才会保留上一版本'
+    require_compatible_image "$previous"
     port="$(container_port "$container")"
     port="${port:-7443}"
     [ -f "$directory/compose.image.yaml" ] || prepare_directory

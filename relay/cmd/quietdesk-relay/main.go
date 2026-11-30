@@ -30,14 +30,15 @@ func main() {
 	health := flag.String("health", "127.0.0.1:9091", "loopback HTTP health address; empty disables")
 	maxConnections := flag.Int("max-connections", 1024, "technical socket resource bound")
 	maxDevices := flag.Int("max-devices", 4096, "technical durable owner and live ticket registration bounds")
+	check := flag.Bool("check-config", false, "validate certificates and authorization configuration without listening")
 	flag.Parse()
-	if err := run(*listen, *certificate, *privateKey, *accessFile, *ticketFile, *ticketIssuer, *nodeID, *state, *health, *maxConnections, *maxDevices); err != nil {
+	if err := run(*listen, *certificate, *privateKey, *accessFile, *ticketFile, *ticketIssuer, *nodeID, *state, *health, *maxConnections, *maxDevices, *check); err != nil {
 		fmt.Fprintln(os.Stderr, "Relay stopped:", err)
 		os.Exit(1)
 	}
 }
 
-func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer, nodeID, state, health string, maxConnections, maxDevices int) error {
+func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer, nodeID, state, health string, maxConnections, maxDevices int, check bool) error {
 	if certificate == "" || privateKey == "" {
 		return fmt.Errorf("cert and key are required")
 	}
@@ -78,6 +79,9 @@ func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer,
 		return err
 	}
 	defer server.Close()
+	if check {
+		return nil
+	}
 	listener, err := tls.Listen("tcp", address, &tls.Config{Certificates: []tls.Certificate{identity}, MinVersion: tls.VersionTLS12})
 	if err != nil {
 		return err
