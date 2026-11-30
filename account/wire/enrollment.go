@@ -81,8 +81,12 @@ func ParseEnrollmentLink(text string, allowLoopbackHTTP bool) (EnrollmentLink, e
 
 func ValidServerURL(value string, allowLoopbackHTTP bool) bool {
 	parsed, err := url.Parse(value)
-	if err != nil || parsed.Hostname() == "" || parsed.Opaque != "" || parsed.User != nil ||
-		parsed.Path != "" || parsed.ForceQuery || parsed.RawQuery != "" || strings.ContainsRune(value, '#') ||
+	return err == nil && parsed.Path == "" && validHTTPSEndpoint(parsed, value, allowLoopbackHTTP, false)
+}
+
+func validHTTPSEndpoint(parsed *url.URL, value string, allowLoopbackHTTP, restrictHTTPSPort bool) bool {
+	if parsed.Hostname() == "" || parsed.Opaque != "" || parsed.User != nil ||
+		parsed.ForceQuery || parsed.RawQuery != "" || strings.ContainsRune(value, '#') ||
 		strings.HasSuffix(parsed.Host, ":") {
 		return false
 	}
@@ -97,6 +101,9 @@ func ValidServerURL(value string, allowLoopbackHTTP bool) bool {
 	if port := parsed.Port(); port != "" {
 		number, err := strconv.ParseUint(port, 10, 16)
 		if err != nil || number == 0 {
+			return false
+		}
+		if restrictHTTPSPort && parsed.Scheme == "https" && number != 443 && number < 1024 {
 			return false
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"quietdesk/account/kernel"
+	"quietdesk/account/wire"
 	"quietdesk/tailnet/internal/node"
 
 	"tailscale.com/envknob"
@@ -30,16 +32,23 @@ func TestMain(m *testing.M) {
 
 func nodeRunning(t *testing.T, controller *Controller, id string) kernel.NodeStatus {
 	t.Helper()
+	return waitForNodeStatus(t, controller, id, func(status kernel.NodeStatus) bool {
+		return status.State == "Running" && status.IP != ""
+	})
+}
+
+func waitForNodeStatus(t *testing.T, controller *Controller, id string, matches func(kernel.NodeStatus) bool) kernel.NodeStatus {
+	t.Helper()
 	var state kernel.NodeStatus
 	var err error
 	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
 		state, err = controller.Status(id)
-		if err == nil && state.State == "Running" && state.IP != "" {
+		if err == nil && matches(state) {
 			return state
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("account node did not start: state=%s error=%v", state.State, err)
+	t.Fatalf("account node missed expected status: state=%s problem=%s error=%v", state.State, state.Problem, err)
 	return kernel.NodeStatus{}
 }
 
@@ -163,6 +172,91 @@ func TestProfileRestartDoesNotRequireADifferentLogin(t *testing.T) {
 	if after := nodeRunning(t, controller, line); after.IP != before.IP || after.AuthURL != "" {
 		t.Fatal("restarted node replaced its registered identity or required approval")
 	}
+}
+
+func TestPersonalInteractiveNodeWaitsForBothApprovals(t *testing.T) {
+	control := &testcontrol.Server{RequireAuth: true, RequireMachineAuth: true,
+		DERPMap: integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1")}
+	control.HTTPTestServer = httptest.NewServer(control)
+	t.Cleanup(control.HTTPTestServer.Close)
+	controller, cfg := preparePersonalNode(t, control.HTTPTestServer.URL)
+	if _, err := controller.Login(cfg.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	awaitingBrowser := waitForNodeStatus(t, controller, cfg.ID, func(status kernel.NodeStatus) bool {
+		return status.State == "NeedsLogin" && status.AuthURL != ""
+	})
+	if awaitingBrowser.IP != "" || awaitingBrowser.Problem != "" {
+		t.Fatal("node reported an address or a failure while waiting for browser approval")
+	}
+	if got, err := wire.ValidTailnetAuthURL(awaitingBrowser.AuthURL, cfg.ControlURL); err != nil ||
+		got != awaitingBrowser.AuthURL || !control.CompleteAuth(got) {
+		t.Fatal("the test coordinator did not accept its own browser approval URL")
+	}
+	awaitingAdmin := waitForNodeStatus(t, controller, cfg.ID, func(status kernel.NodeStatus) bool {
+		return status.State == "NeedsMachineAuth"
+	})
+	if awaitingAdmin.Problem != "" {
+		t.Fatal("node reported a failure while waiting for machine approval")
+	}
+	nodes := control.AllNodes()
+	if len(nodes) != 1 || !control.CompleteDeviceApproval(cfg.ControlURL, cfg.ControlURL+"/admin", &nodes[0].Key) {
+		t.Fatal("the test coordinator did not approve the machine")
+	}
+	active := nodeRunning(t, controller, cfg.ID)
+	if active.AuthURL != "" || active.Problem != "" {
+		t.Fatal("a running node retained a browser request or stale problem")
+	}
+	repeated, err := controller.Login(cfg.ID, "")
+	if err != nil || repeated.State != "Running" || repeated.IP != active.IP || repeated.AuthURL != "" {
+		t.Fatal("an already running node requested another browser login")
+	}
+}
+
+func TestPersonalNodeReportsRecognizedRegistrationFailure(t *testing.T) {
+	control := &testcontrol.Server{RequireAuthKey: "synthetic testcontrol key"}
+	control.HTTPTestServer = httptest.NewServer(control)
+	t.Cleanup(control.HTTPTestServer.Close)
+	controller, cfg := preparePersonalNode(t, control.HTTPTestServer.URL)
+	if _, err := controller.Login(cfg.ID, "synthetic rejected key"); err != nil {
+		t.Fatal(err)
+	}
+	status := waitForNodeStatus(t, controller, cfg.ID, func(status kernel.NodeStatus) bool {
+		return status.Problem == kernel.NodeProblemInvalidKey
+	})
+	if status.AuthURL != "" || status.IP != "" {
+		t.Fatal("rejected key exposed a browser request or an address")
+	}
+}
+
+func TestPersonalNodeReportsUnreachableControl(t *testing.T) {
+	endpoint := httptest.NewServer(http.NotFoundHandler())
+	endpoint.Close()
+	controller, cfg := preparePersonalNode(t, endpoint.URL)
+	if _, err := controller.Login(cfg.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	status := waitForNodeStatus(t, controller, cfg.ID, func(status kernel.NodeStatus) bool {
+		return status.Problem == kernel.NodeProblemControlUnavailable
+	})
+	if status.AuthURL != "" || status.IP != "" {
+		t.Fatal("unreachable control exposed a browser request or an address")
+	}
+}
+
+func preparePersonalNode(t *testing.T, controlURL string) (*Controller, kernel.LineConfig) {
+	t.Helper()
+	controller := New(t.Context(), t.TempDir(), true)
+	t.Cleanup(func() {
+		if err := controller.StopAll(); err != nil {
+			t.Error(err)
+		}
+	})
+	cfg := kernel.LineConfig{ID: "ln_fixture00000", Kind: "headscale", ControlURL: controlURL, Hostname: "quietdesk-fixture"}
+	if err := controller.Ensure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	return controller, cfg
 }
 
 func echoTCP(listener net.Listener) {
