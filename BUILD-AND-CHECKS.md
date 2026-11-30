@@ -1,5 +1,13 @@
 # 构建与检查记录
 
+## 账号入口多维限流（R-OPS-01，`29ad284`）
+
+注册按来源 IP、规范化用户名和邮箱限流。找回密码按来源 IP 和规范化邮箱限流。匿名设备码申请按来源 IP 和已验证的设备公钥限流。设备码被同意时，真实登录账号只计费一次。行为与限额见 04 § 3/10 和 08 § 4，采用现有默认阈值。
+
+- Go 1.25 的 `./scripts/run-account-go-checks.sh` 退出 0。服务端三项限流与限流器竞态检查通过。
+- 本地 `main` 上 `go -C server test ./internal/server -run 'TestRegistrationLimits\|TestRecoveryLimits\|TestDeviceCodeLimits' -count=1 -v` 三项通过。覆盖跨 IP、同签名密钥更换 UUID、邮箱和用户名规范化、不重复计费、账号之间的独立配额。
+- 合成测试使用独立账号库、虚拟时钟和签名设备。现场反向代理的来源 IP 配置由部署方验证。
+
 ## 封禁、黑名单与举报处置（WP-38，`8c3dd96`）
 
 服务端新增设备 UUID 与公钥封禁、限时账号停用、IPv4/IPv6 与邮箱域名黑名单、举报队列、滥用面板和分用途 PoW 难度。账号内核新增签名 `report.submit`。对应源码在 `server/internal/abuse/`、`server/internal/server/abuse_routes.go`、`server/internal/web/abuse.go`、`account/kernel/reports.go` 和 `account/wire/reports.go`，迁移为 `009_abuse.sql`。
