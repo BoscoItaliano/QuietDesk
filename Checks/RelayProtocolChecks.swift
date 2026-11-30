@@ -129,6 +129,22 @@ func runRelayProtocolChecks() {
         try check(!RelayServiceError.unauthorized.retryable && !RelayServiceError.ownerMismatch.retryable && RelayServiceError.offline.retryable,
                   "Fatal authentication errors became endless retries")
     }
+    run("Relay first frames keep access-key and ticket credential forms within their own wire bounds") {
+        let target = UUID()
+        let accepted = String(repeating: "a", count: RelayMessage.maximumTicketBytes)
+        let ticketBody = Data(try RelayMessage(.connect, ticket: accepted, deviceID: target).framed().dropFirst(4))
+        let ticket = try RelayMessage.decode(ticketBody)
+        try check(ticket.ticket == accepted && ticket.accessKey == nil, "Ticket request emitted an access key")
+        let legacyBody = Data(try RelayMessage(.connect, accessKey: Data(count: 32), deviceID: target).framed().dropFirst(4))
+        let fields = try JSONSerialization.jsonObject(with: legacyBody) as! [String: Any]
+        try check(fields["ticket"] == nil, "Access-key request emitted a new wire field")
+        try rejects("Oversized UTF-8 ticket was accepted") {
+            _ = try RelayMessage(.connect, ticket: accepted + "é", deviceID: target).framed()
+        }
+        try rejects("Ticket registration omitted the 32-byte owner key") {
+            _ = try RelayMessage(.register, ticket: accepted, deviceID: target).framed()
+        }
+    }
     run("Relay datagrams match the server wire vector and reject every modified byte") {
         let key = Data(0..<32), id = Data(0..<16)
         let packet = try RelayDatagram(side: 1, downstream: true, sequence: 17, id: id, payload: Data([0, 128, 255]))

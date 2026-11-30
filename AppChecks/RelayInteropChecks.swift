@@ -2,7 +2,7 @@ import Foundation
 import Network
 import QuietDeskCore
 
-private final class RelayBox<T>: @unchecked Sendable {
+final class RelayBox<T>: @unchecked Sendable {
     private let lock = NSLock(); private var value: T
     init(_ value: T) { self.value = value }
     func read() -> T { lock.withLock { value } }
@@ -15,7 +15,7 @@ private func waitRelay(_ semaphore: DispatchSemaphore, _ message: @autoclosure (
         throw RelayCheckFailure(message: message())
     }
 }
-private struct Fixture: Decodable {
+struct Fixture: Decodable {
     private enum CodingKeys: String, CodingKey { case address, accessKey }
     let address: String
     let accessKey: Data
@@ -426,9 +426,17 @@ private struct CandidateExchange: Equatable {
 
 // The node-assisted case advertises only node-observed loopback mappings. The hot-enable case starts
 // with assistance absent on the lease and exchanges real interface candidates over desktop TLS.
-private func exerciseAssistedRelay(_ fixture: Fixture, hotEnable: Bool = false) throws {
+struct RelayAssistedCredentials {
+    let host: RelayAccessCredential
+    let viewer: RelayAccessCredential
+    let deviceID: UUID
+    let leafPin: RelayLeafPin?
+}
+
+func exerciseAssistedRelay(_ fixture: Fixture, hotEnable: Bool = false,
+                           ticketCredentials: RelayAssistedCredentials? = nil) throws {
     let queue = DispatchQueue(label: "checks.relay.assisted-host")
-    let key = try PairingKey.generate(), device = UUID()
+    let key = try PairingKey.generate(), device = ticketCredentials?.deviceID ?? UUID()
     let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
     let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -496,8 +504,9 @@ private func exerciseAssistedRelay(_ fixture: Fixture, hotEnable: Bool = false) 
         peer.start()
     }
     hostPort.update { $0 = listener.port!.rawValue }
-    let agent = try RelayHostRegistration(endpoint: fixture.endpoint, accessKey: fixture.accessKey, deviceID: device,
-        ownerKey: PairingKey.generate().data, localPort: listener.port!.rawValue, certificateAuthorities: fixture.authorities,
+    let agent = try RelayHostRegistration(endpoint: fixture.endpoint, credential: ticketCredentials?.host ?? .accessKey(fixture.accessKey),
+        deviceID: device, ownerKey: PairingKey.generate().data, localPort: listener.port!.rawValue,
+        certificateAuthorities: fixture.authorities, leafPin: ticketCredentials?.leafPin,
         peerAssist: hotEnable ? .off : .on, peerInterfaceCandidates: hotEnable)
     hostAgent.update { $0 = agent }
     agent.onStatus = { status in
@@ -515,8 +524,9 @@ private func exerciseAssistedRelay(_ fixture: Fixture, hotEnable: Bool = false) 
         if case .direct = state { hostDirect.signal() } else if state == .relay { hostRelay.signal() }
     }
     agent.start()
-    let bridge = try RelayViewerBridge(endpoint: fixture.endpoint, accessKey: fixture.accessKey, deviceID: device,
-        certificateAuthorities: fixture.authorities, peerAssist: .on, peerInterfaceCandidates: hotEnable)
+    let bridge = try RelayViewerBridge(endpoint: fixture.endpoint, credential: ticketCredentials?.viewer ?? .accessKey(fixture.accessKey),
+        deviceID: device, certificateAuthorities: fixture.authorities, leafPin: ticketCredentials?.leafPin,
+        peerAssist: .on, peerInterfaceCandidates: hotEnable)
     bridge.onReady = { port in bridgePort.update { $0 = port }; localReady.signal() }
     bridge.onClose = { error in if !shuttingDown.read() { errors.update { $0.append("Bridge failed: \(error.localizedDescription)") } } }
     bridge.onDatagramFailure = { error in
@@ -644,6 +654,7 @@ private func rejectedRelay(_ fixture: Fixture, wrongKey: Bool) throws {
     try requireRelay(error.read() as? RelayServiceError == expected, "Node failure was misclassified")
 }
 
+#if !RELAY_TICKET_CHECKS
 @main private struct RelayInteropChecks {
     static func main() {
         var passed = 0, failed = 0
@@ -794,3 +805,5 @@ private func rejectedRelay(_ fixture: Fixture, wrongKey: Bool) throws {
         if failed > 0 { exit(1) }
     }
 }
+
+#endif

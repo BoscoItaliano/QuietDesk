@@ -11,6 +11,42 @@ swift_build=(swift build --scratch-path "$check_root" --disable-sandbox --cache-
 "${swift_build[@]}" --target QuietDeskCore
 build_directory="$("${swift_build[@]}" --show-bin-path)"
 core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
+if [[ "${1:-}" == "--ticket" ]]; then
+    fixture_directory="$(mktemp -d "$check_root/relay-ticket-fixture.XXXXXX")"
+    fixture_directory="$(cd "$fixture_directory" && pwd)"
+    swiftc -D RELAY_TICKET_CHECKS -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+        -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+        "${core_objects[@]}" AppChecks/RelayInteropChecks.swift AppChecks/RelayOpaqueProxy.swift AppChecks/RelayTicketChecks.swift \
+        Sources/QuietDesk/AppDataLocation.swift Sources/QuietDesk/KeyStore.swift Sources/QuietDesk/AccountKernelProcess.swift \
+        -o "$build_directory/RelayTicketChecks"
+    go -C account test -mod=readonly -c -o "$fixture_directory/relay-ticket-signer" ./wire
+    CGO_ENABLED=0 go -C tailnet build -mod=readonly -tags ts_omit_logtail -o "$fixture_directory/QuietDeskTailnet" .
+    go -C server build -mod=readonly -o "$fixture_directory/quietdesk-server" ./cmd/quietdesk-server
+    (cd relay && QUIETDESK_SWIFT_RELAY_FIXTURE_DIR="$fixture_directory" \
+        go test -run '^TestSwiftTicketInteropFixture$' -count=1 -timeout=240s -v .) > "$fixture_directory/node.log" 2>&1 &
+    fixture_pid=$!
+    source scripts/mobile-account-fixture.sh
+    cleanup_ticket_fixture() {
+        stop_mobile_account_fixture
+        touch "$fixture_directory/finish"
+        wait "$fixture_pid" || true
+        rm -f "$fixture_directory/tickets.json"
+    }
+    trap cleanup_ticket_fixture EXIT
+    for ((attempt=0; attempt<200; attempt++)); do
+        if [[ -f "$fixture_directory/ticket-fixture.json" ]]; then break; fi
+        if ! kill -0 "$fixture_pid" 2>/dev/null; then cat "$fixture_directory/node.log"; exit 1; fi
+        sleep 0.1
+    done
+    [[ -f "$fixture_directory/ticket-fixture.json" ]]
+    export QUIETDESK_MOBILE_ACCOUNT_SERVER_BIN="$fixture_directory/quietdesk-server"
+    start_mobile_account_fixture "$fixture_directory"
+    "$build_directory/RelayTicketChecks" "$fixture_directory" "$fixture_directory/QuietDeskTailnet"
+    touch "$fixture_directory/finish"
+    wait "$fixture_pid"
+    exit 0
+fi
+
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
     "${core_objects[@]}" AppChecks/RelayInteropChecks.swift AppChecks/RelayOpaqueProxy.swift -o "$build_directory/RelayInteropChecks"

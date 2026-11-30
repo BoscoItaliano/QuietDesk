@@ -95,37 +95,55 @@ public enum RelayNodeInspector {
 
     public static func inspect(endpoint: RelayEndpoint, accessKey: Data, trustedCertificate: RelayNodeCertificate?,
                                targetDeviceID: UUID?, currentAppVersion: String, timeout: TimeInterval = 4) async -> Result<Info, Error> {
-        guard accessKey.count == 32, timeout.isFinite, timeout > 0 else { return .failure(RelayServiceError.invalid) }
+        await inspect(endpoint: endpoint, credential: .accessKey(accessKey), trustedCertificate: trustedCertificate,
+                      targetDeviceID: targetDeviceID, currentAppVersion: currentAppVersion, timeout: timeout)
+    }
+
+    public static func inspect(endpoint: RelayEndpoint, credential: RelayAccessCredential,
+                               trustedCertificate: RelayNodeCertificate? = nil, leafPin: RelayLeafPin? = nil,
+                               targetDeviceID: UUID?, currentAppVersion: String, timeout: TimeInterval = 4) async -> Result<Info, Error> {
         do {
-            let queue = DispatchQueue(label: "quietdesk.relay-inspector")
-            let channel = try RelayTLSChannel(endpoint: endpoint, queue: queue, trustedCertificate: trustedCertificate)
-            defer { channel.close() }
-            // Older nodes validate UUIDs before checking the operation and otherwise reject a node-only query as malformed.
-            let deviceID = targetDeviceID ?? UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-            let request = RelayMessage(.info, accessKey: accessKey, deviceID: deviceID)
-            let response: RelayMessage = try await CallbackOperation.run { finish in
-                channel.onReady = { [weak channel] in
-                    guard let channel else { return }
-                    channel.send(request)
-                    channel.readMessage(timeout: timeout, completion: finish)
-                }
-                channel.onClose = { finish(.failure($0)) }
-                channel.start()
-                queue.asyncAfter(deadline: .now() + timeout) { finish(.failure(RelayTransportError.timeout)) }
-            }
-            switch response.op {
-            case .nodeInfo:
-                return .success((RelayNodeVersionStatus.evaluate(serverVersion: response.serverVersion, currentAppVersion: currentAppVersion),
-                                 response.serverVersion, Set(response.capabilities ?? []), targetDeviceID == nil ? nil : response.deviceOnline))
-            case .error where response.error == .unsupported:
-                return .success((.legacyUnversioned, nil, [], nil))
-            case .error:
-                return .failure(response.error ?? RelayServiceError.invalid)
-            default:
-                return .failure(RelayServiceError.invalid)
-            }
+            let reply = try await query(endpoint: endpoint, credential: credential, trustedCertificate: trustedCertificate,
+                                        leafPin: leafPin, targetDeviceID: targetDeviceID, timeout: timeout)
+            if reply.op == .error { return .success((.legacyUnversioned, nil, [], nil)) }
+            return .success((RelayNodeVersionStatus.evaluate(serverVersion: reply.serverVersion, currentAppVersion: currentAppVersion),
+                             reply.serverVersion, Set(reply.capabilities ?? []), targetDeviceID == nil ? nil : reply.deviceOnline))
         } catch {
             return .failure(error)
         }
+    }
+
+    static func query(endpoint: RelayEndpoint, credential: RelayAccessCredential, certificateAuthorities: [Data] = [],
+                      trustedCertificate: RelayNodeCertificate?, leafPin: RelayLeafPin?,
+                      targetDeviceID: UUID?, timeout: TimeInterval) async throws -> RelayMessage {
+        try credential.validateConfiguration()
+        guard timeout.isFinite, timeout > 0 else { throw RelayServiceError.invalid }
+        let queue = DispatchQueue(label: "quietdesk.relay-inspector")
+        let channel = try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: certificateAuthorities,
+                                          trustedCertificate: trustedCertificate, leafPin: leafPin)
+        defer { channel.close() }
+        // Older nodes require a well-formed device ID on info, even when only node metadata is requested.
+        let legacyPlaceholder = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        let deviceID = targetDeviceID ?? (credential.usesTicket ? nil : legacyPlaceholder)
+        let request = RelayMessage(.info, deviceID: deviceID)
+        let reply: RelayMessage = try await CallbackOperation.run { finish in
+            channel.onReady = { [weak channel] in
+                channel?.request(request, credential: credential, timeout: timeout, completion: finish)
+            }
+            channel.onClose = { finish(.failure($0)) }
+            channel.start()
+            queue.asyncAfter(deadline: .now() + timeout) { finish(.failure(RelayTransportError.timeout)) }
+        }
+        switch reply.op {
+        case .nodeInfo:
+            try credential.validateCapabilities(reply)
+        case .error where reply.error == .unsupported:
+            if credential.usesTicket { throw RelayTransportError.ticketRejected }
+        case .error:
+            throw reply.error ?? .invalid
+        default:
+            throw RelayServiceError.invalid
+        }
+        return reply
     }
 }

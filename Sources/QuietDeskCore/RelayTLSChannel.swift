@@ -4,6 +4,7 @@ import Security
 
 public enum RelayTransportError: Error, LocalizedError, Sendable {
     case network, certificate, timeout, cancelled, queueFull
+    case ticketUnsupported, ticketRejected, ticketUnavailable
     public var errorDescription: String? {
         switch self {
         case .network: return "中继网络连接失败或已关闭"
@@ -11,9 +12,17 @@ public enum RelayTransportError: Error, LocalizedError, Sendable {
         case .timeout: return "中继连接或响应超时"
         case .cancelled: return "中继连接已取消"
         case .queueFull: return "中继发送队列已满"
+        case .ticketUnsupported: return "此中继节点不支持票据接入"
+        case .ticketRejected: return "中继节点可能不支持票据接入，或当前票据已被拒绝"
+        case .ticketUnavailable: return "无法取得中继票据"
         }
     }
-    public var retryable: Bool { self != .certificate && self != .cancelled }
+    public var retryable: Bool {
+        switch self {
+        case .certificate, .cancelled, .ticketUnsupported, .ticketRejected: return false
+        default: return true
+        }
+    }
 }
 
 // Callbacks and transport state use the supplied serial queue. Configure callbacks before start.
@@ -33,6 +42,8 @@ public final class RelayTLSChannel: @unchecked Sendable {
     private var readDeadline = 0.0
     private var readGrace = LocalSchedulingGrace()
     private var readCompletion: ((Result<RelayMessage, Error>) -> Void)?
+    private var ticketRequestStarted = false
+    private var ticketRequest: Task<Void, Never>?
     private var local: NWConnection?
     private var raw = false
     private let credit = NSLock()
@@ -54,14 +65,20 @@ public final class RelayTLSChannel: @unchecked Sendable {
     }
 
     public init(endpoint: RelayEndpoint, queue: DispatchQueue, certificateAuthorities: [Data] = [],
-                trustedCertificate: RelayNodeCertificate? = nil) throws {
+                trustedCertificate: RelayNodeCertificate? = nil, leafPin: RelayLeafPin? = nil) throws {
         self.queue = queue
         let tls = NWProtocolTLS.Options()
         let options = tls.securityProtocolOptions
         sec_protocol_options_set_min_tls_protocol_version(options, .TLSv12)
         sec_protocol_options_set_peer_authentication_required(options, true)
         sec_protocol_options_set_tls_server_name(options, endpoint.host)
-        if let trustedCertificate {
+        if let leafPin {
+            guard trustedCertificate == nil, certificateAuthorities.isEmpty else { throw RelayServiceError.invalid }
+            sec_protocol_options_set_verify_block(options, { _, supplied, complete in
+                let trust = sec_trust_copy_ref(supplied).takeRetainedValue()
+                complete(leafPin.evaluate(trust, endpoint: endpoint))
+            }, queue)
+        } else if let trustedCertificate {
             guard certificateAuthorities.isEmpty else { throw RelayServiceError.invalid }
             sec_protocol_options_set_verify_block(options, { _, supplied, complete in
                 let trust = sec_trust_copy_ref(supplied).takeRetainedValue()
@@ -129,6 +146,50 @@ public final class RelayTLSChannel: @unchecked Sendable {
             self.handshakeDeadline = max(self.handshakeDeadline, self.handshakeGrace.until)
             if now >= self.handshakeDeadline { self.finish(RelayTransportError.timeout) }
             else { self.arm(handshake: id) }
+        }
+    }
+
+    /// Starts the first request from onReady, after the service TLS identity has been checked.
+    func request(_ message: RelayMessage, credential: RelayAccessCredential, timeout: TimeInterval,
+                 completion: @escaping (Result<RelayMessage, Error>) -> Void) {
+        switch credential {
+        case .accessKey(let key):
+            var authorized = message
+            authorized.accessKey = key
+            send(authorized)
+            readMessage(timeout: timeout, completion: completion)
+        case .ticket(let provide):
+            guard !ticketRequestStarted else { return }; ticketRequestStarted = true
+            readMessage(timeout: timeout) { result in
+                if case .success(let reply) = result, reply.op == .error, reply.error == .unauthorized {
+                    completion(.failure(RelayTransportError.ticketRejected))
+                } else {
+                    completion(result)
+                }
+            }
+            ticketRequest = Task { [weak self] in
+                let outcome: Result<String, RelayTransportError>
+                do {
+                    outcome = .success(try await provide())
+                } catch is CancellationError {
+                    outcome = .failure(.cancelled)
+                } catch {
+                    outcome = .failure(.ticketUnavailable)
+                }
+                guard !Task.isCancelled, let self else { return }
+                self.queue.async { [weak self] in
+                    guard let self, self.ticketRequest != nil, !self.closed else { return }
+                    self.ticketRequest = nil
+                    switch outcome {
+                    case .success(let ticket):
+                        var authorized = message
+                        authorized.ticket = ticket
+                        self.send(authorized)
+                    case .failure(let error):
+                        self.finish(error)
+                    }
+                }
+            }
         }
     }
 
@@ -253,6 +314,7 @@ public final class RelayTLSChannel: @unchecked Sendable {
     private func finish(_ error: Error) {
         guard !closed else { return }
         closed = true; ready = false; handshakeID = nil; handshakeDeadline = 0; readID = nil; readDeadline = 0
+        ticketRequest?.cancel(); ticketRequest = nil
         credit.withLock { creditClosed = true }
         connection.stateUpdateHandler = nil; connection.cancel()
         local?.stateUpdateHandler = nil; local?.cancel(); local = nil
@@ -263,5 +325,5 @@ public final class RelayTLSChannel: @unchecked Sendable {
         callback?(.failure(error)); closedCallback?(error)
     }
 
-    deinit { connection.cancel(); local?.cancel() }
+    deinit { ticketRequest?.cancel(); connection.cancel(); local?.cancel() }
 }
