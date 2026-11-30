@@ -39,6 +39,8 @@ type Limits struct {
 }
 
 type Settings struct {
+	PublicURL    string            `json:"publicURL,omitempty"`
+	AuditDays    int               `json:"auditDays"`
 	Registration string            `json:"registration"`
 	Policy       wire.ServerPolicy `json:"policy"`
 	Limits       Limits            `json:"limits"`
@@ -47,6 +49,7 @@ type Settings struct {
 
 func Defaults() Settings {
 	return Settings{
+		AuditDays:    90,
 		Registration: wire.RegistrationClosed,
 		Policy: wire.ServerPolicy{
 			CertTTL:          DefaultCertTTL,
@@ -83,28 +86,43 @@ func Read(ctx context.Context, db store.DBTX) (Settings, error) {
 }
 
 func Update(ctx context.Context, db *sql.DB, change func(*Settings) error) error {
-	return store.Transaction(ctx, db, func(tx *sql.Tx) error {
-		settings, err := Read(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if err := change(&settings); err != nil {
-			return err
-		}
-		if err := settings.validate(); err != nil {
-			return err
-		}
-		data, err := json.Marshal(settings)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO settings (key, value_json) VALUES ('server', ?)
-			ON CONFLICT (key) DO UPDATE SET value_json=excluded.value_json`, string(data))
+	return store.Transaction(ctx, db, func(tx *sql.Tx) error { return UpdateTx(ctx, tx, change) })
+}
+
+func UpdateTx(ctx context.Context, tx *sql.Tx, change func(*Settings) error) error {
+	settings, err := Read(ctx, tx)
+	if err != nil {
 		return err
-	})
+	}
+	if err := change(&settings); err != nil {
+		return err
+	}
+	if err := settings.validate(); err != nil {
+		return err
+	}
+	data, err := json.Marshal(settings)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO settings (key, value_json) VALUES ('server', ?)
+		ON CONFLICT (key) DO UPDATE SET value_json=excluded.value_json`, string(data))
+	return err
+}
+
+func (s Settings) Origin(fallback string) string {
+	if s.PublicURL != "" {
+		return s.PublicURL
+	}
+	return fallback
 }
 
 func (s Settings) validate() error {
+	if s.PublicURL != "" && !wire.ValidServerURL(s.PublicURL, true) {
+		return errors.New("invalid public server origin")
+	}
+	if s.AuditDays < 1 || s.AuditDays > 3650 {
+		return errors.New("invalid audit retention")
+	}
 	switch s.Registration {
 	case wire.RegistrationClosed, wire.RegistrationInvite, wire.RegistrationOpen:
 	default:

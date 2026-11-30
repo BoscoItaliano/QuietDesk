@@ -237,12 +237,22 @@ func (s *Service) Renew(ctx context.Context, actor auth.Actor) (wire.Certificate
 }
 
 func (s *Service) Rename(ctx context.Context, actor auth.Actor, uuid, name string) error {
+	return s.rename(ctx, actor, uuid, name)
+}
+
+func (s *Service) RenameForAccount(ctx context.Context, account, uuid, name, ip string) error {
+	return s.rename(ctx, auth.Actor{AccountID: account, IP: ip}, uuid, name)
+}
+
+func (s *Service) rename(ctx context.Context, actor auth.Actor, uuid, name string) error {
 	if !wire.ValidDeviceUUID(uuid) || !wire.ValidDeviceName(name) {
 		return badRegistration()
 	}
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
-		if err := auth.RequireActive(ctx, tx, actor); err != nil {
-			return err
+		if actor.DeviceUUID != "" {
+			if err := auth.RequireActive(ctx, tx, actor); err != nil {
+				return err
+			}
 		}
 		result, err := tx.ExecContext(ctx, `UPDATE devices SET name=?
 			WHERE uuid=? AND account_id=? AND status='active'`, name, uuid, actor.AccountID)

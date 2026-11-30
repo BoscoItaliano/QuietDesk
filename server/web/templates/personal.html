@@ -1,0 +1,123 @@
+{{define "overview"}}{{$d := .Data}}
+<div class="cards">
+<section class="panel">
+<h2>{{if $d.Admin}}登记设备{{else}}我的设备{{end}}</h2>
+<p class="metric">{{$d.Devices}}</p></section>
+<section class="panel">
+<h2>在线设备</h2>
+<p class="metric">{{$d.Online}}</p></section>{{if $d.Admin}}
+<section class="panel">
+<h2>今日登录</h2>
+<p class="metric">{{$d.Today}}</p></section>{{else}}
+<section class="panel">
+<h2>公共网络</h2>
+<p>{{$d.Network}}</p></section>{{end}}</div>
+{{if $d.Admin}}
+<section class="panel">
+<h2>公共网络健康</h2>{{range $d.Instances}}
+<p><strong>{{.Name}}</strong> · {{if not .Enabled}}已停用{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}异常{{else if eq .Health.CheckedAt 0}}待检查{{else}}正常{{end}} · {{.Health.Nodes}} / {{.MaxNodes}} 节点</p>{{else}}
+<p>尚未接入实例</p>{{end}}</section>{{else}}
+<p class="muted">已登录 {{$d.Username}}</p>{{end}}{{end}}
+{{define "devices"}}{{$d := .Data}}{{if $d.Admin}}
+<form method="get" class="filters">
+<label>设备 ID 或名称
+<input name="q" value="{{$d.Query}}"></label>
+<label>平台<select name="platform"><option value="">全部</option>{{range $p := (listPlatforms)}}<option value="{{$p}}"{{if eq $d.Platform $p}} selected{{end}}>{{$p}}</option>{{end}}</select></label>
+<label>版本
+<input name="version" value="{{$d.Version}}"></label>
+<label>所属账号
+<input name="account" value="{{$d.Account}}"></label>
+<label>在线状态<select name="online"><option value="">全部</option><option value="yes"{{if eq $d.Online "yes"}} selected{{end}}>在线</option><option value="no"{{if eq $d.Online "no"}} selected{{end}}>离线</option></select></label>
+<button>查询</button></form>{{end}}
+<div class="table-wrap">
+<table>
+<thead>
+<tr>
+<th>设备</th>{{if $d.Admin}}
+<th>账号</th>{{end}}
+<th>平台 / 版本</th>
+<th>状态</th>
+<th>最近在线</th>
+<th>操作</th></tr></thead>
+<tbody>{{range $d.Items}}
+<tr>
+<td><strong>{{.Name}}</strong><small>{{nid .NID}}</small></td>{{if $d.Admin}}
+<td>{{.Username}}</td>{{end}}
+<td>{{.Platform}} · {{.Version}}</td>
+<td>{{if eq .Status "revoked"}}已撤销{{else if .Online}}在线{{else}}离线{{end}}</td>
+<td>{{formatTime .LastSeen}}</td>
+<td>{{if .Manageable}}
+<form method="post" class="inline">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="uuid" value="{{.UUID}}">{{if not $d.Admin}}
+<input name="name" value="{{.Name}}" aria-label="设备名称" maxlength="64">
+<button class="secondary" name="action" value="rename">改名</button>{{end}}
+<button class="danger" name="action" value="remove" data-confirm="移除此设备并终止其账号连接？">移除并下线</button></form>{{end}}</td></tr>{{else}}
+<tr>
+<td colspan="6">没有匹配的设备</td></tr>{{end}}</tbody></table></div>{{if $d.MatchesLimit}}
+<p class="muted">仅显示前 250 个匹配设备，请缩小查询范围。</p>{{end}}{{end}}
+{{define "enroll"}}{{$d := .Data}}
+<div class="cards">
+<section class="panel">
+<h2>登录链接</h2>
+<form method="post">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<button name="action" value="link">生成登录二维码</button></form>{{if $d.Link}}<img class="qr" src="{{$d.QR}}" alt="QuietDesk 登录二维码">
+<label>一次性登录链接
+<input readonly value="{{$d.Link}}" aria-label="一次性登录链接"></label>
+<p class="muted">有效期至 {{formatTime $d.Expires}}</p>{{end}}</section>
+<section class="panel">
+<h2>设备码</h2>{{if $d.Pending}}<dl>
+<dt>设备</dt>
+<dd>{{$d.Pending.Name}}</dd>
+<dt>平台</dt>
+<dd>{{$d.Pending.Platform}}</dd>
+<dt>型号</dt>
+<dd>{{$d.Pending.Model}}</dd>
+<dt>来源</dt>
+<dd>{{$d.Pending.IP}}</dd></dl>
+<form method="post" class="inline">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="code" value="{{$d.Code}}">
+<button name="action" value="allow">确认登录</button>
+<button class="secondary" name="action" value="deny">拒绝</button></form>{{else}}
+<form method="post" class="fields">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>输入新设备显示的设备码
+<input name="code" placeholder="XXXX-XXXX" required></label>
+<button name="action" value="lookup">查询设备</button></form>{{end}}</section></div>{{end}}
+{{define "security"}}{{$d := .Data}}
+<div class="cards">
+<section class="panel">
+<h2>修改密码</h2>
+<form method="post" class="fields">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>当前密码
+<input name="current" type="password" autocomplete="current-password" required></label>
+<label>新密码
+<input name="password" type="password" autocomplete="new-password" required></label>
+<button name="action" value="password">修改密码并重新登录</button></form></section>
+<section class="panel">
+<h2>两步验证</h2>{{if $d.Recovery}}
+<p>请妥善保存这组一次性恢复码。每个码只能使用一次。</p>
+<ul class="codes">{{range $d.Recovery}}
+<li>{{.}}</li>{{end}}</ul>{{end}}
+{{if $d.Enabled}}
+<p>已开启</p>
+<form method="post" class="fields">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>动态验证码或恢复码
+<input name="code" autocomplete="one-time-code" required></label>
+<button class="secondary" name="action" value="disable">关闭两步验证</button></form>
+{{else if $d.Secret}}<img class="qr" src="{{$d.QR}}" alt="验证器设置二维码">
+<p><code>{{$d.Secret}}</code></p>
+<form method="post" class="fields">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="secret" value="{{$d.Secret}}">
+<label>验证器生成的验证码
+<input name="code" inputmode="numeric" maxlength="6" required></label>
+<button name="action" value="enable-confirm">确认开启</button></form>
+{{else}}
+<form method="post">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<button name="action" value="enable-start">开启两步验证</button></form>{{end}}</section></div>{{end}}

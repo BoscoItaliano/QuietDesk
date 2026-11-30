@@ -1,0 +1,354 @@
+package web
+
+import (
+	"context"
+	"database/sql"
+	"encoding/csv"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/audit"
+	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/config"
+	"quietdesk/server/internal/lines"
+	"quietdesk/server/internal/store"
+)
+
+type overview struct {
+	Admin                  bool
+	Username, Network      string
+	Devices, Online, Today int
+	Instances              []lines.Instance
+}
+
+func (w *Web) admin(response http.ResponseWriter, request *http.Request, session *Session) {
+	ctx := request.Context()
+	list, err := w.deviceList(ctx, session, devicePage{Admin: true})
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	now := w.Clock.Now().UTC().Truncate(24 * time.Hour)
+	data := overview{Admin: true, Username: session.Account.Username, Devices: list.Total, Online: list.OnlineCount}
+	if err = w.DB.QueryRowContext(ctx, `SELECT count(*) FROM audit WHERE at>=? AND action='auth.login'`, now.Unix()).Scan(&data.Today); err == nil {
+		data.Instances, err = w.Lines.ListInstances(ctx)
+	}
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	w.render(response, request, http.StatusOK, Page{Title: "管理后台", View: "overview", Session: session, Data: data})
+}
+
+type accountItem struct {
+	ID, Username, Email, Name, Role, Status string
+	Devices                                 int
+	Manageable                              bool
+}
+
+type accountsPage struct {
+	Items []accountItem
+	Query string
+	Super bool
+}
+
+func (w *Web) adminAccounts(response http.ResponseWriter, request *http.Request, session *Session) {
+	ctx := request.Context()
+	super := session.Account.Role == "superadmin"
+	if request.Method == http.MethodPost {
+		role := collected(request, "role")
+		if !super && role != "user" {
+			w.errorPage(response, request, session, http.StatusForbidden, "没有权限创建管理员")
+			return
+		}
+		ctx := audit.WithOperator(ctx, session.Account.ID, w.ClientIP(request))
+		account, err := w.Accounts.CreateAccount(ctx, accountInput(request), role, w.ClientIP(request))
+		if err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+		http.Redirect(response, request, "/admin/accounts/"+account.ID, http.StatusSeeOther)
+		return
+	}
+	data := accountsPage{Query: strings.TrimSpace(request.URL.Query().Get("q")), Super: super}
+	rows, err := w.DB.QueryContext(ctx, `SELECT a.id,a.username,COALESCE(a.email,''),a.display_name,a.role,a.status,
+		(SELECT count(*) FROM devices d WHERE d.account_id=a.id AND d.status='active')
+		FROM accounts a WHERE ?='' OR instr(lower(a.username||' '||a.display_name||' '||COALESCE(a.email,'')),lower(?))>0
+		ORDER BY a.username LIMIT 250`, data.Query, data.Query)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var item accountItem
+		if err := rows.Scan(&item.ID, &item.Username, &item.Email, &item.Name, &item.Role, &item.Status, &item.Devices); err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+		item.Manageable = super || item.Role == "user"
+		data.Items = append(data.Items, item)
+	}
+	if err := rows.Err(); err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	w.render(response, request, http.StatusOK, Page{Title: "账号管理", View: "accounts", Session: session, Data: data})
+}
+
+type accountPermissions struct {
+	PlatformNetwork bool `json:"platformNetwork"`
+	PersonalLines   bool `json:"personalLines"`
+	IDConnectOut    bool `json:"idConnectOut"`
+	IDConnectIn     bool `json:"idConnectIn"`
+}
+
+type accountPage struct {
+	Item        accountItem
+	Super       bool
+	Limit       int
+	Permissions accountPermissions
+}
+
+func (w *Web) adminAccount(response http.ResponseWriter, request *http.Request, session *Session) {
+	ctx := request.Context()
+	id := request.PathValue("id")
+	var item accountItem
+	var raw string
+	var limit int
+	err := w.DB.QueryRowContext(ctx, `SELECT id,username,COALESCE(email,''),display_name,role,status,COALESCE(max_devices,?),perms_json FROM accounts WHERE id=?`, config.DefaultMaxDevices, id).
+		Scan(&item.ID, &item.Username, &item.Email, &item.Name, &item.Role, &item.Status, &limit, &raw)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	super := session.Account.Role == "superadmin"
+	if !super && item.Role != "user" {
+		w.errorPage(response, request, session, http.StatusForbidden, "没有权限管理该账号")
+		return
+	}
+	if request.Method == http.MethodPost {
+		action := request.PostForm.Get("action")
+		ctx := audit.WithOperator(ctx, session.Account.ID, w.ClientIP(request))
+		switch action {
+		case "disable", "enable":
+			err = w.Accounts.SetDisabled(ctx, id, action == "disable", w.ClientIP(request))
+		case "delete":
+			err = w.Accounts.Delete(ctx, id, w.ClientIP(request))
+		case "reset":
+			err = w.Accounts.ResetByAdmin(ctx, item.Username, request.PostForm.Get("password"))
+		case "details":
+			err = w.updateAccount(request, session, item)
+		default:
+			err = badInput("请选择账号操作")
+		}
+		if err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+		path := "/admin/accounts/" + id
+		if action == "delete" {
+			path = "/admin/accounts"
+		}
+		http.Redirect(response, request, path, http.StatusSeeOther)
+		return
+	}
+	permissions := accountPermissions{true, true, true, true}
+	if err := json.Unmarshal([]byte(raw), &permissions); err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	w.render(response, request, http.StatusOK, Page{Title: "账号设置", View: "account", Session: session, Data: accountPage{Item: item, Super: super, Limit: limit, Permissions: permissions}})
+}
+
+func (w *Web) updateAccount(request *http.Request, session *Session, item accountItem) error {
+	ctx := request.Context()
+	requestedRole := collected(request, "role")
+	if !allows(requestedRole, "user") {
+		return badInput("账号角色无效")
+	}
+	if requestedRole != item.Role && session.Account.Role != "superadmin" {
+		return auth.Reject(wire.CodeNotAllowed, "没有权限更改此账号角色")
+	}
+	limit, err := inputNumber(request, "maxDevices", 1, 10000)
+	if err != nil {
+		return err
+	}
+	permissions := accountPermissions{request.PostForm.Has("platformNetwork"), request.PostForm.Has("personalLines"),
+		request.PostForm.Has("idConnectOut"), request.PostForm.Has("idConnectIn")}
+	encoded, err := json.Marshal(permissions)
+	if err != nil {
+		return err
+	}
+	return store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE accounts SET role=?,max_devices=?,perms_json=json_patch(perms_json,?),updated_at=? WHERE id=? AND role=?`,
+			requestedRole, limit, string(encoded), w.Clock.Now().Unix(), item.ID, item.Role)
+		if err != nil {
+			return err
+		}
+		count, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			return badInput("账号已更新，请刷新页面后重试")
+		}
+		return w.record(ctx, tx, session, request, "admin.account.settings", item.ID)
+	})
+}
+
+func (w *Web) adminDevices(response http.ResponseWriter, request *http.Request, session *Session) {
+	ctx := request.Context()
+	if request.Method == http.MethodPost {
+		uuid := collected(request, "uuid")
+		if request.PostForm.Get("action") != "remove" || !wire.ValidDeviceUUID(uuid) {
+			w.fail(response, request, session, badInput("请选择有效设备"))
+			return
+		}
+		var account, role string
+		err := w.DB.QueryRowContext(ctx, `SELECT a.id,a.role FROM devices d JOIN accounts a ON a.id=d.account_id WHERE d.uuid=?`, uuid).Scan(&account, &role)
+		if err == nil && session.Account.Role != "superadmin" && role != "user" {
+			err = auth.Reject(wire.CodeNotAllowed, "没有权限管理该设备")
+		}
+		if err == nil {
+			err = w.Devices.RevokeForAccount(audit.WithOperator(ctx, session.Account.ID, w.ClientIP(request)), account, uuid, w.ClientIP(request))
+		}
+		if err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+		http.Redirect(response, request, "/admin/devices", http.StatusSeeOther)
+		return
+	}
+	query := request.URL.Query()
+	filters := devicePage{Admin: true, Query: normalDeviceQuery(strings.TrimSpace(query.Get("q"))), Platform: query.Get("platform"), Online: query.Get("online"), Version: strings.TrimSpace(query.Get("version")), Account: strings.TrimSpace(query.Get("account"))}
+	list, err := w.deviceList(ctx, session, filters)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	w.render(response, request, http.StatusOK, Page{Title: "设备管理", View: "devices", Session: session, Data: list})
+}
+
+type inviteItem struct {
+	Note       string
+	Uses, Used int
+	Expires    int64
+}
+type invitePage struct {
+	Items   []inviteItem
+	NewCode string
+}
+
+func (w *Web) invites(response http.ResponseWriter, request *http.Request, session *Session) {
+	ctx := request.Context()
+	var page invitePage
+	if request.Method == http.MethodPost {
+		uses, err := inputNumber(request, "uses", 1, 10000)
+		var hours int
+		if err == nil {
+			hours, err = inputNumber(request, "hours", 1, 24*365)
+		}
+		if err == nil {
+			page.NewCode, err = w.Accounts.CreateInvite(ctx, session.Account.ID, uses, w.Clock.Now().Add(time.Duration(hours)*time.Hour), collected(request, "note"))
+		}
+		if err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+	}
+	rows, err := w.DB.QueryContext(ctx, `SELECT note,max_uses,used,expires_at FROM invites ORDER BY expires_at DESC LIMIT 250`)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var i inviteItem
+		if err := rows.Scan(&i.Note, &i.Uses, &i.Used, &i.Expires); err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+		page.Items = append(page.Items, i)
+	}
+	if err := rows.Err(); err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	w.render(response, request, http.StatusOK, Page{Title: "邀请码", View: "invites", Session: session, Data: page})
+}
+
+type auditItem struct {
+	At                                      int64
+	Kind, Actor, Action, Target, IP, Detail string
+}
+type auditPage struct {
+	Items        []auditItem
+	Query, Actor string
+	More         bool
+}
+
+func spreadsheetCell(value string) string {
+	trimmed := strings.TrimLeft(value, " \r\n\t")
+	if len(trimmed) > 0 && strings.ContainsRune("=+-@", rune(trimmed[0])) {
+		return "'" + value
+	}
+	return value
+}
+
+func (w *Web) auditPage(response http.ResponseWriter, request *http.Request, session *Session) {
+	query := request.URL.Query()
+	data := auditPage{Query: strings.TrimSpace(query.Get("q")), Actor: strings.TrimSpace(query.Get("actor"))}
+	limit := 251
+	export := query.Get("format") == "csv"
+	if export {
+		limit = 10000
+	}
+	rows, err := w.DB.QueryContext(request.Context(), `SELECT at,actor_kind,actor_id,action,target,ip,detail_json FROM audit
+		WHERE (?='' OR instr(action,?)>0) AND (?='' OR actor_id=?) ORDER BY at DESC,id DESC LIMIT ?`, data.Query, data.Query, data.Actor, data.Actor, limit)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var i auditItem
+		if err := rows.Scan(&i.At, &i.Kind, &i.Actor, &i.Action, &i.Target, &i.IP, &i.Detail); err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+		data.Items = append(data.Items, i)
+	}
+	if err := rows.Err(); err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	if export {
+		response.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		response.Header().Set("Content-Disposition", `attachment; filename="quietdesk-audit.csv"`)
+		writer := csv.NewWriter(response)
+		if err := writer.Write([]string{"at", "actorKind", "actor", "action", "target", "ip", "detail"}); err != nil {
+			return
+		}
+		for _, i := range data.Items {
+			if err := writer.Write([]string{strconv.FormatInt(i.At, 10), spreadsheetCell(i.Kind), spreadsheetCell(i.Actor), spreadsheetCell(i.Action), spreadsheetCell(i.Target), spreadsheetCell(i.IP), spreadsheetCell(i.Detail)}); err != nil {
+				return
+			}
+		}
+		writer.Flush()
+		return
+	}
+	if len(data.Items) == limit {
+		data.More = true
+		data.Items = data.Items[:len(data.Items)-1]
+	}
+	w.render(response, request, http.StatusOK, Page{Title: "审计记录", View: "audit", Session: session, Data: data})
+}
+
+func (w *Web) record(ctx context.Context, db store.DBTX, session *Session, request *http.Request, action, target string) error {
+	return w.audit.Write(ctx, db, audit.Entry{ActorKind: "admin", ActorID: session.Account.ID, Action: action, Target: target, IP: w.ClientIP(request)})
+}

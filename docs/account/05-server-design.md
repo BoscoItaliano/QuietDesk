@@ -11,7 +11,7 @@
   - 直接提供 TLS：`--tls-cert`、`--tls-key`。
   - 位于反向代理之后：`--behind-proxy`，只监听回环或内网地址。仅当直接对端是回环或匹配 `--trusted-proxy <CIDR>`（可重复）时，取 `X-Forwarded-For` 最右侧的地址。代理必须用实际连接的来源 IP 追加或覆盖该值。
 - 主密钥由 `--master-key-file` 指定，文件内为 64 位 hex，权限须为 0600。缺失时拒绝启动。
-- `--public-url` 是设备和浏览器访问的地址，用于登录链接、网页链接和邮件。使用需要固定的叶证书时，通过 `--public-cert-sha256` 将指纹附在登录链接中。
+- `--public-url` 是设备和浏览器访问的默认地址。首次向导及服务设置可保存对外地址，供服务发现、登录链接和网页链接使用。使用需要固定的叶证书时，通过 `--public-cert-sha256` 将指纹附在登录链接中。
 
 子命令：
 
@@ -196,7 +196,7 @@ Headscale 须为 v0.29.8 或更新版本，并使用 `policy.mode: database`。v
 **会话与安全**
 
 - 登录后签发随机会话 ID，Cookie 为 `HttpOnly`、`Secure`、`SameSite=Lax`，库里只存哈希。空闲 12 小时或绝对 7 天后失效。
-- 所有会改变状态的请求用 POST 并校验 CSRF 令牌。
+- 所有会改变状态的请求用 POST 并校验 CSRF 令牌。一次性登录链接的 GET 返回同源表单，浏览器发送 POST 消费令牌并建立会话。
 - 响应头包含 `Content-Security-Policy`（只允许同源脚本与样式）、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
 - 工作量证明在浏览器里用 Web Crypto 计算。
 
@@ -230,7 +230,7 @@ Headscale 须为 v0.29.8 或更新版本，并使用 `policy.mode: database`。v
 
 ## 10. 邮件
 
-- SMTP 使用 STARTTLS 或显式启用隐式 TLS。可通过 `--smtp-host`、`--smtp-port`、`--smtp-from`、`--smtp-username`、`--smtp-password-file` 与 `--smtp-implicit-tls` 配置。
+- SMTP 使用 STARTTLS 或显式启用隐式 TLS。后台保存的 SMTP 密码在数据库中加密。未保存后台配置时，可以通过 `--smtp-host`、`--smtp-port`、`--smtp-from`、`--smtp-username`、`--smtp-password-file` 与 `--smtp-implicit-tls` 配置。
 - 验证邮件与重置邮件各含一个 6 位数字码，10 分钟内有效，最多试 5 次。
 - 找回密码请求排队处理，响应与邮箱存在性和 SMTP 结果无关。邮件失败日志只记录用途。
 - 新设备登录提醒邮件属于阶段四。

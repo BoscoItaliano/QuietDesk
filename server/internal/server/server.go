@@ -35,6 +35,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 	services.mountAuth(mux)
 	services.mountDirectory(mux)
 	services.mountLines(mux)
+	services.mountWeb(mux)
 	services.startDirectory(options.Lifecycle)
 	if options.Mount != nil {
 		options.Mount(mux, services)
@@ -55,7 +56,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		}
 		httpx.JSON(w, http.StatusOK, wire.ServerInfo{
 			ServerID: options.ServerID, Name: options.Name, Version: options.Version,
-			Time: ring.Clock.Now().Unix(), Registration: settings.Registration, WebURL: options.PublicURL,
+			Time: ring.Clock.Now().Unix(), Registration: settings.Registration, WebURL: settings.Origin(options.PublicURL),
 			Features: options.Features, CertKeys: certs, TicketKeys: tickets,
 			Policy: settings.Policy,
 		})

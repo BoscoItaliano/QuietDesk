@@ -35,6 +35,7 @@ type Services struct {
 	EventStream *events.Stream
 	Presence    *presence.Service
 	Lines       *lines.Service
+	Mail        *mail.Stored
 
 	db      *sql.DB
 	ring    keys.Ring
@@ -50,10 +51,11 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 	if eventSink == nil {
 		eventSink = eventStream
 	}
-	sender := options.Mail
-	if sender == nil {
-		sender = mail.Log{Logger: logger}
+	fallback := options.Mail
+	if fallback == nil {
+		fallback = mail.Log{Logger: logger}
 	}
+	sender := &mail.Stored{DB: db, Cipher: ring.Cipher, Fallback: fallback}
 	log := audit.Log{Clock: ring.Clock}
 	lifecycle := options.Lifecycle
 	if lifecycle == nil {
@@ -63,7 +65,7 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 		Accounts: &accounts.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher,
 			Passwords: auth.NewPasswords(), Proofs: proofs, Limits: limits, Mail: sender, Events: eventSink, Audit: log, Logger: logger},
 		Devices: &devices.Service{DB: db, Clock: ring.Clock, Ring: ring, ServerID: options.ServerID, Events: eventSink, Audit: log},
-		Guard:   auth.NewGuard(db, ring.Clock, limits, options.Proxy), Proofs: proofs, Limiter: limits, Events: eventSink,
+		Guard:   auth.NewGuard(db, ring.Clock, limits, options.Proxy), Proofs: proofs, Limiter: limits, Events: eventSink, Mail: sender,
 		EventStream: eventStream, Presence: presence.New(db, ring.Clock, eventStream),
 		Lines: lines.New(lifecycle, db, ring.Cipher, ring.Clock, eventSink),
 		db:    db, ring: ring, options: options, logger: logger,
@@ -272,8 +274,12 @@ func (s *Services) IssueEnrollment(ctx context.Context, tx *sql.Tx, accountID, c
 	if err != nil {
 		return wire.EnrollmentTokenResponse{}, err
 	}
+	settings, err := config.Read(ctx, tx)
+	if err != nil {
+		return wire.EnrollmentTokenResponse{}, err
+	}
 	link, err := wire.FormatEnrollmentLink(wire.EnrollmentLink{
-		ServerURL: s.options.PublicURL, Token: token, CertSHA256: s.options.CertSHA256,
+		ServerURL: settings.Origin(s.options.PublicURL), Token: token, CertSHA256: s.options.CertSHA256,
 	}, true)
 	if err != nil {
 		return wire.EnrollmentTokenResponse{}, err
@@ -315,10 +321,15 @@ func (s *Services) webLink(w http.ResponseWriter, r *http.Request) {
 		expires := now.Add(time.Minute).Unix()
 		_, err = tx.ExecContext(ctx, `INSERT INTO web_links(token_hash,account_id,expires_at) VALUES(?,?,?)`,
 			digest, actor.AccountID, expires)
-		if err == nil {
-			response = wire.WebLinkResponse{URL: s.options.PublicURL + "/link/" + token, ExpiresAt: expires}
+		if err != nil {
+			return err
 		}
-		return err
+		settings, err := config.Read(ctx, tx)
+		if err != nil {
+			return err
+		}
+		response = wire.WebLinkResponse{URL: settings.Origin(s.options.PublicURL) + "/link/" + token, ExpiresAt: expires}
+		return nil
 	})
 	s.reply(w, http.StatusOK, response, err)
 }
