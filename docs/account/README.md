@@ -78,6 +78,8 @@
 | [07-clients.md](07-clients.md) | 四端落点、界面入口与文案、流程 | 设计 |
 | [08-security.md](08-security.md) | 威胁模型、滥用防护、隐私数据清单 | 规范 |
 | [09-work-packages.md](09-work-packages.md) | 阶段、工作包总表、依赖、状态跟踪 | 进度 |
+| [10-capacity.md](10-capacity.md) | 账号服务、Headscale 与平台中继的容量实测 | 验收 |
+| [11-final-verification.md](11-final-verification.md) | 逐项需求、安全复查、验收场景和现场待验事项 | 验收 |
 | [prompts/](prompts/README.md) | 每个工作包一份可直接复制的提示词 | 执行入口 |
 
 ## 6. 阶段与里程碑
