@@ -63,6 +63,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private final AccountManager.Listener accountListener = (state, failure) -> {
         updateManualCode();
         renderAccountSettings();
+        refreshIDPolicyDialog(state.optJSONObject("idConnect"));
         renderSnapshot(HostCaptureService.currentSnapshot());
     };
     private MobileUi ui;
@@ -106,6 +107,9 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private boolean pendingAccountSharing;
     private String approvalId;
     private AlertDialog accountApprovalDialog;
+    private AlertDialog idSettingsDialog;
+    private HostIDListsDialog idListsDialog;
+    private String visibleIDPolicy = "";
 
     private AlertDialog activeQrDialog;
     private AlertDialog connectionInfoDialog;
@@ -157,6 +161,11 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     protected void onPause() {
         resumed = false;
         dismissApprovalDialog();
+        if (idSettingsDialog != null) idSettingsDialog.dismiss();
+        if (idListsDialog != null) {
+            idListsDialog.close();
+            idListsDialog = null;
+        }
         // Anti-snooping: immediately dismiss any visible offline QR code when leaving foreground.
         dismissQrDialog();
         if (connectionInfoDialog != null) {
@@ -664,9 +673,19 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         addIDChoice(content, state, "验证码更新", "rotate",
                 new String[]{"手动", "每次远控结束后", "每小时", "每 12 小时", "每天"},
                 new String[]{"manual", "afterSession", "hourly", "12h", "daily"});
+        int minimum = state.optInt("minFixedPassword", 8);
+        boolean canEditPassword = state.optBoolean("allowsFixedPassword", true);
+        String fixedReason = HostIDListsDialog.restriction(state, "verify", "fixed");
         Button password = button(state.optBoolean("hasPassword") ? "更新固定密码" : "设置固定密码", false);
-        password.setOnClickListener(view -> showFixedPassword(state.optBoolean("hasPassword")));
+        password.setEnabled(canEditPassword);
+        password.setOnClickListener(view -> showFixedPassword(state.optBoolean("hasPassword"), minimum));
         content.addView(password, spaced(8));
+        if (!canEditPassword) content.addView(ui.text(fixedReason.isEmpty() ? "服务策略禁止固定密码" : fixedReason, 13, ui.muted, false), spaced(4));
+        if (state.has("listMode")) {
+            Button lists = button("管理黑白名单与来访", false);
+            lists.setOnClickListener(view -> newIDListsDialog().open());
+            content.addView(lists, spaced(8));
+        }
         if (QuietDeskAccessibilityService.canLockScreen()) {
             Switch lock = new Switch(this);
             lock.setText("非同账号会话结束后自动锁屏");
@@ -675,18 +694,64 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             lock.setOnCheckedChangeListener((button, checked) -> setIDValue("lockAfterSession", checked));
             content.addView(lock, spaced(8));
         }
-        showDetails("ID 连接设置", content);
+        visibleIDPolicy = idPolicyKey(state);
+        AlertDialog dialog = showDetails("ID 连接设置", content);
+        idSettingsDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            if (idSettingsDialog == dialog) idSettingsDialog = null;
+        });
+    }
+
+    private static String idPolicyKey(JSONObject state) {
+        return state.optString("restrictions") + "|" + state.optInt("minFixedPassword", 8) + "|" +
+                state.optBoolean("allowsFixedPassword", true);
+    }
+
+    private void refreshIDPolicyDialog(JSONObject state) {
+        if (idSettingsDialog == null || !idSettingsDialog.isShowing()) return;
+        if (state == null || !visibleIDPolicy.equals(idPolicyKey(state))) {
+            idSettingsDialog.dismiss();
+            if (state != null && resumed) showIDSettings();
+        }
+    }
+
+    private HostIDListsDialog newIDListsDialog() {
+        if (idListsDialog != null) idListsDialog.close();
+        idListsDialog = new HostIDListsDialog(this, ui, account);
+        return idListsDialog;
     }
 
     private void addIDChoice(LinearLayout content, JSONObject state, String title, String field, String[] labels, String[] values) {
         int current = java.util.Arrays.asList(values).indexOf(state.optString(field));
         Button button = button(title + (current >= 0 ? " · " + labels[current] : ""), false);
-        button.setOnClickListener(view -> new AlertDialog.Builder(this).setTitle(title)
-                .setSingleChoiceItems(labels, current, (dialog, selected) -> {
-                    dialog.dismiss();
-                    setIDValue(field, values[selected]);
-                    if (connectionInfoDialog != null) connectionInfoDialog.dismiss();
-                }).setNegativeButton("取消", null).show());
+        button.setOnClickListener(view -> {
+            JSONObject latest = account.state().optJSONObject("idConnect");
+            if (latest == null) return;
+            String[] options = labels.clone();
+            boolean[] allowed = new boolean[values.length];
+            for (int i = 0; i < values.length; i++) {
+                String reason = HostIDListsDialog.restriction(latest, field, values[i]);
+                allowed[i] = reason.isEmpty();
+                if (!allowed[i]) options[i] += "\n" + reason;
+            }
+            ArrayAdapter<String> choices = new ArrayAdapter<>(this, android.R.layout.select_dialog_singlechoice, options) {
+                @Override public boolean areAllItemsEnabled() { return false; }
+                @Override public boolean isEnabled(int position) { return allowed[position]; }
+                @Override public View getView(int position, View convertView, android.view.ViewGroup parent) {
+                    View item = super.getView(position, convertView, parent);
+                    item.setEnabled(allowed[position]);
+                    if (item instanceof TextView text) text.setTextColor(allowed[position] ? ui.text : ui.muted);
+                    return item;
+                }
+            };
+            int selected = java.util.Arrays.asList(values).indexOf(latest.optString(field));
+            ui.alert().setTitle(title).setSingleChoiceItems(choices, selected, (dialog, option) -> {
+                if (!allowed[option]) return;
+                dialog.dismiss();
+                setIDValue(field, values[option]);
+                if (idSettingsDialog != null) idSettingsDialog.dismiss();
+            }).setNegativeButton("取消", null).show();
+        });
         content.addView(button, spaced(7));
     }
 
@@ -702,9 +767,9 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         if (!isDestroyed() && !error.isEmpty()) Toast.makeText(this, error, Toast.LENGTH_LONG).show();
     }
 
-    private void showFixedPassword(boolean exists) {
+    private void showFixedPassword(boolean exists, int minimum) {
         LinearLayout content = dialogContent();
-        EditText password = ui.input("8 至 64 个字符", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        EditText password = ui.input(minimum + " 至 64 个字符", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         password.setSaveEnabled(false);
         if (Build.VERSION.SDK_INT >= 26) password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         content.addView(password);
@@ -741,15 +806,27 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         approvalId = next.id();
         String deviceId = groupedID(next.deviceId());
         boolean code = "code".equals(next.mode());
-        accountApprovalDialog = new AlertDialog.Builder(this)
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle(code ? "验证设备 ID 连接" : "同账号设备请求连接")
                 .setMessage(code ? "「" + next.deviceName() + "」（账号 " + next.accountName() + "，设备 ID "
                         + deviceId + "）请求远程此设备。验证码已核对正确。"
                         : "「" + next.deviceName() + "」（" + deviceId + "）请求连接此设备。它与此设备登录了同一账号。")
                 .setPositiveButton(code ? "同意" : "允许", (dialog, which) -> decideAccountViewer(next.id(), true))
                 .setNegativeButton("拒绝", (dialog, which) -> decideAccountViewer(next.id(), false))
-                .setOnCancelListener(dialog -> decideAccountViewer(next.id(), false))
-                .show();
+                .setOnCancelListener(dialog -> decideAccountViewer(next.id(), false));
+        JSONObject idConnect = account.state().optJSONObject("idConnect");
+        boolean canHandleVisitor = code && next.visitor() != null && idConnect != null && idConnect.has("listMode");
+        if (canHandleVisitor) builder.setNeutralButton("更多操作", null);
+        AlertDialog dialog = builder.create();
+        accountApprovalDialog = dialog;
+        dialog.setOnShowListener(ignored -> {
+            if (!canHandleVisitor) return;
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view ->
+                    newIDListsDialog().showVisitActions(next.visitor().session(), next.deviceName(), () -> {
+                        if (next.id().equals(approvalId)) decideAccountViewer(next.id(), false);
+                    }));
+        });
+        dialog.show();
     }
 
     private void decideAccountViewer(String id, boolean allow) {

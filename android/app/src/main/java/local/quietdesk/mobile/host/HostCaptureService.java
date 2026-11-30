@@ -98,7 +98,22 @@ public final class HostCaptureService extends Service {
         }
     }
 
-    public record AccountApproval(String id, String deviceName, long deviceId, String mode, String accountName) {}
+    public record AccountVisitor(String accountID, long deviceID, String session) {}
+
+    public record AccountApproval(String id, String deviceName, long deviceId, String mode, String accountName,
+                                  AccountVisitor visitor) {}
+
+    private static AccountVisitor visitor(JSONObject event) {
+        JSONObject data = event.optJSONObject("visitor");
+        if (data == null || !"code".equals(event.optString("mode"))) return null;
+        String session = data.optString("session");
+        long device = data.optLong("deviceID");
+        String accountID = data.optString("accountID");
+        if (!HostIDListsDialog.validSession(session) || device < 100000000 || device > 999999999 ||
+                device != event.optLong("deviceId") ||
+                !accountID.matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) return null;
+        return new AccountVisitor(accountID, device, session);
+    }
 
     public interface SnapshotListener {
         void onSnapshot(HostSnapshot snapshot);
@@ -630,7 +645,7 @@ public final class HostCaptureService extends Service {
                         String id = ev.getString("id");
                         AccountApproval request = "accountApproval".equals(type)
                                 ? new AccountApproval(id, ev.getString("deviceName"), ev.getLong("deviceId"),
-                                        ev.optString("mode", "account"), ev.optString("account")) : null;
+                                        ev.optString("mode", "account"), ev.optString("account"), visitor(ev)) : null;
                         if (request != null) {
                             awaitingLocalConsent = true;
                             QuietDeskAccessibilityService.cancelActiveGesture();
