@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-    echo "Usage: $0 [--connectivity] [--grants] [--personal] [--migrate] or $0 --prepare" >&2
+    echo "Usage: $0 [--connectivity] [--grants] [--personal] [--migrate] [--capacity] or $0 --prepare" >&2
     exit 2
 }
 
@@ -11,7 +11,7 @@ if [[ "$#" -gt 1 ]]; then
     seen=" "
     for option in "$@"; do
         case "$option" in
-            --connectivity|--grants|--personal|--migrate) ;;
+            --connectivity|--grants|--personal|--migrate|--capacity) ;;
             *) usage ;;
         esac
         [[ "$seen" != *" $option "* ]] || usage
@@ -30,6 +30,7 @@ case "${1:-}" in
     --grants) mode=grants ;;
     --personal) mode=personal ;;
     --migrate) mode=migrate ;;
+    --capacity) mode=capacity ;;
     --prepare) mode=upstream; prepare=1 ;;
     *) usage ;;
 esac
@@ -309,6 +310,11 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="fixture.") as folder, cont
     if mode == "grants":
         env.update(QUIETDESK_GRANT_NODE_FIXTURE=str(derp_program))
         package, test = "./e2e", "^TestRealHeadscaleSessionGrants$"
+    elif mode == "capacity":
+        env.update(QUIETDESK_HEADSCALE_CAPACITY_REAL="1", QUIETDESK_HEADSCALE_CAPACITY_PID=str(public.pid),
+                   QUIETDESK_GRANT_NODE_FIXTURE=str(derp_program))
+        env.setdefault("QUIETDESK_HEADSCALE_CAPACITY_OUTPUT", str(root / "outputs" / "account-wp43" / "capacity" / "headscale-real.json"))
+        package, test = "./e2e", "^TestRealHeadscalePolicyCapacity$"
     elif mode == "migrate":
         target_url, target_key, _, _, _ = fixtures.enter_context(headscale_fixture(state / "migration-target", derp_urls, derp_paths))
         env.update(QUIETDESK_HEADSCALE_MIGRATION_URL=target_url, QUIETDESK_HEADSCALE_MIGRATION_KEY=target_key)
