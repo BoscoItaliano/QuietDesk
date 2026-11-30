@@ -258,6 +258,7 @@ struct Owner {
     test_loopback: bool,
     stopped: AtomicBool,
     generation: AtomicU64,
+    host_epoch: AtomicU64,
     process: Mutex<ProcessState>,
     snapshot: RwLock<Option<Arc<Snapshot>>>,
     error: RwLock<Option<String>>,
@@ -300,6 +301,7 @@ impl Account {
             }),
             stopped: AtomicBool::new(false),
             generation: AtomicU64::new(0),
+            host_epoch: AtomicU64::new(0),
             process: Mutex::new(ProcessState { process: None, launch: None }),
             snapshot: RwLock::new(None),
             error: RwLock::new(None),
@@ -354,6 +356,10 @@ impl Account {
 
     pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
         self.0.snapshot.read().unwrap().clone()
+    }
+
+    pub fn host_epoch(&self) -> u64 {
+        self.0.host_epoch.load(Ordering::Acquire)
     }
 
     pub fn error(&self) -> Option<String> {
@@ -422,11 +428,17 @@ impl Account {
 
 impl AccountBridge for Account {
     fn request(&self, operation: &str, params: Value) -> Reply {
+        let invalidates_host =
+            operation == "account.logout" || operation == "account.settings.set" && params.get("accountDirect").and_then(Value::as_bool) == Some(false);
         let request = || self.channel()?.send(operation, params, REQUEST_TIMEOUT);
-        match tokio::runtime::Handle::try_current() {
+        let result = match tokio::runtime::Handle::try_current() {
             Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(request),
             _ => request(),
+        };
+        if invalidates_host && result.is_ok() {
+            self.0.host_epoch.fetch_add(1, Ordering::AcqRel);
         }
+        result
     }
 }
 
