@@ -1,5 +1,24 @@
 # 构建与检查记录
 
+## 被控端黑白名单与最低安全策略（WP-41，`9f6d363`）
+
+macOS、Windows 和 Android 被控端新增本机黑白名单、最近来访和基于真实会话的举报入口。超级管理员下发最低验证码形态、手动模式与固定密码限制，内核原子更新策略并提示自动调整，放宽策略后保留更强的用户设置。名单、来访及固定密码校验材料沿用本机加密存储。规范变更在 03 § 9.4、04 § 2、06 § 9.5 和 07 § 8。
+
+- 关键生产路径 `account/kernel/{id_lists,id_security,exchange,id_sessions}.go`、`account/wire/id_security_policy.go`、`server/internal/web/configuration.go`、macOS `Sources/QuietDesk/` 和共享快照、Windows `windows/app/src/win/` 与核验过的 Rust 拒绝路径，Android `host/HostIDListsDialog.java`、`HostSharingActivity.java`、`HostCaptureService.java` 及 Rust 桥接。
+- Go 内核 `ee6cab1` 的 Go 1.25 全量检查与账号竞态检测通过。验证三种模式、上限、重启保留、已认证来访、名单拒绝不计锁定、策略收紧和不自动回退、并发确认及首心跳变化、签名举报。合并后的工作包分支同样通过全量 Go 和账号竞态。
+- 实际账号服务上 `go -C server test ./e2e -run TestLiveHostSecurityPolicy -count=1 -v` 组合源码两台签名内核实测 109 毫秒，本地 `main` 复验 23 毫秒，超时断言五秒。后台更新角色与 CSRF、旧服务形状、无 presence 时也通知、无效配置不覆盖均有针对性测试。
+- Android JDK21 的直接 Java 编译与隔离只读 AVD 合成界面 4/4，1080×2400。黑名单及可检索入口、置灰与原因、确认面板拉黑和举报、选择原因后的二次确认。截图在 `outputs/account-wp41/android-preview/`。未在合成界面提交真实举报。`./scripts/build-android.sh all` 通过，arm64 与通用双 ABI APK 的 v3 签名、16 KiB、SHA-256 及版本 0.7.3/25 验证通过。`--account-only` 实际来访身份绑定与同账号隔离通过。完整源码 `./scripts/run-mobile-interop-checks.sh` 退出 0，主套件 21/0，Android 签名账号和双向设备 ID 两组尾项通过。
+- macOS `swift build --product QuietDesk`、`./scripts/run-account-app-checks.sh`、`./scripts/run-all-checks.sh` 退出 0，全量 1,361 项。账号应用验证签名中继、60 秒确认、授权撤回与真实 Headscale（34.18 秒）。新增定向检查验证名单模式、身份围栏、Unicode 最短长度、最终内核拒绝。Mac 分支的 `outputs/account-wp41/macos/` 有五张标注合成的界面。
+- Windows `cargo fmt --check`、主机/x64/ARM64 Clippy、`cargo test --locked -p quietdesk-core`（251+32）、`./scripts/build-windows.sh all`、`./scripts/run-windows-interop-checks.sh`（65+3+6）通过。x64 和 ARM64 校验确认 PE、归档和 SHA-256，重新构建后的正式包无合成标记。Windows 分支的 `outputs/wp41-windows/screenshots/` 有四张隔离 Wine 预览，专用检查 2/0。Wine 系统确认框部分标题和说明文字截短，新增操作及设备身份可见。物理 Windows 待验。
+
+安全自查对应 08 § 8。
+
+1. 访问名单接口限当前已登录被控端。加删区分账号 UUID 与校验过的九位设备 ID，并限定长度。真实目标签名和 SID 的账号、设备、过期和使用状态经内核核对，之前不记录来访或检查名单。
+2. 名单与最近来访仅存加密账号状态，固定密码仅保存盐和慢哈希。来访和举报以真实 SID 绑定，且保留当前设备签名。定向提交和拒绝检查只记录脱敏结果。合成状态、预览标记和打包产物均在隔离路径。
+3. 名单命中使用通用 `not_allowed`，无论当前锁定状态且不增加计数。确认门控变化时原生遵守最终内核结果，撤销先准备的未授权凭据。
+4. 同账号和未登录仍沿用各自旧路径。没有服务器最低策略对象时沿用原配置下限，控制方和 iOS 接口保持兼容。
+5. 真实公网和物理设备的系统控制按阶段四最终记录。Android 与 Windows/Mac 预览夹具分开，未提交真实举报。
+
 ## 公共网络扩容与账号服务运维（WP-42，`f70f831`）
 
 支持实例停止分配、单账号及批量迁移、回滚、迁移进度和 80% 容量告警。新增在线数据库备份、停机恢复、可重试的停机主密钥更换、受保护指标、数据保留任务和级联删除。主要改动覆盖 `server/internal/{lines,store,retention,server,web}/`、`server/cmd/quietdesk-server/`、`account/kernel/lines.go`、`012_ops.sql` 及 Linux 打包与发布工作流。
