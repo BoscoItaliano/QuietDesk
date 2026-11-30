@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-version="$(python3 -c 'import json; print(json.load(open("version.json"))["version"])')"
+version="$(python3 -c 'import os, sys; sys.path.insert(0, "scripts"); from version import ROOT, configuration, parse_version; value = os.environ.get("QUIETDESK_VERSION") or configuration(ROOT)["version"]; parse_version(value); print(value)')"
 destination="${QUIETDESK_SERVER_DIST_DIR:-$PWD/outputs/server}"
 export GOCACHE="${GOCACHE:-$PWD/work/server-build/go-cache}"
 mkdir -p "$destination" "$GOCACHE"

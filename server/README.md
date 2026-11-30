@@ -188,4 +188,4 @@ docker compose exec -T quietdesk-server quietdesk-server keys list
 
 ## 独立 Linux 程序
 
-`./scripts/build-server.sh` 从 `version.json` 取得版本，在 `outputs/server/` 生成 Linux amd64 和 arm64 二进制。使用有权读取主密钥的专用系统账号运行 `quietdesk-server init`，然后用 `serve` 及适当的 TLS 或反向代理参数启动。可用 `quietdesk-server serve --help` 查看参数。
+`./scripts/build-server.sh` 在 `outputs/server/` 生成 Linux amd64 和 arm64 二进制，默认采用仓库版本。再运行 `python3 scripts/package-server.py outputs/server` 可生成两种架构的发行归档及 Server 校验表。归档自带独立运行说明、systemd 单元和设置示例。[独立 Linux 部署](deploy/linux/README.md)

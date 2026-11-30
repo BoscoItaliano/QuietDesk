@@ -1,0 +1,23 @@
+[Unit]
+Description=QuietDesk account server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=quietdesk-server
+Group=quietdesk-server
+StateDirectory=quietdesk-server
+StateDirectoryMode=0700
+EnvironmentFile=/etc/quietdesk-server/server.env
+ExecStart=/opt/quietdesk-server/quietdesk-server serve
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
