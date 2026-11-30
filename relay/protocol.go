@@ -38,18 +38,19 @@ func NormalizedServerVersion() string {
 // These credentials authorize routing, never the inner desktop TLS/DTLS session.
 // An authenticated info request returns nodeInfo, with online status only for a supplied device ID.
 type Message struct {
-	Version      int    `json:"version"`
-	Op           string `json:"op"`
-	AccessKey    []byte `json:"accessKey,omitempty"`
-	DeviceID     string `json:"deviceID,omitempty"`
-	OwnerKey     []byte `json:"ownerKey,omitempty"`
-	Registration string `json:"registration,omitempty"`
-	CircuitID    string `json:"circuitID,omitempty"`
-	DatagramID   []byte `json:"datagramID,omitempty"`
-	DatagramKey  []byte `json:"datagramKey,omitempty"`
-	UDPPort      int    `json:"udpPort,omitempty"`
-	ProbeUDPPort int    `json:"probeUDPPort,omitempty"`
-	Error        string `json:"error,omitempty"`
+	Version      int     `json:"version"`
+	Op           string  `json:"op"`
+	AccessKey    []byte  `json:"accessKey,omitempty"`
+	Ticket       *string `json:"ticket,omitempty"`
+	DeviceID     string  `json:"deviceID,omitempty"`
+	OwnerKey     []byte  `json:"ownerKey,omitempty"`
+	Registration string  `json:"registration,omitempty"`
+	CircuitID    string  `json:"circuitID,omitempty"`
+	DatagramID   []byte  `json:"datagramID,omitempty"`
+	DatagramKey  []byte  `json:"datagramKey,omitempty"`
+	UDPPort      int     `json:"udpPort,omitempty"`
+	ProbeUDPPort int     `json:"probeUDPPort,omitempty"`
+	Error        string  `json:"error,omitempty"`
 	// Optional assisted-direct-path capability; omitted fields keep the original wire bytes.
 	Assist     bool        `json:"assist,omitempty"`
 	Candidates []Candidate `json:"candidates,omitempty"`

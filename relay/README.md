@@ -93,6 +93,22 @@ test -e access.key || openssl rand -hex 32 > access.key
   --state /var/lib/quietdesk-relay/devices.json
 ```
 
+## 平台中继票据
+
+用账号服务签发票据的节点可以省略 `--access-key-file`。需要提供 `--ticket-key-file`、`--ticket-issuer` 和 `--node-id`。签发方是账号服务的 `serverID`，节点 ID 须与账号服务配置一致。公钥文件每行是一个 `kid`、空格及无填充 base64url 编码的 Ed25519 公钥。支持多把公钥，忽略空行与以 `#` 开头的注释。轮换时装入新公钥，在旧票据过期前保留旧公钥，重启应用更新。
+
+```sh
+/opt/quietdesk-relay/quietdesk-relay \
+  --listen :7443 \
+  --cert /etc/quietdesk-relay/fullchain.pem \
+  --key /etc/quietdesk-relay/privkey.pem \
+  --ticket-key-file /etc/quietdesk-relay/ticket-public-keys.txt \
+  --ticket-issuer '<账号服务 serverID>' \
+  --node-id '<中继节点 ID>'
+```
+
+两种鉴权可在同一节点同时启用，并独立登记设备。票据登记仅驻留内存。启用接入码时继续通过 `--state` 保存接入码设备的归属登记。票据节点的健康响应增加 `acceptedTickets`、`rejectedTickets`，分别统计通过与未通过票据鉴权的请求。协议行为见 [中继协议](../docs/relay-protocol.md#平台中继票据)。
+
 ## 端口与健康检查
 
 - **主端口。** TCP 和 UDP 使用同一个对外数字端口。只有 TCP 可达时客户端仍可尝试可靠传输。
@@ -122,4 +138,4 @@ systemd 部署可用 `systemctl status quietdesk-relay` 和 `journalctl -u quiet
 - 管理脚本按默认目录备份，并保留升级前的镜像。手工 Compose 部署可使用已保留的镜像摘要重新部署。独立程序部署可在停止服务后换回已备份的二进制，再核对原状态格式能否由该版本读取。
 - 续期证书后，重新运行带证书路径的部署命令，或替换独立服务的证书文件并重启。确认 SAN、有效期和新 SHA-256 指纹，将其与使用固定证书的客户端逐一核对。
 - 使用 `docker compose down` 可停止并移除容器、保留数据卷。避免把 `down -v`、删除卷或清空登记用于排障。状态不兼容时根据版本说明迁移或从备份恢复。
-- `--max-connections` 和 `--max-devices` 是节点资源边界。达到上限后节点会拒绝新的相应操作。可在确认主机资源后调整上限。
+- `--max-connections` 和 `--max-devices` 是节点资源边界。`--max-devices` 分别限制接入码的归属登记和票据的在线登记。达到上限后节点会拒绝新的相应操作。可在确认主机资源后调整上限。
