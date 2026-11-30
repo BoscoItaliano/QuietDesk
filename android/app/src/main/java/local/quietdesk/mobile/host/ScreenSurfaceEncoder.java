@@ -38,6 +38,13 @@ final class ScreenSurfaceEncoder {
         this.densityDpi = Math.max(120, densityDpi);
     }
 
+    synchronized void prepareCapture(int width, int height) {
+        virtualDisplay = projection.createVirtualDisplay(
+                "QuietDeskHostDisplay", width, height, densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, null);
+        if (virtualDisplay == null) throw new IllegalStateException("无法创建屏幕采集显示");
+    }
+
     synchronized void configure(int width, int height, int fps, int megabits) throws Exception {
         int evenW = Math.max(240, (width / 2) * 2);
         int evenH = Math.max(240, (height / 2) * 2);
@@ -70,27 +77,15 @@ final class ScreenSurfaceEncoder {
         }
 
         MediaCodec encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        this.codec = encoder;
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         Surface surface = encoder.createInputSurface();
+        this.inputSurface = surface;
         encoder.start();
 
-        if (virtualDisplay == null) {
-            virtualDisplay = projection.createVirtualDisplay(
-                    "QuietDeskHostDisplay",
-                    evenW,
-                    evenH,
-                    densityDpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    surface,
-                    null,
-                    null);
-        } else {
-            virtualDisplay.resize(evenW, evenH, densityDpi);
-            virtualDisplay.setSurface(surface);
-        }
+        virtualDisplay.resize(evenW, evenH, densityDpi);
+        virtualDisplay.setSurface(surface);
 
-        this.codec = encoder;
-        this.inputSurface = surface;
         this.currentWidth = evenW;
         this.currentHeight = evenH;
         this.currentFps = clampedFps;

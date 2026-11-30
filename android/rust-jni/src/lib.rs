@@ -2633,13 +2633,13 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_host
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostPollEvents(
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostPollEventsUtf8(
     env: *mut JNIEnv,
     _class: jclass,
     handle: jlong,
-) -> jstring {
+) -> jbyteArray {
     let events_json = host_bridge::host_poll_events_json(handle as u64);
-    unsafe { make_jstring(env, &events_json) }
+    unsafe { make_jbyte_array(env, events_json.as_bytes()) }
 }
 
 #[unsafe(no_mangle)]

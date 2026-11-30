@@ -77,6 +77,16 @@ pub struct AccountState {
     devices: Vec<AccountMember>,
     #[serde(default)]
     revoked: HashSet<Uuid>,
+    #[serde(default)]
+    settings: AccountSettings,
+    #[serde(skip)]
+    host_epoch: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountSettings {
+    account_direct: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -100,6 +110,22 @@ impl AccountState {
 
     fn permits(&self, account: Uuid, peer: Uuid) -> bool {
         self.account_id() == Some(account) && self.devices.iter().any(|member| member.uuid == peer)
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.account_id().is_some()
+    }
+
+    pub fn host_epoch(&self) -> Option<u64> {
+        (self.signed_in() && self.settings.account_direct).then_some(self.host_epoch)
+    }
+
+    pub fn has_revocation(&self, peer: Uuid) -> bool {
+        self.revoked.contains(&peer)
+    }
+
+    pub fn lists(&self, peer: Uuid) -> bool {
+        self.devices.iter().any(|member| member.uuid == peer)
     }
 }
 
@@ -165,6 +191,7 @@ impl Kernel {
             current.account = None;
             current.devices.clear();
             current.revoked.clear();
+            current.host_epoch = current.host_epoch.wrapping_add(1);
         });
     }
 
@@ -182,10 +209,14 @@ impl Kernel {
             self.invalidate();
         } else if operation == "account.state"
             && !self.stopped.load(Ordering::Acquire)
-            && let Ok(next) = serde_json::from_value::<AccountState>(result.clone())
+            && let Ok(mut next) = serde_json::from_value::<AccountState>(result.clone())
         {
             self.state.send_if_modified(|current| {
                 if generation == self.generation.load(Ordering::Acquire) && next.rev > current.rev {
+                    next.host_epoch = current.host_epoch.wrapping_add(u64::from(
+                        next.account_id() != current.account_id()
+                            || (current.settings.account_direct && !next.settings.account_direct),
+                    ));
                     *current = next;
                     true
                 } else {
@@ -212,6 +243,17 @@ impl Kernel {
 
     pub fn permits(&self, account: Uuid, peer: Uuid) -> bool {
         self.state.borrow().permits(account, peer)
+    }
+
+    pub fn states(&self) -> watch::Receiver<AccountState> {
+        self.state.subscribe()
+    }
+
+    pub fn refresh_state(&self) -> Result<()> {
+        let revision = self.state.borrow().rev;
+        self.request("account.state", json!({ "since": revision }))
+            .map(drop)
+            .map_err(account_error)
     }
 
     pub async fn wait_removed(&self, account: Uuid, peer: Uuid) {
@@ -338,11 +380,21 @@ pub fn execute(input: &str) -> String {
     let generation = kernel.generation.load(Ordering::Acquire);
     match kernel.raw(input) {
         Ok(raw) => {
-            if matches!(operation, "account.state" | "account.logout")
-                && let Ok(reply) = serde_json::from_str::<Value>(&raw)
+            if matches!(
+                operation,
+                "account.state"
+                    | "account.logout"
+                    | "account.settings.set"
+                    | "account.devices.remove"
+            ) && let Ok(reply) = serde_json::from_str::<Value>(&raw)
                 && let Some(result) = reply.get("result")
             {
-                kernel.observe(operation, result, generation);
+                match operation {
+                    "account.settings.set" | "account.devices.remove" => {
+                        let _ = kernel.refresh_state();
+                    }
+                    _ => kernel.observe(operation, result, generation),
+                }
             }
             raw
         }

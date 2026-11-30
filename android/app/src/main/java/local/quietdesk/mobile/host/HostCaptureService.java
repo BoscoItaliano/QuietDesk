@@ -22,9 +22,11 @@ import android.view.WindowManager;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import local.quietdesk.mobile.R;
+import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
 import local.quietdesk.mobile.storage.RelayNodeStore;
@@ -42,6 +44,7 @@ public final class HostCaptureService extends Service {
     public static final String EXTRA_ALLOW_CONTROL = "allow_control";
     public static final String EXTRA_AUDIO_ENABLED = "audio_enabled";
     public static final String EXTRA_PAIRING_CODE = "pairing_code";
+    public static final String EXTRA_ACCOUNT_SHARING = "account_sharing";
 
     private static final String CHANNEL_ID = "quietdesk_host_sharing";
     private static final int NOTIFICATION_ID = 5908;
@@ -60,6 +63,7 @@ public final class HostCaptureService extends Service {
         public final String viewerName;
         public final String streamSummary;
         public final String lastError;
+        public final List<AccountApproval> accountApprovals;
 
         HostSnapshot(
                 boolean sharing,
@@ -73,7 +77,8 @@ public final class HostCaptureService extends Service {
                 boolean viewerConnected,
                 String viewerName,
                 String streamSummary,
-                String lastError) {
+                String lastError,
+                List<AccountApproval> accountApprovals) {
             this.sharing = sharing;
             this.allowControl = allowControl;
             this.audioEnabled = audioEnabled;
@@ -86,8 +91,11 @@ public final class HostCaptureService extends Service {
             this.viewerName = viewerName;
             this.streamSummary = streamSummary;
             this.lastError = lastError;
+            this.accountApprovals = Collections.unmodifiableList(new ArrayList<>(accountApprovals));
         }
     }
+
+    public record AccountApproval(String id, String deviceName, long deviceId) {}
 
     public interface SnapshotListener {
         void onSnapshot(HostSnapshot snapshot);
@@ -97,7 +105,8 @@ public final class HostCaptureService extends Service {
             new CopyOnWriteArrayList<>();
     private static volatile HostCaptureService sActiveService = null;
     private static volatile HostSnapshot sLatestSnapshot = new HostSnapshot(
-            false, true, false, 5908, "", "", Collections.emptyList(), "未启用", false, "", "", "");
+            false, true, false, 5908, "", "", Collections.emptyList(), "未启用", false, "", "", "",
+            Collections.emptyList());
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private HandlerThread pollThread;
@@ -106,11 +115,14 @@ public final class HostCaptureService extends Service {
     private MediaProjection projection;
     private ScreenSurfaceEncoder videoEncoder;
     private HostAudioPlaybackCapture audioCapture;
-    private long hostHandle = 0L;
+    private volatile long hostHandle = 0L;
 
     private volatile boolean allowControl = true;
+    private volatile boolean awaitingLocalConsent;
+    private boolean publishedControl;
     private volatile boolean audioEnabled = false;
     private int localPort = 5908;
+    private boolean udp;
     private String deviceId = "";
     private String pairingCode = "";
     private final List<String> lanAddresses = new ArrayList<>();
@@ -119,6 +131,15 @@ public final class HostCaptureService extends Service {
     private String viewerName = "";
     private String streamSummary = "";
     private String lastError = "";
+    private AccountManager account;
+    private final LinkedHashMap<String, AccountApproval> accountApprovals = new LinkedHashMap<>();
+    private final AccountManager.Listener accountListener = (state, failure) -> {
+        String phase = state.optString("phase");
+        if (hostHandle != 0 && pairingCode.isEmpty()
+                && ("loggedOut".equals(phase) || "suspended".equals(phase))) {
+            stopSharingAndSelf();
+        }
+    };
 
     public static boolean isSharingActive() {
         HostCaptureService svc = sActiveService;
@@ -127,7 +148,16 @@ public final class HostCaptureService extends Service {
 
     public static boolean isRemoteControlAllowed() {
         HostCaptureService svc = sActiveService;
-        return svc != null && svc.allowControl;
+        return svc != null && svc.effectiveControl();
+    }
+
+    public static void refreshControlConnection() {
+        HostCaptureService svc = sActiveService;
+        if (svc != null) svc.mainHandler.post(() -> {
+            svc.syncEffectiveControl();
+            svc.updateForegroundBanner();
+            svc.publishSnapshot();
+        });
     }
 
     public static HostSnapshot currentSnapshot() {
@@ -161,6 +191,24 @@ public final class HostCaptureService extends Service {
         }
     }
 
+    public static boolean decideAccountViewer(String id, boolean allow) {
+        HostCaptureService svc = sActiveService;
+        if (svc == null || svc.hostHandle == 0L || svc.accountApprovals.remove(id) == null) return false;
+        try {
+            JSONObject decision = new JSONObject().put("cmd", "decideAccountViewer")
+                    .put("id", id).put("allow", allow);
+            return new JSONObject(NativeBridge.hostCommand(svc.hostHandle, decision.toString()))
+                    .optBoolean("ok");
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            svc.awaitingLocalConsent = !svc.accountApprovals.isEmpty();
+            svc.syncEffectiveControl();
+            svc.updateForegroundBanner();
+            svc.publishSnapshot();
+        }
+    }
+
     public static String rotatePairingCodeLive(Context ctx) {
         DeviceRecordStore store = new DeviceRecordStore(ctx);
         HostCaptureService svc = sActiveService;
@@ -172,6 +220,7 @@ public final class HostCaptureService extends Service {
                     String next = obj.optString("pairingCode", "");
                     if (!next.isEmpty()) {
                         store.secrets.savePairingCode(HOST_PAIRING_RECORD_ID, next);
+                        if (svc.pairingCode.isEmpty()) svc.publishPortOnEmbeddedTailnet(svc.localPort);
                         svc.pairingCode = next;
                         svc.publishSnapshot();
                         return next;
@@ -179,13 +228,19 @@ public final class HostCaptureService extends Service {
                 }
             } catch (Exception ignored) {
             }
+            return svc.pairingCode;
         }
         return loadOrGeneratePersistedPairingCode(store);
     }
 
-    public static String loadOrGeneratePersistedPairingCode(DeviceRecordStore store) {
+    public static String readPersistedPairingCode(DeviceRecordStore store) {
         String saved = store.secrets.loadPairingCode(HOST_PAIRING_RECORD_ID);
-        if (saved != null && !saved.isEmpty()) {
+        return saved == null ? "" : saved;
+    }
+
+    public static String loadOrGeneratePersistedPairingCode(DeviceRecordStore store) {
+        String saved = readPersistedPairingCode(store);
+        if (!saved.isEmpty()) {
             return saved;
         }
         byte[] rnd = new byte[32];
@@ -216,7 +271,7 @@ public final class HostCaptureService extends Service {
         if (ACTION_START.equals(intent.getAction())) {
             int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
             Intent resultData = getParcelableIntentExtra(intent, EXTRA_RESULT_DATA);
-            if (resultData == null) {
+            if (resultCode != android.app.Activity.RESULT_OK || resultData == null) {
                 stopSharingAndSelf();
                 return START_NOT_STICKY;
             }
@@ -224,7 +279,8 @@ public final class HostCaptureService extends Service {
             this.audioEnabled = intent.getBooleanExtra(EXTRA_AUDIO_ENABLED, false);
             String codeExtra = intent.getStringExtra(EXTRA_PAIRING_CODE);
             startForegroundWithBanner("正在准备屏幕共享监听…");
-            startHostPipeline(resultCode, resultData, codeExtra);
+            startHostPipeline(resultCode, resultData, codeExtra,
+                    intent.getBooleanExtra(EXTRA_ACCOUNT_SHARING, false));
         }
         return START_NOT_STICKY;
     }
@@ -237,14 +293,16 @@ public final class HostCaptureService extends Service {
         return src.getParcelableExtra(key);
     }
 
-    private void startHostPipeline(int resultCode, Intent resultData, String requestedCode) {
+    private void startHostPipeline(int resultCode, Intent resultData, String requestedCode,
+                                   boolean accountSharing) {
         teardownPipeline();
         sActiveService = this;
+        account = AccountManager.get(this);
+        account.updateHostService(true, 0, false);
 
         DeviceRecordStore store = new DeviceRecordStore(this);
-        String effectiveCode = (requestedCode != null && !requestedCode.isEmpty())
-                ? requestedCode
-                : loadOrGeneratePersistedPairingCode(store);
+        String effectiveCode = requestedCode != null && !requestedCode.isEmpty() ? requestedCode
+                : accountSharing ? readPersistedPairingCode(store) : loadOrGeneratePersistedPairingCode(store);
 
         MediaProjectionManager mgr =
                 (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
@@ -264,7 +322,7 @@ public final class HostCaptureService extends Service {
                     new MediaProjection.Callback() {
                         @Override
                         public void onStop() {
-                            mainHandler.post(HostCaptureService.this::stopSharingAndSelf);
+                            if (projection == mp) stopSharingAndSelf();
                         }
                     },
                     mainHandler);
@@ -288,17 +346,19 @@ public final class HostCaptureService extends Service {
                 cfg.put("ownerKeyBase64", ownerKeyB64);
             }
             cfg.put("pairingCode", effectiveCode);
+            cfg.put("accountSharing", accountSharing);
             cfg.put("port", 5908);
             cfg.put("allowEphemeralFallback", true);
             cfg.put("screenWidth", screenW);
             cfg.put("screenHeight", screenH);
-            cfg.put("allowControl", allowControl);
+            publishedControl = effectiveControl();
+            cfg.put("allowControl", publishedControl);
             cfg.put("audioEnabled", audioEnabled);
             cfg.put("clipboardEnabled", true);
             File clipRoot = new File(getFilesDir(), "host_clipboard");
             cfg.put("storageDir", clipRoot.getAbsolutePath());
 
-            JSONArray relayArr = buildRelayConfigs(store);
+            JSONArray relayArr = effectiveCode.isEmpty() ? new JSONArray() : buildRelayConfigs(store);
             cfg.put("relays", relayArr);
             this.relaySummary = relayArr.length() > 0 ? ("连接中 (" + relayArr.length() + " 节点)") : "未配置";
 
@@ -310,14 +370,17 @@ public final class HostCaptureService extends Service {
             }
 
             this.hostHandle = resp.getLong("handle");
-            this.localPort = resp.optInt("localPort", 5908);
+            this.localPort = resp.getInt("localPort");
+            this.udp = resp.optBoolean("udp");
             this.deviceId = resp.optString("deviceId", store.viewerDeviceId());
             this.pairingCode = resp.optString("pairingCode", effectiveCode);
             String returnedOwner = resp.optString("ownerKeyBase64", "");
             if (!returnedOwner.isEmpty()) {
                 store.secrets.saveHostOwnerKeyBase64(returnedOwner);
             }
-            store.secrets.savePairingCode(HOST_PAIRING_RECORD_ID, this.pairingCode);
+            if (!this.pairingCode.isEmpty()) {
+                store.secrets.savePairingCode(HOST_PAIRING_RECORD_ID, this.pairingCode);
+            }
 
             this.lanAddresses.clear();
             JSONArray ips = resp.optJSONArray("lanIpv4");
@@ -331,7 +394,11 @@ public final class HostCaptureService extends Service {
             }
 
             this.videoEncoder = new ScreenSurfaceEncoder(this.projection, this.hostHandle, density);
-            publishPortOnEmbeddedTailnet(this.localPort);
+            this.videoEncoder.prepareCapture(screenW, screenH);
+            if (!pairingCode.isEmpty()) publishPortOnEmbeddedTailnet(this.localPort);
+            account.updateHostService(true, localPort, udp);
+            account.addListener(accountListener);
+            if (hostHandle == 0L) return;
             startEventPoller();
             updateForegroundBanner();
             publishSnapshot();
@@ -444,11 +511,18 @@ public final class HostCaptureService extends Service {
                 switch (type) {
                     case "encoderConfigure": {
                         if (videoEncoder != null) {
-                            videoEncoder.configure(
-                                    ev.optInt("width", 1080),
-                                    ev.optInt("height", 1920),
-                                    ev.optInt("fps", 30),
-                                    ev.optInt("megabits", 8));
+                            try {
+                                videoEncoder.configure(
+                                        ev.optInt("width", 1080),
+                                        ev.optInt("height", 1920),
+                                        ev.optInt("fps", 30),
+                                        ev.optInt("megabits", 8));
+                            } catch (Exception error) {
+                                mainHandler.post(() -> {
+                                    if (hostHandle == handle) failAndStop("无法启动屏幕编码：" + error.getMessage());
+                                });
+                                return;
+                            }
                         }
                         break;
                     }
@@ -516,6 +590,36 @@ public final class HostCaptureService extends Service {
                         mainHandler.post(this::updateForegroundBanner);
                         break;
                     }
+                    case "accountApproval":
+                    case "accountApprovalDismissed": {
+                        String id = ev.getString("id");
+                        AccountApproval request = "accountApproval".equals(type)
+                                ? new AccountApproval(id, ev.getString("deviceName"), ev.getLong("deviceId")) : null;
+                        if (request != null) {
+                            awaitingLocalConsent = true;
+                            QuietDeskAccessibilityService.cancelActiveGesture();
+                        }
+                        mainHandler.post(() -> {
+                            if (hostHandle != handle) return;
+                            if (request == null) accountApprovals.remove(id);
+                            else accountApprovals.put(id, request);
+                            awaitingLocalConsent = !accountApprovals.isEmpty();
+                            syncEffectiveControl();
+                            updateForegroundBanner();
+                            publishSnapshot();
+                        });
+                        break;
+                    }
+                    case "udpAvailability": {
+                        boolean available = ev.getBoolean("available");
+                        mainHandler.post(() -> {
+                            if (hostHandle == handle && account != null) {
+                                udp = available;
+                                account.updateHostService(true, localPort, udp);
+                            }
+                        });
+                        break;
+                    }
                     case "relayStatus": {
                         String st = ev.optString("state", "");
                         if ("online".equals(st)) {
@@ -564,13 +668,20 @@ public final class HostCaptureService extends Service {
         if (!allowed) {
             QuietDeskAccessibilityService.cancelActiveGesture();
         }
-        if (hostHandle != 0L) {
-            NativeBridge.hostCommand(
-                    hostHandle,
-                    "{\"cmd\":\"setAllowControl\",\"allowed\":" + (allowed ? "true" : "false") + "}");
-        }
+        syncEffectiveControl();
         updateForegroundBanner();
         publishSnapshot();
+    }
+
+    private boolean effectiveControl() {
+        return allowControl && !awaitingLocalConsent && QuietDeskAccessibilityService.isServiceConnected();
+    }
+
+    private void syncEffectiveControl() {
+        boolean enabled = effectiveControl();
+        if (hostHandle == 0L || enabled == publishedControl) return;
+        publishedControl = enabled;
+        NativeBridge.hostCommand(hostHandle, "{\"cmd\":\"setAllowControl\",\"allowed\":" + enabled + "}");
     }
 
     private int[] queryScreenMetrics() {
@@ -611,8 +722,9 @@ public final class HostCaptureService extends Service {
         if (hostHandle == 0L) {
             return;
         }
-        String text = viewerConnected
-                ? ("远端已连接：" + viewerName + (allowControl ? "（允许控制）" : "（仅观看）"))
+        String text = !accountApprovals.isEmpty() ? "有同账号设备等待本机确认"
+                : viewerConnected
+                ? ("远端已连接：" + viewerName + (effectiveControl() ? "（允许控制）" : "（仅观看）"))
                 : ("等待连接 · 端口 " + localPort);
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
@@ -696,14 +808,22 @@ public final class HostCaptureService extends Service {
         hostHandle = 0L;
         if (handle != 0L) {
             NativeBridge.hostStop(handle);
-            publishPortOnEmbeddedTailnet(0);
+            if (!pairingCode.isEmpty()) publishPortOnEmbeddedTailnet(0);
         }
-        if (projection != null) {
+        MediaProjection previous = projection;
+        projection = null;
+        if (previous != null) {
             try {
-                projection.stop();
+                previous.stop();
             } catch (Exception ignored) {
             }
-            projection = null;
+        }
+        accountApprovals.clear();
+        awaitingLocalConsent = false;
+        if (account != null) {
+            account.removeListener(accountListener);
+            account.updateHostService(false, 0, false);
+            account = null;
         }
         viewerConnected = false;
         viewerName = "";
@@ -714,6 +834,10 @@ public final class HostCaptureService extends Service {
     }
 
     private void publishSnapshot() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(this::publishSnapshot);
+            return;
+        }
         HostSnapshot snap = new HostSnapshot(
                 hostHandle != 0L,
                 allowControl,
@@ -726,7 +850,8 @@ public final class HostCaptureService extends Service {
                 viewerConnected,
                 viewerName,
                 streamSummary,
-                lastError);
+                lastError,
+                new ArrayList<>(accountApprovals.values()));
         sLatestSnapshot = snap;
         mainHandler.post(() -> {
             for (SnapshotListener l : LISTENERS) {

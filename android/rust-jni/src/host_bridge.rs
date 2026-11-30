@@ -5,6 +5,8 @@
 //! self-hosted Relay registration with `QDP1` hole-punching) for Android `MediaProjection`,
 //! `AudioPlaybackCapture`, and `AccessibilityService`, as well as macOS `MobileInteropChecks`.
 
+mod account;
+
 use openssl::rand::rand_bytes;
 use quietdesk_core::audio::{AudioEncoder, INTERLEAVED_SAMPLES};
 use quietdesk_core::audio_session::{AudioCapture, CaptureEvent, CaptureWorker};
@@ -24,6 +26,7 @@ use quietdesk_core::messages::{
     RemoteDesktopAction, StreamSettings, VideoStreamState, device_display_name,
 };
 use quietdesk_core::pairing::PairingKey;
+use quietdesk_core::pairing_approval::{Incoming, classify};
 use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::relay::{
     self, RelayCandidateKind, RelayEndpoint, RelayHostConfig, RelayHostRegistration,
@@ -34,15 +37,16 @@ use quietdesk_core::video::H264FrameAssembler;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 static NEXT_HOST_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -75,6 +79,8 @@ struct HostStartRequest {
     owner_key_base64: Option<String>,
     #[serde(default)]
     pairing_code: Option<String>,
+    #[serde(default)]
+    account_sharing: bool,
     #[serde(default)]
     port: Option<u16>,
     #[serde(default = "default_true")]
@@ -113,6 +119,10 @@ enum HostBridgeCommand {
         allowed: bool,
     },
     DisconnectViewer,
+    DecideAccountViewer {
+        id: Uuid,
+        allow: bool,
+    },
     #[serde(rename_all = "camelCase")]
     RotatePairingCode {
         #[serde(default)]
@@ -141,7 +151,7 @@ enum HostBridgeCommand {
 enum ListenerControl {
     AllowControl(bool),
     DisconnectViewer,
-    RotateKey(PairingKey),
+    RotateKey(tls::Acceptor),
     Stop,
 }
 
@@ -197,6 +207,7 @@ struct HostSharedState {
     screen_height: u32,
     allow_control: bool,
     audio_enabled: bool,
+    udp: bool,
     clipboard_enabled: bool,
     pairing_code: String,
     frame_sink: Option<FrameSink>,
@@ -226,11 +237,20 @@ struct MobileHostInstance {
     control_tx: mpsc::UnboundedSender<ListenerControl>,
     stop_tx: watch::Sender<bool>,
     relays: Mutex<Vec<RelayHostRegistration>>,
+    accounts: account::Accounts,
 }
 
 impl MobileHostInstance {
     fn emit(&self, event: Value) {
         self.shared.lock().unwrap().push_event(event);
+    }
+
+    fn update_udp(&self, available: bool) {
+        let mut state = self.shared.lock().unwrap();
+        if state.udp != available {
+            state.udp = available;
+            state.push_event(json!({ "event": "udpAvailability", "available": available }));
+        }
     }
 }
 
@@ -291,21 +311,26 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
         return json!({ "ok": false, "error": "无法生成中继归属密钥" }).to_string();
     }
 
-    let pairing_key = match req.pairing_code.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(code) => match PairingKey::parse(code) {
-            Ok(k) => k,
-            Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
-        },
-        None => match PairingKey::generate() {
-            Ok(k) => k,
-            Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
-        },
+    let code = req.pairing_code.as_deref().filter(|s| !s.trim().is_empty());
+    let manual = match code {
+        Some(code) => PairingKey::parse(code).map(Some),
+        None if req.account_sharing => crate::account_bridge::active().and_then(|kernel| {
+            kernel.refresh_state()?;
+            if kernel.states().borrow().signed_in() {
+                Ok(None)
+            } else {
+                Err(DeskError::invalid("请登录账号或设置配对码"))
+            }
+        }),
+        None => PairingKey::generate().map(Some),
     };
-    let pairing_code = pairing_key.code();
-
-    if let Err(e) = tls::Acceptor::new(&pairing_key) {
-        return json!({ "ok": false, "error": e.to_string() }).to_string();
-    }
+    let (pairing_code, acceptor) = match manual.and_then(|key| {
+        key.map(|key| tls::Acceptor::new(&key).map(|acceptor| (key.code(), Some(acceptor))))
+            .unwrap_or_else(|| Ok((String::new(), None)))
+    }) {
+        Ok(manual) => manual,
+        Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+    };
 
     let requested_port = req.port.unwrap_or(5908);
     let listener_res = runtime.block_on(async {
@@ -333,9 +358,10 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
             return json!({ "ok": false, "error": format!("无法读取监听端口：{e}") }).to_string();
         }
     };
+    let udp = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, local_port)).is_ok();
 
     let mut parsed_relays = Vec::new();
-    for spec in &req.relays {
+    for spec in req.relays.iter().filter(|_| acceptor.is_some()) {
         let endpoint = match RelayEndpoint::parse(&spec.endpoint) {
             Ok(ep) => ep,
             Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
@@ -407,6 +433,7 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
             screen_height: screen_h,
             allow_control: req.allow_control,
             audio_enabled: req.audio_enabled,
+            udp,
             clipboard_enabled: req.clipboard_enabled,
             pairing_code: pairing_code.clone(),
             frame_sink: None,
@@ -424,6 +451,7 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
         control_tx,
         stop_tx,
         relays: Mutex::new(Vec::new()),
+        accounts: account::Accounts::default(),
     });
 
     let inst_for_relays = instance.clone();
@@ -483,7 +511,7 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
     runtime.spawn(serve_mobile_host(
         instance,
         listener,
-        pairing_key,
+        acceptor,
         device_name,
         device_id,
         storage_dir,
@@ -495,6 +523,7 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
         "ok": true,
         "handle": handle,
         "localPort": local_port,
+        "udp": udp,
         "deviceId": device_id.hyphenated().to_string(),
         "pairingCode": pairing_code,
         "ownerKeyBase64": relay::base64_encode(&owner_key),
@@ -503,40 +532,173 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
     .to_string()
 }
 
+enum Authorization {
+    Manual(u64),
+    Account(Arc<account::Grant>),
+}
+
+impl Authorization {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Manual(a), Self::Manual(b)) => a == b,
+            (Self::Account(a), Self::Account(b)) => a.id == b.id,
+            _ => false,
+        }
+    }
+
+    async fn invalidated(&self) {
+        match self {
+            Self::Manual(_) => std::future::pending().await,
+            Self::Account(grant) => grant.invalidated().await,
+        }
+    }
+}
+
+struct Ingress {
+    manual: Option<tls::Acceptor>,
+    manual_epoch: u64,
+    classified: JoinSet<Result<(Incoming, TcpStream, IpAddr)>>,
+    secured: JoinSet<Result<(Option<tls::AuxiliaryRole>, tls::SecureStream, Authorization)>>,
+    exchanges: JoinSet<()>,
+    admission: account::Admission,
+    poll: tokio::time::Interval,
+}
+
+impl Ingress {
+    fn new(manual: Option<tls::Acceptor>) -> Self {
+        Self {
+            manual,
+            manual_epoch: 0,
+            classified: JoinSet::new(),
+            secured: JoinSet::new(),
+            exchanges: JoinSet::new(),
+            admission: account::Admission::default(),
+            poll: tokio::time::interval(Duration::from_secs(1)),
+        }
+    }
+
+    fn rotate(&mut self, acceptor: tls::Acceptor) {
+        self.manual = Some(acceptor);
+        self.manual_epoch = self.manual_epoch.wrapping_add(1);
+    }
+
+    fn classify(&mut self, mut stream: TcpStream, source: SocketAddr) {
+        if self.classified.len() < 4 {
+            let _ = stream.set_nodelay(true);
+            self.classified.spawn(async move {
+                let kind = classify(&mut stream).await?;
+                Ok((kind, stream, source.ip()))
+            });
+        }
+    }
+
+    fn authenticate(
+        &mut self,
+        instance: &Arc<MobileHostInstance>,
+        stream: TcpStream,
+        kind: Incoming,
+        source: IpAddr,
+        active: Option<&Authorization>,
+    ) {
+        let (acceptor, authorization) = match kind {
+            Incoming::Exchange => {
+                if self.exchanges.len() < 4
+                    && self.admission.allow(source, tokio::time::Instant::now())
+                {
+                    self.exchanges
+                        .spawn(account::serve(instance.clone(), stream));
+                }
+                return;
+            }
+            Incoming::Trusted(id) => {
+                let Some(grant) = instance.accounts.lookup(id) else {
+                    return;
+                };
+                (grant.acceptor.clone(), Authorization::Account(grant))
+            }
+            Incoming::Legacy => {
+                let Some(acceptor) = self.manual.clone() else {
+                    return;
+                };
+                (acceptor, Authorization::Manual(self.manual_epoch))
+            }
+            Incoming::Approval => return,
+        };
+        if self.secured.len() < 4 && active.is_none_or(|current| current.matches(&authorization)) {
+            self.secured.spawn(async move {
+                let (role, stream) = acceptor.accept_role(stream).await?;
+                Ok((role, stream, authorization))
+            });
+        }
+    }
+
+    async fn next(
+        &mut self,
+        listener: &TcpListener,
+        instance: &Arc<MobileHostInstance>,
+        active: Option<&Authorization>,
+    ) -> (Option<tls::AuxiliaryRole>, tls::SecureStream, Authorization) {
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    if let Ok((stream, source)) = accepted {
+                        self.classify(stream, source);
+                    }
+                }
+                classified = self.classified.join_next(), if !self.classified.is_empty() => {
+                    if let Some(Ok(Ok((kind, stream, source)))) = classified {
+                        self.authenticate(instance, stream, kind, source, active);
+                    }
+                }
+                secured = self.secured.join_next(), if !self.secured.is_empty() => {
+                    if let Some(Ok(Ok((role, stream, authorization)))) = secured {
+                        let current = match &authorization {
+                            Authorization::Manual(epoch) => *epoch == self.manual_epoch,
+                            Authorization::Account(grant) => grant.valid(),
+                        };
+                        if current { return (role, stream, authorization) }
+                    }
+                }
+                _ = self.exchanges.join_next(), if !self.exchanges.is_empty() => {}
+                _ = self.poll.tick() => {
+                    if let Ok(kernel) = crate::account_bridge::active() {
+                        let _ = kernel.refresh_state();
+                    }
+                    instance.accounts.prune();
+                    if active.is_none() && let Ok(address) = listener.local_addr() {
+                        instance.update_udp(StdUdpSocket::bind(address).is_ok());
+                    }
+                }
+            }
+        }
+    }
+
+    fn reset_transports(&mut self) {
+        self.classified = JoinSet::new();
+        self.secured = JoinSet::new();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_mobile_host(
     instance: Arc<MobileHostInstance>,
     listener: TcpListener,
-    initial_key: PairingKey,
+    manual: Option<tls::Acceptor>,
     device_name: String,
     device_id: Uuid,
     storage_dir: Option<PathBuf>,
     mut control_rx: mpsc::UnboundedReceiver<ListenerControl>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let mut acceptor = match tls::Acceptor::new(&initial_key) {
-        Ok(a) => a,
-        Err(e) => {
-            instance.emit(json!({ "event": "hostError", "error": e.to_string() }));
-            return;
-        }
-    };
-
+    let mut ingress = Ingress::new(manual);
     loop {
         if *stop_rx.borrow() {
             break;
         }
-        let mut waiting = tls::PendingHandshakes::new(&acceptor);
-        let stream = loop {
+        let (stream, authorization) = loop {
             tokio::select! {
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() { return; }
-                }
-                accepted = listener.accept() => {
-                    if let Ok((tcp, _)) = accepted {
-                        let _ = tcp.set_nodelay(true);
-                        waiting.start(tcp);
-                    }
                 }
                 ctrl = control_rx.recv() => {
                     match ctrl {
@@ -544,25 +706,16 @@ async fn serve_mobile_host(
                             instance.shared.lock().unwrap().allow_control = allowed;
                         }
                         Some(ListenerControl::DisconnectViewer) => {}
-                        Some(ListenerControl::RotateKey(new_key)) => {
-                            if let Ok(new_acc) = tls::Acceptor::new(&new_key) {
-                                acceptor = new_acc;
-                                waiting = tls::PendingHandshakes::new(&acceptor);
-                            }
-                        }
+                        Some(ListenerControl::RotateKey(acceptor)) => ingress.rotate(acceptor),
                         Some(ListenerControl::Stop) | None => return,
                     }
                 }
-                secured = waiting.next() => {
-                    match secured {
-                        Ok((None, s)) => break s,
-                        Ok((Some(_), _)) => {}
-                        Err(_) => {}
-                    }
+                (role, stream, authorization) = ingress.next(&listener, &instance, None) => {
+                    if role.is_none() { break (stream, authorization); }
                 }
             }
         };
-        drop(waiting);
+        ingress.reset_transports();
 
         let (allow_control, clipboard_enabled) = {
             let guard = instance.shared.lock().unwrap();
@@ -579,13 +732,17 @@ async fn serve_mobile_host(
             preferred_display: None,
         };
 
-        let mut active = tls::PendingHandshakes::new(&acceptor);
         let (aux_tx, aux_rx) = mpsc::channel(4);
         let local_addr = stream.get_ref().local_addr().ok();
+        let observed_udp = instance.clone();
         let connections = HostConnections {
             auxiliary: Some(aux_rx),
             datagram: local_addr,
-            datagram_observer: None,
+            datagram_observer: Some(Arc::new(move |active, _| {
+                if active {
+                    observed_udp.update_udp(true);
+                }
+            })),
         };
 
         let relay_assist_inst = instance.clone();
@@ -597,7 +754,21 @@ async fn serve_mobile_host(
                 }
             }));
 
-        instance.emit(json!({ "event": "viewerConnected" }));
+        let account_viewer = match &authorization {
+            Authorization::Account(grant) => {
+                instance.emit(json!({
+                    "event": "viewerIdentity",
+                    "id": grant.peer(),
+                    "name": grant.peer_name,
+                    "scope": grant.scope,
+                }));
+                true
+            }
+            Authorization::Manual(_) => {
+                instance.emit(json!({ "event": "viewerConnected" }));
+                false
+            }
+        };
 
         let (peer, incoming) = peer::spawn(stream, PeerConfig::default());
         let (session_cmd_tx, session_cmd_rx) = mpsc::unbounded_channel();
@@ -611,13 +782,14 @@ async fn serve_mobile_host(
             options,
             session_cmd_rx,
             move |event| match event {
-                HostEvent::ViewerIdentity(id) => {
+                HostEvent::ViewerIdentity(id) if !account_viewer => {
                     evt_inst.emit(json!({
                         "event": "viewerIdentity",
                         "id": id.id.hyphenated().to_string(),
                         "name": id.name,
                     }));
                 }
+                HostEvent::ViewerIdentity(_) => {}
                 HostEvent::Streaming(state) => {
                     evt_inst.emit(json!({
                         "event": "streaming",
@@ -653,24 +825,25 @@ async fn serve_mobile_host(
         tokio::pin!(session_fut);
 
         let mut stopping = false;
+        let mut ending = false;
         let reason = loop {
             tokio::select! {
                 reason = &mut session_fut => break reason,
+                _ = authorization.invalidated(), if !ending => {
+                    ending = true;
+                    let _ = session_cmd_tx.send(HostCommand::End);
+                }
                 _ = stop_rx.changed(), if !stopping => {
                     if *stop_rx.borrow() {
                         stopping = true;
+                        ending = true;
+                        ingress.exchanges.abort_all();
                         let _ = session_cmd_tx.send(HostCommand::End);
                     }
                 }
-                accepted = listener.accept(), if !stopping => {
-                    if let Ok((tcp, _)) = accepted {
-                        let _ = tcp.set_nodelay(true);
-                        active.start(tcp);
-                    }
-                }
-                secured = active.next(), if !stopping => {
-                    if let Ok((Some(role), s)) = secured {
-                        let _ = aux_tx.try_send((role, s));
+                (role, stream, _) = ingress.next(&listener, &instance, Some(&authorization)), if !stopping => {
+                    if let Some(role) = role && !ending {
+                        let _ = aux_tx.try_send((role, stream));
                     }
                 }
                 ctrl = control_rx.recv(), if !stopping => {
@@ -680,23 +853,27 @@ async fn serve_mobile_host(
                             let _ = session_cmd_tx.send(HostCommand::AllowControl(allowed));
                         }
                         Some(ListenerControl::DisconnectViewer) => {
+                            ending = true;
                             let _ = session_cmd_tx.send(HostCommand::End);
                         }
-                        Some(ListenerControl::RotateKey(new_key)) => {
-                            if let Ok(new_acc) = tls::Acceptor::new(&new_key) {
-                                acceptor = new_acc;
+                        Some(ListenerControl::RotateKey(acceptor)) => {
+                            ingress.rotate(acceptor);
+                            if matches!(authorization, Authorization::Manual(_)) {
+                                ending = true;
+                                let _ = session_cmd_tx.send(HostCommand::End);
                             }
-                            let _ = session_cmd_tx.send(HostCommand::End);
                         }
                         Some(ListenerControl::Stop) | None => {
                             stopping = true;
+                            ending = true;
+                            ingress.exchanges.abort_all();
                             let _ = session_cmd_tx.send(HostCommand::End);
                         }
                     }
                 }
             }
         };
-        drop(active);
+        ingress.reset_transports();
         peer.finished().await;
         instance.emit(json!({
             "event": "viewerDisconnected",
@@ -1796,6 +1973,13 @@ pub fn host_command_json(handle: u64, cmd_json: &str) -> String {
             let _ = inst.control_tx.send(ListenerControl::DisconnectViewer);
             json!({ "ok": true }).to_string()
         }
+        HostBridgeCommand::DecideAccountViewer { id, allow } => {
+            if inst.accounts.decide(id, allow) {
+                json!({ "ok": true }).to_string()
+            } else {
+                json!({ "ok": false, "error": "确认请求已结束" }).to_string()
+            }
+        }
         HostBridgeCommand::RotatePairingCode { pairing_code } => {
             let next_key = match pairing_code.as_deref().filter(|s| !s.trim().is_empty()) {
                 Some(raw) => match PairingKey::parse(raw) {
@@ -1807,9 +1991,13 @@ pub fn host_command_json(handle: u64, cmd_json: &str) -> String {
                     Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
                 },
             };
+            let acceptor = match tls::Acceptor::new(&next_key) {
+                Ok(acceptor) => acceptor,
+                Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+            };
             let code = next_key.code();
             inst.shared.lock().unwrap().pairing_code = code.clone();
-            let _ = inst.control_tx.send(ListenerControl::RotateKey(next_key));
+            let _ = inst.control_tx.send(ListenerControl::RotateKey(acceptor));
             json!({ "ok": true, "pairingCode": code }).to_string()
         }
         HostBridgeCommand::SetAudioEnabled { enabled } => {
