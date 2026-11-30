@@ -66,6 +66,14 @@ func (l *Limiter) Blocked(key Key) int {
 	return waitSeconds(l.failures[key].blocked.Sub(l.clock.Now()))
 }
 
+func (l *Limiter) FailureState(key Key) (failed bool, retryAfter int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.clock.Now()
+	entry := l.failures[key]
+	return entry.count > 0 && now.Before(entry.resetAt), waitSeconds(entry.blocked.Sub(now))
+}
+
 func (l *Limiter) RecordFailure(key Key, policy config.Bucket) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()

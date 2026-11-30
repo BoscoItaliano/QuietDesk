@@ -1,0 +1,318 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/accounts"
+	"quietdesk/server/internal/audit"
+	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/config"
+	"quietdesk/server/internal/devices"
+	"quietdesk/server/internal/events"
+	"quietdesk/server/internal/httpx"
+	"quietdesk/server/internal/keys"
+	"quietdesk/server/internal/mail"
+	"quietdesk/server/internal/ratelimit"
+	"quietdesk/server/internal/store"
+)
+
+type Services struct {
+	Accounts *accounts.Service
+	Devices  *devices.Service
+	Guard    *auth.Guard
+	Proofs   *auth.Proofs
+	Limiter  *ratelimit.Limiter
+	Events   events.Publisher
+
+	db      *sql.DB
+	ring    keys.Ring
+	options Options
+	logger  *slog.Logger
+}
+
+func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *Services {
+	limits := ratelimit.New(ring.Clock)
+	proofs := auth.NewProofs(ring.Clock)
+	eventSink := options.Events
+	if eventSink == nil {
+		eventSink = events.Log{Logger: logger}
+	}
+	sender := options.Mail
+	if sender == nil {
+		sender = mail.Log{Logger: logger}
+	}
+	log := audit.Log{Clock: ring.Clock}
+	return &Services{
+		Accounts: &accounts.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher,
+			Passwords: auth.NewPasswords(), Proofs: proofs, Limits: limits, Mail: sender, Events: eventSink, Audit: log, Logger: logger},
+		Devices: &devices.Service{DB: db, Clock: ring.Clock, Ring: ring, ServerID: options.ServerID, Events: eventSink, Audit: log},
+		Guard:   auth.NewGuard(db, ring.Clock, limits, options.Proxy), Proofs: proofs, Limiter: limits, Events: eventSink,
+		db: db, ring: ring, options: options, logger: logger,
+	}
+}
+
+func (s *Services) mountAuth(mux *http.ServeMux) {
+	mux.Handle("POST "+wire.APIPrefix+"/pow/challenge", s.Proofs.Handler(func(r *http.Request) (int, error) {
+		settings, err := config.Read(r.Context(), s.db)
+		if err != nil {
+			return 0, err
+		}
+		if wait := s.Limiter.Allow(ratelimit.Key{Scope: "pow-ip", Value: s.Guard.IP(r)}, settings.Limits.LoginIP); wait > 0 {
+			return 0, auth.Limited(wait)
+		}
+		return settings.POWBits, nil
+	}))
+	mux.HandleFunc("POST "+wire.APIPrefix+"/auth/login", s.login)
+	mux.HandleFunc("POST "+wire.APIPrefix+"/auth/enroll", s.enroll)
+	mux.HandleFunc("POST "+wire.APIPrefix+"/auth/device-code", s.deviceCode)
+	mux.HandleFunc("POST "+wire.APIPrefix+"/auth/device-code/poll", s.pollDeviceCode)
+	mux.Handle("POST "+wire.APIPrefix+"/device/cert", s.Guard.Device(http.HandlerFunc(s.renew)))
+	mux.Handle("PATCH "+wire.APIPrefix+"/devices/{uuid}", s.Guard.Device(http.HandlerFunc(s.rename)))
+	mux.Handle("DELETE "+wire.APIPrefix+"/devices/{uuid}", s.Guard.Device(http.HandlerFunc(s.revoke)))
+	mux.Handle("POST "+wire.APIPrefix+"/enroll/tokens", s.Guard.Device(http.HandlerFunc(s.enrollmentToken)))
+	mux.Handle("GET "+wire.APIPrefix+"/enroll/device-code/{userCode}", s.Guard.Device(http.HandlerFunc(s.deviceCodeInfo)))
+	mux.Handle("POST "+wire.APIPrefix+"/enroll/device-code/{userCode}/approve", s.Guard.Device(http.HandlerFunc(s.approveDeviceCode)))
+	mux.Handle("POST "+wire.APIPrefix+"/web/link", s.Guard.Device(http.HandlerFunc(s.webLink)))
+}
+
+func (s *Services) reply(w http.ResponseWriter, status int, value any, err error) {
+	if err == nil {
+		httpx.JSON(w, status, value)
+		return
+	}
+	if !auth.Reply(w, err) {
+		if s.logger != nil {
+			s.logger.Error("account operation failed")
+		}
+		httpx.Error(w, wire.CodeUnavailable, "服务暂不可用")
+	}
+}
+
+func badRequest() error { return auth.Reject(wire.CodeBadRequest, "请求格式无效") }
+
+func readBootstrap(r *http.Request, request any, device func() wire.DeviceRegistration) (devices.Registration, []byte, error) {
+	body, err := httpx.ReadBody(r)
+	if err != nil || httpx.DecodeJSON(body, request) != nil {
+		return devices.Registration{}, nil, badRequest()
+	}
+	registration, err := devices.Validate(device())
+	return registration, body, err
+}
+
+func (s *Services) verifyBootstrap(r *http.Request, body []byte, registration devices.Registration) error {
+	return s.Guard.VerifyBootstrap(r, body, registration.Device.UUID, registration.Key)
+}
+
+func (s *Services) login(w http.ResponseWriter, r *http.Request) {
+	var request wire.LoginRequest
+	registration, body, err := readBootstrap(r, &request, func() wire.DeviceRegistration { return request.Device })
+	if err != nil {
+		s.reply(w, 0, nil, err)
+		return
+	}
+	ctx, ip := r.Context(), s.Guard.IP(r)
+	grant, err := s.Accounts.BeginDeviceLogin(ctx, accounts.LoginAttempt{Username: request.Username,
+		Password: request.Password, TOTP: request.TOTP, POW: request.POW, IP: ip}, func() error {
+		return s.verifyBootstrap(r, body, registration)
+	})
+	if err != nil {
+		s.reply(w, 0, nil, err)
+		return
+	}
+	var response wire.LoginResponse
+	err = store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
+		account, err := s.Accounts.CompleteLogin(ctx, tx, grant)
+		if err != nil {
+			return err
+		}
+		response, err = s.Devices.Register(ctx, tx, account, registration, ip)
+		return err
+	})
+	if err != nil {
+		err = s.Accounts.LoginFailed(ctx, grant, err)
+	} else {
+		s.Accounts.LoginCommitted(grant)
+	}
+	s.reply(w, http.StatusOK, response, err)
+}
+
+func invalidToken() error {
+	return auth.Reject(wire.CodeTokenInvalid, "登录链接无效或已失效")
+}
+
+func (s *Services) enroll(w http.ResponseWriter, r *http.Request) {
+	var request wire.EnrollRequest
+	device, body, err := readBootstrap(r, &request, func() wire.DeviceRegistration { return request.Device })
+	if err != nil {
+		s.reply(w, 0, nil, err)
+		return
+	}
+	digest, err := auth.TokenDigest(request.Token)
+	if err != nil {
+		s.reply(w, 0, nil, invalidToken())
+		return
+	}
+	ctx, ip := r.Context(), s.Guard.IP(r)
+	settings, err := config.Read(ctx, s.db)
+	if err != nil {
+		s.reply(w, 0, nil, err)
+		return
+	}
+	if delay := s.Limiter.Allow(ratelimit.Key{Scope: "enroll-ip", Value: ip}, settings.Limits.LoginIP); delay > 0 {
+		s.reply(w, 0, nil, auth.Limited(delay))
+		return
+	}
+	if err := s.verifyBootstrap(r, body, device); err != nil {
+		s.reply(w, 0, nil, err)
+		return
+	}
+	var response wire.LoginResponse
+	err = store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
+		var accountID string
+		now := s.ring.Clock.Now().Unix()
+		err := tx.QueryRowContext(ctx, `UPDATE enroll_tokens SET used_at=?
+			WHERE token_hash=? AND used_at IS NULL AND expires_at>? RETURNING account_id`, now, digest, now).Scan(&accountID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return invalidToken()
+		}
+		if err != nil {
+			return err
+		}
+		account, err := s.Accounts.Active(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		response, err = s.Devices.Register(ctx, tx, account, device, ip)
+		if err != nil {
+			return err
+		}
+		return s.Devices.Audit.Write(ctx, tx, audit.Entry{ActorKind: "device", ActorID: device.Device.UUID,
+			Action: "auth.enroll", Target: account.ID, IP: ip})
+	})
+	s.reply(w, http.StatusOK, response, err)
+}
+
+func (s *Services) renew(w http.ResponseWriter, r *http.Request) {
+	if !signedEmpty(r) {
+		s.reply(w, 0, nil, badRequest())
+		return
+	}
+	actor, _ := auth.DeviceActor(r.Context())
+	response, err := s.Devices.Renew(r.Context(), actor)
+	s.reply(w, http.StatusOK, response, err)
+}
+
+func signedEmpty(r *http.Request) bool {
+	var body wire.EmptyRequest
+	return httpx.DecodeJSON(auth.RequestBody(r.Context()), &body) == nil
+}
+
+func (s *Services) rename(w http.ResponseWriter, r *http.Request) {
+	var request wire.RenameDeviceRequest
+	if httpx.DecodeJSON(auth.RequestBody(r.Context()), &request) != nil {
+		s.reply(w, 0, nil, badRequest())
+		return
+	}
+	actor, _ := auth.DeviceActor(r.Context())
+	err := s.Devices.Rename(r.Context(), actor, r.PathValue("uuid"), request.Name)
+	s.reply(w, http.StatusOK, wire.OKResponse{OK: true}, err)
+}
+
+func (s *Services) revoke(w http.ResponseWriter, r *http.Request) {
+	actor, _ := auth.DeviceActor(r.Context())
+	err := s.Devices.Revoke(r.Context(), actor, r.PathValue("uuid"))
+	s.reply(w, http.StatusOK, wire.OKResponse{OK: true}, err)
+}
+
+func (s *Services) enrollmentToken(w http.ResponseWriter, r *http.Request) {
+	if !signedEmpty(r) {
+		s.reply(w, 0, nil, badRequest())
+		return
+	}
+	ctx := r.Context()
+	actor, _ := auth.DeviceActor(ctx)
+	var response wire.EnrollmentTokenResponse
+	err := store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
+		if err := auth.RequireActive(ctx, tx, actor); err != nil {
+			return err
+		}
+		var err error
+		response, err = s.IssueEnrollment(ctx, tx, actor.AccountID, actor.DeviceUUID)
+		return err
+	})
+	s.reply(w, http.StatusOK, response, err)
+}
+
+// IssueEnrollment is also called from the authenticated web flow.
+func (s *Services) IssueEnrollment(ctx context.Context, tx *sql.Tx, accountID, creator string) (wire.EnrollmentTokenResponse, error) {
+	token, err := auth.RandomToken()
+	if err != nil {
+		return wire.EnrollmentTokenResponse{}, err
+	}
+	digest, err := auth.TokenDigest(token)
+	if err != nil {
+		return wire.EnrollmentTokenResponse{}, err
+	}
+	link, err := wire.FormatEnrollmentLink(wire.EnrollmentLink{
+		ServerURL: s.options.PublicURL, Token: token, CertSHA256: s.options.CertSHA256,
+	}, true)
+	if err != nil {
+		return wire.EnrollmentTokenResponse{}, err
+	}
+	now := s.ring.Clock.Now()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM enroll_tokens WHERE expires_at<=?`, now.Unix()); err != nil {
+		return wire.EnrollmentTokenResponse{}, err
+	}
+	expiry := now.Add(5 * time.Minute).Unix()
+	_, err = tx.ExecContext(ctx, `INSERT INTO enroll_tokens(token_hash,account_id,created_by,expires_at)
+		VALUES(?,?,?,?)`, digest, accountID, creator, expiry)
+	return wire.EnrollmentTokenResponse{Token: token, Link: link, ExpiresAt: expiry}, err
+}
+
+func (s *Services) webLink(w http.ResponseWriter, r *http.Request) {
+	if !signedEmpty(r) {
+		s.reply(w, 0, nil, badRequest())
+		return
+	}
+	ctx := r.Context()
+	actor, _ := auth.DeviceActor(ctx)
+	var response wire.WebLinkResponse
+	err := store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
+		if err := auth.RequireActive(ctx, tx, actor); err != nil {
+			return err
+		}
+		token, err := auth.RandomToken()
+		if err != nil {
+			return err
+		}
+		digest, err := auth.TokenDigest(token)
+		if err != nil {
+			return err
+		}
+		now := s.ring.Clock.Now()
+		if _, err = tx.ExecContext(ctx, `DELETE FROM web_links WHERE expires_at<=?`, now.Unix()); err != nil {
+			return err
+		}
+		expires := now.Add(time.Minute).Unix()
+		_, err = tx.ExecContext(ctx, `INSERT INTO web_links(token_hash,account_id,expires_at) VALUES(?,?,?)`,
+			digest, actor.AccountID, expires)
+		if err == nil {
+			response = wire.WebLinkResponse{URL: s.options.PublicURL + "/link/" + token, ExpiresAt: expires}
+		}
+		return err
+	})
+	s.reply(w, http.StatusOK, response, err)
+}
+
+func decodeIdentity(data []byte) (wire.DeviceRegistration, error) {
+	var device wire.DeviceRegistration
+	err := json.Unmarshal(data, &device)
+	return device, err
+}
