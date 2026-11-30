@@ -1,5 +1,35 @@
 # 构建与检查记录
 
+## 阶段四整体验收（WP-43，冻结源码 `9736d7e`）
+
+实测、瓶颈与建议容量在 [10-capacity.md](docs/account/10-capacity.md)。73 条需求、18 项威胁、12 个验收场景、日志和现场待验在 [11-final-verification.md](docs/account/11-final-verification.md)。压测 JSON 与日志在 `outputs/account-wp43/capacity/`，完整构建在 `outputs/account-wp43/build-matrix/9736d7e675c2/`。未向公网实例或真实账号施压。
+
+- 2,000 台合成设备分属 400 个账号，统一跑 600 秒、每秒 5 次实际签名会话申请。服务端收到 3,000 次，三类各 1,000，非预期会话错误为零。300 个采样点均在线 2,000 台，长轮询 1,966 至 2,000。会话入口 p95 26.41ms，p99 51.94ms。线路列表 85,803 次中的 150 次 503 和在线上报长尾已如实记录。
+- 400 个假实例账号与 100 个真实 Headscale v0.29.8 账号均完成策略写入与读回。修复 `23c658e` 缩小新分配通知收件人。真假两组的显式规则都保持完整且入网错误为零，假实例 SQLite+WAL 增量由 18,431,760 B 降到 352,568 B。真实临时授权到首次 TCP 回显 1.802 秒，撤销到重复不可达 2.756 秒。
+- 50 条真实 TLS 双向中继电路约 30 秒实测零错误。给定发送负载下，不限速和每票据 1,000 kbps 限速两组的每方向聚合分别 99.833、49.473 Mbps。独立进程 CPU 和 RSS、两方向 p50/p95/p99 见容量报告。
+
+| 精确验收入口 | 冻结源码结果 |
+| --- | --- |
+| `./scripts/run-account-go-checks.sh` | Go 1.25 默认退出 0，含两类压测夹具默认跳过和防重放后的回归。 |
+| `./scripts/run-account-headscale-checks.sh` 的准备、默认、联网、临时授权、个人网络、迁移和容量模式 | `--prepare` 和默认退出 0。原阈值复跑 `--connectivity --grants --personal --migrate` 退出 0，合计 280.58 秒。首次入网 18.6 秒，授权到回显 1.817 秒、撤销 2.941 秒。个人三种模式及真实公共停机回退、迁移 20.952 秒清理都通过。冻结源码 `--capacity` 4 账号烟测退出 0。 |
+| `./scripts/run-all-checks.sh` | 冻结源码退出 0，日志含 1,361 条 PASS。包含 81 项 Python、Go、Tailnet、账号交换、媒体、九项弱网、中继服务端及六组中继客户端模式。 |
+| `./scripts/run-account-app-checks.sh` 与 `./scripts/run-account-interop-checks.sh` | 扩大范围的组合命令退出 0，完整调用无参数账号应用检查。真实 Headscale、授权、个人线路、本机停用与实际公线停机回退、文件 SHA-256、未授权映射拒绝及授权 TCP、原生 Windows/Android、自动暂停、注册限流均通过。限速票据互通 6 组，包含合成 TCP 视频与可靠数据。 |
+| `./scripts/run-mobile-interop-checks.sh` 与 `./scripts/run-windows-interop-checks.sh` | 两条默认命令均退出 0。Windows 65 项既有、3 项签名账号、6 项设备 ID 互通，Rust 251+32。移动端主套件 21 项及 Android 签名账号、端口映射、双向设备 ID 尾项全部通过。 |
+| `./scripts/run-relay-client-checks.sh` 的剩余构建与普通票据模式 | `--build-only` 与 `--ticket` 各退出 0，普通票据 5 组。全量脚本另执行默认、`--udp-blocked`、`--ipv6-udp`、`--private-udp-port`、`--mixed`、`--mixed-blocked` 六种模式。 |
+| `python3 scripts/check-server-docker.py`、`python3 scripts/check-relay-docker.py` | 实际隔离 Docker 均通过。账号服务验证 HTTPS、非 root、内部 Headscale 与重复部署。中继验证接入码和票据 TLS/TCP/UDP、独立票据部署及轮换。中继夹具使用 OpenSSL 3 生成临时 Ed25519 密钥。 |
+| 最终链接和构建矩阵 | 冻结源码 83 页、727 个本地链接与锚点无错误。六组构建全部通过。 |
+
+**冻结构建产物**
+
+- macOS 主程序与助手都是 Universal。主程序两切片最低 macOS 14，助手最低 macOS 13。独立 ad-hoc 深层严格签名、DMG、应用 ZIP 和 SHA-256 验证通过。源码 ZIP 核对了冻结提交的全部 1,048 个 Git 跟踪文件及其字节。
+- Windows x64 和 ARM64 便携包通过 PE、内嵌同架构 Go 助手、CRC、版本和 SHA-256 检查。两个最终可执行文件均通过合成预览标记排除与哈希隔离验证。
+- iOS x86_64 和 arm64 模拟器构建通过。arm64 无签名 IPA 支持 iOS 17 起的 iPhone/iPad。Android arm64 专用和双 ABI 通用 APK 的版本、应用 ID、v1/v2/v3 本地签名、16 KiB ZIP 及 ELF 对齐和 SHA-256 通过。
+- Linux amd64 与 arm64 的中继归档以及两类 Docker 归档校验通过。两架构在隔离容器中验证非 root 的独立票据模式健康。两种账号服务归档均从冻结源码生成，实际归档程序通过 version、init、运行中备份、换钥、错钥拒绝和停机恢复。
+
+初次冻结合并的两份压测测试出现同名 Go 类型。修复仅重命名了一个测试类型，普通与带 Headscale 标签均复验通过，压测产品实现和已经采集的结果一致。保留了构建并发期间的 Headscale 与 Tailnet 时序失败日志。真实 Headscale 联网首轮出现 502 并超过门槛，原阈值完整复跑通过，首轮 502 的成因未确认。定向 Tailnet 用例原阈值复验三次通过，最终按原阈值重跑全量脚本也退出 0。
+
+远端发布流程、官方真实租户、公网与实体系统权限的现场验证以及四条部分交付范围见最终核对。锁定的应用版本为 0.7.3、构建号 25。
+
 ## 服务重启后的签名请求防重放（`9712e07`）
 
 重复请求在引导和已登记设备两个入口共用同一 300 秒窗口。SQLite 保存带域摘要与精确到期时间，服务重启后继续使用。现有限流拒绝与持久化失败仍撤销临时预留，保留原响应形状。过期摘要由一分钟清理任务清除。
