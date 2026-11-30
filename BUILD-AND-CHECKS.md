@@ -1,24 +1,30 @@
 # 构建与检查记录
 
-## Platform relay ticket authentication (2026-11-30, WP-21, `3e610f1`, merged at `0e783ef`)
+## Swift 账号握手与会话凭据作用域（2026-11-30，WP-10，`77a7b55`，合并于 `230b63d`）
 
-- Added dependency-free QDT1 verification and ticket-only or mixed configuration. The first TLS frame is checked for size, encoding, signature, issuer, relay node, expiry and per-operation device permission. Mixed relay nodes have separate registration namespaces for access keys and tickets.
-- Go vet, race and fixture parity passed. The Swift relay connection checks passed 4 cases and relay interoperability passed 16. All 27 Python packaging, deployment, management and provisioning tests passed. The Docker check passed with a task-local Docker configuration. An independent OpenSSL-signed loopback test verified ticket-only CLI startup, public-key file validation and ticket health counters. Linux amd64 and arm64 archives passed checksum checks. The combined Go and relay server scripts passed again on `main`.
-- Security review under 08 § 8. (1) Ticket validation runs once at relay ingress. (2) The relay loads public verification keys, clears authentication fields before dispatch, and preserves existing secure registration-token and datagram-key handling. (3) Invalid or mismatched tickets return `unauthorized`. Online status is restricted to the ticket's own device or designated target. (4) Access-key-only relay behavior passed the legacy byte and interoperability regressions. (5) Account-service issuance, client ticket transport and usage limits follow in later work packages. The relay used synthetic credentials and local or Docker loopback.
+- Swift 核心支持 `qd:` 地址、账号内核桥接、`QDAX1` 握手搬运和凭据作用域。主控能区分收到 `H1` 前的线路失败、`H1` 校验失败和握手结论。被控能关联已认证连接的凭据 ID 和作用域。
+- `swift build --product QuietDesk`、`swift build --product QuietDeskChecks`、`QuietDeskChecks`（515 项）、`run-account-exchange-checks.sh`、连接审批、端口映射、文件传输和媒体传输回归通过。iOS 17 arm64 模拟器目标编译通过。`QuietDeskChecks` 使用隔离工作树并在沙箱外运行，以启用 CoreVideo、Vision 和 Opus 检查。
+- 合并后 `run-account-exchange-checks.sh` 四组通过，覆盖四帧与超时、五种 `full` 通道、文件 PSK 隔离、三种既有入口和未知凭据拒绝。应用构建有既有的 `HostSessionEffects.swift` Swift 6 隔离警告。真实账号服务、物理设备和安装包属于阶段联调。协议规范无需修改。
 
-## Account service foundation and signing key lifecycle (2026-11-30, WP-02, `e46ce54`)
+## 平台中继票据鉴权（2026-11-30，WP-21，`3e610f1`，合并于 `0e783ef`）
 
-- The new `server/` module has an HTTP service with health and discovery endpoints, WAL-mode SQLite with foreign keys and consistent backups before migrations, encrypted signing seeds, live key rotation, persistent configuration, token buckets, and an audit write API. The discovery flags reflect the features registered by the server.
-- Passed the combined Go checks on the feature branch and merged `main` with Go 1.25.0, `go -C server test -race ./...`, CGO-disabled Linux builds for amd64 and arm64, and `git diff --check`. The isolated CLI and `curl` smoke check exercised repeatable `init`, `keys list`, live `keys rotate`, exact discovery and health fields, direct TLS with a pinned synthetic CA, and rejection of a publicly bound proxy listener or an overly permissive master key file.
-- New direct dependencies are [modernc.org/sqlite v1.59.0](https://pkg.go.dev/modernc.org/sqlite@v1.59.0) and [golang.org/x/time v0.15.0](https://pkg.go.dev/golang.org/x/time@v0.15.0/rate), both BSD-3-Clause and pinned with Go checksums. SQLite's Go driver was verified on Go 1.25 and supports the required CGO-disabled targets. The token bucket uses its clock-aware implementation from `x/time/rate`.
-- Security review under 08 § 8. (1) CLI validates bind mode, origin, TLS pair and master key file. HTTP middleware bounds body size, trusts forwarding addresses only from configured transport peers, and validates UTF-8 when reading a JSON body. (2) Signing seeds are generated with `crypto/rand`, stored in versioned AES-256-GCM ciphertext, and checked against their public keys with a constant-time comparison. HTTP logs record route templates and omit bodies, query strings and header content. (3) API failures return generic typed errors. (4) Existing client flows are unaffected. (5) Login, device authorization, revocation, public network integration and the web console follow in their own work packages. This check used local loopback and build-time target validation.
+- 中继在首个 TLS 帧校验 QDT1 大小、编码、签名、签发方、中继节点、过期时间及操作和设备授权。混合中继独立处理接入码与票据的设备登记。
+- Go vet、竞态测试和票据向量比对通过。Swift 中继连接检查通过 4 项，互通通过 16 项，Python 打包、部署、管理和配置回归通过 27 项。Docker 在任务独立配置下通过。独立 OpenSSL 签名回环验证了纯票据 CLI 启动、公钥文件校验和票据健康计数。Linux amd64 与 arm64 归档校验和通过。合并后重跑 Go 和中继服务检查通过。
+- 08 § 8 自查覆盖五项。① 票据校验集中在中继入口。② 中继只加载公钥，转发处理前清除票据和接入码字段，沿用注册令牌和数据报密钥处理。③ 无效或越权票据统一返回 `unauthorized`，在线状态仅向票据指定设备公开。④ 纯接入码的字节与互通回归通过。⑤ 账号服务签发、客户端接入和用量配额由后续工作包交付。测试使用合成凭据和本机或 Docker 回环。
 
-## Account wire formats and compatibility vectors (2026-11-30, WP-01, `97a6bdf`)
+## 账号服务骨架与签名密钥轮换（2026-11-30，WP-02，`e46ce54`）
 
-- Added the dependency-free `quietdesk/account/wire` module for identifiers, certificates, signed HTTP requests, login links, proof of work, verification codes, QDAX1 and relay tickets. The shared stage-one API types are in `account/wire/api.go`.
-- The Go checks, the two-run wire test, and `git diff --check` passed. Vector regeneration produced the same bytes. An independent OpenSSL and Python check reproduced the Ed25519 signatures, X25519 shared secret, transcripts and HKDF keys. `go list -m all` reported only `quietdesk/account`.
-- Re-ran the Go checks on local `main` with Go 1.25.0. Verified that `main` contains `97a6bdf`. The prompt now puts the vector flag after the Go package path and tests host signatures separately from the transcript-bound ciphertext.
-- Certificate callers supply the trusted issuer and keys, then apply peer revocation. Signed request callers associate a public key with the device and record the verified nonce. The vector `tickets` object is available for the relay's independent verifier. Live service and native session checks belong to the integration work packages.
+- 新增 `server/` 模块，提供服务发现、健康检查、启用外键和 WAL 的 SQLite、迁移前快照备份、加密签名种子和在线密钥轮换，并实现持久设置、令牌桶和审计写入接口。服务发现中的能力标记与已注册功能相符。
+- 分支与合并后 `main` 均用 Go 1.25.0 通过 Go 检查，`go -C server test -race ./...`、Linux amd64 和 arm64 的 CGO 关闭构建、`git diff --check` 通过。隔离目录下用 CLI 和 `curl` 验证重复初始化、列出公钥、运行时轮换、服务发现与健康响应、信任合成证书的直连 TLS，以及拒绝公网代理绑定和权限过宽的主密钥文件。
+- 固定 `modernc.org/sqlite v1.59.0` 与 `golang.org/x/time v0.15.0`，两者均为 BSD-3-Clause，已保存 Go 校验和。SQLite 驱动支持所需的 CGO 关闭目标。令牌桶使用 `x/time/rate` 并接受注入时钟。[SQLite 驱动文档](https://pkg.go.dev/modernc.org/sqlite@v1.59.0) · [令牌桶文档](https://pkg.go.dev/golang.org/x/time@v0.15.0/rate)
+- 08 § 8 自查覆盖五项。① CLI 校验监听地址、公网源地址、TLS 证书对和主密钥文件。HTTP 限制请求体大小，仅信任配置的反向代理，读取 JSON 时校验 UTF-8。② 签名种子由 `crypto/rand` 生成，使用版本化 AES-256-GCM 密文落库，加载时常数时间比对公钥。访问日志只记录路由模板、来源 IP 和状态等元数据。③ API 返回统一的通用错误。④ 客户端代码未涉及。⑤ 登录、设备授权和撤销、公共网络及后台由后续工作包交付。本包使用本机回环与目标构建验证。
+
+## 账号线格式与兼容向量（2026-11-30，WP-01，`97a6bdf`）
+
+- 新增零依赖 `quietdesk/account/wire`，提供标识、设备证书、HTTP 请求签名、登录链接、工作量证明、验证码、QDAX1、中继票据和阶段一 API 类型。
+- Go 检查、连续两次线格式测试和 `git diff --check` 通过。重新生成向量后字节一致。独立 OpenSSL 和 Python 验证复现 Ed25519 签名、X25519 共享密钥、转录摘要与 HKDF 密钥。模块列表仅包含 `quietdesk/account`。
+- 合并后用 Go 1.25.0 复验通过，并确认 `main` 包含 `97a6bdf`。提示词修正了 Go 向量参数位置，并将 H1 签名验签和受转录摘要保护的密文检查分开。
+- 证书调用方传入受信任签发方和公钥后核对撤销记录。请求调用方绑定设备公钥并记录通过验签的 nonce。固定向量的 `tickets` 对象可用来校验中继的独立实现。真实服务和客户端会话由后续联调验证。
 
 ## 全库 Markdown 文档重写与合成 UI 截图更新（2026-11-30，`8dcd165`、`2f510f6`、`06302dc`）
 
