@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
+	"strings"
 )
 
 const (
@@ -219,6 +220,18 @@ type SessionAuditRequest struct {
 	EndedAt   int64  `json:"endedAt"`
 	Result    string `json:"result"`
 	Reason    string `json:"reason"`
+}
+
+func (r SessionAuditRequest) ValidRoute() bool {
+	switch r.Route {
+	case "lan", "relay":
+		return true
+	case "line":
+		return r.Role == "host"
+	default:
+		line, labeled := strings.CutPrefix(r.Route, "line:")
+		return labeled && ValidLineID(line)
+	}
 }
 
 type EventType string

@@ -22,7 +22,32 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     Sources/QuietDesk/AccountKernelProcess.swift Sources/QuietDesk/AccountModel.swift \
     AppChecks/AccountKernelChecks.swift -o "$build_directory/AccountKernelChecks"
 
-python3 - "$check_root" "$build_directory/AccountKernelChecks" <<'PYTHON'
+swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+    -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+    "${core_objects[@]}" Sources/QuietDesk/{AppDataLocation,KeyStore,AccountKernelProcess,AccountCredentialTable,AccountHostAccess,AccountHostExchange}.swift \
+    AppChecks/AccountHostChecks.swift -o "$build_directory/AccountHostChecks"
+
+"${swift_build[@]}" --product QuietDesk
+host_check_bundle="$check_root/AccountDeskHostChecks.app"
+mkdir -p "$host_check_bundle/Contents/MacOS"
+cat > "$host_check_bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>local.quietdesk.account.wp13-checks</string>
+    <key>CFBundleExecutable</key><string>AccountDeskHostChecks</string>
+    <key>CFBundleName</key><string>QuietDesk Synthetic Account Host Checks</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>LSBackgroundOnly</key><true/>
+</dict></plist>
+PLIST
+host_desk_check="$host_check_bundle/Contents/MacOS/AccountDeskHostChecks"
+swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+    -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+    "${core_objects[@]}" "$build_directory"/QuietDesk.build/*.swift.o \
+    AppChecks/AccountDeskHostChecks.swift -o "$host_desk_check"
+
+python3 - "$check_root" "$build_directory/AccountKernelChecks" "$build_directory/AccountHostChecks" "$host_desk_check" <<'PYTHON'
 import os
 from pathlib import Path
 import secrets
@@ -34,7 +59,7 @@ import time
 import urllib.request
 
 root = Path(sys.argv[1])
-checks = Path(sys.argv[2])
+checks, host_checks, desk_host_checks = map(Path, sys.argv[2:5])
 with tempfile.TemporaryDirectory(prefix="fixture.", dir=root) as temporary:
     work = Path(temporary)
     master = work / "master"
@@ -42,11 +67,14 @@ with tempfile.TemporaryDirectory(prefix="fixture.", dir=root) as temporary:
     with os.fdopen(fd, "w") as file:
         file.write(secrets.token_hex(32) + "\n")
     password = secrets.token_urlsafe(28)
+    outside_password = secrets.token_urlsafe(28)
     server = root / "quietdesk-server"
     flags = ["--data-dir", str(work / "server"), "--master-key-file", str(master)]
     subprocess.run([server, "init", *flags], check=True, stdout=subprocess.DEVNULL)
     subprocess.run([server, "admin", "create", *flags, "--username", "fixture-account", "--password-stdin"],
                    text=True, input=password+"\n", check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([server, "admin", "create", *flags, "--username", "fixture-outsider", "--password-stdin"],
+                   text=True, input=outside_password+"\n", check=True, stdout=subprocess.DEVNULL)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         address = f"127.0.0.1:{listener.getsockname()[1]}"
@@ -73,12 +101,20 @@ with tempfile.TemporaryDirectory(prefix="fixture.", dir=root) as temporary:
                 raise RuntimeError("isolated account server did not become ready")
             subprocess.run([checks, wrapper, work, origin, "fixture-account"], text=True,
                            input=password+"\n", check=True, env=environment)
+            host_work = work / "host-fixture"
+            host_work.mkdir(mode=0o700)
+            subprocess.run([host_checks, root / "QuietDeskTailnet", host_work, origin, "fixture-account", "fixture-outsider"],
+                           text=True, input=password+"\n"+outside_password+"\n", check=True, timeout=125)
+            desk_work = work / "desk-host-fixture"
+            desk_work.mkdir(mode=0o700)
+            subprocess.run([desk_host_checks, root / "QuietDeskTailnet", desk_work, origin, "fixture-account"],
+                           text=True, input=password+"\n", check=True, timeout=65)
         finally:
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=9)
     log = (work / "server.log").read_text()
-    if password in log or "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=" in log:
+    if password in log or outside_password in log or "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=" in log:
         raise RuntimeError("the account fixture wrote a secret to its logs")
 PYTHON
 

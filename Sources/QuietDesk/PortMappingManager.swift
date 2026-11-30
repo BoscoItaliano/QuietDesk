@@ -177,6 +177,7 @@ final class PortMappingManager: ObservableObject {
     private let traffic = PortMappingTraffic()
     private var host: PortMappingHost?
     private var hostGeneration: UUID?
+    private var usesAccountOnlyGrants = false
     private var grants: Grants?
     private var decisions: [PortMappingTarget: [PendingDecision]] = [:]
     private var requestedAt: [PortMappingTarget: TimeInterval] = [:]
@@ -450,11 +451,16 @@ final class PortMappingManager: ObservableObject {
         trustedRemoteDevices = Self.normalizedRemoteDevices(grants?.remoteDevices ?? [])
     }
 
-    func makeHost(pairingKey: PairingKey) -> PortMappingHost {
+    func makeHost(pairingKey: PairingKey?) -> PortMappingHost {
         shutdownHost()
         let generation = UUID()
         hostGeneration = generation
-        selectHostPairingKey(pairingKey)
+        if let pairingKey { selectHostPairingKey(pairingKey) }
+        else {
+            usesAccountOnlyGrants = true
+            allowedTargets = []
+            trustedRemoteDevices = []
+        }
         let server = PortMappingHost(traffic: traffic) { [weak self] target, deviceID, reply in
             DispatchQueue.main.async {
                 self?.handleHostAuthorization(target: target, deviceID: deviceID, generation: generation, reply: reply)
@@ -544,6 +550,10 @@ final class PortMappingManager: ObservableObject {
     }
 
     private func setAllowed(_ targets: Set<PortMappingTarget>) throws {
+        if usesAccountOnlyGrants {
+            allowedTargets = targets
+            return
+        }
         guard var next = grants else { throw DeskError.invalid("当前配对身份未就绪") }
         next.targets = targets
         try save(next, key: Self.grantsKey)
@@ -608,6 +618,10 @@ final class PortMappingManager: ObservableObject {
     }
 
     func shutdownHost() {
+        if usesAccountOnlyGrants {
+            usesAccountOnlyGrants = false
+            allowedTargets = []
+        }
         hostGeneration = nil
         host?.stop()
         host = nil

@@ -68,6 +68,8 @@ public final class Peer {
     public var onMessage: ((Message) -> Void)?
     public var onMessageHandled: ((Message, @escaping () -> Void) -> Void)?
     public var onClose: ((String) -> Void)?
+    /// Lifecycle cleanup for the owner of the accepted connection, independent of its channel handlers.
+    public var onTransportClosed: (() -> Void)?
     public var onTraffic: ((Int) -> Void)?
     /// This peer's own framed TCP bytes, in (sent, received) order.
     public var onTrafficDelta: ((UInt64, UInt64) -> Void)?
@@ -408,6 +410,8 @@ public final class Peer {
         if let diagnosticsObserver { diagnostics?.removeEnableObserver(diagnosticsObserver); self.diagnosticsObserver = nil }
         connection.stateUpdateHandler = nil
         connection.cancel()
+        onTransportClosed?()
+        onTransportClosed = nil
         onClose?(reason)
         onReady = nil
         onMessage = nil

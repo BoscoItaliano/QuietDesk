@@ -60,9 +60,17 @@ struct AccountKernelStart: Encodable, Sendable {
     }
 }
 
+struct AccountHostPublication: Encodable, Equatable, Sendable {
+    let sharing: Bool
+    let port: UInt16
+    let udp: Bool
+    let lan: [String]
+}
+
 actor AccountKernelProcess: AccountKernelBridge {
     static let maximumLineBytes = 1 << 20
     private static let bootstrapID = UInt64.max
+    private static let hostPublicationID = UInt64.max - 1
 
     private struct Identifier: Decodable { let id: UInt64 }
     private struct StartRequest: Encodable {
@@ -72,6 +80,16 @@ actor AccountKernelProcess: AccountKernelBridge {
     }
     private struct StartReply: Decodable {
         struct Result: Decodable { let rev: Int64 }
+        let result: Result?
+        let error: AccountKernelError?
+    }
+    private struct HostRequest: Encodable {
+        let id = AccountKernelProcess.hostPublicationID
+        let op = "account.host.set"
+        let params: AccountHostPublication
+    }
+    private struct HostReply: Decodable {
+        struct Result: Decodable { let ok: Bool }
         let result: Result?
         let error: AccountKernelError?
     }
@@ -100,6 +118,9 @@ actor AccountKernelProcess: AccountKernelBridge {
     private var readBuffer = Data()
     private var pending: [UInt64: Pending] = [:]
     private var stopped = false
+    private var desiredHost: AccountHostPublication?
+    private var publishedHost: AccountHostPublication?
+    private var hostPublication: Task<Void, Error>?
 
     init(executable: URL, stateDirectory: URL, requestTimeout: Duration = .seconds(18),
          restartInterval: Duration = .seconds(5), testLoopback: Bool = false,
@@ -114,9 +135,37 @@ actor AccountKernelProcess: AccountKernelBridge {
 
     func request(_ json: Data) async throws -> Data {
         guard json.count <= Self.maximumLineBytes, let identifier = try? JSONDecoder().decode(Identifier.self, from: json),
-              identifier.id != 0, identifier.id != Self.bootstrapID else { throw Self.badMessage }
+              identifier.id != 0, identifier.id < Self.hostPublicationID else { throw Self.badMessage }
         try await ensureAvailable()
         return try await send(json, id: identifier.id)
+    }
+
+    func setHost(_ value: AccountHostPublication) async throws {
+        desiredHost = value
+        try await ensureAvailable()
+        try await publishHost()
+    }
+
+    private func publishHost() async throws {
+        if let hostPublication { return try await hostPublication.value }
+        guard desiredHost != publishedHost else { return }
+        let task = Task { try await sendHostUpdates() }
+        hostPublication = task
+        defer { hostPublication = nil }
+        try await task.value
+    }
+
+    private func sendHostUpdates() async throws {
+        while let desiredHost, desiredHost != publishedHost {
+            guard let generation = child?.generation else { throw Self.exited }
+            let bytes = try JSONEncoder().encode(HostRequest(params: desiredHost))
+            let response = try await send(bytes, id: Self.hostPublicationID)
+            guard child?.generation == generation else { throw Self.exited }
+            let reply = try JSONDecoder().decode(HostReply.self, from: response)
+            if let error = reply.error { throw error }
+            guard reply.result?.ok == true else { throw Self.badMessage }
+            publishedHost = desiredHost
+        }
     }
 
     func stop() {
@@ -182,6 +231,7 @@ actor AccountKernelProcess: AccountKernelBridge {
             let reply = try JSONDecoder().decode(StartReply.self, from: response)
             if let error = reply.error { throw error }
             guard reply.result != nil else { throw Self.badMessage }
+            try await publishHost()
         } catch {
             close(generation, with: error)
             throw error
@@ -239,6 +289,7 @@ actor AccountKernelProcess: AccountKernelBridge {
     private func close(_ generation: UUID, with error: Error) {
         guard let child, child.generation == generation else { return }
         self.child = nil
+        publishedHost = nil
         readTask?.cancel()
         readTask = nil
         readBuffer.removeAll(keepingCapacity: false)

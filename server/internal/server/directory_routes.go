@@ -146,9 +146,8 @@ func (s *Services) auditSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func validSessionReport(r wire.SessionAuditRequest) bool {
-	line, hasLine := strings.CutPrefix(r.Route, "line:")
 	return wire.ValidDeviceUUID(r.Peer) && (r.Role == "viewer" || r.Role == "host") &&
-		r.Mode == "account" && (r.Route == "lan" || r.Route == "relay" || hasLine && wire.ValidLineID(line)) &&
+		r.Mode == "account" && r.ValidRoute() &&
 		r.StartedAt > 0 && r.EndedAt >= r.StartedAt &&
 		(r.Result == "ok" || r.Result == "failed" || r.Result == "denied") &&
 		len(r.Reason) <= 256 && !strings.ContainsFunc(r.Reason, unicode.IsControl)
