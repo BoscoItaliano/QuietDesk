@@ -1,0 +1,259 @@
+package lines
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/netip"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+
+	"quietdesk/server/internal/headscale"
+)
+
+type Grant struct {
+	ID     string
+	Source netip.Addr
+	Target netip.Addr
+	Port   uint16
+}
+
+type acl struct {
+	Action      string   `json:"action"`
+	Source      []string `json:"src"`
+	Destination []string `json:"dst"`
+}
+
+func makePolicy(isolation string, users []string, grants []Grant) string {
+	if len(users) == 0 {
+		grants = nil
+	}
+	rules := make([]acl, 0, len(users)+len(grants))
+	add := func(src, dst string) {
+		rules = append(rules, acl{Action: "accept", Source: []string{src}, Destination: []string{dst}})
+	}
+	if isolation == AutogroupSelf {
+		if len(users) > 0 {
+			add("autogroup:member", "autogroup:self:*")
+		}
+	} else {
+		for _, name := range users {
+			add(name+"@", name+"@:*")
+		}
+	}
+	for _, grant := range grants {
+		add(grant.Source.String(), net.JoinHostPort(grant.Target.String(), strconv.Itoa(int(grant.Port))))
+	}
+	// A non-nil, empty ACL list is Headscale's deny-all policy.
+	data, _ := json.Marshal(struct {
+		ACLs []acl `json:"acls"`
+	}{rules})
+	return string(data)
+}
+
+func (s *Service) userNames(ctx context.Context, id string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT hs_user_name FROM account_hs WHERE instance_id=? AND hs_user_id NOT LIKE 'pending:%' ORDER BY hs_user_name", id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var users []string
+	for rows.Next() {
+		var user string
+		if err := rows.Scan(&user); err != nil {
+			return nil, err
+		}
+		users = append(users, user)
+	}
+	return users, rows.Err()
+}
+
+type policyWorker struct {
+	mu        sync.Mutex
+	operation sync.Mutex
+	wake      chan struct{}
+	updated   chan struct{}
+	version   uint64
+	applied   uint64
+	grants    []Grant
+	running   bool
+	terminal  error
+}
+
+func (s *Service) worker(id string) *policyWorker {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing := s.workers[id]; existing != nil {
+		return existing
+	}
+	item := &policyWorker{wake: make(chan struct{}, 1), updated: make(chan struct{})}
+	s.workers[id] = item
+	return item
+}
+
+func (s *Service) schedule(id string, grants []Grant, replace bool) uint64 {
+	item := s.worker(id)
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if replace {
+		item.grants = grants
+	}
+	item.version++
+	if !item.running {
+		item.running = true
+		go s.runPolicy(id, item)
+	}
+	select {
+	case item.wake <- struct{}{}:
+	default:
+	}
+	return item.version
+}
+
+// SetGrants supplies the complete temporary authorization set for the instance.
+func (s *Service) SetGrants(ctx context.Context, id string, grants []Grant) (uint64, error) {
+	item, err := instance(ctx, s.db, id)
+	if err != nil {
+		return 0, err
+	}
+	if len(grants) > 0 && (!item.GrantsEnabled || len(grants) > item.MaxActiveGrants) {
+		return 0, errors.New("Headscale temporary authorizations are unavailable")
+	}
+	sorted := slices.Clone(grants)
+	slices.SortFunc(sorted, func(a, b Grant) int {
+		if a.ID < b.ID {
+			return -1
+		}
+		if a.ID > b.ID {
+			return 1
+		}
+		return 0
+	})
+	for i, grant := range sorted {
+		if grant.ID == "" || (i > 0 && sorted[i-1].ID == grant.ID) ||
+			!overlayIP(grant.Source) || !overlayIP(grant.Target) || grant.Port == 0 {
+			return 0, errors.New("invalid Headscale temporary authorization")
+		}
+	}
+	return s.schedule(id, sorted, true), nil
+}
+
+func (s *Service) WaitForPolicy(ctx context.Context, id string, version uint64) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	item := s.worker(id)
+	for {
+		item.mu.Lock()
+		applied, notification, terminated := item.applied, item.updated, item.terminal
+		item.mu.Unlock()
+		if terminated != nil {
+			return terminated
+		}
+		if applied >= version {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case <-notification:
+		}
+	}
+}
+
+func (s *Service) runPolicy(id string, item *policyWorker) {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-item.wake:
+		}
+		if !delay(s.ctx, 500*time.Millisecond) {
+			return
+		}
+		backoff := time.Second
+		for {
+			item.mu.Lock()
+			version, applied, grants := item.version, item.applied, item.grants
+			item.mu.Unlock()
+			if version <= applied {
+				break
+			}
+			item.operation.Lock()
+			err := s.applyPolicy(s.ctx, id, grants)
+			item.operation.Unlock()
+			if errors.Is(err, sql.ErrNoRows) {
+				item.mu.Lock()
+				item.terminal = err
+				close(item.updated)
+				item.mu.Unlock()
+				return
+			}
+			if err == nil {
+				item.mu.Lock()
+				item.applied = version
+				close(item.updated)
+				item.updated = make(chan struct{})
+				item.mu.Unlock()
+				break
+			}
+			_, _ = s.db.ExecContext(s.ctx, `UPDATE hs_instances SET health_json=json_set(health_json,'$.policyFailed',json('true')) WHERE id=?`, id)
+			if !delay(s.ctx, backoff) {
+				return
+			}
+			backoff = min(2*backoff, 4*time.Second)
+		}
+	}
+}
+
+func (s *Service) applyPolicy(ctx context.Context, id string, grants []Grant) error {
+	item, err := instance(ctx, s.db, id)
+	if err != nil {
+		return err
+	}
+	client, err := s.client(item)
+	if err != nil {
+		return err
+	}
+	users, err := s.userNames(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !item.GrantsEnabled {
+		grants = nil
+	}
+	want := makePolicy(item.Isolation, users, grants)
+	current, err := client.Policy(ctx)
+	if err != nil && !errors.Is(err, headscale.ErrPolicyMissing) {
+		return err
+	}
+	if err == nil {
+		if current.UpdatedAt == nil || (current.Text != want && item.policyHash != policyHash(current.Text)) {
+			return ErrPolicyConfirmation
+		}
+	}
+	if current.Text != want {
+		if err := client.PutPolicy(ctx, want); err != nil {
+			return err
+		}
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE hs_instances SET policy_hash=?,
+		health_json=json_set(health_json,'$.policyFailed',json('false')) WHERE id=?`, policyHash(want), id)
+	return err
+}
+
+func delay(ctx context.Context, duration time.Duration) bool {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}

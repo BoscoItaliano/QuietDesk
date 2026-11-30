@@ -170,7 +170,7 @@
 | 接口 | 鉴权 | 请求 | 响应 | 特有错误 |
 | --- | --- | --- | --- | --- |
 | `GET /lines` | 设备 | 无 | 线路列表，见下 | 无 |
-| `POST /lines/{id}/enroll` | 设备 | 空对象 | `{"mode": "authKey", "authKey", "expiresAt"}` 或 `{"mode": "interactive"}` | `line_unavailable`、`capacity`、`upstream_error` |
+| `POST /lines/{id}/enroll` | 设备 | 空对象 | `{"mode": "authKey", "authKey", "expiresAt", "controlURL"?}` 或 `{"mode": "interactive"}` | `line_unavailable`、`capacity`、`upstream_error` |
 | `POST /lines/{id}/node` | 设备 | `{"ip", "hostname"}` | `{"ok": true, "verified": true}` | `line_unavailable` |
 
 ```json
@@ -185,7 +185,7 @@
 - `priority` 越小越优先。个人线路默认 10，公共网络固定 20。
 - `available` 为假时 `reason` 取 `capacity`（容量已满）、`disabled`（账号无权使用）、`unhealthy`（实例异常）。此时不得调用 `enroll`。
 - `kind` 为 `tailscale` 时 `controlURL` 为空串。
-- 公共网络的账号在首次调用 `enroll` 时被分配到实例。分配后 `controlURL` 不再变化，除非管理员迁移账号并推送 `lines.changed`。
+- 公共网络的账号在首次调用 `enroll` 时被分配到实例。入网响应中的可选 `controlURL` 是签发该密钥的公共实例地址，客户端应使用它。旧服务省略该字段时，重新读取 `GET /lines` 后再使用密钥。分配后 `controlURL` 不再变化，除非管理员迁移账号并推送 `lines.changed`。
 - `enroll` 返回的密钥只能使用一次，10 分钟内有效。`shared_key` 方式返回用户保存的那一把密钥。
 - `/lines/{id}/node` 在节点上线或地址变化时调用。公共网络会向 Headscale 核实主机名为 `hostname` 的节点属于该账号且地址一致，核实失败时 `verified` 为假，目录里不出现该地址。
 - 个人线路在阶段三之前不出现在列表里。

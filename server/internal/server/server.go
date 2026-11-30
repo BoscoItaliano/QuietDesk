@@ -26,6 +26,8 @@ type Options struct {
 	Events     events.Publisher
 	CertSHA256 string
 	Mount      func(*http.ServeMux, *Services)
+
+	LinesContext context.Context
 }
 
 func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *http.ServeMux {
@@ -72,5 +74,6 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 			Keys     bool `json:"keys"`
 		}{ready, databaseReady, keysReady})
 	})
+	services.mountLines(mux)
 	return mux
 }

@@ -66,9 +66,11 @@
 | `web_links` | `token_hash`、`account_id`、`expires_at`、`used_at` |
 | `web_sessions` | `id_hash`、`account_id`、`csrf`、`created_at`、`expires_at`、`ip`、`user_agent` |
 | `events` | `seq`（自增）、`account_id`、`device_uuid`（可空，空表示账号下全部设备）、`type`、`data_json`、`created_at` |
-| `hs_instances` | `id`、`name`、`control_url`、`api_key`（密）、`api_key_expires_at`（可空）、`max_accounts`、`max_nodes`、`isolation`、`grants_enabled`、`max_active_grants`、`enabled`、`health_json` |
+| `hs_instances` | `id`、`name`、`control_url`、`management_url`（可空，仅管理员）、`api_key`（密）、`api_key_expires_at`（可空）、`max_accounts`、`max_nodes`、`isolation`、`grants_enabled`、`max_active_grants`、`enabled`、`health_json` |
 | `account_hs` | `account_id`、`instance_id`、`hs_user_id`、`hs_user_name` |
-| `device_nodes` | `device_uuid`、`line_id`、`ip`、`hostname`、`hs_node_id`（可空）、`verified`、`updated_at` |
+| `device_nodes` | `device_uuid`、`line_id`、`account_id`、`hs_instance_id`（公共线路）、`ip`、`hostname`、`hs_node_id`（可空）、`verified`、`updated_at` |
+| `hs_cleanup` | `instance_id`、`user_id`、`user_name`、`hostname`、`account_id`、`device_uuid`。持久记录待删除的公共节点或用户 |
+| `hs_issued_keys` | `instance_id`、`key_id`、`device_uuid`、`account_id`、`expires_at`、`revoke`。仅保存可撤销的上游记录 ID |
 | `account_lines`（阶段三） | `id`、`account_id`、`kind`、`name`、`control_url`、`enrollment`、`secret`（密，可空）、`secret_expires_at`（可空）、`priority`、`enabled` |
 | `relay_nodes`（阶段二） | `id`、`name`、`address`、`cert_sha256`（可空）、`region`、`enabled`、`health_json` |
 | `sessions`（阶段二） | `id`、`viewer_device`、`viewer_account`、`host_device`、`host_account`、`routes_json`、`state`、`result`、`created_at`、`started_at`、`ended_at`、`last_heartbeat_at` |
@@ -100,18 +102,18 @@
 
 ### 5.2 Headscale 接口
 
-实现前必须用目标实例的 `/api/v1/docs` 核对路径与字段。当前按 v0.29 系列设计，要求 Headscale 不低于 v0.29.8，并配置 `policy.mode: database`。
+Headscale 须为 v0.29.8 或更新版本，并使用 `policy.mode: database`。v0.29.8 的文档在 `/swagger`，机器可读规范在 `/swagger/v1/openapiv2.json`。
 
 | 用途 | 接口 |
 | --- | --- |
 | 版本 | `GET /version` |
-| 创建、查询、删除用户 | `POST /api/v1/user`、`GET /api/v1/user?name=`、`DELETE /api/v1/user/{id}` |
-| 签发预授权密钥 | `POST /api/v1/preauthkey`，`reusable` 为假、`ephemeral` 为假、`expiration` 为 10 分钟后 |
-| 列出、删除节点 | `GET /api/v1/node?user=`、`DELETE /api/v1/node/{id}` |
-| 读取、写入策略 | `GET /api/v1/policy`、`PUT /api/v1/policy` |
+| 创建、查询、删除用户 | `POST /api/v1/user`、`GET /api/v1/user?name=<用户名>`、`DELETE /api/v1/user/{id}`。用户 ID 为十进制字符串 |
+| 签发预授权密钥 | `POST /api/v1/preauthkey`，`user` 为用户数字 ID 的字符串，`reusable` 和 `ephemeral` 为假，`expiration` 为 10 分钟后（RFC 3339）。响应为 `preAuthKey` 对象 |
+| 列出、删除节点 | `GET /api/v1/node?user=<用户名>`、`DELETE /api/v1/node/{id}`。原始主机名为 `name`，地址为 `ipAddresses` |
+| 读取、写入策略 | `GET /api/v1/policy`、`PUT /api/v1/policy`，请求与响应的 `policy` 字段为策略文本字符串 |
 
-- 客户端使用 Bearer API Key，超时 10 秒，不跟随重定向。
-- 接入实例时自检：版本达标；API Key 可用；能读取或写入策略（据此判断策略模式）。任何一项失败都不保存，并给出具体原因。
+- 管理接口使用 Bearer API Key，超时 10 秒，不跟随重定向。可配置独立的管理员管理地址，默认使用公开控制地址。设备只获取公开控制地址。
+- 接入实例时自检：版本达标；API Key 可用；实际写入策略并核对读回内容。新数据库首次读策略可能返回尚未配置的错误。任何一项失败都不保存，并给出具体原因。
 - 账号服务独占该实例的策略文档。接入时如果实例已有非本服务生成的策略，要求管理员确认覆盖。
 
 ### 5.3 策略生成
@@ -129,16 +131,16 @@
 }
 ```
 
-- `isolation` 为 `explicit`（默认）时按上例逐账号生成。为 `autogroup_self` 时隔离规则只有一条 `{"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self:*"]}`，账号增减不触发写入。
+- `isolation` 为 `explicit`（默认）时按上例逐账号生成。为 `autogroup_self` 时隔离规则只有一条 `{"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self:*"]}`，已有账号时，账号数量变化不触发写入。首次分配和最后一个账号移除时切换空策略。
 - 规则按账号用户名、再按授权 ID 排序，保证相同输入生成相同文档。内容未变化时不写入。
 - 每个实例一个写入协程，合并 500 毫秒内的变更后整体写入。失败按 1、2、4 秒退避重试并记录到健康状态。
-- 写入方提供"等待某一版本生效"的接口，供会话牵线使用，等待上限 3 秒。
+- 写入方提供"等待某一版本生效"的接口，供会话牵线使用，等待上限 3 秒，以 Headscale 接受并读回该文档为准。节点收到并应用规则须在 WP-09 验证。
 - 没有任何账号时写入一份 `acls` 为空数组的策略，即全部拒绝。
 
 ### 5.4 节点核实与清理
 
-- 公共网络节点的主机名固定为 `qd-<设备 ID>`。设备调用 `/lines/platform/node` 时，账号服务在该账号的 Headscale 用户下查找这个主机名，以 Headscale 返回的地址为准写入 `device_nodes`。
-- 设备被撤销时删除其节点。账号被删除时删除节点与用户，并重新生成策略。
+- 公共网络节点的主机名固定为 `qd-<设备 ID>`。设备调用 `/lines/platform/node` 时，账号服务在该账号的 Headscale 用户下查找这个主机名，以 Headscale 返回的地址为准写入 `device_nodes`，同时记录核实所属账号和实例。目录只发布仍匹配的归属。
+- 设备被撤销、删除或切换账号时，立即移除其目录地址并持久排队清理旧节点和仍有效的入网密钥。账号被删除时清理该账号的节点与用户，并重新生成策略。
 - 每 10 分钟对账一次：实例上存在但 `device_nodes` 里没有、且属于 `qd-` 用户的节点记为孤儿，在后台列出，由管理员清理。
 
 ### 5.5 健康检查

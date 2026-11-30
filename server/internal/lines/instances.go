@@ -1,0 +1,411 @@
+// Package lines owns public network assignment, verified addresses and Headscale policy.
+package lines
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/clock"
+	"quietdesk/server/internal/events"
+	"quietdesk/server/internal/headscale"
+	"quietdesk/server/internal/secret"
+	"quietdesk/server/internal/store"
+)
+
+const (
+	Platform      = "platform"
+	Explicit      = "explicit"
+	AutogroupSelf = "autogroup_self"
+)
+
+var (
+	ErrPolicyConfirmation = errors.New("确认覆盖现有 Headscale 策略后才能接入")
+	ErrUnsupportedVersion = errors.New("需要 Headscale v0.29.8 或更新版本")
+	ErrInstanceInUse      = errors.New("实例仍有分配或待清理资源")
+	ErrManagementOrigin   = errors.New("该控制地址或管理地址已登记")
+)
+
+type Health struct {
+	CheckedAt    int64    `json:"checkedAt"`
+	Version      string   `json:"version"`
+	Failures     int      `json:"failures"`
+	Nodes        int      `json:"nodes"`
+	PolicyFailed bool     `json:"policyFailed"`
+	Orphans      []Orphan `json:"orphans,omitempty"`
+}
+
+type Orphan struct {
+	ID       string `json:"id"`
+	Hostname string `json:"hostname"`
+	User     string `json:"user"`
+}
+
+type Instance struct {
+	ID, Name, ControlURL, ManagementURL string
+	APIKeyExpiresAt                     *int64
+	MaxAccounts, MaxNodes               int
+	Isolation                           string
+	GrantsEnabled                       bool
+	MaxActiveGrants                     int
+	Enabled                             bool
+	AccountCount                        int
+	Health                              Health
+}
+
+type InstanceConfig struct {
+	Instance
+	APIKey string
+}
+
+type Service struct {
+	db     *sql.DB
+	cipher *secret.Cipher
+	clock  clock.Clock
+	events events.Publisher
+	ctx    context.Context
+
+	changes  sync.Mutex
+	cleaning sync.Mutex
+	mu       sync.Mutex
+	workers  map[string]*policyWorker
+}
+
+func New(ctx context.Context, db *sql.DB, cipher *secret.Cipher, clk clock.Clock, publisher events.Publisher) *Service {
+	return &Service{ctx: ctx, db: db, cipher: cipher, clock: clk, events: publisher, workers: make(map[string]*policyWorker)}
+}
+
+type storedInstance struct {
+	Instance
+	sealedKey  []byte
+	policyHash string
+}
+
+func (i Instance) origin() string {
+	if i.ManagementURL != "" {
+		return i.ManagementURL
+	}
+	return i.ControlURL
+}
+
+func (i Instance) healthy() bool {
+	return i.Health.CheckedAt != 0 && i.Health.Failures < 3 && headscale.SupportedVersion(i.Health.Version)
+}
+
+const instanceSelect = `SELECT h.id,h.name,h.control_url,h.management_url,h.api_key,h.api_key_expires_at,
+	h.max_accounts,h.max_nodes,h.isolation,h.grants_enabled,h.max_active_grants,h.enabled,h.health_json,h.policy_hash,
+	(SELECT count(*) FROM account_hs a WHERE a.instance_id=h.id) FROM hs_instances h`
+
+type scanner interface{ Scan(...any) error }
+
+func scanInstance(r scanner) (storedInstance, error) {
+	var result storedInstance
+	var management, hash sql.NullString
+	var health string
+	err := r.Scan(&result.ID, &result.Name, &result.ControlURL, &management, &result.sealedKey, &result.APIKeyExpiresAt,
+		&result.MaxAccounts, &result.MaxNodes, &result.Isolation, &result.GrantsEnabled, &result.MaxActiveGrants,
+		&result.Enabled, &health, &hash, &result.AccountCount)
+	result.ManagementURL, result.policyHash = management.String, hash.String
+	if err == nil {
+		err = json.Unmarshal([]byte(health), &result.Health)
+	}
+	return result, err
+}
+
+func instance(ctx context.Context, db store.DBTX, id string) (storedInstance, error) {
+	return scanInstance(db.QueryRowContext(ctx, instanceSelect+" WHERE h.id=?", id))
+}
+
+func instances(ctx context.Context, db store.DBTX) ([]storedInstance, error) {
+	rows, err := db.QueryContext(ctx, instanceSelect+" ORDER BY h.id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []storedInstance{}
+	for rows.Next() {
+		item, err := scanInstance(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, item)
+	}
+	return result, rows.Err()
+}
+
+func (s *Service) ListInstances(ctx context.Context) ([]Instance, error) {
+	items, err := instances(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]Instance, 0, len(items))
+	for _, item := range items {
+		result = append(result, item.Instance)
+	}
+	return result, nil
+}
+
+func (s *Service) client(item storedInstance) (headscale.Client, error) {
+	key, err := s.cipher.Open(item.sealedKey, []byte("headscale:"+item.ID))
+	if err != nil {
+		return headscale.Client{}, err
+	}
+	defer clear(key)
+	return headscale.New(item.origin(), string(key)), nil
+}
+
+func validateConfig(cfg InstanceConfig) (InstanceConfig, error) {
+	var err error
+	cfg.Name = strings.TrimSpace(cfg.Name)
+	cfg.ControlURL, err = headscale.Origin(cfg.ControlURL)
+	if err != nil {
+		return cfg, err
+	}
+	if cfg.ManagementURL != "" {
+		cfg.ManagementURL, err = headscale.Origin(cfg.ManagementURL)
+		if err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.Isolation == "" {
+		cfg.Isolation = Explicit
+	}
+	if cfg.Name == "" || len(cfg.Name) > 120 || strings.ContainsFunc(cfg.Name, unicode.IsControl) ||
+		cfg.MaxAccounts <= 0 || cfg.MaxNodes <= 0 || cfg.MaxActiveGrants < 0 ||
+		(cfg.Isolation != Explicit && cfg.Isolation != AutogroupSelf) ||
+		len(cfg.APIKey) > 512 || strings.ContainsFunc(cfg.APIKey, func(r rune) bool { return r < 33 || r > 126 }) {
+		return cfg, errors.New("公共网络实例的字段无效")
+	}
+	return cfg, nil
+}
+
+func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confirmReplacePolicy bool) (Instance, error) {
+	cfg, err := validateConfig(cfg)
+	if err != nil {
+		return Instance{}, err
+	}
+	s.changes.Lock()
+	defer s.changes.Unlock()
+
+	var old storedInstance
+	if cfg.ID != "" {
+		old, err = instance(ctx, s.db, cfg.ID)
+		if err != nil {
+			return Instance{}, err
+		}
+		if old.ControlURL != cfg.ControlURL || old.origin() != cfg.origin() {
+			used, err := resourcesInUse(ctx, s.db, old.ID)
+			if err != nil {
+				return Instance{}, err
+			}
+			if used {
+				return Instance{}, ErrInstanceInUse
+			}
+		}
+	} else {
+		var id [12]byte
+		rand.Read(id[:])
+		cfg.ID = hex.EncodeToString(id[:])
+	}
+	var duplicate bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM hs_instances
+		WHERE id<>? AND (control_url=? OR coalesce(management_url,control_url)=?))`,
+		cfg.ID, cfg.ControlURL, cfg.origin()).Scan(&duplicate); err != nil {
+		return Instance{}, err
+	}
+	if duplicate {
+		return Instance{}, ErrManagementOrigin
+	}
+
+	candidate := storedInstance{Instance: cfg.Instance}
+	if cfg.APIKey != "" {
+		candidate.sealedKey = s.cipher.Seal([]byte(cfg.APIKey), []byte("headscale:"+cfg.ID))
+	} else if old.ID != "" && old.origin() == cfg.origin() {
+		candidate.sealedKey = old.sealedKey
+	} else {
+		return Instance{}, errors.New("请提供该管理地址的 API Key")
+	}
+	client, err := s.client(candidate)
+	if err != nil {
+		return Instance{}, err
+	}
+	worker := s.worker(cfg.ID)
+	worker.operation.Lock()
+	defer worker.operation.Unlock()
+
+	version, nodes, err := checkUpstream(ctx, client)
+	if err != nil {
+		return Instance{}, err
+	}
+	current, readErr := client.Policy(ctx)
+	if readErr != nil && !errors.Is(readErr, headscale.ErrPolicyMissing) {
+		return Instance{}, readErr
+	}
+	if readErr == nil {
+		if current.UpdatedAt == nil {
+			return Instance{}, errors.New("Headscale 需使用数据库策略模式")
+		}
+		if (old.origin() != cfg.origin() || old.policyHash != policyHash(current.Text)) && !confirmReplacePolicy {
+			return Instance{}, ErrPolicyConfirmation
+		}
+	}
+	users, err := s.userNames(ctx, cfg.ID)
+	if err != nil {
+		return Instance{}, err
+	}
+	worker.mu.Lock()
+	grants := append([]Grant(nil), worker.grants...)
+	worker.mu.Unlock()
+	if !cfg.GrantsEnabled {
+		grants = nil
+	} else if len(grants) > cfg.MaxActiveGrants {
+		return Instance{}, ErrInstanceInUse
+	}
+	desired := makePolicy(cfg.Isolation, users, grants)
+	if old.ID == "" || old.origin() != cfg.origin() || current.Text != desired {
+		if err := client.PutPolicy(ctx, desired); err != nil {
+			return Instance{}, err
+		}
+	}
+	cfg.AccountCount = old.AccountCount
+	cfg.Health = Health{Version: version, Nodes: len(nodes), CheckedAt: s.clock.Now().Unix(), Orphans: old.Health.Orphans}
+	rawHealth, err := json.Marshal(cfg.Health)
+	if err != nil {
+		return Instance{}, err
+	}
+	err = store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO hs_instances
+			(id,name,control_url,management_url,api_key,api_key_expires_at,max_accounts,max_nodes,
+			isolation,grants_enabled,max_active_grants,enabled,health_json,policy_hash)
+			VALUES (?,?,?,nullif(?,''),?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(id) DO UPDATE SET name=excluded.name,control_url=excluded.control_url,management_url=excluded.management_url,
+				api_key=excluded.api_key,api_key_expires_at=excluded.api_key_expires_at,max_accounts=excluded.max_accounts,
+				max_nodes=excluded.max_nodes,isolation=excluded.isolation,grants_enabled=excluded.grants_enabled,
+				max_active_grants=excluded.max_active_grants,enabled=excluded.enabled,health_json=excluded.health_json,
+				policy_hash=excluded.policy_hash`,
+			cfg.ID, cfg.Name, cfg.ControlURL, cfg.ManagementURL, candidate.sealedKey, cfg.APIKeyExpiresAt, cfg.MaxAccounts,
+			cfg.MaxNodes, cfg.Isolation, cfg.GrantsEnabled, cfg.MaxActiveGrants, cfg.Enabled, string(rawHealth), policyHash(desired))
+		if err != nil {
+			return err
+		}
+		return s.changed(ctx, tx, cfg.ID)
+	})
+	if err == nil && !cfg.GrantsEnabled {
+		s.schedule(cfg.ID, nil, true)
+	}
+	return cfg.Instance, err
+}
+
+func checkUpstream(ctx context.Context, client headscale.Client) (string, []headscale.Node, error) {
+	version, err := client.Version(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	if !headscale.SupportedVersion(version) {
+		return "", nil, ErrUnsupportedVersion
+	}
+	nodes, err := client.Nodes(ctx, "")
+	return version, nodes, err
+}
+
+func (s *Service) DeleteInstance(ctx context.Context, id string) error {
+	s.changes.Lock()
+	defer s.changes.Unlock()
+	worker := s.worker(id)
+	worker.operation.Lock()
+	defer worker.operation.Unlock()
+	return store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
+		used, err := resourcesInUse(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if used {
+			return ErrInstanceInUse
+		}
+		result, err := tx.ExecContext(ctx, "DELETE FROM hs_instances WHERE id=?", id)
+		if err != nil {
+			return err
+		}
+		if rows, err := result.RowsAffected(); err != nil {
+			return err
+		} else if rows == 0 {
+			return sql.ErrNoRows
+		}
+		return s.changed(ctx, tx, id)
+	})
+}
+
+func resourcesInUse(ctx context.Context, db store.DBTX, id string) (bool, error) {
+	var used bool
+	err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_hs WHERE instance_id=?
+		UNION ALL SELECT 1 FROM hs_cleanup WHERE instance_id=?
+		UNION ALL SELECT 1 FROM hs_issued_keys WHERE instance_id=?)`, id, id, id).Scan(&used)
+	return used, err
+}
+
+func (s *Service) changed(ctx context.Context, tx *sql.Tx, id string) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES ('lines_rev','1')
+		ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)`); err != nil {
+		return err
+	}
+	revision, err := readRevision(ctx, tx)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT account_id FROM account_hs WHERE instance_id=?", id)
+	if err != nil {
+		return err
+	}
+	var accounts []string
+	for rows.Next() {
+		var account string
+		if err := rows.Scan(&account); err != nil {
+			rows.Close()
+			return err
+		}
+		accounts = append(accounts, account)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, account := range accounts {
+		if s.events != nil {
+			if err := s.events.Publish(ctx, tx, events.Notification{AccountID: account, Type: wire.EventLinesChanged, Data: wire.RevisionEvent{Rev: revision}}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func readRevision(ctx context.Context, db store.DBTX) (int64, error) {
+	var value string
+	err := db.QueryRowContext(ctx, "SELECT value FROM meta WHERE key='lines_rev'").Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(value, 10, 64)
+}
+
+func policyHash(policy string) string {
+	sum := sha256.Sum256([]byte(policy))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Service) expiredKey(item Instance) bool {
+	return item.APIKeyExpiresAt != nil && *item.APIKeyExpiresAt <= s.clock.Now().Unix()
+}

@@ -266,7 +266,8 @@ func serve(ctx context.Context, opts options, id string, ring keys.Ring, stderr 
 		return err
 	}
 	app := server.Options{ServerID: id, Name: "QuietDesk", Version: version, PublicURL: opts.publicURL,
-		Proxy: opts.proxy, Mail: mailer, CertSHA256: opts.certSHA256}
+		Proxy: opts.proxy, Mail: mailer, CertSHA256: opts.certSHA256,
+		LinesContext: ctx, Features: wire.ServerFeatures{PlatformNetwork: true}}
 	handler := httpx.Handler(server.Routes(ring.DB, ring, app, logger), opts.proxy, logger)
 	listener, err := net.Listen("tcp", opts.listen)
 	if err != nil {

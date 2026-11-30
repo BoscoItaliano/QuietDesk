@@ -281,9 +281,10 @@ type Line struct {
 }
 
 type LineEnrollResponse struct {
-	Mode      string `json:"mode"`
-	AuthKey   string `json:"authKey,omitempty"`
-	ExpiresAt int64  `json:"expiresAt,omitempty"`
+	Mode       string `json:"mode"`
+	AuthKey    string `json:"authKey,omitempty"`
+	ExpiresAt  int64  `json:"expiresAt,omitempty"`
+	ControlURL string `json:"controlURL,omitempty"`
 }
 
 type LineNodeRequest struct {
