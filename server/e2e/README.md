@@ -35,3 +35,19 @@ QUIETDESK_RELAY_SYNC_FIXTURE=1 ./work/relay-sync-fixture/relay-sync-fixture -tes
 ```
 
 用该账号信息通过正式内核接口登录。中继接入码由夹具生成，通过签名同步请求下发给设备。发送一行 `{"op":"delete"}` 删除同步配置，或发送 `{"op":"restore"}` 重新添加。操作提交后返回一行 `{"type":"ack","op":"<operation>"}`。重新添加时生成新的配置 ID，使用同一个测试中继及接入码。关闭 stdin 或发送 `SIGTERM` 后等待退出。
+
+## 公共网络容量测试
+
+容量测试使用临时 SQLite、回环 Headscale 与合成账号。假 Headscale 默认 400 个账号，真实 Headscale 默认 100 个账号。每个账号先登记一台设备，随后用最多八个签名客户端并行调用正式入网接口。真实模式另从这 100 个账号选两台设备在私有 DERP 上实测一次临时授权和撤销。
+
+```sh
+mkdir -p outputs/account-wp43/capacity
+QUIETDESK_HEADSCALE_CAPACITY_FAKE=1 \
+QUIETDESK_HEADSCALE_CAPACITY_OUTPUT="$PWD/outputs/account-wp43/capacity/headscale-fake.json" \
+go -C server test -mod=readonly ./e2e -run '^TestFakeHeadscalePolicyCapacity$' -count=1 -v
+
+QUIETDESK_HEADSCALE_CAPACITY_OUTPUT="$PWD/outputs/account-wp43/capacity/headscale-real.json" \
+./scripts/run-account-headscale-checks.sh --capacity
+```
+
+仅预检时可通过 `QUIETDESK_HEADSCALE_CAPACITY_ACCOUNTS` 调小规模。结果记录实际规模、请求与策略写入延迟、错误数、SQLite 文件大小，以及资源采样。在同一 Go 进程中运行的服务、客户端和测量夹具共享 CPU 与峰值内存数据。真实 Headscale 另有独立进程样本。
