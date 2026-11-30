@@ -108,6 +108,7 @@ struct SessionToolsPresentation {
     let control: SessionControlPresentation
     let keyboardSummary: String
     var fileTransferAvailable = true
+    var standaloneServicesAvailable = true
 
     var connectionSummary: String {
         if connected { return latency.isEmpty ? "已连接" : "已连接 · \(latency)" }
@@ -117,7 +118,8 @@ struct SessionToolsPresentation {
     func isEnabled(_ action: SessionToolAction) -> Bool {
         switch action {
         case .sendText, .receiveText, .captureFrame: return connected
-        case .fileTransfer: return fileTransferAvailable
+        case .fileTransfer: return standaloneServicesAvailable && fileTransferAvailable
+        case .portMapping: return standaloneServicesAvailable
         case .endSession: return hasSession || fullScreen
         default: return true
         }
@@ -220,10 +222,12 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
                             Divider().padding(.leading, 32)
                             navigationRow(.privacy)
                             Divider().padding(.leading, 32)
-                            navigationRow(.fileTransfer)
-                            Divider().padding(.leading, 32)
-                            navigationRow(.portMapping)
-                            Divider().padding(.leading, 32)
+                            if presentation.standaloneServicesAvailable {
+                                navigationRow(.fileTransfer)
+                                Divider().padding(.leading, 32)
+                                navigationRow(.portMapping)
+                                Divider().padding(.leading, 32)
+                            }
                             navigationRow(.traffic)
                         }
                         .background(DeskPalette.insetBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))

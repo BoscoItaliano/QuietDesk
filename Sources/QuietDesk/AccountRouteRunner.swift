@@ -3,14 +3,20 @@ import Network
 import QuietDeskCore
 
 struct AccountLaunchTarget: Sendable {
-    let peer: AccountPeerState
+    let peer: AccountPeerState?
+    let nid: Int
     let accountID: UUID
     let installationID: UUID
     let serverURL: String
     let recordID: UUID?
     let savesRecord: Bool
+    var discoversByID = false
 
-    var address: String { "qd:\(peer.nid)" }
+    var address: String { "qd:\(nid)" }
+    var name: String { peer?.name ?? (try? AccountAddress(nid: nid).displayName) ?? address }
+    var identity: RemoteSessionTargetIdentity {
+        .init(recordID: peer?.uuid ?? recordID, address: address)
+    }
 
     func matches(_ snapshot: AccountStateSnapshot?) -> Bool {
         guard let snapshot else { return false }
@@ -26,16 +32,20 @@ final class AccountRouteLease {
     let route: AccountRoutePlan.Route
     private let bridge: any AccountKernelBridge
     private var localPort: UInt16?
+    let relay: RelayViewerBridge?
 
-    init(host: String, port: UInt16, route: AccountRoutePlan.Route, bridge: any AccountKernelBridge, localPort: UInt16? = nil) {
+    init(host: String, port: UInt16, route: AccountRoutePlan.Route, bridge: any AccountKernelBridge, localPort: UInt16? = nil,
+         relay: RelayViewerBridge? = nil) {
         self.host = host
         self.port = port
         self.route = route
         self.bridge = bridge
         self.localPort = localPort
+        self.relay = relay
     }
 
     func close() {
+        relay?.stop()
         guard let localPort else { return }
         self.localPort = nil
         let bridge = bridge
@@ -59,10 +69,10 @@ struct AccountRouteRunner {
         let lease: AccountRouteLease
         let cache: Cache
         let reusedCredential: Bool
+        var session: String? = nil
     }
 
-    private struct Peer: Encodable { let uuid: String }
-    private struct Open: Encodable { let line: String; let ip: String; let port: UInt16 }
+    private struct Open: Encodable { let line: String; let ip: String; let port: UInt16; let session: String? }
     private struct Opened: Decodable { let localPort: UInt16 }
     private struct Port: Encodable { let localPort: UInt16 }
     private struct OK: Decodable { let ok: Bool }
@@ -80,45 +90,90 @@ struct AccountRouteRunner {
 
     let bridge: any AccountKernelBridge
 
-    func connect(_ target: AccountLaunchTarget, cached: Cache?) async throws -> Resolved {
-        if let cached, cached.valid, cached.host.uuid == target.peer.uuid {
+    func connect(_ target: AccountLaunchTarget, cached: Cache?, secret: String? = nil, trusted: TrustedIDHost? = nil,
+                 peerAssist: RelayPeerAssistMode = .off,
+                 onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> Resolved {
+        if target.peer == nil && (secret?.isEmpty ?? true) && trusted == nil {
+            throw AccountKernelError(code: "id_code_required", message: "请输入对方的验证码或固定密码。")
+        }
+        if let cached, cached.valid, cached.host.uuid == target.peer?.uuid {
             do {
-                let lease = try await open(cached.route)
+                let lease = try await open(cached.route, peerAssist: peerAssist)
                 return Resolved(lease: lease, cache: cached, reusedCredential: true)
             } catch is CancellationError { throw CancellationError() }
             catch { try Task.checkCancellation() }
         }
-        let plan: AccountRoutePlan = try await bridge.call("account.routes", params: Peer(uuid: target.peer.uuid.uuidString.lowercased()))
-        guard plan.mode == .account, plan.target.uuid == target.peer.uuid else {
-            throw AccountKernelError(code: "handshake", message: "账号线路的目标与所选设备不一致")
+        let plan: AccountRoutePlan
+        if let peer = target.peer, !target.discoversByID {
+            plan = try await AccountIDConnection.routes(for: peer.uuid, through: bridge)
+        }
+        else { plan = try await AccountIDConnection.routes(for: AccountAddress(nid: target.nid), through: bridge) }
+        let exchangeTarget: AccountExchangeTarget?
+        let session = plan.session
+        var succeeded = false
+        defer {
+            if !succeeded, let session {
+                let bridge = bridge
+                Task.detached { try? await AccountIDConnection.end(session, result: .failed, through: bridge) }
+            }
+        }
+        switch plan.mode {
+        case .account:
+            guard session == nil, let id = plan.target.uuid, target.peer == nil || id == target.peer?.uuid else {
+                throw invalidRoute
+            }
+            exchangeTarget = .account(id)
+        case .code:
+            guard let session, target.peer == nil, plan.target.nid == target.nid else { throw invalidRoute }
+            if let secret, !secret.isEmpty { exchangeTarget = .code(nid: target.nid, secret: secret, session: session) }
+            else if trusted != nil { exchangeTarget = nil }
+            else { throw AccountKernelError(code: "id_code_required", message: "请输入对方的验证码或固定密码。") }
         }
         var lastFailure: Error?
         var closedAfterPrefix = 0
         for route in plan.routes {
             try Task.checkCancellation()
+            if let relay = route.relay, let expected = plan.target.uuid ?? trusted?.peer.uuid, relay.deviceID != expected {
+                lastFailure = invalidRoute
+                continue
+            }
             let lease: AccountRouteLease
-            do { lease = try await open(route) }
+            do { lease = try await open(route, session: session, peerAssist: peerAssist) }
             catch { lastFailure = error; continue }
             do {
+                guard let exchangeTarget else {
+                    guard let trusted else { throw invalidRoute }
+                    succeeded = true
+                    return Resolved(lease: lease, cache: Cache(route: route, credential: trusted.credential, host: trusted.peer),
+                                    reusedCredential: true, session: session)
+                }
                 let socket = try await readyConnection(host: lease.host, port: lease.port,
                     timeout: route.kind == .lan ? .milliseconds(1500) : .seconds(5))
-                let outcome = try await AccountExchange.request(connection: socket, bridge: bridge, target: .account(target.peer.uuid))
+                let outcome = try await AccountExchange.request(connection: socket, bridge: bridge, target: exchangeTarget,
+                    onAwaitingHostResult: plan.mode == .code ? onAwaitingHostResult : nil)
                 switch outcome {
                 case .approved(let credential, let host):
-                    guard credential.scope == .full, host.uuid == target.peer.uuid else {
+                    let expectedScope: ConnectionCredentialScope = plan.mode == .account ? .full : .desktop
+                    guard credential.scope == expectedScope, host.nid == target.nid,
+                          plan.target.uuid.map({ $0 == host.uuid }) ?? true,
+                          route.relay.map({ $0.deviceID == host.uuid }) ?? true else {
                         throw AccountKernelError(code: "handshake", message: "对方返回的账号凭据不适用于此设备")
                     }
                     try Task.checkCancellation()
-                    return Resolved(lease: lease, cache: Cache(route: route, credential: credential, host: host), reusedCredential: false)
+                    succeeded = true
+                    return Resolved(lease: lease, cache: Cache(route: route, credential: credential, host: host),
+                                    reusedCredential: false, session: session)
                 case .rejected(let rejection):
                     throw AccountKernelError(code: rejection.reason,
-                        message: rejection.message ?? "对方拒绝了账号连接")
+                        message: plan.mode == .code ? AccountIDConnection.message(for: rejection)
+                            : rejection.message ?? "对方拒绝了账号连接")
                 }
             } catch let failure as AccountExchangeFailure {
+                let relayFailure = lease.relay?.setupFailure
                 lease.close()
                 if !failure.allowsAlternateRoute { throw failure }
-                lastFailure = failure
-                if failure.closedAfterPrefix { closedAfterPrefix += 1 }
+                lastFailure = relayFailure ?? failure
+                if relayFailure == nil, failure.closedAfterPrefix { closedAfterPrefix += 1 }
             } catch let refusal as AccountKernelError where refusal.code != "no_route" {
                 lease.close()
                 throw refusal
@@ -135,16 +190,16 @@ struct AccountRouteRunner {
         throw AccountKernelError(code: "no_route", message: lastFailure?.localizedDescription ?? "没有可达线路")
     }
 
-    func open(_ route: AccountRoutePlan.Route) async throws -> AccountRouteLease {
-        guard route.port > 0 else { throw invalidRoute }
+    func open(_ route: AccountRoutePlan.Route, session: String? = nil,
+              peerAssist: RelayPeerAssistMode = .off) async throws -> AccountRouteLease {
         switch route.kind {
         case .lan:
-            guard let host = route.host, !host.isEmpty else { throw invalidRoute }
+            guard session == nil, let host = route.host, !host.isEmpty, route.port > 0 else { throw invalidRoute }
             return AccountRouteLease(host: host, port: route.port, route: route, bridge: bridge)
         case .line:
-            guard let id = route.line, let ip = route.ip, !id.isEmpty, !ip.isEmpty else { throw invalidRoute }
+            guard let id = route.line, let ip = route.ip, !id.isEmpty, !ip.isEmpty, route.port > 0 else { throw invalidRoute }
             let bridge = bridge
-            let request = Open(line: id, ip: ip, port: route.port)
+            let request = Open(line: id, ip: ip, port: route.port, session: session)
             // Await ownership even if the UI has canceled, so a late allocated bridge can be closed.
             let opening = Task.detached {
                 try await bridge.call("account.line.open", params: request, as: Opened.self)
@@ -158,7 +213,8 @@ struct AccountRouteRunner {
             return AccountRouteLease(host: "127.0.0.1", port: opened.localPort, route: route,
                                      bridge: bridge, localPort: opened.localPort)
         case .relay:
-            throw invalidRoute
+            let opened = try await AccountIDConnection.openRelay(route, session: session, through: bridge, peerAssist: peerAssist)
+            return AccountRouteLease(host: "127.0.0.1", port: opened.port, route: route, bridge: bridge, relay: opened.bridge)
         }
     }
 
@@ -170,6 +226,7 @@ struct AccountRouteRunner {
 
     static func label(_ route: AccountRoutePlan.Route, path: String? = nil) -> String {
         if route.kind == .lan { return "局域网直连" }
+        if route.kind == .relay { return "平台中继" }
         let title = route.line == "platform" ? "公共网络" : "个人线路"
         if path == "p2p" { return title + " · P2P" }
         if path == "derp" { return title + " · DERP" }
@@ -177,10 +234,11 @@ struct AccountRouteRunner {
     }
 
     func report(target: AccountLaunchTarget, route: AccountRoutePlan.Route, startedAt: Date, success: Bool) {
+        guard let peer = target.peer else { return }
         let end = Int64(Date().timeIntervalSince1970)
         let start = min(end, Int64(startedAt.timeIntervalSince1970))
-        let report = Report(peer: target.peer.uuid.uuidString.lowercased(),
-            route: route.kind == .lan ? "lan" : "line:\(route.line ?? "platform")",
+        let routeName = route.line.map { "line:\($0)" } ?? route.kind.rawValue
+        let report = Report(peer: peer.uuid.uuidString.lowercased(), route: routeName,
             startedAt: start, endedAt: end, result: success ? "ok" : "failed", reason: "")
         let bridge = bridge
         Task { let _: OK? = try? await bridge.call("account.session.report", params: report) }

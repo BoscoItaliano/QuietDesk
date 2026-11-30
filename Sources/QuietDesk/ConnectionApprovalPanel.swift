@@ -4,36 +4,45 @@ import SwiftUI
 
 @MainActor
 final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
+    typealias Decision = AccountHostApproval
+
     private enum Prompt {
         case manual(deviceName: String, verificationNumber: String)
         case account(deviceName: String, deviceID: AccountAddress)
+        case idConnect(deviceName: String, account: String, deviceID: AccountAddress)
 
         var height: CGFloat {
             switch self {
             case .manual: 260
             case .account: 205
+            case .idConnect: 224
             }
         }
 
         var requiresPhysicalConfirmation: Bool {
-            if case .account = self { return true }
-            return false
+            if case .manual = self { return false }
+            return true
         }
     }
 
     private let panel: NSPanel
-    private var onDecision: ((Bool) -> Void)?
+    private var onDecision: ((Decision) -> Void)?
     private var presentedAt: TimeInterval?
 
     convenience init(deviceName: String, verificationNumber: String, onDecision: @escaping (Bool) -> Void) {
-        self.init(prompt: .manual(deviceName: deviceName, verificationNumber: verificationNumber), onDecision: onDecision)
+        self.init(prompt: .manual(deviceName: deviceName, verificationNumber: verificationNumber)) { onDecision($0 != .deny) }
     }
 
     convenience init(accountDeviceName: String, deviceID: AccountAddress, onDecision: @escaping (Bool) -> Void) {
-        self.init(prompt: .account(deviceName: accountDeviceName, deviceID: deviceID), onDecision: onDecision)
+        self.init(prompt: .account(deviceName: accountDeviceName, deviceID: deviceID)) { onDecision($0 != .deny) }
     }
 
-    private init(prompt: Prompt, onDecision: @escaping (Bool) -> Void) {
+    convenience init(idDeviceName: String, account: String, deviceID: AccountAddress,
+                     onDecision: @escaping (Decision) -> Void) {
+        self.init(prompt: .idConnect(deviceName: idDeviceName, account: account, deviceID: deviceID), onDecision: onDecision)
+    }
+
+    private init(prompt: Prompt, onDecision: @escaping (Decision) -> Void) {
         self.onDecision = onDecision
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: prompt.height), styleMask: [.titled, .closable],
                         backing: .buffered, defer: false)
@@ -47,7 +56,7 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.contentViewController = NSHostingController(rootView: Request(prompt: prompt) { [weak self] allowed in
             guard let self, let decision = self.onDecision else { return }
-            if allowed && prompt.requiresPhysicalConfirmation && !self.isLocalConfirmation { return }
+            if allowed != .deny && prompt.requiresPhysicalConfirmation && !self.isLocalConfirmation { return }
             self.dismiss()
             decision(allowed)
         })
@@ -76,12 +85,12 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         let decision = onDecision
         onDecision = nil
-        decision?(false)
+        decision?(.deny)
     }
 
     private struct Request: View {
         let prompt: Prompt
-        let decide: (Bool) -> Void
+        let decide: (Decision) -> Void
 
         var body: some View {
             VStack(alignment: .leading, spacing: 13) {
@@ -106,14 +115,23 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
                     Text("「\(name)」（\(id.displayName)）请求连接此设备。它与此设备登录了同一账号。")
                         .foregroundStyle(DeskPalette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                case .idConnect(let name, let account, let id):
+                    Text("「\(name)」（账号 \(account)，设备 ID \(id.displayName)）请求远程此设备。验证码已核对正确。")
+                        .foregroundStyle(DeskPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack(spacing: 10) {
                     Spacer()
-                    Button("拒绝") { decide(false) }
+                    Button("拒绝") { decide(.deny) }
                         .buttonStyle(DeskButtonStyle(.secondary))
                         .keyboardShortcut(.cancelAction)
-                    Button(prompt.requiresPhysicalConfirmation ? "同意连接" : "同意并信任") { decide(true) }
-                        .buttonStyle(DeskButtonStyle(.primary))
+                    if case .idConnect = prompt {
+                        Button("同意并信任") { decide(.trust) }.buttonStyle(DeskButtonStyle(.secondary))
+                        Button("同意") { decide(.allow) }.buttonStyle(DeskButtonStyle(.primary))
+                    } else {
+                        Button(prompt.requiresPhysicalConfirmation ? "同意连接" : "同意并信任") { decide(.allow) }
+                            .buttonStyle(DeskButtonStyle(.primary))
+                    }
                 }
             }
             .padding(24)

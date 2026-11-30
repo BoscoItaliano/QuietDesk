@@ -118,6 +118,56 @@ with tempfile.TemporaryDirectory(prefix="fixture.", dir=root) as temporary:
         raise RuntimeError("the account fixture wrote a secret to its logs")
 PYTHON
 
+go -C server test -mod=readonly -c -o "$check_root/native-id-fixture" ./e2e
+swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+    -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+    "${core_objects[@]}" Sources/QuietDesk/{AppDataLocation,KeyStore,AccountKernelProcess,AccountCredentialTable,AccountHostAccess,AccountHostExchange,AccountRouteRunner}.swift \
+    AppChecks/AccountIDAppChecks.swift -o "$build_directory/AccountIDAppChecks"
+python3 - "$check_root" "$build_directory/AccountIDAppChecks" <<'PYTHON'
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+
+root = Path(sys.argv[1])
+checks = Path(sys.argv[2])
+roles = ("host", "viewer", "lockout")
+passwords = {role + "Password": secrets.token_urlsafe(32) for role in roles}
+with tempfile.TemporaryDirectory(prefix="macos-id.", dir=root) as temporary:
+    fixture = subprocess.Popen(
+        [root / "native-id-fixture", "-test.run=^TestNativeIDConnectFixture$", "-test.timeout=0"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        env=dict(os.environ, QUIETDESK_IDCONNECT_FIXTURE="1"),
+    )
+    try:
+        fixture.stdin.write(json.dumps(passwords) + "\n")
+        fixture.stdin.flush()
+        manifest = fixture.stdout.readline()
+        if json.loads(manifest).get("type") != "ready":
+            raise RuntimeError("native ID fixture did not become ready")
+        inspection = subprocess.run(
+            [checks, root / "QuietDeskTailnet", temporary], text=True, timeout=150,
+            input=manifest + "".join(passwords[role + "Password"] + "\n" for role in roles),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        if any(password in inspection.stdout for password in passwords.values()):
+            raise RuntimeError("the macOS ID check wrote a fixture password")
+        print(inspection.stdout, end="")
+        inspection.check_returncode()
+    finally:
+        fixture.stdin.close()
+        try:
+            fixture.wait(timeout=9)
+        except subprocess.TimeoutExpired:
+            fixture.kill()
+            fixture.wait()
+    if fixture.returncode:
+        raise RuntimeError("native ID fixture did not stop cleanly")
+PYTHON
+
 if [[ "${QUIETDESK_ACCOUNT_SKIP_HEADSCALE:-0}" == 1 ]]; then
     echo "SKIP real Headscale Swift viewer fixture (account service and host checks ran)"
     exit 0

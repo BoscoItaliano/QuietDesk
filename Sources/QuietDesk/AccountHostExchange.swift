@@ -2,44 +2,73 @@ import Foundation
 import Network
 import QuietDeskCore
 
+enum AccountHostApproval { case deny, allow, trust }
+
 @MainActor
 final class AccountHostExchange {
     private let credentials: AccountCredentialTable
+    private let approvals: ApprovedConnectionStore?
+    private let owner: AccountInstallationBinding?
     private var issued: AccountCredentialTable.Entry?
+    private var issuedTrust: UUID?
     private var issuanceFailure: (any Error)?
 
-    init(credentials: AccountCredentialTable) {
+    init(credentials: AccountCredentialTable, approvals: ApprovedConnectionStore? = nil, owner: AccountInstallationBinding? = nil) {
         self.credentials = credentials
+        self.approvals = approvals
+        self.owner = owner
     }
 
     func serve(on connection: NWConnection, firstByte: UInt8, bridge: any AccountKernelBridge,
                permits: @escaping @MainActor (AccountExchangeDecision.Peer) -> Bool,
                confirm: @escaping @MainActor (AccountExchangeDecision.Peer) async -> Bool) async throws -> AccountHostExchangeResult {
+        try await serve(on: connection, firstByte: firstByte, bridge: bridge,
+                        authorize: { permits($0.peer) }, confirm: { await confirm($0.peer) ? .allow : .deny })
+    }
+
+    func serve(on connection: NWConnection, firstByte: UInt8, bridge: any AccountKernelBridge,
+               authorize: @escaping @MainActor (AccountExchangeDecision) -> Bool,
+               confirm: @escaping @MainActor (AccountExchangeDecision) async -> AccountHostApproval) async throws -> AccountHostExchangeResult {
         defer {
             if let issued { credentials.remove(issued.credential.id, reason: "账号握手未完成") }
+            if let issuedTrust { try? approvals?.revoke(id: issuedTrust) }
             issued = nil
+            issuedTrust = nil
             issuanceFailure = nil
         }
         let result = try await AccountExchange.serve(connection: connection, bridge: bridge, firstByte: firstByte,
                                                      decideWithStart: { decision, startedAt in
-            await self.decide(decision, startedAt: startedAt, permits: permits, confirm: confirm)
+            await self.decide(decision, startedAt: startedAt, permits: authorize, confirm: confirm)
         })
         if let issuanceFailure { throw issuanceFailure }
-        if case .approved = result { issued = nil }
+        if case .approved = result {
+            issued = nil
+            issuedTrust = nil
+        }
         return result
     }
 
     private func decide(_ decision: AccountExchangeDecision, startedAt: ContinuousClock.Instant,
-                        permits: @MainActor (AccountExchangeDecision.Peer) -> Bool,
-                        confirm: @MainActor (AccountExchangeDecision.Peer) async -> Bool) async -> AccountExchangeAuthorization {
-        guard permits(decision.peer) else { return .deny }
-        if decision.action == .confirm {
-            guard await confirm(decision.peer), !Task.isCancelled, permits(decision.peer) else { return .deny }
-        }
+                        permits: @MainActor (AccountExchangeDecision) -> Bool,
+                        confirm: @MainActor (AccountExchangeDecision) async -> AccountHostApproval) async -> AccountExchangeAuthorization {
+        guard permits(decision) else { return .deny }
+        let choice = decision.action == .confirm ? await confirm(decision) : .allow
+        guard choice != .deny, !Task.isCancelled, permits(decision) else { return .deny }
         do {
-            guard !Task.isCancelled, let entry = try credentials.register(decision, startedAt: startedAt) else {
-                return .deny
+            if choice == .trust {
+                guard decision.mode == .code, decision.scope == .desktop, decision.session != nil,
+                      decision.peer.accountID != nil, let owner, let approvals else { return .deny }
+                let id = UUID()
+                let key = try approvals.approve(id: id, name: decision.peer.name,
+                                                idViewer: TrustedIDViewer(owner: owner, peer: decision.peer))
+                issuedTrust = id
+                let credential = try AccountSessionCredential(id: id, key: key.data, scope: .desktop, exp: 0, persistent: true)
+                // The original QDAX already claimed its offer; only subsequent sessions claim a new offer.
+                guard let first = try credentials.register(decision, startedAt: startedAt, existing: credential) else { return .deny }
+                issued = first
+                return .allow(credential)
             }
+            guard let entry = try credentials.register(decision, startedAt: startedAt) else { return .deny }
             issued = entry
             return .allow(entry.credential)
         } catch {

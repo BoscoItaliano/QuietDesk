@@ -33,10 +33,53 @@ struct ApprovedConnectionDevice: Identifiable, Codable, Equatable, Sendable {
     let approvedAt: Date
 }
 
+struct AccountInstallationBinding: Codable, Equatable, Sendable {
+    let account: UUID
+    let installation: UUID
+    let serverURL: String
+
+    init?(snapshot: AccountStateSnapshot?) {
+        guard let snapshot, snapshot.phase == .loggedIn, let account = snapshot.account, !snapshot.server.url.isEmpty else {
+            return nil
+        }
+        self.account = account.id
+        installation = snapshot.device.uuid
+        serverURL = snapshot.server.url
+    }
+}
+
+struct TrustedIDViewer: Codable, Equatable, Sendable {
+    let owner: AccountInstallationBinding
+    let peer: AccountExchangeDecision.Peer
+}
+
+struct TrustedIDHost: Codable, Sendable {
+    let owner: AccountInstallationBinding
+    let peer: AccountDeviceIdentity
+    let credential: AccountSessionCredential
+
+    static func load(record: UUID) throws -> Self? {
+        guard let encoded = try KeyStore.loadSecret(account: storageKey(record)) else { return nil }
+        let saved = try JSONDecoder().decode(Self.self, from: Data(encoded.utf8))
+        guard saved.credential.scope == .desktop, saved.credential.persistent, saved.credential.exp == 0 else { return nil }
+        return saved
+    }
+
+    func save(record: UUID) throws {
+        let encoded = try JSONEncoder().encode(self)
+        try KeyStore.saveSecret(String(decoding: encoded, as: UTF8.self), account: Self.storageKey(record))
+    }
+
+    static func remove(record: UUID) throws { try KeyStore.removeSecret(account: storageKey(record)) }
+
+    private static func storageKey(_ record: UUID) -> String { "remote.id-connection." + record.uuidString }
+}
+
 struct ApprovedConnectionStore: Sendable {
     private struct Entry: Codable {
         let device: ApprovedConnectionDevice
         let code: String
+        let idViewer: TrustedIDViewer?
     }
 
     private let storage: LocalCredentialStore
@@ -46,9 +89,9 @@ struct ApprovedConnectionStore: Sendable {
     }
 
     /// The caller sends the grant only after this atomic write succeeds.
-    func approve(id: UUID, name: String, now: Date = Date()) throws -> PairingKey {
+    func approve(id: UUID, name: String, now: Date = Date(), idViewer: TrustedIDViewer? = nil) throws -> PairingKey {
         let key = try PairingKey.generate()
-        let entry = Entry(device: ApprovedConnectionDevice(id: id, name: name, approvedAt: now), code: key.code)
+        let entry = Entry(device: ApprovedConnectionDevice(id: id, name: name, approvedAt: now), code: key.code, idViewer: idViewer)
         let encoded = try JSONEncoder().encode(entry)
         try storage.saveSecret(String(decoding: encoded, as: UTF8.self), account: id.uuidString)
         return key
@@ -58,6 +101,11 @@ struct ApprovedConnectionStore: Sendable {
     func credential(for id: UUID) throws -> PairingKey? {
         guard let reference = try storage.loadSecret(account: id.uuidString) else { return nil }
         return try PairingKey(code: decode(reference, account: id.uuidString).code)
+    }
+
+    func idViewer(for id: UUID) throws -> TrustedIDViewer? {
+        guard let reference = try storage.loadSecret(account: id.uuidString) else { return nil }
+        return try decode(reference, account: id.uuidString).idViewer
     }
 
     func devices() throws -> [ApprovedConnectionDevice] {

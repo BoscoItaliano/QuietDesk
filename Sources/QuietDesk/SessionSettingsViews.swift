@@ -751,7 +751,8 @@ struct SessionControlsView: View {
                 inputSuspended: model.sessionInputSuspended, canControl: model.canControl, controlling: model.controlling,
                 localViewOnly: model.viewerViewOnlyLock),
             keyboardSummary: "Caps Lock " + (!model.capsLockEnabled ? "关闭" : model.capsLockRunning ? "已就绪" : "待生效"),
-            fileTransferAvailable: model.selectedFileTransferRecord != nil || model.activeFileTransferDraft != nil)
+            fileTransferAvailable: model.selectedFileTransferRecord != nil || model.activeFileTransferDraft != nil,
+            standaloneServicesAvailable: !model.isDesktopIDSession)
     }
 
     var body: some View {

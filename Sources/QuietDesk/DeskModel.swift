@@ -194,6 +194,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 viewerSession.mediaRelayBridge?.setPeerAssistMode(relayPeerAssist)
             }
             relayHostRegistrations.forEach { $0.setPeerAssistMode(relayPeerAssist) }
+            platformRelay?.setPeerAssistMode(relayPeerAssist)
             refreshRelayPeerStatus()
         }
     }
@@ -524,8 +525,9 @@ final class DeskModel: ObservableObject, Identifiable {
     private struct PendingAccountApproval {
         let id: UUID
         let peer: UUID
+        let session: String?
         let panel: ConnectionApprovalPanel
-        let reply: CheckedContinuation<Bool, Never>
+        let reply: CheckedContinuation<AccountHostApproval, Never>
     }
     @Published private var pendingAccountApproval: PendingAccountApproval?
     private var hostApprovalBlocksInput: Bool { pendingAccountApproval != nil || portMappings.hostApprovalPending }
@@ -547,6 +549,11 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     @Published private var pendingConnectionApproval: PendingConnectionApproval?
     private var relayHostRegistrations: [RelayHostRegistration] = []
+    private var platformRelay: RelayHostRegistration?
+    private var platformRelayNode: String?
+    private var platformRelayOwner: AccountInstallationBinding?
+    private var platformRelayPort: UInt16?
+    private var platformRelayStartup: Task<Void, Never>?
     private var relayRegistrationStates: [RelayEndpoint: RelayRegistrationStatus] = [:]
     private var relaySelectedForTarget = false
     private var relayFallbackAttempted = false
@@ -648,6 +655,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let relayNodeChoice: String
     }
     private var lastSessionLaunch: SessionLaunch?
+    var idCodeRequested: ((Int) -> Void)?
 
     @MainActor
     private final class AccountViewerAttempt {
@@ -658,9 +666,14 @@ final class DeskModel: ObservableObject, Identifiable {
         var subscription: AnyCancellable?
         var startedAt: Date?
         var reusedCredential = false
+        var serviceSession: String?
+        var secret: String?
         var label = ""
 
-        init(_ destination: AccountLaunchTarget) { self.destination = destination }
+        init(_ destination: AccountLaunchTarget, secret: String?) {
+            self.destination = destination
+            self.secret = secret
+        }
     }
     private var accountAttempt: AccountViewerAttempt?
     struct Target {
@@ -1236,7 +1249,11 @@ final class DeskModel: ObservableObject, Identifiable {
         guard mode == .host else { return }
         do {
             try approvedConnectionStore.revoke(id: id)
+            accountHost.credentials.remove(id, reason: "设备信任已撤销")
             refreshApprovedConnectionDevices()
+            if let hosted = hostSession.accountConnection, hosted.credentialID == id, hosted.session != nil {
+                peer?.close("设备信任已撤销", retryable: false)
+            }
         } catch {
             approvedConnectionStorageError = error.localizedDescription
         }
@@ -1876,10 +1893,20 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func accountHostStateChanged(_ snapshot: AccountStateSnapshot?) {
         let changes = accountHost.apply(snapshot)
-        if let request = pendingAccountApproval,
-           changes.invalidatesEveryone || changes.removedDevices.contains(request.peer) {
+        if let request = pendingAccountApproval, changes.invalidatesEveryone ||
+            (request.session == nil && (snapshot?.settings.accountDirect != true || changes.removedDevices.contains(request.peer))) ||
+            (request.session.map { snapshot?.idConnect?.available != true || snapshot?.endedSessions?.contains($0) == true } ?? false) {
             finishAccountApproval(id: request.id, allowed: false)
         }
+        if let session = hostSession.accountConnection?.session {
+            if !changes.invalidatesEveryone, let settings = snapshot?.idConnect {
+                hostSession.accountConnection?.lockAfterSession = settings.lockAfterSession
+            }
+            if changes.invalidatesEveryone || snapshot?.idConnect?.available != true || snapshot?.endedSessions?.contains(session) == true {
+                peer?.close("账号会话已结束", retryable: false)
+            }
+        }
+        reconcilePlatformRelay(snapshot)
         if deferredAccountAutoStart, snapshot != nil {
             Task { @MainActor [weak self] in
                 guard let self, self.deferredAccountAutoStart else { return }
@@ -1898,6 +1925,65 @@ final class DeskModel: ObservableObject, Identifiable {
         let udp = port.map { hostDatagramListener?.port?.rawValue == $0 } ?? false
         services.account.publishHost(AccountHostPublication(sharing: port != nil, port: port ?? 0,
                                                             udp: udp, lan: hostAccountAddresses))
+        reconcilePlatformRelay(services.account.snapshot)
+    }
+
+    private func reconcilePlatformRelay(_ snapshot: AccountStateSnapshot?) {
+        guard let owner = AccountInstallationBinding(snapshot: snapshot), snapshot?.server.features.platformRelay == true,
+              let port = activeHostListenerPort else {
+            stopPlatformRelay()
+            return
+        }
+        if platformRelayOwner == owner, platformRelayPort == port { return }
+        stopPlatformRelay()
+        platformRelayOwner = owner
+        platformRelayPort = port
+        let bridge = services.account.bridge
+        platformRelayStartup = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let ticket = try await AccountIDConnection.hostTicket(through: bridge)
+                    guard let self, !Task.isCancelled, self.platformRelayOwner == owner,
+                          self.platformRelayPort == port, ticket.route.deviceID == owner.installation else { return }
+                    let registration = try AccountIDConnection.hostRegistration(for: ticket, localPort: port,
+                        through: bridge, peerAssist: self.relayPeerAssist)
+                    self.platformRelay = registration
+                    self.platformRelayNode = ticket.route.node
+                    self.platformRelayStartup = nil
+                    registration.onStatus = { [weak self, weak registration] status in
+                        Task { @MainActor in
+                            guard let self, let registration, self.platformRelay === registration else { return }
+                            let online = if case .online = status { true } else { false }
+                            try? await AccountIDConnection.hostStatus(node: ticket.route.node, online: online, through: bridge)
+                        }
+                    }
+                    registration.onPeerPath = { [weak self, weak registration] path in
+                        Task { @MainActor in
+                            guard let self, let registration, self.platformRelay === registration else { return }
+                            self.setPeerPath(path, role: .host)
+                        }
+                    }
+                    registration.start()
+                    return
+                } catch {
+                    try? await Task.sleep(for: .seconds(4))
+                }
+            }
+        }
+    }
+
+    private func stopPlatformRelay() {
+        platformRelayStartup?.cancel()
+        platformRelayStartup = nil
+        platformRelay?.stop()
+        platformRelay = nil
+        if let node = platformRelayNode, platformRelayOwner == AccountInstallationBinding(snapshot: services.account.snapshot) {
+            let bridge = services.account.bridge
+            Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge) }
+        }
+        platformRelayNode = nil
+        platformRelayOwner = nil
+        platformRelayPort = nil
     }
 
     private func monitorHostAddresses() {
@@ -2125,6 +2211,7 @@ final class DeskModel: ObservableObject, Identifiable {
         cancelConnectionApproval()
         cancelAccountApproval()
         accountHost.stopSharing()
+        stopPlatformRelay()
         hostDatagramListener = nil
         hostNetworkMonitor?.cancel()
         hostNetworkMonitor = nil
@@ -2163,7 +2250,8 @@ final class DeskModel: ObservableObject, Identifiable {
         let server = try NWListener(using: parameters, on: port)
         let admission = PendingHandshakeGate()
         // Relay streams share a loopback source; give them a separate pending handshake budget.
-        let relayAdmission = relayEnabled ? PendingHandshakeGate() : nil
+        let relayAdmission = relayEnabled || services.account.snapshot?.server.features.platformRelay == true
+            ? PendingHandshakeGate() : nil
         server.newConnectionHandler = { [weak self, weak server] connection in
             let address: String?
             if case .hostPort(let host, _) = connection.endpoint { address = host.debugDescription }
@@ -2281,16 +2369,26 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func requestAccountApproval(id: UUID, generation token: UUID,
-                                        from device: AccountExchangeDecision.Peer) async -> Bool {
+                                        decision: AccountExchangeDecision) async -> AccountHostApproval {
+        let device = decision.peer
         guard mayRequestAccountApproval, generation == token, pending[id] != nil,
               pendingConnectionApproval == nil, !hostApprovalBlocksInput, !Task.isCancelled,
-              let address = try? AccountAddress(nid: device.nid) else { return false }
+              decision.mode == .account || peer == nil,
+              let address = try? AccountAddress(nid: device.nid) else { return .deny }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { reply in
-                let panel = ConnectionApprovalPanel(accountDeviceName: device.name, deviceID: address) { [weak self] allowed in
-                    self?.finishAccountApproval(id: id, allowed: allowed)
+                let panel: ConnectionApprovalPanel
+                if decision.mode == .code {
+                    panel = ConnectionApprovalPanel(idDeviceName: device.name, account: device.account, deviceID: address) {
+                        [weak self] choice in self?.finishAccountApproval(id: id, choice: choice)
+                    }
+                } else {
+                    panel = ConnectionApprovalPanel(accountDeviceName: device.name, deviceID: address) { [weak self] allowed in
+                        self?.finishAccountApproval(id: id, allowed: allowed)
+                    }
                 }
-                pendingAccountApproval = PendingAccountApproval(id: id, peer: device.uuid, panel: panel, reply: reply)
+                pendingAccountApproval = PendingAccountApproval(id: id, peer: device.uuid, session: decision.session,
+                                                                panel: panel, reply: reply)
                 refreshHostApprovalInputGate()
                 panel.present()
             }
@@ -2300,11 +2398,15 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func finishAccountApproval(id: UUID, allowed: Bool) {
+        finishAccountApproval(id: id, choice: allowed ? .allow : .deny)
+    }
+
+    private func finishAccountApproval(id: UUID, choice: AccountHostApproval) {
         guard let request = pendingAccountApproval, request.id == id else { return }
         pendingAccountApproval = nil
         request.panel.dismiss()
         refreshHostApprovalInputGate()
-        request.reply.resume(returning: allowed && mayRequestAccountApproval && pending[id] != nil)
+        request.reply.resume(returning: mayRequestAccountApproval && pending[id] != nil ? choice : .deny)
     }
 
     private func cancelAccountApproval() {
@@ -2376,17 +2478,25 @@ final class DeskModel: ObservableObject, Identifiable {
             if first == AccountExchange.prefix.first {
                 guard mayAcceptAccountHandshake, services.account.snapshot?.phase == .loggedIn else { return }
                 let exchange = accountHost.beginExchange()
-                let result = try await AccountHostExchange(credentials: accountHost.credentials)
+                let owner = AccountInstallationBinding(snapshot: services.account.snapshot)
+                let relay = platformRelay?.ownsLocalEndpoint(connection.endpoint) == true
+                let line = RelayHostRegistration.loopbackPort(of: connection.endpoint) != nil &&
+                    !relayHostRegistrations.contains { $0.ownsLocalEndpoint(connection.endpoint) }
+                let result = try await AccountHostExchange(credentials: accountHost.credentials, approvals: approvedConnectionStore, owner: owner)
                     .serve(on: connection, firstByte: first, bridge: services.account.bridge,
-                           permits: { [weak self, weak candidate] device in
+                           authorize: { [weak self, weak candidate] decision in
                                guard let self, let candidate, self.generation == token,
                                      self.pending[id] === candidate, self.mayAcceptAccountHandshake else { return false }
-                               return self.accountHost.permits(device.uuid, for: exchange)
+                               guard decision.mode != .code || ((relay || line) && self.peer == nil) else { return false }
+                               return self.accountHost.permits(decision, for: exchange)
                            },
-                           confirm: { [weak self] device in
-                               await self?.requestAccountApproval(id: id, generation: token, from: device) ?? false
+                           confirm: { [weak self] decision in
+                               await self?.requestAccountApproval(id: id, generation: token, decision: decision) ?? .deny
                            })
-                if case .approved = result { approved = true }
+                if case .approved(let credential, _) = result {
+                    approved = true
+                    if credential.persistent { refreshApprovedConnectionDevices() }
+                }
             } else if first == 0, mayRequestConnectionApproval {
                 try await ConnectionApproval.serve(connection: connection, name: Host.current().localizedName ?? "QuietDesk Mac",
                                                    firstByte: first) { [weak self] name, number in
@@ -2399,6 +2509,26 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     /// Standalone service never installs desktop message handlers or creates a capture/input session.
+    private func beginIDHostControl(session: String?, attestedPeer: AccountExchangeDecision.Peer,
+                                    credentialID: UUID, route: AccountIDConnection.Route) async throws -> AccountHostSession {
+        let bridge = services.account.bridge
+        let id: String
+        if let session { id = session }
+        else {
+            guard let accountID = attestedPeer.accountID else { throw DeskError.invalid("已信任设备的账号凭据无效") }
+            id = try await AccountIDConnection.claimTrusted(uuid: attestedPeer.uuid, accountID: accountID, through: bridge)
+        }
+        do {
+            try await AccountIDConnection.begin(id, role: .host, route: route, through: bridge)
+        } catch {
+            Task.detached { try? await AccountIDConnection.end(id, result: .failed, through: bridge) }
+            throw error
+        }
+        return AccountHostSession(credentialID: credentialID, peer: attestedPeer,
+                                  route: route == .relay ? .relay : .line, startedAt: Date(), session: id,
+                                  lockAfterSession: services.account.snapshot?.idConnect?.lockAfterSession == true)
+    }
+
     private func acceptStandalone(_ connection: NWConnection, admission: PendingHandshakeGate, id: UUID) {
         let candidate = Peer(connection: connection)
         let mapping = mappingHosting ? mappingServer : nil
@@ -2445,7 +2575,8 @@ final class DeskModel: ObservableObject, Identifiable {
         let files = fileTransferIngress
         let auxiliarySession = hostSession.media
         let controlCredentialID = hostSession.accountConnection?.credentialID
-        let relayRegistrations = relayHostRegistrations
+        let platformRegistration = platformRelay
+        let relayRegistrations = relayHostRegistrations + (platformRegistration.map { [$0] } ?? [])
         let credentialStore = approvedConnectionStore
         let credentials = accountHost.credentials
         let reservation = AccountHostHandshakeReservation(gate: admission, id: id)
@@ -2512,6 +2643,7 @@ final class DeskModel: ObservableObject, Identifiable {
             // The node that forwarded this control channel, if any; every node carries the same device ID.
             let relayRegistration = relayRegistrations.first { $0.ownsLocalEndpoint(connection.endpoint) }
             let relayed = relayRegistration != nil
+            let platformRelayed = relayRegistration != nil && relayRegistration === platformRegistration
             if relayed { candidate?.setTransportDiagnosticsSupported(false) }
             let role = MediaSecureTransport.negotiatedRole(on: connection)
             guard let candidate,
@@ -2540,14 +2672,18 @@ final class DeskModel: ObservableObject, Identifiable {
                 candidate.close("无法确认连接身份")
                 return
             }
-            if case .trusted = identity, let credentialID = key.approvedConnectionID,
-               (try? credentialStore.credential(for: credentialID))?.data != key.data {
-                candidate.close("设备信任已撤销")
-                return
+            var trustedIDViewer: TrustedIDViewer?
+            if case .trusted = identity, let credentialID = key.approvedConnectionID {
+                guard (try? credentialStore.credential(for: credentialID))?.data == key.data else {
+                    candidate.close("设备信任已撤销")
+                    return
+                }
+                trustedIDViewer = try? credentialStore.idViewer(for: credentialID)
             }
             if let role, role != .control {
                 guard let auxiliarySession else { candidate.close("媒体控制会话不存在"); return }
-                guard controlCredentialID == identity.account?.credential.id else {
+                let sourceID = identity.account?.credential.id ?? (trustedIDViewer != nil ? key.approvedConnectionID : nil)
+                guard controlCredentialID == sourceID else {
                     candidate.close("账号媒体凭据与控制连接不一致", retryable: false)
                     return
                 }
@@ -2555,7 +2691,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 DispatchQueue.main.async { self?.pending.removeValue(forKey: id) }
                 return
             }
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 guard let self, self.pending.removeValue(forKey: id) != nil,
                       self.generation == token, self.active, self.hostingRequested else { candidate.close("桌面共享尚未开启"); return }
                 guard !self.hostSession.restartingForUpdate else {
@@ -2569,7 +2705,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     candidate.close("这台 Mac 当前已有控制连接")
                     return
                 }
-                if let account = identity.account {
+                if let account = identity.account, account.session == nil {
                     guard credentials.key(for: account.credential.id) != nil else {
                         candidate.close("账号会话凭据已失效", retryable: false)
                         return
@@ -2578,6 +2714,30 @@ final class DeskModel: ObservableObject, Identifiable {
                         credentialID: account.credential.id, peer: account.peer,
                         route: relayed ? .relay : (loopback ? .line : .lan), startedAt: Date()
                     )
+                } else if identity.account?.session != nil || trustedIDViewer != nil {
+                    guard let id = key.approvedConnectionID, platformRelayed || (loopback && !relayed),
+                          self.services.account.snapshot?.idConnect?.available == true,
+                          trustedIDViewer.map({ $0.owner == AccountInstallationBinding(snapshot: self.services.account.snapshot) }) ?? true,
+                          let attestedPeer = identity.account?.peer ?? trustedIDViewer?.peer else {
+                        candidate.close("ID 连接的会话或线路不可用", retryable: false)
+                        return
+                    }
+                    do {
+                        let hosted = try await self.beginIDHostControl(session: identity.account?.session, attestedPeer: attestedPeer,
+                            credentialID: id, route: platformRelayed ? .relay : .line)
+                        guard self.generation == token, self.mayAcceptAccountHandshake, self.peer == nil,
+                              self.services.account.snapshot?.idConnect?.available == true,
+                              hosted.session.map({ self.services.account.snapshot?.endedSessions?.contains($0) != true }) ?? false,
+                              (identity.account != nil ? credentials.key(for: id) : try? credentialStore.credential(for: id))?.data == key.data else {
+                            hosted.report(using: self.services.account.bridge, success: false)
+                            candidate.close("ID 会话已结束或设备信任已撤销", retryable: false)
+                            return
+                        }
+                        self.hostSession.accountConnection = hosted
+                    } catch {
+                        candidate.close(error.localizedDescription, retryable: false)
+                        return
+                    }
                 }
                 DiagnosticLog.shared.record(.connectionReady, role: .host, state: .ready,
                     values: relayed ? [.relayControl: 1] : ackStretchingDisabled.map { [.tcpAckStretchingDisabled: $0 ? 1 : 0] } ?? [:])
@@ -2767,7 +2927,8 @@ final class DeskModel: ObservableObject, Identifiable {
                             deviceIdentityExchange: host.deviceIdentityAdvertised ? true : nil,
                             highRefreshVideoSettings: true, preferredHighRefreshSettings: preferredSettings.highRefreshCompatible,
                             sessionEffects: true, sessionPause: true, mediaTransportV1: true, independentCursorV1: true,
-                            relayTransportV1: true, relayDeviceID: self.relayEnabled ? UUID(uuidString: self.relayDeviceID) : nil,
+                            relayTransportV1: true, relayDeviceID: platformRelayed ? platformRegistration?.deviceID
+                                : (self.relayEnabled ? UUID(uuidString: self.relayDeviceID) : nil),
                             sessionLockV1: true,
                             adaptiveVideoV1: true, sessionUnlockV1: true, screenLocked: ScreenLockState.isLockedOnConsole,
                             higherFrameRateVideoV1: true, preferredHigherFrameRateSettings: preferredSettings,
@@ -3009,24 +3170,27 @@ final class DeskModel: ObservableObject, Identifiable {
         connect(savedRelayRoute: nil)
     }
 
-    private func accountDestination(_ address: AccountAddress, recordID: UUID?, savesRecord: Bool) throws -> AccountLaunchTarget {
+    private func accountDestination(_ address: AccountAddress, recordID: UUID?, savesRecord: Bool,
+                                    allowsID: Bool = false) throws -> AccountLaunchTarget {
         guard let state = services.account.snapshot, state.phase == .loggedIn, let account = state.account else {
             throw DeskError.invalid("请先登录 QuietDesk 账号")
         }
-        guard let peer = state.devices.first(where: { !$0.isSelf && $0.nid == address.nid }) else {
-            throw DeskError.invalid("连接其他账号设备需要验证码，功能将在后续版本提供")
+        let peer = state.devices.first(where: { !$0.isSelf && $0.nid == address.nid })
+        if peer == nil {
+            guard allowsID else { throw DeskError.invalid("通过设备 ID 建立的桌面会话无法使用此功能") }
+            guard state.server.features.idConnect else { throw DeskError.invalid("账号服务未开放 ID 连接") }
         }
-        guard peer.status == .connectable else {
+        if let peer, peer.status != .connectable {
             throw DeskError.invalid("无法连接「\(peer.name)」：\(peer.status.connectionMessage)")
         }
-        return AccountLaunchTarget(peer: peer, accountID: account.id, installationID: state.device.uuid,
-                                   serverURL: state.server.url, recordID: recordID, savesRecord: savesRecord)
+        return AccountLaunchTarget(peer: peer, nid: address.nid, accountID: account.id, installationID: state.device.uuid,
+                                   serverURL: state.server.url, recordID: recordID, savesRecord: savesRecord, discoversByID: allowsID)
     }
 
     /// Resolve the identity before requiring any saved or manually entered legacy credential.
     private func formTarget(savedRelayRoute: RelayConnectionInfo? = nil) throws -> SessionDestination {
         if let address = try AccountAddress.parsed(self.address.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            return .account(try accountDestination(address, recordID: selectedConnectionID, savesRecord: true))
+            return .account(try accountDestination(address, recordID: selectedConnectionID, savesRecord: true, allowsID: true))
         }
         return .legacy(try formLegacyTarget(savedRelayRoute: savedRelayRoute))
     }
@@ -3077,7 +3241,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     var currentMappingRecordID: UUID? {
         guard connected, activeRouteBenchmarkOverride == nil else { return nil }
-        return viewerSession.mappingRecordID ?? accountAttempt?.destination.peer.uuid ?? currentRecordID
+        return viewerSession.mappingRecordID ?? accountAttempt?.destination.peer?.uuid ?? currentRecordID
     }
 
     func hasConnectedDesktopSession(for recordID: UUID) -> Bool {
@@ -3184,7 +3348,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     var sessionTargetIdentity: RemoteSessionTargetIdentity {
         if let accountAttempt {
-            return RemoteSessionTargetIdentity(recordID: accountAttempt.destination.peer.uuid)
+            return accountAttempt.destination.identity
         }
         if let target {
             return RemoteSessionTargetIdentity(
@@ -3240,7 +3404,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     var sessionWindowTitle: String {
-        if let attempt = accountAttempt, remoteName.isEmpty { return attempt.destination.peer.name }
+        if let attempt = accountAttempt, remoteName.isEmpty { return attempt.destination.name }
         let recordID = currentRecordID ?? target?.recordID ?? lastSessionLaunch?.target?.recordID
         let record = recordID.flatMap { id in connections.first { $0.id == id } }
         if let customName = record?.customName { return customName }
@@ -3285,7 +3449,9 @@ final class DeskModel: ObservableObject, Identifiable {
     func savePortMappingDevice() throws -> UUID {
         guard mode == .viewer else { throw DeskError.invalid("请在连接设备页面保存目标") }
         let destination = try formTarget()
-        if case .account(let account) = destination { return try saveAccountRecord(account).id }
+        if case .account(let account) = destination, let peer = account.peer {
+            return try saveAccountRecord(account, name: peer.name, uuid: peer.uuid).id
+        }
         guard case .legacy(let target) = destination else { throw DeskError.invalid("连接目标不可用") }
         let candidate = target.tailnetHost.flatMap { _ in
             ConnectionStore.matching(connections, address: target.address, port: target.port,
@@ -3364,8 +3530,8 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func accountFileTarget(_ destination: AccountLaunchTarget, cached: AccountRouteRunner.Cache? = nil) -> FileTransferTarget {
-        let identities = Set([destination.peer.uuid.uuidString, destination.recordID?.uuidString].compactMap { $0 })
-        return FileTransferTarget(identities: identities, title: destination.peer.name) { [weak self] in
+        let identities = Set([destination.peer?.uuid.uuidString, destination.recordID?.uuidString].compactMap { $0 })
+        return FileTransferTarget(identities: identities, title: destination.name) { [weak self] in
             guard let self else { throw DeskError.invalid("连接配置不可用") }
             return [self.accountToolCandidate(destination, cached: cached)]
         }
@@ -3374,19 +3540,19 @@ final class DeskModel: ObservableObject, Identifiable {
     private func accountToolCandidate(_ destination: AccountLaunchTarget, cached: AccountRouteRunner.Cache? = nil) -> PortMappingManager.RouteCandidate {
         let label = cached.map { AccountRouteRunner.label($0.route) } ?? "账号自动选路"
         return .init(label: label, classifiedOpen: { [weak self] ready, failed in
-            guard let self, destination.matches(self.services.account.snapshot),
-                  self.services.account.snapshot?.devices.contains(where: { $0.uuid == destination.peer.uuid }) == true else {
+            guard let self, let peer = destination.peer, destination.matches(self.services.account.snapshot),
+                  self.services.account.snapshot?.devices.contains(where: { $0.uuid == peer.uuid }) == true else {
                 throw PortMappingManager.RouteOpenFailure.terminal("账号设备已移除或登录已失效")
             }
             let runner = AccountRouteRunner(bridge: self.services.account.bridge)
-            let originalCutoff = self.services.account.snapshot?.revocationCutoffs[destination.peer.uuid] ?? 0
+            let originalCutoff = self.services.account.snapshot?.revocationCutoffs[peer.uuid] ?? 0
             var lease: AccountRouteLease?
             let work = Task { @MainActor [weak self] in
                 do {
                     let resolved = try await runner.connect(destination, cached: cached)
                     guard !Task.isCancelled, let self, destination.matches(self.services.account.snapshot),
-                          self.services.account.snapshot?.devices.contains(where: { $0.uuid == destination.peer.uuid }) == true,
-                          (self.services.account.snapshot?.revocationCutoffs[destination.peer.uuid] ?? 0) <= originalCutoff else {
+                          self.services.account.snapshot?.devices.contains(where: { $0.uuid == peer.uuid }) == true,
+                          (self.services.account.snapshot?.revocationCutoffs[peer.uuid] ?? 0) <= originalCutoff else {
                         resolved.lease.close()
                         return
                     }
@@ -3407,8 +3573,8 @@ final class DeskModel: ObservableObject, Identifiable {
             let subscription = self.services.account.$snapshot.dropFirst().sink { snapshot in
                 Task { @MainActor in
                     guard !work.isCancelled else { return }
-                    if !destination.matches(snapshot) || snapshot?.devices.contains(where: { $0.uuid == destination.peer.uuid }) != true
-                        || (snapshot?.revocationCutoffs[destination.peer.uuid] ?? 0) > originalCutoff {
+                    if !destination.matches(snapshot) || snapshot?.devices.contains(where: { $0.uuid == peer.uuid }) != true
+                        || (snapshot?.revocationCutoffs[peer.uuid] ?? 0) > originalCutoff {
                         work.cancel()
                         lease?.close()
                         failed(.terminal("账号设备已移除或登录已失效"))
@@ -3426,8 +3592,12 @@ final class DeskModel: ObservableObject, Identifiable {
                      recordID: target.recordID)
     }
 
+    var isDesktopIDSession: Bool { accountAttempt?.serviceSession != nil }
+
     func hasFileTransferPairing(for record: ConnectionRecord) -> Bool {
-        if (try? AccountAddress.parsed(record.address)) != nil { return services.account.isLoggedIn }
+        if let address = try? AccountAddress.parsed(record.address) {
+            return (try? accountDestination(address, recordID: record.id, savesRecord: false)) != nil
+        }
         guard let group = portMappingMachineGroups().first(where: { $0.contains(recordID: record.id) }) else { return false }
         let live = desktopSessions(forMachine: group).first { $0.currentMappingRecordID == record.id }
         if live?.accountAttempt?.cache?.credential.scope == .full { return true }
@@ -3438,7 +3608,7 @@ final class DeskModel: ObservableObject, Identifiable {
     func fileTransferTarget(for record: ConnectionRecord, enteredKey: PairingKey? = nil) throws -> FileTransferTarget {
         if let account = try AccountAddress.parsed(record.address) {
             let destination = try accountDestination(account, recordID: record.id, savesRecord: false)
-            let cached = services.allModels.compactMap(\.accountAttempt).first { $0.destination.peer.uuid == destination.peer.uuid }?.cache
+            let cached = services.allModels.compactMap(\.accountAttempt).first { $0.destination.peer?.uuid == destination.peer?.uuid }?.cache
             return accountFileTarget(destination, cached: cached)
         }
         guard let group = portMappingMachineGroups().first(where: { $0.contains(recordID: record.id) }) else {
@@ -3529,7 +3699,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             if let address = try AccountAddress.parsed(record.address) {
                 if let destination = try? accountDestination(address, recordID: record.id, savesRecord: false) {
-                    let cached = sessions.compactMap(\.accountAttempt).first { $0.destination.peer.uuid == destination.peer.uuid }?.cache
+                    let cached = sessions.compactMap(\.accountAttempt).first { $0.destination.peer?.uuid == destination.peer?.uuid }?.cache
                     candidates.append(accountToolCandidate(destination, cached: cached))
                 }
                 continue
@@ -3744,13 +3914,23 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func accountLaunch(_ account: AccountLaunchTarget) -> SessionLaunch {
-        SessionLaunch(destination: .account(account), identity: RemoteSessionTargetIdentity(recordID: account.peer.uuid),
+        SessionLaunch(destination: .account(account), identity: account.identity,
                       address: account.address, port: "5908", relayStrategy: .direct, targetRelayDeviceID: "",
                       selectedConnectionID: account.recordID, viewerCode: "", mediaTCPOnly: mediaTCPOnly,
                       relayPeerAssist: relayPeerAssist, relayNodeChoice: relayNodeChoice)
     }
 
-    func startLaunchedSession(_ launch: SessionLaunch) {
+    func prepareIDLaunch(_ address: AccountAddress, save: Bool) -> SessionLaunch? {
+        do {
+            let record = connections.first { $0.address == address.canonicalAddress }
+            return accountLaunch(try accountDestination(address, recordID: record?.id, savesRecord: save, allowsID: true))
+        } catch {
+            connectionError = error.localizedDescription
+            return nil
+        }
+    }
+
+    func startLaunchedSession(_ launch: SessionLaunch, idSecret: String? = nil) {
         guard mode == .viewer, !active, !working else { return }
         if case .account(let account) = launch.destination, !account.matches(services.account.snapshot) {
             connectionError = "请重新登录此设备所属的 QuietDesk 账号"
@@ -3804,16 +3984,22 @@ final class DeskModel: ObservableObject, Identifiable {
         case .legacy(let target):
             beginConnection(target)
         case .account(let destination):
-            let attempt = AccountViewerAttempt(destination)
-            let originalCutoff = services.account.snapshot?.revocationCutoffs[destination.peer.uuid] ?? 0
+            let attempt = AccountViewerAttempt(destination, secret: idSecret)
+            let peerID = destination.peer?.uuid
+            let originalCutoff = peerID.flatMap { services.account.snapshot?.revocationCutoffs[$0] } ?? 0
             accountAttempt = attempt
             attempt.subscription = services.account.$snapshot.sink { [weak self, weak attempt] snapshot in
                 Task { @MainActor in
                     guard let self, let attempt, self.accountAttempt === attempt else { return }
-                    if !attempt.destination.matches(snapshot) || snapshot?.devices.contains(where: { $0.uuid == destination.peer.uuid }) != true
-                        || (snapshot?.revocationCutoffs[destination.peer.uuid] ?? 0) > originalCutoff {
-                        self.stop(reason: "账号设备已移除或会话登录已失效")
-                        self.connectionError = "账号设备已移除或会话登录已失效"
+                    let removed = peerID.map { id in
+                        snapshot?.devices.contains(where: { $0.uuid == id }) != true
+                            || (snapshot?.revocationCutoffs[id] ?? 0) > originalCutoff
+                    } ?? false
+                    let ended = attempt.serviceSession.map { snapshot?.endedSessions?.contains($0) == true } ?? false
+                    if !attempt.destination.matches(snapshot) || removed || ended {
+                        let message = ended ? "账号会话已结束" : "账号设备已移除或会话登录已失效"
+                        self.stop(reason: message)
+                        self.connectionError = message
                     }
                 }
             }
@@ -3828,6 +4014,12 @@ final class DeskModel: ObservableObject, Identifiable {
         let runner = AccountRouteRunner(bridge: services.account.bridge)
         let token = generation
         let requested = attempt.destination
+        let secret = attempt.secret
+        attempt.secret = nil
+        let snapshot = services.account.snapshot
+        let trusted = requested.recordID.flatMap { try? TrustedIDHost.load(record: $0) }.flatMap { saved in
+            saved.owner == AccountInstallationBinding(snapshot: snapshot) && saved.peer.nid == requested.nid ? saved : nil
+        }
         active = true
         working = true
         status = reconnecting ? "正在重新连接账号设备…" : "正在选择账号线路…"
@@ -3837,14 +4029,24 @@ final class DeskModel: ObservableObject, Identifiable {
         attempt.work = Task { [weak self, weak attempt] in
             guard let self, let attempt else { return }
             do {
-                let resolved = try await runner.connect(requested, cached: reuseCredential ? attempt.cache : nil)
+                let resolved = try await runner.connect(requested, cached: reuseCredential ? attempt.cache : nil,
+                    secret: secret, trusted: trusted, peerAssist: effectiveRelayPeerAssist,
+                    onAwaitingHostResult: { [weak self, weak attempt] in
+                        await self?.waitingForIDResult(attempt, generation: token)
+                    })
                 guard !Task.isCancelled, generation == token, accountAttempt === attempt,
-                      requested.matches(services.account.snapshot) else {
+                      requested.matches(services.account.snapshot),
+                      resolved.session.map({ self.services.account.snapshot?.endedSessions?.contains($0) != true }) ?? true else {
                     resolved.lease.close()
+                    if let session = resolved.session {
+                        let bridge = services.account.bridge
+                        Task.detached { try? await AccountIDConnection.end(session, result: .failed, through: bridge) }
+                    }
                     return
                 }
                 attempt.lease = resolved.lease
                 attempt.cache = resolved.cache
+                attempt.serviceSession = resolved.session
                 attempt.reusedCredential = resolved.reusedCredential
                 attempt.startedAt = Date()
                 attempt.label = AccountRouteRunner.label(resolved.lease.route)
@@ -3853,7 +4055,11 @@ final class DeskModel: ObservableObject, Identifiable {
                                     recordID: requested.recordID, trafficEndpoint: endpoint)
                 self.target = target
                 remoteName = resolved.cache.host.name
-                beginPeerConnection(target, host: resolved.lease.host, port: resolved.lease.port, viaRelay: false)
+                if let relay = resolved.lease.relay {
+                    viewerSession.relayBridge = relay
+                    observePeerPath(relay, viewer: viewerSession)
+                }
+                beginPeerConnection(target, host: resolved.lease.host, port: resolved.lease.port, viaRelay: resolved.lease.relay != nil)
             } catch is CancellationError {
                 return
             } catch {
@@ -3862,12 +4068,18 @@ final class DeskModel: ObservableObject, Identifiable {
                     scheduleReconnect(error.localizedDescription)
                     return
                 }
-                let message = "无法连接「\(requested.peer.name)」：\(error.localizedDescription)"
+                let message = "无法连接「\(requested.name)」：\(error.localizedDescription)"
                 stop(reason: message)
                 connectionError = message
                 status = message
+                if (error as? AccountKernelError)?.code == "id_code_required" { idCodeRequested?(requested.nid) }
             }
         }
+    }
+
+    private func waitingForIDResult(_ attempt: AccountViewerAttempt?, generation: UUID) {
+        guard let attempt, accountAttempt === attempt, self.generation == generation else { return }
+        status = "正在等待对方验证或确认…"
     }
 
     func retryLastSessionLaunch() {
@@ -4751,6 +4963,20 @@ final class DeskModel: ObservableObject, Identifiable {
                 if let attempt = self.accountAttempt {
                     self.controlTransportStatus = attempt.label + " 控制"
                     self.refreshAccountPath(attempt)
+                    if let session = attempt.serviceSession {
+                        let route: AccountIDConnection.Route = viaRelay ? .relay : .line
+                        Task { [weak self, weak attempt, weak candidate] in
+                            guard let self, let attempt, let candidate, self.peer === candidate else { return }
+                            do {
+                                try await AccountIDConnection.begin(session, role: .viewer, route: route,
+                                                                    through: self.services.account.bridge)
+                            } catch {
+                                guard self.accountAttempt === attempt, attempt.serviceSession == session,
+                                      self.peer === candidate else { return }
+                                candidate.close(error.localizedDescription, retryable: false)
+                            }
+                        }
+                    }
                 } else {
                     self.controlTransportStatus = target.tailnetHost != nil
                     ? (viewer.tailnetBridge?.source.title ?? "Tailscale") + " 控制"
@@ -4815,8 +5041,16 @@ final class DeskModel: ObservableObject, Identifiable {
                 let wasConnected = self.connected
                 if let account = self.accountAttempt {
                     let rejectedCache = !wasConnected && account.reusedCredential && viewer?.helloReceived != true
+                    let crossAccount = account.serviceSession != nil
                     self.clearSession()
-                    if rejectedCache {
+                    if rejectedCache && crossAccount && relayError == nil {
+                        account.cache = nil
+                        let message = "原有信任无法建立连接，请重新输入对方的验证码。"
+                        let nid = account.destination.nid
+                        self.stop(reason: message)
+                        self.connectionError = message
+                        self.idCodeRequested?(nid)
+                    } else if rejectedCache && !crossAccount {
                         account.cache = nil
                         self.beginAccountConnection(account, reuseCredential: false)
                     } else if retryable && self.effectiveAutoReconnect {
@@ -5001,7 +5235,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 throw DeskError.invalid("没有找到此设备的连接记录")
             }
             if let qdAddress = try AccountAddress.parsed(saved.address) {
-                return accountLaunch(try accountDestination(qdAddress, recordID: saved.id, savesRecord: true))
+                return accountLaunch(try accountDestination(qdAddress, recordID: saved.id, savesRecord: true, allowsID: true))
             }
             let target: Target
             if let nodeAddress {
@@ -5111,6 +5345,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let replacement = group?.routes.first { $0.id != record.id }
         do {
             try KeyStore.remove(account: "remote." + record.id.uuidString)
+            if (try? AccountAddress.parsed(record.address)) != nil { try TrustedIDHost.remove(record: record.id) }
             connections.removeAll { $0.id == record.id }
             if selectedConnectionID == record.id { selectedConnectionID = nil }
             try ConnectionStore.save(connections)
@@ -5126,11 +5361,20 @@ final class DeskModel: ObservableObject, Identifiable {
     private func saveConnection(name: String, remoteDeviceID: UUID?, remoteRelayDeviceID: UUID?, hostRelayNodeDigests: [String]?) {
         guard activeRouteBenchmarkOverride == nil, var target else { return }
         if let attempt = accountAttempt {
-            if let remoteDeviceID { services.rememberAccountPeer(attempt.destination.peer.uuid, nativeID: remoteDeviceID) }
+            if attempt.destination.peer != nil, let remoteDeviceID, let uuid = attempt.cache?.host.uuid {
+                services.rememberAccountPeer(uuid, nativeID: remoteDeviceID)
+            }
             if !savedTarget {
                 savedTarget = true
-                if attempt.destination.savesRecord {
-                    do { viewerSession.mappingRecordID = try saveAccountRecord(attempt.destination).id }
+                if let cache = attempt.cache, attempt.destination.savesRecord || attempt.destination.recordID != nil {
+                    do {
+                        let id = try saveAccountRecord(attempt.destination, name: cache.host.name, uuid: cache.host.uuid).id
+                        viewerSession.mappingRecordID = id
+                        if cache.credential.persistent, let owner = AccountInstallationBinding(snapshot: services.account.snapshot),
+                           attempt.destination.matches(services.account.snapshot) {
+                            try TrustedIDHost(owner: owner, peer: cache.host, credential: cache.credential).save(record: id)
+                        }
+                    }
                     catch { self.error = "已连接，但账号记录保存失败" }
                 }
             }
@@ -5222,9 +5466,9 @@ final class DeskModel: ObservableObject, Identifiable {
         } catch { self.error = "已连接，但快捷连接保存失败：\(error.localizedDescription)" }
     }
 
-    private func saveAccountRecord(_ destination: AccountLaunchTarget) throws -> ConnectionRecord {
+    private func saveAccountRecord(_ destination: AccountLaunchTarget, name: String, uuid: UUID) throws -> ConnectionRecord {
         if let existing = connections.first(where: { $0.address == destination.address }) { return existing }
-        let record = ConnectionRecord(address: destination.address, port: 5908, name: destination.peer.name, deviceID: destination.peer.uuid)
+        let record = ConnectionRecord(address: destination.address, port: 5908, name: name, deviceID: uuid)
         var updated = ConnectionStore.load()
         if let existing = updated.first(where: { $0.address == destination.address }) { return existing }
         updated.insert(record, at: 0)
@@ -5590,7 +5834,8 @@ final class DeskModel: ObservableObject, Identifiable {
             guard !viewerSession.helloReceived else { throw DeskError.invalid("重复的会话信息") }
             let hello = try Wire.readJSON(Hello.self, message.payload)
             try hello.validate()
-            viewerSession.relayTargetVerified = hello.relayTransportV1 == true && target?.relay?.deviceID == hello.relayDeviceID && hello.relayDeviceID != nil
+            let expectedRelayID = accountAttempt?.lease?.route.relay?.deviceID ?? target?.relay?.deviceID
+            viewerSession.relayTargetVerified = hello.relayTransportV1 == true && expectedRelayID == hello.relayDeviceID && hello.relayDeviceID != nil
             if viewerSession.usesRelayControl, !viewerSession.relayTargetVerified {
                 throw DeskError.invalid("中继目标标识不匹配或对端版本不支持，请检查设备标识并升级两端")
             }
@@ -7935,16 +8180,29 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func clearSession() {
+        var lockAfterID = false
         if let hosted = hostSession.accountConnection {
             hostSession.accountConnection = nil
             hosted.report(using: services.account.bridge, success: connected)
+            if let session = hosted.session {
+                accountHost.credentials.removeSessions([session], reason: "账号会话已结束")
+                lockAfterID = connected && hosted.lockAfterSession
+            }
         }
         if let attempt = accountAttempt {
             attempt.work?.cancel()
             attempt.work = nil
             if let lease = attempt.lease, let started = attempt.startedAt {
-                AccountRouteRunner(bridge: services.account.bridge).report(target: attempt.destination, route: lease.route,
-                                                                          startedAt: started, success: connected)
+                if let id = attempt.serviceSession {
+                    attempt.serviceSession = nil
+                    let bridge = services.account.bridge
+                    let seconds = max(0, Int64(Date().timeIntervalSince(started)))
+                    let result: AccountIDConnection.Result = connected ? .ok : .failed
+                    Task.detached { try? await AccountIDConnection.end(id, result: result, seconds: seconds, through: bridge) }
+                } else {
+                    AccountRouteRunner(bridge: services.account.bridge).report(target: attempt.destination, route: lease.route,
+                                                                              startedAt: started, success: connected)
+                }
                 lease.close()
             }
             attempt.lease = nil
@@ -8108,7 +8366,7 @@ final class DeskModel: ObservableObject, Identifiable {
         oldHost.inputGate.close()
         oldHost.injector?.releaseAll()
         // Issued here, not in the async cleanup, so the lock is requested even when the app is quitting.
-        if let lock = oldHost.effects?.endSession() {
+        if let lock = oldHost.effects?.endSession(lockRequested: lockAfterID) {
             Task {
                 let failure = await lock.value
                 DiagnosticLog.shared.record(.screenLock, role: .host, state: failure == nil ? .succeeded : .failed)

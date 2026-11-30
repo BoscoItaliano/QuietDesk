@@ -193,8 +193,8 @@ final class HostSessionEffects {
     /// Without a lock the curtain comes down and the brightness comes back right here rather than after
     /// the asynchronous reset. Later calls return the same confirmation.
     @discardableResult
-    func endSession() -> Task<String?, Never>? {
-        if locksOnDisconnect, lockTask == nil {
+    func endSession(lockRequested: Bool = false) -> Task<String?, Never>? {
+        if (locksOnDisconnect || lockRequested), lockTask == nil {
             locksOnDisconnect = false
             let lock = screenLock
             let failure = lock.lock()

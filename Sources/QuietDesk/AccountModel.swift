@@ -309,6 +309,18 @@ final class AccountModel: ObservableObject {
         }
     }
 
+    func updateIDConnect(_ patch: AccountIDConnectPatch) {
+        perform { owner in _ = try await AccountIDConnection.set(patch, through: owner.bridge) }
+    }
+
+    func saveIDConnectPassword(_ password: String) {
+        perform { owner in try await AccountIDConnection.savePassword(password, through: owner.bridge) }
+    }
+
+    func refreshIDConnectCode() {
+        perform { owner in _ = try await AccountIDConnection.refreshCode(through: owner.bridge) }
+    }
+
     func dismissNotice(_ id: String) {
         perform { owner in
             let _: Acknowledgement = try await owner.bridge.call("account.notices.dismiss", params: NoticeKey(id: id))
