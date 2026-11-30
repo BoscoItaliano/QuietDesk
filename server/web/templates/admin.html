@@ -1,0 +1,238 @@
+{{define "accounts"}}{{$d := .Data}}
+<form method="get" class="filters">
+<label>用户名、名称或邮箱
+<input name="q" value="{{$d.Query}}"></label>
+<button>查询</button></form>
+<div class="table-wrap">
+<table>
+<thead>
+<tr>
+<th>账号</th>
+<th>邮箱</th>
+<th>角色</th>
+<th>状态</th>
+<th>设备</th>
+<th>操作</th></tr></thead>
+<tbody>{{range $d.Items}}
+<tr>
+<td><strong>{{.Username}}</strong><small>{{.Name}}</small></td>
+<td>{{.Email}}</td>
+<td>{{role .Role}}</td>
+<td>{{if eq .Status "active"}}正常{{else if eq .Status "pending"}}待验证{{else}}已停用{{end}}</td>
+<td>{{.Devices}}</td>
+<td>{{if .Manageable}}<a href="/admin/accounts/{{.ID}}">管理</a>{{end}}</td></tr>{{else}}
+<tr>
+<td colspan="6">没有匹配的账号</td></tr>{{end}}</tbody></table></div>
+<section class="panel">
+<h2>创建账号</h2>
+<form method="post" class="form-grid">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>用户名
+<input name="username" required></label>
+<label>显示名称
+<input name="displayName"></label>
+<label>邮箱
+<input type="email" name="email"></label>
+<label>初始密码
+<input type="password" name="password" autocomplete="new-password" required></label>
+<label>角色<select name="role"><option value="user">普通用户</option>{{if $d.Super}}<option value="admin">管理员</option><option value="superadmin">超级管理员</option>{{end}}</select></label>
+<button>创建</button></form></section>{{end}}
+{{define "account"}}{{$d := .Data}}
+<p><strong>{{$d.Item.Username}}</strong> · {{role $d.Item.Role}}{{if $d.Item.Email}} · {{$d.Item.Email}}{{end}}</p>
+<section class="panel">
+<h2>角色、设备与权限</h2>
+<form method="post" class="form-grid">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>角色<select name="role">{{if $d.Super}}<option value="user"{{if eq $d.Item.Role "user"}} selected{{end}}>普通用户</option><option value="admin"{{if eq $d.Item.Role "admin"}} selected{{end}}>管理员</option><option value="superadmin"{{if eq $d.Item.Role "superadmin"}} selected{{end}}>超级管理员</option>{{else}}<option value="user">普通用户</option>{{end}}</select></label>
+<label>设备数上限
+<input type="number" name="maxDevices" value="{{$d.Limit}}" min="1" max="10000" required></label>
+<div class="fields compact">
+<label class="checkbox">
+<input type="checkbox" name="platformNetwork"{{if $d.Permissions.PlatformNetwork}} checked{{end}}>使用公共网络</label>
+<label class="checkbox">
+<input type="checkbox" name="personalLines"{{if $d.Permissions.PersonalLines}} checked{{end}}>配置个人线路</label>
+<label class="checkbox">
+<input type="checkbox" name="idConnectOut"{{if $d.Permissions.IDConnectOut}} checked{{end}}>发起 ID 连接</label>
+<label class="checkbox">
+<input type="checkbox" name="idConnectIn"{{if $d.Permissions.IDConnectIn}} checked{{end}}>接受 ID 连接</label></div>
+<button name="action" value="details">保存</button></form></section>
+<div class="cards">
+<section class="panel">
+<h2>重置密码</h2>
+<form method="post" class="fields">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>新密码
+<input type="password" name="password" autocomplete="new-password" required></label>
+<button name="action" value="reset">重置并登出设备</button></form></section>
+<section class="panel">
+<h2>账号状态</h2>
+<form method="post" class="inline">
+<input type="hidden" name="csrf" value="{{.CSRF}}">{{if eq $d.Item.Status "disabled"}}
+<button name="action" value="enable">启用账号</button>{{else}}
+<button class="secondary" name="action" value="disable">停用账号</button>{{end}}
+<button class="danger" name="action" value="delete" data-confirm="删除账号及其设备？">删除账号</button></form></section></div>{{end}}
+{{define "networks"}}{{$d:=.Data}}
+<div class="table-wrap">
+<table>
+<thead>
+<tr>
+<th>实例</th>
+<th>账号 / 节点</th>
+<th>健康与密钥</th>
+<th>操作</th></tr></thead>
+<tbody>{{range $instance := $d.Instances}}
+<tr>
+<td><strong>{{.Name}}</strong><small>{{.ControlURL}}</small></td>
+<td>{{.AccountCount}} / {{.MaxAccounts}} 账号<br>{{.Health.Nodes}} / {{.MaxNodes}} 节点{{if or (ge .AccountCount .MaxAccounts) (ge .Health.Nodes .MaxNodes)}}<small>容量已满</small>{{end}}</td>
+<td>{{if not .Enabled}}已停用{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}异常{{else if eq .Health.CheckedAt 0}}待检查{{else}}正常{{end}} {{.Health.Version}}{{if .APIKeyExpiresAt}}<small>密钥到期 {{formatTime .APIKeyExpiresAt}}</small>{{end}}</td>
+<td>
+<form method="post" class="inline">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="id" value="{{.ID}}"><a href="/admin/networks?id={{.ID}}#edit-network">编辑</a>
+<button class="secondary" name="action" value="check">自检</button>
+<button class="danger" name="action" value="delete" data-confirm="删除此公共网络实例？">删除</button></form></td></tr>
+{{range .Health.Orphans}}
+<tr>
+<td colspan="3">孤儿节点 {{.Hostname}} · {{.User}}</td>
+<td>
+<form method="post">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="id" value="{{$instance.ID}}">
+<input type="hidden" name="node" value="{{.ID}}">
+<button class="danger" name="action" value="orphan" data-confirm="清理此孤儿节点？">清理</button></form></td></tr>{{end}}{{else}}
+<tr>
+<td colspan="4">尚未接入 Headscale</td></tr>{{end}}</tbody></table></div>
+<section class="panel" id="edit-network">
+<h2>{{if $d.Form.ID}}编辑实例{{else}}接入 Headscale{{end}}</h2>
+<form method="post" class="form-grid">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="id" value="{{$d.Form.ID}}">
+<label>实例名称
+<input name="name" value="{{$d.Form.Name}}" required></label>
+<label>公开控制地址
+<input type="url" name="controlURL" value="{{$d.Form.ControlURL}}" required></label>
+<label>独立管理地址
+<input type="url" name="managementURL" value="{{$d.Form.ManagementURL}}"></label>
+<label>API Key
+<input type="password" name="apiKey" autocomplete="off"{{if not $d.Form.ID}} required{{end}}></label>
+<label>密钥到期日期
+<input name="expires" type="date" value="{{with $d.Form.APIKeyExpiresAt}}{{formatDate .}}{{end}}"></label>
+<label>账号上限
+<input type="number" name="maxAccounts" min="1" value="{{$d.Form.MaxAccounts}}" required></label>
+<label>节点上限
+<input type="number" name="maxNodes" min="1" value="{{$d.Form.MaxNodes}}" required></label>
+<label>隔离方式<select name="isolation"><option value="explicit"{{if eq $d.Form.Isolation "explicit"}} selected{{end}}>独立账号规则</option><option value="autogroup_self"{{if eq $d.Form.Isolation "autogroup_self"}} selected{{end}}>autogroup:self</option></select></label>
+<label>临时放行上限
+<input type="number" name="maxActiveGrants" min="0" value="{{$d.Form.MaxActiveGrants}}" required></label>
+<label class="checkbox">
+<input type="checkbox" name="enabled"{{if $d.Form.Enabled}} checked{{end}}>启用实例</label>
+<label class="checkbox">
+<input type="checkbox" name="grantsEnabled"{{if $d.Form.GrantsEnabled}} checked{{end}}>允许临时互通授权</label>
+<label class="checkbox">
+<input type="checkbox" name="confirmPolicy"{{if $d.RequiresConfirmation}} required{{end}}>确认用 QuietDesk 规则覆盖已有策略</label>
+<button name="action" value="save">保存并自检</button></form></section>{{end}}
+{{define "invites"}}{{$d:=.Data}}
+<section class="panel">
+<h2>创建邀请码</h2>
+<form method="post" class="form-grid">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>可用次数
+<input type="number" name="uses" value="1" min="1" required></label>
+<label>有效小时
+<input type="number" name="hours" value="24" min="1" required></label>
+<label>备注
+<input name="note" maxlength="256"></label>
+<button>创建</button></form>{{if $d.NewCode}}
+<label>邀请码（仅此时显示）
+<input value="{{$d.NewCode}}" readonly></label>{{end}}</section>
+<div class="table-wrap">
+<table>
+<thead>
+<tr>
+<th>备注</th>
+<th>已使用</th>
+<th>到期</th></tr></thead>
+<tbody>{{range $d.Items}}
+<tr>
+<td>{{.Note}}</td>
+<td>{{.Used}} / {{.Uses}}</td>
+<td>{{formatTime .Expires}}</td></tr>{{else}}
+<tr>
+<td colspan="3">暂无邀请码</td></tr>{{end}}</tbody></table></div>{{end}}
+{{define "settings"}}{{$d:=.Data}}
+<div class="cards">
+<section class="panel">
+<h2>邮件服务</h2>
+<p>{{if $d.SMTPAvailable}}{{if $d.SMTPStored}}已保存服务器端 SMTP 配置{{else}}使用启动时配置的邮件服务{{end}}{{else}}邮件服务未配置，公开和邀请注册暂不可选。{{end}}</p>
+<form method="post" class="fields">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>服务器
+<input name="host" value="{{$d.SMTP.Host}}" required></label>
+<label>端口
+<input name="port" type="number" min="1" max="65535" value="{{$d.SMTP.Port}}" required></label>
+<label>发件人
+<input name="from" type="email" value="{{$d.SMTP.From}}" required></label>
+<label>用户名
+<input name="username" value="{{$d.SMTP.Username}}" autocomplete="off"></label>
+<label>密码
+<input name="password" type="password" autocomplete="off"></label>
+<label class="checkbox">
+<input type="checkbox" name="implicitTLS"{{if $d.SMTP.ImplicitTLS}} checked{{end}}>使用隐式 TLS</label>
+<button name="action" value="smtp">保存邮件服务</button></form>{{if $d.SMTPStored}}
+<form method="post" class="links">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<button class="danger" name="action" value="smtp-clear">移除邮件服务</button></form>{{end}}</section>
+<section class="panel">
+<h2>注册与服务策略</h2>
+<form method="post" class="fields">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>注册方式<select name="registration"><option value="closed"{{if eq $d.Settings.Registration "closed"}} selected{{end}}>仅管理员创建</option><option value="invite"{{if eq $d.Settings.Registration "invite"}} selected{{end}}{{if not $d.SMTPAvailable}} disabled{{end}}>凭邀请码注册</option><option value="open"{{if eq $d.Settings.Registration "open"}} selected{{end}}{{if not $d.SMTPAvailable}} disabled{{end}}>公开注册</option></select></label>
+<label>对外 HTTPS 地址
+<input name="origin" type="url" value="{{$d.Settings.PublicURL}}" required></label>
+<label>设备证书有效期（天）
+<input name="certDays" type="number" min="1" max="30" value="{{$d.CertDays}}" required></label>
+<label>在线上报间隔（秒）
+<input name="presence" type="number" min="1" max="89" value="{{$d.Settings.Policy.PresenceInterval}}" required></label>
+<label>审计保留期（天）
+<input name="auditDays" type="number" min="1" max="3650" value="{{$d.Settings.AuditDays}}" required></label>
+<label>工作量证明难度
+<input name="powBits" type="number" min="8" max="26" value="{{$d.Settings.POWBits}}" required></label>
+<fieldset><legend>最低客户端版本</legend>{{range $d.Platforms}}
+<label>{{.}}
+<input name="min-{{.}}" value="{{index $d.Settings.Policy.MinClient .}}" placeholder="不限制"></label>{{end}}</fieldset>
+<fieldset><legend>限流次数与时间窗</legend>{{range $d.RateLimits}}
+<div class="fields compact">
+<label>{{.Label}}次数
+<input name="{{.ID}}-count" type="number" min="1" value="{{.Value.Count}}" required></label>
+<label>时间窗（秒）
+<input name="{{.ID}}-seconds" type="number" min="1" value="{{.Value.Seconds}}" required></label></div>{{end}}</fieldset>
+<button name="action" value="policy">保存策略</button></form></section></div>{{end}}
+{{define "audit"}}{{$d:=.Data}}
+<form method="get" class="filters">
+<label>操作
+<input name="q" value="{{$d.Query}}"></label>
+<label>操作者 ID
+<input name="actor" value="{{$d.Actor}}"></label>
+<button>查询</button>
+<button class="secondary" name="format" value="csv">导出 CSV</button></form>
+<div class="table-wrap">
+<table>
+<thead>
+<tr>
+<th>时间</th>
+<th>操作者</th>
+<th>操作</th>
+<th>目标</th>
+<th>来源 IP</th>
+<th>详情</th></tr></thead>
+<tbody>{{range $d.Items}}
+<tr>
+<td>{{formatTime .At}}</td>
+<td>{{.Kind}}<small>{{.Actor}}</small></td>
+<td>{{.Action}}</td>
+<td>{{.Target}}</td>
+<td>{{.IP}}</td>
+<td><code>{{.Detail}}</code></td></tr>{{else}}
+<tr>
+<td colspan="6">没有符合条件的审计记录</td></tr>{{end}}</tbody></table></div>{{if $d.More}}
+<p class="muted">页面显示最近 250 条结果，导出时最多保留 10,000 条匹配记录。</p>{{end}}{{end}}

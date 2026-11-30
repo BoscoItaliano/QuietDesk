@@ -1,0 +1,278 @@
+package web
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"html/template"
+	"net/http"
+	"net/url"
+	"strconv"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/store"
+
+	"rsc.io/qr"
+)
+
+func qrImage(payload string) (template.URL, error) {
+	code, err := qr.Encode(payload, qr.M)
+	if err != nil {
+		return "", err
+	}
+	return template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(code.PNG())), nil
+}
+
+type deviceItem struct {
+	UUID, Name, Platform, Version, AccountID, Username, Status string
+	NID                                                        int
+	LastSeen                                                   int64
+	Online, Manageable                                         bool
+}
+
+type devicePage struct {
+	Admin                                     bool
+	Items                                     []deviceItem
+	Query, Platform, Online, Version, Account string
+	MatchesLimit                              bool
+	Total, OnlineCount                        int
+}
+
+func (w *Web) deviceList(ctx context.Context, session *Session, filters devicePage) (devicePage, error) {
+	var account string
+	if !filters.Admin {
+		account = session.Account.ID
+	}
+	rows, err := w.DB.QueryContext(ctx, `SELECT d.uuid,d.nid,d.name,d.platform,d.app_version,d.account_id,a.username,
+		d.status,COALESCE(d.last_seen_at,0),d.presence_epoch,a.role
+		FROM devices d JOIN accounts a ON a.id=d.account_id
+		WHERE (?='' OR (d.account_id=? AND d.status='active'))
+		AND (?='' OR cast(d.nid AS TEXT)=? OR instr(lower(d.name),lower(?))>0)
+		AND (?='' OR d.platform=?) AND (?='' OR d.app_version=?) AND (?='' OR a.username=?)
+		ORDER BY d.status,d.nid`, account, account, filters.Query, filters.Query, filters.Query,
+		filters.Platform, filters.Platform, filters.Version, filters.Version, filters.Account, filters.Account)
+	if err != nil {
+		return filters, err
+	}
+	defer rows.Close()
+	// Snapshot the rows before querying presence, whose update path acquires the presence lock before the database.
+	type pending struct {
+		item  deviceItem
+		epoch int64
+		role  string
+	}
+	var items []pending
+	for rows.Next() {
+		var data pending
+		i := &data.item
+		if err := rows.Scan(&i.UUID, &i.NID, &i.Name, &i.Platform, &i.Version, &i.AccountID, &i.Username, &i.Status, &i.LastSeen, &data.epoch, &data.role); err != nil {
+			return filters, err
+		}
+		items = append(items, data)
+	}
+	if err := rows.Err(); err != nil {
+		return filters, err
+	}
+	rows.Close()
+	for _, data := range items {
+		i := data.item
+		i.Online = i.Status == "active" && w.Presence.IsOnline(i.AccountID, i.UUID, data.epoch)
+		filters.Total++
+		if i.Online {
+			filters.OnlineCount++
+		}
+		if (filters.Online == "yes" && !i.Online) || (filters.Online == "no" && i.Online) {
+			continue
+		}
+		i.Manageable = i.Status == "active" && (!filters.Admin || session.Account.Role == "superadmin" || data.role == "user")
+		if len(filters.Items) >= 250 {
+			filters.MatchesLimit = true
+			continue
+		}
+		filters.Items = append(filters.Items, i)
+	}
+	return filters, nil
+}
+
+func (w *Web) me(response http.ResponseWriter, request *http.Request, session *Session) {
+	ctx := request.Context()
+	list, err := w.deviceList(ctx, session, devicePage{})
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	var network, accountName string
+	var online int
+	for _, device := range list.Items {
+		if device.Online {
+			online++
+		}
+	}
+	account, err := w.Accounts.Get(ctx, session.Account.ID)
+	if err == nil {
+		accountName = account.Username
+		err = w.DB.QueryRowContext(ctx, `SELECT COALESCE((SELECT i.name FROM account_hs h JOIN hs_instances i ON i.id=h.instance_id WHERE h.account_id=?),'')`, account.ID).Scan(&network)
+	}
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	if network == "" {
+		network = "尚未加入公共网络"
+	}
+	w.render(response, request, http.StatusOK, Page{Title: "个人中心", View: "overview", Session: session,
+		Data: overview{Username: accountName, Devices: len(list.Items), Online: online, Network: network}})
+}
+
+func (w *Web) myDevices(response http.ResponseWriter, request *http.Request, session *Session) {
+	ctx := request.Context()
+	if request.Method == http.MethodPost {
+		uuid := collected(request, "uuid")
+		var err error
+		switch request.PostForm.Get("action") {
+		case "rename":
+			err = w.Devices.RenameForAccount(ctx, session.Account.ID, uuid, collected(request, "name"), w.ClientIP(request))
+		case "remove":
+			err = w.Devices.RevokeForAccount(ctx, session.Account.ID, uuid, w.ClientIP(request))
+		default:
+			err = badInput("请选择设备操作")
+		}
+		if err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+		http.Redirect(response, request, "/me/devices", http.StatusSeeOther)
+		return
+	}
+	list, err := w.deviceList(ctx, session, devicePage{})
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	w.render(response, request, http.StatusOK, Page{Title: "我的设备", View: "devices", Session: session, Data: list})
+}
+
+type enrollmentPage struct {
+	Link    string
+	QR      template.URL
+	Expires int64
+	Code    string
+	Pending *wire.PendingDevice
+}
+
+func (w *Web) enrollment(response http.ResponseWriter, request *http.Request, session *Session) {
+	ctx := request.Context()
+	page := Page{Title: "添加设备", View: "enroll", Session: session}
+	var data enrollmentPage
+	if request.Method == http.MethodPost {
+		var err error
+		switch request.PostForm.Get("action") {
+		case "link":
+			var link wire.EnrollmentTokenResponse
+			err = store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
+				var err error
+				link, err = w.IssueEnrollment(ctx, tx, session.Account.ID, "web")
+				return err
+			})
+			if err == nil {
+				data.Link, data.Expires = link.Link, link.ExpiresAt
+				data.QR, err = qrImage(link.Link)
+			}
+		case "lookup":
+			data.Code = collected(request, "code")
+			var result wire.DeviceCodeInfoResponse
+			result, err = w.DeviceCodeInfo(ctx, data.Code)
+			if err == nil {
+				data.Pending = &result.Device
+			}
+		case "allow", "deny":
+			actor := auth.Actor{AccountID: session.Account.ID, IP: w.ClientIP(request)}
+			allow := request.PostForm.Get("action") == "allow"
+			err = store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
+				if _, err := w.Accounts.Active(ctx, tx, session.Account.ID); err != nil {
+					return err
+				}
+				return w.ApproveDeviceCode(ctx, tx, actor, collected(request, "code"), allow)
+			})
+			if err == nil {
+				if allow {
+					page.Message = "已确认设备登录"
+				} else {
+					page.Message = "已拒绝设备登录"
+				}
+			}
+		default:
+			err = badInput("请选择设备操作")
+		}
+		if err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+	}
+	page.Data = data
+	w.render(response, request, http.StatusOK, page)
+}
+
+type securityPage struct {
+	Enabled  bool
+	Secret   string
+	QR       template.URL
+	Recovery []string
+}
+
+func (w *Web) mySecurity(response http.ResponseWriter, request *http.Request, session *Session) {
+	ctx := request.Context()
+	account, err := w.Accounts.Get(ctx, session.Account.ID)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	state := securityPage{Enabled: account.TOTPEnabled()}
+	page := Page{Title: "账号安全", View: "security", Session: session}
+	if request.Method == http.MethodPost {
+		switch request.PostForm.Get("action") {
+		case "password":
+			err = w.Accounts.ChangePassword(ctx, account.ID, request.PostForm.Get("current"), request.PostForm.Get("password"), w.ClientIP(request))
+			if err == nil {
+				setCookie(response, sessionCookie, "", -1)
+				http.Redirect(response, request, "/login", http.StatusSeeOther)
+				return
+			}
+		case "enable-start":
+			if !state.Enabled {
+				state.Secret, err = auth.NewTOTPSecret()
+				if err == nil {
+					state.QR, err = qrImage("otpauth://totp/" + url.PathEscape("QuietDesk:"+account.Username) + "?secret=" + state.Secret + "&issuer=QuietDesk")
+				}
+			}
+		case "enable-confirm":
+			state.Recovery, err = w.Accounts.EnableTOTP(ctx, account.ID, collected(request, "secret"), collected(request, "code"))
+			if err == nil {
+				state.Enabled = true
+				page.Message = "两步验证已开启"
+			}
+		case "disable":
+			err = w.Accounts.DisableTOTP(ctx, account.ID, collected(request, "code"))
+			if err == nil {
+				state.Enabled = false
+				page.Message = "两步验证已关闭"
+			}
+		default:
+			err = badInput("请选择安全操作")
+		}
+		if err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+	}
+	page.Data = state
+	w.render(response, request, http.StatusOK, page)
+}
+
+func normalDeviceQuery(query string) string {
+	if id, err := wire.ParseNID(query); err == nil {
+		return strconv.Itoa(id)
+	}
+	return query
+}

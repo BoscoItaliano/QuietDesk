@@ -173,7 +173,7 @@ func (s *Service) Register(ctx context.Context, input Registration) (wire.Accoun
 	if input.POW == nil || !s.Proofs.Consume(wire.POWRegister, *input.POW) {
 		return wire.AccountSummary{}, s.Proofs.Required(wire.POWRegister, settings.POWBits)
 	}
-	summary, err := s.create(ctx, account, "user", "pending", settings.Registration, input.Invite, input.IP)
+	summary, err := s.create(ctx, account, "user", "pending", settings.Registration, input.Invite, input.IP, "")
 	if err != nil {
 		return wire.AccountSummary{}, err
 	}
@@ -194,10 +194,23 @@ func (s *Service) CreateAccount(ctx context.Context, input NewAccount, role, ip 
 	if err != nil {
 		return wire.AccountSummary{}, err
 	}
-	return s.create(ctx, account, role, "active", "", "", ip)
+	return s.create(ctx, account, role, "active", "", "", ip, "")
 }
 
-func (s *Service) create(ctx context.Context, input NewAccount, role, status, registration, invite, ip string) (wire.AccountSummary, error) {
+func (s *Service) CreateFirstAdmin(ctx context.Context, input NewAccount, origin, ip string) (wire.AccountSummary, error) {
+	if origin == "" {
+		return wire.AccountSummary{}, auth.Reject(wire.CodeBadRequest, "请输入对外地址")
+	}
+	account, err := prepare(input)
+	if err != nil {
+		return wire.AccountSummary{}, err
+	}
+	return s.create(ctx, account, "superadmin", "active", "", "", ip, origin)
+}
+
+func (a Account) TOTPEnabled() bool { return a.totp }
+
+func (s *Service) create(ctx context.Context, input NewAccount, role, status, registration, invite, ip, initialOrigin string) (wire.AccountSummary, error) {
 	id, err := auth.NewUUID()
 	if err != nil {
 		return wire.AccountSummary{}, err
@@ -209,6 +222,21 @@ func (s *Service) create(ctx context.Context, input NewAccount, role, status, re
 	summary := wire.AccountSummary{ID: id, Username: input.Username, DisplayName: input.DisplayName, Role: role}
 	now := s.Clock.Now().Unix()
 	err = store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		if initialOrigin != "" {
+			var initialized bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE role='superadmin')`).Scan(&initialized); err != nil {
+				return err
+			}
+			if initialized {
+				return auth.Reject(wire.CodeNotFound, "初始化已完成")
+			}
+			if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
+				settings.PublicURL = initialOrigin
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 		if registration != "" {
 			settings, err := config.Read(ctx, tx)
 			if err != nil {
@@ -242,7 +270,11 @@ func (s *Service) create(ctx context.Context, input NewAccount, role, status, re
 		if registration == "" {
 			kind, action = "admin", "admin.account.create"
 		}
-		return s.Audit.Write(ctx, tx, audit.Entry{ActorKind: kind, Action: action, Target: id, IP: ip})
+		actor := ""
+		if initialOrigin != "" {
+			actor = id
+		}
+		return s.Audit.Write(ctx, tx, audit.Entry{ActorKind: kind, ActorID: actor, Action: action, Target: id, IP: ip})
 	})
 	if err != nil {
 		return wire.AccountSummary{}, err

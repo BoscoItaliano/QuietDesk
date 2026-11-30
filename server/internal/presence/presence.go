@@ -202,3 +202,10 @@ func (s *Service) Sweep(ctx context.Context) error {
 	}
 	return err
 }
+
+func (s *Service) IsOnline(account, uuid string, epoch int64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	item, ok := s.observations[member{account, uuid}]
+	return ok && item.epoch == epoch && item.online(s.clock.Now())
+}

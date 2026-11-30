@@ -1,0 +1,41 @@
+{{define "auth"}}{{$f := .Data}}
+<form method="post" action="/{{$f.Mode}}" class="panel fields"{{if or (eq $f.Mode "register") (eq $f.Mode "forgot") $f.Challenge}} data-pow="{{$f.Mode}}"{{end}}{{with $f.Challenge}} data-proof-id="{{.ID}}" data-proof-salt="{{.Salt}}" data-proof-bits="{{.Bits}}"{{end}}>
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="pow-id">
+<input type="hidden" name="pow-nonce">
+{{if eq $f.Mode "setup"}}
+<label>对外 HTTPS 地址
+<input name="origin" type="url" value="{{$f.Origin}}" required></label>{{end}}
+{{if or (eq $f.Mode "login") (eq $f.Mode "setup") (eq $f.Mode "register")}}
+<label>{{if eq $f.Mode "login"}}用户名或已验证邮箱{{else}}用户名{{end}}
+<input name="username" value="{{$f.Username}}" autocomplete="username" required></label>{{end}}
+{{if or (eq $f.Mode "setup") (eq $f.Mode "register")}}
+<label>显示名称
+<input name="displayName" maxlength="64"></label>{{end}}
+{{if or (eq $f.Mode "register") (eq $f.Mode "verify") (eq $f.Mode "forgot") (eq $f.Mode "reset")}}
+<label>邮箱
+<input name="email" value="{{$f.Email}}" type="email" autocomplete="email" required></label>{{end}}
+{{if or (eq $f.Mode "login") (eq $f.Mode "setup") (eq $f.Mode "register") (eq $f.Mode "reset")}}
+<label>{{if eq $f.Mode "reset"}}新密码{{else}}密码{{end}}
+<input name="password" type="password" autocomplete="{{if eq $f.Mode "login"}}current-password{{else}}new-password{{end}}" required></label>{{end}}
+{{if eq $f.Mode "login"}}
+<label>动态验证码或恢复码
+<input name="totp" autocomplete="one-time-code"></label>{{end}}
+{{if and (eq $f.Mode "register") (eq $f.Registration "invite")}}
+<label>邀请码
+<input name="invite" required></label>{{end}}
+{{if or (eq $f.Mode "verify") (eq $f.Mode "reset")}}
+<label>邮箱验证码
+<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required></label>{{end}}
+{{if eq $f.Mode "setup"}}<details><summary>接入第一个公共网络（可选）</summary>
+<div class="fields">
+<label>控制地址
+<input type="url" name="controlURL"></label>
+<label>独立管理地址
+<input type="url" name="managementURL"></label>
+<label>API Key
+<input type="password" name="apiKey" autocomplete="off"></label></div></details>{{end}}
+<span data-proof-status class="muted" role="status"></span>
+<button>{{if eq $f.Mode "setup"}}创建超级管理员{{else if eq $f.Mode "register"}}注册{{else if eq $f.Mode "verify"}}验证邮箱{{else if eq $f.Mode "forgot"}}请求验证码{{else if eq $f.Mode "reset"}}重置密码{{else}}登录{{end}}</button></form>
+<div class="links">{{if eq $f.Mode "login"}}{{if ne $f.Registration "closed"}}<a href="/register">注册账号</a>{{end}}<a href="/forgot">找回密码</a><a href="/verify">验证邮箱</a>{{else}}<a href="/login">返回登录</a>{{end}}</div>
+{{end}}

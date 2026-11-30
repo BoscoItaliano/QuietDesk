@@ -1,0 +1,306 @@
+package web
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+	"time"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/config"
+	"quietdesk/server/internal/devices"
+	"quietdesk/server/internal/events"
+	"quietdesk/server/internal/lines"
+	"quietdesk/server/internal/mail"
+	"quietdesk/server/internal/store"
+)
+
+type networkPage struct {
+	Instances            []lines.Instance
+	Form                 lines.Instance
+	RequiresConfirmation bool
+}
+
+func defaultInstance() lines.InstanceConfig {
+	return lines.InstanceConfig{Instance: lines.Instance{Enabled: true, Isolation: "explicit", MaxAccounts: 100, MaxNodes: 1000, MaxActiveGrants: 100}}
+}
+
+func parseInstance(request *http.Request) (lines.InstanceConfig, error) {
+	cfg := defaultInstance()
+	cfg.ID, cfg.Name, cfg.ControlURL, cfg.ManagementURL = collected(request, "id"), collected(request, "name"), collected(request, "controlURL"), collected(request, "managementURL")
+	cfg.APIKey = collected(request, "apiKey")
+	cfg.Isolation = collected(request, "isolation")
+	cfg.Enabled, cfg.GrantsEnabled = request.PostForm.Has("enabled"), request.PostForm.Has("grantsEnabled")
+	var err error
+	if cfg.MaxAccounts, err = inputNumber(request, "maxAccounts", 1, 1_000_000); err != nil {
+		return cfg, err
+	}
+	if cfg.MaxNodes, err = inputNumber(request, "maxNodes", 1, 10_000_000); err != nil {
+		return cfg, err
+	}
+	if cfg.MaxActiveGrants, err = inputNumber(request, "maxActiveGrants", 0, 1_000_000); err != nil {
+		return cfg, err
+	}
+	if raw := collected(request, "expires"); raw != "" {
+		expiry, err := time.Parse("2006-01-02", raw)
+		if err != nil {
+			return cfg, badInput("请输入有效的密钥到期日期")
+		}
+		value := expiry.Unix()
+		cfg.APIKeyExpiresAt = &value
+	}
+	return cfg, nil
+}
+
+func (w *Web) networks(response http.ResponseWriter, request *http.Request, session *Session) {
+	ctx := request.Context()
+	data := networkPage{Form: defaultInstance().Instance}
+	page := Page{Title: "公共网络", View: "networks", Session: session}
+	if request.Method == http.MethodPost {
+		id := collected(request, "id")
+		action := request.PostForm.Get("action")
+		var err error
+		switch action {
+		case "save":
+			var cfg lines.InstanceConfig
+			cfg, err = parseInstance(request)
+			if err == nil {
+				data.Form = cfg.Instance
+				var saved lines.Instance
+				saved, err = w.Lines.UpsertInstance(ctx, cfg, request.PostForm.Has("confirmPolicy"))
+				if err == nil {
+					id = saved.ID
+				}
+			}
+		case "check":
+			_, err = w.Lines.CheckInstance(ctx, id)
+		case "delete":
+			err = w.Lines.DeleteInstance(ctx, id)
+		case "orphan":
+			err = w.Lines.ClearOrphan(ctx, id, collected(request, "node"))
+		default:
+			err = badInput("请选择线路操作")
+		}
+		if errors.Is(err, lines.ErrPolicyConfirmation) {
+			data.RequiresConfirmation = true
+			page.Problem = "实例已有策略。确认覆盖后重新提交，新增实例时需要重新输入 API Key。"
+		} else if err != nil {
+			_, page.Problem = displayError(err)
+		} else {
+			if err := w.record(ctx, w.DB, session, request, "admin.network."+action, id); err != nil {
+				page.Problem = "网络操作已执行，审计写入失败。"
+			} else {
+				page.Message = "网络操作已完成"
+			}
+		}
+	}
+	var err error
+	data.Instances, err = w.Lines.ListInstances(ctx)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	if editing := request.URL.Query().Get("id"); editing != "" && request.Method == http.MethodGet {
+		for _, instance := range data.Instances {
+			if instance.ID == editing {
+				data.Form = instance
+				break
+			}
+		}
+		if data.Form.ID == "" {
+			w.errorPage(response, request, session, http.StatusNotFound, "实例不存在")
+			return
+		}
+	}
+	page.Data = data
+	w.render(response, request, http.StatusOK, page)
+}
+
+type limitForm struct {
+	ID, Label string
+	Value     config.Bucket
+}
+type settingsPage struct {
+	Settings                  config.Settings
+	SMTP                      mail.StoredConfig
+	SMTPAvailable, SMTPStored bool
+	Platforms                 []string
+	RateLimits                []limitForm
+	CertDays                  int64
+}
+
+var platforms = []string{"macos", "windows", "ios", "android"}
+
+type limitField struct {
+	id, label   string
+	selectValue func(*config.Limits) *config.Bucket
+}
+
+var limitFields = []limitField{
+	{"loginIP", "登录（来源 IP）", func(p *config.Limits) *config.Bucket { return &p.LoginIP }},
+	{"loginFailures", "登录失败（账号）", func(p *config.Limits) *config.Bucket { return &p.LoginFailures }},
+	{"registerIP", "注册（来源 IP）", func(p *config.Limits) *config.Bucket { return &p.RegisterIP }},
+	{"mail", "发送邮件（邮箱）", func(p *config.Limits) *config.Bucket { return &p.MailPerAddress }},
+	{"deviceCode", "设备码（来源 IP）", func(p *config.Limits) *config.Bucket { return &p.DeviceCodeIP }},
+	{"deviceAPI", "接口（设备）", func(p *config.Limits) *config.Bucket { return &p.DeviceAPI }},
+	{"enrollment", "入网密钥（设备与线路）", func(p *config.Limits) *config.Bucket { return &p.Enrollment }},
+}
+
+type onlineRecipient struct {
+	account, uuid string
+	epoch         int64
+}
+
+func (w *Web) policyRecipients(ctx context.Context) ([]onlineRecipient, error) {
+	rows, err := w.DB.QueryContext(ctx, `SELECT d.account_id,d.uuid,d.presence_epoch FROM devices d JOIN accounts a ON a.id=d.account_id WHERE d.status='active' AND a.status='active'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var all []onlineRecipient
+	for rows.Next() {
+		var peer onlineRecipient
+		if err := rows.Scan(&peer.account, &peer.uuid, &peer.epoch); err != nil {
+			return nil, err
+		}
+		all = append(all, peer)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	online := all[:0]
+	for _, peer := range all {
+		if w.Presence.IsOnline(peer.account, peer.uuid, peer.epoch) {
+			online = append(online, peer)
+		}
+	}
+	return online, nil
+}
+
+func (w *Web) settings(response http.ResponseWriter, request *http.Request, session *Session) {
+	ctx := request.Context()
+	page := Page{Title: "服务设置", View: "settings", Session: session}
+	if request.Method == http.MethodPost {
+		if err := w.setSettings(request, session); err != nil {
+			_, page.Problem = displayError(err)
+		} else {
+			page.Message = "设置已保存"
+		}
+	}
+	settings, err := config.Read(ctx, w.DB)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	smtp, stored, err := w.Mail.Describe(ctx)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	if !stored {
+		smtp.Port = 587
+	}
+	settings.PublicURL = settings.Origin(w.PublicURL)
+	data := settingsPage{Settings: settings, SMTP: smtp, SMTPAvailable: w.Mail.Available(), SMTPStored: stored, Platforms: platforms, CertDays: settings.Policy.CertTTL / 86400}
+	for _, field := range limitFields {
+		data.RateLimits = append(data.RateLimits, limitForm{field.id, field.label, *field.selectValue(&settings.Limits)})
+	}
+	page.Data = data
+	w.render(response, request, http.StatusOK, page)
+}
+
+func (w *Web) setSettings(request *http.Request, session *Session) error {
+	ctx := request.Context()
+	action := request.PostForm.Get("action")
+	var peers []onlineRecipient
+	var err error
+	if action == "policy" {
+		peers, err = w.policyRecipients(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	return store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
+		switch action {
+		case "policy":
+			if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
+				settings.Registration = collected(request, "registration")
+				if settings.Registration != wire.RegistrationClosed {
+					available, err := w.Mail.AvailableIn(ctx, tx)
+					if err != nil {
+						return err
+					}
+					if !available {
+						return badInput("配置邮件服务后才可开放注册")
+					}
+				}
+				settings.PublicURL = collected(request, "origin")
+				if !wire.ValidServerURL(settings.PublicURL, true) {
+					return badInput("请输入有效的 HTTPS 对外地址")
+				}
+				days, err := inputNumber(request, "certDays", 1, 30)
+				if err != nil {
+					return err
+				}
+				settings.Policy.CertTTL = int64(days) * 86400
+				if settings.Policy.PresenceInterval, err = inputNumber(request, "presence", 1, 89); err != nil {
+					return err
+				}
+				if settings.AuditDays, err = inputNumber(request, "auditDays", 1, 3650); err != nil {
+					return err
+				}
+				if settings.POWBits, err = inputNumber(request, "powBits", 8, 26); err != nil {
+					return err
+				}
+				for _, platform := range platforms {
+					version := collected(request, "min-"+platform)
+					if version != "" && !devices.ValidUpdateMetadata(version, nil) {
+						return badInput("最低客户端版本使用三段版本号")
+					}
+					settings.Policy.MinClient[platform] = version
+				}
+				for _, field := range limitFields {
+					limit := field.selectValue(&settings.Limits)
+					if limit.Count, err = inputNumber(request, field.id+"-count", 1, 100000); err != nil {
+						return err
+					}
+					if limit.Seconds, err = inputNumber(request, field.id+"-seconds", 1, 365*86400); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			for _, peer := range peers {
+				if err := w.Events.Publish(ctx, tx, events.Notification{AccountID: peer.account, DeviceUUID: peer.uuid, Type: wire.EventPolicyChanged}); err != nil {
+					return err
+				}
+			}
+		case "smtp":
+			port, err := inputNumber(request, "port", 1, 65535)
+			if err != nil {
+				return err
+			}
+			if err := w.Mail.Set(ctx, tx, mail.SMTP{Host: collected(request, "host"), Port: port, From: collected(request, "from"), Username: collected(request, "username"), Password: request.PostForm.Get("password"), ImplicitTLS: request.PostForm.Has("implicitTLS")}); err != nil {
+				return badInput("请检查 SMTP 地址、发件人和凭据")
+			}
+		case "smtp-clear":
+			settings, err := config.Read(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if settings.Registration != wire.RegistrationClosed && !w.Mail.Fallback.Available() {
+				return badInput("关闭注册后才能移除邮件服务")
+			}
+			if err := w.Mail.Clear(ctx, tx); err != nil {
+				return err
+			}
+		default:
+			return badInput("请选择设置操作")
+		}
+		return w.record(ctx, tx, session, request, "admin.settings."+action, "server")
+	})
+}

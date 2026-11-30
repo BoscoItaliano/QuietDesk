@@ -17,11 +17,21 @@ type Entry struct {
 	Detail    map[string]any
 }
 
+type operator struct{ accountID, ip string }
+type operatorKey struct{}
+
+func WithOperator(ctx context.Context, accountID, ip string) context.Context {
+	return context.WithValue(ctx, operatorKey{}, operator{accountID, ip})
+}
+
 type Log struct {
 	Clock clock.Clock
 }
 
 func (l Log) Write(ctx context.Context, db store.DBTX, entry Entry) error {
+	if principal, ok := ctx.Value(operatorKey{}).(operator); ok {
+		entry.ActorKind, entry.ActorID, entry.IP = "admin", principal.accountID, principal.ip
+	}
 	detail := entry.Detail
 	if detail == nil {
 		detail = map[string]any{}
