@@ -1330,7 +1330,11 @@ mod account_exchange {
         let viewer_bridge = KernelScript::new(vec![
             viewer_start(target),
             viewer_next(),
-            ("qdax.viewer.step", json!({"session": "viewer", "recv": H2}), Ok(json!({"done": true, "result": {"ok": true, "cred": credential, "host": host}}))),
+            (
+                "qdax.viewer.step",
+                json!({"session": "viewer", "recv": H2}),
+                Ok(json!({"done": true, "result": {"ok": true, "cred": credential, "host": host, "reason": ""}})),
+            ),
         ]);
         let host_bridge = KernelScript::new(vec![
             host_start(),

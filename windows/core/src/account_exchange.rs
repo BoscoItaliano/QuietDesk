@@ -150,8 +150,12 @@ pub async fn request_account<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let result: ViewerResult = serde_json::from_value(result).map_err(|_| AfterHostReply(ExchangeError::InvalidReply))?;
     let result = match result {
-        ViewerResult { ok: true, cred: Some(credential), host: Some(host), rejection: None } => ExchangeResult::Approved { credential, host },
-        ViewerResult { ok: false, cred: None, host: None, rejection: Some(rejection) } => ExchangeResult::Rejected(rejection),
+        ViewerResult { ok: true, cred: Some(credential), host: Some(host), rejection }
+            if rejection.as_ref().is_none_or(|empty| empty.reason.is_empty() && empty.message.is_empty() && empty.retry_after == 0) =>
+        {
+            ExchangeResult::Approved { credential, host }
+        }
+        ViewerResult { ok: false, cred: None, host: None, rejection: Some(rejection) } if !rejection.reason.is_empty() => ExchangeResult::Rejected(rejection),
         _ => return Err(AfterHostReply(ExchangeError::InvalidReply)),
     };
     session.done = true;

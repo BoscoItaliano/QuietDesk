@@ -175,6 +175,7 @@ mod credential_key {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExchangeRejection {
     pub reason: String,
+    #[serde(default)]
     pub message: String,
     #[serde(default, rename = "retryAfter")]
     pub retry_after: u64,
