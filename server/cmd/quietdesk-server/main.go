@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,13 +17,17 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"quietdesk/account/wire"
+	"quietdesk/server/internal/accounts"
+	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/clock"
 	"quietdesk/server/internal/httpx"
 	"quietdesk/server/internal/keys"
+	"quietdesk/server/internal/mail"
 	"quietdesk/server/internal/secret"
 	"quietdesk/server/internal/server"
 	"quietdesk/server/internal/store"
@@ -32,26 +38,36 @@ var version = "0.1.0"
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+		var failure auth.Failure
+		if errors.As(err, &failure) {
+			fmt.Fprintln(os.Stderr, failure.Response.Error.Message)
+		} else {
+			fmt.Fprintln(os.Stderr, err)
+		}
 		os.Exit(1)
 	}
 }
 
 type options struct {
-	dataDir   string
-	masterKey string
-	listen    string
-	publicURL string
-	tlsCert   string
-	tlsKey    string
-	proxy     httpx.ProxyPolicy
-	kind      string
+	dataDir          string
+	masterKey        string
+	listen           string
+	publicURL        string
+	tlsCert          string
+	tlsKey           string
+	proxy            httpx.ProxyPolicy
+	kind             string
+	username         string
+	passwordStdin    bool
+	certSHA256       string
+	smtpConfig       mail.SMTP
+	smtpPasswordFile string
 }
 
-const usage = "usage: quietdesk-server serve | init | version | keys list | keys rotate [options]"
+const usage = "usage: quietdesk-server serve | init | version | keys list | keys rotate | admin create | admin reset-password [options]"
 
-func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -69,6 +85,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return errors.New(usage)
 		}
 		command, args = args[0], args[1:]
+	} else if command == "admin" {
+		if len(args) == 0 || (args[0] != "create" && args[0] != "reset-password") {
+			return errors.New(usage)
+		}
+		command, args = "admin-"+args[0], args[1:]
 	} else if command != "serve" && command != "init" {
 		return errors.New(usage)
 	}
@@ -105,6 +126,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("load server signing keys: %w", err)
 	}
 	switch command {
+	case "admin-create", "admin-reset-password":
+		return admin(ctx, command, opts, id, ring, stdin, stdout)
 	case "list":
 		public, err := ring.List(ctx)
 		if err != nil {
@@ -140,6 +163,13 @@ func parseOptions(command string, args []string, stderr io.Writer) (options, err
 		flags.StringVar(&opts.publicURL, "public-url", os.Getenv("QUIETDESK_SERVER_PUBLIC_URL"), "public HTTPS origin")
 		flags.StringVar(&opts.tlsCert, "tls-cert", os.Getenv("QUIETDESK_SERVER_TLS_CERT"), "TLS certificate file")
 		flags.StringVar(&opts.tlsKey, "tls-key", os.Getenv("QUIETDESK_SERVER_TLS_KEY"), "TLS private key file")
+		flags.StringVar(&opts.certSHA256, "public-cert-sha256", os.Getenv("QUIETDESK_SERVER_PUBLIC_CERT_SHA256"), "optional public leaf SHA-256 pin for enrollment links")
+		flags.StringVar(&opts.smtpConfig.Host, "smtp-host", os.Getenv("QUIETDESK_SERVER_SMTP_HOST"), "SMTP server host")
+		flags.IntVar(&opts.smtpConfig.Port, "smtp-port", 0, "SMTP port (default 587, or 465 for implicit TLS)")
+		flags.BoolVar(&opts.smtpConfig.ImplicitTLS, "smtp-implicit-tls", false, "establish TLS before SMTP signaling")
+		flags.StringVar(&opts.smtpConfig.From, "smtp-from", os.Getenv("QUIETDESK_SERVER_SMTP_FROM"), "SMTP sender address")
+		flags.StringVar(&opts.smtpConfig.Username, "smtp-username", os.Getenv("QUIETDESK_SERVER_SMTP_USERNAME"), "SMTP login username")
+		flags.StringVar(&opts.smtpPasswordFile, "smtp-password-file", os.Getenv("QUIETDESK_SERVER_SMTP_PASSWORD_FILE"), "0600 SMTP password file")
 		flags.BoolVar(&opts.proxy.Enabled, "behind-proxy", false, "accept local HTTP behind an HTTPS reverse proxy")
 		flags.Func("trusted-proxy", "trusted non-loopback reverse proxy CIDR (repeatable)", func(value string) error {
 			prefix, err := netip.ParsePrefix(value)
@@ -150,6 +180,10 @@ func parseOptions(command string, args []string, stderr io.Writer) (options, err
 			return nil
 		})
 	}
+	if strings.HasPrefix(command, "admin-") {
+		flags.StringVar(&opts.username, "username", "", "admin account username")
+		flags.BoolVar(&opts.passwordStdin, "password-stdin", false, "read the password from standard input")
+	}
 	if command == "rotate" {
 		flags.StringVar(&opts.kind, "kind", "", "signing key kind: cert or ticket")
 	}
@@ -158,6 +192,9 @@ func parseOptions(command string, args []string, stderr io.Writer) (options, err
 	}
 	if flags.NArg() != 0 || opts.dataDir == "" || opts.masterKey == "" {
 		return options{}, errors.New("--data-dir and --master-key-file must be set")
+	}
+	if strings.HasPrefix(command, "admin-") && (opts.username == "" || !opts.passwordStdin) {
+		return options{}, errors.New("--username and --password-stdin are required")
 	}
 	if command == "serve" {
 		if err := opts.validateNetwork(); err != nil {
@@ -199,6 +236,13 @@ func (o *options) validateNetwork() error {
 	if !wire.ValidServerURL(o.publicURL, true) {
 		return errors.New("--public-url must be an HTTPS origin")
 	}
+	if o.certSHA256 != "" {
+		data, err := hex.DecodeString(o.certSHA256)
+		if err != nil || len(data) != 32 {
+			return errors.New("--public-cert-sha256 requires a 64-digit SHA-256 fingerprint")
+		}
+		o.certSHA256 = hex.EncodeToString(data)
+	}
 	return nil
 }
 
@@ -217,7 +261,12 @@ func serve(ctx context.Context, opts options, id string, ring keys.Ring, stderr 
 	}
 	defer accessFile.Close()
 	logger := slog.New(slog.NewJSONHandler(io.MultiWriter(stderr, accessFile), nil))
-	app := server.Options{ServerID: id, Name: "QuietDesk", Version: version, PublicURL: opts.publicURL}
+	mailer, err := configuredMail(opts)
+	if err != nil {
+		return err
+	}
+	app := server.Options{ServerID: id, Name: "QuietDesk", Version: version, PublicURL: opts.publicURL,
+		Proxy: opts.proxy, Mail: mailer, CertSHA256: opts.certSHA256}
 	handler := httpx.Handler(server.Routes(ring.DB, ring, app, logger), opts.proxy, logger)
 	listener, err := net.Listen("tcp", opts.listen)
 	if err != nil {
@@ -257,4 +306,59 @@ func envOr(name, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func admin(ctx context.Context, command string, opts options, id string, ring keys.Ring, stdin io.Reader, stdout io.Writer) error {
+	data, err := io.ReadAll(io.LimitReader(stdin, 515))
+	if err != nil || len(data) == 515 {
+		return errors.New("cannot read the password from standard input")
+	}
+	defer clear(data)
+	password := string(bytes.TrimSuffix(bytes.TrimSuffix(data, []byte("\n")), []byte("\r")))
+	service := server.NewServices(ring.DB, ring, server.Options{ServerID: id}, nil).Accounts
+	if command == "admin-reset-password" {
+		if err := service.ResetByAdmin(ctx, opts.username, password); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintln(stdout, "ok")
+		return err
+	}
+	summary, err := service.CreateAdmin(ctx, accounts.NewAccount{Username: opts.username, Password: password})
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, summary.ID)
+	return err
+}
+
+func configuredMail(opts options) (mail.Sender, error) {
+	config := opts.smtpConfig
+	if config.Host == "" && config.Port == 0 && config.From == "" && config.Username == "" &&
+		opts.smtpPasswordFile == "" && !config.ImplicitTLS {
+		return nil, nil
+	}
+	if config.Port == 0 {
+		config.Port = 587
+		if config.ImplicitTLS {
+			config.Port = 465
+		}
+	}
+	if opts.smtpPasswordFile != "" {
+		file, err := os.Open(opts.smtpPasswordFile)
+		if err != nil {
+			return nil, errors.New("cannot open SMTP password file")
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+			return nil, errors.New("SMTP password file must be a regular file with mode 0600")
+		}
+		data, err := io.ReadAll(io.LimitReader(file, 4097))
+		if err != nil || len(data) == 4097 {
+			return nil, errors.New("cannot read SMTP password file")
+		}
+		defer clear(data)
+		config.Password = string(bytes.TrimSuffix(bytes.TrimSuffix(data, []byte("\n")), []byte("\r")))
+	}
+	return mail.NewSMTP(config)
 }

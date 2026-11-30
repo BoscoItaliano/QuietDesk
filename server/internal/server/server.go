@@ -9,20 +9,32 @@ import (
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/config"
+	"quietdesk/server/internal/events"
 	"quietdesk/server/internal/httpx"
 	"quietdesk/server/internal/keys"
+	"quietdesk/server/internal/mail"
 )
 
 type Options struct {
-	ServerID  string
-	Name      string
-	Version   string
-	PublicURL string
-	Features  wire.ServerFeatures
+	ServerID   string
+	Name       string
+	Version    string
+	PublicURL  string
+	Features   wire.ServerFeatures
+	Proxy      httpx.ProxyPolicy
+	Mail       mail.Sender
+	Events     events.Publisher
+	CertSHA256 string
+	Mount      func(*http.ServeMux, *Services)
 }
 
 func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *http.ServeMux {
 	mux := http.NewServeMux()
+	services := NewServices(db, ring, options, logger)
+	services.mountAuth(mux)
+	if options.Mount != nil {
+		options.Mount(mux, services)
+	}
 	mux.HandleFunc("GET "+wire.APIPrefix+"/server/info", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		settings, err := config.Read(ctx, db)

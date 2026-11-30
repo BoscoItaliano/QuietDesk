@@ -48,6 +48,10 @@ func ReadJSON(r *http.Request, into any) error {
 	if err != nil {
 		return err
 	}
+	return DecodeJSON(body, into)
+}
+
+func DecodeJSON(body []byte, into any) error {
 	body = bytes.TrimSpace(body)
 	if len(body) == 0 || body[0] != '{' {
 		return errors.New("expected a JSON object")

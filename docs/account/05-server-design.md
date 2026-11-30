@@ -11,7 +11,7 @@
   - 直接提供 TLS：`--tls-cert`、`--tls-key`。
   - 位于反向代理之后：`--behind-proxy`，只监听回环或内网地址。仅当直接对端是回环或匹配 `--trusted-proxy <CIDR>`（可重复）时，取 `X-Forwarded-For` 最右侧的地址。代理必须用实际连接的来源 IP 追加或覆盖该值。
 - 主密钥由 `--master-key-file` 指定，文件内为 64 位 hex，权限须为 0600。缺失时拒绝启动。
-- `--public-url` 是设备和浏览器访问的地址，用于登录链接、网页链接和邮件。
+- `--public-url` 是设备和浏览器访问的地址，用于登录链接、网页链接和邮件。使用需要固定的叶证书时，通过 `--public-cert-sha256` 将指纹附在登录链接中。
 
 子命令：
 
@@ -44,7 +44,7 @@
 | `internal/relay` | 平台中继节点与票据签发（阶段二） |
 | `internal/sessions` | 会话牵线、临时互通授权、心跳（阶段二） |
 | `internal/audit` | 审计写入与查询 |
-| `internal/mail` | SMTP 发送；未配置时把邮件写入日志并在后台显示"未配置邮件服务" |
+| `internal/mail` | SMTP 发送。未配置时只记录邮件用途和服务状态，并在后台显示"未配置邮件服务" |
 | `internal/web` | 管理后台与个人中心的处理器、会话、CSRF |
 | `web/` | `html/template` 模板与静态资源，用 `embed` 打进程序 |
 
@@ -57,12 +57,12 @@
 | `meta` | `key`、`value`。保存结构版本与 `serverID` |
 | `settings` | `key`、`value_json`。注册方式、邮件服务、证书有效期、限流、最低客户端版本等 |
 | `signing_keys` | `kid`、`kind`（`cert` / `ticket`）、`public`、`private`（密）、`created_at`、`retired_at`、`valid_through`（已签发凭据最迟验证时间） |
-| `accounts` | `id`、`username`（唯一）、`email`（唯一，可空）、`email_verified`、`display_name`、`password_hash`、`role`、`status`、`totp_secret`（密，可空）、`totp_enabled`、`recovery_codes`（哈希）、`max_devices`（可空）、`perms_json`、`created_at`、`updated_at`、`last_login_at` |
-| `email_codes` | `id`、`email`、`purpose`（`verify` / `reset`）、`code_hash`、`attempts`、`expires_at` |
-| `invites` | `code`、`created_by`、`max_uses`、`used`、`expires_at`、`note` |
+| `accounts` | `id`、`username`（唯一）、`email`（唯一，可空）、`email_verified`、`email_required`、`display_name`、`password_hash`、`role`、`status`、`totp_secret`（密，可空）、`totp_enabled`、`totp_last_step`、`auth_generation`、`recovery_codes`（哈希）、`max_devices`（可空）、`perms_json`、`created_at`、`updated_at`、`last_login_at` |
+| `email_codes` | `id`、`email`、`purpose`（`verify` / `reset`）、`code_hash`（密）、`attempts`、`expires_at` |
+| `invites` | `code`（哈希）、`created_by`、`max_uses`、`used`、`expires_at`、`note` |
 | `devices` | `uuid`、`account_id`、`nid`（唯一）、`name`、`platform`、`model`、`app_version`、`os_version`、`sign_pub`、`caps_json`、`status`（`active` / `revoked`）、`created_at`、`last_seen_at`、`last_ip`、`revoked_at` |
 | `enroll_tokens` | `token_hash`、`account_id`、`created_by`、`expires_at`、`used_at` |
-| `device_codes` | `user_code`、`poll_token_hash`、`device_json`、`sign_pub`、`status`、`account_id`（可空）、`ip`、`expires_at` |
+| `device_codes` | `user_code`（哈希）、`poll_token_hash`、`device_json`、`sign_pub`、`status`、`account_id`（可空）、`ip`、`created_at`、`expires_at` |
 | `web_links` | `token_hash`、`account_id`、`expires_at`、`used_at` |
 | `web_sessions` | `id_hash`、`account_id`、`csrf`、`created_at`、`expires_at`、`ip`、`user_agent` |
 | `events` | `seq`（自增）、`account_id`、`device_uuid`（可空，空表示账号下全部设备）、`type`、`data_json`、`created_at` |
@@ -84,7 +84,7 @@
 
 - **密码。** Argon2id，内存 64 MiB、迭代 2、并行度 1、盐 16 字节、输出 32 字节。参数编码进哈希串，便于以后调整。
 - **TOTP。** RFC 6238，SHA-1、6 位、30 秒，允许前后各一个时间步。同一时间步的验证码只能用一次。恢复码 10 个，每个 10 位字母数字，只存哈希，用后作废。
-- **请求签名中间件。** 读取并缓存请求体，按 [03 § 4](03-wire-formats.md#4-请求签名) 校验。随机数去重用按设备分桶的内存集合，保留 300 秒。通过后把设备与账号放进请求上下文。
+- **请求签名中间件。** 读取并缓存请求体，按 [03 § 4](03-wire-formats.md#4-请求签名) 校验。随机数保留 300 秒。引导请求与已登记设备各有独立容量，重复校验覆盖两者。通过后把设备与账号放进请求上下文。
 - **设备 ID 分配。** 在 100000000 至 999999999 之间取随机数，以唯一约束重试，最多 20 次。
 - **改密与重置。** 更新密码哈希后撤销账号下全部设备和网页会话，推送 `account.signedOut`。
 - **账号禁用。** 禁用后设备接口返回 `account_disabled`，内核保留本机数据但进入"账号已停用"状态。重新启用后恢复。
@@ -228,7 +228,9 @@
 
 ## 10. 邮件
 
+- SMTP 使用 STARTTLS 或显式启用隐式 TLS。可通过 `--smtp-host`、`--smtp-port`、`--smtp-from`、`--smtp-username`、`--smtp-password-file` 与 `--smtp-implicit-tls` 配置。
 - 验证邮件与重置邮件各含一个 6 位数字码，10 分钟内有效，最多试 5 次。
+- 找回密码请求排队处理，响应与邮箱存在性和 SMTP 结果无关。邮件失败日志只记录用途。
 - 新设备登录提醒邮件属于阶段四。
 - 未配置邮件服务时，`open` 与 `invite` 注册方式不可选，后台明确提示。
 
