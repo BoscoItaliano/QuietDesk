@@ -119,15 +119,19 @@ private actor ScriptedBridge: AccountKernelBridge {
         var result: Data
         var error = false
         var allow: Bool? = nil
+        var codeMode = false
     }
 
     private var steps: [Step]
     private var cancelled = false
+    private var awaitingCount = 0
 
     init(_ steps: [Step]) { self.steps = steps }
 
     var completed: Bool { steps.isEmpty }
     var didCancel: Bool { cancelled }
+    var waiting: Int { awaitingCount }
+    func markWaiting() { awaitingCount += 1 }
 
     func request(_ json: Data) async throws -> Data {
         guard let request = try JSONSerialization.jsonObject(with: json) as? [String: Any],
@@ -143,8 +147,18 @@ private actor ScriptedBridge: AccountKernelBridge {
         let step = steps.removeFirst()
         try require(op == step.op, "Wrong kernel operation \(op), expected \(step.op)")
         if op == "qdax.viewer.start" {
-            try require(params["mode"] as? String == "account" && params["uuid"] as? String == hostUUID.uuidString.lowercased(),
-                        "Viewer start used the wrong target or mode")
+            if step.codeMode {
+                try require(params["mode"] as? String == "code" && params["uuid"] == nil &&
+                            params["nid"] as? Int == 987654321 && params["secret"] as? String == "synthetic" &&
+                            params["session"] as? String == "s_fixture",
+                            "Code start lost the offer binding")
+            } else {
+                try require(params["mode"] as? String == "account" && params["uuid"] as? String == hostUUID.uuidString.lowercased(),
+                            "Viewer start used the wrong target or mode")
+            }
+        }
+        if op == "session.flushEnd" {
+            try require(params["session"] as? String == "s_fixture", "H2 completion used the wrong account session")
         }
         if let recv = step.recv {
             try require(params["session"] as? String == "fixture" && params["recv"] as? String == recv.base64EncodedString(),
@@ -179,6 +193,11 @@ private struct AccountExchangeChecks {
         try await checkExchange(allow: false, confirmationTimeout: true)
         print("PASS four-frame exchange, explicit host approval and denial, kernel denial and confirmation timeout")
 
+        try checkIDRoutePlans()
+        try await checkExchange(allow: true, code: true)
+        try await checkExchange(allow: false, rejectedByKernel: true, code: true)
+        print("PASS native ID plan compatibility, persistent desktop credentials, confirmation stage and encrypted rejection completion")
+
         try await checkViewerFailure(stage: .beforeHostReply, stall: false)
         try await checkViewerFailure(stage: .beforeHostReply, stall: true)
         try await checkViewerFailure(stage: .invalidHostReply, stall: false)
@@ -197,22 +216,28 @@ private struct AccountExchangeChecks {
     }
 
     private static func checkExchange(allow: Bool, rejectedByKernel: Bool = false,
-                                      confirmationTimeout: Bool = false) async throws {
+                                      confirmationTimeout: Bool = false, code: Bool = false) async throws {
         let hostIdentity: [String: Any] = ["uuid": hostUUID.uuidString.lowercased(), "nid": 987654321,
                                            "name": "fixture host", "platform": "macos"]
-        let peer: [String: Any] = ["uuid": viewerUUID.uuidString.lowercased(), "nid": 123456789, "name": "fixture viewer",
-                                   "platform": "ios", "account": "fixture account", "sameAccount": true]
+        var peer: [String: Any] = ["uuid": viewerUUID.uuidString.lowercased(), "nid": 123456789, "name": "fixture viewer",
+                                   "platform": "ios", "account": "fixture account", "sameAccount": !code]
+        let viewerAccount = UUID()
+        if code { peer["accountID"] = viewerAccount.uuidString.lowercased() }
         let expires: Int64 = 2_000_000_000
-        let credential = try AccountSessionCredential(id: UUID(), key: Data(repeating: 0xb7, count: 32), scope: .full,
-                                                     exp: expires, persistent: false)
+        let scope: ConnectionCredentialScope = code ? .desktop : .full
+        let credential = try AccountSessionCredential(id: UUID(), key: Data(repeating: 0xb7, count: 32), scope: scope,
+                                                     exp: code ? 0 : expires, persistent: code)
         let grant = try JSONSerialization.jsonObject(with: JSONEncoder().encode(credential))
-        let reason = rejectedByKernel ? "not_allowed" : "denied"
-        let viewerResult: [String: Any] = allow ? ["ok": true, "host": hostIdentity, "cred": grant] : ["ok": false, "reason": reason]
-        let hostDecision: [String: Any] = [
-            "done": false, "decision": ["mode": "account", "scope": "full", "exp": expires, "peer": peer,
-                                        "action": confirmationTimeout ? "confirm" : "approve"]
-        ]
-        let hostReject: [String: Any] = ["done": true, "send": Frames.h2.base64EncodedString(), "rejected": ["reason": reason]]
+        let reason = rejectedByKernel ? (code ? "locked" : "not_allowed") : "denied"
+        var rejection: [String: Any] = ["ok": false, "reason": reason]
+        if code { rejection["retryAfter"] = 300 }
+        let viewerResult: [String: Any] = allow ? ["ok": true, "host": hostIdentity, "cred": grant] : rejection
+        var decision: [String: Any] = ["mode": code ? "code" : "account", "scope": scope.rawValue, "exp": expires, "peer": peer,
+                                       "action": confirmationTimeout || code ? "confirm" : "approve"]
+        if code { decision["session"] = "s_fixture" }
+        let hostDecision: [String: Any] = ["done": false, "decision": decision]
+        var hostReject: [String: Any] = ["done": true, "send": Frames.h2.base64EncodedString(), "rejected": rejection]
+        if code { hostReject["endSession"] = "s_fixture" }
         var hostSteps: [ScriptedBridge.Step] = [
             .init(op: "qdax.host.start", result: try reply(["session": "fixture"])),
             .init(op: "qdax.host.step", recv: Frames.v1, result: try reply(["send": Frames.h1.base64EncodedString(), "done": false])),
@@ -221,8 +246,11 @@ private struct AccountExchangeChecks {
         if !rejectedByKernel {
             hostSteps.append(.init(op: "qdax.host.finish", result: try reply(["send": Frames.h2.base64EncodedString(), "done": true]), allow: allow))
         }
+        if code && rejectedByKernel {
+            hostSteps.append(.init(op: "session.flushEnd", result: try reply(["ok": true])))
+        }
         let hostBridge = ScriptedBridge(hostSteps)
-        let viewerBridge = ScriptedBridge(try viewerStart() + [
+        let viewerBridge = ScriptedBridge(try viewerStart(code: code) + [
             .init(op: "qdax.viewer.step", recv: Frames.h1, result: try reply(["send": Frames.v2.base64EncodedString(), "done": false])),
             .init(op: "qdax.viewer.step", recv: Frames.h2, result: try reply(["done": true, "result": viewerResult]))
         ])
@@ -241,18 +269,47 @@ private struct AccountExchangeChecks {
             }
         }
         let connection = try await loopback.connect()
-        let result = try await AccountExchange.request(connection: connection, bridge: viewerBridge, target: .account(hostUUID))
+        let target: AccountExchangeTarget = code ? .code(nid: 987654321, secret: "synthetic", session: "s_fixture") : .account(hostUUID)
+        let result = try await AccountExchange.request(connection: connection, bridge: viewerBridge, target: target,
+                                                       onAwaitingHostResult: { await viewerBridge.markWaiting() })
         let hostResult = try await host.value
         switch (result, hostResult) {
         case (.approved(let parsed, let device), .approved(let registered, let peer)):
             try require(allow && parsed == credential && registered == credential && device.uuid == hostUUID && peer.uuid == viewerUUID,
                         "Approval lost its peer or issued credential")
+            if code { try require(peer.accountID == viewerAccount && !peer.sameAccount, "Code approval lost the certified source account") }
         case (.rejected(let viewer), .rejected(let host)):
             try require(!allow && viewer.reason == reason && host.reason == reason, "Rejection lost its reason")
+            if code { try require(viewer.retryAfter == 300 && host.retryAfter == 300, "Locked rejection lost its retry time") }
         default: throw CheckFailure("Peers disagreed on approval")
         }
+        if code && rejectedByKernel {
+            for _ in 0..<20 {
+                if await hostBridge.completed { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        let waiting = await viewerBridge.waiting
+        try require(waiting == 1, "V2 did not report the waiting stage")
         let complete = await (hostBridge.completed, viewerBridge.completed)
         try require(complete.0 && complete.1, "A bridge did not complete the four-frame exchange")
+    }
+
+    private static func checkIDRoutePlans() throws {
+        let decoder = JSONDecoder()
+        let target: [String: Any] = ["uuid": "", "nid": 987654321, "name": "synthetic", "platform": "macos"]
+        let pin = String(repeating: "a", count: 64)
+        let plan = try decoder.decode(AccountRoutePlan.self, from: reply(["mode": "code", "session": "s_fixture",
+            "target": target, "routes": [["kind": "line", "line": "platform", "ip": "100.64.0.8", "port": 5908],
+            ["kind": "relay", "node": "rfixture", "endpoint": "tls://relay.example.test:8443", "certSHA256": pin,
+             "deviceID": hostUUID.uuidString, "ticket": "fixture", "udp": true]]]))
+        try require(plan.mode == .code && plan.target.identity == nil && plan.session == "s_fixture" &&
+                    plan.routes.first?.port == 5908 && plan.routes.last?.relay?.deviceID == hostUUID &&
+                    plan.routes.last?.relay?.certSHA256 == pin && plan.routes.last?.udp == true,
+                    "Code offer lost its relay identity or local line")
+        let encoded = try JSONEncoder().encode(plan)
+        try require(try decoder.decode(AccountRoutePlan.self, from: encoded) == plan, "Route plan did not round trip")
+        try require(try AccountIDConnection.parseAddress("987 654-321").nid == 987654321, "ID entry rejected grouping")
     }
 
     private static func checkInvalidLength(_ length: UInt16) async throws {
@@ -275,8 +332,8 @@ private struct AccountExchangeChecks {
         throw CheckFailure("Accepted invalid incoming length \(length)")
     }
 
-    private static func viewerStart() throws -> [ScriptedBridge.Step] {
-        [.init(op: "qdax.viewer.start", result: try reply(["send": Frames.v1.base64EncodedString(), "session": "fixture"]))]
+    private static func viewerStart(code: Bool = false) throws -> [ScriptedBridge.Step] {
+        [.init(op: "qdax.viewer.start", result: try reply(["send": Frames.v1.base64EncodedString(), "session": "fixture"]), codeMode: code)]
     }
 
     private static func checkViewerFailure(stage: AccountExchangeFailure.Stage, stall: Bool) async throws {

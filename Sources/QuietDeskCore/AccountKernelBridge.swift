@@ -68,20 +68,85 @@ public struct AccountDeviceIdentity: Codable, Equatable, Sendable {
     public let nid: Int
     public let name: String
     public let platform: String
+
+    public init(uuid: UUID, nid: Int, name: String, platform: String) {
+        self.uuid = uuid
+        self.nid = nid
+        self.name = name
+        self.platform = platform
+    }
+}
+
+public struct AccountRouteTarget: Codable, Equatable, Sendable {
+    public let uuid: UUID?
+    public let nid: Int
+    public let name: String
+    public let platform: String
+
+    public var identity: AccountDeviceIdentity? {
+        uuid.map { AccountDeviceIdentity(uuid: $0, nid: nid, name: name, platform: platform) }
+    }
+
+    private enum CodingKeys: String, CodingKey { case uuid, nid, name, platform }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        if let value = try fields.decodeIfPresent(String.self, forKey: .uuid), !value.isEmpty {
+            guard let id = UUID(uuidString: value) else { throw DeskError.invalid("账号线路目标无效") }
+            uuid = id
+        } else {
+            uuid = nil
+        }
+        nid = try fields.decode(Int.self, forKey: .nid)
+        name = try fields.decode(String.self, forKey: .name)
+        platform = try fields.decode(String.self, forKey: .platform)
+    }
 }
 
 public struct AccountRoutePlan: Codable, Equatable, Sendable {
     public let mode: AccountExchangeMode
-    public let target: AccountDeviceIdentity
+    public let session: String?
+    public let target: AccountRouteTarget
     public let routes: [Route]
 
     public struct Route: Codable, Equatable, Sendable {
-        public enum Kind: String, Codable, Sendable { case lan, line }
+        public enum Kind: String, Codable, Sendable { case lan, line, relay }
         public let kind: Kind
         public let host: String?
         public let line: String?
         public let ip: String?
         public let port: UInt16
+        public let relay: AccountRelayRoute?
+        public let udp: Bool?
+
+        private enum CodingKeys: String, CodingKey { case kind, host, line, ip, port, udp }
+
+        public init(from decoder: any Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            kind = try fields.decode(Kind.self, forKey: .kind)
+            host = try fields.decodeIfPresent(String.self, forKey: .host)
+            line = try fields.decodeIfPresent(String.self, forKey: .line)
+            ip = try fields.decodeIfPresent(String.self, forKey: .ip)
+            udp = try fields.decodeIfPresent(Bool.self, forKey: .udp)
+            if kind == .relay {
+                port = 0
+                relay = try AccountRelayRoute(from: decoder)
+            } else {
+                port = try fields.decode(UInt16.self, forKey: .port)
+                relay = nil
+            }
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encode(kind, forKey: .kind)
+            try fields.encodeIfPresent(host, forKey: .host)
+            try fields.encodeIfPresent(line, forKey: .line)
+            try fields.encodeIfPresent(ip, forKey: .ip)
+            try fields.encodeIfPresent(udp, forKey: .udp)
+            if let relay { try relay.encode(to: encoder) }
+            else { try fields.encode(port, forKey: .port) }
+        }
     }
 }
 
@@ -136,6 +201,7 @@ public struct AccountExchangeDecision: Codable, Equatable, Sendable {
         public let name: String
         public let platform: String
         public let account: String
+        public let accountID: UUID?
         public let sameAccount: Bool
     }
 
@@ -144,6 +210,7 @@ public struct AccountExchangeDecision: Codable, Equatable, Sendable {
     public let scope: ConnectionCredentialScope
     public let exp: Int64
     public let expiresInMs: Int64?
+    public let session: String?
     public let peer: Peer
 }
 

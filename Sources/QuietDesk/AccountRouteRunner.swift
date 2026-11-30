@@ -157,6 +157,8 @@ struct AccountRouteRunner {
             }
             return AccountRouteLease(host: "127.0.0.1", port: opened.localPort, route: route,
                                      bridge: bridge, localPort: opened.localPort)
+        case .relay:
+            throw invalidRoute
         }
     }
 
