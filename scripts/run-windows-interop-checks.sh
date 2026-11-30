@@ -32,3 +32,5 @@ trap 'rm -rf "$fixture_directory"' EXIT
 fixture_args=("$CARGO_TARGET_DIR/debug/quietdesk-probe" "$fixture_directory")
 if [[ "${1:-}" == "--account-only" ]]; then fixture_args+=("--account-only"); fi
 "$build_directory/WindowsInteropChecks" "${fixture_args[@]}"
+python3 scripts/check-windows-account-interop.py "$check_root" "$build_directory/WindowsInteropChecks" \
+    "$CARGO_TARGET_DIR/debug/quietdesk-probe" "$fixture_directory"

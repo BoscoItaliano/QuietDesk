@@ -86,6 +86,10 @@ fn main() {
     println!("cargo:rerun-if-changed=../../version.json");
     println!("cargo:rerun-if-changed=../../Resources/update-feed.json");
     println!("cargo:rerun-if-env-changed=QUIETDESK_VERSION");
+    println!("cargo:rerun-if-env-changed=QUIETDESK_ACCOUNT_SERVER");
+    let account_server = std::env::var("QUIETDESK_ACCOUNT_SERVER").unwrap_or_default();
+    assert!(!account_server.contains(['\n', '\r']), "Invalid QUIETDESK_ACCOUNT_SERVER");
+    println!("cargo:rustc-env=QUIETDESK_ACCOUNT_SERVER={account_server}");
     println!("cargo:rerun-if-env-changed=QUIETDESK_BUILD_NUMBER");
     println!("cargo:rerun-if-env-changed=QUIETDESK_WINDOWS_APP_ID");
     println!("cargo:rerun-if-env-changed=QUIETDESK_WINDOWS_UPDATE_FEED_URL");
@@ -105,6 +109,7 @@ fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=../../tailnet");
+        println!("cargo:rerun-if-changed=../../account");
         let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
             Ok("x86_64") => "amd64",
             Ok("aarch64") => "arm64",

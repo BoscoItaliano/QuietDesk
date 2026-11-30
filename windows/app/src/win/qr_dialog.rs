@@ -2,7 +2,6 @@
 
 use super::clipboard;
 use super::util::wide;
-use quietdesk_core::invitation::ConnectionInvitation;
 use quietdesk_core::qr::QrMatrix;
 use std::cell::RefCell;
 use std::sync::Once;
@@ -24,7 +23,7 @@ const ID_STATUS_LABEL: usize = 2004;
 
 pub struct QrEndpointOption {
     pub label: String,
-    pub invitation: ConnectionInvitation,
+    pub text: String,
     pub matrix: QrMatrix,
 }
 
@@ -168,7 +167,7 @@ unsafe extern "system" fn dialog_proc(window: HWND, message: u32, wparam: WPARAM
                     (ID_COPY_INVITATION, BN_CLICKED) => {
                         let text = {
                             let state = cell.borrow();
-                            state.options.get(state.selected).map(|opt| opt.invitation.text())
+                            state.options.get(state.selected).map(|opt| opt.text.clone())
                         };
                         if let Some(text) = text {
                             let msg = match clipboard::set_text(&text) {

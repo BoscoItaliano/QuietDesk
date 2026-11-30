@@ -1,6 +1,6 @@
 //! The viewer's window: draws the host's picture and sends this PC's keyboard and mouse to it.
 
-use super::app::{DisplayGeometry, Frame, ViewerSink, ViewerTarget, run_viewer};
+use super::app::{DisplayGeometry, Frame, ViewerSink, ViewerTarget};
 use super::clipboard;
 use super::relative_mouse::RelativeMouse;
 use super::settings::{Settings, TailnetSource, VIEWER_QUALITIES};
@@ -64,6 +64,7 @@ const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 enum Notice {
     Session(ViewerEvent),
     TailnetRoute(Option<TailnetRoute>),
+    AccountRoute(String),
     Retry { status: RetryStatus, serial: u64, generation: u64 },
 }
 
@@ -105,6 +106,11 @@ impl ViewerSink for Mailbox {
         }
         events.push_back(Notice::Session(event));
         drop(events);
+        self.post(WM_SESSION_EVENT);
+    }
+
+    fn account_route(&self, label: String) {
+        self.events.lock().unwrap().push_back(Notice::AccountRoute(label));
         self.post(WM_SESSION_EVENT);
     }
 
@@ -233,7 +239,7 @@ pub(super) fn open(
     runtime: &tokio::runtime::Handle,
     owner: HWND,
     target: ViewerTarget,
-    key: PairingKey,
+    key: Option<PairingKey>,
     settings: &Settings,
     local_identity: Option<DeviceIdentity>,
     mut auto_reconnect: watch::Receiver<bool>,
@@ -361,7 +367,7 @@ pub(super) fn open(
         SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(canvas) as isize);
         let _ = ShowWindow(window, SW_SHOW);
         runtime.spawn(async move {
-            let session = run_viewer(target, key, quality, enabled, queue, frame, mailbox.clone());
+            let session = super::app::run_prepared_viewer(target, key, quality, enabled, queue, frame, mailbox.clone());
             tokio::pin!(session);
             let end = loop {
                 tokio::select! {
@@ -1419,7 +1425,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                         match event {
                             Notice::Session(event) if canvas.current_generation() => canvas.session_event(event),
                             Notice::TailnetRoute(route) if canvas.current_generation() => canvas.update_tailnet_route(route),
-                            Notice::Session(_) | Notice::TailnetRoute(_) => {}
+                            Notice::AccountRoute(label) if canvas.current_generation() => canvas.chrome.set_tailnet_route(Some(label)),
+                            Notice::Session(_) | Notice::TailnetRoute(_) | Notice::AccountRoute(_) => {}
                             Notice::Retry { status, serial, generation } => {
                                 canvas.generation = generation;
                                 canvas.retry_event(status, serial);

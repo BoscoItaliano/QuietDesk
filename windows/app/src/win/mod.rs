@@ -1,3 +1,7 @@
+mod account;
+mod account_host;
+mod account_routes;
+mod account_ui;
 pub mod app;
 mod approved_connections;
 mod audio;

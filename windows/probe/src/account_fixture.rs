@@ -9,6 +9,8 @@ use quietdesk_core::pairing_approval::{self, Incoming};
 use quietdesk_core::tls::{self, AuxiliaryRole, CredentialScope, SecureStream};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::io::{BufRead, Read, Write};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,10 +21,15 @@ const EXPIRY: i64 = 1_999_000_000;
 struct Kernel {
     device: Uuid,
     credential: AccountCredential,
+    real_bridge: Option<u16>,
 }
 
 impl AccountBridge for Kernel {
     fn request(&self, op: &str, params: Value) -> std::result::Result<Value, AccountBridgeError> {
+        if let Some(port) = self.real_bridge {
+            return real_request(port, op, params)
+                .map_err(|_| AccountBridgeError { code: "fixture".into(), message: "Real Go fixture request failed".into() })?;
+        }
         let received = params["recv"].as_str().unwrap_or("");
         let session = params["session"].as_str().unwrap_or("");
         let identity = json!({"uuid": self.device, "nid": 987654321, "name": "Interop device", "platform": "windows"});
@@ -56,17 +63,33 @@ impl AccountBridge for Kernel {
     }
 }
 
+fn real_request(port: u16, op: &str, params: Value) -> std::io::Result<std::result::Result<Value, AccountBridgeError>> {
+    let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
+    writeln!(tcp, "{}", json!({"id":1,"fixturePeer":"rust","op":op,"params":params}))?;
+    let mut response = String::new();
+    std::io::BufReader::new(tcp).take(1 << 20).read_line(&mut response)?;
+    let response: Value = serde_json::from_str(&response).map_err(std::io::Error::other)?;
+    if let Some(error) = response.get("error") {
+        let error = serde_json::from_value(error.clone()).map_err(std::io::Error::other)?;
+        Ok(Err(error))
+    } else {
+        response.get("result").cloned().map(Ok).ok_or_else(|| std::io::Error::other("missing real bridge result"))
+    }
+}
+
 pub async fn run(role: &str, options: &HashMap<String, String>) -> Result<()> {
     let id = |name| options.get(name).and_then(|text| Uuid::parse_str(text).ok()).ok_or_else(|| DeskError::invalid("Missing interop fixture ID"));
     let key = PairingKey::parse(options.get("code").map_or("", String::as_str))?;
     let kernel = Kernel {
         device: id("device-id")?,
         credential: AccountCredential { id: id("credential-id")?, key, scope: CredentialScope::Full, exp: EXPIRY, persistent: false },
+        real_bridge: std::env::var("QUIETDESK_REAL_ACCOUNT_BRIDGE").ok().and_then(|value| value.parse().ok()),
     };
     let port = options.get("port").and_then(|text| text.parse::<u16>().ok()).unwrap_or(0);
     tokio::time::timeout(Duration::from_secs(20), async {
         match role {
-            "account-host" => host(&kernel).await,
+            "account-host" => host(&kernel, options.get("expect-rejected").is_some_and(|value| value == "true")).await,
             "account-viewer" => viewer(&kernel, port).await,
             _ => Err(DeskError::invalid("Invalid interop fixture role")),
         }
@@ -75,29 +98,38 @@ pub async fn run(role: &str, options: &HashMap<String, String>) -> Result<()> {
     .map_err(|_| DeskError::invalid("Account interoperability fixture timed out"))?
 }
 
-async fn host(kernel: &Kernel) -> Result<()> {
+async fn host(kernel: &Kernel, expect_rejected: bool) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     emit(json!({"event": "listening", "port": listener.local_addr()?.port()}));
     let (mut exchange, _) = listener.accept().await?;
     if pairing_approval::classify(&mut exchange).await? != Incoming::Exchange {
         return Err(DeskError::invalid("Account preface did not reach the Rust exchange route"));
     }
+    let issued = Mutex::new(None);
     let result = account_exchange::serve(exchange, kernel, async |decision| {
         if decision.action != DecisionAction::Approve || decision.scope != CredentialScope::Full {
             return Err(account_exchange::ExchangeError::InvalidReply);
         }
-        Ok(Some(kernel.credential.clone()))
+        let mut credential = kernel.credential.clone();
+        credential.exp = decision.exp;
+        *issued.lock().unwrap() = Some(credential.clone());
+        Ok(Some(credential))
     })
     .await
     .map_err(|error| DeskError::invalid(error.to_string()))?;
+    if expect_rejected && matches!(&result, HostExchangeResult::Rejected { reason } if reason == "not_allowed") {
+        emit(json!({"event": "account-checked"}));
+        return Ok(());
+    }
     if result != HostExchangeResult::Approved {
         return Err(DeskError::invalid("Rust host did not finish account approval"));
     }
 
-    let acceptor = tls::Acceptor::new_trusted(kernel.credential.id, &kernel.credential.key)?;
+    let credential = issued.into_inner().unwrap().ok_or_else(|| DeskError::invalid("Account fixture registered no credential"))?;
+    let acceptor = tls::Acceptor::new_trusted(credential.id, &credential.key)?;
     for expected in [None, Some(AuxiliaryRole::Video), Some(AuxiliaryRole::Bulk)] {
         let (mut connection, _) = listener.accept().await?;
-        if pairing_approval::classify(&mut connection).await? != Incoming::Trusted(kernel.credential.id) {
+        if pairing_approval::classify(&mut connection).await? != Incoming::Trusted(credential.id) {
             return Err(DeskError::invalid("Rust host did not receive the granted TLS prefix"));
         }
         let (role, mut tls) = acceptor.accept_role(connection).await?;
@@ -116,7 +148,13 @@ async fn viewer(kernel: &Kernel, port: u16) -> Result<()> {
     let ExchangeResult::Approved { credential, host } = result else {
         return Err(DeskError::invalid("Swift host did not return an approved credential"));
     };
-    if host.uuid != kernel.device || credential != kernel.credential {
+    if host.uuid != kernel.device
+        || credential.id != kernel.credential.id
+        || credential.key != kernel.credential.key
+        || credential.scope != CredentialScope::Full
+        || credential.persistent
+        || kernel.real_bridge.is_none() && credential.exp != EXPIRY
+    {
         return Err(DeskError::invalid("Rust viewer did not decode the expected account credential"));
     }
 
