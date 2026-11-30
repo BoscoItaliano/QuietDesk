@@ -1,7 +1,9 @@
 use super::MobileHostInstance;
 use crate::account_bridge::{self, AccountState, Kernel};
+use crate::account_session::{IDSession, RouteKind};
 use quietdesk_core::account::{
     AccountBridge, AccountBridgeError, AccountCredential, DecisionAction, ExchangeDecision,
+    ExchangeMode, SessionId,
 };
 use quietdesk_core::account_exchange::{self, ExchangeError, HostExchangeResult};
 use quietdesk_core::pairing::PairingKey;
@@ -9,6 +11,7 @@ use quietdesk_core::tls::{Acceptor, CredentialScope};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -53,10 +56,20 @@ impl Accounts {
 
 struct Permission {
     states: watch::Receiver<AccountState>,
-    epoch: u64,
     peer: Uuid,
-    cutoff: i64,
-    listed: bool,
+    access: Access,
+}
+
+enum Access {
+    Account {
+        epoch: u64,
+        cutoff: i64,
+        listed: bool,
+    },
+    Code {
+        owner: (Uuid, u64),
+        session: SessionId,
+    },
 }
 
 impl Permission {
@@ -71,17 +84,41 @@ impl Permission {
         };
         Some(Self {
             states,
-            epoch,
             peer,
-            cutoff,
-            listed,
+            access: Access::Account {
+                epoch,
+                cutoff,
+                listed,
+            },
         })
     }
 
+    fn code(states: watch::Receiver<AccountState>, peer: Uuid, session: SessionId) -> Option<Self> {
+        let owner = states.borrow().owner()?;
+        let permission = Self {
+            states,
+            peer,
+            access: Access::Code { owner, session },
+        };
+        let allowed = permission.valid_in(&permission.states.borrow());
+        allowed.then_some(permission)
+    }
+
     fn valid_in(&self, state: &AccountState) -> bool {
-        state.host_epoch() == Some(self.epoch)
-            && state.revocation_cutoff(self.peer) <= self.cutoff
-            && (!self.listed || state.lists(self.peer))
+        match &self.access {
+            Access::Account {
+                epoch,
+                cutoff,
+                listed,
+            } => {
+                state.host_epoch() == Some(*epoch)
+                    && state.revocation_cutoff(self.peer) <= *cutoff
+                    && (!listed || state.lists(self.peer))
+            }
+            Access::Code { owner, session } => {
+                state.owner() == Some(*owner) && state.id_sharing() && !state.ended(session)
+            }
+        }
     }
 
     async fn invalidated(&self) {
@@ -97,6 +134,8 @@ pub(super) struct Grant {
     pub(super) peer_name: String,
     permission: Permission,
     expiry: Instant,
+    code_route: Option<(Arc<Kernel>, RouteKind)>,
+    code_started: AtomicBool,
 }
 
 impl Grant {
@@ -106,6 +145,32 @@ impl Grant {
 
     pub(super) fn valid(&self) -> bool {
         Instant::now() < self.expiry && self.permission.valid_in(&self.permission.states.borrow())
+    }
+
+    pub(super) fn is_id(&self) -> bool {
+        self.code_route.is_some()
+    }
+
+    pub(super) async fn begin_id(
+        &self,
+        route: Option<RouteKind>,
+    ) -> quietdesk_core::error::Result<Option<IDSession>> {
+        let (Some((kernel, expected)), Access::Code { owner, session }) =
+            (&self.code_route, &self.permission.access)
+        else {
+            return Ok(None);
+        };
+        if route != Some(*expected) {
+            return Err(quietdesk_core::DeskError::invalid(
+                "设备 ID 会话线路与授权不匹配",
+            ));
+        }
+        if self.code_started.swap(true, Ordering::AcqRel) {
+            return Err(quietdesk_core::DeskError::invalid("本次设备 ID 授权已使用"));
+        }
+        let mut lease = IDSession::new(kernel.clone(), session.clone(), *owner);
+        lease.begin("host", *expected).await?;
+        Ok(Some(lease))
     }
 
     pub(super) async fn invalidated(&self) {
@@ -168,6 +233,8 @@ async fn confirm(
         "viewerId": decision.peer.device.uuid,
         "deviceId": decision.peer.device.nid,
         "deviceName": decision.peer.device.name,
+        "mode": decision.mode,
+        "account": decision.peer.account,
     }));
     tokio::select! {
         reply = answer => reply.unwrap_or(false),
@@ -188,7 +255,11 @@ impl Drop for Registration<'_> {
     }
 }
 
-pub(super) async fn serve(instance: Arc<MobileHostInstance>, stream: TcpStream) {
+pub(super) async fn serve(
+    instance: Arc<MobileHostInstance>,
+    stream: TcpStream,
+    route: Option<RouteKind>,
+) {
     let Ok(kernel) = account_bridge::active() else {
         return;
     };
@@ -214,9 +285,24 @@ pub(super) async fn serve(instance: Arc<MobileHostInstance>, stream: TcpStream) 
                 return Err(ExchangeError::InvalidReply);
             };
             let _ = bridge.kernel.refresh_state();
-            let Some(permission) =
-                Permission::new(bridge.kernel.states(), decision.peer.device.uuid)
-            else {
+            let peer = decision.peer.device.uuid;
+            let (permission, code_route) =
+                match (decision.mode, decision.scope, decision.session.clone()) {
+                    (ExchangeMode::Account, CredentialScope::Full, None) => {
+                        (Permission::new(bridge.kernel.states(), peer), None)
+                    }
+                    (ExchangeMode::Code, CredentialScope::Desktop, Some(session))
+                        if decision.peer.account_id.is_some() =>
+                    {
+                        let Some(route) = route else { return Ok(None) };
+                        (
+                            Permission::code(bridge.kernel.states(), peer, session),
+                            Some((bridge.kernel.clone(), route)),
+                        )
+                    }
+                    _ => return Err(ExchangeError::InvalidReply),
+                };
+            let Some(permission) = permission else {
                 return Ok(None);
             };
             if decision.action == DecisionAction::Confirm
@@ -244,6 +330,8 @@ pub(super) async fn serve(instance: Arc<MobileHostInstance>, stream: TcpStream) 
                     peer_name: decision.peer.device.name,
                     permission,
                     expiry,
+                    code_route,
+                    code_started: AtomicBool::new(false),
                 }),
             );
             registration.tentative = Some(id);
@@ -332,6 +420,8 @@ mod tests {
             peer_name: "Synthetic offline peer".into(),
             permission,
             expiry: Instant::now(),
+            code_route: None,
+            code_started: AtomicBool::new(false),
         };
         assert!(!expired.valid());
         expired.invalidated().await;

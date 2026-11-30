@@ -95,7 +95,7 @@ public final class HostCaptureService extends Service {
         }
     }
 
-    public record AccountApproval(String id, String deviceName, long deviceId) {}
+    public record AccountApproval(String id, String deviceName, long deviceId, String mode, String accountName) {}
 
     public interface SnapshotListener {
         void onSnapshot(HostSnapshot snapshot);
@@ -116,6 +116,7 @@ public final class HostCaptureService extends Service {
     private ScreenSurfaceEncoder videoEncoder;
     private HostAudioPlaybackCapture audioCapture;
     private volatile long hostHandle = 0L;
+    private final java.util.concurrent.atomic.AtomicBoolean idViewer = new java.util.concurrent.atomic.AtomicBoolean();
 
     private volatile boolean allowControl = true;
     private volatile boolean awaitingLocalConsent;
@@ -560,6 +561,7 @@ public final class HostCaptureService extends Service {
                     }
                     case "viewerIdentity": {
                         viewerConnected = true;
+                        idViewer.set(ev.optBoolean("idMode"));
                         viewerName = ev.optString("name", "远端设备");
                         dirty = true;
                         mainHandler.post(this::updateForegroundBanner);
@@ -578,6 +580,7 @@ public final class HostCaptureService extends Service {
                         break;
                     }
                     case "viewerDisconnected": {
+                        if (idViewer.getAndSet(false)) mainHandler.post(this::lockAfterIDSession);
                         viewerConnected = false;
                         viewerName = "";
                         streamSummary = "";
@@ -594,7 +597,8 @@ public final class HostCaptureService extends Service {
                     case "accountApprovalDismissed": {
                         String id = ev.getString("id");
                         AccountApproval request = "accountApproval".equals(type)
-                                ? new AccountApproval(id, ev.getString("deviceName"), ev.getLong("deviceId")) : null;
+                                ? new AccountApproval(id, ev.getString("deviceName"), ev.getLong("deviceId"),
+                                        ev.optString("mode", "account"), ev.optString("account")) : null;
                         if (request != null) {
                             awaitingLocalConsent = true;
                             QuietDeskAccessibilityService.cancelActiveGesture();
@@ -722,7 +726,7 @@ public final class HostCaptureService extends Service {
         if (hostHandle == 0L) {
             return;
         }
-        String text = !accountApprovals.isEmpty() ? "有同账号设备等待本机确认"
+        String text = !accountApprovals.isEmpty() ? "有远端设备等待本机确认"
                 : viewerConnected
                 ? ("远端已连接：" + viewerName + (effectiveControl() ? "（允许控制）" : "（仅观看）"))
                 : ("等待连接 · 端口 " + localPort);
@@ -785,6 +789,7 @@ public final class HostCaptureService extends Service {
     }
 
     private void teardownPipeline() {
+        if (idViewer.getAndSet(false)) lockAfterIDSession();
         QuietDeskAccessibilityService.cancelActiveGesture();
         Handler ph = pollHandler;
         pollHandler = null;
@@ -830,6 +835,13 @@ public final class HostCaptureService extends Service {
         streamSummary = "";
         if (sActiveService == this) {
             sActiveService = null;
+        }
+    }
+
+    private void lockAfterIDSession() {
+        JSONObject settings = account == null ? null : account.state().optJSONObject("idConnect");
+        if (settings != null && settings.optBoolean("lockAfterSession")) {
+            QuietDeskAccessibilityService.lockScreenAfterIDSession();
         }
     }
 

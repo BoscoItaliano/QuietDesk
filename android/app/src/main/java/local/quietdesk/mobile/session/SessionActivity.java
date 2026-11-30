@@ -80,11 +80,30 @@ import org.json.JSONObject;
 public final class SessionActivity extends Activity implements TouchInputController.Callback {
     public static final String EXTRA_ACCOUNT_NID = "account_nid";
     public static final String EXTRA_ACCOUNT_NAME = "account_name";
+    private static final String EXTRA_ACCOUNT_LAUNCH = "account_launch";
+    private record IDLaunch(String token, String secret) {}
+    private static final java.util.concurrent.atomic.AtomicReference<IDLaunch> idLaunch = new java.util.concurrent.atomic.AtomicReference<>();
+    private String accountSecret;
     private boolean accountViewer;
     public static final String EXTRA_RECORD_ID = "record_id";
 
     private static volatile int activeSessionCount = 0;
     private static volatile long lastSessionEndedElapsedMs = 0L;
+
+    public static void launchAccount(Activity activity, int nid, String name, String recordId, String secret) {
+        Intent intent = new Intent(activity, SessionActivity.class)
+                .putExtra(EXTRA_ACCOUNT_NID, nid).putExtra(EXTRA_ACCOUNT_NAME, name).putExtra(EXTRA_RECORD_ID, recordId);
+        if (secret != null) {
+            String token = java.util.UUID.randomUUID().toString();
+            idLaunch.set(new IDLaunch(token, secret));
+            intent.putExtra(EXTRA_ACCOUNT_LAUNCH, token);
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                IDLaunch pending = idLaunch.get();
+                if (pending != null && token.equals(pending.token())) idLaunch.compareAndSet(pending, null);
+            }, 30_000);
+        }
+        activity.startActivity(intent);
+    }
 
     public static boolean isAnySessionActive() {
         return activeSessionCount > 0;
@@ -278,6 +297,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
         store = new DeviceRecordStore(this);
         int nid = getIntent().getIntExtra(EXTRA_ACCOUNT_NID, 0);
         accountViewer = nid >= 100000000 && nid <= 999999999;
+        IDLaunch launch = idLaunch.get();
+        if (accountViewer && launch != null && launch.token().equals(getIntent().getStringExtra(EXTRA_ACCOUNT_LAUNCH))
+                && idLaunch.compareAndSet(launch, null)) accountSecret = launch.secret();
         record = store.findById(getIntent().getStringExtra(EXTRA_RECORD_ID));
         if (accountViewer && (record == null || AccountAddress.deviceId(record.address) != nid)) {
             record = new DeviceRecord("", getIntent().getStringExtra(EXTRA_ACCOUNT_NAME), "qd:" + nid, 5908, "",
@@ -1155,6 +1177,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
             JSONObject cfg = viewerConfig();
             cfg.put("code", pairingCode);
             cfg.put("approvedId", approvedID);
+            if (accountViewer) {
+                cfg.put("accountSecret", accountSecret);
+                accountSecret = null;
+                JSONObject owner = AccountManager.get(this).state().optJSONObject("account");
+                if (owner != null && !record.id.isEmpty()) {
+                    cfg.put("accountApproved", store.secrets.loadIDApproval(record.id, AccountAddress.deviceId(record.address), owner.optString("id")));
+                }
+            }
             cfg.put("longestEdge", record.longestEdge);
             cfg.put("framesPerSecond", record.framesPerSecond);
             cfg.put("megabits", record.megabits);
@@ -1771,6 +1801,18 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         updateSessionChrome();
                         updatePanelStatus();
                         refreshOperationsPage(true);
+                        break;
+                    case "accountWaiting":
+                        showOverlay("等待对方确认", "正在验证设备 ID 连接。", null, null, "取消连接");
+                        break;
+                    case "accountApprovalSaved":
+                        if (!record.id.isEmpty()) {
+                            try {
+                                store.secrets.saveIDApproval(record.id, AccountAddress.deviceId(record.address), ev);
+                            } catch (Exception error) {
+                                Toast.makeText(this, "本次连接已建立，无法保存设备授权", Toast.LENGTH_LONG).show();
+                            }
+                        }
                         break;
                     case "relayPath": {
                         updateRelayPath(ev.optString("state", ""), ev.optBoolean("viaTailnet", false));

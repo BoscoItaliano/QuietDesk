@@ -6,6 +6,9 @@
 //! `AudioPlaybackCapture`, and `AccessibilityService`, as well as macOS `MobileInteropChecks`.
 
 mod account;
+mod platform_relay;
+
+use crate::account_session::RouteKind;
 
 use openssl::rand::rand_bytes;
 use quietdesk_core::audio::{AudioEncoder, INTERLEAVED_SAMPLES};
@@ -238,10 +241,30 @@ struct MobileHostInstance {
     control_tx: mpsc::UnboundedSender<ListenerControl>,
     stop_tx: watch::Sender<bool>,
     relays: Mutex<Vec<RelayHostRegistration>>,
+    platform_relay: Mutex<Option<Arc<RelayHostRegistration>>>,
     accounts: account::Accounts,
 }
 
 impl MobileHostInstance {
+    fn account_route(&self, peer: SocketAddr) -> Option<RouteKind> {
+        if self
+            .platform_relay
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|relay| relay.owns_local_endpoint(peer))
+        {
+            return Some(RouteKind::Relay);
+        }
+        let manual = self
+            .relays
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|relay| relay.owns_local_endpoint(peer));
+        (peer.ip().is_loopback() && !manual).then_some(RouteKind::Line)
+    }
+
     fn emit(&self, event: Value) {
         self.shared.lock().unwrap().push_event(event);
     }
@@ -452,6 +475,7 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
         control_tx,
         stop_tx,
         relays: Mutex::new(Vec::new()),
+        platform_relay: Mutex::new(None),
         accounts: account::Accounts::default(),
     });
 
@@ -509,6 +533,7 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
     let handle = NEXT_HOST_HANDLE.fetch_add(1, Ordering::Relaxed);
     HOSTS.lock().unwrap().insert(handle, instance.clone());
 
+    runtime.spawn(platform_relay::run(instance.clone(), local_port));
     runtime.spawn(serve_mobile_host(
         instance,
         listener,
@@ -606,8 +631,12 @@ impl Ingress {
                 if self.exchanges.len() < 4
                     && self.admission.allow(source, tokio::time::Instant::now())
                 {
+                    let route = stream
+                        .peer_addr()
+                        .ok()
+                        .and_then(|peer| instance.account_route(peer));
                     self.exchanges
-                        .spawn(account::serve(instance.clone(), stream));
+                        .spawn(account::serve(instance.clone(), stream, route));
                 }
                 return;
             }
@@ -717,6 +746,20 @@ async fn serve_mobile_host(
             }
         };
         ingress.reset_transports();
+        let mut id_session = match &authorization {
+            Authorization::Account(grant) => {
+                let route = stream
+                    .get_ref()
+                    .peer_addr()
+                    .ok()
+                    .and_then(|peer| instance.account_route(peer));
+                match grant.begin_id(route).await {
+                    Ok(session) if grant.valid() && !*stop_rx.borrow() => session,
+                    _ => continue,
+                }
+            }
+            _ => None,
+        };
 
         let (allow_control, clipboard_enabled) = {
             let guard = instance.shared.lock().unwrap();
@@ -753,6 +796,9 @@ async fn serve_mobile_host(
                 for reg in regs.iter() {
                     reg.enable_peer_assist(secret);
                 }
+                if let Some(reg) = relay_assist_inst.platform_relay.lock().unwrap().as_ref() {
+                    reg.enable_peer_assist(secret);
+                }
             }));
 
         let account_viewer = match &authorization {
@@ -762,6 +808,7 @@ async fn serve_mobile_host(
                     "id": grant.peer(),
                     "name": grant.peer_name,
                     "scope": grant.scope,
+                    "idMode": grant.is_id(),
                 }));
                 true
             }
@@ -876,9 +923,13 @@ async fn serve_mobile_host(
         };
         ingress.reset_transports();
         peer.finished().await;
+        if let Some(session) = &mut id_session {
+            session.finish("ok");
+        }
         instance.emit(json!({
             "event": "viewerDisconnected",
             "reason": reason.to_string(),
+            "idMode": id_session.is_some(),
         }));
         if stopping {
             return;
@@ -2060,6 +2111,9 @@ pub fn stop_host(handle: u64) {
     };
     let _ = inst.stop_tx.send(true);
     let _ = inst.control_tx.send(ListenerControl::Stop);
+    if let Some(reg) = inst.platform_relay.lock().unwrap().as_ref() {
+        reg.stop();
+    }
     let mut regs = inst.relays.lock().unwrap();
     for reg in regs.drain(..) {
         reg.stop();

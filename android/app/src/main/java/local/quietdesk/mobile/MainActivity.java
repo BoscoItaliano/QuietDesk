@@ -79,6 +79,8 @@ public final class MainActivity extends Activity {
     private FrameLayout navigation;
     private LinearLayout deviceSection;
     private LinearLayout accountSection;
+    private Button idConnectEntry;
+    private TextView idConnectReason;
     private TextView devicesHeading;
     private final AccountManager.Listener accountListener = (state, error) -> renderLists();
     private LinearLayout bottomBar;
@@ -198,6 +200,8 @@ public final class MainActivity extends Activity {
         navigation.removeAllViews();
         deviceSection = null;
         accountSection = null;
+        idConnectEntry = null;
+        idConnectReason = null;
         devicesHeading = null;
 
         LinearLayout content = ui.vertical();
@@ -256,6 +260,12 @@ public final class MainActivity extends Activity {
         manual.setOnClickListener(view -> openManualEditor());
         alternatives.addView(manual, new LinearLayout.LayoutParams(0, WRAP, 1f));
         addSpaced(content, alternatives, 10);
+
+        idConnectEntry = inlineButton("通过设备 ID 连接", Icon.CHEVRON);
+        idConnectEntry.setOnClickListener(view -> showIDConnect(0, null));
+        addSpaced(content, idConnectEntry, 8);
+        idConnectReason = ui.text("", 12, ui.muted, false);
+        addSpaced(content, idConnectReason, 4);
 
         LinearLayout title = ui.horizontal();
         title.addView(sectionTitle("常用设备"), new LinearLayout.LayoutParams(0, WRAP, 1f));
@@ -406,6 +416,13 @@ public final class MainActivity extends Activity {
     }
 
     private void renderLists() {
+        if (idConnectEntry != null) {
+            String reason = idConnectUnavailable();
+            idConnectEntry.setEnabled(reason.isEmpty());
+            idConnectEntry.setAlpha(reason.isEmpty() ? 1f : .55f);
+            idConnectReason.setText(reason);
+            idConnectReason.setVisibility(reason.isEmpty() ? View.GONE : View.VISIBLE);
+        }
         if (deviceSection == null) return;
         deviceSection.removeAllViews();
         LinearLayout rows = group();
@@ -721,8 +738,12 @@ public final class MainActivity extends Activity {
         if (AccountAddress.hasPrefix(rec.address)) {
             try {
                 int nid = AccountAddress.deviceId(rec.address);
-                requireConnectableAccountDevice(nid);
-                launchAccountSession(nid, rec.displayTitle(), rec.id);
+                if (accountDevice(nid) != null) {
+                    requireConnectableAccountDevice(nid);
+                    launchAccountSession(nid, rec.displayTitle(), rec.id);
+                } else {
+                    launchSavedID(rec, nid);
+                }
             } catch (IllegalArgumentException error) {
                 Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show();
             }
@@ -738,26 +759,92 @@ public final class MainActivity extends Activity {
     }
 
     private void launchAccountSession(int nid, String name, String recordId) {
-        startActivity(new Intent(this, SessionActivity.class)
-                .putExtra(SessionActivity.EXTRA_ACCOUNT_NID, nid)
-                .putExtra(SessionActivity.EXTRA_ACCOUNT_NAME, name)
-                .putExtra(SessionActivity.EXTRA_RECORD_ID, recordId));
+        SessionActivity.launchAccount(this, nid, name, recordId, null);
     }
 
-    private JSONObject requireConnectableAccountDevice(int nid) {
-        if (nid == 0) throw new IllegalArgumentException("设备 ID 应为 9 位数字，可用空格或连字符分隔");
+    private JSONObject accountDevice(int nid) {
         JSONObject state = AccountManager.get(this).state();
-        if (!"loggedIn".equals(state.optString("phase"))) throw new IllegalArgumentException("请先登录 QuietDesk 账号");
         JSONArray devices = state.optJSONArray("devices");
         if (devices != null) for (int index = 0; index < devices.length(); index++) {
             JSONObject peer = devices.optJSONObject(index);
-            if (peer == null || peer.optBoolean("self") || peer.optInt("nid") != nid) continue;
-            String status = peer.optString("status");
-            if ("connectable".equals(status)) return peer;
-            throw new IllegalArgumentException("needsUpgrade".equals(status)
-                    ? "对端需升级，可改用配对码连接。" : AccountActivity.deviceStatus(peer));
+            if (peer != null && !peer.optBoolean("self") && peer.optInt("nid") == nid) return peer;
         }
-        throw new IllegalArgumentException("连接其他账号设备需要验证码，功能将在后续版本提供");
+        return null;
+    }
+
+    private JSONObject requireConnectableAccountDevice(int nid) {
+        if (!AccountManager.get(this).signedIn()) throw new IllegalArgumentException("请先登录 QuietDesk 账号");
+        JSONObject peer = accountDevice(nid);
+        if (peer == null) throw new IllegalArgumentException("请通过设备 ID 连接入口输入验证码");
+        String status = peer.optString("status");
+        if ("connectable".equals(status)) return peer;
+        throw new IllegalArgumentException("needsUpgrade".equals(status)
+                ? "对端需升级，可改用配对码连接。" : AccountActivity.deviceStatus(peer));
+    }
+
+    private String idConnectUnavailable() {
+        AccountManager account = AccountManager.get(this);
+        if (!account.signedIn()) return "请先登录 QuietDesk 账号";
+        JSONObject server = account.state().optJSONObject("server");
+        JSONObject features = server == null ? null : server.optJSONObject("features");
+        return features != null && features.optBoolean("idConnect") ? "" : "账号服务暂未提供设备 ID 连接";
+    }
+
+    private void launchSavedID(DeviceRecord record, int nid) {
+        String unavailable = idConnectUnavailable();
+        if (!unavailable.isEmpty()) throw new IllegalArgumentException(unavailable);
+        JSONObject owner = AccountManager.get(this).state().optJSONObject("account");
+        if (owner != null && store.secrets.loadIDApproval(record.id, nid, owner.optString("id")) != null) {
+            launchAccountSession(nid, record.displayTitle(), record.id);
+        } else {
+            showIDConnect(nid, record);
+        }
+    }
+
+    private void showIDConnect(int initialNid, DeviceRecord record) {
+        LinearLayout content = ui.vertical();
+        content.setPadding(dp(24), dp(12), dp(24), dp(8));
+        EditText nid = ui.input("9 位设备 ID", initialNid == 0 ? "" : String.valueOf(initialNid), InputType.TYPE_CLASS_PHONE);
+        EditText secret = ui.input("验证码或固定密码", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        secret.setSaveEnabled(false);
+        if (android.os.Build.VERSION.SDK_INT >= 26) secret.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        content.addView(field("设备 ID", nid));
+        addSpaced(content, field("验证码", secret), 8);
+        CheckBox save = new CheckBox(this);
+        save.setText("保存为设备记录");
+        save.setChecked(record != null);
+        addSpaced(content, save, 8);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("通过设备 ID 连接").setView(content)
+                .setNegativeButton("取消", null).setPositiveButton("连接", null).create();
+        dialog.setOnDismissListener(ignored -> secret.getText().clear());
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String unavailable = idConnectUnavailable();
+            if (!unavailable.isEmpty()) {
+                nid.setError(unavailable);
+                return;
+            }
+            int parsed = AccountAddress.deviceId("qd:" + nid.getText().toString().trim());
+            if (parsed == 0) {
+                nid.setError("请输入 9 位设备 ID");
+                return;
+            }
+            String input = secret.getText().toString();
+            if (input.trim().isEmpty() && accountDevice(parsed) == null) {
+                secret.setError("请输入对方提供的验证码");
+                return;
+            }
+            try {
+                String name = record == null ? "qd:" + parsed : record.displayTitle();
+                String recordId = null;
+                if (save.isChecked()) recordId = store.saveAccount(record == null ? null : record.id, parsed, name, record != null && record.tcpOnly).id;
+                dialog.dismiss();
+                SessionActivity.launchAccount(this, parsed, name, recordId, input.isEmpty() ? null : input);
+                renderLists();
+            } catch (Exception error) {
+                nid.setError("无法保存设备记录");
+            }
+        }));
+        dialog.show();
     }
 
     private void triggerWakeOnLan(DeviceRecord rec) {
@@ -1078,14 +1165,17 @@ public final class MainActivity extends Activity {
                 String targetAddress = address.getText().toString();
                 if (AccountAddress.hasPrefix(targetAddress)) {
                     int nid = AccountAddress.deviceId(targetAddress);
-                    JSONObject peer = requireConnectableAccountDevice(nid);
+                    if (nid == 0) throw new IllegalArgumentException("请输入 9 位设备 ID");
+                    JSONObject peer = accountDevice(nid);
+                    if (peer != null) requireConnectableAccountDevice(nid);
+                    else if (!idConnectUnavailable().isEmpty()) throw new IllegalArgumentException(idConnectUnavailable());
                     String requestedName = name.getText().toString().trim();
                     DeviceRecord saved = store.saveAccount(editingId, nid,
-                            requestedName.isEmpty() ? peer.optString("name") : requestedName,
+                            requestedName.isEmpty() && peer != null ? peer.optString("name") : requestedName,
                             tcpOnly.isChecked());
                     dialog.dismiss();
                     renderLists();
-                    launchAccountSession(nid, saved.displayTitle(), saved.id);
+                    launchSession(saved);
                     return;
                 }
                 String rawPort = port.getText().toString().trim();

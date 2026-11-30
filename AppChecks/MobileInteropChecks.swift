@@ -16,7 +16,7 @@ func require(_ condition: @autoclosure () throws -> Bool, _ message: @autoclosur
     guard try condition() else { throw MobileCheckFailure(message()) }
 }
 
-private final class SharedBox<Value>: @unchecked Sendable {
+final class SharedBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Value
     init(_ value: Value) { self.value = value }
@@ -93,7 +93,7 @@ private func encodeSyntheticOpusPayloads(count: Int = 12) throws -> (magicCookie
 }
 
 /// Real `QuietDeskCore` host listener speaking TLS 1.2 PSK + ALPN + `MediaSession.host` over loopback.
-private final class SyntheticMacHost {
+final class SyntheticMacHost {
     struct State {
         var accepted: [Peer] = []
         var peer: Peer?
@@ -136,6 +136,7 @@ private final class SyntheticMacHost {
     let allowedMappingTargets = SharedBox<Set<PortMappingTarget>?> (nil)
     let accountCredentials = SharedBox<[UUID: PairingKey]>([:])
     private let accountBridge: (any AccountKernelBridge)?
+    private let idMode: Bool
     private var portMappingHost: PortMappingHost!
     private let listener: NWListener
     private var timer: DispatchSourceTimer?
@@ -143,11 +144,12 @@ private final class SyntheticMacHost {
 
     init(key: PairingKey, packets: [VideoPacket], preferredPort: UInt16? = nil, hostDeviceID: UUID = UUID(),
          width: Int = 320, height: Int = 240, localHost: NWEndpoint.Host = "127.0.0.1",
-         accountBridge: (any AccountKernelBridge)? = nil) throws {
+         accountBridge: (any AccountKernelBridge)? = nil, idMode: Bool = false) throws {
         self.key = key
         self.packets = packets
         self.hostDeviceID = hostDeviceID
         self.accountBridge = accountBridge
+        self.idMode = idMode
         self.displays = [
             RemoteDisplayInfo(id: 1, name: "内建视网膜显示器", width: width, height: height, isMain: true),
             RemoteDisplayInfo(id: 2, name: "Studio Display", width: 640, height: 480, isMain: false)
@@ -224,18 +226,24 @@ private final class SyntheticMacHost {
         state.update { $0.accepted.append(peer) }
         if let accountBridge {
             let credentials = accountCredentials
+            let idMode = idMode
             peer.onUnsecuredReady = { connection in
                 Task {
                     let issued = SharedBox<UUID?>(nil)
+                    let session = SharedBox<String?>(nil)
                     do {
-                        try await AccountExchange.serve(connection: connection, bridge: accountBridge) { decision in
-                            guard decision.action == .approve, decision.scope == .full,
+                        let result = try await AccountExchange.serve(connection: connection, bridge: accountBridge) { decision in
+                            guard decision.action == (idMode ? .confirm : .approve), decision.scope == (idMode ? .desktop : .full),
                                   let secret = try? PairingKey.generate(),
                                   let credential = try? AccountSessionCredential(id: UUID(), key: secret.data,
-                                      scope: decision.scope, exp: decision.exp, persistent: false) else { return .deny }
+                                      scope: decision.scope, exp: idMode ? 0 : decision.exp, persistent: idMode) else { return .deny }
                             credentials.update { $0[credential.id] = credential.pairingKey }
                             issued.update { $0 = credential.id }
+                            session.update { $0 = decision.session }
                             return .allow(credential)
+                        }
+                        if idMode, case .approved = result, let id = session.get() {
+                            try await AccountIDConnection.begin(id, role: .host, route: .relay, through: accountBridge)
                         }
                     } catch {
                         if let revoked = issued.get() { _ = credentials.update { $0.removeValue(forKey: revoked) } }
@@ -1187,6 +1195,14 @@ private struct MobileInteropChecks {
         let dylibPath = CommandLine.arguments[1]
         let relayBinPath = CommandLine.arguments[2]
         let tailnetDylibPath = CommandLine.arguments[3]
+        if CommandLine.arguments.dropFirst(4).first == "--android-id" {
+            try runMobileAccountInterop("Android device ID connection", timeout: 110) {
+                try await checkAndroidIDConnect(rustLibrary: dylibPath, tailnetLibrary: tailnetDylibPath,
+                                                packets: encodeSyntheticFrames())
+            }
+            print("PASS Android device ID relay, desktop scope, lockout, confirmation and rotation")
+            return
+        }
         if ProcessInfo.processInfo.environment["QUIETDESK_MOBILE_ACCOUNT_ONLY"] == "1" {
             try runAccountMobileCheck(dylibPath: tailnetDylibPath)
             try runMobileAccountInterop("Android account host") {
@@ -2672,7 +2688,7 @@ private struct MobileInteropChecks {
     }
 }
 
-private final class MobileInteropAccountHelper: AccountKernelBridge, @unchecked Sendable {
+final class MobileInteropAccountHelper: AccountKernelBridge, @unchecked Sendable {
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()

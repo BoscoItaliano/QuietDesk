@@ -21,6 +21,7 @@ relay_bin="$check_root/quietdesk-relay"
 tailnet_dylib="$check_root/libquietdesk_tailnet.dylib"
 account_host="$check_root/QuietDeskTailnet-account-fixture"
 account_server="$check_root/quietdesk-account-fixture"
+id_fixture="$check_root/quietdesk-id-fixture"
 if [[ "${1:-}" != "--run-only" ]]; then
     (cd windows && cargo build --locked -p quietdesk-mobile-jni)
     if [[ "$account_only" == 0 ]]; then
@@ -29,6 +30,7 @@ if [[ "${1:-}" != "--run-only" ]]; then
     ./scripts/build-tailnet-mobile.sh macos "$check_root"
     CGO_ENABLED=0 go -C tailnet build -mod=readonly -tags ts_omit_logtail -o "$account_host" .
     go -C server build -o "$account_server" ./cmd/quietdesk-server
+    go -C server test -mod=readonly -c -o "$id_fixture" ./e2e
 fi
 [[ -f "$dylib" ]] || { echo "Missing $dylib" >&2; exit 1; }
 if [[ "$account_only" == 0 ]]; then
@@ -65,6 +67,7 @@ if [[ "${1:-}" != "--run-only" ]]; then
         ios/QuietDeskMobile/MobileViewerSession.swift \
         AppChecks/MobileInteropChecks.swift \
         AppChecks/AndroidAccountHostChecks.swift \
+        AppChecks/AndroidIDConnectChecks.swift \
         -o "$build_directory/MobileInteropChecks"
     swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
         -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
@@ -85,3 +88,5 @@ stop_mobile_account_fixture
 QUIETDESK_ANDROID_ACCOUNT_CHECK_DIR="$check_root" \
     QUIETDESK_ANDROID_ACCOUNT_RUST_TARGET_DIR="$CARGO_TARGET_DIR" \
     ./scripts/run-android-account-checks.sh --run-only
+QUIETDESK_MOBILE_ID_FIXTURE_BIN="$id_fixture" \
+    "$build_directory/MobileInteropChecks" "$dylib" "$relay_bin" "$tailnet_dylib" --android-id
