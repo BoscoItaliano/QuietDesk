@@ -196,7 +196,7 @@ func TestVectors(t *testing.T) {
 	device := testKey("viewer device")
 	claims := certClaims(fixtureViewer, "ios", testPublicKey(device))
 	cert := requireValue(SignCertificate(claims, certKey))(t)
-	req := requireValue(signRequest("POST", fixtureURI, fixtureViewer, []byte(fixtureBody), device, fixtureNow,
+	req := requireValue(SignRequestWithEntropy("POST", fixtureURI, fixtureViewer, []byte(fixtureBody), device, fixtureNow,
 		bytes.NewReader(testSeed("request nonce"))))(t)
 	link := requireValue(FormatEnrollmentLink(EnrollmentLink{
 		ServerURL: "https://desk.example.test", Token: EncodeB64U(testSeed("enrollment token")),

@@ -1,0 +1,541 @@
+package kernel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strconv"
+	"time"
+
+	"quietdesk/account/wire"
+)
+
+var errDirectorySuperseded = errors.New("directory changed during refresh")
+
+type session struct {
+	ctx        context.Context
+	generation uint64
+	client     *apiClient
+	identity   identity
+	accountID  string
+}
+
+func (k *Kernel) sessionLocked(ctx context.Context) session {
+	return session{ctx: ctx, generation: k.generation, client: k.client,
+		identity: k.state.Identity, accountID: k.state.Account.ID}
+}
+
+func (k *Kernel) sessionCurrentLocked(s session) bool {
+	return !k.closed && s.ctx.Err() == nil && k.generation == s.generation
+}
+
+func (k *Kernel) restartMaintenanceLocked() {
+	if k.stopMaint != nil {
+		k.stopMaint()
+		k.stopMaint = nil
+	}
+	if k.closed || k.loggingOut || k.state.Account == nil || k.client == nil || !k.maintenanceAllowed() {
+		return
+	}
+	ctx, cancel := context.WithCancel(k.work)
+	k.stopMaint = cancel
+	active := k.sessionLocked(ctx)
+	if k.phase == Suspended {
+		k.startLocked(func() { k.watchSuspension(active) })
+		return
+	}
+	k.startLocked(func() { k.watchEvents(active) })
+	k.startLocked(func() { k.watchPresence(active) })
+	k.startLocked(func() { k.watchCertificate(active) })
+}
+
+func (k *Kernel) sleep(ctx context.Context, delay time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-k.clock.After(delay):
+		return ctx.Err() == nil
+	}
+}
+
+func (k *Kernel) handleSessionError(active session, err error) {
+	switch serviceCode(err) {
+	case wire.CodeDeviceRevoked:
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		if k.sessionCurrentLocked(active) {
+			_ = k.cleanupLocked(true)
+		}
+	case wire.CodeAccountDisabled:
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		if k.sessionCurrentLocked(active) && k.phase != Suspended {
+			k.resetWorkLocked()
+			k.phase = Suspended
+			next := k.state
+			next.Suspended = true
+			if err := k.storeLocked(next); err != nil {
+				k.state = next
+				k.refreshLocked()
+			}
+			k.restartMaintenanceLocked()
+		}
+	}
+}
+
+func (k *Kernel) watchSuspension(active session) {
+	for k.sleep(active.ctx, 5*time.Minute) {
+		directory, err := k.fetchDirectory(active)
+		if err != nil {
+			k.handleSessionError(active, err)
+			continue
+		}
+		k.mu.Lock()
+		if !k.sessionCurrentLocked(active) {
+			k.mu.Unlock()
+			return
+		}
+		next := k.state
+		next.Suspended = false
+		k.updateDirectoryLocked(&next, directory, active.client.now().Unix())
+		if err := k.storeLocked(next); err == nil {
+			k.phase = LoggedIn
+			k.refreshLocked()
+			k.restartMaintenanceLocked()
+			k.mu.Unlock()
+			return
+		}
+		k.mu.Unlock()
+	}
+}
+
+func (k *Kernel) watchPresence(active session) {
+	var delay time.Duration
+	for active.ctx.Err() == nil {
+		if delay > 0 {
+			select {
+			case <-active.ctx.Done():
+				return
+			case <-k.wakePresence:
+			case <-k.clock.After(delay):
+			}
+		}
+		k.mu.Lock()
+		if !k.sessionCurrentLocked(active) {
+			k.mu.Unlock()
+			return
+		}
+		h := k.host
+		interval := k.state.Info.Policy.PresenceInterval
+		payload := wire.PresenceRequest{
+			Sharing: h.Sharing, Port: h.Port, UDP: h.UDP, LAN: slices.Clone(h.LAN), Lines: []wire.PresenceLine{},
+			AccountDirect: k.state.Settings.AccountDirect, AppVersion: k.metadata.AppVersion, Caps: k.metadata.Caps,
+		}
+		k.mu.Unlock()
+		if payload.LAN == nil {
+			payload.LAN = []string{}
+		}
+		if payload.Caps == nil {
+			payload.Caps = []string{}
+		}
+		var response wire.PresenceResponse
+		_, err := active.client.request(active.ctx, http.MethodPost, "/presence", payload, &active.identity, &response)
+		if err != nil {
+			k.handleSessionError(active, err)
+		} else if response.OK && response.Interval > 0 && response.Interval <= 24*60*60 {
+			interval = response.Interval
+		}
+		delay = time.Duration(max(1, interval)) * time.Second
+	}
+}
+
+func (k *Kernel) watchEvents(active session) {
+	failDelay := time.Second
+	synced := false
+	for active.ctx.Err() == nil {
+		var err error
+		if !synced {
+			err = k.synchronize(active)
+			synced = err == nil
+		} else {
+			err = k.pollEvents(active)
+		}
+		if err == nil {
+			failDelay = time.Second
+			continue
+		}
+		k.handleSessionError(active, err)
+		synced = false
+		if !k.sleep(active.ctx, failDelay) {
+			return
+		}
+		failDelay = min(failDelay*2, 30*time.Second)
+	}
+}
+
+func (k *Kernel) synchronize(active session) error {
+	var cursor *int64
+	k.mu.Lock()
+	if !k.sessionCurrentLocked(active) {
+		k.mu.Unlock()
+		return context.Canceled
+	}
+	cursor = k.state.Cursor
+	k.mu.Unlock()
+	if cursor == nil {
+		// Establish the subscription boundary before reading the directory to retain concurrent changes.
+		var start wire.EventsResponse
+		_, err := active.client.request(active.ctx, http.MethodGet, "/events", nil, &active.identity, &start)
+		if err != nil {
+			return err
+		}
+		if start.Cursor < 0 || start.Reset || len(start.Events) != 0 {
+			return ErrInternal
+		}
+		cursor = &start.Cursor
+	}
+	return k.commitSynchronized(active, cursor, true, true, nil)
+}
+
+func (k *Kernel) pollEvents(active session) error {
+	k.mu.Lock()
+	if !k.sessionCurrentLocked(active) || k.state.Cursor == nil {
+		k.mu.Unlock()
+		return context.Canceled
+	}
+	current := *k.state.Cursor
+	k.mu.Unlock()
+	start := k.clock.Now()
+	path := "/events?cursor=" + strconv.FormatInt(current, 10) + "&wait=25"
+	var response wire.EventsResponse
+	_, err := active.client.request(active.ctx, http.MethodGet, path, nil, &active.identity, &response)
+	if err != nil {
+		return err
+	}
+	if response.Reset {
+		if response.Cursor < 0 || len(response.Events) != 0 {
+			return ErrInternal
+		}
+		return k.commitSynchronized(active, &response.Cursor, true, true, nil)
+	}
+	if response.Cursor < current {
+		return ErrInternal
+	}
+	var notices []Notice
+	var revoked []string
+	refreshDirectory, refreshInfo, signOut := false, false, false
+	for _, event := range response.Events {
+		if event.Seq <= current || event.Seq > response.Cursor {
+			return ErrInternal
+		}
+		current = event.Seq
+		switch event.Type {
+		case wire.EventDeviceRevoked:
+			var device wire.DeviceRevokedEvent
+			if json.Unmarshal(event.Data, &device) != nil || !wire.ValidDeviceUUID(device.UUID) {
+				return ErrInternal
+			}
+			if device.UUID == active.identity.UUID {
+				signOut = true
+			} else {
+				revoked = append(revoked, device.UUID)
+				refreshDirectory = true
+			}
+		case wire.EventAccountSignedOut:
+			signOut = true
+		case wire.EventDirectoryChanged:
+			refreshDirectory = true
+		case wire.EventPolicyChanged:
+			refreshInfo = true
+		case wire.EventNewDevice:
+			var details wire.NewDeviceEvent
+			if json.Unmarshal(event.Data, &details) != nil || !wire.ValidDeviceUUID(details.UUID) ||
+				!wire.ValidDeviceName(details.Name) || !wire.ValidPlatform(details.Platform) || details.At <= 0 {
+				return ErrInternal
+			}
+			if details.UUID != active.identity.UUID {
+				notices = append(notices, Notice{ID: "event-" + strconv.FormatInt(event.Seq, 10), Type: "newDevice",
+					Text: "新设备「" + details.Name + "」已登录", At: details.At})
+			}
+		}
+	}
+	if signOut {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		if !k.sessionCurrentLocked(active) {
+			return context.Canceled
+		}
+		return k.cleanupLocked(true)
+	}
+	if err := k.markRevocations(active, revoked); err != nil {
+		return err
+	}
+	if refreshDirectory || refreshInfo || len(notices) > 0 || response.Cursor != current || len(response.Events) > 0 {
+		if err := k.commitSynchronized(active, &response.Cursor, refreshDirectory, refreshInfo, notices); err != nil {
+			return err
+		}
+	}
+	if len(response.Events) == 0 && k.clock.Now().Sub(start) < time.Second {
+		k.sleep(active.ctx, time.Second)
+	}
+	return nil
+}
+
+func (k *Kernel) fetchDirectory(active session) (wire.DirectoryResponse, error) {
+	var directory wire.DirectoryResponse
+	_, err := active.client.request(active.ctx, http.MethodGet, "/devices", nil, &active.identity, &directory)
+	if err != nil {
+		return directory, err
+	}
+	if directory.Rev < 0 || directory.Devices == nil {
+		return directory, ErrInternal
+	}
+	seen := make(map[string]bool, len(directory.Devices))
+	for _, device := range directory.Devices {
+		if !wire.ValidDeviceUUID(device.UUID) || !wire.ValidNID(device.NID) || !wire.ValidDeviceName(device.Name) ||
+			!wire.ValidPlatform(device.Platform) || seen[device.UUID] || device.LastSeen < 0 ||
+			device.Port < 0 || device.Port > 65535 || len(device.LAN) > 4 || len(device.Caps) > 64 {
+			return directory, ErrInternal
+		}
+		for _, address := range device.LAN {
+			if !validLAN(address) {
+				return directory, ErrInternal
+			}
+		}
+		for _, line := range device.Lines {
+			address, err := netip.ParseAddr(line.IP)
+			if !wire.ValidLineID(line.Line) || err != nil || address.Zone() != "" || !address.IsGlobalUnicast() {
+				return directory, ErrInternal
+			}
+		}
+		seen[device.UUID] = true
+	}
+	if !seen[active.identity.UUID] {
+		return directory, &serviceError{wire.ErrorResponse{
+			Error: wire.APIError{Code: wire.CodeDeviceRevoked, Message: "设备已被移除"},
+		}}
+	}
+	return directory, nil
+}
+
+func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirectory, refreshInfo bool, notices []Notice) error {
+	var directory wire.DirectoryResponse
+	var info wire.ServerInfo
+	var err error
+	var directoryEpoch uint64
+	if refreshDirectory {
+		k.mu.Lock()
+		directoryEpoch = k.directoryEpoch
+		k.mu.Unlock()
+		directory, err = k.fetchDirectory(active)
+		if err != nil {
+			return err
+		}
+	}
+	if refreshInfo {
+		info, err = active.client.info(active.ctx, k.loopback)
+		if err != nil {
+			return err
+		}
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.sessionCurrentLocked(active) {
+		return context.Canceled
+	}
+	next := k.state
+	if refreshDirectory {
+		if directoryEpoch != k.directoryEpoch {
+			return errDirectorySuperseded
+		}
+		k.updateDirectoryLocked(&next, directory, active.client.now().Unix())
+	}
+	if refreshInfo {
+		if info.ServerID != next.Info.ServerID {
+			return Error{"network", "账号服务器身份已改变，请重新核对配置"}
+		}
+		next.Info = info
+	}
+	if len(notices) > 0 {
+		next.Notices = append(slices.Clone(next.Notices), notices...)
+		if len(next.Notices) > 64 {
+			next.Notices = next.Notices[len(next.Notices)-64:]
+		}
+	}
+	next.Cursor, next.ClockOffset = cursor, active.client.clockOffset()
+	if err := k.storeLocked(next); err != nil {
+		return err
+	}
+	if refreshDirectory {
+		k.directoryCheckedAt = k.clock.Now()
+	}
+	return nil
+}
+
+func (k *Kernel) updateDirectoryLocked(state *diskState, next wire.DirectoryResponse, now int64) {
+	membership := make(map[string]bool, len(next.Devices))
+	for _, device := range next.Devices {
+		membership[device.UUID] = true
+	}
+	retained := make(map[string]int64, len(state.Revocations))
+	minimum := now - int64((maximumCertificateLifetime + wire.CertificateClockTolerance).Seconds())
+	for device, at := range state.Revocations {
+		if at >= minimum {
+			retained[device] = at
+		}
+	}
+	for _, before := range state.Directory.Devices {
+		if !membership[before.UUID] && retained[before.UUID] == 0 {
+			retained[before.UUID] = now
+		}
+	}
+	state.Directory, state.Revocations = next, retained
+}
+
+func (k *Kernel) markRevocations(active session, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.sessionCurrentLocked(active) {
+		return context.Canceled
+	}
+	next := k.state
+	k.directoryEpoch++
+	next.Revocations = cloneRevocations(next.Revocations)
+	next.Directory.Devices = slices.DeleteFunc(slices.Clone(next.Directory.Devices), func(device wire.DirectoryDevice) bool {
+		return slices.Contains(ids, device.UUID)
+	})
+	now := active.client.now().Unix()
+	for _, id := range ids {
+		if next.Revocations[id] == 0 {
+			next.Revocations[id] = now
+		}
+	}
+	if err := k.storeLocked(next); err != nil {
+		k.state = next
+		k.refreshLocked()
+		return err
+	}
+	return nil
+}
+
+func cloneRevocations(previous map[string]int64) map[string]int64 {
+	newMap := make(map[string]int64, len(previous))
+	for id, at := range previous {
+		newMap[id] = at
+	}
+	return newMap
+}
+
+var renewalBackoff = [...]time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour}
+
+func (k *Kernel) watchCertificate(active session) {
+	failures := 0
+	for active.ctx.Err() == nil {
+		k.mu.Lock()
+		if !k.sessionCurrentLocked(active) {
+			k.mu.Unlock()
+			return
+		}
+		issued, expiry := k.state.CertIssuedAt, k.state.CertExp
+		k.mu.Unlock()
+		now := active.client.now()
+		nowUnix := now.Unix()
+		if expiry <= nowUnix {
+			k.noteCertificateExpiry(active, expiry)
+		}
+		if failures == 0 && nowUnix < issued+(expiry-issued)/2 {
+			until := time.Unix(issued+(expiry-issued)/2, 0)
+			if !k.sleep(active.ctx, until.Sub(now)) {
+				return
+			}
+		}
+		err := k.renew(active)
+		if err == nil {
+			failures = 0
+			continue
+		}
+		k.handleSessionError(active, err)
+		delay := renewalBackoff[min(failures, len(renewalBackoff)-1)]
+		failures++
+		left := time.Unix(expiry, 0).Sub(active.client.now())
+		if left > 0 && left < delay {
+			if !k.sleep(active.ctx, left) {
+				return
+			}
+			k.noteCertificateExpiry(active, expiry)
+			delay -= left
+		}
+		if !k.sleep(active.ctx, delay) {
+			return
+		}
+	}
+}
+
+func (k *Kernel) noteCertificateExpiry(active session, expiry int64) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.sessionCurrentLocked(active) && k.state.CertExp == expiry && k.noticeExpiry != expiry {
+		next := k.state
+		k.addNoticeLocked(&next, "clock", "设备证书已过期，重新连接账号服务后将自动续期", active.client.now().Unix())
+		k.noticeExpiry = expiry
+		if err := k.storeLocked(next); err != nil {
+			k.state = next
+			k.refreshLocked()
+		}
+	}
+}
+
+func (k *Kernel) renew(active session) error {
+	k.mu.Lock()
+	if !k.sessionCurrentLocked(active) {
+		k.mu.Unlock()
+		return context.Canceled
+	}
+	info, device := k.state.Info, k.state.Device
+	device.Name = ""
+	k.mu.Unlock()
+	var certificate wire.CertificateResponse
+	_, err := active.client.request(active.ctx, http.MethodPost, "/device/cert", wire.EmptyRequest{}, &active.identity, &certificate)
+	if err != nil {
+		return err
+	}
+	claims, err := validateOwnCertificate(active.client, info, active.accountID, device, active.identity, certificate.Cert, certificate.CertExp)
+	refreshed := false
+	if err != nil {
+		newInfo, refreshErr := active.client.info(active.ctx, k.loopback)
+		if refreshErr != nil {
+			return errors.Join(err, refreshErr)
+		}
+		if newInfo.ServerID != info.ServerID {
+			return Error{"network", "账号服务器身份已改变，请重新核对配置"}
+		}
+		info = newInfo
+		refreshed = true
+		claims, err = validateOwnCertificate(active.client, info, active.accountID, device, active.identity, certificate.Cert, certificate.CertExp)
+		if err != nil {
+			return err
+		}
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.sessionCurrentLocked(active) {
+		return context.Canceled
+	}
+	next := k.state
+	if claims.ExpiresAt <= active.client.now().Unix() {
+		return ErrInternal
+	}
+	if refreshed && info.Time >= next.Info.Time {
+		next.Info = info
+	}
+	next.ClockOffset = active.client.clockOffset()
+	next.Certificate, next.CertIssuedAt, next.CertExp = certificate.Cert, claims.IssuedAt, claims.ExpiresAt
+	next.Device.Name = claims.Name
+	return k.storeLocked(next)
+}
