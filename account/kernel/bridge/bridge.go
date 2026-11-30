@@ -313,6 +313,14 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, err
 		}
 		return k.LineOpen(params.Line, params.IP, params.Port)
+	case "account.line.path":
+		var params struct {
+			LocalPort int `json:"localPort"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.LinePath(params.LocalPort)
 	case "account.line.close":
 		var params struct {
 			LocalPort int `json:"localPort"`

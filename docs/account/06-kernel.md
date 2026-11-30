@@ -150,6 +150,7 @@ void  qd_account_stop(uint64_t handle);
 | `account.line.setEnabled` | `{"line", "enabled"}` | 成功 | 仅影响本机 |
 | `account.routes` | `{"uuid"}` | 线路计划，见下 | 同账号目标。阶段二接受 `{"nid"}` |
 | `account.line.open` | `{"line", "ip", "port"}` | `{"localPort"}` | 打开到对端的回环转接口，TCP 与 UDP 同端口 |
+| `account.line.path` | `{"localPort"}` | `{"path"?}` | 仅查询当前账号拥有的转接端口。已观测路径为 `p2p` 或 `derp`，未知时省略。 |
 | `account.line.close` | `{"localPort"}` | 成功 | |
 | `account.session.report` | [04 § 4](04-server-api.md#4-设备目录与在线状态) 的会话记录 | 成功 | 同账号会话结束后调用 |
 

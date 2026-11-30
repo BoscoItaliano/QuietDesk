@@ -30,6 +30,7 @@ public struct RemoteMachineGroup: Identifiable, Equatable, Sendable {
     }
 
     public static func routeShortLabel(for record: ConnectionRecord, relayNodeNames: [String: String]) -> String {
+        if let account = try? AccountAddress.parsed(record.address) { return "账号 · \(account.displayName)" }
         if let host = try? TailnetAddress.host(in: record.address) {
             return "\(record.tailnetSource?.title ?? "Tailscale") · \(endpoint(host, port: record.port))"
         }
@@ -44,6 +45,7 @@ public struct RemoteMachineGroup: Identifiable, Equatable, Sendable {
     }
 
     public static func routeKindBadge(for record: ConnectionRecord) -> String {
+        if (try? AccountAddress.parsed(record.address)) != nil { return "账号" }
         if (try? TailnetAddress.host(in: record.address)) != nil { return record.tailnetSource?.title ?? "Tailscale" }
         guard let relay = record.relay else { return "直连" }
         return relay.strategy == .relay || record.address.isEmpty ? "自托管中继" : "直连+中继"

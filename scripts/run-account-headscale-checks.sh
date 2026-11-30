@@ -201,6 +201,8 @@ log:
                 env.update(QUIETDESK_ACCOUNT_HELPER=str(helper), QUIETDESK_ACCOUNT_RSS_HELPER=str(rss_helper),
                            TS_DEBUG_ALWAYS_USE_DERP="true", TS_DISABLE_PORTMAPPER="true")
                 package, test = "./e2e", "^TestRealHeadscaleAccountConnectivity$"
+                if env.get("QUIETDESK_MACOS_ACCOUNT_VIEWER_CHECK"):
+                    test = "^TestRealMacAccountViewer$"
             else:
                 package, test = "./internal/lines", "^TestHeadscaleIntegration$"
             subprocess.run(["go", "-C", str(server), "test", "-tags", "headscale", package,

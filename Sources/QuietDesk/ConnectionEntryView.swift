@@ -146,6 +146,10 @@ enum ConnectionEntryPresentation {
 
     static func firstIncompleteField(relayEnabled: Bool, strategy: RelayConnectionStrategy, address: String,
                                      port: String, deviceID: String, code: String) -> Field? {
+        let entered = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if entered.lowercased().hasPrefix("qd:") {
+            return (try? AccountAddress.parsed(entered)) != nil ? nil : .address
+        }
         if relayEnabled && strategy != .direct,
            UUID(uuidString: deviceID.trimmingCharacters(in: .whitespacesAndNewlines)) == nil { return .deviceID }
         if !relayEnabled || strategy != .relay {
@@ -235,6 +239,8 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     var openFileTransferDraft: ((ConnectionEntryDraft) -> Void)? = nil
     var fileTransferRecordRequest: Binding<UUID?> = .constant(nil)
     var hasFileTransferCredential: (ConnectionRecord) -> Bool = { _ in true }
+    var accountDevices: [AccountPeerState]? = nil
+    var openAccountDevice: (AccountPeerState) -> Void = { _ in }
 
     @State private var sheet: Sheet?
     @State private var query = ""
@@ -274,7 +280,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         Binding(get: { usesTailnet ? String(draft.address.dropFirst(tailnetPrefix.count)) : draft.address },
                 set: { value in
                     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if TailnetAddress.hasPrefix(trimmed) {
+                    if TailnetAddress.hasPrefix(trimmed) || trimmed.lowercased().hasPrefix("qd:") {
                         draft.address = trimmed
                         draft.strategy = .direct
                     } else {
@@ -283,7 +289,8 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 })
     }
 
-    private var usesRelay: Bool { relayEnabled && draft.strategy != .direct }
+    private var isAccountDraft: Bool { draft.address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("qd:") }
+    private var usesRelay: Bool { !isAccountDraft && relayEnabled && draft.strategy != .direct }
     private var showsAddress: Bool { !relayEnabled || draft.strategy != .relay }
     private var matches: [ConnectionRecord] {
         ConnectionEntryPresentation.matching(records, query: query, relayNodeNames: relayNodeNames)
@@ -310,12 +317,15 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     failureNotice(failure)
                 }
 
+                if selectedRecord == nil, let accountDevices {
+                    AccountDeviceSection(devices: accountDevices, locked: locked, openAccountDevice: openAccountDevice)
+                }
                 if let selectedRecord {
                     deviceDetail(selectedRecord)
-                } else if records.isEmpty {
+                } else if records.isEmpty && accountDevices == nil {
                     firstUse
                         .padding(.top, 36)
-                } else {
+                } else if !records.isEmpty {
                     allDevices
                 }
 
@@ -1362,76 +1372,88 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
 
     private var connectionFields: some View {
         VStack(alignment: .leading, spacing: 11) {
-            Text(usesRelay ? (showsAddress ? "自动选择线路" : "通过设备标识连接") : "通过地址连接")
-                .font(.system(size: 17, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-            if usesRelay {
-                labeledField("自托管中继") {
-                    nodePicker
-                        .frame(maxWidth: .infinity, minHeight: 35, alignment: .leading)
-                        .padding(.horizontal, 11)
-                        .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(DeskPalette.hairline, lineWidth: 1)
-                        }
-                }
-                labeledField("目标设备标识") {
-                    TextField("被控 Mac 显示的完整 UUID", text: $draft.deviceID)
+            if isAccountDraft {
+                labeledField("账号设备地址") {
+                    TextField("qd:123456789", text: addressField)
                         .font(.system(size: 13, design: .monospaced))
-                        .focused($focusedField, equals: .deviceID)
-                        .deskInputBox(focused: focusedField == .deviceID)
-                        .accessibilityLabel("目标中继设备标识")
-                        .onSubmit { focusedField = showsAddress ? .address : .code }
+                        .focused($focusedField, equals: .address)
+                        .deskInputBox(focused: focusedField == .address)
                 }
-            }
-
-            if showsAddress {
-                HStack(alignment: .top, spacing: 12) {
-                    labeledField(usesTailnet ? "对端 Tailscale IPv4" : (usesRelay ? "可选直连地址" : "地址")) {
-                        TextField(usesTailnet ? "100.x.y.z" : "域名、IP 或粘贴连接信息", text: addressField)
-                            .font(.system(size: 13))
-                            .focused($focusedField, equals: .address)
-                            .deskInputBox(focused: focusedField == .address)
-                            .accessibilityLabel("被控 Mac 的地址")
-                            .onSubmit { focusedField = .code }
+                if let draftFailure {
+                    DeskCalloutBox(message: draftFailure, symbol: "exclamationmark.circle", tone: .danger)
+                }
+            } else {
+                Text(usesRelay ? (showsAddress ? "自动选择线路" : "通过设备标识连接") : "通过地址连接")
+                    .font(.system(size: 17, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                if usesRelay {
+                    labeledField("自托管中继") {
+                        nodePicker
+                            .frame(maxWidth: .infinity, minHeight: 35, alignment: .leading)
+                            .padding(.horizontal, 11)
+                            .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(DeskPalette.hairline, lineWidth: 1)
+                            }
                     }
-                    labeledField("端口") {
-                        TextField("5908", text: $draft.port)
+                    labeledField("目标设备标识") {
+                        TextField("被控 Mac 显示的完整 UUID", text: $draft.deviceID)
                             .font(.system(size: 13, design: .monospaced))
-                            .focused($focusedField, equals: .port)
-                            .deskInputBox(focused: focusedField == .port)
-                            .accessibilityLabel("目标端口")
-                            .onSubmit { focusedField = .code }
+                            .focused($focusedField, equals: .deviceID)
+                            .deskInputBox(focused: focusedField == .deviceID)
+                            .accessibilityLabel("目标中继设备标识")
+                            .onSubmit { focusedField = showsAddress ? .address : .code }
                     }
-                    .frame(width: 96)
                 }
-            }
-            if !usesRelay {
-                Toggle("通过内置 Tailscale 连接", isOn: Binding(get: { usesTailnet }, set: { enabled in
-                    draft.address = enabled ? TailnetAddress.prefix + draft.address : String(draft.address.dropFirst(tailnetPrefix.count))
-                }))
-                .toggleStyle(.checkbox)
-                .disabled(locked)
-            }
 
-            labeledField("配对码") { pairingField }
-
-            if let draftFailure {
-                DeskCalloutBox(message: draftFailure, symbol: "exclamationmark.circle", tone: .danger)
-            } else if usesRelay {
-                VStack(alignment: .leading, spacing: 8) {
-                    DeskCalloutBox(
-                        title: "连接到同一组自托管节点",
-                        message: "使用被控 Mac 的完整 UUID 与配对码，不是账号登录。",
-                        symbol: "info.circle",
-                        tone: .info
-                    )
+                if showsAddress {
+                    HStack(alignment: .top, spacing: 12) {
+                        labeledField(usesTailnet ? "对端 Tailscale IPv4" : (usesRelay ? "可选直连地址" : "地址")) {
+                            TextField(usesTailnet ? "100.x.y.z" : "域名、IP 或粘贴连接信息", text: addressField)
+                                .font(.system(size: 13))
+                                .focused($focusedField, equals: .address)
+                                .deskInputBox(focused: focusedField == .address)
+                                .accessibilityLabel("被控 Mac 的地址")
+                                .onSubmit { focusedField = .code }
+                        }
+                        labeledField("端口") {
+                            TextField("5908", text: $draft.port)
+                                .font(.system(size: 13, design: .monospaced))
+                                .focused($focusedField, equals: .port)
+                                .deskInputBox(focused: focusedField == .port)
+                                .accessibilityLabel("目标端口")
+                                .onSubmit { focusedField = .code }
+                        }
+                        .frame(width: 96)
+                    }
                 }
-            } else if usesTailnet {
-                Text("在「网络与线路 → Tailscale」登录后，会自动识别对端位于官方 Tailscale 还是自建 Headscale。填写对端地址和 QuietDesk 配对码即可连接。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(DeskPalette.secondary)
+                if !usesRelay {
+                    Toggle("通过内置 Tailscale 连接", isOn: Binding(get: { usesTailnet }, set: { enabled in
+                        draft.address = enabled ? TailnetAddress.prefix + draft.address : String(draft.address.dropFirst(tailnetPrefix.count))
+                    }))
+                    .toggleStyle(.checkbox)
+                    .disabled(locked)
+                }
+
+                labeledField("配对码") { pairingField }
+
+                if let draftFailure {
+                    DeskCalloutBox(message: draftFailure, symbol: "exclamationmark.circle", tone: .danger)
+                } else if usesRelay {
+                    VStack(alignment: .leading, spacing: 8) {
+                        DeskCalloutBox(
+                            title: "连接到同一组自托管节点",
+                            message: "使用被控 Mac 的完整 UUID 与配对码，不是账号登录。",
+                            symbol: "info.circle",
+                            tone: .info
+                        )
+                    }
+                } else if usesTailnet {
+                    Text("在「网络与线路 → Tailscale」登录后，会自动识别对端位于官方 Tailscale 还是自建 Headscale。填写对端地址和 QuietDesk 配对码即可连接。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DeskPalette.secondary)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
