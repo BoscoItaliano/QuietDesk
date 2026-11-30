@@ -904,9 +904,14 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                     sink.account_route(label.clone());
                     sink.account_identity(route.device.clone(), route.credential.persistent.then(|| route.credential.clone()));
                     let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), route.relay());
-                    let updates = async {
+                    let valid = async {
                         while route.valid() {
-                            let current = route.label();
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    };
+                    let labels = async {
+                        loop {
+                            let current = route.observed_label().await;
                             if current != label {
                                 label = current;
                                 sink.account_route(label.clone());
@@ -916,7 +921,8 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                     };
                     let end = tokio::select! {
                         end = session => end,
-                        () = updates => super::account_routes::ViewerRoute::revoked_result(),
+                        () = valid => super::account_routes::ViewerRoute::revoked_result(),
+                        () = labels => super::account_routes::ViewerRoute::revoked_result(),
                     };
                     route.report(&end);
                     return end;

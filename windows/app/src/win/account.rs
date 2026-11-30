@@ -166,11 +166,36 @@ pub(super) struct LocalDevice {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Line {
     pub id: String,
     pub name: String,
     pub state: String,
     pub message: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub enrollment: String,
+    #[serde(default, rename = "controlURL")]
+    pub control_url: String,
+    #[serde(default, rename = "authURL")]
+    pub auth_url: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub peers: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct Notice {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: String,
+    #[serde(default)]
+    pub line: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -196,6 +221,8 @@ pub(super) struct Snapshot {
     pub device: LocalDevice,
     #[serde(default)]
     pub lines: Vec<Line>,
+    #[serde(default)]
+    pub notices: Option<Vec<Notice>>,
     #[serde(default)]
     pub devices: Vec<DirectoryDevice>,
     pub settings: Preferences,
@@ -488,6 +515,23 @@ impl AccountBridge for Account {
 pub(super) struct LineLease {
     process: Arc<Channel>,
     pub port: u16,
+}
+
+impl LineLease {
+    pub async fn path(&self) -> Option<&'static str> {
+        let (channel, port) = (self.process.clone(), self.port);
+        tokio::task::spawn_blocking(move || {
+            let reply = channel.send("account.line.path", json!({"localPort":port}), Duration::from_secs(2)).ok()?;
+            match reply.get("path").and_then(Value::as_str) {
+                Some("p2p") => Some("P2P 直连"),
+                Some("derp") => Some("DERP 中继"),
+                _ => None,
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
 }
 
 impl Drop for LineLease {

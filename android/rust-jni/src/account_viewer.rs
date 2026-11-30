@@ -184,11 +184,16 @@ async fn open(
                 }
                 Ok(RouteSocket {
                     endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, response.local_port)),
-                    label: if line == "platform" {
-                        "公共网络".into()
-                    } else {
-                        "账号线路".into()
-                    },
+                    label: kernel.states().borrow().line_name(&line).map_or_else(
+                        || {
+                            if line == "platform" {
+                                "公共网络".into()
+                            } else {
+                                "账号线路".into()
+                            }
+                        },
+                        str::to_owned,
+                    ),
                     audit_route: format!("line:{line}"),
                     lease: Some(LineLease {
                         kernel,

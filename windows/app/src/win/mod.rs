@@ -1,5 +1,6 @@
 mod account;
 mod account_host;
+mod account_lines;
 mod account_relay;
 mod account_routes;
 mod account_ui;

@@ -1,4 +1,5 @@
-use super::account::Account;
+use super::account::{Account, Membership};
+use super::account_lines::Login;
 use quietdesk_core::account::{AccountBridge, AccountBridgeError};
 use serde_json::Value;
 use std::sync::mpsc;
@@ -82,6 +83,8 @@ pub(super) enum Action {
     Enrollment,
     Lookup(String),
     Web,
+    LineWeb(Membership),
+    LineLogin(Login),
 }
 
 type Done = (Action, Result<Value, AccountBridgeError>);
@@ -94,6 +97,8 @@ pub(super) struct Ui {
     pub pin: Option<(String, String)>,
     pub rows: Vec<Uuid>,
     pub device_rows: Vec<Uuid>,
+    pub line_rows: Vec<String>,
+    pub line_login: Option<Login>,
     pub message: String,
     pub id_message: String,
 }
@@ -109,6 +114,8 @@ impl Default for Ui {
             pin: None,
             rows: Vec::new(),
             device_rows: Vec::new(),
+            line_rows: Vec::new(),
+            line_login: None,
             message: String::new(),
             id_message: String::new(),
         }

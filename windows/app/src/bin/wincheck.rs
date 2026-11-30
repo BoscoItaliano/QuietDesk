@@ -39,7 +39,13 @@ fn main() {
         Some("account") => {
             quietdesk_windows::win::settings::verify_account_storage().unwrap_or_else(|error| fail("account DPAPI", error));
             quietdesk_windows::win::app::verify_account_helper().unwrap_or_else(|error| fail("account helper", error));
+            quietdesk_windows::win::ui::verify_account_lines_ui().unwrap_or_else(|error| fail("account lines", error));
             println!("PASS account DPAPI, embedded helper, concurrent requests and restart");
+            println!("PASS account line controls, queued browser login and signed-out network layout");
+        }
+        Some("account-lines") => {
+            quietdesk_windows::win::ui::verify_account_lines_ui().unwrap_or_else(|error| fail("account lines", error));
+            println!("PASS account line controls, queued browser login and signed-out network layout");
         }
         Some("account-host") => {
             let origin = option("--origin").unwrap_or_else(|| fail("account host", "missing loopback origin"));

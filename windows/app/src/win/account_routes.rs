@@ -40,7 +40,7 @@ pub(super) struct ViewerRoute {
 
 struct Dial {
     endpoint: SocketAddr,
-    _line: Option<LineLease>,
+    line: Option<LineLease>,
     relay: Option<Arc<RelayViewerBridge>>,
     path: Option<Arc<Mutex<Option<RelayPeerPathState>>>>,
 }
@@ -278,7 +278,7 @@ impl ViewerTarget {
     async fn prepare(&self, route: &AccountRoute, session: Option<&SessionId>) -> Result<Dial> {
         match route {
             AccountRoute::Lan { host, port } if *port > 0 && !host.is_unspecified() && !host.is_multicast() => {
-                Ok(Dial { endpoint: SocketAddr::new(*host, *port), _line: None, relay: None, path: None })
+                Ok(Dial { endpoint: SocketAddr::new(*host, *port), line: None, relay: None, path: None })
             }
             AccountRoute::Line { line, ip, port } if *port > 0 => {
                 let (account, line, ip, port, session) = (self.account.clone(), line.clone(), *ip, *port, session.cloned());
@@ -286,7 +286,7 @@ impl ViewerTarget {
                     .await
                     .map_err(|_| DeskError::platform("无法打开账号线路"))?
                     .map_err(|error| DeskError::Network(error.message))?;
-                Ok(Dial { endpoint: (Ipv4Addr::LOCALHOST, lease.port).into(), _line: Some(lease), relay: None, path: None })
+                Ok(Dial { endpoint: (Ipv4Addr::LOCALHOST, lease.port).into(), line: Some(lease), relay: None, path: None })
             }
             AccountRoute::Relay(route) => {
                 let path = Arc::new(Mutex::new(None));
@@ -295,7 +295,7 @@ impl ViewerTarget {
                     *observed.lock().unwrap() = Some(state);
                 })
                 .await?;
-                Ok(Dial { endpoint: (Ipv4Addr::LOCALHOST, bridge.local_port()).into(), _line: None, relay: Some(Arc::new(bridge)), path: Some(path) })
+                Ok(Dial { endpoint: (Ipv4Addr::LOCALHOST, bridge.local_port()).into(), line: None, relay: Some(Arc::new(bridge)), path: Some(path) })
             }
             _ => Err(DeskError::invalid("账号线路地址无效")),
         }
@@ -349,6 +349,17 @@ impl ViewerRoute {
                 self.dial.path.as_ref().and_then(|path| *path.lock().unwrap()).map_or("平台中继", super::account_relay::path_label).into()
             }
         }
+    }
+
+    pub async fn observed_label(&self) -> String {
+        let mut label = self.label();
+        if let Some(lease) = &self.dial.line
+            && let Some(path) = lease.path().await
+        {
+            label.push_str(" · ");
+            label.push_str(path);
+        }
+        label
     }
 
     pub fn valid(&self) -> bool {

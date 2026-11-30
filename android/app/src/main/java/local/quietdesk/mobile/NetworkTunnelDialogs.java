@@ -48,6 +48,11 @@ public final class NetworkTunnelDialogs {
 
     private NetworkTunnelDialogs() {}
 
+    public static String enabledManualHeadscaleControlUrl(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        return prefs.getBoolean(KEY_CUSTOM_ENABLED, false) ? prefs.getString(KEY_CUSTOM_URL, "") : "";
+    }
+
     public static void restoreEnabledNodesIfNeeded(Context ctx) {
         SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         boolean offEnabled = prefs.getBoolean(KEY_OFFICIAL_ENABLED, false);
