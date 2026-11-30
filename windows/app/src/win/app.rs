@@ -62,6 +62,7 @@ impl std::fmt::Debug for ConnectionApproval {
 enum HostOpening {
     Control { stream: tls::SecureStream, grant: Option<(uuid::Uuid, tls::Acceptor, bool)> },
     Approval { pending: Box<HostPending>, address: Option<SocketAddr>, store: ApprovedConnections },
+    AccountExchange(TcpStream),
     Auxiliary,
 }
 
@@ -71,7 +72,6 @@ async fn open_host_connection(
     approved: Option<ApprovedConnections>,
     host_name: String,
     account: super::account_host::Host,
-    notify: impl Fn(HostNotice) + Send + Sync,
 ) -> Result<HostOpening> {
     match pairing_approval::classify(&mut tcp).await? {
         Incoming::Legacy => {
@@ -85,10 +85,7 @@ async fn open_host_connection(
             let pending = pairing_approval::accept(tcp, &host_name).await?;
             Ok(HostOpening::Approval { pending: Box::new(pending), address, store })
         }
-        Incoming::Exchange => {
-            account.exchange(tcp, |request| notify(HostNotice::AccountApproval(request))).await?;
-            Ok(HostOpening::Auxiliary)
-        }
+        Incoming::Exchange => Ok(HostOpening::AccountExchange(tcp)),
         Incoming::Trusted(id) => {
             let account_key = account.lookup(id);
             let from_account = account_key.is_some();
@@ -106,6 +103,34 @@ async fn open_host_connection(
             }
             Ok(if role.is_none() { HostOpening::Control { stream, grant: Some((id, acceptor, from_account)) } } else { HostOpening::Auxiliary })
         }
+    }
+}
+
+enum ActiveOpening {
+    Auxiliary(Option<tls::AuxiliaryRole>, tls::SecureStream),
+    AccountExchange(TcpStream),
+    Ignored,
+}
+
+async fn open_active_channel(mut tcp: TcpStream, acceptor: tls::Acceptor, credential: Option<uuid::Uuid>) -> Result<ActiveOpening> {
+    match pairing_approval::classify(&mut tcp).await? {
+        Incoming::Exchange => return Ok(ActiveOpening::AccountExchange(tcp)),
+        Incoming::Legacy if credential.is_none() => {}
+        Incoming::Trusted(id) if credential == Some(id) => {}
+        _ => return Ok(ActiveOpening::Ignored),
+    }
+    let (role, stream) = acceptor.accept_role(tcp).await?;
+    Ok(ActiveOpening::Auxiliary(role, stream))
+}
+
+fn start_account_exchange(
+    exchanges: &mut JoinSet<Result<()>>,
+    tcp: TcpStream,
+    account: super::account_host::Host,
+    notify: impl Fn(HostNotice) + Send + Sync + 'static,
+) {
+    if exchanges.len() < 4 {
+        exchanges.spawn(async move { account.exchange(tcp, |request| notify(HostNotice::AccountApproval(request))).await });
     }
 }
 
@@ -147,6 +172,7 @@ enum HostActivityState {
     Idle,
     Connected,
     Restarting,
+    ConfirmingAccount,
 }
 
 impl HostActivity {
@@ -154,8 +180,12 @@ impl HostActivity {
         *self.0.lock().unwrap() == HostActivityState::Connected
     }
 
-    fn start_session(&self) -> Option<HostActivitySession<'_>> {
-        self.claim(HostActivityState::Connected).then(|| HostActivitySession(self))
+    fn start_session(&self) -> Option<HostActivityGuard<'_>> {
+        self.claim(HostActivityState::Connected).then(|| HostActivityGuard(self))
+    }
+
+    pub(super) fn begin_account_consent(&self) -> Option<HostActivityGuard<'_>> {
+        self.claim(HostActivityState::ConfirmingAccount).then(|| HostActivityGuard(self))
     }
 
     pub(super) fn begin_restart(&self) -> bool {
@@ -163,7 +193,10 @@ impl HostActivity {
     }
 
     pub(super) fn cancel_restart(&self) {
-        *self.0.lock().unwrap() = HostActivityState::Idle;
+        let mut state = self.0.lock().unwrap();
+        if *state == HostActivityState::Restarting {
+            *state = HostActivityState::Idle;
+        }
     }
 
     fn claim(&self, next: HostActivityState) -> bool {
@@ -176,9 +209,9 @@ impl HostActivity {
     }
 }
 
-struct HostActivitySession<'a>(&'a HostActivity);
+pub(super) struct HostActivityGuard<'a>(&'a HostActivity);
 
-impl Drop for HostActivitySession<'_> {
+impl Drop for HostActivityGuard<'_> {
     fn drop(&mut self) {
         *self.0.0.lock().unwrap() = HostActivityState::Idle;
     }
@@ -196,6 +229,22 @@ fn updater_and_incoming_sessions_claim_the_host_exclusively() {
     assert!(activity.begin_restart());
     assert!(activity.start_session().is_none());
     activity.cancel_restart();
+    assert!(activity.start_session().is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn the_account_confirmation_and_remote_input_cannot_overlap() {
+    let activity = HostActivity::default();
+    let connected = activity.start_session().unwrap();
+    assert!(activity.begin_account_consent().is_none());
+    drop(connected);
+    let consent = activity.begin_account_consent().unwrap();
+    assert!(activity.start_session().is_none());
+    assert!(!activity.begin_restart());
+    activity.cancel_restart();
+    assert!(activity.start_session().is_none());
+    drop(consent);
     assert!(activity.start_session().is_some());
 }
 
@@ -234,6 +283,7 @@ pub(super) async fn serve_host_with_account(
     let account = super::account_host::Host::new(account);
     let host_name = options.lock().unwrap().name.clone();
     let mut next_approval = Instant::now();
+    let mut account_exchanges = JoinSet::new();
     let remember = |options: &Mutex<HostOptions>, command: &HostCommand| match command {
         HostCommand::AllowControl(allowed) => options.lock().unwrap().allow_control = *allowed,
         HostCommand::Clipboard(enabled) => options.lock().unwrap().clipboard = *enabled,
@@ -246,7 +296,7 @@ pub(super) async fn serve_host_with_account(
             tokio::select! {
                 accepted = listener.accept() => {
                     if let Ok((tcp, _)) = accepted && waiting.len() < 4 {
-                        waiting.spawn(open_host_connection(tcp, acceptor.clone(), approved.clone(), host_name.clone(), account.clone(), notify.clone()));
+                        waiting.spawn(open_host_connection(tcp, acceptor.clone(), approved.clone(), host_name.clone(), account.clone()));
                     }
                 }
                 command = commands.recv() => match command {
@@ -286,9 +336,13 @@ pub(super) async fn serve_host_with_account(
                             approvals.spawn(settle_approval(*pending, address, store, notify.clone()));
                         }
                     }
+                    Some(Ok(Ok(HostOpening::AccountExchange(tcp)))) => {
+                        start_account_exchange(&mut account_exchanges, tcp, account.clone(), notify.clone());
+                    }
                     Some(Ok(Err(error))) => log::info!("a connection did not complete the pairing handshake: {error}"),
                     _ => {}
                 },
+                _ = account_exchanges.join_next(), if !account_exchanges.is_empty() => {},
                 settled = approvals.join_next(), if !approvals.is_empty() => {
                     if let Some(Ok(Err(error))) = settled {
                         log::warn!("could not complete a device approval: {error}");
@@ -300,10 +354,11 @@ pub(super) async fn serve_host_with_account(
         drop(waiting);
         let Some(session_activity) = activity.start_session() else { continue };
         let account_grant = grant.as_ref().and_then(|(id, _, account)| account.then_some(*id));
-        let mut active = match grant {
-            Some((id, acceptor, _)) => tls::PendingHandshakes::new_trusted(&acceptor, id),
-            None => tls::PendingHandshakes::new(acceptor.as_ref().expect("legacy approval requires the legacy acceptor")),
+        let (active_acceptor, active_credential) = match grant {
+            Some((id, acceptor, _)) => (acceptor, Some(id)),
+            None => (acceptor.as_ref().expect("legacy approval requires the legacy acceptor").clone(), None),
         };
+        let mut active = JoinSet::new();
         let (auxiliary, accepted) = mpsc::channel(4);
         let address = stream.get_ref().local_addr().ok();
         let report = notify.clone();
@@ -346,11 +401,20 @@ pub(super) async fn serve_host_with_account(
             tokio::select! {
                 reason = &mut session => break reason,
                 connected = listener.accept(), if !stopping && !revoking => {
-                    if let Ok((tcp, _)) = connected { active.start(tcp); }
+                    if let Ok((tcp, _)) = connected && active.len() < 4 {
+                        active.spawn(open_active_channel(tcp, active_acceptor.clone(), active_credential));
+                    }
                 }
-                secured = active.next(), if !stopping && !revoking => {
-                    if let Ok((Some(role), stream)) = secured { let _ = auxiliary.try_send((role, stream)); }
-                }
+                secured = active.join_next(), if !active.is_empty() && !stopping && !revoking => match secured {
+                    Some(Ok(Ok(ActiveOpening::Auxiliary(Some(role), stream)))) => {
+                        let _ = auxiliary.try_send((role, stream));
+                    }
+                    Some(Ok(Ok(ActiveOpening::AccountExchange(tcp)))) => {
+                        start_account_exchange(&mut account_exchanges, tcp, account.clone(), notify.clone());
+                    }
+                    _ => {}
+                },
+                _ = account_exchanges.join_next(), if !account_exchanges.is_empty() => {},
                 // A headless host has no WM_DISPLAYCHANGE for newly connected, unselected outputs.
                 _ = display_check.tick(), if !stopping => {
                     if !revoking && account_grant.is_some_and(|id| account.lookup(id).is_none()) {
@@ -1064,19 +1128,46 @@ pub fn verify_account_host(origin: &str, password: &str) -> std::result::Result<
                 if tls::connect("127.0.0.1", port, &legacy).await.is_ok() {
                     return Err("无配对码的主机接受了旧 TLS 入口".into());
                 }
-                let tcp = TcpStream::connect(("127.0.0.1", port)).await.map_err(|error| error.to_string())?;
-                let account = quietdesk_core::account_exchange::request_account(tcp, &viewer, host_id).await.map_err(|error| error.to_string())?;
-                let ExchangeResult::Approved { credential, .. } = account else {
-                    return Err("同账号握手未获授权".into());
+                let exchange = || async {
+                    let tcp = TcpStream::connect(("127.0.0.1", port)).await.map_err(|error| error.to_string())?;
+                    let account = quietdesk_core::account_exchange::request_account(tcp, &viewer, host_id).await.map_err(|error| error.to_string())?;
+                    match account {
+                        ExchangeResult::Approved { credential, .. } => Ok(credential),
+                        _ => Err("同账号握手未获授权".to_owned()),
+                    }
                 };
-                let stream = tls::connect_trusted("127.0.0.1", port, credential.id, &credential.key).await.map_err(|error| error.to_string())?;
-                // a live peer is needed to show the end is from revocation, rather than an EOF.
-                let mut stream = stream;
-                let hello = quietdesk_core::viewer::read_initial_hello(&mut stream).await.map_err(|error| error.to_string())?;
-                drop(hello);
+                let credential = exchange().await?;
+                let connect = |credential: quietdesk_core::account::AccountCredential| async move {
+                    let mut stream = tls::connect_trusted("127.0.0.1", port, credential.id, &credential.key).await.map_err(|error| error.to_string())?;
+                    let _ = quietdesk_core::viewer::read_initial_hello(&mut stream).await.map_err(|error| error.to_string())?;
+                    Ok::<_, String>(stream)
+                };
+                let stream = connect(credential.clone()).await?;
                 if !activity.connected() {
                     return Err("账号会话没有进入已连接状态".into());
                 }
+                let second = exchange().await?;
+                if second.id == credential.id || !activity.connected() {
+                    return Err("已有会话期间的账号握手未正确独立完成".into());
+                }
+                host.request("account.settings.set", json!({"accountDirect":false})).map_err(|error| error.message)?;
+                host.request("account.settings.set", json!({"accountDirect":true})).map_err(|error| error.message)?;
+                while let Some(notice) = event.recv().await {
+                    if let HostNotice::Ended(reason) = notice {
+                        if reason != ACCOUNT_GRANT_ENDED {
+                            return Err("关闭直连后未按撤销凭据结束会话".into());
+                        }
+                        break;
+                    }
+                }
+                for old in [credential, second] {
+                    if tls::connect_trusted("127.0.0.1", port, old.id, &old.key).await.is_ok() {
+                        return Err("重新启用直连恢复了旧会话凭据".into());
+                    }
+                }
+                drop(stream);
+                let credential = exchange().await?;
+                let stream = connect(credential.clone()).await?;
                 host.request("account.devices.remove", json!({"uuid":viewer_id})).map_err(|error| error.message)?;
                 let mut revoked = false;
                 while let Some(notice) = event.recv().await {

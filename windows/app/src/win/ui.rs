@@ -827,6 +827,10 @@ impl Main {
         if request.reply.is_closed() {
             return;
         }
+        let Some(_consent) = self.host_activity.begin_account_consent() else {
+            let _ = request.reply.send(false);
+            return;
+        };
         let body = wide(&format!("「{}」（{}）请求连接此设备。它与此设备登录了同一账号。", request.name, request.nid));
         let config = TASKDIALOGCONFIG {
             cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,

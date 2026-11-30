@@ -34,7 +34,21 @@ struct Grant {
     membership: Membership,
     peer: Uuid,
     cutoff: i64,
+    epoch: u64,
     deadline: Instant,
+}
+
+struct PendingGrant<'a> {
+    grants: &'a Mutex<Vec<Grant>>,
+    id: Option<Uuid>,
+}
+
+impl Drop for PendingGrant<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.grants.lock().unwrap().retain(|grant| grant.credential.id != id);
+        }
+    }
 }
 
 struct TimedBridge<'a> {
@@ -95,8 +109,9 @@ impl Host {
         let account = self.slot.get().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
         let state = account.snapshot().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
         let membership = state.membership().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
-        let mut issued = None;
-        let issued_id = &mut issued;
+        let epoch = account.host_epoch();
+        let mut pending = PendingGrant { grants: &self.grants, id: None };
+        let issued_id = &mut pending.id;
         let callback_account = account.clone();
         let bridge = TimedBridge { account: &account, host_step: Mutex::new(Instant::now()) };
         let exchange_clock = &bridge.host_step;
@@ -130,6 +145,7 @@ impl Host {
                 membership,
                 peer,
                 cutoff: state.revocation_cutoff(peer),
+                epoch,
                 deadline,
             };
             if !valid(&grant) || grants.len() >= 128 {
@@ -141,10 +157,8 @@ impl Host {
             Ok(Some(credential))
         })
         .await;
-        if exchanged.is_err()
-            && let Some(id) = issued
-        {
-            self.grants.lock().unwrap().retain(|grant| grant.credential.id != id);
+        if matches!(exchanged, Ok(account_exchange::HostExchangeResult::Approved)) {
+            pending.id = None;
         }
         exchanged.map(|_| ()).map_err(|_| DeskError::invalid("账号握手失败"))
     }
@@ -152,6 +166,7 @@ impl Host {
 
 fn valid(grant: &Grant) -> bool {
     grant.deadline > Instant::now()
+        && grant.epoch == grant.account.host_epoch()
         && grant.account.snapshot().is_some_and(|state| {
             state.settings.account_direct && state.membership().as_ref() == Some(&grant.membership) && state.revocation_cutoff(grant.peer) <= grant.cutoff
         })
