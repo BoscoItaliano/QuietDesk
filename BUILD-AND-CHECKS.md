@@ -1,5 +1,13 @@
 # 构建与检查记录
 
+## 全库 Markdown 文档重写与合成 UI 截图更新（2026-11-30，`8dcd165`、`2f510f6`、`06302dc`）
+
+- 重写 23 篇用户、开发、协议和计划文档，并新建 `docs/mobile.md`。替换为 8 张脱敏合成 UI PNG，逐张目检并复核 OCR 与元数据，清除 10 张旧图。中英文首页共用 7 张图，后台共享图放在使用指南。
+- 合并后全检 26 篇受管 Markdown，434 处本地引用含 49 处锚点、15 处指向 8 张图片的引用，均有效。交叉核对源码后，统一说明 iOS / iPadOS 和 Android 控制端的电源动作入口。无需修复链接或锚点。
+- `python3 -m unittest scripts/tests/test_relay_package.py scripts/tests/test_package.py` 共 5 项通过。`git diff --check 1c49ad5..HEAD` 通过。
+- 并行技术文档阶段在隔离目录构建 macOS Universal 0.7.3（build 25）。应用和 Tailscale helper 均含 arm64 与 x86_64，应用两种架构的最低版本均为 macOS 14.0。复核 ad-hoc 签名通过，DMG、应用 ZIP 和源码 ZIP 的 SHA-256、DMG 校验及 ZIP 完整性检查通过。
+- 本轮仅改动 Markdown 与 PNG，未重测四端物理真机运行。
+
 ## Mobile session screens rebuilt around a toolbar and operations panel; remote lock / restart / shut down (2026-11-30, `e841bf5`, `a9fbe53`, `7de4a96`)
 
 - **What changed**
