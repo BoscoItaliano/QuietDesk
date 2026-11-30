@@ -1,0 +1,312 @@
+package kernel
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strconv"
+	"time"
+
+	"quietdesk/account/wire"
+)
+
+func (k *Kernel) RoutesByNID(ctx context.Context, nid int, ticketRelay bool) (RoutePlan, error) {
+	if !wire.ValidNID(nid) {
+		return RoutePlan{}, ErrInvalid
+	}
+	active, err := k.activeSession()
+	if err != nil {
+		return RoutePlan{}, err
+	}
+	k.mu.Lock()
+	if !k.sessionCurrentLocked(active) || !k.maintenanceAllowed() {
+		k.mu.Unlock()
+		return RoutePlan{}, ErrNotLogged
+	}
+	for _, peer := range k.state.Directory.Devices {
+		if peer.NID == nid {
+			k.mu.Unlock()
+			return k.RoutesWithTicket(ctx, peer.UUID, ticketRelay)
+		}
+	}
+	k.mu.Unlock()
+
+	var offer wire.SessionOffer
+	if err := k.deviceRequest(ctx, active, http.MethodPost, "/sessions", wire.CreateSessionRequest{Target: nid}, &offer); err != nil {
+		k.discardIDOffer(ctx, active, offer.Session)
+		return RoutePlan{}, err
+	}
+	result, err := k.acceptIDOffer(active, offer, nid, ticketRelay)
+	if err != nil {
+		k.discardIDOffer(ctx, active, offer.Session)
+	}
+	return result, err
+}
+
+func (k *Kernel) discardIDOffer(ctx context.Context, active session, id string) {
+	if !wire.ValidSessionID(id) {
+		return
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = k.reportIDEnd(cleanup, active, id, wire.SessionFailed, 0)
+}
+
+func (k *Kernel) acceptIDOffer(active session, offer wire.SessionOffer, nid int, ticketRelay bool) (RoutePlan, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	now := active.client.now()
+	if !k.sessionCurrentLocked(active) || !k.maintenanceAllowed() {
+		return RoutePlan{}, ErrNotLogged
+	}
+	if !wire.ValidSessionID(offer.Session) || offer.Host.NID != nid || !wire.ValidDeviceName(offer.Host.Name) ||
+		!wire.ValidPlatform(offer.Host.Platform) || offer.ExpiresAt <= now.Unix() || offer.ExpiresAt > now.Unix()+240 ||
+		k.endedID[offer.Session] > now.Unix() || len(k.idSessions) >= maxIDSessions || k.idSessions[offer.Session] != nil {
+		return RoutePlan{}, ErrInternal
+	}
+	var kinds []wire.SessionRouteKind
+	var routes []Route
+	for _, offered := range offer.Routes {
+		kinds = append(kinds, offered.Kind)
+		switch offered.Kind {
+		case wire.SessionLine:
+			ip, err := netip.ParseAddr(offered.IP)
+			if err != nil || ip.Zone() != "" || !ip.IsGlobalUnicast() || offered.Port == 0 ||
+				offered.Line != "platform" || offered.RelayRoute != nil || offered.UDP != nil {
+				return RoutePlan{}, ErrInternal
+			}
+			if k.lineConfiguredLocked(offered.Line) {
+				routes = append(routes, Route{Kind: "line", Line: offered.Line, IP: ip.String(), Port: int(offered.Port)})
+			}
+		case wire.SessionRelay:
+			if offered.RelayRoute == nil || offered.Line != "" || offered.IP != "" || offered.Port != 0 {
+				return RoutePlan{}, ErrInternal
+			}
+			route := *offered.RelayRoute
+			if _, err := k.verifyRelayLocked(&route, wire.TicketViewer, "", now); err != nil {
+				return RoutePlan{}, err
+			}
+			if ticketRelay {
+				routes = append(routes, Route{Kind: "relay", RelayRoute: &route, UDP: offered.UDP})
+			}
+		}
+	}
+	if !validIDRoutes(kinds) {
+		return RoutePlan{}, ErrInternal
+	}
+	if len(routes) == 0 {
+		return RoutePlan{}, noRoute("本机没有可用的会话线路")
+	}
+	if k.idSessions == nil {
+		k.idSessions = make(map[string]*idSession)
+	}
+	stored := slices.Clone(routes)
+	for i := range stored {
+		if route := stored[i].RelayRoute; route != nil {
+			copy := cloneRelayRoute(*route)
+			copy.Ticket = ""
+			stored[i].RelayRoute = &copy
+		}
+	}
+	k.idSessions[offer.Session] = &idSession{routes: stored, nid: nid, expires: offer.ExpiresAt}
+	return RoutePlan{Mode: "code", Session: offer.Session,
+		Target: ExchangeTarget{NID: nid, Name: offer.Host.Name, Platform: offer.Host.Platform}, Routes: routes}, nil
+}
+
+func validRelayEndpoint(raw string) bool {
+	if len(raw) > 512 {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "tls" || u.Hostname() == "" || u.User != nil || u.Path != "" ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return false
+	}
+	port, err := strconv.ParseUint(u.Port(), 10, 16)
+	return err == nil && port > 0
+}
+
+func (k *Kernel) verifyRelayLocked(route *wire.RelayRoute, kind wire.TicketKind, target string, now time.Time) (wire.RelayTicket, error) {
+	if !wire.ValidRelayNodeID(route.Node) || !wire.ValidDeviceUUID(route.DeviceID) ||
+		!validRelayEndpoint(route.Endpoint) || len(route.Ticket) == 0 || len(route.Ticket) > 1024 {
+		return wire.RelayTicket{}, ErrInternal
+	}
+	if route.CertSHA256 != nil {
+		pin, err := normalizeFingerprint(*route.CertSHA256)
+		if err != nil || pin == "" {
+			return wire.RelayTicket{}, ErrInternal
+		}
+		route.CertSHA256 = &pin
+	}
+	keys, err := signingKeys(k.state.Info.TicketKeys)
+	if err != nil {
+		return wire.RelayTicket{}, ErrInternal
+	}
+	claims, err := wire.VerifyRelayTicket(route.Ticket, keys, k.state.Info.ServerID, route.Node, now)
+	if err != nil || claims.Kind != kind || claims.DeviceUUID != k.state.Identity.UUID || claims.ExpiresAt <= now.Unix() {
+		return wire.RelayTicket{}, ErrInternal
+	}
+	switch kind {
+	case wire.TicketViewer:
+		if claims.Target != route.DeviceID || target != "" && target != route.DeviceID {
+			return wire.RelayTicket{}, ErrInternal
+		}
+	case wire.TicketHost:
+		if route.DeviceID != claims.DeviceUUID {
+			return wire.RelayTicket{}, ErrInternal
+		}
+	}
+	return claims, nil
+}
+
+type HostRelayTicket struct {
+	wire.RelayTicketResponse
+	OwnerKey []byte `json:"ownerKey"`
+}
+
+func (k *Kernel) HostTicket(ctx context.Context) (HostRelayTicket, error) {
+	active, err := k.activeSession()
+	if err != nil {
+		return HostRelayTicket{}, err
+	}
+	k.mu.Lock()
+	if !k.sessionCurrentLocked(active) || !k.canSetIDLocked() || !k.host.Sharing || !k.state.Info.Features.PlatformRelay {
+		k.mu.Unlock()
+		return HostRelayTicket{}, ErrNotFound
+	}
+	next := k.state.idSettings()
+	if len(next.OwnerKey) != 32 {
+		next.OwnerKey = make([]byte, 32)
+		if _, err := io.ReadFull(k.random, next.OwnerKey); err != nil {
+			k.mu.Unlock()
+			return HostRelayTicket{}, ErrInternal
+		}
+		if err := k.setIDLocked(next); err != nil {
+			k.mu.Unlock()
+			return HostRelayTicket{}, err
+		}
+	}
+	if old := k.hostRelayTicket; old != nil && old.Exp-active.client.now().Unix() >= int64((12*time.Hour)/time.Second) {
+		copy := *old
+		copy.RelayRoute = cloneRelayRoute(copy.RelayRoute)
+		result := HostRelayTicket{RelayTicketResponse: copy, OwnerKey: slices.Clone(next.OwnerKey)}
+		k.mu.Unlock()
+		return result, nil
+	}
+	k.mu.Unlock()
+	var reply wire.RelayTicketResponse
+	if err := k.deviceRequest(ctx, active, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketHost}, &reply); err != nil {
+		return HostRelayTicket{}, err
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.sessionCurrentLocked(active) || !k.host.Sharing || !k.state.Info.Features.PlatformRelay {
+		return HostRelayTicket{}, ErrNotFound
+	}
+	claims, err := k.verifyRelayLocked(&reply.RelayRoute, wire.TicketHost, "", active.client.now())
+	if err != nil || reply.Exp != claims.ExpiresAt {
+		return HostRelayTicket{}, ErrInternal
+	}
+	if k.platformRelay != nil && k.platformRelay.Node != reply.Node {
+		k.platformRelay = nil
+		k.signalPresence()
+	}
+	stored := reply
+	stored.RelayRoute = cloneRelayRoute(reply.RelayRoute)
+	k.hostRelayTicket = &stored
+	return HostRelayTicket{RelayTicketResponse: reply, OwnerKey: slices.Clone(next.OwnerKey)}, nil
+}
+
+func (k *Kernel) ViewerTicket(ctx context.Context, uuid, sessionID string) (wire.RelayTicketResponse, error) {
+	if (uuid == "") == (sessionID == "") || uuid != "" && !wire.ValidDeviceUUID(uuid) ||
+		sessionID != "" && !wire.ValidSessionID(sessionID) {
+		return wire.RelayTicketResponse{}, ErrInvalid
+	}
+	active, err := k.activeSession()
+	if err != nil {
+		return wire.RelayTicketResponse{}, err
+	}
+	var expected *wire.RelayRoute
+	var sessionOffer *idSession
+	k.mu.Lock()
+	if !k.sessionCurrentLocked(active) || !k.state.Info.Features.PlatformRelay {
+		k.mu.Unlock()
+		return wire.RelayTicketResponse{}, ErrNotFound
+	}
+	if sessionID != "" {
+		sessionOffer = k.liveIDLocked(sessionID, active.client.now().Unix())
+		if sessionOffer != nil && sessionOffer.incoming == nil {
+			for _, route := range sessionOffer.routes {
+				if route.Kind == "relay" {
+					expected = route.RelayRoute
+					break
+				}
+			}
+		}
+		if expected == nil {
+			k.mu.Unlock()
+			return wire.RelayTicketResponse{}, ErrNotFound
+		}
+	}
+	k.mu.Unlock()
+	var reply wire.RelayTicketResponse
+	if err := k.deviceRequest(ctx, active, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{
+		Kind: wire.TicketViewer, Target: uuid, Session: sessionID,
+	}, &reply); err != nil {
+		return wire.RelayTicketResponse{}, err
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.sessionCurrentLocked(active) || sessionID != "" && k.liveIDLocked(sessionID, active.client.now().Unix()) != sessionOffer {
+		return wire.RelayTicketResponse{}, ErrNotFound
+	}
+	claims, err := k.verifyRelayLocked(&reply.RelayRoute, wire.TicketViewer, uuid, active.client.now())
+	if err != nil || reply.Exp != claims.ExpiresAt {
+		return wire.RelayTicketResponse{}, ErrInternal
+	}
+	if expected != nil && (reply.Node != expected.Node || reply.DeviceID != expected.DeviceID ||
+		reply.Endpoint != expected.Endpoint || pinValue(reply.CertSHA256) != pinValue(expected.CertSHA256)) {
+		return wire.RelayTicketResponse{}, noRoute("中继线路已变化，请重新申请")
+	}
+	return reply, nil
+}
+
+func pinValue(pin *string) string {
+	if pin == nil {
+		return ""
+	}
+	return *pin
+}
+
+func cloneRelayRoute(route wire.RelayRoute) wire.RelayRoute {
+	if route.CertSHA256 != nil {
+		pin := *route.CertSHA256
+		route.CertSHA256 = &pin
+	}
+	return route
+}
+
+func (k *Kernel) RelayHostStatus(node string, online bool) error {
+	if !wire.ValidRelayNodeID(node) {
+		return ErrInvalid
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.canSetIDLocked() {
+		return ErrNotLogged
+	}
+	if online {
+		if !k.host.Sharing || k.hostRelayTicket == nil || k.hostRelayTicket.Node != node ||
+			k.hostRelayTicket.Exp <= k.client.now().Unix() {
+			return ErrNotFound
+		}
+		k.platformRelay = &wire.RelayPresence{Node: node, Online: true}
+	} else if k.platformRelay != nil && k.platformRelay.Node == node {
+		k.platformRelay = nil
+	}
+	k.signalPresence()
+	return nil
+}

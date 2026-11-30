@@ -27,7 +27,7 @@
 - 中继：`relay.hostTicket`（缓存并在剩余不足 12 小时时换新，附带稳定的 `ownerKey`）、`relay.viewerTicket`、`relay.hostStatus`。在线上报带上 `relay` 与 `idConnect`。同账号线路计划在平台中继可用且目标已登记时把 `relay` 附在最后。
 - 快照增加 `idConnect` 与 `incoming`，服务端 `features` 变化时同步。
 - 桥接操作：06 § 9.2 全部。
-- `account/` 允许新增依赖 `golang.org/x/crypto`（Argon2id），版本与 `tailnet/go.mod` 已解析的一致。
+- `account/` 允许新增依赖 `golang.org/x/crypto`（Argon2id）。独立的 `account/` 与 `server/` 保持 Go 1.25 并使用同一兼容版本。使用较新 Go 的 `tailnet/` 继续由自身模块选择版本。
 
 ## 不在范围内
 

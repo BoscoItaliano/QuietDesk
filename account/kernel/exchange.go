@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/subtle"
 	"errors"
 	"io"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"quietdesk/account/wire"
 )
@@ -26,11 +29,12 @@ type ExchangeStart struct {
 }
 
 type ExchangeStep struct {
-	Send     []byte             `json:"send,omitempty"`
-	Done     bool               `json:"done"`
-	Result   *ExchangeResult    `json:"result,omitempty"`
-	Decision *ExchangeDecision  `json:"decision,omitempty"`
-	Rejected *ExchangeRejection `json:"rejected,omitempty"`
+	Send       []byte             `json:"send,omitempty"`
+	Done       bool               `json:"done"`
+	Result     *ExchangeResult    `json:"result,omitempty"`
+	Decision   *ExchangeDecision  `json:"decision,omitempty"`
+	Rejected   *ExchangeRejection `json:"rejected,omitempty"`
+	EndSession string             `json:"endSession,omitempty"`
 }
 
 type ExchangeCredential struct {
@@ -51,6 +55,7 @@ type ExchangeTarget struct {
 type ExchangePeer struct {
 	ExchangeTarget
 	Account     string `json:"account"`
+	AccountID   string `json:"accountID,omitempty"`
 	SameAccount bool   `json:"sameAccount"`
 }
 
@@ -60,6 +65,7 @@ type ExchangeDecision struct {
 	Scope       wire.CredentialScope `json:"scope"`
 	ExpiresAt   int64                `json:"exp"`
 	ExpiresInMS int64                `json:"expiresInMs,omitempty"`
+	Session     string               `json:"session,omitempty"`
 	Peer        ExchangePeer         `json:"peer"`
 }
 
@@ -92,6 +98,9 @@ type exchangeSession struct {
 	until           time.Time
 	target          string
 	mode            wire.ExchangeMode
+	sessionID       string
+	secret          []byte
+	idBinding       idState
 	ephemeral       *ecdh.PrivateKey
 	v1              []byte
 	keys            wire.ExchangeKeys
@@ -106,6 +115,8 @@ type exchangeSession struct {
 func (s *exchangeSession) erase() {
 	clear(s.keys.Viewer[:])
 	clear(s.keys.Host[:])
+	clear(s.secret)
+	s.secret = nil
 	s.ephemeral = nil
 	s.v1 = nil
 }
@@ -147,6 +158,7 @@ func (k *Kernel) pruneExchangesLocked() {
 	now := k.clock.Now()
 	for id, s := range k.exchanges {
 		if k.closed || s.generation != k.generation || !now.Before(s.until) {
+			k.finishClaimedExchangeLocked(s, wire.SessionTimeout)
 			s.erase()
 			delete(k.exchanges, id)
 		}
@@ -197,6 +209,7 @@ func (k *Kernel) endExchangeStepLocked(id string, s *exchangeSession, keep bool)
 	if k.exchanges[id] == s {
 		delete(k.exchanges, id)
 	}
+	k.finishClaimedExchangeLocked(s, wire.SessionFailed)
 	s.erase()
 }
 
@@ -204,8 +217,19 @@ func (k *Kernel) CancelExchange(id string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if s := k.exchanges[id]; s != nil {
+		k.finishClaimedExchangeLocked(s, wire.SessionFailed)
 		s.erase()
 		delete(k.exchanges, id)
+	}
+}
+
+func (k *Kernel) finishClaimedExchangeLocked(s *exchangeSession, result wire.SessionResult) {
+	if k.closed || s.generation != k.generation || s.mode != wire.ExchangeSecret ||
+		s.phase < hostWaitV2 || s.sessionID == "" {
+		return
+	}
+	if x := k.idSessions[s.sessionID]; x != nil && !x.authorized {
+		k.rejectIDLocked(s.sessionID, result, false)
 	}
 }
 
@@ -221,11 +245,38 @@ func (k *Kernel) ViewerStart(mode, uuid string) (ExchangeStart, error) {
 	if uuid == k.state.Identity.UUID {
 		return ExchangeStart{}, ErrInvalid
 	}
+	return k.startViewerLocked(wire.ExchangeAccount, uuid, "", nil)
+}
+
+func (k *Kernel) ViewerStartID(nid int, secret, sessionID string) (ExchangeStart, error) {
+	if !wire.ValidNID(nid) || !wire.ValidSessionID(sessionID) || len(secret) > 512 ||
+		!utf8.ValidString(secret) || strings.TrimSpace(secret) == "" {
+		return ExchangeStart{}, ErrInvalid
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	now, err := k.localExchangeLocked()
+	if err != nil {
+		return ExchangeStart{}, err
+	}
+	x := k.liveIDLocked(sessionID, now.Unix())
+	if x == nil || x.incoming != nil || x.nid != nid {
+		return ExchangeStart{}, ErrNotFound
+	}
+	raw := []byte(secret)
+	result, err := k.startViewerLocked(wire.ExchangeSecret, strconv.Itoa(nid), sessionID, raw)
+	if err != nil {
+		clear(raw)
+	}
+	return result, err
+}
+
+func (k *Kernel) startViewerLocked(mode wire.ExchangeMode, target, sessionID string, secret []byte) (ExchangeStart, error) {
 	ephemeral, err := ecdh.X25519().GenerateKey(k.random)
 	if err != nil {
 		return ExchangeStart{}, ErrInternal
 	}
-	hello := wire.ViewerHello{Mode: wire.ExchangeAccount, Target: uuid, Ephemeral: [32]byte(ephemeral.PublicKey().Bytes())}
+	hello := wire.ViewerHello{Mode: mode, Target: target, Ephemeral: [32]byte(ephemeral.PublicKey().Bytes())}
 	if _, err := io.ReadFull(k.random, hello.Nonce[:]); err != nil {
 		return ExchangeStart{}, ErrInternal
 	}
@@ -237,7 +288,8 @@ func (k *Kernel) ViewerStart(mode, uuid string) (ExchangeStart, error) {
 	if err != nil {
 		return ExchangeStart{}, err
 	}
-	s.ephemeral, s.v1, s.target = ephemeral, slices.Clone(frame), uuid
+	s.ephemeral, s.v1, s.target = ephemeral, slices.Clone(frame), target
+	s.mode, s.sessionID, s.secret = mode, sessionID, secret
 	return ExchangeStart{Session: id, Send: frame}, nil
 }
 
@@ -290,9 +342,17 @@ func (k *Kernel) ViewerStep(ctx context.Context, id string, frame []byte) (Excha
 			return ExchangeStep{Done: true, Result: &ExchangeResult{ExchangeRejection: rejection(result.Reason, result.RetryAfter)}}, nil
 		}
 		cred := result.Credential
-		if cred.ID == "00000000-0000-0000-0000-000000000000" || cred.Scope != wire.ScopeFull || cred.Persistent ||
-			cred.ExpiresAt <= now.Unix() || cred.ExpiresAt > min(s.localExpiry, s.peer.ExpiresAt) ||
-			cred.ExpiresAt > now.Add(credentialLifetime+wire.CertificateClockTolerance).Unix() || k.explicitlyRevokedLocked(s.peer) {
+		scope := wire.ScopeFull
+		if s.mode == wire.ExchangeSecret {
+			scope = wire.ScopeDesktop
+		}
+		if cred.ID == "00000000-0000-0000-0000-000000000000" || cred.Scope != scope ||
+			s.peer.ExpiresAt <= now.Unix() || s.localExpiry <= now.Unix() ||
+			cred.Persistent && (s.mode != wire.ExchangeSecret || cred.ExpiresAt != 0) ||
+			!cred.Persistent && (cred.ExpiresAt <= now.Unix() || cred.ExpiresAt > min(s.localExpiry, s.peer.ExpiresAt) ||
+				cred.ExpiresAt > now.Add(credentialLifetime+wire.CertificateClockTolerance).Unix()) ||
+			s.mode == wire.ExchangeAccount && k.explicitlyRevokedLocked(s.peer) ||
+			s.mode == wire.ExchangeSecret && k.liveIDLocked(s.sessionID, now.Unix()) == nil {
 			return ExchangeStep{}, errHandshake
 		}
 		key, err := cred.KeyBytes()
@@ -301,7 +361,7 @@ func (k *Kernel) ViewerStep(ctx context.Context, id string, frame []byte) (Excha
 		}
 		host := targetFromCert(s.peer)
 		return ExchangeStep{Done: true, Result: &ExchangeResult{OK: true, Host: &host, Credential: &ExchangeCredential{
-			ID: cred.ID, Key: key, Scope: cred.Scope, ExpiresAt: cred.ExpiresAt,
+			ID: cred.ID, Key: key, Scope: cred.Scope, ExpiresAt: cred.ExpiresAt, Persistent: cred.Persistent,
 		}}}, nil
 	}
 	h1, core, err := wire.ParseHostHello(frame)
@@ -309,7 +369,10 @@ func (k *Kernel) ViewerStep(ctx context.Context, id string, frame []byte) (Excha
 		return ExchangeStep{}, errHandshake
 	}
 	peer, sign, err := k.verifyPeerLocked(h1.Certificate, now)
-	if err != nil || peer.DeviceUUID != s.target || peer.AccountID != k.state.Account.ID || k.explicitlyRevokedLocked(peer) {
+	if err != nil || s.mode == wire.ExchangeAccount &&
+		(peer.DeviceUUID != s.target || peer.AccountID != k.state.Account.ID || k.explicitlyRevokedLocked(peer)) ||
+		s.mode == wire.ExchangeSecret &&
+			(strconv.Itoa(peer.NID) != s.target || peer.AccountID == k.state.Account.ID || k.liveIDLocked(s.sessionID, now.Unix()) == nil) {
 		return ExchangeStep{}, errHandshake
 	}
 	th1, err := wire.Transcript1(s.v1, core)
@@ -322,7 +385,7 @@ func (k *Kernel) ViewerStep(ctx context.Context, id string, frame []byte) (Excha
 	}
 	s.keys = keys
 	active := k.sessionLocked(k.work)
-	if !k.memberForExchange(ctx, active, peer) || k.exchanges[id] != s {
+	if s.mode == wire.ExchangeAccount && (!k.memberForExchange(ctx, active, peer) || k.exchanges[id] != s) {
 		return ExchangeStep{}, errHandshake
 	}
 	now, err = k.localExchangeLocked()
@@ -338,8 +401,14 @@ func (k *Kernel) ViewerStep(ctx context.Context, id string, frame []byte) (Excha
 	if err != nil {
 		return ExchangeStep{}, ErrInternal
 	}
-	v2, err := wire.SealV2(s.keys.Viewer, th1, wire.ViewerProof{Certificate: k.state.Certificate, Signature: signature})
+	proof := wire.ViewerProof{Certificate: k.state.Certificate, Signature: signature}
+	if s.mode == wire.ExchangeSecret {
+		proof.SessionID, proof.Secret = s.sessionID, string(s.secret)
+	}
+	v2, err := wire.SealV2(s.keys.Viewer, th1, proof)
 	clear(s.keys.Viewer[:])
+	clear(s.secret)
+	s.secret = nil
 	if err != nil {
 		return ExchangeStep{}, ErrInternal
 	}
@@ -401,10 +470,20 @@ func (k *Kernel) HostStep(ctx context.Context, id string, frame []byte) (Exchang
 	if err != nil || !wire.VerifyViewerProof(key, s.th1, proof.Signature) {
 		return encryptedRejection(s, wire.ExchangeUntrusted)
 	}
+	if s.mode == wire.ExchangeSecret {
+		if !k.state.Info.Features.IDConnect {
+			return encryptedRejection(s, wire.ExchangeUnsupported)
+		}
+		step, err := k.hostCodeProofLocked(ctx, id, s, peer, proof, now)
+		if err == nil && step.Decision != nil {
+			k.exchanges[id], keep = s, true
+		}
+		return step, err
+	}
 	if s.mode != wire.ExchangeAccount {
 		return encryptedRejection(s, wire.ExchangeUnsupported)
 	}
-	if peer.AccountID != k.state.Account.ID || !k.host.Sharing || !k.state.Settings.AccountDirect {
+	if peer.AccountID != k.state.Account.ID || !k.host.Sharing || !k.directAllowedLocked() {
 		return encryptedRejection(s, wire.ExchangeNotAllowed)
 	}
 	active := k.sessionLocked(k.work)
@@ -419,7 +498,7 @@ func (k *Kernel) HostStep(ctx context.Context, id string, frame []byte) (Exchang
 	scopeEnd := min(now.Add(credentialLifetime).Unix(), s.localExpiry, peer.ExpiresAt)
 	expiresInMS := time.Unix(scopeEnd, 0).Sub(now).Milliseconds()
 	if expiresInMS <= 0 || !k.clock.Now().Before(s.until) ||
-		!k.host.Sharing || !k.state.Settings.AccountDirect {
+		!k.host.Sharing || !k.directAllowedLocked() {
 		return encryptedRejection(s, wire.ExchangeNotAllowed)
 	}
 	action := "approve"
@@ -433,6 +512,107 @@ func (k *Kernel) HostStep(ctx context.Context, id string, frame []byte) (Exchang
 		Mode: "account", Action: action, Scope: wire.ScopeFull, ExpiresAt: scopeEnd, ExpiresInMS: expiresInMS,
 		Peer: ExchangePeer{ExchangeTarget: targetFromCert(peer), Account: k.state.Account.DisplayName, SameAccount: true},
 	}}, nil
+}
+
+func sameIDAuthentication(one, two idState) bool {
+	return one.Permission == two.Permission && one.Verify == two.Verify && one.Code == two.Code &&
+		subtle.ConstantTimeCompare(one.Hash, two.Hash) == 1 && slices.Equal(one.Salt, two.Salt)
+}
+
+func (k *Kernel) hostCodeProofLocked(ctx context.Context, id string, s *exchangeSession, peer wire.Certificate,
+	proof wire.ViewerProof, now time.Time) (ExchangeStep, error) {
+	settings := k.state.idSettings()
+	if peer.AccountID == k.state.Account.ID || !k.codeConnectionAllowedLocked(settings) {
+		return encryptedRejection(s, wire.ExchangeNotAllowed)
+	}
+	if wire.ValidSessionID(proof.SessionID) && settings.LockedUntil <= now.Unix() {
+		k.waitIDOfferLocked(ctx, func() bool {
+			return k.idSessions[proof.SessionID] != nil || k.endedID[proof.SessionID] > k.client.now().Unix() || k.exchanges[id] != s
+		})
+		if ctx.Err() != nil || k.exchanges[id] != s {
+			return ExchangeStep{}, errHandshake
+		}
+		var err error
+		now, err = k.localExchangeLocked()
+		if err != nil {
+			return ExchangeStep{}, err
+		}
+		settings = k.state.idSettings()
+		if !k.codeConnectionAllowedLocked(settings) {
+			return encryptedRejection(s, wire.ExchangeNotAllowed)
+		}
+	}
+	x := k.liveIDLocked(proof.SessionID, now.Unix())
+	bound := x != nil && x.incoming != nil && !x.claimed &&
+		x.incoming.Viewer.UUID == peer.DeviceUUID && x.incoming.Viewer.AccountID == peer.AccountID
+	if settings.LockedUntil > now.Unix() {
+		if bound {
+			return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeLocked, wire.SessionLocked,
+				int(min(86400, settings.LockedUntil-now.Unix())))
+		}
+		return encryptedRejectionAfter(s, wire.ExchangeLocked, int(min(86400, settings.LockedUntil-now.Unix())))
+	}
+	if !bound {
+		return encryptedRejection(s, wire.ExchangeNoSession)
+	}
+	x.claimed = true
+	s.sessionID = proof.SessionID
+	boundSession := k.sessionLocked(k.work)
+	k.refreshLocked()
+	k.mu.Unlock()
+	matched := len(proof.Secret) <= 512 && utf8.ValidString(proof.Secret) && idSecretMatches(settings, proof.Secret)
+	k.mu.Lock()
+	if ctx.Err() != nil || !k.sessionCurrentLocked(boundSession) || k.exchanges[id] != s ||
+		k.idSessions[proof.SessionID] != x {
+		return ExchangeStep{}, errHandshake
+	}
+	now, err := k.localExchangeLocked()
+	if err != nil {
+		return ExchangeStep{}, err
+	}
+	current := k.state.idSettings()
+	if !k.codeConnectionAllowedLocked(current) ||
+		x.expires <= now.Unix() || !k.clock.Now().Before(s.until) {
+		return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeNotAllowed, wire.SessionDenied, 0)
+	}
+	if current.LockedUntil > now.Unix() {
+		return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeLocked, wire.SessionLocked,
+			int(min(86400, current.LockedUntil-now.Unix())))
+	}
+	if !sameIDAuthentication(current, settings) {
+		return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeNotAllowed, wire.SessionDenied, 0)
+	}
+	if !matched {
+		err := k.recordIDFailureLocked(now.Unix())
+		if err != nil {
+			return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeInternal, wire.SessionBadSecret, 0)
+		}
+		return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeBadSecret, wire.SessionBadSecret, 0)
+	}
+	exp := min(now.Add(credentialLifetime).Unix(), s.localExpiry, peer.ExpiresAt)
+	expiresInMS := time.Unix(exp, 0).Sub(now).Milliseconds()
+	if expiresInMS <= 0 {
+		return k.rejectIDFrameLocked(s, proof.SessionID, wire.ExchangeNotAllowed, wire.SessionFailed, 0)
+	}
+	s.phase, s.peer, s.decisionExpiry = hostWaitDecision, peer, exp
+	s.sessionID, s.idBinding = proof.SessionID, current
+	s.confirmRequired = current.Permission == "confirm"
+	action := "approve"
+	if s.confirmRequired {
+		action = "confirm"
+	}
+	return ExchangeStep{Decision: &ExchangeDecision{Mode: "code", Action: action, Scope: wire.ScopeDesktop,
+		ExpiresAt: exp, ExpiresInMS: expiresInMS, Session: proof.SessionID,
+		Peer: ExchangePeer{ExchangeTarget: targetFromCert(peer), Account: x.incoming.Viewer.Account, AccountID: peer.AccountID}}}, nil
+}
+
+func (k *Kernel) rejectIDFrameLocked(s *exchangeSession, id string, reason wire.ExchangeReason, result wire.SessionResult, retry int) (ExchangeStep, error) {
+	step, err := encryptedRejectionAfter(s, reason, retry)
+	k.rejectIDLocked(id, result, err == nil)
+	if err == nil {
+		step.EndSession = id
+	}
+	return step, err
 }
 
 func (k *Kernel) makeHostReplyLocked(s *exchangeSession, frame []byte) ([]byte, error) {
@@ -482,11 +662,15 @@ func rejection(reason wire.ExchangeReason, retryAfter int) ExchangeRejection {
 }
 
 func encryptedRejection(s *exchangeSession, reason wire.ExchangeReason) (ExchangeStep, error) {
-	h2, err := wire.SealH2(s.keys.Host, s.th2, wire.HostResult{Reason: reason})
+	return encryptedRejectionAfter(s, reason, 0)
+}
+
+func encryptedRejectionAfter(s *exchangeSession, reason wire.ExchangeReason, retryAfter int) (ExchangeStep, error) {
+	h2, err := wire.SealH2(s.keys.Host, s.th2, wire.HostResult{Reason: reason, RetryAfter: retryAfter})
 	if err != nil {
 		return ExchangeStep{}, ErrInternal
 	}
-	return ExchangeStep{Done: true, Send: h2, Rejected: &ExchangeRejection{Reason: reason}}, nil
+	return ExchangeStep{Done: true, Send: h2, Rejected: &ExchangeRejection{Reason: reason, RetryAfter: retryAfter}}, nil
 }
 
 func (k *Kernel) HostFinish(id string, allow bool, cred *ExchangeCredential) (ExchangeStep, error) {
@@ -505,23 +689,49 @@ func (k *Kernel) HostFinish(id string, allow bool, cred *ExchangeCredential) (Ex
 		if cred != nil {
 			return ExchangeStep{}, ErrInvalid
 		}
-		step, err := encryptedRejection(s, wire.ExchangeDenied)
+		var step ExchangeStep
+		var err error
+		if s.mode == wire.ExchangeSecret && k.liveIDLocked(s.sessionID, now.Unix()) != nil {
+			step, err = k.rejectIDFrameLocked(s, s.sessionID, wire.ExchangeDenied, wire.SessionDenied, 0)
+		} else {
+			step, err = encryptedRejection(s, wire.ExchangeDenied)
+		}
 		step.Rejected = nil
 		return step, err
 	}
-	if !k.host.Sharing || !k.state.Settings.AccountDirect || s.decisionExpiry <= now.Unix() ||
+	scope := wire.ScopeFull
+	var codeSession *idSession
+	if s.mode == wire.ExchangeSecret {
+		scope = wire.ScopeDesktop
+		codeSession = k.liveIDLocked(s.sessionID, now.Unix())
+		current := k.state.idSettings()
+		if codeSession == nil || !k.codeConnectionAllowedLocked(current) || !sameIDAuthentication(current, s.idBinding) ||
+			current.LockedUntil > now.Unix() {
+			return ExchangeStep{}, errHandshake
+		}
+	} else if !k.host.Sharing || !k.directAllowedLocked() ||
 		k.state.Settings.ConfirmAccountDirect && !s.confirmRequired || k.explicitlyRevokedLocked(s.peer) {
 		return ExchangeStep{}, errHandshake
 	}
+	if s.decisionExpiry <= now.Unix() {
+		return ExchangeStep{}, errHandshake
+	}
 	if cred == nil || len(cred.Key) != 32 || !wire.ValidUUID(cred.ID) || cred.ID == "00000000-0000-0000-0000-000000000000" ||
-		cred.Scope != wire.ScopeFull || cred.Persistent || cred.ExpiresAt != s.decisionExpiry {
+		cred.Scope != scope || cred.Persistent && (codeSession == nil || !s.confirmRequired || cred.ExpiresAt != 0) ||
+		!cred.Persistent && cred.ExpiresAt != s.decisionExpiry {
 		return ExchangeStep{}, ErrInvalid
 	}
 	h2, err := wire.SealH2(s.keys.Host, s.th2, wire.HostResult{OK: true, Credential: &wire.Credential{
-		ID: cred.ID, Key: wire.EncodeB64U(cred.Key), Scope: cred.Scope, ExpiresAt: cred.ExpiresAt,
+		ID: cred.ID, Key: wire.EncodeB64U(cred.Key), Scope: cred.Scope, ExpiresAt: cred.ExpiresAt, Persistent: cred.Persistent,
 	}})
 	if err != nil {
 		return ExchangeStep{}, ErrInternal
+	}
+	if codeSession != nil {
+		if err := k.recordIDSuccessLocked(); err != nil {
+			return ExchangeStep{}, err
+		}
+		codeSession.authorized = true
 	}
 	return ExchangeStep{Done: true, Send: h2}, nil
 }

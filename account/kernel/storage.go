@@ -85,6 +85,7 @@ type diskState struct {
 	Directory           wire.DirectoryResponse `json:"directory"`
 	Cursor              *int64                 `json:"cursor,omitempty"`
 	Settings            Settings               `json:"settings"`
+	IDConnect           *idState               `json:"idConnect,omitempty"`
 	Revocations         map[string]int64       `json:"revocations,omitempty"`
 	LastRevocationSeq   int64                  `json:"lastRevocationSeq,omitempty"`
 	Lines               []wire.Line            `json:"lines,omitempty"`

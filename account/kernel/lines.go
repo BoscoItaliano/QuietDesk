@@ -52,7 +52,7 @@ type lineNodes struct {
 	ports      map[uint16]*lineForward
 }
 
-type lineForward struct{ line string }
+type lineForward struct{ line, session string }
 
 func (n *lineNodes) call(fn func(controller NodeController) error) error {
 	n.mu.Lock()

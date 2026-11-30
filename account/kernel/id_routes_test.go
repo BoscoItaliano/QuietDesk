@@ -1,0 +1,129 @@
+package kernel
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"quietdesk/account/wire"
+)
+
+func idFixtureHTTP(t *testing.T, k *Kernel, handler http.HandlerFunc) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.client = k.configuredClient(server.URL, "", 0)
+}
+
+func TestIDHostTicketRefreshDoesNotRotateTheOwnerKey(t *testing.T) {
+	p := newIDPair(t)
+	node := "rfixture"
+	device := p.host.Snapshot().Device.UUID
+	var requests atomic.Int64
+	idFixtureHTTP(t, p.host, func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != wire.APIPrefix+"/relay/tickets" || request.Method != http.MethodPost {
+			http.NotFound(response, request)
+			return
+		}
+		requests.Add(1)
+		exp := p.f.clock.Now().Add(24 * time.Hour).Unix()
+		ticket, err := wire.SignRelayTicket(wire.RelayTicket{Version: 1, KID: "key1", Issuer: fixtureIssuer,
+			Kind: wire.TicketHost, Node: node, DeviceUUID: device, ExpiresAt: exp}, p.f.private)
+		if err != nil {
+			response.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		pin := strings.Repeat("a", 64)
+		response.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(response).Encode(wire.RelayTicketResponse{RelayRoute: wire.RelayRoute{
+			Node: node, Endpoint: "tls://relay.example.test:7443", CertSHA256: &pin, DeviceID: device, Ticket: ticket,
+		}, Exp: exp})
+	})
+	p.host.mu.Lock()
+	p.host.state.Info.Features.PlatformRelay = true
+	p.host.state.Info.TicketKeys = []wire.SigningKey{{KID: "key1", Pub: wire.EncodeB64U(p.f.public)}}
+	p.host.mu.Unlock()
+	first, err := p.host.HostTicket(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	*first.CertSHA256 = strings.Repeat("b", 64)
+	cached, err := p.host.HostTicket(t.Context())
+	if err != nil || requests.Load() != 1 || first.Ticket != cached.Ticket || *cached.CertSHA256 != strings.Repeat("a", 64) {
+		t.Fatal("read-only caller copy changed the cached TLS pin or caused an unnecessary new ticket")
+	}
+	p.f.clock.advance(12*time.Hour + time.Second)
+	fresh, err := p.host.HostTicket(t.Context())
+	if err != nil || requests.Load() != 2 || fresh.Exp <= cached.Exp || !slices.Equal(first.OwnerKey, fresh.OwnerKey) {
+		t.Fatal("fresh ticket did not preserve the stable owner key")
+	}
+}
+
+func TestIDEndRetriesTheOriginalSignedResult(t *testing.T) {
+	p := newIDPair(t)
+	event := p.offer(t, true)
+	var attempts atomic.Int64
+	received := make(chan wire.EndSessionRequest, 2)
+	idFixtureHTTP(t, p.host, func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != wire.APIPrefix+"/sessions/"+event.Session+"/end" || request.Method != http.MethodPost {
+			http.NotFound(response, request)
+			return
+		}
+		var report wire.EndSessionRequest
+		if err := json.NewDecoder(request.Body).Decode(&report); err != nil {
+			response.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		received <- report
+		response.Header().Set("Content-Type", "application/json")
+		if attempts.Add(1) == 1 {
+			response.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(response).Encode(wire.ErrorResponse{Error: wire.APIError{Code: wire.CodeUnavailable, Message: "Synthetic outage"}})
+			return
+		}
+		_ = json.NewEncoder(response).Encode(wire.OKResponse{OK: true})
+	})
+	if err := p.host.EndIDSession(t.Context(), event.Session, wire.SessionBadSecret, 0); err == nil {
+		t.Fatal("initial report falsely claimed acknowledgement during an outage")
+	}
+	if !slices.Contains(p.host.Snapshot().EndedSessions, event.Session) {
+		t.Fatal("outage kept the local authorization open")
+	}
+	p.f.clock.advance(3 * time.Second)
+	if err := p.host.EndIDSession(t.Context(), event.Session, wire.SessionFailed, 0); err != nil {
+		t.Fatal(err)
+	}
+	if attempts.Load() != 2 || (<-received).Result != wire.SessionBadSecret || (<-received).Result != wire.SessionBadSecret {
+		t.Fatal("retry lost or replaced the authoritative host report")
+	}
+}
+
+func TestIDLineLeaseRequiresTheExactLiveSessionEndpoint(t *testing.T) {
+	p := newIDPair(t)
+	event := p.offer(t, false)
+	k := p.viewer
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.nodes = &lineNodes{}
+	k.lineRoutes = []wire.Line{{ID: "platform"}}
+	ip := netip.MustParseAddr("100.64.0.11")
+	if !k.lineEndpointAllowedLocked("platform", ip, 5908, event.Session) ||
+		k.lineEndpointAllowedLocked("platform", ip, 5909, event.Session) ||
+		k.lineEndpointAllowedLocked("platform", netip.MustParseAddr("100.64.0.12"), 5908, event.Session) ||
+		k.lineEndpointAllowedLocked("platform", ip, 5908, "") {
+		t.Fatal("cross-account forward did not enforce the exact session endpoint")
+	}
+	p.f.clock.advance(121 * time.Second)
+	if k.lineEndpointAllowedLocked("platform", ip, 5908, event.Session) {
+		t.Fatal("expired session could still allocate a forward")
+	}
+	k.nodes = nil
+}
