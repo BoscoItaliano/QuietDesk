@@ -3,6 +3,7 @@ import Network
 
 public enum AccountExchangeTarget: Sendable {
     case account(UUID)
+    case code(nid: Int, secret: String, session: String)
 }
 
 public enum AccountExchangeAuthorization: Sendable {
@@ -49,12 +50,15 @@ public enum AccountExchange {
 
     /// Uses an already-ready plaintext TCP connection and closes it when the exchange ends.
     public static func request(connection: NWConnection, bridge: any AccountKernelBridge,
-                               target: AccountExchangeTarget) async throws -> AccountExchangeResult {
-        try await request(connection: connection, bridge: bridge, target: target, deadlines: Deadlines())
+                               target: AccountExchangeTarget,
+                               onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> AccountExchangeResult {
+        try await request(connection: connection, bridge: bridge, target: target, deadlines: Deadlines(),
+                          onAwaitingHostResult: onAwaitingHostResult)
     }
 
     static func request(connection: NWConnection, bridge: any AccountKernelBridge, target: AccountExchangeTarget,
-                        deadlines: Deadlines) async throws -> AccountExchangeResult {
+                        deadlines: Deadlines,
+                        onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> AccountExchangeResult {
         let wire = TCPByteStream(connection)
         defer { connection.cancel() }
         return try await withTaskCancellationHandler {
@@ -64,7 +68,11 @@ public enum AccountExchange {
                 let start: ViewerStart
                 switch target {
                 case .account(let id):
-                    start = try await bridge.call("qdax.viewer.start", params: ViewerTarget(uuid: id.uuidString.lowercased()))
+                    start = try await bridge.call("qdax.viewer.start", params: ViewerTarget(
+                        mode: .account, uuid: id.uuidString.lowercased()))
+                case .code(let nid, let secret, let session):
+                    start = try await bridge.call("qdax.viewer.start", params: CodeTarget(
+                        nid: nid, secret: secret, session: session))
                 }
                 var completed = false
                 defer { if !completed { cancel(start.session, bridge: bridge) } }
@@ -83,6 +91,7 @@ public enum AccountExchange {
                 guard !response.done, let v2 = response.send else { throw invalidBridgeStep }
                 try Task.checkCancellation()
                 try await wire.send(frame(v2))
+                await onAwaitingHostResult?()
                 let h2 = try await readFrame(wire, timeout: deadlines.hostSecondFrame)
                 let finish: ViewerStep = try await bridge.call("qdax.viewer.step", params: Step(session: start.session, recv: h2))
                 guard finish.done, let result = finish.result else { throw invalidBridgeStep }
@@ -139,12 +148,12 @@ public enum AccountExchange {
             let v2 = try await readFrame(wire, timeout: deadlines.viewerSecondFrame)
             let startedAt = ContinuousClock.now
             let second: HostStep = try await bridge.call("qdax.host.step", params: Step(session: start.session, recv: v2))
-            try Task.checkCancellation()
             if second.done, let h2 = second.send, let rejection = second.rejected {
                 completed = true
-                try await wire.send(frame(h2))
+                try await sendHostResult(h2, over: wire, ending: second.endSession, bridge: bridge)
                 return .rejected(rejection)
             }
+            try Task.checkCancellation()
             guard !second.done, let decision = second.decision else { throw invalidBridgeStep }
             let authorization: AccountExchangeAuthorization
             switch decision.action {
@@ -165,8 +174,7 @@ public enum AccountExchange {
             let finish: HostStep = try await bridge.call("qdax.host.finish", params: params)
             guard finish.done, let h2 = finish.send else { throw invalidBridgeStep }
             completed = true
-            try Task.checkCancellation()
-            try await wire.send(frame(h2))
+            try await sendHostResult(h2, over: wire, ending: finish.endSession, bridge: bridge)
             return result
         } onCancel: { connection.cancel() }
     }
@@ -228,6 +236,19 @@ public enum AccountExchange {
     private static var invalidBridgeStep: DeskError { .invalid("账号内核握手响应无效") }
     private static var invalidFrameLength: DeskError { .invalid("账号握手数据长度无效") }
 
+    private static func sendHostResult(_ payload: Data, over wire: TCPByteStream, ending session: String?,
+                                       bridge: any AccountKernelBridge) async throws {
+        defer {
+            if let session {
+                Task.detached {
+                    let _: Empty? = try? await bridge.call("session.flushEnd", params: Session(session: session))
+                }
+            }
+        }
+        try Task.checkCancellation()
+        try await wire.send(frame(payload))
+    }
+
     private static func cancel(_ session: String, bridge: any AccountKernelBridge) {
         Task { _ = try? await bridge.call("qdax.cancel", params: Session(session: session), as: Empty.self) }
     }
@@ -235,8 +256,14 @@ public enum AccountExchange {
     private struct Empty: Codable {}
     private struct Session: Encodable { let session: String }
     private struct ViewerTarget: Encodable {
-        let mode = AccountExchangeMode.account
+        let mode: AccountExchangeMode
         let uuid: String
+    }
+    private struct CodeTarget: Encodable {
+        let mode = AccountExchangeMode.code
+        let nid: Int
+        let secret: String
+        let session: String
     }
     private struct ViewerStart: Decodable {
         let session: String
@@ -257,6 +284,7 @@ public enum AccountExchange {
         let done: Bool
         let decision: AccountExchangeDecision?
         let rejected: AccountExchangeRejection?
+        let endSession: String?
     }
     private struct HostFinish: Encodable {
         let session: String

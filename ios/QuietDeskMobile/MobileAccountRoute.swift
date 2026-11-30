@@ -88,7 +88,7 @@ final class MobileAccountRouteExecutor {
             let name = bridge.snapshot?.devices.first(where: { $0.uuid == device })?.name ?? "设备"
             throw AccountKernelError(code: failure.code, message: "无法连接「\(name)」：\(failure.message)")
         }
-        guard plan.mode == .account, plan.target.uuid == device, !plan.routes.isEmpty else {
+        guard plan.mode == .account, let identity = plan.target.identity, identity.uuid == device, !plan.routes.isEmpty else {
             throw DeskError.invalid("账号线路计划无效")
         }
 
@@ -119,13 +119,15 @@ final class MobileAccountRouteExecutor {
                     }
                     guard port != 0 else { throw DeskError.invalid("无法建立账号线路") }
                     endpoint = .init(host: "127.0.0.1", port: port)
+                case .relay:
+                    throw DeskError.invalid("账号线路地址无效")
                 }
                 try Task.checkCancellation()
                 let title = route.line.flatMap { id in bridge.snapshot?.lines.first(where: { $0.id == id })?.name }
                     ?? (route.kind == .lan ? "局域网直连" : "账号线路")
                 if reuse, let saved = cache[device], saved.account == account,
                    Double(saved.credential.exp) > Date().timeIntervalSince1970 {
-                    return MobileAccountRoute(target: plan.target, credential: saved.credential, endpoint: endpoint,
+                    return MobileAccountRoute(target: identity, credential: saved.credential, endpoint: endpoint,
                                               lineID: route.line, lineName: title, reusedCredential: true, release: release)
                 }
                 let connection = try await readyConnection(endpoint)
