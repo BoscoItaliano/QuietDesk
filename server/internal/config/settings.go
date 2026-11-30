@@ -43,14 +43,16 @@ type Limits struct {
 }
 
 type Settings struct {
-	PublicURL     string            `json:"publicURL,omitempty"`
-	AuditDays     int               `json:"auditDays"`
-	Registration  string            `json:"registration"`
-	Policy        wire.ServerPolicy `json:"policy"`
-	Limits        Limits            `json:"limits"`
-	POWBits       int               `json:"powBits"`
-	PlatformRelay bool              `json:"platformRelay"`
-	IDConnect     bool              `json:"idConnect"`
+	PublicURL             string            `json:"publicURL,omitempty"`
+	AuditDays             int               `json:"auditDays"`
+	Registration          string            `json:"registration"`
+	Policy                wire.ServerPolicy `json:"policy"`
+	Limits                Limits            `json:"limits"`
+	POWBits               int               `json:"powBits"`
+	PlatformRelay         bool              `json:"platformRelay"`
+	IDConnect             bool              `json:"idConnect"`
+	PersonalLines         bool              `json:"personalLines"`
+	PersonalLineAllowlist []string          `json:"personalLineAllowlist,omitempty"`
 }
 
 func Defaults() Settings {

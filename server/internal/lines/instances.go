@@ -1,4 +1,4 @@
-// Package lines owns public network assignment, verified addresses and Headscale policy.
+// Package lines owns account network configuration, enrollment and Headscale policy.
 package lines
 
 import (
@@ -18,6 +18,7 @@ import (
 	"quietdesk/server/internal/clock"
 	"quietdesk/server/internal/events"
 	"quietdesk/server/internal/headscale"
+	"quietdesk/server/internal/lineprovider"
 	"quietdesk/server/internal/secret"
 	"quietdesk/server/internal/store"
 )
@@ -79,10 +80,16 @@ type Service struct {
 	grantSync sync.Mutex
 	mu        sync.Mutex
 	workers   map[string]*policyWorker
+
+	issuePersonalKey  personalIssuer
+	revokePersonalKey personalRevoker
 }
 
 func New(ctx context.Context, db *sql.DB, cipher *secret.Cipher, clk clock.Clock, publisher events.Publisher) *Service {
-	return &Service{ctx: ctx, db: db, cipher: cipher, clock: clk, events: publisher, workers: make(map[string]*policyWorker)}
+	return &Service{
+		ctx: ctx, db: db, cipher: cipher, clock: clk, events: publisher,
+		workers: make(map[string]*policyWorker), issuePersonalKey: lineprovider.Issue, revokePersonalKey: lineprovider.Revoke,
+	}
 }
 
 type storedInstance struct {
@@ -372,11 +379,7 @@ func resourcesInUse(ctx context.Context, db store.DBTX, id string) (bool, error)
 }
 
 func (s *Service) changed(ctx context.Context, tx *sql.Tx, id string) error {
-	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES ('lines_rev','1')
-		ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)`); err != nil {
-		return err
-	}
-	revision, err := readRevision(ctx, tx)
+	revision, err := bumpRevision(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -406,6 +409,14 @@ func (s *Service) changed(ctx context.Context, tx *sql.Tx, id string) error {
 		}
 	}
 	return nil
+}
+
+func bumpRevision(ctx context.Context, db store.DBTX) (int64, error) {
+	var revision int64
+	err := db.QueryRowContext(ctx, `INSERT INTO meta(key,value) VALUES ('lines_rev','1')
+		ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)
+		RETURNING CAST(value AS INTEGER)`).Scan(&revision)
+	return revision, err
 }
 
 func readRevision(ctx context.Context, db store.DBTX) (int64, error) {

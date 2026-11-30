@@ -87,14 +87,31 @@ func (s *Service) List(ctx context.Context, actor auth.Actor) (wire.LinesRespons
 	line := wire.Line{ID: Platform, Kind: Platform, Name: "公共网络", Enrollment: "managed", Priority: 20, Hostname: d.host}
 	if !d.enabled {
 		line.Reason = "disabled"
-		return wire.LinesResponse{Rev: revision, Lines: []wire.Line{line}}, nil
+	} else if err := s.setPlatformAvailability(ctx, actor.AccountID, &line); err != nil {
+		return wire.LinesResponse{}, err
 	}
-	a, err := readAssignment(ctx, s.db, actor.AccountID)
+	personal, err := s.ListPersonal(ctx, actor.AccountID)
+	if err != nil {
+		return wire.LinesResponse{}, err
+	}
+	result := wire.LinesResponse{Rev: revision, Lines: []wire.Line{line}}
+	for _, item := range personal.Lines {
+		result.Lines = append(result.Lines, wire.Line{
+			ID: item.ID, Kind: item.Kind, Name: item.Name, ControlURL: item.ControlURL,
+			Enrollment: item.Enrollment, Priority: item.Priority, Available: item.Available,
+			Reason: item.Reason, CredentialExpiresAt: item.CredentialExpiresAt,
+		})
+	}
+	return result, nil
+}
+
+func (s *Service) setPlatformAvailability(ctx context.Context, accountID string, line *wire.Line) error {
+	a, err := readAssignment(ctx, s.db, accountID)
 	switch {
 	case err == nil:
 		item, err := instance(ctx, s.db, a.instance)
 		if err != nil {
-			return wire.LinesResponse{}, err
+			return err
 		}
 		line.ControlURL = item.ControlURL
 		switch {
@@ -111,14 +128,14 @@ func (s *Service) List(ctx context.Context, actor auth.Actor) (wire.LinesRespons
 		case errors.Is(err, sql.ErrNoRows):
 			line.Reason = "capacity"
 		case err != nil:
-			return wire.LinesResponse{}, err
+			return err
 		default:
 			line.ControlURL, line.Available = item.ControlURL, true
 		}
 	default:
-		return wire.LinesResponse{}, err
+		return err
 	}
-	return wire.LinesResponse{Rev: revision, Lines: []wire.Line{line}}, nil
+	return nil
 }
 
 func lineUnavailable() error {

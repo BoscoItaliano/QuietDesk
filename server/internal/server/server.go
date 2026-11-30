@@ -57,6 +57,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		}
 		features := options.Features
 		features.DeviceRecordID = true
+		features.PersonalLines = settings.PersonalLines
 		features.PlatformRelay, features.IDConnect = false, false
 		if settings.PlatformRelay {
 			features.PlatformRelay, err = services.Relay.Available(ctx)

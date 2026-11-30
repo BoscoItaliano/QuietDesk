@@ -71,7 +71,7 @@
 | `device_nodes` | `device_uuid`、`line_id`、`account_id`、`hs_instance_id`（公共线路）、`ip`、`hostname`、`hs_node_id`（可空）、`verified`、`updated_at` |
 | `hs_cleanup` | `instance_id`、`user_id`、`user_name`、`hostname`、`account_id`、`device_uuid`。持久记录待删除的公共节点或用户 |
 | `hs_issued_keys` | `instance_id`、`key_id`、`device_uuid`、`account_id`、`expires_at`、`revoke`。仅保存可撤销的上游记录 ID |
-| `account_lines`（阶段三） | `id`、`account_id`、`kind`、`name`、`control_url`、`enrollment`、`secret`（密，可空）、`secret_expires_at`（可空）、`priority`、`enabled` |
+| `account_lines`（阶段三） | `id`、`account_id`、`kind`、`name`、`control_url`、`enrollment`、`secret`（密，可空）、`secret_expires_at`（可空）、`priority`、`enabled`、`revision` |
 | `relay_nodes`（阶段二） | `id`、`name`、`address`、`cert_sha256`（可空）、`region`、`enabled`、`health_json` |
 | `sessions`（阶段二） | `id`、双方的设备 UUID、账号 ID、9 位设备 ID 与登记代次；获发的公共线路和中继节点、使用的线路类型、状态、结果、结束方、验证失败时间、各会话时间戳与截止时间 |
 | `hs_grants`（阶段二） | `id`（会话 ID）、`instance_id`、`src_ip`、`dst_ip`、`dst_port`、`expires_at` |
@@ -161,8 +161,10 @@ Headscale 须为 v0.29.8 或更新版本，并使用 `policy.mode: database`。v
 | `tailscale` | `shared_key` | 预授权密钥、到期时间 | 原样返回 |
 | `tailscale` | `interactive` | 无 | 返回 `{"mode": "interactive"}` |
 
+- 官方 Tailscale 固定访问 `https://api.tailscale.com`。令牌请求为 `POST /api/v2/oauth/token`，表单含 `grant_type=client_credentials`、`client_id`、`client_secret` 和 `scope=auth_keys`。给 OAuth 客户端授予 `auth_keys` 权限与所需标签。签发请求使用 Bearer 令牌和 `POST /api/v2/tailnet/-/keys`，JSON 包含 `expirySeconds: 600` 及 `capabilities.devices.create` 的 `reusable: false`、`ephemeral: false`、`preauthorized: true`、`tags`。试签后以 `DELETE /api/v2/tailnet/-/keys/{id}` 作废密钥。API 用秒指定有效期，后台手工建钥的 1 至 90 天是另一入口的限制。[Tailscale OAuth](https://tailscale.com/docs/features/oauth-clients) · [Tailscale API](https://api.tailscale.com/api/v2)
+- 全局功能开关默认关闭。开启后账号权限默认允许，管理员可以按账号关闭。每次线路变更递增记录版本并通知账号下的设备。控制地址或启停改变时清除已上报的个人线路地址。更新、停用或删除期间完成的旧签发不下发给设备。
 - 访问用户提供的 Headscale 地址必须经过 [08 § 5](08-security.md#5-服务端出站请求) 的出站校验。
-- 凭据到期前 7 天在个人中心和应用的线路卡片上提醒。
+- 共享预授权密钥的到期时间由用户填写。到期前 7 天在个人中心和应用的线路卡片上提醒。到期后停用该线路的接入和目录地址。
 - 保存 `managed` 凭据前先试签一把密钥并立即作废，确认凭据可用。
 
 ## 7. 平台中继与票据（阶段二）
