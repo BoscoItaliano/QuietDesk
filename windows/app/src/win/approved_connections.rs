@@ -1,6 +1,7 @@
 //! Grants belong to this Windows account and PC. They can be revoked separately
 //! from one another and from the manually entered sharing code.
 
+use super::account::Membership;
 use super::settings::{protect, unprotect};
 use quietdesk_core::PairingKey;
 use quietdesk_core::error::{DeskError, Result};
@@ -25,6 +26,20 @@ struct StoredGrant {
     id: Uuid,
     name: String,
     protected_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id_origin: Option<IdOrigin>,
+}
+
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
+pub(super) struct IdOrigin {
+    pub peer: Uuid,
+    pub account: Uuid,
+    pub local: Membership,
+}
+
+pub(super) struct Authorization {
+    pub key: PairingKey,
+    pub origin: Option<IdOrigin>,
 }
 
 pub(super) struct ApprovedViewer {
@@ -41,11 +56,11 @@ impl ApprovedConnections {
         Ok(Self(local.join("QuietDesk").join("approved-connections")))
     }
 
-    pub(super) fn lookup(&self, id: Uuid) -> Result<Option<PairingKey>> {
+    pub(super) fn lookup(&self, id: Uuid) -> Result<Option<Authorization>> {
         match self.read(id) {
             Ok(record) => {
                 let secret = unprotect(&record.protected_key).ok_or_else(|| DeskError::platform("无法读取本机保存的设备授权"))?;
-                Ok(Some(PairingKey::parse(&secret)?))
+                Ok(Some(Authorization { key: PairingKey::parse(&secret)?, origin: record.id_origin }))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(storage_error(error)),
@@ -53,12 +68,20 @@ impl ApprovedConnections {
     }
 
     pub(super) fn issue(&self, name: &str) -> Result<Grant> {
+        self.issue_bound(name, None)
+    }
+
+    pub(super) fn issue_id(&self, name: &str, origin: IdOrigin) -> Result<Grant> {
+        self.issue_bound(name, Some(origin))
+    }
+
+    fn issue_bound(&self, name: &str, id_origin: Option<IdOrigin>) -> Result<Grant> {
         std::fs::create_dir_all(&self.0).map_err(storage_error)?;
         if self.ids()?.count() >= MAX_GRANTS {
             return Err(DeskError::platform("已授权设备已满，请先撤销不再使用的设备"));
         }
         let grant = Grant::generate()?;
-        let record = StoredGrant { id: grant.id, name: device_display_name(name), protected_key: protect(&grant.key.code())? };
+        let record = StoredGrant { id: grant.id, name: device_display_name(name), protected_key: protect(&grant.key.code())?, id_origin };
         let temporary = self.0.join(format!(".{}.tmp", grant.id));
         let mut file = std::fs::File::create_new(&temporary).map_err(storage_error)?;
         let result = (|| -> io::Result<()> {
@@ -76,6 +99,10 @@ impl ApprovedConnections {
             return Err(storage_error(error));
         }
         Ok(grant)
+    }
+
+    pub(super) fn contains(&self, id: Uuid) -> bool {
+        self.path(id).is_file()
     }
 
     pub(super) fn viewers(&self) -> Result<Vec<ApprovedViewer>> {
@@ -160,10 +187,10 @@ mod tests {
         assert_ne!(first.key, second.key);
 
         let restarted = ApprovedConnections(directory);
-        assert_eq!(restarted.lookup(first.id).unwrap(), Some(first.key));
+        assert_eq!(restarted.lookup(first.id).unwrap().map(|grant| grant.key), Some(first.key));
         assert_eq!(restarted.viewers().unwrap().len(), 2);
         restarted.revoke(first.id).unwrap();
-        assert_eq!(restarted.lookup(first.id).unwrap(), None);
-        assert_eq!(restarted.lookup(second.id).unwrap(), Some(second.key));
+        assert!(restarted.lookup(first.id).unwrap().is_none());
+        assert_eq!(restarted.lookup(second.id).unwrap().map(|grant| grant.key), Some(second.key));
     }
 }

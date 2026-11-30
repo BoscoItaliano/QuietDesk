@@ -49,6 +49,17 @@ fn main() {
                 .unwrap_or_else(|error| fail("account host", error));
             println!("PASS Windows host shared without a pairing code and disconnected after account revocation");
         }
+        Some("idconnect") => {
+            let mut manifest = String::new();
+            let mut host = String::new();
+            let mut viewer = String::new();
+            for line in [&mut manifest, &mut host, &mut viewer] {
+                std::io::stdin().read_line(line).unwrap_or_else(|error| fail("ID fixture input", error));
+            }
+            quietdesk_windows::win::app::verify_id_connection(manifest.trim_end(), host.trim_end_matches(['\r', '\n']), viewer.trim_end_matches(['\r', '\n']))
+                .unwrap_or_else(|error| fail("Windows relay ID connection", error));
+            println!("PASS Windows platform relay registration, desktop scope, DPAPI trust reconnect, revocation and code prompt");
+        }
         Some("displays") => {
             use quietdesk_core::host::HostPlatform;
             use quietdesk_windows::win::{displays, pipeline::WindowsHost};

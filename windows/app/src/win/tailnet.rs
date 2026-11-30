@@ -632,6 +632,10 @@ impl ViewerTarget {
         }
     }
 
+    pub(super) fn take_secret_required(&self) -> bool {
+        if let Endpoint::Account(target) = &self.0 { target.take_secret_required() } else { false }
+    }
+
     pub(super) async fn connect(&self, key: &PairingKey) -> DeskResult<ViewerConnection> {
         self.connect_prepared(Some(key)).await
     }

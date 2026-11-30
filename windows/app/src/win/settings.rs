@@ -1,13 +1,15 @@
 //! What the application remembers between runs, in `%APPDATA%\QuietDesk\settings.json`. Pairing codes
 //! are stored encrypted for the current Windows account (DPAPI).
 
+use super::account::Membership;
 use super::util::failed;
 use quietdesk_core::PairingKey;
-use quietdesk_core::account::{account_address, parse_account_address};
+use quietdesk_core::account::{AccountCredential, account_address, parse_account_address};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::keymap::{MacModifierMapping, PcModifierMapping};
 use quietdesk_core::messages::StreamSettings;
 pub use quietdesk_core::tailnet::{TailnetSource, parse_tailnet_address};
+use quietdesk_core::tls::CredentialScope;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -47,6 +49,40 @@ pub struct Connection {
     pub tailnet_control_url: Option<String>,
     /// The pairing code, protected for this account.
     pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) id_trust: Option<SavedIdTrust>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct SavedIdTrust {
+    member: Membership,
+    peer: Uuid,
+    credential: Uuid,
+    protected_key: String,
+}
+
+impl std::fmt::Debug for SavedIdTrust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedIdTrust").finish_non_exhaustive()
+    }
+}
+
+impl SavedIdTrust {
+    pub fn store(member: Membership, peer: Uuid, credential: &AccountCredential) -> Result<Self> {
+        Ok(Self { member, peer, credential: credential.id, protected_key: protect(&credential.key.code())? })
+    }
+
+    pub fn matches(&self, member: &Membership, peer: Uuid) -> bool {
+        member == &self.member && peer == self.peer
+    }
+
+    pub fn load(&self, member: &Membership, peer: Uuid) -> Option<AccountCredential> {
+        if !self.matches(member, peer) {
+            return None;
+        }
+        let key = PairingKey::parse(&unprotect(&self.protected_key)?).ok()?;
+        Some(AccountCredential { id: self.credential, key, scope: CredentialScope::Desktop, exp: 0, persistent: true })
+    }
 }
 
 impl Connection {
@@ -462,6 +498,7 @@ mod tests {
             tailnet_source: None,
             tailnet_control_url: None,
             code: protect(&pairing.code()).unwrap(),
+            id_trust: None,
         }
     }
 

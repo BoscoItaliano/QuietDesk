@@ -1,172 +1,339 @@
 use super::account::{Account, LineLease, Membership, unix_time};
-use quietdesk_core::account::{AccountBridge, AccountCredential, AccountDevice, AccountRoute, ExchangeResult, RoutePlan};
-use quietdesk_core::account_exchange::request_account;
+use super::id_session::IdSession;
+use quietdesk_core::account::{AccountBridge, AccountCredential, AccountDevice, AccountRoute, DeviceId, ExchangeResult, RoutePlan, SessionId};
+use quietdesk_core::account_exchange::{request_account, request_code};
 use quietdesk_core::error::{DeskError, Result};
+use quietdesk_core::relay::{RelayPeerPathState, RelayViewerBridge};
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
 use quietdesk_core::viewer::{ViewerEnd, read_initial_hello};
 use quietdesk_core::wire::Message;
 use serde_json::json;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpStream;
+use uuid::Uuid;
 
 pub(super) struct ViewerTarget {
     account: Account,
     membership: Membership,
-    device: AccountDevice,
+    nid: DeviceId,
+    expected: Option<Uuid>,
+    secret: Mutex<Option<String>>,
+    trusted: Mutex<Option<(Uuid, AccountCredential)>>,
     cached: Mutex<Option<(AccountRoute, AccountCredential, i64)>>,
+    needs_secret: AtomicBool,
 }
 
 pub(super) struct ViewerRoute {
     pub credential: AccountCredential,
+    pub device: AccountDevice,
     account: Account,
     membership: Membership,
-    device: AccountDevice,
     route: AccountRoute,
-    _lease: Option<LineLease>,
+    dial: Dial,
+    id_session: Option<IdSession>,
     started: i64,
     cutoff: i64,
 }
 
 struct Dial {
     endpoint: SocketAddr,
-    lease: Option<LineLease>,
+    _line: Option<LineLease>,
+    relay: Option<Arc<RelayViewerBridge>>,
+    path: Option<Arc<Mutex<Option<RelayPeerPathState>>>>,
+}
+
+impl Dial {
+    async fn connect(&self, timeout: Duration) -> Result<TcpStream> {
+        if let Some(relay) = &self.relay {
+            return relay.connect_tcp().await;
+        }
+        let tcp = tokio::time::timeout(timeout, TcpStream::connect(self.endpoint)).await.map_err(|_| DeskError::Network("连接超时".into()))??;
+        tcp.set_nodelay(true)?;
+        Ok(tcp)
+    }
+
+    async fn trusted(&self, credential: &AccountCredential) -> Result<(SecureStream, Message)> {
+        let tcp = self.connect(Duration::from_secs(8)).await?;
+        authenticate(tcp, credential).await
+    }
+}
+
+async fn authenticate(tcp: TcpStream, credential: &AccountCredential) -> Result<(SecureStream, Message)> {
+    let mut stream = tls::connect_trusted_on(tcp, credential.id, &credential.key).await?;
+    let hello = read_initial_hello(&mut stream).await?;
+    Ok((stream, hello))
 }
 
 impl ViewerTarget {
-    pub fn new(account: Account, membership: Membership, device: AccountDevice) -> Self {
-        Self { account, membership, device, cached: Mutex::new(None) }
+    pub fn new(
+        account: Account,
+        membership: Membership,
+        nid: DeviceId,
+        expected: Option<Uuid>,
+        secret: Option<String>,
+        trusted: Option<AccountCredential>,
+    ) -> Self {
+        Self {
+            account,
+            membership,
+            nid,
+            expected,
+            secret: Mutex::new(secret),
+            trusted: Mutex::new(expected.zip(trusted)),
+            cached: Mutex::new(None),
+            needs_secret: AtomicBool::new(false),
+        }
     }
 
     pub fn address(&self) -> String {
-        quietdesk_core::account::account_address(self.device.nid)
+        quietdesk_core::account::account_address(self.nid)
+    }
+
+    pub fn take_secret_required(&self) -> bool {
+        self.needs_secret.swap(false, Ordering::AcqRel)
+    }
+
+    fn secret_required(&self, message: String) -> DeskError {
+        self.needs_secret.store(true, Ordering::Release);
+        DeskError::Pairing(message)
     }
 
     pub(super) async fn connect(&self) -> Result<(SecureStream, Message, ViewerRoute)> {
-        let Some(cutoff) = self.account.peer_cutoff(&self.membership, self.device.uuid) else {
+        let state = self.account.snapshot().and_then(|state| state.membership());
+        if state.as_ref() != Some(&self.membership) {
+            return Err(DeskError::invalid("本机账号登录已失效"));
+        }
+        let account = self.account.clone();
+        let nid = self.nid;
+        let response = tokio::task::spawn_blocking(move || account.request("account.routes", json!({"nid":nid,"ticketRelay":true})))
+            .await
+            .map_err(|_| DeskError::platform("无法读取账号线路"))?
+            .map_err(|error| DeskError::Network(error.message))?;
+        let plan: RoutePlan = serde_json::from_value(response).map_err(|_| DeskError::invalid("账号线路计划无效"))?;
+        match plan {
+            RoutePlan::Account { target, routes } => self.connect_account(target, routes).await,
+            RoutePlan::Code { session, target, routes } => {
+                let lease = IdSession::new(self.account.clone(), self.membership.clone(), session);
+                self.connect_code(lease, target.nid, routes).await
+            }
+        }
+    }
+
+    async fn connect_account(&self, target: AccountDevice, routes: Vec<AccountRoute>) -> Result<(SecureStream, Message, ViewerRoute)> {
+        if self.expected.is_some_and(|expected| expected != target.uuid) {
+            return Err(DeskError::invalid("账号线路的目标与保存的设备不一致"));
+        }
+        let Some(cutoff) = self.account.peer_cutoff(&self.membership, target.uuid) else {
             return Err(DeskError::invalid("此设备已被移出账号或本机登录已失效"));
         };
+        self.secret.lock().unwrap().take();
         let cached = self.cached.lock().unwrap().clone();
         if let Some((route, credential, cached_cutoff)) = cached
             && cutoff <= cached_cutoff
             && credential.exp > unix_time()
-            && let Ok(dial) = self.prepare_route(&route).await
-            && let Ok((stream, hello)) = trusted(dial.endpoint, &credential).await
+            && routes.contains(&route)
+            && let Ok(dial) = self.prepare(&route, None).await
+            && let Ok((stream, hello)) = dial.trusted(&credential).await
         {
-            if !self.current_at(cached_cutoff) {
+            if self.account.peer_cutoff(&self.membership, target.uuid).is_none_or(|now| now > cached_cutoff) {
                 return Err(DeskError::invalid("账号状态在重连期间发生变化"));
             }
-            return Ok((stream, hello, self.connection(route, credential, dial.lease, cached_cutoff)));
+            return Ok((stream, hello, self.connection(target, route, credential, dial, None, cached_cutoff)));
         }
         self.cached.lock().unwrap().take();
 
-        let account = self.account.clone();
-        let peer = self.device.uuid;
-        let response = tokio::task::spawn_blocking(move || account.request("account.routes", json!({"uuid":peer})))
-            .await
-            .map_err(|_| DeskError::platform("无法读取账号线路"))?
-            .map_err(|error| DeskError::invalid(format!("无法连接「{}」：{error}", self.device.name)))?;
-        let plan: RoutePlan = serde_json::from_value(response).map_err(|_| DeskError::invalid("账号线路计划无效"))?;
-        let routes = match plan {
-            RoutePlan::Account { target, routes } if target.uuid == self.device.uuid && !routes.is_empty() => routes,
-            _ => return Err(DeskError::invalid(format!("无法连接「{}」：没有可用线路", self.device.name))),
-        };
-
-        let mut all_closed_after_prefix = true;
+        let mut failure = no_route();
+        let mut old_host = !routes.is_empty();
         for route in routes {
-            let dial = match self.prepare_route(&route).await {
-                Ok(dial) => dial,
-                Err(_) => {
-                    all_closed_after_prefix = false;
+            let (dial, tcp) = match self.open(&route, None).await {
+                Ok(result) => result,
+                Err(error) => {
+                    old_host = false;
+                    failure = error;
                     continue;
                 }
             };
-            let tcp = match connect_tcp(dial.endpoint, Duration::from_millis(if matches!(route, AccountRoute::Lan { .. }) { 1500 } else { 5000 })).await {
-                Ok(tcp) => tcp,
-                Err(_) => {
-                    all_closed_after_prefix = false;
-                    continue;
-                }
-            };
-            let exchange = match request_account(tcp, &self.account, self.device.uuid).await {
+            let result = match request_account(tcp, &self.account, target.uuid).await {
                 Ok(result) => result,
                 Err(error) if error.retry_next_route() => {
-                    all_closed_after_prefix &= error.closed_after_prefix();
+                    old_host &= error.closed_after_prefix();
+                    failure = DeskError::Network(error.to_string());
                     continue;
                 }
                 Err(error) => return Err(DeskError::invalid(error.to_string())),
             };
-            let credential = match exchange {
+            let credential = match result {
                 ExchangeResult::Approved { credential, host }
-                    if host.uuid == self.device.uuid && credential.scope == CredentialScope::Full && credential.exp > unix_time() && !credential.persistent =>
+                    if host.uuid == target.uuid && credential.scope == CredentialScope::Full && credential.exp > unix_time() && !credential.persistent =>
                 {
                     credential
                 }
                 ExchangeResult::Approved { .. } => return Err(DeskError::invalid("账号会话凭据无效")),
                 ExchangeResult::Rejected(rejection) => return Err(DeskError::invalid(rejection.message)),
             };
-            let (stream, hello) = trusted(dial.endpoint, &credential).await?;
-            if !self.current_at(cutoff) {
+            let (stream, hello) = dial.trusted(&credential).await?;
+            if self.account.peer_cutoff(&self.membership, target.uuid).is_none_or(|now| now > cutoff) {
                 return Err(DeskError::invalid("账号状态在握手期间发生变化"));
             }
             *self.cached.lock().unwrap() = Some((route.clone(), credential.clone(), cutoff));
-            return Ok((stream, hello, self.connection(route, credential, dial.lease, cutoff)));
+            return Ok((stream, hello, self.connection(target, route, credential, dial, None, cutoff)));
         }
-        let error = if all_closed_after_prefix {
-            "对端版本不支持账号直连，请升级对端或改用配对码连接。".into()
-        } else {
-            format!("无法连接「{}」：没有可用线路", self.device.name)
-        };
-        Err(DeskError::Network(error))
+        if old_host {
+            return Err(DeskError::invalid("对端版本不支持账号直连，请升级对端或改用配对码连接。"));
+        }
+        Err(failure)
     }
 
-    async fn prepare_route(&self, route: &AccountRoute) -> Result<Dial> {
+    async fn connect_code(&self, mut session: IdSession, nid: DeviceId, routes: Vec<AccountRoute>) -> Result<(SecureStream, Message, ViewerRoute)> {
+        if nid != self.nid {
+            return Err(DeskError::invalid("账号线路的目标设备 ID 不一致"));
+        }
+        let secret = self.secret.lock().unwrap().take();
+        let trusted = self.trusted.lock().unwrap().clone();
+        if secret.is_none() && trusted.is_none() {
+            return Err(self.secret_required("请输入被控端的验证码或固定密码。".into()));
+        }
+        let mut failure = no_route();
+        for route in routes {
+            let (dial, tcp) = match self.open(&route, Some(session.id())).await {
+                Ok(result) => result,
+                Err(error) => {
+                    failure = error;
+                    continue;
+                }
+            };
+            let (credential, device, transport) = if let Some(secret) = &secret {
+                let result = match request_code(tcp, &self.account, nid, secret, session.id()).await {
+                    Ok(result) => result,
+                    Err(error) if error.retry_next_route() => {
+                        failure = DeskError::Network(error.to_string());
+                        continue;
+                    }
+                    Err(error) => return Err(DeskError::invalid(error.to_string())),
+                };
+                match result {
+                    ExchangeResult::Approved { credential, host }
+                        if credential.scope == CredentialScope::Desktop && self.expected.is_none_or(|expected| expected == host.uuid) =>
+                    {
+                        let transport = dial.trusted(&credential).await?;
+                        (credential, host, transport)
+                    }
+                    ExchangeResult::Approved { .. } => return Err(DeskError::invalid("对方返回的设备或会话权限不适用")),
+                    ExchangeResult::Rejected(rejection) => {
+                        session.set_result(match rejection.reason.as_str() {
+                            "bad_secret" => "bad_secret",
+                            "locked" => "locked",
+                            "denied" => "denied",
+                            _ => "failed",
+                        });
+                        let message = if rejection.reason == "locked" && rejection.retry_after > 0 {
+                            let seconds = rejection.retry_after;
+                            format!("对方因多次验证失败已暂时锁定，请在 {} 分 {} 秒后重试。", seconds / 60, seconds % 60)
+                        } else {
+                            rejection.message
+                        };
+                        return Err(DeskError::invalid(message));
+                    }
+                }
+            } else {
+                let Some((expected, credential)) = trusted.as_ref() else {
+                    return Err(self.secret_required("请重新输入被控端的验证码。".into()));
+                };
+                if let AccountRoute::Relay(relay) = &route
+                    && relay.device_id != *expected
+                {
+                    return Err(self.secret_required("保存的设备与本次线路不一致，请重新输入验证码。".into()));
+                }
+                let transport = match authenticate(tcp, credential).await {
+                    Ok(secure) => secure,
+                    Err(error) => {
+                        self.trusted.lock().unwrap().take();
+                        return Err(self.secret_required(format!("无法使用已信任凭据连接，请重新输入验证码。{error}")));
+                    }
+                };
+                let device = AccountDevice { uuid: *expected, nid, name: String::new(), platform: String::new() };
+                (credential.clone(), device, transport)
+            };
+            if !session.valid() {
+                return Err(DeskError::invalid("账号会话已结束"));
+            }
+            session.begin("viewer", session_route(&route)).await?;
+            if credential.persistent {
+                *self.trusted.lock().unwrap() = Some((device.uuid, credential.clone()));
+            }
+            return Ok((transport.0, transport.1, self.connection(device, route, credential, dial, Some(session), 0)));
+        }
+        Err(failure)
+    }
+
+    async fn open(&self, route: &AccountRoute, session: Option<&SessionId>) -> Result<(Dial, TcpStream)> {
+        let dial = self.prepare(route, session).await?;
+        let tcp = dial.connect(Duration::from_millis(if matches!(route, AccountRoute::Lan { .. }) { 1500 } else { 5000 })).await?;
+        Ok((dial, tcp))
+    }
+
+    async fn prepare(&self, route: &AccountRoute, session: Option<&SessionId>) -> Result<Dial> {
         match route {
             AccountRoute::Lan { host, port } if *port > 0 && !host.is_unspecified() && !host.is_multicast() => {
-                Ok(Dial { endpoint: SocketAddr::new(*host, *port), lease: None })
+                Ok(Dial { endpoint: SocketAddr::new(*host, *port), _line: None, relay: None, path: None })
             }
             AccountRoute::Line { line, ip, port } if *port > 0 => {
-                let (account, line, ip, port) = (self.account.clone(), line.clone(), *ip, *port);
-                let lease = tokio::task::spawn_blocking(move || account.line_open(&line, ip, port))
+                let (account, line, ip, port, session) = (self.account.clone(), line.clone(), *ip, *port, session.cloned());
+                let lease = tokio::task::spawn_blocking(move || account.line_open(&line, ip, port, session.as_ref().map(SessionId::as_str)))
                     .await
                     .map_err(|_| DeskError::platform("无法打开账号线路"))?
                     .map_err(|error| DeskError::Network(error.message))?;
-                Ok(Dial { endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, lease.port)), lease: Some(lease) })
+                Ok(Dial { endpoint: (Ipv4Addr::LOCALHOST, lease.port).into(), _line: Some(lease), relay: None, path: None })
+            }
+            AccountRoute::Relay(route) => {
+                let path = Arc::new(Mutex::new(None));
+                let observed = path.clone();
+                let bridge = super::account_relay::viewer_bridge(self.account.clone(), route, session, move |state| {
+                    *observed.lock().unwrap() = Some(state);
+                })
+                .await?;
+                Ok(Dial { endpoint: (Ipv4Addr::LOCALHOST, bridge.local_port()).into(), _line: None, relay: Some(Arc::new(bridge)), path: Some(path) })
             }
             _ => Err(DeskError::invalid("账号线路地址无效")),
         }
     }
 
-    fn current_at(&self, cutoff: i64) -> bool {
-        self.account.peer_cutoff(&self.membership, self.device.uuid).is_some_and(|current| current <= cutoff)
-    }
-
-    fn connection(&self, route: AccountRoute, credential: AccountCredential, lease: Option<LineLease>, cutoff: i64) -> ViewerRoute {
+    fn connection(
+        &self,
+        device: AccountDevice,
+        route: AccountRoute,
+        credential: AccountCredential,
+        dial: Dial,
+        id_session: Option<IdSession>,
+        cutoff: i64,
+    ) -> ViewerRoute {
         ViewerRoute {
             credential,
             account: self.account.clone(),
             membership: self.membership.clone(),
-            device: self.device.clone(),
+            device,
             route,
-            _lease: lease,
+            dial,
+            id_session,
             started: unix_time(),
             cutoff,
         }
     }
 }
 
-async fn connect_tcp(endpoint: SocketAddr, timeout: Duration) -> Result<TcpStream> {
-    let tcp = tokio::time::timeout(timeout, TcpStream::connect(endpoint)).await.map_err(|_| DeskError::Network("连接超时".into()))??;
-    tcp.set_nodelay(true)?;
-    Ok(tcp)
+fn no_route() -> DeskError {
+    DeskError::Network("双方没有共同的可用线路".into())
 }
 
-async fn trusted(endpoint: SocketAddr, credential: &AccountCredential) -> Result<(SecureStream, Message)> {
-    let tcp = connect_tcp(endpoint, Duration::from_secs(8)).await?;
-    let mut stream = tls::connect_trusted_on(tcp, credential.id, &credential.key).await?;
-    let hello = read_initial_hello(&mut stream).await?;
-    Ok((stream, hello))
+fn session_route(route: &AccountRoute) -> &'static str {
+    match route {
+        AccountRoute::Lan { .. } => "lan",
+        AccountRoute::Line { .. } => "line",
+        AccountRoute::Relay(_) => "relay",
+    }
 }
 
 impl ViewerRoute {
@@ -178,25 +345,44 @@ impl ViewerRoute {
                 .snapshot()
                 .and_then(|snapshot| snapshot.lines.iter().find(|item| item.id == *line).map(|item| item.name.clone()))
                 .unwrap_or_else(|| if line == "platform" { "公共网络".into() } else { "账号线路".into() }),
-            AccountRoute::Relay(_) => "平台中继".into(),
+            AccountRoute::Relay(_) => {
+                self.dial.path.as_ref().and_then(|path| *path.lock().unwrap()).map_or("平台中继", super::account_relay::path_label).into()
+            }
         }
     }
 
     pub fn valid(&self) -> bool {
-        self.credential.exp > unix_time() && self.account.peer_cutoff(&self.membership, self.device.uuid).is_some_and(|current| current <= self.cutoff)
+        let lifetime = self.credential.persistent || self.credential.exp > unix_time();
+        lifetime
+            && if let Some(id) = &self.id_session {
+                id.valid()
+            } else {
+                self.account.peer_cutoff(&self.membership, self.device.uuid).is_some_and(|current| current <= self.cutoff)
+            }
+    }
+
+    pub fn datagram_endpoint(&self) -> SocketAddr {
+        self.dial.endpoint
+    }
+
+    pub fn relay(&self) -> Option<Arc<RelayViewerBridge>> {
+        self.dial.relay.clone()
     }
 
     pub fn revoked_result() -> ViewerEnd {
-        DeskError::invalid("设备已从账号移除，或账号会话已失效").into()
+        DeskError::invalid("设备授权已撤销，或账号会话已结束").into()
     }
 
-    pub fn report(&self, end: &ViewerEnd) {
-        let route = match &self.route {
-            AccountRoute::Lan { .. } => "lan".into(),
-            AccountRoute::Line { line, .. } => format!("line:{line}"),
-            AccountRoute::Relay(_) => "relay".into(),
-        };
+    pub fn report(&mut self, end: &ViewerEnd) {
         let result = if end.host_ended || end.local_stop { "ok" } else { "failed" };
+        if let Some(id) = &mut self.id_session {
+            id.set_result(result);
+            return;
+        }
+        let route = match &self.route {
+            AccountRoute::Line { line, .. } => format!("line:{line}"),
+            _ => session_route(&self.route).into(),
+        };
         let params = json!({"peer":self.device.uuid,"role":"viewer","mode":"account","route":route,
                             "startedAt":self.started,"endedAt":unix_time().max(self.started),"result":result,"reason":""});
         let account = self.account.clone();

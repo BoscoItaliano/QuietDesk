@@ -1,5 +1,6 @@
 mod account;
 mod account_host;
+mod account_relay;
 mod account_routes;
 mod account_ui;
 pub mod app;
@@ -18,6 +19,7 @@ pub mod displays;
 mod gesture_host;
 mod gpu_video;
 mod host_cursor;
+mod id_session;
 mod video_stats;
 mod viewer_cursor;
 mod viewer_gestures;

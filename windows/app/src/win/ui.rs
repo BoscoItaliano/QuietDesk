@@ -6,11 +6,14 @@ use quietdesk_core::account::{DeviceId, account_address, parse_account_address};
 use serde_json::json;
 use uuid::Uuid;
 
+use super::account_host::ApprovalChoice;
 use super::app::{ConnectionApproval, HostActivity, HostNotice, computer_name, network_runtime, serve_host_with_account, start_logging};
 use super::approved_connections::ApprovedConnections;
-use super::canvas::{self, WM_CANVAS_CLOSED, WM_CANVAS_CONNECTED, WM_CAPS_PREFERENCE};
+use super::canvas::{self, WM_CANVAS_CLOSED, WM_CANVAS_CONNECTED, WM_CAPS_PREFERENCE, WM_ID_SECRET_REQUIRED};
 use super::clipboard;
-use super::settings::{Connection, QUALITY_LIMITS, Settings, TailnetSource, VIEWER_QUALITIES, local_device_id, parse_tailnet_address, protect, unprotect};
+use super::settings::{
+    Connection, QUALITY_LIMITS, SavedIdTrust, Settings, TailnetSource, VIEWER_QUALITIES, local_device_id, parse_tailnet_address, protect, unprotect,
+};
 use super::tailnet::{Panel as TailnetPanel, ViewerTarget};
 use super::util::{display_label, from_wide, wide};
 use super::workspace::*;
@@ -46,6 +49,7 @@ const WM_HOST_NOTICE: u32 = WM_APP + 10;
 const WM_UPDATE_EVENT: u32 = WM_APP + 40;
 const TIMER_UPDATE_TICK: usize = 1;
 const TIMER_TAILNET_TICK: usize = 2;
+const APPROVE_AND_TRUST: i32 = 141;
 
 struct TailnetDraft {
     host: Option<String>,
@@ -67,7 +71,7 @@ struct ViewerHistory {
     connection: Connection,
     previous: Option<Connection>,
     confirmed: bool,
-    account: Option<(Membership, Uuid, bool)>,
+    account: Option<(Membership, DeviceId, bool)>,
 }
 
 fn same_saved_record(first: &Connection, second: &Connection) -> bool {
@@ -87,6 +91,7 @@ struct Main {
     draft_tailnet: RefCell<Option<TailnetDraft>>,
     table_records: RefCell<Vec<usize>>,
     host_code_visible: bool,
+    id_code_visible: bool,
     local_identity: Option<DeviceIdentity>,
     viewer_name: Option<String>,
     session_status: String,
@@ -501,7 +506,10 @@ impl Main {
     }
 
     fn refresh_account(&mut self) {
-        let Some(account) = self.account.get() else { return };
+        let Some(account) = self.account.get() else {
+            self.refresh_id_connect(None);
+            return;
+        };
         account.foreground(!self.window_is_minimized_or_hidden());
         if self.account_share.sharing {
             let lan = local_addresses();
@@ -512,7 +520,7 @@ impl Main {
         }
         if let Some((action, Ok(reply))) = self.account_ui.poll() {
             match action {
-                Action::Update => {}
+                Action::Update | Action::IdSetting => {}
                 Action::Probe(url) => {
                     self.account_ui.pin = reply["fingerprint"].as_str().filter(|_| reply["needsPin"] == true).map(|fingerprint| (url, fingerprint.to_owned()));
                     self.account_ui.message = if self.account_ui.pin.is_some() {
@@ -568,11 +576,13 @@ impl Main {
         let Some(state) = account.snapshot() else {
             let error = account.error().unwrap_or_else(|| "正在启动账号辅助程序…".into());
             self.set_text(ACCOUNT_STATUS, &error);
+            self.refresh_id_connect(None);
             return;
         };
         let member = state.membership();
         let signed_in = member.is_some();
         self.workspace.show_account(signed_in);
+        self.refresh_id_connect(Some(&state));
         let configured = !state.server.url.is_empty();
         if self.settings.account_configured != configured {
             self.settings.account_configured = configured;
@@ -684,6 +694,140 @@ impl Main {
         self.refresh_account_connect();
     }
 
+    fn refresh_id_connect(&mut self, state: Option<&super::account::Snapshot>) {
+        let signed_in = state.is_some_and(|state| state.phase == Phase::LoggedIn);
+        unsafe {
+            let _ = EnableWindow(self.item(ID_OPEN), signed_in);
+        }
+        if !signed_in {
+            self.id_code_visible = false;
+            self.account_ui.id_message.clear();
+            for id in [ID_SECRET, ID_FIXED, ID_HOST_NID, ID_HOST_CODE] {
+                self.set_text(id, "");
+            }
+            return;
+        }
+        let Some(state) = state else { return };
+        let Some(id) = state.id_connect.as_ref() else {
+            self.set_text(ID_HOST_STATUS, "账号内核暂未提供设备 ID 设置");
+            for control in [
+                ID_COPY_NID,
+                ID_TOGGLE_CODE,
+                ID_COPY_CODE,
+                ID_REFRESH,
+                ID_PERMISSION,
+                ID_VERIFY,
+                ID_STYLE,
+                ID_ROTATE,
+                ID_SET_FIXED,
+                ID_CLEAR_FIXED,
+                ID_LOCK_AFTER,
+            ] {
+                unsafe {
+                    let _ = EnableWindow(self.item(control), false);
+                }
+            }
+            return;
+        };
+        let nid = DeviceId::parse(&state.device.nid.to_string()).ok();
+        self.set_text(ID_HOST_NID, &nid.map_or_else(String::new, DeviceId::grouped));
+        self.set_text(
+            ID_HOST_CODE,
+            if id.code.is_empty() {
+                "—"
+            } else if self.id_code_visible {
+                &id.code
+            } else {
+                "••••••"
+            },
+        );
+        self.set_text(ID_TOGGLE_CODE, if self.id_code_visible { "隐藏" } else { "显示" });
+        let seconds = id.locked_until.saturating_sub(unix_time());
+        let reason = if !id.available {
+            id.reason.clone()
+        } else if seconds > 0 {
+            format!("已锁定 · {} 分 {} 秒后可重试", seconds / 60, seconds % 60)
+        } else {
+            String::new()
+        };
+        self.set_text(ID_HOST_STATUS, if self.account_ui.id_message.is_empty() { &reason } else { &self.account_ui.id_message });
+        self.set_text(ID_FIXED_STATUS, if id.has_password { "已设置固定密码" } else { "固定密码未设置" });
+        for ((control, _, choices), selected) in ID_CHOICES.iter().zip([&id.permission, &id.verify, &id.code_style, &id.rotate]) {
+            let selection = choices.iter().position(|(key, _)| key == selected).unwrap_or(usize::MAX);
+            self.message(*control, CB_SETCURSEL, selection, 0);
+            unsafe {
+                let _ = EnableWindow(self.item(*control), !self.account_ui.dirty);
+            }
+        }
+        self.message(ID_LOCK_AFTER, BM_SETCHECK, usize::from(id.lock_after_session), 0);
+        for (control, enabled) in [
+            (ID_COPY_NID, nid.is_some()),
+            (ID_TOGGLE_CODE, !id.code.is_empty()),
+            (ID_COPY_CODE, !id.code.is_empty()),
+            (ID_REFRESH, !self.account_ui.dirty),
+            (ID_SET_FIXED, !self.account_ui.dirty),
+            (ID_CLEAR_FIXED, id.has_password && !self.account_ui.dirty),
+            (ID_LOCK_AFTER, !self.account_ui.dirty),
+        ] {
+            unsafe {
+                let _ = EnableWindow(self.item(control), enabled);
+            }
+        }
+    }
+
+    fn id_setting(&mut self, control: usize) {
+        let Some(account) = self.account.get() else { return };
+        let state = account.snapshot();
+        let Some(snapshot) = state.as_ref().filter(|state| state.phase == Phase::LoggedIn) else { return };
+        let Some(id) = snapshot.id_connect.as_ref() else { return };
+        match control {
+            ID_COPY_NID | ID_COPY_CODE => {
+                let text = if control == ID_COPY_NID {
+                    DeviceId::parse(&snapshot.device.nid.to_string()).ok().map(DeviceId::grouped)
+                } else {
+                    Some(id.code.clone()).filter(|code| !code.is_empty())
+                };
+                if let Some(text) = text
+                    && let Err(error) = clipboard::set_text(&text)
+                {
+                    self.alert(&error.to_string());
+                }
+                return;
+            }
+            ID_TOGGLE_CODE => {
+                self.id_code_visible = !self.id_code_visible;
+                self.refresh_id_connect(Some(snapshot));
+                return;
+            }
+            _ => {}
+        }
+        if self.account_ui.dirty {
+            return;
+        }
+        let (operation, params) = match control {
+            ID_REFRESH => ("idconnect.refreshCode", json!({})),
+            ID_SET_FIXED => {
+                let password = self.raw_text(ID_FIXED);
+                self.set_text(ID_FIXED, "");
+                if password.trim().is_empty() {
+                    return self.alert("请输入要设置的固定密码。");
+                }
+                ("idconnect.setPassword", json!({"password":password}))
+            }
+            ID_CLEAR_FIXED => {
+                self.set_text(ID_FIXED, "");
+                ("idconnect.setPassword", json!({"password":""}))
+            }
+            ID_LOCK_AFTER => ("idconnect.set", json!({"lockAfterSession": self.message(ID_LOCK_AFTER, BM_GETCHECK, 0, 0) == 1})),
+            _ => {
+                let Some((_, key, values)) = ID_CHOICES.iter().find(|(item, _, _)| *item == control) else { return };
+                let Some((value, _)) = values.get(self.message(control, CB_GETCURSEL, 0, 0) as usize) else { return };
+                ("idconnect.set", json!({(*key): value}))
+            }
+        };
+        self.account_ui.begin(account, operation, params, Action::IdSetting);
+    }
+
     fn confirm_account_action(&self, text: &str) -> bool {
         self.modal_prompt_open.store(true, Ordering::Release);
         let decision =
@@ -692,7 +836,31 @@ impl Main {
         decision == IDYES
     }
 
+    fn show_id_connection(&self, nid: Option<DeviceId>) {
+        if !self.account.get().and_then(|account| account.snapshot()).is_some_and(|state| state.phase == Phase::LoggedIn) {
+            return self.alert("请先登录账号。");
+        }
+        self.workspace.select(Page::IdConnect);
+        self.set_text(ID_TARGET, &nid.map_or_else(String::new, DeviceId::grouped));
+        self.set_text(ID_SECRET, "");
+        let _ = unsafe { SetFocus(Some(self.item(if nid.is_some() { ID_SECRET } else { ID_TARGET }))) };
+    }
+
+    fn connect_by_id(&mut self) {
+        let nid = match DeviceId::parse(&self.text(ID_TARGET)) {
+            Ok(nid) => nid,
+            Err(error) => return self.alert(&error.to_string()),
+        };
+        let raw = self.raw_text(ID_SECRET);
+        self.set_text(ID_SECRET, "");
+        self.open_id_device(nid, true, (!raw.trim().is_empty()).then_some(raw));
+    }
+
     fn open_account_device(&mut self, nid: DeviceId, remember: bool) {
+        self.open_id_device(nid, remember, None);
+    }
+
+    fn open_id_device(&mut self, nid: DeviceId, remember: bool, secret: Option<String>) {
         let Some(account) = self.account.get() else {
             self.workspace.navigate(NAV_ACCOUNT);
             self.ensure_account();
@@ -700,19 +868,28 @@ impl Main {
         };
         let Some(state) = account.snapshot() else { return self.alert("账号辅助程序正在启动，请稍后再试") };
         let Some(scope) = state.membership() else { return self.alert("请先登录账号") };
-        let Some(peer) = state.devices.iter().find(|peer| !peer.local && peer.device.nid == nid) else {
-            return self.alert("需要验证码，功能将在后续版本提供。");
-        };
-        if peer.status != DeviceStatus::Connectable {
+        if state.device.nid == u32::from(nid) {
+            return self.alert("无法连接本机的设备 ID。");
+        }
+        let peer = state.devices.iter().find(|peer| !peer.local && peer.device.nid == nid);
+        if let Some(peer) = peer
+            && peer.status != DeviceStatus::Connectable
+        {
             let reason = match peer.status {
                 DeviceStatus::NeedsUpgrade => "对端需升级，可改用配对码连接。",
                 status => status.label(),
             };
             return self.alert(&format!("无法连接「{}」：{reason}", peer.device.name));
         }
-        let device = peer.device.clone();
+        let address = account_address(nid);
+        let saved = self.settings.connections.iter().find(|record| record.address == address);
+        let trusted = if secret.is_none() { saved.and_then(|record| record.id_trust.as_ref()?.load(&scope, record.device_id?)) } else { None };
+        if peer.is_none() && secret.is_none() && trusted.is_none() {
+            return self.show_id_connection(Some(nid));
+        }
         if let Some((viewer, _)) =
-            self.viewers.iter().find(|(_, history)| history.account.as_ref().is_some_and(|(member, id, _)| member == &scope && *id == device.uuid))
+            self.viewers.iter().find(|(_, history)| history.account.as_ref().is_some_and(|(member, id, _)| member == &scope && *id == nid))
+            && secret.is_none()
         {
             unsafe {
                 let _ = ShowWindow(viewer.window, SW_RESTORE);
@@ -720,20 +897,13 @@ impl Main {
             }
             return;
         }
-        let connection = Connection {
-            address: account_address(nid),
-            port: 5908,
-            name: device.name.clone(),
-            code: String::new(),
-            device_id: Some(device.uuid),
-            tailnet_source: None,
-            tailnet_control_url: None,
-        };
-        let target = ViewerTarget::account(super::account_routes::ViewerTarget::new(account, scope.clone(), device.clone()));
+        let expected = peer.map(|peer| peer.device.uuid).or_else(|| trusted.as_ref().and_then(|_| saved.and_then(|record| record.device_id)));
+        let name = peer.map(|peer| peer.device.name.clone()).or_else(|| saved.map(|record| record.name.clone())).unwrap_or_else(|| address.clone());
+        let connection =
+            Connection { address, port: 5908, name, code: String::new(), device_id: expected, tailnet_source: None, tailnet_control_url: None, id_trust: None };
+        let target = ViewerTarget::account(super::account_routes::ViewerTarget::new(account, scope.clone(), nid, expected, secret, trusted));
         match canvas::open(&self.runtime, self.window, target, None, &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
-            Ok(window) => {
-                self.viewers.push((window, ViewerHistory { connection, previous: None, confirmed: false, account: Some((scope, device.uuid, remember)) }))
-            }
+            Ok(window) => self.viewers.push((window, ViewerHistory { connection, previous: None, confirmed: false, account: Some((scope, nid, remember)) })),
             Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
         }
     }
@@ -831,11 +1001,19 @@ impl Main {
             return;
         }
         let Some(_consent) = self.host_activity.begin_account_consent() else {
-            let _ = request.reply.send(false);
+            let _ = request.reply.send(ApprovalChoice::Deny);
             return;
         };
-        let body = wide(&format!("「{}」（{}）请求连接此设备。它与此设备登录了同一账号。", request.name, request.nid));
-        let config = TASKDIALOGCONFIG {
+        let body = wide(&request.account.as_ref().map_or_else(
+            || format!("「{}」（{}）请求连接此设备。它与此设备登录了同一账号。", request.name, request.nid),
+            |account| format!("「{}」（账号 {}，设备 ID {}）请求远程此设备。验证码已核对正确。", request.name, account, request.nid),
+        ));
+        let buttons = [
+            TASKDIALOG_BUTTON { nButtonID: IDYES.0, pszButtonText: w!("同意") },
+            TASKDIALOG_BUTTON { nButtonID: APPROVE_AND_TRUST, pszButtonText: w!("同意并信任") },
+            TASKDIALOG_BUTTON { nButtonID: IDNO.0, pszButtonText: w!("拒绝") },
+        ];
+        let mut config = TASKDIALOGCONFIG {
             cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
             hwndParent: self.window,
             dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
@@ -844,15 +1022,27 @@ impl Main {
             pszMainInstruction: w!("允许这台设备连接吗？"),
             pszContent: PCWSTR(body.as_ptr()),
             nDefaultButton: IDNO.0,
-            pfCallback: Some(connection_approval_event),
+            pfCallback: Some(account_approval_event),
             lpCallbackData: std::ptr::from_ref(&request.reply) as isize,
             ..Default::default()
         };
+        if request.account.is_some() {
+            config.dwCommonButtons = Default::default();
+            config.cButtons = buttons.len() as u32;
+            config.pButtons = buttons.as_ptr();
+        }
         let mut button = 0;
         self.modal_prompt_open.store(true, Ordering::Release);
         let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
         self.modal_prompt_open.store(false, Ordering::Release);
-        let _ = request.reply.send(result.is_ok() && button == IDYES.0);
+        let choice = if result.is_ok() && button == IDYES.0 {
+            ApprovalChoice::Allow
+        } else if result.is_ok() && button == APPROVE_AND_TRUST && request.account.is_some() {
+            ApprovalChoice::Trust
+        } else {
+            ApprovalChoice::Deny
+        };
+        let _ = request.reply.send(choice);
     }
 
     fn table_selection(&self) -> Option<usize> {
@@ -1147,6 +1337,7 @@ impl Main {
             device_id: None,
             tailnet_source: None,
             tailnet_control_url: None,
+            id_trust: None,
         };
         let previous = previous.filter(|record| unprotect(&record.code).and_then(|code| PairingKey::parse(&code).ok()).as_ref() == Some(&key));
         match canvas::open(&self.runtime, self.window, target, Some(key), &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
@@ -1415,6 +1606,18 @@ impl Main {
                 | ACCOUNT_RESET,
                 BN_CLICKED,
             ) => self.account_command(id),
+            (TAB_ID_SHARING, BN_CLICKED) => {
+                self.workspace.navigate(TAB_ID_SHARING);
+                self.refresh_account();
+            }
+            (ID_OPEN, BN_CLICKED) => self.show_id_connection(None),
+            (ID_CANCEL, BN_CLICKED) => {
+                self.set_text(ID_SECRET, "");
+                self.workspace.select(Page::Devices);
+            }
+            (ID_CONNECT, BN_CLICKED) => self.connect_by_id(),
+            (ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED | ID_LOCK_AFTER, BN_CLICKED) => self.id_setting(id),
+            (ID_PERMISSION | ID_VERIFY | ID_STYLE | ID_ROTATE, CBN_SELCHANGE) => self.id_setting(id),
             (ACCOUNT_MINE, LBN_DBLCLK) => self.account_command(ACCOUNT_CONNECT),
             (ACCOUNT_MINE, LBN_SELCHANGE) => self.refresh_account_connect(),
             (NEW_CONNECTION | NEW_CONNECTION_PAGE, BN_CLICKED) => self.new_connection(),
@@ -1753,6 +1956,14 @@ impl Main {
                 }
             }
             WM_CANVAS_CONNECTED => self.remember_viewer(wparam.0),
+            WM_ID_SECRET_REQUIRED => {
+                if let Some((_, nid, _)) =
+                    self.viewers.iter().find(|(viewer, _)| viewer.window.0 as usize == wparam.0).and_then(|(_, history)| history.account.as_ref())
+                {
+                    self.show_id_connection(Some(*nid));
+                    let _ = unsafe { SetForegroundWindow(self.window) };
+                }
+            }
             WM_CANVAS_CLOSED => {
                 self.viewers.retain(|(viewer, _)| viewer.window.0 as usize != wparam.0);
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
@@ -1770,13 +1981,42 @@ impl Main {
         let mut selection = self.selected().map(|index| self.settings.connections[index].clone());
         let Some((viewer, history)) = self.viewers.iter_mut().find(|(viewer, _)| viewer.window.0 as usize == window) else { return };
         let Some(host) = viewer.connected.take() else { return };
-        if let Some((_, peer, remember)) = history.account.as_ref() {
-            if *remember && !history.confirmed {
-                history.connection.name = host.name;
-                history.connection.device_id = Some(*peer);
-                history.confirmed = true;
+        if let Some((member, _, remember)) = history.account.as_ref() {
+            if *remember
+                && !history.confirmed
+                && let Some(account) = host.account
+            {
+                if !account.device.name.is_empty() {
+                    history.connection.name = account.device.name;
+                }
+                let peer = account.device.uuid;
+                history.connection.device_id = Some(peer);
+                let trust = if let Some(credential) = account.trust.as_ref() {
+                    match SavedIdTrust::store(member.clone(), peer, credential) {
+                        Ok(trust) => Some(trust),
+                        Err(error) => {
+                            self.alert(&error.to_string());
+                            return;
+                        }
+                    }
+                } else {
+                    self.settings
+                        .connections
+                        .iter()
+                        .find(|known| known.address == history.connection.address && known.device_id == Some(peer))
+                        .and_then(|known| known.id_trust.as_ref())
+                        .filter(|trust| trust.matches(member, peer))
+                        .cloned()
+                };
+                history.connection.id_trust = trust;
+                let previous = self.settings.connections.clone();
                 self.settings.remember(history.connection.clone());
-                self.save();
+                if let Err(error) = self.settings.save() {
+                    self.settings.connections = previous;
+                    self.alert(&error.to_string());
+                    return;
+                }
+                history.confirmed = true;
                 self.refresh_recent(selection.as_ref());
             }
             return;
@@ -1824,6 +2064,12 @@ impl Main {
             fill(id, &VIEWER_QUALITIES.map(|(label, _)| label), self.settings.viewer_quality);
         }
         fill(QUALITY_LIMIT, &QUALITY_LIMITS.map(|(label, _)| label), self.settings.quality_limit);
+        for (id, _, choices) in ID_CHOICES {
+            fill(id, &choices.iter().map(|(_, label)| *label).collect::<Vec<_>>(), 0);
+        }
+        for id in [ID_SECRET, ID_FIXED] {
+            self.message(id, EM_SETPASSWORDCHAR, '•' as usize, 0);
+        }
         fill(
             PC_MODIFIERS,
             &["标准：Ctrl=⌃ Alt=⌥ Win=⌘", "左 Ctrl 作为 ⌘，右 Ctrl 仍为 ⌃"],
@@ -1834,6 +2080,7 @@ impl Main {
             &["⌘ 与 ⌃ 都作为 Ctrl，右 ⌘ 作为 Win 键", "标准：⌃=Ctrl ⌥=Alt ⌘=Win 键"],
             usize::from(self.settings.mac_modifiers != MacModifierMapping::CommandAsControl),
         );
+        self.refresh_id_connect(None);
         self.message(ALLOW_CONTROL, BM_SETCHECK, usize::from(self.settings.allow_control), 0);
         self.refresh_displays();
         for id in [AUTO_RECONNECT, DRAFT_RECONNECT] {
@@ -1862,6 +2109,15 @@ impl Main {
 
 unsafe extern "system" fn connection_approval_event(hwnd: HWND, notification: TASKDIALOG_NOTIFICATIONS, _: WPARAM, _: LPARAM, data: isize) -> HRESULT {
     if notification == TDN_TIMER && unsafe { &*(data as *const tokio::sync::oneshot::Sender<bool>) }.is_closed() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), TDM_CLICK_BUTTON.0 as u32, WPARAM(IDNO.0 as usize), LPARAM(0));
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn account_approval_event(hwnd: HWND, notification: TASKDIALOG_NOTIFICATIONS, _: WPARAM, _: LPARAM, data: isize) -> HRESULT {
+    if notification == TDN_TIMER && unsafe { &*(data as *const tokio::sync::oneshot::Sender<ApprovalChoice>) }.is_closed() {
         unsafe {
             let _ = PostMessageW(Some(hwnd), TDM_CLICK_BUTTON.0 as u32, WPARAM(IDNO.0 as usize), LPARAM(0));
         }
@@ -1945,7 +2201,15 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
-            WM_COMMAND | WM_HOST_NOTICE | WM_UPDATE_EVENT | WM_TIMER | WM_DISPLAYCHANGE | WM_CANVAS_CONNECTED | WM_CANVAS_CLOSED | WM_CAPS_PREFERENCE => {}
+            WM_COMMAND
+            | WM_HOST_NOTICE
+            | WM_UPDATE_EVENT
+            | WM_TIMER
+            | WM_DISPLAYCHANGE
+            | WM_CANVAS_CONNECTED
+            | WM_CANVAS_CLOSED
+            | WM_CAPS_PREFERENCE
+            | WM_ID_SECRET_REQUIRED => {}
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }
         let Ok(mut main) = state.main.try_borrow_mut() else {
@@ -2035,6 +2299,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             draft_tailnet: RefCell::new(None),
             table_records: RefCell::new(Vec::new()),
             host_code_visible: false,
+            id_code_visible: false,
             host_activity: Arc::default(),
             modal_prompt_open: AtomicBool::new(false),
             runtime: network_runtime(),

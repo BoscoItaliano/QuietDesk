@@ -1,10 +1,12 @@
-use super::account::{Account, AccountSlot, Membership};
+use super::account::{Account, AccountSlot, Membership, Snapshot};
+use super::approved_connections::{ApprovedConnections, IdOrigin};
+use super::id_session::IdSession;
 use quietdesk_core::PairingKey;
-use quietdesk_core::account::{AccountBridge, AccountBridgeError, AccountCredential, DecisionAction, ExchangeMode};
+use quietdesk_core::account::{AccountBridge, AccountBridgeError, AccountCredential, DecisionAction, ExchangeMode, SessionId};
 use quietdesk_core::account_exchange::{self, ExchangeError};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::tls::CredentialScope;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -16,16 +18,32 @@ use uuid::Uuid;
 
 const MAX_GRANT_MS: u64 = 12 * 60 * 60 * 1000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalChoice {
+    Deny,
+    Allow,
+    Trust,
+}
+
 pub struct Approval {
     pub name: String,
     pub nid: String,
-    pub reply: oneshot::Sender<bool>,
+    pub account: Option<String>,
+    pub reply: oneshot::Sender<ApprovalChoice>,
 }
 
 impl std::fmt::Debug for Approval {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccountApproval").finish_non_exhaustive()
     }
+}
+
+#[derive(Clone)]
+pub(super) enum GrantOrigin {
+    Manual,
+    Account,
+    Code(SessionId),
+    TrustedId(IdOrigin),
 }
 
 struct Grant {
@@ -36,17 +54,25 @@ struct Grant {
     cutoff: i64,
     epoch: u64,
     deadline: Instant,
+    origin: GrantOrigin,
 }
 
 struct PendingGrant<'a> {
     grants: &'a Mutex<Vec<Grant>>,
     id: Option<Uuid>,
+    store: Option<ApprovedConnections>,
+    failure: Option<IdSession>,
 }
 
 impl Drop for PendingGrant<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.id {
             self.grants.lock().unwrap().retain(|grant| grant.credential.id != id);
+            if let Some(store) = &self.store
+                && let Err(error) = store.revoke(id)
+            {
+                log::warn!("could not discard unissued ID approval: {error}");
+            }
         }
     }
 }
@@ -77,10 +103,42 @@ impl Host {
         Self { slot, grants: Arc::default(), attempts: Arc::default() }
     }
 
-    pub fn lookup(&self, id: Uuid) -> Option<PairingKey> {
+    pub fn lookup(&self, id: Uuid) -> Option<(PairingKey, GrantOrigin, bool)> {
         let mut grants = self.grants.lock().unwrap();
         grants.retain(valid);
-        grants.iter().find(|grant| grant.credential.id == id).map(|grant| grant.credential.key.clone())
+        grants.iter().find(|grant| grant.credential.id == id).map(|grant| (grant.credential.key.clone(), grant.origin.clone(), grant.credential.persistent))
+    }
+
+    pub async fn id_session(&self, origin: GrantOrigin, route: &'static str) -> Result<Option<IdSession>> {
+        match origin {
+            GrantOrigin::Manual | GrantOrigin::Account => Ok(None),
+            GrantOrigin::Code(id) => {
+                let account = self.slot.get().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
+                let member = account.snapshot().and_then(|s| s.membership()).ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
+                let mut session = IdSession::new(account, member, id);
+                session.begin("host", route).await?;
+                Ok(Some(session))
+            }
+            GrantOrigin::TrustedId(origin) => {
+                let account = self.slot.get().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
+                if !account.snapshot().is_some_and(|s| s.membership().as_ref() == Some(&origin.local) && code_allowed(&s)) {
+                    return Err(DeskError::invalid("设备 ID 连接已关闭或登录状态发生变化"));
+                }
+                let bridge = account.clone();
+                let reply = tokio::task::spawn_blocking(move || bridge.request("session.claimTrusted", json!({"uuid":origin.peer,"accountID":origin.account})))
+                    .await
+                    .map_err(|_| DeskError::platform("无法认领来访会话"))?
+                    .map_err(|error| DeskError::invalid(error.message))?;
+                let id = serde_json::from_value(reply["session"].clone()).map_err(|_| DeskError::invalid("来访会话标识无效"))?;
+                let mut session = IdSession::new(account, origin.local, id);
+                session.begin("host", route).await?;
+                Ok(Some(session))
+            }
+        }
+    }
+
+    pub fn may_keep_code(&self) -> bool {
+        self.slot.get().and_then(|account| account.snapshot()).is_some_and(|state| code_allowed(&state))
     }
 
     fn admit(&self, source: IpAddr) -> bool {
@@ -102,7 +160,7 @@ impl Host {
         true
     }
 
-    pub async fn exchange(&self, tcp: TcpStream, notify: impl Fn(Approval)) -> Result<()> {
+    pub async fn exchange(&self, tcp: TcpStream, store: Option<ApprovedConnections>, notify: impl Fn(Approval)) -> Result<()> {
         if !self.admit(tcp.peer_addr()?.ip()) {
             return Err(DeskError::invalid("账号连接请求过于频繁"));
         }
@@ -110,8 +168,8 @@ impl Host {
         let state = account.snapshot().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
         let membership = state.membership().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
         let epoch = account.host_epoch();
-        let mut pending = PendingGrant { grants: &self.grants, id: None };
-        let issued_id = &mut pending.id;
+        let mut pending = PendingGrant { grants: &self.grants, id: None, store: None, failure: None };
+        let issuance = &mut pending;
         let callback_account = account.clone();
         let bridge = TimedBridge { account: &account, host_step: Mutex::new(Instant::now()) };
         let exchange_clock = &bridge.host_step;
@@ -120,45 +178,77 @@ impl Host {
                 return Ok(None);
             };
             let deadline = *exchange_clock.lock().unwrap() + Duration::from_millis(ms);
-            if decision.mode != ExchangeMode::Account || !decision.peer.same_account || decision.scope != CredentialScope::Full {
+            let peer = decision.peer.device.uuid;
+            let (origin, id_origin) = match (decision.mode, decision.scope) {
+                (ExchangeMode::Account, CredentialScope::Full) if decision.peer.same_account => (GrantOrigin::Account, None),
+                (ExchangeMode::Code, CredentialScope::Desktop) => {
+                    let (Some(session), Some(peer_account)) = (decision.session.clone(), decision.peer.account_id) else {
+                        return Ok(None);
+                    };
+                    (GrantOrigin::Code(session), Some(IdOrigin { peer, account: peer_account, local: membership.clone() }))
+                }
+                _ => return Ok(None),
+            };
+            let choice = if decision.action == DecisionAction::Confirm {
+                let (reply, answer) = oneshot::channel();
+                notify(Approval {
+                    name: decision.peer.device.name.clone(),
+                    nid: decision.peer.device.nid.grouped(),
+                    account: id_origin.as_ref().map(|_| decision.peer.account.clone()),
+                    reply,
+                });
+                answer.await.unwrap_or(ApprovalChoice::Deny)
+            } else {
+                ApprovalChoice::Allow
+            };
+            if choice == ApprovalChoice::Deny {
                 return Ok(None);
             }
-            if decision.action == DecisionAction::Confirm {
-                let (reply, answer) = oneshot::channel();
-                notify(Approval { name: decision.peer.device.name.clone(), nid: decision.peer.device.nid.grouped(), reply });
-                if answer.await != Ok(true) {
-                    return Ok(None);
+            let (id, key, persistent) = if choice == ApprovalChoice::Trust {
+                let (Some(store), Some(id_origin)) = (store, id_origin) else { return Ok(None) };
+                match store.issue_id(&decision.peer.device.name, id_origin) {
+                    Ok(grant) => {
+                        issuance.id = Some(grant.id);
+                        issuance.store = Some(store);
+                        (grant.id, grant.key, true)
+                    }
+                    Err(error) => {
+                        log::warn!("could not persist ID approval: {error}");
+                        return Ok(None);
+                    }
                 }
-            }
-            let peer = decision.peer.device.uuid;
-            let mut grants = self.grants.lock().unwrap();
-            grants.retain(valid);
+            } else {
+                (Uuid::new_v4(), PairingKey::generate().map_err(|_| ExchangeError::InvalidReply)?, false)
+            };
             let grant = Grant {
-                credential: AccountCredential {
-                    id: Uuid::new_v4(),
-                    key: PairingKey::generate().map_err(|_| ExchangeError::InvalidReply)?,
-                    scope: decision.scope,
-                    exp: decision.exp,
-                    persistent: false,
-                },
-                account: callback_account,
-                membership,
+                credential: AccountCredential { id, key, scope: decision.scope, exp: if persistent { 0 } else { decision.exp }, persistent },
+                account: callback_account.clone(),
+                membership: membership.clone(),
                 peer,
                 cutoff: state.revocation_cutoff(peer),
                 epoch,
                 deadline,
+                origin,
             };
+            let mut grants = self.grants.lock().unwrap();
+            grants.retain(valid);
             if !valid(&grant) || grants.len() >= 128 {
                 return Ok(None);
             }
+            if let GrantOrigin::Code(session) = &grant.origin {
+                issuance.failure = Some(IdSession::new(callback_account, membership, session.clone()));
+            }
             let credential = grant.credential.clone();
-            *issued_id = Some(credential.id);
+            issuance.id = Some(credential.id);
             grants.push(grant);
             Ok(Some(credential))
         })
         .await;
         if matches!(exchanged, Ok(account_exchange::HostExchangeResult::Approved)) {
             pending.id = None;
+            if let Some(session) = pending.failure.take() {
+                session.disarm();
+            }
         }
         exchanged.map(|_| ()).map_err(|_| DeskError::invalid("账号握手失败"))
     }
@@ -166,8 +256,23 @@ impl Host {
 
 fn valid(grant: &Grant) -> bool {
     grant.deadline > Instant::now()
-        && grant.epoch == grant.account.host_epoch()
         && grant.account.snapshot().is_some_and(|state| {
-            state.settings.account_direct && state.membership().as_ref() == Some(&grant.membership) && state.revocation_cutoff(grant.peer) <= grant.cutoff
+            if state.membership().as_ref() != Some(&grant.membership) {
+                return false;
+            }
+            match &grant.origin {
+                GrantOrigin::Account => {
+                    grant.epoch == grant.account.host_epoch()
+                        && state.settings.account_direct
+                        && state.id_connect.as_ref().is_none_or(|id| id.permission != "none")
+                        && state.revocation_cutoff(grant.peer) <= grant.cutoff
+                }
+                GrantOrigin::Code(id) => code_allowed(&state) && !state.ended_sessions.iter().any(|ended| ended == id.as_str()),
+                GrantOrigin::Manual | GrantOrigin::TrustedId(_) => false,
+            }
         })
+}
+
+fn code_allowed(state: &Snapshot) -> bool {
+    state.server.features.id_connect && state.id_connect.as_ref().is_some_and(|id| id.available)
 }
