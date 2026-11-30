@@ -129,11 +129,12 @@ type DeviceSummary struct {
 }
 
 type LoginResponse struct {
-	Account    AccountSummary `json:"account"`
-	Device     DeviceSummary  `json:"device"`
-	Cert       string         `json:"cert"`
-	CertExp    int64          `json:"certExp"`
-	ServerTime int64          `json:"serverTime"`
+	Account    AccountSummary           `json:"account"`
+	Device     DeviceSummary            `json:"device"`
+	Cert       string                   `json:"cert"`
+	CertExp    int64                    `json:"certExp"`
+	ServerTime int64                    `json:"serverTime"`
+	Approval   *DeviceApprovalChallenge `json:"approval,omitempty"`
 }
 
 type CertificateResponse struct {
@@ -254,6 +255,7 @@ const (
 	EventLinesChanged     EventType = "lines.changed"
 	EventPolicyChanged    EventType = "policy.changed"
 	EventNewDevice        EventType = "notice.newDevice"
+	EventDeviceApproval   EventType = "notice.deviceApproval"
 )
 
 type EventsResponse struct {
@@ -370,6 +372,7 @@ const (
 	CodeDeviceRevoked      ErrorCode = "device_revoked"
 	CodeInvalidCredentials ErrorCode = "invalid_credentials"
 	CodeTOTPRequired       ErrorCode = "totp_required"
+	CodeTOTPSetupRequired  ErrorCode = "totp_setup_required"
 	CodeTOTPInvalid        ErrorCode = "totp_invalid"
 	CodeAccountDisabled    ErrorCode = "account_disabled"
 	CodeEmailUnverified    ErrorCode = "email_unverified"
@@ -401,7 +404,7 @@ func (code ErrorCode) HTTPStatus() int {
 		return http.StatusBadRequest
 	case CodeBadSignature, CodeDeviceRevoked, CodeInvalidCredentials, CodeTOTPRequired, CodeTOTPInvalid:
 		return http.StatusUnauthorized
-	case CodeAccountDisabled, CodeEmailUnverified, CodeNotAllowed, CodeDenied:
+	case CodeAccountDisabled, CodeEmailUnverified, CodeNotAllowed, CodeDenied, CodeTOTPSetupRequired:
 		return http.StatusForbidden
 	case CodeNotFound, CodeTargetUnavailable:
 		return http.StatusNotFound

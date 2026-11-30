@@ -175,6 +175,17 @@
 <td colspan="3">暂无邀请码</td></tr>{{end}}</tbody></table></div>{{end}}
 {{define "settings"}}{{$d:=.Data}}
 <div class="cards">
+<section class="panel"><h2>强制两步验证</h2>
+<form method="post" class="fields">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>适用范围
+<select name="twoFactorPolicy">
+<option value="off"{{if eq $d.Settings.TwoFactorPolicy "off"}} selected{{end}}>不强制</option>
+<option value="admins"{{if eq $d.Settings.TwoFactorPolicy "admins"}} selected{{end}}>仅管理员</option>
+<option value="all"{{if eq $d.Settings.TwoFactorPolicy "all"}} selected{{end}}>全部账号</option>
+</select></label>
+<button name="action" value="two-factor-policy">保存两步验证策略</button>
+</form></section>
 <section class="panel">
 <h2>邮件服务</h2>
 <p>{{if $d.SMTPAvailable}}{{if $d.SMTPStored}}已保存服务器端 SMTP 配置{{else}}使用启动时配置的邮件服务{{end}}{{else}}邮件服务未配置，公开和邀请注册暂不可选。{{end}}</p>

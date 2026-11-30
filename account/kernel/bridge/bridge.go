@@ -252,6 +252,20 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, kernel.ErrInvalid
 		}
 		return ok{true}, k.ApproveEnrollment(ctx, params.UserCode, *params.Approve)
+	case "account.approvals":
+		if err := read(request.Params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return k.DeviceApprovals(ctx)
+	case "account.approval.decide":
+		var params struct {
+			ID      string `json:"id"`
+			Approve *bool  `json:"approve"`
+		}
+		if err := read(request.Params, &params); err != nil || params.Approve == nil {
+			return nil, kernel.ErrInvalid
+		}
+		return ok{true}, k.DecideDeviceApproval(ctx, params.ID, *params.Approve)
 	case "account.webLink":
 		if err := read(request.Params, &struct{}{}); err != nil {
 			return nil, err

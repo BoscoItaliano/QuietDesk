@@ -37,24 +37,26 @@ const (
 )
 
 type Dependencies struct {
-	DB                *sql.DB
-	Clock             clock.Clock
-	Logger            *slog.Logger
-	PublicURL         string
-	ClientIP          func(*http.Request) string
-	PublicLimit       func(*http.Request) error
-	Abuse             *abuse.Service
-	Accounts          *accounts.Service
-	Devices           *devices.Service
-	Presence          *presence.Service
-	Lines             *lines.Service
-	Relay             *relay.Service
-	Sessions          *sessions.Service
-	Mail              *mail.Stored
-	Events            events.Publisher
-	IssueEnrollment   func(context.Context, *sql.Tx, string, string) (wire.EnrollmentTokenResponse, error)
-	DeviceCodeInfo    func(context.Context, string) (wire.DeviceCodeInfoResponse, error)
-	ApproveDeviceCode func(context.Context, *sql.Tx, auth.Actor, string, bool) error
+	DB                   *sql.DB
+	Clock                clock.Clock
+	Logger               *slog.Logger
+	PublicURL            string
+	ClientIP             func(*http.Request) string
+	PublicLimit          func(*http.Request) error
+	Abuse                *abuse.Service
+	Accounts             *accounts.Service
+	Devices              *devices.Service
+	Presence             *presence.Service
+	Lines                *lines.Service
+	Relay                *relay.Service
+	Sessions             *sessions.Service
+	Mail                 *mail.Stored
+	Events               events.Publisher
+	IssueEnrollment      func(context.Context, *sql.Tx, string, string) (wire.EnrollmentTokenResponse, error)
+	DeviceCodeInfo       func(context.Context, string) (wire.DeviceCodeInfoResponse, error)
+	ApproveDeviceCode    func(context.Context, *sql.Tx, auth.Actor, string, bool) error
+	DeviceApprovals      func(context.Context, string) (wire.DeviceApprovalsResponse, error)
+	DecideDeviceApproval func(context.Context, *sql.Tx, auth.Actor, string, bool) error
 }
 
 type Web struct {
@@ -64,9 +66,10 @@ type Web struct {
 }
 
 type Session struct {
-	Account wire.AccountSummary
-	CSRF    string
-	digest  []byte
+	Account   wire.AccountSummary
+	CSRF      string
+	digest    []byte
+	SetupOnly bool
 }
 
 type Page struct {
@@ -208,6 +211,10 @@ func (w *Web) protect(mux *http.ServeMux, pattern, role string, handler pageHand
 		}
 		if session == nil {
 			http.Redirect(response, request, "/login", http.StatusSeeOther)
+			return
+		}
+		if session.SetupOnly && request.URL.Path != "/me/security" && request.URL.Path != "/logout" {
+			http.Redirect(response, request, "/me/security", http.StatusSeeOther)
 			return
 		}
 		if !allows(session.Account.Role, role) {

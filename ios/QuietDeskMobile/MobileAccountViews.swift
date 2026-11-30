@@ -223,13 +223,18 @@ struct MobileAccountSheet: View {
             .accessibilityIdentifier("accountScanLogin")
             .disabled(busy || state?.phase == .loggingIn)
         }
-        if let login = state?.login, login.stage == .working || login.stage == .deviceCode {
+        if let login = state?.login, state?.phase == .loggingIn {
             loginProgress(login)
         } else {
             serverEditor
             if let error = state?.login.error {
                 Text(error.message).font(.footnote).foregroundStyle(MobilePalette.danger)
                     .accessibilityIdentifier("accountLoginError")
+            }
+            if let address = state?.login.webURL, let url = URL(string: address),
+               url.scheme == "https", url.host != nil, url.user == nil, url.password == nil {
+                Button("在网页开启两步验证") { openURL(url) }
+                    .buttonStyle(MobileActionStyle())
             }
             card("用户名和密码") {
                 TextField("用户名或邮箱", text: $username)
@@ -309,6 +314,12 @@ struct MobileAccountSheet: View {
                     .font(.footnote).foregroundStyle(MobilePalette.muted)
                 Text(Date(timeIntervalSince1970: TimeInterval(login.expiresAt)), style: .relative)
                     .font(.caption).foregroundStyle(MobilePalette.muted)
+            } else if let message = login.message, !message.isEmpty {
+                Text(message).font(.footnote).foregroundStyle(MobilePalette.muted)
+                if login.expiresAt > 0 {
+                    Text(Date(timeIntervalSince1970: TimeInterval(login.expiresAt)), style: .relative)
+                        .font(.caption).foregroundStyle(MobilePalette.muted)
+                }
             } else {
                 ProgressView().accessibilityLabel("正在登录")
             }
@@ -391,6 +402,9 @@ struct MobileAccountSheet: View {
                     Text(notice.type == "signedOut" ? "此设备已被移出账号，需要重新登录。" : notice.text)
                         .font(.footnote)
                     Spacer()
+                    if notice.type == "deviceApproval", state?.phase == .loggedIn {
+                        Button("网页管理") { run { openURL(try await account.webLink()) } }.disabled(busy)
+                    }
                     Button("知道了") { run { try await account.dismissNotice(notice.id) } }
                         .disabled(busy)
                 }

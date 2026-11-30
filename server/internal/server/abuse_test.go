@@ -150,6 +150,8 @@ func TestIPBlocksUseOrdinaryLimitResponseAndExpire(t *testing.T) {
 	phaseRequest(admin, abusePagePath, url.Values{"action": {"block-ip"}, "prefix": {"127.0.0.1"}}, http.StatusSeeOther)
 	public := newBrowser(f)
 	public.get("/login", http.StatusTooManyRequests)
+	fail(t, f.device(), http.MethodPost, "/auth/device-approval/poll",
+		wire.DeviceApprovalPollRequest{PollToken: "fixture"}, wire.CodeRateLimited)
 	admin.get(abusePagePath, http.StatusOK)
 }
 

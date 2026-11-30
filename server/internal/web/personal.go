@@ -11,6 +11,7 @@ import (
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/store"
 
 	"rsc.io/qr"
@@ -37,6 +38,7 @@ type devicePage struct {
 	Query, Platform, Online, Version, Account string
 	MatchesLimit                              bool
 	Total, OnlineCount                        int
+	Approvals                                 []wire.DeviceApprovalSummary
 }
 
 func (w *Web) deviceList(ctx context.Context, session *Session, filters devicePage) (devicePage, error) {
@@ -145,6 +147,12 @@ func (w *Web) myDevices(response http.ResponseWriter, request *http.Request, ses
 			err = w.Devices.RenameForAccount(ctx, session.Account.ID, uuid, collected(request, "name"), w.ClientIP(request))
 		case "remove":
 			err = w.Devices.RevokeForAccount(ctx, session.Account.ID, uuid, w.ClientIP(request))
+		case "approve-new", "deny-new":
+			actor := auth.Actor{AccountID: session.Account.ID, IP: w.ClientIP(request)}
+			approve := request.PostForm.Get("action") == "approve-new"
+			err = store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
+				return w.DecideDeviceApproval(ctx, tx, actor, collected(request, "approvalID"), approve)
+			})
 		default:
 			err = badInput("请选择设备操作")
 		}
@@ -160,6 +168,12 @@ func (w *Web) myDevices(response http.ResponseWriter, request *http.Request, ses
 		w.fail(response, request, session, err)
 		return
 	}
+	pending, err := w.DeviceApprovals(ctx, session.Account.ID)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	list.Approvals = pending.Approvals
 	w.render(response, request, http.StatusOK, Page{Title: "我的设备", View: "devices", Session: session, Data: list})
 }
 
@@ -225,10 +239,12 @@ func (w *Web) enrollment(response http.ResponseWriter, request *http.Request, se
 }
 
 type securityPage struct {
-	Enabled  bool
-	Secret   string
-	QR       template.URL
-	Recovery []string
+	Enabled                                 bool
+	Secret                                  string
+	QR                                      template.URL
+	Recovery                                []string
+	Required, DeviceApproval, NewDeviceMail bool
+	Sessions                                []webSessionItem
 }
 
 func (w *Web) mySecurity(response http.ResponseWriter, request *http.Request, session *Session) {
@@ -238,10 +254,20 @@ func (w *Web) mySecurity(response http.ResponseWriter, request *http.Request, se
 		w.fail(response, request, session, err)
 		return
 	}
-	state := securityPage{Enabled: account.TOTPEnabled()}
+	settings, err := config.Read(ctx, w.DB)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	state := securityPage{Enabled: account.TOTPEnabled(), Required: settings.RequireTOTP(account.Role)}
 	page := Page{Title: "账号安全", View: "security", Session: session}
 	if request.Method == http.MethodPost {
-		switch request.PostForm.Get("action") {
+		action := request.PostForm.Get("action")
+		if session.SetupOnly && action != "enable-start" && action != "enable-confirm" {
+			w.errorPage(response, request, session, http.StatusForbidden, "请先开启两步验证")
+			return
+		}
+		switch action {
 		case "password":
 			err = w.Accounts.ChangePassword(ctx, account.ID, request.PostForm.Get("current"), request.PostForm.Get("password"), w.ClientIP(request))
 			if err == nil {
@@ -257,9 +283,10 @@ func (w *Web) mySecurity(response http.ResponseWriter, request *http.Request, se
 				}
 			}
 		case "enable-confirm":
-			state.Recovery, err = w.Accounts.EnableTOTP(ctx, account.ID, collected(request, "secret"), collected(request, "code"))
+			state.Recovery, err = w.Accounts.EnableWebTOTP(ctx, account.ID, collected(request, "secret"), collected(request, "code"), session.digest)
 			if err == nil {
 				state.Enabled = true
+				session.SetupOnly = false
 				page.Message = "两步验证已开启"
 			}
 		case "disable":
@@ -268,8 +295,43 @@ func (w *Web) mySecurity(response http.ResponseWriter, request *http.Request, se
 				state.Enabled = false
 				page.Message = "两步验证已关闭"
 			}
+		case "security-preferences":
+			approval := request.PostForm.Has("deviceApproval")
+			err = store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `UPDATE accounts SET device_approval_required=?,new_device_mail=?
+					WHERE id=? AND status='active'`, approval, request.PostForm.Has("newDeviceMail"), account.ID)
+				if err == nil && !approval {
+					_, err = tx.ExecContext(ctx, `DELETE FROM device_approvals WHERE account_id=?`, account.ID)
+				}
+				return err
+			})
+			if err == nil {
+				page.Message = "偏好已保存"
+			}
+		case "revoke-web", "revoke-all-web":
+			var current bool
+			current, err = w.revokeWebSessions(request, session, collected(request, "webSession"), action == "revoke-all-web")
+			if err == nil {
+				if current {
+					setCookie(response, sessionCookie, "", -1)
+					http.Redirect(response, request, "/login", http.StatusSeeOther)
+					return
+				}
+				page.Message = "网页会话已退出"
+			}
 		default:
 			err = badInput("请选择安全操作")
+		}
+		if err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+	}
+	if !session.SetupOnly {
+		err = w.DB.QueryRowContext(ctx, `SELECT device_approval_required,new_device_mail FROM accounts WHERE id=?`, account.ID).
+			Scan(&state.DeviceApproval, &state.NewDeviceMail)
+		if err == nil {
+			state.Sessions, err = w.securitySessions(ctx, session)
 		}
 		if err != nil {
 			w.fail(response, request, session, err)

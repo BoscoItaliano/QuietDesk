@@ -58,6 +58,10 @@ func (w *Web) session(request *http.Request) (*Session, error) {
 			return nil, err
 		}
 	}
+	session.SetupOnly, err = w.setupOnly(request.Context(), w.DB, session.Account)
+	if err != nil {
+		return nil, err
+	}
 	session.digest = hash
 	return &session, nil
 }
@@ -91,7 +95,7 @@ func enter(response http.ResponseWriter, request *http.Request, token, location 
 }
 
 func (w *Web) logout(response http.ResponseWriter, request *http.Request, session *Session) {
-	if _, err := w.DB.ExecContext(request.Context(), `DELETE FROM web_sessions WHERE id_hash=?`, session.digest); err != nil {
+	if _, err := w.revokeWebSessions(request, session, webSessionID(session.digest), false); err != nil {
 		w.fail(response, request, session, err)
 		return
 	}

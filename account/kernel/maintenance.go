@@ -286,6 +286,15 @@ func (k *Kernel) pollEvents(active session) error {
 				notices = append(notices, Notice{ID: "event-" + strconv.FormatInt(event.Seq, 10), Type: "newDevice",
 					Text: "新设备「" + details.Name + "」已登录", At: details.At})
 			}
+		case wire.EventDeviceApproval:
+			var details wire.DeviceApprovalSummary
+			if json.Unmarshal(event.Data, &details) != nil || !details.Valid() {
+				return ErrInternal
+			}
+			if details.ExpiresAt > active.client.now().Unix() {
+				notices = append(notices, Notice{ID: "event-" + strconv.FormatInt(event.Seq, 10), Type: "deviceApproval",
+					Text: "新设备「" + details.Name + "」请求登录批准", At: details.CreatedAt})
+			}
 		case wire.EventSessionIncoming:
 			var offer wire.SessionIncomingEvent
 			if json.Unmarshal(event.Data, &offer) != nil {

@@ -18,15 +18,16 @@ import (
 type Purpose string
 
 const (
-	Verify Purpose = "verify"
-	Reset  Purpose = "reset"
+	Verify    Purpose = "verify"
+	Reset     Purpose = "reset"
+	NewDevice Purpose = "new-device"
 )
 
 var ErrUnavailable = errors.New("email service is unavailable")
 
 type Sender interface {
 	Available() bool
-	Send(ctx context.Context, to string, purpose Purpose, code string) error
+	Send(ctx context.Context, to string, purpose Purpose, payload string) error
 }
 
 type Log struct{ Logger *slog.Logger }
@@ -65,7 +66,7 @@ func NewSMTP(config SMTP) (*SMTP, error) {
 
 func (*SMTP) Available() bool { return true }
 
-func (c *SMTP) Send(ctx context.Context, to string, purpose Purpose, code string) error {
+func (c *SMTP) Send(ctx context.Context, to string, purpose Purpose, payload string) error {
 	address, err := mail.ParseAddress(to)
 	if err != nil || address.Address != to || strings.ContainsAny(to, "\r\n") {
 		return ErrUnavailable
@@ -112,11 +113,16 @@ func (c *SMTP) Send(ctx context.Context, to string, purpose Purpose, code string
 	if err != nil {
 		return ErrUnavailable
 	}
-	subject, body := "QuietDesk 邮箱验证", "请使用此验证码验证您的邮箱"
+	subject, prompt := "QuietDesk 邮箱验证", "请使用此验证码验证您的邮箱"
 	if purpose == Reset {
-		subject, body = "QuietDesk 重置密码", "请使用此验证码重置您的密码"
+		subject, prompt = "QuietDesk 重置密码", "请使用此验证码重置您的密码"
 	}
-	_, err = fmt.Fprintf(writer, "From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s：%s\r\n验证码将在 10 分钟后失效。\r\n", c.From, to, mime.QEncoding.Encode("UTF-8", subject), body, code)
+	content := fmt.Sprintf("%s：%s\r\n验证码将在 10 分钟后失效。", prompt, payload)
+	if purpose == NewDevice {
+		subject = "QuietDesk 新设备登录提醒"
+		content = "您的账号有一台新设备登录。\r\n" + payload
+	}
+	_, err = fmt.Fprintf(writer, "From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n", c.From, to, mime.QEncoding.Encode("UTF-8", subject), content)
 	closeErr := writer.Close()
 	if err != nil || closeErr != nil {
 		return ErrUnavailable

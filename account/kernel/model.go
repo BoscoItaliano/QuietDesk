@@ -117,6 +117,8 @@ type LoginSnapshot struct {
 	UserCode  string `json:"userCode"`
 	ExpiresAt int64  `json:"expiresAt"`
 	Error     *Error `json:"error"`
+	Message   string `json:"message,omitempty"`
+	WebURL    string `json:"webURL,omitempty"`
 }
 
 type AccountSnapshot struct {

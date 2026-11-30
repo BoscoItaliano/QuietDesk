@@ -147,6 +147,10 @@ pub(super) struct LoginState {
     #[serde(default, rename = "expiresAt")]
     pub expiry: i64,
     pub error: Option<AccountBridgeError>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, rename = "webURL")]
+    pub web_url: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]

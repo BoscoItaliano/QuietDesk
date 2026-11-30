@@ -58,6 +58,10 @@ struct AccountView: View {
                             .font(.system(size: 13))
                             .accountCard()
                     }
+                    if let webURL = model.snapshot?.login.webURL, !webURL.isEmpty {
+                        Button("在网页开启两步验证") { model.openLoginPage(webURL) }
+                            .buttonStyle(DeskButtonStyle(.secondary))
+                    }
                     if let state = model.snapshot, model.isLoggedIn, let account = state.account {
                         signedIn(state, account: account)
                     } else {
@@ -197,6 +201,10 @@ struct AccountView: View {
                 }
             }
             if model.snapshot?.phase == .loggingIn {
+                if let login = model.snapshot?.login, let message = login.message, !message.isEmpty {
+                    Text(message).foregroundStyle(DeskPalette.secondary)
+                    if login.expiresAt > 0 { expiry(login.expiresAt) }
+                }
                 Button("取消登录") { model.cancelLogin() }.disabled(model.busy)
             }
             Text("登录后，本账号的其他设备可以直接远程此设备，无需配对码。此设备需已开启共享。")
@@ -302,6 +310,10 @@ struct AccountView: View {
                 HStack {
                     Text(notice.text)
                     Spacer()
+                    if notice.type == "deviceApproval", model.isLoggedIn {
+                        Button("网页管理") { model.openWeb() }
+                            .buttonStyle(DeskButtonStyle(.secondary)).disabled(model.busy)
+                    }
                     Button("关闭") { model.dismissNotice(notice.id) }
                         .buttonStyle(DeskButtonStyle(.secondary)).disabled(model.busy)
                 }

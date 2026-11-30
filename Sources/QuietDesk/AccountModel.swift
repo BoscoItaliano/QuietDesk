@@ -335,6 +335,11 @@ final class AccountModel: ObservableObject {
         }
     }
 
+    func openLoginPage(_ address: String) {
+        guard snapshot?.login.webURL == address else { return }
+        do { try openHTTP(address) } catch { actionError = message(for: error) }
+    }
+
     func openPublicPage(_ path: String) {
         guard let origin = snapshot?.server.webURL, !origin.isEmpty else { return }
         do { try openHTTP(origin + path) } catch { actionError = message(for: error) }

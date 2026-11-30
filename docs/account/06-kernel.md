@@ -227,6 +227,12 @@ void  qd_account_stop(uint64_t handle);
 - **账号停用。** 请求返回 `account_disabled` 时进入 `suspended`，停止线路，保留本机数据，每 5 分钟探测一次是否恢复。
 - **离线。** 请求失败不改变 `phase`，只把 `server.reachable` 置为假。目录缓存、证书和线路继续可用。
 
+### 阶段四登录状态
+
+- 设备登录收到 `totp_setup_required` 时，快照的失败状态提供现有登录错误说明和可选 `login.webURL`。网页入口从已验证的账号服务地址派生，指向开启两步验证的流程。
+- 首次设备批准使用 `login.stage=waitingApproval`、可选的 `login.message` 和原有 `expiresAt`。轮询令牌只保留在当前登录进程内，轮询使用申请设备的引导签名。只有收到并验证完整登录响应时才进入已登录；拒绝、超时和本机取消通过原有登录入口展示。
+- 已登录设备通过 `account.approvals {}` 读取本账号的待批准申请，通过 `account.approval.decide {"id","approve"}` 同意或拒绝。新申请进入现有通知列表，用户可从通知前往网页管理。
+
 ## 7. 线路与节点控制器
 
 ```go
