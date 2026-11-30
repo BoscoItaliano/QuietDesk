@@ -61,6 +61,7 @@ import java.util.List;
 import java.util.Locale;
 import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.core.NativeBridge;
+import local.quietdesk.mobile.account.AccountAddress;
 import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.storage.DeviceRecord;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
@@ -277,11 +278,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
         store = new DeviceRecordStore(this);
         int nid = getIntent().getIntExtra(EXTRA_ACCOUNT_NID, 0);
         accountViewer = nid >= 100000000 && nid <= 999999999;
-        if (accountViewer) {
+        record = store.findById(getIntent().getStringExtra(EXTRA_RECORD_ID));
+        if (accountViewer && (record == null || AccountAddress.deviceId(record.address) != nid)) {
             record = new DeviceRecord("", getIntent().getStringExtra(EXTRA_ACCOUNT_NAME), "qd:" + nid, 5908, "",
                     false, 1920, 60, 12, "", "direct", "", "", 0);
-        } else {
-            record = store.findById(getIntent().getStringExtra(EXTRA_RECORD_ID));
         }
         String pairingCode = accountViewer || record == null || record.requestApproval ? null : store.secrets.loadPairingCode(record.id);
         if (record == null || (!accountViewer && !record.requestApproval && pairingCode == null)) {
@@ -292,7 +292,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         activeSessionCount++;
         buildUi();
         enterImmersiveFullscreen();
-        if (!record.requestApproval) {
+        if (accountViewer || !record.requestApproval) {
             startNativeSession(pairingCode, null);
         } else {
             SecureCredentialStore.ApprovedConnection approved = store.secrets.loadApprovedConnection(record.id);
@@ -1041,7 +1041,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         cfg.put("deviceId", accountDevice != null ? accountDevice.optString("uuid") : store.viewerDeviceId());
         cfg.put("deviceName", accountDevice != null ? accountDevice.optString("name") : store.viewerDeviceName());
 
-        if (record.relayStrategy != null && !"direct".equals(record.relayStrategy)) {
+        if (!accountViewer && record.relayStrategy != null && !"direct".equals(record.relayStrategy)) {
             cfg.put("relayStrategy", record.relayStrategy);
             cfg.put("relayEndpoint", record.relayEndpoint);
             cfg.put("relayDeviceId", record.relayDeviceId);
