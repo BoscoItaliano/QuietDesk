@@ -48,19 +48,27 @@ func Open(ctx context.Context, directory string, initialize bool) (*sql.DB, erro
 	if err != nil {
 		return nil, fmt.Errorf("open account database: %w", err)
 	}
+	db, err := openDatabase(file, "rw", "journal_mode(WAL)")
+	if err != nil {
+		return nil, err
+	}
+	if err := migrate(ctx, db, file, info.Size() > 0); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate account database: %w", err)
+	}
+	return db, nil
+}
+
+func openDatabase(file, mode string, extraPragmas ...string) (*sql.DB, error) {
 	dsn := url.URL{Scheme: "file", Path: file, RawQuery: url.Values{
-		"mode": {"rw"}, "_txlock": {"immediate"},
-		"_pragma": {"busy_timeout(5000)", "foreign_keys(ON)", "journal_mode(WAL)"},
+		"mode": {mode}, "_txlock": {"immediate"},
+		"_pragma": append([]string{"busy_timeout(5000)", "foreign_keys(ON)"}, extraPragmas...),
 	}.Encode()}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	if err := migrate(ctx, db, file, info.Size() > 0); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("migrate account database: %w", err)
-	}
 	return db, nil
 }
 
@@ -130,18 +138,23 @@ func migrate(ctx context.Context, db *sql.DB, path string, existing bool) error 
 }
 
 func backup(ctx context.Context, db *sql.DB, path string, now time.Time) error {
-	file, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".backup-"+now.UTC().Format("20060102T150405Z")+"-*")
+	_, err := snapshot(ctx, db, filepath.Dir(path), filepath.Base(path)+".backup-"+now.UTC().Format("20060102T150405Z")+"-*")
+	return err
+}
+
+func snapshot(ctx context.Context, db *sql.DB, directory, pattern string) (string, error) {
+	file, err := os.CreateTemp(directory, pattern)
 	if err != nil {
-		return err
+		return "", err
 	}
 	name := file.Name()
 	if err := file.Close(); err != nil {
 		os.Remove(name)
-		return err
+		return "", err
 	}
 	if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, name); err != nil {
 		os.Remove(name)
-		return fmt.Errorf("back up account database: %w", err)
+		return "", fmt.Errorf("back up account database: %w", err)
 	}
-	return nil
+	return name, nil
 }

@@ -342,6 +342,14 @@ jobs:
         env:
           QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
         run: ./scripts/build-relay.sh
+      - name: Build and verify Linux account service packages
+        env:
+          GOTOOLCHAIN: go1.25.0
+          QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
+        run: |
+          ./scripts/build-server.sh
+          python3 scripts/package-server.py outputs/server
+          (cd outputs/server && shasum -a 256 -c "SHA256SUMS-$QUIETDESK_VERSION-Server.txt")
       - name: Download verified Windows packages
         env:
           GH_TOKEN: ${{ github.token }}
@@ -401,6 +409,15 @@ jobs:
             "outputs/android/QuietDesk-$RELEASE_VERSION-Android-universal.apk" \
             "outputs/android/SHA256SUMS-$RELEASE_VERSION-Android.txt" \
             outputs/relay/*.tar.gz outputs/relay/SHA256SUMS.txt
+      - name: Upload Linux account service packages to draft release
+        if: steps.draft.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-version.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+        run: |
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            outputs/server/QuietDesk-Server-*.tar.gz "outputs/server/SHA256SUMS-$RELEASE_VERSION-Server.txt"
       - name: Sign update manifest
         if: steps.draft.outputs.skip != 'true' && steps.update-signing.outputs.enabled == 'true'
         env:
@@ -461,6 +478,14 @@ jobs:
             outputs/android/SHA256SUMS-*.txt
             outputs/relay/*.tar.gz
             outputs/relay/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Save Linux account service packages
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: QuietDesk-Server-${{ needs.release-version.outputs.version }}
+          path: |
+            outputs/server/QuietDesk-Server-*.tar.gz
+            outputs/server/SHA256SUMS-*-Server.txt
           if-no-files-found: error
       - name: Publish verified release
         if: steps.draft.outputs.skip != 'true'

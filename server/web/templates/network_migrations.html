@@ -1,0 +1,37 @@
+{{define "network-migrations"}}{{$d := .Data}}
+{{if gt (len $d.Instances) 1}}
+<section class="panel">
+<h2>迁移账号</h2>
+<form method="post" class="form-grid">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>来源实例<select name="source" required><option value="">选择来源</option>
+{{range $d.Instances}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select></label>
+<label>目标实例<select name="target" required><option value="">选择目标</option>
+{{range $d.Instances}}{{if and .Enabled (not .Drain)}}<option value="{{.ID}}">{{.Name}}</option>{{end}}{{end}}</select></label>
+<label>账号用户名<input name="username" maxlength="64"></label>
+<div class="links"><button name="action" value="migrate">迁移此账号</button>
+<button class="secondary" name="action" value="migrate-batch" data-confirm="迁移来源实例上所有已分配的正常账号？">迁移来源实例全部账号</button></div>
+</form>
+</section>
+{{end}}
+{{if $d.Migrations}}<section class="panel">
+<h2>进行中的迁移</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>账号</th><th>实例</th><th>进度</th><th>期限</th><th>操作</th></tr></thead>
+<tbody>{{range $d.Migrations}}<tr>
+<td>{{.Username}}</td><td>{{.SourceName}} → {{.TargetName}}</td>
+<td>{{if .Active}}已核实 {{.Moved}} · 保留旧节点 {{.Retained}}{{if .Revoked}} · 已撤销 {{.Revoked}}{{end}}{{else}}等待目标实例确认{{end}}</td>
+<td>{{formatTime .Deadline}}</td>
+<td><form method="post" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="account" value="{{.Account}}"><button class="secondary" name="action" value="rollback" data-confirm="恢复原实例分配？">回滚</button>
+</form></td></tr>{{end}}</tbody></table></div>
+</section>{{end}}
+{{if $d.MigrationBatches}}<section class="panel">
+<h2>批量迁移记录</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>编号</th><th>实例</th><th>已提交</th><th>待处理</th><th>已迁移</th><th>策略待确认</th><th>失败</th></tr></thead>
+<tbody>{{range $d.MigrationBatches}}<tr><td>{{.ID}}</td><td>{{.Source}} → {{.Target}}</td>
+<td>{{formatTime .StartedAt}}</td><td>{{.Pending}}</td><td>{{.Moved}}</td><td>{{.Partial}}</td><td>{{.Failed}}</td></tr>{{end}}</tbody>
+</table></div>
+</section>{{end}}
+{{end}}

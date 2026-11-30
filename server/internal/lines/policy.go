@@ -56,7 +56,9 @@ func makePolicy(isolation string, users []string, grants []Grant) string {
 }
 
 func (s *Service) userNames(ctx context.Context, id string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT hs_user_name FROM account_hs WHERE instance_id=? AND hs_user_id NOT LIKE 'pending:%' ORDER BY hs_user_name", id)
+	rows, err := s.db.QueryContext(ctx, `SELECT hs_user_name FROM account_hs WHERE instance_id=?1 AND hs_user_id NOT LIKE 'pending:%'
+		UNION SELECT user_name FROM hs_migrations WHERE source_id=?1 AND active=1
+		UNION SELECT user_name FROM hs_migrations WHERE target_id=?1 AND active=0 AND target_user_id NOT LIKE 'pending:%' ORDER BY 1`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +258,7 @@ func (s *Service) applyPolicy(ctx context.Context, id string, grants []Grant) ([
 		if err := s.stagePolicy(ctx, id, observed, policyHash(want)); err != nil {
 			return nil, err
 		}
-		if err := client.PutPolicy(ctx, want); err != nil {
+		if err := s.writePolicy(ctx, client, want); err != nil {
 			return nil, err
 		}
 	}
@@ -264,6 +266,20 @@ func (s *Service) applyPolicy(ctx context.Context, id string, grants []Grant) ([
 		health_json=json_set(health_json,'$.policyFailed',json('false')) WHERE id=?`, policyHash(want), id)
 	return grants, err
 }
+
+func (s *Service) writePolicy(ctx context.Context, client headscale.Client, document string) error {
+	start := time.Now()
+	err := client.PutPolicy(ctx, document)
+	s.policyNanos.Add(uint64(time.Since(start)))
+	s.policyWrites.Add(1)
+	return err
+}
+
+func (s *Service) PolicyMetrics() (writes uint64, elapsed time.Duration) {
+	return s.policyWrites.Load(), time.Duration(s.policyNanos.Load())
+}
+
+func (s *Service) Healthy(item Instance) bool { return s.available(item) && !item.Health.PolicyFailed }
 
 func (s *Service) stagePolicy(ctx context.Context, id, observed, next string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE hs_instances SET policy_hash=COALESCE(NULLIF(?,''),policy_hash),

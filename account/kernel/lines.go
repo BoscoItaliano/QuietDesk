@@ -433,15 +433,16 @@ func (k *Kernel) reconcileLines(pass linePass, runtime map[string]*lineRuntime) 
 			r = &lineRuntime{}
 			runtime[line.ID] = r
 		}
+		changedConfig := line.ControlURL != r.line.ControlURL || line.Enrollment != r.line.Enrollment
+		if changedConfig {
+			r.interactiveStarted, r.registeredIP = false, ""
+			r.failures, r.nextEnrollment = 0, time.Time{}
+		}
 		if line.Kind != "platform" {
 			if line.CredentialExpiresAt != nil && *line.CredentialExpiresAt <= pass.active.client.now().Unix() && line.Available {
 				line.Available, line.Reason = false, "credential_expired"
 			}
-			changedConfig := line.ControlURL != r.line.ControlURL || line.Enrollment != r.line.Enrollment
-			if changedConfig {
-				r.interactiveStarted, r.registeredIP = false, ""
-			}
-			if pass.refresh || changedConfig || line.Available != r.line.Available || !sameLineExpiry(line, r.line) {
+			if pass.refresh || line.Available != r.line.Available || !sameLineExpiry(line, r.line) {
 				r.failures, r.nextEnrollment = 0, time.Time{}
 			}
 		}

@@ -32,9 +32,7 @@ func (s *Services) startDirectory(ctx context.Context) {
 	}
 	go func() {
 		expiry := time.NewTicker(time.Second)
-		maintenance := time.NewTicker(time.Minute)
 		defer expiry.Stop()
-		defer maintenance.Stop()
 		for {
 			select {
 			case <-ctx.Done():
@@ -42,10 +40,6 @@ func (s *Services) startDirectory(ctx context.Context) {
 			case <-expiry.C:
 				if err := s.Presence.Sweep(ctx); err != nil && ctx.Err() == nil && s.logger != nil {
 					s.logger.Error("presence sweep failed")
-				}
-			case <-maintenance.C:
-				if err := s.EventStream.Cleanup(ctx); err != nil && ctx.Err() == nil && s.logger != nil {
-					s.logger.Error("account event cleanup failed")
 				}
 			}
 		}

@@ -157,9 +157,6 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.protect(mux, "GET /admin/audit", "admin", w.auditPage)
 	w.protect(mux, "GET /admin/abuse", "admin", w.abuse)
 	w.protect(mux, "POST /admin/abuse", "admin", w.abuse)
-	if lifecycle != nil {
-		go w.prune(lifecycle)
-	}
 }
 
 func security(handler http.Handler) http.Handler {
@@ -295,29 +292,6 @@ func inputNumber(request *http.Request, field string, minimum, maximum int) (int
 		return 0, badInput("请输入范围内的数值")
 	}
 	return value, nil
-}
-
-func (w *Web) prune(ctx context.Context) {
-	ticker := time.NewTicker(time.Hour)
-	defer ticker.Stop()
-	for {
-		now := w.Clock.Now()
-		settings, err := config.Read(ctx, w.DB)
-		if err == nil {
-			_, err = w.DB.ExecContext(ctx, `DELETE FROM audit WHERE at<?`, now.AddDate(0, 0, -settings.AuditDays).Unix())
-		}
-		if err == nil {
-			_, err = w.DB.ExecContext(ctx, `DELETE FROM web_sessions WHERE expires_at<=? OR last_seen_at<=?`, now.Unix(), now.Add(-12*time.Hour).Unix())
-		}
-		if err != nil && ctx.Err() == nil {
-			w.Logger.Error("cannot prune expired console data")
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
 }
 
 func collected(request *http.Request, key string) string {

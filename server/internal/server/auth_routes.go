@@ -72,13 +72,21 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 	relayService := &relay.Service{DB: db, Ring: ring, ServerID: options.ServerID}
 	deviceService := &devices.Service{DB: db, Clock: ring.Clock, Ring: ring, ServerID: options.ServerID, Events: eventSink, Audit: log}
 	abuseService := &abuse.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher, Events: eventSink, Devices: deviceService}
+	sessionService := &sessions.Service{DB: db, Clock: ring.Clock, Events: eventSink, Lines: lineService,
+		Relay: relayService, Presence: presenceService, Logger: logger}
 	return &Services{
 		Accounts: &accounts.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher,
-			Passwords: auth.NewPasswords(), Proofs: proofs, Limits: limits, Mail: sender, Events: eventSink, Audit: log, Logger: logger},
+			Passwords: auth.NewPasswords(), Proofs: proofs, Limits: limits, Mail: sender, Events: eventSink, Audit: log, Logger: logger,
+			BeforeDelete: func(ctx context.Context, tx *sql.Tx, account string) ([]string, error) {
+				if err := relay.DeleteAccountUsage(ctx, tx, account); err != nil {
+					return nil, err
+				}
+				return sessionService.EndAccountTx(ctx, tx, account)
+			}, RevokeGrantsOnDelete: sessionService.RevokeAccountGrants},
 		Devices: deviceService, Abuse: abuseService,
 		Guard: auth.NewGuard(db, ring.Clock, limits, options.Proxy), Proofs: proofs, Limiter: limits, Events: eventSink, Mail: sender,
 		EventStream: eventStream, Presence: presenceService, Lines: lineService, Relay: relayService,
-		Sessions: &sessions.Service{DB: db, Clock: ring.Clock, Events: eventSink, Lines: lineService, Relay: relayService, Presence: presenceService, Logger: logger},
+		Sessions: sessionService,
 		db:       db, ring: ring, options: options, logger: logger,
 	}
 }

@@ -96,14 +96,15 @@
 <th>操作</th></tr></thead>
 <tbody>{{range $instance := $d.Instances}}
 <tr>
-<td><strong>{{.Name}}</strong><small>{{.ControlURL}}</small></td>
-<td>{{.AccountCount}} / {{.MaxAccounts}} 账号<br>{{.Health.Nodes}} / {{.MaxNodes}} 节点{{if or (ge .AccountCount .MaxAccounts) (ge .Health.Nodes .MaxNodes)}}<small>容量已满</small>{{end}}<small>{{if .GrantsEnabled}}有效互通授权 {{index $d.GrantCounts .ID}} / {{.MaxActiveGrants}}{{else}}临时互通授权已关闭{{end}}</small></td>
+<td><strong>{{.Name}}</strong><small>{{.ControlURL}}</small>{{if .Drain}}<small>已停止分配</small>{{end}}</td>
+<td>{{.OccupiedAccounts}} / {{.MaxAccounts}} 账号{{if .ReservedAccounts}}<small>其中迁移保留 {{.ReservedAccounts}}</small>{{end}}<br>{{.Health.Nodes}} / {{.MaxNodes}} 节点{{if or (ge .OccupiedAccounts .MaxAccounts) (ge .Health.Nodes .MaxNodes)}}<small>容量已满</small>{{end}}<small>{{if .GrantsEnabled}}有效互通授权 {{index $d.GrantCounts .ID}} / {{.MaxActiveGrants}}{{else}}临时互通授权已关闭{{end}}</small></td>
 <td>{{if not .Enabled}}已停用{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}异常{{else if eq .Health.CheckedAt 0}}待检查{{else}}正常{{end}} {{.Health.Version}}{{if .APIKeyExpiresAt}}<small>密钥到期 {{formatTime .APIKeyExpiresAt}}</small>{{end}}</td>
 <td>
 <form method="post" class="inline">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.ID}}"><a href="/admin/networks?id={{.ID}}#edit-network">编辑</a>
 <button class="secondary" name="action" value="check">自检</button>
+{{if .Drain}}<button class="secondary" name="action" value="resume">恢复分配</button>{{else}}<button class="secondary" name="action" value="drain">停止分配</button>{{end}}
 <button class="danger" name="action" value="delete" data-confirm="删除此公共网络实例？">删除</button></form></td></tr>
 {{range .Health.Orphans}}
 <tr>
@@ -116,6 +117,7 @@
 <button class="danger" name="action" value="orphan" data-confirm="清理此孤儿节点？">清理</button></form></td></tr>{{end}}{{else}}
 <tr>
 <td colspan="4">尚未接入 Headscale</td></tr>{{end}}</tbody></table></div>
+{{template "network-migrations" .}}
 <section class="panel" id="edit-network">
 <h2>{{if $d.Form.ID}}编辑实例{{else}}接入 Headscale{{end}}</h2>
 <form method="post" class="form-grid">
@@ -256,7 +258,7 @@
 <textarea name="personalLineAllowlist" rows="4">{{$d.PersonalLineAllowlist}}</textarea>
 <small>每行填一个 IP 地址或 CIDR。只对托管签发访问的解析地址生效，仍须使用有效的 HTTPS 连接。留空时使用默认出站限制。</small></label>
 <button name="action" value="personal-lines">保存个人线路策略</button>
-</form></section>{{end}}
+</form></section>{{template "retention-settings" .}}{{end}}
 {{define "audit"}}{{$d:=.Data}}
 <form method="get" class="filters">
 <label>操作

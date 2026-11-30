@@ -24,6 +24,8 @@ type networkPage struct {
 	Form                 lines.Instance
 	RequiresConfirmation bool
 	GrantCounts          map[string]int
+	Migrations           []lines.Migration
+	MigrationBatches     []lines.MigrationBatch
 }
 
 func defaultInstance() lines.InstanceConfig {
@@ -65,6 +67,7 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 		id := collected(request, "id")
 		action := request.PostForm.Get("action")
 		var err error
+		var committed bool
 		switch action {
 		case "save":
 			var cfg lines.InstanceConfig
@@ -83,17 +86,25 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 			err = w.Lines.DeleteInstance(ctx, id)
 		case "orphan":
 			err = w.Lines.ClearOrphan(ctx, id, collected(request, "node"))
+		case "drain", "resume":
+			err = w.Lines.SetDrain(ctx, id, action == "drain")
+		case "migrate", "migrate-batch", "rollback":
+			id, committed, err = w.changeMigration(request, action)
 		default:
 			err = badInput("请选择线路操作")
 		}
 		if errors.Is(err, lines.ErrPolicyConfirmation) {
 			data.RequiresConfirmation = true
 			page.Problem = "实例已有策略。确认覆盖后重新提交，新增实例时需要重新输入 API Key。"
-		} else if err != nil {
+		} else if err != nil && !committed {
 			_, page.Problem = displayError(err)
 		} else {
-			if err := w.record(ctx, w.DB, session, request, "admin.network."+action, id); err != nil {
+			if auditErr := w.record(ctx, w.DB, session, request, "admin.network."+action, id); auditErr != nil {
 				page.Problem = "网络操作已执行，审计写入失败。"
+			} else if err != nil {
+				page.Problem = "账号分配已更新，旧策略尚待确认。请查看实例健康状态。"
+			} else if action == "migrate-batch" {
+				page.Message = "批量迁移已加入队列"
 			} else {
 				page.Message = "网络操作已完成"
 			}
@@ -106,6 +117,14 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 		return
 	}
 	data.GrantCounts, err = w.Lines.ActiveGrantCounts(ctx)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	data.Migrations, err = w.Lines.Migrations(ctx)
+	if err == nil {
+		data.MigrationBatches, err = w.Lines.MigrationBatches(ctx)
+	}
 	if err != nil {
 		w.fail(response, request, session, err)
 		return
@@ -260,6 +279,10 @@ func (w *Web) setSettings(request *http.Request, session *Session) error {
 				return err
 			}
 			return w.record(ctx, tx, session, request, "abuse.settings", "server")
+		case "retention":
+			if err := updateRetention(request, tx); err != nil {
+				return err
+			}
 		case "policy":
 			if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
 				settings.Registration = collected(request, "registration")

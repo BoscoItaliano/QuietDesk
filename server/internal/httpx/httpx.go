@@ -116,6 +116,10 @@ func (w *statusWriter) Write(data []byte) (int, error) {
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func Handler(mux *http.ServeMux, proxy ProxyPolicy, logger *slog.Logger) http.Handler {
+	return MeasuredHandler(mux, proxy, logger, nil)
+}
+
+func MeasuredHandler(mux *http.ServeMux, proxy ProxyPolicy, logger *slog.Logger, metrics *RequestMetrics) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		start := time.Now()
 		w := &statusWriter{ResponseWriter: writer}
@@ -130,6 +134,7 @@ func Handler(mux *http.ServeMux, proxy ProxyPolicy, logger *slog.Logger) http.Ha
 			if recover() != nil {
 				logger.Error("HTTP handler panic", "route", route)
 				if w.status != 0 {
+					metrics.record(route, http.StatusInternalServerError)
 					panic(http.ErrAbortHandler)
 				}
 				if api {
@@ -138,6 +143,11 @@ func Handler(mux *http.ServeMux, proxy ProxyPolicy, logger *slog.Logger) http.Ha
 					http.Error(w, "服务暂不可用", http.StatusServiceUnavailable)
 				}
 			}
+			status := w.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			metrics.record(route, status)
 			logger.Info("HTTP request", "route", route, "status", w.status,
 				"ip", proxy.SourceIP(request).String(), "elapsed", time.Since(start))
 		}()

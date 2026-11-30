@@ -16,6 +16,7 @@ import (
 	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/events"
 	"quietdesk/server/internal/lines"
+	"quietdesk/server/internal/retention"
 	"quietdesk/server/internal/store"
 )
 
@@ -27,6 +28,7 @@ type overview struct {
 	Relays                 []relayRow
 	IDSessions, IDFailures int
 	RelayUsed, RelayLimit  int64
+	Retention              []retention.Status
 }
 
 func (w *Web) admin(response http.ResponseWriter, request *http.Request, session *Session) {
@@ -49,6 +51,9 @@ func (w *Web) admin(response http.ResponseWriter, request *http.Request, session
 	}
 	if err == nil {
 		data.Relays, err = w.relayRows(ctx, "")
+	}
+	if err == nil {
+		data.Retention, err = retention.Last(ctx, w.DB)
 	}
 	if err != nil {
 		w.fail(response, request, session, err)
