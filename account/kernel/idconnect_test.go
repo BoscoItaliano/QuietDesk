@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"quietdesk/account/wire"
@@ -213,6 +214,38 @@ func TestIDLockDetailsRequireASignedIncomingOffer(t *testing.T) {
 	locked := p.reject(t, bound, code, wire.ExchangeLocked)
 	if locked.RetryAfter != 300 {
 		t.Fatal("the signed offer lost the current lockout duration")
+	}
+}
+
+func TestIDLockPersistsEvenWhenCodeRotationFails(t *testing.T) {
+	p := newIDPair(t)
+	now := p.f.clock.Now().Unix()
+	for range 4 {
+		p.reject(t, p.offer(t, true), "synthetic incorrect value", wire.ExchangeBadSecret)
+	}
+	p.host.mu.Lock()
+	random := p.host.random
+	p.host.random = iotest.ErrReader(ErrInvalid)
+	err := p.host.recordIDFailureLocked(now)
+	p.host.random = random
+	p.host.mu.Unlock()
+	if err != ErrInternal {
+		t.Fatal("lockout hid a failed code rotation")
+	}
+	disk, err := p.host.store.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked := disk.idSettings()
+	if locked.Code != "" || locked.LockedUntil != now+300 || locked.LockLevel != 1 || locked.Failures != 0 {
+		t.Fatal("rotation failure kept the previous code or lost the lockout")
+	}
+	p.host.mu.Lock()
+	p.host.maintainIDCodeLocked(now)
+	p.host.mu.Unlock()
+	recovered := p.host.Snapshot().IDConnect
+	if recovered.Code == "" || recovered.LockedUntil != now+300 {
+		t.Fatal("code recovery did not preserve the active lockout")
 	}
 }
 

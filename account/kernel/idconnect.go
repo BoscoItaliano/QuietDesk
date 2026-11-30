@@ -304,12 +304,14 @@ func (k *Kernel) recordIDFailureLocked(now int64) error {
 	resetQuietFailures(&state, now)
 	state.LastFailure = now
 	state.Failures++
+	var rotationErr error
 	if state.Failures >= 5 {
 		state.LockedUntil = now + int64(lockTime(state.LockLevel)/time.Second)
 		state.LockLevel = min(state.LockLevel+1, 8)
 		state.Failures = 0
-		if err := k.rotateIDCodeLocked(&state, now); err != nil {
-			return err
+		if rotationErr = k.rotateIDCodeLocked(&state, now); rotationErr != nil {
+			// Preserve the lock and discard the code until fresh randomness is available.
+			state.Code, state.CodeIssuedAt = "", 0
 		}
 	}
 	if err := k.setIDLocked(state); err != nil {
@@ -317,7 +319,7 @@ func (k *Kernel) recordIDFailureLocked(now int64) error {
 		k.refreshLocked()
 		return err
 	}
-	return nil
+	return rotationErr
 }
 
 func (k *Kernel) recordIDSuccessLocked() error {
