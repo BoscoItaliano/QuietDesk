@@ -21,6 +21,7 @@ type session struct {
 	client     *apiClient
 	identity   identity
 	accountID  string
+	relayWake  chan struct{}
 }
 
 func (k *Kernel) sessionLocked(ctx context.Context) session {
@@ -48,7 +49,9 @@ func (k *Kernel) restartMaintenanceLocked() {
 		k.startLocked(func() { k.watchSuspension(active) })
 		return
 	}
+	active.relayWake = make(chan struct{}, 1)
 	k.startLocked(func() { k.watchEvents(active) })
+	k.startLocked(func() { k.watchRelayConfigs(active) })
 	k.startLocked(func() { k.watchPresence(active) })
 	k.startLocked(func() { k.watchCertificate(active) })
 	k.ensureIDWatchLocked(active)
@@ -211,7 +214,7 @@ func (k *Kernel) synchronize(active session) error {
 		}
 		cursor = &start.Cursor
 	}
-	return k.commitSynchronized(active, cursor, true, true, nil)
+	return k.commitSynchronized(active, cursor, true, true, true, nil)
 }
 
 func (k *Kernel) pollEvents(active session) error {
@@ -234,7 +237,7 @@ func (k *Kernel) pollEvents(active session) error {
 			return ErrInternal
 		}
 		k.signalLineRefresh(active)
-		return k.commitSynchronized(active, &response.Cursor, true, true, nil)
+		return k.commitSynchronized(active, &response.Cursor, true, true, true, nil)
 	}
 	if response.Cursor < current {
 		return ErrInternal
@@ -243,7 +246,7 @@ func (k *Kernel) pollEvents(active session) error {
 	var revoked []revocation
 	var incoming []wire.SessionIncomingEvent
 	var ended []string
-	refreshDirectory, refreshInfo, signOut := false, false, false
+	refreshDirectory, refreshInfo, refreshRelays, signOut := false, false, false, false
 	for _, event := range response.Events {
 		if event.Seq <= current || event.Seq > response.Cursor {
 			return ErrInternal
@@ -272,6 +275,7 @@ func (k *Kernel) pollEvents(active session) error {
 			refreshDirectory = true
 		case wire.EventLinesChanged:
 			k.signalLineRefresh(active)
+			refreshRelays = true
 		case wire.EventNewDevice:
 			var details wire.NewDeviceEvent
 			if json.Unmarshal(event.Data, &details) != nil || !wire.ValidDeviceUUID(details.UUID) ||
@@ -325,7 +329,7 @@ func (k *Kernel) pollEvents(active session) error {
 		k.mu.Unlock()
 	}
 	if refreshDirectory || refreshInfo || len(notices) > 0 || response.Cursor != current || len(response.Events) > 0 {
-		if err := k.commitSynchronized(active, &response.Cursor, refreshDirectory, refreshInfo, notices); err != nil {
+		if err := k.commitSynchronized(active, &response.Cursor, refreshDirectory, refreshInfo, refreshRelays || refreshInfo, notices); err != nil {
 			return err
 		}
 	}
@@ -373,7 +377,7 @@ func (k *Kernel) fetchDirectory(active session) (wire.DirectoryResponse, error) 
 	return directory, nil
 }
 
-func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirectory, refreshInfo bool, notices []Notice) error {
+func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirectory, refreshInfo, refreshRelays bool, notices []Notice) error {
 	var directory wire.DirectoryResponse
 	var info wire.ServerInfo
 	var err error
@@ -423,6 +427,9 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirect
 	}
 	if err := k.storeLocked(next); err != nil {
 		return err
+	}
+	if refreshRelays {
+		k.signalRelayRefreshLocked(active)
 	}
 	k.ensureIDWatchLocked(active)
 	if refreshDirectory {

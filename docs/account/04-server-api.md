@@ -256,6 +256,10 @@
 | `POST /web/link` | 设备 | 空对象 | `{"url", "expiresAt"}` | 一次性网页登录链接，60 秒内有效 |
 | `GET /relay-configs`（阶段三） | 设备 | 无 | `{"rev", "nodes": [{"id", "name", "address", "accessKey", "certSHA256"}]}` | 账号同步的自托管中继节点 |
 
+- 支持同步的服务在 `/server/info` 可选功能中声明 `features.relayConfigs: true`。缺少该能力时客户端保留手动节点设置。
+- `/relay-configs` 仅返回已签名设备所属账号的节点。账号的 `personalLines` 权限关闭时返回空数组。节点与权限变化使用同一个 `lines.changed` 订阅信号。
+- `id` 为 `rc_` 加 16 字节随机值的无填充 Base64URL。服务返回标准化的 `tls://` 地址和 64 位小写十六进制接入码。可选的 `certSHA256` 为 64 位小写十六进制叶证书摘要，缺少时使用系统信任。响应带 `Cache-Control: no-store`。
+
 ## 9. 错误码
 
 | HTTP | `code` | 含义 |

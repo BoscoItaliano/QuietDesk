@@ -81,6 +81,7 @@
 
 - 在线状态保存在内存里，只把 `last_seen_at` 和 `last_ip` 定期写回 `devices`。服务重启后设备在下一次上报时恢复在线。
 - `perms_json` 的键：`platformNetwork`、`personalLines`、`idConnectOut`、`idConnectIn`，默认全为真。
+- 每个账号最多保存 8 个不同地址的自托管中继。账号主密钥加密接入码，并把账号和节点 ID 绑定到密文。个人中心只显示节点元数据。同一地址编辑时可保留原接入码，更换地址时需填写接入码。同步由账号的 `personalLines` 权限控制，个人组网的全局开关独立。
 - 会话的双方 UUID、账号 ID 与登记代次用于拦截撤销、重新登记或账号切换后的旧请求。9 位设备 ID 支持在设备删除后按设备查找保留期内的记录。会话只保留线路类型和节点 ID，票据、验证秘密、TLS 凭据不落入记录或审计。
 - 账号的 `role` 取 `user`、`admin`、`superadmin`；`status` 取 `active`、`disabled`、`pending`（待验证邮箱）。
 

@@ -73,23 +73,32 @@ type personalAccess struct {
 	settings config.Settings
 }
 
-func readPersonalAccess(ctx context.Context, db store.DBTX, account string) (personalAccess, error) {
-	var access personalAccess
+const personalPermissionColumn = "COALESCE(json_extract(perms_json,'$.personalLines'),1)"
+
+func readPersonalPermission(ctx context.Context, db store.DBTX, account string) (bool, error) {
+	var allowed bool
 	var status string
-	err := db.QueryRowContext(ctx, `SELECT status,COALESCE(json_extract(perms_json,'$.personalLines'),1)
-		FROM accounts WHERE id=?`, account).Scan(&status, &access.allowed)
+	err := db.QueryRowContext(ctx, "SELECT status,"+personalPermissionColumn+" FROM accounts WHERE id=?", account).Scan(&status, &allowed)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return personalAccess{}, personalNotFound()
+		return false, personalNotFound()
 	case err != nil:
-		return personalAccess{}, err
+		return false, err
 	case status == "disabled":
-		return personalAccess{}, auth.Reject(wire.CodeAccountDisabled, "账号已停用")
+		return false, auth.Reject(wire.CodeAccountDisabled, "账号已停用")
 	case status != "active":
-		return personalAccess{}, auth.Reject(wire.CodeEmailUnverified, "请先验证邮箱")
+		return false, auth.Reject(wire.CodeEmailUnverified, "请先验证邮箱")
 	}
-	access.settings, err = config.Read(ctx, db)
-	return access, err
+	return allowed, nil
+}
+
+func readPersonalAccess(ctx context.Context, db store.DBTX, account string) (personalAccess, error) {
+	allowed, err := readPersonalPermission(ctx, db, account)
+	if err != nil {
+		return personalAccess{}, err
+	}
+	settings, err := config.Read(ctx, db)
+	return personalAccess{allowed: allowed, settings: settings}, err
 }
 
 func (a personalAccess) canUse() bool { return a.allowed && a.settings.PersonalLines }
@@ -528,9 +537,7 @@ func (s *Service) personalChanged(ctx context.Context, tx *sql.Tx, accounts []st
 		return err
 	}
 	for _, account := range accounts {
-		if err := s.events.Publish(ctx, tx, events.Notification{
-			AccountID: account, Type: wire.EventLinesChanged, Data: wire.RevisionEvent{Rev: revision},
-		}); err != nil {
+		if err := s.publishLinesChanged(ctx, tx, account, revision); err != nil {
 			return err
 		}
 		if err := s.events.Publish(ctx, tx, events.Notification{AccountID: account, Type: wire.EventDirectoryChanged}); err != nil {
@@ -538,4 +545,13 @@ func (s *Service) personalChanged(ctx context.Context, tx *sql.Tx, accounts []st
 		}
 	}
 	return nil
+}
+
+func (s *Service) publishLinesChanged(ctx context.Context, tx *sql.Tx, account string, revision int64) error {
+	if s.events == nil {
+		return nil
+	}
+	return s.events.Publish(ctx, tx, events.Notification{
+		AccountID: account, Type: wire.EventLinesChanged, Data: wire.RevisionEvent{Rev: revision},
+	})
 }

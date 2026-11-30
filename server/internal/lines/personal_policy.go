@@ -18,8 +18,20 @@ func (s *Service) PersonalPermissionChanged(ctx context.Context, tx *sql.Tx, acc
 	if err != nil {
 		return err
 	}
-	if changed, err := result.RowsAffected(); err != nil || changed == 0 {
+	changed, err := result.RowsAffected()
+	if err != nil {
 		return err
+	}
+	if changed == 0 {
+		var hasRelay bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM account_relay_configs WHERE account_id=?)",
+			account).Scan(&hasRelay); err != nil {
+			return err
+		}
+		if !hasRelay {
+			return nil
+		}
+		return s.relayConfigsChanged(ctx, tx, account)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM device_nodes WHERE account_id=?
 		AND line_id IN (SELECT id FROM account_lines WHERE account_id=?)`, account, account); err != nil {

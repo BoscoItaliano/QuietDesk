@@ -54,6 +54,8 @@ type Kernel struct {
 	idWatch            bool
 	hostRelayTicket    *wire.RelayTicketResponse
 	platformRelay      *wire.RelayPresence
+	relayConfigs       []wire.RelayConfig
+	relayRefreshEpoch  uint64
 
 	generation     uint64
 	work           context.Context
@@ -163,6 +165,8 @@ func (k *Kernel) Close() {
 	k.mu.Lock()
 	if !k.closed {
 		k.closed = true
+		k.relayConfigs = nil
+		k.refreshLocked()
 		k.pruneExchangesLocked()
 		close(k.changed)
 		k.stop()
@@ -191,6 +195,7 @@ func (k *Kernel) resetWorkLocked() {
 	k.generation++
 	k.idSessions, k.endedID, k.pendingIDEnds, k.idWatch = nil, nil, nil, false
 	k.hostRelayTicket, k.platformRelay = nil, nil
+	k.relayConfigs = nil
 	k.invalidateLinesLocked()
 	k.pruneExchangesLocked()
 	k.work, k.cancelWork = context.WithCancel(k.ctx)
@@ -211,6 +216,7 @@ func (k *Kernel) Snapshot() Snapshot {
 	}
 	state.Devices = slices.Clone(state.Devices)
 	state.Lines = slices.Clone(state.Lines)
+	state.RelayConfigs = slices.Clone(state.RelayConfigs)
 	for i := range state.Lines {
 		if expiry := state.Lines[i].CredentialExpiresAt; expiry != nil {
 			value := *expiry
@@ -253,6 +259,9 @@ func (k *Kernel) refreshLocked() {
 	}
 	if s.Account != nil {
 		next.Lines = append(next.Lines, k.lineViews...)
+		if len(k.relayConfigs) != 0 {
+			next.RelayConfigs = k.relayConfigs
+		}
 		next.Account = &AccountSnapshot{ID: s.Account.ID, Username: s.Account.Username, DisplayName: s.Account.DisplayName}
 		next.Device.NID, next.Device.Name, next.Device.CertExp = s.Device.NID, s.Device.Name, s.CertExp
 		next.Settings.AccountDirect = k.directAllowedLocked()
