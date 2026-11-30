@@ -1,5 +1,13 @@
 # 构建与检查记录
 
+## Windows 与 Android 账号线路界面（WP-35，`649d9d8`）
+
+- Windows「网络与线路」和 Android「设置」读取已登录账号的实际线路。支持本机启停、状态、地址复制、对端数、设备登录、到期提醒和网页入口。Windows 按活动转接实际观测追加 P2P 或 DERP。Android 连接详情显示真实线路名，恢复前台时主动刷新，运行中的被控服务继续维持线路。
+- 实现 6ce37c5。Windows 格式、主机及 Windows 双架构与 Android arm64 Clippy、Rust 251 个单元和 31 个回环通过。默认 Windows 互通 65 个既有、3 个账号、6 个 ID 均通过。默认 Wine 57/5/1/5/1 组及原生线路控件、真实账号、持续 DTLS H.264 通过。
+- Windows x64 和 ARM64 便携 ZIP、Android arm64 与通用 APK 都通过构建、架构、完整性与校验值检查。APK 为本地 v3 签名和 16 KiB 对齐。产物在 outputs/account-wp35。
+- 隔离 Android 模拟器仪器检查 7/0，覆盖五张合成截图、未登录基线和前后台服务状态。截图在 outputs/account-wp35/android-screenshots，走查后专用模拟器已关闭。合并快照 `d44802a` 的默认移动互通 退出 0。主套件 21 项、独立 Android 签名账号与 ID 回归均通过。
+- 物理 Windows 的窗口、混合 DPI、触控、浏览器和防火墙行为，以及 Android 实际录屏权限保持现场验证。
+
 ## macOS 与 iOS 账号线路界面（WP-34，`4aacdff`）
 
 - macOS「网络与线路」和 iOS「设置」显示实际内核线路状态、类型、本机开关、组网地址、对端数及到期提醒。交互登录只对等待网页登录的线路开放，接收本账号后续快照里的同一线路地址后打开浏览器。macOS 从已验证转接查询真实 P2P 或 DERP，在线路名称和连接诊断里展示。iOS 用已有前台即时刷新。
