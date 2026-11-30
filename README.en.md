@@ -46,6 +46,7 @@ All four platforms verify their own release manifests with Ed25519. On iOS, Quie
 ## Connection routes
 
 - **Direct LAN connection.** A Mac can advertise its share over Bonjour. macOS, iOS and Android can discover these devices. A controller with Wake-on-LAN support can send a wake packet to a saved device. [Discovery, direct connection and wake](docs/usage.md#发现直连与唤醒)
+- **QuietDesk account.** Sign in on both devices to connect from My Devices when the host is sharing. QuietDesk automatically tries the LAN or the network provided by your account server. [Account guide](docs/account.md) · [Server deployment](server/README.md)
 - **Tailscale and Headscale.** All four platforms have two built-in nodes that can stay online at the same time. Use `tailscale:100.x.y.z` or `headscale:100.x.y.z`. QuietDesk picks a network based on peer visibility and shows the P2P or DERP path when it can determine it. [Dual-network guide](docs/tailscale.md)
 - **Self-hosted relay.** macOS, iOS and Android can connect through the same Linux node, with a pinned leaf certificate and separate control and media paths. Supported pairs can try QDP1 UDP hole punching. On Mac, you can measure, compare and save route quality results. [Client setup](docs/relay.md) · [Node deployment](relay/README.md)
 - **TCP port mapping.** macOS, iOS and Android can use `quietdesk-mapping/1` to reach a TCP service allowed by a sharing Mac through a loopback port on the controller. [Port mapping](docs/usage.md#tcp-端口映射)
