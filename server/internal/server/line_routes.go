@@ -29,34 +29,41 @@ func (s *Services) listLines(w http.ResponseWriter, r *http.Request) {
 
 func (s *Services) enrollLine(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("line")
+	ctx := r.Context()
+	actor, _ := auth.DeviceActor(ctx)
+	scope := "line-enroll-platform"
 	if id != lines.Platform {
-		httpx.Error(w, wire.CodeNotFound, "找不到该线路")
-		return
+		kind, err := s.Lines.PersonalKind(ctx, actor, id)
+		if err != nil {
+			s.reply(w, 0, nil, err)
+			return
+		}
+		scope = "line-enroll-personal-" + kind
 	}
 	if !signedEmpty(r) {
 		s.reply(w, 0, nil, badRequest())
 		return
 	}
-	ctx := r.Context()
 	settings, err := config.Read(ctx, s.db)
 	if err != nil {
 		s.reply(w, 0, nil, err)
 		return
 	}
-	actor, _ := auth.DeviceActor(ctx)
-	if wait := s.Limiter.Allow(ratelimit.Key{Scope: "line-enroll-" + id, Value: actor.DeviceUUID}, settings.Limits.Enrollment); wait > 0 {
+	if wait := s.Limiter.Allow(ratelimit.Key{Scope: scope, Value: actor.DeviceUUID}, settings.Limits.Enrollment); wait > 0 {
 		s.reply(w, 0, nil, auth.Limited(wait))
 		return
 	}
-	result, err := s.Lines.Enroll(ctx, actor)
+	var result wire.LineEnrollResponse
+	if id == lines.Platform {
+		result, err = s.Lines.Enroll(ctx, actor)
+	} else {
+		result, err = s.Lines.EnrollPersonal(ctx, actor, id)
+	}
 	s.reply(w, http.StatusOK, result, err)
 }
 
 func (s *Services) reportLineNode(w http.ResponseWriter, r *http.Request) {
-	if r.PathValue("line") != lines.Platform {
-		httpx.Error(w, wire.CodeNotFound, "找不到该线路")
-		return
-	}
+	id := r.PathValue("line")
 	ctx := r.Context()
 	var request wire.LineNodeRequest
 	if httpx.DecodeJSON(auth.RequestBody(ctx), &request) != nil {
@@ -64,6 +71,11 @@ func (s *Services) reportLineNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, _ := auth.DeviceActor(ctx)
-	result, err := s.Lines.ReportNode(ctx, actor, request)
+	if id == lines.Platform {
+		result, err := s.Lines.ReportNode(ctx, actor, request)
+		s.reply(w, http.StatusOK, result, err)
+		return
+	}
+	result, err := s.Lines.ReportPersonalNode(ctx, actor, id, request)
 	s.reply(w, http.StatusOK, result, err)
 }
