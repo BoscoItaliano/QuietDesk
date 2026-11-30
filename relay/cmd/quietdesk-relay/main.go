@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -22,34 +23,57 @@ func main() {
 	certificate := flag.String("cert", "", "server certificate chain PEM path")
 	privateKey := flag.String("key", "", "server private key PEM path")
 	accessFile := flag.String("access-key-file", "", "private file containing a 256-bit hexadecimal service access key")
+	ticketFile := flag.String("ticket-key-file", "", "file containing ticket key IDs and base64url Ed25519 public keys")
+	ticketIssuer := flag.String("ticket-issuer", "", "32-character account service server ID")
+	nodeID := flag.String("node-id", "", "relay node ID used by the account service")
 	state := flag.String("state", "relay-state/state.json", "private durable device ownership state")
 	health := flag.String("health", "127.0.0.1:9091", "loopback HTTP health address; empty disables")
 	maxConnections := flag.Int("max-connections", 1024, "technical socket resource bound")
-	maxDevices := flag.Int("max-devices", 4096, "technical durable ownership registry bound")
+	maxDevices := flag.Int("max-devices", 4096, "technical durable owner and live ticket registration bounds")
 	flag.Parse()
-	if err := run(*listen, *certificate, *privateKey, *accessFile, *state, *health, *maxConnections, *maxDevices); err != nil {
+	if err := run(*listen, *certificate, *privateKey, *accessFile, *ticketFile, *ticketIssuer, *nodeID, *state, *health, *maxConnections, *maxDevices); err != nil {
 		fmt.Fprintln(os.Stderr, "Relay stopped:", err)
 		os.Exit(1)
 	}
 }
 
-func run(address, certificate, privateKey, accessFile, state, health string, maxConnections, maxDevices int) error {
-	if certificate == "" || privateKey == "" || accessFile == "" || state == "" {
-		return fmt.Errorf("cert, key, access-key-file and state are required")
+func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer, nodeID, state, health string, maxConnections, maxDevices int) error {
+	if certificate == "" || privateKey == "" {
+		return fmt.Errorf("cert and key are required")
 	}
-	data, err := relay.ReadPrivateFile(accessFile, 128)
-	if err != nil {
-		return fmt.Errorf("cannot read access key file")
+	if accessFile == "" && ticketFile == "" {
+		return fmt.Errorf("access-key-file or ticket-key-file is required")
 	}
-	access, err := hex.DecodeString(strings.TrimSpace(string(data)))
-	if err != nil || len(access) != 32 {
-		return fmt.Errorf("access key file must contain 64 hexadecimal characters")
+	var access []byte
+	if accessFile != "" {
+		if state == "" {
+			return fmt.Errorf("state is required with access-key-file")
+		}
+		data, err := relay.ReadPrivateFile(accessFile, 128)
+		if err != nil {
+			return fmt.Errorf("cannot read access key file")
+		}
+		access, err = hex.DecodeString(strings.TrimSpace(string(data)))
+		if err != nil || len(access) != 32 {
+			return fmt.Errorf("access key file must contain 64 hexadecimal characters")
+		}
+	}
+	var keys map[string]ed25519.PublicKey
+	if ticketFile != "" {
+		var err error
+		keys, err = relay.ReadTicketKeys(ticketFile)
+		if err != nil {
+			return fmt.Errorf("cannot load ticket public keys: %w", err)
+		}
 	}
 	identity, err := tls.LoadX509KeyPair(certificate, privateKey)
 	if err != nil {
 		return fmt.Errorf("cannot load server certificate/key: %w", err)
 	}
-	server, err := relay.NewServer(relay.Config{AccessKey: access, StatePath: state, MaxConnections: maxConnections, MaxDevices: maxDevices})
+	server, err := relay.NewServer(relay.Config{
+		AccessKey: access, TicketKeys: keys, TicketIssuer: ticketIssuer, NodeID: nodeID,
+		StatePath: state, MaxConnections: maxConnections, MaxDevices: maxDevices,
+	})
 	if err != nil {
 		return err
 	}

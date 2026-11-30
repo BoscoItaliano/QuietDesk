@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -25,44 +26,53 @@ import (
 
 type Config struct {
 	AccessKey        []byte
+	TicketKeys       map[string]ed25519.PublicKey
+	TicketIssuer     string
+	NodeID           string
 	StatePath        string
 	MaxConnections   int
 	MaxDevices       int
 	HandshakeTimeout time.Duration
 	IdleTimeout      time.Duration
 	TunnelTimeout    time.Duration
+	ticketNow        func() time.Time
 }
 
 type Snapshot struct {
-	Connections            int    `json:"connections"`
-	OnlineDevices          int    `json:"onlineDevices"`
-	PendingTunnels         int    `json:"pendingTunnels"`
-	ActiveTunnels          int    `json:"activeTunnels"`
-	DatagramSessions       int    `json:"datagramSessions"`
-	ForwardedDatagramBytes uint64 `json:"forwardedDatagramBytes"`
-	RejectedDatagrams      uint64 `json:"rejectedDatagrams"`
-	AssistedLeases         int    `json:"assistedLeases"`
+	Connections            int     `json:"connections"`
+	OnlineDevices          int     `json:"onlineDevices"`
+	PendingTunnels         int     `json:"pendingTunnels"`
+	ActiveTunnels          int     `json:"activeTunnels"`
+	DatagramSessions       int     `json:"datagramSessions"`
+	ForwardedDatagramBytes uint64  `json:"forwardedDatagramBytes"`
+	RejectedDatagrams      uint64  `json:"rejectedDatagrams"`
+	AssistedLeases         int     `json:"assistedLeases"`
+	AcceptedTickets        *uint64 `json:"acceptedTickets,omitempty"`
+	RejectedTickets        *uint64 `json:"rejectedTickets,omitempty"`
 }
 
 type Server struct {
-	cfg           Config
-	mu            sync.RWMutex
-	persistMu     sync.Mutex
-	hosts         map[string]*host
-	owners        map[string]string
-	pendingOwners map[string]bool
-	circuits      map[string]*circuit
-	datagrams     map[[16]byte]*datagramLease
-	connections   map[net.Conn]struct{}
-	listener      net.Listener
-	udp           net.PacketConn
-	probeUDP      net.PacketConn
-	closed        bool
-	slots         chan struct{}
-	activeTunnels int
-	forwarded     atomic.Uint64
-	rejected      atomic.Uint64
-	wg            sync.WaitGroup
+	cfg             Config
+	mu              sync.RWMutex
+	persistMu       sync.Mutex
+	hosts           map[string]*host
+	ticketHosts     map[string]*host
+	owners          map[string]string
+	pendingOwners   map[string]bool
+	circuits        map[string]*circuit
+	datagrams       map[[16]byte]*datagramLease
+	connections     map[net.Conn]struct{}
+	listener        net.Listener
+	udp             net.PacketConn
+	probeUDP        net.PacketConn
+	closed          bool
+	slots           chan struct{}
+	activeTunnels   int
+	forwarded       atomic.Uint64
+	rejected        atomic.Uint64
+	acceptedTickets atomic.Uint64
+	rejectedTickets atomic.Uint64
+	wg              sync.WaitGroup
 }
 
 type host struct {
@@ -123,8 +133,29 @@ func (lease *datagramLease) writeViewer(message Message) error {
 var devicePattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func NewServer(cfg Config) (*Server, error) {
-	if len(cfg.AccessKey) != 32 {
+	if len(cfg.AccessKey) != 0 && len(cfg.AccessKey) != 32 {
 		return nil, errors.New("relay access key must contain 32 bytes")
+	}
+	if len(cfg.AccessKey) == 0 && len(cfg.TicketKeys) == 0 {
+		return nil, errors.New("relay access key or ticket public keys are required")
+	}
+	if len(cfg.TicketKeys) != 0 {
+		if !ticketIssuerPattern.MatchString(cfg.TicketIssuer) || !ticketNodePattern.MatchString(cfg.NodeID) {
+			return nil, errors.New("invalid relay ticket issuer or node ID")
+		}
+		owned := make(map[string]ed25519.PublicKey, len(cfg.TicketKeys))
+		for kid, key := range cfg.TicketKeys {
+			if !ticketKIDPattern.MatchString(kid) || len(key) != ed25519.PublicKeySize {
+				return nil, errors.New("invalid relay ticket public key")
+			}
+			owned[kid] = bytes.Clone(key)
+		}
+		cfg.TicketKeys = owned
+	} else if cfg.TicketIssuer != "" || cfg.NodeID != "" {
+		return nil, errors.New("relay ticket issuer and node ID require ticket public keys")
+	}
+	if cfg.ticketNow == nil {
+		cfg.ticketNow = time.Now
 	}
 	if cfg.MaxConnections == 0 {
 		cfg.MaxConnections = 1024
@@ -145,10 +176,10 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, errors.New("invalid relay resource configuration")
 	}
 	cfg.AccessKey = append([]byte(nil), cfg.AccessKey...)
-	s := &Server{cfg: cfg, hosts: make(map[string]*host), owners: make(map[string]string), pendingOwners: make(map[string]bool),
+	s := &Server{cfg: cfg, hosts: make(map[string]*host), ticketHosts: make(map[string]*host), owners: make(map[string]string), pendingOwners: make(map[string]bool),
 		circuits: make(map[string]*circuit), datagrams: make(map[[16]byte]*datagramLease), connections: make(map[net.Conn]struct{}),
 		slots: make(chan struct{}, cfg.MaxConnections)}
-	if cfg.StatePath != "" {
+	if len(cfg.AccessKey) != 0 && cfg.StatePath != "" {
 		info, err := os.Lstat(cfg.StatePath)
 		if err == nil {
 			if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
@@ -287,7 +318,16 @@ func (s *Server) Snapshot() Snapshot {
 			assisted++
 		}
 	}
-	return Snapshot{len(s.connections), len(s.hosts), pending, s.activeTunnels, len(s.datagrams), s.forwarded.Load(), s.rejected.Load(), assisted}
+	snapshot := Snapshot{
+		Connections: len(s.connections), OnlineDevices: len(s.hosts) + len(s.ticketHosts), PendingTunnels: pending,
+		ActiveTunnels: s.activeTunnels, DatagramSessions: len(s.datagrams), ForwardedDatagramBytes: s.forwarded.Load(),
+		RejectedDatagrams: s.rejected.Load(), AssistedLeases: assisted,
+	}
+	if len(s.cfg.TicketKeys) != 0 {
+		accepted, rejected := s.acceptedTickets.Load(), s.rejectedTickets.Load()
+		snapshot.AcceptedTickets, snapshot.RejectedTickets = &accepted, &rejected
+	}
+	return snapshot
 }
 
 func randomHex() (string, error) {
@@ -312,26 +352,47 @@ func (s *Server) handle(conn net.Conn) {
 	if err != nil {
 		return
 	}
-	if len(message.AccessKey) != 32 || subtle.ConstantTimeCompare(message.AccessKey, s.cfg.AccessKey) != 1 {
-		WriteMessage(conn, Message{Op: "error", Error: "unauthorized"})
-		return
+	ticketAuth := message.Ticket != nil && len(s.cfg.TicketKeys) != 0
+	hosts := s.hosts
+	if ticketAuth {
+		ticket, valid := verifyRelayTicket(*message.Ticket, s.cfg.TicketKeys, s.cfg.TicketIssuer, s.cfg.NodeID, s.cfg.ticketNow().Unix())
+		if !valid || !ticket.allows(message) {
+			s.rejectedTickets.Add(1)
+			WriteMessage(conn, Message{Op: "error", Error: "unauthorized"})
+			return
+		}
+		s.acceptedTickets.Add(1)
+		hosts = s.ticketHosts
+		if message.Op == "info" && !ticket.allowsOnlineStatus(message.DeviceID) {
+			message.DeviceID = ""
+		}
+	} else {
+		if len(message.AccessKey) != 32 || subtle.ConstantTimeCompare(message.AccessKey, s.cfg.AccessKey) != 1 {
+			WriteMessage(conn, Message{Op: "error", Error: "unauthorized"})
+			return
+		}
+		message.DeviceID = strings.ToLower(message.DeviceID)
+		if (message.Op != "info" || message.DeviceID != "") && !devicePattern.MatchString(message.DeviceID) {
+			WriteMessage(conn, Message{Op: "error", Error: "protocol"})
+			return
+		}
+		if message.Op == "register" && len(message.OwnerKey) != 32 {
+			WriteMessage(conn, Message{Op: "error", Error: "protocol"})
+			return
+		}
 	}
-	message.DeviceID = strings.ToLower(message.DeviceID)
-	if (message.Op != "info" || message.DeviceID != "") && !devicePattern.MatchString(message.DeviceID) {
-		WriteMessage(conn, Message{Op: "error", Error: "protocol"})
-		return
-	}
+	message.Ticket, message.AccessKey = nil, nil
 	switch message.Op {
 	case "register":
-		s.register(conn, message)
+		s.register(conn, message, hosts, ticketAuth)
 	case "connect":
-		s.connect(conn, message)
+		s.connect(conn, message, hosts)
 	case "accept":
-		s.accept(conn, message)
+		s.accept(conn, message, hosts)
 	case "datagram":
-		s.openDatagram(conn, message)
+		s.openDatagram(conn, message, hosts)
 	case "info":
-		s.nodeInfo(conn, message)
+		s.nodeInfo(conn, message, hosts)
 	default:
 		WriteMessage(conn, Message{Op: "error", Error: "unsupported"})
 	}
@@ -347,14 +408,17 @@ func (s *Server) capabilities() []string {
 	if s.probeUDP != nil {
 		capabilities = append(capabilities, "dualProbe")
 	}
+	if len(s.cfg.TicketKeys) != 0 {
+		capabilities = append(capabilities, "ticket")
+	}
 	return capabilities
 }
 
-func (s *Server) nodeInfo(conn net.Conn, request Message) {
+func (s *Server) nodeInfo(conn net.Conn, request Message, hosts map[string]*host) {
 	response := Message{Op: "nodeInfo", ServerVersion: NormalizedServerVersion(), Capabilities: s.capabilities()}
 	if request.DeviceID != "" {
 		s.mu.RLock()
-		online := s.hosts[request.DeviceID] != nil
+		online := hosts[request.DeviceID] != nil
 		s.mu.RUnlock()
 		response.DeviceOnline = &online
 	}
@@ -411,18 +475,10 @@ func writeOwnersState(statePath string, owners map[string]string) error {
 	return err
 }
 
-func (s *Server) register(conn net.Conn, message Message) {
-	if len(message.OwnerKey) != 32 {
-		WriteMessage(conn, Message{Op: "error", Error: "protocol"})
-		return
-	}
-	owner := sha256.Sum256(message.OwnerKey)
+// addAccessHost preserves the durable ownership claim for shared-key clients.
+func (s *Server) addAccessHost(h *host, ownerKey []byte) (string, bool) {
+	owner := sha256.Sum256(ownerKey)
 	digest := hex.EncodeToString(owner[:])
-	registration, err := randomHex()
-	if err != nil {
-		return
-	}
-	h := &host{id: message.DeviceID, registration: registration, conn: conn, done: make(chan struct{}), assist: message.Assist}
 	s.mu.Lock()
 	code := ""
 	needPersist := false
@@ -461,12 +517,44 @@ func (s *Server) register(conn net.Conn, message Message) {
 			if s.closed {
 				s.mu.Unlock()
 				s.persistMu.Unlock()
-				return
+				return "", false
 			}
 			s.hosts[h.id] = h
 		}
 		s.mu.Unlock()
 		s.persistMu.Unlock()
+	}
+	return code, true
+}
+
+func (s *Server) addTicketHost(h *host) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ticketHosts[h.id] != nil {
+		return "busy"
+	}
+	if len(s.ticketHosts) >= s.cfg.MaxDevices {
+		return "capacity"
+	}
+	s.ticketHosts[h.id] = h
+	return ""
+}
+
+func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host, ticketAuth bool) {
+	registration, err := randomHex()
+	if err != nil {
+		return
+	}
+	h := &host{id: message.DeviceID, registration: registration, conn: conn, done: make(chan struct{}), assist: message.Assist}
+	var code string
+	if ticketAuth {
+		code = s.addTicketHost(h)
+	} else {
+		var open bool
+		code, open = s.addAccessHost(h, message.OwnerKey)
+		if !open {
+			return
+		}
 	}
 	if code != "" {
 		WriteMessage(conn, Message{Op: "error", Error: code})
@@ -475,8 +563,8 @@ func (s *Server) register(conn net.Conn, message Message) {
 	defer func() {
 		close(h.done)
 		s.mu.Lock()
-		if s.hosts[h.id] == h {
-			delete(s.hosts, h.id)
+		if hosts[h.id] == h {
+			delete(hosts, h.id)
 		}
 		var closeConnections []net.Conn
 		for _, pending := range s.circuits {
@@ -603,13 +691,13 @@ func (h *host) send(message Message) error {
 	return WriteMessage(h.conn, message)
 }
 
-func (s *Server) connect(conn net.Conn, message Message) {
+func (s *Server) connect(conn net.Conn, message Message, hosts map[string]*host) {
 	id, err := randomHex()
 	if err != nil {
 		return
 	}
 	s.mu.Lock()
-	h := s.hosts[message.DeviceID]
+	h := hosts[message.DeviceID]
 	if h == nil {
 		s.mu.Unlock()
 		WriteMessage(conn, Message{Op: "error", Error: "offline"})
@@ -656,9 +744,9 @@ func (s *Server) connect(conn net.Conn, message Message) {
 	}
 }
 
-func (s *Server) accept(conn net.Conn, message Message) {
+func (s *Server) accept(conn net.Conn, message Message, hosts map[string]*host) {
 	s.mu.Lock()
-	h := s.hosts[message.DeviceID]
+	h := hosts[message.DeviceID]
 	pending := s.circuits[message.CircuitID]
 	valid := h != nil && pending != nil && !pending.claimed && pending.host == h && len(message.Registration) == 64 &&
 		subtle.ConstantTimeCompare([]byte(message.Registration), []byte(h.registration)) == 1
@@ -681,7 +769,7 @@ func (s *Server) accept(conn net.Conn, message Message) {
 	}
 }
 
-func (s *Server) openDatagram(conn net.Conn, message Message) {
+func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*host) {
 	var id [16]byte
 	lease := &datagramLease{viewer: conn, hostReady: make(chan struct{}), notify: make(chan struct{}, 1), done: make(chan struct{})}
 	if _, err := rand.Read(id[:]); err != nil {
@@ -693,7 +781,7 @@ func (s *Server) openDatagram(conn net.Conn, message Message) {
 		}
 	}
 	s.mu.Lock()
-	h := s.hosts[message.DeviceID]
+	h := hosts[message.DeviceID]
 	if h == nil || s.udp == nil {
 		s.mu.Unlock()
 		WriteMessage(conn, Message{Op: "error", Error: "offline"})

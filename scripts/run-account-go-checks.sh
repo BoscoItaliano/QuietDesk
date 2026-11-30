@@ -17,3 +17,13 @@ for module in account server; do
     go -C "$module" vet ./...
     go -C "$module" test ./...
 done
+
+python3 - <<'PYTHON'
+import json
+from pathlib import Path
+
+account = json.loads(Path("account/wire/testdata/vectors.json").read_text())
+expected = json.dumps(account["tickets"], indent=2) + "\n"
+if Path("relay/testdata/ticket-vectors.json").read_text() != expected:
+    raise SystemExit("relay ticket vectors differ from account/wire/testdata/vectors.json")
+PYTHON
