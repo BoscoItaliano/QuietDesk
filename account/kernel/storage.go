@@ -90,6 +90,7 @@ type diskState struct {
 	LastRevocationSeq   int64                  `json:"lastRevocationSeq,omitempty"`
 	Lines               []wire.Line            `json:"lines,omitempty"`
 	DisabledLines       map[string]bool        `json:"disabledLines,omitempty"`
+	LineExpiryNotified  map[string]int64       `json:"lineExpiryNotified,omitempty"`
 	LinesCleanupPending bool                   `json:"linesCleanupPending,omitempty"`
 	Notices             []Notice               `json:"notices,omitempty"`
 }

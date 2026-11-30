@@ -147,16 +147,18 @@ type PeerSnapshot struct {
 }
 
 type LineSnapshot struct {
-	ID         string `json:"id"`
-	Kind       string `json:"kind"`
-	Name       string `json:"name"`
-	Enrollment string `json:"enrollment"`
-	Enabled    bool   `json:"enabled"`
-	State      string `json:"state"`
-	IP         string `json:"ip"`
-	AuthURL    string `json:"authURL"`
-	Message    string `json:"message"`
-	Peers      int    `json:"peers"`
+	ID                  string `json:"id"`
+	Kind                string `json:"kind"`
+	Name                string `json:"name"`
+	ControlURL          string `json:"controlURL,omitempty"`
+	Enrollment          string `json:"enrollment"`
+	CredentialExpiresAt *int64 `json:"credentialExpiresAt,omitempty"`
+	Enabled             bool   `json:"enabled"`
+	State               string `json:"state"`
+	IP                  string `json:"ip"`
+	AuthURL             string `json:"authURL"`
+	Message             string `json:"message"`
+	Peers               int    `json:"peers"`
 }
 
 type Notice struct {
@@ -164,6 +166,7 @@ type Notice struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
 	At   int64  `json:"at"`
+	Line string `json:"line,omitempty"`
 }
 
 type Snapshot struct {
