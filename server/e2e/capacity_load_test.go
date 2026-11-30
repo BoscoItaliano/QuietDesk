@@ -45,7 +45,7 @@ type capacityProcessState struct {
 	PercentCPU float64 `json:"percent_cpu"`
 }
 
-type capacitySample struct {
+type accountCapacitySample struct {
 	ElapsedSeconds float64              `json:"elapsed_seconds"`
 	Service        capacityServiceState `json:"service"`
 	Process        capacityProcessState `json:"server_process"`
@@ -83,7 +83,7 @@ type capacityReport struct {
 	DispatchDelay         capacityLatencies          `json:"dispatch_delay"`
 	SessionCases          map[string]capacityOutcome `json:"cases"`
 	SessionHTTPRequests   int                        `json:"session_http_requests"`
-	Samples               []capacitySample           `json:"steady_samples"`
+	Samples               []accountCapacitySample    `json:"steady_samples"`
 	FailedSamples         int                        `json:"failed_steady_samples"`
 	ExpectedSamples       int                        `json:"expected_steady_samples"`
 	TerminalSettleSeconds float64                    `json:"terminal_settle_seconds"`
@@ -560,7 +560,7 @@ func capacityProve(ctx context.Context, viewer, host *kernel.Kernel, plan kernel
 }
 
 type capacityTelemetry struct {
-	samples []capacitySample
+	samples []accountCapacitySample
 	failed  int
 }
 
@@ -574,7 +574,7 @@ func capacityCollect(ctx context.Context, child capacityChild, start time.Time) 
 		process, processErr := child.processState(sampleCtx)
 		stop()
 		if serviceErr == nil && processErr == nil {
-			telemetry.samples = append(telemetry.samples, capacitySample{
+			telemetry.samples = append(telemetry.samples, accountCapacitySample{
 				ElapsedSeconds: time.Since(start).Seconds(), Service: service, Process: process,
 			})
 		} else if ctx.Err() == nil {
