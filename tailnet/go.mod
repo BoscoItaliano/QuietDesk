@@ -2,7 +2,10 @@ module quietdesk/tailnet
 
 go 1.27.4
 
-require tailscale.com v1.106.1
+require (
+	quietdesk/account v0.0.0
+	tailscale.com v1.106.1
+)
 
 require (
 	9fans.net/go v0.0.8-0.20250307142834-96bdba94b63f // indirect
@@ -101,3 +104,5 @@ require (
 	gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e // indirect
 	honnef.co/go/tools v0.8.1 // indirect
 )
+
+replace quietdesk/account => ../account

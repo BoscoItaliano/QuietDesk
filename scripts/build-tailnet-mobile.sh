@@ -11,7 +11,13 @@ target_kind="${1:-}"
 go_flags=(-mod=readonly -trimpath -buildvcs=false -tags ts_omit_logtail)
 
 source_stamp() {
-    shasum -a 256 tailnet/go.mod tailnet/go.sum tailnet/internal/node/*.go tailnet/mobile/mobile.go | shasum -a 256 | awk '{print $1}'
+    {
+        printf '%s\n' account/go.mod tailnet/go.mod tailnet/go.sum
+        if [[ -f account/go.sum ]]; then printf '%s\n' account/go.sum; fi
+        find account tailnet -type f -name '*.go' -print
+    } | LC_ALL=C sort | while IFS= read -r file; do
+        shasum -a 256 "$file"
+    done | shasum -a 256 | awk '{print $1}'
 }
 stamp="$(source_stamp)"
 

@@ -12,6 +12,10 @@ char *qd_tailnet_request(uint64_t handle, const char *req_json);
 void qd_tailnet_stop(uint64_t handle);
 void qd_tailnet_free_string(char *ptr);
 
+char *qd_account_start(const char *cfg_json);
+char *qd_account_request(uint64_t handle, const char *req_json);
+void qd_account_stop(uint64_t handle);
+
 #ifdef __cplusplus
 }
 #endif
