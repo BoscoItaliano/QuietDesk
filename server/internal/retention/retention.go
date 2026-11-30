@@ -124,6 +124,7 @@ func pruneTokens(ctx context.Context, tx *sql.Tx, now time.Time, settings config
 		{"DELETE FROM device_approvals WHERE expires_at<=?", []any{cutoff}},
 		{"DELETE FROM invites WHERE expires_at<=? OR exhausted_at<=?", []any{cutoff, cutoff}},
 		{"DELETE FROM web_sessions WHERE expires_at<=? OR last_seen_at<=?", []any{cutoff, cutoff - 12*3600}},
+		{"DELETE FROM request_nonces WHERE expires_ns<=?", []any{now.UnixNano()}},
 	}
 	var removed int64
 	for _, statement := range statements {

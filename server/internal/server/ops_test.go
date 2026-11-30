@@ -122,13 +122,17 @@ func TestRetentionPreservesRecentCredentialsAndTheEventWatermark(t *testing.T) {
 	opsWrite(t, f, `INSERT INTO device_approvals(id,account_id,auth_generation,device_uuid,device_json,sign_pub,poll_token_hash,ip,created_at,expires_at)
 		VALUES('old-approval',?,0,?,'{}',X'01',X'14','192.0.2.7',?,?)`, a.ID, device.Device.UUID, expired-120, expired)
 	opsWrite(t, f, "INSERT INTO report_usage(account_id,at) VALUES(?,?),(?,?)", a.ID, now.Add(-25*time.Hour).Unix(), a.ID, expired)
+	expiredDigest := sha256.Sum256([]byte("expired nonce fixture"))
+	liveDigest := sha256.Sum256([]byte("live nonce fixture"))
+	opsWrite(t, f, "INSERT INTO request_nonces VALUES(?,?),(?,?)", expiredDigest[:], now.UnixNano(),
+		liveDigest[:], now.Add(time.Nanosecond).UnixNano())
 	opsWrite(t, f, "INSERT INTO audit(at,actor_kind,actor_id,action,target,ip,detail_json) VALUES(?,'service','','test','','','{}')",
 		now.Add(-72*time.Hour).Unix())
 	if err := retention.Sweep(t.Context(), f.db, now); err != nil {
 		t.Fatal(err)
 	}
 	status, err := retention.Last(t.Context(), f.db)
-	if err != nil || len(status) != 4 || status[0].Removed != 2 || status[2].Removed != 1 || status[3].Removed != 2 {
+	if err != nil || len(status) != 4 || status[0].Removed != 2 || status[2].Removed != 1 || status[3].Removed != 3 {
 		t.Fatalf("unexpected retention counts %v: %v", status, err)
 	}
 	cursor := staleSeq - 1
@@ -139,7 +143,8 @@ func TestRetentionPreservesRecentCredentialsAndTheEventWatermark(t *testing.T) {
 	var active int
 	if err := f.db.QueryRowContext(t.Context(), `SELECT
 		(SELECT count(*) FROM web_links WHERE token_hash=X'13')+
-		(SELECT count(*) FROM report_usage WHERE account_id=?)`, a.ID).Scan(&active); err != nil || active != 2 {
+		(SELECT count(*) FROM report_usage WHERE account_id=?)+
+		(SELECT count(*) FROM request_nonces WHERE digest=?)`, a.ID, liveDigest[:]).Scan(&active); err != nil || active != 3 {
 		t.Fatal("retention removed unexpired credential")
 	}
 }

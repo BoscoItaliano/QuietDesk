@@ -40,32 +40,22 @@ func RequestBody(ctx context.Context) []byte {
 	return request.Body
 }
 
-type nonceKey struct {
-	device string
-	nonce  string
-}
-
-type nonceWindow struct {
-	nonces   map[nonceKey]time.Time
-	trimAt   time.Time
-	capacity int
-}
-
 type Guard struct {
 	DB      *sql.DB
 	Clock   clock.Clock
 	Limiter *ratelimit.Limiter
 	Proxy   httpx.ProxyPolicy
 
-	mu         sync.Mutex
-	bootstrap  nonceWindow
-	registered nonceWindow
+	mu            sync.Mutex
+	bootstrap     nonceWindow
+	registered    nonceWindow
+	nextNonceSlot uint64
 }
 
 func NewGuard(db *sql.DB, c clock.Clock, limits *ratelimit.Limiter, proxy httpx.ProxyPolicy) *Guard {
 	return &Guard{DB: db, Clock: c, Limiter: limits, Proxy: proxy,
-		bootstrap:  nonceWindow{nonces: map[nonceKey]time.Time{}, capacity: 32768},
-		registered: nonceWindow{nonces: map[nonceKey]time.Time{}, capacity: 131072}}
+		bootstrap:  nonceWindow{nonces: make(map[nonceKey]nonceSlot), capacity: 32768},
+		registered: nonceWindow{nonces: make(map[nonceKey]nonceSlot), capacity: 131072}}
 }
 
 func (g *Guard) IP(r *http.Request) string { return g.Proxy.SourceIP(r).String() }
@@ -79,7 +69,7 @@ func (g *Guard) VerifyBootstrap(r *http.Request, body []byte, device string, key
 	if err := verifySignature(r, body, headers, key, now); err != nil {
 		return err
 	}
-	return g.admitNonce(headers, now, &g.bootstrap, nil)
+	return g.admitNonce(r.Context(), headers, now, &g.bootstrap, nil)
 }
 
 func badSignature() error { return Reject(wire.CodeBadSignature, "请求签名无效") }
@@ -96,33 +86,6 @@ func verifySignature(r *http.Request, body []byte, headers wire.RequestHeaders, 
 	case err != nil:
 		return badSignature()
 	}
-	return nil
-}
-
-func (g *Guard) admitNonce(headers wire.RequestHeaders, now time.Time, window *nonceWindow, admit func() error) error {
-	key := nonceKey{headers.Device, headers.Nonce}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if now.Before(g.registered.nonces[key]) || now.Before(g.bootstrap.nonces[key]) {
-		return badSignature()
-	}
-	if !now.Before(window.trimAt) {
-		for nonce, until := range window.nonces {
-			if !now.Before(until) {
-				delete(window.nonces, nonce)
-			}
-		}
-		window.trimAt = now.Add(30 * time.Second)
-	}
-	if len(window.nonces) >= window.capacity {
-		return Reject(wire.CodeUnavailable, "服务暂不可用")
-	}
-	if admit != nil {
-		if err := admit(); err != nil {
-			return err
-		}
-	}
-	window.nonces[key] = now.Add(wire.RequestNonceLifetime)
 	return nil
 }
 
@@ -161,7 +124,7 @@ func (g *Guard) authenticate(r *http.Request) (verifiedRequest, error) {
 	if err != nil {
 		return verified, err
 	}
-	if err := g.admitNonce(headers, now, &g.registered, func() error {
+	if err := g.admitNonce(r.Context(), headers, now, &g.registered, func() error {
 		if delay := g.Limiter.Allow(ratelimit.Key{Scope: "device-api", Value: headers.Device}, settings.Limits.DeviceAPI); delay > 0 {
 			return Limited(delay)
 		}
