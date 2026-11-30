@@ -242,7 +242,11 @@ func (s *Service) assign(ctx context.Context, actor auth.Actor) (assignment, hea
 		if affected != 1 {
 			return lineUnavailable()
 		}
-		return s.changed(ctx, tx, a.instance)
+		revision, err := bumpRevision(ctx, tx)
+		if err != nil {
+			return err
+		}
+		return s.publishLinesChanged(ctx, tx, actor.AccountID, revision)
 	})
 	a.userID = owner.ID
 	return a, client, err

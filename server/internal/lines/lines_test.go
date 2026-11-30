@@ -125,6 +125,39 @@ func TestAssignmentCapacityAndHealth(t *testing.T) {
 	}
 }
 
+func TestFirstPublicAssignmentNotifiesItsOwnerAndHealthNotifiesBoth(t *testing.T) {
+	s, db := serviceFixture(t)
+	head := fakeInstance(t)
+	instance := install(t, s, head, 4, 8)
+	first, second := addDevice(t, db, 101), addDevice(t, db, 102)
+
+	count := func(account string) int {
+		t.Helper()
+		var events int
+		if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM events WHERE account_id=? AND type=?",
+			account, wire.EventLinesChanged).Scan(&events); err != nil {
+			t.Fatal(err)
+		}
+		return events
+	}
+
+	enroll(t, s, first)
+	enroll(t, s, second)
+	enroll(t, s, second)
+	if count(first.AccountID) != 1 || count(second.AccountID) != 1 {
+		t.Fatal("first assignment did not publish one event to its own account")
+	}
+	head.Unhealthy(true)
+	for range 3 {
+		if _, err := s.CheckInstance(t.Context(), instance.ID); err == nil {
+			t.Fatal("expected upstream health failure")
+		}
+	}
+	if count(first.AccountID) != 2 || count(second.AccountID) != 2 {
+		t.Fatal("the instance-wide health change did not notify both assigned accounts")
+	}
+}
+
 func TestPolicyConfirmationDeterminismAndRetry(t *testing.T) {
 	s, db := serviceFixture(t)
 	head := fakeInstance(t)
