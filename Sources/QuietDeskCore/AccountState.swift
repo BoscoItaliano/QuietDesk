@@ -1,0 +1,245 @@
+import Foundation
+
+public enum AccountPhase: String, Codable, Sendable {
+    case loggedOut, loggingIn, loggedIn, suspended
+}
+
+public enum AccountLoginStage: String, Codable, Sendable {
+    case idle, working, deviceCode, failed
+}
+
+public enum AccountDeviceStatus: String, Codable, Sendable {
+    case connectable, notSharing, offline, needsUpgrade, viewerOnly
+
+    public var title: String {
+        switch self {
+        case .connectable: "可连接"
+        case .notSharing: "未开启共享"
+        case .offline: "离线"
+        case .needsUpgrade: "对端需升级"
+        case .viewerOnly: "仅主控设备"
+        }
+    }
+}
+
+public struct AccountServerFeatures: Codable, Equatable, Sendable {
+    public let platformNetwork: Bool
+    public let platformRelay: Bool
+    public let idConnect: Bool
+    public let personalLines: Bool
+
+    public init(platformNetwork: Bool = false, platformRelay: Bool = false, idConnect: Bool = false,
+                personalLines: Bool = false) {
+        self.platformNetwork = platformNetwork
+        self.platformRelay = platformRelay
+        self.idConnect = idConnect
+        self.personalLines = personalLines
+    }
+}
+
+public struct AccountServerState: Codable, Equatable, Sendable {
+    public let url: String
+    public let name: String
+    public let reachable: Bool
+    public let pinned: Bool
+    public let registration: String
+    public let webURL: String
+    public let features: AccountServerFeatures
+
+    public init(url: String = "", name: String = "", reachable: Bool = false, pinned: Bool = false,
+                registration: String = "", webURL: String = "", features: AccountServerFeatures = .init()) {
+        self.url = url
+        self.name = name
+        self.reachable = reachable
+        self.pinned = pinned
+        self.registration = registration
+        self.webURL = webURL
+        self.features = features
+    }
+}
+
+public struct AccountLoginState: Codable, Equatable, Sendable {
+    public let stage: AccountLoginStage
+    public let userCode: String
+    public let expiresAt: Int64
+    public let error: AccountKernelError?
+
+    public init(stage: AccountLoginStage = .idle, userCode: String = "", expiresAt: Int64 = 0,
+                error: AccountKernelError? = nil) {
+        self.stage = stage
+        self.userCode = userCode
+        self.expiresAt = expiresAt
+        self.error = error
+    }
+}
+
+public struct AccountProfileState: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let username: String
+    public let displayName: String
+
+    public init(id: UUID, username: String, displayName: String) {
+        self.id = id
+        self.username = username
+        self.displayName = displayName
+    }
+}
+
+public struct AccountLocalDeviceState: Codable, Equatable, Sendable {
+    public let uuid: UUID
+    public let nid: Int
+    public let name: String
+    public let certExp: Int64
+
+    public init(uuid: UUID, nid: Int = 0, name: String, certExp: Int64 = 0) {
+        self.uuid = uuid
+        self.nid = nid
+        self.name = name
+        self.certExp = certExp
+    }
+}
+
+public struct AccountLineState: Codable, Equatable, Identifiable, Sendable {
+    public enum Phase: String, Codable, Sendable {
+        case disabled, starting, needsLogin, needsApproval, running, unavailable, error
+    }
+
+    public let id: String
+    public let kind: String
+    public let name: String
+    public let enrollment: String
+    public let enabled: Bool
+    public let state: Phase
+    public let ip: String
+    public let authURL: String
+    public let message: String
+    public let peers: Int
+
+    public init(id: String, kind: String, name: String, enrollment: String, enabled: Bool,
+                state: Phase, ip: String = "", authURL: String = "", message: String = "", peers: Int = 0) {
+        self.id = id
+        self.kind = kind
+        self.name = name
+        self.enrollment = enrollment
+        self.enabled = enabled
+        self.state = state
+        self.ip = ip
+        self.authURL = authURL
+        self.message = message
+        self.peers = peers
+    }
+}
+
+public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
+    public let uuid: UUID
+    public let nid: Int
+    public let name: String
+    public let platform: String
+    public let model: String
+    public let appVersion: String
+    public let isSelf: Bool
+    public let online: Bool
+    public let lastSeen: Int64
+    public let status: AccountDeviceStatus
+
+    public var id: UUID { uuid }
+
+    private enum CodingKeys: String, CodingKey {
+        case uuid, nid, name, platform, model, appVersion, online, lastSeen, status
+        case isSelf = "self"
+    }
+
+    public init(uuid: UUID, nid: Int, name: String, platform: String, model: String = "",
+                appVersion: String = "", isSelf: Bool = false, online: Bool, lastSeen: Int64 = 0,
+                status: AccountDeviceStatus) {
+        self.uuid = uuid
+        self.nid = nid
+        self.name = name
+        self.platform = platform
+        self.model = model
+        self.appVersion = appVersion
+        self.isSelf = isSelf
+        self.online = online
+        self.lastSeen = lastSeen
+        self.status = status
+    }
+}
+
+public struct AccountSettingsState: Codable, Equatable, Sendable {
+    public let accountDirect: Bool
+    public let confirmAccountDirect: Bool
+
+    public init(accountDirect: Bool = true, confirmAccountDirect: Bool = false) {
+        self.accountDirect = accountDirect
+        self.confirmAccountDirect = confirmAccountDirect
+    }
+}
+
+public struct AccountNoticeState: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let type: String
+    public let text: String
+    public let at: Int64
+
+    public init(id: String, type: String, text: String, at: Int64) {
+        self.id = id
+        self.type = type
+        self.text = text
+        self.at = at
+    }
+}
+
+public struct AccountStateSnapshot: Codable, Equatable, Sendable {
+    public let rev: UInt64
+    public let phase: AccountPhase
+    public let server: AccountServerState
+    public let login: AccountLoginState
+    public let account: AccountProfileState?
+    public let device: AccountLocalDeviceState
+    public let lines: [AccountLineState]
+    public let devices: [AccountPeerState]
+    public let settings: AccountSettingsState
+    public let revoked: [UUID]
+    public let notices: [AccountNoticeState]
+
+    public init(rev: UInt64, phase: AccountPhase, server: AccountServerState = .init(),
+                login: AccountLoginState = .init(), account: AccountProfileState? = nil,
+                device: AccountLocalDeviceState, lines: [AccountLineState] = [], devices: [AccountPeerState] = [],
+                settings: AccountSettingsState = .init(), revoked: [UUID] = [], notices: [AccountNoticeState] = []) {
+        self.rev = rev
+        self.phase = phase
+        self.server = server
+        self.login = login
+        self.account = account
+        self.device = device
+        self.lines = lines
+        self.devices = devices
+        self.settings = settings
+        self.revoked = revoked
+        self.notices = notices
+    }
+}
+
+public struct AccountStateParameters: Encodable, Sendable {
+    public let since: UInt64?
+
+    public init(since: UInt64? = nil) {
+        self.since = since
+    }
+}
+
+public enum AccountStateUpdate: Decodable, Equatable, Sendable {
+    case changed(AccountStateSnapshot)
+    case unchanged(rev: UInt64)
+
+    private enum CodingKeys: String, CodingKey { case rev, unchanged }
+
+    public init(from decoder: any Decoder) throws {
+        let header = try decoder.container(keyedBy: CodingKeys.self)
+        if try header.decodeIfPresent(Bool.self, forKey: .unchanged) == true {
+            self = try .unchanged(rev: header.decode(UInt64.self, forKey: .rev))
+        } else {
+            self = try .changed(AccountStateSnapshot(from: decoder))
+        }
+    }
+}
