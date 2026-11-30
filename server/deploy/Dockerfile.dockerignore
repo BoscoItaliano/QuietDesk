@@ -7,6 +7,9 @@
 !account/kernel/**
 !account/wire/
 !account/wire/**
+!relay/
+!relay/go.mod
+!relay/*.go
 !server/
 !server/go.mod
 !server/go.sum

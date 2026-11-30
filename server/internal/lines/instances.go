@@ -74,10 +74,11 @@ type Service struct {
 	events events.Publisher
 	ctx    context.Context
 
-	changes  sync.Mutex
-	cleaning sync.Mutex
-	mu       sync.Mutex
-	workers  map[string]*policyWorker
+	changes   sync.Mutex
+	cleaning  sync.Mutex
+	grantSync sync.Mutex
+	mu        sync.Mutex
+	workers   map[string]*policyWorker
 }
 
 func New(ctx context.Context, db *sql.DB, cipher *secret.Cipher, clk clock.Clock, publisher events.Publisher) *Service {
@@ -86,8 +87,13 @@ func New(ctx context.Context, db *sql.DB, cipher *secret.Cipher, clk clock.Clock
 
 type storedInstance struct {
 	Instance
-	sealedKey  []byte
-	policyHash string
+	sealedKey         []byte
+	policyHash        string
+	policyPendingHash string
+}
+
+func (i storedInstance) ownsPolicy(hash string) bool {
+	return hash == i.policyHash || hash == i.policyPendingHash
 }
 
 func (i Instance) origin() string {
@@ -102,19 +108,19 @@ func (i Instance) healthy() bool {
 }
 
 const instanceSelect = `SELECT h.id,h.name,h.control_url,h.management_url,h.api_key,h.api_key_expires_at,
-	h.max_accounts,h.max_nodes,h.isolation,h.grants_enabled,h.max_active_grants,h.enabled,h.health_json,h.policy_hash,
+	h.max_accounts,h.max_nodes,h.isolation,h.grants_enabled,h.max_active_grants,h.enabled,h.health_json,h.policy_hash,h.policy_pending_hash,
 	(SELECT count(*) FROM account_hs a WHERE a.instance_id=h.id) FROM hs_instances h`
 
 type scanner interface{ Scan(...any) error }
 
 func scanInstance(r scanner) (storedInstance, error) {
 	var result storedInstance
-	var management, hash sql.NullString
+	var management, hash, pending sql.NullString
 	var health string
 	err := r.Scan(&result.ID, &result.Name, &result.ControlURL, &management, &result.sealedKey, &result.APIKeyExpiresAt,
 		&result.MaxAccounts, &result.MaxNodes, &result.Isolation, &result.GrantsEnabled, &result.MaxActiveGrants,
-		&result.Enabled, &health, &hash, &result.AccountCount)
-	result.ManagementURL, result.policyHash = management.String, hash.String
+		&result.Enabled, &health, &hash, &pending, &result.AccountCount)
+	result.ManagementURL, result.policyHash, result.policyPendingHash = management.String, hash.String, pending.String
 	if err == nil {
 		err = json.Unmarshal([]byte(health), &result.Health)
 	}
@@ -254,7 +260,7 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 		if current.UpdatedAt == nil {
 			return Instance{}, errors.New("Headscale 需使用数据库策略模式")
 		}
-		if (old.origin() != cfg.origin() || old.policyHash != policyHash(current.Text)) && !confirmReplacePolicy {
+		if (old.origin() != cfg.origin() || !old.ownsPolicy(policyHash(current.Text))) && !confirmReplacePolicy {
 			return Instance{}, ErrPolicyConfirmation
 		}
 	}
@@ -265,17 +271,29 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 	worker.mu.Lock()
 	grants := append([]Grant(nil), worker.grants...)
 	worker.mu.Unlock()
-	if !cfg.GrantsEnabled {
+	if !cfg.GrantsEnabled || !cfg.Enabled {
 		grants = nil
 	} else if len(grants) > cfg.MaxActiveGrants {
 		return Instance{}, ErrInstanceInUse
 	}
 	desired := makePolicy(cfg.Isolation, users, grants)
 	if old.ID == "" || old.origin() != cfg.origin() || current.Text != desired {
+		if old.ID != "" && old.origin() == cfg.origin() {
+			var observed string
+			if readErr == nil && old.ownsPolicy(policyHash(current.Text)) {
+				observed = policyHash(current.Text)
+			}
+			if err := s.stagePolicy(ctx, cfg.ID, observed, policyHash(desired)); err != nil {
+				return Instance{}, err
+			}
+		}
 		if err := client.PutPolicy(ctx, desired); err != nil {
 			return Instance{}, err
 		}
 	}
+	worker.mu.Lock()
+	worker.appliedGrants = grants
+	worker.mu.Unlock()
 	cfg.AccountCount = old.AccountCount
 	cfg.Health = Health{Version: version, Nodes: len(nodes), CheckedAt: s.clock.Now().Unix(), Orphans: old.Health.Orphans}
 	rawHealth, err := json.Marshal(cfg.Health)
@@ -291,7 +309,7 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 				api_key=excluded.api_key,api_key_expires_at=excluded.api_key_expires_at,max_accounts=excluded.max_accounts,
 				max_nodes=excluded.max_nodes,isolation=excluded.isolation,grants_enabled=excluded.grants_enabled,
 				max_active_grants=excluded.max_active_grants,enabled=excluded.enabled,health_json=excluded.health_json,
-				policy_hash=excluded.policy_hash`,
+				policy_hash=excluded.policy_hash,policy_pending_hash=NULL`,
 			cfg.ID, cfg.Name, cfg.ControlURL, cfg.ManagementURL, candidate.sealedKey, cfg.APIKeyExpiresAt, cfg.MaxAccounts,
 			cfg.MaxNodes, cfg.Isolation, cfg.GrantsEnabled, cfg.MaxActiveGrants, cfg.Enabled, string(rawHealth), policyHash(desired))
 		if err != nil {
@@ -299,7 +317,7 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 		}
 		return s.changed(ctx, tx, cfg.ID)
 	})
-	if err == nil && !cfg.GrantsEnabled {
+	if err == nil && (!cfg.GrantsEnabled || !cfg.Enabled) {
 		s.schedule(cfg.ID, nil, true)
 	}
 	return cfg.Instance, err
@@ -348,7 +366,8 @@ func resourcesInUse(ctx context.Context, db store.DBTX, id string) (bool, error)
 	var used bool
 	err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_hs WHERE instance_id=?
 		UNION ALL SELECT 1 FROM hs_cleanup WHERE instance_id=?
-		UNION ALL SELECT 1 FROM hs_issued_keys WHERE instance_id=?)`, id, id, id).Scan(&used)
+		UNION ALL SELECT 1 FROM hs_issued_keys WHERE instance_id=?
+		UNION ALL SELECT 1 FROM hs_grants WHERE instance_id=?)`, id, id, id, id).Scan(&used)
 	return used, err
 }
 

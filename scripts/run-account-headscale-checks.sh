@@ -6,10 +6,11 @@ prepare=0
 case "${1:-}" in
     "") connectivity=0 ;;
     --connectivity) connectivity=1 ;;
+    --grants) connectivity=2 ;;
     --prepare) connectivity=0; prepare=1 ;;
-    *) echo "Usage: $0 [--connectivity|--prepare]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--connectivity|--grants|--prepare]" >&2; exit 2 ;;
 esac
-[[ "$#" -le 1 ]] || { echo "Usage: $0 [--connectivity|--prepare]" >&2; exit 2; }
+[[ "$#" -le 1 ]] || { echo "Usage: $0 [--connectivity|--grants|--prepare]" >&2; exit 2; }
 
 version=0.29.8
 work_root="$PWD/work/account-headscale"
@@ -78,7 +79,8 @@ import time
 import urllib.request
 
 binary, scratch, root = (pathlib.Path(arg).resolve() for arg in sys.argv[1:4])
-connectivity = sys.argv[4] == "1"
+connectivity = sys.argv[4] != "0"
+grants = sys.argv[4] == "2"
 server = root / "server"
 tailnet = root / "tailnet"
 
@@ -89,8 +91,10 @@ def build_helpers(state):
     derp = state / "private-derp.test"
     tool = ["go", "-C", str(tailnet)]
     flags = ["-mod=readonly", "-tags", "ts_omit_logtail"]
-    subprocess.run(tool + ["build", *flags, "-o", str(helper), "."], check=True)
     subprocess.run(tool + ["test", "-c", *flags, "-o", str(derp), "./internal/accountnode"], check=True)
+    if grants:
+        return None, None, derp
+    subprocess.run(tool + ["build", *flags, "-o", str(helper), "."], check=True)
 
     # Phase one publishes only the platform line. Build a separately labeled
     # fixture for measuring a second live node without enabling it in the app.
@@ -203,7 +207,11 @@ log:
             minted = json.loads(secret.stdout)
             key = minted if isinstance(minted, str) else minted["api_key"]
             env = dict(os.environ, QUIETDESK_HEADSCALE_URL=origin, QUIETDESK_HEADSCALE_KEY=key)
-            if connectivity:
+            if grants:
+                env.update(QUIETDESK_GRANT_NODE_FIXTURE=str(derp_program), TS_DEBUG_ALWAYS_USE_DERP="true",
+                           TS_DISABLE_PORTMAPPER="true")
+                package, test = "./e2e", "^TestRealHeadscaleSessionGrants$"
+            elif connectivity:
                 env.update(QUIETDESK_ACCOUNT_HELPER=str(helper), QUIETDESK_ACCOUNT_RSS_HELPER=str(rss_helper),
                            TS_DEBUG_ALWAYS_USE_DERP="true", TS_DISABLE_PORTMAPPER="true")
                 package, test = "./e2e", "^TestRealHeadscaleAccountConnectivity$"

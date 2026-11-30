@@ -34,23 +34,29 @@ type Limits struct {
 	DeviceAPI         Bucket `json:"deviceAPI"`
 	SessionAccount    Bucket `json:"sessionAccount"`
 	SessionTarget     Bucket `json:"sessionTarget"`
+	SessionDevice     Bucket `json:"sessionDevice"`
+	SessionIP         Bucket `json:"sessionIP"`
 	SessionConcurrent int    `json:"sessionConcurrent"`
 	Enrollment        Bucket `json:"enrollment"`
 }
 
 type Settings struct {
-	PublicURL    string            `json:"publicURL,omitempty"`
-	AuditDays    int               `json:"auditDays"`
-	Registration string            `json:"registration"`
-	Policy       wire.ServerPolicy `json:"policy"`
-	Limits       Limits            `json:"limits"`
-	POWBits      int               `json:"powBits"`
+	PublicURL     string            `json:"publicURL,omitempty"`
+	AuditDays     int               `json:"auditDays"`
+	Registration  string            `json:"registration"`
+	Policy        wire.ServerPolicy `json:"policy"`
+	Limits        Limits            `json:"limits"`
+	POWBits       int               `json:"powBits"`
+	PlatformRelay bool              `json:"platformRelay"`
+	IDConnect     bool              `json:"idConnect"`
 }
 
 func Defaults() Settings {
 	return Settings{
-		AuditDays:    90,
-		Registration: wire.RegistrationClosed,
+		AuditDays:     90,
+		Registration:  wire.RegistrationClosed,
+		PlatformRelay: true,
+		IDConnect:     true,
 		Policy: wire.ServerPolicy{
 			CertTTL:          DefaultCertTTL,
 			PresenceInterval: DefaultPresenceInterval,
@@ -63,6 +69,7 @@ func Defaults() Settings {
 			RegisterIP: Bucket{5, 3600}, MailPerAddress: Bucket{5, 3600},
 			DeviceCodeIP: Bucket{20, 3600}, DeviceAPI: Bucket{600, 60},
 			SessionAccount: Bucket{20, 3600}, SessionTarget: Bucket{6, 3600}, SessionConcurrent: 3,
+			SessionDevice: Bucket{20, 3600}, SessionIP: Bucket{120, 3600},
 			Enrollment: Bucket{12, 3600},
 		},
 		POWBits: 18,
@@ -136,7 +143,8 @@ func (s Settings) validate() error {
 	}
 	for _, bucket := range []Bucket{
 		s.Limits.LoginIP, s.Limits.LoginFailures, s.Limits.RegisterIP, s.Limits.MailPerAddress,
-		s.Limits.DeviceCodeIP, s.Limits.DeviceAPI, s.Limits.SessionAccount, s.Limits.SessionTarget, s.Limits.Enrollment,
+		s.Limits.DeviceCodeIP, s.Limits.DeviceAPI, s.Limits.SessionAccount, s.Limits.SessionTarget,
+		s.Limits.SessionDevice, s.Limits.SessionIP, s.Limits.Enrollment,
 	} {
 		if bucket.Count < 1 || bucket.Seconds < 1 || bucket.Seconds > 365*24*60*60 {
 			return errors.New("invalid rate limit")

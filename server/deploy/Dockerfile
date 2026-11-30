@@ -5,6 +5,7 @@ ARG TARGETARCH
 WORKDIR /src
 COPY version.json ./
 COPY account/ ./account/
+COPY relay/ ./relay/
 COPY server/ ./server/
 RUN version="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' version.json)" && test -n "$version" \
     && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go -C server build -mod=readonly -trimpath -buildvcs=false \
