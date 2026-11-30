@@ -1,6 +1,6 @@
-# QuietDesk 自托管中继协议
+# QuietDesk 中继协议
 
-节点的 TLS 信令负责登记设备并转发连接。桌面控制与媒体各自在两端做 TLS/DTLS-PSK 认证，节点转发这些通道的密文。本文描述 [Go 节点](../relay/server.go)、[Swift 中继核心](../Sources/QuietDeskCore/RelayProtocol.swift) 与 [Rust 中继核心](../windows/core/src/relay.rs) 共同遵循的 v1 协议。应用支持范围见 [中继实施状态](relay-requirements.md)。
+节点的 TLS 信令负责登记设备并转发连接。自托管接入可使用节点接入码，账号平台中继使用短期票据。连接到中继之后，双方仍须进行桌面认证。节点转发控制和媒体通道的密文。本文描述 [Go 节点](../relay/server.go)、[Swift 中继核心](../Sources/QuietDeskCore/RelayProtocol.swift) 与 [Rust 中继核心](../windows/core/src/relay.rs) 共同遵循的 v1 协议。应用支持范围见[中继使用指南](relay.md)。
 
 ## 外层 TLS 与节点身份
 
@@ -15,22 +15,22 @@ v1 帧使用 4 字节网络序 JSON 长度加 1–8192 字节 JSON。JSON 带 `v
 | 操作 | 处理 |
 | --- | --- |
 | `info` → `nodeInfo` | 返回 `serverVersion` 与 `capabilities`。仅请求指定设备时返回该 UUID 的 `deviceOnline`。`version` 是线格式版本，与程序版本 `serverVersion` 分开。 |
-| `register` → `registered` | 宿主提交设备 UUID 和 32 字节 owner key，节点登记 SHA-256 摘要并发本次在线 `registration`。同一 UUID 后续以原 owner key 证明归属。在线状态与令牌只在进程内。 |
-| `connect` → `incoming` → `accept` → `ready` | 节点向已登记宿主分配随机单次 `circuitID`。宿主另开出站 TLS，携带当前注册令牌与 circuit ID 接管。双方收到 `ready` 后该节点连接转为原始双向字节流，承载内层桌面 TLS。 |
-| `datagram` → `incomingDatagram` → `datagramReady` | 节点生成 16 字节租约 ID 和两把各 32 字节角色密钥。宿主先收到 `side=1` 凭据，以通过认证的 UDP 包就绪。节点再给 Viewer `side=0` 的凭据。macOS 与 Android 被控端都按宿主角色登记与收发。 |
+| `register` → `registered` | 宿主提交设备 UUID 和 32 字节 owner key，节点发本次在线 `registration`。接入码模式保存 owner key 的 SHA-256 摘要，同一 UUID 后续以原 owner key 证明归属。两种模式的在线状态与令牌只在进程内。 |
+| `connect` → `incoming` → `accept` → `ready` | 节点向已登记宿主分配随机单次 `circuitID`。宿主另开出站 TLS，携带当前注册令牌与 circuit ID 接管。双方收到 `ready` 后该节点连接转为原始双向字节流，可先承载账号握手，再用独立电路承载桌面 TLS。 |
+| `datagram` → `incomingDatagram` → `datagramReady` | 节点生成 16 字节租约 ID 和两把各 32 字节角色密钥。宿主先收到 `side=1` 凭据，以通过认证的 UDP 包就绪。节点再给 Viewer `side=0` 的凭据。平台中继的 macOS、Windows 和 Android 被控端可按宿主角色登记与收发。 |
 | `ping` / `pong`、`datagramClosed`、`error` | 登记与租约客户端定期保活（常规 15 秒）。断开、过期或注册失效会释放关联电路和租约。节点返回协议错误码，客户端决定是否重试。 |
 
-节点缺省握手/空闲/待接通期限分别为 5、45、10 秒。申请 UDP 租约等待宿主首包最多 2.5 秒。运行状态重启后需重新登记。持久状态文件只保存归属摘要等索引，损坏或版本无法识别时停止启动并保留现场。Android 入口见 [host_bridge.rs](../android/rust-jni/src/host_bridge.rs)。
+节点默认给予 TLS 握手 5 秒、一般空闲 45 秒、待接通 10 秒。票据 TCP 电路默认空闲期限为 90 秒，可容纳验证码握手中最长 60 秒的现场确认。申请 UDP 租约等待宿主首包最多 2.5 秒。运行状态重启后需重新登记。持久状态文件只保存归属摘要等索引，损坏或版本无法识别时停止启动并保留现场。Android 入口见 [host_bridge.rs](../android/rust-jni/src/host_bridge.rs)。
 
 ## 平台中继票据
 
-节点可用账号服务的 Ed25519 公钥核验可选字符串字段 `ticket`。票据格式、签名标签与签发字段见 [账号线格式 § 12](account/03-wire-formats.md#12-中继票据-qdt1-与中继协议扩展)。
+平台中继节点用账号服务的 Ed25519 公钥核验可选字符串字段 `ticket`，同时检查签发方、目标节点、持票角色、设备绑定和有效期。票据格式、签名标签与签发字段见 [账号线格式 § 12](account/03-wire-formats.md#12-中继票据-qdt1-与中继协议扩展)。
 
-- 启用票据的节点在 `capabilities` 里声明 `ticket`。配置了公钥且请求带票据时，仅按票据鉴权。票据无效或与本次操作不符时统一返回 `unauthorized`。其他请求继续按 `accessKey` 鉴权。
+- 启用票据的节点在 `capabilities` 里声明 `ticket`。配置了公钥且请求带票据时，仅按票据鉴权。票据无效或与本次操作不符时统一返回 `unauthorized`。配置了接入码时，未带票据的请求可以按 `accessKey` 鉴权。节点可以仅启用票据。
 - `host` 票据可为其持票设备发起 `register` 和 `accept`。`register` 仍携带 32 字节 `ownerKey`，票据设备的登记仅保存在内存。接管电路仍需本次注册令牌。
 - `viewer` 票据只能对签发时指定的目标设备发起 `connect` 和 `datagram`。两种票据都可请求 `info`，在线状态只对票据中的持票设备或目标设备返回。
 - 同时启用两种鉴权时，接入码与票据使用各自的在线登记。票据请求寻址到账号设备，接入码请求寻址到自托管设备。
-- 每次建立连接或租约时检查票据到期时间。已建立的登记、电路和数据报租约继续使用自身的保活与超时规则。票据限速由后续阶段启用。
+- 每次建立连接或租约时检查票据到期时间。已建立的登记、电路和数据报租约继续使用自身的保活与超时规则。验证码模式通过中继电路传输 `QDAX1`，临时验证码或固定密码在两端的加密载荷内。桌面控制使用通过握手取得的凭据建立新的加密连接。
 
 ## QDR1 与重放控制
 
@@ -54,10 +54,10 @@ v1 帧使用 4 字节网络序 JSON 长度加 1–8192 字节 JSON。JSON 带 `v
 
 ## 控制和媒体分别选路
 
-协议桥在本机回环接入桌面 TLS/DTLS。控制、独立视频 TCP、bulk 和映射可以各用独立中继电路。`QDP1` 成功只改变该 UDP 租约里的媒体路径，配对控制 TCP 可继续留在中继。禁用打洞或缺少协商时使用 `QDR1` 转发。无法稳定送达 UDP 时，桌面协议仍可回可靠 TCP。两端有可选 `relayRouting` 时才使用含 `mediaFailure` 的媒体恢复提示。当前 `Hello` 可带 `relayTransportV1` 和 `relayDeviceID`。节点地址与固定证书来自本机配置。
+协议桥在本机回环接入桌面 TLS/DTLS。控制、独立视频 TCP、bulk 和映射可以各用独立中继电路。`QDP1` 成功只改变该 UDP 租约里的媒体路径，配对控制 TCP 可继续留在中继。禁用打洞或缺少协商时使用 `QDR1` 转发。无法稳定送达 UDP 时，桌面协议仍可回可靠 TCP。两端有可选 `relayRouting` 时才使用含 `mediaFailure` 的媒体恢复提示。当前 `Hello` 可带 `relayTransportV1` 和 `relayDeviceID`。手动自托管线路的节点地址和固定证书来自本机配置。平台节点地址及证书校验信息来自账号线路计划。验证码模式签发的端到端会话凭据限于桌面作用域。
 
 未声明的可选字段保留 v1 的基础 TCP/UDP 转发，旧节点的缺省 `assist` 或 `probeUDPPort` 不阻断原有连接。只有启用了对应能力的双方才开始打洞、桌面候选交换或扩展恢复。去掉 UDP 后，桌面媒体的回退和旧端规则见 [UDP / TCP 媒体](udp-tcp-transport.md)。
 
 ## 验证入口
 
-中继 Go 测试、Swift 客户端回环和跨端移动互通涵盖节点鉴权、固定证书错误、租约、防重放、模拟线路变化和打洞。使用真实 Go 程序的本机回环仍属于回环证据。公网、蜂窝和多层 NAT 的覆盖见 [中继实施状态](relay-requirements.md)。部署见 [中继服务](../relay/README.md)。
+中继 Go 测试、Swift 客户端回环和跨端移动互通涵盖节点鉴权、固定证书错误、租约、防重放、模拟线路变化和打洞。使用真实 Go 程序的本机回环仍属于回环证据。公网、蜂窝和多层 NAT 的覆盖见 [中继实施状态](relay-requirements.md)。部署见 [中继服务](../relay/README.md) 和 [平台中继票据](../relay/README.md#平台中继票据)。
