@@ -7,6 +7,7 @@ require (
 	golang.org/x/time v0.15.0
 	modernc.org/sqlite v1.59.0
 	quietdesk/account v0.0.0
+	quietdesk/relay v0.0.0
 )
 
 require (
@@ -23,3 +24,5 @@ require (
 )
 
 replace quietdesk/account => ../account
+
+replace quietdesk/relay => ../relay

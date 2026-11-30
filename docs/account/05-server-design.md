@@ -73,13 +73,15 @@
 | `hs_issued_keys` | `instance_id`、`key_id`、`device_uuid`、`account_id`、`expires_at`、`revoke`。仅保存可撤销的上游记录 ID |
 | `account_lines`（阶段三） | `id`、`account_id`、`kind`、`name`、`control_url`、`enrollment`、`secret`（密，可空）、`secret_expires_at`（可空）、`priority`、`enabled` |
 | `relay_nodes`（阶段二） | `id`、`name`、`address`、`cert_sha256`（可空）、`region`、`enabled`、`health_json` |
-| `sessions`（阶段二） | `id`、`viewer_device`、`viewer_account`、`host_device`、`host_account`、`routes_json`、`state`、`result`、`created_at`、`started_at`、`ended_at`、`last_heartbeat_at` |
-| `hs_grants`（阶段二） | `id`、`instance_id`、`session_id`、`src_ip`、`dst_ip`、`dst_port`、`expires_at` |
+| `sessions`（阶段二） | `id`、双方的设备 UUID、账号 ID、9 位设备 ID 与登记代次；获发的公共线路和中继节点、使用的线路类型、状态、结果、结束方、验证失败时间、各会话时间戳与截止时间 |
+| `hs_grants`（阶段二） | `id`（会话 ID）、`instance_id`、`src_ip`、`dst_ip`、`dst_port`、`expires_at` |
+| `session_attempts`、`session_blocks`（阶段二） | 配额窗口内的主控账号、设备、来源 IP、目标设备 ID 和请求时间；自动暂停的账号及截止时间 |
 | `account_relay_configs`（阶段三） | `id`、`account_id`、`name`、`address`、`access_key`（密）、`cert_sha256`（可空） |
 | `audit` | `id`、`at`、`actor_kind`、`actor_id`、`action`、`target`、`ip`、`detail_json` |
 
 - 在线状态保存在内存里，只把 `last_seen_at` 和 `last_ip` 定期写回 `devices`。服务重启后设备在下一次上报时恢复在线。
 - `perms_json` 的键：`platformNetwork`、`personalLines`、`idConnectOut`、`idConnectIn`，默认全为真。
+- 会话的双方 UUID、账号 ID 与登记代次用于拦截撤销、重新登记或账号切换后的旧请求。9 位设备 ID 支持在设备删除后按设备查找保留期内的记录。会话只保留线路类型和节点 ID，票据、验证秘密、TLS 凭据不落入记录或审计。
 - 账号的 `role` 取 `user`、`admin`、`superadmin`；`status` 取 `active`、`disabled`、`pending`（待验证邮箱）。
 
 ## 4. 认证实现要点
@@ -134,7 +136,8 @@ Headscale 须为 v0.29.8 或更新版本，并使用 `policy.mode: database`。v
 - `isolation` 为 `explicit`（默认）时按上例逐账号生成。为 `autogroup_self` 时隔离规则只有一条 `{"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self:*"]}`，已有账号时，账号数量变化不触发写入。首次分配和最后一个账号移除时切换空策略。
 - 规则按账号用户名、再按授权 ID 排序，保证相同输入生成相同文档。内容未变化时不写入。
 - 每个实例一个写入协程，合并 500 毫秒内的变更后整体写入。失败按 1、2、4 秒退避重试并记录到健康状态。
-- 写入方提供"等待某一版本生效"的接口，供会话牵线使用，等待上限 3 秒，以 Headscale 接受并读回该文档为准。节点收到并应用规则须在 WP-09 验证。
+- 写入方提供"等待某一版本生效"的接口，供会话牵线使用，等待上限 3 秒，以 Headscale 接受并读回该文档为准。并发写入合并后，会话只在已读回文档仍包含本次授权时下发线路。节点收到并应用规则须在 WP-09 验证。
+- 写入前持久记录待写入文档的哈希。若当前读回的是上次待写入文档，在准备下一版本时同步确认其哈希。重启后识别已确认文档及已记录的待写入文档，以便清理过期授权。未知文档仍要求管理员确认。
 - 没有任何账号时写入一份 `acls` 为空数组的策略，即全部拒绝。
 
 ### 5.4 节点核实与清理
@@ -165,9 +168,10 @@ Headscale 须为 v0.29.8 或更新版本，并使用 `policy.mode: database`。v
 ## 7. 平台中继与票据（阶段二）
 
 - 管理员登记中继节点：名称、`tls://` 地址、证书指纹（可空）、区域、启停。后台显示节点应使用的启动参数与票据公钥文件内容。
-- 设备的归属节点：v1 取已启用节点中 ID 最小的一个。阶段四可按区域或延迟选择。
+- 设备的归属节点：v1 取已启用、健康且支持票据的节点中 ID 最小的一个。设备仍在另一符合条件的节点在线登记时，可在该节点签发访问它的票据。阶段四可按区域或延迟选择。
 - 票据由 `internal/relay` 用当前票据私钥签发，格式见 [03 § 12](03-wire-formats.md#12-中继票据-qdt1-与中继协议扩展)。
-- 健康检查：每 60 秒用自签的 `viewer` 票据向节点发 `info`，记录版本与能力。节点不具备 `ticket` 能力时标记为不可用。
+- 健康检查：每 60 秒用自签的 `viewer` 票据向节点发 `info`，最多同时检查 8 个节点，记录版本与能力。节点不具备 `ticket` 能力时标记为不可用。固定指纹的连接仍校验主机名、有效期和 TLS 服务器证书用途。
+- `platformRelay` 在平台中继启用且有可用节点时公开。ID 连接启用且有可用中继或支持互通授权的健康公共 Headscale 实例时，公开 `idConnect`。
 
 ## 8. 会话牵线（阶段二）
 
@@ -187,6 +191,7 @@ Headscale 须为 v0.29.8 或更新版本，并使用 `policy.mode: database`。v
 - 收到任一端的心跳后状态变为 `active`，并把对应授权的到期时间延到 90 秒后。
 - 清理协程每 5 秒运行一次：结束过期与心跳超时的会话，删除到期的授权并触发策略写入，推送 `session.ended`。
 - 任一端调用 `end` 立即结束。`result` 写入审计，并按 [08 § 4](08-security.md#4-滥用防护) 计入主控账号的失败计数。
+- 主控先结束时，被控端可以在原截止时间前补报一次 `bad_secret`。失败以被控端签名的上报为准，补报不更新终止结果或线路。
 - 服务启动时先清理全部已过期的授权，再对每个实例重新生成一次策略。
 
 ## 9. 管理后台与个人中心

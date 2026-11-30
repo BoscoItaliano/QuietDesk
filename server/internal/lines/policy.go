@@ -73,15 +73,16 @@ func (s *Service) userNames(ctx context.Context, id string) ([]string, error) {
 }
 
 type policyWorker struct {
-	mu        sync.Mutex
-	operation sync.Mutex
-	wake      chan struct{}
-	updated   chan struct{}
-	version   uint64
-	applied   uint64
-	grants    []Grant
-	running   bool
-	terminal  error
+	mu            sync.Mutex
+	operation     sync.Mutex
+	wake          chan struct{}
+	updated       chan struct{}
+	version       uint64
+	applied       uint64
+	grants        []Grant
+	appliedGrants []Grant
+	running       bool
+	terminal      error
 }
 
 func (s *Service) worker(id string) *policyWorker {
@@ -166,6 +167,15 @@ func (s *Service) WaitForPolicy(ctx context.Context, id string, version uint64) 
 	}
 }
 
+func (s *Service) SessionGrantApplied(instance, session string) bool {
+	item := s.worker(instance)
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.terminal == nil && slices.ContainsFunc(item.appliedGrants, func(grant Grant) bool {
+		return grant.ID == session
+	})
+}
+
 func (s *Service) runPolicy(id string, item *policyWorker) {
 	for {
 		select {
@@ -185,7 +195,15 @@ func (s *Service) runPolicy(id string, item *policyWorker) {
 				break
 			}
 			item.operation.Lock()
-			err := s.applyPolicy(s.ctx, id, grants)
+			appliedGrants, err := s.applyPolicy(s.ctx, id, grants)
+			if err == nil {
+				item.mu.Lock()
+				item.applied = version
+				item.appliedGrants = appliedGrants
+				close(item.updated)
+				item.updated = make(chan struct{})
+				item.mu.Unlock()
+			}
 			item.operation.Unlock()
 			if errors.Is(err, sql.ErrNoRows) {
 				item.mu.Lock()
@@ -195,11 +213,6 @@ func (s *Service) runPolicy(id string, item *policyWorker) {
 				return
 			}
 			if err == nil {
-				item.mu.Lock()
-				item.applied = version
-				close(item.updated)
-				item.updated = make(chan struct{})
-				item.mu.Unlock()
 				break
 			}
 			_, _ = s.db.ExecContext(s.ctx, `UPDATE hs_instances SET health_json=json_set(health_json,'$.policyFailed',json('true')) WHERE id=?`, id)
@@ -211,39 +224,50 @@ func (s *Service) runPolicy(id string, item *policyWorker) {
 	}
 }
 
-func (s *Service) applyPolicy(ctx context.Context, id string, grants []Grant) error {
+func (s *Service) applyPolicy(ctx context.Context, id string, grants []Grant) ([]Grant, error) {
 	item, err := instance(ctx, s.db, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	client, err := s.client(item)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	users, err := s.userNames(ctx, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if !item.GrantsEnabled {
+	if !item.GrantsEnabled || !item.Enabled {
 		grants = nil
 	}
 	want := makePolicy(item.Isolation, users, grants)
 	current, err := client.Policy(ctx)
 	if err != nil && !errors.Is(err, headscale.ErrPolicyMissing) {
-		return err
+		return nil, err
 	}
+	var observed string
 	if err == nil {
-		if current.UpdatedAt == nil || (current.Text != want && item.policyHash != policyHash(current.Text)) {
-			return ErrPolicyConfirmation
+		observed = policyHash(current.Text)
+		if current.UpdatedAt == nil || (current.Text != want && !item.ownsPolicy(observed)) {
+			return nil, ErrPolicyConfirmation
 		}
 	}
 	if current.Text != want {
+		if err := s.stagePolicy(ctx, id, observed, policyHash(want)); err != nil {
+			return nil, err
+		}
 		if err := client.PutPolicy(ctx, want); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE hs_instances SET policy_hash=?,
+	_, err = s.db.ExecContext(ctx, `UPDATE hs_instances SET policy_hash=?,policy_pending_hash=NULL,
 		health_json=json_set(health_json,'$.policyFailed',json('false')) WHERE id=?`, policyHash(want), id)
+	return grants, err
+}
+
+func (s *Service) stagePolicy(ctx context.Context, id, observed, next string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE hs_instances SET policy_hash=COALESCE(NULLIF(?,''),policy_hash),
+		policy_pending_hash=? WHERE id=?`, observed, next, id)
 	return err
 }
 

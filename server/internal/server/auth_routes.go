@@ -22,6 +22,8 @@ import (
 	"quietdesk/server/internal/mail"
 	"quietdesk/server/internal/presence"
 	"quietdesk/server/internal/ratelimit"
+	"quietdesk/server/internal/relay"
+	"quietdesk/server/internal/sessions"
 	"quietdesk/server/internal/store"
 )
 
@@ -35,6 +37,8 @@ type Services struct {
 	EventStream *events.Stream
 	Presence    *presence.Service
 	Lines       *lines.Service
+	Relay       *relay.Service
+	Sessions    *sessions.Service
 	Mail        *mail.Stored
 
 	db      *sql.DB
@@ -61,14 +65,17 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 	if lifecycle == nil {
 		lifecycle = context.Background()
 	}
+	presenceService := presence.New(db, ring.Clock, eventStream)
+	lineService := lines.New(lifecycle, db, ring.Cipher, ring.Clock, eventSink)
+	relayService := &relay.Service{DB: db, Ring: ring, ServerID: options.ServerID}
 	return &Services{
 		Accounts: &accounts.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher,
 			Passwords: auth.NewPasswords(), Proofs: proofs, Limits: limits, Mail: sender, Events: eventSink, Audit: log, Logger: logger},
 		Devices: &devices.Service{DB: db, Clock: ring.Clock, Ring: ring, ServerID: options.ServerID, Events: eventSink, Audit: log},
 		Guard:   auth.NewGuard(db, ring.Clock, limits, options.Proxy), Proofs: proofs, Limiter: limits, Events: eventSink, Mail: sender,
-		EventStream: eventStream, Presence: presence.New(db, ring.Clock, eventStream),
-		Lines: lines.New(lifecycle, db, ring.Cipher, ring.Clock, eventSink),
-		db:    db, ring: ring, options: options, logger: logger,
+		EventStream: eventStream, Presence: presenceService, Lines: lineService, Relay: relayService,
+		Sessions: &sessions.Service{DB: db, Clock: ring.Clock, Events: eventSink, Lines: lineService, Relay: relayService, Presence: presenceService, Logger: logger},
+		db:       db, ring: ring, options: options, logger: logger,
 	}
 }
 

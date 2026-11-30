@@ -35,6 +35,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 	services.mountAuth(mux)
 	services.mountDirectory(mux)
 	services.mountLines(mux)
+	services.mountSessions(mux)
 	services.mountWeb(mux)
 	services.startDirectory(options.Lifecycle)
 	if options.Mount != nil {
@@ -56,6 +57,21 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		}
 		features := options.Features
 		features.DeviceRecordID = true
+		features.PlatformRelay, features.IDConnect = false, false
+		if settings.PlatformRelay {
+			features.PlatformRelay, err = services.Relay.Available(ctx)
+		}
+		if err == nil && settings.IDConnect {
+			features.IDConnect = features.PlatformRelay
+			if !features.IDConnect {
+				features.IDConnect, err = services.Lines.CanGrant(ctx)
+			}
+		}
+		if err != nil {
+			logger.Error("cannot load route availability")
+			httpx.Error(w, wire.CodeUnavailable, "服务暂不可用")
+			return
+		}
 		httpx.JSON(w, http.StatusOK, wire.ServerInfo{
 			ServerID: options.ServerID, Name: options.Name, Version: options.Version,
 			Time: ring.Clock.Now().Unix(), Registration: settings.Registration, WebURL: settings.Origin(options.PublicURL),

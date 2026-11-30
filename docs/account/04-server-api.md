@@ -221,14 +221,19 @@
 
 ```json
 {"session": "s_...", "expiresAt": 1764460920, "routes": ["line", "relay"],
- "viewer": {"uuid": "<deviceUUID>", "nid": 987654321, "name": "小李的手机", "platform": "ios", "account": "小李"}}
+ "viewer": {"uuid": "<deviceUUID>", "nid": 987654321, "name": "小李的手机", "platform": "ios",
+            "account": "小李", "accountID": "<accountID>"}}
 ```
+
+`viewer.account` 用于显示。可选 `viewer.accountID` 来自通过签名验证的主控身份，供被控端与握手设备证书的所属账号核对。事件仍只送达目标被控设备。
 
 **心跳与结束**
 
 - 主控与被控两端在握手通过后各自每 30 秒发一次心跳。`state` 取 `connecting`、`active`。
+- 心跳的 `route` 取会话已获发的 `line` 或 `relay`，`line:platform` 等同于 `line`。
 - `result` 取 `ok`、`bad_secret`、`denied`、`locked`、`failed`、`timeout`。被控端在握手失败时也要上报，用于 [08 § 4](08-security.md#4-滥用防护) 的计数。
 - 会话结束时账号服务撤销临时互通授权，并向另一端推送 `session.ended`。
+- 服务端把主控提交的 `bad_secret` 记为 `failed`。主控先结束一个仍有效的会话时，被控端可以在原截止时间前补报一次 `bad_secret`。补报只记滥用计数与审计，已结束的会话及其授权保持结束。
 
 **中继票据**
 
@@ -287,4 +292,5 @@
 | 设备码申请 | 每 IP 每小时 20 次 |
 | 设备接口 | 每设备每分钟 600 次 |
 | 申请会话（阶段二） | 每账号每小时 20 次；每账号对同一目标每小时 6 次；每账号并发 3 个 |
+| ID 连接来源（阶段二） | 每设备每小时 20 次；每来源 IP 每小时 120 次。设备限额随设备 UUID 保留，来源 IP 使用可信代理策略 |
 | 入网密钥 | 每设备每线路每小时 12 次 |
