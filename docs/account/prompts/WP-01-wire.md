@@ -27,7 +27,7 @@
 - `QDAX1`（03 § 9.2 至 9.5）：`V1`、`H1` 的编码与解析；`th1`、`th2`；密钥派生；`V2`、`H2` 的封装与打开；明文 JSON 的类型；失败原因常量及其中文提示。只提供纯函数，状态机属于 WP-08。
 - 中继票据（03 § 12.1）：签发、解析、校验。
 - 接口数据结构（04 全文）：阶段一接口的请求与响应类型、事件类型、错误码常量和统一的错误结构。阶段二、三的类型由后续工作包补充。
-- 测试向量（03 § 13）：`account/wire/testdata/vectors.json` 由固定种子生成。提供 `go test -run TestVectors -update ./wire` 重新生成，默认只校验。
+- 测试向量（03 § 13）：`account/wire/testdata/vectors.json` 由固定种子生成。提供 `go -C account test ./wire -run '^TestVectors$' -update` 重新生成，默认只校验。
 - `scripts/run-account-go-checks.sh`：依次对 `account/` 和（存在时）`server/` 运行 `gofmt -l`、`go vet ./...`、`go test ./...`，任一失败即退出。写法参照 `scripts/run-all-checks.sh`。
 
 ## 不在范围内
@@ -41,7 +41,7 @@
 - `./scripts/run-account-go-checks.sh` 通过。
 - `go -C account test -count=2 ./wire` 两次结果一致，`testdata/vectors.json` 无变化。
 - `go -C account list -m all` 只列出本模块，没有第三方依赖。
-- 测试至少覆盖：每种格式的往返；签名被篡改、前缀错误、超长、过期、`iss` 不符、`kid` 未知时校验失败；`QDAX1` 两端用各自密钥得到相同的 `kV`、`kH`，篡改 `V1`、`H1` 任一字节后解密失败；`viewer` 票据的 `tgt` 与 `k` 判定。
+- 测试至少覆盖：每种格式的往返；签名被篡改、前缀错误、超长、过期、`iss` 不符、`kid` 未知时校验失败；`QDAX1` 两端用各自密钥得到相同的 `kV`、`kH`，篡改 `V1` 或 `H1core` 任一字节后解密失败，篡改 `H1` 的签名后验签失败；`viewer` 票据的 `tgt` 与 `k` 判定。
 - `git diff --check` 通过。
 
 ## 交付

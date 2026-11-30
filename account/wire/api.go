@@ -1,0 +1,408 @@
+package wire
+
+import (
+	"crypto/ed25519"
+	"encoding/json"
+	"net/http"
+)
+
+const (
+	APIPrefix       = "/api/v1"
+	MaxAPIBodyBytes = 64 * 1024
+
+	RegistrationClosed = "closed"
+	RegistrationInvite = "invite"
+	RegistrationOpen   = "open"
+)
+
+type ServerInfo struct {
+	ServerID     string         `json:"serverID"`
+	Name         string         `json:"name"`
+	Version      string         `json:"version"`
+	Time         int64          `json:"time"`
+	Registration string         `json:"registration"`
+	WebURL       string         `json:"webURL"`
+	Features     ServerFeatures `json:"features"`
+	CertKeys     []SigningKey   `json:"certKeys"`
+	TicketKeys   []SigningKey   `json:"ticketKeys"`
+	Policy       ServerPolicy   `json:"policy"`
+}
+
+type ServerFeatures struct {
+	PlatformNetwork bool `json:"platformNetwork"`
+	PlatformRelay   bool `json:"platformRelay"`
+	IDConnect       bool `json:"idConnect"`
+	PersonalLines   bool `json:"personalLines"`
+}
+
+type SigningKey struct {
+	KID string `json:"kid"`
+	Pub string `json:"pub"`
+}
+
+func (key SigningKey) PublicKey() (ed25519.PublicKey, error) {
+	return decodeB64USize(key.Pub, ed25519.PublicKeySize)
+}
+
+type ServerPolicy struct {
+	CertTTL          int64             `json:"certTTL"`
+	PresenceInterval int               `json:"presenceInterval"`
+	MinClient        map[string]string `json:"minClient"`
+}
+
+type POWPurpose string
+
+const (
+	POWRegister   POWPurpose = "register"
+	POWLogin      POWPurpose = "login"
+	POWForgot     POWPurpose = "forgot"
+	POWDeviceCode POWPurpose = "deviceCode"
+)
+
+type POWChallengeRequest struct {
+	Purpose POWPurpose `json:"purpose"`
+}
+
+type DeviceRegistration struct {
+	UUID       string   `json:"uuid"`
+	Name       string   `json:"name"`
+	Platform   string   `json:"platform"`
+	Model      string   `json:"model"`
+	AppVersion string   `json:"appVersion"`
+	OSVersion  string   `json:"osVersion"`
+	SignPub    string   `json:"signPub"`
+	Caps       []string `json:"caps"`
+}
+
+func (device DeviceRegistration) PublicKey() (ed25519.PublicKey, error) {
+	return decodeB64USize(device.SignPub, ed25519.PublicKeySize)
+}
+
+type LoginRequest struct {
+	Username string             `json:"username"`
+	Password string             `json:"password"`
+	TOTP     string             `json:"totp,omitempty"`
+	POW      *POWSolution       `json:"pow,omitempty"`
+	Device   DeviceRegistration `json:"device"`
+}
+
+type EnrollRequest struct {
+	Token  string             `json:"token"`
+	Device DeviceRegistration `json:"device"`
+}
+
+type DeviceCodeRequest struct {
+	Device DeviceRegistration `json:"device"`
+	POW    *POWSolution       `json:"pow,omitempty"`
+}
+
+type DeviceCodeResponse struct {
+	UserCode  string `json:"userCode"`
+	PollToken string `json:"pollToken"`
+	ExpiresAt int64  `json:"expiresAt"`
+	Interval  int    `json:"interval"`
+}
+
+type DeviceCodePollRequest struct {
+	PollToken string `json:"pollToken"`
+}
+
+type DeviceCodePendingResponse struct {
+	Status string `json:"status"`
+}
+
+type AccountSummary struct {
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"displayName"`
+	Role        string `json:"role"`
+}
+
+type DeviceSummary struct {
+	UUID string `json:"uuid"`
+	NID  int    `json:"nid"`
+	Name string `json:"name"`
+}
+
+type LoginResponse struct {
+	Account    AccountSummary `json:"account"`
+	Device     DeviceSummary  `json:"device"`
+	Cert       string         `json:"cert"`
+	CertExp    int64          `json:"certExp"`
+	ServerTime int64          `json:"serverTime"`
+}
+
+type CertificateResponse struct {
+	Cert    string `json:"cert"`
+	CertExp int64  `json:"certExp"`
+}
+
+type DirectoryResponse struct {
+	Rev     int64             `json:"rev"`
+	Devices []DirectoryDevice `json:"devices"`
+}
+
+type DirectoryDevice struct {
+	UUID          string              `json:"uuid"`
+	NID           int                 `json:"nid"`
+	Name          string              `json:"name"`
+	Platform      string              `json:"platform"`
+	Model         string              `json:"model"`
+	AppVersion    string              `json:"appVersion"`
+	Caps          []string            `json:"caps"`
+	Online        bool                `json:"online"`
+	LastSeen      int64               `json:"lastSeen"`
+	Sharing       *bool               `json:"sharing,omitempty"`
+	Port          int                 `json:"port,omitempty"`
+	UDP           *bool               `json:"udp,omitempty"`
+	AccountDirect *bool               `json:"accountDirect,omitempty"`
+	LAN           []string            `json:"lan,omitzero"`
+	Lines         []DirectoryLine     `json:"lines,omitzero"`
+	Relay         *RelayPresence      `json:"relay,omitempty"`
+	IDConnect     *DirectoryIDConnect `json:"idConnect,omitempty"`
+}
+
+type DirectoryLine struct {
+	Line string `json:"line"`
+	IP   string `json:"ip"`
+}
+
+type DirectoryIDConnect struct {
+	Accept bool `json:"accept"`
+}
+
+type RenameDeviceRequest struct {
+	Name string `json:"name"`
+}
+
+type PresenceRequest struct {
+	Sharing       bool               `json:"sharing"`
+	Port          int                `json:"port"`
+	UDP           bool               `json:"udp"`
+	AccountDirect bool               `json:"accountDirect"`
+	LAN           []string           `json:"lan"`
+	Lines         []PresenceLine     `json:"lines"`
+	Relay         *RelayPresence     `json:"relay,omitempty"`
+	IDConnect     *IDConnectPresence `json:"idConnect,omitempty"`
+	AppVersion    string             `json:"appVersion"`
+	Caps          []string           `json:"caps"`
+}
+
+type PresenceLine struct {
+	Line  string `json:"line"`
+	IP    string `json:"ip"`
+	State string `json:"state"`
+}
+
+type RelayPresence struct {
+	Node   string `json:"node"`
+	Online bool   `json:"online"`
+}
+
+type IDConnectPresence struct {
+	Accept  bool `json:"accept"`
+	Confirm bool `json:"confirm"`
+}
+
+type PresenceResponse struct {
+	OK       bool  `json:"ok"`
+	Interval int   `json:"interval"`
+	Rev      int64 `json:"rev"`
+}
+
+type SessionAuditRequest struct {
+	Peer      string `json:"peer"`
+	Role      string `json:"role"`
+	Mode      string `json:"mode"`
+	Route     string `json:"route"`
+	StartedAt int64  `json:"startedAt"`
+	EndedAt   int64  `json:"endedAt"`
+	Result    string `json:"result"`
+	Reason    string `json:"reason"`
+}
+
+type EventType string
+
+const (
+	EventDirectoryChanged EventType = "directory.changed"
+	EventDeviceRevoked    EventType = "device.revoked"
+	EventAccountSignedOut EventType = "account.signedOut"
+	EventLinesChanged     EventType = "lines.changed"
+	EventPolicyChanged    EventType = "policy.changed"
+	EventNewDevice        EventType = "notice.newDevice"
+)
+
+type EventsResponse struct {
+	Cursor int64   `json:"cursor"`
+	Events []Event `json:"events,omitzero"`
+	Reset  bool    `json:"reset,omitempty"`
+}
+
+type Event struct {
+	Seq  int64           `json:"seq"`
+	Type EventType       `json:"type"`
+	Data json.RawMessage `json:"data"`
+}
+
+type RevisionEvent struct {
+	Rev int64 `json:"rev"`
+}
+
+type DeviceRevokedEvent struct {
+	UUID string `json:"uuid"`
+}
+
+type AccountSignedOutEvent struct {
+	Reason string `json:"reason"`
+}
+
+type NewDeviceEvent struct {
+	UUID     string `json:"uuid"`
+	Name     string `json:"name"`
+	Platform string `json:"platform"`
+	At       int64  `json:"at"`
+}
+
+type LinesResponse struct {
+	Rev   int64  `json:"rev"`
+	Lines []Line `json:"lines"`
+}
+
+type Line struct {
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	ControlURL string `json:"controlURL"`
+	Enrollment string `json:"enrollment"`
+	Priority   int    `json:"priority"`
+	Hostname   string `json:"hostname,omitempty"`
+	Available  bool   `json:"available"`
+	Reason     string `json:"reason"`
+}
+
+type LineEnrollResponse struct {
+	Mode      string `json:"mode"`
+	AuthKey   string `json:"authKey,omitempty"`
+	ExpiresAt int64  `json:"expiresAt,omitempty"`
+}
+
+type LineNodeRequest struct {
+	IP       string `json:"ip"`
+	Hostname string `json:"hostname"`
+}
+
+type LineNodeResponse struct {
+	OK       bool `json:"ok"`
+	Verified bool `json:"verified"`
+}
+
+type EnrollmentTokenResponse struct {
+	Token     string `json:"token"`
+	Link      string `json:"link"`
+	ExpiresAt int64  `json:"expiresAt"`
+}
+
+type DeviceCodeInfoResponse struct {
+	Device PendingDevice `json:"device"`
+}
+
+type PendingDevice struct {
+	Name      string `json:"name"`
+	Platform  string `json:"platform"`
+	Model     string `json:"model"`
+	IP        string `json:"ip"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+type DeviceCodeApprovalRequest struct {
+	Approve bool `json:"approve"`
+}
+
+type WebLinkResponse struct {
+	URL       string `json:"url"`
+	ExpiresAt int64  `json:"expiresAt"`
+}
+
+type EmptyRequest struct{}
+
+type OKResponse struct {
+	OK bool `json:"ok"`
+}
+
+type ErrorCode string
+
+const (
+	CodeBadRequest         ErrorCode = "bad_request"
+	CodeClockSkew          ErrorCode = "clock_skew"
+	CodeBadSignature       ErrorCode = "bad_signature"
+	CodeDeviceRevoked      ErrorCode = "device_revoked"
+	CodeInvalidCredentials ErrorCode = "invalid_credentials"
+	CodeTOTPRequired       ErrorCode = "totp_required"
+	CodeTOTPInvalid        ErrorCode = "totp_invalid"
+	CodeAccountDisabled    ErrorCode = "account_disabled"
+	CodeEmailUnverified    ErrorCode = "email_unverified"
+	CodeNotAllowed         ErrorCode = "not_allowed"
+	CodeDenied             ErrorCode = "denied"
+	CodeNotFound           ErrorCode = "not_found"
+	CodeTargetUnavailable  ErrorCode = "target_unavailable"
+	CodeDeviceConflict     ErrorCode = "device_conflict"
+	CodeDeviceLimit        ErrorCode = "device_limit"
+	CodeNoRoute            ErrorCode = "no_route"
+	CodeLineUnavailable    ErrorCode = "line_unavailable"
+	CodeCapacity           ErrorCode = "capacity"
+	CodeExpired            ErrorCode = "expired"
+	CodeTokenInvalid       ErrorCode = "token_invalid"
+	CodeClientTooOld       ErrorCode = "client_too_old"
+	CodePOWRequired        ErrorCode = "pow_required"
+	CodePOWInvalid         ErrorCode = "pow_invalid"
+	CodeRateLimited        ErrorCode = "rate_limited"
+	CodeQuotaExceeded      ErrorCode = "quota_exceeded"
+	CodeUpstreamError      ErrorCode = "upstream_error"
+	CodeRelayUnavailable   ErrorCode = "relay_unavailable"
+	CodeUnavailable        ErrorCode = "unavailable"
+)
+
+func (code ErrorCode) HTTPStatus() int {
+	switch code {
+	case CodeBadRequest, CodeClockSkew:
+		return http.StatusBadRequest
+	case CodeBadSignature, CodeDeviceRevoked, CodeInvalidCredentials, CodeTOTPRequired, CodeTOTPInvalid:
+		return http.StatusUnauthorized
+	case CodeAccountDisabled, CodeEmailUnverified, CodeNotAllowed, CodeDenied:
+		return http.StatusForbidden
+	case CodeNotFound, CodeTargetUnavailable:
+		return http.StatusNotFound
+	case CodeDeviceConflict, CodeDeviceLimit, CodeNoRoute, CodeLineUnavailable, CodeCapacity:
+		return http.StatusConflict
+	case CodeExpired, CodeTokenInvalid:
+		return http.StatusGone
+	case CodeClientTooOld:
+		return http.StatusUpgradeRequired
+	case CodePOWRequired, CodePOWInvalid:
+		return http.StatusPreconditionRequired
+	case CodeRateLimited, CodeQuotaExceeded:
+		return http.StatusTooManyRequests
+	case CodeUpstreamError:
+		return http.StatusBadGateway
+	case CodeRelayUnavailable, CodeUnavailable:
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+type APIError struct {
+	Code       ErrorCode `json:"code"`
+	Message    string    `json:"message"`
+	RetryAfter int       `json:"retryAfter,omitempty"`
+}
+
+func (err APIError) Error() string {
+	return string(err.Code) + ": " + err.Message
+}
+
+type ErrorResponse struct {
+	Error      APIError      `json:"error"`
+	ServerTime *int64        `json:"serverTime,omitempty"`
+	Challenge  *POWChallenge `json:"challenge,omitempty"`
+}
