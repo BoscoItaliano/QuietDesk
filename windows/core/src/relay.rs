@@ -10,7 +10,7 @@ use openssl::pkey::PKey;
 use openssl::rand::rand_bytes;
 use openssl::sha::sha256;
 use openssl::sign::Signer;
-use openssl::ssl::{Ssl, SslContext, SslMethod, SslVerifyMode, SslVersion};
+use openssl::ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslVerifyMode, SslVersion};
 use openssl::x509::store::X509StoreBuilder;
 use openssl::x509::verify::{X509VerifyFlags, X509VerifyParam, X509VerifyParamRef};
 use openssl::x509::{X509, X509PurposeId, X509Ref, X509StoreContext};
@@ -29,6 +29,13 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_openssl::SslStream;
 use uuid::Uuid;
+
+#[cfg(any(target_os = "android", test))]
+mod android_trust;
+#[cfg(target_os = "android")]
+pub use android_trust::install_android_relay_system_anchors;
+#[cfg(windows)]
+mod windows_trust;
 
 pub const RELAY_VERSION: u8 = 1;
 pub const MAX_RELAY_MESSAGE_BYTES: usize = 8_192;
@@ -641,26 +648,53 @@ impl From<Option<RelayNodeCertificate>> for RelayTrust {
     }
 }
 
-pub async fn connect_relay_tls(endpoint: &RelayEndpoint, trust: &RelayTrust) -> Result<SslStream<TcpStream>> {
+fn relay_tls_builder() -> Result<SslContextBuilder> {
     let mut builder = SslContext::builder(SslMethod::tls_client()).map_err(|e| DeskError::platform(format!("Relay TLS: {e}")))?;
     builder.set_min_proto_version(Some(SslVersion::TLS1_2)).map_err(|e| DeskError::platform(format!("Relay TLS version: {e}")))?;
     builder.set_verify(SslVerifyMode::PEER);
+    Ok(builder)
+}
 
+#[cfg(not(any(windows, target_os = "android")))]
+fn system_relay_tls_context() -> Result<SslContext> {
+    let mut builder = relay_tls_builder()?;
+    builder.set_default_verify_paths().map_err(|_| DeskError::Pairing("无法加载系统根证书库".into()))?;
+    Ok(builder.build())
+}
+
+#[cfg(windows)]
+fn system_relay_tls_context() -> Result<SslContext> {
+    let mut builder = relay_tls_builder()?;
+    // CryptoAPI verifies the peer below while the stream is private.
+    builder.set_verify(SslVerifyMode::NONE);
+    Ok(builder.build())
+}
+
+#[cfg(target_os = "android")]
+use android_trust::context as system_relay_tls_context;
+
+fn relay_tls_context(endpoint: &RelayEndpoint, trust: &RelayTrust) -> Result<SslContext> {
     match trust {
         RelayTrust::Certificate(pinned) => {
             pinned.validate_for(endpoint)?;
+            let mut builder = relay_tls_builder()?;
             let mut store = X509StoreBuilder::new().map_err(|e| DeskError::platform(format!("X509Store: {e}")))?;
             store.add_cert(pinned.to_x509()?).map_err(|_| DeskError::Pairing("无法配置中继固定证书".into()))?;
             builder.set_verify_cert_store(store.build()).map_err(|_| DeskError::Pairing("无法应用中继固定证书".into()))?;
+            Ok(builder.build())
         }
-        RelayTrust::System => {
-            builder.set_default_verify_paths().map_err(|_| DeskError::Pairing("无法加载系统根证书库".into()))?;
-        }
+        RelayTrust::System => system_relay_tls_context(),
         // The negotiated stream stays private until the presented leaf passes the pin and identity checks below.
-        RelayTrust::Fingerprint(_) => builder.set_verify(SslVerifyMode::NONE),
+        RelayTrust::Fingerprint(_) => {
+            let mut builder = relay_tls_builder()?;
+            builder.set_verify(SslVerifyMode::NONE);
+            Ok(builder.build())
+        }
     }
+}
 
-    let context = builder.build();
+pub async fn connect_relay_tls(endpoint: &RelayEndpoint, trust: &RelayTrust) -> Result<SslStream<TcpStream>> {
+    let context = relay_tls_context(endpoint, trust)?;
     let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((endpoint.host.as_str(), endpoint.port)))
         .await
         .map_err(|_| DeskError::Network("连接中继节点超时".into()))??;
@@ -670,12 +704,15 @@ pub async fn connect_relay_tls(endpoint: &RelayEndpoint, trust: &RelayTrust) -> 
     if endpoint.host.parse::<IpAddr>().is_err() {
         ssl.set_hostname(&endpoint.host).map_err(|_| DeskError::Pairing("中继 SNI 设置失败".into()))?;
     }
-    if !matches!(trust, RelayTrust::Fingerprint(_)) {
-        set_relay_identity(ssl.param_mut(), endpoint)?;
+    match trust {
+        RelayTrust::Certificate(_) => set_relay_identity(ssl.param_mut(), endpoint)?,
+        RelayTrust::System if !cfg!(windows) => set_relay_identity(ssl.param_mut(), endpoint)?,
+        _ => {}
     }
 
     let mut stream = SslStream::new(ssl, tcp).map_err(|e| DeskError::platform(format!("SslStream: {e}")))?;
-    match tokio::time::timeout(Duration::from_secs(10), Pin::new(&mut stream).connect()).await {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    match tokio::time::timeout_at(deadline, Pin::new(&mut stream).connect()).await {
         Ok(Ok(())) => {}
         Ok(Err(_)) => {
             return Err(DeskError::Pairing("中继服务证书校验或 TLS 握手失败；请核对节点地址、有效期及已固定的节点证书".into()));
@@ -686,7 +723,10 @@ pub async fn connect_relay_tls(endpoint: &RelayEndpoint, trust: &RelayTrust) -> 
     let peer_leaf = || stream.ssl().peer_certificate().ok_or_else(|| DeskError::Pairing("中继节点未提供证书".into()));
     let mismatch = || DeskError::Pairing("中继节点证书指纹与已固定证书不一致".into());
     match trust {
-        RelayTrust::System => {}
+        RelayTrust::System => {
+            #[cfg(windows)]
+            windows_trust::verify(stream.ssl(), peer_leaf()?, endpoint, deadline).await?;
+        }
         RelayTrust::Certificate(pinned) => {
             let leaf_der = peer_leaf()?.to_der().map_err(|_| DeskError::Pairing("无法读取中继节点证书".into()))?;
             if leaf_der.len() != pinned.der().len() || !memcmp::eq(&leaf_der, pinned.der()) {
