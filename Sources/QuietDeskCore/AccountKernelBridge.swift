@@ -143,6 +143,7 @@ public struct AccountExchangeDecision: Codable, Equatable, Sendable {
     public let action: Action
     public let scope: ConnectionCredentialScope
     public let exp: Int64
+    public let expiresInMs: Int64?
     public let peer: Peer
 }
 

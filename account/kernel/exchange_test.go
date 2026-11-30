@@ -367,6 +367,37 @@ func TestHostRejectsAuthenticatedFailuresAndDenial(t *testing.T) {
 	}
 }
 
+func TestHostDecisionLifetimeUsesCorrectedClock(t *testing.T) {
+	f := newExchangeFixture(t)
+	const viewerCertificateLifetime = 37 * time.Minute
+	viewer := f.kernel(t, fixtureAccount, viewerCertificateLifetime)
+	host := f.kernel(t, fixtureAccount, 2*time.Hour)
+	const clockCorrection = 6*time.Minute + 237*time.Millisecond + 500*time.Microsecond
+	host.client.offset.Store(int64(clockCorrection))
+
+	session, keys, transcript, step := rawViewer(t, viewer, host, wire.ExchangeAccount, false)
+	decision := step.Decision
+	if decision == nil {
+		t.Fatalf("host omitted the decision: %+v", step.Rejected)
+	}
+	if want := (viewerCertificateLifetime - clockCorrection).Milliseconds(); decision.ExpiresInMS != want {
+		t.Fatalf("host decision lifetime = %d ms, want %d ms", decision.ExpiresInMS, want)
+	}
+	if want := f.clock.Now().Add(viewerCertificateLifetime).Unix(); decision.ExpiresAt != want {
+		t.Fatalf("host decision expiry = %d, want viewer certificate expiry %d", decision.ExpiresAt, want)
+	}
+
+	credential := newCredential(t, decision)
+	finished, err := host.HostFinish(session.Session, true, &credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := wire.OpenH2(keys.Host, transcript, finished.Send)
+	if err != nil || !result.OK || result.Credential == nil || result.Credential.ExpiresAt != decision.ExpiresAt {
+		t.Fatal("H2 did not preserve the absolute credential expiry")
+	}
+}
+
 func TestExchangeFrameTamperingAndExpiry(t *testing.T) {
 	f := newExchangeFixture(t)
 	viewer, host := f.kernel(t, fixtureAccount, time.Hour), f.kernel(t, fixtureAccount, time.Hour)
