@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"quietdesk/account/wire"
@@ -59,7 +60,9 @@ type Instance struct {
 	GrantsEnabled                       bool
 	MaxActiveGrants                     int
 	Enabled                             bool
+	Drain                               bool
 	AccountCount                        int
+	ReservedAccounts                    int
 	Health                              Health
 }
 
@@ -75,11 +78,13 @@ type Service struct {
 	events events.Publisher
 	ctx    context.Context
 
-	changes   sync.Mutex
-	cleaning  sync.Mutex
-	grantSync sync.Mutex
-	mu        sync.Mutex
-	workers   map[string]*policyWorker
+	changes      sync.Mutex
+	cleaning     sync.Mutex
+	grantSync    sync.Mutex
+	mu           sync.Mutex
+	workers      map[string]*policyWorker
+	policyWrites atomic.Uint64
+	policyNanos  atomic.Uint64
 
 	issuePersonalKey  personalIssuer
 	revokePersonalKey personalRevoker
@@ -114,9 +119,17 @@ func (i Instance) healthy() bool {
 	return i.Health.CheckedAt != 0 && i.Health.Failures < 3 && headscale.SupportedVersion(i.Health.Version)
 }
 
+func (i Instance) CapacityWarning() bool {
+	return 5*i.OccupiedAccounts() >= 4*i.MaxAccounts || 5*i.Health.Nodes >= 4*i.MaxNodes
+}
+
+func (i Instance) OccupiedAccounts() int { return i.AccountCount + i.ReservedAccounts }
+
 const instanceSelect = `SELECT h.id,h.name,h.control_url,h.management_url,h.api_key,h.api_key_expires_at,
-	h.max_accounts,h.max_nodes,h.isolation,h.grants_enabled,h.max_active_grants,h.enabled,h.health_json,h.policy_hash,h.policy_pending_hash,
-	(SELECT count(*) FROM account_hs a WHERE a.instance_id=h.id) FROM hs_instances h`
+	h.max_accounts,h.max_nodes,h.isolation,h.grants_enabled,h.max_active_grants,h.enabled,h.drain,h.health_json,h.policy_hash,h.policy_pending_hash,
+	(SELECT count(*) FROM account_hs a WHERE a.instance_id=h.id),
+	(SELECT count(*) FROM hs_migrations m WHERE (m.target_id=h.id AND m.active=0) OR (m.source_id=h.id AND m.active=1))
+	FROM hs_instances h`
 
 type scanner interface{ Scan(...any) error }
 
@@ -126,7 +139,7 @@ func scanInstance(r scanner) (storedInstance, error) {
 	var health string
 	err := r.Scan(&result.ID, &result.Name, &result.ControlURL, &management, &result.sealedKey, &result.APIKeyExpiresAt,
 		&result.MaxAccounts, &result.MaxNodes, &result.Isolation, &result.GrantsEnabled, &result.MaxActiveGrants,
-		&result.Enabled, &health, &hash, &pending, &result.AccountCount)
+		&result.Enabled, &result.Drain, &health, &hash, &pending, &result.AccountCount, &result.ReservedAccounts)
 	result.ManagementURL, result.policyHash, result.policyPendingHash = management.String, hash.String, pending.String
 	if err == nil {
 		err = json.Unmarshal([]byte(health), &result.Health)
@@ -167,8 +180,10 @@ func (s *Service) ListInstances(ctx context.Context) ([]Instance, error) {
 	return result, nil
 }
 
+func instanceAAD(id string) []byte { return []byte("headscale:" + id) }
+
 func (s *Service) client(item storedInstance) (headscale.Client, error) {
-	key, err := s.cipher.Open(item.sealedKey, []byte("headscale:"+item.ID))
+	key, err := s.cipher.Open(item.sealedKey, instanceAAD(item.ID))
 	if err != nil {
 		return headscale.Client{}, err
 	}
@@ -241,7 +256,7 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 
 	candidate := storedInstance{Instance: cfg.Instance}
 	if cfg.APIKey != "" {
-		candidate.sealedKey = s.cipher.Seal([]byte(cfg.APIKey), []byte("headscale:"+cfg.ID))
+		candidate.sealedKey = s.cipher.Seal([]byte(cfg.APIKey), instanceAAD(cfg.ID))
 	} else if old.ID != "" && old.origin() == cfg.origin() {
 		candidate.sealedKey = old.sealedKey
 	} else {
@@ -294,7 +309,7 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 				return Instance{}, err
 			}
 		}
-		if err := client.PutPolicy(ctx, desired); err != nil {
+		if err := s.writePolicy(ctx, client, desired); err != nil {
 			return Instance{}, err
 		}
 	}
@@ -302,6 +317,8 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 	worker.appliedGrants = grants
 	worker.mu.Unlock()
 	cfg.AccountCount = old.AccountCount
+	cfg.ReservedAccounts = old.ReservedAccounts
+	cfg.Drain = old.Drain
 	cfg.Health = Health{Version: version, Nodes: len(nodes), CheckedAt: s.clock.Now().Unix(), Orphans: old.Health.Orphans}
 	rawHealth, err := json.Marshal(cfg.Health)
 	if err != nil {
@@ -374,7 +391,10 @@ func resourcesInUse(ctx context.Context, db store.DBTX, id string) (bool, error)
 	err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_hs WHERE instance_id=?
 		UNION ALL SELECT 1 FROM hs_cleanup WHERE instance_id=?
 		UNION ALL SELECT 1 FROM hs_issued_keys WHERE instance_id=?
-		UNION ALL SELECT 1 FROM hs_grants WHERE instance_id=?)`, id, id, id, id).Scan(&used)
+		UNION ALL SELECT 1 FROM hs_grants WHERE instance_id=?
+		UNION ALL SELECT 1 FROM hs_migrations WHERE source_id=? OR target_id=?
+		UNION ALL SELECT 1 FROM hs_migration_batches WHERE finished_at IS NULL AND (source_id=? OR target_id=?))`,
+		id, id, id, id, id, id, id, id).Scan(&used)
 	return used, err
 }
 

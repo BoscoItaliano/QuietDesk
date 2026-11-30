@@ -14,6 +14,7 @@ import (
 )
 
 func (s *Service) Run() {
+	go s.runMigrationBatches()
 	health := time.NewTicker(time.Minute)
 	reconcile := time.NewTicker(10 * time.Minute)
 	cleanup := time.NewTicker(time.Second)
@@ -100,7 +101,7 @@ type cleanupEntry struct {
 func (s *Service) Clean(ctx context.Context) error {
 	s.cleaning.Lock()
 	defer s.cleaning.Unlock()
-	keysErr := s.cleanKeys(ctx)
+	keysErr := errors.Join(s.completeMigrations(ctx), s.cleanKeys(ctx))
 	rows, err := s.db.QueryContext(ctx, `SELECT instance_id,user_id,user_name,hostname,account_id,device_uuid FROM hs_cleanup
 		ORDER BY hostname!='', rowid LIMIT 32`)
 	if err != nil {
@@ -130,6 +131,11 @@ func (s *Service) cleanOne(ctx context.Context, row cleanupEntry) error {
 	worker := s.worker(row.instance)
 	worker.operation.Lock()
 	defer worker.operation.Unlock()
+	var stillQueued bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM hs_cleanup
+		WHERE instance_id=? AND user_id=? AND hostname=?)`, row.instance, row.owner, row.host).Scan(&stillQueued); err != nil || !stillQueued {
+		return err
+	}
 	var keysOutstanding bool
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM hs_issued_keys
 		WHERE instance_id=? AND account_id=? AND revoke=1 AND (?='' OR device_uuid=?))`,
@@ -221,21 +227,27 @@ func (s *Service) cleanKeys(ctx context.Context) error {
 }
 
 func (s *Service) currentOrphans(ctx context.Context, id string, nodes []headscale.Node) ([]Orphan, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT n.hs_node_id FROM device_nodes n
+	rows, err := s.db.QueryContext(ctx, `SELECT n.hs_node_id,'','' FROM device_nodes n
 		JOIN devices d ON d.uuid=n.device_uuid AND n.account_id=d.account_id
 		JOIN account_hs a ON a.account_id=d.account_id AND a.instance_id=n.hs_instance_id
-		WHERE n.line_id='platform' AND n.hs_instance_id=? AND n.verified=1 AND d.status='active'`, id)
+		WHERE n.line_id='platform' AND n.hs_instance_id=?1 AND n.verified=1 AND d.status='active'
+		UNION SELECT n.node_id,m.source_user_id,n.hostname FROM hs_migration_nodes n JOIN hs_migrations m ON m.account_id=n.account_id
+		WHERE m.source_id=?1 AND m.active=1 AND n.state=0`, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	registered := map[string]bool{}
+	migrating := map[[2]string]bool{}
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, user, host string
+		if err := rows.Scan(&id, &user, &host); err != nil {
 			return nil, err
 		}
 		registered[id] = true
+		if user != "" {
+			migrating[[2]string{user, host}] = true
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -244,7 +256,7 @@ func (s *Service) currentOrphans(ctx context.Context, id string, nodes []headsca
 	orphans := []Orphan{}
 	for _, node := range nodes {
 		if node.User != nil && strings.HasPrefix(node.User.Name, "qd-") &&
-			headscale.ValidID(node.ID) && !registered[node.ID] {
+			headscale.ValidID(node.ID) && !registered[node.ID] && !migrating[[2]string{node.User.ID, node.Name}] {
 			orphans = append(orphans, Orphan{ID: node.ID, Hostname: node.Name, User: node.User.Name})
 		}
 	}

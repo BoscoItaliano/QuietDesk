@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-    echo "Usage: $0 [--connectivity] [--grants] [--personal] or $0 --prepare" >&2
+    echo "Usage: $0 [--connectivity] [--grants] [--personal] [--migrate] or $0 --prepare" >&2
     exit 2
 }
 
@@ -11,7 +11,7 @@ if [[ "$#" -gt 1 ]]; then
     seen=" "
     for option in "$@"; do
         case "$option" in
-            --connectivity|--grants|--personal) ;;
+            --connectivity|--grants|--personal|--migrate) ;;
             *) usage ;;
         esac
         [[ "$seen" != *" $option "* ]] || usage
@@ -29,6 +29,7 @@ case "${1:-}" in
     --connectivity) mode=connectivity ;;
     --grants) mode=grants ;;
     --personal) mode=personal ;;
+    --migrate) mode=migrate ;;
     --prepare) mode=upstream; prepare=1 ;;
     *) usage ;;
 esac
@@ -308,6 +309,10 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="fixture.") as folder, cont
     if mode == "grants":
         env.update(QUIETDESK_GRANT_NODE_FIXTURE=str(derp_program))
         package, test = "./e2e", "^TestRealHeadscaleSessionGrants$"
+    elif mode == "migrate":
+        target_url, target_key, _, _, _ = fixtures.enter_context(headscale_fixture(state / "migration-target", derp_urls, derp_paths))
+        env.update(QUIETDESK_HEADSCALE_MIGRATION_URL=target_url, QUIETDESK_HEADSCALE_MIGRATION_KEY=target_key)
+        package, test = "./e2e", "^TestRealHeadscaleInstanceMigration$"
     elif apple_viewer:
         package, test = "./e2e", "^TestRealMacAccountViewer$"
     elif mode in ("connectivity", "personal"):

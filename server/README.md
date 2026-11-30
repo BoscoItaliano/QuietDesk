@@ -121,6 +121,48 @@ docker compose start headscale quietdesk-server
 
 升级从新版本源码运行原部署命令。账号数据库迁移由程序在打开数据目录时执行，迁移前会在同一目录保留带时间戳的 SQLite 备份。涉及数据库版本回退时，应从对应升级前备份恢复两个卷。
 
+### 在线数据库备份和停机恢复
+
+使用与服务相同的数据目录和密钥文件。容器部署时，输出与输入路径须位于对应容器可访问的私有目录。
+
+```sh
+quietdesk-server backup --out /path/to/account-backup.db
+quietdesk-server restore --in /path/to/account-backup.db
+```
+
+服务可在备份期间运行。恢复前，停止使用目标数据目录的账号服务，准备该备份对应的主密钥，再运行恢复。成功后重新启动。命令处理账号 SQLite 数据库。完整恢复还需要分别保存并还原主密钥、账号 TLS 文件、Headscale 数据和可选中继数据。
+
+在 Compose 中可向账号数据卷写入快照。将快照另外保存到受保护的位置。恢复示例假定已将备份放回账号数据卷。
+
+```sh
+docker compose exec -T quietdesk-server quietdesk-server backup --out /var/lib/quietdesk-server/account-backup.db
+docker compose stop quietdesk-server
+docker compose run --rm --no-deps quietdesk-server restore --in /var/lib/quietdesk-server/account-backup.db
+docker compose start quietdesk-server
+```
+
+### 更换数据库主密钥
+
+在维护窗口停止账号服务，先保留一份数据库备份和当前主密钥。准备含 32 字节随机数据的 64 位十六进制新密钥文件并设置权限 `0600`。
+
+```sh
+quietdesk-server keys rewrap --new-master-key-file /path/to/new-master.key
+```
+
+通过原有的 `--master-key-file` 或部署配置提供当前主密钥。若中途退出，使用相同参数重试。成功后更新部署引用，用新主密钥启动并生成新备份。此前的备份仍需搭配对应的旧主密钥。
+
+## 公共网络扩容
+
+在旧实例开启「停止分配」可保留它的现有账号和节点，同时把新账号分配给其他符合条件的实例。运营概览会提示达到 80% 账号或节点上限的实例。
+
+迁移前为新实例配置不同的客户端控制地址并通过自检。在后台「公共网络」选择来源和目标，可迁移单个账号或批量处理来源上的账号。客户端收到变更后在新实例入网，仍能使用其他就绪的账号线路。页面显示核实进度及离线节点的清理期限。等待设备迁移时可回滚到原实例。离线旧节点最长保留 30 天。
+
+## 指标和数据留存
+
+直连 HTTPS 部署可从本机访问 `/metrics`。为远程采集或反向代理模式设置 `--metrics-token-file` 或 `QUIETDESK_SERVER_METRICS_TOKEN_FILE`，提供权限 `0600` 的令牌文件。令牌为 32–256 个无空格 ASCII 字符。容器部署可用 Compose 覆盖文件设置这个环境变量并将令牌文件只读挂载给账号容器，确保 UID 65532 可读。采集请求使用 `Authorization: Bearer <令牌>`，通过 HTTPS 发送。
+
+超级管理员可在「服务设置」调整审计、连接记录、事件及已失效或用尽令牌的保留设置。最近清理时间和删除条数见「运营概览」。
+
 ## 轮换密钥
 
 服务签名密钥和 Headscale API Key 各自轮换。轮换服务签名密钥：

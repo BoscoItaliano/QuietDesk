@@ -305,9 +305,7 @@ func (s *Service) Sweep(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM session_blocks WHERE until<=?`, now); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE state='ended' AND ended_at<=?
-			AND COALESCE(bad_secret_at,0)<=?`, now-int64(settings.AuditDays)*86400, now-86400)
-		return err
+		return nil
 	})
 	if err != nil {
 		return err

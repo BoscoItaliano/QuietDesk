@@ -9,6 +9,7 @@ import (
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/clock"
+	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/store"
 )
 
@@ -25,7 +26,6 @@ type Publisher interface {
 }
 
 const (
-	retention     = 24 * time.Hour
 	watchInterval = 100 * time.Millisecond
 	pageSize      = 256
 )
@@ -81,17 +81,28 @@ func (s *Stream) Publish(ctx context.Context, db store.DBTX, notice Notification
 }
 
 func (s *Stream) Cleanup(ctx context.Context) error {
-	cutoff := s.Clock.Now().Add(-retention).Unix()
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO event_watermarks (account_id,device_uuid,seq)
-			SELECT account_id,COALESCE(device_uuid,''),MAX(seq) FROM events
-			WHERE created_at<=? GROUP BY account_id,device_uuid
-			ON CONFLICT (account_id,device_uuid) DO UPDATE SET seq=MAX(seq,excluded.seq)`, cutoff); err != nil {
+		settings, err := config.Read(ctx, tx)
+		if err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM events WHERE created_at<=?`, cutoff)
+		_, err = Retain(ctx, tx, s.Clock.Now().Unix()-int64(settings.EventHours)*3600)
 		return err
 	})
+}
+
+func Retain(ctx context.Context, tx *sql.Tx, cutoff int64) (int64, error) {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO event_watermarks (account_id,device_uuid,seq)
+		SELECT account_id,COALESCE(device_uuid,''),MAX(seq) FROM events
+		WHERE created_at<=? GROUP BY account_id,device_uuid
+		ON CONFLICT (account_id,device_uuid) DO UPDATE SET seq=MAX(seq,excluded.seq)`, cutoff); err != nil {
+		return 0, err
+	}
+	deleted, err := tx.ExecContext(ctx, `DELETE FROM events WHERE created_at<=?`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return deleted.RowsAffected()
 }
 
 func (s *Stream) read(ctx context.Context, account, device string, cursor *int64) (wire.EventsResponse, error) {
@@ -99,7 +110,11 @@ func (s *Stream) read(ctx context.Context, account, device string, cursor *int64
 	if cursor != nil {
 		after = *cursor
 	}
-	cutoff := s.Clock.Now().Add(-retention).Unix()
+	settings, err := config.Read(ctx, s.DB)
+	if err != nil {
+		return wire.EventsResponse{}, err
+	}
+	cutoff := s.Clock.Now().Unix() - int64(settings.EventHours)*3600
 	rows, err := s.DB.QueryContext(ctx, `WITH recorded AS (
 			SELECT seq,type,data_json,created_at FROM events
 			WHERE account_id=?1 AND (device_uuid IS NULL OR device_uuid=?2)

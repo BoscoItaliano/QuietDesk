@@ -46,6 +46,9 @@ type Limits struct {
 type Settings struct {
 	PublicURL             string            `json:"publicURL,omitempty"`
 	AuditDays             int               `json:"auditDays"`
+	SessionDays           int               `json:"sessionDays,omitempty"`
+	EventHours            int               `json:"eventHours"`
+	TokenHours            int               `json:"tokenHours"`
 	Registration          string            `json:"registration"`
 	Policy                wire.ServerPolicy `json:"policy"`
 	Limits                Limits            `json:"limits"`
@@ -67,6 +70,8 @@ type RelayPolicy struct {
 func Defaults() Settings {
 	return Settings{
 		AuditDays:       90,
+		EventHours:      24,
+		TokenHours:      24,
 		TwoFactorPolicy: TwoFactorOff,
 		Registration:    wire.RegistrationClosed,
 		PlatformRelay:   true,
@@ -89,6 +94,13 @@ func Defaults() Settings {
 		},
 		POWBits: 18,
 	}
+}
+
+func (s Settings) ConnectionDays() int {
+	if s.SessionDays > 0 {
+		return s.SessionDays
+	}
+	return s.AuditDays
 }
 
 func Read(ctx context.Context, db store.DBTX) (Settings, error) {

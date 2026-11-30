@@ -64,9 +64,12 @@ type options struct {
 	smtpConfig       mail.SMTP
 	smtpPasswordFile string
 	network          networkOptions
+	snapshot         string
+	newMasterKey     string
+	metricsToken     string
 }
 
-const usage = "usage: quietdesk-server serve | init | version | keys list | keys rotate | admin create | admin reset-password | networks status | networks ensure [options]"
+const usage = "usage: quietdesk-server serve | init | version | backup | restore | keys list | keys rotate | keys rewrap | admin create | admin reset-password | networks status | networks ensure [options]"
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
@@ -82,7 +85,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return err
 	}
 	if command == "keys" {
-		if len(args) == 0 || (args[0] != "list" && args[0] != "rotate") {
+		if len(args) == 0 || (args[0] != "list" && args[0] != "rotate" && args[0] != "rewrap") {
 			return errors.New(usage)
 		}
 		command, args = args[0], args[1:]
@@ -96,7 +99,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return errors.New(usage)
 		}
 		command, args = "networks-"+args[0], args[1:]
-	} else if command != "serve" && command != "init" {
+	} else if command != "serve" && command != "init" && command != "backup" && command != "restore" {
 		return errors.New(usage)
 	}
 	opts, err := parseOptions(command, args, stderr)
@@ -110,11 +113,30 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if err != nil {
 		return err
 	}
+	if command == "init" {
+		if err := os.MkdirAll(opts.dataDir, 0700); err != nil {
+			return err
+		}
+	}
+	lock, err := store.Lock(opts.dataDir, command == "restore" || command == "rewrap")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	switch command {
+	case "backup":
+		return store.Backup(ctx, opts.dataDir, opts.snapshot, snapshotVerifier(cipher))
+	case "restore":
+		return store.Restore(ctx, opts.dataDir, opts.snapshot, snapshotVerifier(cipher))
+	}
 	db, err := store.Open(ctx, opts.dataDir, command == "init")
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	if command == "rewrap" {
+		return rewrap(ctx, db, cipher, opts.newMasterKey)
+	}
 	ring := keys.Ring{DB: db, Cipher: cipher, Clock: clock.Func(time.Now)}
 	if command == "init" {
 		id, err := ring.Initialize(ctx)
@@ -172,6 +194,7 @@ func parseOptions(command string, args []string, stderr io.Writer) (options, err
 		flags.StringVar(&opts.tlsCert, "tls-cert", os.Getenv("QUIETDESK_SERVER_TLS_CERT"), "TLS certificate file")
 		flags.StringVar(&opts.tlsKey, "tls-key", os.Getenv("QUIETDESK_SERVER_TLS_KEY"), "TLS private key file")
 		flags.StringVar(&opts.certSHA256, "public-cert-sha256", os.Getenv("QUIETDESK_SERVER_PUBLIC_CERT_SHA256"), "optional public leaf SHA-256 pin for enrollment links")
+		flags.StringVar(&opts.metricsToken, "metrics-token-file", os.Getenv("QUIETDESK_SERVER_METRICS_TOKEN_FILE"), "0600 file with the metrics bearer token")
 		flags.StringVar(&opts.smtpConfig.Host, "smtp-host", os.Getenv("QUIETDESK_SERVER_SMTP_HOST"), "SMTP server host")
 		flags.IntVar(&opts.smtpConfig.Port, "smtp-port", 0, "SMTP port (default 587, or 465 for implicit TLS)")
 		flags.BoolVar(&opts.smtpConfig.ImplicitTLS, "smtp-implicit-tls", false, "establish TLS before SMTP signaling")
@@ -198,6 +221,14 @@ func parseOptions(command string, args []string, stderr io.Writer) (options, err
 	if command == "rotate" {
 		flags.StringVar(&opts.kind, "kind", "", "signing key kind: cert or ticket")
 	}
+	switch command {
+	case "backup":
+		flags.StringVar(&opts.snapshot, "out", "", "new database snapshot path")
+	case "restore":
+		flags.StringVar(&opts.snapshot, "in", "", "input database snapshot path")
+	case "rewrap":
+		flags.StringVar(&opts.newMasterKey, "new-master-key-file", "", "0600 file with the new master key")
+	}
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
 	}
@@ -206,6 +237,14 @@ func parseOptions(command string, args []string, stderr io.Writer) (options, err
 	}
 	if strings.HasPrefix(command, "admin-") && (opts.username == "" || !opts.passwordStdin) {
 		return options{}, errors.New("--username and --password-stdin are required")
+	}
+	switch {
+	case command == "backup" && opts.snapshot == "":
+		return options{}, errors.New("--out is required")
+	case command == "restore" && opts.snapshot == "":
+		return options{}, errors.New("--in is required")
+	case command == "rewrap" && opts.newMasterKey == "":
+		return options{}, errors.New("--new-master-key-file is required")
 	}
 	if command == "serve" {
 		if err := opts.validateNetwork(); err != nil {
@@ -276,12 +315,17 @@ func serve(ctx context.Context, opts options, id string, ring keys.Ring, stderr 
 	if err != nil {
 		return err
 	}
+	token, err := loadMetricsToken(opts.metricsToken)
+	if err != nil {
+		return err
+	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	metrics := &httpx.RequestMetrics{}
 	app := server.Options{Lifecycle: ctx, ServerID: id, Name: "QuietDesk", Version: version, PublicURL: opts.publicURL,
-		Proxy: opts.proxy, Mail: mailer, CertSHA256: opts.certSHA256,
+		Proxy: opts.proxy, Mail: mailer, CertSHA256: opts.certSHA256, RequestMetrics: metrics, MetricsTokenDigest: token,
 		Features: wire.ServerFeatures{PlatformNetwork: true}}
-	handler := httpx.Handler(server.Routes(ring.DB, ring, app, logger), opts.proxy, logger)
+	handler := httpx.MeasuredHandler(server.Routes(ring.DB, ring, app, logger), opts.proxy, logger, metrics)
 	listener, err := net.Listen("tcp", opts.listen)
 	if err != nil {
 		return err

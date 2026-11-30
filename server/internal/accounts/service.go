@@ -26,16 +26,18 @@ import (
 )
 
 type Service struct {
-	DB        *sql.DB
-	Clock     clock.Clock
-	Cipher    *secret.Cipher
-	Passwords *auth.Passwords
-	Proofs    *auth.Proofs
-	Limits    *ratelimit.Limiter
-	Mail      qdmail.Sender
-	Events    events.Publisher
-	Audit     audit.Log
-	Logger    *slog.Logger
+	DB                   *sql.DB
+	Clock                clock.Clock
+	Cipher               *secret.Cipher
+	Passwords            *auth.Passwords
+	Proofs               *auth.Proofs
+	Limits               *ratelimit.Limiter
+	Mail                 qdmail.Sender
+	Events               events.Publisher
+	Audit                audit.Log
+	Logger               *slog.Logger
+	BeforeDelete         func(context.Context, *sql.Tx, string) ([]string, error)
+	RevokeGrantsOnDelete func(context.Context, []string)
 
 	recoveryOnce  sync.Once
 	recoverySlots chan struct{}
@@ -321,8 +323,9 @@ func (s *Service) useInvite(ctx context.Context, db store.DBTX, code string) err
 	if err != nil {
 		return auth.Reject(wire.CodeTokenInvalid, "邀请码无效或已失效")
 	}
-	result, err := db.ExecContext(ctx, `UPDATE invites SET used=used+1
-		WHERE code=? AND used<max_uses AND expires_at>?`, hex.EncodeToString(digest), s.Clock.Now().Unix())
+	now := s.Clock.Now().Unix()
+	result, err := db.ExecContext(ctx, `UPDATE invites SET used=used+1,exhausted_at=CASE WHEN used+1=max_uses THEN ? ELSE exhausted_at END
+		WHERE code=? AND used<max_uses AND expires_at>?`, now, hex.EncodeToString(digest), now)
 	if err != nil {
 		return err
 	}
@@ -367,7 +370,8 @@ func (s *Service) SetDisabled(ctx context.Context, id string, disabled bool, ip 
 }
 
 func (s *Service) Delete(ctx context.Context, id, ip string) error {
-	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+	var dirty []string
+	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		account, err := getAccount(ctx, tx, id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return auth.Reject(wire.CodeNotFound, "账号不存在")
@@ -375,7 +379,16 @@ func (s *Service) Delete(ctx context.Context, id, ip string) error {
 		if err != nil {
 			return err
 		}
+		if s.BeforeDelete != nil {
+			dirty, err = s.BeforeDelete(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+		}
 		if _, err = tx.ExecContext(ctx, `DELETE FROM email_codes WHERE email=?`, account.Email); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE session_attempts SET viewer_account='' WHERE viewer_account=?", id); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `DELETE FROM accounts WHERE id=?`, id); err != nil {
@@ -383,6 +396,10 @@ func (s *Service) Delete(ctx context.Context, id, ip string) error {
 		}
 		return s.Audit.Write(ctx, tx, audit.Entry{ActorKind: "admin", Action: "account.delete", Target: id, IP: ip})
 	})
+	if err == nil && s.RevokeGrantsOnDelete != nil {
+		s.RevokeGrantsOnDelete(ctx, dirty)
+	}
+	return err
 }
 
 func (s *Service) Active(ctx context.Context, db store.DBTX, accountID string) (wire.AccountSummary, error) {

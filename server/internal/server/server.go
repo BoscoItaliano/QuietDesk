@@ -16,17 +16,19 @@ import (
 )
 
 type Options struct {
-	ServerID   string
-	Name       string
-	Version    string
-	PublicURL  string
-	Features   wire.ServerFeatures
-	Proxy      httpx.ProxyPolicy
-	Mail       mail.Sender
-	Events     events.Publisher
-	CertSHA256 string
-	Mount      func(*http.ServeMux, *Services)
-	Lifecycle  context.Context
+	ServerID           string
+	Name               string
+	Version            string
+	PublicURL          string
+	Features           wire.ServerFeatures
+	Proxy              httpx.ProxyPolicy
+	Mail               mail.Sender
+	Events             events.Publisher
+	CertSHA256         string
+	Mount              func(*http.ServeMux, *Services)
+	Lifecycle          context.Context
+	RequestMetrics     *httpx.RequestMetrics
+	MetricsTokenDigest []byte
 }
 
 func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *http.ServeMux {
@@ -38,8 +40,10 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 	services.mountLines(mux)
 	services.mountSessions(mux)
 	services.mountWeb(mux)
+	services.mountMetrics(mux)
 	services.startDirectory(options.Lifecycle)
 	services.startAbuse(options.Lifecycle)
+	services.startRetention(options.Lifecycle)
 	if options.Mount != nil {
 		options.Mount(mux, services)
 	}

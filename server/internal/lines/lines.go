@@ -61,14 +61,22 @@ func (s *Service) available(item Instance) bool {
 	return item.Enabled && item.healthy() && !s.expiredKey(item)
 }
 
+func (s *Service) acceptsAssignment(item storedInstance, hasReservation bool) bool {
+	occupied := item.OccupiedAccounts()
+	if hasReservation {
+		occupied--
+	}
+	return s.available(item.Instance) && !item.Drain && occupied < item.MaxAccounts && item.Health.Nodes < item.MaxNodes
+}
+
 func (s *Service) candidate(ctx context.Context) (storedInstance, error) {
 	items, err := instances(ctx, s.db)
 	if err != nil {
 		return storedInstance{}, err
 	}
-	slices.SortStableFunc(items, func(a, b storedInstance) int { return a.AccountCount - b.AccountCount })
+	slices.SortStableFunc(items, func(a, b storedInstance) int { return a.OccupiedAccounts() - b.OccupiedAccounts() })
 	for _, item := range items {
-		if s.available(item.Instance) && item.AccountCount < item.MaxAccounts && item.Health.Nodes < item.MaxNodes {
+		if s.acceptsAssignment(item, false) {
 			return item, nil
 		}
 	}
@@ -464,6 +472,11 @@ func (s *Service) ReportNode(ctx context.Context, actor auth.Actor, input wire.L
 			actor.DeviceUUID, Platform, actor.AccountID, a.instance, verifiedIP, d.host, nodeID, verified, s.clock.Now().Unix())
 		if err != nil {
 			return err
+		}
+		if verified {
+			if err := confirmMigrationNode(ctx, tx, actor, a.instance); err != nil {
+				return err
+			}
 		}
 		changed, err := result.RowsAffected()
 		if err != nil || changed == 0 || s.events == nil {
