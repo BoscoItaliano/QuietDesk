@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"quietdesk/account/wire"
@@ -39,6 +40,8 @@ type Options struct {
 	Random            io.Reader
 	Transport         *http.Transport
 	AllowLoopbackHTTP bool
+	Nodes             NodeController
+	LocalAddresses    func() []netip.Addr
 }
 
 type Phase string

@@ -1,0 +1,228 @@
+package kernel
+
+import (
+	"net/netip"
+	"slices"
+
+	"quietdesk/account/wire"
+)
+
+type RoutePlan struct {
+	Mode   string         `json:"mode"`
+	Target ExchangeTarget `json:"target"`
+	Routes []Route        `json:"routes"`
+}
+
+type Route struct {
+	Kind string `json:"kind"`
+	Host string `json:"host,omitempty"`
+	Line string `json:"line,omitempty"`
+	IP   string `json:"ip,omitempty"`
+	Port int    `json:"port"`
+}
+
+type OpenedLine struct {
+	LocalPort uint16 `json:"localPort"`
+}
+
+func noRoute(message string) error { return Error{"no_route", message} }
+
+func (k *Kernel) Routes(uuid string) (RoutePlan, error) {
+	if !wire.ValidDeviceUUID(uuid) {
+		return RoutePlan{}, ErrInvalid
+	}
+	k.mu.Lock()
+	active, err := k.lineSessionLocked()
+	if err != nil {
+		k.mu.Unlock()
+		return RoutePlan{}, err
+	}
+	generation := k.lineEpoch
+	target, ok := k.routeTargetLocked(uuid)
+	var local []wire.Line
+	for _, line := range k.lineRoutes {
+		if !k.state.DisabledLines[line.ID] {
+			local = append(local, line)
+		}
+	}
+	k.mu.Unlock()
+	if uuid == active.identity.UUID {
+		return RoutePlan{}, ErrInvalid
+	}
+	if !ok {
+		return RoutePlan{}, noRoute("在我的设备中找不到对方")
+	}
+	switch peerStatus(target) {
+	case "offline":
+		return RoutePlan{}, noRoute("对方设备已离线")
+	case "viewerOnly":
+		return RoutePlan{}, noRoute("对方设备不支持被控")
+	case "needsUpgrade":
+		return RoutePlan{}, noRoute("对方需要升级后才能使用账号连接")
+	case "notSharing":
+		return RoutePlan{}, noRoute("对方未共享或未允许本账号设备连接")
+	}
+	if target.Port < 1 {
+		return RoutePlan{}, noRoute("对方尚未发布共享端口")
+	}
+	result := RoutePlan{Mode: "account", Target: ExchangeTarget{UUID: target.UUID, NID: target.NID, Name: target.Name, Platform: target.Platform}}
+	for _, address := range k.localAddresses() {
+		if address.IsGlobalUnicast() {
+			result.Routes = append(result.Routes, lanRoutes(target.LAN, target.Port)...)
+			break
+		}
+	}
+	if k.nodes != nil {
+		for _, line := range local {
+			for _, peer := range target.Lines {
+				if peer.Line != line.ID {
+					continue
+				}
+				ip, err := netip.ParseAddr(peer.IP)
+				if err != nil {
+					continue
+				}
+				if k.linePeerOnline(line.ID, ip) {
+					result.Routes = append(result.Routes, Route{Kind: "line", Line: line.ID, IP: ip.String(), Port: target.Port})
+					break
+				}
+			}
+		}
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	current, stillListed := k.routeTargetLocked(uuid)
+	if !k.sessionCurrentLocked(active) || !k.maintenanceAllowed() || k.loggingOut || k.phase != LoggedIn || generation != k.lineEpoch ||
+		!stillListed || peerStatus(current) != "connectable" || current.Port != target.Port || !slices.Equal(current.LAN, target.LAN) || !slices.Equal(current.Lines, target.Lines) {
+		return RoutePlan{}, noRoute("线路状态已变化，请重试")
+	}
+	if len(result.Routes) == 0 {
+		return RoutePlan{}, noRoute("双方没有共同的可用线路")
+	}
+	return result, nil
+}
+
+func lanRoutes(addresses []string, port int) []Route {
+	var v4, v6 []Route
+	for _, raw := range addresses {
+		ip, err := netip.ParseAddr(raw)
+		if err != nil {
+			continue
+		}
+		route := Route{Kind: "lan", Host: ip.String(), Port: port}
+		if ip.Is4() {
+			v4 = append(v4, route)
+		} else {
+			v6 = append(v6, route)
+		}
+	}
+	routes := append(v4, v6...)
+	return routes[:min(3, len(routes))]
+}
+
+func (k *Kernel) routeTargetLocked(uuid string) (wire.DirectoryDevice, bool) {
+	for _, device := range k.state.Directory.Devices {
+		if device.UUID == uuid {
+			return device, true
+		}
+	}
+	return wire.DirectoryDevice{}, false
+}
+
+func (k *Kernel) linePeerOnline(line string, ip netip.Addr) bool {
+	var online bool
+	err := k.nodes.call(func(c NodeController) error {
+		found, live, err := c.PeerOnline(line, ip)
+		online = found && live
+		return err
+	})
+	return err == nil && online
+}
+
+func (k *Kernel) LineOpen(line, address string, port int) (OpenedLine, error) {
+	ip, err := netip.ParseAddr(address)
+	if !wire.ValidLineID(line) || err != nil || ip.Zone() != "" || !ip.IsGlobalUnicast() || port < 1 || port > 65535 {
+		return OpenedLine{}, ErrInvalid
+	}
+	k.mu.Lock()
+	active, err := k.lineSessionLocked()
+	if err != nil {
+		k.mu.Unlock()
+		return OpenedLine{}, err
+	}
+	epoch := k.lineEpoch
+	allowed := k.lineEndpointAllowedLocked(line, ip, port)
+	k.mu.Unlock()
+	if !allowed || !k.linePeerOnline(line, ip) {
+		return OpenedLine{}, noRoute("对方不在线路的可连接设备中")
+	}
+	var local uint16
+	lease := &lineForward{line: line}
+	err = k.nodes.call(func(c NodeController) error {
+		var err error
+		local, err = c.Open(line, ip, uint16(port))
+		if err != nil {
+			return err
+		}
+		if local == 0 || k.nodes.ports[local] != nil {
+			return errLine
+		}
+		k.nodes.ports[local] = lease
+		return nil
+	})
+	if err != nil {
+		return OpenedLine{}, errLine
+	}
+	k.mu.Lock()
+	current := k.sessionCurrentLocked(active) && epoch == k.lineEpoch && k.lineEndpointAllowedLocked(line, ip, port)
+	k.mu.Unlock()
+	if !current {
+		_ = k.closeForward(local, lease)
+		return OpenedLine{}, errLine
+	}
+	return OpenedLine{LocalPort: local}, nil
+}
+
+func (k *Kernel) lineEndpointAllowedLocked(line string, ip netip.Addr, port int) bool {
+	if k.nodes == nil || k.phase != LoggedIn || k.loggingOut || !k.maintenanceAllowed() || k.state.DisabledLines[line] ||
+		!slices.ContainsFunc(k.lineRoutes, func(r wire.Line) bool { return r.ID == line }) {
+		return false
+	}
+	for _, peer := range k.state.Directory.Devices {
+		if peer.UUID != k.state.Identity.UUID && peer.Port == port && peerStatus(peer) == "connectable" {
+			for _, route := range peer.Lines {
+				if route.Line == line && route.IP == ip.String() {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (k *Kernel) LineClose(port int) error {
+	if port < 1 || port > 65535 {
+		return ErrInvalid
+	}
+	if k.nodes == nil {
+		return nil
+	}
+	if err := k.closeForward(uint16(port), nil); err != nil {
+		return errLine
+	}
+	return nil
+}
+
+func (k *Kernel) closeForward(port uint16, expected *lineForward) error {
+	return k.nodes.call(func(c NodeController) error {
+		current := k.nodes.ports[port]
+		if current == nil || expected != nil && current != expected {
+			return nil
+		}
+		if err := c.Close(port); err != nil {
+			return err
+		}
+		delete(k.nodes.ports, port)
+		return nil
+	})
+}

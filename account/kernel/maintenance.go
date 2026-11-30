@@ -131,7 +131,7 @@ func (k *Kernel) watchPresence(active session) {
 		h := k.host
 		interval := k.state.Info.Policy.PresenceInterval
 		payload := wire.PresenceRequest{
-			Sharing: h.Sharing, Port: h.Port, UDP: h.UDP, LAN: slices.Clone(h.LAN), Lines: []wire.PresenceLine{},
+			Sharing: h.Sharing, Port: h.Port, UDP: h.UDP, LAN: slices.Clone(h.LAN), Lines: append([]wire.PresenceLine{}, k.linePresence...),
 			AccountDirect: k.state.Settings.AccountDirect, AppVersion: k.metadata.AppVersion, Caps: k.metadata.Caps,
 		}
 		k.mu.Unlock()
@@ -219,6 +219,7 @@ func (k *Kernel) pollEvents(active session) error {
 		if response.Cursor < 0 || len(response.Events) != 0 {
 			return ErrInternal
 		}
+		k.signalLineRefresh(active)
 		return k.commitSynchronized(active, &response.Cursor, true, true, nil)
 	}
 	if response.Cursor < current {
@@ -249,7 +250,10 @@ func (k *Kernel) pollEvents(active session) error {
 		case wire.EventDirectoryChanged:
 			refreshDirectory = true
 		case wire.EventPolicyChanged:
+			k.signalLineRefresh(active)
 			refreshInfo = true
+		case wire.EventLinesChanged:
+			k.signalLineRefresh(active)
 		case wire.EventNewDevice:
 			var details wire.NewDeviceEvent
 			if json.Unmarshal(event.Data, &details) != nil || !wire.ValidDeviceUUID(details.UUID) ||

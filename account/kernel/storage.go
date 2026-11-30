@@ -71,27 +71,30 @@ func (id identity) register(metadata DeviceMetadata) wire.DeviceRegistration {
 }
 
 type diskState struct {
-	Identity     identity               `json:"identity"`
-	ServerURL    string                 `json:"serverURL"`
-	Fingerprint  string                 `json:"fingerprint,omitempty"`
-	Info         wire.ServerInfo        `json:"serverInfo"`
-	ClockOffset  time.Duration          `json:"clockOffset"`
-	Account      *wire.AccountSummary   `json:"account,omitempty"`
-	Device       wire.DeviceSummary     `json:"device"`
-	Certificate  string                 `json:"certificate,omitempty"`
-	CertIssuedAt int64                  `json:"certIssuedAt,omitempty"`
-	Suspended    bool                   `json:"suspended,omitempty"`
-	CertExp      int64                  `json:"certExp,omitempty"`
-	Directory    wire.DirectoryResponse `json:"directory"`
-	Cursor       *int64                 `json:"cursor,omitempty"`
-	Settings     Settings               `json:"settings"`
-	Revocations  map[string]int64       `json:"revocations,omitempty"`
-	Notices      []Notice               `json:"notices,omitempty"`
+	Identity            identity               `json:"identity"`
+	ServerURL           string                 `json:"serverURL"`
+	Fingerprint         string                 `json:"fingerprint,omitempty"`
+	Info                wire.ServerInfo        `json:"serverInfo"`
+	ClockOffset         time.Duration          `json:"clockOffset"`
+	Account             *wire.AccountSummary   `json:"account,omitempty"`
+	Device              wire.DeviceSummary     `json:"device"`
+	Certificate         string                 `json:"certificate,omitempty"`
+	CertIssuedAt        int64                  `json:"certIssuedAt,omitempty"`
+	Suspended           bool                   `json:"suspended,omitempty"`
+	CertExp             int64                  `json:"certExp,omitempty"`
+	Directory           wire.DirectoryResponse `json:"directory"`
+	Cursor              *int64                 `json:"cursor,omitempty"`
+	Settings            Settings               `json:"settings"`
+	Revocations         map[string]int64       `json:"revocations,omitempty"`
+	Lines               []wire.Line            `json:"lines,omitempty"`
+	DisabledLines       map[string]bool        `json:"disabledLines,omitempty"`
+	LinesCleanupPending bool                   `json:"linesCleanupPending,omitempty"`
+	Notices             []Notice               `json:"notices,omitempty"`
 }
 
 func (s diskState) signedOut() diskState {
 	return diskState{Identity: s.Identity, ServerURL: s.ServerURL, Fingerprint: s.Fingerprint,
-		Info: s.Info, ClockOffset: s.ClockOffset, Settings: s.Settings}
+		Info: s.Info, ClockOffset: s.ClockOffset, Settings: s.Settings, LinesCleanupPending: s.LinesCleanupPending}
 }
 
 type stateStore struct {

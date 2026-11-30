@@ -1,0 +1,681 @@
+package kernel
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"quietdesk/account/wire"
+)
+
+type LineConfig struct {
+	ID, Kind, ControlURL, Hostname string
+}
+
+type NodeStatus struct {
+	State, IP, AuthURL string
+	Peers              int
+}
+
+type NodeController interface {
+	Ensure(LineConfig) error
+	Login(lineID, authKey string) (NodeStatus, error)
+	Status(lineID string) (NodeStatus, error)
+	PeerOnline(lineID string, ip netip.Addr) (found, online bool, err error)
+	Share(port uint16, udp bool) error
+	Open(lineID string, ip netip.Addr, port uint16) (uint16, error)
+	Close(localPort uint16) error
+	Stop(lineID string) error
+	Logout(lineID string) error
+	Remove(lineID string) error
+	StopAll() error
+}
+
+const lineInterval = 15 * time.Second
+
+var enrollmentDelays = [...]time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
+var errLine = Error{"line", "账号线路暂时不可用"}
+
+type lineNodes struct {
+	controller NodeController
+	mu         sync.Mutex
+	ports      map[uint16]*lineForward
+}
+
+type lineForward struct{ line string }
+
+func (n *lineNodes) call(fn func(controller NodeController) error) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return fn(n.controller)
+}
+
+func (n *lineNodes) forgetLineLocked(line string) {
+	for port, owner := range n.ports {
+		if owner.line == line {
+			delete(n.ports, port)
+		}
+	}
+}
+
+func (n *lineNodes) stopAll() error {
+	return n.call(func(controller NodeController) error {
+		if err := controller.StopAll(); err != nil {
+			return err
+		}
+		clear(n.ports)
+		return nil
+	})
+}
+
+type lineRuntime struct {
+	line           wire.Line
+	config         LineConfig
+	ensured        bool
+	startAttempted bool
+	running        bool
+	registeredIP   string
+	failures       int
+	nextEnrollment time.Time
+	view           LineSnapshot
+}
+
+type lineUpdate struct {
+	views    []LineSnapshot
+	routes   []wire.Line
+	presence []wire.PresenceLine
+}
+
+type lineOwner struct {
+	client     *apiClient
+	account    string
+	generation uint64
+}
+
+type linePass struct {
+	active   session
+	owner    lineOwner
+	lines    []wire.Line
+	disabled map[string]bool
+	host     HostStatus
+	epoch    uint64
+	refresh  bool
+	stop     context.CancelFunc
+}
+
+func defaultLocalAddresses() []netip.Addr {
+	values, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var addresses []netip.Addr
+	for _, value := range values {
+		prefix, err := netip.ParsePrefix(value.String())
+		if err == nil && prefix.Addr().IsGlobalUnicast() {
+			addresses = append(addresses, prefix.Addr().Unmap())
+		}
+	}
+	return addresses
+}
+
+func (k *Kernel) linePassLocked() linePass {
+	pass := linePass{epoch: k.lineEpoch}
+	if k.state.Account != nil && !k.loggingOut {
+		pass.owner = lineOwner{k.client, k.state.Account.ID, k.generation}
+		pass.lines = slices.Clone(k.state.Lines)
+		pass.disabled = k.state.DisabledLines
+	}
+	if pass.owner.client != nil && k.phase == LoggedIn && k.maintenanceAllowed() {
+		ctx, stop := context.WithCancel(k.work)
+		k.cancelLinePass = stop
+		pass.active, pass.stop = k.sessionLocked(ctx), stop
+		pass.host = k.host
+		pass.refresh = k.lineRefresh
+	}
+	return pass
+}
+
+func (k *Kernel) SetLineEnabled(line string, enabled bool) error {
+	if !wire.ValidLineID(line) {
+		return ErrInvalid
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if _, err := k.lineSessionLocked(); err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(k.state.Lines, func(item wire.Line) bool { return item.ID == line }) {
+		return ErrNotFound
+	}
+	if enabled == !k.state.DisabledLines[line] {
+		return nil
+	}
+	next := k.state
+	next.DisabledLines = make(map[string]bool, len(next.DisabledLines)+1)
+	for id, disabled := range k.state.DisabledLines {
+		next.DisabledLines[id] = disabled
+	}
+	if enabled {
+		delete(next.DisabledLines, line)
+	} else {
+		next.DisabledLines[line] = true
+	}
+	if err := k.storeLocked(next); err != nil {
+		return err
+	}
+	k.invalidateLinesLocked()
+	k.notifyLocked()
+	return nil
+}
+
+func (k *Kernel) lineSessionLocked() (session, error) {
+	if k.closed || k.loggingOut || k.phase != LoggedIn || k.state.Account == nil {
+		return session{}, ErrNotLogged
+	}
+	return k.sessionLocked(k.work), nil
+}
+
+func (k *Kernel) watchLines() {
+	runtime := map[string]*lineRuntime{}
+	var previousOwner lineOwner
+	var fetchAt time.Time
+	activePreviously := false
+	defer k.nodes.stopAll()
+	for {
+		k.mu.Lock()
+		if k.state.LinesCleanupPending && !k.closed {
+			if k.retryLineCleanupLocked() != nil {
+				k.mu.Unlock()
+				if !k.sleep(k.ctx, lineInterval) {
+					return
+				}
+				continue
+			}
+		}
+		changed := k.changed
+		pass := k.linePassLocked()
+		k.mu.Unlock()
+		if k.ctx.Err() != nil {
+			return
+		}
+		isActive := pass.active.ctx != nil
+		if (pass.owner != previousOwner || !isActive) && activePreviously {
+			if err := k.nodes.stopAll(); err != nil {
+				k.publishLineUpdate(pass, pausedLines(pass, true))
+				if pass.stop != nil {
+					pass.stop()
+				}
+				if !k.sleep(k.ctx, lineInterval) {
+					return
+				}
+				continue
+			}
+			for _, r := range runtime {
+				r.ensured = false
+				r.startAttempted = false
+				r.running = false
+				r.registeredIP = ""
+			}
+			activePreviously = false
+		}
+		if pass.owner != previousOwner {
+			clear(runtime)
+			fetchAt = time.Time{}
+			previousOwner = pass.owner
+		}
+		if isActive {
+			activePreviously = true
+			if pass.refresh || !k.clock.Now().Before(fetchAt) {
+				fetchAt = k.clock.Now().Add(lineInterval)
+				if lines, err := k.fetchLines(pass.active); err == nil {
+					if k.cacheLines(pass, lines) {
+						pass.lines = lines
+					}
+				} else if pass.active.ctx.Err() != nil {
+					fetchAt = time.Time{}
+				} else {
+					k.lineFetchFailed(pass)
+				}
+			}
+			k.publishLineUpdate(pass, k.reconcileLines(pass, runtime))
+			pass.stop()
+		} else {
+			k.publishLineUpdate(pass, pausedLines(pass, false))
+		}
+		select {
+		case <-k.ctx.Done():
+			return
+		case <-changed:
+		case <-k.clock.After(lineInterval):
+		}
+	}
+}
+
+func pausedLines(pass linePass, failed bool) lineUpdate {
+	var update lineUpdate
+	for _, line := range pass.lines {
+		view := newLineView(line, !pass.disabled[line.ID])
+		switch {
+		case failed:
+			view.State, view.Message = "error", "账号线路停止失败，正在重试"
+		case !view.Enabled:
+			view.State, view.Message = "disabled", "本机已停用此线路"
+		case !line.Available:
+			view.State, view.Message = "unavailable", lineReason(line.Reason)
+		default:
+			view.State, view.Message = "disabled", "账号线路已暂停"
+		}
+		update.views = append(update.views, view)
+	}
+	return update
+}
+
+func (k *Kernel) fetchLines(active session) ([]wire.Line, error) {
+	var output wire.LinesResponse
+	if err := k.deviceRequest(active.ctx, active, http.MethodGet, "/lines", nil, &output); err != nil {
+		return nil, err
+	}
+	if output.Rev < 0 || output.Lines == nil || len(output.Lines) > 3 {
+		return nil, ErrInternal
+	}
+	seen := make(map[string]bool, len(output.Lines))
+	result := make([]wire.Line, 0, len(output.Lines))
+	k.mu.Lock()
+	expectedHostname := "qd-" + strconv.Itoa(k.state.Device.NID)
+	k.mu.Unlock()
+	for _, line := range output.Lines {
+		if !wire.ValidLineID(line.ID) || seen[line.ID] {
+			return nil, ErrInternal
+		}
+		seen[line.ID] = true
+		if line.Kind != "platform" {
+			continue
+		}
+		if line.ID != "platform" || line.Enrollment != "managed" || !wire.ValidDeviceName(line.Name) ||
+			(line.Available && (!wire.ValidServerURL(line.ControlURL, k.loopback) || line.Hostname != expectedHostname)) {
+			return nil, ErrInternal
+		}
+		result = append(result, line)
+	}
+	slices.SortFunc(result, func(a, b wire.Line) int {
+		if a.Priority == b.Priority {
+			return strings.Compare(a.ID, b.ID)
+		}
+		if a.Priority < b.Priority {
+			return -1
+		}
+		return 1
+	})
+	return result, nil
+}
+
+func (k *Kernel) cacheLines(pass linePass, lines []wire.Line) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.sessionCurrentLocked(pass.active) || k.phase != LoggedIn || k.loggingOut || !k.maintenanceAllowed() || pass.epoch != k.lineEpoch {
+		return false
+	}
+	k.lineRefresh = false
+	if reflect.DeepEqual(lines, k.state.Lines) {
+		return true
+	}
+	next := k.state
+	next.Lines = lines
+	if err := k.storeLocked(next); err != nil {
+		return false
+	}
+	return true
+}
+
+func (k *Kernel) lineFetchFailed(pass linePass) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.sessionCurrentLocked(pass.active) && pass.epoch == k.lineEpoch {
+		k.lineRefresh = false
+	}
+}
+
+func newLineView(line wire.Line, enabled bool) LineSnapshot {
+	return LineSnapshot{ID: line.ID, Kind: line.Kind, Name: line.Name, Enrollment: line.Enrollment, Enabled: enabled}
+}
+
+func lineReason(code string) string {
+	switch code {
+	case "capacity":
+		return "公共网络容量已满"
+	case "disabled":
+		return "此线路已停用"
+	case "unhealthy":
+		return "组网服务暂不可用"
+	default:
+		return "此线路暂不可用"
+	}
+}
+
+func (k *Kernel) linePassCurrent(pass linePass) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.sessionCurrentLocked(pass.active) && k.phase == LoggedIn && !k.loggingOut && k.maintenanceAllowed() && k.lineEpoch == pass.epoch
+}
+
+func (k *Kernel) reconcileLines(pass linePass, runtime map[string]*lineRuntime) lineUpdate {
+	var update lineUpdate
+	var lifecycleError bool
+	known := make(map[string]bool, len(pass.lines))
+	for _, line := range pass.lines {
+		if !k.linePassCurrent(pass) {
+			return update
+		}
+		known[line.ID] = true
+		r := runtime[line.ID]
+		if r == nil {
+			r = &lineRuntime{}
+			runtime[line.ID] = r
+		}
+		r.line = line
+		r.view = newLineView(line, !pass.disabled[line.ID])
+		k.reconcileLine(pass, r)
+		if r.view.State == "error" && (!r.view.Enabled || !line.Available) {
+			lifecycleError = true
+		}
+		update.views = append(update.views, r.view)
+		if r.running && r.view.State == "running" {
+			update.routes = append(update.routes, r.line)
+			if r.registeredIP == r.view.IP {
+				update.presence = append(update.presence, wire.PresenceLine{Line: line.ID, IP: r.view.IP, State: "running"})
+			}
+		}
+	}
+	for id, r := range runtime {
+		if !known[id] {
+			if err := k.removeLine(id); err != nil {
+				lifecycleError = true
+				r.view.State, r.view.Message = "error", "账号线路清理失败，正在重试"
+				update.views = append(update.views, r.view)
+			} else {
+				delete(runtime, id)
+			}
+		}
+	}
+	if (!lifecycleError || !pass.host.Sharing) && k.linePassCurrent(pass) {
+		port, udp := uint16(0), false
+		if pass.host.Sharing {
+			port, udp = uint16(pass.host.Port), pass.host.UDP
+		}
+		if err := k.nodes.call(func(c NodeController) error { return c.Share(port, udp) }); err != nil {
+			for i := range update.views {
+				if update.views[i].State == "running" {
+					update.views[i].Message = "账号线路已在线，发布共享端口失败"
+				}
+			}
+		}
+	}
+	return update
+}
+
+func (k *Kernel) removeLine(id string) error {
+	return k.nodes.call(func(c NodeController) error {
+		if err := c.Logout(id); err != nil {
+			stopErr := c.Stop(id)
+			if stopErr == nil {
+				k.nodes.forgetLineLocked(id)
+			}
+			return errors.Join(err, stopErr)
+		}
+		if err := c.Remove(id); err != nil {
+			return err
+		}
+		k.nodes.forgetLineLocked(id)
+		return nil
+	})
+}
+
+func (k *Kernel) stopLine(id string) error {
+	return k.nodes.call(func(c NodeController) error {
+		if err := c.Stop(id); err != nil {
+			return err
+		}
+		k.nodes.forgetLineLocked(id)
+		return nil
+	})
+}
+
+func (k *Kernel) reconcileLine(pass linePass, r *lineRuntime) {
+	line := r.line
+	view := &r.view
+	switch {
+	case !view.Enabled || !line.Available:
+		if r.startAttempted {
+			if err := k.stopLine(line.ID); err != nil {
+				view.State, view.Message = "error", "账号线路停止失败，正在重试"
+				return
+			}
+		}
+		r.ensured, r.startAttempted, r.running, r.registeredIP = false, false, false, ""
+		if !view.Enabled {
+			view.State, view.Message = "disabled", "本机已停用此线路"
+		} else {
+			view.State, view.Message = "unavailable", lineReason(line.Reason)
+		}
+		return
+	}
+	config := LineConfig{line.ID, line.Kind, line.ControlURL, line.Hostname}
+	if err := k.ensureLine(r, config); err != nil {
+		view.State, view.Message = "error", "无法启动账号线路"
+		return
+	}
+	var status NodeStatus
+	err := k.nodes.call(func(c NodeController) error {
+		var err error
+		status, err = c.Status(line.ID)
+		return err
+	})
+	if err != nil {
+		view.State, view.Message = "error", "无法读取账号线路状态"
+		r.running = false
+		return
+	}
+	if status.State == "NeedsLogin" {
+		r.running, r.registeredIP = false, ""
+		view.State, view.Message = "needsLogin", "正在等待账号入网"
+		if k.clock.Now().Before(r.nextEnrollment) {
+			if r.failures > 0 {
+				view.State, view.Message = "error", "账号入网失败，稍后自动重试"
+			}
+			return
+		}
+		status, err = k.enrollLine(pass, r)
+		if err != nil {
+			view.State, view.Message = "error", "账号入网失败，稍后自动重试"
+			return
+		}
+	}
+	k.setNodeStatus(pass, r, status)
+}
+
+func (k *Kernel) ensureLine(r *lineRuntime, config LineConfig) error {
+	if r.ensured && r.config == config {
+		return nil
+	}
+	if r.config.ID != "" && r.config != config {
+		if err := k.removeLine(r.config.ID); err != nil {
+			return err
+		}
+		r.ensured, r.startAttempted, r.running, r.registeredIP = false, false, false, ""
+	}
+	// Keep the attempted configuration even if the adapter could only partly initialize it.
+	r.config = config
+	r.startAttempted = true
+	if err := k.nodes.call(func(c NodeController) error { return c.Ensure(config) }); err != nil {
+		return err
+	}
+	r.ensured = true
+	return nil
+}
+
+func (k *Kernel) enrollLine(pass linePass, r *lineRuntime) (status NodeStatus, err error) {
+	started := k.clock.Now()
+	r.nextEnrollment = started.Add(time.Minute)
+	defer func() {
+		if err != nil {
+			r.nextEnrollment = started.Add(enrollmentDelays[min(r.failures, len(enrollmentDelays)-1)])
+			r.failures++
+		}
+	}()
+	var result wire.LineEnrollResponse
+	if err = k.deviceRequest(pass.active.ctx, pass.active, http.MethodPost, "/lines/"+r.line.ID+"/enroll", wire.EmptyRequest{}, &result); err != nil {
+		return
+	}
+	now := pass.active.client.now().Unix()
+	if result.Mode != "authKey" || result.AuthKey == "" || len(result.AuthKey) > 1024 || result.ExpiresAt <= now {
+		return status, ErrInternal
+	}
+	origin := result.ControlURL
+	if origin == "" {
+		var lines []wire.Line
+		lines, err = k.fetchLines(pass.active)
+		if err != nil {
+			return
+		}
+		for _, line := range lines {
+			if line.ID == r.line.ID && line.Available {
+				origin = line.ControlURL
+				break
+			}
+		}
+	}
+	if !wire.ValidServerURL(origin, k.loopback) || !k.linePassCurrent(pass) {
+		return status, errLine
+	}
+	if origin != r.line.ControlURL {
+		r.line.ControlURL = origin
+		if err = k.ensureLine(r, LineConfig{r.line.ID, r.line.Kind, origin, r.line.Hostname}); err != nil {
+			return
+		}
+		k.updateAssignedOrigin(pass, r.line)
+	}
+	err = k.nodes.call(func(c NodeController) error {
+		status, err = c.Login(r.line.ID, result.AuthKey)
+		return err
+	})
+	return
+}
+
+func (k *Kernel) updateAssignedOrigin(pass linePass, assigned wire.Line) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.sessionCurrentLocked(pass.active) || k.lineEpoch != pass.epoch {
+		return
+	}
+	next := k.state
+	next.Lines = slices.Clone(next.Lines)
+	for i, line := range next.Lines {
+		if line.ID == assigned.ID {
+			next.Lines[i].ControlURL = assigned.ControlURL
+			_ = k.storeLocked(next)
+			break
+		}
+	}
+}
+
+func (k *Kernel) setNodeStatus(pass linePass, r *lineRuntime, status NodeStatus) {
+	view := &r.view
+	r.running = false
+	switch status.State {
+	case "Running":
+		ip, err := netip.ParseAddr(status.IP)
+		if err != nil || ip.Zone() != "" || !ip.IsGlobalUnicast() {
+			view.State, view.Message = "error", "账号线路未取得有效地址"
+			return
+		}
+		r.running = true
+		view.State, view.IP, view.Peers = "running", ip.Unmap().String(), max(0, status.Peers)
+		r.failures = 0
+		if r.registeredIP != view.IP && k.linePassCurrent(pass) {
+			var response wire.LineNodeResponse
+			err := k.deviceRequest(pass.active.ctx, pass.active, http.MethodPost, "/lines/"+r.line.ID+"/node",
+				wire.LineNodeRequest{IP: view.IP, Hostname: r.line.Hostname}, &response)
+			if err == nil && response.OK && response.Verified {
+				r.registeredIP = view.IP
+			} else {
+				view.Message = "线路已入网，正在核验本机地址"
+			}
+		}
+	case "NeedsMachineAuth":
+		view.State, view.Message = "needsApproval", "等待管理员批准设备"
+	case "NeedsLogin":
+		view.State, view.Message = "needsLogin", "正在等待账号入网"
+	case "Starting", "Stopped", "NoState":
+		view.State, view.Message = "starting", "正在启动账号线路"
+	default:
+		view.State, view.Message = "error", "无法读取账号线路状态"
+	}
+	if status.State != "Running" {
+		r.registeredIP = ""
+	}
+}
+
+func (k *Kernel) publishLineUpdate(pass linePass, update lineUpdate) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed || k.lineEpoch != pass.epoch {
+		return
+	}
+	if pass.active.ctx != nil && (!k.sessionCurrentLocked(pass.active) || !k.maintenanceAllowed() || k.loggingOut) {
+		return
+	}
+	if !reflect.DeepEqual(k.linePresence, update.presence) {
+		k.linePresence = update.presence
+		k.signalPresence()
+	}
+	k.lineViews, k.lineRoutes = update.views, update.routes
+	k.refreshLocked()
+}
+
+func (k *Kernel) resetLineStateLocked() error {
+	k.lineViews, k.lineRoutes, k.linePresence = nil, nil, nil
+	if k.nodes != nil {
+		return k.nodes.stopAll()
+	}
+	return nil
+}
+
+func (k *Kernel) invalidateLinesLocked() {
+	k.lineEpoch++
+	if k.cancelLinePass != nil {
+		k.cancelLinePass()
+		k.cancelLinePass = nil
+	}
+}
+
+func (k *Kernel) signalLineRefresh(active session) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.nodes != nil && k.sessionCurrentLocked(active) {
+		k.invalidateLinesLocked()
+		k.lineRefresh = true
+		k.notifyLocked()
+	}
+}
+
+func (k *Kernel) retryLineCleanupLocked() error {
+	if err := k.nodes.stopAll(); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(filepath.Join(k.store.dir, "lines")); err != nil {
+		return err
+	}
+	next := k.state
+	next.LinesCleanupPending = false
+	return k.storeLocked(next)
+}
