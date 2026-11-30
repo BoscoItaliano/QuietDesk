@@ -186,6 +186,9 @@ func awaitNative(t *testing.T, p *nativeProcess, predicate func(kernel.Snapshot)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	for i := range s.Lines {
+		s.Lines[i].AuthURL = ""
+	}
 	t.Fatalf("native account state did not synchronize: phase=%s lines=%v devices=%d", s.Phase, s.Lines, len(s.Devices))
 	return kernel.Snapshot{}
 }
@@ -417,6 +420,10 @@ func assertEcho(t *testing.T, network, address string) {
 }
 
 func exchangeHost(conn net.Conn, host *nativeProcess, scope wire.CredentialScope, session string) error {
+	return exchangeHostThen(conn, host, scope, session, nil)
+}
+
+func exchangeHostThen(conn net.Conn, host *nativeProcess, scope wire.CredentialScope, session string, authorized func([]byte) error) error {
 	var start kernel.ExchangeStart
 	if err := host.call("qdax.host.start", nil, &start); err != nil {
 		return err
@@ -450,7 +457,13 @@ func exchangeHost(conn net.Conn, host *nativeProcess, scope wire.CredentialScope
 	if err := host.call("qdax.host.finish", map[string]any{"session": start.Session, "allow": true, "cred": cred}, &finished); err != nil {
 		return err
 	}
-	return writeFrame(conn, finished.Send)
+	if err := writeFrame(conn, finished.Send); err != nil {
+		return err
+	}
+	if authorized != nil {
+		return authorized(key)
+	}
+	return nil
 }
 
 func assertQDAX(t *testing.T, viewer *nativeProcess, target, address string) {
@@ -471,6 +484,11 @@ func exchangeViewer(t *testing.T, viewer *nativeProcess, address string, input a
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(12 * time.Second))
+	return exchangeViewerOnConnection(t, viewer, conn, input)
+}
+
+func exchangeViewerOnConnection(t *testing.T, viewer *nativeProcess, conn net.Conn, input any) *kernel.ExchangeResult {
+	t.Helper()
 	if _, err := io.WriteString(conn, wire.ExchangePrefix); err != nil {
 		t.Fatal(err)
 	}
@@ -521,13 +539,12 @@ func writeFrame(conn net.Conn, frame []byte) error {
 	return err
 }
 
-func secondLineFixture(t *testing.T, f fixture, account string) string {
+func pinnedPersonalHeadscale(t *testing.T) (string, string) {
 	t.Helper()
-	ctx := t.Context()
-	upstream, managementKey := os.Getenv("QUIETDESK_HEADSCALE_RSS_URL"), os.Getenv("QUIETDESK_HEADSCALE_RSS_KEY")
+	upstream, managementKey := os.Getenv("QUIETDESK_HEADSCALE_PERSONAL_URL"), os.Getenv("QUIETDESK_HEADSCALE_PERSONAL_KEY")
 	origin, err := url.Parse(upstream)
 	if err != nil || origin.Scheme != "https" || origin.Hostname() != "127.0.0.1" || managementKey == "" {
-		t.Fatal("managed RSS fixture requires its disposable HTTPS Headscale")
+		t.Fatal("test requires the disposable HTTPS personal Headscale")
 	}
 	roots := x509.NewCertPool()
 	pem, err := os.ReadFile(os.Getenv("QUIETDESK_ACCOUNT_HEADSCALE_FIXTURE_CA"))
@@ -536,6 +553,13 @@ func secondLineFixture(t *testing.T, f fixture, account string) string {
 	}
 	t.Setenv("GODEBUG", strings.TrimPrefix(os.Getenv("GODEBUG")+",x509usefallbackroots=1", ","))
 	x509.SetFallbackRoots(roots)
+	return upstream, managementKey
+}
+
+func secondLineFixture(t *testing.T, f fixture, account string) string {
+	t.Helper()
+	ctx := t.Context()
+	upstream, managementKey := pinnedPersonalHeadscale(t)
 
 	client := headscale.New(upstream, managementKey)
 	user, err := client.CreateUser(ctx, "wp09-rss-fixture")

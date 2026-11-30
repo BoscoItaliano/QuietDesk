@@ -2,20 +2,36 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [[ "$#" -eq 2 && "$1" == "--connectivity" && "$2" == "--grants" ]]; then
-    "$0" --connectivity
-    exec "$0" --grants
+usage() {
+    echo "Usage: $0 [--connectivity] [--grants] [--personal] or $0 --prepare" >&2
+    exit 2
+}
+
+if [[ "$#" -gt 1 ]]; then
+    seen=" "
+    for option in "$@"; do
+        case "$option" in
+            --connectivity|--grants|--personal) ;;
+            *) usage ;;
+        esac
+        [[ "$seen" != *" $option "* ]] || usage
+        seen+="$option "
+    done
+    for option in "$@"; do
+        "$0" "$option"
+    done
+    exit 0
 fi
 
 prepare=0
 case "${1:-}" in
-    "") connectivity=0 ;;
-    --connectivity) connectivity=1 ;;
-    --grants) connectivity=2 ;;
-    --prepare) connectivity=0; prepare=1 ;;
-    *) echo "Usage: $0 [--connectivity [--grants]|--grants|--prepare]" >&2; exit 2 ;;
+    "") mode=upstream ;;
+    --connectivity) mode=connectivity ;;
+    --grants) mode=grants ;;
+    --personal) mode=personal ;;
+    --prepare) mode=upstream; prepare=1 ;;
+    *) usage ;;
 esac
-[[ "$#" -le 1 ]] || { echo "Usage: $0 [--connectivity [--grants]|--grants|--prepare]" >&2; exit 2; }
 
 version=0.29.8
 work_root="$PWD/work/account-headscale"
@@ -72,7 +88,7 @@ if [[ "$prepare" == 1 ]]; then
     exit 0
 fi
 
-python3 - "$binary" "$work_root" "$PWD" "$connectivity" <<'PY'
+python3 - "$binary" "$work_root" "$PWD" "$mode" <<'PY'
 import contextlib
 import json
 import os
@@ -86,8 +102,8 @@ import time
 import urllib.request
 
 binary, scratch, root = (pathlib.Path(arg).resolve() for arg in sys.argv[1:4])
-connectivity = sys.argv[4] != "0"
-grants = sys.argv[4] == "2"
+mode = sys.argv[4]
+apple_viewer = mode == "connectivity" and bool(os.getenv("QUIETDESK_MACOS_ACCOUNT_VIEWER_CHECK"))
 server = root / "server"
 tailnet = root / "tailnet"
 
@@ -99,7 +115,7 @@ def build_helpers(state):
     flags = ["-mod=readonly", "-tags", "ts_omit_logtail"]
     subprocess.run(tool + ["test", "-c", *flags, "-o", str(derp), "./internal/accountnode"], check=True)
     build = tool + ["build", *flags]
-    if not grants and not os.getenv("QUIETDESK_MACOS_ACCOUNT_VIEWER_CHECK"):
+    if mode == "personal" or (mode == "connectivity" and not apple_viewer):
         # Darwin's system roots ignore SSL_CERT_FILE. The fixture helper accepts
         # a local CA file without modifying the production source or OS trust.
         trust = state / "headscale-fixture-trust.go"
@@ -235,7 +251,7 @@ log:
                                     cwd=state, check=True, capture_output=True, text=True)
             minted = json.loads(secret.stdout)
             api_key = minted if isinstance(minted, str) else minted["api_key"]
-            yield origin, api_key, certificate
+            yield origin, api_key, certificate, process, config
         finally:
             stop_process(process)
 
@@ -251,7 +267,7 @@ def stop_derp(process):
 
 with tempfile.TemporaryDirectory(dir=scratch, prefix="fixture.") as folder, contextlib.ExitStack() as fixtures:
     state = pathlib.Path(folder)
-    if connectivity:
+    if mode != "upstream":
         helper, derp_program = build_helpers(state)
         ready = state / "derp-map.url"
         derp = subprocess.Popen(
@@ -283,25 +299,48 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="fixture.") as folder, cont
         stunport: -1
 """)
         derp_urls, derp_paths = [], [str(derp)]
-    origin, key, _ = fixtures.enter_context(headscale_fixture(state / "public", derp_urls, derp_paths))
+    origin, key, _, public, _ = fixtures.enter_context(headscale_fixture(state / "public", derp_urls, derp_paths))
     env = dict(os.environ, QUIETDESK_HEADSCALE_URL=origin, QUIETDESK_HEADSCALE_KEY=key)
-    if grants:
-        env.update(QUIETDESK_GRANT_NODE_FIXTURE=str(derp_program), QUIETDESK_ACCOUNT_HELPER=str(helper),
-                   TS_DEBUG_ALWAYS_USE_DERP="true", TS_DISABLE_PORTMAPPER="true")
-        package, test = "./e2e", "^TestRealHeadscaleSessionGrants$"
-    elif connectivity:
+    outage_path = state / "stop-public"
+    if mode != "upstream":
         env.update(QUIETDESK_ACCOUNT_HELPER=str(helper),
                    TS_DEBUG_ALWAYS_USE_DERP="true", TS_DISABLE_PORTMAPPER="true")
-        if env.get("QUIETDESK_MACOS_ACCOUNT_VIEWER_CHECK"):
-            package, test = "./e2e", "^TestRealMacAccountViewer$"
+    if mode == "grants":
+        env.update(QUIETDESK_GRANT_NODE_FIXTURE=str(derp_program))
+        package, test = "./e2e", "^TestRealHeadscaleSessionGrants$"
+    elif apple_viewer:
+        package, test = "./e2e", "^TestRealMacAccountViewer$"
+    elif mode in ("connectivity", "personal"):
+        personal_url, personal_key, personal_ca, _, personal_config = fixtures.enter_context(
+            headscale_fixture(state / "personal", derp_urls, derp_paths, tls=True))
+        env.update(QUIETDESK_HEADSCALE_PERSONAL_URL=personal_url, QUIETDESK_HEADSCALE_PERSONAL_KEY=personal_key,
+                   QUIETDESK_ACCOUNT_HEADSCALE_FIXTURE_CA=str(personal_ca))
+        if mode == "personal":
+            env.update(QUIETDESK_HEADSCALE_FIXTURE_BIN=str(binary),
+                       QUIETDESK_HEADSCALE_PERSONAL_CONFIG=str(personal_config),
+                       QUIETDESK_HEADSCALE_STOP_PUBLIC=str(outage_path))
+            package, test = "./e2e", "^TestRealHeadscalePersonalConnectivity$"
         else:
-            personal_url, personal_key, personal_ca = fixtures.enter_context(
-                headscale_fixture(state / "personal", derp_urls, derp_paths, tls=True))
-            env.update(QUIETDESK_HEADSCALE_RSS_URL=personal_url, QUIETDESK_HEADSCALE_RSS_KEY=personal_key,
-                       QUIETDESK_ACCOUNT_HEADSCALE_FIXTURE_CA=str(personal_ca))
             package, test = "./e2e", "^TestRealHeadscaleAccountConnectivity$"
     else:
         package, test = "./internal/lines", "^TestHeadscaleIntegration$"
-    subprocess.run(["go", "-C", str(server), "test", "-tags", "headscale", package,
-                    "-run", test, "-count=1", "-v"], env=env, check=True)
+    command = ["go", "-C", str(server), "test", "-tags", "headscale", package,
+               "-run", test, "-count=1", "-v"]
+    if mode != "personal":
+        subprocess.run(command, env=env, check=True)
+    else:
+        # The test requests an outage without taking ownership of any process.
+        test_process = subprocess.Popen(command, env=env)
+        stopped_public = False
+        try:
+            while test_process.poll() is None:
+                if not stopped_public and outage_path.exists():
+                    stop_process(public)
+                    outage_path.with_suffix(".done").touch()
+                    stopped_public = True
+                time.sleep(.05)
+            if test_process.returncode != 0:
+                raise subprocess.CalledProcessError(test_process.returncode, command)
+        finally:
+            stop_process(test_process)
 PY
