@@ -1,5 +1,11 @@
 # 构建与检查记录
 
+## 原生接入前的 macOS Universal 打包校验（2026-11-30，源码 `33c9005`）
+
+- 在干净的隔离工作树运行 `build-app.sh universal` 与 `scripts/package-app.py`，生成 macOS 0.7.3 build 25。应用与 QuietDeskTailnet 均含 arm64 和 x86_64，应用的两条切片均以 macOS 14.0 为最低版本。临时签名通过 `codesign --verify --deep --strict`。
+- DMG 通过 `hdiutil verify`。DMG、应用 ZIP、源码 ZIP 均通过 SHA-256 检查，两个 ZIP 通过 `unzip -tq`。源码包含已合入的账号内核、服务、后台静态资源和协议向量，排除了工作目录、构建缓存与用户的 IDE 文件。验证产物留在 `work/account-build/macos-matrix-dist/`。
+- 这是桌面账号功能接入前的构建基线。账号辅助进程模式、原生账号页面和四端成品分别在后续工作包重新校验。
+
 ## 账号线路协调与同账号 QDAX1 握手（2026-11-30，WP-08，`b8efca2`，合并于 `ee3573e`）
 
 - 内核实现线路状态、自动入网和退避、共享状态同步、局域网和组网线路计划及转接关闭。预授权密钥绑定实际控制地址。节点控制器提供单条线路暂停和保留入网状态，停用或进入后台会取消在途工作。
