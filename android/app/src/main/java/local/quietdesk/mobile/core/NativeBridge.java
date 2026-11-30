@@ -10,6 +10,10 @@ public final class NativeBridge {
             // Optional when running stripped unit environments without Go c-shared.
         }
         System.loadLibrary("quietdesk_mobile_jni");
+        byte[] anchors = RelaySystemTrust.anchors();
+        if (anchors.length != 0) {
+            installSystemRelayAnchors(anchors);
+        }
     }
 
     private NativeBridge() {}
@@ -49,6 +53,8 @@ public final class NativeBridge {
     public static native String relayProbeCertificate(String endpoint);
 
     public static native String relayInspectNode(String configJson);
+
+    private static native boolean installSystemRelayAnchors(byte[] anchors);
 
     public static String accountCommand(String commandJson) {
         byte[] reply = accountCommandUtf8(commandJson.getBytes(StandardCharsets.UTF_8));

@@ -10,6 +10,8 @@ mod account_session;
 mod account_viewer;
 mod host_bridge;
 pub mod jni_ffi;
+#[cfg(any(target_os = "android", test))]
+mod relay_trust;
 mod tailnet_bridge;
 
 use jni_ffi::{
