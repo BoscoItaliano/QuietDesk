@@ -111,3 +111,10 @@
 | WP-14 | iPhone 扫码登录后直连 Mac |
 | WP-16 | Android 手机扫码登录后直连 Mac |
 | WP-18 | 四端全部可登录，Mac、Windows、Android 可作被控 |
+
+## 后续事项
+
+- 用独立官方 Tailscale 账号验证托管 OAuth 签发、共享密钥、到期更新和入网。实际 SMTP 部署要核对验证、恢复和新设备邮件投递。[Tailscale 现场步骤](../tailscale.md#用真实官方-tailscale-账号确认)
+- 在异构公网和 NAT 上验证 P2P／DERP、平台中继回退、公网限速后媒体自适应、Headscale 迁移、封禁撤销时延及反向代理来源地址。
+- 在实体 Intel 和 Apple 芯片 Mac 核对录屏、输入、权限继承和锁屏。在实体 Windows 核对混合 DPI、系统确认框、防火墙、锁屏和 DPAPI 使用范围。在实体 iPhone／iPad 核对相机扫码、系统浏览器与换签后的钥匙串。在实体 Android 核对录屏确认、无障碍、系统信任和 16 KiB 加载。
+- 远端 GitHub Actions、正式更新签名和发布验证依赖发布授权。构建记录和真机流程见[最终核对](11-final-verification.md#现场待验)。

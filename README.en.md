@@ -45,6 +45,8 @@ All four platforms verify their own release manifests with Ed25519. On iOS, Quie
 
 You can also sign in to the same QuietDesk account server on both devices. Open **My Devices** for a device on your account, or choose **Connect by device ID** and enter the other device's ID and verification code or fixed password. [Device ID and trust guide](docs/account.md#通过设备-id-连接)
 
+In the account portal, you can enable two-step verification, approve new devices and revoke browser sessions. macOS, Windows and Android hosts can manage access lists and report cross-account visitors. [Account security and device approval](docs/account.md#账号安全与设备批准) · [Visitor lists and reports](docs/account.md#来访名单与举报)
+
 ## Connection routes
 
 - **Direct LAN connection.** A Mac can advertise its share over Bonjour. macOS, iOS and Android can discover these devices. A controller with Wake-on-LAN support can send a wake packet to a saved device. [Discovery, direct connection and wake](docs/usage.md#发现直连与唤醒)
