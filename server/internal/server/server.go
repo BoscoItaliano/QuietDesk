@@ -1,0 +1,64 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/config"
+	"quietdesk/server/internal/httpx"
+	"quietdesk/server/internal/keys"
+)
+
+type Options struct {
+	ServerID  string
+	Name      string
+	Version   string
+	PublicURL string
+	Features  wire.ServerFeatures
+}
+
+func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+wire.APIPrefix+"/server/info", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		settings, err := config.Read(ctx, db)
+		if err != nil {
+			logger.Error("cannot load service settings")
+			httpx.Error(w, wire.CodeUnavailable, "服务暂不可用")
+			return
+		}
+		certs, tickets, err := ring.PublicKeys(ctx)
+		if err != nil || len(certs) == 0 || len(tickets) == 0 {
+			logger.Error("cannot load service public keys")
+			httpx.Error(w, wire.CodeUnavailable, "服务暂不可用")
+			return
+		}
+		httpx.JSON(w, http.StatusOK, wire.ServerInfo{
+			ServerID: options.ServerID, Name: options.Name, Version: options.Version,
+			Time: ring.Clock.Now().Unix(), Registration: settings.Registration, WebURL: options.PublicURL,
+			Features: options.Features, CertKeys: certs, TicketKeys: tickets,
+			Policy: settings.Policy,
+		})
+	})
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		databaseReady := db.PingContext(ctx) == nil
+		keysReady := databaseReady && ring.Ready(ctx) == nil
+		ready := databaseReady && keysReady
+		status := http.StatusOK
+		if !ready {
+			status = http.StatusServiceUnavailable
+		}
+		httpx.JSON(w, status, struct {
+			OK       bool `json:"ok"`
+			Database bool `json:"database"`
+			Keys     bool `json:"keys"`
+		}{ready, databaseReady, keysReady})
+	})
+	return mux
+}

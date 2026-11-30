@@ -1,0 +1,131 @@
+package config
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/store"
+)
+
+const (
+	DefaultCertTTL          = 7 * 24 * 60 * 60
+	DefaultPresenceInterval = 30
+	DefaultMaxDevices       = 10
+)
+
+type Bucket struct {
+	Count   int `json:"count"`
+	Seconds int `json:"seconds"`
+}
+
+func (b Bucket) Window() time.Duration { return time.Duration(b.Seconds) * time.Second }
+
+type Limits struct {
+	LoginIP           Bucket `json:"loginIP"`
+	LoginFailures     Bucket `json:"loginFailures"`
+	RegisterIP        Bucket `json:"registerIP"`
+	MailPerAddress    Bucket `json:"mailPerAddress"`
+	DeviceCodeIP      Bucket `json:"deviceCodeIP"`
+	DeviceAPI         Bucket `json:"deviceAPI"`
+	SessionAccount    Bucket `json:"sessionAccount"`
+	SessionTarget     Bucket `json:"sessionTarget"`
+	SessionConcurrent int    `json:"sessionConcurrent"`
+	Enrollment        Bucket `json:"enrollment"`
+}
+
+type Settings struct {
+	Registration string            `json:"registration"`
+	Policy       wire.ServerPolicy `json:"policy"`
+	Limits       Limits            `json:"limits"`
+	POWBits      int               `json:"powBits"`
+}
+
+func Defaults() Settings {
+	return Settings{
+		Registration: wire.RegistrationClosed,
+		Policy: wire.ServerPolicy{
+			CertTTL:          DefaultCertTTL,
+			PresenceInterval: DefaultPresenceInterval,
+			MinClient: map[string]string{
+				"macos": "", "windows": "", "ios": "", "android": "",
+			},
+		},
+		Limits: Limits{
+			LoginIP: Bucket{10, 60}, LoginFailures: Bucket{5, 15 * 60},
+			RegisterIP: Bucket{5, 3600}, MailPerAddress: Bucket{5, 3600},
+			DeviceCodeIP: Bucket{20, 3600}, DeviceAPI: Bucket{600, 60},
+			SessionAccount: Bucket{20, 3600}, SessionTarget: Bucket{6, 3600}, SessionConcurrent: 3,
+			Enrollment: Bucket{12, 3600},
+		},
+		POWBits: 18,
+	}
+}
+
+func Read(ctx context.Context, db store.DBTX) (Settings, error) {
+	settings := Defaults()
+	var data string
+	err := db.QueryRowContext(ctx, `SELECT value_json FROM settings WHERE key='server'`).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return settings, nil
+	}
+	if err != nil {
+		return Settings{}, err
+	}
+	if err := json.Unmarshal([]byte(data), &settings); err != nil {
+		return Settings{}, fmt.Errorf("decode server settings: %w", err)
+	}
+	return settings, nil
+}
+
+func Update(ctx context.Context, db *sql.DB, change func(*Settings) error) error {
+	return store.Transaction(ctx, db, func(tx *sql.Tx) error {
+		settings, err := Read(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := change(&settings); err != nil {
+			return err
+		}
+		if err := settings.validate(); err != nil {
+			return err
+		}
+		data, err := json.Marshal(settings)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO settings (key, value_json) VALUES ('server', ?)
+			ON CONFLICT (key) DO UPDATE SET value_json=excluded.value_json`, string(data))
+		return err
+	})
+}
+
+func (s Settings) validate() error {
+	switch s.Registration {
+	case wire.RegistrationClosed, wire.RegistrationInvite, wire.RegistrationOpen:
+	default:
+		return errors.New("invalid registration policy")
+	}
+	if s.Policy.CertTTL < 24*60*60 || s.Policy.CertTTL > 30*24*60*60 || s.Policy.PresenceInterval <= 0 {
+		return errors.New("invalid certificate or presence policy")
+	}
+	if s.POWBits < 8 || s.POWBits > 26 {
+		return errors.New("invalid proof-of-work difficulty")
+	}
+	for _, bucket := range []Bucket{
+		s.Limits.LoginIP, s.Limits.LoginFailures, s.Limits.RegisterIP, s.Limits.MailPerAddress,
+		s.Limits.DeviceCodeIP, s.Limits.DeviceAPI, s.Limits.SessionAccount, s.Limits.SessionTarget, s.Limits.Enrollment,
+	} {
+		if bucket.Count < 1 || bucket.Seconds < 1 || bucket.Seconds > 365*24*60*60 {
+			return errors.New("invalid rate limit")
+		}
+	}
+	if s.Limits.SessionConcurrent < 1 {
+		return errors.New("invalid maximum of concurrent sessions")
+	}
+	return nil
+}

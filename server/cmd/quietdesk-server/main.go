@@ -1,0 +1,260 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/clock"
+	"quietdesk/server/internal/httpx"
+	"quietdesk/server/internal/keys"
+	"quietdesk/server/internal/secret"
+	"quietdesk/server/internal/server"
+	"quietdesk/server/internal/store"
+)
+
+var version = "0.1.0"
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+type options struct {
+	dataDir   string
+	masterKey string
+	listen    string
+	publicURL string
+	tlsCert   string
+	tlsKey    string
+	proxy     httpx.ProxyPolicy
+	kind      string
+}
+
+const usage = "usage: quietdesk-server serve | init | version | keys list | keys rotate [options]"
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	command := args[0]
+	args = args[1:]
+	if command == "version" {
+		if len(args) != 0 {
+			return errors.New(usage)
+		}
+		_, err := fmt.Fprintln(stdout, version)
+		return err
+	}
+	if command == "keys" {
+		if len(args) == 0 || (args[0] != "list" && args[0] != "rotate") {
+			return errors.New(usage)
+		}
+		command, args = args[0], args[1:]
+	} else if command != "serve" && command != "init" {
+		return errors.New(usage)
+	}
+	opts, err := parseOptions(command, args, stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	cipher, err := secret.Load(opts.masterKey)
+	if err != nil {
+		return err
+	}
+	db, err := store.Open(ctx, opts.dataDir, command == "init")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	ring := keys.Ring{DB: db, Cipher: cipher, Clock: clock.Func(time.Now)}
+	if command == "init" {
+		id, err := ring.Initialize(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(stdout, id)
+		return err
+	}
+	id, err := ring.ServerID(ctx)
+	if err != nil {
+		return fmt.Errorf("load server identity: %w", err)
+	}
+	if err := ring.Ready(ctx); err != nil {
+		return fmt.Errorf("load server signing keys: %w", err)
+	}
+	switch command {
+	case "list":
+		public, err := ring.List(ctx)
+		if err != nil {
+			return err
+		}
+		for _, key := range public {
+			_, err := fmt.Fprintln(stdout, key.Kind, key.KID, key.Pub)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	case "rotate":
+		kid, err := ring.Rotate(ctx, keys.Kind(opts.kind))
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(stdout, kid)
+		return err
+	default:
+		return serve(ctx, opts, id, ring, stderr)
+	}
+}
+
+func parseOptions(command string, args []string, stderr io.Writer) (options, error) {
+	var opts options
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.StringVar(&opts.dataDir, "data-dir", envOr("QUIETDESK_SERVER_DATA_DIR", "data"), "server data directory")
+	flags.StringVar(&opts.masterKey, "master-key-file", os.Getenv("QUIETDESK_SERVER_MASTER_KEY_FILE"), "0600 file with the server encryption key")
+	if command == "serve" {
+		flags.StringVar(&opts.listen, "listen", envOr("QUIETDESK_SERVER_LISTEN", "127.0.0.1:8443"), "HTTP listen address and port")
+		flags.StringVar(&opts.publicURL, "public-url", os.Getenv("QUIETDESK_SERVER_PUBLIC_URL"), "public HTTPS origin")
+		flags.StringVar(&opts.tlsCert, "tls-cert", os.Getenv("QUIETDESK_SERVER_TLS_CERT"), "TLS certificate file")
+		flags.StringVar(&opts.tlsKey, "tls-key", os.Getenv("QUIETDESK_SERVER_TLS_KEY"), "TLS private key file")
+		flags.BoolVar(&opts.proxy.Enabled, "behind-proxy", false, "accept local HTTP behind an HTTPS reverse proxy")
+		flags.Func("trusted-proxy", "trusted non-loopback reverse proxy CIDR (repeatable)", func(value string) error {
+			prefix, err := netip.ParsePrefix(value)
+			if err != nil || prefix.Bits() == 0 || prefix.Addr().Is4In6() {
+				return errors.New("expected a trusted proxy CIDR")
+			}
+			opts.proxy.Trusted = append(opts.proxy.Trusted, prefix.Masked())
+			return nil
+		})
+	}
+	if command == "rotate" {
+		flags.StringVar(&opts.kind, "kind", "", "signing key kind: cert or ticket")
+	}
+	if err := flags.Parse(args); err != nil {
+		return options{}, err
+	}
+	if flags.NArg() != 0 || opts.dataDir == "" || opts.masterKey == "" {
+		return options{}, errors.New("--data-dir and --master-key-file must be set")
+	}
+	if command == "serve" {
+		if err := opts.validateNetwork(); err != nil {
+			return options{}, err
+		}
+	}
+	return opts, nil
+}
+
+func (o *options) validateNetwork() error {
+	host, port, err := net.SplitHostPort(o.listen)
+	portNumber, numberErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || numberErr != nil {
+		return errors.New("--listen must contain an address and numeric port")
+	}
+	if o.proxy.Enabled {
+		ip, err := netip.ParseAddr(host)
+		if err != nil || (!ip.IsLoopback() && !ip.IsPrivate()) {
+			return errors.New("--behind-proxy requires a loopback or private listen address")
+		}
+		if o.tlsCert != "" || o.tlsKey != "" {
+			return errors.New("--behind-proxy requires TLS termination at the reverse proxy")
+		}
+	} else {
+		if o.tlsCert == "" || o.tlsKey == "" {
+			return errors.New("--tls-cert and --tls-key are required for direct TLS")
+		}
+		if len(o.proxy.Trusted) != 0 {
+			return errors.New("--trusted-proxy requires --behind-proxy")
+		}
+	}
+	if o.publicURL == "" {
+		ip, _ := netip.ParseAddr(host)
+		if host == "" || ip.IsUnspecified() || portNumber == 0 {
+			return errors.New("--public-url is required for a wildcard host or dynamic port")
+		}
+		o.publicURL = "https://" + net.JoinHostPort(host, port)
+	}
+	if !wire.ValidServerURL(o.publicURL, true) {
+		return errors.New("--public-url must be an HTTPS origin")
+	}
+	return nil
+}
+
+func serve(ctx context.Context, opts options, id string, ring keys.Ring, stderr io.Writer) error {
+	var tlsConfig *tls.Config
+	if !opts.proxy.Enabled {
+		certificate, err := tls.LoadX509KeyPair(opts.tlsCert, opts.tlsKey)
+		if err != nil {
+			return fmt.Errorf("load TLS certificate and key: %w", err)
+		}
+		tlsConfig = &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}
+	}
+	accessFile, err := os.OpenFile(filepath.Join(opts.dataDir, "server.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer accessFile.Close()
+	logger := slog.New(slog.NewJSONHandler(io.MultiWriter(stderr, accessFile), nil))
+	app := server.Options{ServerID: id, Name: "QuietDesk", Version: version, PublicURL: opts.publicURL}
+	handler := httpx.Handler(server.Routes(ring.DB, ring, app, logger), opts.proxy, logger)
+	listener, err := net.Listen("tcp", opts.listen)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	httpServer := &http.Server{
+		TLSConfig: tlsConfig,
+		Handler:   handler, BaseContext: func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 15 * time.Second,
+		WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second,
+		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError),
+	}
+	shutdown := make(chan error, 1)
+	go func() {
+		<-ctx.Done()
+		deadline, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutdown <- httpServer.Shutdown(deadline)
+	}()
+	logger.Info("account server listening", "address", listener.Addr().String(), "version", version)
+	if opts.proxy.Enabled {
+		err = httpServer.Serve(listener)
+	} else {
+		err = httpServer.ServeTLS(listener, "", "")
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		return <-shutdown
+	}
+	return err
+}
+
+func envOr(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}

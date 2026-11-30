@@ -9,7 +9,7 @@
 - 单个 Go 程序 `quietdesk-server`，数据放在 `--data-dir`：SQLite 数据库 `quietdesk.db`（WAL 模式）和日志。
 - 对外只有一个 HTTPS 端口，同时提供 `/api/v1` 与网页。两种部署方式：
   - 直接提供 TLS：`--tls-cert`、`--tls-key`。
-  - 位于反向代理之后：`--behind-proxy`，只监听回环或内网地址，从 `X-Forwarded-For` 最右侧的可信跳取来源 IP。
+  - 位于反向代理之后：`--behind-proxy`，只监听回环或内网地址。仅当直接对端是回环或匹配 `--trusted-proxy <CIDR>`（可重复）时，取 `X-Forwarded-For` 最右侧的地址。代理必须用实际连接的来源 IP 追加或覆盖该值。
 - 主密钥由 `--master-key-file` 指定，文件内为 64 位 hex，权限须为 0600。缺失时拒绝启动。
 - `--public-url` 是设备和浏览器访问的地址，用于登录链接、网页链接和邮件。
 
@@ -56,7 +56,7 @@
 | --- | --- |
 | `meta` | `key`、`value`。保存结构版本与 `serverID` |
 | `settings` | `key`、`value_json`。注册方式、邮件服务、证书有效期、限流、最低客户端版本等 |
-| `signing_keys` | `kid`、`kind`（`cert` / `ticket`）、`public`、`private`（密）、`created_at`、`retired_at` |
+| `signing_keys` | `kid`、`kind`（`cert` / `ticket`）、`public`、`private`（密）、`created_at`、`retired_at`、`valid_through`（已签发凭据最迟验证时间） |
 | `accounts` | `id`、`username`（唯一）、`email`（唯一，可空）、`email_verified`、`display_name`、`password_hash`、`role`、`status`、`totp_secret`（密，可空）、`totp_enabled`、`recovery_codes`（哈希）、`max_devices`（可空）、`perms_json`、`created_at`、`updated_at`、`last_login_at` |
 | `email_codes` | `id`、`email`、`purpose`（`verify` / `reset`）、`code_hash`、`attempts`、`expires_at` |
 | `invites` | `code`、`created_by`、`max_uses`、`used`、`expires_at`、`note` |
