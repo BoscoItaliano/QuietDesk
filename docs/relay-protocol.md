@@ -1,67 +1,53 @@
-# 中继协议与原生转发
+# QuietDesk 自托管中继协议
 
-## 加密层和通道
+节点的 TLS 信令负责登记设备并转发连接。桌面控制与媒体各自在两端做 TLS/DTLS-PSK 认证，节点转发这些通道的密文。本文描述 [Go 节点](../relay/server.go)、[Swift 中继核心](../Sources/QuietDeskCore/RelayProtocol.swift) 与 [Rust 中继核心](../windows/core/src/relay.rs) 共同遵循的 v1 协议。应用支持范围见 [中继实施状态](relay-requirements.md)。
 
-```mermaid
-flowchart LR
-    V[控制 Mac 的桌面 TLS/DTLS] --> VB[私有回环转发桥]
-    VB -->|服务 TLS / 带 HMAC 的 UDP 密文| R[Linux 节点]
-    R -->|服务 TLS / 带 HMAC 的 UDP 密文| HB[被控 Mac 的私有回环转发桥]
-    HB --> H[既有桌面 TLS/DTLS 监听器]
-```
+## 外层 TLS 与节点身份
 
-节点仅终止外层服务 TLS。内层 TCP 保留原 Mac 配对 PSK 与 ALPN；UDP 保留媒体协商产生的独立 DTLS 密钥。每个控制、视频、bulk TCP 连接分别建立出站隧道，避免将大文件复用到单一控制队列。内层流量继续由现有计量器记账；外层服务与节点转发开销不伪装成应用载荷。
+服务在 TLS 1.2 或更高版本上收发信令。节点用证书证明身份，内层桌面配对密钥与节点接入密钥独立。使用 CA 信任时校验证书链和目标地址。自签名路径先不带接入凭据地探测叶证书，显示叶证书 DER 的 SHA-256 指纹供配置者核对和固定。后续连接将固定叶证书用于该节点的独立信任配置，检查有效期和 TLS 服务用途，按配置域名或 IP 做证书名称校验，最终核对对端叶证书的 DER。部署证书时应把实际使用的 DNS 名称或 IP 写进对应类型的 SAN。更换叶证书时重新核对指纹，再更新该节点的固定项。
 
-客户端的回环服务只绑定 `127.0.0.1` 随机端口。被控端登记对象记录自己创建的本地 TCP/UDP 源端口，用于标注真实中继路径和抑制回环 TCP 的诊断报告；它不代替桌面认证。用户配置的节点地址决定出站目标，服务返回的私有 `udpPort` 不改变公网端口。
+macOS/iOS 使用 `SecTrust`，Rust 使用 OpenSSL 的 DNS/IP 校验和信任库。探测只取候选证书，不等于其身份已经可信。Swift 见 [RelayNodeCertificate.swift](../Sources/QuietDeskCore/RelayNodeCertificate.swift) 和 [RelayTLSChannel.swift](../Sources/QuietDeskCore/RelayTLSChannel.swift)。Go 帧和节点实现见 [protocol.go](../relay/protocol.go) 和 [server.go](../relay/server.go)。
 
-## 服务协议 v1
+## 信令与注册
 
-服务连接首先进行证书验证的 TLS。消息为 4 字节网络序 JSON 长度，加不超过 8192 字节的 JSON，包含 `version: 1` 和 `op`；二进制字段使用 Codable/JSON 的 Base64。
+v1 帧使用 4 字节网络序 JSON 长度加 1–8192 字节 JSON。JSON 带 `version: 1`、`op`，二进制字段用 Base64。连接的第一条服务请求提交 32 字节节点接入密钥。需要寻址的操作还带设备 UUID。
 
-| 操作 | 约束和结果 |
+| 操作 | 处理 |
 | --- | --- |
-| `register` | 接入密钥、设备 UUID、独立 owner 密钥；首次持久化 owner 的 SHA-256 摘要，成功返回 `registered` 和本次在线令牌 |
-| `connect` | 鉴权并查找在线设备；向登记连接发送 `incoming` 与随机 circuit ID |
-| `accept` | 被控端另建出站 TLS，提交设备、当前登记令牌和单次 circuit ID；双方收到 `ready` 后连接永久变为原始双向密文字节流 |
-| `datagram` | 控制端申请 UDP lease；登记连接收到 `incomingDatagram` 与 host 角色凭据；host 的已认证 UDP 端点就绪后返回 `datagramReady` 与 viewer 角色凭据 |
-| `ping` / `pong` | 登记与 UDP lease 每 15 秒保活；失联按期限回收 |
-| `datagramClosed` / `error` | 明确退役路由或返回有限的错误代码；不返回原始业务或密钥内容 |
+| `info` → `nodeInfo` | 返回 `serverVersion` 与 `capabilities`。仅请求指定设备时返回该 UUID 的 `deviceOnline`。`version` 是线格式版本，与程序版本 `serverVersion` 分开。 |
+| `register` → `registered` | 宿主提交设备 UUID 和 32 字节 owner key，节点登记 SHA-256 摘要并发本次在线 `registration`。同一 UUID 后续以原 owner key 证明归属。在线状态与令牌只在进程内。 |
+| `connect` → `incoming` → `accept` → `ready` | 节点向已登记宿主分配随机单次 `circuitID`。宿主另开出站 TLS，携带当前注册令牌与 circuit ID 接管。双方收到 `ready` 后该节点连接转为原始双向字节流，承载内层桌面 TLS。 |
+| `datagram` → `incomingDatagram` → `datagramReady` | 节点生成 16 字节租约 ID 和两把各 32 字节角色密钥。宿主先收到 `side=1` 凭据，以通过认证的 UDP 包就绪。节点再给 Viewer `side=0` 的凭据。macOS 与 Android 被控端都按宿主角色登记与收发。 |
+| `ping` / `pong`、`datagramClosed`、`error` | 登记与租约客户端定期保活（常规 15 秒）。断开、过期或注册失效会释放关联电路和租约。节点返回协议错误码，客户端决定是否重试。 |
 
-节点默认服务握手 5 秒、空闲 45 秒、待接通隧道 10 秒；客户端服务 TLS 建立期限 10 秒。资源限制是套接字/缓存/持久登记表的技术边界，不增加产品用户数或流量套餐。登记断开使关联隧道和 UDP lease 失效。设备摘要在节点重启后保留，在线令牌和路由不持久化；损坏或未知版本的状态文件阻止启动并保留原文件。
+节点缺省握手/空闲/待接通期限分别为 5、45、10 秒。申请 UDP 租约等待宿主首包最多 2.5 秒。运行状态重启后需重新登记。持久状态文件只保存归属摘要等索引，损坏或版本无法识别时停止启动并保留现场。Android 入口见 [host_bridge.rs](../android/rust-jni/src/host_bridge.rs)。
 
-## UDP 封装
+## QDR1 与重放控制
 
-封包依次包含：4 字节 `QDR1`、1 字节 side、1 字节方向、8 字节递增序号、16 字节 lease ID、2 字节载荷长度、最多 1152 字节内层 DTLS 记录、32 字节 HMAC-SHA256；固定开销 64 字节。整数使用网络序。
+| 网络序位置 | 字段 |
+| --- | --- |
+| 0–3 | 魔数 `QDR1` |
+| 4、5 | 角色（Viewer 0 / Host 1）与方向（向节点 0 / 节点发向端点 1） |
+| 6–13、14–29、30–31 | 非零 u64 序号、16 字节租约 ID、u16 载荷长度 |
+| 紧随头部 | 0–1152 字节载荷，其后为对头部与载荷计算的 32 字节 HMAC-SHA256 |
 
-side 区分 viewer/host；方向区分向节点与向端点，角色密钥独立。接收方先验证尺寸、用途、HMAC 和 64 个计数的重放窗口，再更新 NAT 端点；计数不允许 0、重复或回绕。节点转发时重新封装外层方向和计数，不修改内层记录。回环代理有有界待发送队列和背压，每个 UDP 数据报保持边界。
+每包固定开销 64 字节。端点和节点先核对角色、方向、租约、长度与 HMAC，再以 **512 个序号**的滑动窗口拒绝重复、过期和零序号。认证成功的上行包才可更新节点观察到的 NAT 端点。空载荷可为保活或探测包。节点只把有效媒体载荷按接收方角色、下行计数与密钥重新封装，内层 DTLS 字节保持原样。探测端口使用独立重放状态。
 
-## 中继打洞（可选能力）
+## QDP1 辅助直连与线路探测
 
-`register`（被控端）与 `datagram`（控制端）可附带可选的 `assist: true`。节点只在双方都声明时，才在 `incomingDatagram` 和 `datagramReady` 中回传 `assist: true`；未协商时报文与原来逐字节相同，旧节点、旧客户端不受影响。版本号仍为 1。
+1. 宿主 `register` 与控制端 `datagram` 都要请求可选 `assist: true`。节点在租约返回同一能力，两端通过桌面 DTLS 认证后才发 `assist`。节点汇集每端最多四个 `host` 自报地址与认证数据报观测到的 `srflx` 候选，下发最多八个 `peerCandidates`。变化会合并，更新至多每秒一次。
+2. Swift 支持用主 UDP 端口和可用的第二 `probeUDPPort` 观察 NAT 映射差异，处理 IPv6 候选，并在符合约束时尝试有限的端口预测。公网主端点由本机配置决定，第二端口按节点报告的端口差值计算。物理网卡套接字和受控的回退套接字可作为候选。Rust 使用自身的本地候选发现与中继提名实现，共用 v1 报文，候选策略不要求逐项相同。
+3. Swift 的桌面媒体双方协商 `peerAssistV1` 后，还可在已认证的控制 TLS 中交换绑定当前媒体 `sessionID` 与 `peerDatagramID` 的 `peerCandidates`。地址是有效的 IP 字面量与非零端口。非法范围、作用域及无关会话数据会被拒绝，测试回环观察地址有独立限制。
+4. `QDP1` 由端点做双向连通性探测。Viewer 选择并提名线路，Host 回确认后切换。控制类型包括探测/回复、提名/确认、释放与开始尝试，数据载荷为原 DTLS 记录。控制也可装在 `QDR1` 中比较中继路径 RTT。自动模式可保持较优的中继线路，直连失活时可退回保活中的中继，后续再探。可用路径取决于双方实际可达性。
 
-| 操作 | 方向 | 约束 |
-| --- | --- | --- |
-| `assist` | 两端 → 节点 | 仅在已协商的租约上发送，带 `datagramID` 和最多 4 个本机 `host` 候选（IP 字面量与端口）。表示该路由的媒体 DTLS 已通过桌面认证；地址变化时可重发 |
-| `peerCandidates` | 节点 → 两端 | 双方都发送 `assist` 后才下发：对方的节点观察地址（`srflx`）加对方自报的 `host` 候选，最多 8 个。观察地址变化时更新，每个租约每秒最多一次 |
+`QDP1` 仍为 32 字节头加 32 字节 HMAC。头部偏移 4 为发送方角色，偏移 5 为消息类型，类型字段最高位表示走中继承载。两端先用媒体 `datagramKey`、媒体 `sessionID` 的大写 UUID 文本和上下文 `QuietDesk relay peer path v1` 派生 32 字节秘密。再以 16 字节租约 ID 为盐，使用 `QuietDesk peer path v1 viewer` / `QuietDesk peer path v1 host` 派生方向密钥。两步均用 HKDF-SHA256。直连与中继承载分别维护序号和 512 窗口。节点掌握的是外层租约密钥，`QDP1` 的密钥材料走两端控制 TLS。参考 [RelayPeerPath.swift](../Sources/QuietDeskCore/RelayPeerPath.swift)、[MediaSession.swift](../Sources/QuietDeskCore/MediaSession.swift) 与 [Rust relay.rs](../windows/core/src/relay.rs)。
 
-节点和客户端都拒绝主机名、带作用域、未指定、组播、广播和链路本地地址，自报候选也不能是回环地址；只有节点本身在回环地址时，客户端才接受回环的观察地址。节点不知道打洞是否成功，也不参与直连封包。
+## 控制和媒体分别选路
 
-新版两端可在桌面媒体 `request/offer` 中协商可选的 `peerAssistV1: true`。双方确认后，允许在桌面控制 TLS 中发送媒体 `peerCandidates`，携带媒体 `sessionID`、16 字节 `peerDatagramID` 和 0 至 8 个 `host` 候选。候选必须使用规范 IP 字面量和非零端口，禁止回环。客户端按当前会话和 UDP 租约匹配消息，并合并来自节点的映射候选。旧端保持原桌面协议，未协商 `assist` 的节点仍按原协议转发 UDP。
+协议桥在本机回环接入桌面 TLS/DTLS。控制、独立视频 TCP、bulk 和映射可以各用独立中继电路。`QDP1` 成功只改变该 UDP 租约里的媒体路径，配对控制 TCP 可继续留在中继。禁用打洞或缺少协商时使用 `QDR1` 转发。无法稳定送达 UDP 时，桌面协议仍可回可靠 TCP。两端有可选 `relayRouting` 时才使用含 `mediaFailure` 的媒体恢复提示。当前 `Hello` 可带 `relayTransportV1` 和 `relayDeviceID`。节点地址与固定证书来自本机配置。
 
-主套接字负责 `QDR1` 和公网 IPv4 反射候选，保持节点观察到的 NAT 映射端口。物理网卡绑定的套接字仅用于 `QDP1` 直连，其网卡地址和端口作为 `host` 候选公布。桌面控制交换可同时携带主套接字的回退端口。
+未声明的可选字段保留 v1 的基础 TCP/UDP 转发，旧节点的缺省 `assist` 或 `probeUDPPort` 不阻断原有连接。只有启用了对应能力的双方才开始打洞、桌面候选交换或扩展恢复。去掉 UDP 后，桌面媒体的回退和旧端规则见 [UDP / TCP 媒体](udp-tcp-transport.md)。
 
-直连封包 `QDP1` 布局与 `QDR1` 相同，固定开销 64 字节：4 字节魔数、1 字节发送方、1 字节类型（数据 / 探测 / 探测回复 / 提名 / 提名确认 / 释放 / 开始尝试；最高位表示在中继数据报内传输）、8 字节序号、16 字节租约 ID、2 字节长度、载荷、32 字节 HMAC-SHA256。密钥为 `HKDF-SHA256(媒体 datagramKey, salt=媒体会话 ID, info="QuietDesk relay peer path v1")`，再以租约 ID 为盐分别派生两个方向的密钥。`datagramKey` 只在已配对的控制 TLS 内传递，节点拿不到，所以无法伪造直连封包。直连与中继内的封包各有独立序号和 64 计数重放窗口。
+## 验证入口
 
-数据封包载荷就是原样的内层 DTLS 记录。DTLS 记录首字节为 20–25，不会与 `Q` 冲突，所以 `QDP1` 也可以放进中继数据报，用来测量中继路径往返和通知对端。
-
-## 桌面媒体扩展
-
-`Hello` 新增可选 `relayTransportV1` 与 `relayDeviceID`。媒体 `request/offer` 新增可选 `relayRouting`，双方确认后才启用新恢复语义。`recover.mediaFailure` 只在协商成功且发送方实际缺少重组确认时发送；旧端继续使用原消息。节点 URL 不经 Hello 下发，也不信任对端提供的任意服务器。
-
-默认 Core 工厂关闭混合恢复；DeskModel 只为明确配置的连接启用，并核对认证后的 Hello 设备标识。直连可靠视频真实交付失败后可准备配置节点的 UDP 桥；编码准备失败、已重组帧的解码超时、静止或暂停不会触发中继试用。首个不同路径可试用一次，此后沿用既有退避。TCP-only 不建立 UDP 候选。
-
-媒体仍使用原 `prepare/ready/decodedReady/commit/committed` 事务和流代次。真实 IDR 解码并完成双方提交后才更新展示路径；旧画面保持到提交。新 DTLS 握手只在协商此能力后允许有界待认证候选，认证成功前保留旧连接，旧连接的关闭回调不能清除新连接。
-
-UDP 已提交后，连续播放的真实交付失败与候选 IDR 失败分别计数。十秒内三次播放交付失败会请求 TCP 视频，并沿用 30／60／120／300 秒的 UDP 恢复探测退避；中间单次恢复 IDR 成功不能清除此计数。正常配置恢复、解码失败、静止桌面和暂停不计入；暂停／配置挂起、控制端确认需重建流的配置、本机调度长间隔与新路径探测清除旧观测，仅码率热更新不清除真实交付失败。调度恢复的一秒宽限内，旧帧期限仍触发有界恢复，但不作为新的网络交付失败。已协商的 `recover.mediaFailure` 可携带被控端交付失败提示；缺失该可选字段时保留旧行为，控制端仍可使用本地重组失败。仅拥塞而未中断播放时，继续由画质策略减载，不直接切换运输方式。
-
-重复可靠交付失败通过有界回调请求全中继重连或明确失败。只切换视频时保持同一个控制 Peer，重建控制时沿用释放输入、重新认证和传输取消语义；用户取消、睡眠、暂停和关闭自动重连仍受原会话身份与状态保护。
+中继 Go 测试、Swift 客户端回环和跨端移动互通涵盖节点鉴权、固定证书错误、租约、防重放、模拟线路变化和打洞。使用真实 Go 程序的本机回环仍属于回环证据。公网、蜂窝和多层 NAT 的覆盖见 [中继实施状态](relay-requirements.md)。部署见 [中继服务](../relay/README.md)。

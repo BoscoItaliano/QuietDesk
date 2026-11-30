@@ -1,42 +1,22 @@
-# 视频传输延迟：TCP 确认策略修复
+# TCP 确认策略与延迟排查
 
-## 本轮改动
+`7ea2fad` 是 0.6.5 build 14 的历史修复。症状是接收端等待完整的大视频消息时出现数百毫秒长尾，完成接收后解码通常只需几毫秒。这个修复调整了 Apple TCP ACK 策略，并给日志增加实际连接参数的读回字段。该场景后来仍有局域网长尾报告，build 15 补充了系统 TCP 传输报告。后续协议已经加入独立视频连接、DTLS UDP、发送节奏与恢复，现行通道见 [UDP / TCP 媒体](udp-tcp-transport.md)。
 
-修复版为 0.6.5 / build 14，基于 build 13 的诊断结果。已确认大视频消息在发送和完整接收期间反复等待数百毫秒，收到后解码通常只有几毫秒；具体 TCP 缺口、窗口或系统网络栈触发原因尚未唯一确认。
+## 现行策略
 
-本轮只调整一个影响因素：应用的监听端和连接端显式开启 `NWProtocolTCP.Options.disableAckStretching`。Apple 公开 SDK 将它定义为每两个数据包发送确认，目的是避免 ACK stretching；它不是每包立即 ACK，也不表示关闭所有 delayed ACK。
+| 位置 | 参数与语义 |
+| --- | --- |
+| Swift 通用 TLS 参数 | `SecureTransport.parameters(..., responsiveAcknowledgements:)` 缺省为 `false`。TCP 始终设置 `noDelay`，根据参数设置 `NWProtocolTCP.Options.disableAckStretching`。 |
+| macOS 桌面连接 | Viewer 的桌面拨号显式启用该选项，Host 用 `MediaSecureTransport.tlsParameters` 创建监听器，该工厂默认开启，接收连接继承监听设置。视频/bulk 的角色工厂也默认开启。映射专用参数走 background，关闭此选项。 |
+| iOS、Windows 与 Android | iOS 桌面拨号与辅助连接通过 `MediaSecureTransport.tlsParameters` 使用默认启用的策略。Windows 和 Android 的 Rust 桌面 TLS 设置 `TCP_NODELAY`，ACK 时序由对应的操作系统 TCP 栈处理。 |
+| 应用层流控 | 旧 Wire 的 `acknowledgement`、新版 `mediaFeedback` 的重组/解码确认用于释放帧信用或请求恢复。它们与系统 TCP ACK 处在不同层。UDP 媒体由 DTLS 数据报及有界反馈控制。 |
 
-该策略可能增加确认包数量，换取更及时的反馈。真实无线链路、不同系统版本下的吞吐和延迟变化仍需实测，不能仅凭设置成功推断收益。
+关闭 ACK stretching 属于单个连接的系统配置，允许更及时的 ACK（Apple SDK 描述为每两个数据包确认），和每包立即确认有不同语义。新旧设置可以使用相同 TLS 和 Wire 格式。macOS 的 `connectionReady` 针对可读到的直连参数记录 `tcpAckStretchingDisabled`，1 为开、0 为关。中继连接记录 `relayControl`，因为本地回环 TCP 参数并不能代表中继外层的真正远端套接字。配置读回和抓包观察到的确认时序是两类证据。源码见 [Transport.swift](../Sources/QuietDeskCore/Transport.swift)、[MediaSecureTransport.swift](../Sources/QuietDeskCore/MediaSecureTransport.swift)、[macOS 会话](../Sources/QuietDesk/DeskModel.swift) 和 [Rust TLS](../windows/core/src/tls.rs)。
 
-`SecureTransport.parameters` 由应用和检查程序复用。新增 `responsiveAcknowledgements` 参数默认 `false`，通用调用保留原有配置，QuietDesk 应用两端显式传 `true`。参数在连接创建前设置，监听器接收的连接继承该配置；不修改系统全局 TCP 设置。
+## 历史结果与现在如何复测
 
-TLS 配对认证、Wire 消息编号/字节格式、H.264 参数、画质偏好、三帧窗口、剪贴板流程、重连及失败处理均保持原逻辑。它是本机 TCP 行为选项，不需要新增应用层协议协商；新设置可以和旧设置端互连。旧版二进制实机互连仍需验收，不能仅凭源码默认配置的回环检查声称所有旧版本已实测。
+- 当时的 134 项核心检查包含双端启用、两个混合方向和默认参数读回。回环 TLS 验证了约 256–280 KiB 的合成视频、二进制消息和应用确认的顺序。Universal 和 ad-hoc 签名构建亦通过。历史结果证明了配置与兼容，真实无线链路的 ACK 数量和延迟改善没有由该次回环量出。
+- 当时对合成大报文分段写入的实验确认，TCP 接收仍要等齐同一消息。后续独立视频/bulk、限速提交和 UDP 将这个问题拆到不同通道。局域网突发的当前机制见 [局域网视频突发](lan-video-bursts.md)。
+- 对照两种路径时固定两端版本、画质、内容和显示设置，开启并导出台式应用的性能日志。对比视频 `receiveBody`、`videoAck`、发送积压、TCP 重传/乱序字段、实际帧率与路由。需要重现历史 TCP 情况时在下一次连接选择仅 TCP，并记录使用独立视频还是兼容流。若要证明 ACK 行为或端到端改善，另采实际链路与屏幕响应数据。
 
-连接就绪日志新增 `tcpAckStretchingDisabled`，从实际 `NWConnection.parameters` 的 TCP 选项读回：1 表示配置已开启，0 表示未开启，无法读取则不写该值。这个字段证明参数配置，不等于抓包证实了系统每个 ACK 的实际时机。
-
-## 为什么没有同时改其他参数
-
-在合成回环实验中，将 280 KiB 消息改为 32 KiB 分次写入并没有消除有序接收的等待；人为延后尾段 120 ms 后，两种方式都需要等尾段。直接在旧视频消息体中插入心跳会破坏旧协议；独立心跳通道也不能自动修复画面停顿。因此本轮保留原写入和流控方式，避免把更小的每次写入耗时误当完整视频已经更快。
-
-视频侧实验也没有获得可靠的关键帧硬上限：本机 100 ms 码率窗设置成功但仍输出超过该窗口字节预算的关键帧；slice 大小和零帧延迟设置不受当前编码器支持。低延迟编码模式能降低部分合成编码耗时，但首个关键帧可能变大，且编码器选择与 GOP 行为变化，未作为本次传输故障修复一并启用。
-
-以上离线实验没有复现用户网络上的 0.6–1.1 秒长尾，不能把其亚毫秒差异当作实机收益。本轮是针对确认等待的最小修复候选，真实改善需由同场景的 build 13 / build 14 对照确认。
-
-## 复测方法
-
-1. 在方便断开时，两端退出旧版，再使用 build 14；不要同时运行两份应用。本轮没有覆盖或启动已安装应用。
-2. 保持之前复现问题的 1920 / 30 fps / 8 Mbps，在两端顶部菜单栏右侧的双显示器图标菜单中开启「性能诊断」。
-3. 播放相同视频约 2 分钟，记录是否还有明显停顿，再从两端导出诊断日志。
-4. 核对连接日志的 build 14、源码版本和 `tcpAckStretchingDisabled: 1`。重点比较视频 `receiveBody`、`videoAck` 长尾、完成帧数和实际流畅度；只有心跳 RTT 降低不能判定画面问题解决。
-
-日志分析命令和计时边界见 [性能诊断](performance-diagnostics.md)。编码/解码/发送/接收窗口部分重叠，不能相加或跨端直接相减时间；缺少性能样本不能当零耗时。
-
-本包沿用 ad-hoc 临时签名，未公证。重新签名后系统可能要求确认原有权限，本轮没有授予或重置系统权限。回退时可使用此前的 build 13 包，保存的连接信息和配对码不因这个 TCP 选项变更而迁移。
-
-## 本次验证
-
-- 核心回归 134 项通过，包含新增 4 项确认策略检查：默认保持关闭、启用后读回正确，以及新旧两种设置的两个混合方向和双端启用组合。
-- 三个 TLS 组合均验证 256–280 KiB 合成视频消息、256 KiB 剪贴板类二进制载荷、应用帧 ACK 和双端心跳，消息字节、顺序及序号保持一致。接受连接实际继承监听器选项，主动连接读回选项也与设置一致。
-- 上述是协议字节和配置验证，不是实际系统剪贴板、真实画面或旧版应用二进制的端到端测试。原有认证错误、断开、重连、视频和文件等核心检查一并通过。
-- arm64、x86_64 Release 编译与 Universal 合并通过；两架构最低系统均为 macOS 14.0。Info.plist 和 ad-hoc 签名检查通过。
-- 独立差异审查与 `git diff --check` 通过。没有启动或中断用户生产连接，没有读取真实剪贴板、钥匙串或更改权限，没有推送或发布。
+脚本与字段见 [性能诊断](performance-diagnostics.md)，整体构建与测试证据见 [构建与检查记录](../BUILD-AND-CHECKS.md)。

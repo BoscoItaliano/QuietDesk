@@ -1,74 +1,28 @@
-# 审查问题修复与验证
+# 历史代码审查修复归档
 
-原审查基于 `1cb8a23`；本轮开始时为 `main@5d364d8`，工作树和暂存区为空。该分支已合入 PR #1，且有后续显式复制修正。本轮保留这些既有改动，按独立问题本地提交，未推送、创建标签或发布。
+该审查以 `1cb8a23` 为基线，修复从合入剪贴板修正的 `5d364d8` 起步。原始归档提交为 `c12d75e`。下表保留当时的问题编号和相应的修复，用于定位历史变更。现行媒体、凭据和本机权限按链接中的最新实现阅读。
 
-按用户确认，本轮处理第一部分的问题与性能优化；第三部分的声音、HEVC、拖放、多显示器切换等新增功能另做。
+## 修复记录
 
-## 逐项结果
+| 原编号 | 当时的修复 | 提交与源码 |
+| --- | --- | --- |
+| 1、2 | 将正常编码丢帧与真实失败分开，归还信用并按需请求关键帧。旧视频路径当时引入最多三帧的有界流水线与逐帧 ACK。显示端丢旧/重复帧仍保留解码确认。 | `8274720`、`f35ae40`、`e350162`。[Capture.swift](../Sources/QuietDesk/Capture.swift)、[RemoteCanvas.swift](../Sources/QuietDesk/RemoteCanvas.swift) |
+| 3 | 兼容的剪贴板文件分块窗口。新版分块 256 KiB、最多 16 条在途，旧版维持 32 KiB 停等。累计 ACK 拒绝超前，忽略重复。 | `072bf35`。[ClipboardTransfer.swift](../Sources/QuietDeskCore/ClipboardTransfer.swift) |
+| 4 | 把视频解析、解码确认和文件数据处理移到会话数据队列，保留控制消息的有序完成屏障。使用共享视频缓冲以减少不必要复制。 | `7744fde`。[SessionDataChannel.swift](../Sources/QuietDesk/SessionDataChannel.swift)、[Transport.swift](../Sources/QuietDeskCore/Transport.swift) |
+| 5 | 前向保密的可行性做过本机对照，保留了现有 PSK 套件。结论见下节。 | `c12d75e`。[安全说明](security.md) |
+| 6 | 在派发到 UI 前预留并限制待认证连接，对同地址的高频握手和等待时间设上限。 | `ca2e1c8`。[HandshakeAdmissionPolicy.swift](../Sources/QuietDeskCore/HandshakeAdmissionPolicy.swift) |
+| 7、8、9 | 给自动剪贴板设置应用层限额、后台准备/校验图片并以修订保护先后顺序。保留基线的剪贴板回环抑制与显式复制。复制的配对码按本机敏感内容处理，限时清理同一修订。 | `36d202f`、`b4527b8`、`cbe96e9`、`5d364d8`、`304389e`。[ClipboardSync.swift](../Sources/QuietDesk/ClipboardSync.swift)、[ClipboardPrivacy.swift](../Sources/QuietDesk/ClipboardPrivacy.swift) |
+| 10、11 | 统一用包含睡眠的单调会话时钟，按已有偏好处理睡眠后的重连。保留被拒、主机或网络不可达的即时原因和重试分类。 | `40481df`、`63c9db8`。[SessionClock.swift](../Sources/QuietDeskCore/SessionClock.swift)、[Transport.swift](../Sources/QuietDeskCore/Transport.swift) |
+| 12 | 文件接收前检查空间，使用实例租约识别可回收的残留临时目录，保护正常接收的数据和旧目录。 | `1bc7e3a`。[ClipboardStorage.swift](../Sources/QuietDeskCore/ClipboardStorage.swift) |
+| 13、14 | 持续集成加入独立应用回归。协议解析覆盖截断、长度、越界、数据切片、乱序/重复与 TCP 半包/粘包等用例。 | `1091cd7`、`03e271a`。[CI](../.github/workflows/ci.yml)、[检查入口](development.md#检查入口) |
+| 15 | 按 HostSession/ViewerSession 收拢连接资源，会话结束后替换。异步回调比对资源身份，保留恢复屏障、重连意图和 UI 绑定。 | `a93e494`。[Sessions.swift](../Sources/QuietDesk/Sessions.swift)、[SessionDataChannel.swift](../Sources/QuietDesk/SessionDataChannel.swift) |
 
-| 编号 | 结果 |
-| --- | --- |
-| 1 | 正常编码丢帧和成功但无 sample 的输出不再断开会话；归还编码槽，丢失关键帧或连续丢帧时请求恢复关键帧，真实错误仍失败。 |
-| 2 | 最多 3 帧在途，包含编码中的预留信用；满时只留最新采集帧。逐序号 ACK，画质切换和暂停等待所有旧帧排空。 |
-| 3 | 双端协商后使用 256 KiB 分块、最多 16 条消息在途，载荷最多 4 MiB，另加消息头；接受累计 ACK，忽略重复 ACK，拒绝超前 ACK。旧端仍用 32 KiB 停等。 |
-| 4 | 视频解析、解码确认、文件分块与字节计数离开主线程；控制消息处理完才继续读取，保留 Hello、设置与恢复屏障的先后顺序。Data 切片避免主动重建，CoreMedia 持有不可变 NSData。桥接仍可能复制，不宣称全链路零复制。 |
-| 5 | **尚未解决前向保密**；TLS 1.3 external PSK 本机验证失败，保留 TLS 1.2 兼容，证据见下文。 |
-| 6 | 监听队列在派发到主线程前预留名额，最多 4 个待认证连接；同一地址每 10 秒最多 3 次，已有会话时额外认证等待为 5 秒。 |
-| 7 | 自动文字 16 MiB、图片 64 MiB；超限明确提示。TIFF 转换、PNG 接收有效性校验与图片哈希移到后台；应用许可隔离取消、停止及新修订。后台转换还使用传输队列上的准备票据，避免过期本地图片抢占远端新复制。 |
-| 8 | 已在本轮基线修复；实际运行包含 `isRelayedFromOtherDevice = true` 的回环抑制及新显式复制恢复用例，无空提交。 |
-| 9 | 配对码采用 currentHostOnly、Concealed / Transient 标记，60 秒后仅在修订未变时清除；自动及手动同步跳过敏感内容。 |
-| 10 | 会话寿命、RTT、空闲与文件倒计时统一使用包含睡眠的单调时钟；睡前清理会话，唤醒后按已有自动重连意愿立即重新连接，主机重新准备采集。长时间空闲仍按原策略等待用户活动。 |
-| 11 | 拒绝连接、主机不可达、网络不可达立即显示具体原因；保留网络错误可自动重试的分类。 |
-| 12 | 下载前检查磁盘容量；用实例租约清理可证实已失活的新版临时目录，保护活跃实例、旧版无租约目录和已接收文件。已接收文件仍由用户手动管理，不增加自动删除策略。 |
-| 13 | PR 与发布工作流均增加全部独立应用检查，包含新增视频流水线和后台数据通道检查。 |
-| 14 | 增加固定种子随机字节、截断、长度突变、NAL 越界、非零 Data 索引、乱序/重复分块、半包/粘包/跨读取帧头检查；直接解析也校验长度上限。 |
-| 15 | HostSession / ViewerSession 收拢 21 个连接字段，清理资源后整体替换对象；异步回调验证资源身份。SessionDataChannel 管理每连接数据处理器与指标；保留跨连接恢复屏障、重连意图和 UI 绑定。ClipboardCoordinator / 完整 UI 协调拆分仍是后续维护项。 |
+三帧窗口是旧视频的历史修复，后续媒体有独立在途窗口、流代次、编码恢复与 UDP 分块校验。后续增补的声音、HEVC、显示器切换和移动端能力也独立落地。参见 [UDP / TCP 媒体](udp-tcp-transport.md)、[编码与画质](high-frame-rate.md) 与 [移动端实施状态](mobile-plan.md)。
 
-三帧流水线同时补充显示序号水位：Apple SDK 明确说明解码回调未必按显示顺序到达。显示端丢弃旧帧和重复帧，跨 UInt32 回绕仍工作；每个成功解码的帧照常确认，避免信用泄漏。
+## 历史 TLS 对照与现状
 
-## 复用、兼容与失败路径
+历史在 macOS Network.framework 用合成的 32 字节 PSK 跑本机回环。现有 TLS 1.2 / `TLS_PSK_WITH_AES_128_GCM_SHA256` 握手成功，要求 TLS 1.3 的 external PSK 对照未建连。该实验只确认当时配置与系统的行为。当前桌面 TLS 1.2 PSK 和媒体 DTLS 1.2 PSK 依旧使用纯 PSK 套件，不能从中获得前向保密。媒体临时 PSK 由已有控制 TLS 分发。首次审批新增的临时密钥交换用于签发专用凭据，随后的桌面会话仍遵循现有桌面套件。节点 TLS 和内层桌面认证是不同的协议层。参见 [桌面 TLS](../Sources/QuietDeskCore/Transport.swift)、[媒体 TLS](../Sources/QuietDeskCore/MediaSecureTransport.swift)、[首次审批](../Sources/QuietDeskCore/ConnectionApproval.swift) 与 [安全说明](security.md)。
 
-复用范围为应用及随附 Core / AppChecks。检索并检查了 Peer、Wire/ByteReader、VideoEncoder/VideoSamples/LatestFrameMailbox、ScreenStreamer、ClipboardTransfer/ClipboardSync、文件提示倒计时及 DeskModel 的调用链。
+## 历史验证口径
 
-- Wire 版本和消息编号保留。ClipboardPreference/Begin 的窗口字段可选，缺字段保持旧分块行为；文件确认门槛保留，确认前无文件载荷和接收子目录。
-- Peer 的有序完成处理器按需启用，原 onMessage 路径保留；继续回调只能恢复一次，旧回调或关闭后的回调不能恢复读取。显示邮箱不传序号的既有调用保持原覆盖行为。
-- Core 的旧 onApply 回调保留；应用启用可选许可后，后台校验成功且许可仍有效才写入系统剪贴板。新复制、远端替换、取消和停止使旧许可失效。发送准备票据只供后台转换使用，普通 send 仍沿用原调用方式。
-- 接收容量不足或写入失败只取消本次剪贴板传输，取消/断线不发布半成品。磁盘容量是开始前的检查，不能保证随后空间不被其他进程占用。
-- 不清理用户已经接收的文件；无法证明失活的旧版临时目录保留。NSData 桥接可能复制，但没有跨 withUnsafeBytes 生命周期持有临时指针。
-- 连接记录、钥匙串结构、默认画质、快捷键和权限恢复逻辑保留。改动没有给系统授权，也未改变签名身份或安装生产应用。
-
-## 验证与实际限制
-
-检查使用合成视频、内存剪贴板、临时文件、假输入/音频/遮罩和 127.0.0.1 TLS；未录屏、向系统注入输入、读写真实剪贴板或钥匙串、注册登录项、修改权限或启动生产应用。沙箱限制的系统视频/AppKit/回环检查已在允许相应能力的本机环境执行；未以静态检查代替实际通过结果。
-
-最终检查结果（最后的图片顺序修复后重跑 Core 与剪贴板检查，其余按相关改动完成验证）：
-
-| 检查 | 通过 / 失败 |
-| --- | --- |
-| QuietDeskChecks | 123 / 0 |
-| run-app-checks.sh | 33 / 0 |
-| run-input-checks.sh | 输入注入 7 / 0；画布 4 / 0 |
-| run-video-checks.sh | 流水线 12 / 0；缓冲与编解码 5 / 0 |
-| run-session-data-checks.sh | 6 / 0 |
-| run-session-effects-checks.sh | 9 / 0 |
-| run-traffic-checks.sh | 8 / 0 |
-| run-log-checks.sh | 9 / 0 |
-| Python 版本检查 | 8 / 0 |
-
-共 216 项 Swift 检查和 8 项 Python 检查通过。新增 TIFF 顺序用例在修复前稳定失败，修复后同时覆盖远端更新较晚和本地复制较晚的两种顺序，以及粘贴等待取消。
-
-已执行 Core 检查、七个独立 App 检查脚本、Python 版本检查、差异检查和 YAML 语法解析。actionlint 本机不可用，工作流使用 Ruby YAML 解析并核对脚本路径；没有触发远端 CI 或发布。
-
-尚未实测两台 Mac 的真实屏幕采集、系统接力、粘贴、权限升级延续、合盖唤醒、公网 RTT / 吞吐、大批量磁盘竞争、Intel 硬件及 macOS 14 实机。窗口与后台处理改善了排队机制，未提供未经测量的帧率或性能提升数字。签名仍为 ad-hoc，未公证，不保证更新后的 TCC 授权延续。
-
-## 问题 5：前向保密的可行性核查（尚未解决）
-
-现有连接继续使用 Network.framework 的 TLS 1.2 / `TLS_PSK_WITH_AES_128_GCM_SHA256`，保留旧端互连。该套件不提供前向保密；本轮没有把放开 TLS 版本范围当作安全修复，也没有修改配对码或钥匙串数据。
-
-本机使用独立临时程序，只在 `127.0.0.1` 建立连接，并使用合成的 32 字节 PSK 与现有 `quietdesk-v1` identity。关闭 TLS tickets 和会话恢复，比较相同配置的两条路径：
-
-- TLS 1.2 对照组握手成功；系统 metadata 显示协议 `0x0303`、套件 `0x00A8`，即现有纯 PSK 套件。
-- 服务端允许 TLS 1.2–1.3，客户端要求 TLS 1.3，并添加 `TLS_AES_128_GCM_SHA256` 时，客户端进入 `waiting(-9858: handshake failed)`，服务端返回 `-9816`。该路径未能建立 external PSK 会话，不能据此启用 TLS 1.3。
-- 当前公开 `sec_protocol_options_*` 接口可添加 external PSK、协议版本和套件，但未提供显式强制 `psk_dhe_ke` 的控制。仅观察 TLS 1.3 版本或 AEAD 套件也不足以证明使用了临时 DH。
-
-这些结果只反映本机 macOS / Network.framework 实现，不证明所有系统版本都不支持该模式。要解决此问题，需要单独完成可验证的 TLS DHE-PSK 路径，或设计并审计按能力协商的应用层临时密钥协议；同时验证旧版降级提示、认证交换、密钥确认、方向隔离、重放防护与密钥销毁。当前仍需把配对码视为长期秘密，经可信渠道传递，泄露后停止共享并重新生成。
+归档当时记录 216 项 Swift 和 8 项 Python 检查通过，最后的图片顺序修复后重跑了 Core 与剪贴板专项。环境使用合成视频、内存剪贴板、临时文件、假系统事件与本机 TLS。结果适用于当时的回归范围。它未含物理双机录屏、真实剪贴板和系统输入、权限升级、Intel/macOS 14 设备或公网吞吐验收。后续验证及各平台边界见 [构建与检查记录](../BUILD-AND-CHECKS.md)。
