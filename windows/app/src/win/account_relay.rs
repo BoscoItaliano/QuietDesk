@@ -1,0 +1,308 @@
+use super::account::{Account, AccountSlot, Membership};
+use quietdesk_core::account::{AccountBridge, AccountRelayRoute, SessionId};
+use quietdesk_core::error::{DeskError, Result};
+use quietdesk_core::relay::{
+    RelayCredential, RelayEndpoint, RelayHostConfig, RelayHostRegistration, RelayHostStatus, RelayPeerAssistMode, RelayPeerPathState, RelayTrust,
+    RelayViewerBridge, RelayViewerConfig, inspect_relay_node,
+};
+use quietdesk_core::update::decode_base64_strict;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+fn transport(route: &AccountRelayRoute) -> Result<(RelayEndpoint, RelayTrust)> {
+    Ok((RelayEndpoint::parse(&route.endpoint)?, RelayTrust::from_fingerprint(route.cert_sha256.as_deref())?))
+}
+
+fn same_node(first: &AccountRelayRoute, second: &AccountRelayRoute) -> bool {
+    first.node == second.node && first.endpoint == second.endpoint && first.cert_sha256 == second.cert_sha256 && first.device_id == second.device_id
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Ticket {
+    #[serde(flatten)]
+    node: AccountRelayRoute,
+    ticket: String,
+    owner_key: Option<String>,
+}
+
+impl Ticket {
+    fn owner_key(&self) -> Result<[u8; 32]> {
+        self.owner_key
+            .as_deref()
+            .and_then(decode_base64_strict)
+            .and_then(|raw| raw.try_into().ok())
+            .ok_or_else(|| DeskError::invalid("账号内核返回的中继登记密钥无效"))
+    }
+}
+
+async fn request_ticket(account: Account, operation: &'static str, params: Value) -> Result<Ticket> {
+    let result = tokio::task::spawn_blocking(move || account.request(operation, params))
+        .await
+        .map_err(|_| DeskError::platform("无法调用账号内核"))?
+        .map_err(|error| DeskError::Network(error.message))?;
+    serde_json::from_value(result).map_err(|_| DeskError::invalid("账号内核返回的中继票据无效"))
+}
+
+pub(super) async fn viewer_bridge(
+    account: Account,
+    route: &AccountRelayRoute,
+    session: Option<&SessionId>,
+    on_peer_path: impl Fn(RelayPeerPathState) + Send + Sync + 'static,
+) -> Result<RelayViewerBridge> {
+    let node = route.clone();
+    let (endpoint, trust) = transport(&node)?;
+    let params = session.map_or_else(|| json!({"uuid":node.device_id}), |id| json!({"session":id}));
+    let credential = RelayCredential::ticket(move || {
+        let (account, expected, params) = (account.clone(), node.clone(), params.clone());
+        async move {
+            let reply = request_ticket(account, "relay.viewerTicket", params).await?;
+            if !same_node(&reply.node, &expected) {
+                return Err(DeskError::invalid("账号中继线路已变化"));
+            }
+            Ok(reply.ticket)
+        }
+    });
+    RelayViewerBridge::start(RelayViewerConfig {
+        endpoint,
+        credential,
+        device_id: route.device_id,
+        trust,
+        // The host binds DTLS during its desktop session. The authenticated media offer enables the UDP lease.
+        udp_enabled: true,
+        peer_assist: RelayPeerAssistMode::Automatic,
+        on_peer_path: Some(Arc::new(on_peer_path)),
+    })
+    .await
+}
+
+pub(super) async fn host_relay_online(account: Account) -> Result<bool> {
+    let reply = request_ticket(account, "relay.hostTicket", json!({})).await?;
+    let (endpoint, trust) = transport(&reply.node)?;
+    let credential = RelayCredential::ticket(move || {
+        let ticket = reply.ticket.clone();
+        async move { Ok(ticket) }
+    });
+    let status = inspect_relay_node(&endpoint, &credential, &trust, Some(reply.node.device_id)).await?;
+    Ok(status.device_online == Some(true))
+}
+
+struct Registration {
+    member: Membership,
+    account: Account,
+    node: AccountRelayRoute,
+    generation: Uuid,
+    native: Arc<RelayHostRegistration>,
+}
+
+pub(super) struct PlatformRelay {
+    current: Arc<Mutex<Option<Registration>>>,
+    stop: watch::Sender<bool>,
+}
+
+impl PlatformRelay {
+    pub fn start(slot: AccountSlot, port: u16) -> Self {
+        let current = Arc::new(Mutex::new(None));
+        let (stop, stop_rx) = watch::channel(false);
+        tokio::spawn(reconcile(slot, port, current.clone(), stop_rx));
+        Self { current, stop }
+    }
+
+    pub fn registration_for(&self, endpoint: SocketAddr) -> Option<Arc<RelayHostRegistration>> {
+        self.current.lock().unwrap().as_ref().filter(|entry| entry.native.owns_local_endpoint(endpoint)).map(|entry| entry.native.clone())
+    }
+}
+
+impl Drop for PlatformRelay {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        if let Some(entry) = self.current.lock().unwrap().take() {
+            entry.native.stop();
+            tokio::spawn(publish(entry.account, entry.member, entry.node.node, false));
+        }
+    }
+}
+
+async fn reconcile(slot: AccountSlot, port: u16, current: Arc<Mutex<Option<Registration>>>, mut stop: watch::Receiver<bool>) {
+    let (events, mut states) = mpsc::unbounded_channel();
+    let mut next_attempt = Instant::now();
+    let mut clock = tokio::time::interval(Duration::from_secs(1));
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            Some((generation, status)) = states.recv() => {
+                let report = {
+                    let entry = current.lock().unwrap();
+                    entry.as_ref().filter(|entry| entry.generation == generation).map(|entry| {
+                        (entry.account.clone(), entry.member.clone(), entry.node.node.clone(), matches!(status, RelayHostStatus::Online))
+                    })
+                };
+                if let Some((account, member, node, online)) = report {
+                    if let RelayHostStatus::Failed(error) = status {
+                        log::warn!("account relay registration failed: {error}");
+                    }
+                    publish(account, member, node, online).await;
+                }
+            }
+            _ = clock.tick() => {
+                let context = slot.get().filter(|_| slot.sharing_on(port)).and_then(|account| {
+                    let state = account.snapshot()?;
+                    let member = state.membership()?;
+                    state.server.features.platform_relay.then_some((account, member))
+                });
+                let retired = {
+                    let mut entry = current.lock().unwrap();
+                    if entry.as_ref().is_some_and(|relay| context.as_ref().is_none_or(|(_, member)| member != &relay.member)) {
+                        entry.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(retired) = retired {
+                    retire(retired).await;
+                    next_attempt = Instant::now();
+                }
+                if let Some((account, member)) = context && Instant::now() >= next_attempt {
+                    let reply = tokio::select! {
+                        _ = stop.changed() => break,
+                        result = request_ticket(account.clone(), "relay.hostTicket", json!({})) => result,
+                    };
+                    next_attempt = Instant::now() + Duration::from_secs(5);
+                    let reply = match reply {
+                        Ok(reply) => reply,
+                        Err(error) => {
+                            log::warn!("account relay ticket was unavailable: {error}");
+                            continue;
+                        }
+                    };
+                    if !slot.sharing_on(port) || account.snapshot().and_then(|state| state.membership()).as_ref() != Some(&member) {
+                        continue;
+                    }
+                    let mut unchanged = false;
+                    let replaced = {
+                        let mut entry = current.lock().unwrap();
+                        if entry.as_ref().is_some_and(|registered| same_node(&registered.node, &reply.node)) {
+                            unchanged = true;
+                            None
+                        } else {
+                            entry.take()
+                        }
+                    };
+                    if let Some(replaced) = replaced {
+                        retire(replaced).await;
+                    }
+                    if unchanged {
+                        next_attempt = Instant::now() + Duration::from_secs(30);
+                        continue;
+                    }
+                    match start_registration(account, member, port, &events, reply) {
+                        Ok(registration) => {
+                            if *stop.borrow() {
+                                registration.native.stop();
+                                break;
+                            }
+                            *current.lock().unwrap() = Some(registration);
+                            next_attempt = Instant::now() + Duration::from_secs(30);
+                        }
+                        Err(error) => log::warn!("account relay configuration could not be applied: {error}"),
+                    }
+                }
+            }
+        }
+    }
+    let retired = current.lock().unwrap().take();
+    if let Some(retired) = retired {
+        retire(retired).await;
+    }
+}
+
+fn start_registration(
+    account: Account,
+    member: Membership,
+    port: u16,
+    events: &mpsc::UnboundedSender<(Uuid, RelayHostStatus)>,
+    reply: Ticket,
+) -> Result<Registration> {
+    let owner_key = reply.owner_key()?;
+    let node = reply.node;
+    let (endpoint, trust) = transport(&node)?;
+    let expected = node.clone();
+    let provider_account = account.clone();
+    let credential = RelayCredential::ticket(move || {
+        let (account, expected) = (provider_account.clone(), expected.clone());
+        async move {
+            let reply = request_ticket(account, "relay.hostTicket", json!({})).await?;
+            if !same_node(&reply.node, &expected) {
+                return Err(DeskError::invalid("账号中继登记配置已变化"));
+            }
+            Ok(reply.ticket)
+        }
+    });
+    let generation = Uuid::new_v4();
+    let events = events.clone();
+    let native = RelayHostRegistration::start(RelayHostConfig {
+        endpoint,
+        credential,
+        device_id: node.device_id,
+        owner_key,
+        local_port: port,
+        trust,
+        peer_assist: RelayPeerAssistMode::Automatic,
+        on_status: Some(Arc::new(move |status| {
+            let _ = events.send((generation, status));
+        })),
+        on_peer_path: None,
+    });
+    Ok(Registration { member, account, node, generation, native: Arc::new(native) })
+}
+
+async fn retire(entry: Registration) {
+    entry.native.stop();
+    publish(entry.account, entry.member, entry.node.node, false).await;
+}
+
+async fn publish(account: Account, member: Membership, node: String, online: bool) {
+    let _ = tokio::task::spawn_blocking(move || {
+        if account.snapshot().and_then(|state| state.membership()).as_ref() == Some(&member)
+            && let Err(error) = account.request("relay.hostStatus", json!({"node":node,"online":online}))
+        {
+            log::warn!("account relay status could not be published: {error}");
+        }
+    })
+    .await;
+}
+
+pub(super) fn path_label(path: RelayPeerPathState) -> &'static str {
+    match path {
+        RelayPeerPathState::Direct(_) => "平台中继 · 媒体直连",
+        RelayPeerPathState::Checking => "平台中继 · 正在探测媒体直连",
+        RelayPeerPathState::Relay | RelayPeerPathState::RelayFaster => "平台中继 · 媒体中转",
+        RelayPeerPathState::Unreachable => "平台中继 · UDP 不可达",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issued_ticket_preserves_the_go_relay_leaf_pin() {
+        let reply: Ticket = serde_json::from_value(json!({
+            "node": "rfixtureid",
+            "endpoint": "tls://127.0.0.1:7443",
+            "certSHA256": "44".repeat(32),
+            "deviceID": Uuid::new_v4(),
+            "ticket": "synthetic",
+        }))
+        .unwrap();
+        let (_, trust) = transport(&reply.node).unwrap();
+        assert!(matches!(trust, RelayTrust::Fingerprint(digest) if digest == [0x44; 32]));
+    }
+}

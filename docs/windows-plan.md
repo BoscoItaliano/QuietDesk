@@ -25,7 +25,7 @@ Windows 10/11 应用以当前桌面用户身份运行，既可共享本机，也
 | WP7 视频性能 | 有 D3D11 路径、低延迟硬件 H.264 MFT 编码试用、软件回退、NV12 路径、H.264 解码与每秒统计。支持协商后的码率调整与 Windows 控制端自适应。 | Win32 H.264 宿主上下文将帧率限在 60，Rust 核心能解析更高档位和 HEVC 线格式。HEVC 与超过 60 fps 的 Win32 编解码仍属扩展项，物理 GPU 路径待验。 |
 | WP8 远端声音 | WASAPI loopback、远端播放、48 kHz Opus、缓冲和暂停恢复已接入。 | 双向互通与 Wine 虚拟声卡覆盖。物理声卡、蓝牙切换及长会话音画同步待验。 |
 | WP9 媒体分路 | 独立视频与文件 TCP、DTLS UDP、原片补传、XOR/分块 RS、自适应帧窗口、回退恢复及已协商的 UDP 音频、光标与指针已接入。 | `1e243d1`、`c1b892e`、`4836e39`、`02c34c6`、`b6069fc` 后继续加固。旧端、丢包和中断用回环验证，实网表现待验。 |
-| WP10 自托管 QuietDesk 中继 | [Rust 中继模块](../windows/core/src/relay.rs) 有 TLS、UDP 租约、`QDR1` 与 `QDP1` 实现，Android 应用已使用。 | Win32 节点设置、Viewer 路由与 Host 注册的应用接线待做。内置 Tailnet 的 DERP 属于已接入的另一套网络路径。 |
+| WP10 自托管 QuietDesk 中继 | [Rust 中继模块](../windows/core/src/relay.rs) 有 TLS、UDP 租约、`QDR1` 与 `QDP1` 实现，Android 应用已使用。 | Win32 已接入账号内核下发票据的平台中继，涵盖主控选路、被控登记、证书指纹和 UDP 媒体路径状态。自托管节点的手动设置与接入仍待实现。内置 Tailnet 的 DERP 走独立的网络路径。 |
 | WP11 会话工具 | Windows 宿主启用 Unicode 模拟键入，支持切换虚拟桌面、任务视图、显示桌面、即时锁屏、重启和关机。 | 系统电源动作已到 [inject.rs](../windows/app/src/win/inject.rs)。Win32 共享端的远端锁屏解锁、断开锁屏效果、颜色遮罩、静音效果和合成画质探针没有对应接线。 |
 | WP12 TCP 端口映射 | [port_mapping.rs](../windows/core/src/port_mapping.rs) 提供映射控制端并供 Android 调用。 | Win32 应用配置和运行入口，以及 Rust 桌面被控端映射服务仍待接入。协议见 [媒体传输与映射](udp-tcp-transport.md)。 |
 | WP13 系统服务 | 应用运行在当前用户桌面，可请求锁屏。 | 以系统服务跨登录会话处理 UAC 安全桌面、锁屏后输入与无人登录时运行的工作包仍待实施。 |

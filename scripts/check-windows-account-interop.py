@@ -32,7 +32,7 @@ def terminate(child):
 
 
 class Kernel:
-    def __init__(self, helper, state, server, password, platform, stack):
+    def __init__(self, helper, state, server, password, platform, stack, username="interop-account", fingerprint=None):
         self.child = subprocess.Popen([helper, "--account", "--state-dir", state, "--test-loopback"],
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         stack.callback(terminate, self.child)
@@ -41,8 +41,10 @@ class Kernel:
         self.call("account.start", {"storageKey": base64.b64encode(secrets.token_bytes(32)).decode(),
                                     "device": {"name": f"{platform} fixture", "platform": platform, "model": "",
                                                "appVersion": "0.8.0", "osVersion": "", "caps": ["host", "viewer", "qdax1"]},
-                                    "defaultServer": server, "foreground": True})
-        self.call("account.login.password", {"username": "interop-account", "password": password})
+                                    "defaultServer": server if fingerprint is None else "", "foreground": True})
+        if fingerprint is not None:
+            self.call("account.server.set", {"url": server, "fingerprint": fingerprint})
+        self.call("account.login.password", {"username": username, "password": password})
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             state = self.call("account.state", {})
@@ -74,13 +76,71 @@ class Kernel:
             return response
 
 
+def run_bridge(kernels, executable, probe, fixture, mode):
+    class Bridge(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.request.settimeout(20)
+            line = self.rfile.readline(MAX_FRAME + 2)
+            if not line.endswith(b"\n") or len(line) > MAX_FRAME + 1:
+                return
+            request = json.loads(line)
+            result = kernels[request.pop("fixturePeer")].request(request)
+            self.wfile.write(json.dumps(result, separators=(",", ":")).encode() + b"\n")
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Bridge) as bridge:
+        bridge.daemon_threads = True
+        worker = threading.Thread(target=bridge.serve_forever, daemon=True)
+        worker.start()
+        try:
+            env = dict(os.environ, QUIETDESK_REAL_ACCOUNT_BRIDGE=str(bridge.server_address[1]),
+                       QUIETDESK_REAL_SWIFT_DEVICE=kernels["swift"].device, QUIETDESK_REAL_RUST_DEVICE=kernels["rust"].device)
+            subprocess.run([executable, probe, fixture, mode], check=True, env=env)
+        finally:
+            bridge.shutdown()
+            worker.join()
+
+
+def id_fixture(check_root, executable, probe, fixture, helper):
+    binary = check_root / "interop-id-service"
+    subprocess.run(["go", "-C", str(ROOT / "server"), "test", "-mod=readonly", "-c", "-o", binary, "./e2e"], check=True)
+    with tempfile.TemporaryDirectory(dir=fixture, prefix="id-kernels-") as scratch, ExitStack() as stack:
+        state = Path(scratch)
+        passwords = {role: secrets.token_urlsafe(30) for role in ("host", "viewer", "lockout")}
+        process = subprocess.Popen([binary, "-test.run=^TestNativeIDConnectFixture$", "-test.timeout=0"],
+                                   env=dict(os.environ, QUIETDESK_IDCONNECT_FIXTURE="1"), stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        stack.callback(terminate, process)
+        parameters = {role + "Password": password for role, password in passwords.items()}
+        process.stdin.write(json.dumps(parameters).encode() + b"\n")
+        process.stdin.flush()
+        ready, _, _ = select.select([process.stdout], [], [], 20)
+        if not ready:
+            raise RuntimeError("ID account fixture did not start")
+        description = json.loads(process.stdout.readline(MAX_FRAME + 2))
+        if description["type"] != "ready":
+            raise RuntimeError("ID account fixture did not verify the relay")
+        kernels = {}
+        for peer, platform, role in [("rust", "windows", "host"), ("swift", "macos", "viewer"),
+                                     ("same", "macos", "host"), ("lockout", "macos", "lockout"),
+                                     ("rustlock", "windows", "host")]:
+            kernels[peer] = Kernel(helper, state / peer, description["origin"], passwords[role], platform, stack,
+                                   description["accounts"][role], description["fingerprint"])
+        run_bridge(kernels, executable, probe, fixture, "--id-only")
+        process.stdin.close()
+        if process.wait(timeout=10) != 0:
+            raise RuntimeError("ID account fixture failed during shutdown")
+
+
 def main():
-    check_root, executable, probe, fixture = map(Path, sys.argv[1:])
-    server = check_root / "interop-account-server"
+    check_root, executable, probe, fixture = map(Path, sys.argv[1:5])
     helper = check_root / "interop-account-helper"
-    subprocess.run(["go", "-C", str(ROOT / "server"), "build", "-mod=readonly", "-o", server, "./cmd/quietdesk-server"], check=True)
     subprocess.run(["go", "-C", str(ROOT / "tailnet"), "build", "-mod=readonly", "-tags", "ts_omit_logtail", "-o", helper, "."],
                    check=True, env=dict(os.environ, CGO_ENABLED="0"))
+    if sys.argv[5:] == ["--idconnect-only"]:
+        id_fixture(check_root, executable, probe, fixture, helper)
+        return
+    server = check_root / "interop-account-server"
+    subprocess.run(["go", "-C", str(ROOT / "server"), "build", "-mod=readonly", "-o", server, "./cmd/quietdesk-server"], check=True)
     with tempfile.TemporaryDirectory(dir=fixture, prefix="account-kernels-") as scratch, ExitStack() as stack:
         state = Path(scratch)
         master = state / "master"
@@ -112,27 +172,8 @@ def main():
         kernels = {peer: Kernel(helper, state / peer, origin, password, platform, stack)
                    for peer, platform in [("swift", "macos"), ("rust", "windows")]}
 
-        class Bridge(socketserver.StreamRequestHandler):
-            def handle(self):
-                self.request.settimeout(10)
-                line = self.rfile.readline(MAX_FRAME + 2)
-                if not line.endswith(b"\n") or len(line) > MAX_FRAME + 1:
-                    return
-                request = json.loads(line)
-                result = kernels[request.pop("fixturePeer")].request(request)
-                self.wfile.write(json.dumps(result, separators=(",", ":")).encode() + b"\n")
-
-        with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Bridge) as bridge:
-            bridge.daemon_threads = True
-            worker = threading.Thread(target=bridge.serve_forever, daemon=True)
-            worker.start()
-            try:
-                env = dict(os.environ, QUIETDESK_REAL_ACCOUNT_BRIDGE=str(bridge.server_address[1]),
-                           QUIETDESK_REAL_SWIFT_DEVICE=kernels["swift"].device, QUIETDESK_REAL_RUST_DEVICE=kernels["rust"].device)
-                subprocess.run([executable, probe, fixture, "--account-only"], check=True, env=env)
-            finally:
-                bridge.shutdown()
-                worker.join()
+        run_bridge(kernels, executable, probe, fixture, "--account-only")
+    id_fixture(check_root, executable, probe, fixture, helper)
 
 
 if __name__ == "__main__":

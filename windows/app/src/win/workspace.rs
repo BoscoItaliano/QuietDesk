@@ -159,11 +159,13 @@ pub(super) enum Page {
     Updates,
     Tailscale,
     Account,
+    IdConnect,
+    IdSharing,
 }
 
 impl Page {
     fn is_sharing(self) -> bool {
-        matches!(self, Self::Sharing | Self::HostQuality | Self::Background)
+        matches!(self, Self::Sharing | Self::HostQuality | Self::Background | Self::IdSharing)
     }
 
     fn is_settings(self) -> bool {
@@ -186,6 +188,8 @@ impl Page {
             Self::Updates => "设置  /  软件更新",
             Self::Tailscale => "网络与线路  /  Tailscale",
             Self::Account => "账号",
+            Self::IdConnect => "设备记录  /  通过设备 ID 连接",
+            Self::IdSharing => "本机共享  /  设备 ID 与验证码",
         }
     }
 }
@@ -385,6 +389,8 @@ impl Workspace {
                 (Button, RECENT_SCOPE, "最近设备", -161, 128, 78, 32),
                 (Button, ALL_SCOPE, "全部记录", -79, 128, 79, 32),
                 (Button, MANAGE_RECORDS, "管理记录", 0, -56, 91, 31),
+                (small, ID_OPEN_REASON, "需登录账号", 100, -50, -304, 22),
+                (Button, ID_OPEN, "通过设备 ID 连接", -302, -56, 162, 31),
             ],
         )?;
         add(
@@ -537,6 +543,18 @@ impl Workspace {
             ],
         )?;
         add(
+            Area::Page(IdConnect),
+            &[
+                (title, 0, "通过设备 ID 连接", 0, 54, 0, 36),
+                (label, 0, "设备 ID", 14, 151, -14, 22),
+                (entry, ID_TARGET, "", 14, 180, -14, 30),
+                (label, 0, "对方的验证码或固定密码", 14, 231, -14, 22),
+                (code_entry, ID_SECRET, "", 14, 259, -14, 30),
+                (Button, ID_CANCEL, "取消", -186, 316, 76, 32),
+                (Button, ID_CONNECT, "连接", -101, 316, 87, 32),
+            ],
+        )?;
+        add(
             Area::DraftOptions,
             &[
                 (title, 0, "连接选项", 0, 54, 0, 36),
@@ -562,6 +580,7 @@ impl Workspace {
                 (Button, TAB_SHARING, "本机共享", 0, 40, 102, 33),
                 (Button, TAB_HOST_QUALITY, "默认画质", 105, 40, 102, 33),
                 (Button, TAB_BACKGROUND, "后台与传输", 210, 40, 110, 33),
+                (Button, TAB_ID_SHARING, "设备 ID 与验证码", 324, 40, 139, 33),
             ],
         )?;
         add(
@@ -596,6 +615,44 @@ impl Workspace {
                 (Button, COPY_CODE, "复制配对码", 14, 367, 95, 29),
                 (Button, NEW_CODE, "重新生成", 116, 367, 83, 29),
                 (multiline, SHARING_TAILNET, "", 14, 402, -14, 40),
+            ],
+        )?;
+        add(
+            Area::Page(IdSharing),
+            &[
+                (title, 0, "设备 ID 与验证码", 0, 88, 0, 36),
+                (section, 0, "本机设备 ID", 14, 143, 128, 22),
+                (code_label, ID_HOST_NID, "", 14, 170, 128, 24),
+                (Button, ID_COPY_NID, "复制 ID", 151, 166, 82, 30),
+                (section, 0, "临时验证码", 14, 204, 128, 22),
+                (code_label, ID_HOST_CODE, "", 14, 230, 128, 22),
+                (Button, ID_TOGGLE_CODE, "显示", 151, 226, 60, 30),
+                (Button, ID_COPY_CODE, "复制", 217, 226, 60, 30),
+                (Button, ID_REFRESH, "刷新", 283, 226, 60, 30),
+                (small, ID_HOST_STATUS, "", 14, 260, -14, 21),
+            ],
+        )?;
+        add(
+            Area::Left(IdSharing),
+            &[
+                (label, 0, "谁可以连接本机", 14, 298, -14, 20),
+                (Combo, ID_PERMISSION, "", 14, 321, -14, 150),
+                (label, 0, "验证方式", 14, 353, -14, 20),
+                (Combo, ID_VERIFY, "", 14, 374, -14, 122),
+                (small, ID_FIXED_STATUS, "固定密码未设置", 14, 407, -14, 20),
+                (code_entry, ID_FIXED, "", 14, 429, -142, 28),
+                (Button, ID_SET_FIXED, "设置", -134, 429, 57, 28),
+                (Button, ID_CLEAR_FIXED, "清除", -71, 429, 57, 28),
+            ],
+        )?;
+        add(
+            Area::Right(IdSharing),
+            &[
+                (label, 0, "临时验证码形态", 14, 298, -14, 20),
+                (Combo, ID_STYLE, "", 14, 321, -14, 122),
+                (label, 0, "临时验证码更新", 14, 353, -14, 20),
+                (Combo, ID_ROTATE, "", 14, 374, -14, 150),
+                (Check, ID_LOCK_AFTER, "非同账号会话结束后自动锁屏", 14, 428, -14, 28),
             ],
         )?;
         add(Area::Page(HostQuality), &[(title, 0, "默认画质", 0, 88, 0, 36), (subtitle, 0, "设置共享显示器与本机编码上限。", 0, 129, 0, 23)])?;
@@ -750,6 +807,7 @@ impl Workspace {
             TAB_SHARING => Page::Sharing,
             TAB_HOST_QUALITY => Page::HostQuality,
             TAB_BACKGROUND => Page::Background,
+            TAB_ID_SHARING => Page::IdSharing,
             TAB_KEYBOARD => Page::Keyboard,
             TAB_DEFAULTS => Page::Defaults,
             TAB_PRIVACY => Page::Privacy,
@@ -835,7 +893,10 @@ impl Workspace {
         self.set_label(BREADCRUMB, page.crumb());
         self.layout();
         if move_focus {
-            let nav = if matches!(page, Page::Devices | Page::ManageRecords | Page::Detail | Page::Connection | Page::DraftDisplay | Page::DraftTransport) {
+            let nav = if matches!(
+                page,
+                Page::Devices | Page::ManageRecords | Page::Detail | Page::Connection | Page::DraftDisplay | Page::DraftTransport | Page::IdConnect
+            ) {
                 NAV_DEVICES
             } else if page == Page::Tailscale {
                 NAV_NETWORK
@@ -855,7 +916,16 @@ impl Workspace {
 
     pub(super) fn show_account(&self, signed_in: bool) {
         if self.account_signed_in.replace(signed_in) != signed_in {
-            self.layout();
+            if !signed_in && self.sharing_page.get() == Page::IdSharing {
+                self.sharing_page.set(Page::Sharing);
+            }
+            if !signed_in && self.page.get() == Page::IdSharing {
+                self.select(Page::Sharing);
+            } else if !signed_in && self.page.get() == Page::IdConnect {
+                self.select(Page::Devices);
+            } else {
+                self.layout();
+            }
         }
     }
 
@@ -980,6 +1050,8 @@ impl Workspace {
                     EMPTY_RECENT => self.record_count.get() == 0,
                     EMPTY_DEVICES => self.device_count.get() == 0,
                     CONTINUE_CONNECTION => self.draft_available.get(),
+                    TAB_ID_SHARING => signed_in,
+                    ID_OPEN_REASON => !signed_in,
                     _ => true,
                 };
             if !visible {
@@ -1092,6 +1164,11 @@ impl Workspace {
                 full(261, 397);
             }
             Page::Tailscale => columns(160, 456),
+            Page::IdConnect => full(132, 370),
+            Page::IdSharing => {
+                full(137, 288);
+                columns(291, 472);
+            }
             Page::Account => {}
         }
         unsafe {
@@ -1131,7 +1208,7 @@ impl Workspace {
         let nav = |selected, icon| ButtonKind::Navigation { selected, icon };
         let button = match item.CtlID as usize {
             NEW_CONNECTION => ButtonKind::SidebarAction,
-            NAV_DEVICES => nav(matches!(page, Page::Devices | Page::ManageRecords), Some(NavigationIcon::Devices)),
+            NAV_DEVICES => nav(matches!(page, Page::Devices | Page::ManageRecords | Page::IdConnect), Some(NavigationIcon::Devices)),
             NAV_SHARING => nav(page.is_sharing(), Some(NavigationIcon::Sharing)),
             NAV_NETWORK => nav(page == Page::Tailscale, Some(NavigationIcon::Network)),
             NAV_ACCOUNT => nav(page == Page::Account, None),
@@ -1150,13 +1227,14 @@ impl Workspace {
             TAB_SHARING => ButtonKind::Tab { selected: page == Page::Sharing },
             TAB_HOST_QUALITY => ButtonKind::Tab { selected: page == Page::HostQuality },
             TAB_BACKGROUND => ButtonKind::Tab { selected: page == Page::Background },
+            TAB_ID_SHARING => ButtonKind::Tab { selected: page == Page::IdSharing },
             TAB_KEYBOARD => ButtonKind::Tab { selected: page == Page::Keyboard },
             TAB_DEFAULTS => ButtonKind::Tab { selected: page == Page::Defaults },
             TAB_PRIVACY => ButtonKind::Tab { selected: page == Page::Privacy },
             TAB_UPDATES => ButtonKind::Tab { selected: page == Page::Updates },
             TAB_TAILSCALE => ButtonKind::Tab { selected: page == Page::Tailscale },
             CONNECT | DETAIL_CONNECT | NEW_CONNECTION_PAGE | UPDATE_ACTION | TAILSCALE_LOGIN | HEADSCALE_LOGIN | RETURN_CONNECTION | FINISH_MANAGING
-            | ACCOUNT_LOGIN | ACCOUNT_CONNECT => ButtonKind::Primary,
+            | ACCOUNT_LOGIN | ACCOUNT_CONNECT | ID_CONNECT => ButtonKind::Primary,
             SHARE if self.sharing_active.get() => ButtonKind::Danger,
             SHARE => ButtonKind::Primary,
             FORGET => ButtonKind::Danger,
@@ -1164,7 +1242,8 @@ impl Workspace {
             | HEADSCALE_DISABLE | HEADSCALE_SAVE | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | CANCEL_CONNECTION | DETAIL_EDIT
             | DETAIL_MENU | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | ABOUT | MANAGE_RECORDS | AUTHORIZED_DEVICES | ACCOUNT_PROBE | ACCOUNT_PIN
             | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CANCEL_LOGIN | ACCOUNT_RENAME | ACCOUNT_REMOVE | ACCOUNT_ENROLL | ACCOUNT_LOOKUP
-            | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER | ACCOUNT_RESET => ButtonKind::Secondary,
+            | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER | ACCOUNT_RESET | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE
+            | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED => ButtonKind::Secondary,
             _ => return false,
         };
         self.theme.borrow().draw_button(item, button);

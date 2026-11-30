@@ -64,9 +64,13 @@ impl AccountBridge for Kernel {
 }
 
 fn real_request(port: u16, op: &str, params: Value) -> std::io::Result<std::result::Result<Value, AccountBridgeError>> {
+    scoped_request(port, "rust", op, params)
+}
+
+pub(super) fn scoped_request(port: u16, peer: &str, op: &str, params: Value) -> std::io::Result<std::result::Result<Value, AccountBridgeError>> {
     let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port))?;
     tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
-    writeln!(tcp, "{}", json!({"id":1,"fixturePeer":"rust","op":op,"params":params}))?;
+    writeln!(tcp, "{}", json!({"id":1,"fixturePeer":peer,"op":op,"params":params}))?;
     let mut response = String::new();
     std::io::BufReader::new(tcp).take(1 << 20).read_line(&mut response)?;
     let response: Value = serde_json::from_str(&response).map_err(std::io::Error::other)?;

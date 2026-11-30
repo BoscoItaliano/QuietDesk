@@ -53,6 +53,8 @@ const WM_SESSION_ENDED: u32 = WM_APP + 3;
 pub const WM_CANVAS_CONNECTED: u32 = WM_APP + 20;
 pub const WM_CANVAS_CLOSED: u32 = WM_APP + 21;
 pub const WM_CAPS_PREFERENCE: u32 = WM_APP + 22;
+pub const WM_ID_SECRET_REQUIRED: u32 = WM_APP + 24;
+const WM_ID_SECRET_PROMPT: u32 = WM_APP + 34;
 const MOVE_TIMER: usize = 1;
 const RETRY_TIMER: usize = 2;
 const IDLE_TIMER: usize = 3;
@@ -72,6 +74,7 @@ struct Mailbox {
     local_identity: Option<DeviceIdentity>,
     window: isize,
     events: Mutex<VecDeque<Notice>>,
+    account_details: Mutex<Option<ConnectedAccount>>,
     frame: Arc<Mutex<Frame>>,
     generation: AtomicU64,
     ended: Mutex<Option<ViewerEnd>>,
@@ -114,12 +117,21 @@ impl ViewerSink for Mailbox {
         self.post(WM_SESSION_EVENT);
     }
 
+    fn account_identity(&self, device: quietdesk_core::account::AccountDevice, trust: Option<quietdesk_core::account::AccountCredential>) {
+        *self.account_details.lock().unwrap() = Some(ConnectedAccount { device, trust });
+    }
+
+    fn id_secret_required(&self) {
+        self.post(WM_ID_SECRET_PROMPT);
+    }
+
     fn tailnet_route(&self, route: Option<TailnetRoute>) {
         self.events.lock().unwrap().push_back(Notice::TailnetRoute(route));
         self.post(WM_SESSION_EVENT);
     }
 
     fn retry(&self, status: RetryStatus) {
+        self.account_details.lock().unwrap().take();
         // Invalidate input even if the window thread has not yet processed its disconnect.
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let serial = self.frame.lock().unwrap().serial;
@@ -158,7 +170,13 @@ impl PendingMove {
     }
 }
 
+pub(super) struct ConnectedAccount {
+    pub device: quietdesk_core::account::AccountDevice,
+    pub trust: Option<quietdesk_core::account::AccountCredential>,
+}
+
 pub(super) struct ConnectedHost {
+    pub account: Option<ConnectedAccount>,
     pub name: String,
     pub id: Option<uuid::Uuid>,
     pub tailnet_source: Option<TailnetSource>,
@@ -292,6 +310,7 @@ pub(super) fn open(
             local_identity,
             window: window.0 as isize,
             events: Mutex::new(VecDeque::new()),
+            account_details: Mutex::new(None),
             frame: frame.clone(),
             generation: AtomicU64::new(0),
             ended: Mutex::new(None),
@@ -1142,6 +1161,7 @@ impl Canvas {
                 self.set_status(if can_control { "点击画面开始操作" } else { "被控端未开放控制" });
                 if let Some(details) = self.host_details.upgrade() {
                     details.set(Some(ConnectedHost {
+                        account: self.mailbox.account_details.lock().unwrap().take(),
                         name: self.name.clone(),
                         id: device_id,
                         tailnet_source: self.tailnet_route.as_ref().map(|route| route.source),
@@ -1413,6 +1433,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 canvas.chrome.refresh_palette();
                 canvas.draw();
                 return DefWindowProcW(window, message, wparam, lparam);
+            }
+            WM_ID_SECRET_PROMPT if !canvas.closing => {
+                let _ = PostMessageW(Some(canvas.owner), WM_ID_SECRET_REQUIRED, WPARAM(window.0 as usize), LPARAM(0));
             }
             WM_SESSION_FRAME => {
                 canvas.mailbox.frame_posted.store(false, Ordering::Release);

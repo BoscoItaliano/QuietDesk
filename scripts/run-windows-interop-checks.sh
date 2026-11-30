@@ -11,7 +11,7 @@ export CARGO_TARGET_DIR="${QUIETDESK_WINDOWS_TARGET_DIR:-$PWD/work/windows-build
 mkdir -p "$CLANG_MODULE_CACHE_PATH" "$CARGO_TARGET_DIR"
 
 # The Windows client's portable code: its own tests, then the headless probe built from the same crate.
-if [[ "${1:-}" != "--account-only" ]]; then
+if [[ "${1:-}" != "--account-only" && "${1:-}" != "--idconnect-only" ]]; then
     (cd windows && cargo test --locked -p quietdesk-core)
 fi
 (cd windows && cargo build --locked -p quietdesk-probe)
@@ -29,6 +29,11 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     AppChecks/RelayOpaqueProxy.swift AppChecks/WindowsInteropChecks.swift -o "$build_directory/WindowsInteropChecks"
 fixture_directory="$(mktemp -d "$check_root/fixture.XXXXXX")"
 trap 'rm -rf "$fixture_directory"' EXIT
+if [[ "${1:-}" == "--idconnect-only" ]]; then
+    python3 scripts/check-windows-account-interop.py "$check_root" "$build_directory/WindowsInteropChecks" \
+        "$CARGO_TARGET_DIR/debug/quietdesk-probe" "$fixture_directory" --idconnect-only
+    exit 0
+fi
 fixture_args=("$CARGO_TARGET_DIR/debug/quietdesk-probe" "$fixture_directory")
 if [[ "${1:-}" == "--account-only" ]]; then fixture_args+=("--account-only"); fi
 "$build_directory/WindowsInteropChecks" "${fixture_args[@]}"

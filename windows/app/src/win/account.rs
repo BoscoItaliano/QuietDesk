@@ -107,6 +107,36 @@ pub(super) struct ServerState {
     pub registration: String,
     #[serde(rename = "webURL")]
     pub web_url: String,
+    #[serde(default)]
+    pub features: Features,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(super) struct Features {
+    pub platform_relay: bool,
+    pub id_connect: bool,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct IdConnect {
+    pub available: bool,
+    pub reason: String,
+    pub permission: String,
+    pub verify: String,
+    pub code_style: String,
+    pub rotate: String,
+    pub code: String,
+    pub has_password: bool,
+    pub locked_until: i64,
+    pub lock_after_session: bool,
+}
+
+impl std::fmt::Debug for IdConnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdConnect").field("available", &self.available).finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -169,13 +199,17 @@ pub(super) struct Snapshot {
     #[serde(default)]
     pub devices: Vec<DirectoryDevice>,
     pub settings: Preferences,
+    #[serde(default, rename = "idConnect")]
+    pub id_connect: Option<IdConnect>,
+    #[serde(default, rename = "endedSessions")]
+    pub ended_sessions: Vec<String>,
     #[serde(default)]
     pub revoked: Vec<Uuid>,
     #[serde(default, rename = "revokedAt")]
     revoked_at: HashMap<Uuid, i64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct Membership {
     server: String,
     account: Uuid,
@@ -230,6 +264,11 @@ impl AccountSlot {
         let account = Account::new_in(root, key, name, env!("QUIETDESK_ACCOUNT_SERVER"), false, self.0.share.lock().unwrap().clone(), native_device_id)?;
         *existing = Some(account.clone());
         Ok(account)
+    }
+
+    pub fn sharing_on(&self, port: u16) -> bool {
+        let state = self.0.share.lock().unwrap();
+        state.sharing && state.port == port
     }
 
     pub fn share(&self, share: ShareState) {
@@ -410,14 +449,18 @@ impl Account {
         Ok(channel)
     }
 
-    pub fn line_open(&self, line: &str, ip: IpAddr, port: u16) -> std::result::Result<LineLease, AccountBridgeError> {
+    pub fn line_open(&self, line: &str, ip: IpAddr, port: u16, session: Option<&str>) -> std::result::Result<LineLease, AccountBridgeError> {
         #[derive(Deserialize)]
         struct Port {
             #[serde(rename = "localPort")]
             local: u16,
         }
         let process = self.channel()?;
-        let response = process.send("account.line.open", json!({"line":line,"ip":ip,"port": port}), REQUEST_TIMEOUT)?;
+        let mut params = json!({"line":line,"ip":ip,"port":port});
+        if let Some(session) = session {
+            params["session"] = json!(session);
+        }
+        let response = process.send("account.line.open", params, REQUEST_TIMEOUT)?;
         let port: Port = serde_json::from_value(response).map_err(|_| failure("invalid", "账号线路返回了无效的转接端口"))?;
         if port.local == 0 {
             return Err(failure("invalid", "账号线路返回了无效的转接端口"));

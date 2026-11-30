@@ -1922,7 +1922,7 @@ private struct AccountInteropKernel: AccountKernelBridge {
         return try JSONSerialization.data(withJSONObject: ["id": id, "result": result])
     }
 
-    private static func send(to port: UInt16, envelope: [String: Any]) async throws -> Data {
+    static func send(to port: UInt16, envelope: [String: Any]) async throws -> Data {
         let connection = try accountInteropConnection(port: port, parameters: .tcp)
         defer { connection.cancel() }
         let request = try JSONSerialization.data(withJSONObject: envelope) + Data([10])
@@ -2072,6 +2072,241 @@ private func checkSwiftAccountHost(probePath: String, kernel: AccountInteropKern
     try require(roles.get() == [.control, .video, .bulk, .portMapping], "Swift account listener missed a scoped TLS channel")
 }
 
+private struct WindowsIDKernel: AccountKernelBridge {
+    let port: UInt16
+    let peer: String
+
+    func request(_ json: Data) async throws -> Data {
+        guard var envelope = try JSONSerialization.jsonObject(with: json) as? [String: Any] else {
+            throw Failure("Invalid ID fixture bridge envelope")
+        }
+        envelope["fixturePeer"] = peer
+        return try await AccountInteropKernel.send(to: port, envelope: envelope)
+    }
+
+    func state() async throws -> AccountStateSnapshot {
+        try await call("account.state", params: AccountStateParameters())
+    }
+
+    func publish(port: UInt16) async throws {
+        let _: WindowsIDAck = try await call("account.host.set", params: WindowsIDPublication(sharing: true, port: port, udp: false, lan: []))
+    }
+}
+
+private struct WindowsIDAck: Decodable {}
+private struct WindowsIDPublication: Encodable {
+    let sharing: Bool
+    let port: UInt16
+    let udp: Bool
+    let lan: [String]
+}
+
+private func windowsIDSend(_ data: Data, over connection: NWConnection) async throws {
+    try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, Error>) in
+        connection.send(content: data, completion: .contentProcessed { error in
+            if let error { reply.resume(throwing: error) } else { reply.resume() }
+        })
+    }
+}
+
+private func windowsIDReceive(_ count: Int, over connection: NWConnection) async throws -> Data {
+    try await withCheckedThrowingContinuation { reply in
+        connection.receive(minimumIncompleteLength: count, maximumLength: count) { data, _, _, error in
+            if let error { reply.resume(throwing: error) }
+            else if let data, data.count == count { reply.resume(returning: data) }
+            else { reply.resume(throwing: Failure("Trusted fixture closed before sending its marker")) }
+        }
+    }
+}
+
+private func windowsIDRoute(_ kernel: WindowsIDKernel, nid: Int) async throws -> (AccountRoutePlan, AccountRoutePlan.Route) {
+    let plan = try await AccountIDConnection.routes(for: AccountAddress(nid: nid), through: kernel)
+    guard plan.target.nid == nid, let route = plan.routes.first(where: { $0.kind == .relay }) else {
+        throw Failure("The real service did not offer the fixture ticket relay")
+    }
+    return (plan, route)
+}
+
+private func windowsIDCode(_ host: WindowsIDKernel) async throws -> String {
+    let deadline = ContinuousClock.now + .seconds(8)
+    repeat {
+        if let code = try await host.state().idConnect?.code, !code.isEmpty { return code }
+        try await Task.sleep(for: .milliseconds(45))
+    } while ContinuousClock.now < deadline
+    throw Failure("Real ID host did not publish a temporary code")
+}
+
+private func windowsIDAttempt(_ viewer: WindowsIDKernel, nid: Int, secret: String) async throws -> AccountExchangeResult {
+    let (plan, route) = try await windowsIDRoute(viewer, nid: nid)
+    guard plan.mode == .code, let session = plan.session else { throw Failure("Expected a code offer") }
+    let (relay, port) = try await AccountIDConnection.openRelay(route, session: session, through: viewer)
+    defer { relay.stop() }
+    let connection = try accountInteropConnection(port: port, parameters: .tcp)
+    return try await AccountExchange.request(connection: connection, bridge: viewer, target: .code(nid: nid, secret: secret, session: session))
+}
+
+private func windowsIDConnect(_ viewer: WindowsIDKernel, nid: Int, secret: String? = nil,
+                              saved: AccountSessionCredential? = nil) async throws -> AccountSessionCredential {
+    let (plan, route) = try await windowsIDRoute(viewer, nid: nid)
+    let (relay, port) = try await AccountIDConnection.openRelay(route, session: plan.session, through: viewer)
+    defer { relay.stop() }
+    let credential: AccountSessionCredential
+    if let saved {
+        try require(plan.mode == .code && saved.persistent, "Reconnect needs a new code-mode service session and an earlier long-term credential")
+        credential = saved
+    } else {
+        let connection = try accountInteropConnection(port: port, parameters: .tcp)
+        let target: AccountExchangeTarget
+        if let sid = plan.session, let secret { target = .code(nid: nid, secret: secret, session: sid) }
+        else if plan.mode == .account, let uuid = plan.target.uuid { target = .account(uuid) }
+        else { throw Failure("ID fixture produced no valid handshake target") }
+        let result = try await AccountExchange.request(connection: connection, bridge: viewer, target: target)
+        guard case .approved(let issued, let identity) = result, identity.uuid == route.relay?.deviceID,
+              issued.scope == (plan.mode == .code ? .desktop : .full) else {
+            throw Failure("The Rust ID host did not issue the expected scoped credential")
+        }
+        credential = issued
+    }
+    let control = try accountInteropConnection(port: port, parameters: MediaSecureTransport.tlsParameters(key: credential.pairingKey, roles: [.control]))
+    defer { control.cancel() }
+    let marker = try await windowsIDReceive(3, over: control)
+    try require(marker == Data("qd!".utf8), "QDPT did not follow the preceding QDAX on the original relay port")
+    if let sid = plan.session {
+        try await AccountIDConnection.begin(sid, role: .viewer, route: .relay, through: viewer)
+        try await windowsIDSend(Data([1]), over: control)
+        let deadline = ContinuousClock.now + .seconds(8)
+        repeat {
+            if try await viewer.state().endedSessions?.contains(sid) == true { return credential }
+            try await Task.sleep(for: .milliseconds(30))
+        } while ContinuousClock.now < deadline
+        throw Failure("Viewer did not receive the real service's session end")
+    }
+    return credential
+}
+
+private func windowsSwiftIDHost(_ host: WindowsIDKernel, probePath: String) async throws {
+    let credentials = Shared<(AccountSessionCredential, String)?>(nil)
+    let errors = Shared<[String]>([])
+    let queue = DispatchQueue(label: "quietdesk.windows-id.swift-host")
+    let params = try ConnectionApproval.serverParameters(legacyKey: PairingKey.generate()) { id in
+        guard let issued = credentials.get(), issued.0.id == id else { return nil }
+        return issued.0.pairingKey
+    }
+    params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    let listener = try NWListener(using: params)
+    defer { listener.cancel() }
+    listener.newConnectionHandler = { connection in
+        connection.stateUpdateHandler = { state in
+            guard case .ready = state else { return }
+            connection.stateUpdateHandler = nil
+            Task {
+                defer { connection.cancel() }
+                do {
+                    if let authenticated = ConnectionApproval.authenticatedCredential(on: connection) {
+                        guard let (issued, session) = credentials.get(), issued.id == authenticated.id, authenticated.scope == .desktop,
+                              MediaSecureTransport.negotiatedRole(on: connection) == .control else { throw Failure("Unexpected Swift ID fixture scope") }
+                        try await AccountIDConnection.begin(session, role: .host, route: .relay, through: host)
+                        try await windowsIDSend(Data("qd!".utf8), over: connection)
+                        let ack = try await windowsIDReceive(1, over: connection)
+                        try require(ack == Data([1]), "Rust viewer did not return the control marker")
+                        try await AccountIDConnection.end(session, result: .ok, through: host)
+                        try await windowsIDSend(Data([2]), over: connection)
+                    } else {
+                        let result = try await AccountExchange.serve(connection: connection, bridge: host) { decision in
+                            guard decision.mode == .code, decision.scope == .desktop, let session = decision.session,
+                                  let key = try? PairingKey.generate(),
+                                  let issued = try? AccountSessionCredential(id: UUID(), key: key.data, scope: .desktop,
+                                                                             exp: decision.exp, persistent: false) else { return .deny }
+                            credentials.update { $0 = (issued, session) }
+                            return .allow(issued)
+                        }
+                        guard case .approved = result else { throw Failure("Real Swift ID host did not approve the Rust viewer") }
+                    }
+                } catch { errors.update { $0.append(error.localizedDescription) } }
+            }
+        }
+        connection.start(queue: queue)
+    }
+    let port: UInt16 = try await CallbackOperation.run { finish in
+        listener.stateUpdateHandler = { state in
+            if case .ready = state, let port = listener.port?.rawValue { finish(.success(port)) }
+            if case .failed(let error) = state { finish(.failure(error)) }
+        }
+        queue.asyncAfter(deadline: .now() + 8) { finish(.failure(Failure("Swift ID server listener timed out"))) }
+        listener.start(queue: queue)
+    }
+    try await host.publish(port: port)
+    let ticket = try await AccountIDConnection.hostTicket(through: host)
+    let registration = try AccountIDConnection.hostRegistration(for: ticket, localPort: port, through: host)
+    defer { registration.stop() }
+    let _: Void = try await CallbackOperation.run { finish in
+        registration.onStatus = { status in
+            if case .online = status { finish(.success(())) }
+            if case .failed(let error) = status { finish(.failure(error)) }
+        }
+        registration.start()
+        queue.asyncAfter(deadline: .now() + 8) { finish(.failure(Failure("Swift ID relay registration timed out"))) }
+    }
+    try await AccountIDConnection.hostStatus(node: ticket.route.node, online: true, through: host)
+    _ = try await windowsIDCode(host)
+    let probe = try Probe(probePath, ["id-viewer"])
+    defer { probe.stop() }
+    do { _ = try probe.next("id-viewer-checked") }
+    catch { throw Failure("Rust ID viewer failed: \(errors.get()) \(probe.all("failed"))") }
+    let exit = try probe.exitStatus()
+    try require(exit == 0 && errors.get().isEmpty, "Swift fixture did not complete Rust's desktop session: exit \(exit), host errors \(errors.get())")
+}
+
+private func runWindowsIDChecks(probePath: String, port: UInt16) async throws {
+    let host = WindowsIDKernel(port: port, peer: "rust")
+    let viewer = WindowsIDKernel(port: port, peer: "swift")
+    let same = WindowsIDKernel(port: port, peer: "same")
+    let lockout = WindowsIDKernel(port: port, peer: "lockout")
+    let rustHost = try Probe(probePath, ["id-host"])
+    defer { rustHost.stop() }
+    _ = try rustHost.next("id-host-ready")
+    let nid = try await host.state().device.nid
+    let temporary = try await windowsIDCode(host)
+    let direct = try await windowsIDConnect(viewer, nid: nid, secret: temporary)
+    try require(!direct.persistent, "Automatically approved ID connection was unexpectedly persistent")
+    print("PASS Swift ID viewer reached the Rust host through a real ticket relay")
+
+    let full = try await windowsIDConnect(same, nid: nid)
+    try require(full.scope == .full && !full.persistent, "Same-account ID did not keep account scope")
+    print("PASS Same-account numeric ID uses a real ticket relay and full account scope")
+
+    _ = try await AccountIDConnection.set(.init(permission: .confirm), through: host)
+    let fresh = try await windowsIDCode(host)
+    let persistent = try await windowsIDConnect(viewer, nid: nid, secret: fresh)
+    try require(persistent.persistent && persistent.exp == 0, "Rust confirmation did not issue a long-term credential")
+    let reconnected = try await windowsIDConnect(viewer, nid: nid, saved: persistent)
+    try require(reconnected.id == persistent.id, "Trusted reconnect did not carry the stored credential")
+    print("PASS Rust host confirmed ID connection and claimed a new session for trusted reconnect")
+
+    rustHost.stop()
+    let lockHost = WindowsIDKernel(port: port, peer: "rustlock")
+    let rustLock = try Probe(probePath, ["id-lock-host"])
+    defer { rustLock.stop() }
+    _ = try rustLock.next("id-host-ready")
+    let lockNID = try await lockHost.state().device.nid
+    let actual = try await windowsIDCode(lockHost)
+    for _ in 0..<5 {
+        let result = try await windowsIDAttempt(lockout, nid: lockNID, secret: "wrong synthetic verification")
+        guard case .rejected(let denial) = result, denial.reason == "bad_secret" else {
+            throw Failure("The real ID host did not report a wrong code")
+        }
+    }
+    let locked = try await windowsIDAttempt(lockout, nid: lockNID, secret: actual)
+    guard case .rejected(let denial) = locked, denial.reason == "locked", (denial.retryAfter ?? 0) > 0 else {
+        throw Failure("The real ID host did not lock after five denied attempts")
+    }
+    print("PASS Five bad codes lock the Rust host and expose the real retry time")
+    rustLock.stop()
+
+    try await windowsSwiftIDHost(viewer, probePath: probePath)
+    print("PASS Rust ID viewer reached the Swift host through a real ticket relay")
+}
+
 @main
 private struct WindowsInteropChecks {
     static func main() async {
@@ -2084,6 +2319,19 @@ private struct WindowsInteropChecks {
     }
 
     private nonisolated static func runChecks() async {
+        if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "--id-only" {
+            do {
+                guard let port = ProcessInfo.processInfo.environment["QUIETDESK_REAL_ACCOUNT_BRIDGE"].flatMap(UInt16.init) else {
+                    throw Failure("Missing ID fixture bridge")
+                }
+                try await runWindowsIDChecks(probePath: CommandLine.arguments[1], port: port)
+                print("Windows device ID interop checks: 5 passed, 0 failed")
+                exit(0)
+            } catch {
+                print("FAIL Windows device ID interoperability: \(error)")
+                exit(1)
+            }
+        }
         let accountOnly = CommandLine.arguments.count == 4 && CommandLine.arguments[3] == "--account-only"
         guard CommandLine.arguments.count == 3 || accountOnly else {
             print("usage: WindowsInteropChecks <quietdesk-probe> <work directory> [--account-only]")

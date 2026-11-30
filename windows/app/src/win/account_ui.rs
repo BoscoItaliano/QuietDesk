@@ -37,10 +37,47 @@ pub(super) const ACCOUNT_PORT_LABEL: usize = 1428;
 pub(super) const ACCOUNT_PAIRING_LABEL: usize = 1429;
 pub(super) const ACCOUNT_REGISTER: usize = 1430;
 pub(super) const ACCOUNT_RESET: usize = 1431;
+pub(super) const ID_OPEN: usize = 1440;
+pub(super) const ID_OPEN_REASON: usize = 1441;
+pub(super) const ID_TARGET: usize = 1442;
+pub(super) const ID_SECRET: usize = 1443;
+pub(super) const ID_CONNECT: usize = 1444;
+pub(super) const ID_CANCEL: usize = 1445;
+pub(super) const TAB_ID_SHARING: usize = 1446;
+pub(super) const ID_HOST_NID: usize = 1447;
+pub(super) const ID_HOST_CODE: usize = 1448;
+pub(super) const ID_HOST_STATUS: usize = 1449;
+pub(super) const ID_COPY_NID: usize = 1450;
+pub(super) const ID_TOGGLE_CODE: usize = 1451;
+pub(super) const ID_COPY_CODE: usize = 1452;
+pub(super) const ID_REFRESH: usize = 1453;
+pub(super) const ID_PERMISSION: usize = 1454;
+pub(super) const ID_VERIFY: usize = 1455;
+pub(super) const ID_STYLE: usize = 1456;
+pub(super) const ID_ROTATE: usize = 1457;
+pub(super) const ID_FIXED_STATUS: usize = 1458;
+pub(super) const ID_FIXED: usize = 1459;
+pub(super) const ID_SET_FIXED: usize = 1460;
+pub(super) const ID_CLEAR_FIXED: usize = 1461;
+pub(super) const ID_LOCK_AFTER: usize = 1462;
+
+type IdChoices = (usize, &'static str, &'static [(&'static str, &'static str)]);
+
+pub(super) const ID_CHOICES: [IdChoices; 4] = [
+    (
+        ID_PERMISSION,
+        "permission",
+        &[("all", "同账号直连，其他人凭验证码"), ("confirm", "其他人验证后仍需本机同意"), ("accountOnly", "仅同账号设备"), ("none", "全部禁止")],
+    ),
+    (ID_VERIFY, "verify", &[("temp", "仅临时验证码"), ("fixed", "仅固定密码"), ("both", "两者皆可")]),
+    (ID_STYLE, "codeStyle", &[("digits6", "6 位数字"), ("alnum6", "6 位字母数字"), ("alnum8", "8 位字母数字")]),
+    (ID_ROTATE, "rotate", &[("manual", "手动"), ("afterSession", "每次远控结束后"), ("hourly", "每小时"), ("12h", "每 12 小时"), ("daily", "每日")]),
+];
 
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Update,
+    IdSetting,
     Probe(String),
     Enrollment,
     Lookup(String),
@@ -58,12 +95,23 @@ pub(super) struct Ui {
     pub rows: Vec<Uuid>,
     pub device_rows: Vec<Uuid>,
     pub message: String,
+    pub id_message: String,
 }
 
 impl Default for Ui {
     fn default() -> Self {
         let (queue, result) = mpsc::channel();
-        Self { queue, result, dirty: false, revision: None, pin: None, rows: Vec::new(), device_rows: Vec::new(), message: String::new() }
+        Self {
+            queue,
+            result,
+            dirty: false,
+            revision: None,
+            pin: None,
+            rows: Vec::new(),
+            device_rows: Vec::new(),
+            message: String::new(),
+            id_message: String::new(),
+        }
     }
 }
 
@@ -73,7 +121,12 @@ impl Ui {
             return;
         }
         self.dirty = true;
-        self.message = "正在处理账号请求…".into();
+        let id_action = matches!(action, Action::IdSetting);
+        if id_action {
+            self.id_message = "正在更新设备 ID 设置…".into();
+        } else {
+            self.message = "正在处理账号请求…".into();
+        }
         let queue = self.queue.clone();
         if thread::Builder::new()
             .name("quietdesk-account-command".into())
@@ -84,7 +137,8 @@ impl Ui {
             })
             .is_err()
         {
-            self.message = "无法启动账号请求线程".into();
+            let target = if id_action { &mut self.id_message } else { &mut self.message };
+            *target = "无法启动账号请求线程".into();
             self.dirty = false;
         }
     }
@@ -92,7 +146,8 @@ impl Ui {
     pub fn poll(&mut self) -> Option<Done> {
         let reply = self.result.try_recv().ok()?;
         self.dirty = false;
-        self.message = reply.1.as_ref().err().map(|error| error.message.clone()).unwrap_or_default();
+        let target = if matches!(reply.0, Action::IdSetting) { &mut self.id_message } else { &mut self.message };
+        *target = reply.1.as_ref().err().map(|error| error.message.clone()).unwrap_or_default();
         Some(reply)
     }
 }

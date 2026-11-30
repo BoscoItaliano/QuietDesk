@@ -23,6 +23,8 @@ fi
 docker build --platform linux/amd64 --target "$wine_stage" -t "$image" -f windows/wine-check.Dockerfile windows >/dev/null
 account_server="$CARGO_TARGET_DIR/quietdesk-account-server-wine"
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go -C server build -mod=readonly -o "$account_server" ./cmd/quietdesk-server
+id_fixture="$CARGO_TARGET_DIR/quietdesk-id-fixture-wine"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go -C server test -mod=readonly -c -o "$id_fixture" ./e2e
 export QUIETDESK_WINCHECK_PAIRING_CODE="$(python3 -c 'import os; print(os.urandom(32).hex())')"
 # Limit only this container when testing Wine under a CPU translator.
 container_args=(--rm --init --network none --platform linux/amd64)
@@ -66,7 +68,7 @@ cat /tmp/quietdesk-audio-check.log
 grep -qF "test result: ok. 1 passed; 0 failed;" /tmp/quietdesk-audio-check.log
 NATIVE_CHECKS
 
-docker run -i "${container_args[@]}" -e QUIETDESK_WINCHECK_PAIRING_CODE -v "$CARGO_TARGET_DIR/x86_64-pc-windows-gnullvm/release:/app:ro" -v "$account_server:/qa/account-server:ro" "$image" bash -s <<'WINE_CHECKS'
+docker run -i "${container_args[@]}" -e QUIETDESK_WINCHECK_PAIRING_CODE -v "$CARGO_TARGET_DIR/x86_64-pc-windows-gnullvm/release:/app:ro" -v "$account_server:/qa/account-server:ro" -v "$id_fixture:/qa/id-fixture:ro" "$image" bash -s <<'WINE_CHECKS'
 {
 set -o pipefail
 export LC_ALL=C.UTF-8 XDG_RUNTIME_DIR=/tmp DISPLAY=:99 WINEDEBUG=-all
@@ -82,7 +84,17 @@ fi
 failed=0
 account_data="$(mktemp -d)"
 account_server_pid=
-trap 'if [[ -n "$account_server_pid" ]]; then kill "$account_server_pid" 2>/dev/null || :; wait "$account_server_pid" 2>/dev/null || :; fi; rm -rf "$account_data"' EXIT
+id_fixture_pid=
+cleanup_account_fixtures() {
+    for fixture_pid in "$account_server_pid" "$id_fixture_pid"; do
+        if [[ -n "$fixture_pid" ]]; then
+            kill "$fixture_pid" 2>/dev/null || :
+            wait "$fixture_pid" 2>/dev/null || :
+        fi
+    done
+    rm -rf "$account_data"
+}
+trap cleanup_account_fixtures EXIT
 (umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$account_data/master")
 account_password="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
 account_args=(--data-dir "$account_data/database" --master-key-file "$account_data/master")
@@ -100,9 +112,30 @@ for tick in {1..30}; do
     sleep 1
 done
 [[ "$account_ready" == true ]] || exit 1
+new_fixture_password() { od -An -tx1 -N24 /dev/urandom | tr -d ' \n'; }
+id_host_password="$(new_fixture_password)"
+id_viewer_password="$(new_fixture_password)"
+id_lockout_password="$(new_fixture_password)"
+mkfifo "$account_data/id-stdin"
+exec 8<>"$account_data/id-stdin"
+QUIETDESK_IDCONNECT_FIXTURE=1 /qa/id-fixture -test.run='^TestNativeIDConnectFixture$' -test.timeout=0 \
+    <"$account_data/id-stdin" 8>&- >"$account_data/id-ready" 2>"$account_data/id-service.log" &
+id_fixture_pid=$!
+printf '{"hostPassword":"%s","viewerPassword":"%s","lockoutPassword":"%s"}\n' "$id_host_password" "$id_viewer_password" "$id_lockout_password" >&8
+id_manifest=
+for tick in {1..30}; do
+    IFS= read -r id_manifest <"$account_data/id-ready" && break
+    kill -0 "$id_fixture_pid" 2>/dev/null || break
+    sleep 1
+done
+if [[ "$id_manifest" != *'"type":"ready"'* ]]; then
+    echo 'FAIL isolated ID service did not verify its relay' >&2
+    exit 1
+fi
 account_checks() {
     "$@" "$check" account &&
-        printf '%s\n' "$account_password" | "$@" "$check" account-host --origin "$account_origin"
+        printf '%s\n' "$account_password" | "$@" "$check" account-host --origin "$account_origin" &&
+        printf '%s\n' "$id_manifest" "$id_host_password" "$id_viewer_password" | "$@" "$check" idconnect
 }
 if [[ -x /usr/local/bin/quietdesk-qemu64 ]]; then
     (
