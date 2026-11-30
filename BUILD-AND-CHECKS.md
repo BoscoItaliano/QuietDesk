@@ -1,5 +1,33 @@
 # 构建与检查记录
 
+## 账号安全增强（WP-40，`a3b335f`）
+
+后台可选关闭、仅管理员或全体账号强制两步验证，受限网页会话可进入启用页和登出。个人中心可控制已验证邮箱的新设备通知，逐个或全部撤销网页会话，并审批 15 分钟有效的设备请求。账号内核把等待、拒绝、超时和设置入口投影到现有登录界面。三种登录方式覆盖既有设备码授权、登录链接和密码，活动设备和首台设备规则有回归测试。
+
+| 命令 | 结果 |
+| --- | --- |
+| `./scripts/run-account-go-checks.sh`、`go -C account test -race ./...` | Go 1.25。现有模块和账号内核竞态通过。 |
+| `go -C server test -race ./internal/server ./e2e -run 'TestNewDeviceApproval\|TestApprovalLink\|TestForcedTwoFactor\|TestNewDeviceMail\|TestWebSessionListing\|TestLiveAccountDeviceApproval' -count=1 -v` | 五项服务端与实际服务、三实例内核联调通过。待批准设备拿不到证书、目录和入网密钥。另一账号看不到也无法提交该申请。 |
+| `go -C account test ./kernel -run 'TestKernelWaits\|TestRequiredTwoFactor' -count=1 -v` | 模拟时钟和真实请求签名覆盖成功、拒绝、到期、取消、可信网页入口。 |
+| `swift build --product QuietDesk` | 通过。已知 Swift 6 @MainActor 编译警告来自既有 HostSessionEffects。 |
+| `(cd windows && cargo test --locked -p quietdesk-core)` | 251 项单元和 31 项互通通过。 |
+| `./scripts/build-windows.sh all`、`cargo fmt --check` | x64 与 ARM64 PE 和便携 ZIP 通过，SHA-256 和解压完整性匹配。 |
+| `./scripts/build-ios.sh all` | 模拟器 x86_64 与 arm64、设备端 arm64 未签名 IPA。SHA-256 与解压完整性通过。 |
+| `./scripts/build-android.sh all` | arm64 APK 与双 ABI 通用 APK。v3 签名、16 KiB 对齐、SHA-256 和版本通过。 |
+| `go -C server test -race ./internal/server -run 'TestRequiredTwoFactorActivation\|TestForcedTwoFactorPolicy' -count=1 -v` | 通过兼容现有流程的强制策略和多浏览器回归。仅提交有效因子的当前浏览器保留会话，其他旧 Cookie 失效。 |
+
+分发包在 WP40 隔离工作树的 `outputs/account-wp40/`。移动版本均为 0.7.3、构建号 25。本地 `main` 复验九项，涵盖 IP 黑名单与新轮询、设备码限流、配额、强制两步验证及真实服务多内核审批。正式签名和移动真机按阶段四最终构建与现场清单记录。
+
+修改路径为 `server/internal/server/`（批准接口与登录）、`server/internal/web/` 与 `server/web/templates/`、`server/internal/store/migrations/011_account_security.sql`、`server/internal/{accounts,config,mail}/`、`account/{kernel,wire}/`、macOS 与 iOS Swift、Windows 账号页及 Android AccountActivity。规范补充见 04 登录、事件、错误码，05 § 4，06 § 6 和 08 § 3/7。
+
+安全自查对应 08 § 8。
+
+1. 引导轮询验证请求类型、32 字节令牌摘要、签名 UUID 与公钥、授权代次与期限。签名的批准操作校验账号、活动设备和待处理记录。网页路径校验 Cookie、CSRF、角色、所有权和提交字段。新设备轮询接入公开入口的来源 IP 规则，复验黑名单命中走原有限流响应。
+2. 轮询令牌与批准标识使用随机 32 字节。轮询令牌仅以 SHA-256 摘要入库，客户端仅在当前登录内存使用。网页会话管理标识由会话摘要派生，不能用作 Cookie。合成令牌、密码及两步验证密钥未出现在日志或 HTML 的无授权位置。
+3. 外账号和未知批准共用资源错误。未经验证的设备得不到批准状态、凭据与账号目录。邮件仅包含设备名、平台、时间与来源 IP。
+4. 新策略和新设备批准默认关闭。启用策略后需先在网页开启两步验证，启用账号批准后会显示等待状态。设备码自身的签名或网页确认满足批准，账号无其他活动设备时允许登记。
+5. 未测试实际 SMTP 投递、真实账户浏览器与移动真机交互。邮件用隔离发送器。账号服务作为批准信任根，已经能够进入账号网页的凭据仍具有批准权限，见 08 § 3。
+
 ## 平台中继限速与用量配额（WP-39，`e08a414`）
 
 主控票据按方向共用 TCP 与 UDP 限速预算。TCP 等额度，超额 UDP 丢弃并计数。账号服务按 UTC 日计量和执行新票据配额，支持全局默认、账号覆盖、节点当日与账号近 30 天用量。存在其他可用线路时保持这些线路，仅剩平台中继时将配额原因传给内核。主要改动在 `relay/`、`server/internal/{relay,sessions,web}/`、`account/{kernel,wire}/` 与迁移 `010_relay_usage.sql`。
