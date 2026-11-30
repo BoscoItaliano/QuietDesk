@@ -2825,6 +2825,7 @@ private func checkMobileAccountFlow(dylibPath: String) async throws {
                                             storageKey: PairingKey.generate().data)
     try await account.activate()
     try require(account.snapshot?.phase == .loggedOut, "A QR link was accepted before explicit login")
+    let enrollmentStarted = ContinuousClock.now
     try await account.login(link: scanned.value)
     let viewerState: AccountStateSnapshot = try await awaitAccountCondition("iOS account link and live directory") {
         if let error = account.snapshot?.login.error { throw error }
@@ -2832,6 +2833,9 @@ private func checkMobileAccountFlow(dylibPath: String) async throws {
               state.devices.contains(where: { $0.uuid == host.device.uuid && $0.status == .connectable }) else { return nil }
         return state
     }
+    let enrollmentElapsed = enrollmentStarted.duration(to: .now)
+    try require(enrollmentElapsed <= .seconds(30), "The iOS enrollment link missed the directory target")
+    print("PASS iOS enrollment link reached the live directory in \(enrollmentElapsed)")
 
     let store = MobileDeviceStore(directory: directory, secrets: InMemoryMobileSecretStore())
     let viewer = MobileViewerSession(store: store, enableHardwareAudioOutput: false, account: account)

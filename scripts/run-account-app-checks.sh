@@ -118,6 +118,10 @@ with tempfile.TemporaryDirectory(prefix="fixture.", dir=root) as temporary:
         raise RuntimeError("the account fixture wrote a secret to its logs")
 PYTHON
 
+if [[ "${QUIETDESK_ACCOUNT_SKIP_HEADSCALE:-0}" == 1 ]]; then
+    echo "SKIP real Headscale Swift viewer fixture (account service and host checks ran)"
+    exit 0
+fi
 
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \

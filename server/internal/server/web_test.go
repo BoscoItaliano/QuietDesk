@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -212,6 +213,33 @@ func TestWebRegistrationInvitationVerificationAndPrivateRecovery(t *testing.T) {
 		}
 	}
 	f.assertLogSafe(syntheticPass, code)
+}
+
+func TestOpenRegistrationRejectsUnverifiedAndLimitsSameIP(t *testing.T) {
+	f := newFixture(t, true)
+	f.update(func(s *config.Settings) { s.Registration = wire.RegistrationOpen })
+	browser := newBrowser(f)
+	csrf := hidden(t, browser.get("/register", http.StatusOK).body, "csrf")
+	for attempt := 0; attempt <= 5; attempt++ {
+		proof := obtainProof(t, f, wire.POWRegister)
+		username := "open-account-" + strconv.Itoa(attempt)
+		expected := http.StatusOK
+		if attempt == 5 {
+			expected = http.StatusTooManyRequests
+		}
+		result := browser.post("/register", url.Values{"csrf": {csrf}, "username": {username},
+			"password": {syntheticPass}, "email": {username + "@example.test"},
+			"pow-id": {proof.ID}, "pow-nonce": {proof.Nonce}}, expected)
+		if attempt < 5 && !strings.Contains(result.body, "请查收验证邮件") {
+			t.Fatal("open registration did not create a pending account")
+		}
+	}
+	browser.post("/login", url.Values{"csrf": {csrf}, "username": {"open-account-0"}, "password": {syntheticPass}},
+		http.StatusForbidden)
+	var count int
+	if err := f.db.QueryRow(`SELECT count(*) FROM accounts WHERE username LIKE 'open-account-%' AND status='pending'`).Scan(&count); err != nil || count != 5 {
+		t.Fatal("the blocked registration affected the pending account count")
+	}
 }
 
 func TestWebTOTPRecoveryAndPasswordChangeRevokesDevices(t *testing.T) {
