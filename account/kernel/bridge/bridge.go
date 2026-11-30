@@ -286,6 +286,95 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, kernel.ErrInvalid
 		}
 		return ok{true}, k.SetHost(kernel.HostStatus{Sharing: *params.Sharing, Port: *params.Port, UDP: *params.UDP, LAN: *params.LAN})
+	case "account.line.setEnabled":
+		var params struct {
+			Line    string `json:"line"`
+			Enabled *bool  `json:"enabled"`
+		}
+		if err := read(request.Params, &params); err != nil || params.Enabled == nil {
+			return nil, kernel.ErrInvalid
+		}
+		return ok{true}, k.SetLineEnabled(params.Line, *params.Enabled)
+	case "account.routes":
+		var params struct {
+			UUID string `json:"uuid"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.Routes(params.UUID)
+	case "account.line.open":
+		var params struct {
+			Line string `json:"line"`
+			IP   string `json:"ip"`
+			Port int    `json:"port"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.LineOpen(params.Line, params.IP, params.Port)
+	case "account.line.close":
+		var params struct {
+			LocalPort int `json:"localPort"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return ok{true}, k.LineClose(params.LocalPort)
+	case "qdax.viewer.start":
+		var params struct {
+			Mode string `json:"mode"`
+			UUID string `json:"uuid"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.ViewerStart(params.Mode, params.UUID)
+	case "qdax.host.start":
+		if err := read(request.Params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return k.HostStart()
+	case "qdax.viewer.step", "qdax.host.step":
+		var params struct {
+			Session string `json:"session"`
+			Recv    string `json:"recv"`
+		}
+		if err := read(request.Params, &params); err != nil || params.Session == "" {
+			return nil, kernel.ErrInvalid
+		}
+		frame, err := decodeExchangeFrame(params.Recv)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(frame)
+		if request.Op == "qdax.viewer.step" {
+			return k.ViewerStep(ctx, params.Session, frame)
+		}
+		return k.HostStep(ctx, params.Session, frame)
+	case "qdax.host.finish":
+		var params struct {
+			Session    string                     `json:"session"`
+			Allow      *bool                      `json:"allow"`
+			Credential *kernel.ExchangeCredential `json:"cred"`
+		}
+		if err := read(request.Params, &params); err != nil || params.Session == "" || params.Allow == nil {
+			return nil, kernel.ErrInvalid
+		}
+		if params.Credential != nil {
+			defer clear(params.Credential.Key)
+		}
+		return k.HostFinish(params.Session, *params.Allow, params.Credential)
+	case "qdax.cancel":
+		var params struct {
+			Session string `json:"session"`
+		}
+		if err := read(request.Params, &params); err != nil || params.Session == "" {
+			return nil, kernel.ErrInvalid
+		}
+		k.CancelExchange(params.Session)
+		return ok{true}, nil
+
 	case "account.session.report":
 		var params wire.SessionAuditRequest
 		if err := read(request.Params, &params); err != nil {
@@ -302,4 +391,16 @@ func empty(request Request, operation func() error) (any, error) {
 		return nil, err
 	}
 	return ok{true}, operation()
+}
+
+func decodeExchangeFrame(encoded string) ([]byte, error) {
+	if len(encoded) == 0 || len(encoded) > base64.StdEncoding.EncodedLen(wire.MaxExchangeFrameBytes) ||
+		strings.ContainsAny(encoded, "\r\n") {
+		return nil, kernel.ErrInvalid
+	}
+	data, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil || len(data) == 0 || len(data) > wire.MaxExchangeFrameBytes {
+		return nil, kernel.ErrInvalid
+	}
+	return data, nil
 }

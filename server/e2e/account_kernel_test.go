@@ -288,6 +288,18 @@ func TestRealAccountServerThreeLoginsDirectoryRevocationAndPasswordChange(t *tes
 
 func readSeed(t *testing.T, options kernel.Options) []byte {
 	t.Helper()
+	return readTestIdentity(t, options).Identity.Seed
+}
+
+type testIdentity struct {
+	Identity struct {
+		Seed []byte `json:"seed"`
+	} `json:"identity"`
+	Certificate string `json:"certificate"`
+}
+
+func readTestIdentity(t *testing.T, options kernel.Options) testIdentity {
+	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(options.StateDir, "kernel.state"))
 	if err != nil {
 		t.Fatal(err)
@@ -305,13 +317,9 @@ func readSeed(t *testing.T, options kernel.Options) []byte {
 		t.Fatal(err)
 	}
 	defer clear(plaintext)
-	var state struct {
-		Identity struct {
-			Seed []byte `json:"seed"`
-		} `json:"identity"`
-	}
+	var state testIdentity
 	if err := json.Unmarshal(plaintext, &state); err != nil || len(state.Identity.Seed) != 32 {
 		t.Fatal("invalid encrypted device identity")
 	}
-	return state.Identity.Seed
+	return state
 }

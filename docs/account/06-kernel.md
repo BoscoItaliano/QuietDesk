@@ -204,7 +204,8 @@ void  qd_account_stop(uint64_t handle);
 - `action` 为 `approve` 时原生层直接放行，为 `confirm` 时先弹出确认面板。
 - 放行：原生层生成凭据 ID 与 32 字节密钥，以 `decision.scope` 与 `decision.exp` 登记到会话凭据表，再调用 `qdax.host.finish`，`allow` 为真并带上 `cred`。
 - 拒绝或确认超时：调用 `qdax.host.finish`，`allow` 为假。
-- `qdax.host.finish` 返回的 `send` 是 `H2`，原生层发出后关闭连接。
+- `qdax.host.finish` 返回的 `send` 是 `H2`，原生层发出后关闭连接。如果等待确认期间设置、登录或撤销状态发生变化，内核可以结束握手并返回错误，原生层应移除本次尚未交付的凭据。
+- 内核在握手证明通过后优先用近期同步的目录核对账号归属。目录不足以判定时，在线情况下可短暂等待有时限的后台刷新；服务不可达时沿用已验证的证书与本机撤销记录。会话凭据必须有尚未到期的有效期。
 
 ## 6. 登录与会话维护
 
@@ -245,9 +246,10 @@ type NodeController interface {
     Share(port uint16, udp bool) error                         // 对全部运行中的节点生效，port 为 0 表示停止发布
     Open(lineID string, ip netip.Addr, port uint16) (uint16, error)
     Close(localPort uint16) error
+    Stop(lineID string) error                                  // 停止此节点与其转接口，保留登录状态
     Logout(lineID string) error
     Remove(lineID string) error                                // 停止节点并删除状态目录
-    StopAll()
+    StopAll() error                                             // 停止所有节点与转接口，保留登录状态
 }
 ```
 
@@ -261,7 +263,7 @@ type NodeController interface {
 3. 服务端列表里已不存在的线路调用 `Logout` 与 `Remove`。
 4. 被控状态为共享中时调用 `Share(port, udp)`，否则 `Share(0, false)`。
 
-公共网络节点的主机名使用服务端下发的 `hostname`。节点密钥到期后 tsnet 回到 `NeedsLogin`，循环自动重新入网，满足 R-LINE-04。
+公共网络节点的主机名使用服务端下发的 `hostname`。入网密钥只能交给响应中指定的控制服务器。旧服务未附该地址时，先重新拉取线路；无法确定地址时放弃该密钥。节点密钥到期后 tsnet 回到 `NeedsLogin`，循环自动重新入网，满足 R-LINE-04。
 
 ## 8. 选路
 
@@ -269,7 +271,7 @@ type NodeController interface {
 
 1. 目标必须在目录里、在线、`status` 为 `connectable`。否则返回 `no_route` 并说明原因。
 2. `lan`：目标上报的局域网地址，最多 3 个，IPv4 在前。本机没有任何非回环地址时省略。
-3. `line`：本机节点为 `running` 且目标在该线路有地址的线路，按 `priority` 升序。对每条线路调用 `PeerOnline`，对端不在网络视图里的线路省略。
+3. `line`：本机节点为 `running` 且目标在该线路有地址的线路，按 `priority` 升序。对每条线路调用 `PeerOnline`，只保留网络视图里存在且在线的对端。
 4. `relay`（阶段二）：平台中继可用且目标已登记时附在最后。
 
 原生层的执行规则见 [02 § 6](02-architecture.md#6-选路)。

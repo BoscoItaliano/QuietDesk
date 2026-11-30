@@ -45,13 +45,24 @@ type Kernel struct {
 	noticeExpiry       int64
 	directoryCheckedAt time.Time
 	directoryEpoch     uint64
+	exchanges          map[string]*exchangeSession
+	exchangeSweeping   bool
+	roster             *rosterCheck
 
-	generation   uint64
-	work         context.Context
-	cancelWork   context.CancelFunc
-	stopMaint    context.CancelFunc
-	wakePresence chan struct{}
-	changed      chan struct{}
+	generation     uint64
+	work           context.Context
+	cancelWork     context.CancelFunc
+	stopMaint      context.CancelFunc
+	wakePresence   chan struct{}
+	nodes          *lineNodes
+	localAddresses func() []netip.Addr
+	lineEpoch      uint64
+	cancelLinePass context.CancelFunc
+	lineRefresh    bool
+	lineViews      []LineSnapshot
+	lineRoutes     []wire.Line
+	linePresence   []wire.PresenceLine
+	changed        chan struct{}
 }
 
 func Open(options Options) (*Kernel, error) {
@@ -99,8 +110,15 @@ func Open(options Options) (*Kernel, error) {
 	ctx, stop := context.WithCancel(context.Background())
 	k := &Kernel{ctx: ctx, stop: stop, clock: c, random: random, source: options.Transport, loopback: options.AllowLoopbackHTTP,
 		store: store, metadata: options.Device, state: state, phase: LoggedOut, login: LoginSnapshot{Stage: "idle"},
-		foreground: options.Foreground, wakePresence: make(chan struct{}, 1), changed: make(chan struct{})}
+		foreground: options.Foreground, wakePresence: make(chan struct{}, 1), changed: make(chan struct{}), exchanges: make(map[string]*exchangeSession)}
 	k.metadata.Caps = slices.Clone(options.Device.Caps)
+	k.localAddresses = options.LocalAddresses
+	if k.localAddresses == nil {
+		k.localAddresses = defaultLocalAddresses
+	}
+	if options.Nodes != nil {
+		k.nodes = &lineNodes{controller: options.Nodes, ports: make(map[uint16]*lineForward)}
+	}
 	k.work, k.cancelWork = context.WithCancel(ctx)
 	if state.ServerURL != "" {
 		k.client = k.configuredClient(state.ServerURL, state.Fingerprint, state.ClockOffset)
@@ -114,6 +132,9 @@ func Open(options Options) (*Kernel, error) {
 	k.mu.Lock()
 	k.refreshLocked()
 	k.restartMaintenanceLocked()
+	if k.nodes != nil {
+		k.startLocked(k.watchLines)
+	}
 	k.mu.Unlock()
 	return k, nil
 }
@@ -134,6 +155,7 @@ func (k *Kernel) Close() {
 	k.mu.Lock()
 	if !k.closed {
 		k.closed = true
+		k.pruneExchangesLocked()
 		close(k.changed)
 		k.stop()
 		if k.client != nil {
@@ -159,6 +181,8 @@ func (k *Kernel) resetWorkLocked() {
 		k.stopMaint = nil
 	}
 	k.generation++
+	k.invalidateLinesLocked()
+	k.pruneExchangesLocked()
 	k.work, k.cancelWork = context.WithCancel(k.ctx)
 }
 
@@ -200,6 +224,7 @@ func (k *Kernel) refreshLocked() {
 		next.Notices = []Notice{}
 	}
 	if s.Account != nil {
+		next.Lines = append(next.Lines, k.lineViews...)
 		next.Account = &AccountSnapshot{ID: s.Account.ID, Username: s.Account.Username, DisplayName: s.Account.DisplayName}
 		next.Device.NID, next.Device.Name, next.Device.CertExp = s.Device.NID, s.Device.Name, s.CertExp
 		for _, device := range s.Directory.Devices {
@@ -263,6 +288,10 @@ func (k *Kernel) SetForeground(active bool) error {
 	}
 	if k.foreground != active {
 		k.foreground = active
+		k.invalidateLinesLocked()
+		if active {
+			k.lineRefresh = true
+		}
 		k.notifyLocked()
 		k.restartMaintenanceLocked()
 	}
@@ -290,6 +319,7 @@ func (k *Kernel) SetHost(host HostStatus) error {
 	}
 	if !reflect.DeepEqual(host, k.host) {
 		k.host = host
+		k.invalidateLinesLocked()
 		k.notifyLocked()
 		k.signalPresence()
 	}
@@ -353,6 +383,11 @@ func (k *Kernel) DismissNotice(id string) error {
 func (k *Kernel) cleanupLocked(notice bool) error {
 	k.resetWorkLocked()
 	next := k.state.signedOut()
+	cleanupErr := k.resetLineStateLocked()
+	if cleanupErr == nil {
+		cleanupErr = os.RemoveAll(filepath.Join(k.store.dir, "lines"))
+	}
+	next.LinesCleanupPending = cleanupErr != nil
 	k.directoryCheckedAt = time.Time{}
 	k.noticeExpiry = 0
 	if notice {
@@ -367,7 +402,7 @@ func (k *Kernel) cleanupLocked(notice bool) error {
 			writeErr = k.store.save(next)
 		}
 	}
-	return errors.Join(writeErr, os.RemoveAll(filepath.Join(k.store.dir, "lines")))
+	return errors.Join(writeErr, cleanupErr)
 }
 
 func (k *Kernel) addNoticeLocked(next *diskState, kind, text string, at int64) {
