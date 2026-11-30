@@ -18,9 +18,10 @@ RUN apk add --no-cache openssl \
     && chmod 700 /var/lib/quietdesk-relay /etc/quietdesk-relay
 COPY --from=build /quietdesk-relay /usr/local/bin/quietdesk-relay
 COPY --chmod=755 docker/provision.sh /usr/local/bin/provision-relay
+COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/relay-entrypoint
 USER 65532:65532
 EXPOSE 7443/tcp 7443/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD wget -q -T 3 -O /dev/null http://127.0.0.1:9091/healthz || exit 1
-ENTRYPOINT ["/usr/local/bin/quietdesk-relay"]
-CMD ["--listen", ":7443", "--cert", "/etc/quietdesk-relay/fullchain.pem", "--key", "/etc/quietdesk-relay/privkey.pem", "--access-key-file", "/var/lib/quietdesk-relay/access.key", "--state", "/var/lib/quietdesk-relay/devices.json"]
+ENTRYPOINT ["/usr/local/bin/relay-entrypoint"]
+CMD []

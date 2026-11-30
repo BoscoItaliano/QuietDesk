@@ -45,6 +45,29 @@ services:
       start_period: 5s
       retries: 12
 
+  relay:
+    extends:
+      file: ../../relay/compose.yaml
+      service: relay
+    build:
+      context: ../../relay
+    profiles: [relay]
+    volumes:
+      - relay-state:/var/lib/quietdesk-relay
+      - relay-tls:/etc/quietdesk-relay:ro
+  relay-provision:
+    extends:
+      file: ../../relay/compose.yaml
+      service: provision
+    build:
+      context: ../../relay
+    profiles: [relay-tools]
+    volumes:
+      - relay-state:/var/lib/quietdesk-relay
+      - relay-tls:/etc/quietdesk-relay
+
 volumes:
   account-data:
   headscale-data:
+  relay-state:
+  relay-tls:

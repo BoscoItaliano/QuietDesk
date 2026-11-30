@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import io
 import os
 from pathlib import Path
 import re
@@ -44,7 +46,16 @@ class RelayProvisionTests(unittest.TestCase):
         # Run the actual provisioner with only its two volume paths isolated.
         source = (ROOT / "relay/docker/provision.sh").read_text()
         self.script = self.root / "provision.sh"
-        self.script.write_text(source.replace("/etc/quietdesk-relay", str(self.tls)).replace("/var/lib/quietdesk-relay", str(self.state)))
+        self.relay = self.root / "quietdesk-relay"
+        self.entrypoint = self.root / "entrypoint.sh"
+
+        def isolated(text):
+            return (text.replace("/etc/quietdesk-relay", str(self.tls)).replace("/var/lib/quietdesk-relay", str(self.state))
+                    .replace("/usr/local/bin/quietdesk-relay", str(self.relay)))
+
+        self.script.write_text(isolated(source).replace("/usr/local/bin/relay-entrypoint", str(self.entrypoint)))
+        self.entrypoint.write_text(isolated((ROOT / "relay/docker/entrypoint.sh").read_text()))
+        self.entrypoint.chmod(0o755)
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -56,6 +67,84 @@ class RelayProvisionTests(unittest.TestCase):
 
     def openssl(self, *arguments):
         return subprocess.check_output([self.openssl_binary, *arguments], stderr=subprocess.DEVNULL)
+
+    def provision_tickets(self, *options, keys=None, issuer="a" * 32, success=True):
+        if not self.relay.exists():
+            subprocess.run(["go", "-C", str(ROOT / "relay"), "build", "-mod=readonly", "-o", str(self.relay),
+                            "./cmd/quietdesk-relay"], check=True)
+        if keys is None:
+            keys = b"key1 " + base64.urlsafe_b64encode(bytes(32)).rstrip(b"=") + b"\n"
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as bundle:
+            entry = tarfile.TarInfo("ticket.keys")
+            entry.mode, entry.size = 0o600, len(keys)
+            bundle.addfile(entry, io.BytesIO(keys))
+        return self.provision("--ticket-issuer", issuer, "--node-id", "rfixture", *options, "--ip", "192.0.2.10",
+                              archive=archive.getvalue(), success=success)
+
+    def auth_metadata(self):
+        return subprocess.check_output([str(self.entrypoint), "--auth-metadata"], text=True).split()
+
+    def test_fresh_ticket_only_creates_no_access_key_and_retains_mode_on_renewal(self):
+        self.provision_tickets("--no-access-key")
+        self.assertEqual(self.auth_metadata(), ["ticket-only", "a" * 32, "rfixture"])
+        self.assertEqual(list(self.state.iterdir()), [])
+        certificate = (self.tls / "fullchain.pem").read_bytes()
+        authority = (self.tls / "tickets.conf").read_bytes()
+        self.provision("--ip", "192.0.2.10")
+        self.assertEqual(list(self.state.iterdir()), [])
+        self.assertEqual((self.tls / "fullchain.pem").read_bytes(), certificate)
+        self.assertEqual((self.tls / "tickets.conf").read_bytes(), authority)
+        self.provision_tickets(keys=b"key2 " + base64.urlsafe_b64encode(bytes([1]) * 32).rstrip(b"=") + b"\n")
+        self.assertEqual(self.auth_metadata()[0], "ticket-only")
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_dual_ticket_only_and_explicit_access_restore_preserve_the_original_key_and_registry(self):
+        self.provision("--ip", "192.0.2.10")
+        active = self.state / "access.key"
+        inactive = self.state / "access.key.disabled"
+        registry = self.state / "devices.json"
+        registry.write_bytes(b'{"version":1,"owners":{}}')
+        registry.chmod(0o600)
+        original_key, original_registry = active.read_bytes(), registry.read_bytes()
+        self.provision_tickets()
+        self.assertEqual(self.auth_metadata()[0], "dual")
+        self.assertEqual(active.read_bytes(), original_key)
+        self.provision_tickets("--no-access-key")
+        self.assertFalse(active.exists())
+        self.assertEqual(inactive.read_bytes(), original_key)
+        self.assertEqual(inactive.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(registry.read_bytes(), original_registry)
+        self.provision_tickets("--with-access-key")
+        self.assertEqual(self.auth_metadata()[0], "dual")
+        self.assertEqual(active.read_bytes(), original_key)
+        self.assertFalse(inactive.exists())
+        self.assertEqual(registry.read_bytes(), original_registry)
+
+    def test_invalid_ticket_material_leaves_the_previous_files_untouched(self):
+        self.provision_tickets()
+        paths = list(self.tls.iterdir()) + list(self.state.iterdir())
+        before = {path: path.read_bytes() for path in paths}
+        self.provision_tickets("--no-access-key", keys=b"not a public key\n", success=False)
+        self.provision_tickets("--no-access-key", issuer="bad-issuer", success=False)
+        self.assertEqual({path: path.read_bytes() for path in paths}, before)
+        self.assertEqual(set(paths), {*self.tls.iterdir(), *self.state.iterdir()})
+
+    def test_interrupted_access_restore_keeps_the_key_disabled(self):
+        self.provision("--ip", "192.0.2.10")
+        self.provision_tickets("--no-access-key")
+        inactive = self.state / "access.key.disabled"
+        original = inactive.read_bytes()
+        tools = self.root / "bin"
+        tools.mkdir()
+        replace = tools / "mv"
+        replace.write_text('#!/bin/sh\ncase "$2" in */tickets.conf) exit 1 ;; esac\nexec /bin/mv "$@"\n')
+        replace.chmod(0o755)
+        self.openssl_environment = {**self.openssl_environment, "PATH": str(tools) + os.pathsep + self.openssl_environment["PATH"]}
+        self.provision_tickets("--with-access-key", success=False)
+        self.assertEqual(self.auth_metadata()[0], "ticket-only")
+        self.assertEqual(inactive.read_bytes(), original)
+        self.assertFalse((self.state / "access.key").exists())
 
     def test_first_ip_deployment_generates_valid_identity_and_reuses_it(self):
         result = self.provision("--ip", "192.0.2.10")

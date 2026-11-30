@@ -33,6 +33,8 @@ with open(os.environ['QUIETDESK_DOCKER_TEST_LOG'], 'a') as log:
     log.write(json.dumps(arguments) + '\\n')
 if os.environ.get('QUIETDESK_DOCKER_TEST_FAIL') in arguments:
     sys.exit(42)
+if os.environ.get('QUIETDESK_DOCKER_TEST_TICKET_ONLY') == '1' and 'exec' in arguments:
+    sys.exit(1)
 if 'run' in arguments:
     Path(os.environ['QUIETDESK_DOCKER_TEST_ARCHIVE']).write_bytes(sys.stdin.buffer.read())
 """)
@@ -48,6 +50,8 @@ if 'run' in arguments:
         environment = dict(self.environment)
         if failure:
             environment["QUIETDESK_DOCKER_TEST_FAIL"] = failure
+        if "--no-access-key" in arguments:
+            environment["QUIETDESK_DOCKER_TEST_TICKET_ONLY"] = "1"
         result = subprocess.run(["sh", str(self.deployment / "deploy.sh"), *arguments], env=environment, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stderr.decode())
         calls = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
@@ -105,6 +109,38 @@ if 'run' in arguments:
         (self.deployment / "compose.image.yaml").unlink()
         self.deploy("--ip", "192.0.2.10", success=False)
         self.assertFalse(self.log.exists())
+
+
+    def test_ticket_only_ip_provisions_public_keys_without_host_mounts(self):
+        public_keys = self.root / "ticket keys.txt"
+        public_keys.write_bytes(b"ticket public fixture\n")
+        issuer = "a" * 32
+        result, calls = self.deploy("--ticket-key-file", str(public_keys), "--ticket-issuer", issuer, "--node-id", "rfixture",
+                                    "--no-access-key", "--ip", "192.0.2.10")
+        provision = next(call for call in calls if "run" in call)
+        self.assertEqual(provision[provision.index("provision") + 1:],
+                         ["--ticket-issuer", issuer, "--node-id", "rfixture", "--no-access-key", "--ip", "192.0.2.10"])
+        with tarfile.open(self.root / "input.tar") as archive:
+            self.assertEqual(archive.getnames(), ["ticket.keys"])
+            self.assertEqual(archive.extractfile("ticket.keys").read(), public_keys.read_bytes())
+        self.assertFalse(any("--volume" in call or "-v" in call for call in calls))
+        self.assertNotIn(b"cat /var/lib/quietdesk-relay/access.key", result.stdout)
+
+    def test_partial_ticket_options_and_missing_key_file_fail_before_docker(self):
+        self.deploy("--no-access-key", "--ip", "192.0.2.10", success=False)
+        self.deploy("--ticket-key-file", str(self.root / "missing"), "--ticket-issuer", "a" * 32, "--node-id", "rfixture",
+                    "--ip", "192.0.2.10", success=False)
+        self.assertFalse(self.log.exists())
+
+    def test_account_compose_uses_the_opt_in_service_and_its_provisioner(self):
+        account = self.root / "server" / "deploy"
+        account.mkdir(parents=True)
+        (account / "compose.yaml").write_text("services: {}\n")
+        _, calls = self.deploy("--account-compose", "--ip", "192.0.2.10")
+        commands = [call for call in calls if "-f" in call]
+        self.assertTrue(all(Path(call[call.index("-f") + 1]).resolve() == account / "compose.yaml" for call in commands))
+        self.assertTrue(any(call[-3:] == ["relay-provision", "--ip", "192.0.2.10"] for call in commands))
+        self.assertTrue(any("up" in call and call[-1] == "relay" for call in commands))
 
 
 if __name__ == "__main__":

@@ -160,6 +160,16 @@ def main():
                     "Headscale publishes a TCP management listener")
             require(services["quietdesk-server"]["read_only"] and services["quietdesk-server"]["user"] == "65532:65532",
                     "Account container lost nonroot / read-only defaults")
+            require("relay" not in services and "relay-provision" not in services, "Relay should be opt-in")
+            relay_services = json.loads(compose("--profile", "relay", "--profile", "relay-tools", "config", "--format", "json"))["services"]
+            relay, provision = relay_services["relay"], relay_services["relay-provision"]
+            require(relay["user"] == "65532:65532" and relay["read_only"] and "no-new-privileges:true" in relay["security_opt"],
+                    "Optional relay lost the standalone container restrictions")
+            relay_mounts = {mount["target"]: (mount["source"], mount.get("read_only", False)) for mount in relay["volumes"]}
+            provision_mounts = {mount["target"]: mount["source"] for mount in provision["volumes"]}
+            require(relay_mounts == {"/etc/quietdesk-relay": ("relay-tls", True), "/var/lib/quietdesk-relay": ("relay-state", False)} and
+                    provision_mounts == {path: source for path, (source, _) in relay_mounts.items()} and provision["network_mode"] == "none",
+                    "Optional relay and provisioner do not share isolated state and TLS volumes")
             deploy()
             compose("up", "-d", "--wait", "--wait-timeout", "40", "test-proxy")
             health = json.loads(request(account + "/healthz"))
