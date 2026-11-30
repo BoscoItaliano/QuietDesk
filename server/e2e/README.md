@@ -17,3 +17,21 @@ QUIETDESK_IDCONNECT_FIXTURE=1 ./work/idconnect-fixture/id-fixture -test.run='^Te
 ```
 
 `origin` 用于 `account.server.set`，并以 `fingerprint` 校验。`accounts.*` 返回用户名，密码由调用端保留。先用被控端完成共享和真实中继登记，再让主控端发起 ID 连接。锁定流程用独立主控账号，保留真实的账号与目标配额。就绪行之后的 Go 测试退出提示可忽略。
+
+## 账号中继同步测试夹具
+
+macOS 和移动端检查共用真实账号服务与使用接入码的自托管中继。两者只监听回环，使用测试 TLS 证书与临时数据库。
+
+```sh
+mkdir -p work/relay-sync-fixture
+go -C server test -mod=readonly -c -o "$PWD/work/relay-sync-fixture/relay-sync-fixture" ./e2e
+QUIETDESK_RELAY_SYNC_FIXTURE=1 ./work/relay-sync-fixture/relay-sync-fixture -test.run='^TestNativeRelaySyncFixture$' -test.timeout=0
+```
+
+调用端通过保持打开的 stdin 管道发送首行 `{"password":"<synthetic password>"}`。就绪时读取 stdout 首行 JSON。
+
+```json
+{"type":"ready","origin":"<account HTTPS origin>","fingerprint":"<account leaf SHA-256>","username":"fixture-relay-sync","endpoint":"<relay TLS endpoint>","certSHA256":"<relay leaf SHA-256>"}
+```
+
+用该账号信息通过正式内核接口登录。中继接入码由夹具生成，通过签名同步请求下发给设备。发送一行 `{"op":"delete"}` 删除同步配置，或发送 `{"op":"restore"}` 重新添加。操作提交后返回一行 `{"type":"ack","op":"<operation>"}`。重新添加时生成新的配置 ID，使用同一个测试中继及接入码。关闭 stdin 或发送 `SIGTERM` 后等待退出。
