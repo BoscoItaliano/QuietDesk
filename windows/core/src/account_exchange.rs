@@ -1,7 +1,8 @@
 //! Framing and transport for the account kernel's four-message QDAX1 exchange.
 
 use crate::account::{
-    AccountBridge, AccountBridgeError, AccountCredential, AccountDevice, DecisionAction, ExchangeDecision, ExchangeRejection, ExchangeResult,
+    AccountBridge, AccountBridgeError, AccountCredential, AccountDevice, DecisionAction, DeviceId, ExchangeDecision, ExchangeRejection, ExchangeResult,
+    SessionId,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -83,6 +84,8 @@ struct Step {
     result: Option<Value>,
     decision: Option<ExchangeDecision>,
     rejected: Option<HostRejection>,
+    #[serde(rename = "endSession")]
+    end_session: Option<SessionId>,
 }
 
 #[derive(Deserialize)]
@@ -129,12 +132,31 @@ impl Drop for Session<'_> {
 
 /// Owns the already connected stream for one viewer exchange.
 pub async fn request_account<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
+    stream: S,
     bridge: &dyn AccountBridge,
     uuid: Uuid,
 ) -> Result<ExchangeResult, ViewerExchangeError> {
+    request_viewer(stream, bridge, json!({"mode": "account", "uuid": uuid})).await
+}
+
+/// Owns the already connected stream for one device ID exchange.
+pub async fn request_code<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    bridge: &dyn AccountBridge,
+    nid: DeviceId,
+    secret: &str,
+    session: &SessionId,
+) -> Result<ExchangeResult, ViewerExchangeError> {
+    request_viewer(stream, bridge, json!({"mode": "code", "nid": nid, "secret": secret, "session": session})).await
+}
+
+async fn request_viewer<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    bridge: &dyn AccountBridge,
+    params: Value,
+) -> Result<ExchangeResult, ViewerExchangeError> {
     use ViewerExchangeError::*;
-    let start: ViewerStart = request(bridge, "qdax.viewer.start", json!({"mode": "account", "uuid": uuid})).map_err(Start)?;
+    let start: ViewerStart = request(bridge, "qdax.viewer.start", params).map_err(Start)?;
     let mut session = Session::new(bridge, start.session);
     let frame = decode_frame(&start.send).map_err(Start)?;
     timeout(FRAME_TIMEOUT, stream.write_all(&PREFIX))
@@ -152,7 +174,7 @@ pub async fn request_account<S: AsyncRead + AsyncWrite + Unpin>(
 
     let h2 = read_frame(&mut stream, VIEWER_RESULT_TIMEOUT).await.map_err(AfterHostReply)?;
     let step = session.step("qdax.viewer.step", &h2).map_err(AfterHostReply)?;
-    let Step { done: true, send: None, result: Some(result), decision: None, rejected: None } = step else {
+    let Step { done: true, send: None, result: Some(result), decision: None, rejected: None, end_session: None } = step else {
         return Err(AfterHostReply(ExchangeError::InvalidReply));
     };
     let result: ViewerResult = serde_json::from_value(result).map_err(|_| AfterHostReply(ExchangeError::InvalidReply))?;
@@ -185,11 +207,11 @@ where
 
     let v2 = read_frame(&mut stream, FRAME_TIMEOUT).await?;
     let step = session.step("qdax.host.step", &v2)?;
-    let (frame, result) = match step {
-        Step { done: true, send: Some(send), result: None, decision: None, rejected: Some(rejection) } => {
-            (decode_frame(&send)?, HostExchangeResult::Rejected { reason: rejection.reason })
+    let (frame, result, end_session) = match step {
+        Step { done: true, send: Some(send), result: None, decision: None, rejected: Some(rejection), end_session } => {
+            (decode_frame(&send)?, HostExchangeResult::Rejected { reason: rejection.reason }, end_session)
         }
-        Step { done: false, send: None, result: None, decision: Some(decision), rejected: None } => {
+        Step { done: false, send: None, result: None, decision: Some(decision), rejected: None, end_session: None } => {
             let credential = match decision.action {
                 DecisionAction::Approve => decide(decision).await?,
                 DecisionAction::Confirm => timeout(CONFIRM_TIMEOUT, decide(decision)).await.unwrap_or(Ok(None))?,
@@ -198,20 +220,28 @@ where
                 Some(cred) => (json!({"session": session.id, "allow": true, "cred": cred}), HostExchangeResult::Approved),
                 None => (json!({"session": session.id, "allow": false}), HostExchangeResult::Denied),
             };
-            let finish: Step = request(bridge, "qdax.host.finish", params)?;
-            (finish.outbound(true)?, result)
+            let mut finish: Step = request(bridge, "qdax.host.finish", params)?;
+            let end_session = finish.end_session.take();
+            if result == HostExchangeResult::Approved && end_session.is_some() {
+                return Err(ExchangeError::InvalidReply);
+            }
+            (finish.outbound(true)?, result, end_session)
         }
         _ => return Err(ExchangeError::InvalidReply),
     };
     session.done = true;
-    write_frame(&mut stream, &frame).await?;
+    let written = write_frame(&mut stream, &frame).await;
+    if let Some(id) = end_session {
+        let _ = bridge.request("session.flushEnd", json!({"session": id}));
+    }
+    written?;
     Ok(result)
 }
 
 impl Step {
     fn outbound(self, expected_done: bool) -> Result<Vec<u8>, ExchangeError> {
         match self {
-            Self { done, send: Some(send), result: None, decision: None, rejected: None } if done == expected_done => decode_frame(&send),
+            Self { done, send: Some(send), result: None, decision: None, rejected: None, end_session: None } if done == expected_done => decode_frame(&send),
             _ => Err(ExchangeError::InvalidReply),
         }
     }

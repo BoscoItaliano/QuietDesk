@@ -2,8 +2,7 @@
 
 use crate::account_bridge::{self, Kernel, account_error};
 use quietdesk_core::account::{
-    AccountBridge, AccountCredential, AccountRoute, DeviceId, ExchangeMode, ExchangeResult,
-    RoutePlan,
+    AccountBridge, AccountCredential, AccountRoute, DeviceId, ExchangeResult, RoutePlan,
 };
 use quietdesk_core::account_exchange;
 use quietdesk_core::error::{DeskError, Result};
@@ -135,6 +134,7 @@ async fn open(kernel: &Arc<Kernel>, route: &AccountRoute) -> Result<RouteSocket>
             .await
             .map_err(|_| DeskError::platform("账号线路转接口线程中断"))?
         }
+        AccountRoute::Relay(_) => Err(DeskError::invalid("账号线路暂不支持平台中继")),
     }
 }
 
@@ -155,7 +155,7 @@ async fn connect_control(
     Ok((stream, hello))
 }
 
-async fn get_plan(nid: DeviceId) -> Result<(Arc<Kernel>, Uuid, Uuid, RoutePlan)> {
+async fn get_plan(nid: DeviceId) -> Result<(Arc<Kernel>, Uuid, Uuid, Vec<AccountRoute>)> {
     tokio::task::spawn_blocking(move || {
         let kernel = account_bridge::active()?;
         let (owner, peer) = kernel.target(nid)?;
@@ -164,14 +164,15 @@ async fn get_plan(nid: DeviceId) -> Result<(Arc<Kernel>, Uuid, Uuid, RoutePlan)>
             .map_err(account_error)?;
         let plan: RoutePlan = serde_json::from_value(payload)
             .map_err(|_| DeskError::platform("账号线路计划格式无效"))?;
-        if plan.mode != ExchangeMode::Account
-            || plan.target.uuid != peer
-            || plan.target.nid != nid
-            || plan.routes.is_empty()
-        {
-            return Err(DeskError::platform("账号线路计划与目标不匹配"));
-        }
-        Ok((kernel, owner, peer, plan))
+        let routes = match plan {
+            RoutePlan::Account { target, routes }
+                if target.uuid == peer && target.nid == nid && !routes.is_empty() =>
+            {
+                routes
+            }
+            _ => return Err(DeskError::platform("账号线路计划与目标不匹配")),
+        };
+        Ok((kernel, owner, peer, routes))
     })
     .await
     .map_err(|_| DeskError::platform("获取账号线路的线程中断"))?
@@ -209,19 +210,19 @@ async fn authorize(
     nid: DeviceId,
     cache: Option<&ReconnectGrant>,
 ) -> Result<(AuthorizedRoute, Option<(SecureStream, Message)>)> {
-    let (kernel, owner, peer, mut plan) = get_plan(nid).await?;
+    let (kernel, owner, peer, mut routes) = get_plan(nid).await?;
     let cached = cache
         .and_then(|cache| cache.0.lock().unwrap().take())
         .filter(|grant| grant.owner == owner && grant.peer == peer && grant.credential.exp > now());
     if let Some(grant) = cached.as_ref()
-        && let Some(index) = plan.routes.iter().position(|route| route == &grant.route)
+        && let Some(index) = routes.iter().position(|route| route == &grant.route)
     {
-        plan.routes.swap(0, index);
+        routes.swap(0, index);
     }
     let mut last_network_error = None;
     let mut closed_after_prefix = 0;
-    let total = plan.routes.len();
-    for route in plan.routes {
+    let total = routes.len();
+    for route in routes {
         let socket = match open(&kernel, &route).await {
             Ok(socket) => socket,
             Err(error) => {
