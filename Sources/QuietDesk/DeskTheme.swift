@@ -7,6 +7,7 @@ enum DeskWorkspaceSection: String, CaseIterable, Identifiable {
     case network
     case benchmark
     case preferences
+    case account
 
     var id: String { rawValue }
 
@@ -17,6 +18,7 @@ enum DeskWorkspaceSection: String, CaseIterable, Identifiable {
         case .network: return "网络与线路"
         case .benchmark: return "网络与线路"
         case .preferences: return "设置"
+        case .account: return "账号"
         }
     }
 
@@ -27,6 +29,7 @@ enum DeskWorkspaceSection: String, CaseIterable, Identifiable {
         case .network: return "point.3.connected.trianglepath.dotted"
         case .benchmark: return "speedometer"
         case .preferences: return "gearshape"
+        case .account: return "person.crop.circle"
         }
     }
 }

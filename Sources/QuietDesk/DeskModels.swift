@@ -14,6 +14,7 @@ final class DeskServices {
     let connectionReportHistoryStore = ConnectionReportHistoryStore()
     let connectionReportHistory = ConnectionReportHistoryFeed()
     let tailnet = EmbeddedTailnet()
+    let account = AccountModel()
     let fileTransferTraffic = PortMappingTraffic()
     let fileTransfers = FileTransferManager()
     let portMappings: PortMappingManager
@@ -115,6 +116,8 @@ final class DeskModels: ObservableObject {
                 if selected != .host { selected = .host }
             case .connect, .benchmark:
                 if selected != .viewer { selected = .viewer }
+            case .account:
+                services.account.activate()
             case .network, .preferences:
                 for item in all {
                     item.refreshPermissions(checkScreenCapture: item.mode == .host, retryCapsLock: item.mode == .viewer)
@@ -382,7 +385,10 @@ final class DeskModels: ObservableObject {
     }
 
     /// The host model owns launch handling: minimizing at login and starting automatic sharing.
-    func initialLaunch(atLogin: Bool) { host.initialLaunch(atLogin: atLogin) }
+    func initialLaunch(atLogin: Bool) {
+        host.initialLaunch(atLogin: atLogin)
+        services.account.startIfConfigured()
+    }
     func prepareShowWindow() { all.forEach { $0.prepareShowWindow() } }
     func minimizeForBackgroundLaunch() { host.minimizeForBackgroundLaunch() }
     func setPerformanceDiagnosticsEnabled(_ enabled: Bool) { all.forEach { $0.setPerformanceDiagnosticsEnabled(enabled) } }
@@ -430,6 +436,7 @@ final class DeskModels: ObservableObject {
     }
 
     func stopAll() {
+        services.account.stop()
         viewer.portMappings.stopAllMappings()
         host.setMappingHosting(false)
         host.setFileTransferHosting(false)
