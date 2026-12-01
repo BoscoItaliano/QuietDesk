@@ -151,7 +151,14 @@ func TestWebPhaseTwoSessionVisibilityFilteringAndAdministrativeWithdrawal(t *tes
 	if body := outsider.get("/me/sessions", http.StatusOK).body; strings.Contains(body, targetText) || strings.Contains(body, viewerText) {
 		t.Fatal("unrelated account saw private history")
 	}
-	if body := admin.get("/admin/sessions?device="+url.QueryEscape(viewerText), http.StatusOK).body; !strings.Contains(body, offer.Session) || strings.Contains(body, opAccount.Username) {
+	sessionRows := func(body string) string {
+		// The page header also displays the signed-in operator's username.
+		_, tableBody, _ := strings.Cut(body, "<tbody>")
+		rows, _, _ := strings.Cut(tableBody, "</tbody>")
+		return rows
+	}
+	filtered := admin.get("/admin/sessions?device="+url.QueryEscape(viewerText), http.StatusOK).body
+	if rows := sessionRows(filtered); !strings.Contains(rows, offer.Session) || strings.Contains(rows, opAccount.Username) {
 		t.Fatal("device filter returned the wrong sessions")
 	}
 	if body := admin.get("/admin/sessions?account="+url.QueryEscape(vAccount.Username), http.StatusOK).body; !strings.Contains(body, offer.Session) || strings.Contains(body, other.Session) {
@@ -197,7 +204,7 @@ func TestWebPhaseTwoSessionVisibilityFilteringAndAdministrativeWithdrawal(t *tes
 		t.Fatal(err)
 	}
 	path := "/admin/sessions?device=" + strconv.Itoa(vIdentity.Device.NID) + "&result=denied&from=" + f.clock().UTC().Format("2006-01-02") + "&to=" + f.clock().UTC().Format("2006-01-02")
-	if body := admin.get(path, http.StatusOK).body; !strings.Contains(body, viewerText) || !strings.Contains(body, "管理员结束") || strings.Contains(body, opAccount.Username) {
+	if rows := sessionRows(admin.get(path, http.StatusOK).body); !strings.Contains(rows, viewerText) || !strings.Contains(rows, "管理员结束") || strings.Contains(rows, opAccount.Username) {
 		t.Fatal("history lost durable device ID or returned an unrelated record after deletion")
 	}
 }

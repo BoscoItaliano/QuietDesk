@@ -2,35 +2,36 @@
 {{if eq .State "ready"}}可用{{else if eq .State "disabled"}}已停用{{else if eq .State "unchecked"}}待探测{{else if eq .State "stale"}}探测已过期{{else if eq .State "no-ticket"}}未报告票据支持{{else}}探测失败，票据支持未确认{{end}}
 {{end}}
 
+{{define "relay-badge"}}<span class="badge status-dot {{if eq .State "ready"}}badge-ok{{else if eq .State "disabled"}}badge-neutral{{else if or (eq .State "unchecked") (eq .State "stale")}}badge-warn{{else}}badge-danger{{end}}">{{template "relay-state" .}}</span>{{end}}
+
 {{define "relays"}}{{$d:=.Data}}
 {{if $d.UsageKey}}<section class="panel"><h2>{{$d.UsageNode}} 的用量密钥</h2>
 <p>此密钥只显示一次。请保存到节点的私有用量密钥文件。</p>
 <label for="relay-usage-key">用量密钥</label>
 <textarea class="copy-source" id="relay-usage-key" readonly rows="2">{{$d.UsageKey}}</textarea>
-<button class="secondary" type="button" data-copy="relay-usage-key">复制密钥</button><small role="status"></small>
+<div class="action-row"><button class="secondary btn-sm" type="button" data-copy="relay-usage-key">复制密钥</button><small class="badge badge-neutral copy-status" role="status"></small></div>
 </section>{{end}}
-<section class="panel"><h2>票据公钥文件</h2>{{if $d.CurrentKey}}
-<p>当前签名键 <code>{{$d.CurrentKey}}</code>。轮换后请将下面的公钥文件更新到各节点，重启中继后执行自检。仍有效的旧公钥也包含在文件中。</p>
+<section class="panel"><div class="panel-toolbar"><h2>票据公钥文件</h2>{{if $d.CurrentKey}}<span class="badge badge-accent">当前签名键 <code>{{$d.CurrentKey}}</code></span>{{end}}</div>{{if $d.CurrentKey}}
+<p class="muted">轮换后请将下面的公钥文件更新到各节点，重启中继后执行自检。仍有效的旧公钥也包含在文件中。</p>
 <label for="ticket-keys">公钥文件内容</label>
-<textarea class="copy-source" id="ticket-keys" readonly rows="4">{{$d.KeyFile}}</textarea>
-<button class="secondary" type="button" data-copy="ticket-keys">复制公钥</button><small role="status"></small>
+<textarea class="copy-source" id="ticket-keys" readonly rows="3">{{$d.KeyFile}}</textarea>
+<div class="action-row"><button class="secondary btn-sm" type="button" data-copy="ticket-keys">复制公钥</button><small class="badge badge-neutral copy-status" role="status"></small></div>
 {{else}}<p>暂无可用的票据公钥。</p>{{end}}</section>
-<div class="table-wrap"><table><thead><tr><th>节点</th><th>健康、版本与能力</th><th>启动参数</th>{{if $d.Super}}<th>操作</th>{{end}}</tr></thead>
+<div class="table-wrap"><table class="relay-table"><thead><tr><th>节点</th><th>健康、版本与能力</th><th>启动参数</th>{{if $d.Super}}<th>操作</th>{{end}}</tr></thead>
 <tbody>{{range $d.Rows}}<tr>
-<td><strong>{{.Name}}</strong><small>{{.ID}} · {{.Region}}</small><small>{{.Address}}</small>{{if .CertSHA256}}<small>已固定证书指纹</small>{{end}}</td>
-<td>{{template "relay-state" .}}{{if .Health.Version}}<small>版本 {{.Health.Version}}</small>{{end}}
+<td><strong>{{.Name}}</strong><small>{{.ID}} · {{.Region}}</small><small class="mono">{{.Address}}</small>{{if .CertSHA256}}<small>已固定证书指纹</small>{{end}}</td>
+<td>{{template "relay-badge" .}}{{if .Health.Version}}<small>版本 {{.Health.Version}}</small>{{end}}
 {{if .Health.Capabilities}}<small>能力{{range .Health.Capabilities}} · <code>{{.}}</code>{{end}}</small>{{end}}
 {{if .Health.CheckedAt}}<small>上次探测 {{formatTime .Health.CheckedAt}}</small>{{end}}
 {{if .CheckCurrentKey}}<small>尚未验证当前签名键</small>{{end}}
 {{if .UsageConfigured}}<small>今日 UTC 已上报 {{.Usage.Bytes}} 字节</small>{{else}}<small>用量密钥未配置</small>{{end}}</td>
-<td><textarea class="copy-source" id="relay-flags-{{.ID}}" aria-label="{{.Name}}启动参数" readonly rows="3">{{.Command}}</textarea>
-<button class="secondary" type="button" data-copy="relay-flags-{{.ID}}">复制参数</button><small role="status"></small></td>
-{{if $d.Super}}<td><form method="post" class="inline">
+<td class="cmd-cell"><div class="cmd-inline"><textarea class="copy-source" id="relay-flags-{{.ID}}" aria-label="{{.Name}}启动参数" readonly rows="1" wrap="off">{{.Command}}</textarea><button class="secondary btn-sm" type="button" data-copy="relay-flags-{{.ID}}">复制参数</button><small class="badge badge-neutral copy-status" role="status"></small></div></td>
+{{if $d.Super}}<td><form method="post" class="action-row">
 <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
-<a href="/admin/relays?id={{.ID}}#edit-relay">编辑</a>
-{{if not .UsageConfigured}}<button class="secondary" name="action" value="provision-usage">生成用量密钥</button>{{end}}
-{{if .Enabled}}<button class="secondary" name="action" value="check">自检</button><button class="secondary" name="action" value="disable">停用</button>{{else}}<button name="action" value="enable">启用</button>{{end}}
-<button class="danger" name="action" value="delete" data-confirm="删除此平台中继节点？">删除</button></form></td>{{end}}
+<a class="btn-secondary btn-sm" href="/admin/relays?id={{.ID}}#edit-relay">编辑</a>
+{{if not .UsageConfigured}}<button class="secondary btn-sm" name="action" value="provision-usage">生成用量密钥</button>{{end}}
+{{if .Enabled}}<button class="secondary btn-sm" name="action" value="check">自检</button><button class="secondary btn-sm" name="action" value="disable">停用</button>{{else}}<button class="btn-sm" name="action" value="enable">启用</button>{{end}}
+<button class="danger btn-sm" name="action" value="delete" data-confirm="删除此平台中继节点？">删除</button></form></td>{{end}}
 </tr>{{else}}<tr><td colspan="{{if $d.Super}}4{{else}}3{{end}}">尚未登记中继节点</td></tr>{{end}}</tbody></table></div>
 {{if $d.Super}}<section class="panel" id="edit-relay"><h2>{{if $d.Editing}}编辑中继{{else}}新增中继{{end}}</h2>
 <form method="post" class="form-grid"><input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -39,12 +40,12 @@
 <label>TLS 地址<input name="address" value="{{$d.Form.Address}}" placeholder="tls://relay.example.com:7443" maxlength="512" required></label>
 <label>区域（选填）<input name="region" value="{{$d.Form.Region}}" maxlength="64"></label>
 <label>证书 SHA‑256 指纹（选填）<input name="certSHA256" value="{{if $d.Form.CertSHA256}}{{$d.Form.CertSHA256}}{{end}}" pattern="[0-9a-fA-F]{64}" maxlength="64"></label>
-<label class="checkbox"><input type="checkbox" name="enabled"{{if $d.Form.Enabled}} checked{{end}}>启用节点</label>
-<button name="action" value="save">保存并探测</button>{{if $d.Editing}}<a href="/admin/relays">返回新增</a>{{end}}</form></section>{{end}}
+<div class="check-row span-all"><label class="checkbox"><input type="checkbox" name="enabled"{{if $d.Form.Enabled}} checked{{end}}>启用节点</label></div>
+<div class="form-actions"><button name="action" value="save">保存并探测</button>{{if $d.Editing}}<a class="btn-secondary" href="/admin/relays">返回新增</a>{{end}}</div></form></section>{{end}}
 {{end}}
 
 {{define "sessions"}}{{$d:=.Data}}
-{{if $d.Admin}}<form method="get" class="filters">
+{{if $d.Admin}}<form method="get" class="filters session-filters">
 <label>账号 ID 或用户名<input name="account" value="{{$d.Account}}" maxlength="128"></label>
 <label>设备 ID<input name="device" value="{{$d.Device}}"></label>
 <label>自（UTC）<input name="from" type="date" value="{{$d.From}}"></label>
@@ -53,13 +54,14 @@
 <button>查询</button></form>{{end}}
 <div class="table-wrap"><table><thead><tr>{{if $d.Admin}}<th>主控</th><th>被控</th>{{else}}<th>本方角色</th><th>对端设备 ID</th>{{end}}
 <th>申请时间</th><th>线路</th><th>时长</th><th>状态</th><th>结果</th>{{if $d.Admin}}<th>操作</th>{{end}}</tr></thead>
-<tbody>{{range $d.Rows}}<tr>{{if $d.Admin}}<td>{{.Viewer}}<small>{{nid .ViewerNID}}</small></td><td>{{.Host}}<small>{{nid .HostNID}}</small></td>{{else}}
-<td>{{.Direction}}</td><td>{{nid .CounterpartNID}}</td>{{end}}
-<td>{{formatTime .Created}}{{if .Ended}}<small>结束 {{formatTime .Ended}}</small>{{end}}</td>
-<td>{{if .Route}}{{.Route}}{{else}}—{{end}}</td><td>{{if .Duration}}{{.Duration}}{{else}}—{{end}}</td>
-<td>{{.Status}}</td><td>{{if .Result}}{{.Result}}{{else}}—{{end}}</td>{{if $d.Admin}}<td>{{if .CanEnd}}<form method="post">
+<tbody>{{range $d.Rows}}<tr>{{if $d.Admin}}<td>{{.Viewer}}<small class="mono">{{nid .ViewerNID}}</small></td><td>{{.Host}}<small class="mono">{{nid .HostNID}}</small></td>{{else}}
+<td>{{.Direction}}</td><td class="mono">{{nid .CounterpartNID}}</td>{{end}}
+<td class="nowrap">{{formatTime .Created}}{{if .Ended}}<small>结束 {{formatTime .Ended}}</small>{{end}}</td>
+<td class="nowrap">{{if .Route}}<span class="badge {{if eq .Route "平台中继"}}badge-accent{{else}}badge-neutral{{end}}">{{.Route}}</span>{{else}}—{{end}}</td><td class="nowrap">{{if .Duration}}{{.Duration}}{{else}}—{{end}}</td>
+<td><span class="badge status-dot {{if eq .Status "连接中"}}badge-ok{{else if eq .Status "已结束"}}badge-neutral{{else}}badge-warn{{end}}">{{.Status}}</span></td>
+<td>{{if .Result}}<span class="badge {{if eq .Result "成功"}}badge-ok{{else if eq .Result "管理员结束"}}badge-neutral{{else if eq .Result "超时"}}badge-warn{{else}}badge-danger{{end}}">{{.Result}}</span>{{else}}—{{end}}</td>{{if $d.Admin}}<td>{{if .CanEnd}}<form method="post">
 <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
-<button class="danger" name="action" value="end" data-confirm="结束此会话并撤销其临时互通授权？">结束会话</button></form>{{end}}</td>{{end}}
+<button class="danger btn-sm" name="action" value="end" data-confirm="结束此会话并撤销其临时互通授权？">结束会话</button></form>{{end}}</td>{{end}}
 </tr>{{else}}<tr><td colspan="{{if $d.Admin}}8{{else}}7{{end}}">没有匹配的连接记录</td></tr>{{end}}</tbody></table></div>
 {{if $d.More}}<p class="muted">仅显示前 250 条记录。</p>{{end}}
 {{end}}

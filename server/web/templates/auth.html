@@ -1,5 +1,5 @@
 {{define "auth"}}{{$f := .Data}}
-<form method="post" action="/{{$f.Mode}}" class="panel fields"{{if or (eq $f.Mode "register") (eq $f.Mode "forgot") $f.Challenge}} data-pow="{{$f.Mode}}"{{end}}{{with $f.Challenge}} data-proof-id="{{.ID}}" data-proof-salt="{{.Salt}}" data-proof-bits="{{.Bits}}"{{end}}>
+<form method="post" action="/{{$f.Mode}}" class="panel fields auth-card"{{if or (eq $f.Mode "register") (eq $f.Mode "forgot") $f.Challenge}} data-pow="{{$f.Mode}}"{{end}}{{with $f.Challenge}} data-proof-id="{{.ID}}" data-proof-salt="{{.Salt}}" data-proof-bits="{{.Bits}}"{{end}}>
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="pow-id">
 <input type="hidden" name="pow-nonce">
@@ -37,5 +37,5 @@
 <input type="password" name="apiKey" autocomplete="off"></label></div></details>{{end}}
 <span data-proof-status class="muted" role="status"></span>
 <button>{{if eq $f.Mode "setup"}}创建超级管理员{{else if eq $f.Mode "register"}}注册{{else if eq $f.Mode "verify"}}验证邮箱{{else if eq $f.Mode "forgot"}}请求验证码{{else if eq $f.Mode "reset"}}重置密码{{else}}登录{{end}}</button></form>
-<div class="links">{{if eq $f.Mode "login"}}{{if ne $f.Registration "closed"}}<a href="/register">注册账号</a>{{end}}<a href="/forgot">找回密码</a><a href="/verify">验证邮箱</a>{{else}}<a href="/login">返回登录</a>{{end}}</div>
+<div class="links auth-links">{{if eq $f.Mode "login"}}{{if ne $f.Registration "closed"}}<a href="/register">注册账号</a>{{end}}<a href="/forgot">找回密码</a><a href="/verify">验证邮箱</a>{{else}}<a href="/login">返回登录</a>{{end}}</div>
 {{end}}

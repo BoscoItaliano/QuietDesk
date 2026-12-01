@@ -73,7 +73,8 @@ for (const button of document.querySelectorAll("[data-copy]")) {
   button.addEventListener("click", async () => {
     const field = document.getElementById(button.dataset.copy);
     const status = button.nextElementSibling;
-    if (!(field instanceof HTMLTextAreaElement) || !status) return;
+    const copyable = field instanceof HTMLTextAreaElement || (field instanceof HTMLInputElement && field.readOnly);
+    if (!copyable || !status) return;
     try {
       await navigator.clipboard.writeText(field.value);
       status.textContent = "已复制";

@@ -1,7 +1,7 @@
 {{define "personal-lines"}}{{$page := .Data}}
 <section class="panel">
 {{if $page.CanCreate}}
-<p class="links"><a href="/me/lines?kind=headscale">新增个人 Headscale</a><a href="/me/lines?kind=tailscale">新增官方 Tailscale</a></p>
+<p class="links"><a class="btn-secondary" href="/me/lines?kind=headscale">新增个人 Headscale</a><a class="btn-secondary" href="/me/lines?kind=tailscale">新增官方 Tailscale</a></p>
 {{else}}<p class="muted">当前账号暂时无法新增个人线路。</p>{{end}}
 {{if not $page.Items}}<p>暂无个人线路。</p>{{end}}
 </section>
@@ -20,9 +20,9 @@
 <form method="post" action="/me/lines" class="inline">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.ID}}">
-<a href="/me/lines?edit={{.ID}}">编辑</a>
-{{if .Enabled}}<button class="quiet" name="action" value="disable">停用</button>{{else}}<button class="quiet" name="action" value="enable">启用</button>{{end}}
-<button class="danger" name="action" value="delete" data-confirm="删除此个人线路？">删除</button>
+<a class="btn-secondary btn-sm" href="/me/lines?edit={{.ID}}">编辑</a>
+{{if .Enabled}}<button class="secondary btn-sm" name="action" value="disable">停用</button>{{else}}<button class="secondary btn-sm" name="action" value="enable">启用</button>{{end}}
+<button class="danger btn-sm" name="action" value="delete" data-confirm="删除此个人线路？">删除</button>
 </form>
 </td>
 </tr>{{end}}</tbody>
@@ -71,7 +71,7 @@
 </fieldset>
 {{else}}<p class="muted">保存线路后，在各台设备上完成组网登录。</p>{{end}}
 {{if and .ID (ne .Enrollment "interactive")}}<p class="muted">编辑同一组网和接入方式时，凭据字段留空可沿用原配置。更换组网地址、类型或接入方式后，请填写所需的新凭据。</p>{{end}}
-<div class="links"><button name="action" value="save">保存线路</button><a href="/me/lines">取消</a></div>
+<div class="links"><button name="action" value="save">保存线路</button><a class="btn-secondary" href="/me/lines">取消</a></div>
 </form>
 </section>{{end}}
 {{template "personal-relays" .}}

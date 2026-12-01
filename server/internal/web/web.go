@@ -73,6 +73,8 @@ type Session struct {
 }
 
 type Page struct {
+	Path    string
+	IsAdmin bool
 	Title   string
 	View    string
 	Session *Session
@@ -83,6 +85,9 @@ type Page struct {
 }
 
 var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
+	"navActive": func(path, href string) bool {
+		return path == href || (href == "/admin/accounts" && strings.HasPrefix(path, href+"/"))
+	},
 	"listPlatforms": func() []string { return platforms },
 	"formatDate":    func(seconds int64) string { return time.Unix(seconds, 0).UTC().Format("2006-01-02") },
 	"formatTime": func(seconds int64) string {
@@ -240,6 +245,10 @@ func allows(role, minimum string) bool {
 }
 
 func (w *Web) render(response http.ResponseWriter, request *http.Request, status int, page Page) {
+	if page.Path == "" && request != nil {
+		page.Path = request.URL.Path
+	}
+	page.IsAdmin = strings.HasPrefix(page.Path, "/admin")
 	if page.Session != nil {
 		page.CSRF = page.Session.CSRF
 	} else {

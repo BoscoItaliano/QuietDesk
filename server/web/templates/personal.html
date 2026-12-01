@@ -1,5 +1,5 @@
 {{define "overview"}}{{$d := .Data}}
-<div class="cards">
+<div class="{{if $d.Admin}}kpi-grid{{else}}cards{{end}}">
 <section class="panel">
 <h2>{{if $d.Admin}}登记设备{{else}}我的设备{{end}}</h2>
 <p class="metric">{{$d.Devices}}</p></section>
@@ -10,26 +10,31 @@
 <h2>今日登录</h2>
 <p class="metric">{{$d.Today}}</p></section>
 <section class="panel"><h2>今日 ID 会话</h2><p class="metric">{{$d.IDSessions}}</p></section>
-<section class="panel"><h2>今日 ID 会话失败</h2><p class="metric">{{$d.IDFailures}}</p></section>{{else}}
+<section class="panel{{if gt $d.IDFailures 0}} kpi-alert{{end}}"><h2>今日 ID 会话失败</h2><p class="metric">{{$d.IDFailures}}</p></section>{{else}}
 <section class="panel">
 <h2>公共网络</h2>
 <p>{{$d.Network}}</p></section>
 <section class="panel"><h2>今日平台中继用量（UTC）</h2><p>{{$d.RelayUsed}} 字节已上报</p>
 <p>每日上限 {{if $d.RelayLimit}}{{$d.RelayLimit}} 字节{{else}}不限{{end}}</p></section>{{end}}</div>
 {{if $d.Admin}}
+<div class="ops-grid">
 <section class="panel">
 <h2>公共网络健康</h2>{{range $d.Instances}}
-{{if .CapacityWarning}}<p><strong>{{.Name}} 容量已达 80%</strong> · {{.OccupiedAccounts}} / {{.MaxAccounts}} 账号 · {{.Health.Nodes}} / {{.MaxNodes}} 节点</p>{{end}}
-<p><strong>{{.Name}}</strong> · {{if not .Enabled}}已停用{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}异常{{else if eq .Health.CheckedAt 0}}待检查{{else}}正常{{end}} · {{.Health.Nodes}} / {{.MaxNodes}} 节点</p>{{else}}
+<div class="health-row">
+<div class="health-heading"><strong>{{.Name}}</strong>{{template "network-badge" .}}</div>
+<small>{{.Health.Nodes}} / {{.MaxNodes}} 节点</small>
+<progress class="meter{{if ge .Health.Nodes .MaxNodes}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.Health.Nodes}}" max="{{.MaxNodes}}" aria-label="{{.Name}}节点容量"></progress>
+{{if .CapacityWarning}}<p class="callout callout-warn"><strong>{{.Name}} 容量已达 80%</strong> · {{.OccupiedAccounts}} / {{.MaxAccounts}} 账号 · {{.Health.Nodes}} / {{.MaxNodes}} 节点</p>{{end}}
+</div>{{else}}
 <p>尚未接入实例</p>{{end}}</section>
-<section class="panel"><h2>平台中继健康</h2>{{range $d.Relays}}<p><strong>{{.Name}}</strong> · {{template "relay-state" .}}</p>{{else}}
-<p>尚未登记中继节点</p>{{end}}</section>
-<section class="panel"><h2>数据清理</h2><ul>
-{{range $d.Retention}}<li>{{.Title}} · {{if .RanAt}}{{formatTime .RanAt}} · {{if .Succeeded}}删除 {{.Removed}} 条{{else}}清理失败{{end}}{{else}}等待首次清理{{end}}</li>{{end}}
+<section class="panel"><h2>平台中继健康</h2>{{range $d.Relays}}<div class="health-row health-heading"><div><strong>{{.Name}}</strong>{{if .Region}}<small>{{.Region}}</small>{{end}}</div>{{template "relay-badge" .}}</div>{{else}}
+<p>尚未登记中继节点</p>{{end}}</section></div>
+<section class="panel"><h2>数据清理</h2><ul class="retention-list">
+{{range $d.Retention}}<li><strong>{{.Title}}</strong>{{if .RanAt}}<small class="nowrap">{{formatTime .RanAt}}</small>{{if .Succeeded}}<span class="badge badge-ok">删除 {{.Removed}} 条</span>{{else}}<span class="badge badge-danger">清理失败</span>{{end}}{{else}}<span class="badge badge-neutral">等待首次清理</span>{{end}}</li>{{end}}
 </ul></section>{{else}}
 <p class="muted">已登录 {{$d.Username}}</p>{{end}}{{end}}
 {{define "devices"}}{{$d := .Data}}{{if $d.Admin}}
-<form method="get" class="filters">
+<form method="get" class="filters device-filters">
 <label>设备 ID 或名称
 <input name="q" value="{{$d.Query}}"></label>
 <label>平台<select name="platform"><option value="">全部</option>{{range $p := (listPlatforms)}}<option value="{{$p}}"{{if eq $d.Platform $p}} selected{{end}}>{{$p}}</option>{{end}}</select></label>
@@ -60,18 +65,18 @@
 <th>操作</th></tr></thead>
 <tbody>{{range $d.Items}}
 <tr>
-<td><strong>{{.Name}}</strong><small>{{nid .NID}}</small></td>{{if $d.Admin}}
+<td><strong>{{.Name}}</strong><small class="mono">{{nid .NID}}</small></td>{{if $d.Admin}}
 <td>{{.Username}}</td>{{end}}
-<td>{{.Platform}} · {{.Version}}</td>
-<td>{{if eq .Status "revoked"}}已撤销{{else if .Online}}在线{{else}}离线{{end}}</td>
-<td>{{formatTime .LastSeen}}</td>
+<td><span class="badge badge-neutral">{{.Platform}}</span> <span class="mono">{{.Version}}</span></td>
+<td>{{if eq .Status "revoked"}}<span class="badge badge-danger status-dot">已撤销</span>{{else if .Online}}<span class="badge badge-ok status-dot">在线</span>{{else}}<span class="badge badge-neutral status-dot">离线</span>{{end}}</td>
+<td class="nowrap">{{formatTime .LastSeen}}</td>
 <td>{{if .Manageable}}
 <form method="post" class="inline">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="uuid" value="{{.UUID}}">{{if not $d.Admin}}
 <input name="name" value="{{.Name}}" aria-label="设备名称" maxlength="64">
-<button class="secondary" name="action" value="rename">改名</button>{{end}}
-<button class="danger" name="action" value="remove" data-confirm="移除此设备并终止其账号连接？">移除并下线</button></form>{{end}}</td></tr>{{else}}
+<button class="secondary btn-sm" name="action" value="rename">改名</button>{{end}}
+<button class="danger btn-sm" name="action" value="remove" data-confirm="移除此设备并终止其账号连接？">移除并下线</button></form>{{end}}</td></tr>{{else}}
 <tr>
 <td colspan="6">没有匹配的设备</td></tr>{{end}}</tbody></table></div>{{if $d.MatchesLimit}}
 <p class="muted">仅显示前 250 个匹配设备，请缩小查询范围。</p>{{end}}{{end}}
@@ -155,9 +160,9 @@
 <div class="table-wrap"><table><thead><tr><th>浏览器</th><th>来源 IP</th><th>创建时间</th><th>最近活动</th><th>操作</th></tr></thead>
 <tbody>{{range $d.Sessions}}<tr>
 <td>{{if .Browser}}{{.Browser}}{{else}}—{{end}}{{if .Current}}<small>当前会话</small>{{end}}</td>
-<td>{{.IP}}</td><td>{{formatTime .Created}}</td><td>{{formatTime .LastSeen}}</td>
+<td class="mono nowrap">{{.IP}}</td><td class="nowrap">{{formatTime .Created}}</td><td class="nowrap">{{formatTime .LastSeen}}</td>
 <td><form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="webSession" value="{{.ID}}">
-<button class="secondary" name="action" value="revoke-web">退出会话</button></form></td>
+<button class="secondary btn-sm" name="action" value="revoke-web">退出会话</button></form></td>
 </tr>{{end}}</tbody></table></div>
 <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <button class="danger" name="action" value="revoke-all-web" data-confirm="退出此账号的所有网页会话？">退出全部网页会话</button></form>
