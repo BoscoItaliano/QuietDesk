@@ -579,6 +579,7 @@ pub trait ViewerSink: Send + Sync + 'static {
     fn event(&self, event: ViewerEvent);
     fn tailnet_route(&self, _: Option<TailnetRoute>) {}
     fn account_route(&self, _: String) {}
+    fn account_tools(&self, _: Option<super::account_routes::ViewerToolsRoute>) {}
     fn account_identity(&self, _: quietdesk_core::account::AccountDevice, _: Option<quietdesk_core::account::AccountCredential>) {}
     fn id_secret_required(&self) {}
     fn retry(&self, status: RetryStatus);
@@ -903,6 +904,7 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                     let mut label = route.label();
                     sink.account_route(label.clone());
                     sink.account_identity(route.device.clone(), route.credential.persistent.then(|| route.credential.clone()));
+                    sink.account_tools(route.tools());
                     let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), route.relay());
                     let valid = async {
                         while route.valid() {
@@ -924,6 +926,7 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                         () = valid => super::account_routes::ViewerRoute::revoked_result(),
                         () = labels => super::account_routes::ViewerRoute::revoked_result(),
                     };
+                    sink.account_tools(None);
                     route.report(&end);
                     return end;
                 }

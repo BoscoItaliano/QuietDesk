@@ -28,6 +28,7 @@ const TOOL_CLIPBOARD: usize = 112;
 const TOOL_MORE: usize = 113;
 const TOOL_SETTINGS: usize = 114;
 pub(super) const MENU_RELEASE: usize = 115;
+pub(super) const MENU_PORT_MAPPING: usize = 116;
 pub(super) const MENU_QUALITY: usize = 200;
 pub(super) const MENU_DISPLAY: usize = 300;
 
@@ -158,6 +159,7 @@ impl Chrome {
             let more = Popup::items(&[
                 (MENU_RELEASE, w!("释放控制\tCtrl+Alt+Esc")),
                 (MENU_RELATIVE_MOUSE, w!("相对鼠标")),
+                (MENU_PORT_MAPPING, w!("TCP 端口映射…")),
                 (0, PCWSTR::null()),
                 (MENU_DISCONNECT, w!("断开远程连接")),
             ])?;
@@ -308,7 +310,7 @@ impl Chrome {
         unsafe {
             match id {
                 MENU_CAPS_ACTIONS | MENU_AUTO_CLIPBOARD => self.settings.set_item(id, enabled, selected),
-                MENU_RELATIVE_MOUSE => self.more.set_item(id, enabled, selected),
+                MENU_RELATIVE_MOUSE | MENU_PORT_MAPPING => self.more.set_item(id, enabled, selected),
                 MENU_REMOTE_AUDIO => {
                     let button = self.button(id);
                     let label = if selected { w!("关闭声音") } else { w!("开启声音") };

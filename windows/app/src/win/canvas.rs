@@ -1,5 +1,6 @@
 //! The viewer's window: draws the host's picture and sends this PC's keyboard and mouse to it.
 
+use super::account_routes::ViewerToolsRoute;
 use super::app::{DisplayGeometry, Frame, ViewerSink, ViewerTarget};
 use super::clipboard;
 use super::relative_mouse::RelativeMouse;
@@ -44,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 mod chrome;
+mod mapping;
 
 const CANVAS_CLASS: PCWSTR = w!("QuietDeskCanvas");
 const WM_SESSION_EVENT: u32 = WM_APP + 1;
@@ -67,6 +69,7 @@ enum Notice {
     Session(ViewerEvent),
     TailnetRoute(Option<TailnetRoute>),
     AccountRoute(String),
+    AccountTools(Option<ViewerToolsRoute>),
     Retry { status: RetryStatus, serial: u64, generation: u64 },
 }
 
@@ -119,6 +122,11 @@ impl ViewerSink for Mailbox {
 
     fn account_identity(&self, device: quietdesk_core::account::AccountDevice, trust: Option<quietdesk_core::account::AccountCredential>) {
         *self.account_details.lock().unwrap() = Some(ConnectedAccount { device, trust });
+    }
+
+    fn account_tools(&self, route: Option<ViewerToolsRoute>) {
+        self.events.lock().unwrap().push_back(Notice::AccountTools(route));
+        self.post(WM_SESSION_EVENT);
     }
 
     fn id_secret_required(&self) {
@@ -192,6 +200,7 @@ struct Canvas {
     host_details: Weak<Cell<Option<ConnectedHost>>>,
     window: HWND,
     owner: HWND,
+    runtime: tokio::runtime::Handle,
     commands: UnboundedSender<ViewerControl>,
     mailbox: Arc<Mailbox>,
     generation: u64,
@@ -213,6 +222,7 @@ struct Canvas {
     name: String,
     connected: bool,
     tailnet_route: Option<TailnetRoute>,
+    tools: Option<ViewerToolsRoute>,
     can_control: bool,
     supports_pause: bool,
     supports_clipboard: bool,
@@ -250,6 +260,18 @@ struct Canvas {
 thread_local! {
     /// The canvas whose window has the keyboard, for the keyboard hook of this thread.
     static FOCUSED: Cell<*mut Canvas> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+pub(super) fn open_account_mapping(owner: HWND, runtime: &tokio::runtime::Handle, route: ViewerToolsRoute) -> windows::core::Result<()> {
+    mapping::open(owner, runtime, mapping::Source::Connected(route))
+}
+
+pub(super) fn open_account_device_mapping(
+    owner: HWND,
+    runtime: &tokio::runtime::Handle,
+    target: super::account_routes::ViewerTarget,
+) -> windows::core::Result<()> {
+    mapping::open(owner, runtime, mapping::Source::Account(Box::new(target)))
 }
 
 /// Opens a viewer window and starts its session on `runtime`. `owner` hears `WM_CANVAS_CONNECTED`.
@@ -326,6 +348,7 @@ pub(super) fn open(
             host_details: Rc::downgrade(&host_details),
             window,
             owner,
+            runtime: runtime.clone(),
             commands,
             mailbox: mailbox.clone(),
             generation: 0,
@@ -347,6 +370,7 @@ pub(super) fn open(
             name: address.clone(),
             connected: false,
             tailnet_route: None,
+            tools: None,
             can_control: false,
             supports_pause: false,
             supports_clipboard: false,
@@ -609,7 +633,15 @@ impl Canvas {
         }
     }
 
+    fn account_tools(&self) -> Option<&ViewerToolsRoute> {
+        if !self.connected || !self.current_generation() || self.closing {
+            return None;
+        }
+        self.tools.as_ref().filter(|route| route.active())
+    }
+
     fn update_input_menu(&self) {
+        self.chrome.set_action(MENU_PORT_MAPPING, self.account_tools().is_some(), false);
         for (id, supported, selected) in [
             (MENU_CAPS_ACTIONS, self.supports_input_actions, self.caps_forwarding),
             (MENU_RELATIVE_MOUSE, self.relative_supported, self.relative_enabled),
@@ -1039,6 +1071,7 @@ impl Canvas {
             self.relative_supported = false;
             self.chrome.set_connected(false);
             self.tailnet_route = None;
+            self.tools = None;
             self.chrome.reset_metrics();
             self.update_input_menu();
             let _ = self.displays.update(&[], None, false);
@@ -1292,6 +1325,9 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 
 /// Routes local toolbar navigation without consuming keystrokes while remote input is captured.
 pub(super) unsafe fn dialog_message(message: &MSG) -> bool {
+    if mapping::dialog_message(message) {
+        return true;
+    }
     let key = VIRTUAL_KEY(message.wParam.0 as u16);
     if !matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) || !matches!(key, VK_TAB | VK_F10 | VK_RETURN) {
         return false;
@@ -1449,7 +1485,11 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                             Notice::Session(event) if canvas.current_generation() => canvas.session_event(event),
                             Notice::TailnetRoute(route) if canvas.current_generation() => canvas.update_tailnet_route(route),
                             Notice::AccountRoute(label) if canvas.current_generation() => canvas.chrome.set_tailnet_route(Some(label)),
-                            Notice::Session(_) | Notice::TailnetRoute(_) | Notice::AccountRoute(_) => {}
+                            Notice::AccountTools(route) if canvas.current_generation() => {
+                                canvas.tools = route;
+                                canvas.chrome.set_action(MENU_PORT_MAPPING, canvas.account_tools().is_some(), false);
+                            }
+                            Notice::Session(_) | Notice::TailnetRoute(_) | Notice::AccountRoute(_) | Notice::AccountTools(_) => {}
                             Notice::Retry { status, serial, generation } => {
                                 canvas.generation = generation;
                                 canvas.retry_event(status, serial);
@@ -1722,6 +1762,14 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     None => canvas.set_status("本机剪贴板中没有文字"),
                 },
                 MENU_REQUEST_CLIPBOARD if canvas.connected && !canvas.closing => canvas.send(ViewerCommand::RequestClipboard),
+                MENU_PORT_MAPPING => {
+                    if let Some(route) = canvas.account_tools().cloned()
+                        && let Err(error) = open_account_mapping(window, &canvas.runtime, route)
+                    {
+                        let message = wide(&format!("无法打开端口映射：{error}"));
+                        MessageBoxW(Some(window), PCWSTR(message.as_ptr()), w!("TCP 端口映射"), MB_OK | MB_ICONWARNING);
+                    }
+                }
                 RETRY_NOW if matches!(canvas.retry, Some(RetryStatus::Waiting { .. })) && !canvas.closing => {
                     let _ = canvas.commands.send(ViewerControl::RetryNow);
                 }
