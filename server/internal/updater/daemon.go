@@ -210,10 +210,11 @@ type containerInspect struct {
 }
 
 type containerState struct {
-	Status   string `json:"Status"`
-	Running  bool   `json:"Running"`
-	ExitCode int    `json:"ExitCode"`
-	Health   *struct {
+	Status     string `json:"Status"`
+	Running    bool   `json:"Running"`
+	Restarting bool   `json:"Restarting"`
+	ExitCode   int    `json:"ExitCode"`
+	Health     *struct {
 		Status string `json:"Status"`
 	} `json:"Health"`
 }
@@ -505,11 +506,48 @@ func (d *dockerDaemon) rollback(ctx context.Context, oldID, origName, failedNewI
 	d.finishUpgrade(ResultRolledBack, "升级未通过健康检查，已自动回滚至原版本（"+reason+"）")
 }
 
+func (d *dockerDaemon) inspectImageConfig(ctx context.Context, imageRef string) (containerConfig, bool) {
+	if imageRef == "" {
+		return containerConfig{}, false
+	}
+	status, body, err := d.doJSON(ctx, http.MethodGet, "/images/"+url.PathEscape(imageRef)+"/json", nil, nil)
+	if err != nil || status != http.StatusOK {
+		return containerConfig{}, false
+	}
+	var img struct {
+		Config containerConfig `json:"Config"`
+	}
+	if json.Unmarshal(body, &img) != nil {
+		return containerConfig{}, false
+	}
+	return img.Config, true
+}
+
 func (d *dockerDaemon) createAndStartReplacement(ctx context.Context, old containerInspect, name, targetRef, digest string) (string, error) {
 	cfg := old.Config
 	cfg.Image = targetRef
 	if len(old.ID) >= 12 && cfg.Hostname == old.ID[:12] {
 		cfg.Hostname = ""
+	}
+	if oldImgCfg, ok := d.inspectImageConfig(ctx, old.Image); ok {
+		if slices.Equal(cfg.Cmd, oldImgCfg.Cmd) {
+			cfg.Cmd = nil
+		}
+		if slices.Equal(cfg.Entrypoint, oldImgCfg.Entrypoint) {
+			cfg.Entrypoint = nil
+		}
+	}
+	if newImgCfg, ok := d.inspectImageConfig(ctx, targetRef); ok && len(newImgCfg.Labels) > 0 {
+		merged := make(map[string]string, len(cfg.Labels)+len(newImgCfg.Labels))
+		for k, v := range cfg.Labels {
+			merged[k] = v
+		}
+		for k, v := range newImgCfg.Labels {
+			if strings.HasPrefix(k, "org.opencontainers.image.") {
+				merged[k] = v
+			}
+		}
+		cfg.Labels = merged
 	}
 	cfg.Env = withEnvVar(cfg.Env, "QUIETDESK_RUNNING_IMAGE_DIGEST", digest)
 
@@ -613,8 +651,8 @@ func (d *dockerDaemon) waitHealthy(ctx context.Context, containerID string) erro
 		if err != nil {
 			return err
 		}
-		if !info.State.Running || info.State.Status == "exited" || info.State.Status == "dead" {
-			return fmt.Errorf("容器意外退出（状态 %s，退出码 %d）", info.State.Status, info.State.ExitCode)
+		if !info.State.Running || info.State.Restarting || info.State.Status == "restarting" || info.State.Status == "exited" || info.State.Status == "dead" {
+			return fmt.Errorf("容器异常退出或重启（状态 %s，退出码 %d）", info.State.Status, info.State.ExitCode)
 		}
 		if info.State.Health != nil {
 			switch info.State.Health.Status {
