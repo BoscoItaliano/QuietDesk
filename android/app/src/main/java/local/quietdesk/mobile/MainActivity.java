@@ -49,6 +49,7 @@ import local.quietdesk.mobile.account.AccountActivity;
 import local.quietdesk.mobile.account.AccountLinesDialog;
 import local.quietdesk.mobile.account.AccountAddress;
 import local.quietdesk.mobile.account.AccountManager;
+import local.quietdesk.mobile.files.AccountFilesActivity;
 import local.quietdesk.mobile.qr.QrScannerActivity;
 import local.quietdesk.mobile.session.SessionActivity;
 import local.quietdesk.mobile.storage.DeviceRecord;
@@ -528,7 +529,17 @@ public final class MainActivity extends Activity {
             if (savedRecord != null) {
                 row.setOnLongClickListener(v -> { showDeviceActions(savedRecord); return true; });
             }
-            addRow(rows, row);
+            LinearLayout item = ui.horizontal();
+            item.setGravity(Gravity.CENTER_VERTICAL);
+            item.addView(row, new LinearLayout.LayoutParams(0, WRAP, 1));
+            Button files = ui.button("文件", false);
+            files.setEnabled(connectable);
+            files.setContentDescription("管理「" + title + "」的文件");
+            files.setOnClickListener(view -> startActivity(new Intent(this, AccountFilesActivity.class)
+                    .putExtra(AccountFilesActivity.EXTRA_PEER, uuid)
+                    .putExtra(AccountFilesActivity.EXTRA_NAME, title)));
+            item.addView(files, new LinearLayout.LayoutParams(WRAP, WRAP));
+            addRow(rows, item);
         }
         if (rows.getChildCount() > 0) addSpaced(accountSection, rows, 6);
         else addSpaced(accountSection, ui.text(query.isEmpty() ? "还没有其他账号设备" : "未找到匹配的账号设备",

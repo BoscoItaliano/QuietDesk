@@ -63,6 +63,13 @@ public final class NativeBridge {
 
     private static native byte[] accountCommandUtf8(byte[] commandJson);
 
+    public static String accountFilesCommand(String commandJson) {
+        byte[] reply = accountFilesCommandUtf8(commandJson.getBytes(StandardCharsets.UTF_8));
+        return reply == null ? "" : new String(reply, StandardCharsets.UTF_8);
+    }
+
+    private static native byte[] accountFilesCommandUtf8(byte[] commandJson);
+
     public static native String tailnetCommand(String cmdJson);
 
     public static native String portMappingCommand(String cmdJson);

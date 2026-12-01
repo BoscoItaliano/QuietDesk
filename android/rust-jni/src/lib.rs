@@ -6,6 +6,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod account_bridge;
+mod account_files;
 mod account_session;
 mod account_viewer;
 mod host_bridge;
@@ -2615,6 +2616,19 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_form
         .map(|inv| inv.text())
         .unwrap_or_default();
     unsafe { make_jstring(env, &formatted) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_accountFilesCommandUtf8(
+    env: *mut JNIEnv,
+    _class: jclass,
+    command: jbyteArray,
+) -> jbyteArray {
+    let text = unsafe { read_jbyte_array(env, command, account_bridge::MAX_REQUEST) }
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default();
+    let reply = account_files::execute(&text);
+    unsafe { make_jbyte_array(env, reply.as_bytes()) }
 }
 
 #[unsafe(no_mangle)]

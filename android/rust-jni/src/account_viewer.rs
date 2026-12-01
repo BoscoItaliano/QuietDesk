@@ -92,6 +92,25 @@ impl AuthorizedRoute {
     }
 }
 
+pub struct FileRoute(AuthorizedRoute);
+
+impl FileRoute {
+    pub async fn connect(&self) -> Result<SecureStream> {
+        let tcp = dial_route(self.0.endpoint, self.0.relay.as_deref()).await?;
+        tls::connect_trusted_files_on(tcp, self.0.credential.id, &self.0.credential.key).await
+    }
+
+    pub async fn invalidated(&self) {
+        let mut states = self.0.kernel.states();
+        let seconds = self.0.credential.exp.saturating_sub(now()).max(0) as u64;
+        tokio::select! {
+            _ = self.0.invalidated() => {}
+            _ = states.wait_for(|state| state.owner() != Some(self.0.owner)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CachedGrant {
     owner: (Uuid, u64),
@@ -119,18 +138,19 @@ struct RouteSocket {
     allow_udp: bool,
 }
 
-impl RouteSocket {
-    async fn dial(&self) -> Result<TcpStream> {
-        if let Some(relay) = &self.relay {
-            return relay.connect_tcp().await;
-        }
-        tokio::time::timeout(
-            Duration::from_millis(1500),
-            TcpStream::connect(self.endpoint),
-        )
+async fn dial_route(endpoint: SocketAddr, relay: Option<&RelayViewerBridge>) -> Result<TcpStream> {
+    if let Some(relay) = relay {
+        return relay.connect_tcp().await;
+    }
+    tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(endpoint))
         .await
         .map_err(|_| DeskError::Network("连接对端超时".into()))?
         .map_err(DeskError::from)
+}
+
+impl RouteSocket {
+    async fn dial(&self) -> Result<TcpStream> {
+        dial_route(self.endpoint, self.relay.as_deref()).await
     }
 
     async fn control(&self, credential: &AccountCredential) -> Result<(SecureStream, Message)> {
@@ -260,7 +280,15 @@ async fn open_relay(
     .await
 }
 
+#[derive(Clone, Copy)]
+enum Destination {
+    Viewer(DeviceId),
+    Mapping(DeviceId),
+    Files(Uuid),
+}
+
 struct Plan {
+    nid: DeviceId,
     kernel: Arc<Kernel>,
     owner: (Uuid, u64),
     peer: Option<Uuid>,
@@ -268,7 +296,7 @@ struct Plan {
     routes: Vec<AccountRoute>,
 }
 
-async fn get_plan(nid: DeviceId, mapping: bool) -> Result<Plan> {
+async fn get_plan(destination: Destination) -> Result<Plan> {
     tokio::task::spawn_blocking(move || {
         let kernel = account_bridge::active()?;
         kernel.refresh_state()?;
@@ -277,29 +305,44 @@ async fn get_plan(nid: DeviceId, mapping: bool) -> Result<Plan> {
             .borrow()
             .owner()
             .ok_or_else(|| DeskError::invalid("尚未登录账号"))?;
-        let member = kernel.member(nid);
-        let params = if mapping {
-            let peer = member.ok_or_else(|| DeskError::invalid("设备 ID 会话不支持端口映射"))?;
-            json!({"uuid": peer, "ticketRelay": true})
-        } else {
-            json!({"nid": nid, "ticketRelay": true})
+        let (nid, peer, params) = match destination {
+            Destination::Viewer(nid) => (
+                Some(nid),
+                kernel.member(nid),
+                json!({"nid": nid, "ticketRelay": true}),
+            ),
+            Destination::Mapping(nid) => {
+                let peer = kernel
+                    .member(nid)
+                    .ok_or_else(|| DeskError::invalid("设备 ID 会话不支持端口映射"))?;
+                (
+                    Some(nid),
+                    Some(peer),
+                    json!({"uuid": peer, "ticketRelay": true}),
+                )
+            }
+            Destination::Files(peer) => {
+                (None, Some(peer), json!({"uuid": peer, "ticketRelay": true}))
+            }
         };
         let payload = kernel
             .request("account.routes", params)
             .map_err(account_error)?;
         let route_plan: RoutePlan = serde_json::from_value(payload)
             .map_err(|_| DeskError::platform("账号线路计划格式无效"))?;
-        let (peer, id_session, routes) = match route_plan {
+        let (nid, peer, id_session, routes) = match route_plan {
             RoutePlan::Account { target, routes }
-                if target.nid == nid && member.is_none_or(|peer| peer == target.uuid) =>
+                if nid.is_none_or(|nid| nid == target.nid)
+                    && peer.is_none_or(|peer| peer == target.uuid) =>
             {
-                (Some(target.uuid), None, routes)
+                (target.nid, Some(target.uuid), None, routes)
             }
             RoutePlan::Code {
                 target,
                 session,
                 routes,
-            } if !mapping && target.nid == nid => (
+            } if matches!(destination, Destination::Viewer(nid) if nid == target.nid) => (
+                target.nid,
                 None,
                 Some(IDSession::new(kernel.clone(), session, owner)),
                 routes,
@@ -307,6 +350,7 @@ async fn get_plan(nid: DeviceId, mapping: bool) -> Result<Plan> {
             _ => return Err(DeskError::platform("账号线路计划与目标不匹配")),
         };
         Ok(Plan {
+            nid,
             kernel,
             owner,
             peer,
@@ -345,19 +389,33 @@ pub async fn viewer(
     allow_udp: bool,
     waiting: impl Fn(),
 ) -> Result<(SecureStream, Message, AuthorizedRoute)> {
-    let (route, connected) = authorize(nid, Some(cache), secret, saved, allow_udp, waiting).await?;
+    let (route, connected) = authorize(
+        Destination::Viewer(nid),
+        Some(cache),
+        secret,
+        saved,
+        allow_udp,
+        waiting,
+    )
+    .await?;
     let (stream, hello) = connected.ok_or_else(|| DeskError::platform("账号连接尚未就绪"))?;
     Ok((stream, hello, route))
 }
 
 pub async fn mapping(nid: DeviceId) -> Result<AuthorizedRoute> {
-    authorize(nid, None, None, None, false, || {})
+    authorize(Destination::Mapping(nid), None, None, None, false, || {})
         .await
         .map(|(route, _)| route)
 }
 
+pub async fn files(peer: Uuid) -> Result<FileRoute> {
+    authorize(Destination::Files(peer), None, None, None, false, || {})
+        .await
+        .map(|(route, _)| FileRoute(route))
+}
+
 async fn authorize(
-    nid: DeviceId,
+    destination: Destination,
     cache: Option<&ReconnectGrant>,
     secret: Option<&str>,
     saved: Option<&SavedCredential>,
@@ -365,12 +423,13 @@ async fn authorize(
     waiting: impl Fn(),
 ) -> Result<(AuthorizedRoute, Option<(SecureStream, Message)>)> {
     let Plan {
+        nid,
         kernel,
         owner,
         peer,
         mut id_session,
         mut routes,
-    } = get_plan(nid, cache.is_none()).await?;
+    } = get_plan(destination).await?;
     let cached = cache
         .and_then(|cache| cache.0.lock().unwrap().take())
         .filter(|grant| {

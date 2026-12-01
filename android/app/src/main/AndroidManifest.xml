@@ -46,6 +46,11 @@
             android:windowSoftInputMode="adjustResize" />
 
         <activity
+            android:name="local.quietdesk.mobile.files.AccountFilesActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
+            android:exported="false" />
+
+        <activity
             android:name="local.quietdesk.mobile.qr.QrScannerActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
             android:exported="false" />
