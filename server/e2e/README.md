@@ -51,3 +51,7 @@ QUIETDESK_HEADSCALE_CAPACITY_OUTPUT="$PWD/outputs/account-wp43/capacity/headscal
 ```
 
 仅预检时可通过 `QUIETDESK_HEADSCALE_CAPACITY_ACCOUNTS` 调小规模。结果记录实际规模、请求与策略写入延迟、错误数、SQLite 文件大小，以及资源采样。在同一 Go 进程中运行的服务、客户端和测量夹具共享 CPU 与峰值内存数据。真实 Headscale 另有独立进程样本。
+
+## 账号服务容量结果
+
+[账号服务容量检查](../../docs/account/10-capacity.md)的路由计数来自服务端夹具。请求在写响应标头前已取消时计入 `canceled_before_response`。`status_counts` 和 `http_error_rate` 统计写入响应时仍在处理的请求，延迟包含已取消请求。原始 HTTP/2 客户端的线路回归另外验证了取消时没有收到响应、服务端查询超时仍返回 HTTP 503。

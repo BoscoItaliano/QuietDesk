@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -144,11 +145,14 @@ func MeasuredHandler(mux *http.ServeMux, proxy ProxyPolicy, logger *slog.Logger,
 				}
 			}
 			status := w.status
-			if status == 0 {
-				status = http.StatusOK
+			canceled := status == 0 && request.Context().Err() == context.Canceled
+			if !canceled {
+				if status == 0 {
+					status = http.StatusOK
+				}
+				metrics.record(route, status)
 			}
-			metrics.record(route, status)
-			logger.Info("HTTP request", "route", route, "status", w.status,
+			logger.Info("HTTP request", "route", route, "status", w.status, "canceled_before_response", canceled,
 				"ip", proxy.SourceIP(request).String(), "elapsed", time.Since(start))
 		}()
 		if api {

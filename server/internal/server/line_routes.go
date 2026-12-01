@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 
 	"quietdesk/account/wire"
@@ -23,8 +24,12 @@ func (s *Services) mountLines(mux *http.ServeMux) {
 }
 
 func (s *Services) listLines(w http.ResponseWriter, r *http.Request) {
-	actor, _ := auth.DeviceActor(r.Context())
-	result, err := s.Lines.List(r.Context(), actor)
+	ctx := r.Context()
+	actor, _ := auth.DeviceActor(ctx)
+	result, err := s.Lines.List(ctx, actor)
+	if ctx.Err() == context.Canceled {
+		return
+	}
 	s.reply(w, http.StatusOK, result, err)
 }
 
