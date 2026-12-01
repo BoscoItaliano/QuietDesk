@@ -199,18 +199,18 @@ where
     F: FnOnce(ExchangeDecision) -> D,
     D: Future<Output = Result<Option<AccountCredential>, ExchangeError>>,
 {
-    let (result, _) = serve_with_approval(
-        stream, bridge,
-        |decision| async { Ok(decide(decision).await?.map(|credential| (credential, ()))) },
-        |()| async { Ok(()) },
-    ).await?;
+    let (result, _) =
+        serve_with_approval(stream, bridge, |decision| async { Ok(decide(decision).await?.map(|credential| (credential, ()))) }, |()| async { Ok(()) }).await?;
     Ok(result)
 }
 
 /// Commits staged app state only after the kernel authorizes H2, and retains it
 /// through the write so the caller can discard or roll back unannounced grants.
 pub async fn serve_with_approval<S, F, D, P, C, A>(
-    mut stream: S, bridge: &dyn AccountBridge, decide: F, authorize: C,
+    mut stream: S,
+    bridge: &dyn AccountBridge,
+    decide: F,
+    authorize: C,
 ) -> Result<(HostExchangeResult, Option<P>), ExchangeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -372,18 +372,26 @@ mod tests {
             let bridge = Host { rejected, finished: AtomicBool::new(false) };
             let committed = AtomicBool::new(false);
             let (host, mut viewer) = tokio::io::duplex(48);
-            let exchange = serve_with_approval(host, &bridge, |decision| async move {
-                let credential = AccountCredential {
-                    id: Uuid::new_v4(), key: PairingKey::generate().unwrap(),
-                    scope: CredentialScope::Desktop, exp: 0, persistent: true,
-                };
-                assert_eq!(decision.action, DecisionAction::Confirm);
-                Ok(Some((credential, 1)))
-            }, |pending| {
-                assert!(bridge.finished.load(Ordering::Acquire));
-                committed.store(true, Ordering::Release);
-                std::future::ready(Ok(pending))
-            });
+            let exchange = serve_with_approval(
+                host,
+                &bridge,
+                |decision| async move {
+                    let credential = AccountCredential {
+                        id: Uuid::new_v4(),
+                        key: PairingKey::generate().unwrap(),
+                        scope: CredentialScope::Desktop,
+                        exp: 0,
+                        persistent: true,
+                    };
+                    assert_eq!(decision.action, DecisionAction::Confirm);
+                    Ok(Some((credential, 1)))
+                },
+                |pending| {
+                    assert!(bridge.finished.load(Ordering::Acquire));
+                    committed.store(true, Ordering::Release);
+                    std::future::ready(Ok(pending))
+                },
+            );
 
             let transfer = async {
                 write_frame(&mut viewer, b"v1").await.unwrap();

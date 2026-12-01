@@ -34,7 +34,7 @@ pub(super) fn set_metadata(file: &File, modified: SystemTime, _mode: u32, _direc
     }
     Ok(())
 }
-pub(super) struct PortableStorage;
+pub(crate) struct PortableStorage;
 #[cfg(unix)]
 impl StorageBackend for PortableStorage {
     fn file_id(&self, _: &Path, m: &Metadata, _: Option<&File>) -> io::Result<(u64, u64)> {

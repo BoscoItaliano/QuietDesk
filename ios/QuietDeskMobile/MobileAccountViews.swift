@@ -5,6 +5,7 @@ import SwiftUI
 struct MobileAccountDevicesSection: View {
     @ObservedObject var account: MobileAccountManager
     var onConnect: (AccountPeerState) -> Void
+    @State private var fileDevice: AccountPeerState?
 
     var body: some View {
         if let state = account.snapshot, state.phase == .loggedIn || state.phase == .suspended {
@@ -25,13 +26,22 @@ struct MobileAccountDevicesSection: View {
                 } else {
                     VStack(spacing: 0) {
                         ForEach(devices) { peer in
-                            Button { onConnect(peer) } label: {
-                                MobileAccountPeerRow(peer: peer,
-                                                     accessory: peer.status == .connectable && state.phase == .loggedIn ? "arrow.right" : nil)
+                            let connectable = peer.status == .connectable && state.phase == .loggedIn
+                            HStack(spacing: 0) {
+                                Button { onConnect(peer) } label: {
+                                    MobileAccountPeerRow(peer: peer, accessory: connectable ? "arrow.right" : nil)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!connectable)
+                                .accessibilityIdentifier("accountDevice-\(peer.nid)")
+                                if connectable {
+                                    Button { fileDevice = peer } label: {
+                                        Image(systemName: "folder").frame(width: 46, height: 44)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("传输文件至\(peer.name)")
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .disabled(peer.status != .connectable || state.phase != .loggedIn)
-                            .accessibilityIdentifier("accountDevice-\(peer.nid)")
                             if peer.id != devices.last?.id {
                                 Rectangle().fill(MobilePalette.line).frame(height: 1)
                             }
@@ -40,6 +50,7 @@ struct MobileAccountDevicesSection: View {
                     .mobileCard()
                 }
             }
+            .sheet(item: $fileDevice) { peer in MobileAccountFilesSheet(account: account, device: peer) }
         }
     }
 }

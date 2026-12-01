@@ -237,8 +237,8 @@ impl Grant {
         expiry: Option<Instant>,
     ) -> Result<Self, ExchangeError> {
         let id = credential.id;
-        let acceptor =
-            Acceptor::new_trusted(id, &credential.key).map_err(|_| ExchangeError::InvalidReply)?;
+        let acceptor = Acceptor::new_trusted_scoped(id, &credential.key, credential.scope)
+            .map_err(|_| ExchangeError::InvalidReply)?;
         Ok(Self {
             id,
             acceptor,

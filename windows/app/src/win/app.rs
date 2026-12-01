@@ -23,6 +23,7 @@ use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::pixel::nv12_to_bgra;
 use quietdesk_core::reliability::{self, Attempt, RetryStatus, ViewerControl};
 use quietdesk_core::tls;
+use quietdesk_core::tls::{ChannelRole, CredentialScope};
 use quietdesk_core::video::VideoPacket;
 use quietdesk_core::viewer::{ViewerEnd, ViewerEvent, ViewerPlatform};
 use std::collections::VecDeque;
@@ -44,6 +45,11 @@ pub enum HostNotice {
     Failed(String),
     Approval(ConnectionApproval),
     AccountApproval(super::account_host::Approval),
+    MappingApproval {
+        target: quietdesk_core::port_mapping::PortMappingTarget,
+        consent: MappingConsent,
+        reply: oneshot::Sender<bool>,
+    },
     DisplayError(String),
     Connected,
     Session(HostEvent),
@@ -74,6 +80,7 @@ enum HostOpening {
     Control { stream: tls::SecureStream, grant: Option<HostGrant> },
     Approval { pending: Box<HostPending>, address: Option<SocketAddr>, store: ApprovedConnections },
     AccountExchange(TcpStream),
+    Standalone(ChannelRole, uuid::Uuid, tls::SecureStream),
     Auxiliary,
 }
 
@@ -103,8 +110,8 @@ async fn open_host_connection(
         }
         Incoming::Exchange => Ok(HostOpening::AccountExchange(tcp)),
         Incoming::Trusted(id) => {
-            let (key, origin, persistent, in_memory) = match account.lookup(id) {
-                Some((key, origin, persistent)) => (key, origin, persistent, true),
+            let (key, origin, persistent, scope, in_memory) = match account.lookup(id) {
+                Some((key, origin, persistent, scope)) => (key, origin, persistent, scope, true),
                 None => {
                     let grant = approved
                         .as_ref()
@@ -113,38 +120,95 @@ async fn open_host_connection(
                         .flatten()
                         .ok_or_else(|| DeskError::Pairing("此设备的连接授权不存在".into()))?;
                     let origin = grant.origin.map_or(GrantOrigin::Manual, GrantOrigin::TrustedId);
-                    (grant.key, origin, true, false)
+                    (grant.key, origin, true, CredentialScope::Desktop, false)
                 }
             };
-            let acceptor = tls::Acceptor::new_trusted(id, &key)?;
-            let (role, stream) = acceptor.accept_role(tcp).await?;
+            let acceptor = tls::Acceptor::new_trusted_scoped(id, &key, scope)?;
+            let (role, stream) = acceptor.accept_channel(tcp).await?;
             if (in_memory && account.lookup(id).is_none()) || (persistent && !approved.as_ref().is_some_and(|store| store.contains(id))) {
                 return Err(DeskError::Pairing("此设备的连接授权已撤销".into()));
             }
-            Ok(if role.is_none() {
-                HostOpening::Control { stream, grant: Some(HostGrant { id, acceptor, origin, persistent }) }
-            } else {
-                HostOpening::Auxiliary
+            Ok(match role {
+                ChannelRole::Control => HostOpening::Control { stream, grant: Some(HostGrant { id, acceptor, origin, persistent }) },
+                ChannelRole::Mapping | ChannelRole::Files => HostOpening::Standalone(role, id, stream),
+                ChannelRole::Media(_) => HostOpening::Auxiliary,
             })
         }
     }
 }
 
 enum ActiveOpening {
-    Auxiliary(Option<tls::AuxiliaryRole>, tls::SecureStream),
+    Auxiliary(tls::AuxiliaryRole, tls::SecureStream),
     AccountExchange(TcpStream),
+    Standalone(ChannelRole, uuid::Uuid, tls::SecureStream),
     Ignored,
 }
 
-async fn open_active_channel(mut tcp: TcpStream, acceptor: tls::Acceptor, credential: Option<uuid::Uuid>, synced_relay: bool) -> Result<ActiveOpening> {
-    match pairing_approval::classify(&mut tcp).await? {
-        Incoming::Exchange if !synced_relay => return Ok(ActiveOpening::AccountExchange(tcp)),
-        Incoming::Legacy if credential.is_none() => {}
-        Incoming::Trusted(id) if !synced_relay && credential == Some(id) => {}
-        _ => return Ok(ActiveOpening::Ignored),
+async fn open_active_channel(
+    mut tcp: TcpStream,
+    acceptor: tls::Acceptor,
+    credential: Option<uuid::Uuid>,
+    account: super::account_host::Host,
+    synced_relay: bool,
+) -> Result<ActiveOpening> {
+    let incoming = pairing_approval::classify(&mut tcp).await?;
+    if synced_relay && incoming != Incoming::Legacy {
+        return Ok(ActiveOpening::Ignored);
     }
-    let (role, stream) = acceptor.accept_role(tcp).await?;
-    Ok(ActiveOpening::Auxiliary(role, stream))
+    let (acceptor, id) = match incoming {
+        Incoming::Exchange => return Ok(ActiveOpening::AccountExchange(tcp)),
+        Incoming::Legacy if credential.is_none() => (acceptor, None),
+        Incoming::Trusted(id) if credential == Some(id) => (acceptor, Some(id)),
+        Incoming::Trusted(id) => {
+            let Some((key, _, _, CredentialScope::Full)) = account.lookup(id) else {
+                return Ok(ActiveOpening::Ignored);
+            };
+            (tls::Acceptor::new_trusted_scoped(id, &key, CredentialScope::Full)?, Some(id))
+        }
+        _ => return Ok(ActiveOpening::Ignored),
+    };
+    let (role, stream) = acceptor.accept_channel(tcp).await?;
+    Ok(match (role, id) {
+        (ChannelRole::Media(role), id) if id == credential => ActiveOpening::Auxiliary(role, stream),
+        (ChannelRole::Mapping | ChannelRole::Files, Some(id)) => ActiveOpening::Standalone(role, id, stream),
+        _ => ActiveOpening::Ignored,
+    })
+}
+
+fn serve_standalone(
+    host: &mut quietdesk_core::standalone_host::StandaloneHost,
+    role: ChannelRole,
+    id: uuid::Uuid,
+    stream: tls::SecureStream,
+    account: super::account_host::Host,
+    input_suspended: Arc<Mutex<bool>>,
+    notify: impl Fn(HostNotice) + Send + Sync + 'static,
+) {
+    host.accept(
+        stream,
+        role,
+        id,
+        move || matches!(account.lookup(id), Some((_, _, _, CredentialScope::Full))),
+        move |target| {
+            let (reply, decision) = oneshot::channel();
+            let mut pending = input_suspended.lock().unwrap();
+            if !*pending {
+                *pending = true;
+                drop(pending);
+                notify(HostNotice::MappingApproval { target, consent: MappingConsent(input_suspended), reply });
+            }
+            decision
+        },
+    );
+}
+
+#[derive(Debug)]
+pub struct MappingConsent(Arc<Mutex<bool>>);
+
+impl Drop for MappingConsent {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = false;
+    }
 }
 
 fn start_account_exchange(
@@ -331,6 +395,18 @@ pub(super) async fn serve_host_with_account(
     let approved = ApprovedConnections::for_account().ok();
     let account = super::account_host::Host::new(account);
     let host_name = options.lock().unwrap().name.clone();
+    let file_host = super::clipboard_session::storage_root()
+        .and_then(|path| {
+            quietdesk_core::file_transfer::FileTransferHost::new(
+                &path.with_file_name("Files").join("Received"),
+                Arc::new(super::clipboard_storage::WindowsStorage),
+                &host_name,
+                "Windows",
+            )
+        })
+        .ok();
+    let mut standalone = quietdesk_core::standalone_host::StandaloneHost::new(file_host);
+    let input_suspended = Arc::new(Mutex::new(false));
     let mut next_approval = Instant::now();
     let mut account_exchanges = JoinSet::new();
     let remember = |options: &Mutex<HostOptions>, command: &HostCommand| match command {
@@ -388,6 +464,9 @@ pub(super) async fn serve_host_with_account(
                     }
                     Some(Ok(Ok((HostOpening::AccountExchange(tcp), _)))) => {
                         start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), notify.clone());
+                    }
+                    Some(Ok(Ok((HostOpening::Standalone(role, id, stream), false)))) => {
+                        serve_standalone(&mut standalone, role, id, stream, account.clone(), input_suspended.clone(), notify.clone());
                     }
                     Some(Ok(Err(error))) => log::info!("a connection did not complete the pairing handshake: {error}"),
                     _ => {}
@@ -462,6 +541,7 @@ pub(super) async fn serve_host_with_account(
         let current = options.lock().unwrap().clone();
         let rescan = session_commands.clone();
         let mut platform = WindowsHost::start_notifying(current.preferred_display, move || rescan.send(HostCommand::RefreshDisplays).is_ok());
+        platform.suspend_input_while(input_suspended.clone());
         let report = notify.clone();
         let saved = options.clone();
         let relay_assist = registration.clone().map(|relay| Arc::new(move |secret| relay.enable_peer_assist(secret)) as Arc<dyn Fn([u8; 32]) + Send + Sync>);
@@ -491,12 +571,12 @@ pub(super) async fn serve_host_with_account(
                 reason = &mut session => break reason,
                 connected = accept_host(&listener, synced_relay.as_ref()), if !stopping && !revoking => {
                     if let Ok((tcp, from_sync)) = connected && active.len() < 4 {
-                        let opening = open_active_channel(tcp, active_acceptor.clone(), active_credential, from_sync);
+                        let opening = open_active_channel(tcp, active_acceptor.clone(), active_credential, account.clone(), from_sync);
                         active.spawn(async move { opening.await.map(|opening| (opening, from_sync)) });
                     }
                 }
                 secured = active.join_next(), if !active.is_empty() && !stopping && !revoking => match secured {
-                    Some(Ok(Ok((ActiveOpening::Auxiliary(Some(role), stream), from_sync)))) => {
+                    Some(Ok(Ok((ActiveOpening::Auxiliary(role, stream), from_sync)))) => {
                         let same_route = match (via_sync, from_sync) {
                             (true, true) => stream.get_ref().peer_addr().ok().is_some_and(|source| {
                                 let actual = synced_relay.as_ref().and_then(|relay| relay.registration_for(source));
@@ -518,6 +598,9 @@ pub(super) async fn serve_host_with_account(
                     }
                     Some(Ok(Ok((ActiveOpening::AccountExchange(tcp), _)))) => {
                         start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), notify.clone());
+                    }
+                    Some(Ok(Ok((ActiveOpening::Standalone(role, id, stream), false)))) => {
+                        serve_standalone(&mut standalone, role, id, stream, account.clone(), input_suspended.clone(), notify.clone());
                     }
                     _ => {}
                 },
@@ -1306,6 +1389,10 @@ pub fn verify_account_host(origin: &str, password: &str) -> std::result::Result<
                     }
                 };
                 let credential = exchange().await?;
+                verify_standalone_channels(&credential, port, &root, &mut event).await.map_err(|error| error.to_string())?;
+                if activity.connected() {
+                    return Err("独立通道启动了桌面捕获".into());
+                }
                 let connect = |credential: quietdesk_core::account::AccountCredential| async move {
                     let mut stream = tls::connect_trusted("127.0.0.1", port, credential.id, &credential.key).await.map_err(|error| error.to_string())?;
                     let _ = quietdesk_core::viewer::read_initial_hello(&mut stream).await.map_err(|error| error.to_string())?;
@@ -1366,6 +1453,88 @@ pub fn verify_account_host(origin: &str, password: &str) -> std::result::Result<
         (Ok(()), Err(error)) => Err(format!("无法清理隔离账号会话检查：{error}")),
         (Ok(()), Ok(())) => Ok(()),
     }
+}
+
+async fn verify_standalone_channels(
+    credential: &quietdesk_core::account::AccountCredential,
+    port: u16,
+    fixture: &std::path::Path,
+    event: &mut mpsc::UnboundedReceiver<HostNotice>,
+) -> Result<()> {
+    use quietdesk_core::file_transfer::FileTransferViewer;
+    use quietdesk_core::port_mapping::{PortMappingState, PortMappingTarget, PortMappingViewer, PortMappingViewerConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use uuid::Uuid;
+
+    let name = format!("wincheck-{}.bin", Uuid::new_v4());
+    let received = super::clipboard_session::storage_root()?.with_file_name("Files").join("Received").join(&name);
+    struct Uploaded(std::path::PathBuf);
+    impl Drop for Uploaded {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _uploaded = Uploaded(received);
+    let source = fixture.join(&name);
+    let bytes: Vec<_> = (0..290_011).map(|index| (index % 251) as u8).collect();
+    tokio::fs::write(&source, &bytes).await?;
+    let stream = tls::connect_trusted_files("127.0.0.1", port, credential.id, &credential.key).await?;
+    let mut files = FileTransferViewer::connect(stream, "WinCheck").await?;
+    files.upload(&source, "/".into(), |_, _| {}).await?;
+    let downloaded = fixture.join("standalone-download.bin");
+    files.download(format!("/{name}"), &downloaded, |_, _| {}).await?;
+    if openssl::sha::sha256(&tokio::fs::read(&downloaded).await?) != openssl::sha::sha256(&bytes) {
+        return Err(DeskError::invalid("独立文件通道 SHA-256 检查失败"));
+    }
+
+    let echo = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let target = PortMappingTarget::new("127.0.0.1", echo.local_addr()?.port())?;
+    let mapping = PortMappingViewer::start_trusted(
+        PortMappingViewerConfig {
+            remote_host: "127.0.0.1".into(),
+            remote_port: port,
+            key: credential.key.clone(),
+            target: target.clone(),
+            local_port: 0,
+            device_id: None,
+            on_state: None,
+        },
+        credential.id,
+        credential.scope,
+    );
+    loop {
+        match event.recv().await {
+            Some(HostNotice::MappingApproval { target: requested, reply, .. }) if requested == target => {
+                let _ = reply.send(true);
+                break;
+            }
+            Some(_) => {}
+            None => return Err(DeskError::invalid("未收到端口映射审批")),
+        }
+    }
+    loop {
+        match mapping.current_state() {
+            PortMappingState::Listening { .. } => break,
+            PortMappingState::Failed(reason) => return Err(DeskError::invalid(reason)),
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    let mut pipe = TcpStream::connect(("127.0.0.1", mapping.bound_local_port())).await?;
+    let exercise = async {
+        pipe.write_all(b"loopback mapping").await?;
+        let mut answer = [0; 16];
+        pipe.read_exact(&mut answer).await?;
+        if &answer == b"loopback mapping" { Ok(()) } else { Err(DeskError::invalid("端口映射数据不匹配")) }
+    };
+    let service = async {
+        let (mut conn, _) = echo.accept().await?;
+        let mut bytes = [0; 16];
+        conn.read_exact(&mut bytes).await?;
+        conn.write_all(&bytes).await?;
+        Ok::<(), DeskError>(())
+    };
+    tokio::try_join!(exercise, service)?;
+    Ok(())
 }
 
 /// Exercises the packaged listener, account helper, relay route and DPAPI without opening the workstation UI.

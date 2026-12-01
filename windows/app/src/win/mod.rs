@@ -19,6 +19,7 @@ pub mod clipboard_storage;
 pub mod codec;
 mod device_table;
 pub mod displays;
+mod file_viewer;
 mod gesture_host;
 mod gpu_video;
 mod host_cursor;

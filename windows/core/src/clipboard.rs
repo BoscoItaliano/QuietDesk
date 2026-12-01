@@ -1,5 +1,5 @@
 //! Clipboard negotiation and stop-and-wait transfers, isolated from the session and native pasteboard threads.
-mod storage;
+pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
 mod transfer;

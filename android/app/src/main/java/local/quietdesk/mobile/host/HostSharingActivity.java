@@ -114,6 +114,8 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private boolean pendingAccountSharing;
     private String approvalId;
     private AlertDialog accountApprovalDialog;
+    private AlertDialog mappingApprovalDialog;
+    private String mappingApprovalId;
     private AlertDialog idSettingsDialog;
     private HostIDListsDialog idListsDialog;
     private String visibleIDPolicy = "";
@@ -168,6 +170,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     protected void onPause() {
         resumed = false;
         dismissApprovalDialog();
+        dismissMappingApproval();
         if (idSettingsDialog != null) idSettingsDialog.dismiss();
         dismissTrustDialogs();
         if (idListsDialog != null) {
@@ -908,6 +911,35 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         approvalId = null;
     }
 
+    private void showMappingApproval(HostCaptureService.HostSnapshot snap) {
+        HostCaptureService.MappingApproval next = snap.mappingApprovals.isEmpty() ? null : snap.mappingApprovals.get(0);
+        if (!resumed || !snap.sharing || next == null || !snap.accountApprovals.isEmpty()) {
+            dismissMappingApproval();
+            return;
+        }
+        if (next.id().equals(mappingApprovalId)) return;
+        dismissMappingApproval();
+        mappingApprovalId = next.id();
+        mappingApprovalDialog = ui.alert().setTitle("允许 TCP 端口映射？")
+                .setMessage("同账号设备请求将 TCP 端口映射到本机 " + next.address() + "。")
+                .setPositiveButton("允许", (dialog, which) -> decideMapping(next.id(), true))
+                .setNegativeButton("拒绝", (dialog, which) -> decideMapping(next.id(), false))
+                .setOnCancelListener(dialog -> decideMapping(next.id(), false)).show();
+    }
+
+    private void decideMapping(String id, boolean allow) {
+        dismissMappingApproval();
+        if (!HostCaptureService.decideMapping(id, allow)) {
+            Toast.makeText(this, "确认请求已结束", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void dismissMappingApproval() {
+        if (mappingApprovalDialog != null) mappingApprovalDialog.dismiss();
+        mappingApprovalDialog = null;
+        mappingApprovalId = null;
+    }
+
     private String rotateCodeAndPersist() {
         if (HostCaptureService.isSharingActive()) {
             return HostCaptureService.rotatePairingCodeLive(this);
@@ -1054,6 +1086,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         }
         refreshPermissionAndAddressState();
         updatePairingCodeDisplay();
+        showMappingApproval(snap);
         showPendingApproval(snap);
     }
 

@@ -105,10 +105,13 @@ impl Host {
         Self { slot, grants: Arc::default(), attempts: Arc::default() }
     }
 
-    pub fn lookup(&self, id: Uuid) -> Option<(PairingKey, GrantOrigin, bool)> {
+    pub fn lookup(&self, id: Uuid) -> Option<(PairingKey, GrantOrigin, bool, CredentialScope)> {
         let mut grants = self.grants.lock().unwrap();
         grants.retain(valid);
-        grants.iter().find(|grant| grant.credential.id == id).map(|grant| (grant.credential.key.clone(), grant.origin.clone(), grant.credential.persistent))
+        grants
+            .iter()
+            .find(|grant| grant.credential.id == id)
+            .map(|grant| (grant.credential.key.clone(), grant.origin.clone(), grant.credential.persistent, grant.credential.scope))
     }
 
     pub async fn id_session(&self, origin: GrantOrigin, route: &'static str) -> Result<Option<IdSession>> {

@@ -736,7 +736,11 @@ impl Main {
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_REGISTER), !state.server.web_url.is_empty() && state.server.registration != "closed") };
         self.set_text(
             ACCOUNT_MAIL_STATUS,
-            if state.server.reachable && state.server.features.mail_configured == Some(false) { "邮件服务未配置，无法发送验证码或重置邮件。" } else { "" },
+            if state.server.reachable && state.server.features.mail_configured == Some(false) {
+                "邮件服务未配置，无法发送验证码或重置邮件。"
+            } else {
+                ""
+            },
         );
         self.set_text(ACCOUNT_RESET, if state.login.web_url.is_empty() { "忘记密码" } else { "开启两步验证" });
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_RESET), !state.login.web_url.is_empty() || !state.server.web_url.is_empty()) };
@@ -1291,7 +1295,7 @@ impl Main {
         if self.account_ui.dirty {
             return;
         }
-        if id == ACCOUNT_MAPPING {
+        if matches!(id, ACCOUNT_MAPPING | ACCOUNT_FILES) {
             let Some(state) = account.snapshot() else { return };
             let Some(member) = state.membership() else { return };
             let Some(uuid) = self.account_selected(ACCOUNT_DEVICES) else { return self.alert("请先选择设备") };
@@ -1299,7 +1303,11 @@ impl Main {
                 return self.alert("请选择已开启共享的另一台账号设备");
             };
             let target = super::account_routes::ViewerTarget::new(account, member, device.device.nid, Some(uuid), None, None);
-            if let Err(error) = canvas::open_account_device_mapping(self.window, &self.runtime, target) {
+            if id == ACCOUNT_FILES {
+                if let Some(route) = super::file_viewer::prepare(self.window, &self.runtime, target) {
+                    super::file_viewer::open(self.window, &self.runtime, route);
+                }
+            } else if let Err(error) = canvas::open_account_device_mapping(self.window, &self.runtime, target) {
                 self.alert(&format!("无法打开 TCP 端口映射：{error}"));
             }
             return;
@@ -1957,6 +1965,31 @@ impl Main {
         match notice {
             HostNotice::Approval(request) => self.show_connection_approval(request),
             HostNotice::AccountApproval(request) => self.show_account_approval(request),
+            HostNotice::MappingApproval { target, consent: _consent, reply } => {
+                if !reply.is_closed() {
+                    let host = target.host().parse::<std::net::IpAddr>().expect("validated mapping IP");
+                    let address = std::net::SocketAddr::new(host, target.port());
+                    let body = wide(&format!("同账号设备请求将 TCP 端口映射到本机 {address}。"));
+                    let config = TASKDIALOGCONFIG {
+                        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+                        hwndParent: self.window,
+                        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
+                        dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+                        pszWindowTitle: w!("QuietDesk · TCP 端口映射"),
+                        pszMainInstruction: w!("允许此端口映射？"),
+                        pszContent: PCWSTR(body.as_ptr()),
+                        nDefaultButton: IDNO.0,
+                        pfCallback: Some(connection_approval_event),
+                        lpCallbackData: std::ptr::from_ref(&reply) as isize,
+                        ..Default::default()
+                    };
+                    let mut button = 0;
+                    self.modal_prompt_open.store(true, Ordering::Release);
+                    let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
+                    self.modal_prompt_open.store(false, Ordering::Release);
+                    let _ = reply.send(result.is_ok() && button == IDYES.0);
+                }
+            }
             HostNotice::Listening(listener) => {
                 let port = listener.local_addr().map_or(self.settings.port, |a| a.port());
                 self.tailnet.share(Some(listener));
@@ -2137,6 +2170,7 @@ impl Main {
                 | ACCOUNT_CONNECT
                 | ACCOUNT_REGISTER
                 | ACCOUNT_RESET
+                | ACCOUNT_FILES
                 | ACCOUNT_MAPPING,
                 BN_CLICKED,
             ) => self.account_command(id),

@@ -167,7 +167,7 @@
 | `src/tls.rs` | 凭据作用域。主控侧新增带凭据前缀的端口映射连接。`Acceptor::new_trusted` 的角色集合不变 |
 | `src/lib.rs` | 导出新模块 |
 
-- Rust 被控端目前没有端口映射与文件传输服务，所以 `full` 作用域在被控侧与 `desktop` 表现相同，能力标记不声明 `scope-full1`。
+- Rust hosts accept the file and mapping ALPNs only on live `full` account grants. A file session stays within the host's configured receive directory. Each mapping requires local approval of its exact private or loopback IP address and port. Revocation or sharing stop closes the corresponding channels and leases.
 - 主控侧的端口映射（供 Android 使用）支持 `full` 作用域凭据：先发凭据前缀，PSK 按 [03 § 10](03-wire-formats.md#10-会话凭据与作用域) 派生。
 - 测试：单元测试覆盖分帧与路由；`windows/core/tests/loopback.rs` 增加握手搬运回环；`scripts/run-windows-interop-checks.sh` 增加 Swift 与 Rust 双向的握手搬运和 `full` 作用域通道互通。
 

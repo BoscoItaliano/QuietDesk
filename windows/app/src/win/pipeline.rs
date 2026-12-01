@@ -638,6 +638,7 @@ pub struct WindowsHost {
     buttons: inject::MouseButtons,
     gestures: GestureHost,
     input_display: Arc<Mutex<Option<Display>>>,
+    input_suspended: Arc<Mutex<bool>>,
 }
 
 impl WindowsHost {
@@ -654,7 +655,11 @@ impl WindowsHost {
         let input_display = Arc::new(Mutex::new(None));
         let shared = input_display.clone();
         std::thread::Builder::new().name("capture".to_string()).spawn(move || run(queue, shared, preferred, capture_lost)).expect("the capture thread starts");
-        Self { commands, buttons: inject::MouseButtons::default(), gestures: GestureHost::new(), input_display }
+        Self { commands, buttons: inject::MouseButtons::default(), gestures: GestureHost::new(), input_display, input_suspended: Arc::default() }
+    }
+
+    pub(super) fn suspend_input_while(&mut self, suspended: Arc<Mutex<bool>>) {
+        self.input_suspended = suspended;
     }
 }
 
@@ -688,6 +693,10 @@ impl HostPlatform for WindowsHost {
     }
 
     fn check_gestures(&mut self) {
+        if *self.input_suspended.lock().unwrap() {
+            self.gestures.cancel();
+            return;
+        }
         self.gestures.check(self.input_bounds());
     }
 
@@ -712,6 +721,9 @@ impl HostPlatform for WindowsHost {
     }
 
     fn desktop_action(&mut self, action: RemoteDesktopAction) -> Result<()> {
+        if *self.input_suspended.lock().unwrap() {
+            return Err(DeskError::invalid("本机正在确认端口映射"));
+        }
         inject::desktop_action(action)
     }
 
@@ -720,6 +732,9 @@ impl HostPlatform for WindowsHost {
     }
 
     fn type_text(&mut self, text: &str, submit_return: bool) -> Result<usize> {
+        if *self.input_suspended.lock().unwrap() {
+            return Err(DeskError::invalid("本机正在确认端口映射"));
+        }
         inject::type_text(text, submit_return)
     }
 
@@ -729,7 +744,8 @@ impl HostPlatform for WindowsHost {
 
     fn input_action(&mut self, action: InputAction) -> impl Future<Output = Result<InputActionOutcome>> + Send + 'static {
         let display = self.input_display.clone();
-        inject::input_action(action, move || display.lock().unwrap().as_ref().is_some_and(Display::still_at_bounds))
+        let suspended = self.input_suspended.clone();
+        inject::input_action(action, move || !*suspended.lock().unwrap() && display.lock().unwrap().as_ref().is_some_and(Display::still_at_bounds))
     }
 
     async fn displays(&mut self) -> Result<Option<HostDisplays>> {
@@ -787,6 +803,11 @@ impl HostPlatform for WindowsHost {
     }
 
     fn inject(&mut self, operations: &[InjectOp]) -> bool {
+        if *self.input_suspended.lock().unwrap() {
+            self.gestures.cancel();
+            self.buttons.release_all();
+            return false;
+        }
         inject::inject(operations, self.input_bounds(), &mut self.buttons, &mut self.gestures)
     }
 

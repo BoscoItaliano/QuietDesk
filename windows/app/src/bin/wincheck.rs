@@ -54,6 +54,7 @@ fn main() {
             quietdesk_windows::win::app::verify_account_host(&origin, password.trim_end_matches(['\r', '\n']))
                 .unwrap_or_else(|error| fail("account host", error));
             println!("PASS Windows host shared without a pairing code and disconnected after account revocation");
+            println!("PASS Windows signed account standalone file SHA-256 and approved TCP mapping without starting desktop capture");
         }
         Some("relay-sync") => {
             use std::io::{BufRead, Write};
