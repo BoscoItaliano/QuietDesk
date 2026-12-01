@@ -30,13 +30,14 @@ type ServerInfo struct {
 }
 
 type ServerFeatures struct {
-	PlatformNetwork bool `json:"platformNetwork"`
-	PlatformRelay   bool `json:"platformRelay"`
-	IDConnect       bool `json:"idConnect"`
-	PersonalLines   bool `json:"personalLines"`
-	DeviceRecordID  bool `json:"deviceRecordID,omitempty"`
-	RelayConfigs    bool `json:"relayConfigs,omitempty"`
-	Reports         bool `json:"reports,omitempty"`
+	PlatformNetwork bool  `json:"platformNetwork"`
+	PlatformRelay   bool  `json:"platformRelay"`
+	IDConnect       bool  `json:"idConnect"`
+	PersonalLines   bool  `json:"personalLines"`
+	DeviceRecordID  bool  `json:"deviceRecordID,omitempty"`
+	RelayConfigs    bool  `json:"relayConfigs,omitempty"`
+	Reports         bool  `json:"reports,omitempty"`
+	MailConfigured  *bool `json:"mailConfigured,omitempty"`
 }
 
 type SigningKey struct {

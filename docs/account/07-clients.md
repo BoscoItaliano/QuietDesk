@@ -212,6 +212,8 @@
 
 以下文案四端一致。其余文案按现有界面风格撰写。
 
+The signed-out account screen shows “邮件服务未配置，无法发送验证码或重置邮件。” when the reachable server explicitly reports `features.mailConfigured: false`. A server that omits this optional field retains the existing account screen behavior.
+
 | 场景 | 文案 |
 | --- | --- |
 | 登录时的直连说明 | 登录后，本账号的其他设备可以直接远程此设备，无需配对码。此设备需已开启共享。 |

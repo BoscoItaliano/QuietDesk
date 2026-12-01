@@ -81,6 +81,10 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 			httpx.Error(w, wire.CodeUnavailable, "服务暂不可用")
 			return
 		}
+		features.MailConfigured = nil
+		if configured, mailErr := services.Mail.AvailableIn(ctx, db); mailErr == nil {
+			features.MailConfigured = &configured
+		}
 		httpx.JSON(w, http.StatusOK, wire.ServerInfo{
 			ServerID: options.ServerID, Name: options.Name, Version: options.Version,
 			Time: ring.Clock.Now().Unix(), Registration: settings.Registration, WebURL: settings.Origin(options.PublicURL),

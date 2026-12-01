@@ -724,6 +724,10 @@ impl Main {
         }
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_PIN), self.account_ui.pin.is_some() && !self.account_ui.dirty) };
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_REGISTER), !state.server.web_url.is_empty() && state.server.registration != "closed") };
+        self.set_text(
+            ACCOUNT_MAIL_STATUS,
+            if state.server.reachable && state.server.features.mail_configured == Some(false) { "邮件服务未配置，无法发送验证码或重置邮件。" } else { "" },
+        );
         self.set_text(ACCOUNT_RESET, if state.login.web_url.is_empty() { "忘记密码" } else { "开启两步验证" });
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_RESET), !state.login.web_url.is_empty() || !state.server.web_url.is_empty()) };
         self.refresh_account_connect();

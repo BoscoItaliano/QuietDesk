@@ -256,6 +256,9 @@ struct MobileAccountSheet: View {
             Button("使用设备码登录") { run { try await account.requestDeviceCode() } }
                 .buttonStyle(MobileActionStyle())
                 .disabled(!serverConfigured || busy)
+            if let message = state?.server.mailUnavailableMessage {
+                Text(message).font(.footnote).foregroundStyle(MobilePalette.muted)
+            }
         }
     }
 

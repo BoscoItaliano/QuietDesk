@@ -14,11 +14,24 @@ struct AccountKernelChecks {
     @MainActor
     static func main() async {
         do {
+            try checkMailAvailability()
             try await checkAccountLineControls()
             if CommandLine.arguments.dropFirst().first != "--line-ui-only" { try await run() }
         } catch {
             print("FAIL account kernel process and desktop model: \(error.localizedDescription)")
             exit(1)
+        }
+    }
+
+    private static func checkMailAvailability() throws {
+        for (feature, reachable, expected) in [("", true, false), (",\"mailConfigured\":true", true, false),
+                                               (",\"mailConfigured\":false", true, true), (",\"mailConfigured\":false", false, false)] {
+            let json = """
+            {"url":"","name":"","reachable":\(reachable),"pinned":false,"registration":"closed","webURL":"",
+             "features":{"platformNetwork":false,"platformRelay":false,"idConnect":false,"personalLines":false\(feature)}}
+            """
+            let server = try JSONDecoder().decode(AccountServerState.self, from: Data(json.utf8))
+            try check((server.mailUnavailableMessage != nil) == expected, "mail availability should reflect the reachable server")
         }
     }
 

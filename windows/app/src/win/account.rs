@@ -117,6 +117,7 @@ pub(super) struct Features {
     pub platform_relay: bool,
     pub id_connect: bool,
     pub reports: bool,
+    pub mail_configured: Option<bool>,
 }
 
 #[derive(Clone, Deserialize)]

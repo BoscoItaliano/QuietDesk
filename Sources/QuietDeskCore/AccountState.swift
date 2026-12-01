@@ -37,14 +37,16 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public let idConnect: Bool
     public let personalLines: Bool
     public let reports: Bool?
+    public let mailConfigured: Bool?
 
     public init(platformNetwork: Bool = false, platformRelay: Bool = false, idConnect: Bool = false,
-                personalLines: Bool = false, reports: Bool? = nil) {
+                personalLines: Bool = false, reports: Bool? = nil, mailConfigured: Bool? = nil) {
         self.platformNetwork = platformNetwork
         self.platformRelay = platformRelay
         self.idConnect = idConnect
         self.personalLines = personalLines
         self.reports = reports
+        self.mailConfigured = mailConfigured
     }
 }
 
@@ -56,6 +58,10 @@ public struct AccountServerState: Codable, Equatable, Sendable {
     public let registration: String
     public let webURL: String
     public let features: AccountServerFeatures
+
+    public var mailUnavailableMessage: String? {
+        reachable && features.mailConfigured == false ? "邮件服务未配置，无法发送验证码或重置邮件。" : nil
+    }
 
     public init(url: String = "", name: String = "", reachable: Bool = false, pinned: Bool = false,
                 registration: String = "", webURL: String = "", features: AccountServerFeatures = .init()) {

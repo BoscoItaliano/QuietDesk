@@ -444,6 +444,7 @@ impl Workspace {
                 (MultilineLabel(FontRole::Small, Surface::Canvas, TextTone::Secondary), ACCOUNT_CODE_STATUS, "", 0, 414, 0, 44),
                 (Button, ACCOUNT_REGISTER, "注册账号", 0, 466, 92, 28),
                 (Button, ACCOUNT_RESET, "忘记密码", 103, 466, 92, 28),
+                (MultilineLabel(FontRole::Small, Surface::Canvas, TextTone::Secondary), ACCOUNT_MAIL_STATUS, "", 206, 466, -206, 44),
             ],
         )?;
         add(

@@ -217,6 +217,9 @@ struct AccountView: View {
                     Button("忘记密码") { model.openPublicPage("/forgot") }.buttonStyle(.link)
                 }
             }
+            if let message = model.snapshot?.server.mailUnavailableMessage {
+                Text(message).font(.system(size: 12.5)).foregroundStyle(DeskPalette.amber)
+            }
         }.accountCard()
     }
 

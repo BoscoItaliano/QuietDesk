@@ -88,7 +88,8 @@ public final class AccountActivity extends Activity {
         JSONObject error = object(login, "error");
         String phase = state.optString("phase");
         String key = phase + "|" + login.optString("stage") + "|" + login.optString("userCode") + "|" +
-                error.optString("code") + "|" + login.optString("message") + "|" + login.optString("webURL") + "|" + server.optString("url") + "|" + failure.isEmpty();
+                error.optString("code") + "|" + login.optString("message") + "|" + login.optString("webURL") + "|" + server.optString("url") + "|" +
+                mailUnavailable(server) + "|" + failure.isEmpty();
         if (phase.equals("loggedIn") || phase.equals("suspended")) {
             key += "|" + state.optJSONArray("devices") + "|" + state.optJSONArray("notices") + "|" + state.optJSONObject("account");
         }
@@ -205,6 +206,14 @@ public final class AccountActivity extends Activity {
             else message("请输入账号和密码");
         });
         button("使用设备码登录", false, () -> act("account.login.deviceCode", new JSONObject()));
+        if (mailUnavailable(server)) {
+            add(ui.text("邮件服务未配置，无法发送验证码或重置邮件。", 14, ui.muted, false), 8);
+        }
+    }
+
+    private static boolean mailUnavailable(JSONObject server) {
+        return server.optBoolean("reachable") &&
+                Boolean.FALSE.equals(object(server, "features").opt("mailConfigured"));
     }
 
     private void renderSignedIn(boolean suspended) {

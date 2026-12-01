@@ -37,6 +37,7 @@ pub(super) const ACCOUNT_CONFIRM_DIRECT: usize = 1427;
 pub(super) const ACCOUNT_PORT_LABEL: usize = 1428;
 pub(super) const ACCOUNT_PAIRING_LABEL: usize = 1429;
 pub(super) const ACCOUNT_REGISTER: usize = 1430;
+pub(super) const ACCOUNT_MAIL_STATUS: usize = 1432;
 pub(super) const ACCOUNT_RESET: usize = 1431;
 pub(super) const ID_OPEN: usize = 1440;
 pub(super) const ID_OPEN_REASON: usize = 1441;

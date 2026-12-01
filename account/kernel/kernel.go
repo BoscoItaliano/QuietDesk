@@ -224,6 +224,10 @@ func (k *Kernel) Snapshot() Snapshot {
 	defer k.mu.Unlock()
 	k.refreshLocked()
 	state := k.view
+	if configured := state.Server.Features.MailConfigured; configured != nil {
+		value := *configured
+		state.Server.Features.MailConfigured = &value
+	}
 	if state.Account != nil {
 		account := *state.Account
 		state.Account = &account

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
@@ -324,6 +325,18 @@ func TestWebMailConfigurationEncryptsPasswordAndEnablesPublicRegistration(t *tes
 	b.login("settings-web", syntheticPass, "")
 	csrf := hidden(t, b.get("/admin/settings", http.StatusOK).body, "csrf")
 	b.get("/register", http.StatusForbidden)
+	mailConfigured := func(browser *browserFixture) (*bool, string) {
+		t.Helper()
+		body := browser.get(wire.APIPrefix+"/server/info", http.StatusOK).body
+		var info wire.ServerInfo
+		if err := json.Unmarshal([]byte(body), &info); err != nil {
+			t.Fatal(err)
+		}
+		return info.Features.MailConfigured, body
+	}
+	if configured, _ := mailConfigured(b); configured == nil || *configured {
+		t.Fatal("unconfigured mail status missing")
+	}
 	const smtpPassword = "smtp synthetic secret"
 	view := b.post("/admin/settings", url.Values{"csrf": {csrf}, "action": {"smtp"}, "host": {"127.0.0.1"}, "port": {"587"}, "from": {"sender@example.test"}, "username": {"test"}, "password": {smtpPassword}}, http.StatusOK)
 	if !strings.Contains(view.body, "设置已保存") || strings.Contains(view.body, smtpPassword) {
@@ -333,6 +346,10 @@ func TestWebMailConfigurationEncryptsPasswordAndEnablesPublicRegistration(t *tes
 	if err := f.db.QueryRow(`SELECT value_json FROM settings WHERE key='smtp'`).Scan(&encoded); err != nil || strings.Contains(encoded, smtpPassword) || !strings.Contains(encoded, `"password":`) {
 		t.Fatal("SMTP credential was not saved as ciphertext")
 	}
+	if configured, body := mailConfigured(b); configured == nil || !*configured ||
+		strings.Contains(body, "sender@example.test") || strings.Contains(body, smtpPassword) {
+		t.Fatal("public mail availability missing or included private configuration")
+	}
 	fields := url.Values{"csrf": {csrf}, "action": {"policy"}, "registration": {"open"}, "origin": {"https://desk.example.test"}, "certDays": {"7"}, "presence": {"30"}, "auditDays": {"90"}, "powBits": {"8"}}
 	for id, values := range map[string][2]string{"loginIP": {"10", "60"}, "loginFailures": {"5", "900"}, "registerIP": {"5", "3600"}, "mail": {"5", "3600"}, "deviceCode": {"20", "3600"}, "deviceAPI": {"600", "60"}, "enrollment": {"12", "3600"}} {
 		fields.Set(id+"-count", values[0])
@@ -341,4 +358,13 @@ func TestWebMailConfigurationEncryptsPasswordAndEnablesPublicRegistration(t *tes
 	b.post("/admin/settings", fields, http.StatusOK)
 	b.get("/register", http.StatusOK)
 	f.assertLogSafe(smtpPassword)
+	if _, err := f.db.ExecContext(t.Context(), `UPDATE settings SET value_json = '{"password":"AA=="}' WHERE key='smtp'`); err != nil {
+		t.Fatal(err)
+	}
+	if configured, _ := mailConfigured(b); configured != nil {
+		t.Fatal("unreadable mail configuration should omit availability")
+	}
+	if configured, _ := mailConfigured(newBrowser(newFixture(t, true))); configured == nil || !*configured {
+		t.Fatal("fallback mail availability missing")
+	}
 }

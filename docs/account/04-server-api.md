@@ -38,6 +38,7 @@
 ```
 
 - `registration` 取 `closed`、`invite`、`open`。
+- The optional `features.mailConfigured` reports whether the server has a usable mail configuration for registration and password recovery. A missing value means the server did not report the state. It contains no SMTP settings and does not probe mail delivery.
 - `minClient` 为空串表示不限制。客户端版本低于要求时，登录返回 `client_too_old`。
 
 - 阶段四可选 `policy.idConnect` 为 `{"minCodeStyle":"alnum6","allowManual":false,"allowFixedPassword":true,"minFixedPassword":12}`。形态强度由低至高为 `digits6`、`alnum6`、`alnum8`。固定密码最短长度为 8 至 64 个 Unicode 码点。对象缺省时，最低形态为 `digits6`，允许手动更新和固定密码，最短长度为 8。对象存在时须提供合法的形态和长度，缺省的允许开关视为关闭。
