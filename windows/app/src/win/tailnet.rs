@@ -567,9 +567,15 @@ struct Candidate {
 
 pub(super) struct ViewerConnection {
     pub stream: SecureStream,
-    pub tailnet: Option<(Bridge, PeerRoute)>,
     pub initial_hello: Option<Message>,
-    pub account: Option<super::account_routes::ViewerRoute>,
+    pub route: ViewerRoute,
+}
+
+pub(super) enum ViewerRoute {
+    Direct,
+    Tailnet(Bridge, PeerRoute),
+    Account(Box<super::account_routes::ViewerRoute>),
+    SyncedRelay(super::account_synced_relay::Connection),
 }
 
 /// Preserve the entered host for history and allocate forwarding sockets for each TLS attempt.
@@ -578,6 +584,7 @@ pub struct ViewerTarget(Endpoint);
 enum Endpoint {
     Direct(String, u16),
     Account(Box<super::account_routes::ViewerTarget>),
+    SyncedRelay(Box<super::account_synced_relay::Target>),
     Embedded { address: Ipv4Addr, port: u16, router: Router, preference: Mutex<RoutePreference> },
 }
 
@@ -596,6 +603,10 @@ impl From<(String, u16)> for ViewerTarget {
 impl ViewerTarget {
     pub(super) fn account(target: super::account_routes::ViewerTarget) -> Self {
         Self(Endpoint::Account(Box::new(target)))
+    }
+
+    pub(super) fn synced_relay(target: super::account_synced_relay::Target) -> Self {
+        Self(Endpoint::SyncedRelay(Box::new(target)))
     }
 
     pub(super) fn embedded_host(address: &str) -> Option<&str> {
@@ -628,6 +639,7 @@ impl ViewerTarget {
         match &self.0 {
             Endpoint::Direct(host, _) => host.clone(),
             Endpoint::Account(target) => target.address(),
+            Endpoint::SyncedRelay(target) => target.label(),
             Endpoint::Embedded { address, .. } => format!("tailscale:{address}"),
         }
     }
@@ -643,12 +655,16 @@ impl ViewerTarget {
     pub(super) async fn connect_prepared(&self, key: Option<&PairingKey>) -> DeskResult<ViewerConnection> {
         if let Endpoint::Account(target) = &self.0 {
             let (stream, hello, account) = target.connect().await?;
-            return Ok(ViewerConnection { stream, tailnet: None, initial_hello: Some(hello), account: Some(account) });
+            return Ok(ViewerConnection { stream, initial_hello: Some(hello), route: ViewerRoute::Account(Box::new(account)) });
         }
         let key = key.ok_or_else(|| DeskError::invalid("连接需要配对码"))?;
         let (address, port, router, preference) = match &self.0 {
             Endpoint::Direct(host, port) => {
-                return Ok(ViewerConnection { stream: tls::connect(host, *port, key).await?, tailnet: None, initial_hello: None, account: None });
+                return Ok(ViewerConnection { stream: tls::connect(host, *port, key).await?, initial_hello: None, route: ViewerRoute::Direct });
+            }
+            Endpoint::SyncedRelay(target) => {
+                let (stream, hello, route) = target.connect(key).await?;
+                return Ok(ViewerConnection { stream, initial_hello: Some(hello), route: ViewerRoute::SyncedRelay(route) });
             }
             Endpoint::Embedded { address, port, router, preference } => (*address, *port, router, preference),
             Endpoint::Account(_) => unreachable!("handled above"),
@@ -674,7 +690,7 @@ impl ViewerTarget {
             match attempt {
                 Ok((stream, hello)) => {
                     *preference.lock().unwrap() = RoutePreference { source: Some(bridge.source), control_url: bridge.control_url.clone() };
-                    return Ok(ViewerConnection { stream, tailnet: Some((bridge, candidate.peer)), initial_hello: Some(hello), account: None });
+                    return Ok(ViewerConnection { stream, initial_hello: Some(hello), route: ViewerRoute::Tailnet(bridge, candidate.peer) });
                 }
                 Err(error) => {
                     last_error = Some(error);
@@ -1153,7 +1169,9 @@ mod tests {
         let connection = connected.unwrap();
         let hello: Hello = connection.initial_hello.unwrap().read_json().unwrap();
         assert_eq!(hello.name, "Loopback");
-        let (bridge, initial_route) = connection.tailnet.unwrap();
+        let ViewerRoute::Tailnet(bridge, initial_route) = connection.route else {
+            panic!("expected the selected Tailnet bridge");
+        };
         assert_eq!(bridge.source, Official);
         assert_eq!(bridge.control_url, None);
         assert_eq!(initial_route.label(Official), "官方 Tailscale · P2P 直连");

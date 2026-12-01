@@ -243,6 +243,8 @@ pub(super) struct Snapshot {
     pub device: LocalDevice,
     #[serde(default)]
     pub lines: Vec<Line>,
+    #[serde(default, rename = "relayConfigs", deserialize_with = "super::account_synced_relay::decode_nodes")]
+    pub relay_configs: Vec<super::account_synced_relay::Node>,
     #[serde(default)]
     pub notices: Option<Vec<Notice>>,
     #[serde(default)]
@@ -263,6 +265,12 @@ pub(super) struct Membership {
     server: String,
     account: Uuid,
     device: Uuid,
+}
+
+impl Membership {
+    pub(super) fn relay_scope(&self) -> [u8; 32] {
+        super::account_synced_relay::scope_identity(&self.server, self.account)
+    }
 }
 
 impl Snapshot {
@@ -290,6 +298,7 @@ pub(super) struct ShareState {
 struct Shared {
     account: Mutex<Option<Account>>,
     share: Mutex<ShareState>,
+    synced_relay_enabled: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -297,7 +306,7 @@ pub(super) struct AccountSlot(Arc<Shared>);
 
 impl AccountSlot {
     pub(super) fn fixture(account: Account) -> Self {
-        Self(Arc::new(Shared { account: Mutex::new(Some(account)), share: Mutex::new(ShareState::default()) }))
+        Self(Arc::new(Shared { account: Mutex::new(Some(account)), ..Shared::default() }))
     }
 
     pub fn get(&self) -> Option<Account> {
@@ -313,6 +322,14 @@ impl AccountSlot {
         let account = Account::new_in(root, key, name, env!("QUIETDESK_ACCOUNT_SERVER"), false, self.0.share.lock().unwrap().clone(), native_device_id)?;
         *existing = Some(account.clone());
         Ok(account)
+    }
+
+    pub fn set_synced_relay_enabled(&self, enabled: bool) {
+        self.0.synced_relay_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn synced_relay_enabled(&self) -> bool {
+        self.0.synced_relay_enabled.load(Ordering::Acquire)
     }
 
     pub fn sharing_on(&self, port: u16) -> bool {
@@ -344,6 +361,7 @@ struct Owner {
     root: PathBuf,
     startup: Value,
     test_loopback: bool,
+    synced_relay_owner: [u8; 32],
     stopped: AtomicBool,
     generation: AtomicU64,
     host_epoch: AtomicU64,
@@ -377,10 +395,12 @@ impl Account {
         native_device_id: Option<Uuid>,
     ) -> std::result::Result<Self, AccountBridgeError> {
         let encoded = encode_key(&key);
+        let synced_relay_owner = super::account_synced_relay::owner_key(&key);
         key.fill(0);
         let owner = Arc::new(Owner {
             root,
             test_loopback,
+            synced_relay_owner,
             startup: json!({
                 "storageKey": encoded?,
                 "device": {"name":name, "platform":"windows", "model":"", "appVersion":env!("QUIETDESK_VERSION"),
@@ -444,6 +464,10 @@ impl Account {
 
     pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
         self.0.snapshot.read().unwrap().clone()
+    }
+
+    pub fn synced_relay_owner(&self) -> [u8; 32] {
+        self.0.synced_relay_owner
     }
 
     pub fn host_epoch(&self) -> u64 {

@@ -55,6 +55,25 @@ fn main() {
                 .unwrap_or_else(|error| fail("account host", error));
             println!("PASS Windows host shared without a pairing code and disconnected after account revocation");
         }
+        Some("relay-sync") => {
+            use std::io::{BufRead, Write};
+
+            let mut input = std::io::stdin().lock();
+            let mut manifest = String::new();
+            let mut password = String::new();
+            for line in [&mut manifest, &mut password] {
+                input.read_line(line).unwrap_or_else(|error| fail("relay sync fixture input", error));
+            }
+            quietdesk_windows::win::app::verify_relay_sync(manifest.trim_end(), password.trim_end_matches(['\r', '\n']), || {
+                println!("READY relay sync withdrawal");
+                std::io::stdout().flush().map_err(|_| "relay sync checkpoint output failed")?;
+                let mut confirmation = String::new();
+                input.read_line(&mut confirmation).map_err(|_| "relay sync checkpoint input failed")?;
+                if confirmation.trim_end() == "withdrawn" { Ok(()) } else { Err("relay sync fixture failed to withdraw config".into()) }
+            })
+            .unwrap_or_else(|error| fail("Windows synchronized relay", error));
+            println!("PASS signed Windows relay sync, pinned access, pairing-code admission and live withdrawal");
+        }
         Some("idconnect") => {
             let mut manifest = String::new();
             let mut host = String::new();

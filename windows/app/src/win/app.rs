@@ -4,6 +4,8 @@
 pub use super::account::verify_helper as verify_account_helper;
 use super::account_host::GrantOrigin;
 use super::account_relay::PlatformRelay;
+use super::account_synced_relay::HostRelay;
+pub use super::account_synced_relay::verify_relay_sync;
 use super::approved_connections::ApprovedConnections;
 use super::codec::{H264Decoder, MediaFoundation, Picture};
 use super::pipeline::WindowsHost;
@@ -81,8 +83,13 @@ async fn open_host_connection(
     approved: Option<ApprovedConnections>,
     host_name: String,
     account: super::account_host::Host,
+    synced_relay: bool,
 ) -> Result<HostOpening> {
-    match pairing_approval::classify(&mut tcp).await? {
+    let incoming = pairing_approval::classify(&mut tcp).await?;
+    if synced_relay && !matches!(incoming, Incoming::Legacy) {
+        return Err(DeskError::Pairing("账号自托管中继连接需要本机配对码".into()));
+    }
+    match incoming {
         Incoming::Legacy => {
             let acceptor = acceptor.ok_or_else(|| DeskError::invalid("本机配对码待配置"))?;
             let (role, stream) = acceptor.accept_role(tcp).await?;
@@ -129,11 +136,11 @@ enum ActiveOpening {
     Ignored,
 }
 
-async fn open_active_channel(mut tcp: TcpStream, acceptor: tls::Acceptor, credential: Option<uuid::Uuid>) -> Result<ActiveOpening> {
+async fn open_active_channel(mut tcp: TcpStream, acceptor: tls::Acceptor, credential: Option<uuid::Uuid>, synced_relay: bool) -> Result<ActiveOpening> {
     match pairing_approval::classify(&mut tcp).await? {
-        Incoming::Exchange => return Ok(ActiveOpening::AccountExchange(tcp)),
+        Incoming::Exchange if !synced_relay => return Ok(ActiveOpening::AccountExchange(tcp)),
         Incoming::Legacy if credential.is_none() => {}
-        Incoming::Trusted(id) if credential == Some(id) => {}
+        Incoming::Trusted(id) if !synced_relay && credential == Some(id) => {}
         _ => return Ok(ActiveOpening::Ignored),
     }
     let (role, stream) = acceptor.accept_role(tcp).await?;
@@ -266,6 +273,17 @@ fn the_account_confirmation_and_remote_input_cannot_overlap() {
     assert!(activity.start_session().is_some());
 }
 
+async fn accept_host(listener: &TcpListener, synced_relay: Option<&HostRelay>) -> std::io::Result<(TcpStream, bool)> {
+    if let Some(relay) = synced_relay {
+        tokio::select! {
+            result = listener.accept() => result.map(|(tcp, _)| (tcp, false)),
+            result = relay.accept() => result.map(|tcp| (tcp, true)),
+        }
+    } else {
+        listener.accept().await.map(|(tcp, _)| (tcp, false))
+    }
+}
+
 /// Shares this PC on `port` until `commands` closes. One viewer is served at a time.
 pub async fn serve_host(
     port: u16,
@@ -297,7 +315,19 @@ pub(super) async fn serve_host_with_account(
     };
     let listener = Arc::new(listener);
     notify(HostNotice::Listening(listener.clone()));
-    let platform_relay = listener.local_addr().ok().map(|local| PlatformRelay::start(account.clone(), local.port()));
+    let share_port = listener.local_addr().ok().map(|local| local.port());
+    let platform_relay = share_port.map(|port| PlatformRelay::start(account.clone(), port));
+    let device = options.lock().unwrap().device_id;
+    let synced_relay = match (account.synced_relay_enabled() && acceptor.is_some(), device, share_port) {
+        (true, Some(device), Some(port)) => match HostRelay::open(account.clone(), device, port).await {
+            Ok(relay) => Some(relay),
+            Err(error) => {
+                log::warn!("could not open the local synchronized relay listener: {error}");
+                None
+            }
+        },
+        _ => None,
+    };
     let approved = ApprovedConnections::for_account().ok();
     let account = super::account_host::Host::new(account);
     let host_name = options.lock().unwrap().name.clone();
@@ -311,11 +341,12 @@ pub(super) async fn serve_host_with_account(
     loop {
         let mut waiting = JoinSet::new();
         let mut approvals = JoinSet::new();
-        let (stream, grant) = loop {
+        let (stream, grant, via_sync) = loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    if let Ok((tcp, _)) = accepted && waiting.len() < 4 {
-                        waiting.spawn(open_host_connection(tcp, acceptor.clone(), approved.clone(), host_name.clone(), account.clone()));
+                accepted = accept_host(&listener, synced_relay.as_ref()) => {
+                    if let Ok((tcp, via_sync)) = accepted && waiting.len() < 4 {
+                        let opening = open_host_connection(tcp, acceptor.clone(), approved.clone(), host_name.clone(), account.clone(), via_sync);
+                        waiting.spawn(async move { opening.await.map(|opening| (opening, via_sync)) });
                     }
                 }
                 command = commands.recv() => match command {
@@ -348,14 +379,14 @@ pub(super) async fn serve_host_with_account(
                     None => return,
                 },
                 secured = waiting.join_next(), if !waiting.is_empty() => match secured {
-                    Some(Ok(Ok(HostOpening::Control { stream, grant }))) => break (stream, grant),
-                    Some(Ok(Ok(HostOpening::Approval { pending, address, store }))) => {
+                    Some(Ok(Ok((HostOpening::Control { stream, grant }, via_sync)))) => break (stream, grant, via_sync),
+                    Some(Ok(Ok((HostOpening::Approval { pending, address, store }, _)))) => {
                         if approvals.is_empty() && Instant::now() >= next_approval {
                             next_approval = Instant::now() + Duration::from_secs(5);
                             approvals.spawn(settle_approval(*pending, address, store, notify.clone()));
                         }
                     }
-                    Some(Ok(Ok(HostOpening::AccountExchange(tcp)))) => {
+                    Some(Ok(Ok((HostOpening::AccountExchange(tcp), _)))) => {
                         start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), notify.clone());
                     }
                     Some(Ok(Err(error))) => log::info!("a connection did not complete the pairing handshake: {error}"),
@@ -373,8 +404,18 @@ pub(super) async fn serve_host_with_account(
         drop(waiting);
         let Some(session_activity) = activity.start_session() else { continue };
         let source = stream.get_ref().peer_addr().ok();
-        let registration = source.and_then(|source| platform_relay.as_ref()?.registration_for(source));
-        let id_route = if registration.is_some() { Some("relay") } else { source.filter(|address| address.ip().is_loopback()).map(|_| "line") };
+        let registration = source
+            .and_then(|source| if via_sync { synced_relay.as_ref()?.registration_for(source) } else { platform_relay.as_ref()?.registration_for(source) });
+        if via_sync && registration.is_none() {
+            continue;
+        }
+        let id_route = if via_sync {
+            None
+        } else if registration.is_some() {
+            Some("relay")
+        } else {
+            source.filter(|address| address.ip().is_loopback()).map(|_| "line")
+        };
         let mut id_session = if let Some(grant) = &grant
             && matches!(grant.origin, GrantOrigin::Code(_) | GrantOrigin::TrustedId(_))
         {
@@ -411,7 +452,7 @@ pub(super) async fn serve_host_with_account(
         let connections = HostConnections {
             auxiliary: Some(accepted),
             datagram: address,
-            datagram_observer: address.filter(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST).map(|_| {
+            datagram_observer: address.filter(|a| !via_sync && a.ip() == std::net::Ipv4Addr::LOCALHOST).map(|_| {
                 Arc::new(move |active, socket| report(HostNotice::MediaSocket(active, socket))) as quietdesk_core::datagram_transport::HostSocketObserver
             }),
         };
@@ -448,26 +489,34 @@ pub(super) async fn serve_host_with_account(
         let reason = loop {
             tokio::select! {
                 reason = &mut session => break reason,
-                connected = listener.accept(), if !stopping && !revoking => {
-                    if let Ok((tcp, _)) = connected && active.len() < 4 {
-                        active.spawn(open_active_channel(tcp, active_acceptor.clone(), active_credential));
+                connected = accept_host(&listener, synced_relay.as_ref()), if !stopping && !revoking => {
+                    if let Ok((tcp, from_sync)) = connected && active.len() < 4 {
+                        let opening = open_active_channel(tcp, active_acceptor.clone(), active_credential, from_sync);
+                        active.spawn(async move { opening.await.map(|opening| (opening, from_sync)) });
                     }
                 }
                 secured = active.join_next(), if !active.is_empty() && !stopping && !revoking => match secured {
-                    Some(Ok(Ok(ActiveOpening::Auxiliary(Some(role), stream)))) => {
-                        let same_route = id_session.is_none() || stream.get_ref().peer_addr().ok().is_some_and(|source| {
-                            let relay = platform_relay.as_ref().and_then(|relay| relay.registration_for(source));
-                            match (&registration, relay) {
-                                (Some(expected), Some(actual)) => Arc::ptr_eq(expected, &actual),
-                                (None, None) => source.ip().is_loopback(),
-                                _ => false,
-                            }
-                        });
+                    Some(Ok(Ok((ActiveOpening::Auxiliary(Some(role), stream), from_sync)))) => {
+                        let same_route = match (via_sync, from_sync) {
+                            (true, true) => stream.get_ref().peer_addr().ok().is_some_and(|source| {
+                                let actual = synced_relay.as_ref().and_then(|relay| relay.registration_for(source));
+                                registration.as_ref().zip(actual).is_some_and(|(expected, actual)| Arc::ptr_eq(expected, &actual))
+                            }),
+                            (false, false) => id_session.is_none() || stream.get_ref().peer_addr().ok().is_some_and(|source| {
+                                let relay = platform_relay.as_ref().and_then(|relay| relay.registration_for(source));
+                                match (&registration, relay) {
+                                    (Some(expected), Some(actual)) => Arc::ptr_eq(expected, &actual),
+                                    (None, None) => source.ip().is_loopback(),
+                                    _ => false,
+                                }
+                            }),
+                            _ => false,
+                        };
                         if same_route {
                             let _ = auxiliary.try_send((role, stream));
                         }
                     }
-                    Some(Ok(Ok(ActiveOpening::AccountExchange(tcp)))) => {
+                    Some(Ok(Ok((ActiveOpening::AccountExchange(tcp), _)))) => {
                         start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), notify.clone());
                     }
                     _ => {}
@@ -891,64 +940,81 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
             result
         },
         |connection, attempt| {
-            let attempt = match (connection.stream.get_ref().peer_addr(), connection.account.as_ref(), key.as_ref()) {
-                (Ok(addr), Some(route), _) => {
+            let attempt = match (connection.stream.get_ref().peer_addr(), &connection.route, key.as_ref()) {
+                (Ok(addr), super::tailnet::ViewerRoute::Account(route), _) => {
                     attempt.with_trusted_auxiliary(addr, route.credential.id, route.credential.key.clone()).with_datagrams(route.datagram_endpoint())
                 }
-                (Ok(addr), None, Some(key)) => attempt.with_auxiliary(addr, key.clone()).with_datagrams(addr),
+                (Ok(addr), _, Some(key)) => attempt.with_auxiliary(addr, key.clone()).with_datagrams(addr),
                 _ => attempt,
             };
             let (frame, sink) = (frame.clone(), sink.clone());
             async move {
-                if let Some(mut route) = connection.account {
-                    let mut label = route.label();
-                    sink.account_route(label.clone());
-                    sink.account_identity(route.device.clone(), route.credential.persistent.then(|| route.credential.clone()));
-                    sink.account_tools(route.tools());
-                    let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), route.relay());
-                    let valid = async {
-                        while route.valid() {
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
-                    };
-                    let labels = async {
-                        loop {
-                            let current = route.observed_label().await;
-                            if current != label {
-                                label = current;
-                                sink.account_route(label.clone());
+                use super::tailnet::ViewerRoute;
+                match connection.route {
+                    ViewerRoute::Account(mut route) => {
+                        let mut label = route.label();
+                        sink.account_route(label.clone());
+                        sink.account_identity(route.device.clone(), route.credential.persistent.then(|| route.credential.clone()));
+                        sink.account_tools(route.tools());
+                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), route.relay());
+                        let valid = async {
+                            while route.valid() {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
                             }
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
-                    };
-                    let end = tokio::select! {
-                        end = session => end,
-                        () = valid => super::account_routes::ViewerRoute::revoked_result(),
-                        () = labels => super::account_routes::ViewerRoute::revoked_result(),
-                    };
-                    sink.account_tools(None);
-                    route.report(&end);
-                    return end;
-                }
-                let Some((bridge, mut previous)) = connection.tailnet else {
-                    sink.tailnet_route(None);
-                    return viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, None).await;
-                };
-                sink.tailnet_route(Some(bridge.route(previous.clone())));
-                let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), None);
-                let updates = async {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-                        let current = bridge.peer_route().await;
-                        if current != previous {
-                            sink.tailnet_route(Some(bridge.route(current.clone())));
-                            previous = current;
+                        };
+                        let labels = async {
+                            loop {
+                                let current = route.observed_label().await;
+                                if current != label {
+                                    label = current;
+                                    sink.account_route(label.clone());
+                                }
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            }
+                        };
+                        let end = tokio::select! {
+                            end = session => end,
+                            () = valid => super::account_routes::ViewerRoute::revoked_result(),
+                            () = labels => super::account_routes::ViewerRoute::revoked_result(),
+                        };
+                        sink.account_tools(None);
+                        route.report(&end);
+                        end
+                    }
+                    ViewerRoute::SyncedRelay(route) => {
+                        sink.tailnet_route(None);
+                        sink.account_route(route.label());
+                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, Some(route.bridge.clone()));
+                        tokio::select! {
+                            end = session => end,
+                            () = route.withdrawn() => ViewerEnd {
+                                reason: "账号中继配置已撤销或更改".into(),
+                                host_ended: false, retryable: false, local_stop: false,
+                            },
                         }
                     }
-                };
-                tokio::select! {
-                    end = session => end,
-                    () = updates => unreachable!("route updates stop when the session ends"),
+                    ViewerRoute::Direct => {
+                        sink.tailnet_route(None);
+                        viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, None).await
+                    }
+                    ViewerRoute::Tailnet(bridge, mut previous) => {
+                        sink.tailnet_route(Some(bridge.route(previous.clone())));
+                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), None);
+                        let updates = async {
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                                let current = bridge.peer_route().await;
+                                if current != previous {
+                                    sink.tailnet_route(Some(bridge.route(current.clone())));
+                                    previous = current;
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            end = session => end,
+                            () = updates => unreachable!("route updates stop when the session ends"),
+                        }
+                    }
                 }
             }
         },
