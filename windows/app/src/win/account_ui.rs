@@ -39,6 +39,7 @@ pub(super) const ACCOUNT_PAIRING_LABEL: usize = 1429;
 pub(super) const ACCOUNT_REGISTER: usize = 1430;
 pub(super) const ACCOUNT_MAIL_STATUS: usize = 1432;
 pub(super) const ACCOUNT_RESET: usize = 1431;
+pub(super) const ACCOUNT_MAPPING: usize = 1434;
 pub(super) const ID_OPEN: usize = 1440;
 pub(super) const ID_OPEN_REASON: usize = 1441;
 pub(super) const ID_TARGET: usize = 1442;

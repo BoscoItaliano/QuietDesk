@@ -1272,6 +1272,19 @@ impl Main {
         if self.account_ui.dirty {
             return;
         }
+        if id == ACCOUNT_MAPPING {
+            let Some(state) = account.snapshot() else { return };
+            let Some(member) = state.membership() else { return };
+            let Some(uuid) = self.account_selected(ACCOUNT_DEVICES) else { return self.alert("请先选择设备") };
+            let Some(device) = state.devices.iter().find(|peer| peer.device.uuid == uuid && !peer.local && peer.status == DeviceStatus::Connectable) else {
+                return self.alert("请选择已开启共享的另一台账号设备");
+            };
+            let target = super::account_routes::ViewerTarget::new(account, member, device.device.nid, Some(uuid), None, None);
+            if let Err(error) = canvas::open_account_device_mapping(self.window, &self.runtime, target) {
+                self.alert(&format!("无法打开 TCP 端口映射：{error}"));
+            }
+            return;
+        }
         let checked = |id| self.message(id, BM_GETCHECK, 0, 0) == 1;
         let (operation, params, action) = match id {
             ACCOUNT_PROBE => {
@@ -1948,7 +1961,8 @@ impl Main {
                 | ACCOUNT_CONFIRM_DIRECT
                 | ACCOUNT_CONNECT
                 | ACCOUNT_REGISTER
-                | ACCOUNT_RESET,
+                | ACCOUNT_RESET
+                | ACCOUNT_MAPPING,
                 BN_CLICKED,
             ) => self.account_command(id),
             (TAB_ID_SHARING, BN_CLICKED) => {

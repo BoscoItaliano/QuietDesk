@@ -7,14 +7,17 @@ use crate::tls::{self, CredentialScope, SecureStream};
 use crate::wire::{self, Message, MessageKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 const CHUNK_BYTES: usize = 16 * 1024;
@@ -206,21 +209,30 @@ pub struct PortMappingViewerConfig {
     pub on_state: Option<Arc<dyn Fn(PortMappingState) + Send + Sync>>,
 }
 
+type RoutedConnection = Pin<Box<dyn Future<Output = Result<SecureStream>> + Send>>;
+type MappingConnector = dyn Fn() -> RoutedConnection + Send + Sync;
+
 #[derive(Clone)]
-struct MappingEndpoint {
-    host: String,
-    port: u16,
-    key: PairingKey,
-    credential: Option<(Uuid, CredentialScope)>,
+enum MappingEndpoint {
+    Direct { host: String, port: u16, key: PairingKey, credential: Option<(Uuid, CredentialScope)> },
+    Routed(Arc<MappingConnector>),
 }
 
 impl MappingEndpoint {
     async fn connect(&self) -> Result<SecureStream> {
-        match self.credential {
-            Some((id, scope)) => tls::connect_trusted_port_mapping(&self.host, self.port, id, &self.key, scope).await,
-            None => tls::connect_port_mapping(&self.host, self.port, &self.key).await,
+        match self {
+            Self::Direct { host, port, key, credential: Some((id, scope)) } => tls::connect_trusted_port_mapping(host, *port, *id, key, *scope).await,
+            Self::Direct { host, port, key, credential: None } => tls::connect_port_mapping(host, *port, key).await,
+            Self::Routed(dial) => dial().await,
         }
     }
+}
+
+struct MappingRequest {
+    target: PortMappingTarget,
+    local_port: u16,
+    device_id: Option<Uuid>,
+    on_state: Option<Arc<dyn Fn(PortMappingState) + Send + Sync>>,
 }
 
 pub struct PortMappingViewer {
@@ -240,7 +252,24 @@ impl PortMappingViewer {
         Self::start_with(cfg, Some((id, scope)))
     }
 
+    /// Uses the authenticated route for the authorization channel and for each attached TCP flow.
+    pub fn start_routed<F, Fut>(target: PortMappingTarget, local_port: u16, connect: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<SecureStream>> + Send + 'static,
+    {
+        let endpoint = MappingEndpoint::Routed(Arc::new(move || Box::pin(connect())));
+        let request = MappingRequest { target, local_port, device_id: None, on_state: None };
+        Self::start_endpoint(request, endpoint)
+    }
+
     fn start_with(cfg: PortMappingViewerConfig, credential: Option<(Uuid, CredentialScope)>) -> Self {
+        let endpoint = MappingEndpoint::Direct { host: cfg.remote_host, port: cfg.remote_port, key: cfg.key, credential };
+        let request = MappingRequest { target: cfg.target, local_port: cfg.local_port, device_id: cfg.device_id, on_state: cfg.on_state };
+        Self::start_endpoint(request, endpoint)
+    }
+
+    fn start_endpoint(cfg: MappingRequest, endpoint: MappingEndpoint) -> Self {
         let (stop_tx, stop_rx) = watch::channel(false);
         let local_port = Arc::new(AtomicU16::new(cfg.local_port));
         let active_connections = Arc::new(AtomicUsize::new(0));
@@ -250,7 +279,7 @@ impl PortMappingViewer {
         let ac = active_connections.clone();
         let st = state.clone();
         tokio::spawn(async move {
-            run_viewer(cfg, credential, lp, ac, st, stop_rx).await;
+            run_viewer(cfg, endpoint, lp, ac, st, stop_rx).await;
         });
 
         Self { local_port, active_connections, state, stop_tx }
@@ -294,21 +323,22 @@ fn publish_state(slot: &Mutex<PortMappingState>, cb: Option<&Arc<dyn Fn(PortMapp
 }
 
 async fn run_viewer(
-    cfg: PortMappingViewerConfig,
-    credential: Option<(Uuid, CredentialScope)>,
+    cfg: MappingRequest,
+    endpoint: MappingEndpoint,
     local_port_atomic: Arc<AtomicU16>,
     active_connections: Arc<AtomicUsize>,
     state_slot: Arc<Mutex<PortMappingState>>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    if cfg.remote_host.trim().is_empty() || cfg.remote_port == 0 {
+    if let MappingEndpoint::Direct { host, port, .. } = &endpoint
+        && (host.trim().is_empty() || *port == 0)
+    {
         publish_state(&state_slot, cfg.on_state.as_ref(), PortMappingState::Failed("被控端地址或服务端口无效".into()));
         return;
     }
 
     publish_state(&state_slot, cfg.on_state.as_ref(), PortMappingState::Authorizing);
 
-    let endpoint = MappingEndpoint { host: cfg.remote_host, port: cfg.remote_port, key: cfg.key, credential };
     let mut lease_stream = tokio::select! {
         _ = stop_rx.changed() => {
             publish_state(&state_slot, cfg.on_state.as_ref(), PortMappingState::Stopped);
@@ -394,28 +424,23 @@ async fn run_viewer(
 
     let flow_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_FLOWS));
     let handshake_gate = Arc::new(tokio::sync::Mutex::new(()));
+    let mut flows = JoinSet::new();
+    let mut lease_end = std::pin::pin!(wire::read_message(&mut lease_stream));
 
-    loop {
+    let terminal = loop {
         tokio::select! {
-            _ = stop_rx.changed() => {
-                publish_state(&state_slot, cfg.on_state.as_ref(), PortMappingState::Stopped);
-                break;
+            _ = stop_rx.changed() => break PortMappingState::Stopped,
+            lease_msg = &mut lease_end => {
+                let reason = match lease_msg {
+                    Ok(Some(msg)) => match PortMappingControl::from_message(&msg) {
+                        Ok(PortMappingControl::Rejected(reason)) => reason.explanation(),
+                        _ => "映射通道已关闭",
+                    },
+                    _ => "被控端已结束此端口映射",
+                };
+                break PortMappingState::Failed(reason.into());
             }
-            lease_msg = wire::read_message(&mut lease_stream) => {
-                match lease_msg {
-                    Ok(Some(msg)) => {
-                        if let Ok(PortMappingControl::Rejected(reason)) = PortMappingControl::from_message(&msg) {
-                            publish_state(&state_slot, cfg.on_state.as_ref(), PortMappingState::Failed(reason.explanation().into()));
-                        } else {
-                            publish_state(&state_slot, cfg.on_state.as_ref(), PortMappingState::Failed("映射通道已关闭".into()));
-                        }
-                    }
-                    _ => {
-                        publish_state(&state_slot, cfg.on_state.as_ref(), PortMappingState::Failed("被控端已结束此端口映射".into()));
-                    }
-                }
-                break;
-            }
+            _ = flows.join_next(), if !flows.is_empty() => {},
             accepted = listener.accept() => {
                 let Ok((local_tcp, _)) = accepted else { continue };
                 let Ok(permit) = flow_slots.clone().try_acquire_owned() else {
@@ -428,7 +453,7 @@ async fn run_viewer(
                 let state_ref = state_slot.clone();
                 let cb_ref = cfg.on_state.clone();
                 let flow_stop = stop_rx.clone();
-                tokio::spawn(async move {
+                flows.spawn(async move {
                     let _permit = permit;
                     handle_local_flow(
                         local_tcp,
@@ -445,8 +470,11 @@ async fn run_viewer(
                 });
             }
         }
-    }
-    let _ = stop_rx;
+    };
+    drop(listener);
+    flows.shutdown().await;
+    active_connections.store(0, Ordering::Relaxed);
+    publish_state(&state_slot, cfg.on_state.as_ref(), terminal);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -605,6 +633,53 @@ async fn bridge_mapping_stream(local_tcp: TcpStream, remote_tls: SecureStream, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn routed_mapping_stops_its_in_flight_attach_when_the_lease_closes() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let key = PairingKey::generate().unwrap();
+            let acceptor = tls::Acceptor::new(&key).unwrap();
+            let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = remote.local_addr().unwrap();
+            let target = PortMappingTarget::new("127.0.0.1", 8080).unwrap();
+            let viewer = PortMappingViewer::start_routed(target.clone(), 0, move || {
+                let key = key.clone();
+                async move { tls::connect("127.0.0.1", address.port(), &key).await }
+            });
+
+            let mut lease = acceptor.accept(remote.accept().await.unwrap().0).await.unwrap();
+            let request = wire::read_message(&mut lease).await.unwrap().unwrap();
+            assert_eq!(PortMappingControl::from_message(&request).unwrap(), PortMappingControl::Authorize { target, device_id: None });
+            let token = Uuid::new_v4();
+            write_wire_message(&mut lease, &PortMappingControl::Granted(token).to_message().unwrap()).await.unwrap();
+
+            let port = loop {
+                match viewer.current_state() {
+                    PortMappingState::Listening { port, .. } => break port,
+                    PortMappingState::Authorizing => tokio::time::sleep(Duration::from_millis(10)).await,
+                    unexpected => panic!("mapping did not reach listening: {unexpected:?}"),
+                }
+            };
+            let mut local = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let mut attachment = acceptor.accept(remote.accept().await.unwrap().0).await.unwrap();
+            let request = wire::read_message(&mut attachment).await.unwrap().unwrap();
+            assert_eq!(PortMappingControl::from_message(&request).unwrap(), PortMappingControl::Attach(token));
+
+            drop(lease);
+            let mut received = [0; 1];
+            assert_eq!(local.read(&mut received).await.unwrap(), 0);
+            assert!(!matches!(wire::read_message(&mut attachment).await, Ok(Some(_))));
+            loop {
+                match viewer.current_state() {
+                    PortMappingState::Failed(_) => break,
+                    PortMappingState::Listening { .. } => tokio::time::sleep(Duration::from_millis(10)).await,
+                    unexpected => panic!("mapping lost its lease without reporting failure: {unexpected:?}"),
+                }
+            }
+        })
+        .await
+        .expect("mapping retained a pending attachment after the route lease ended");
+    }
 
     #[test]
     fn target_accepts_only_loopback_and_private_lan_addresses() {

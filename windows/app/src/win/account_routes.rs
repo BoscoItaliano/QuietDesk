@@ -7,12 +7,13 @@ use quietdesk_core::relay::{RelayPeerPathState, RelayViewerBridge};
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
 use quietdesk_core::viewer::{ViewerEnd, read_initial_hello};
 use quietdesk_core::wire::Message;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 pub(super) struct ViewerTarget {
@@ -32,7 +33,8 @@ pub(super) struct ViewerRoute {
     account: Account,
     membership: Membership,
     route: AccountRoute,
-    dial: Dial,
+    dial: Arc<Dial>,
+    tools_owner: watch::Sender<()>,
     id_session: Option<IdSession>,
     started: i64,
     cutoff: i64,
@@ -102,18 +104,7 @@ impl ViewerTarget {
     }
 
     pub(super) async fn connect(&self) -> Result<(SecureStream, Message, ViewerRoute)> {
-        let state = self.account.snapshot().and_then(|state| state.membership());
-        if state.as_ref() != Some(&self.membership) {
-            return Err(DeskError::invalid("本机账号登录已失效"));
-        }
-        let account = self.account.clone();
-        let nid = self.nid;
-        let response = tokio::task::spawn_blocking(move || account.request("account.routes", json!({"nid":nid,"ticketRelay":true})))
-            .await
-            .map_err(|_| DeskError::platform("无法读取账号线路"))?
-            .map_err(|error| DeskError::Network(error.message))?;
-        let plan: RoutePlan = serde_json::from_value(response).map_err(|_| DeskError::invalid("账号线路计划无效"))?;
-        match plan {
+        match self.route_plan(json!({"nid": self.nid, "ticketRelay": true})).await? {
             RoutePlan::Account { target, routes } => self.connect_account(target, routes).await,
             RoutePlan::Code { session, target, routes } => {
                 let lease = IdSession::new(self.account.clone(), self.membership.clone(), session);
@@ -122,13 +113,45 @@ impl ViewerTarget {
         }
     }
 
-    async fn connect_account(&self, target: AccountDevice, routes: Vec<AccountRoute>) -> Result<(SecureStream, Message, ViewerRoute)> {
-        if self.expected.is_some_and(|expected| expected != target.uuid) {
+    async fn route_plan(&self, params: Value) -> Result<RoutePlan> {
+        let state = self.account.snapshot().and_then(|state| state.membership());
+        if state.as_ref() != Some(&self.membership) {
+            return Err(DeskError::invalid("本机账号登录已失效"));
+        }
+        let account = self.account.clone();
+        let response = tokio::task::spawn_blocking(move || account.request("account.routes", params))
+            .await
+            .map_err(|_| DeskError::platform("无法读取账号线路"))?
+            .map_err(|error| DeskError::Network(error.message))?;
+        serde_json::from_value(response).map_err(|_| DeskError::invalid("账号线路计划无效"))
+    }
+
+    fn peer_cutoff(&self, uuid: Uuid) -> Result<i64> {
+        if self.expected.is_some_and(|expected| expected != uuid) {
             return Err(DeskError::invalid("账号线路的目标与保存的设备不一致"));
         }
-        let Some(cutoff) = self.account.peer_cutoff(&self.membership, target.uuid) else {
-            return Err(DeskError::invalid("此设备已被移出账号或本机登录已失效"));
+        self.account.peer_cutoff(&self.membership, uuid).ok_or_else(|| DeskError::invalid("此设备已被移出账号或本机登录已失效"))
+    }
+
+    pub(super) async fn open_account_tools(&self) -> Result<ViewerToolsRoute> {
+        let uuid = self.expected.ok_or_else(|| DeskError::invalid("请从账号设备列表选择设备"))?;
+        let RoutePlan::Account { target, routes } = self.route_plan(json!({"uuid": uuid, "ticketRelay": true})).await? else {
+            return Err(DeskError::invalid("账号设备线路计划无效"));
         };
+        let cutoff = self.peer_cutoff(target.uuid)?;
+        let (_, credential, dial) = self.authorize_account(target.uuid, routes).await?;
+        let route = ViewerToolsRoute {
+            credential,
+            owner: ToolsOwner::Account { account: self.account.clone(), member: self.membership.clone(), peer: target.uuid, cutoff, dial: Arc::new(dial) },
+        };
+        if !route.active() {
+            return Err(tools_ended());
+        }
+        Ok(route)
+    }
+
+    async fn connect_account(&self, target: AccountDevice, routes: Vec<AccountRoute>) -> Result<(SecureStream, Message, ViewerRoute)> {
+        let cutoff = self.peer_cutoff(target.uuid)?;
         self.secret.lock().unwrap().take();
         let cached = self.cached.lock().unwrap().clone();
         if let Some((route, credential, cached_cutoff)) = cached
@@ -145,6 +168,16 @@ impl ViewerTarget {
         }
         self.cached.lock().unwrap().take();
 
+        let (route, credential, dial) = self.authorize_account(target.uuid, routes).await?;
+        let (stream, hello) = dial.trusted(&credential).await?;
+        if self.account.peer_cutoff(&self.membership, target.uuid).is_none_or(|now| now > cutoff) {
+            return Err(DeskError::invalid("账号状态在握手期间发生变化"));
+        }
+        *self.cached.lock().unwrap() = Some((route.clone(), credential.clone(), cutoff));
+        Ok((stream, hello, self.connection(target, route, credential, dial, None, cutoff)))
+    }
+
+    async fn authorize_account(&self, target: Uuid, routes: Vec<AccountRoute>) -> Result<(AccountRoute, AccountCredential, Dial)> {
         let mut failure = no_route();
         let mut old_host = !routes.is_empty();
         for route in routes {
@@ -156,7 +189,7 @@ impl ViewerTarget {
                     continue;
                 }
             };
-            let result = match request_account(tcp, &self.account, target.uuid).await {
+            let result = match request_account(tcp, &self.account, target).await {
                 Ok(result) => result,
                 Err(error) if error.retry_next_route() => {
                     old_host &= error.closed_after_prefix();
@@ -167,19 +200,14 @@ impl ViewerTarget {
             };
             let credential = match result {
                 ExchangeResult::Approved { credential, host }
-                    if host.uuid == target.uuid && credential.scope == CredentialScope::Full && credential.exp > unix_time() && !credential.persistent =>
+                    if host.uuid == target && credential.scope == CredentialScope::Full && credential.exp > unix_time() && !credential.persistent =>
                 {
                     credential
                 }
                 ExchangeResult::Approved { .. } => return Err(DeskError::invalid("账号会话凭据无效")),
                 ExchangeResult::Rejected(rejection) => return Err(DeskError::invalid(rejection.message)),
             };
-            let (stream, hello) = dial.trusted(&credential).await?;
-            if self.account.peer_cutoff(&self.membership, target.uuid).is_none_or(|now| now > cutoff) {
-                return Err(DeskError::invalid("账号状态在握手期间发生变化"));
-            }
-            *self.cached.lock().unwrap() = Some((route.clone(), credential.clone(), cutoff));
-            return Ok((stream, hello, self.connection(target, route, credential, dial, None, cutoff)));
+            return Ok((route, credential, dial));
         }
         if old_host {
             return Err(DeskError::invalid("对端版本不支持账号直连，请升级对端或改用配对码连接。"));
@@ -316,7 +344,8 @@ impl ViewerTarget {
             membership: self.membership.clone(),
             device,
             route,
-            dial,
+            dial: Arc::new(dial),
+            tools_owner: watch::channel(()).0,
             id_session,
             started: unix_time(),
             cutoff,
@@ -363,13 +392,19 @@ impl ViewerRoute {
     }
 
     pub fn valid(&self) -> bool {
-        let lifetime = self.credential.persistent || self.credential.exp > unix_time();
-        lifetime
+        credential_current(&self.credential)
             && if let Some(id) = &self.id_session {
                 id.valid()
             } else {
                 self.account.peer_cutoff(&self.membership, self.device.uuid).is_some_and(|current| current <= self.cutoff)
             }
+    }
+
+    pub(super) fn tools(&self) -> Option<ViewerToolsRoute> {
+        (self.credential.scope == CredentialScope::Full && self.valid()).then(|| ViewerToolsRoute {
+            credential: self.credential.clone(),
+            owner: ToolsOwner::Viewer { dial: Arc::downgrade(&self.dial), ended: self.tools_owner.subscribe() },
+        })
     }
 
     pub fn datagram_endpoint(&self) -> SocketAddr {
@@ -403,5 +438,71 @@ impl ViewerRoute {
                 let _ = account.request("account.session.report", params);
             }
         }));
+    }
+}
+
+fn credential_current(credential: &AccountCredential) -> bool {
+    credential.persistent || credential.exp > unix_time()
+}
+
+fn tools_ended() -> DeskError {
+    DeskError::invalid("账号授权已结束，或此设备已被移出账号")
+}
+
+#[derive(Clone)]
+enum ToolsOwner {
+    Viewer { dial: Weak<Dial>, ended: watch::Receiver<()> },
+    Account { dial: Arc<Dial>, account: Account, member: Membership, peer: Uuid, cutoff: i64 },
+}
+
+#[derive(Clone)]
+pub struct ViewerToolsRoute {
+    credential: AccountCredential,
+    owner: ToolsOwner,
+}
+
+impl ViewerToolsRoute {
+    pub(super) fn active(&self) -> bool {
+        credential_current(&self.credential)
+            && match &self.owner {
+                ToolsOwner::Viewer { ended, .. } => ended.has_changed().is_ok(),
+                ToolsOwner::Account { account, member, peer, cutoff, .. } => account.peer_cutoff(member, *peer).is_some_and(|current| current <= *cutoff),
+            }
+    }
+
+    pub(super) async fn closed(&self) {
+        if let ToolsOwner::Viewer { ended, .. } = &self.owner {
+            let _ = ended.clone().changed().await;
+            return;
+        }
+        while self.active() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    pub(super) async fn connect_mapping(&self) -> Result<SecureStream> {
+        self.connect(async |tcp, credential| tls::connect_trusted_port_mapping_on(tcp, credential.id, &credential.key, credential.scope).await).await
+    }
+
+    async fn connect(&self, handshake: impl AsyncFnOnce(TcpStream, &AccountCredential) -> Result<SecureStream>) -> Result<SecureStream> {
+        if !self.active() {
+            return Err(tools_ended());
+        }
+        let dial = match &self.owner {
+            ToolsOwner::Viewer { dial, .. } => dial.upgrade().ok_or_else(tools_ended)?,
+            ToolsOwner::Account { dial, .. } => dial.clone(),
+        };
+        let stream = tokio::select! {
+            biased;
+            () = self.closed() => return Err(tools_ended()),
+            result = async {
+                let tcp = dial.connect(Duration::from_secs(8)).await?;
+                handshake(tcp, &self.credential).await
+            } => result?,
+        };
+        if !self.active() {
+            return Err(tools_ended());
+        }
+        Ok(stream)
     }
 }
