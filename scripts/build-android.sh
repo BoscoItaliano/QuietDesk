@@ -178,8 +178,8 @@ package_apk() {
     for abi in "${abis[@]}"; do
         mkdir -p "$stage/lib/$abi"
         cp "$jni_stage/$abi/"*.so "$stage/lib/$abi/"
-        # Native libraries stored uncompressed (-0) for 16 KB page-aligned direct mmap on Android 15+.
-        (cd "$stage" && zip -q -0 "$raw_apk" "lib/$abi/"*.so)
+        # Android extracts these 16 KB-aligned libraries at install time. Compress them to fit the updater's 64 MiB limit.
+        (cd "$stage" && zip -q -9 "$raw_apk" "lib/$abi/"*.so)
     done
 
     "$zipalign" -P 16 -f 4 "$raw_apk" "$aligned_apk"

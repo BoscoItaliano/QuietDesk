@@ -67,7 +67,7 @@ python3 scripts/package-app.py
 
 [android-toolchain.sh](../scripts/android-toolchain.sh) 由构建脚本加载。它解析或下载并校验 NDK r27c，配置 API 29 的 Clang 与 Rust 的 `aarch64-linux-android`、`x86_64-linux-android` 目标。用 `ANDROID_HOME` 指定 SDK，可用 `QUIETDESK_ANDROID_PLATFORM`、`QUIETDESK_ANDROID_BUILD_TOOLS` 固定已安装的 SDK 包。Java 与资源通过 `javac`、`aapt2`、`d8` 直接打包，`android/rust-jni` 生成 `libquietdesk_mobile_jni.so`，Go 另生成 `libquietdesk_tailnet.so`。
 
-[build-android.sh](../scripts/build-android.sh) 接受 `all`、`arm64`、`x86_64`。默认 `all` 输出 arm64-v8a 专用包和含 arm64-v8a、x86_64 的 universal 包到 `outputs/android/`，可用 `QUIETDESK_ANDROID_WORK_DIR` 和 `QUIETDESK_ANDROID_DIST_DIR` 隔离。原生库链接设置 16 KB ELF 页对齐，APK 以内置未压缩 `.so` 配合 `zipalign -P 16`，打包后执行 `zipalign -c -P 16 4` 与 `apksigner verify --print-certs`。ZIP 对齐和设备上加载原生库是两个验收点，后者需要 16 KB 页设备或对应测试环境。
+[build-android.sh](../scripts/build-android.sh) 接受 `all`、`arm64`、`x86_64`。默认 `all` 输出 arm64-v8a 专用包和含 arm64-v8a、x86_64 的 universal 包到 `outputs/android/`，可用 `QUIETDESK_ANDROID_WORK_DIR` 和 `QUIETDESK_ANDROID_DIST_DIR` 隔离。APK 压缩 `.so` 以符合应用内更新的 64 MiB 上限，Android 在安装时解压原生库。原生库使用 16 KB ELF 页对齐，打包后执行 `zipalign -c -P 16 4` 与 `apksigner verify --print-certs`。设备上加载原生库需要 16 KB 页设备或对应测试环境验证。
 
 本地开发默认用工作目录内的开发密钥。配置发布签名时使用仓库外密钥库和 `QUIETDESK_ANDROID_KEYSTORE`、`QUIETDESK_ANDROID_KEYSTORE_PASS`、`QUIETDESK_ANDROID_KEY_ALIAS`，可用 `QUIETDESK_ANDROID_SIGNING_CERT_SHA256` 固定预期签名者。跨版本升级需要同包名与系统接受的签名身份。设备运行与升级边界见 [移动端实施状态](mobile-plan.md)。
 
