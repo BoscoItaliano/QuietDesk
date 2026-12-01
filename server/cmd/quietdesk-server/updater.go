@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 
 	"quietdesk/server/internal/updater"
 )
@@ -15,6 +16,7 @@ import (
 func runUpdater(ctx context.Context, args []string, stderr io.Writer) error {
 	var cfg updater.DaemonConfig
 	var tokenFile string
+	var healthcheck bool
 	flags := flag.NewFlagSet("updater", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.StringVar(&cfg.SocketPath, "docker-socket", envOr("QUIETDESK_DOCKER_SOCKET", "/var/run/docker.sock"), "Docker Engine Unix socket path")
@@ -25,6 +27,7 @@ func runUpdater(ctx context.Context, args []string, stderr io.Writer) error {
 	flags.StringVar(&cfg.TargetContainer, "target-container", os.Getenv("QUIETDESK_UPDATE_TARGET_CONTAINER"), "optional explicit container name or ID")
 	flags.StringVar(&tokenFile, "registry-token-file", os.Getenv("QUIETDESK_UPDATE_TOKEN_FILE"), "optional 0600 registry token file")
 	flags.BoolVar(&cfg.AllowLocal, "allow-local", os.Getenv("QUIETDESK_UPDATER_ALLOW_LOCAL") == "true", "allow preloaded local images without remote pull")
+	flags.BoolVar(&healthcheck, "healthcheck", false, "verify the updater daemon heartbeat file is fresh and exit")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -33,6 +36,16 @@ func runUpdater(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 	if flags.NArg() != 0 {
 		return errors.New("unexpected arguments for updater")
+	}
+	if healthcheck {
+		var status updater.DaemonStatus
+		if err := updater.ReadJSON(cfg.IPCDir, updater.StatusFile, &status); err != nil {
+			return err
+		}
+		if !status.IsOnline(time.Now()) {
+			return errors.New("updater daemon heartbeat is stale")
+		}
+		return nil
 	}
 	if strings.TrimSpace(tokenFile) != "" {
 		info, err := os.Lstat(tokenFile)

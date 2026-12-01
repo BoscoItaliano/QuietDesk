@@ -47,7 +47,11 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
-      disable: true
+      test: [CMD, /usr/local/bin/quietdesk-server, updater, --healthcheck]
+      interval: 5s
+      timeout: 3s
+      start_period: 5s
+      retries: 6
     logging:
       driver: json-file
       options:
