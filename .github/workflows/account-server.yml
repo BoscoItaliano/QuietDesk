@@ -27,3 +27,14 @@ jobs:
         run: ./scripts/run-account-headscale-checks.sh
       - name: Exercise isolated Docker deployment twice
         run: python3 scripts/check-server-docker.py
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+        with:
+          platforms: arm64
+      - name: Cross-build both image architectures
+        run: |
+          mkdir -p work
+          docker buildx create --use --driver docker-container
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --build-arg SERVER_REVISION="${GITHUB_SHA}" \
+            --output type=oci,dest=work/quietdesk-server.oci.tar \
+            -f server/deploy/Dockerfile .
