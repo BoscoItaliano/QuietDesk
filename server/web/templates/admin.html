@@ -3,12 +3,12 @@
 {{define "network-badge"}}<span class="badge status-dot {{if not .Enabled}}badge-neutral{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}badge-danger{{else if eq .Health.CheckedAt 0}}badge-warn{{else}}badge-ok{{end}}">{{if not .Enabled}}已停用{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}异常{{else if eq .Health.CheckedAt 0}}待检查{{else}}正常{{end}}</span>{{end}}
 
 {{define "accounts"}}{{$d := .Data}}
-<form method="get" class="filters account-filters">
+<form method="get" class="filters account-filters joined-toolbar">
 <label>用户名、名称或邮箱
-<input name="q" value="{{$d.Query}}"></label>
+<input name="q" value="{{$d.Query}}" placeholder="搜索账号用户名、显示名称或邮箱…"></label>
 <div class="filter-actions"><button>查询</button>{{if $d.Query}}<a class="btn-secondary" href="/admin/accounts">重置</a>{{end}}</div></form>
-<div class="table-wrap">
-<table>
+<div class="table-wrap joined-table">
+<table class="has-actions">
 <thead>
 <tr>
 <th>账号</th>
@@ -16,35 +16,44 @@
 <th>角色</th>
 <th>状态</th>
 <th>设备</th>
-<th>操作</th></tr></thead>
+<th class="col-actions">操作</th></tr></thead>
 <tbody>{{range $d.Items}}
 <tr>
-<td><strong>{{.Username}}</strong><small>{{.Name}}</small></td>
-<td>{{.Email}}</td>
+<td><div class="entity-cell"><span class="entity-avatar" aria-hidden="true">{{initial .Username}}</span><div><strong>{{.Username}}</strong><small>{{.Name}}</small></div></div></td>
+<td class="muted">{{if .Email}}{{.Email}}{{else}}—{{end}}</td>
 <td>{{template "role-badge" .Role}}</td>
 <td>{{template "account-status" .Status}}</td>
-<td>{{.Devices}}</td>
-<td>{{if .Manageable}}<a class="btn-secondary btn-sm" href="/admin/accounts/{{.ID}}">管理</a>{{end}}</td></tr>{{else}}
+<td class="mono">{{.Devices}}</td>
+<td class="col-actions">{{if .Manageable}}<a class="btn-secondary btn-sm" href="/admin/accounts/{{.ID}}">管理</a>{{end}}</td></tr>{{else}}
 <tr>
-<td colspan="6">没有匹配的账号</td></tr>{{end}}</tbody></table></div>
+<td colspan="6" class="empty-cell">没有匹配的账号</td></tr>{{end}}</tbody></table></div>
 <section class="panel">
-<h2>创建账号</h2>
+<div class="panel-head"><div><h2>创建账号</h2><p class="panel-sub">手动开通新成员或管理员账号并下发初始登录密码</p></div></div>
 <form method="post" class="form-grid">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>用户名
-<input name="username" required></label>
+<input name="username" placeholder="英文、数字或连字符" required></label>
 <label>显示名称
-<input name="displayName"></label>
+<input name="displayName" placeholder="选填备注名"></label>
 <label>邮箱
-<input type="email" name="email"></label>
+<input type="email" name="email" placeholder="user@example.com"></label>
 <label>初始密码
-<input type="password" name="password" autocomplete="new-password" required></label>
+<input type="password" name="password" autocomplete="new-password" placeholder="设置初始登录密码" required></label>
 <label>角色<select name="role"><option value="user">普通用户</option>{{if $d.Super}}<option value="admin">管理员</option><option value="superadmin">超级管理员</option>{{end}}</select></label>
-<div class="form-actions"><button>创建</button></div></form></section>{{end}}
+<div class="form-actions"><span class="foot-note">创建后可在账号详情中进一步调整中继带宽与功能权限。</span><button>创建</button></div></form></section>{{end}}
 {{define "account"}}{{$d := .Data}}
-<div class="panel account-summary"><div class="account-identity"><strong>{{$d.Item.Username}}</strong>{{template "role-badge" $d.Item.Role}}{{template "account-status" $d.Item.Status}}{{if $d.Item.Email}}<span class="muted">{{$d.Item.Email}}</span>{{end}}</div><a class="btn-secondary btn-sm" href="/admin/accounts">返回账号列表</a></div>
+<div class="panel account-summary">
+  <div class="account-identity">
+    <span class="entity-avatar entity-avatar-lg" aria-hidden="true">{{initial $d.Item.Username}}</span>
+    <div>
+      <div class="identity-row"><strong>{{$d.Item.Username}}</strong>{{template "role-badge" $d.Item.Role}}{{template "account-status" $d.Item.Status}}</div>
+      <small class="muted">{{if $d.Item.Name}}{{$d.Item.Name}} · {{end}}{{if $d.Item.Email}}{{$d.Item.Email}}{{else}}未绑定邮箱{{end}}</small>
+    </div>
+  </div>
+  <a class="btn-secondary btn-sm" href="/admin/accounts">← 返回账号列表</a>
+</div>
 <section class="panel">
-<h2>角色、设备与权限</h2>
+<div class="panel-head"><div><h2>角色、设备与权限</h2><p class="panel-sub">控制账号的系统管理级别、最大登记设备数及连接能力开关</p></div></div>
 <form method="post" class="form-grid cols-2">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>角色<select name="role">{{if $d.Super}}<option value="user"{{if eq $d.Item.Role "user"}} selected{{end}}>普通用户</option><option value="admin"{{if eq $d.Item.Role "admin"}} selected{{end}}>管理员</option><option value="superadmin"{{if eq $d.Item.Role "superadmin"}} selected{{end}}>超级管理员</option>{{else}}<option value="user">普通用户</option>{{end}}</select></label>
@@ -59,55 +68,55 @@
 <input type="checkbox" name="idConnectOut"{{if $d.Permissions.IDConnectOut}} checked{{end}}>发起 ID 连接</label>
 <label class="checkbox">
 <input type="checkbox" name="idConnectIn"{{if $d.Permissions.IDConnectIn}} checked{{end}}>接受 ID 连接</label></div>
-<div class="form-actions"><button name="action" value="details">保存</button></div></form>
+<div class="form-actions"><span class="foot-note">权限变更将实时推送至该账号下所有在线终端。</span><button name="action" value="details">保存</button></div></form>
 {{if $d.SuspendedUntil}}<div class="callout callout-warn action-row"><span>发起 ID 连接已自动暂停至 {{formatTime $d.SuspendedUntil}}。</span>
-<form method="post" class="inline"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="secondary" name="action" value="clear-id-suspension">解除暂停</button></form></div>{{else}}
+<form method="post" class="inline"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="secondary btn-sm" name="action" value="clear-id-suspension">解除暂停</button></form></div>{{else}}
 <p class="callout muted">发起 ID 连接当前未自动暂停。</p>{{end}}</section>
-<section class="panel"><h2>平台中继用量</h2>
+<section class="panel">
+<div class="panel-head"><div><h2>平台中继用量</h2><p class="panel-sub">单独覆盖单账号转发带宽与日流量配额，并审阅近 30 日用量流水</p></div></div>
 <form method="post" class="form-grid cols-2">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>限速（kbps）<input type="number" min="0" name="relayKbps" value="{{with $d.RelayUsage.Overrides.Kbps}}{{.}}{{end}}" placeholder="继承默认值"></label>
 <label>每日上限（字节）<input type="number" min="0" name="relayDailyBytes" value="{{with $d.RelayUsage.Overrides.DailyBytes}}{{.}}{{end}}" placeholder="继承默认值"></label>
 <p class="callout span-all">当前生效限速 {{if $d.RelayUsage.Effective.Kbps}}{{$d.RelayUsage.Effective.Kbps}} kbps{{else}}不限{{end}}，每日上限 {{if $d.RelayUsage.Effective.DailyBytes}}{{$d.RelayUsage.Effective.DailyBytes}} 字节{{else}}不限{{end}}。留空继承，填写 0 表示不限。</p>
-<div class="form-actions"><button name="action" value="relay-usage">保存中继配额</button></div></form>
+<div class="form-actions"><span class="foot-note">按 UTC 自然日统计各中继节点汇总字节数。</span><button name="action" value="relay-usage">保存中继配额</button></div></form>
 <h3>近 30 日已上报用量（UTC）</h3>
 <div class="table-wrap inset-table"><table><thead><tr><th>日期</th><th>TCP 字节</th><th>UDP 字节</th><th>累计转接秒</th></tr></thead>
 <tbody>{{range $d.RelayUsage.History}}<tr><td>{{.Date}}</td><td>{{.TCP}}</td><td>{{.UDP}}</td><td>{{.Seconds}}</td></tr>{{else}}
-<tr><td colspan="4">暂无已上报用量</td></tr>{{end}}</tbody></table></div></section>
+<tr><td colspan="4" class="empty-cell">暂无已上报用量</td></tr>{{end}}</tbody></table></div></section>
 <div class="cards account-actions">
 <section class="panel">
-<h2>重置密码</h2>
+<div class="panel-head"><div><h2>重置密码</h2><p class="panel-sub">强制重设登录口令并立即登出该账号全部已绑定终端</p></div></div>
 <form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>新密码
-<input type="password" name="password" autocomplete="new-password" required></label>
-<button name="action" value="reset">重置并登出设备</button></form></section>
-<section class="panel">
-<h2>账号状态</h2>
-<p class="muted">停用账号后可重新启用。删除账号也会移除其设备。</p>
-<form method="post" class="inline">
+<input type="password" name="password" autocomplete="new-password" placeholder="输入新登录密码" required></label>
+<div class="form-actions"><button name="action" value="reset">重置并登出设备</button></div></form></section>
+<section class="panel danger-panel">
+<div class="panel-head"><div><h2>账号状态</h2><p class="panel-sub">停用账号后可随时重新恢复；删除操作不可逆并将清理关联设备</p></div></div>
+<form method="post" class="form-actions">
 <input type="hidden" name="csrf" value="{{.CSRF}}">{{if eq $d.Item.Status "disabled"}}
 <button name="action" value="enable">启用账号</button>{{else}}
 <button class="secondary" name="action" value="disable">停用账号</button>{{end}}
 <button class="danger" name="action" value="delete" data-confirm="删除账号及其设备？">删除账号</button></form></section></div>{{end}}
 {{define "networks"}}{{$d:=.Data}}
 <div class="table-wrap">
-<table class="networks-table">
+<table class="networks-table has-actions">
 <thead>
 <tr>
 <th>实例</th>
 <th>账号 / 节点</th>
 <th>健康与密钥</th>
-<th>操作</th></tr></thead>
+<th class="col-actions">操作</th></tr></thead>
 <tbody>{{range $instance := $d.Instances}}
 <tr>
 <td><strong>{{.Name}}</strong><small class="mono">{{.ControlURL}}</small>{{if .Drain}}<small class="badge badge-warn">已停止分配</small>{{end}}</td>
-<td class="capacity-cell">{{.OccupiedAccounts}} / {{.MaxAccounts}} 账号
-<progress class="meter{{if ge .OccupiedAccounts .MaxAccounts}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.OccupiedAccounts}}" max="{{.MaxAccounts}}" aria-label="{{.Name}}账号容量"></progress>{{if .ReservedAccounts}}<small>其中迁移保留 {{.ReservedAccounts}}</small>{{end}}<div>{{.Health.Nodes}} / {{.MaxNodes}} 节点</div>
+<td class="capacity-cell"><div class="cap-line"><span>{{.OccupiedAccounts}} / {{.MaxAccounts}} 账号</span></div>
+<progress class="meter{{if ge .OccupiedAccounts .MaxAccounts}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.OccupiedAccounts}}" max="{{.MaxAccounts}}" aria-label="{{.Name}}账号容量"></progress>{{if .ReservedAccounts}}<small>其中迁移保留 {{.ReservedAccounts}}</small>{{end}}<div class="cap-line"><span>{{.Health.Nodes}} / {{.MaxNodes}} 节点</span></div>
 <progress class="meter{{if ge .Health.Nodes .MaxNodes}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.Health.Nodes}}" max="{{.MaxNodes}}" aria-label="{{.Name}}节点容量"></progress>{{if or (ge .OccupiedAccounts .MaxAccounts) (ge .Health.Nodes .MaxNodes)}}<small class="badge badge-danger">容量已满</small>{{end}}<small>{{if .GrantsEnabled}}有效互通授权 {{index $d.GrantCounts .ID}} / {{.MaxActiveGrants}}{{else}}临时互通授权已关闭{{end}}</small></td>
 <td>{{template "network-badge" .}}{{if .Health.Version}}<small>版本 {{.Health.Version}}</small>{{end}}{{if .APIKeyExpiresAt}}<small>密钥到期 {{formatTime .APIKeyExpiresAt}}</small>{{end}}</td>
-<td>
-<form method="post" class="action-row">
+<td class="col-actions">
+<form method="post" class="action-row justify-end">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.ID}}"><a class="btn-secondary btn-sm" href="/admin/networks?id={{.ID}}#edit-network">编辑</a>
 <button class="secondary btn-sm" name="action" value="check">自检</button>
@@ -116,28 +125,28 @@
 {{range .Health.Orphans}}
 <tr>
 <td colspan="3">孤儿节点 {{.Hostname}} · {{.User}}</td>
-<td>
-<form method="post">
+<td class="col-actions">
+<form method="post" class="inline justify-end">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{$instance.ID}}">
 <input type="hidden" name="node" value="{{.ID}}">
 <button class="danger btn-sm" name="action" value="orphan" data-confirm="清理此孤儿节点？">清理</button></form></td></tr>{{end}}{{else}}
 <tr>
-<td colspan="4">尚未接入 Headscale</td></tr>{{end}}</tbody></table></div>
+<td colspan="4" class="empty-cell">尚未接入 Headscale</td></tr>{{end}}</tbody></table></div>
 {{template "network-migrations" .}}
 <section class="panel" id="edit-network">
-<h2>{{if $d.Form.ID}}编辑实例{{else}}接入 Headscale{{end}}</h2>
+<div class="panel-head"><div><h2>{{if $d.Form.ID}}编辑实例{{else}}接入 Headscale{{end}}</h2><p class="panel-sub">登记 Headscale 控制面地址、管理 API Key、容量阈值与访问控制隔离模式</p></div></div>
 <form method="post" class="form-grid">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="id" value="{{$d.Form.ID}}">
 <label>实例名称
-<input name="name" value="{{$d.Form.Name}}" required></label>
+<input name="name" value="{{$d.Form.Name}}" placeholder="例如：华东 · 公共接入" required></label>
 <label>公开控制地址
-<input type="url" name="controlURL" value="{{$d.Form.ControlURL}}" required></label>
+<input type="url" name="controlURL" value="{{$d.Form.ControlURL}}" placeholder="https://hs.example.com" required></label>
 <label>独立管理地址
-<input type="url" name="managementURL" value="{{$d.Form.ManagementURL}}"></label>
+<input type="url" name="managementURL" value="{{$d.Form.ManagementURL}}" placeholder="选填，默认同公开地址"></label>
 <label>API Key
-<input type="password" name="apiKey" autocomplete="off"{{if not $d.Form.ID}} required{{end}}></label>
+<input type="password" name="apiKey" autocomplete="off" placeholder="{{if $d.Form.ID}}留空沿用已保存密钥{{else}}输入 Headscale API Key{{end}}"{{if not $d.Form.ID}} required{{end}}></label>
 <label>密钥到期日期
 <input name="expires" type="date" value="{{with $d.Form.APIKeyExpiresAt}}{{formatDate .}}{{end}}"></label>
 <label>账号上限
@@ -153,10 +162,10 @@
 <input type="checkbox" name="grantsEnabled"{{if $d.Form.GrantsEnabled}} checked{{end}}>允许临时互通授权</label>
 <label class="checkbox">
 <input type="checkbox" name="confirmPolicy"{{if $d.RequiresConfirmation}} required{{end}}>确认用 QuietDesk 规则覆盖已有策略</label></div>
-<div class="form-actions"><button name="action" value="save">保存并自检</button>{{if $d.Form.ID}}<a class="btn-secondary" href="/admin/networks">取消编辑</a>{{end}}</div></form></section>{{end}}
+<div class="form-actions"><span class="foot-note">保存后将立即连接实例验证版本、节点列表与 ACL 策略写入权限。</span><div class="action-row"><button name="action" value="save">保存并自检</button>{{if $d.Form.ID}}<a class="btn-secondary" href="/admin/networks">取消编辑</a>{{end}}</div></div></form></section>{{end}}
 {{define "invites"}}{{$d:=.Data}}
 <section class="panel">
-<h2>创建邀请码</h2>
+<div class="panel-head"><div><h2>创建邀请码</h2><p class="panel-sub">当服务处于凭邀请码注册模式时，新成员须凭有效邀请码完成注册</p></div></div>
 <form method="post" class="form-grid invite-grid align-end">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>可用次数
@@ -164,7 +173,7 @@
 <label>有效小时
 <input type="number" name="hours" value="24" min="1" required></label>
 <label>备注
-<input name="note" maxlength="256"></label>
+<input name="note" maxlength="256" placeholder="例如：支持团队入职批次"></label>
 <button>创建</button></form>{{if $d.NewCode}}
 <div class="callout callout-success"><label for="new-invite">邀请码（仅此时显示）</label>
 <input class="copy-source" id="new-invite" value="{{$d.NewCode}}" readonly>
@@ -178,18 +187,18 @@
 <th>到期</th></tr></thead>
 <tbody>{{range $d.Items}}
 <tr>
-<td>{{.Note}}</td>
-<td class="capacity-cell">{{.Used}} / {{.Uses}}<progress class="meter" value="{{.Used}}" max="{{.Uses}}" aria-label="邀请码使用次数"></progress></td>
-<td class="nowrap">{{formatTime .Expires}}</td></tr>{{else}}
+<td><strong>{{if .Note}}{{.Note}}{{else}}未命名邀请{{end}}</strong></td>
+<td class="capacity-cell"><div class="cap-line"><span class="mono">{{.Used}} / {{.Uses}}</span>{{if ge .Used .Uses}}<span class="badge badge-neutral">已用尽</span>{{end}}</div><progress class="meter{{if ge .Used .Uses}} meter-warn{{end}}" value="{{.Used}}" max="{{.Uses}}" aria-label="邀请码使用次数"></progress></td>
+<td class="nowrap muted">{{formatTime .Expires}}</td></tr>{{else}}
 <tr>
-<td colspan="3">暂无邀请码</td></tr>{{end}}</tbody></table></div>{{end}}
+<td colspan="3" class="empty-cell">暂无邀请码</td></tr>{{end}}</tbody></table></div>{{end}}
 {{define "settings"}}{{$d:=.Data}}
 <nav class="section-jumps" aria-label="服务设置章节">
 <a href="#sec-auth">认证与邮件</a><a href="#sec-policy">注册与限流</a><a href="#sec-id">ID 连接与安全</a><a href="#sec-abuse">滥用防护</a><a href="#sec-lines">线路与留存</a>
 </nav>
 <div class="settings-pair auth-settings" id="sec-auth">
-<section class="panel"><h2>强制两步验证</h2>
-<p class="muted">所选范围内的账号须先启用两步验证，才能使用其他账号功能。</p>
+<section class="panel">
+<div class="panel-head"><div><h2>强制两步验证</h2><p class="panel-sub">所选范围内的账号须先完成 TOTP 绑定，才允许访问其他业务功能</p></div></div>
 <form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>适用范围
@@ -198,31 +207,33 @@
 <option value="admins"{{if eq $d.Settings.TwoFactorPolicy "admins"}} selected{{end}}>仅管理员</option>
 <option value="all"{{if eq $d.Settings.TwoFactorPolicy "all"}} selected{{end}}>全部账号</option>
 </select></label>
-<button name="action" value="two-factor-policy">保存两步验证策略</button>
+<div class="form-actions"><button name="action" value="two-factor-policy">保存两步验证策略</button></div>
 </form></section>
 <section class="panel">
-<h2>邮件服务</h2>
-<p>{{if $d.SMTPAvailable}}{{if $d.SMTPStored}}已保存服务器端 SMTP 配置{{else}}使用启动时配置的邮件服务{{end}}{{else}}邮件服务未配置，公开和邀请注册暂不可选。{{end}}</p>
+<div class="panel-head">
+  <div><h2>邮件服务</h2><p class="panel-sub">{{if $d.SMTPAvailable}}{{if $d.SMTPStored}}已保存服务器端加密 SMTP 配置{{else}}当前使用启动参数配置的邮件服务{{end}}{{else}}邮件服务未配置，公开和邀请注册暂不可选。{{end}}</p></div>
+  {{if $d.SMTPAvailable}}<span class="badge badge-ok status-dot">已就绪</span>{{else}}<span class="badge badge-neutral">未配置</span>{{end}}
+</div>
 <form method="post" class="form-grid cols-2">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>服务器
-<input name="host" value="{{$d.SMTP.Host}}" required></label>
+<input name="host" value="{{$d.SMTP.Host}}" placeholder="smtp.example.com" required></label>
 <label>端口
 <input name="port" type="number" min="1" max="65535" value="{{$d.SMTP.Port}}" required></label>
 <label>发件人
-<input name="from" type="email" value="{{$d.SMTP.From}}" required></label>
+<input name="from" type="email" value="{{$d.SMTP.From}}" placeholder="noreply@example.com" required></label>
 <label>用户名
 <input name="username" value="{{$d.SMTP.Username}}" autocomplete="off"></label>
 <label>密码
-<input name="password" type="password" autocomplete="off"></label>
-<label class="checkbox">
+<input name="password" type="password" autocomplete="off" placeholder="{{if $d.SMTPStored}}留空保留原密码{{end}}"></label>
+<label class="checkbox align-self-end">
 <input type="checkbox" name="implicitTLS"{{if $d.SMTP.ImplicitTLS}} checked{{end}}>使用隐式 TLS</label>
-<div class="form-actions"><button name="action" value="smtp">保存邮件服务</button></div></form>{{if $d.SMTPStored}}
+<div class="form-actions"><span class="foot-note">SMTP 口令使用服务端主密钥加密落盘。</span><button name="action" value="smtp">保存邮件服务</button></div></form>{{if $d.SMTPStored}}
 <form method="post" class="links">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<button class="danger" name="action" value="smtp-clear">移除邮件服务</button></form>{{end}}</section></div>
+<button class="danger btn-sm" name="action" value="smtp-clear">移除邮件服务</button></form>{{end}}</section></div>
 <section class="panel" id="sec-policy">
-<h2>注册与服务策略</h2>
+<div class="panel-head"><div><h2>注册与服务策略</h2><p class="panel-sub">控制账号准入模式、设备证书生命周期、最低客户端版本与多维入口限流</p></div></div>
 <form method="post" class="form-grid">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>注册方式<select name="registration"><option value="closed"{{if eq $d.Settings.Registration "closed"}} selected{{end}}>仅管理员创建</option><option value="invite"{{if eq $d.Settings.Registration "invite"}} selected{{end}}{{if not $d.SMTPAvailable}} disabled{{end}}>凭邀请码注册</option><option value="open"{{if eq $d.Settings.Registration "open"}} selected{{end}}{{if not $d.SMTPAvailable}} disabled{{end}}>公开注册</option></select></label>
@@ -245,9 +256,9 @@
 <input name="{{.ID}}-count" type="number" min="1" value="{{.Value.Count}}" required></label>
 <label>时间窗（秒）
 <input name="{{.ID}}-seconds" type="number" min="1" value="{{.Value.Seconds}}" required></label></div>{{end}}</div></fieldset>
-<div class="form-actions"><button name="action" value="policy">保存策略</button></div></form></section>
+<div class="form-actions"><span class="foot-note">保存后策略变更将自动广播至在线设备终端。</span><button name="action" value="policy">保存策略</button></div></form></section>
 <div class="settings-pair" id="sec-id">
-<section class="panel"><h2>ID 连接策略</h2><form method="post" class="form-grid cols-2">
+<section class="panel"><div class="panel-head"><div><h2>ID 连接策略</h2><p class="panel-sub">管理跨账号 ID 远程连接的并发度、呼叫频次与错误熔断阈值</p></div></div><form method="post" class="form-grid cols-2">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label class="checkbox span-all"><input type="checkbox" name="idConnect"{{if $d.Settings.IDConnect}} checked{{end}}>开启 ID 连接</label>
 <label>每账号发起次数（每 {{$d.Settings.Limits.SessionAccount.Seconds}} 秒）<input name="sessionAccount" type="number" min="1" max="100000" value="{{$d.Settings.Limits.SessionAccount.Count}}" required></label>
@@ -256,7 +267,7 @@
 <label>自动暂停阈值（24 小时内验证失败次数）<input name="failureThreshold" type="number" min="1" max="100000" value="{{$d.Settings.Limits.SessionFailureThreshold}}" required></label>
 <label>自动暂停时长（秒）<input name="suspendSeconds" type="number" min="1" max="31536000" value="{{$d.Settings.Limits.SessionSuspendSeconds}}" required></label>
 <div class="form-actions"><button name="action" value="id-policy">保存 ID 连接策略</button></div></form></section>
-<section class="panel"><h2>ID 连接最低安全策略</h2>
+<section class="panel"><div class="panel-head"><div><h2>ID 连接最低安全策略</h2><p class="panel-sub">约束受控端连接验证码复杂度与固定无人值守密码强度下限</p></div></div>
 <form method="post" class="form-grid cols-2">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>验证码最低形态<select name="idMinCodeStyle">
@@ -264,40 +275,40 @@
 <option value="alnum6"{{if eq $d.IDSecurity.MinCodeStyle "alnum6"}} selected{{end}}>6 位字母数字</option>
 <option value="alnum8"{{if eq $d.IDSecurity.MinCodeStyle "alnum8"}} selected{{end}}>8 位字母数字</option>
 </select></label>
+<label>固定密码最短长度<input name="idMinFixedPassword" type="number" min="8" max="64" value="{{$d.IDSecurity.MinFixedPassword}}" required></label>
 <div class="check-row span-all"><label class="checkbox"><input type="checkbox" name="idAllowManual"{{if $d.IDSecurity.AllowManual}} checked{{end}}>允许只手动更新验证码</label>
 <label class="checkbox"><input type="checkbox" name="idAllowFixedPassword"{{if $d.IDSecurity.AllowFixedPassword}} checked{{end}}>允许固定密码</label></div>
-<label>固定密码最短长度<input name="idMinFixedPassword" type="number" min="8" max="64" value="{{$d.IDSecurity.MinFixedPassword}}" required></label>
 <div class="form-actions"><button name="action" value="id-security-policy">保存最低安全策略</button></div>
 </form></section></div>
 {{template "abuse-settings" .}}
 <div class="settings-pair" id="sec-lines">
-<section class="panel"><h2>平台中继策略</h2>
+<section class="panel"><div class="panel-head"><div><h2>平台中继策略</h2><p class="panel-sub">设定未单独配置覆盖项的账号默认转发限速与日流量额度</p></div></div>
 <form method="post" class="form-grid cols-2"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>默认每方向限速（kbps）<input name="relayKbps" type="number" min="0" value="{{$d.Settings.Relay.Kbps}}" required></label>
 <label>默认每账号每日流量上限（字节）<input name="relayDailyBytes" type="number" min="0" value="{{$d.Settings.Relay.DailyBytes}}" required></label>
 <p class="callout span-all">填写 0 表示不限。每日额度按 UTC 所在日的已上报流量计算。</p>
 <div class="form-actions"><button name="action" value="relay-usage">保存平台中继策略</button></div></form></section>
-<section class="panel"><h2>个人线路策略</h2>
+<section class="panel"><div class="panel-head"><div><h2>个人线路策略</h2><p class="panel-sub">管理用户自建组网功能开关及托管签发出站目标白名单</p></div></div>
 <form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label class="checkbox"><input type="checkbox" name="personalLines"{{if $d.Settings.PersonalLines}} checked{{end}}>开放个人线路</label>
 <label>个人 Headscale 出站允许名单
-<textarea name="personalLineAllowlist" rows="4">{{$d.PersonalLineAllowlist}}</textarea>
+<textarea name="personalLineAllowlist" rows="3" placeholder="每行一个 IP 或 CIDR，例如 203.0.113.0/24">{{$d.PersonalLineAllowlist}}</textarea>
 <small>每行填一个 IP 地址或 CIDR。只对托管签发访问的解析地址生效，仍须使用有效的 HTTPS 连接。留空时使用默认出站限制。</small></label>
-<button name="action" value="personal-lines">保存个人线路策略</button>
+<div class="form-actions"><button name="action" value="personal-lines">保存个人线路策略</button></div>
 </form></section></div>{{template "retention-settings" .}}{{end}}
 {{define "audit"}}{{$d:=.Data}}
-<form method="get" class="filters audit-filters">
+<form method="get" class="filters audit-filters joined-toolbar">
 <label>操作
-<input name="q" value="{{$d.Query}}"></label>
+<input name="q" value="{{$d.Query}}" placeholder="例如 auth.login"></label>
 <label>操作者 ID
-<input name="actor" value="{{$d.Actor}}"></label>
-<label>账号 UUID<input name="account" value="{{$d.Account}}"></label>
-<label>设备 UUID<input name="device" value="{{$d.Device}}"></label>
-<label>IP 或已记录网段<input name="ip" value="{{$d.IP}}"></label>
+<input name="actor" value="{{$d.Actor}}" placeholder="操作者 UUID"></label>
+<label>账号 UUID<input name="account" value="{{$d.Account}}" placeholder="关联账号 UUID"></label>
+<label>设备 UUID<input name="device" value="{{$d.Device}}" placeholder="关联设备 UUID"></label>
+<label>IP 或已记录网段<input name="ip" value="{{$d.IP}}" placeholder="192.0.2.1"></label>
 <div class="filter-actions"><button>查询</button>
 <button class="secondary" name="format" value="csv">导出 CSV</button></div></form>
-<div class="table-wrap">
+<div class="table-wrap joined-table">
 <table class="audit-table">
 <thead>
 <tr>
@@ -309,12 +320,12 @@
 <th>详情</th></tr></thead>
 <tbody>{{range $d.Items}}
 <tr>
-<td>{{formatTime .At}}</td>
+<td class="nowrap muted">{{formatTime .At}}</td>
 <td><span class="badge badge-neutral">{{.Kind}}</span><small class="mono">{{.Actor}}</small></td>
 <td><code class="code-pill">{{.Action}}</code></td>
 <td class="mono audit-target">{{.Target}}</td>
 <td class="mono nowrap">{{.IP}}</td>
 <td><code class="audit-detail">{{.Detail}}</code></td></tr>{{else}}
 <tr>
-<td colspan="6">没有符合条件的审计记录</td></tr>{{end}}</tbody></table></div>{{if $d.More}}
+<td colspan="6" class="empty-cell">没有符合条件的审计记录</td></tr>{{end}}</tbody></table></div>{{if $d.More}}
 <p class="muted">页面显示最近 250 条结果，导出时最多保留 10,000 条匹配记录。</p>{{end}}{{end}}

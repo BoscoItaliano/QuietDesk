@@ -1,60 +1,91 @@
 {{define "overview"}}{{$d := .Data}}
 <div class="{{if $d.Admin}}kpi-grid{{else}}cards{{end}}">
-<section class="panel">
+<section class="panel kpi-card">
+<span class="kpi-icon kpi-blue" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="10" rx="2"/><path d="M6.5 16.5h7M10 13.5v3"/></svg></span>
 <h2>{{if $d.Admin}}登记设备{{else}}我的设备{{end}}</h2>
-<p class="metric">{{$d.Devices}}</p></section>
-<section class="panel">
+<p class="metric">{{$d.Devices}}</p>
+<span class="kpi-sub">{{if $d.Admin}}全网已注册有效终端{{else}}当前账号名下终端{{end}}</span>
+</section>
+<section class="panel kpi-card">
+<span class="kpi-icon kpi-emerald" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h3l2.2-4.5 3.6 9L14 10h3"/></svg></span>
 <h2>在线设备</h2>
-<p class="metric">{{$d.Online}}</p></section>{{if $d.Admin}}
-<section class="panel">
+<p class="metric">{{$d.Online}}</p>
+<span class="kpi-sub">实时心跳活跃在线</span>
+</section>{{if $d.Admin}}
+<section class="panel kpi-card">
+<span class="kpi-icon kpi-indigo" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5 4 5v4.5c0 3.9 2.5 6.7 6 7.8 3.5-1.1 6-3.9 6-7.8V5l-6-2.5Z"/><path d="m7.6 10 1.7 1.7 3.3-3.4"/></svg></span>
 <h2>今日登录</h2>
-<p class="metric">{{$d.Today}}</p></section>
-<section class="panel"><h2>今日 ID 会话</h2><p class="metric">{{$d.IDSessions}}</p></section>
-<section class="panel{{if gt $d.IDFailures 0}} kpi-alert{{end}}"><h2>今日 ID 会话失败</h2><p class="metric">{{$d.IDFailures}}</p></section>{{else}}
+<p class="metric">{{$d.Today}}</p>
+<span class="kpi-sub">UTC 零点起鉴权通过</span>
+</section>
+<section class="panel kpi-card">
+<span class="kpi-icon kpi-cyan" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12 6.2 13.8a2.8 2.8 0 0 1-4-4L5 7a2.8 2.8 0 0 1 4 0m3 1 1.8-1.8a2.8 2.8 0 0 1 4 4L15 13a2.8 2.8 0 0 1-4 0"/><path d="m7.5 12.5 5-5"/></svg></span>
+<h2>今日 ID 会话</h2>
+<p class="metric">{{$d.IDSessions}}</p>
+<span class="kpi-sub">跨设备远程牵线请求</span>
+</section>
+<section class="panel kpi-card{{if gt $d.IDFailures 0}} kpi-alert{{end}}">
+<span class="kpi-icon {{if gt $d.IDFailures 0}}kpi-coral{{else}}kpi-slate{{end}}" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.2 2.6 16h14.8L10 3.2Z"/><path d="M10 8v3.6m0 2.4v.2"/></svg></span>
+<h2>今日 ID 会话失败</h2><p class="metric">{{$d.IDFailures}}</p>
+<span class="kpi-sub">{{if gt $d.IDFailures 0}}存在拒绝、超时或秘钥异常{{else}}今日暂无异常结束会话{{end}}</span>
+</section>{{else}}
 <section class="panel">
-<h2>公共网络</h2>
-<p>{{$d.Network}}</p></section>
-<section class="panel"><h2>今日平台中继用量（UTC）</h2><p>{{$d.RelayUsed}} 字节已上报</p>
-<p>每日上限 {{if $d.RelayLimit}}{{$d.RelayLimit}} 字节{{else}}不限{{end}}</p></section>{{end}}</div>
+<div class="panel-head"><h2>公共网络</h2></div>
+<p class="stat-line">{{$d.Network}}</p></section>
+<section class="panel"><div class="panel-head"><h2>今日平台中继用量（UTC）</h2></div><p class="stat-line">{{$d.RelayUsed}} 字节已上报</p>
+<p class="muted">每日上限 {{if $d.RelayLimit}}{{$d.RelayLimit}} 字节{{else}}不限{{end}}</p></section>{{end}}</div>
 {{if $d.Admin}}
 <div class="ops-grid">
 <section class="panel">
-<h2>公共网络健康</h2>{{range $d.Instances}}
-<div class="health-row">
+<div class="panel-head">
+  <div><h2>公共网络健康</h2><p class="panel-sub">Headscale 控制平面实例池与节点水位</p></div>
+  <a class="btn-secondary btn-sm" href="/admin/networks">管理网络</a>
+</div>
+<div class="tile-stack">{{range $d.Instances}}
+<div class="health-tile">
 <div class="health-heading"><strong>{{.Name}}</strong>{{template "network-badge" .}}</div>
-<small>{{.Health.Nodes}} / {{.MaxNodes}} 节点</small>
+<div class="health-meta"><span class="mono">{{.OccupiedAccounts}} / {{.MaxAccounts}} 账号</span><span class="mono">{{.Health.Nodes}} / {{.MaxNodes}} 节点</span></div>
 <progress class="meter{{if ge .Health.Nodes .MaxNodes}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.Health.Nodes}}" max="{{.MaxNodes}}" aria-label="{{.Name}}节点容量"></progress>
 {{if .CapacityWarning}}<p class="callout callout-warn"><strong>{{.Name}} 容量已达 80%</strong> · {{.OccupiedAccounts}} / {{.MaxAccounts}} 账号 · {{.Health.Nodes}} / {{.MaxNodes}} 节点</p>{{end}}
 </div>{{else}}
-<p>尚未接入实例</p>{{end}}</section>
-<section class="panel"><h2>平台中继健康</h2>{{range $d.Relays}}<div class="health-row health-heading"><div><strong>{{.Name}}</strong>{{if .Region}}<small>{{.Region}}</small>{{end}}</div>{{template "relay-badge" .}}</div>{{else}}
-<p>尚未登记中继节点</p>{{end}}</section></div>
-<section class="panel"><h2>数据清理</h2><ul class="retention-list">
+<p class="empty-hint">尚未接入实例</p>{{end}}</div></section>
+<section class="panel">
+<div class="panel-head">
+  <div><h2>平台中继健康</h2><p class="panel-sub">TLS 票据转发节点探测状态与区域分布</p></div>
+  <a class="btn-secondary btn-sm" href="/admin/relays">管理中继</a>
+</div>
+<div class="tile-stack">{{range $d.Relays}}<div class="health-tile health-heading"><div><strong>{{.Name}}</strong><small>{{if .Region}}{{.Region}} · {{end}}<span class="mono">{{.Address}}</span></small></div>{{template "relay-badge" .}}</div>{{else}}
+<p class="empty-hint">尚未登记中继节点</p>{{end}}</div></section></div>
+<section class="panel">
+<div class="panel-head">
+  <div><h2>数据清理</h2><p class="panel-sub">后台定时留存回收任务最近执行状态</p></div>
+</div>
+<ul class="retention-list">
 {{range $d.Retention}}<li><strong>{{.Title}}</strong>{{if .RanAt}}<small class="nowrap">{{formatTime .RanAt}}</small>{{if .Succeeded}}<span class="badge badge-ok">删除 {{.Removed}} 条</span>{{else}}<span class="badge badge-danger">清理失败</span>{{end}}{{else}}<span class="badge badge-neutral">等待首次清理</span>{{end}}</li>{{end}}
 </ul></section>{{else}}
 <p class="muted">已登录 {{$d.Username}}</p>{{end}}{{end}}
 {{define "devices"}}{{$d := .Data}}{{if $d.Admin}}
-<form method="get" class="filters device-filters">
+<form method="get" class="filters device-filters joined-toolbar">
 <label>设备 ID 或名称
-<input name="q" value="{{$d.Query}}"></label>
-<label>平台<select name="platform"><option value="">全部</option>{{range $p := (listPlatforms)}}<option value="{{$p}}"{{if eq $d.Platform $p}} selected{{end}}>{{$p}}</option>{{end}}</select></label>
+<input name="q" value="{{$d.Query}}" placeholder="9 位 ID 或设备名"></label>
+<label>平台<select name="platform"><option value="">全部平台</option>{{range $p := (listPlatforms)}}<option value="{{$p}}"{{if eq $d.Platform $p}} selected{{end}}>{{$p}}</option>{{end}}</select></label>
 <label>版本
-<input name="version" value="{{$d.Version}}"></label>
+<input name="version" value="{{$d.Version}}" placeholder="例如 0.7.3"></label>
 <label>所属账号
-<input name="account" value="{{$d.Account}}"></label>
-<label>在线状态<select name="online"><option value="">全部</option><option value="yes"{{if eq $d.Online "yes"}} selected{{end}}>在线</option><option value="no"{{if eq $d.Online "no"}} selected{{end}}>离线</option></select></label>
-<button>查询</button></form>{{end}}
+<input name="account" value="{{$d.Account}}" placeholder="用户名或 UUID"></label>
+<label>在线状态<select name="online"><option value="">全部状态</option><option value="yes"{{if eq $d.Online "yes"}} selected{{end}}>在线</option><option value="no"{{if eq $d.Online "no"}} selected{{end}}>离线</option></select></label>
+<div class="filter-actions"><button>查询</button></div></form>{{end}}
 {{if $d.Approvals}}
-<section class="panel"><h2>待批准的新设备</h2>
-<ul>{{range $d.Approvals}}<li><strong>{{.Name}}</strong> · {{.Platform}} <small>申请于 {{formatTime .CreatedAt}}，有效至 {{formatTime .ExpiresAt}}</small>
+<section class="panel"><div class="panel-head"><h2>待批准的新设备</h2></div>
+<ul class="domain-list">{{range $d.Approvals}}<li><div><strong>{{.Name}}</strong> · <span class="badge badge-neutral">{{.Platform}}</span> <small>申请于 {{formatTime .CreatedAt}}，有效至 {{formatTime .ExpiresAt}}</small></div>
 <form method="post" class="inline">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="approvalID" value="{{.ID}}">
-<button name="action" value="approve-new">批准登录</button>
-<button class="secondary" name="action" value="deny-new">拒绝</button>
+<button class="btn-sm" name="action" value="approve-new">批准登录</button>
+<button class="secondary btn-sm" name="action" value="deny-new">拒绝</button>
 </form></li>{{end}}</ul></section>{{end}}
-<div class="table-wrap">
-<table>
+<div class="table-wrap{{if $d.Admin}} joined-table{{end}}">
+<table class="has-actions">
 <thead>
 <tr>
 <th>设备</th>{{if $d.Admin}}
@@ -62,28 +93,28 @@
 <th>平台 / 版本</th>
 <th>状态</th>
 <th>最近在线</th>
-<th>操作</th></tr></thead>
+<th class="col-actions">操作</th></tr></thead>
 <tbody>{{range $d.Items}}
 <tr>
-<td><strong>{{.Name}}</strong><small class="mono">{{nid .NID}}</small></td>{{if $d.Admin}}
-<td>{{.Username}}</td>{{end}}
-<td><span class="badge badge-neutral">{{.Platform}}</span> <span class="mono">{{.Version}}</span></td>
+<td><div class="entity-cell"><span class="entity-avatar entity-device" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="8" rx="1.5"/><path d="M5.5 13.5h5M8 10.5v3"/></svg></span><div><strong>{{.Name}}</strong><small class="mono">{{nid .NID}}</small></div></div></td>{{if $d.Admin}}
+<td><span class="mono">{{.Username}}</span></td>{{end}}
+<td><span class="badge badge-neutral">{{.Platform}}</span> <span class="mono muted">{{.Version}}</span></td>
 <td>{{if eq .Status "revoked"}}<span class="badge badge-danger status-dot">已撤销</span>{{else if .Online}}<span class="badge badge-ok status-dot">在线</span>{{else}}<span class="badge badge-neutral status-dot">离线</span>{{end}}</td>
-<td class="nowrap">{{formatTime .LastSeen}}</td>
-<td>{{if .Manageable}}
-<form method="post" class="inline">
+<td class="nowrap muted">{{formatTime .LastSeen}}</td>
+<td class="col-actions">{{if .Manageable}}
+<form method="post" class="inline justify-end">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="uuid" value="{{.UUID}}">{{if not $d.Admin}}
 <input name="name" value="{{.Name}}" aria-label="设备名称" maxlength="64">
 <button class="secondary btn-sm" name="action" value="rename">改名</button>{{end}}
 <button class="danger btn-sm" name="action" value="remove" data-confirm="移除此设备并终止其账号连接？">移除并下线</button></form>{{end}}</td></tr>{{else}}
 <tr>
-<td colspan="6">没有匹配的设备</td></tr>{{end}}</tbody></table></div>{{if $d.MatchesLimit}}
+<td colspan="6" class="empty-cell">没有匹配的设备</td></tr>{{end}}</tbody></table></div>{{if $d.MatchesLimit}}
 <p class="muted">仅显示前 250 个匹配设备，请缩小查询范围。</p>{{end}}{{end}}
 {{define "enroll"}}{{$d := .Data}}
 <div class="cards">
 <section class="panel">
-<h2>登录链接</h2>
+<div class="panel-head"><div><h2>登录链接</h2><p class="panel-sub">生成短时效二维码供移动端或桌面端扫码绑定</p></div></div>
 <form method="post">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <button name="action" value="link">生成登录二维码</button></form>{{if $d.Link}}<img class="qr" src="{{$d.QR}}" alt="QuietDesk 登录二维码">
@@ -91,7 +122,7 @@
 <input readonly value="{{$d.Link}}" aria-label="一次性登录链接"></label>
 <p class="muted">有效期至 {{formatTime $d.Expires}}</p>{{end}}</section>
 <section class="panel">
-<h2>设备码</h2>{{if $d.Pending}}<dl>
+<div class="panel-head"><div><h2>设备码</h2><p class="panel-sub">输入待接入终端屏幕上显示的 8 位短码</p></div></div>{{if $d.Pending}}<dl>
 <dt>设备</dt>
 <dd>{{$d.Pending.Name}}</dd>
 <dt>平台</dt>
@@ -100,7 +131,7 @@
 <dd>{{$d.Pending.Model}}</dd>
 <dt>来源</dt>
 <dd>{{$d.Pending.IP}}</dd></dl>
-<form method="post" class="inline">
+<form method="post" class="form-actions">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="code" value="{{$d.Code}}">
 <button name="action" value="allow">确认登录</button>
@@ -109,31 +140,31 @@
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>输入新设备显示的设备码
 <input name="code" placeholder="XXXX-XXXX" required></label>
-<button name="action" value="lookup">查询设备</button></form>{{end}}</section></div>{{end}}
+<div class="form-actions"><button name="action" value="lookup">查询设备</button></div></form>{{end}}</section></div>{{end}}
 {{define "security"}}{{$d := .Data}}
 {{if .Session.SetupOnly}}<p class="notice">服务要求此账号先开启两步验证。</p>{{end}}
 <div class="cards">
 {{if not .Session.SetupOnly}}<section class="panel">
-<h2>修改密码</h2>
+<div class="panel-head"><div><h2>修改密码</h2><p class="panel-sub">更新密码后将自动吊销其他已登录会话与设备</p></div></div>
 <form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>当前密码
 <input name="current" type="password" autocomplete="current-password" required></label>
 <label>新密码
 <input name="password" type="password" autocomplete="new-password" required></label>
-<button name="action" value="password">修改密码并重新登录</button></form></section>{{end}}
+<div class="form-actions"><button name="action" value="password">修改密码并重新登录</button></div></form></section>{{end}}
 <section class="panel">
-<h2>两步验证</h2>{{if $d.Recovery}}
+<div class="panel-head"><div><h2>两步验证</h2><p class="panel-sub">使用 TOTP 验证器增强账号登录防护</p></div></div>{{if $d.Recovery}}
 <p>请妥善保存这组一次性恢复码。每个码只能使用一次。</p>
 <ul class="codes">{{range $d.Recovery}}
 <li>{{.}}</li>{{end}}</ul>{{end}}
 {{if $d.Enabled}}
-<p>已开启</p>{{if not $d.Required}}
+<p><span class="badge badge-ok status-dot">已开启</span></p>{{if not $d.Required}}
 <form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>动态验证码或恢复码
 <input name="code" autocomplete="one-time-code" required></label>
-<button class="secondary" name="action" value="disable">关闭两步验证</button></form>{{end}}
+<div class="form-actions"><button class="secondary" name="action" value="disable">关闭两步验证</button></div></form>{{end}}
 {{else if $d.Secret}}<img class="qr" src="{{$d.QR}}" alt="验证器设置二维码">
 <p><code>{{$d.Secret}}</code></p>
 <form method="post" class="fields">
@@ -141,29 +172,29 @@
 <input type="hidden" name="secret" value="{{$d.Secret}}">
 <label>验证器生成的验证码
 <input name="code" inputmode="numeric" maxlength="6" required></label>
-<button name="action" value="enable-confirm">确认开启</button></form>
+<div class="form-actions"><button name="action" value="enable-confirm">确认开启</button></div></form>
 {{else}}
 <form method="post">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<button name="action" value="enable-start">开启两步验证</button></form>{{end}}</section>
+<div class="form-actions"><button name="action" value="enable-start">开启两步验证</button></div></form>{{end}}</section>
 {{if not .Session.SetupOnly}}
-<section class="panel"><h2>新设备登录</h2>
+<section class="panel"><div class="panel-head"><div><h2>新设备登录</h2><p class="panel-sub">控制陌生终端首次登录时的通知与拦截策略</p></div></div>
 <form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label class="checkbox"><input type="checkbox" name="deviceApproval"{{if $d.DeviceApproval}} checked{{end}}>有其他有效设备时，批准新设备后才允许登录</label>
 <label class="checkbox"><input type="checkbox" name="newDeviceMail"{{if $d.NewDeviceMail}} checked{{end}}>向已验证邮箱发送新设备登录提醒</label>
-<button name="action" value="security-preferences">保存偏好</button>
+<div class="form-actions"><button name="action" value="security-preferences">保存偏好</button></div>
 </form></section>
 {{end}}</div>
 {{if not .Session.SetupOnly}}
-<section class="panel"><h2>网页会话</h2>
-<div class="table-wrap"><table><thead><tr><th>浏览器</th><th>来源 IP</th><th>创建时间</th><th>最近活动</th><th>操作</th></tr></thead>
+<section class="panel"><div class="panel-head"><div><h2>网页会话</h2><p class="panel-sub">管理当前保持登录态的浏览器会话</p></div></div>
+<div class="table-wrap inset-table"><table class="has-actions"><thead><tr><th>浏览器</th><th>来源 IP</th><th>创建时间</th><th>最近活动</th><th class="col-actions">操作</th></tr></thead>
 <tbody>{{range $d.Sessions}}<tr>
 <td>{{if .Browser}}{{.Browser}}{{else}}—{{end}}{{if .Current}}<small>当前会话</small>{{end}}</td>
 <td class="mono nowrap">{{.IP}}</td><td class="nowrap">{{formatTime .Created}}</td><td class="nowrap">{{formatTime .LastSeen}}</td>
-<td><form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="webSession" value="{{.ID}}">
+<td class="col-actions"><form method="post" class="inline justify-end"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="webSession" value="{{.ID}}">
 <button class="secondary btn-sm" name="action" value="revoke-web">退出会话</button></form></td>
 </tr>{{end}}</tbody></table></div>
-<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<form method="post" class="form-actions"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <button class="danger" name="action" value="revoke-all-web" data-confirm="退出此账号的所有网页会话？">退出全部网页会话</button></form>
 </section>{{end}}{{end}}

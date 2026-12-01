@@ -1,5 +1,5 @@
 {{define "retention-settings"}}{{$s := .Data.Settings}}
-<section class="panel"><h2>数据留存</h2>
+<section class="panel"><div class="panel-head"><div><h2>数据留存</h2><p class="panel-sub">配置历史会话记录、实时通知事件与已注销令牌的自动回收周期</p></div></div>
 <form method="post" class="form-grid">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>连接记录保留期（天）<input name="sessionDays" type="number" min="0" max="3650" value="{{$s.SessionDays}}" required><small>填写 0 时使用上方的审计保留期。</small></label>

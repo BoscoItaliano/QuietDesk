@@ -1,67 +1,73 @@
 {{define "report-reason"}}{{if eq . "spam"}}垃圾来访{{else if eq . "harassment"}}骚扰{{else if eq . "fraud"}}欺诈{{else}}其他{{end}}{{end}}
 {{define "report-status"}}{{if eq . "pending"}}待处理{{else if eq . "handled"}}已处理{{else}}已忽略{{end}}{{end}}
-{{define "report-status-badge"}}<span class="badge {{if eq . "pending"}}badge-warn{{else if eq . "handled"}}badge-ok{{else}}badge-neutral{{end}}">{{template "report-status" .}}</span>{{end}}
+{{define "report-status-badge"}}<span class="badge status-dot {{if eq . "pending"}}badge-warn{{else if eq . "handled"}}badge-ok{{else}}badge-neutral{{end}}">{{template "report-status" .}}</span>{{end}}
 {{define "abuse"}}{{$d := .Data}}
 <div class="abuse-grid">
-<section class="panel"><h2>账号封禁</h2>
+<section class="panel">
+<div class="panel-head"><div><h2>账号封禁</h2><p class="panel-sub">按账号 UUID 执行临时或永久封禁并吊销活跃连接</p></div></div>
 <form method="post" action="/admin/abuse" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<label>账号 UUID<input name="id" required></label>
-<label>封禁原因<textarea name="reason" maxlength="500" rows="2"></textarea></label>
+<label>账号 UUID<input name="id" placeholder="输入目标账号 UUID" required></label>
+<label>封禁原因<textarea name="reason" maxlength="500" rows="2" placeholder="记录审计原因"></textarea></label>
 <label>到期时间（UTC，留空为永久）<input name="expiresAt" type="datetime-local"></label>
 <div class="form-actions"><button class="danger" name="action" value="ban-account">封禁账号</button>
 <button class="secondary" name="action" value="unban-account">解除账号封禁</button></div>
 </form>
-{{if $d.AccountBans}}<div class="table-wrap"><table><thead><tr><th>账号</th><th>原因</th><th>到期时间</th><th>操作</th></tr></thead><tbody>
+{{if $d.AccountBans}}<div class="table-wrap inset-table"><table class="has-actions"><thead><tr><th>账号</th><th>原因</th><th>到期时间</th><th class="col-actions">操作</th></tr></thead><tbody>
 {{range $d.AccountBans}}<tr><td><a class="mono" href="/admin/accounts/{{.Account}}">{{.Account}}</a></td><td>{{.Reason}}</td>
-<td>{{with .Expires}}{{formatTime .}}{{else}}永久{{end}}</td><td>
-<form method="post" action="/admin/abuse" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<td class="nowrap">{{with .Expires}}{{formatTime .}}{{else}}永久{{end}}</td><td class="col-actions">
+<form method="post" action="/admin/abuse" class="inline justify-end"><input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.Account}}"><button class="secondary btn-sm" name="action" value="unban-account">解除</button></form>
 </td></tr>{{end}}</tbody></table></div>{{end}}
 </section>
 
-<section class="panel"><h2>设备封禁</h2>
+<section class="panel">
+<div class="panel-head"><div><h2>设备封禁</h2><p class="panel-sub">按终端硬件/设备 UUID 阻断特定恶意设备接入</p></div></div>
 <form method="post" action="/admin/abuse" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<label>设备 UUID<input name="id" required></label>
+<label>设备 UUID<input name="id" placeholder="输入目标设备 UUID" required></label>
 <div class="form-actions"><button class="danger" name="action" value="ban-device">封禁设备</button>
 <button class="secondary" name="action" value="unban-device">解除设备封禁</button></div>
 </form>
-{{if $d.DeviceBans}}<div class="table-wrap"><table><thead><tr><th>设备</th><th>所属账号</th><th>封禁时间</th><th>操作</th></tr></thead><tbody>
+{{if $d.DeviceBans}}<div class="table-wrap inset-table"><table class="has-actions"><thead><tr><th>设备</th><th>所属账号</th><th>封禁时间</th><th class="col-actions">操作</th></tr></thead><tbody>
 {{range $d.DeviceBans}}<tr><td>{{if .NID}}<span class="mono">{{nid .NID}}</span><small class="mono">{{.UUID}}</small>{{else}}{{.UUID}}{{end}}</td>
-<td><a class="mono" href="/admin/accounts/{{.Account}}">{{.Account}}</a></td><td>{{formatTime .Created}}</td><td>
-<form method="post" action="/admin/abuse" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<td><a class="mono" href="/admin/accounts/{{.Account}}">{{.Account}}</a></td><td class="nowrap">{{formatTime .Created}}</td><td class="col-actions">
+<form method="post" action="/admin/abuse" class="inline justify-end"><input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.UUID}}"><button class="secondary btn-sm" name="action" value="unban-device">解除</button></form>
 </td></tr>{{end}}</tbody></table></div>{{end}}
 </section>
 
-<section class="panel"><h2>IP 黑名单</h2>
+<section class="panel">
+<div class="panel-head"><div><h2>IP 黑名单</h2><p class="panel-sub">拦截特定来源 IP 或 CIDR 网段的认证与注册请求</p></div></div>
 <form method="post" action="/admin/abuse" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<label>IP 地址或 CIDR 网段<input name="prefix" required></label>
+<label>IP 地址或 CIDR 网段<input name="prefix" placeholder="例如 198.51.100.0/24" required></label>
 <label>到期时间（UTC，留空为永久）<input name="expiresAt" type="datetime-local"></label>
-<button name="action" value="block-ip">加入 IP 黑名单</button></form>
-{{if $d.IPBlocks}}<div class="table-wrap"><table><thead><tr><th>网段</th><th>到期时间</th><th>操作</th></tr></thead><tbody>
-{{range $d.IPBlocks}}<tr><td><code>{{.Prefix}}</code></td><td>{{with .Expires}}{{formatTime .}}{{else}}永久{{end}}</td><td>
-<form method="post" action="/admin/abuse" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<div class="form-actions"><button name="action" value="block-ip">加入 IP 黑名单</button></div></form>
+{{if $d.IPBlocks}}<div class="table-wrap inset-table"><table class="has-actions"><thead><tr><th>网段</th><th>到期时间</th><th class="col-actions">操作</th></tr></thead><tbody>
+{{range $d.IPBlocks}}<tr><td><code>{{.Prefix}}</code></td><td class="nowrap">{{with .Expires}}{{formatTime .}}{{else}}永久{{end}}</td><td class="col-actions">
+<form method="post" action="/admin/abuse" class="inline justify-end"><input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.Prefix}}"><button class="secondary btn-sm" name="action" value="unblock-ip">移除</button></form>
 </td></tr>{{end}}</tbody></table></div>{{end}}
 </section>
 
-<section class="panel"><h2>邮箱域名黑名单</h2>
+<section class="panel">
+<div class="panel-head"><div><h2>邮箱域名黑名单</h2><p class="panel-sub">禁止一次性邮箱或高风险域名用于新账号注册</p></div></div>
 <form method="post" action="/admin/abuse" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<label>完整邮箱域名<input name="domain" required></label><button name="action" value="block-domain">加入域名黑名单</button></form>
+<label>完整邮箱域名<input name="domain" placeholder="例如 disposable.example" required></label>
+<div class="form-actions"><button name="action" value="block-domain">加入域名黑名单</button></div></form>
 {{if $d.Domains}}<ul class="domain-list">{{range $d.Domains}}<li><code>{{.}}</code>
 <form method="post" action="/admin/abuse" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.}}"><button class="secondary btn-sm" name="action" value="unblock-domain">移除</button></form></li>{{end}}</ul>{{end}}
 </section>
 
 </div>
-<section class="panel"><h2>举报队列</h2>
+<section class="panel">
+<div class="panel-head"><div><h2>举报队列</h2><p class="panel-sub">审理受控端上报的异常连接举报并联动执行封禁处置</p></div></div>
 {{with $d.Selected}}
-<div class="callout report-workbench"><h3>举报 <span class="mono">{{.ID}}</span></h3>
-<p>被举报设备 <span class="mono">{{nid .NID}}</span> · <span class="badge badge-neutral">{{template "report-reason" .Reason}}</span> · {{template "report-status-badge" .Status}}</p>
+<div class="callout report-workbench">
+<div class="workbench-head"><h3>举报 <span class="mono">{{.ID}}</span></h3><p>被举报设备 <strong class="mono">{{nid .NID}}</strong> · <span class="badge badge-neutral">{{template "report-reason" .Reason}}</span> · {{template "report-status-badge" .Status}}</p></div>
 {{if .Note}}<p>{{.Note}}</p>{{end}}
 {{if eq .Status "pending"}}
 <form method="post" action="/admin/abuse" class="form-grid">
@@ -72,36 +78,35 @@
 <label>账号封禁到期时间（UTC，留空为永久）<input name="expiresAt" type="datetime-local"></label>
 <div class="form-actions"><button name="action" value="resolve-report">提交处置</button></div></form>{{end}}
 </div>{{end}}
-{{if $d.Reports}}<div class="table-wrap"><table><thead><tr><th>时间</th><th>目标设备</th><th>分类</th><th>状态</th><th>操作</th></tr></thead><tbody>
-{{range $d.Reports}}<tr><td>{{formatTime .Created}}</td><td class="mono">{{nid .NID}}</td><td><span class="badge badge-neutral">{{template "report-reason" .Reason}}</span></td>
-<td>{{template "report-status-badge" .Status}}</td><td><a class="btn-secondary btn-sm" href="/admin/abuse?report={{.ID}}">查看举报</a></td></tr>{{end}}</tbody></table></div>
-{{else}}<p>暂无举报。</p>{{end}}
+{{if $d.Reports}}<div class="table-wrap inset-table"><table class="has-actions"><thead><tr><th>时间</th><th>目标设备</th><th>分类</th><th>状态</th><th class="col-actions">操作</th></tr></thead><tbody>
+{{range $d.Reports}}<tr><td class="nowrap">{{formatTime .Created}}</td><td class="mono">{{nid .NID}}</td><td><span class="badge badge-neutral">{{template "report-reason" .Reason}}</span></td>
+<td>{{template "report-status-badge" .Status}}</td><td class="col-actions"><a class="btn-secondary btn-sm" href="/admin/abuse?report={{.ID}}">查看举报</a></td></tr>{{end}}</tbody></table></div>
+{{else}}<p class="empty-hint">暂无举报。</p>{{end}}
 </section>
 
 <div class="abuse-grid">
-<section class="panel"><h2>验证失败目标</h2>
-{{if $d.Flags}}<div class="table-wrap"><table><thead><tr><th>设备</th><th>过去一小时触发的账号数</th></tr></thead><tbody>
-{{range $d.Flags}}<tr><td><span class="mono">{{nid .NID}}</span><small class="mono">{{.UUID}}</small></td><td>{{.Count}}</td></tr>{{end}}</tbody></table></div>
-{{else}}<p>暂无达到阈值的设备。</p>{{end}}
+<section class="panel"><div class="panel-head"><div><h2>验证失败目标</h2><p class="panel-sub">过去 1 小时被多账号高频试探验证码的目标设备</p></div></div>
+{{if $d.Flags}}<div class="table-wrap inset-table"><table><thead><tr><th>设备</th><th>过去一小时触发的账号数</th></tr></thead><tbody>
+{{range $d.Flags}}<tr><td><span class="mono">{{nid .NID}}</span><small class="mono">{{.UUID}}</small></td><td class="mono">{{.Count}}</td></tr>{{end}}</tbody></table></div>
+{{else}}<p class="empty-hint">暂无达到阈值的设备。</p>{{end}}
 </section>
 
-<section class="panel"><h2>自动暂停的账号</h2>
-{{if $d.Suspensions}}<div class="table-wrap"><table><thead><tr><th>账号</th><th>暂停至</th><th>操作</th></tr></thead><tbody>
-{{range $d.Suspensions}}<tr><td><a class="mono" href="/admin/accounts/{{.Account}}">{{.Account}}</a></td><td>{{formatTime .Until}}</td><td>
-<form method="post" action="/admin/abuse" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<section class="panel"><div class="panel-head"><div><h2>自动暂停的账号</h2><p class="panel-sub">因连续验证失败达到熔断阈值而被暂停发起 ID 连接的账号</p></div></div>
+{{if $d.Suspensions}}<div class="table-wrap inset-table"><table class="has-actions"><thead><tr><th>账号</th><th>暂停至</th><th class="col-actions">操作</th></tr></thead><tbody>
+{{range $d.Suspensions}}<tr><td><a class="mono" href="/admin/accounts/{{.Account}}">{{.Account}}</a></td><td class="nowrap">{{formatTime .Until}}</td><td class="col-actions">
+<form method="post" action="/admin/abuse" class="inline justify-end"><input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.Account}}"><button class="secondary btn-sm" name="action" value="clear-id-suspension">解除暂停</button></form></td></tr>{{end}}</tbody></table></div>
-{{else}}<p>暂无自动暂停的账号。</p>{{end}}
+{{else}}<p class="empty-hint">暂无自动暂停的账号。</p>{{end}}
 </section></div>
 {{end}}
 
 {{define "abuse-settings"}}{{$d := .Data}}
-<section class="panel" id="sec-abuse"><h2>滥用防护策略</h2><form method="post" class="form-grid">
+<section class="panel" id="sec-abuse"><div class="panel-head"><div><h2>滥用防护策略</h2><p class="panel-sub">按业务入口覆盖工作量证明（PoW）哈希难度，留空则继承上方全局难度</p></div></div><form method="post" class="form-grid">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<p class="muted span-all">工作量证明按用途设置，留空沿用通用难度。注册限流在上方限流设置中调整。</p>
-<label>公开注册<input name="pow-register" type="number" min="8" max="26" value="{{with $d.Settings.POWOverrides.Register}}{{.}}{{end}}"></label>
-<label>登录<input name="pow-login" type="number" min="8" max="26" value="{{with $d.Settings.POWOverrides.Login}}{{.}}{{end}}"></label>
-<label>找回密码<input name="pow-forgot" type="number" min="8" max="26" value="{{with $d.Settings.POWOverrides.Forgot}}{{.}}{{end}}"></label>
-<label>设备码申请<input name="pow-deviceCode" type="number" min="8" max="26" value="{{with $d.Settings.POWOverrides.DeviceCode}}{{.}}{{end}}"></label>
+<label>公开注册<input name="pow-register" type="number" min="8" max="26" value="{{with $d.Settings.POWOverrides.Register}}{{.}}{{end}}" placeholder="沿用全局"></label>
+<label>登录<input name="pow-login" type="number" min="8" max="26" value="{{with $d.Settings.POWOverrides.Login}}{{.}}{{end}}" placeholder="沿用全局"></label>
+<label>找回密码<input name="pow-forgot" type="number" min="8" max="26" value="{{with $d.Settings.POWOverrides.Forgot}}{{.}}{{end}}" placeholder="沿用全局"></label>
+<label>设备码申请<input name="pow-deviceCode" type="number" min="8" max="26" value="{{with $d.Settings.POWOverrides.DeviceCode}}{{.}}{{end}}" placeholder="沿用全局"></label>
 <label>每账号滚动 24 小时举报上限<input name="reportAccount" type="number" min="1" max="100000" value="{{$d.Settings.Limits.ReportAccount}}" required></label>
 <div class="form-actions"><button name="action" value="abuse-policy">保存滥用防护策略</button></div></form></section>
 {{end}}

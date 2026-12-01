@@ -88,6 +88,70 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 	"navActive": func(path, href string) bool {
 		return path == href || (href == "/admin/accounts" && strings.HasPrefix(path, href+"/"))
 	},
+	"initial": func(value string) string {
+		for _, r := range strings.TrimSpace(value) {
+			return strings.ToUpper(string(r))
+		}
+		return "Q"
+	},
+	"pageLead": func(view string, admin bool, title string) string {
+		switch view {
+		case "auth":
+			switch title {
+			case "创建超级管理员", "初始化服务":
+				return "配置对外访问基地址并初始化首个超级管理员账号"
+			case "注册账号", "注册":
+				return "创建新的 QuietDesk 成员账号以接入设备与组网线路"
+			case "找回密码":
+				return "通过已验证邮箱接收一次性验证码并重设登录密码"
+			case "验证邮箱":
+				return "输入邮件中的 6 位数字验证码以激活账号登录权限"
+			case "重置密码":
+				return "验证邮箱身份并设置新的高强度账号密码"
+			default:
+				return "使用成员或管理员凭据安全登录 QuietDesk 控制平面"
+			}
+		case "overview":
+			if admin {
+				return "实时掌握全网设备在线率、ID 连接会话吞吐、Headscale 节点池容量与中继健康度"
+			}
+			return "查看当前账号关联设备、公共网络接入状态与今日平台中继流量配额"
+		case "accounts":
+			return "集中检索平台成员账号、分配管理员角色并管控账号启用状态"
+		case "account":
+			return "精细化配置单账号角色权限、设备并发上限、中继流量配额及安全凭据"
+		case "devices":
+			if admin {
+				return "跨账号检索全平台登记终端，监控客户端版本分布、在线心跳与强制下线操作"
+			}
+			return "管理当前账号名下的已登记设备、在线状态与登录审批请求"
+		case "networks":
+			return "编排 Headscale 公共控制平面实例池、监控节点容量水位与跨实例平滑迁移"
+		case "relays":
+			return "管理平台 TLS 票据中继集群、同步签名公钥文件并执行节点连通性探测"
+		case "sessions":
+			if admin {
+				return "按账号、设备、时段与结果检索全平台 ID 连接记录，支持管理员强制回收会话"
+			}
+			return "查看当前账号参与的主控与被控远程连接历史记录"
+		case "invites":
+			return "签发具备次数与时效约束的注册邀请码，跟踪使用进度与到期状态"
+		case "settings":
+			return "统一治理两步验证策略、SMTP 邮件投递、客户端准入基线、速率限制与数据留存"
+		case "abuse":
+			return "处置异常账号与设备封禁、维护 IP 及邮箱域名黑名单并审理用户举报工单"
+		case "audit":
+			return "全量追溯关键管理动作、认证事件与策略变更轨迹，支持按条件筛选与 CSV 导出"
+		case "enroll":
+			return "通过一次性加密二维码或设备短码将新终端安全绑定至当前账号"
+		case "security":
+			return "配置登录口令防护、TOTP 动态验证器与新终端准入策略"
+		case "personal-lines":
+			return "接入个人专属 Headscale / Tailscale 组网与自托管 TLS 中继节点"
+		default:
+			return "QuietDesk 账号与零信任连接控制中心"
+		}
+	},
 	"listPlatforms": func() []string { return platforms },
 	"formatDate":    func(seconds int64) string { return time.Unix(seconds, 0).UTC().Format("2006-01-02") },
 	"formatTime": func(seconds int64) string {
