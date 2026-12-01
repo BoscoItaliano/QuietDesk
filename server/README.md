@@ -11,6 +11,22 @@
 
 ## 一键部署
 
+### 方式一：使用 GitHub 预构建镜像（推荐，无需 Go 环境与完整源码）
+
+仓库合并至 `main` 分支或在 GitHub Actions 运行 **Publish account server image** 工作流后，会自动构建并推送 `linux/amd64` 与 `linux/arm64` 双架构镜像至 `ghcr.io/nxiaok/quietdesk-server:latest`（同时附带 `:<版本号>` 与 `:v<版本号>` 标签）。
+
+目标服务器只需保留 `server/deploy/` 目录（`deploy.sh`、`compose.image.yaml`、`compose.env.example` 与 `headscale/config.yaml`），复制 `compose.env.example` 为 `.env` 或设置环境变量后执行：
+
+```sh
+export QUIETDESK_SERVER_PUBLIC_URL=https://desk.example.com
+export QUIETDESK_HEADSCALE_PUBLIC_URL=https://mesh.example.com
+./server/deploy/deploy.sh --pull /path/to/desk-fullchain.pem /path/to/desk-privkey.pem
+```
+
+当目录内不存在本地 `Dockerfile` 时，直接运行 `./deploy.sh /path/to/desk-fullchain.pem /path/to/desk-privkey.pem` 也会自动切换到 `compose.image.yaml` 拉取远端镜像；在离线导入镜像的场景下可使用 `--no-build`。
+
+### 方式二：从源码本地构建部署
+
 在 QuietDesk 源码目录运行：
 
 ```sh
@@ -19,7 +35,7 @@ export QUIETDESK_HEADSCALE_PUBLIC_URL=https://mesh.example.com
 ./server/deploy/deploy.sh /path/to/desk-fullchain.pem /path/to/desk-privkey.pem
 ```
 
-脚本构建本地账号镜像，以 UID 65532 初始化账号数据及权限为 `0600` 的主密钥。Headscale 就绪后，脚本会通过进程管道装载 API Key，将公共线路设置为显式账号隔离，并等待两项服务健康。新实例默认可分配 100 个账号、最多 1,000 个节点，可在后台调整。首次部署后打开脚本输出的 `/setup` 地址，创建超级管理员。在「公共网络」页面可以查看实例状态及运行自检。
+脚本准备账号镜像，以 UID 65532 初始化账号数据及权限为 `0600` 的主密钥，同时启动无外网隔离的 `quietdesk-updater` 软升级守护容器。Headscale 就绪后，脚本会通过进程管道装载 API Key，将公共线路设置为显式账号隔离，并等待服务健康。新实例默认可分配 100 个账号、最多 1,000 个节点，可在后台调整。首次部署后打开脚本输出的 `/setup` 地址，创建超级管理员。在「公共网络」页面可以查看实例状态及运行自检。
 
 部署脚本可重复执行。相同实例继续使用数据卷内的主密钥、服务身份和 Headscale API Key。将更新后的账号证书链和私钥传给同一脚本即可更新证书。首次引入服务前，建议在反向代理中限制 `/setup`，创建管理员后再开放普通登录入口。
 
@@ -29,14 +45,16 @@ export QUIETDESK_HEADSCALE_PUBLIC_URL=https://mesh.example.com
 | `QUIETDESK_HEADSCALE_PUBLIC_URL` | 必填。节点使用的 Headscale 公开 HTTPS 地址 |
 | `QUIETDESK_SERVER_BIND`、`QUIETDESK_SERVER_PORT` | `127.0.0.1`、`8443`。账号服务 TLS 入口 |
 | `QUIETDESK_HEADSCALE_STUN_BIND`、`QUIETDESK_HEADSCALE_STUN_PORT` | `0.0.0.0`、`3478`。Headscale STUN 的 UDP 地址和端口 |
+| `QUIETDESK_ACCOUNT_IMAGE` | 预构建模式默认 `ghcr.io/nxiaok/quietdesk-server:latest` |
+| `QUIETDESK_UPDATE_REPO`、`QUIETDESK_UPDATE_TAG` | `ghcr.io/nxiaok/quietdesk-server`、`latest`。后台软升级检测的镜像仓库与通道 |
 | `COMPOSE_PROJECT_NAME` | `quietdesk-account`。项目名决定数据卷和网络；升级时沿用原值 |
 
-下列命令可以查看状态：
+下列命令可以查看状态（预构建模式将 `compose.yaml` 替换为 `compose.image.yaml`）：
 
 ```sh
 export COMPOSE_FILE="$PWD/server/deploy/compose.yaml"
 docker compose ps
-docker compose logs --tail 50 quietdesk-server headscale
+docker compose logs --tail 50 quietdesk-server quietdesk-updater headscale
 ```
 
 ## HTTPS 和反向代理
@@ -121,7 +139,12 @@ docker compose start headscale quietdesk-server
 
 恢复时，在目标项目中准备同名、空的数据卷并保持服务停止。以账号容器的 UID 65532 解开账号卷归档，以可写 Headscale 卷的临时 Linux 容器解开 Headscale 归档。保留归档中的文件模式，确认主密钥仍为 `0600`，然后用原公开地址及证书运行部署脚本。启动前确认目标项目名称和归档日期。
 
-升级从新版本源码运行原部署命令。账号数据库迁移由程序在打开数据目录时执行，迁移前会在同一目录保留带时间戳的 SQLite 备份。涉及数据库版本回退时，应从对应升级前备份恢复两个卷。
+升级支持两种方式：
+
+1. **Web 管理后台一键软升级（推荐）**：超级管理员进入「管理后台 → 系统升级」，点击「检查 GitHub 新镜像」对比本地运行容器与 `ghcr.io` 最新发布的镜像摘要。当存在新版本镜像时，点击「立即软升级」即可由本地 `quietdesk-updater` 侧车按固定 `sha256` 摘要拉取镜像、平滑替换容器并记录 `admin.system.upgrade` 审计日志。切换期间保留原容器快照与数据卷，若新容器未通过 `/healthz` 数据库与签名密钥健康检查，守护进程会自动销毁异常容器并回滚至原容器；升级完成后管理员登录态无缝保持。
+2. **命令行脚本升级**：预构建部署执行 `./server/deploy/deploy.sh --pull /path/to/fullchain.pem /path/to/privkey.pem`，源码部署在新版本源码目录运行原部署命令。
+
+账号数据库迁移由程序在打开数据目录时执行，迁移前会在同一目录保留带时间戳的 SQLite 备份。涉及跨数据库结构的旧版本回退时，应从对应升级前备份恢复两个卷。
 
 ### 在线数据库备份和停机恢复
 
