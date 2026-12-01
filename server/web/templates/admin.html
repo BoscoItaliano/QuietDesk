@@ -1,6 +1,6 @@
 {{define "role-badge"}}<span class="badge {{if eq . "superadmin"}}badge-accent{{else if eq . "admin"}}badge-info{{else}}badge-neutral{{end}}">{{role .}}</span>{{end}}
 {{define "account-status"}}{{if eq . "active"}}<span class="badge badge-ok status-dot">正常</span>{{else if eq . "pending"}}<span class="badge badge-warn status-dot">待验证</span>{{else}}<span class="badge badge-danger status-dot">已停用</span>{{end}}{{end}}
-{{define "network-badge"}}<span class="badge status-dot {{if not .Enabled}}badge-neutral{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}badge-danger{{else if eq .Health.CheckedAt 0}}badge-warn{{else}}badge-ok{{end}}">{{if not .Enabled}}已停用{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}异常{{else if eq .Health.CheckedAt 0}}待检查{{else}}正常{{end}}</span>{{end}}
+{{define "network-badge"}}<span class="badge status-dot {{if not .Enabled}}badge-neutral{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}badge-danger{{else if eq .Health.CheckedAt 0}}badge-warn{{else}}badge-ok{{end}}">{{if not .Enabled}}已停用{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}异常{{else if eq .Health.CheckedAt 0}}待检查{{else}}正常{{if .Health.Version}} {{.Health.Version}}{{end}}{{end}}</span>{{end}}
 
 {{define "accounts"}}{{$d := .Data}}
 <form method="get" class="filters account-filters joined-toolbar">
@@ -114,7 +114,7 @@
 <td class="capacity-cell"><div class="cap-line"><span>{{.OccupiedAccounts}} / {{.MaxAccounts}} 账号</span></div>
 <progress class="meter{{if ge .OccupiedAccounts .MaxAccounts}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.OccupiedAccounts}}" max="{{.MaxAccounts}}" aria-label="{{.Name}}账号容量"></progress>{{if .ReservedAccounts}}<small>其中迁移保留 {{.ReservedAccounts}}</small>{{end}}<div class="cap-line"><span>{{.Health.Nodes}} / {{.MaxNodes}} 节点</span></div>
 <progress class="meter{{if ge .Health.Nodes .MaxNodes}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.Health.Nodes}}" max="{{.MaxNodes}}" aria-label="{{.Name}}节点容量"></progress>{{if or (ge .OccupiedAccounts .MaxAccounts) (ge .Health.Nodes .MaxNodes)}}<small class="badge badge-danger">容量已满</small>{{end}}<small>{{if .GrantsEnabled}}有效互通授权 {{index $d.GrantCounts .ID}} / {{.MaxActiveGrants}}{{else}}临时互通授权已关闭{{end}}</small></td>
-<td>{{template "network-badge" .}}{{if .Health.Version}}<small>版本 {{.Health.Version}}</small>{{end}}{{if .APIKeyExpiresAt}}<small>密钥到期 {{formatTime .APIKeyExpiresAt}}</small>{{end}}</td>
+<td>{{template "network-badge" .}}{{if and .Health.Version (or (not .Enabled) (ge .Health.Failures 3) .Health.PolicyFailed (eq .Health.CheckedAt 0))}}<small>版本 {{.Health.Version}}</small>{{end}}{{if .APIKeyExpiresAt}}<small>密钥到期 {{formatTime .APIKeyExpiresAt}}</small>{{end}}</td>
 <td class="col-actions">
 <form method="post" class="action-row justify-end">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
