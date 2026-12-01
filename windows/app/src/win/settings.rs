@@ -51,6 +51,8 @@ pub struct Connection {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) id_trust: Option<SavedIdTrust>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) synced_relay: Option<super::account_synced_relay::Reference>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -86,7 +88,14 @@ impl SavedIdTrust {
 }
 
 impl Connection {
+    pub fn endpoint_label(&self) -> String {
+        self.synced_relay.as_ref().map_or_else(|| format!("{}:{}", self.address, self.port), |relay| relay.device.hyphenated().to_string())
+    }
+
     pub fn route_label(&self) -> &'static str {
+        if self.synced_relay.is_some() {
+            return "账号自托管中继";
+        }
         if parse_account_address(&self.address).is_ok_and(|device| device.is_some()) {
             return "账号设备";
         }
@@ -158,6 +167,8 @@ pub struct Settings {
     pub account_storage_key: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub account_configured: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synced_relay_enabled: bool,
     pub connections: Vec<Connection>,
 }
 
@@ -185,6 +196,7 @@ impl Default for Settings {
             pc_modifiers: PcModifierMapping::default(),
             account_storage_key: None,
             account_configured: false,
+            synced_relay_enabled: false,
             connections: Vec::new(),
         }
     }
@@ -312,11 +324,21 @@ impl Settings {
             self.connections.truncate(12);
             return;
         }
+        if let Some(reference) = &connection.synced_relay {
+            connection.address = reference.label();
+            self.connections.retain(|known| known.synced_relay.as_ref() != Some(reference));
+            self.connections.insert(0, connection);
+            self.connections.truncate(12);
+            return;
+        }
         let read_key = |stored: &str| unprotect(stored).and_then(|code| PairingKey::parse(&code).ok());
         let key = read_key(&connection.code);
         let advertised = connection.device_id;
         let embedded = connection.normalize_route();
         self.connections.retain(|known| {
+            if known.synced_relay.is_some() {
+                return true;
+            }
             let known_host = quietdesk_core::tailnet::embedded_host(&known.address).map(|(host, _)| host);
             let same_route = embedded == known_host.is_some() && connection.network_matches(known);
             let endpoint = same_route
@@ -499,6 +521,7 @@ mod tests {
             tailnet_control_url: None,
             code: protect(&pairing.code()).unwrap(),
             id_trust: None,
+            synced_relay: None,
         }
     }
 

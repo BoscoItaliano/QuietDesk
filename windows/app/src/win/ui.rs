@@ -3,6 +3,7 @@
 use super::account::{Account, AccountSlot, DeviceStatus, IdConnect, Membership, Phase, ShareState, Snapshot, unix_time};
 use super::account_id_ui::{self, ApprovalAction, ListChange, ListMode, ListName, Lists, Principal, REPORT_REASONS, RosterGroup, RosterKey};
 use super::account_lines::{self, Browser, Field, LINE_PAGE_STATUS, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
+use super::account_synced_relay::{self, Reference as RelayReference};
 use super::account_ui::*;
 use quietdesk_core::account::{DeviceId, SessionId, account_address, parse_account_address};
 use serde_json::json;
@@ -19,7 +20,7 @@ use super::settings::{
 use super::tailnet::{Panel as TailnetPanel, ViewerTarget};
 use super::util::{display_label, from_wide, wide};
 use super::workspace::*;
-use super::{device_table, displays, qr_dialog};
+use super::{device_table, displays, qr_dialog, relay_dialog};
 use quietdesk_core::display::RemoteDisplayInfo;
 use quietdesk_core::host::{HostCommand, HostEvent, HostOptions};
 use quietdesk_core::invitation::ConnectionInvitation;
@@ -81,6 +82,12 @@ fn same_saved_record(first: &Connection, second: &Connection) -> bool {
         && first.code == second.code
         && first.tailnet_source == second.tailnet_source
         && first.tailnet_control_url == second.tailnet_control_url
+        && first.synced_relay == second.synced_relay
+}
+
+struct PendingRelayProbe {
+    reference: RelayReference,
+    results: std::sync::mpsc::Receiver<quietdesk_core::error::Result<quietdesk_core::relay::RelayNodeInspection>>,
 }
 
 struct Main {
@@ -90,6 +97,8 @@ struct Main {
     selected_record: Cell<Option<usize>>,
     adopting_invitation: Cell<bool>,
     draft_tailnet: RefCell<Option<TailnetDraft>>,
+    draft_synced_relay: RefCell<Option<RelayReference>>,
+    synced_probe: Option<PendingRelayProbe>,
     table_records: RefCell<Vec<usize>>,
     host_code_visible: bool,
     id_code_visible: bool,
@@ -431,19 +440,20 @@ impl Main {
             .iter()
             .enumerate()
             .filter(|(_, connection)| {
-                !team.as_ref().is_some_and(|state| state.devices.iter().any(|device| !device.local && device.matches_saved_device_id(connection.device_id)))
+                connection.synced_relay.is_some()
+                    || !team
+                        .as_ref()
+                        .is_some_and(|state| state.devices.iter().any(|device| !device.local && device.matches_saved_device_id(connection.device_id)))
             })
             .filter(|(_, connection)| {
                 query.is_empty()
                     || device_display_name(&connection.name).to_lowercase().contains(&query)
-                    || format!("{}:{}", connection.address.to_lowercase(), connection.port).contains(&query)
+                    || connection.endpoint_label().to_lowercase().contains(&query)
                     || connection.route_label().to_lowercase().contains(&query)
                     || connection.device_id.is_some_and(|id| id.to_string().contains(&query))
             })
             .take(limit)
-            .map(|(index, connection)| {
-                (index, device_display_name(&connection.name), format!("{}:{}", connection.address, connection.port), connection.route_label())
-            })
+            .map(|(index, connection)| (index, device_display_name(&connection.name), connection.endpoint_label(), connection.route_label()))
             .collect::<Vec<_>>();
         let table = self.item(DEVICE_TABLE);
         if let Err(error) = device_table::replace(table, rows.iter().map(|(_, name, endpoint, route)| (name.as_str(), endpoint.as_str(), *route))) {
@@ -1245,8 +1255,17 @@ impl Main {
         }
         let expected = peer.map(|peer| peer.device.uuid).or_else(|| trusted.as_ref().and_then(|_| saved.and_then(|record| record.device_id)));
         let name = peer.map(|peer| peer.device.name.clone()).or_else(|| saved.map(|record| record.name.clone())).unwrap_or_else(|| address.clone());
-        let connection =
-            Connection { address, port: 5908, name, code: String::new(), device_id: expected, tailnet_source: None, tailnet_control_url: None, id_trust: None };
+        let connection = Connection {
+            address,
+            port: 5908,
+            name,
+            code: String::new(),
+            device_id: expected,
+            tailnet_source: None,
+            tailnet_control_url: None,
+            id_trust: None,
+            synced_relay: None,
+        };
         let target = ViewerTarget::account(super::account_routes::ViewerTarget::new(account, scope.clone(), nid, expected, secret, trusted));
         match canvas::open(&self.runtime, self.window, target, None, &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
             Ok(window) => self.viewers.push((window, ViewerHistory { connection, previous: None, confirmed: false, account: Some((scope, nid, remember)) })),
@@ -1410,7 +1429,7 @@ impl Main {
         if let Some(index) = self.selected() {
             let connection = &self.settings.connections[index];
             let name = device_display_name(&connection.name);
-            let endpoint = format!("{}:{}", connection.address, connection.port);
+            let endpoint = connection.endpoint_label();
             self.set_text(DETAIL_HEADING, &name);
             self.set_text(DETAIL_ENDPOINT, &endpoint);
             self.set_text(DETAIL_INSPECTOR_ENDPOINT, &endpoint);
@@ -1433,6 +1452,16 @@ impl Main {
     fn edit_record(&self, connection: &Connection) {
         self.set_text(DEVICE_HEADING, "编辑连接");
         self.set_text(DEVICE_DETAIL, &device_display_name(&connection.name));
+        if let Some(relay) = &connection.synced_relay {
+            self.set_text(ADDRESS, &relay.device.hyphenated().to_string());
+            self.set_text(PORT, &self.settings.port.to_string());
+            self.set_text(CODE, &unprotect(&connection.code).unwrap_or_default());
+            self.draft_tailnet.replace(None);
+            self.draft_synced_relay.replace(Some(relay.clone()));
+            self.workspace.set_synced_relay_mode();
+            return self.show_connection_form();
+        }
+        self.draft_synced_relay.replace(None);
         let host = ViewerTarget::embedded_host(&connection.address);
         self.set_text(ADDRESS, host.unwrap_or(&connection.address));
         self.set_text(PORT, &connection.port.to_string());
@@ -1460,6 +1489,7 @@ impl Main {
         self.set_text(CODE, "");
         self.workspace.set_tailscale_mode(false);
         self.draft_tailnet.replace(None);
+        self.draft_synced_relay.replace(None);
         self.workspace.set_draft_available(false);
     }
 
@@ -1472,6 +1502,9 @@ impl Main {
     }
 
     fn select_connection_mode(&self, tailscale: bool) {
+        if self.draft_synced_relay.replace(None).is_some() {
+            self.set_text(ADDRESS, "");
+        }
         let address = self.text(ADDRESS);
         if !tailscale {
             self.draft_tailnet.replace(None);
@@ -1486,6 +1519,7 @@ impl Main {
     fn adopt_tailnet_address(&self) {
         let address = self.text(ADDRESS);
         let Ok(Some((host, source))) = parse_tailnet_address(&address) else { return };
+        self.draft_synced_relay.replace(None);
         self.draft_tailnet.replace(source.map(|source| TailnetDraft { host: None, source, control_url: None }));
         self.workspace.set_tailscale_mode(true);
         self.set_text(ADDRESS, &host);
@@ -1499,6 +1533,7 @@ impl Main {
         let entered = self.text(id);
         if let Some(invitation) = ConnectionInvitation::parse(&entered) {
             self.adopting_invitation.set(true);
+            self.draft_synced_relay.replace(None);
             if let Ok(Some((host, source))) = parse_tailnet_address(&invitation.address) {
                 self.draft_tailnet.replace(source.map(|source| TailnetDraft { host: None, source, control_url: None }));
                 self.workspace.set_tailscale_mode(true);
@@ -1628,8 +1663,124 @@ impl Main {
         }
     }
 
+    fn account_relay_state(&self) -> Option<(Membership, Arc<Snapshot>)> {
+        let snapshot = self.account.get()?.snapshot()?;
+        Some((snapshot.membership()?, snapshot))
+    }
+
+    fn show_synced_relay(&mut self) {
+        let Some((member, snapshot)) = self.account_relay_state() else {
+            return self.alert("登录账号后才能使用同步的自托管中继。");
+        };
+        let device = self.local_identity.as_ref().map(|identity| identity.id);
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let choice = relay_dialog::show(self.window, &snapshot.relay_configs, self.settings.synced_relay_enabled, device);
+        self.modal_prompt_open.store(false, Ordering::Release);
+        match choice {
+            Some(relay_dialog::Choice::Connect(index)) => {
+                let reference = RelayReference::new(member.relay_scope(), &snapshot.relay_configs[index], Uuid::nil());
+                if !self.relay_available(&reference) {
+                    return self.alert("此账号中继节点已不可用，请重新选择节点。");
+                }
+                if self.workspace.page() != Page::Connection {
+                    self.new_connection();
+                }
+                if self.draft_synced_relay.borrow().is_none() {
+                    self.set_text(ADDRESS, "");
+                }
+                self.draft_tailnet.replace(None);
+                self.draft_synced_relay.replace(Some(reference));
+                self.set_text(DEVICE_DETAIL, &format!("{} · {}", snapshot.relay_configs[index].name, snapshot.relay_configs[index].endpoint.address()));
+                self.workspace.set_synced_relay_mode();
+                self.show_connection_form();
+            }
+            Some(relay_dialog::Choice::Probe(index)) => {
+                if self.synced_probe.is_some() {
+                    return self.alert("中继测速正在进行。");
+                }
+                let reference = RelayReference::new(member.relay_scope(), &snapshot.relay_configs[index], device.unwrap_or_default());
+                let (sender, results) = std::sync::mpsc::channel();
+                let slot = self.account.clone();
+                let selected = reference.clone();
+                self.runtime.spawn(async move {
+                    let _ = sender.send(account_synced_relay::probe(slot, selected).await);
+                });
+                self.synced_probe = Some(PendingRelayProbe { reference, results });
+            }
+            Some(relay_dialog::Choice::SelectNode) => self.alert("请先选择中继节点。"),
+            Some(relay_dialog::Choice::ToggleHost) => self.toggle_synced_relay_host(device),
+            Some(relay_dialog::Choice::CopyDevice) => {
+                if let Some(device) = device
+                    && let Err(error) = clipboard::set_text(&device.hyphenated().to_string())
+                {
+                    self.alert(&error.to_string());
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn toggle_synced_relay_host(&mut self, device: Option<Uuid>) {
+        if self.sharing.is_some() {
+            return self.alert("请先停止共享，再更改中继被控登记设置。");
+        }
+        let previous = self.settings.synced_relay_enabled;
+        if !previous && (device.is_none() || self.account_relay_state().is_none_or(|(_, state)| state.relay_configs.is_empty())) {
+            return self.alert("开启被控登记需要本机设备标识和至少一个可用的账号中继。");
+        }
+        self.settings.synced_relay_enabled = !previous;
+        if let Err(error) = self.settings.save() {
+            self.settings.synced_relay_enabled = previous;
+            return self.alert(&error.to_string());
+        }
+        self.account.set_synced_relay_enabled(!previous);
+    }
+
+    fn relay_available(&self, reference: &RelayReference) -> bool {
+        self.account_relay_state().is_some_and(|(member, state)| reference.node(&member, &state).is_some())
+    }
+
+    fn poll_synced_relay_probe(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+
+        let Some(pending) = &self.synced_probe else { return };
+        let result = match pending.results.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(quietdesk_core::error::DeskError::platform("中继测速未能完成。")),
+        };
+        let available = self.relay_available(&pending.reference);
+        self.synced_probe = None;
+        if !available {
+            self.alert("此账号中继节点已不可用，请重新选择节点。");
+            return;
+        }
+        match result {
+            Ok(info) => {
+                let registration = match info.device_online {
+                    Some(true) => "\n本机已登记",
+                    Some(false) => "\n本机未登记",
+                    None => "",
+                };
+                self.alert(&format!("中继往返延迟 {:.1} 毫秒{registration}", info.latency_ms));
+            }
+            Err(error) => self.alert(&error.to_string()),
+        }
+    }
+
     fn connect(&mut self) {
         let mut address = self.text(ADDRESS);
+        let relay = self.draft_synced_relay.borrow().clone();
+        if let Some(relay) = relay {
+            let Ok(device) = Uuid::parse_str(address.trim()) else {
+                return self.alert("请输入被控端的中继设备标识（UUID）。");
+            };
+            if device.is_nil() {
+                return self.alert("请输入被控端的中继设备标识（UUID）。");
+            }
+            let previous = self.selected().map(|index| self.settings.connections[index].clone());
+            return self.connect_synced_relay(relay.for_device(device), &self.text(CODE), previous);
+        }
         match parse_account_address(&address) {
             Ok(Some(nid)) => return self.open_account_device(nid, true),
             Err(error) => return self.alert(&error.to_string()),
@@ -1658,6 +1809,26 @@ impl Main {
         if address.is_empty() || port == 0 {
             return self.alert("请填写被控端的地址和端口");
         }
+        let target = ViewerTarget::parse(&address, port, source, control_url, Some(self.tailnet.router()));
+        self.open_manual_viewer(target, port, code, None, previous);
+    }
+
+    fn connect_synced_relay(&mut self, relay: RelayReference, code: &str, previous: Option<Connection>) {
+        let target = match account_synced_relay::Target::new(self.account.clone(), relay.clone()) {
+            Ok(target) => ViewerTarget::synced_relay(target),
+            Err(error) => return self.alert(&error.to_string()),
+        };
+        self.open_manual_viewer(Ok(target), 0, code, Some(relay), previous);
+    }
+
+    fn open_manual_viewer(
+        &mut self,
+        target: quietdesk_core::error::Result<ViewerTarget>,
+        port: u16,
+        code: &str,
+        synced_relay: Option<RelayReference>,
+        previous: Option<Connection>,
+    ) {
         let key = match PairingKey::parse(code) {
             Ok(key) => key,
             Err(error) => return self.alert(&error.to_string()),
@@ -1666,7 +1837,7 @@ impl Main {
             Ok(stored) => stored,
             Err(error) => return self.alert(&error.to_string()),
         };
-        let target = match ViewerTarget::parse(&address, port, source, control_url, Some(self.tailnet.router())) {
+        let target = match target {
             Ok(target) => target,
             Err(error) => return self.alert(&error.to_string()),
         };
@@ -1679,6 +1850,7 @@ impl Main {
             tailnet_source: None,
             tailnet_control_url: None,
             id_trust: None,
+            synced_relay,
         };
         let previous = previous.filter(|record| unprotect(&record.code).and_then(|code| PairingKey::parse(&code).ok()).as_ref() == Some(&key));
         match canvas::open(&self.runtime, self.window, target, Some(key), &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
@@ -1698,6 +1870,9 @@ impl Main {
             self.alert("无法读取保存的配对码。请重新编辑连接并填写配对码。");
             return;
         };
+        if let Some(relay) = connection.synced_relay.clone() {
+            return self.connect_synced_relay(relay, &code, Some(connection));
+        }
         self.connect_to(
             connection.address.clone(),
             connection.port,
@@ -1984,6 +2159,7 @@ impl Main {
                 self.workspace.select(if self.selected().is_some() { Page::Detail } else { Page::Devices });
             }
             (DIRECT_MODE | TAILNET_MODE, BN_CLICKED) => self.select_connection_mode(id == TAILNET_MODE),
+            (SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY, BN_CLICKED) => self.show_synced_relay(),
             (ADDRESS | PORT | CODE, EN_CHANGE) => {
                 self.on_connection_field_changed(id);
                 if id == ADDRESS {
@@ -2305,6 +2481,7 @@ impl Main {
                 }
                 self.refresh_tailnet_controls();
                 self.refresh_account();
+                self.poll_synced_relay_probe();
             }
             WM_DISPLAYCHANGE => {
                 self.refresh_displays();
@@ -2411,6 +2588,7 @@ impl Main {
     }
 
     fn initialize_controls(&mut self) {
+        self.account.set_synced_relay_enabled(self.settings.synced_relay_enabled);
         let fill = |id: usize, labels: &[&str], selected: usize| {
             for label in labels {
                 self.message(id, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
@@ -2480,10 +2658,13 @@ pub fn verify_account_lines_ui() -> Result<(), String> {
             let control = unsafe { GetDlgItem(Some(window), id as i32) }.unwrap_or_default();
             unsafe { GetWindowLongPtrW(control, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 }
         };
-        if shown(TAB_ACCOUNT_LINES) || !shown(TAB_TAILSCALE) {
+        if shown(TAB_ACCOUNT_LINES) || shown(OPEN_SYNCED_RELAY) || !shown(TAB_TAILSCALE) {
             return Err("signed-out network controls changed".into());
         }
         workspace.show_account(true);
+        if !shown(OPEN_SYNCED_RELAY) {
+            return Err("signed-in network controls lack the synchronized relay entry".into());
+        }
         workspace.navigate(TAB_ACCOUNT_LINES);
         let rows = std::array::from_fn(|index| account_lines::visibility(&state.lines[index], &state));
         workspace.show_account_lines(rows);
@@ -2497,6 +2678,17 @@ pub fn verify_account_lines_ui() -> Result<(), String> {
         {
             return Err("account line controls disagree with the synthetic snapshot".into());
         }
+        workspace.select(Page::Connection);
+        workspace.set_synced_relay_mode();
+        if !shown(SYNCED_RELAY_MODE) || shown(PORT) {
+            return Err("sync route should use a UUID and pairing code without a port control".into());
+        }
+        workspace.set_tailscale_mode(false);
+        if !shown(PORT) {
+            return Err("direct route port control was not restored".into());
+        }
+        workspace.select(Page::Tailscale);
+        workspace.navigate(TAB_ACCOUNT_LINES);
         workspace.show_account(false);
         if workspace.page() != Page::Tailscale || shown(TAB_ACCOUNT_LINES) || !shown(TAILSCALE_LOGIN) {
             return Err("logout did not restore the baseline manual network controls".into());
@@ -2688,6 +2880,8 @@ unsafe fn run_window() -> windows::core::Result<()> {
             selected_record: Cell::new(None),
             adopting_invitation: Cell::new(false),
             draft_tailnet: RefCell::new(None),
+            draft_synced_relay: RefCell::new(None),
+            synced_probe: None,
             table_records: RefCell::new(Vec::new()),
             host_code_visible: false,
             id_code_visible: false,
@@ -2761,10 +2955,11 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | TAILSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_SAVE | HEADSCALE_LOGIN | HEADSCALE_DISABLE | HEADSCALE_LOGOUT | HEADSCALE_COPY
             | CONTINUE_CONNECTION | CONNECT | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE
             | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE
-            | TAILNET_MODE | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT
-            | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING
-            | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB | ID_MANAGE_LISTS
-            | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT => {
+            | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN
+            | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | ABOUT | DETAIL_READY
+            | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES
+            | LINE_WEB | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK
+            | ID_VISIT_REPORT => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             id if account_lines::command(id).is_some() => {

@@ -24,6 +24,7 @@ path = "src/bin/wincheck.rs"
 quietdesk-core.workspace = true
 flexi_logger.workspace = true
 log.workspace = true
+openssl.workspace = true
 png = "0.18.1"
 windows-core = "0.62.2"
 serde.workspace = true

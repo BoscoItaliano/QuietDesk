@@ -106,6 +106,12 @@ pub async fn connect(host: &str, port: u16, key: &PairingKey) -> Result<SecureSt
     connect_to((host, port), key, None).await
 }
 
+/// Proves the existing pairing key on an established TCP transport.
+pub async fn connect_on(tcp: TcpStream, key: &PairingKey) -> Result<SecureStream> {
+    let context = client_context(key, None, IDENTITY)?;
+    handshake(&context, tcp, false).await
+}
+
 /// A per-device grant is resolved by its prefix before the PSK TLS handshake.
 pub async fn connect_trusted(host: &str, port: u16, id: Uuid, key: &PairingKey) -> Result<SecureStream> {
     connect_trusted_on(dial((host, port)).await?, id, key).await

@@ -101,6 +101,9 @@ pub(super) const DETAIL_MENU: usize = 1335;
 pub(super) const PREVIEW_CAPTION: usize = 1336;
 pub(super) const DIRECT_MODE: usize = 1337;
 pub(super) const TAILNET_MODE: usize = 1338;
+pub(super) const SYNCED_RELAY_MODE: usize = 1680;
+pub(super) const OPEN_SYNCED_RELAY: usize = 1681;
+const CONNECTION_ROUTE_HINT: usize = 1682;
 pub(super) const CANCEL_CONNECTION: usize = 1339;
 pub(super) const NEW_OPTIONS: usize = 1340;
 pub(super) const ENDPOINT_LABEL: usize = 1341;
@@ -312,6 +315,13 @@ struct Control {
     bounds: (i32, i32, i32, i32),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ConnectionMode {
+    Direct,
+    Tailnet,
+    SyncedRelay,
+}
+
 pub(super) struct Workspace {
     window: HWND,
     dpi: Cell<u32>,
@@ -324,7 +334,7 @@ pub(super) struct Workspace {
     draft_available: Cell<bool>,
     options: Cell<DetailOptions>,
     all_records: Cell<bool>,
-    tailscale_mode: Cell<bool>,
+    connection_mode: Cell<ConnectionMode>,
     sharing_active: Cell<bool>,
     account_signed_in: Cell<bool>,
     account_destination: Cell<bool>,
@@ -543,6 +553,7 @@ impl Workspace {
                 (section, 0, "连接方式", 14, 145, -14, 24),
                 (Button, DIRECT_MODE, "地址直连", 10, 182, -10, 37),
                 (Button, TAILNET_MODE, "Tailscale", 10, 227, -10, 37),
+                (Button, SYNCED_RELAY_MODE, "账号中继", 10, 272, -10, 37),
             ],
         )?;
         add(
@@ -555,7 +566,7 @@ impl Workspace {
                 (port_entry, PORT, &port, -96, 217, 80, 31),
                 (label, ACCOUNT_PAIRING_LABEL, "配对码", 14, 272, -14, 20),
                 (code_entry, CODE, "", 14, 296, -14, 31),
-                (small, 0, "两种内置网络均可自动识别。", 14, 345, -14, 22),
+                (small, CONNECTION_ROUTE_HINT, "两种内置网络均可自动识别。", 14, 345, -14, 22),
             ],
         )?;
         add(
@@ -711,7 +722,14 @@ impl Workspace {
                 (Check, ALLOW_CLIPBOARD, "允许同步剪贴板文字、图片和文件", 14, 217, -14, 27),
             ],
         )?;
-        add(Area::NetworkTabs, &[(Button, TAB_TAILSCALE, "Tailscale", 0, 40, 101, 33), (Button, TAB_ACCOUNT_LINES, "账号线路", 105, 40, 105, 33)])?;
+        add(
+            Area::NetworkTabs,
+            &[
+                (Button, TAB_TAILSCALE, "Tailscale", 0, 40, 101, 33),
+                (Button, TAB_ACCOUNT_LINES, "账号线路", 105, 40, 105, 33),
+                (Button, OPEN_SYNCED_RELAY, "账号中继", 214, 40, 105, 33),
+            ],
+        )?;
         add(
             Area::Page(AccountLines),
             &[(title, 0, "账号线路", 0, 87, -164, 36), (Button, LINE_WEB, "管理个人线路", -137, 93, 130, 32), (small, LINE_PAGE_STATUS, "", 0, 457, 0, 23)],
@@ -840,7 +858,7 @@ impl Workspace {
             draft_available: Cell::new(false),
             options: Cell::new(DetailOptions::Overview),
             all_records: Cell::new(false),
-            tailscale_mode: Cell::new(false),
+            connection_mode: Cell::new(ConnectionMode::Direct),
             sharing_active: Cell::new(false),
             account_signed_in: Cell::new(false),
             account_destination: Cell::new(false),
@@ -916,13 +934,31 @@ impl Workspace {
     }
 
     pub(super) fn tailscale_mode(&self) -> bool {
-        self.tailscale_mode.get()
+        self.connection_mode.get() == ConnectionMode::Tailnet
     }
 
     pub(super) fn set_tailscale_mode(&self, tailscale: bool) {
-        self.set_label(ENDPOINT_LABEL, if tailscale { "Tailscale 地址" } else { "地址" });
-        if self.tailscale_mode.replace(tailscale) != tailscale {
-            self.refresh_buttons();
+        self.set_connection_mode(if tailscale { ConnectionMode::Tailnet } else { ConnectionMode::Direct });
+    }
+
+    pub(super) fn set_synced_relay_mode(&self) {
+        self.set_connection_mode(ConnectionMode::SyncedRelay);
+    }
+
+    fn set_connection_mode(&self, mode: ConnectionMode) {
+        let previous = self.connection_mode.replace(mode);
+        if previous == mode {
+            return;
+        }
+        let label = match mode {
+            ConnectionMode::Direct => "地址",
+            ConnectionMode::Tailnet => "Tailscale 地址",
+            ConnectionMode::SyncedRelay => "中继设备标识（UUID）",
+        };
+        self.set_label(ENDPOINT_LABEL, label);
+        self.refresh_buttons();
+        if previous == ConnectionMode::SyncedRelay || mode == ConnectionMode::SyncedRelay {
+            self.layout();
         }
     }
 
@@ -1129,13 +1165,15 @@ impl Workspace {
                     _ => true,
                 }
                 && match control.id {
-                    PORT | CODE | ACCOUNT_PORT_LABEL | ACCOUNT_PAIRING_LABEL => !self.account_destination.get(),
+                    PORT | ACCOUNT_PORT_LABEL => !self.account_destination.get() && self.connection_mode.get() != ConnectionMode::SyncedRelay,
+                    CODE | ACCOUNT_PAIRING_LABEL => !self.account_destination.get(),
+                    CONNECTION_ROUTE_HINT => self.connection_mode.get() != ConnectionMode::SyncedRelay,
                     RECENT => self.record_count.get() != 0,
                     DEVICE_TABLE | OPEN_DEVICE => self.device_count.get() != 0,
                     EMPTY_RECENT => self.record_count.get() == 0,
                     EMPTY_DEVICES => self.device_count.get() == 0,
                     CONTINUE_CONNECTION => self.draft_available.get(),
-                    TAB_ID_SHARING | TAB_ACCOUNT_LINES => signed_in,
+                    TAB_ID_SHARING | TAB_ACCOUNT_LINES | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY => signed_in,
                     ID_OPEN_REASON => !signed_in,
                     _ => true,
                 };
@@ -1159,7 +1197,13 @@ impl Workspace {
                 } else {
                     theme.scale(y)
                 };
-                let width = if width <= 0 { extent + theme.scale(width) - x } else { theme.scale(width) };
+                let width = if control.id == ADDRESS && self.connection_mode.get() == ConnectionMode::SyncedRelay {
+                    extent - x - theme.scale(14)
+                } else if width <= 0 {
+                    extent + theme.scale(width) - x
+                } else {
+                    theme.scale(width)
+                };
                 let height = if height <= 0 { client.bottom + theme.scale(height) - y } else { theme.scale(height) };
                 (left + x, y, width.max(0), height.max(0))
             };
@@ -1327,8 +1371,10 @@ impl Workspace {
             NAV_NETWORK => nav(page.is_network(), Some(NavigationIcon::Network)),
             NAV_ACCOUNT => nav(page == Page::Account, None),
             NAV_SETTINGS => nav(page.is_settings(), Some(NavigationIcon::Settings)),
-            DIRECT_MODE => nav(!self.tailscale_mode.get(), Some(NavigationIcon::Devices)),
-            TAILNET_MODE => nav(self.tailscale_mode.get(), Some(NavigationIcon::Network)),
+            DIRECT_MODE => nav(self.connection_mode.get() == ConnectionMode::Direct, Some(NavigationIcon::Devices)),
+            TAILNET_MODE => nav(self.tailscale_mode(), Some(NavigationIcon::Network)),
+            SYNCED_RELAY_MODE => nav(self.connection_mode.get() == ConnectionMode::SyncedRelay, Some(NavigationIcon::Network)),
+            OPEN_SYNCED_RELAY => ButtonKind::Secondary,
             RECENT_SCOPE => ButtonKind::Tab { selected: !self.all_records.get() },
             ALL_SCOPE => ButtonKind::Tab { selected: self.all_records.get() },
             DRAFT_DISPLAY => ButtonKind::Tab { selected: page == Page::DraftDisplay },
