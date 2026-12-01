@@ -205,6 +205,7 @@
 ]}
 ```
 
+- `GET /lines` 的请求已被客户端取消时，服务端结束处理而不写错误响应。客户端仍在等待、服务器内部查询失败时返回 `unavailable`（HTTP 503）。
 - `priority` 越小越优先。个人线路默认 10，公共网络固定 20。
 - `available` 为假时 `reason` 取 `capacity`（容量已满）、`disabled`（策略或线路停用）、`unhealthy`（实例异常）或 `credential_expired`（共享密钥已到期）。此时不得调用 `enroll`。共享密钥的可选 `credentialExpiresAt` 是 Unix 秒，供设备显示到期提醒。
 - `kind` 为 `tailscale` 时 `controlURL` 为空串。

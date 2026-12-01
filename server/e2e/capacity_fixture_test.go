@@ -63,17 +63,19 @@ func capacityPercentiles(durations []int64) capacityLatencies {
 }
 
 type capacityRouteSummary struct {
-	Route         string            `json:"route"`
-	Requests      int               `json:"requests"`
-	HTTPFailures  int               `json:"http_failures"`
-	HTTPErrorRate float64           `json:"http_error_rate"`
-	Status        map[int]int       `json:"status_counts"`
-	Latency       capacityLatencies `json:"latency"`
+	Route                  string            `json:"route"`
+	Requests               int               `json:"requests"`
+	CanceledBeforeResponse int               `json:"canceled_before_response"`
+	HTTPFailures           int               `json:"http_failures"`
+	HTTPErrorRate          float64           `json:"http_error_rate"`
+	Status                 map[int]int       `json:"status_counts"`
+	Latency                capacityLatencies `json:"latency"`
 }
 
 type capacityRoute struct {
 	durations []int64
 	status    map[int]int
+	canceled  int
 }
 
 type capacityMeters struct {
@@ -91,7 +93,11 @@ func (m *capacityMeters) record(route, protocol string, status int, duration tim
 		row = &capacityRoute{status: make(map[int]int)}
 		m.routes[route] = row
 	}
-	row.status[status]++
+	if status == 0 {
+		row.canceled++
+	} else {
+		row.status[status]++
+	}
 	row.durations = append(row.durations, duration.Nanoseconds())
 }
 
@@ -109,9 +115,13 @@ func (m *capacityMeters) snapshot() ([]capacityRouteSummary, map[string]int) {
 			}
 		}
 		count := len(data.durations)
+		var errorRate float64
+		if responses := count - data.canceled; responses != 0 {
+			errorRate = float64(failures) / float64(responses)
+		}
 		result = append(result, capacityRouteSummary{
-			Route: route, Requests: count, HTTPFailures: failures, HTTPErrorRate: float64(failures) / float64(count),
-			Status: statuses, Latency: capacityPercentiles(data.durations),
+			Route: route, Requests: count, CanceledBeforeResponse: data.canceled, HTTPFailures: failures,
+			HTTPErrorRate: errorRate, Status: statuses, Latency: capacityPercentiles(data.durations),
 		})
 	}
 	slices.SortFunc(result, func(a, b capacityRouteSummary) int { return strings.Compare(a.Route, b.Route) })
@@ -124,12 +134,25 @@ func (m *capacityMeters) snapshot() ([]capacityRouteSummary, map[string]int) {
 
 type capacityResponse struct {
 	http.ResponseWriter
-	status int
+	ctx              context.Context
+	status           int
+	canceledAtHeader bool
 }
 
 func (w *capacityResponse) WriteHeader(status int) {
 	w.status = status
+	w.canceledAtHeader = w.ctx.Err() == context.Canceled
 	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *capacityResponse) outcome() int {
+	if w.canceledAtHeader || (w.status == 0 && w.ctx.Err() == context.Canceled) {
+		return 0
+	}
+	if w.status == 0 {
+		return http.StatusOK
+	}
+	return w.status
 }
 
 func (w *capacityResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -302,9 +325,9 @@ func TestQuietDeskCapacityChild(t *testing.T) {
 			return
 		}
 		start := time.Now()
-		out := &capacityResponse{ResponseWriter: w, status: http.StatusOK}
+		out := &capacityResponse{ResponseWriter: w, ctx: r.Context()}
 		actual.ServeHTTP(out, r)
-		meters.record(route, r.Proto, out.status, time.Since(start))
+		meters.record(route, r.Proto, out.outcome(), time.Since(start))
 	})
 	test.StartTLS()
 	_, _ = accountIDRelay(t, f) // The real relay probe enables the service's signed viewer-route issuance.

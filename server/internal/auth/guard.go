@@ -139,6 +139,9 @@ func (g *Guard) authenticate(r *http.Request) (verifiedRequest, error) {
 func (g *Guard) Device(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		verified, err := g.authenticate(r)
+		if r.Context().Err() == context.Canceled {
+			return
+		}
 		if err != nil {
 			if !Reply(w, err) {
 				httpx.Error(w, wire.CodeUnavailable, "服务暂不可用")

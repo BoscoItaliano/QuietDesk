@@ -785,12 +785,16 @@ func TestQuietDeskAccountCapacity(t *testing.T) {
 	report.TerminalSettleSeconds = time.Since(settleStarted).Seconds()
 	report.AfterSessions, err = child.state(ctx, true)
 	report.ExpectedSamples = (profile.Seconds + 1) / 2
+	linesHealthy := false
 	for _, route := range report.AfterSessions.Routes {
-		if route.Route == "POST "+wire.APIPrefix+"/sessions" {
+		switch route.Route {
+		case "POST " + wire.APIPrefix + "/sessions":
 			report.SessionHTTPRequests = route.Requests
+		case "GET " + wire.APIPrefix + "/lines":
+			linesHealthy = route.Requests > route.CanceledBeforeResponse && route.HTTPFailures == 0
 		}
 	}
-	report.Finished = errors.Join(err, workErr, accountingErr) == nil && unexpected == 0 &&
+	report.Finished = errors.Join(err, workErr, accountingErr) == nil && unexpected == 0 && linesHealthy &&
 		len(report.Samples)*100 >= report.ExpectedSamples*95 && report.MinOnline == profile.Devices && report.MaxPolls > 0 &&
 		report.SessionHTTPRequests == profile.RequestHz*profile.Seconds &&
 		report.AfterSessions.EndedOK == expectedOK && report.AfterSessions.EndedBadSecret == expectedBad
