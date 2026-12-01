@@ -1,0 +1,95 @@
+name: quietdesk-account
+
+x-relay-image: &relay-image
+  image: ${QUIETDESK_RELAY_IMAGE:-ghcr.io/nxiaok/quietdesk-relay:latest}
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,mode=1777
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  quietdesk-server:
+    image: ${QUIETDESK_ACCOUNT_IMAGE:-ghcr.io/nxiaok/quietdesk-server:latest}
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+    environment:
+      QUIETDESK_SERVER_PUBLIC_URL: ${QUIETDESK_SERVER_PUBLIC_URL:?set the account HTTPS URL}
+    ports:
+      - "${QUIETDESK_SERVER_BIND:-127.0.0.1}:${QUIETDESK_SERVER_PORT:-8443}:8443/tcp"
+    volumes:
+      - account-data:/var/lib/quietdesk-server
+  headscale:
+    image: docker.io/headscale/headscale:0.29.8@sha256:f549a444481d7ab0ad8b506a7ee43cadb00001a20fbaec34b56f8ccb136735e0
+    command: [serve]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /var/run/headscale:rw,noexec,nosuid,nodev,mode=0700
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+    environment:
+      HEADSCALE_SERVER_URL: ${QUIETDESK_HEADSCALE_PUBLIC_URL:?set the Headscale HTTPS URL}
+      HEADSCALE_DERP_SERVER_STUN_LISTEN_ADDR: "0.0.0.0:${QUIETDESK_HEADSCALE_STUN_PORT:-3478}"
+    ports:
+      # Only STUN is published. Attach your HTTPS reverse proxy to the Compose network.
+      - "${QUIETDESK_HEADSCALE_STUN_BIND:-0.0.0.0}:${QUIETDESK_HEADSCALE_STUN_PORT:-3478}:${QUIETDESK_HEADSCALE_STUN_PORT:-3478}/udp"
+    volumes:
+      - ./headscale/config.yaml:/etc/headscale/config.yaml:ro
+      - headscale-data:/var/lib/headscale
+    healthcheck:
+      test: [CMD, /ko-app/headscale, health]
+      interval: 5s
+      timeout: 4s
+      start_period: 5s
+      retries: 12
+
+  relay:
+    <<: *relay-image
+    profiles: [relay]
+    restart: unless-stopped
+    ports:
+      - "${QUIETDESK_RELAY_PORT:-7443}:7443/tcp"
+      - "${QUIETDESK_RELAY_PORT:-7443}:7443/udp"
+    volumes:
+      - relay-state:/var/lib/quietdesk-relay
+      - relay-tls:/etc/quietdesk-relay:ro
+  relay-provision:
+    <<: *relay-image
+    profiles: [relay-tools]
+    entrypoint: [/usr/local/bin/provision-relay]
+    command: []
+    network_mode: none
+    healthcheck:
+      disable: true
+    volumes:
+      - relay-state:/var/lib/quietdesk-relay
+      - relay-tls:/etc/quietdesk-relay
+
+volumes:
+  account-data:
+  headscale-data:
+  relay-state:
+  relay-tls:

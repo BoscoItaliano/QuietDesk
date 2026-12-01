@@ -63,7 +63,12 @@ deployment="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 configuration=compose.yaml
 provision=provision
 if [ "$account" = true ]; then
-    configuration="$deployment/../server/deploy/compose.yaml"
+    if [ "$pull" = true ] || [ ! -f "$deployment/../server/deploy/compose.yaml" ]; then
+        pull=true
+        configuration="$deployment/../server/deploy/compose.image.yaml"
+    else
+        configuration="$deployment/../server/deploy/compose.yaml"
+    fi
     provision=relay-provision
 else
     if [ ! -f "$deployment/compose.yaml" ]; then pull=true; fi

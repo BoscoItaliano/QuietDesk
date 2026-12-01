@@ -33,7 +33,10 @@ import (
 	"quietdesk/server/internal/store"
 )
 
-var version = "0.1.0"
+var (
+	version  = "0.1.0"
+	revision = ""
+)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -322,7 +325,7 @@ func serve(ctx context.Context, opts options, id string, ring keys.Ring, stderr 
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	metrics := &httpx.RequestMetrics{}
-	app := server.Options{Lifecycle: ctx, ServerID: id, Name: "QuietDesk", Version: version, PublicURL: opts.publicURL,
+	app := server.Options{Lifecycle: ctx, ServerID: id, Name: "QuietDesk", Version: version, Revision: revision, PublicURL: opts.publicURL,
 		Proxy: opts.proxy, Mail: mailer, CertSHA256: opts.certSHA256, RequestMetrics: metrics, MetricsTokenDigest: token,
 		Features: wire.ServerFeatures{PlatformNetwork: true}}
 	handler := httpx.MeasuredHandler(server.Routes(ring.DB, ring, app, logger), opts.proxy, logger, metrics)

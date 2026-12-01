@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Test the account deployment with dedicated volumes and loopback HTTPS."""
 
+import argparse
 import http.cookiejar
 import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import ssl
 import subprocess
@@ -71,10 +73,29 @@ server {
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--image", help="pull and test a published image with only deployment files, without Go sources")
+    group.add_argument("--local-image", help="test a prebuilt local image with only deployment files, without Go sources")
+    parser.add_argument("--expected-version", help="expected server version reported by /api/v1/server/info")
+    arguments = parser.parse_args()
+    expected_version = arguments.expected_version or json.loads((ROOT / "version.json").read_text())["version"]
+
     subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], check=True, stdout=subprocess.DEVNULL)
     (ROOT / "work").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="account-docker-", dir=ROOT / "work") as scratch:
         state = Path(scratch)
+        deployment = DEPLOY
+        base_compose = DEPLOY / "compose.yaml"
+        prebuilt = arguments.image or arguments.local_image
+        if prebuilt:
+            deployment = state / "deployment"
+            (deployment / "headscale").mkdir(parents=True)
+            for filename in ("deploy.sh", "compose.image.yaml", "compose.env.example"):
+                shutil.copy2(DEPLOY / filename, deployment / filename)
+            shutil.copy2(DEPLOY / "headscale" / "config.yaml", deployment / "headscale" / "config.yaml")
+            base_compose = deployment / "compose.image.yaml"
+
         certificate, key = state / "fullchain.pem", state / "privkey.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                         "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
@@ -102,8 +123,8 @@ def main():
             ],
         }}}))
         env = dict(os.environ, COMPOSE_PROJECT_NAME=project,
-                   COMPOSE_FILE=os.pathsep.join((str(DEPLOY / "compose.yaml"), str(override))),
-                   QUIETDESK_ACCOUNT_IMAGE=project + ":test",
+                   COMPOSE_FILE=os.pathsep.join((str(base_compose), str(override))),
+                   QUIETDESK_ACCOUNT_IMAGE=prebuilt or project + ":test",
                    QUIETDESK_SERVER_BIND="127.0.0.1", QUIETDESK_SERVER_PORT=str(account_port),
                    QUIETDESK_SERVER_PUBLIC_URL=account, QUIETDESK_HEADSCALE_PUBLIC_URL=control,
                    QUIETDESK_HEADSCALE_STUN_BIND="127.0.0.1", QUIETDESK_HEADSCALE_STUN_PORT=str(stun_port),
@@ -119,8 +140,13 @@ def main():
             return docker("compose", *args, **opts)
 
         def deploy():
-            result = subprocess.run([str(DEPLOY / "deploy.sh"), str(certificate), str(key)],
-                                    env=env, text=True, capture_output=True, timeout=600)
+            deploy_args = [str(deployment / "deploy.sh")]
+            if arguments.image:
+                deploy_args.append("--pull")
+            elif arguments.local_image:
+                deploy_args.append("--no-build")
+            deploy_args.extend([str(certificate), str(key)])
+            result = subprocess.run(deploy_args, env=env, text=True, capture_output=True, timeout=600)
             if result.returncode != 0:
                 raise RuntimeError("Account deploy failed:\n" + result.stdout[-4000:] + result.stderr[-5000:])
             require(f"{account}/setup" in result.stdout, "Deployment omitted the first access URL")
@@ -144,8 +170,8 @@ def main():
         def server_id():
             payload = json.loads(request(account + "/api/v1/server/info"))
             require(payload["features"]["platformNetwork"], "Service omitted public network capability")
-            require(payload["version"] == json.loads((ROOT / "version.json").read_text())["version"],
-                    "Container reported a different version")
+            require(payload["version"] == expected_version,
+                    f"Container reported version {payload['version']!r}, expected {expected_version!r}")
             return payload["serverID"]
 
         def master_digest():
@@ -155,6 +181,9 @@ def main():
             return len(json.loads(compose("exec", "-T", "headscale", "/ko-app/headscale", "apikeys", "list", "-o", "json")))
 
         try:
+            if prebuilt:
+                require({path.name for path in deployment.iterdir()} == {"deploy.sh", "compose.image.yaml", "compose.env.example", "headscale"},
+                        "Standalone image deployment directory contains unexpected source files")
             services = json.loads(compose("config", "--format", "json"))["services"]
             require(all(port["protocol"] == "udp" for port in services["headscale"].get("ports", [])),
                     "Headscale publishes a TCP management listener")
@@ -162,6 +191,9 @@ def main():
                     "Account container lost nonroot / read-only defaults")
             require("relay" not in services and "relay-provision" not in services, "Relay should be opt-in")
             relay_services = json.loads(compose("--profile", "relay", "--profile", "relay-tools", "config", "--format", "json"))["services"]
+            if prebuilt:
+                require(all("build" not in service for service in relay_services.values()),
+                        "Image deployment configuration still references local build contexts")
             relay, provision = relay_services["relay"], relay_services["relay-provision"]
             require(relay["user"] == "65532:65532" and relay["read_only"] and "no-new-privileges:true" in relay["security_opt"],
                     "Optional relay lost the standalone container restrictions")
@@ -206,7 +238,8 @@ def main():
             print("PASS setup creates the first superadmin and the console validates the provisioned Headscale instance")
         finally:
             compose("down", "--volumes", "--remove-orphans", timeout=180)
-            docker("image", "rm", env["QUIETDESK_ACCOUNT_IMAGE"], check=False)
+            if not prebuilt:
+                docker("image", "rm", env["QUIETDESK_ACCOUNT_IMAGE"], check=False)
 
 
 if __name__ == "__main__":

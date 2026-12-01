@@ -2,16 +2,23 @@
 FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
 ARG TARGETOS
 ARG TARGETARCH
+ARG SERVER_VERSION=""
+ARG SERVER_REVISION=""
 WORKDIR /src
 COPY version.json ./
 COPY account/ ./account/
 COPY relay/ ./relay/
 COPY server/ ./server/
-RUN version="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' version.json)" && test -n "$version" \
+RUN version="${SERVER_VERSION:-$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' version.json)}" && test -n "$version" \
     && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go -C server build -mod=readonly -trimpath -buildvcs=false \
-        -ldflags "-X main.version=$version" -o /quietdesk-server ./cmd/quietdesk-server
+        -ldflags "-X main.version=$version -X main.revision=$SERVER_REVISION" -o /quietdesk-server ./cmd/quietdesk-server
 
 FROM alpine:3.23
+ARG SERVER_VERSION=""
+ARG SERVER_REVISION=""
+LABEL org.opencontainers.image.title="QuietDesk account server" \
+      org.opencontainers.image.version="${SERVER_VERSION}" \
+      org.opencontainers.image.revision="${SERVER_REVISION}"
 RUN apk add --no-cache ca-certificates openssl \
     && addgroup -S -g 65532 quietdesk \
     && adduser -S -D -H -u 65532 -G quietdesk quietdesk \

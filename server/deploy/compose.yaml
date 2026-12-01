@@ -12,6 +12,11 @@ services:
     security_opt: ["no-new-privileges:true"]
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
     environment:
       QUIETDESK_SERVER_PUBLIC_URL: ${QUIETDESK_SERVER_PUBLIC_URL:?set the account HTTPS URL}
@@ -28,6 +33,11 @@ services:
     tmpfs:
       - /var/run/headscale:rw,noexec,nosuid,nodev,mode=0700
       - /tmp:rw,noexec,nosuid,nodev,mode=1777
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
     environment:
       HEADSCALE_SERVER_URL: ${QUIETDESK_HEADSCALE_PUBLIC_URL:?set the Headscale HTTPS URL}

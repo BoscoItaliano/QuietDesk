@@ -19,6 +19,7 @@ type Options struct {
 	ServerID           string
 	Name               string
 	Version            string
+	Revision           string
 	PublicURL          string
 	Features           wire.ServerFeatures
 	Proxy              httpx.ProxyPolicy
