@@ -87,7 +87,7 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(dependencies)
         self.assertCountEqual(
             [job.strip() for job in dependencies.group(1).split(",")],
-            ["release-version", "relay-docker", "windows-installer", "macos-checks", "ios-package", "android-package"],
+            ["release-version", "relay-docker", "account-server", "windows-installer", "macos-checks", "ios-package", "android-package"],
         )
         self.assertRegex(release, r"(?m)^    if: github.ref == 'refs/heads/main'$")
 
