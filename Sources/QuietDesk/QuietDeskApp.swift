@@ -400,6 +400,7 @@ struct DeskView: View {
     @State private var showCapsSettings = false
     @State private var showOptions = false
     @State private var showFullScreenMenu = false
+    @State private var showEndSessionConfirmation = false
     @StateObject private var fullScreenToolbar = FullScreenToolbarController()
     @State private var showTrafficStatistics = false
     @State private var showSessionEffects = false
@@ -467,10 +468,11 @@ struct DeskView: View {
             if sessionLayout {
                 VStack(spacing: 0) {
                     if updates.showBanner && !immersive { UpdateBanner(controller: updates) }
+                    if !immersive { windowedSessionToolbar }
                     remoteContent
                     if !immersive {
-                        Divider()
                         statusBar
+                            .environment(\.colorScheme, .dark)
                     }
                 }
             } else {
@@ -511,58 +513,6 @@ struct DeskView: View {
         .ignoresSafeArea(.all, edges: immersive ? .all : [])
         .navigationTitle(sessionLayout ? remoteTitle : "")
         .navigationSubtitle(sessionLayout ? remoteSubtitle : "")
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if sessionLayout && !immersive {
-                    sessionScreenAndSpacesMenu
-                    if model.supportsLiveSettings {
-                        sessionQualityMenu
-                    }
-                    if model.supportsRemoteAudio {
-                        Button {
-                            sessionAction { model.setRemoteAudioEnabled(!model.remoteAudioEnabled) }
-                        } label: {
-                            Label(model.remoteAudioEnabled ? "关闭远端声音" : "开启远端声音",
-                                  systemImage: model.remoteAudioStreaming ? "speaker.wave.2.fill"
-                                      : (model.remoteAudioEnabled ? "speaker.wave.1" : "speaker.slash"))
-                        }
-                        .help(model.remoteAudioStatus.isEmpty ? "切换远端系统声音回传" : model.remoteAudioStatus)
-                        .disabled(!model.connected)
-                    }
-
-                    sessionClipboardMenu
-
-                    Button {
-                        sessionAction { model.toggleFullScreen() }
-                    } label: {
-                        Label(SessionToolAction.fullScreen.title(), systemImage: SessionToolAction.fullScreen.symbol())
-                    }
-                    .help(SessionToolAction.fullScreen.help)
-
-                    sessionMoreMenu
-
-                    Button {
-                        model.releaseControlForLocalUI()
-                        showOptions.toggle()
-                    } label: {
-                        Label("会话设置", systemImage: "gearshape")
-                    }
-                    .help("画面与声音、输入与剪贴板、连接及全屏共用控制面板")
-                    .popover(isPresented: $showOptions, arrowEdge: .top) {
-                        SessionControlsView(
-                            model: model,
-                            close: { showOptions = false },
-                            openTraffic: openTrafficStatistics,
-                            openEffects: openSessionEffects,
-                            openPortMapping: openPortMapping,
-                            openFileTransfer: { models.openFileTransfer(for: model) },
-                            endSession: endCurrentSessionAction
-                        )
-                    }
-                }
-            }
-        }
-        .toolbar(immersive ? .hidden : .visible, for: .windowToolbar)
         .onChange(of: viewerHasSession) { _, activeSession in
             if activeSession, models.workspaceSection != .connect {
                 models.workspaceSection = .connect
@@ -615,6 +565,7 @@ struct DeskView: View {
         .onChange(of: immersive) { _, _ in
             showFullScreenMenu = false
             showOptions = false
+            showEndSessionConfirmation = false
             showCapsSettings = false
             showTrafficStatistics = false
             showSessionEffects = false
@@ -631,6 +582,7 @@ struct DeskView: View {
             showSessionEffects = false
             showPortMapping = false
             showTypeTextSheet = false
+            showEndSessionConfirmation = false
             showNewConnection = false
             recordToRename = nil
             routeBenchmarkRunner?.shutdown()
@@ -669,7 +621,7 @@ struct DeskView: View {
                 }
             }
         }
-        .onChange(of: showOptions || showCapsSettings || showTrafficStatistics || showSessionEffects || showPortMapping || showTypeTextSheet || showFullScreenMenu || showNewConnection || recordToRename != nil || routeBenchmarkRunner != nil) { _, presented in
+        .onChange(of: showOptions || showCapsSettings || showTrafficStatistics || showSessionEffects || showPortMapping || showTypeTextSheet || showFullScreenMenu || showEndSessionConfirmation || showNewConnection || recordToRename != nil || routeBenchmarkRunner != nil) { _, presented in
             updates.interfacePromptVisible = presented
             if !presented { model.resumeControlAfterLocalUI() }
         }
@@ -677,6 +629,68 @@ struct DeskView: View {
             updates.interfacePromptVisible = false
             fullScreenToolbar.stop()
         }
+    }
+
+    private var windowedSessionToolbar: some View {
+        HStack(spacing: 8) {
+            WindowedSessionToolbarGroup {
+                sessionScreenAndSpacesMenu.fullScreenToolbarMenu()
+                if model.supportsLiveSettings {
+                    sessionQualityMenu.fullScreenToolbarMenu()
+                }
+                sessionInputMenu.fullScreenToolbarMenu()
+                sessionClipboardMenu.fullScreenToolbarMenu()
+            }
+            WindowedSessionToolbarGroup {
+                if model.supportsRemoteAudio {
+                    FullScreenToolbarButton(
+                        title: model.remoteAudioEnabled ? "关闭远端声音" : "开启远端声音",
+                        symbol: model.remoteAudioStreaming ? "speaker.wave.2.fill"
+                            : (model.remoteAudioEnabled ? "speaker.wave.1" : "speaker.slash"),
+                        iconOnly: true
+                    ) {
+                        sessionAction { model.setRemoteAudioEnabled(!model.remoteAudioEnabled) }
+                    }
+                    .help(model.remoteAudioStatus.isEmpty ? "切换远端系统声音回传" : model.remoteAudioStatus)
+                    .disabled(!model.connected)
+                }
+                FullScreenToolbarButton(title: SessionToolAction.fullScreen.title(), symbol: SessionToolAction.fullScreen.symbol(), iconOnly: true) {
+                    sessionAction { model.toggleFullScreen() }
+                }
+                sessionMoreMenu.fullScreenToolbarMenu()
+                FullScreenToolbarButton(title: "会话设置", symbol: "gearshape", iconOnly: true) {
+                    model.releaseControlForLocalUI()
+                    showOptions.toggle()
+                }
+                .popover(isPresented: $showOptions, arrowEdge: .bottom) {
+                    SessionControlsView(
+                        model: model,
+                        close: { showOptions = false },
+                        openTraffic: openTrafficStatistics,
+                        openEffects: openSessionEffects,
+                        openPortMapping: openPortMapping,
+                        openFileTransfer: { models.openFileTransfer(for: model) },
+                        endSession: endCurrentSessionAction
+                    )
+                }
+                FullScreenToolbarButton(title: "断开", symbol: SessionToolAction.endSession.symbol(), destructive: true) {
+                    model.releaseControlForLocalUI()
+                    showEndSessionConfirmation = true
+                }
+                .confirmationDialog("断开远程会话？", isPresented: $showEndSessionConfirmation, titleVisibility: .visible) {
+                    Button("断开连接", role: .destructive, action: endCurrentSessionAction)
+                    Button("取消", role: .cancel) {}
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity)
+        .frame(height: 50)
+        .background(Color(red: 0.067, green: 0.078, blue: 0.14))
+        .environment(\.colorScheme, .dark)
+        .tint(DeskPalette.accent)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("远程会话工具栏")
     }
 
     private var sessionScreenAndSpacesMenu: some View {
@@ -730,6 +744,9 @@ struct DeskView: View {
             .disabled(model.desktopActionUnavailableReason != nil)
         } label: {
             Label(selectedDisplayTitle, systemImage: "display")
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 135)
         }
         .help(model.desktopActionUnavailableReason ?? "切换远端显示器、桌面空间与调度中心")
     }
@@ -791,12 +808,12 @@ struct DeskView: View {
                 }
             }
         } label: {
-            Label("剪贴板与截图", systemImage: "doc.on.clipboard")
+            Label("剪贴板", systemImage: "doc.on.clipboard")
         }
         .help("发送/获取剪贴板文字、模拟键入、截取远端画面（⌃⌘S）与接收文件目录")
     }
 
-    private var sessionMoreMenu: some View {
+    private var sessionInputMenu: some View {
         Menu {
             Button {
                 model.cancelRemoteTypedText()
@@ -836,7 +853,14 @@ struct DeskView: View {
             } label: {
                 Label("键盘与快捷键…", systemImage: "keyboard")
             }
+        } label: {
+            Label(model.relativeMouseCaptured ? "视角已锁" : "键鼠", systemImage: model.relativeMouseCaptured ? "scope" : "keyboard")
+        }
+        .help("释放控制、防误触、相对鼠标与键盘设置")
+    }
 
+    private var sessionMoreMenu: some View {
+        Menu {
             Button {
                 openSessionEffects()
             } label: {
@@ -862,24 +886,10 @@ struct DeskView: View {
                 Label("地址历史流量…", systemImage: "chart.bar.xaxis")
             }
 
-            Divider()
-
-            Button(role: .destructive) {
-                if isDedicatedSessionWindow {
-                    models.disconnectViewerSession(id: model.sessionID)
-                } else {
-                    model.stop()
-                }
-            } label: {
-                Label("断开远程连接", systemImage: "xmark.circle")
-            }
         } label: {
-            Label(
-                model.relativeMouseCaptured ? "视角已锁" : "更多操作",
-                systemImage: model.relativeMouseCaptured ? "scope" : "ellipsis.circle"
-            )
+            Label("更多", systemImage: "ellipsis.circle")
         }
-        .help("释放控制、防误触、键盘设置、隐私安全、端口映射、流量与断开连接")
+        .help("隐私安全、文件传输、端口映射与流量")
     }
 
     private var sessionQualityMenu: some View {
@@ -909,7 +919,7 @@ struct DeskView: View {
                 if immersive { showFullScreenMenu = true } else { showOptions = true }
             }
         } label: {
-            Text(activePreset?.title ?? "连接画质")
+            Label(activePreset?.title ?? "画质", systemImage: "slider.horizontal.3")
         }
         .disabled(!model.connected)
         .help("当前生效的画质预设，或切换到另一项预设")
@@ -1413,52 +1423,41 @@ struct DeskView: View {
                 statusPill(model.frameRate)
                 statusPill(model.traffic)
             } else if sessionLayout {
-                HStack(spacing: 6) {
+                HStack(spacing: 9) {
                     Circle()
                         .fill(model.controlling ? DeskPalette.emerald : model.reconnecting ? DeskPalette.amber : DeskPalette.muted)
                         .frame(width: 6.5, height: 6.5)
                         .accessibilityHidden(true)
                     Text(sessionStatusHeadline)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(model.controlling ? DeskPalette.emerald : DeskPalette.ink)
+                        .help(model.status)
                         .lineLimit(1)
+                    if model.connected {
+                        if !shortTransportLabel.isEmpty {
+                            Text(shortTransportLabel).help(model.mediaTransportStatus)
+                        }
+                        Text(model.latency).help("控制通道往返延迟（RTT）")
+                        Text(model.frameRate).help("已解码的帧率")
+                        if !model.resolution.isEmpty { Text(model.resolution) }
+                    }
                 }
-                .fontWeight(model.controlling ? .semibold : .medium)
-                .foregroundStyle(model.controlling ? DeskPalette.emerald : DeskPalette.secondary)
-                .fixedSize(horizontal: true, vertical: false)
-                .help(model.status)
+                .lineLimit(1)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 7))
 
-                if model.connected && !model.resolution.isEmpty {
-                    Text(model.resolution)
-                        .foregroundStyle(DeskPalette.muted)
-                }
-
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
 
                 if model.pendingFileOffer != nil {
                     Label("1 个文件待确认", systemImage: "doc.on.doc")
                         .foregroundStyle(DeskPalette.amber)
+                        .lineLimit(1)
                 }
-
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        metrics
-                        if model.controlling {
-                            Text("释放控制 Ctrl + Option + Esc")
-                                .foregroundStyle(DeskPalette.muted)
-                        }
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-
-                    HStack(spacing: 10) {
-                        Text(model.latency)
-                        Text(model.frameRate)
-                        if model.controlling {
-                            Text("⌃⌥Esc 释放")
-                        }
-                        SessionMetricsPopover {
-                            metrics
-                        }
-                    }
+                if model.connected && model.effectiveViewerCanControl {
+                    Text("⌃⌥Esc 释放键鼠").fixedSize()
                 }
+                SessionMetricsPopover { metrics }
             } else {
                 if models.viewer.working {
                     ProgressView().controlSize(.mini)
@@ -1486,24 +1485,17 @@ struct DeskView: View {
         .monospacedDigit()
         .foregroundStyle(DeskPalette.muted)
         .padding(.horizontal, sessionLayout ? 16 : 24)
-        .frame(height: 30)
+        .frame(height: sessionLayout ? 38 : 30)
         .background(sessionLayout ? DeskPalette.insetBackground : DeskPalette.canvasBackground)
         .help(sessionLayout ? "⌃⌥Esc 释放键鼠 · ⌃⌘F 全屏 · ⌃⌘S 远端截图 · Esc 发送到远端" : "")
     }
 
     private var sessionStatusHeadline: String {
-        if model.relativeMouseCaptured {
-            return "相对鼠标锁定（⌃⌥Esc 释放）"
-        }
+        if model.relativeMouseCaptured { return "相对鼠标锁定" }
         if model.connected {
-            let route = shortTransportLabel.hasPrefix("中继") ? "中继" : "直连"
-            if model.controlling {
-                return "\(route) · 控制中"
-            }
-            if !model.effectiveViewerCanControl {
-                return "\(route) · 仅观看"
-            }
-            return "\(route) · 已释放"
+            if model.sessionInputSuspended { return model.sessionPauseWorking ? "画面恢复中" : "空闲暂停" }
+            if model.controlling { return "控制中" }
+            return model.effectiveViewerCanControl ? "已释放控制" : "仅观看"
         }
         if model.reconnecting {
             return controlStatus
@@ -2278,7 +2270,7 @@ private struct WindowReader: NSViewRepresentable {
             if window.titleVisibility != titleVisibility { window.titleVisibility = titleVisibility }
             let separatorStyle: NSTitlebarSeparatorStyle = sessionChrome ? .automatic : .none
             if window.titlebarSeparatorStyle != separatorStyle { window.titlebarSeparatorStyle = separatorStyle }
-            if let toolbar = window.toolbar, toolbar.isVisible != sessionChrome { toolbar.isVisible = sessionChrome }
+            if window.toolbar?.isVisible == true { window.toolbar?.isVisible = false }
             for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
                 if let button = window.standardWindowButton(buttonType) {
                     if button.isHidden { button.isHidden = false }

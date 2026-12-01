@@ -90,28 +90,53 @@ struct FullScreenToolbar<Content: View>: View {
     }
 }
 
-/// A button of the full-screen toolbar.
+struct WindowedSessionToolbarGroup<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        HStack(spacing: 2) { content }
+            .padding(4)
+            .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 11))
+            .overlay {
+                RoundedRectangle(cornerRadius: 11)
+                    .strokeBorder(DeskPalette.hairline)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+/// A button styled for the session toolbars.
 struct FullScreenToolbarButton: View {
     let title: String
     let symbol: String
     var destructive = false
+    var iconOnly = false
     let action: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            Label(title, systemImage: symbol)
-                .labelStyle(.titleAndIcon)
+            Group {
+                if iconOnly {
+                    Image(systemName: symbol)
+                } else {
+                    Label(title, systemImage: symbol).labelStyle(.titleAndIcon)
+                }
+            }
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(destructive ? DeskPalette.coral : DeskPalette.ink)
                 .padding(.horizontal, 9)
                 .frame(height: 28)
-                .background(hovering ? DeskPalette.insetBackground : Color.clear,
+                .background(hovering && isEnabled ? DeskPalette.insetBackground : Color.clear,
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .contentShape(Rectangle())
+                .opacity(isEnabled ? 1 : 0.46)
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .accessibilityLabel(title)
+        .help(title)
     }
 }
 
