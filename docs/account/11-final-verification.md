@@ -2,7 +2,7 @@
 
 [账号规范](README.md) · [原始需求](01-requirements.md) · [安全规范](08-security.md) · [构建与检查记录](../../BUILD-AND-CHECKS.md)
 
-已交付表示具备对应实现及列出的验证。部分交付标明原文覆盖范围与实际平台范围的差异，或界面仍缺的具体信息。现场条件另列。WP-20、WP-31、WP-37 及 WP-38 至 WP-42 的合并、冻结版本和运行证据保留在构建记录。
+已交付表示具备对应实现及列出的验证。现场条件另列。WP-20、WP-31、WP-37 及 WP-38 至 WP-43 的合并、冻结版本和运行证据保留在构建记录。
 
 ## 需求核对
 
@@ -36,10 +36,10 @@
 | R-LINE-06 | 两类个人线路各一条 | 已交付 | `TestPersonalEnrollmentCombinations`、库表唯一约束和网页配置检查。 |
 | R-LINE-07 | 每台设备启停、移动前后台 | 已交付 | WP-33/34/35 原生状态与 WP-37 真实个人→公共回退。Android 被控前台服务运行时保持内核前台，见 [07 § 7](07-clients.md)。 |
 | R-LINE-08 | 按账号关闭公共或个人线路 | 已交付 | `TestHeadscaleRequiresMatchingInstanceAndPublicNetworkPermission`、`TestOwnRelayConfigsOnWebAndSignedDevices` 和 WP-37 签名检查。 |
-| R-LINE-09 | 自托管中继同步 | 部分交付 | Mac、iOS、Android 客户端可用账号同步的节点。WP-36/37 用真实接入码中继验证。Windows 的既定中继范围为平台票据。 |
+| R-LINE-09 | 自托管中继同步 | 已交付 | Mac、Windows、iOS 和 Android 都可使用账号同步的接入码节点。Windows `1235b5e` 通过真实中继与 Wine 验证，覆盖证书指纹、配对拒绝和删除配置后断开。 |
 | R-SAME-01 | 同账号、共享、允许直连 | 已交付 | `TestSignedServerDirectoryGatesAccountExchanges`，WP-13/17/18 真实监听、关闭直连和拒绝未共享。 |
 | R-SAME-02 | 登录说明与确认默认状态 | 已交付 | 四端展示直连说明。默认开放直连、无需每次确认。WP-11/13/17/18 原生界面及确认回归。 |
-| R-SAME-03 | 完整作用域、文件和映射 | 部分交付 | WP-20/37 验证 Mac 被控端文件 SHA-256 及映射审批范围，Mac、iOS、Android 可作映射主控。Rust 被控缺独立文件及映射服务，Windows 主控无映射界面，见 [07 § 5–7](07-clients.md)。 |
+| R-SAME-03 | 完整作用域、文件和映射 | 已交付 | Mac、Windows、iOS 和 Android 可发起同账号独立文件连接和端口映射，Mac、Windows 和 Android 可作被控。Windows Wine 验证签名账号上传下载 SHA-256、目标批准、TCP 回显和撤销。Swift／Rust 回环与 Android 模拟器验证文件目录和传输。实现见 `dd82f1e`、`0eb9c01`、`0c23272`。 |
 | R-SAME-04 | 无手动配对码共享 | 已交付 | `AccountDeskHostChecks`、Windows Wine 及 Android 无配对码被控。手动入口显示待配置。 |
 | R-SAME-05 | 十秒撤销和离线证书期限 | 已交付 | `TestRemovalDeliversTerminalEventAndRejectsNextSignedRequest`、WP-20 Mac 监听、Windows Wine、Android 撤销，包含重复移除及证书到期拒绝。 |
 | R-SAME-06 | 服务停机后依有效证书连接 | 已交付 | WP-20 真实隔离停机、既有传输及有效证书的 LAN QDAX。WP-37 另验公共线路停机及个人线路回退。 |
@@ -52,7 +52,7 @@
 | R-ID-05 | 验证码及固定密码端到端保护 | 已交付 | `TestViewerWithholdsProofWhenHostHelloFails`、`TestExchangeFrameTamperingAndExpiry`。线路服务只处理会话元数据。 |
 | R-ID-06 | 换码锁定、限制查找和尝试次数 | 已交付 | `TestIDFailuresRotateAndEscalateLockThenResetOnSuccess`、`TestIDLockDetailsRequireASignedIncomingOffer`、`TestSessionAttemptQuotasDoNotDependOnTargetExistence`。 |
 | R-ID-07 | 仅桌面作用域与接收确认 | 已交付 | WP-26/28/29 和 WP-31 验证桌面 QDPT，拒绝独立文件与映射，沿用会话内数据和确认配置。 |
-| R-ID-08 | 被控授予及撤销长期信任 | 部分交付 | Mac、Windows 可授予及撤销，四端主控可使用。Android 被控按既定范围只同意或拒绝本次来访。WP-28/29/31 和 macOS 账号应用检查。 |
+| R-ID-08 | 被控授予及撤销长期信任 | 已交付 | Mac、Windows 和 Android 可在本机确认后授予或撤销长期桌面凭据，四端主控可使用。Android `f8223a3` 在隔离模拟器中验证了 AndroidKeyStore、被控服务重启后的新会话、在线撤销及再次连接拒绝。 |
 | R-ID-09 | 同实例临时授权及票据中继 | 已交付 | `TestRealHeadscaleSessionGrants`、`TestHeadscaleGrantOrderCapacityTimeoutAndStartup` 和 WP-31 跨网互通。 |
 | R-ID-10 | 非同账号会话结束后锁屏 | 已交付 | Mac 和 Windows 有能力时显示，默认关闭。WP-26 合成锁屏及 WP-29 Wine。实体操作待验。 |
 | R-ID-11 | 保存设备 ID 与有条件免码 | 已交付 | 四端 `qd:` 记录。WP-27/28/29/31 实测新会话、授信撤销及重新要求口令。 |
@@ -70,7 +70,7 @@
 | R-OPS-04 | ID 配额、权威失败计数 | 已交付 | `TestConcurrentQuotaAndAuthenticatedFailureSuspension`、`TestPhaseTwoAutoSuspensionFromKernelProofs`。 |
 | R-OPS-05 | 封禁、滥用面板和举报 | 已交付 | `TestAccountBanDeliversSignedOutAndDeletesPublicNodesBeforeExpiry`、`TestReportsRequireAnOwnedVisitAndShareDurableQuota`、WP-38 签名 curl、WP-41 被控来访举报。 |
 | R-OPS-06 | 中继限速和每日用量上限 | 已交付 | `TestRelayUsageSignatureReplayIdempotenceAndNextDayQuota`、WP-39 真实限速 TCP 合成画面与[容量记录](10-capacity.md)。 |
-| R-OPS-07 | 后台与客户端的不可用状态 | 部分交付 | 公共容量与中继不可用在后台、线路卡片及连接结果核对。邮件未配置由后台、网页注册提示。应用呈现注册政策，尚无独立 SMTP 状态。 |
+| R-OPS-07 | 后台与客户端的不可用状态 | 已交付 | 公共容量与中继不可用在后台、线路卡片及连接结果核对。四端账号页可显示邮件服务未配置。公开状态只报告配置是否可用，并兼容缺省字段。配置前后、状态未知及敏感值不外泄已验证，见 `3cc62ee`。 |
 | R-COMPAT-01 | 未登录的本机流程 | 已交付 | WP-20/31/37 四端配对、邀请与手动连接回归。公开服务入口按现有安全规则执行。 |
 | R-COMPAT-02 | 旧端前缀和字段兼容 | 已交付 | WP-20 等效旧 TLS-only 被控关闭新前缀，再用配对码接入。Swift/Rust 可选字段和分帧测试。 |
 | R-COMPAT-03 | 既有凭据、记录及手动节点 | 已交付 | WP-20 已有保存记录与配对码、WP-36/37 退出和同地址手动优先检查。 |
@@ -157,7 +157,7 @@
 | --- | --- |
 | AC-01 | WP-20 回环登录链接到目录可用，iOS 1.012 秒、Android 0.026 秒。Android 隔离模拟器通过相册扫码。实体相机、系统浏览器及实际 30 秒全过程待验。 |
 | AC-02 | WP-20/31 真实同账号 Swift 与 Rust 互通，有效局域网或 Headscale 线路直接进入会话。 |
-| AC-03 | WP-20/37 实际 Mac 被控文件和端口映射，文件哈希、目标范围及无配对码认证通过。实体被控首次批准交互待验，平台能力范围见 R-SAME-03。 |
+| AC-03 | WP-20/37 的 Mac 文件和端口映射、Windows Wine 的文件哈希与获批目标回显、Android 模拟器的独立文件上传下载均通过。回环验证了作用域拒绝、文件路径隔离和撤销。实体被控首次批准交互待验。 |
 | AC-04 | WP-20 在线撤销后 Mac 十秒内断开并拒绝旧凭据，iOS、Android 和 Windows Wine 均验证撤销。公网延迟另测。 |
 | AC-05 | WP-20 实际隔离服务停机后已有传输、有效证书的 LAN 和手动配对正常。WP-31 的新跨账号请求在停机时给出服务不可用。 |
 | AC-06 | WP-20 等效旧 TLS-only 被控与旧手动接入通过。用实际发布旧版在现场抽查提示与配对码。 |
