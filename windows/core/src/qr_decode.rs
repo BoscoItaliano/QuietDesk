@@ -346,7 +346,9 @@ fn find_finder_patterns(bitmap: &[bool], width: usize, height: usize) -> Vec<Fin
 fn merge_center(centers: &mut Vec<FinderCenter>, cx: f64, cy: f64, module: f64) {
     for existing in centers.iter_mut() {
         let dist = (existing.x - cx).hypot(existing.y - cy);
-        if dist <= existing.module_size.max(module) * 2.5 {
+        let smaller_module = existing.module_size.min(module);
+        // Keep nearby data patterns with longer runs from shifting a true finder center.
+        if dist <= smaller_module && (existing.module_size - module).abs() <= smaller_module / 2.0 {
             let n = existing.hits as f64;
             existing.x = (existing.x * n + cx) / (n + 1.0);
             existing.y = (existing.y * n + cy) / (n + 1.0);
@@ -934,7 +936,8 @@ mod tests {
 
     #[test]
     fn decodes_rendered_luminance_with_margins_gradients_and_symbol_errors() {
-        let key = PairingKey::generate().unwrap();
+        // This fixture places a second finder-like pattern next to the IPv6 QR's top-right corner.
+        let key = PairingKey::parse("5D16694E-47C7A57D-CD884B7B-C19E0754-442074FF-51EBFE52-534A1A1F-AB3B6D6F").unwrap();
         for addr in ["192.168.1.10", "2001:db8::5", "tailscale:100.64.1.20", "headscale:100.100.2.9"] {
             let inv = ConnectionInvitation::new(addr, 5908, &key).unwrap();
             let qr = QrMatrix::encode_bytes(inv.text().as_bytes()).unwrap();
