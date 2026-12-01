@@ -2628,6 +2628,22 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_host
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostStartWithAccountTrust(
+    env: *mut JNIEnv,
+    _class: jclass,
+    config_json: jstring,
+    store: jni_ffi::jobject,
+) -> jstring {
+    let raw = unsafe { read_jstring(env, config_json) }.unwrap_or_default();
+    unsafe {
+        make_jstring(
+            env,
+            &host_bridge::start_host_with_trust(&RUNTIME, &raw, env, store),
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostHasFrameCredit(
     _env: *mut JNIEnv,
     _class: jclass,

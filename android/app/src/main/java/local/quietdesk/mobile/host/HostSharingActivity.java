@@ -45,6 +45,7 @@ import local.quietdesk.mobile.MobileUi;
 import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.core.NativeBridge;
+import local.quietdesk.mobile.storage.AccountHostTrustStore;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -60,10 +61,16 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
 
     private DeviceRecordStore store;
     private AccountManager account;
+    private AlertDialog trustedDevices;
+    private AlertDialog revokeTrust;
+    private AccountHostTrustStore.Owner trustedOwner;
     private final AccountManager.Listener accountListener = (state, failure) -> {
         updateManualCode();
         renderAccountSettings();
         refreshIDPolicyDialog(state.optJSONObject("idConnect"));
+        if (trustedDevices != null && !trustedOwner.equals(AccountHostTrustStore.Owner.fromState(state))) {
+            dismissTrustDialogs();
+        }
         renderSnapshot(HostCaptureService.currentSnapshot());
     };
     private MobileUi ui;
@@ -162,6 +169,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         resumed = false;
         dismissApprovalDialog();
         if (idSettingsDialog != null) idSettingsDialog.dismiss();
+        dismissTrustDialogs();
         if (idListsDialog != null) {
             idListsDialog.close();
             idListsDialog = null;
@@ -686,6 +694,9 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             lists.setOnClickListener(view -> newIDListsDialog().open());
             content.addView(lists, spaced(8));
         }
+        Button trusted = button("管理受信任的设备", false);
+        trusted.setOnClickListener(view -> showAccountTrust());
+        content.addView(trusted, spaced(8));
         if (QuietDeskAccessibilityService.canLockScreen()) {
             Switch lock = new Switch(this);
             lock.setText("非同账号会话结束后自动锁屏");
@@ -794,6 +805,48 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             Toast.makeText(this, "无法更新固定密码", Toast.LENGTH_SHORT).show();
         }
     }
+    private void showAccountTrust() {
+        AccountHostTrustStore store = new AccountHostTrustStore(this);
+        AccountHostTrustStore.Owner owner = AccountHostTrustStore.Owner.fromState(account.state());
+        if (owner == null) {
+            Toast.makeText(this, "请先登录账号", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        LinearLayout content = dialogContent();
+        List<AccountHostTrustStore.Viewer> viewers = store.viewers(owner);
+        if (viewers.isEmpty()) {
+            content.addView(ui.text("暂无受信任的设备", 14, ui.muted, false), spaced(8));
+        }
+        for (AccountHostTrustStore.Viewer viewer : viewers) {
+            String label = viewer.name() + "（" + groupedID(viewer.nid()) + "）";
+            Button revoke = button("撤销 " + label, false);
+            revoke.setOnClickListener(view -> revokeTrust = ui.alert()
+                    .setTitle("撤销设备信任？")
+                    .setMessage("撤销后，" + label + "需要重新获得你的许可。使用此凭据的会话也会断开。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("撤销信任", (dialog, which) -> {
+                        AccountHostTrustStore.Owner current = AccountHostTrustStore.Owner.fromState(account.state());
+                        if (!owner.equals(current) || !HostCaptureService.revokeAccountTrust(store, owner, viewer.id())) {
+                            Toast.makeText(this, "无法撤销设备信任", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        dismissTrustDialogs();
+                        showAccountTrust();
+                    }).show());
+            content.addView(revoke, spaced(8));
+        }
+        trustedOwner = owner;
+        trustedDevices = showDetails("受信任的设备", content);
+    }
+
+    private void dismissTrustDialogs() {
+        if (revokeTrust != null) revokeTrust.dismiss();
+        if (trustedDevices != null) trustedDevices.dismiss();
+        revokeTrust = null;
+        trustedDevices = null;
+        trustedOwner = null;
+    }
+
     private void showPendingApproval(HostCaptureService.HostSnapshot snap) {
         HostCaptureService.AccountApproval next = snap.accountApprovals.isEmpty()
                 ? null : snap.accountApprovals.get(0);
@@ -811,9 +864,22 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                 .setMessage(code ? "「" + next.deviceName() + "」（账号 " + next.accountName() + "，设备 ID "
                         + deviceId + "）请求远程此设备。验证码已核对正确。"
                         : "「" + next.deviceName() + "」（" + deviceId + "）请求连接此设备。它与此设备登录了同一账号。")
-                .setPositiveButton(code ? "同意" : "允许", (dialog, which) -> decideAccountViewer(next.id(), true))
-                .setNegativeButton("拒绝", (dialog, which) -> decideAccountViewer(next.id(), false))
-                .setOnCancelListener(dialog -> decideAccountViewer(next.id(), false));
+                .setPositiveButton(next.canTrust() ? "仅本次允许" : (code ? "同意" : "允许"),
+                        (dialog, which) -> decideAccountViewer(next.id(), true, false))
+                .setNegativeButton("拒绝", (dialog, which) -> decideAccountViewer(next.id(), false, false))
+                .setOnCancelListener(dialog -> decideAccountViewer(next.id(), false, false));
+        if (next.canTrust()) {
+            LinearLayout choice = new LinearLayout(this);
+            choice.setOrientation(LinearLayout.VERTICAL);
+            int padding = dp(20);
+            choice.setPadding(padding, 0, padding, 0);
+            Button trust = button("信任此设备", false);
+            trust.setOnClickListener(view -> decideAccountViewer(next.id(), true, true));
+            choice.addView(trust, spaced(8));
+            choice.addView(ui.text("仅授权远程桌面。以后可以在 ID 连接设置撤销信任。", 13, ui.muted, false),
+                    spaced(4));
+            builder.setView(choice);
+        }
         JSONObject idConnect = account.state().optJSONObject("idConnect");
         boolean canHandleVisitor = code && next.visitor() != null && idConnect != null && idConnect.has("listMode");
         if (canHandleVisitor) builder.setNeutralButton("更多操作", null);
@@ -823,15 +889,15 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             if (!canHandleVisitor) return;
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view ->
                     newIDListsDialog().showVisitActions(next.visitor().session(), next.deviceName(), () -> {
-                        if (next.id().equals(approvalId)) decideAccountViewer(next.id(), false);
+                        if (next.id().equals(approvalId)) decideAccountViewer(next.id(), false, false);
                     }));
         });
         dialog.show();
     }
 
-    private void decideAccountViewer(String id, boolean allow) {
+    private void decideAccountViewer(String id, boolean allow, boolean trust) {
         dismissApprovalDialog();
-        if (!HostCaptureService.decideAccountViewer(id, allow)) {
+        if (!HostCaptureService.decideAccountViewer(id, allow, trust)) {
             Toast.makeText(this, "确认请求已结束", Toast.LENGTH_SHORT).show();
         }
     }

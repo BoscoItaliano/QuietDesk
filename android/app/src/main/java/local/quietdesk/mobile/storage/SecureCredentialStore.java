@@ -8,7 +8,9 @@ import android.util.Base64;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -34,6 +36,8 @@ public final class SecureCredentialStore {
 
     private static final String KEYSTORE_PROVIDER = "AndroidKeyStore";
     private static final String KEY_ALIAS = "quietdesk_pairing_aes_v1";
+    private static final String HOST_TRUST_ALIAS = "quietdesk_host_trust_aes_v1";
+    private static final String HOST_TRUST_PREFIX = "host_trust_";
     private static final String ACCOUNT_ALIAS = "quietdesk_account_aes_v1";
     private static final String ACCOUNT_KEY = "account_storage_key_v1";
     private static final String PREFS_NAME = "quietdesk_encrypted_secrets";
@@ -272,6 +276,30 @@ public final class SecureCredentialStore {
         } catch (Exception ignored) {
             return null;
         }
+    }
+
+    void saveHostTrust(String id, String json) throws Exception {
+        String entry = HOST_TRUST_PREFIX + id;
+        if (!prefs.edit().putString(entry, encrypt(json, HOST_TRUST_ALIAS)).commit()) {
+            prefs.edit().remove(entry).apply();
+            throw new IllegalStateException("无法保存受信任设备的凭据");
+        }
+    }
+
+    String loadHostTrust(String id) {
+        return decrypt(prefs.getString(HOST_TRUST_PREFIX + id, null), HOST_TRUST_ALIAS);
+    }
+
+    boolean removeHostTrust(String id) {
+        return prefs.edit().remove(HOST_TRUST_PREFIX + id).commit();
+    }
+
+    List<String> hostTrustIDs() {
+        List<String> ids = new ArrayList<>();
+        for (String key : prefs.getAll().keySet()) {
+            if (key.startsWith(HOST_TRUST_PREFIX)) ids.add(key.substring(HOST_TRUST_PREFIX.length()));
+        }
+        return ids;
     }
 
     public synchronized String accountStorageKey() throws Exception {

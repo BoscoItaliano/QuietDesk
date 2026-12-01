@@ -1,11 +1,12 @@
-use super::MobileHostInstance;
+use super::{MobileHostInstance, trust};
 use crate::account_bridge::{self, AccountState, Kernel};
-use crate::account_session::{IDSession, RouteKind};
+use crate::account_session::{self, IDSession, RouteKind};
+use quietdesk_core::DeskError;
 use quietdesk_core::account::{
     AccountBridge, AccountBridgeError, AccountCredential, DecisionAction, ExchangeDecision,
     ExchangeMode, SessionId,
 };
-use quietdesk_core::account_exchange::{self, ExchangeError, HostExchangeResult};
+use quietdesk_core::account_exchange::{self, ExchangeError};
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::tls::{Acceptor, CredentialScope};
 use serde_json::{Value, json};
@@ -22,35 +23,103 @@ use uuid::Uuid;
 const MAX_CREDENTIALS: usize = 256;
 const MAX_LIFETIME_MS: u64 = 12 * 60 * 60 * 1000;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Choice {
+    Deny,
+    Allow,
+    Trust,
+}
+
 #[derive(Default)]
 pub(super) struct Accounts {
     entries: Mutex<HashMap<Uuid, Arc<Grant>>>,
-    approvals: Mutex<HashMap<Uuid, oneshot::Sender<bool>>>,
+    approvals: Mutex<HashMap<Uuid, oneshot::Sender<Choice>>>,
+    store: Option<Box<dyn trust::Store>>,
+    changes: Mutex<trust::Changes>,
 }
 
 impl Accounts {
+    pub(super) fn new(store: Option<Box<dyn trust::Store>>) -> Self {
+        Self {
+            store,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn lookup(&self, id: Uuid) -> Option<Arc<Grant>> {
         self.entries
             .lock()
             .unwrap()
             .get(&id)
-            .filter(|grant| grant.valid())
+            .filter(|grant| grant.available())
             .cloned()
+    }
+
+    pub(super) fn has_store(&self) -> bool {
+        self.store.is_some()
+    }
+
+    pub(super) fn lookup_trusted(&self, id: Uuid) -> Option<Arc<Grant>> {
+        let store = self.store.as_ref()?;
+        let kernel = account_bridge::active().ok()?;
+        kernel.refresh_state().ok()?;
+        let states = kernel.states();
+        let (owner, epoch) = {
+            let state = states.borrow();
+            if !state.id_sharing() {
+                return None;
+            }
+            (state.installation()?, state.owner()?)
+        };
+        let mut changes = self.changes.lock().unwrap();
+        let record = trust::Record::load(store.as_ref(), id, &owner)?;
+        let permission = Permission {
+            states,
+            peer: record.viewer,
+            access: Access::Code {
+                kernel,
+                owner: epoch,
+                offer: Offer::Trusted {
+                    account: record.viewer_account,
+                },
+            },
+        };
+        let mut grant = Grant::new(&record.credential, record.name, permission, None).ok()?;
+        grant.revoked = Some(changes.watch(id));
+        Some(Arc::new(grant))
+    }
+
+    pub(super) fn revoke(&self, id: Uuid) -> bool {
+        let Some((store, owner)) = self.store.as_ref().zip(
+            account_bridge::active()
+                .ok()
+                .and_then(|kernel| kernel.states().borrow().installation()),
+        ) else {
+            return false;
+        };
+        let mut changes = self.changes.lock().unwrap();
+        if trust::Record::load(store.as_ref(), id, &owner).is_none() {
+            return false;
+        }
+        let removed = store.remove(id);
+        changes.revoke(id);
+        self.entries.lock().unwrap().remove(&id);
+        removed
     }
 
     pub(super) fn prune(&self) {
         self.entries
             .lock()
             .unwrap()
-            .retain(|_, grant| grant.valid());
+            .retain(|_, grant| grant.available());
     }
 
-    pub(super) fn decide(&self, id: Uuid, allow: bool) -> bool {
+    pub(super) fn decide(&self, id: Uuid, choice: Choice) -> bool {
         self.approvals
             .lock()
             .unwrap()
             .remove(&id)
-            .is_some_and(|decision| decision.send(allow).is_ok())
+            .is_some_and(|decision| decision.send(choice).is_ok())
     }
 }
 
@@ -67,8 +136,20 @@ enum Access {
         listed: bool,
     },
     Code {
+        kernel: Arc<Kernel>,
         owner: (Uuid, u64),
+        offer: Offer,
+    },
+}
+
+enum Offer {
+    Issued {
         session: SessionId,
+        route: RouteKind,
+        used: AtomicBool,
+    },
+    Trusted {
+        account: Uuid,
     },
 }
 
@@ -93,12 +174,21 @@ impl Permission {
         })
     }
 
-    fn code(states: watch::Receiver<AccountState>, peer: Uuid, session: SessionId) -> Option<Self> {
+    fn code(kernel: Arc<Kernel>, peer: Uuid, route: RouteKind, session: SessionId) -> Option<Self> {
+        let states = kernel.states();
         let owner = states.borrow().owner()?;
         let permission = Self {
             states,
             peer,
-            access: Access::Code { owner, session },
+            access: Access::Code {
+                kernel,
+                owner,
+                offer: Offer::Issued {
+                    session,
+                    route,
+                    used: AtomicBool::new(false),
+                },
+            },
         };
         let allowed = permission.valid_in(&permission.states.borrow());
         allowed.then_some(permission)
@@ -115,8 +205,10 @@ impl Permission {
                     && state.revocation_cutoff(self.peer) <= *cutoff
                     && (!listed || state.lists(self.peer))
             }
-            Access::Code { owner, session } => {
-                state.owner() == Some(*owner) && state.id_sharing() && !state.ended(session)
+            Access::Code { owner, offer, .. } => {
+                state.owner() == Some(*owner)
+                    && state.id_sharing()
+                    && !matches!(offer, Offer::Issued { session, .. } if state.ended(session))
             }
         }
     }
@@ -133,52 +225,130 @@ pub(super) struct Grant {
     pub(super) scope: CredentialScope,
     pub(super) peer_name: String,
     permission: Permission,
-    expiry: Instant,
-    code_route: Option<(Arc<Kernel>, RouteKind)>,
-    code_started: AtomicBool,
+    expiry: Option<Instant>,
+    revoked: Option<Arc<watch::Sender<bool>>>,
 }
 
 impl Grant {
+    fn new(
+        credential: &AccountCredential,
+        peer_name: String,
+        permission: Permission,
+        expiry: Option<Instant>,
+    ) -> Result<Self, ExchangeError> {
+        let id = credential.id;
+        let acceptor =
+            Acceptor::new_trusted(id, &credential.key).map_err(|_| ExchangeError::InvalidReply)?;
+        Ok(Self {
+            id,
+            acceptor,
+            scope: credential.scope,
+            peer_name,
+            permission,
+            expiry,
+            revoked: None,
+        })
+    }
+
     pub(super) fn peer(&self) -> Uuid {
         self.permission.peer
     }
 
     pub(super) fn valid(&self) -> bool {
-        Instant::now() < self.expiry && self.permission.valid_in(&self.permission.states.borrow())
+        self.expiry.is_none_or(|expiry| Instant::now() < expiry)
+            && self
+                .revoked
+                .as_ref()
+                .is_none_or(|revoked| !*revoked.borrow())
+            && self.permission.valid_in(&self.permission.states.borrow())
+    }
+
+    fn available(&self) -> bool {
+        self.valid()
+            && !matches!(&self.permission.access,
+                Access::Code { offer: Offer::Issued { used, .. }, .. } if used.load(Ordering::Acquire))
     }
 
     pub(super) fn is_id(&self) -> bool {
-        self.code_route.is_some()
+        matches!(self.permission.access, Access::Code { .. })
+    }
+
+    pub(super) fn is_trusted_reconnect(&self) -> bool {
+        matches!(
+            self.permission.access,
+            Access::Code {
+                offer: Offer::Trusted { .. },
+                ..
+            }
+        )
     }
 
     pub(super) async fn begin_id(
         &self,
         route: Option<RouteKind>,
     ) -> quietdesk_core::error::Result<Option<IDSession>> {
-        let (Some((kernel, expected)), Access::Code { owner, session }) =
-            (&self.code_route, &self.permission.access)
+        let Access::Code {
+            kernel,
+            owner,
+            offer,
+        } = &self.permission.access
         else {
             return Ok(None);
         };
-        if route != Some(*expected) {
-            return Err(quietdesk_core::DeskError::invalid(
-                "设备 ID 会话线路与授权不匹配",
-            ));
-        }
-        if self.code_started.swap(true, Ordering::AcqRel) {
-            return Err(quietdesk_core::DeskError::invalid("本次设备 ID 授权已使用"));
-        }
-        let mut lease = IDSession::new(kernel.clone(), session.clone(), *owner);
-        lease.begin("host", *expected).await?;
+        let route = route.ok_or_else(|| DeskError::invalid("设备 ID 会话缺少已授权线路"))?;
+        let session = match offer {
+            Offer::Issued {
+                session,
+                route: expected,
+                used,
+            } => {
+                if route != *expected {
+                    return Err(DeskError::invalid("设备 ID 会话线路与授权不匹配"));
+                }
+                if used.swap(true, Ordering::AcqRel) {
+                    return Err(DeskError::invalid("本次设备 ID 授权已使用"));
+                }
+                session.clone()
+            }
+            Offer::Trusted { account } => {
+                let reply = account_session::call(
+                    kernel,
+                    "session.claimTrusted",
+                    json!({ "uuid": self.permission.peer, "accountID": account }),
+                )
+                .await?;
+                let claim: TrustedClaim = serde_json::from_value(reply)
+                    .map_err(|_| DeskError::invalid("来访会话标识无效"))?;
+                claim.session
+            }
+        };
+        let mut lease = IDSession::new(kernel.clone(), session, *owner);
+        lease.begin("host", route).await?;
         Ok(Some(lease))
     }
 
     pub(super) async fn invalidated(&self) {
         tokio::select! {
-            _ = tokio::time::sleep_until(self.expiry) => {},
+            _ = async {
+                match self.expiry {
+                    Some(expiry) => tokio::time::sleep_until(expiry).await,
+                    None => std::future::pending().await,
+                }
+            } => {},
             _ = self.permission.invalidated() => {},
+            _ = async {
+                match &self.revoked {
+                    Some(signal) => { let _ = signal.subscribe().wait_for(|revoked| *revoked).await; }
+                    None => std::future::pending().await,
+                }
+            } => {},
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+struct TrustedClaim {
+    session: SessionId,
 }
 
 struct TimedBridge {
@@ -217,7 +387,8 @@ async fn confirm(
     instance: &MobileHostInstance,
     decision: &ExchangeDecision,
     permission: &Permission,
-) -> bool {
+    can_trust: bool,
+) -> Choice {
     let id = Uuid::new_v4();
     let (respond, answer) = oneshot::channel();
     instance
@@ -234,10 +405,16 @@ async fn confirm(
         "deviceId": decision.peer.device.nid,
         "deviceName": decision.peer.device.name,
         "mode": decision.mode,
+        "canTrust": can_trust,
         "account": decision.peer.account,
     });
-    if let (Access::Code { session, .. }, Some(account_id)) =
-        (&permission.access, decision.peer.account_id)
+    if let (
+        Access::Code {
+            offer: Offer::Issued { session, .. },
+            ..
+        },
+        Some(account_id),
+    ) = (&permission.access, decision.peer.account_id)
     {
         event["visitor"] = json!({
             "accountID": account_id,
@@ -247,20 +424,81 @@ async fn confirm(
     }
     instance.emit(event);
     tokio::select! {
-        reply = answer => reply.unwrap_or(false),
-        _ = permission.invalidated() => false,
+        reply = answer => reply.unwrap_or(Choice::Deny),
+        _ = permission.invalidated() => Choice::Deny,
     }
 }
 
-struct Registration<'a> {
-    accounts: &'a Accounts,
-    tentative: Option<Uuid>,
+struct Registration {
+    instance: Arc<MobileHostInstance>,
+    grant: Arc<Grant>,
+    record: Option<trust::Record>,
+    persisted: bool,
+    registered: bool,
+    authoritative: bool,
 }
 
-impl Drop for Registration<'_> {
+impl Registration {
+    fn authorize(mut self) -> Result<Self, ExchangeError> {
+        self.authoritative = true;
+        let accounts = &self.instance.accounts;
+        if !self.grant.valid() || *self.instance.stop_tx.borrow() {
+            return Err(ExchangeError::InvalidReply);
+        }
+        if let Some(record) = &self.record {
+            let store = accounts.store.as_ref().expect("trust storage was offered");
+            let _changes = accounts.changes.lock().unwrap();
+            if !record.save(store.as_ref()) {
+                self.instance
+                    .emit(json!({ "event": "accountTrustSaveFailed" }));
+                return Err(ExchangeError::InvalidReply);
+            }
+            self.persisted = true;
+        }
+        let mut entries = accounts.entries.lock().unwrap();
+        if entries.len() >= MAX_CREDENTIALS {
+            return Err(ExchangeError::InvalidReply);
+        }
+        entries.insert(self.grant.id, self.grant.clone());
+        drop(entries);
+        self.registered = true;
+        Ok(self)
+    }
+
+    fn complete(mut self) {
+        self.registered = false;
+        self.persisted = false;
+        self.authoritative = false;
+    }
+}
+
+impl Drop for Registration {
     fn drop(&mut self) {
-        if let Some(id) = self.tentative {
-            self.accounts.entries.lock().unwrap().remove(&id);
+        let accounts = &self.instance.accounts;
+        if self.registered {
+            accounts.entries.lock().unwrap().remove(&self.grant.id);
+        }
+        if self.persisted {
+            let mut changes = accounts.changes.lock().unwrap();
+            if !accounts
+                .store
+                .as_ref()
+                .expect("saved credential")
+                .remove(self.grant.id)
+            {
+                self.instance
+                    .emit(json!({ "event": "accountTrustSaveFailed" }));
+            }
+            changes.revoke(self.grant.id);
+        }
+        if self.authoritative
+            && let Access::Code {
+                kernel,
+                owner,
+                offer: Offer::Issued { session, .. },
+            } = &self.grant.permission.access
+        {
+            IDSession::new(kernel.clone(), session.clone(), *owner).finish("failed");
         }
     }
 }
@@ -277,15 +515,10 @@ pub(super) async fn serve(
         kernel,
         step_started: Mutex::new(Instant::now()),
     };
-    let mut registration = Registration {
-        accounts: &instance.accounts,
-        tentative: None,
-    };
-    let result = account_exchange::serve(stream, &bridge, |decision| {
-        let registration = &mut registration;
-        let instance = &instance;
-        let bridge = &bridge;
-        async move {
+    let exchange = account_exchange::serve_with_approval(
+        stream,
+        &bridge,
+        |decision| async {
             let elapsed_from = *bridge.step_started.lock().unwrap();
             let Some(expiry) = decision
                 .expires_in_ms
@@ -296,18 +529,21 @@ pub(super) async fn serve(
             };
             let _ = bridge.kernel.refresh_state();
             let peer = decision.peer.device.uuid;
-            let (permission, code_route) =
+            let (permission, binding) =
                 match (decision.mode, decision.scope, decision.session.clone()) {
                     (ExchangeMode::Account, CredentialScope::Full, None) => {
                         (Permission::new(bridge.kernel.states(), peer), None)
                     }
-                    (ExchangeMode::Code, CredentialScope::Desktop, Some(session))
-                        if decision.peer.account_id.is_some() =>
-                    {
-                        let Some(route) = route else { return Ok(None) };
+                    (ExchangeMode::Code, CredentialScope::Desktop, Some(session)) => {
+                        let Some((route, account)) = route.zip(decision.peer.account_id) else {
+                            return Ok(None);
+                        };
+                        let owner = bridge.kernel.states().borrow().installation();
                         (
-                            Permission::code(bridge.kernel.states(), peer, session),
-                            Some((bridge.kernel.clone(), route)),
+                            Permission::code(bridge.kernel.clone(), peer, route, session),
+                            owner
+                                .map(|owner| (owner, account))
+                                .filter(|_| instance.accounts.has_store()),
                         )
                     }
                     _ => return Err(ExchangeError::InvalidReply),
@@ -315,48 +551,68 @@ pub(super) async fn serve(
             let Some(permission) = permission else {
                 return Ok(None);
             };
-            if decision.action == DecisionAction::Confirm
-                && !confirm(instance, &decision, &permission).await
+            let choice = if decision.action == DecisionAction::Confirm {
+                confirm(&instance, &decision, &permission, binding.is_some()).await
+            } else {
+                Choice::Allow
+            };
+            if choice == Choice::Deny
+                || expiry <= Instant::now()
+                || !permission.valid_in(&permission.states.borrow())
             {
                 return Ok(None);
             }
-            if expiry <= Instant::now() || !permission.valid_in(&permission.states.borrow()) {
-                return Ok(None);
-            }
-            let id = Uuid::new_v4();
-            let key = PairingKey::generate().map_err(|_| ExchangeError::InvalidReply)?;
-            let acceptor =
-                Acceptor::new_trusted(id, &key).map_err(|_| ExchangeError::InvalidReply)?;
-            let mut entries = registration.accounts.entries.lock().unwrap();
-            if entries.len() >= MAX_CREDENTIALS {
-                return Ok(None);
-            }
-            entries.insert(
-                id,
-                Arc::new(Grant {
-                    id,
-                    acceptor,
-                    scope: decision.scope,
-                    peer_name: decision.peer.device.name,
-                    permission,
-                    expiry,
-                    code_route,
-                    code_started: AtomicBool::new(false),
-                }),
-            );
-            registration.tentative = Some(id);
-            Ok(Some(AccountCredential {
-                id,
-                key,
+            let persistent = choice == Choice::Trust;
+            let credential = AccountCredential {
+                id: Uuid::new_v4(),
+                key: PairingKey::generate().map_err(|_| ExchangeError::InvalidReply)?,
                 scope: decision.scope,
-                exp: decision.exp,
-                persistent: false,
-            }))
-        }
-    })
+                exp: if persistent { 0 } else { decision.exp },
+                persistent,
+            };
+            let peer_name = decision.peer.device.name;
+            let record = if persistent {
+                let Some((owner, viewer_account)) = binding else {
+                    return Ok(None);
+                };
+                Some(trust::Record {
+                    owner,
+                    viewer: peer,
+                    viewer_account,
+                    name: peer_name.clone(),
+                    nid: decision.peer.device.nid,
+                    credential: credential.clone(),
+                })
+            } else {
+                None
+            };
+            let mut grant = Grant::new(&credential, peer_name, permission, Some(expiry))?;
+            if persistent {
+                grant.revoked = Some(instance.accounts.changes.lock().unwrap().watch(grant.id));
+            }
+            let registration = Registration {
+                instance: instance.clone(),
+                grant: Arc::new(grant),
+                record,
+                persisted: false,
+                registered: false,
+                authoritative: false,
+            };
+            Ok(Some((credential, registration)))
+        },
+        |registration| async {
+            if registration.record.is_some() {
+                tokio::task::spawn_blocking(move || registration.authorize())
+                    .await
+                    .map_err(|_| ExchangeError::InvalidReply)?
+            } else {
+                registration.authorize()
+            }
+        },
+    )
     .await;
-    if matches!(result, Ok(HostExchangeResult::Approved)) {
-        registration.tentative = None;
+    if let Ok((_, Some(registration))) = exchange {
+        registration.complete();
     }
 }
 
@@ -429,9 +685,8 @@ mod tests {
             scope: CredentialScope::Full,
             peer_name: "Synthetic offline peer".into(),
             permission,
-            expiry: Instant::now(),
-            code_route: None,
-            code_started: AtomicBool::new(false),
+            expiry: Some(Instant::now()),
+            revoked: None,
         };
         assert!(!expired.valid());
         expired.invalidated().await;

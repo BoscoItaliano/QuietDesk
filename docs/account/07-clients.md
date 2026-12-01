@@ -204,7 +204,8 @@
 | `app/.../host/HostSharingActivity.java`、`HostCaptureService.java` | 账号直连开关；`account.host.set` |
 | `app/.../storage/SecureCredentialStore.java` | 存储密钥 |
 
-- Java 层只与 `accountCommand` 交互。握手与线路执行在 Rust 里完成，直接调用内核，不经 Java 往返。
+- 握手与线路执行在 Rust 中直接调用内核。设备 ID 被控端在本机明确选择信任后，等内核最终接受 `qdax.host.finish`，再通过 `SecureCredentialStore` 把桌面权限凭据存到 AndroidKeyStore 保护的私有存储。凭据绑定服务器、被控账号和注册的设备 UUID。后续连接须由内核认领对应主控设备及账号的新会话。
+- 「ID 连接设置 → 管理受信任的设备」只显示当前安装和账号的记录。撤销会关闭使用该凭据的活动连接。
 - Android 被控端每次共享仍需现场确认屏幕采集，所以在目录里只有共享进行中才是 `connectable`。
 - 被控端沿用现有的前台服务。前台服务运行期间内核保持前台状态。
 

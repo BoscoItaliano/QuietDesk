@@ -31,6 +31,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.core.NativeBridge;
+import local.quietdesk.mobile.storage.AccountHostTrustStore;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
 import local.quietdesk.mobile.storage.RelayNodeStore;
 import org.json.JSONArray;
@@ -101,7 +102,7 @@ public final class HostCaptureService extends Service {
     public record AccountVisitor(String accountID, long deviceID, String session) {}
 
     public record AccountApproval(String id, String deviceName, long deviceId, String mode, String accountName,
-                                  AccountVisitor visitor) {}
+                                  AccountVisitor visitor, boolean canTrust) {}
 
     private static AccountVisitor visitor(JSONObject event) {
         JSONObject data = event.optJSONObject("visitor");
@@ -214,12 +215,15 @@ public final class HostCaptureService extends Service {
         }
     }
 
-    public static boolean decideAccountViewer(String id, boolean allow) {
+    public static boolean decideAccountViewer(String id, boolean allow, boolean trust) {
         HostCaptureService svc = sActiveService;
-        if (svc == null || svc.hostHandle == 0L || svc.accountApprovals.remove(id) == null) return false;
+        if (svc == null || svc.hostHandle == 0L) return false;
+        AccountApproval approval = svc.accountApprovals.get(id);
+        if (approval == null || (trust && !approval.canTrust())) return false;
+        svc.accountApprovals.remove(id);
         try {
             JSONObject decision = new JSONObject().put("cmd", "decideAccountViewer")
-                    .put("id", id).put("allow", allow);
+                    .put("id", id).put("allow", allow).put("trust", trust);
             return new JSONObject(NativeBridge.hostCommand(svc.hostHandle, decision.toString()))
                     .optBoolean("ok");
         } catch (Exception ignored) {
@@ -229,6 +233,19 @@ public final class HostCaptureService extends Service {
             svc.syncEffectiveControl();
             svc.updateForegroundBanner();
             svc.publishSnapshot();
+        }
+    }
+
+    static boolean revokeAccountTrust(AccountHostTrustStore store, AccountHostTrustStore.Owner owner,
+                                      String id) {
+        HostCaptureService svc = sActiveService;
+        if (svc == null || svc.hostHandle == 0L) return store.revokeWhileStopped(owner, id);
+        try {
+            JSONObject command = new JSONObject().put("cmd", "revokeAccountTrust").put("id", id);
+            return new JSONObject(NativeBridge.hostCommand(svc.hostHandle, command.toString()))
+                    .optBoolean("ok");
+        } catch (Exception error) {
+            return false;
         }
     }
 
@@ -387,7 +404,8 @@ public final class HostCaptureService extends Service {
             cfg.put("relays", relayArr);
             this.relaySummary = relayArr.length() > 0 ? ("连接中 (" + relayArr.length() + " 节点)") : "未配置";
 
-            String startResp = NativeBridge.hostStart(cfg.toString());
+            String startResp = NativeBridge.hostStartWithAccountTrust(
+                    cfg.toString(), new AccountHostTrustStore(this));
             JSONObject resp = new JSONObject(startResp);
             if (!resp.optBoolean("ok", false)) {
                 failAndStop(resp.optString("error", "启动被控端核心失败"));
@@ -645,7 +663,8 @@ public final class HostCaptureService extends Service {
                         String id = ev.getString("id");
                         AccountApproval request = "accountApproval".equals(type)
                                 ? new AccountApproval(id, ev.getString("deviceName"), ev.getLong("deviceId"),
-                                        ev.optString("mode", "account"), ev.optString("account"), visitor(ev)) : null;
+                                        ev.optString("mode", "account"), ev.optString("account"),
+                                        visitor(ev), ev.optBoolean("canTrust")) : null;
                         if (request != null) {
                             awaitingLocalConsent = true;
                             QuietDeskAccessibilityService.cancelActiveGesture();
@@ -658,6 +677,13 @@ public final class HostCaptureService extends Service {
                             syncEffectiveControl();
                             updateForegroundBanner();
                             publishSnapshot();
+                        });
+                        break;
+                    }
+                    case "accountTrustSaveFailed": {
+                        mainHandler.post(() -> {
+                            if (hostHandle == handle) android.widget.Toast.makeText(this,
+                                    "无法安全保存长期信任，连接已取消", android.widget.Toast.LENGTH_LONG).show();
                         });
                         break;
                     }

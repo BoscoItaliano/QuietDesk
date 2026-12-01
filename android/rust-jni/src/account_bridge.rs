@@ -73,6 +73,7 @@ pub struct AccountState {
     rev: u64,
     phase: String,
     account: Option<AccountIdentity>,
+    device: Option<AccountDevice>,
     #[serde(default)]
     lines: Vec<AccountLine>,
     #[serde(default)]
@@ -96,6 +97,8 @@ pub struct AccountState {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct AccountServer {
+    #[serde(default)]
+    url: String,
     #[serde(default)]
     features: AccountFeatures,
 }
@@ -121,6 +124,19 @@ struct AccountSettings {
 #[derive(Clone, Debug, Deserialize)]
 struct AccountIdentity {
     id: Uuid,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct AccountDevice {
+    uuid: Uuid,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Installation {
+    account: Uuid,
+    device: Uuid,
+    server_url: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -161,6 +177,24 @@ impl AccountState {
 
     pub fn owner(&self) -> Option<(Uuid, u64)> {
         self.account_id().map(|account| (account, self.login_epoch))
+    }
+
+    fn enrollment(&self) -> Option<(Uuid, Option<Uuid>, &str)> {
+        Some((
+            self.account_id()?,
+            self.device.as_ref().map(|device| device.uuid),
+            &self.server.url,
+        ))
+    }
+
+    pub(crate) fn installation(&self) -> Option<Installation> {
+        let (account, device, server_url) = self.enrollment()?;
+        (!server_url.is_empty()).then_some(())?;
+        Some(Installation {
+            account,
+            device: device?,
+            server_url: server_url.into(),
+        })
     }
 
     pub fn id_sharing(&self) -> bool {
@@ -282,11 +316,12 @@ impl Kernel {
         {
             self.state.send_if_modified(|current| {
                 if generation == self.generation.load(Ordering::Acquire) && next.rev > current.rev {
+                    let enrollment_changed = next.enrollment() != current.enrollment();
                     next.login_epoch = current
                         .login_epoch
-                        .wrapping_add(u64::from(next.account_id() != current.account_id()));
+                        .wrapping_add(u64::from(enrollment_changed));
                     next.host_epoch = current.host_epoch.wrapping_add(u64::from(
-                        next.account_id() != current.account_id()
+                        enrollment_changed
                             || (current.settings.account_direct && !next.settings.account_direct),
                     ));
                     *current = next;
