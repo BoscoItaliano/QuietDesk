@@ -15,10 +15,43 @@ pub type jstring = jobject;
 pub type jbyteArray = jobject;
 pub type jfloatArray = jobject;
 pub type JNIEnv = *const JNINativeInterface;
+pub(crate) type JavaVM = *const JNIInvokeInterface;
+pub(crate) type JMethodId = *mut c_void;
+
+#[repr(C)]
+pub(crate) union JValue {
+    pub(crate) object: jobject,
+    pub(crate) int: jint,
+    _alignment: i64,
+}
+
+#[repr(C)]
+pub(crate) struct JNIInvokeInterface {
+    reserved: [*const c_void; 5],
+    pub(crate) detach_current_thread: unsafe extern "system" fn(*mut JavaVM) -> jint,
+    pub(crate) get_env: unsafe extern "system" fn(*mut JavaVM, *mut *mut JNIEnv, jint) -> jint,
+    pub(crate) attach_current_thread_as_daemon:
+        unsafe extern "system" fn(*mut JavaVM, *mut *mut JNIEnv, *mut c_void) -> jint,
+}
 
 #[repr(C)]
 pub struct JNINativeInterface {
-    reserved: [*const c_void; 167],
+    reserved: [*const c_void; 17],
+    pub(crate) exception_clear: unsafe extern "system" fn(*mut JNIEnv),
+    reserved_fatal_error: *const c_void,
+    pub(crate) push_local_frame: unsafe extern "system" fn(*mut JNIEnv, jint) -> jint,
+    pub(crate) pop_local_frame: unsafe extern "system" fn(*mut JNIEnv, jobject) -> jobject,
+    pub(crate) new_global_ref: unsafe extern "system" fn(*mut JNIEnv, jobject) -> jobject,
+    pub(crate) delete_global_ref: unsafe extern "system" fn(*mut JNIEnv, jobject),
+    reserved_references_and_construction: [*const c_void; 8],
+    pub(crate) get_object_class: unsafe extern "system" fn(*mut JNIEnv, jobject) -> jclass,
+    reserved_instance_of: *const c_void,
+    pub(crate) get_method_id:
+        unsafe extern "system" fn(*mut JNIEnv, jclass, *const c_char, *const c_char) -> JMethodId,
+    reserved_object_call: [*const c_void; 2],
+    pub(crate) call_object_method:
+        unsafe extern "system" fn(*mut JNIEnv, jobject, JMethodId, *const JValue) -> jobject,
+    reserved_methods_and_fields: [*const c_void; 130],
     pub new_string_utf: unsafe extern "system" fn(*mut JNIEnv, *const c_char) -> jstring, // 167
     pub get_string_utf_len: unsafe extern "system" fn(*mut JNIEnv, jstring) -> jsize,     // 168
     pub get_string_utf_chars:
@@ -38,6 +71,10 @@ pub struct JNINativeInterface {
     reserved_set_regions: [*const c_void; 4],                                       // 209..212
     pub set_float_array_region:
         unsafe extern "system" fn(*mut JNIEnv, jfloatArray, jsize, jsize, *const f32), // 213
+    reserved_after_arrays: [*const c_void; 5],
+    pub(crate) get_java_vm: unsafe extern "system" fn(*mut JNIEnv, *mut *mut JavaVM) -> jint,
+    reserved_critical_access: [*const c_void; 8],
+    pub(crate) exception_check: unsafe extern "system" fn(*mut JNIEnv) -> jboolean,
 }
 
 /// Safely copies a Java `String` into a Rust `String`.

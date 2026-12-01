@@ -7,6 +7,7 @@
 
 mod account;
 mod platform_relay;
+mod trust;
 
 use crate::account_session::RouteKind;
 
@@ -178,6 +179,11 @@ enum HostBridgeCommand {
     DecideAccountViewer {
         id: Uuid,
         allow: bool,
+        #[serde(default)]
+        trust: bool,
+    },
+    RevokeAccountTrust {
+        id: Uuid,
     },
     #[serde(rename_all = "camelCase")]
     RotatePairingCode {
@@ -436,6 +442,22 @@ fn discover_lan_ipv4() -> Vec<String> {
 }
 
 pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
+    start_host(runtime, req_json, None)
+}
+
+/// `env` and `store` must be live references on the calling Java thread.
+pub(super) unsafe fn start_host_with_trust(
+    runtime: &Runtime,
+    req_json: &str,
+    env: *mut crate::jni_ffi::JNIEnv,
+    store: crate::jni_ffi::jobject,
+) -> String {
+    start_host(runtime, req_json, unsafe {
+        trust::jni::JavaStore::from_object(env, store)
+    })
+}
+
+fn start_host(runtime: &Runtime, req_json: &str, store: Option<Box<dyn trust::Store>>) -> String {
     let req: HostStartRequest = match serde_json::from_str(req_json) {
         Ok(r) => r,
         Err(e) => {
@@ -570,7 +592,7 @@ pub fn start_host_json(runtime: &Runtime, req_json: &str) -> String {
             local_port,
         }),
         platform_relay: Mutex::new(None),
-        accounts: account::Accounts::default(),
+        accounts: account::Accounts::new(store),
     });
 
     if let Err(err) = instance.replace_relays(parsed_relays) {
@@ -627,6 +649,11 @@ impl Authorization {
     }
 }
 
+enum Authentication {
+    Ready(tls::Acceptor, Authorization),
+    Stored(Arc<MobileHostInstance>, Uuid),
+}
+
 struct Ingress {
     manual: Option<tls::Acceptor>,
     manual_epoch: u64,
@@ -673,7 +700,7 @@ impl Ingress {
         source: IpAddr,
         active: Option<&Authorization>,
     ) {
-        let (acceptor, authorization) = match kind {
+        let pending = match kind {
             Incoming::Exchange => {
                 if self.exchanges.len() < 4
                     && self.admission.allow(source, tokio::time::Instant::now())
@@ -688,21 +715,51 @@ impl Ingress {
                 return;
             }
             Incoming::Trusted(id) => {
-                let Some(grant) = instance.accounts.lookup(id) else {
+                if let Some(grant) = instance.accounts.lookup(id) {
+                    Authentication::Ready(grant.acceptor.clone(), Authorization::Account(grant))
+                } else if active.is_none()
+                    && instance.accounts.has_store()
+                    && stream
+                        .peer_addr()
+                        .ok()
+                        .and_then(|peer| instance.account_route(peer))
+                        .is_some()
+                {
+                    Authentication::Stored(instance.clone(), id)
+                } else {
                     return;
-                };
-                (grant.acceptor.clone(), Authorization::Account(grant))
+                }
             }
             Incoming::Legacy => {
                 let Some(acceptor) = self.manual.clone() else {
                     return;
                 };
-                (acceptor, Authorization::Manual(self.manual_epoch))
+                Authentication::Ready(acceptor, Authorization::Manual(self.manual_epoch))
             }
             Incoming::Approval => return,
         };
-        if self.secured.len() < 4 && active.is_none_or(|current| current.matches(&authorization)) {
+        if self.secured.len() < 4
+            && match &pending {
+                Authentication::Ready(_, authorization) => {
+                    active.is_none_or(|current| current.matches(authorization))
+                }
+                Authentication::Stored(..) => true,
+            }
+        {
             self.secured.spawn(async move {
+                let (acceptor, authorization) = match pending {
+                    Authentication::Ready(acceptor, authorization) => (acceptor, authorization),
+                    Authentication::Stored(instance, id) => {
+                        let grant = tokio::task::spawn_blocking(move || {
+                            instance.accounts.lookup_trusted(id)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .ok_or_else(|| DeskError::invalid("设备未获准连接"))?;
+                        (grant.acceptor.clone(), Authorization::Account(grant))
+                    }
+                };
                 let (role, stream) = acceptor.accept_role(stream).await?;
                 Ok((role, stream, authorization))
             });
@@ -918,6 +975,10 @@ async fn serve_mobile_host(
             peer_assist_observer,
         );
         tokio::pin!(session_fut);
+        let trusted_session = match &authorization {
+            Authorization::Account(grant) if grant.is_trusted_reconnect() => id_session.as_ref(),
+            _ => None,
+        };
 
         let mut stopping = false;
         let mut ending = false;
@@ -925,6 +986,12 @@ async fn serve_mobile_host(
             tokio::select! {
                 reason = &mut session_fut => break reason,
                 _ = authorization.invalidated(), if !ending => {
+                    ending = true;
+                    let _ = session_cmd_tx.send(HostCommand::End);
+                }
+                _ = async {
+                    if let Some(session) = trusted_session { session.invalidated().await; }
+                }, if !ending && trusted_session.is_some() => {
                     ending = true;
                     let _ = session_cmd_tx.send(HostCommand::End);
                 }
@@ -2079,12 +2146,20 @@ pub fn host_command_json(handle: u64, cmd_json: &str) -> String {
             let _ = inst.control_tx.send(ListenerControl::DisconnectViewer);
             json!({ "ok": true }).to_string()
         }
-        HostBridgeCommand::DecideAccountViewer { id, allow } => {
-            if inst.accounts.decide(id, allow) {
+        HostBridgeCommand::DecideAccountViewer { id, allow, trust } => {
+            let choice = match (allow, trust) {
+                (true, true) => account::Choice::Trust,
+                (true, false) => account::Choice::Allow,
+                (false, _) => account::Choice::Deny,
+            };
+            if inst.accounts.decide(id, choice) {
                 json!({ "ok": true }).to_string()
             } else {
                 json!({ "ok": false, "error": "确认请求已结束" }).to_string()
             }
+        }
+        HostBridgeCommand::RevokeAccountTrust { id } => {
+            json!({ "ok": inst.accounts.revoke(id) }).to_string()
         }
         HostBridgeCommand::RotatePairingCode { pairing_code } => {
             let next_key = match pairing_code.as_deref().filter(|s| !s.trim().is_empty()) {

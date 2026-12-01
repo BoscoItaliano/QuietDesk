@@ -74,6 +74,8 @@ public final class NativeBridge {
     public static native String formatInvitation(String address, int port, String pairingCode);
 
     public static native String hostStart(String configJson);
+    public static native String hostStartWithAccountTrust(String configJson,
+            local.quietdesk.mobile.storage.AccountHostTrustStore store);
 
     public static native boolean hostHasFrameCredit(long handle);
 

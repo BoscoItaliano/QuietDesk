@@ -193,11 +193,31 @@ async fn request_viewer<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// Owns the stream after the listener has consumed the account prefix. The callback must register an
 /// allowed credential before returning it. A confirmation timeout finishes the exchange as denied.
-pub async fn serve<S, F, D>(mut stream: S, bridge: &dyn AccountBridge, decide: F) -> Result<HostExchangeResult, ExchangeError>
+pub async fn serve<S, F, D>(stream: S, bridge: &dyn AccountBridge, decide: F) -> Result<HostExchangeResult, ExchangeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(ExchangeDecision) -> D,
     D: Future<Output = Result<Option<AccountCredential>, ExchangeError>>,
+{
+    let (result, _) = serve_with_approval(
+        stream, bridge,
+        |decision| async { Ok(decide(decision).await?.map(|credential| (credential, ()))) },
+        |()| async { Ok(()) },
+    ).await?;
+    Ok(result)
+}
+
+/// Commits staged app state only after the kernel authorizes H2, and retains it
+/// through the write so the caller can discard or roll back unannounced grants.
+pub async fn serve_with_approval<S, F, D, P, C, A>(
+    mut stream: S, bridge: &dyn AccountBridge, decide: F, authorize: C,
+) -> Result<(HostExchangeResult, Option<P>), ExchangeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(ExchangeDecision) -> D,
+    D: Future<Output = Result<Option<(AccountCredential, P)>, ExchangeError>>,
+    C: FnOnce(P) -> A,
+    A: Future<Output = Result<P, ExchangeError>>,
 {
     let start: HostStart = request(bridge, "qdax.host.start", json!({}))?;
     let mut session = Session::new(bridge, start.session);
@@ -207,6 +227,7 @@ where
 
     let v2 = read_frame(&mut stream, FRAME_TIMEOUT).await?;
     let step = session.step("qdax.host.step", &v2)?;
+    let mut committed = None;
     let (frame, result, end_session) = match step {
         step if step.done => step.host_result(None)?,
         Step { done: false, send: None, result: None, decision: Some(decision), rejected: None, end_session: None } => {
@@ -214,12 +235,17 @@ where
                 DecisionAction::Approve => decide(decision).await?,
                 DecisionAction::Confirm => timeout(CONFIRM_TIMEOUT, decide(decision)).await.unwrap_or(Ok(None))?,
             };
-            let (params, result) = match credential {
-                Some(cred) => (json!({"session": session.id, "allow": true, "cred": cred}), HostExchangeResult::Approved),
-                None => (json!({"session": session.id, "allow": false}), HostExchangeResult::Denied),
+            let (params, local, pending) = match credential {
+                Some((cred, pending)) => (json!({"session": session.id, "allow": true, "cred": cred}), HostExchangeResult::Approved, Some(pending)),
+                None => (json!({"session": session.id, "allow": false}), HostExchangeResult::Denied, None),
             };
             let finish: Step = request(bridge, "qdax.host.finish", params)?;
-            finish.host_result(Some(result))?
+            let result = finish.host_result(Some(local))?;
+            session.done = true;
+            if result.1 == HostExchangeResult::Approved {
+                committed = Some(authorize(pending.ok_or(ExchangeError::InvalidReply)?).await?);
+            }
+            result
         }
         _ => return Err(ExchangeError::InvalidReply),
     };
@@ -229,7 +255,7 @@ where
         let _ = bridge.request("session.flushEnd", json!({"session": id}));
     }
     written?;
-    Ok(result)
+    Ok((result, committed))
 }
 
 impl Step {
@@ -292,6 +318,7 @@ async fn write_frame<S: AsyncWrite + Unpin>(stream: &mut S, frame: &[u8]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::DecisionAction;
 
     #[test]
     fn only_a_connection_closed_after_the_prefix_suggests_a_legacy_host() {
@@ -302,6 +329,74 @@ mod tests {
         assert!(!no_prefix.closed_after_prefix());
         let deadline = ViewerExchangeError::BeforeHostReply { prefix_sent: true, source: ExchangeError::Timeout };
         assert!(!deadline.closed_after_prefix());
+    }
+
+    #[tokio::test]
+    async fn host_credentials_are_committed_before_h2_only_after_authoritative_approval() {
+        use crate::pairing::PairingKey;
+        use crate::tls::CredentialScope;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use uuid::Uuid;
+
+        struct Host {
+            rejected: bool,
+            finished: AtomicBool,
+        }
+        impl AccountBridge for Host {
+            fn request(&self, operation: &str, params: Value) -> Result<Value, AccountBridgeError> {
+                Ok(match (operation, params["recv"].as_str()) {
+                    ("qdax.host.start", _) => json!({"session": "test"}),
+                    ("qdax.host.step", Some("djE=")) => json!({"done": false, "send": "aDE="}),
+                    ("qdax.host.step", Some("djI=")) => json!({
+                        "done": false, "decision": {
+                            "mode": "code", "action": "confirm", "scope": "desktop", "exp": 1,
+                            "peer": {"uuid": Uuid::new_v4(), "nid": 123456789, "name": "fixture",
+                                     "platform": "android", "account":"fixture", "sameAccount": false},
+                        }
+                    }),
+                    ("qdax.host.finish", _) => {
+                        assert_eq!(params["allow"], true);
+                        self.finished.store(true, Ordering::Release);
+                        let mut reply = json!({"done": true, "send": "aDI="});
+                        if self.rejected {
+                            reply["rejected"] = json!({"reason": "not_allowed"});
+                        }
+                        reply
+                    }
+                    _ => panic!("unexpected test exchange operation"),
+                })
+            }
+        }
+
+        for rejected in [false, true] {
+            let bridge = Host { rejected, finished: AtomicBool::new(false) };
+            let committed = AtomicBool::new(false);
+            let (host, mut viewer) = tokio::io::duplex(48);
+            let exchange = serve_with_approval(host, &bridge, |decision| async move {
+                let credential = AccountCredential {
+                    id: Uuid::new_v4(), key: PairingKey::generate().unwrap(),
+                    scope: CredentialScope::Desktop, exp: 0, persistent: true,
+                };
+                assert_eq!(decision.action, DecisionAction::Confirm);
+                Ok(Some((credential, 1)))
+            }, |pending| {
+                assert!(bridge.finished.load(Ordering::Acquire));
+                committed.store(true, Ordering::Release);
+                std::future::ready(Ok(pending))
+            });
+
+            let transfer = async {
+                write_frame(&mut viewer, b"v1").await.unwrap();
+                assert_eq!(read_frame(&mut viewer, FRAME_TIMEOUT).await.unwrap(), b"h1");
+                write_frame(&mut viewer, b"v2").await.unwrap();
+                assert_eq!(read_frame(&mut viewer, FRAME_TIMEOUT).await.unwrap(), b"h2");
+                assert_eq!(committed.load(Ordering::Acquire), !rejected);
+            };
+            let (result, ()) = tokio::join!(exchange, transfer);
+            let (result, token) = result.unwrap();
+            assert_eq!(token, (!rejected).then_some(1));
+            assert_eq!(matches!(result, HostExchangeResult::Approved), !rejected);
+        }
     }
 
     #[tokio::test]
