@@ -19,10 +19,12 @@ pub type SecureStream = SslStream<TcpStream>;
 
 const IDENTITY: &[u8] = b"quietdesk-v1";
 const MAPPING_IDENTITY: &[u8] = b"quietdesk-mapping-v1";
+const FILE_IDENTITY: &[u8] = b"quietdesk-files-v1";
 const CIPHER_SUITE: &str = "PSK-AES128-GCM-SHA256";
 /// The role a viewer may name for its control connection; a connection without ALPN is a control connection too.
 const CONTROL_PROTOCOL: &[u8] = b"\x13quietdesk-control/1";
 const MAPPING_PROTOCOL: &[u8] = b"\x13quietdesk-mapping/1";
+const FILE_PROTOCOL: &[u8] = b"\x11quietdesk-files/1";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -36,6 +38,14 @@ pub enum CredentialScope {
 pub enum AuxiliaryRole {
     Video,
     Bulk,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChannelRole {
+    Control,
+    Media(AuxiliaryRole),
+    Mapping,
+    Files,
 }
 
 impl AuxiliaryRole {
@@ -174,6 +184,19 @@ pub async fn connect_trusted_port_mapping_on(tcp: TcpStream, id: Uuid, key: &Pai
     require_mapping_role(stream)
 }
 
+pub async fn connect_trusted_files(host: &str, port: u16, id: Uuid, key: &PairingKey) -> Result<SecureStream> {
+    connect_trusted_files_on(dial((host, port)).await?, id, key).await
+}
+
+pub async fn connect_trusted_files_on(tcp: TcpStream, id: Uuid, key: &PairingKey) -> Result<SecureStream> {
+    let context = standalone_context(key, FILE_PROTOCOL, FILE_IDENTITY)?;
+    let stream = connect_prefixed(tcp, id, &context).await?;
+    if stream.ssl().selected_alpn_protocol() != Some(&FILE_PROTOCOL[1..]) {
+        return Err(DeskError::invalid("被控端未协商独立文件传输通道"));
+    }
+    Ok(stream)
+}
+
 fn trusted_mapping_context(key: &PairingKey, scope: CredentialScope) -> Result<SslContext> {
     if scope != CredentialScope::Full {
         return Err(DeskError::invalid("该连接凭据不支持 TCP 端口映射"));
@@ -182,8 +205,12 @@ fn trusted_mapping_context(key: &PairingKey, scope: CredentialScope) -> Result<S
 }
 
 fn mapping_context(key: &PairingKey) -> Result<SslContext> {
-    let key = PairingKey::from_bytes(crate::relay::hmac_sha256(key.bytes(), MAPPING_IDENTITY));
-    client_context(&key, Some(MAPPING_PROTOCOL), MAPPING_IDENTITY)
+    standalone_context(key, MAPPING_PROTOCOL, MAPPING_IDENTITY)
+}
+
+fn standalone_context(key: &PairingKey, protocol: &[u8], identity: &[u8]) -> Result<SslContext> {
+    let key = PairingKey::from_bytes(crate::relay::hmac_sha256(key.bytes(), identity));
+    client_context(&key, Some(protocol), identity)
 }
 
 async fn dial_mapping(host: &str, port: u16) -> Result<TcpStream> {
@@ -252,10 +279,32 @@ impl Acceptor {
     }
 
     pub fn new_trusted(id: Uuid, key: &PairingKey) -> Result<Self> {
-        let mut builder = Self::server_context_with_identity(key, approved_identity(id).as_bytes())?;
-        builder.set_alpn_select_callback(|_, offered| {
-            [CONTROL_PROTOCOL, AuxiliaryRole::Video.protocol_list(), AuxiliaryRole::Bulk.protocol_list()]
-                .into_iter()
+        Self::new_trusted_scoped(id, key, CredentialScope::Desktop)
+    }
+
+    pub fn new_trusted_scoped(id: Uuid, key: &PairingKey, scope: CredentialScope) -> Result<Self> {
+        let desktop = approved_identity(id);
+        let mut builder = Self::server_context_with_identity(key, desktop.as_bytes())?;
+        let full = scope == CredentialScope::Full;
+        if full {
+            let mapping = crate::relay::hmac_sha256(key.bytes(), MAPPING_IDENTITY);
+            let files = crate::relay::hmac_sha256(key.bytes(), FILE_IDENTITY);
+            let desktop_key = *key.bytes();
+            builder.set_psk_server_callback(move |ssl, identity, psk| {
+                let (expected, secret) = match ssl.selected_alpn_protocol() {
+                    Some(protocol) if protocol == &FILE_PROTOCOL[1..] => (FILE_IDENTITY, &files),
+                    Some(protocol) if protocol == &MAPPING_PROTOCOL[1..] => (MAPPING_IDENTITY, &mapping),
+                    _ => (desktop.as_bytes(), &desktop_key),
+                };
+                Ok(copy_server_psk(identity, expected, secret, psk))
+            });
+        }
+        builder.set_alpn_select_callback(move |_, offered| {
+            let standalone: &[&[u8]] = if full { &[FILE_PROTOCOL, MAPPING_PROTOCOL] } else { &[] };
+            standalone
+                .iter()
+                .copied()
+                .chain([CONTROL_PROTOCOL, AuxiliaryRole::Video.protocol_list(), AuxiliaryRole::Bulk.protocol_list()])
                 .find_map(|protocol| openssl::ssl::select_next_proto(protocol, offered))
                 .ok_or(AlpnError::ALERT_FATAL)
         });
@@ -270,14 +319,7 @@ impl Acceptor {
         let mut builder = context(SslMethod::tls_server()).map_err(configuration_error)?;
         let secret = *key.bytes();
         let expected = identity.to_vec();
-        builder.set_psk_server_callback(move |_, identity, psk| {
-            // Zero tells OpenSSL the identity is unknown; the handshake then fails.
-            if !identity.is_some_and(|identity| identity.len() == expected.len() && openssl::memcmp::eq(identity, &expected)) {
-                return Ok(0);
-            }
-            psk[..secret.len()].copy_from_slice(&secret);
-            Ok(secret.len())
-        });
+        builder.set_psk_server_callback(move |_, identity, psk| Ok(copy_server_psk(identity, &expected, &secret, psk)));
         Ok(builder)
     }
 
@@ -290,11 +332,22 @@ impl Acceptor {
     }
 
     pub async fn accept_role(&self, tcp: TcpStream) -> Result<(Option<AuxiliaryRole>, SecureStream)> {
+        let (role, stream) = self.accept_channel(tcp).await?;
+        match role {
+            ChannelRole::Control => Ok((None, stream)),
+            ChannelRole::Media(media) => Ok((Some(media), stream)),
+            _ => Err(DeskError::invalid("不支持的连接角色")),
+        }
+    }
+
+    pub async fn accept_channel(&self, tcp: TcpStream) -> Result<(ChannelRole, SecureStream)> {
         let stream = handshake(&self.context, tcp, true).await?;
         let role = match stream.ssl().selected_alpn_protocol() {
-            None => None,
-            Some(protocol) if protocol == &CONTROL_PROTOCOL[1..] => None,
-            Some(protocol) => Some(
+            None => ChannelRole::Control,
+            Some(protocol) if protocol == &CONTROL_PROTOCOL[1..] => ChannelRole::Control,
+            Some(protocol) if protocol == &MAPPING_PROTOCOL[1..] => ChannelRole::Mapping,
+            Some(protocol) if protocol == &FILE_PROTOCOL[1..] => ChannelRole::Files,
+            Some(protocol) => ChannelRole::Media(
                 [AuxiliaryRole::Video, AuxiliaryRole::Bulk]
                     .into_iter()
                     .find(|role| role.negotiated() == protocol)
@@ -303,6 +356,14 @@ impl Acceptor {
         };
         Ok((role, stream))
     }
+}
+
+fn copy_server_psk(identity: Option<&[u8]>, expected: &[u8], secret: &[u8; 32], output: &mut [u8]) -> usize {
+    if !identity.is_some_and(|value| value.len() == expected.len() && openssl::memcmp::eq(value, expected)) {
+        return 0;
+    }
+    output[..secret.len()].copy_from_slice(secret);
+    secret.len()
 }
 
 /// The handshakes admitted while waiting for a control connection or during one active session.

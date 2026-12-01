@@ -404,7 +404,7 @@ impl Account {
             startup: json!({
                 "storageKey": encoded?,
                 "device": {"name":name, "platform":"windows", "model":"", "appVersion":env!("QUIETDESK_VERSION"),
-                           "osVersion":"", "caps":["host","viewer","qdax1"], "nativeDeviceID":native_device_id},
+                           "osVersion":"", "caps":["host","viewer","qdax1","scope-full1"], "nativeDeviceID":native_device_id},
                 "defaultServer":server, "foreground":true
             }),
             stopped: AtomicBool::new(false),

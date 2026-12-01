@@ -41,7 +41,9 @@ Windows 已登录账号时，可以开启允许同账号连接的无配对码共
 
 从「网络与线路 → 账号线路」查看公共网络和个人线路，按需在本机启停，或为交互线路点「网页登录」。「管理个人线路」打开网页个人中心，可配置接入方式或更新共享密钥。[个人线路](account.md#个人线路)
 
-手动使用内置 Tailscale / Headscale 时，复制被控端的 `tailscale:100.x.y.z`，在 Windows 填写该地址、分享端口与配对码。可用 `headscale:` 给自建网络优先提示。Windows 的账号会话可使用账号服务启用的票据平台中继。手动或同步的自托管中继节点与 TCP 端口映射的主控入口在 macOS、iOS / iPadOS 和 Android。[双网指南](tailscale.md) · [中继客户端范围](relay.md#客户端范围) · [TCP 端口映射](usage.md#tcp-端口映射)
+手动使用内置 Tailscale / Headscale 时，复制被控端的 `tailscale:100.x.y.z`，在 Windows 填写该地址、分享端口与配对码。可用 `headscale:` 给自建网络优先提示。Windows 的账号会话可使用账号服务启用的票据平台中继，「账号中继」可选择已同步的自托管中继节点。[双网指南](tailscale.md) · [中继客户端范围](relay.md#客户端范围)
+
+登录后，在「账号」选中另一台已开启共享的设备，即可使用「传输文件」或「TCP 端口映射」。Windows 被控端的独立文件目录是 `%LOCALAPPDATA%\QuietDesk\Files\Received`。端口映射连接指定的回环或私有 IP 与端口，被控端须确认该目标。[TCP 端口映射](usage.md#tcp-端口映射)
 
 ## 键鼠和会话操作
 

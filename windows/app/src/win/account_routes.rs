@@ -484,6 +484,10 @@ impl ViewerToolsRoute {
         self.connect(async |tcp, credential| tls::connect_trusted_port_mapping_on(tcp, credential.id, &credential.key, credential.scope).await).await
     }
 
+    pub(super) async fn connect_files(&self) -> Result<SecureStream> {
+        self.connect(async |tcp, credential| tls::connect_trusted_files_on(tcp, credential.id, &credential.key).await).await
+    }
+
     async fn connect(&self, handshake: impl AsyncFnOnce(TcpStream, &AccountCredential) -> Result<SecureStream>) -> Result<SecureStream> {
         if !self.active() {
             return Err(tools_ended());

@@ -20,6 +20,8 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+pub mod host;
+
 const CHUNK_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_FLOWS: usize = 8;
 
@@ -487,7 +489,7 @@ async fn handle_local_flow(
     active_connections: Arc<AtomicUsize>,
     state_slot: Arc<Mutex<PortMappingState>>,
     on_state: Option<Arc<dyn Fn(PortMappingState) + Send + Sync>>,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
 ) {
     let _ = local_tcp.set_nodelay(true);
     let remote_stream = {
@@ -526,7 +528,7 @@ async fn handle_local_flow(
     let count = active_connections.fetch_add(1, Ordering::Relaxed) + 1;
     publish_state(&state_slot, on_state.as_ref(), PortMappingState::Listening { port: bound_port, connections: count });
 
-    let _ = bridge_mapping_stream(local_tcp, remote_stream, &mut stop_rx).await;
+    let _ = bridge_mapping_stream(local_tcp, remote_stream).await;
 
     let remaining = active_connections.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
     if !*stop_rx.borrow() {
@@ -534,7 +536,7 @@ async fn handle_local_flow(
     }
 }
 
-async fn bridge_mapping_stream(local_tcp: TcpStream, remote_tls: SecureStream, stop_rx: &mut watch::Receiver<bool>) -> Result<()> {
+async fn bridge_mapping_stream(local_tcp: TcpStream, remote_tls: SecureStream) -> Result<()> {
     let (mut local_read, mut local_write) = tokio::io::split(local_tcp);
     let (mut remote_read, mut remote_write) = tokio::io::split(remote_tls);
     let (tx, mut rx) = mpsc::channel::<Message>(16);
@@ -543,7 +545,8 @@ async fn bridge_mapping_stream(local_tcp: TcpStream, remote_tls: SecureStream, s
     let acked_local_eof = Arc::new(AtomicBool::new(false));
     let acked_remote_eof = Arc::new(AtomicBool::new(false));
 
-    let writer_task = tokio::spawn(async move {
+    let mut pumps = tokio::task::JoinSet::new();
+    pumps.spawn(async move {
         while let Some(msg) = rx.recv().await {
             if write_wire_message(&mut remote_write, &msg).await.is_err() {
                 break;
@@ -554,7 +557,7 @@ async fn bridge_mapping_stream(local_tcp: TcpStream, remote_tls: SecureStream, s
 
     let tx_up = tx.clone();
     let sent_eof_up = sent_eof.clone();
-    let reader_local = tokio::spawn(async move {
+    let reader = pumps.spawn(async move {
         let mut buf = vec![0u8; CHUNK_BYTES];
         loop {
             match local_read.read(&mut buf).await {
@@ -575,58 +578,49 @@ async fn bridge_mapping_stream(local_tcp: TcpStream, remote_tls: SecureStream, s
 
     let mut received_remote_eof = false;
     loop {
-        tokio::select! {
-            _ = stop_rx.changed() => break,
-            incoming = wire::read_message(&mut remote_read) => {
-                let Ok(Some(msg)) = incoming else { break };
-                match msg.kind {
-                    MessageKind::MappingData => {
-                        if received_remote_eof || msg.payload.is_empty() {
-                            break;
-                        }
-                        if local_write.write_all(&msg.payload).await.is_err() {
-                            break;
-                        }
-                    }
-                    MessageKind::MappingEof => {
-                        if received_remote_eof || !msg.payload.is_empty() {
-                            break;
-                        }
-                        received_remote_eof = true;
-                        if local_write.shutdown().await.is_err() {
-                            break;
-                        }
-                        if let Ok(ack) = PortMappingControl::ReceivedEof.to_message()
-                            && tx.send(ack).await.is_ok()
-                        {
-                            acked_remote_eof.store(true, Ordering::SeqCst);
-                        }
-                        if acked_local_eof.load(Ordering::SeqCst) && acked_remote_eof.load(Ordering::SeqCst) {
-                            break;
-                        }
-                    }
-                    MessageKind::MappingControl => {
-                        match PortMappingControl::from_message(&msg) {
-                            Ok(PortMappingControl::ReceivedEof)
-                                if sent_eof.load(Ordering::SeqCst) && !acked_local_eof.load(Ordering::SeqCst) =>
-                            {
-                                acked_local_eof.store(true, Ordering::SeqCst);
-                                if acked_remote_eof.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                    _ => break,
+        let Ok(Some(msg)) = wire::read_message_limited(&mut remote_read, CHUNK_BYTES + 1).await else { break };
+        match msg.kind {
+            MessageKind::MappingData => {
+                if received_remote_eof || msg.payload.is_empty() {
+                    break;
+                }
+                if local_write.write_all(&msg.payload).await.is_err() {
+                    break;
                 }
             }
+            MessageKind::MappingEof => {
+                if received_remote_eof || !msg.payload.is_empty() {
+                    break;
+                }
+                received_remote_eof = true;
+                if local_write.shutdown().await.is_err() {
+                    break;
+                }
+                if let Ok(ack) = PortMappingControl::ReceivedEof.to_message()
+                    && tx.send(ack).await.is_ok()
+                {
+                    acked_remote_eof.store(true, Ordering::SeqCst);
+                }
+                if acked_local_eof.load(Ordering::SeqCst) && acked_remote_eof.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            MessageKind::MappingControl => match PortMappingControl::from_message(&msg) {
+                Ok(PortMappingControl::ReceivedEof) if sent_eof.load(Ordering::SeqCst) && !acked_local_eof.load(Ordering::SeqCst) => {
+                    acked_local_eof.store(true, Ordering::SeqCst);
+                    if acked_remote_eof.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                _ => break,
+            },
+            _ => break,
         }
     }
 
     drop(tx);
-    reader_local.abort();
-    let _ = writer_task.await;
+    reader.abort();
+    while pumps.join_next().await.is_some() {}
     Ok(())
 }
 

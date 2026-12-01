@@ -60,6 +60,8 @@ pub enum MessageKind {
     MappingEof = 45,
     TypeTextRequest = 46,
     TypeTextResult = 47,
+    FileControl = 49,
+    FileData = 50,
 }
 
 impl MessageKind {
@@ -114,7 +116,11 @@ impl MessageKind {
     ];
 
     pub fn from_number(number: u8) -> Option<Self> {
-        Self::ALL.get(usize::from(number).checked_sub(1)?).copied()
+        match number {
+            49 => Some(Self::FileControl),
+            50 => Some(Self::FileData),
+            _ => Self::ALL.get(usize::from(number).checked_sub(1)?).copied(),
+        }
     }
 }
 

@@ -35,6 +35,7 @@ import local.quietdesk.mobile.storage.AccountHostTrustStore;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
 import local.quietdesk.mobile.storage.RelayNodeStore;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
@@ -68,6 +69,7 @@ public final class HostCaptureService extends Service {
         public final String streamSummary;
         public final String lastError;
         public final List<AccountApproval> accountApprovals;
+        public final List<MappingApproval> mappingApprovals;
 
         HostSnapshot(
                 boolean sharing,
@@ -82,7 +84,8 @@ public final class HostCaptureService extends Service {
                 String viewerName,
                 String streamSummary,
                 String lastError,
-                List<AccountApproval> accountApprovals) {
+                List<AccountApproval> accountApprovals,
+                List<MappingApproval> mappingApprovals) {
             this.sharing = sharing;
             this.allowControl = allowControl;
             this.audioEnabled = audioEnabled;
@@ -96,10 +99,12 @@ public final class HostCaptureService extends Service {
             this.streamSummary = streamSummary;
             this.lastError = lastError;
             this.accountApprovals = Collections.unmodifiableList(new ArrayList<>(accountApprovals));
+            this.mappingApprovals = Collections.unmodifiableList(new ArrayList<>(mappingApprovals));
         }
     }
 
     public record AccountVisitor(String accountID, long deviceID, String session) {}
+    public record MappingApproval(String id, String address) {}
 
     public record AccountApproval(String id, String deviceName, long deviceId, String mode, String accountName,
                                   AccountVisitor visitor, boolean canTrust) {}
@@ -125,7 +130,7 @@ public final class HostCaptureService extends Service {
     private static volatile HostCaptureService sActiveService = null;
     private static volatile HostSnapshot sLatestSnapshot = new HostSnapshot(
             false, true, false, 5908, "", "", Collections.emptyList(), "未启用", false, "", "", "",
-            Collections.emptyList());
+            Collections.emptyList(), Collections.emptyList());
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private HandlerThread pollThread;
@@ -155,6 +160,7 @@ public final class HostCaptureService extends Service {
     private DeviceRecordStore relayStore;
     private byte[] relayConfigurationHash;
     private final LinkedHashMap<String, AccountApproval> accountApprovals = new LinkedHashMap<>();
+    private final LinkedHashMap<String, MappingApproval> mappingApprovals = new LinkedHashMap<>();
     private final AccountManager.Listener accountListener = (state, failure) -> {
         String phase = state.optString("phase");
         if (hostHandle != 0 && pairingCode.isEmpty()
@@ -229,7 +235,7 @@ public final class HostCaptureService extends Service {
         } catch (Exception ignored) {
             return false;
         } finally {
-            svc.awaitingLocalConsent = !svc.accountApprovals.isEmpty();
+            svc.awaitingLocalConsent = svc.hasLocalConsent();
             svc.syncEffectiveControl();
             svc.updateForegroundBanner();
             svc.publishSnapshot();
@@ -271,6 +277,26 @@ public final class HostCaptureService extends Service {
             return svc.pairingCode;
         }
         return loadOrGeneratePersistedPairingCode(store);
+    }
+
+    public static boolean decideMapping(String id, boolean allow) {
+        HostCaptureService svc = sActiveService;
+        if (svc == null || svc.hostHandle == 0L || svc.mappingApprovals.remove(id) == null) return false;
+        try {
+            JSONObject decision = new JSONObject().put("cmd", "decideMapping").put("id", id).put("allow", allow);
+            return new JSONObject(NativeBridge.hostCommand(svc.hostHandle, decision.toString())).optBoolean("ok");
+        } catch (JSONException ignored) {
+            return false;
+        } finally {
+            svc.awaitingLocalConsent = svc.hasLocalConsent();
+            svc.syncEffectiveControl();
+            svc.updateForegroundBanner();
+            svc.publishSnapshot();
+        }
+    }
+
+    private boolean hasLocalConsent() {
+        return !accountApprovals.isEmpty() || !mappingApprovals.isEmpty();
     }
 
     public static String readPersistedPairingCode(DeviceRecordStore store) {
@@ -673,7 +699,30 @@ public final class HostCaptureService extends Service {
                             if (hostHandle != handle) return;
                             if (request == null) accountApprovals.remove(id);
                             else accountApprovals.put(id, request);
-                            awaitingLocalConsent = !accountApprovals.isEmpty();
+                            awaitingLocalConsent = hasLocalConsent();
+                            syncEffectiveControl();
+                            updateForegroundBanner();
+                            publishSnapshot();
+                        });
+                        break;
+                    }
+                    case "mappingApproval":
+                    case "mappingApprovalDismissed": {
+                        String id = ev.getString("id");
+                        MappingApproval request = null;
+                        if ("mappingApproval".equals(type)) {
+                            String host = ev.getString("host");
+                            int port = ev.getInt("port");
+                            request = new MappingApproval(id, (host.contains(":") ? "[" + host + "]" : host) + ":" + port);
+                            awaitingLocalConsent = true;
+                            QuietDeskAccessibilityService.cancelActiveGesture();
+                        }
+                        MappingApproval approval = request;
+                        mainHandler.post(() -> {
+                            if (hostHandle != handle) return;
+                            if (approval == null) mappingApprovals.remove(id);
+                            else mappingApprovals.put(id, approval);
+                            awaitingLocalConsent = hasLocalConsent();
                             syncEffectiveControl();
                             updateForegroundBanner();
                             publishSnapshot();
@@ -799,7 +848,7 @@ public final class HostCaptureService extends Service {
         if (hostHandle == 0L) {
             return;
         }
-        String text = !accountApprovals.isEmpty() ? "有远端设备等待本机确认"
+        String text = hasLocalConsent() ? "有远端设备等待本机确认"
                 : viewerConnected
                 ? ("远端已连接：" + viewerName + (effectiveControl() ? "（允许控制）" : "（仅观看）"))
                 : ("等待连接 · 端口 " + localPort);
@@ -897,6 +946,7 @@ public final class HostCaptureService extends Service {
             }
         }
         accountApprovals.clear();
+        mappingApprovals.clear();
         awaitingLocalConsent = false;
         if (account != null) {
             account.removeListener(accountListener);
@@ -936,7 +986,8 @@ public final class HostCaptureService extends Service {
                 viewerName,
                 streamSummary,
                 lastError,
-                new ArrayList<>(accountApprovals.values()));
+                new ArrayList<>(accountApprovals.values()),
+                new ArrayList<>(mappingApprovals.values()));
         sLatestSnapshot = snap;
         mainHandler.post(() -> {
             for (SnapshotListener l : LISTENERS) {

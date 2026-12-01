@@ -49,7 +49,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Handle, Runtime};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -185,6 +185,10 @@ enum HostBridgeCommand {
     RevokeAccountTrust {
         id: Uuid,
     },
+    DecideMapping {
+        id: Uuid,
+        allow: bool,
+    },
     #[serde(rename_all = "camelCase")]
     RotatePairingCode {
         #[serde(default)]
@@ -302,6 +306,7 @@ struct MobileHostInstance {
     relay_identity: Option<HostRelayIdentity>,
     platform_relay: Mutex<Option<Arc<RelayHostRegistration>>>,
     accounts: account::Accounts,
+    mapping_approvals: Mutex<std::collections::HashMap<Uuid, oneshot::Sender<bool>>>,
 }
 
 impl MobileHostInstance {
@@ -392,17 +397,40 @@ impl MobileHostInstance {
         {
             return Some(RouteKind::Relay);
         }
-        let manual = self
-            .relays
+        (peer.ip().is_loopback() && !self.is_manual_relay(peer)).then_some(RouteKind::Line)
+    }
+
+    fn is_manual_relay(&self, peer: SocketAddr) -> bool {
+        self.relays
             .lock()
             .unwrap()
             .iter()
-            .any(|relay| relay.registration.owns_local_endpoint(peer));
-        (peer.ip().is_loopback() && !manual).then_some(RouteKind::Line)
+            .any(|relay| relay.registration.owns_local_endpoint(peer))
     }
 
     fn emit(&self, event: Value) {
         self.shared.lock().unwrap().push_event(event);
+    }
+
+    fn approve_mapping(
+        &self,
+        target: quietdesk_core::port_mapping::PortMappingTarget,
+    ) -> oneshot::Receiver<bool> {
+        let id = Uuid::new_v4();
+        let (reply, decision) = oneshot::channel();
+        self.mapping_approvals.lock().unwrap().insert(id, reply);
+        self.emit(json!({"event": "mappingApproval", "id": id, "host": target.host(), "port": target.port()}));
+        decision
+    }
+
+    fn prune_mapping_approvals(&self) {
+        self.mapping_approvals.lock().unwrap().retain(|id, reply| {
+            if !reply.is_closed() {
+                return true;
+            }
+            self.emit(json!({"event": "mappingApprovalDismissed", "id": id}));
+            false
+        });
     }
 
     fn update_udp(&self, available: bool) {
@@ -561,6 +589,7 @@ fn start_host(runtime: &Runtime, req_json: &str, store: Option<Box<dyn trust::St
     let (stop_tx, stop_rx) = watch::channel(false);
 
     let instance = Arc::new(MobileHostInstance {
+        mapping_approvals: Mutex::default(),
         shared: Mutex::new(HostSharedState {
             events: VecDeque::new(),
             screen_width: screen_w,
@@ -658,20 +687,25 @@ struct Ingress {
     manual: Option<tls::Acceptor>,
     manual_epoch: u64,
     classified: JoinSet<Result<(Incoming, TcpStream, IpAddr)>>,
-    secured: JoinSet<Result<(Option<tls::AuxiliaryRole>, tls::SecureStream, Authorization)>>,
+    secured: JoinSet<Result<(tls::ChannelRole, tls::SecureStream, Authorization)>>,
     exchanges: JoinSet<()>,
+    standalone: quietdesk_core::standalone_host::StandaloneHost,
     admission: account::Admission,
     poll: tokio::time::Interval,
 }
 
 impl Ingress {
-    fn new(manual: Option<tls::Acceptor>) -> Self {
+    fn new(
+        manual: Option<tls::Acceptor>,
+        files: Option<quietdesk_core::file_transfer::FileTransferHost>,
+    ) -> Self {
         Self {
             manual,
             manual_epoch: 0,
             classified: JoinSet::new(),
             secured: JoinSet::new(),
             exchanges: JoinSet::new(),
+            standalone: quietdesk_core::standalone_host::StandaloneHost::new(files),
             admission: account::Admission::default(),
             poll: tokio::time::interval(Duration::from_secs(1)),
         }
@@ -738,14 +772,19 @@ impl Ingress {
             }
             Incoming::Approval => return,
         };
-        if self.secured.len() < 4
-            && match &pending {
-                Authentication::Ready(_, authorization) => {
-                    active.is_none_or(|current| current.matches(authorization))
+        let standalone_only = match &pending {
+            Authentication::Ready(_, authorization)
+                if active.is_some_and(|current| !current.matches(authorization)) =>
+            {
+                if !matches!(authorization, Authorization::Account(grant) if grant.scope == tls::CredentialScope::Full)
+                {
+                    return;
                 }
-                Authentication::Stored(..) => true,
+                true
             }
-        {
+            _ => false,
+        };
+        if self.secured.len() < 4 {
             self.secured.spawn(async move {
                 let (acceptor, authorization) = match pending {
                     Authentication::Ready(acceptor, authorization) => (acceptor, authorization),
@@ -760,7 +799,12 @@ impl Ingress {
                         (grant.acceptor.clone(), Authorization::Account(grant))
                     }
                 };
-                let (role, stream) = acceptor.accept_role(stream).await?;
+                let (role, stream) = acceptor.accept_channel(stream).await?;
+                if standalone_only
+                    && !matches!(role, tls::ChannelRole::Mapping | tls::ChannelRole::Files)
+                {
+                    return Err(DeskError::invalid("连接与当前桌面会话不匹配"));
+                }
                 Ok((role, stream, authorization))
             });
         }
@@ -790,7 +834,19 @@ impl Ingress {
                             Authorization::Manual(epoch) => *epoch == self.manual_epoch,
                             Authorization::Account(grant) => grant.valid(),
                         };
-                        if current { return (role, stream, authorization) }
+                        if !current { continue; }
+                        match role {
+                            tls::ChannelRole::Control => return (None, stream, authorization),
+                            tls::ChannelRole::Media(role) => return (Some(role), stream, authorization),
+                            tls::ChannelRole::Mapping | tls::ChannelRole::Files => {
+                                if let Authorization::Account(grant) = authorization
+                                    && stream.get_ref().peer_addr().is_ok_and(|peer| !instance.is_manual_relay(peer))
+                                {
+                                    let instance = instance.clone();
+                                    self.standalone.accept(stream, role, grant.id, move || grant.valid(), move |target| instance.approve_mapping(target));
+                                }
+                            }
+                        }
                     }
                 }
                 _ = self.exchanges.join_next(), if !self.exchanges.is_empty() => {}
@@ -824,7 +880,15 @@ async fn serve_mobile_host(
     mut control_rx: mpsc::UnboundedReceiver<ListenerControl>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let mut ingress = Ingress::new(manual);
+    let files = storage_dir.as_ref().and_then(|directory| {
+        quietdesk_core::file_transfer::FileTransferHost::local(
+            &directory.join("standalone"),
+            &device_name,
+            "Android",
+        )
+        .ok()
+    });
+    let mut ingress = Ingress::new(manual, files);
     loop {
         if *stop_rx.borrow() {
             break;
@@ -2098,6 +2162,7 @@ pub fn host_poll_events_json(handle: u64) -> String {
     let Some(inst) = HOSTS.lock().unwrap().get(&handle).cloned() else {
         return "[]".to_string();
     };
+    inst.prune_mapping_approvals();
     let mut guard = inst.shared.lock().unwrap();
     // An idle screen may produce no more pictures after the one that was dropped.
     // Retry from the event poll as soon as the transport can accept an IDR.
@@ -2130,6 +2195,10 @@ pub fn host_command_json(handle: u64, cmd_json: &str) -> String {
         Err(e) => return json!({ "ok": false, "error": format!("命令无效：{e}") }).to_string(),
     };
     match parsed {
+        HostBridgeCommand::DecideMapping { id, allow } => {
+            let reply = inst.mapping_approvals.lock().unwrap().remove(&id);
+            json!({ "ok": reply.is_some_and(|reply| reply.send(allow).is_ok()) }).to_string()
+        }
         HostBridgeCommand::ReplaceRelays { relays } => {
             match parse_relay_specs(relays, false).and_then(|configs| inst.replace_relays(configs))
             {
