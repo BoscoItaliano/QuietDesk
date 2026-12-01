@@ -228,7 +228,7 @@ struct AccountRouteRunner {
         if route.kind == .lan { return "局域网直连" }
         if route.kind == .relay { return "平台中继" }
         let name = lines.first(where: { $0.id == route.line })?.name
-        let title = name ?? (route.line == "platform" ? "公共网络" : "个人线路")
+        let title = name ?? (AccountLinePresentation.isPlatformLineID(route.line) ? "公共网络" : "个人线路")
         if path == "p2p" { return title + " · P2P" }
         if path == "derp" { return title + " · DERP" }
         return title

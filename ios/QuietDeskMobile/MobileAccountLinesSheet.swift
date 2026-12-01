@@ -19,6 +19,9 @@ struct MobileAccountLinesSheet: View {
                     Text(error).foregroundStyle(MobilePalette.danger)
                 }
                 if let snapshot = account.snapshot, AccountLinePresentation.showsLines(snapshot) {
+                    if AccountLinePresentation.showsPublicNetworkMode(in: snapshot), let policy = snapshot.publicNetwork {
+                        publicNetworkModeSection(policy, in: snapshot)
+                    }
                     if snapshot.lines.isEmpty {
                         Text("暂无账号线路").foregroundStyle(MobilePalette.muted)
                     }
@@ -42,11 +45,83 @@ struct MobileAccountLinesSheet: View {
         }
     }
 
+    private func publicNetworkModeSection(_ policy: AccountPublicNetworkState,
+                                          in snapshot: AccountStateSnapshot) -> some View {
+        let nodes = AccountLinePresentation.publicNodes(in: snapshot)
+        let defaultFixed = AccountLinePresentation.defaultFixedNodeID(in: snapshot)
+        let editable = snapshot.phase == .loggedIn && action == nil && policy.allowClientOverride
+        return Section {
+            Picker("选择模式", selection: Binding(
+                get: { policy.mode },
+                set: { next in
+                    if next == "auto" {
+                        run { try await account.setPublicNetworkMode("auto", fixedNodeID: nil) }
+                    } else if next == "fixed", let nodeID = defaultFixed {
+                        run { try await account.setPublicNetworkMode("fixed", fixedNodeID: nodeID) }
+                    }
+                }
+            )) {
+                Text("自动（双端择优）").tag("auto")
+                Text("固定节点").tag("fixed")
+            }
+            .disabled(!editable || (policy.mode != "fixed" && defaultFixed == nil))
+            if policy.mode == "fixed" {
+                let selectedID = policy.fixedNodeID ?? defaultFixed ?? ""
+                Picker("固定公共节点", selection: Binding(
+                    get: { selectedID },
+                    set: { nodeID in
+                        if !nodeID.isEmpty, nodeID != policy.fixedNodeID {
+                            run { try await account.setPublicNetworkMode("fixed", fixedNodeID: nodeID) }
+                        }
+                    }
+                )) {
+                    ForEach(nodes) { node in
+                        if let nodeID = node.nodeID {
+                            Text(publicNodeOptionTitle(node)).tag(nodeID)
+                        }
+                    }
+                }
+                .disabled(!editable)
+            }
+            if policy.override && policy.allowClientOverride {
+                Button("恢复服务默认") {
+                    run { try await account.setPublicNetworkMode("", fixedNodeID: nil) }
+                }
+                .disabled(snapshot.phase != .loggedIn || action != nil)
+            }
+        } header: {
+            Text("公共网络节点模式")
+        } footer: {
+            if !policy.allowClientOverride {
+                Text("管理员已锁定当前公共网络模式，本机无法修改。")
+            } else if policy.mode == "fixed" {
+                Text("已固定使用所选公共 Headscale 节点连接，不自动切换到其他公共节点。")
+            } else {
+                Text("自动模式会结合主控与被控两端的实测延迟与直连质量，优先选择最优公共节点。")
+            }
+        }
+    }
+
+    private func publicNodeOptionTitle(_ node: AccountLineState) -> String {
+        var parts = [node.name]
+        if let latency = AccountLinePresentation.latencyLabel(node.latencyMs) {
+            parts.append(latency)
+        } else if node.state == .unavailable {
+            parts.append("暂不可用")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     private func card(_ line: AccountLineState, in snapshot: AccountStateSnapshot) -> some View {
         let title = AccountLinePresentation.stateTitle(line.state)
         let canManage = snapshot.phase == .loggedIn
+        let isPinned = snapshot.publicNetwork?.mode == "fixed"
+            && line.nodeID != nil && line.nodeID == snapshot.publicNetwork?.fixedNodeID
         return Section {
             LabeledContent("类型", value: AccountLinePresentation.kindTitle(line))
+            if isPinned {
+                LabeledContent("节点策略", value: "当前固定")
+            }
             LabeledContent("状态") {
                 Text(title).foregroundStyle(line.state == .running ? MobilePalette.success : MobilePalette.muted)
             }
@@ -58,6 +133,11 @@ struct MobileAccountLinesSheet: View {
             }
             if !line.ip.isEmpty {
                 Button("复制组网地址") { UIPasteboard.general.string = line.ip }
+            }
+            if let latency = AccountLinePresentation.latencyLabel(line.latencyMs) {
+                LabeledContent("延迟") {
+                    Text(latency).monospacedDigit()
+                }
             }
             LabeledContent("对端数", value: String(line.peers))
             Toggle("本机启用", isOn: Binding(

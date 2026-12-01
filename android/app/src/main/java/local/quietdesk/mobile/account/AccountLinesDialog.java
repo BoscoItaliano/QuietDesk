@@ -80,27 +80,129 @@ public final class AccountLinesDialog {
             add(cards, ui.text("暂无账号线路", 14, ui.muted, false), 8);
             return;
         }
+        JSONObject publicNetwork = snapshot.optJSONObject("publicNetwork");
+        showPublicNetworkMode(publicNetwork, lines);
         JSONArray notices = snapshot.optJSONArray("notices");
         String manual = canonicalControl(NetworkTunnelDialogs.enabledManualHeadscaleControlUrl(activity));
         for (int i = 0; i < lines.length(); i++) {
             JSONObject line = lines.optJSONObject(i);
-            if (line != null) showLine(membership, line, notices, manual);
+            if (line != null) showLine(membership, line, publicNetwork, notices, manual);
         }
     }
 
-    private void showLine(Membership membership, JSONObject line, JSONArray notices, String manual) {
+    private void showPublicNetworkMode(JSONObject policy, JSONArray lines) {
+        if (policy == null || lines == null) return;
+        java.util.List<JSONObject> nodes = new java.util.ArrayList<>();
+        for (int i = 0; i < lines.length(); i++) {
+            JSONObject line = lines.optJSONObject(i);
+            if (line != null && "platform".equals(line.optString("kind")) && !line.optString("nodeID").isEmpty()) {
+                nodes.add(line);
+            }
+        }
+        if (nodes.isEmpty()) return;
+
+        String mode = policy.optString("mode", "auto");
+        String fixedNodeID = policy.optString("fixedNodeID");
+        boolean allowOverride = policy.optBoolean("allowClientOverride", true);
+        boolean overridden = policy.optBoolean("override", false);
+
+        String fixedName = fixedNodeID;
+        for (JSONObject node : nodes) {
+            if (fixedNodeID.equals(node.optString("nodeID"))) {
+                fixedName = node.optString("name", fixedNodeID);
+                break;
+            }
+        }
+
+        LinearLayout card = ui.vertical();
+        card.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12));
+        card.setBackground(ui.background(ui.surface, 14, ui.line));
+        add(card, ui.text("公共网络节点模式", 16, ui.text, true), 0);
+        String summary = "fixed".equals(mode) && !fixedNodeID.isEmpty()
+                ? "当前：固定节点 · " + fixedName
+                : "当前：自动（根据主控与被控双端延迟择优）";
+        add(card, ui.text(summary, 13, ui.text, false), 4);
+        if (!allowOverride) {
+            add(card, ui.text("管理员已锁定当前公共网络模式，本机无法修改。", 12, ui.muted, false), 4);
+        } else {
+            LinearLayout buttons = ui.horizontal();
+            Button autoButton = ui.button("自动择优", !"fixed".equals(mode));
+            autoButton.setEnabled(!busy && "fixed".equals(mode));
+            autoButton.setOnClickListener(v -> run("account.publicNetwork.set",
+                    params("mode", "auto", "fixedNodeID", ""), result -> {}));
+            LinearLayout.LayoutParams autoLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            buttons.addView(autoButton, autoLp);
+
+            Button fixedButton = ui.button("fixed".equals(mode) ? "更换固定节点" : "固定节点", "fixed".equals(mode));
+            fixedButton.setEnabled(!busy);
+            fixedButton.setOnClickListener(v -> showFixedNodePicker(nodes, fixedNodeID));
+            LinearLayout.LayoutParams fixedLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            fixedLp.leftMargin = ui.dp(8);
+            buttons.addView(fixedButton, fixedLp);
+            add(card, buttons, 8);
+
+            if (overridden) {
+                Button resetButton = ui.button("恢复服务默认", false);
+                resetButton.setEnabled(!busy);
+                resetButton.setOnClickListener(v -> run("account.publicNetwork.set",
+                        params("mode", "", "fixedNodeID", ""), result -> {}));
+                add(card, resetButton, 6);
+            }
+        }
+        add(cards, card, 9);
+    }
+
+    private void showFixedNodePicker(java.util.List<JSONObject> nodes, String currentFixedID) {
+        String[] labels = new String[nodes.size()];
+        int checked = -1;
+        for (int i = 0; i < nodes.size(); i++) {
+            JSONObject node = nodes.get(i);
+            String nodeID = node.optString("nodeID");
+            StringBuilder label = new StringBuilder(node.optString("name", nodeID));
+            int latency = node.optInt("latencyMs", 0);
+            if (latency > 0) {
+                label.append(" · ").append(latency).append(" ms");
+            } else if ("unavailable".equals(node.optString("state"))) {
+                label.append(" · 不可用");
+            }
+            labels[i] = label.toString();
+            if (nodeID.equals(currentFixedID)) checked = i;
+        }
+        ui.alert()
+                .setTitle("选择固定公共节点")
+                .setSingleChoiceItems(labels, checked, (picker, which) -> {
+                    picker.dismiss();
+                    if (which >= 0 && which < nodes.size()) {
+                        String chosenID = nodes.get(which).optString("nodeID");
+                        if (!chosenID.isEmpty()) {
+                            run("account.publicNetwork.set",
+                                    params("mode", "fixed", "fixedNodeID", chosenID), result -> {});
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showLine(Membership membership, JSONObject line, JSONObject publicNetwork, JSONArray notices, String manual) {
         String id = line.optString("id");
         if (id.isEmpty()) return;
         String state = line.optString("state");
         String kind = line.optString("kind");
+        String nodeID = line.optString("nodeID");
         boolean enabled = line.optBoolean("enabled", true);
         String control = line.optString("controlURL");
+        boolean isPinned = publicNetwork != null
+                && "fixed".equals(publicNetwork.optString("mode"))
+                && !nodeID.isEmpty()
+                && nodeID.equals(publicNetwork.optString("fixedNodeID"));
         LinearLayout card = ui.vertical();
         card.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12));
         card.setBackground(ui.background(ui.surface, 14, ui.line));
         add(card, ui.text(line.optString("name", "账号线路"), 16, ui.text, true), 0);
         int stateColor = "running".equals(state) ? ui.success : "error".equals(state) ? ui.danger : ui.muted;
-        add(card, ui.text(kindLabel(kind) + " · " + stateLabel(state), 13, stateColor, true), 4);
+        String statusLine = kindLabel(kind) + " · " + stateLabel(state) + (isPinned ? " · 当前固定" : "");
+        add(card, ui.text(statusLine, 13, stateColor, true), 4);
         String message = line.optString("message");
         if (!message.isEmpty()) add(card, ui.text(message, 13, ui.muted, false), 5);
         if (!manual.isEmpty() && !"tailscale".equals(kind) && manual.equals(canonicalControl(control))) {
@@ -109,7 +211,11 @@ public final class AccountLinesDialog {
 
         LinearLayout endpoint = ui.horizontal();
         String ip = line.optString("ip");
-        endpoint.addView(ui.text((ip.isEmpty() ? "组网地址未分配" : ip) + " · 对端 " + line.optInt("peers"), 13, ui.text, false),
+        int latency = line.optInt("latencyMs", 0);
+        String endpointText = (ip.isEmpty() ? "组网地址未分配" : ip)
+                + (latency > 0 ? " · 延迟 " + latency + " ms" : "")
+                + " · 对端 " + line.optInt("peers");
+        endpoint.addView(ui.text(endpointText, 13, ui.text, false),
                 new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         if (!ip.isEmpty()) {
             Button copy = ui.button("复制地址", false);

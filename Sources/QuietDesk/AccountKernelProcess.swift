@@ -48,7 +48,7 @@ struct AccountKernelStart: Encodable, Sendable {
         return Self(storageKey: key, device: Device(
             name: name, platform: "macos", model: hardwareModel(), appVersion: version,
             osVersion: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
-            caps: ["host", "viewer", "qdax1", "scope-full1"], nativeDeviceID: nativeDeviceID?.uuidString.lowercased()
+            caps: ["host", "viewer", "qdax1", "scope-full1", "public-nodes1"], nativeDeviceID: nativeDeviceID?.uuidString.lowercased()
         ), defaultServer: defaultServer, foreground: true)
     }
 

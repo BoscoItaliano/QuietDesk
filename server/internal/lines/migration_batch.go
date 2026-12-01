@@ -99,7 +99,7 @@ func (s *Service) processMigrationBatch(ctx context.Context) error {
 	var account, source, target, assigned string
 	err := s.db.QueryRowContext(ctx, `SELECT b.id,COALESCE(a.account_id,''),b.source_id,b.target_id,COALESCE(h.instance_id,'')
 		FROM hs_migration_batches b LEFT JOIN hs_migration_batch_accounts a ON a.batch_id=b.id AND a.outcome IS NULL
-		LEFT JOIN account_hs h ON h.account_id=a.account_id WHERE b.finished_at IS NULL
+		LEFT JOIN account_hs h ON h.account_id=a.account_id AND h.instance_id=b.target_id WHERE b.finished_at IS NULL
 		ORDER BY b.id,a.account_id LIMIT 1`).Scan(&batch, &account, &source, &target, &assigned)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil

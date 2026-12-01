@@ -6,7 +6,8 @@ const (
 )
 
 type CreateSessionRequest struct {
-	Target int `json:"target"`
+	Target        int    `json:"target"`
+	PreferredLine string `json:"preferredLine,omitempty"`
 }
 
 type SessionRouteKind string

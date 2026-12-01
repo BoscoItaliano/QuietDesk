@@ -114,7 +114,46 @@ func (w *Web) me(response http.ResponseWriter, request *http.Request, session *S
 	account, err := w.Accounts.Get(ctx, session.Account.ID)
 	if err == nil {
 		accountName = account.Username
-		err = w.DB.QueryRowContext(ctx, `SELECT COALESCE((SELECT i.name FROM account_hs h JOIN hs_instances i ON i.id=h.instance_id WHERE h.account_id=?),'')`, account.ID).Scan(&network)
+		rows, queryErr := w.DB.QueryContext(ctx, `SELECT i.name FROM account_hs h JOIN hs_instances i ON i.id=h.instance_id WHERE h.account_id=? ORDER BY i.id`, account.ID)
+		if queryErr != nil {
+			err = queryErr
+		} else {
+			var names []string
+			for rows.Next() {
+				var name string
+				if scanErr := rows.Scan(&name); scanErr != nil {
+					err = scanErr
+					break
+				}
+				names = append(names, name)
+			}
+			if err == nil {
+				err = rows.Err()
+			}
+			rows.Close()
+			if err == nil && len(names) > 0 {
+				settings, cfgErr := config.Read(ctx, w.DB)
+				if cfgErr != nil {
+					err = cfgErr
+				} else {
+					mode, _, _ := settings.PublicNetwork.Effective()
+					joined := ""
+					for idx, name := range names {
+						if idx > 0 {
+							joined += "、"
+						}
+						joined += name
+					}
+					if mode == wire.PublicNetworkModeFixed {
+						network = "固定节点 · " + joined
+					} else if len(names) > 1 {
+						network = "自动择优 · " + joined
+					} else {
+						network = joined
+					}
+				}
+			}
+		}
 	}
 	if err != nil {
 		w.fail(response, request, session, err)

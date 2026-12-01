@@ -49,6 +49,13 @@ func (k *Kernel) RoutesWithTicket(ctx context.Context, uuid string, ticketRelay 
 	target, ok := k.routeTargetLocked(uuid)
 	useRelay := ticketRelay && k.state.Info.Features.PlatformRelay && target.Relay != nil && target.Relay.Online
 	reportedLAN := len(k.host.LAN) > 0
+	pubNet, hasPubNet := k.effectivePublicNetworkLocked()
+	localLatency := make(map[string]int, len(k.lineLatencies))
+	for id, st := range k.lineLatencies {
+		if st.ms > 0 {
+			localLatency[id] = st.ms
+		}
+	}
 	var local []wire.Line
 	for _, line := range k.lineRoutes {
 		if !k.state.DisabledLines[line.ID] {
@@ -81,7 +88,12 @@ func (k *Kernel) RoutesWithTicket(ctx context.Context, uuid string, ticketRelay 
 		result.Routes = append(result.Routes, lanRoutes(target.LAN, target.Port)...)
 	}
 	if k.nodes != nil {
+		var platformCandidates []platformCandidate
 		for _, line := range local {
+			if line.Kind == "platform" && hasPubNet && pubNet.Mode == wire.PublicNetworkModeFixed &&
+				pubNet.FixedNodeID != "" && line.NodeID != "" && line.NodeID != pubNet.FixedNodeID {
+				continue
+			}
 			for _, peer := range target.Lines {
 				if peer.Line != line.ID {
 					continue
@@ -91,10 +103,26 @@ func (k *Kernel) RoutesWithTicket(ctx context.Context, uuid string, ticketRelay 
 					continue
 				}
 				if k.linePeerOnline(line.ID, ip) {
-					result.Routes = append(result.Routes, Route{Kind: "line", Line: line.ID, IP: ip.String(), Port: target.Port})
+					if line.Kind == "platform" {
+						platformCandidates = append(platformCandidates, platformCandidate{
+							lineID:   line.ID,
+							ip:       ip,
+							viewerMs: localLatency[line.ID],
+							hostMs:   peer.LatencyMs,
+						})
+					} else {
+						result.Routes = append(result.Routes, Route{Kind: "line", Line: line.ID, IP: ip.String(), Port: target.Port})
+					}
 					break
 				}
 			}
+		}
+		if len(platformCandidates) > 1 && (!hasPubNet || pubNet.Mode != wire.PublicNetworkModeFixed) {
+			pinger, _ := k.nodes.controller.(PeerPinger)
+			platformCandidates = rankPlatformCandidates(ctx, pinger, platformCandidates)
+		}
+		for _, cand := range platformCandidates {
+			result.Routes = append(result.Routes, Route{Kind: "line", Line: cand.lineID, IP: cand.ip.String(), Port: target.Port})
 		}
 	}
 	var relayQuota error
@@ -110,7 +138,7 @@ func (k *Kernel) RoutesWithTicket(ctx context.Context, uuid string, ticketRelay 
 	defer k.mu.Unlock()
 	current, stillListed := k.routeTargetLocked(uuid)
 	if !k.sessionCurrentLocked(active) || !k.maintenanceAllowed() || k.loggingOut || k.phase != LoggedIn || generation != k.lineEpoch ||
-		!stillListed || peerStatus(current) != "connectable" || current.Port != target.Port || !slices.Equal(current.LAN, target.LAN) || !slices.Equal(current.Lines, target.Lines) ||
+		!stillListed || peerStatus(current) != "connectable" || current.Port != target.Port || !slices.Equal(current.LAN, target.LAN) || !sameDirectoryLineEndpoints(current.Lines, target.Lines) ||
 		useRelay && (current.Relay == nil || !current.Relay.Online || current.Relay.Node != target.Relay.Node) {
 		return RoutePlan{}, noRoute("线路状态已变化，请重试")
 	}
@@ -210,8 +238,15 @@ func (k *Kernel) LineOpenForSession(line, address string, port int, sessionID st
 }
 
 func (k *Kernel) lineConfiguredLocked(line string) bool {
-	return k.nodes != nil && k.phase == LoggedIn && !k.loggingOut && k.maintenanceAllowed() &&
-		!k.state.DisabledLines[line] && slices.ContainsFunc(k.lineRoutes, func(r wire.Line) bool { return r.ID == line })
+	if k.nodes == nil || k.phase != LoggedIn || k.loggingOut || !k.maintenanceAllowed() || k.state.DisabledLines[line] {
+		return false
+	}
+	if pubNet, ok := k.effectivePublicNetworkLocked(); ok && pubNet.Mode == wire.PublicNetworkModeFixed && pubNet.FixedNodeID != "" {
+		if nodeID, isMulti := wire.PlatformInstanceID(line); isMulti && nodeID != pubNet.FixedNodeID {
+			return false
+		}
+	}
+	return slices.ContainsFunc(k.lineRoutes, func(r wire.Line) bool { return r.ID == line })
 }
 
 func (k *Kernel) lineEndpointAllowedLocked(line string, ip netip.Addr, port int, sessionID string) bool {

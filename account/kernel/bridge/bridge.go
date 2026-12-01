@@ -369,6 +369,15 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, kernel.ErrInvalid
 		}
 		return ok{true}, k.SetLineEnabled(params.Line, *params.Enabled)
+	case "account.publicNetwork.set":
+		var params struct {
+			Mode        string `json:"mode"`
+			FixedNodeID string `json:"fixedNodeID"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, kernel.ErrInvalid
+		}
+		return k.SetPublicNetworkMode(params.Mode, params.FixedNodeID)
 	case "account.routes":
 		var params struct {
 			UUID        string `json:"uuid"`

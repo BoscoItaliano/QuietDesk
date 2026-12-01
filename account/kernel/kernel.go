@@ -65,6 +65,7 @@ type Kernel struct {
 	wakePresence   chan struct{}
 	nodes          *lineNodes
 	localAddresses func() []netip.Addr
+	probeLatency   func(ctx context.Context, line wire.Line) (int, bool)
 	lineEpoch      uint64
 	cancelLinePass context.CancelFunc
 	lineRefresh    bool
@@ -72,6 +73,7 @@ type Kernel struct {
 	lineViews      []LineSnapshot
 	lineRoutes     []wire.Line
 	linePresence   []wire.PresenceLine
+	lineLatencies  map[string]lineLatencyState
 	changed        chan struct{}
 }
 
@@ -127,6 +129,7 @@ func Open(options Options) (*Kernel, error) {
 	if k.localAddresses == nil {
 		k.localAddresses = defaultLocalAddresses
 	}
+	k.probeLatency = options.ProbeLatency
 	if options.Nodes != nil {
 		k.nodes = &lineNodes{controller: options.Nodes, ports: make(map[uint16]*lineForward)}
 	}
@@ -238,6 +241,10 @@ func (k *Kernel) Snapshot() Snapshot {
 	}
 	state.Devices = slices.Clone(state.Devices)
 	state.Lines = slices.Clone(state.Lines)
+	if state.PublicNetwork != nil {
+		pn := *state.PublicNetwork
+		state.PublicNetwork = &pn
+	}
 	state.RelayConfigs = slices.Clone(state.RelayConfigs)
 	for i := range state.Lines {
 		if expiry := state.Lines[i].CredentialExpiresAt; expiry != nil {
@@ -283,6 +290,9 @@ func (k *Kernel) refreshLocked() {
 	}
 	if s.Account != nil {
 		next.Lines = append(next.Lines, k.lineViews...)
+		if pn, ok := k.effectivePublicNetworkLocked(); ok {
+			next.PublicNetwork = &pn
+		}
 		if len(k.relayConfigs) != 0 {
 			next.RelayConfigs = k.relayConfigs
 		}

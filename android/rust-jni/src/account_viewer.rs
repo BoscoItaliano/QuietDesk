@@ -206,7 +206,7 @@ async fn open(
                     endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, response.local_port)),
                     label: kernel.states().borrow().line_name(&line).map_or_else(
                         || {
-                            if line == "platform" {
+                            if line == "platform" || line.starts_with("pf_") {
                                 "公共网络".into()
                             } else {
                                 "账号线路".into()

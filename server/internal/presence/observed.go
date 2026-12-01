@@ -1,6 +1,10 @@
 package presence
 
-import "quietdesk/account/wire"
+import (
+	"slices"
+
+	"quietdesk/account/wire"
+)
 
 // Online is the subset of a presence report needed for a cross-account route.
 type Online struct {
@@ -8,6 +12,7 @@ type Online struct {
 	Port      uint16
 	IDConnect bool
 	Relay     *wire.RelayPresence
+	Lines     []wire.PresenceLine
 }
 
 type Lookup func(account, device string, epoch int64) (Online, bool)
@@ -23,6 +28,10 @@ func (s *Service) WithOnline(operation func(Lookup) error) error {
 			return Online{}, false
 		}
 		state := report.state
-		return Online{Sharing: state.Sharing, Port: uint16(state.Port), IDConnect: state.IDConnect != nil && state.IDConnect.Accept, Relay: state.Relay}, true
+		return Online{
+			Sharing: state.Sharing, Port: uint16(state.Port),
+			IDConnect: state.IDConnect != nil && state.IDConnect.Accept,
+			Relay:     state.Relay, Lines: slices.Clone(state.Lines),
+		}, true
 	})
 }

@@ -35,7 +35,7 @@ func (s *Services) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, _ := auth.DeviceActor(r.Context())
-	response, err := s.Sessions.Create(r.Context(), actor, request.Target)
+	response, err := s.Sessions.CreateWithOptions(r.Context(), actor, request.Target, request.PreferredLine)
 	s.reply(w, http.StatusOK, response, err)
 }
 

@@ -308,6 +308,12 @@ final class AccountModel: ObservableObject {
         }
     }
 
+    func setPublicNetworkMode(_ mode: String, fixedNodeID: String? = nil) {
+        perform { owner in
+            _ = try await AccountLineCommands.setPublicNetworkMode(mode, fixedNodeID: fixedNodeID, through: owner.bridge)
+        }
+    }
+
     func startLineLogin(_ line: String) {
         guard lineLogin == nil, let handoff = AccountLineLoginHandoff(lineID: line, snapshot: snapshot) else { return }
         perform { owner in

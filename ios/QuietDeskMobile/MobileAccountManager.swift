@@ -150,7 +150,7 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
             let model: String
             let appVersion: String
             let osVersion: String
-            let caps = ["viewer", "qdax1"]
+            let caps = ["viewer", "qdax1", "public-nodes1"]
         }
 
         let storageKey: Data
@@ -391,6 +391,11 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
 
     public func setLineEnabled(_ line: String, enabled: Bool) async throws {
         try await AccountLineCommands.setEnabled(line, enabled: enabled, through: self)
+        try await refresh()
+    }
+
+    public func setPublicNetworkMode(_ mode: String, fixedNodeID: String? = nil) async throws {
+        _ = try await AccountLineCommands.setPublicNetworkMode(mode, fixedNodeID: fixedNodeID, through: self)
         try await refresh()
     }
 

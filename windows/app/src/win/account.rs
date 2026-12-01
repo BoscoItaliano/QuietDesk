@@ -116,6 +116,7 @@ pub(super) struct ServerState {
 pub(super) struct Features {
     pub platform_relay: bool,
     pub id_connect: bool,
+    pub public_node_selection: bool,
     pub reports: bool,
     pub mail_configured: Option<bool>,
 }
@@ -196,6 +197,8 @@ pub(super) struct Line {
     pub message: String,
     #[serde(default)]
     pub kind: String,
+    #[serde(default, rename = "nodeID")]
+    pub node_id: String,
     #[serde(default)]
     pub enrollment: String,
     #[serde(default, rename = "controlURL")]
@@ -208,6 +211,22 @@ pub(super) struct Line {
     pub ip: String,
     #[serde(default)]
     pub peers: usize,
+    #[serde(default, rename = "latencyMs")]
+    pub latency_ms: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(super) struct PublicNetwork {
+    pub mode: String,
+    #[serde(rename = "fixedNodeID")]
+    pub fixed_node_id: String,
+    #[serde(rename = "override")]
+    pub overridden: bool,
+    pub server_mode: String,
+    #[serde(rename = "serverFixedNodeID")]
+    pub server_fixed_node_id: String,
+    pub allow_client_override: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -243,6 +262,8 @@ pub(super) struct Snapshot {
     pub device: LocalDevice,
     #[serde(default)]
     pub lines: Vec<Line>,
+    #[serde(default, rename = "publicNetwork")]
+    pub public_network: Option<PublicNetwork>,
     #[serde(default, rename = "relayConfigs", deserialize_with = "super::account_synced_relay::decode_nodes")]
     pub relay_configs: Vec<super::account_synced_relay::Node>,
     #[serde(default)]
@@ -404,7 +425,7 @@ impl Account {
             startup: json!({
                 "storageKey": encoded?,
                 "device": {"name":name, "platform":"windows", "model":"", "appVersion":env!("QUIETDESK_VERSION"),
-                           "osVersion":"", "caps":["host","viewer","qdax1","scope-full1"], "nativeDeviceID":native_device_id},
+                           "osVersion":"", "caps":["host","viewer","qdax1","scope-full1","public-nodes1"], "nativeDeviceID":native_device_id},
                 "defaultServer":server, "foreground":true
             }),
             stopped: AtomicBool::new(false),

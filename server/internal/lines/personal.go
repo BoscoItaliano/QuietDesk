@@ -124,7 +124,7 @@ func scanPersonal(row scanner) (storedPersonal, error) {
 func personalNotFound() error { return auth.Reject(wire.CodeNotFound, "找不到该线路") }
 
 func findPersonal(ctx context.Context, db store.DBTX, account, id string) (storedPersonal, error) {
-	if id == Platform || !wire.ValidLineID(id) {
+	if wire.IsPlatformLineID(id) || !wire.ValidLineID(id) {
 		return storedPersonal{}, personalNotFound()
 	}
 	item, err := scanPersonal(db.QueryRowContext(ctx, "SELECT "+personalFields+",secret,revision FROM account_lines WHERE account_id=? AND id=?", account, id))
@@ -181,7 +181,7 @@ func (s *Service) PersonalKind(ctx context.Context, actor auth.Actor, id string)
 	if err := auth.RequireActive(ctx, s.db, actor); err != nil {
 		return "", err
 	}
-	if id == Platform || !wire.ValidLineID(id) {
+	if wire.IsPlatformLineID(id) || !wire.ValidLineID(id) {
 		return "", personalNotFound()
 	}
 	var kind string

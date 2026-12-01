@@ -198,12 +198,17 @@ func (s *Service) prepareMigration(ctx context.Context, destination storedInstan
 	worker := s.worker(m.target)
 	worker.operation.Lock()
 	defer worker.operation.Unlock()
-	a, err := readAssignment(ctx, s.db, m.account)
+	a, err := readAssignmentForInstance(ctx, s.db, m.account, m.source)
 	if err != nil {
 		return m, err
 	}
 	if a.instance != m.source || !headscale.ValidID(a.userID) {
 		return m, auth.Reject(wire.CodeNotAllowed, "账号尚未完成来源实例的分配")
+	}
+	if _, targetErr := readAssignmentForInstance(ctx, s.db, m.account, m.target); targetErr == nil {
+		return m, auth.Reject(wire.CodeNotAllowed, "账号已接入目标实例，无需迁移")
+	} else if !errors.Is(targetErr, sql.ErrNoRows) {
+		return m, targetErr
 	}
 	if headscale.ValidID(m.targetUser) {
 		return m, nil
@@ -286,13 +291,13 @@ func (s *Service) Rollback(ctx context.Context, account string) (bool, error) {
 }
 
 func expectMigrationAssignment(ctx context.Context, db store.DBTX, m migrationPlan) error {
-	a, err := readAssignment(ctx, db, m.account)
-	if err != nil {
-		return err
-	}
 	wanted := assignment{instance: m.source, userID: m.sourceUser, userName: m.name}
 	if m.active {
 		wanted.instance, wanted.userID = m.target, m.targetUser
+	}
+	a, err := readAssignmentForInstance(ctx, db, m.account, wanted.instance)
+	if err != nil {
+		return err
 	}
 	if a != wanted {
 		return auth.Reject(wire.CodeNotAllowed, "账号分配已变化，请刷新后重试")
@@ -322,7 +327,7 @@ func (s *Service) switchAssignment(ctx context.Context, tx *sql.Tx, m migrationP
 		args  []any
 	}{
 		{"UPDATE account_hs SET instance_id=?,hs_user_id=? WHERE account_id=? AND instance_id=?", []any{next, user, m.account, old}},
-		{"DELETE FROM device_nodes WHERE line_id='platform' AND account_id=?", []any{m.account}},
+		{"DELETE FROM device_nodes WHERE hs_instance_id=? AND account_id=?", []any{old, m.account}},
 		{"UPDATE hs_issued_keys SET revoke=1 WHERE instance_id=? AND account_id=?", []any{old, m.account}},
 		{`DELETE FROM hs_grants WHERE instance_id=? AND id IN
 			(SELECT id FROM sessions WHERE viewer_account=? UNION SELECT id FROM sessions WHERE host_account=?)`, []any{old, m.account, m.account}},

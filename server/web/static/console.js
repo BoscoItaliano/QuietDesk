@@ -7,6 +7,18 @@ for (const button of document.querySelectorAll("[data-confirm]")) {
 }
 for (const form of document.querySelectorAll("[data-auto-submit]")) form.requestSubmit();
 
+const networkMode = document.querySelector("[data-network-mode]");
+const networkFixed = document.querySelector("[data-network-fixed]");
+if (networkMode && networkFixed) {
+  const syncNetworkFixed = () => {
+    const fixed = networkMode.value === "fixed";
+    networkFixed.disabled = !fixed;
+    networkFixed.required = fixed;
+  };
+  networkMode.addEventListener("change", syncNetworkFixed);
+  syncNetworkFixed();
+}
+
 const decode = text => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
 const encode = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 

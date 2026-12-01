@@ -4,6 +4,9 @@ use super::tailnet::normalized_control_url;
 pub(super) const TAB_ACCOUNT_LINES: usize = 1470;
 pub(super) const LINE_WEB: usize = 1471;
 pub(super) const LINE_PAGE_STATUS: usize = 1472;
+pub(super) const LINE_PUBLIC_MODE: usize = 1473;
+pub(super) const LINE_PREV: usize = 1474;
+pub(super) const LINE_NEXT: usize = 1475;
 pub(super) const LINE_ROWS: usize = 3;
 const LINE_BASE: usize = 1480;
 const FIELDS: usize = 7;
@@ -82,6 +85,50 @@ pub(super) fn title(line: &Line) -> String {
     if line.name == kind { kind.into() } else { format!("{} · {kind}", line.name) }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PublicModeOption {
+    pub label: String,
+    pub mode: String,
+    pub fixed_node_id: String,
+}
+
+pub(super) fn public_mode_options(snapshot: &Snapshot) -> (Vec<PublicModeOption>, usize, bool) {
+    let Some(policy) = &snapshot.public_network else {
+        return (Vec::new(), 0, false);
+    };
+    let nodes: Vec<&Line> = snapshot.lines.iter().filter(|line| line.kind == "platform" && !line.node_id.is_empty()).collect();
+    if nodes.is_empty() {
+        return (Vec::new(), 0, false);
+    }
+    let locked_suffix = if policy.allow_client_override { "" } else { "（管理员锁定）" };
+    let mut options = Vec::with_capacity(nodes.len() + 2);
+    options.push(PublicModeOption {
+        label: format!("公共节点：自动（双端择优）{locked_suffix}"),
+        mode: "auto".into(),
+        fixed_node_id: String::new(),
+    });
+    let mut selected = 0usize;
+    for node in &nodes {
+        let mut label = format!("公共节点：固定 · {}", node.name);
+        if node.latency_ms > 0 {
+            label.push_str(&format!(" ({} ms)", node.latency_ms));
+        } else if node.state == "unavailable" {
+            label.push_str(" (不可用)");
+        }
+        if !policy.allow_client_override && policy.mode == "fixed" && policy.fixed_node_id == node.node_id {
+            label.push_str(locked_suffix);
+        }
+        if policy.mode == "fixed" && policy.fixed_node_id == node.node_id {
+            selected = options.len();
+        }
+        options.push(PublicModeOption { label, mode: "fixed".into(), fixed_node_id: node.node_id.clone() });
+    }
+    if policy.overridden && policy.allow_client_override {
+        options.push(PublicModeOption { label: "恢复服务默认模式".into(), mode: String::new(), fixed_node_id: String::new() });
+    }
+    (options, selected, policy.allow_client_override)
+}
+
 pub(super) fn status(line: &Line) -> String {
     let state = match line.state.as_str() {
         "running" => "运行中",
@@ -94,11 +141,22 @@ pub(super) fn status(line: &Line) -> String {
         _ => "等待状态",
     };
     let address = if line.ip.is_empty() { "组网地址未分配" } else { &line.ip };
-    format!("{state} · {address} · 对端 {}", line.peers)
+    if line.latency_ms > 0 {
+        format!("{state} · {address} · 延迟 {} ms · 对端 {}", line.latency_ms, line.peers)
+    } else {
+        format!("{state} · {address} · 对端 {}", line.peers)
+    }
 }
 
 pub(super) fn detail(line: &Line, snapshot: &Snapshot, manual_control: Option<&str>) -> String {
     let mut details = Vec::new();
+    if let Some(policy) = &snapshot.public_network
+        && policy.mode == "fixed"
+        && !line.node_id.is_empty()
+        && policy.fixed_node_id == line.node_id
+    {
+        details.push("当前已固定使用此公共节点");
+    }
     if !line.message.is_empty() {
         details.push(line.message.as_str());
     }

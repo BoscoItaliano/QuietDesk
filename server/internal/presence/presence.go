@@ -57,7 +57,7 @@ func normalize(request wire.PresenceRequest) (wire.PresenceRequest, error) {
 	bad := auth.Reject(wire.CodeBadRequest, "在线状态字段无效")
 	if request.Port < 0 || request.Port > 65535 || (request.Sharing && request.Port == 0) ||
 		request.NativeDeviceID != "" && !wire.ValidDeviceUUID(request.NativeDeviceID) ||
-		len(request.LAN) > 4 || len(request.Lines) > 3 || !devices.ValidUpdateMetadata(request.AppVersion, request.Caps) {
+		len(request.LAN) > 4 || len(request.Lines) > wire.MaxLines || !devices.ValidUpdateMetadata(request.AppVersion, request.Caps) {
 		return wire.PresenceRequest{}, bad
 	}
 	if request.Relay != nil && !wire.ValidRelayNodeID(request.Relay.Node) {
@@ -81,6 +81,7 @@ func normalize(request wire.PresenceRequest) (wire.PresenceRequest, error) {
 		line := &request.Lines[i]
 		ip, err := netip.ParseAddr(line.IP)
 		if !wire.ValidLineID(line.Line) || len(line.State) > 64 || strings.ContainsFunc(line.State, unicode.IsControl) ||
+			line.LatencyMs < 0 || line.LatencyMs > wire.MaxLineLatencyMs ||
 			(line.IP != "" && (err != nil || ip.Zone() != "" || !ip.Unmap().IsGlobalUnicast())) {
 			return wire.PresenceRequest{}, bad
 		}
@@ -126,7 +127,7 @@ func (s *Service) Report(ctx context.Context, actor auth.Actor, request wire.Pre
 				return err
 			}
 		}
-		if !sameEpoch || expired || !reflect.DeepEqual(before.state, next.state) {
+		if !sameEpoch || expired || presenceChanged(before.state, next.state) {
 			caps, err := json.Marshal(state.Caps)
 			if err != nil {
 				return err
@@ -146,6 +147,51 @@ func (s *Service) Report(ctx context.Context, actor auth.Actor, request wire.Pre
 		s.observations[key] = next
 	}
 	return revision, err
+}
+
+func presenceChanged(before, next wire.PresenceRequest) bool {
+	if before.NativeDeviceID != next.NativeDeviceID || before.Sharing != next.Sharing || before.Port != next.Port ||
+		before.UDP != next.UDP || before.AccountDirect != next.AccountDirect || before.AppVersion != next.AppVersion ||
+		!slices.Equal(before.LAN, next.LAN) || !slices.Equal(before.Caps, next.Caps) ||
+		!reflect.DeepEqual(before.Relay, next.Relay) || !reflect.DeepEqual(before.IDConnect, next.IDConnect) {
+		return true
+	}
+	if len(before.Lines) != len(next.Lines) {
+		return true
+	}
+	for i := range before.Lines {
+		a, b := before.Lines[i], next.Lines[i]
+		if a.Line != b.Line || a.IP != b.IP || a.State != b.State {
+			return true
+		}
+		if (a.LatencyMs == 0) != (b.LatencyMs == 0) {
+			return true
+		}
+		if a.LatencyMs > 0 {
+			diff := a.LatencyMs - b.LatencyMs
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff >= 25 && diff*10 >= 3*max(a.LatencyMs, b.LatencyMs) {
+				return true
+			}
+		}
+	}
+	return bestPlatformLine(before.Lines) != bestPlatformLine(next.Lines)
+}
+
+func bestPlatformLine(items []wire.PresenceLine) string {
+	bestID := ""
+	bestMs := 0
+	for _, item := range items {
+		if !wire.IsPlatformLineID(item.Line) || item.State != "running" || item.LatencyMs <= 0 {
+			continue
+		}
+		if bestID == "" || item.LatencyMs < bestMs {
+			bestID, bestMs = item.Line, item.LatencyMs
+		}
+	}
+	return bestID
 }
 
 func (s *Service) changed(ctx context.Context, tx *sql.Tx, account string) error {

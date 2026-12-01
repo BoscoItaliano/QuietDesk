@@ -44,22 +44,23 @@ type Limits struct {
 }
 
 type Settings struct {
-	PublicURL             string            `json:"publicURL,omitempty"`
-	AuditDays             int               `json:"auditDays"`
-	SessionDays           int               `json:"sessionDays,omitempty"`
-	EventHours            int               `json:"eventHours"`
-	TokenHours            int               `json:"tokenHours"`
-	Registration          string            `json:"registration"`
-	Policy                wire.ServerPolicy `json:"policy"`
-	Limits                Limits            `json:"limits"`
-	POWBits               int               `json:"powBits"`
-	POWOverrides          POWOverrides      `json:"powOverrides,omitzero"`
-	PlatformRelay         bool              `json:"platformRelay"`
-	Relay                 RelayPolicy       `json:"relay"`
-	IDConnect             bool              `json:"idConnect"`
-	PersonalLines         bool              `json:"personalLines"`
-	PersonalLineAllowlist []string          `json:"personalLineAllowlist,omitempty"`
-	TwoFactorPolicy       string            `json:"twoFactorPolicy,omitempty"`
+	PublicURL             string                   `json:"publicURL,omitempty"`
+	AuditDays             int                      `json:"auditDays"`
+	SessionDays           int                      `json:"sessionDays,omitempty"`
+	EventHours            int                      `json:"eventHours"`
+	TokenHours            int                      `json:"tokenHours"`
+	Registration          string                   `json:"registration"`
+	Policy                wire.ServerPolicy        `json:"policy"`
+	Limits                Limits                   `json:"limits"`
+	POWBits               int                      `json:"powBits"`
+	POWOverrides          POWOverrides             `json:"powOverrides,omitzero"`
+	PlatformRelay         bool                     `json:"platformRelay"`
+	Relay                 RelayPolicy              `json:"relay"`
+	PublicNetwork         wire.PublicNetworkPolicy `json:"publicNetwork,omitzero"`
+	IDConnect             bool                     `json:"idConnect"`
+	PersonalLines         bool                     `json:"personalLines"`
+	PersonalLineAllowlist []string                 `json:"personalLineAllowlist,omitempty"`
+	TwoFactorPolicy       string                   `json:"twoFactorPolicy,omitempty"`
 }
 
 type RelayPolicy struct {
@@ -181,6 +182,9 @@ func (s Settings) validate() error {
 	}
 	if s.Relay.Kbps < 0 || s.Relay.DailyBytes < 0 {
 		return errors.New("invalid relay usage policy")
+	}
+	if !s.PublicNetwork.Valid() {
+		return errors.New("invalid public network routing policy")
 	}
 	for _, bucket := range []Bucket{
 		s.Limits.LoginIP, s.Limits.LoginFailures, s.Limits.RegisterIP, s.Limits.MailPerAddress,

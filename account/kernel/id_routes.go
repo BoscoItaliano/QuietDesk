@@ -32,10 +32,14 @@ func (k *Kernel) RoutesByNID(ctx context.Context, nid int, ticketRelay bool) (Ro
 			return k.RoutesWithTicket(ctx, peer.UUID, ticketRelay)
 		}
 	}
+	var preferredLine string
+	if pubNet, ok := k.effectivePublicNetworkLocked(); ok && pubNet.Mode == wire.PublicNetworkModeFixed && pubNet.FixedNodeID != "" {
+		preferredLine = wire.PlatformLineID(pubNet.FixedNodeID)
+	}
 	k.mu.Unlock()
 
 	var offer wire.SessionOffer
-	if err := k.deviceRequest(ctx, active, http.MethodPost, "/sessions", wire.CreateSessionRequest{Target: nid}, &offer); err != nil {
+	if err := k.deviceRequest(ctx, active, http.MethodPost, "/sessions", wire.CreateSessionRequest{Target: nid, PreferredLine: preferredLine}, &offer); err != nil {
 		k.discardIDOffer(ctx, active, offer.Session)
 		return RoutePlan{}, err
 	}
@@ -75,7 +79,7 @@ func (k *Kernel) acceptIDOffer(active session, offer wire.SessionOffer, nid int,
 		case wire.SessionLine:
 			ip, err := netip.ParseAddr(offered.IP)
 			if err != nil || ip.Zone() != "" || !ip.IsGlobalUnicast() || offered.Port == 0 ||
-				offered.Line != "platform" || offered.RelayRoute != nil || offered.UDP != nil {
+				!wire.IsPlatformLineID(offered.Line) || offered.RelayRoute != nil || offered.UDP != nil {
 				return RoutePlan{}, ErrInternal
 			}
 			if k.lineConfiguredLocked(offered.Line) {

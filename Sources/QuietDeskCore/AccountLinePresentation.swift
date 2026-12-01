@@ -56,12 +56,87 @@ public enum AccountLinePresentation {
     public static func expiryNotices(for line: String, in snapshot: AccountStateSnapshot) -> [AccountNoticeState] {
         snapshot.notices.filter { $0.type == "lineExpiring" && $0.line == line }
     }
+
+    public static func isPlatformLineID(_ id: String?) -> Bool {
+        guard let id else { return false }
+        return id == "platform" || id.hasPrefix("pf_")
+    }
+
+    public static func latencyLabel(_ ms: Int?) -> String? {
+        guard let ms, ms > 0 else { return nil }
+        return "\(ms) ms"
+    }
+
+    public static func publicNodes(in snapshot: AccountStateSnapshot) -> [AccountLineState] {
+        snapshot.lines.filter { $0.kind == "platform" && !($0.nodeID?.isEmpty ?? true) }
+    }
+
+    public static func showsPublicNetworkMode(in snapshot: AccountStateSnapshot) -> Bool {
+        snapshot.publicNetwork != nil && !publicNodes(in: snapshot).isEmpty
+    }
+
+    public static func defaultFixedNodeID(in snapshot: AccountStateSnapshot) -> String? {
+        let nodes = publicNodes(in: snapshot)
+        let selectable = nodes.filter { $0.state != .unavailable }
+        if let fixed = snapshot.publicNetwork?.fixedNodeID, selectable.contains(where: { $0.nodeID == fixed }) {
+            return fixed
+        }
+        if let serverFixed = snapshot.publicNetwork?.serverFixedNodeID, selectable.contains(where: { $0.nodeID == serverFixed }) {
+            return serverFixed
+        }
+        if let fastest = selectable.filter({ $0.state == .running }).sorted(by: { lhs, rhs in
+            let l = lhs.latencyMs ?? Int.max
+            let r = rhs.latencyMs ?? Int.max
+            return l == r ? lhs.id < rhs.id : l < r
+        }).first?.nodeID {
+            return fastest
+        }
+        return selectable.first?.nodeID
+    }
+
+    public static func publicNetworkSummary(in snapshot: AccountStateSnapshot) -> String? {
+        let platforms = snapshot.lines.filter { $0.kind == "platform" }
+        guard !platforms.isEmpty else { return nil }
+        if platforms.count == 1, platforms[0].nodeID == nil {
+            let line = platforms[0]
+            if !line.message.isEmpty { return line.message }
+            switch line.state {
+            case .running: return "公共网络已连接"
+            case .starting, .needsLogin: return "公共网络正在连接"
+            case .needsApproval: return "公共网络等待批准"
+            case .disabled: return "公共网络已停用"
+            case .unavailable, .error: return "公共网络暂不可用"
+            }
+        }
+        if let policy = snapshot.publicNetwork, policy.mode == "fixed", let fixedID = policy.fixedNodeID,
+           let node = platforms.first(where: { $0.nodeID == fixedID }) {
+            var detail = stateTitle(node.state)
+            if node.state == .running, let latency = latencyLabel(node.latencyMs) {
+                detail += " · \(latency)"
+            }
+            return "公共网络 · 固定 \(node.name)（\(detail)）"
+        }
+        let running = platforms.filter { $0.state == .running }
+        if !running.isEmpty {
+            let bestMs = running.compactMap(\.latencyMs).filter { $0 > 0 }.min()
+            let latencySuffix = bestMs.map { " · 最优 \($0) ms" } ?? ""
+            return "公共网络 · 自动择优（\(running.count)/\(platforms.count) 节点在线\(latencySuffix)）"
+        }
+        if platforms.contains(where: { $0.state == .starting || $0.state == .needsLogin }) {
+            return "公共网络 · 自动择优（正在连接）"
+        }
+        if let firstMessage = platforms.first(where: { !$0.message.isEmpty })?.message {
+            return firstMessage
+        }
+        return "公共网络暂不可用"
+    }
 }
 
 public enum AccountLineCommands {
     private struct Acknowledgement: Decodable { let ok: Bool }
     private struct Line: Encodable { let line: String }
     private struct Enabled: Encodable { let line: String; let enabled: Bool }
+    private struct PublicNetworkMode: Encodable { let mode: String; let fixedNodeID: String }
 
     public static func setEnabled(_ line: String, enabled: Bool, through bridge: any AccountKernelBridge) async throws {
         let result: Acknowledgement = try await bridge.call("account.line.setEnabled", params: Enabled(line: line, enabled: enabled))
@@ -71,6 +146,13 @@ public enum AccountLineCommands {
     public static func startLogin(_ line: String, through bridge: any AccountKernelBridge) async throws {
         let result: Acknowledgement = try await bridge.call("account.line.login", params: Line(line: line))
         guard result.ok else { throw AccountKernelError(code: "line", message: "无法开始线路网页登录") }
+    }
+
+    public static func setPublicNetworkMode(_ mode: String, fixedNodeID: String? = nil,
+                                            through bridge: any AccountKernelBridge) async throws -> AccountPublicNetworkState {
+        try await bridge.call("account.publicNetwork.set", params: PublicNetworkMode(
+            mode: mode, fixedNodeID: fixedNodeID ?? ""
+        ))
     }
 }
 

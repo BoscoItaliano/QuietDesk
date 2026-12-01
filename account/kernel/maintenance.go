@@ -372,7 +372,8 @@ func (k *Kernel) fetchDirectory(active session) (wire.DirectoryResponse, error) 
 		}
 		for _, line := range device.Lines {
 			address, err := netip.ParseAddr(line.IP)
-			if !wire.ValidLineID(line.Line) || err != nil || address.Zone() != "" || !address.IsGlobalUnicast() {
+			if !wire.ValidLineID(line.Line) || err != nil || address.Zone() != "" || !address.IsGlobalUnicast() ||
+				line.LatencyMs < 0 || line.LatencyMs > wire.MaxLineLatencyMs {
 				return directory, ErrInternal
 			}
 		}

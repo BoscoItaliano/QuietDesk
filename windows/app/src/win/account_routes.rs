@@ -373,7 +373,7 @@ impl ViewerRoute {
                 .account
                 .snapshot()
                 .and_then(|snapshot| snapshot.lines.iter().find(|item| item.id == *line).map(|item| item.name.clone()))
-                .unwrap_or_else(|| if line == "platform" { "公共网络".into() } else { "账号线路".into() }),
+                .unwrap_or_else(|| if line == "platform" || line.starts_with("pf_") { "公共网络".into() } else { "账号线路".into() }),
             AccountRoute::Relay(_) => {
                 self.dial.path.as_ref().and_then(|path| *path.lock().unwrap()).map_or("平台中继", super::account_relay::path_label).into()
             }

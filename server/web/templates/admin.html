@@ -100,6 +100,24 @@
 <button class="secondary" name="action" value="disable">停用账号</button>{{end}}
 <button class="danger" name="action" value="delete" data-confirm="删除账号及其设备？">删除账号</button></form></section></div>{{end}}
 {{define "networks"}}{{$d:=.Data}}
+{{if $d.Instances}}<section class="panel">
+<div class="panel-head">
+  <div><h2>节点调度模式</h2><p class="panel-sub">支持接入多个自建 Headscale 节点；自动模式按主控与被控双端实测延迟自动选最优节点，固定模式指定使用单个节点</p></div>
+  <span class="badge {{if eq $d.RoutingMode "fixed"}}badge-accent{{else}}badge-ok{{end}}">{{if eq $d.RoutingMode "fixed"}}固定节点{{else}}自动择优{{end}}</span>
+</div>
+<form method="post" class="form-grid cols-2">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>默认调度模式<select name="routingMode" data-network-mode>
+<option value="auto"{{if ne $d.RoutingMode "fixed"}} selected{{end}}>自动（根据主控与被控自动选最优节点）</option>
+<option value="fixed"{{if eq $d.RoutingMode "fixed"}} selected{{end}}>固定（指定使用某一节点）</option>
+</select></label>
+<label>固定节点<select name="fixedNodeID" data-network-fixed{{if ne $d.RoutingMode "fixed"}} disabled{{end}}>
+<option value="">选择已启用的 Headscale 节点</option>{{range $d.Instances}}{{if .Enabled}}
+<option value="{{.ID}}"{{if eq $d.FixedNodeID .ID}} selected{{end}}>{{.Name}}（{{.ControlURL}}）</option>{{end}}{{end}}
+</select></label>
+<div class="check-row span-all"><label class="checkbox">
+<input type="checkbox" name="allowClientOverride"{{if $d.AllowClientOverride}} checked{{end}}>允许客户端在「账号线路」中单独切换自动 / 固定节点</label></div>
+<div class="form-actions"><span class="foot-note">保存后将实时推送至在线客户端；关闭客户端自选后所有设备统一遵循此模式。</span><button name="action" value="routing">保存调度模式</button></div></form></section>{{end}}
 <div class="table-wrap">
 <table class="networks-table has-actions">
 <thead>
@@ -110,7 +128,7 @@
 <th class="col-actions">操作</th></tr></thead>
 <tbody>{{range $instance := $d.Instances}}
 <tr>
-<td><strong>{{.Name}}</strong><small class="mono">{{.ControlURL}}</small>{{if .Drain}}<small class="badge badge-warn">已停止分配</small>{{end}}</td>
+<td><strong>{{.Name}}</strong><small class="mono">{{.ControlURL}}</small>{{if and (eq $d.RoutingMode "fixed") (eq $d.FixedNodeID .ID)}}<small class="badge badge-accent">{{if $d.AllowClientOverride}}默认固定节点{{else}}强制固定节点{{end}}</small>{{end}}{{if .Drain}}<small class="badge badge-warn">已停止分配</small>{{end}}</td>
 <td class="capacity-cell"><div class="cap-line"><span>{{.OccupiedAccounts}} / {{.MaxAccounts}} 账号</span></div>
 <progress class="meter{{if ge .OccupiedAccounts .MaxAccounts}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.OccupiedAccounts}}" max="{{.MaxAccounts}}" aria-label="{{.Name}}账号容量"></progress>{{if .ReservedAccounts}}<small>其中迁移保留 {{.ReservedAccounts}}</small>{{end}}<div class="cap-line"><span>{{.Health.Nodes}} / {{.MaxNodes}} 节点</span></div>
 <progress class="meter{{if ge .Health.Nodes .MaxNodes}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.Health.Nodes}}" max="{{.MaxNodes}}" aria-label="{{.Name}}节点容量"></progress>{{if or (ge .OccupiedAccounts .MaxAccounts) (ge .Health.Nodes .MaxNodes)}}<small class="badge badge-danger">容量已满</small>{{end}}<small>{{if .GrantsEnabled}}有效互通授权 {{index $d.GrantCounts .ID}} / {{.MaxActiveGrants}}{{else}}临时互通授权已关闭{{end}}</small></td>

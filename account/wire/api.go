@@ -30,14 +30,56 @@ type ServerInfo struct {
 }
 
 type ServerFeatures struct {
-	PlatformNetwork bool  `json:"platformNetwork"`
-	PlatformRelay   bool  `json:"platformRelay"`
-	IDConnect       bool  `json:"idConnect"`
-	PersonalLines   bool  `json:"personalLines"`
-	DeviceRecordID  bool  `json:"deviceRecordID,omitempty"`
-	RelayConfigs    bool  `json:"relayConfigs,omitempty"`
-	Reports         bool  `json:"reports,omitempty"`
-	MailConfigured  *bool `json:"mailConfigured,omitempty"`
+	PlatformNetwork     bool  `json:"platformNetwork"`
+	PlatformRelay       bool  `json:"platformRelay"`
+	IDConnect           bool  `json:"idConnect"`
+	PersonalLines       bool  `json:"personalLines"`
+	PublicNodeSelection bool  `json:"publicNodeSelection,omitempty"`
+	DeviceRecordID      bool  `json:"deviceRecordID,omitempty"`
+	RelayConfigs        bool  `json:"relayConfigs,omitempty"`
+	Reports             bool  `json:"reports,omitempty"`
+	MailConfigured      *bool `json:"mailConfigured,omitempty"`
+}
+
+const (
+	PublicNetworkModeAuto  = "auto"
+	PublicNetworkModeFixed = "fixed"
+)
+
+type PublicNetworkPolicy struct {
+	Mode                string `json:"mode,omitempty"`
+	FixedNodeID         string `json:"fixedNodeID,omitempty"`
+	AllowClientOverride *bool  `json:"allowClientOverride,omitempty"`
+}
+
+func (p *PublicNetworkPolicy) Valid() bool {
+	if p == nil {
+		return true
+	}
+	switch p.Mode {
+	case "", PublicNetworkModeAuto:
+		return p.FixedNodeID == ""
+	case PublicNetworkModeFixed:
+		return ValidPublicNodeID(p.FixedNodeID)
+	default:
+		return false
+	}
+}
+
+func (p *PublicNetworkPolicy) Effective() (mode, fixedNodeID string, allowClientOverride bool) {
+	mode = PublicNetworkModeAuto
+	allowClientOverride = true
+	if p == nil {
+		return mode, "", allowClientOverride
+	}
+	if p.Mode == PublicNetworkModeFixed && ValidPublicNodeID(p.FixedNodeID) {
+		mode = PublicNetworkModeFixed
+		fixedNodeID = p.FixedNodeID
+	}
+	if p.AllowClientOverride != nil {
+		allowClientOverride = *p.AllowClientOverride
+	}
+	return mode, fixedNodeID, allowClientOverride
 }
 
 type SigningKey struct {
@@ -177,8 +219,9 @@ type DirectoryDevice struct {
 }
 
 type DirectoryLine struct {
-	Line string `json:"line"`
-	IP   string `json:"ip"`
+	Line      string `json:"line"`
+	IP        string `json:"ip"`
+	LatencyMs int    `json:"latencyMs,omitempty"`
 }
 
 type DirectoryIDConnect struct {
@@ -204,9 +247,10 @@ type PresenceRequest struct {
 }
 
 type PresenceLine struct {
-	Line  string `json:"line"`
-	IP    string `json:"ip"`
-	State string `json:"state"`
+	Line      string `json:"line"`
+	IP        string `json:"ip"`
+	State     string `json:"state"`
+	LatencyMs int    `json:"latencyMs,omitempty"`
 }
 
 type RelayPresence struct {
@@ -298,8 +342,9 @@ type NewDeviceEvent struct {
 }
 
 type LinesResponse struct {
-	Rev   int64  `json:"rev"`
-	Lines []Line `json:"lines"`
+	Rev           int64                `json:"rev"`
+	Lines         []Line               `json:"lines"`
+	PublicNetwork *PublicNetworkPolicy `json:"publicNetwork,omitempty"`
 }
 
 type Line struct {
@@ -310,6 +355,7 @@ type Line struct {
 	Enrollment          string `json:"enrollment"`
 	Priority            int    `json:"priority"`
 	Hostname            string `json:"hostname,omitempty"`
+	NodeID              string `json:"nodeID,omitempty"`
 	CredentialExpiresAt *int64 `json:"credentialExpiresAt,omitempty"`
 	Available           bool   `json:"available"`
 	Reason              string `json:"reason"`

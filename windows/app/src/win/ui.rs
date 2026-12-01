@@ -2,7 +2,7 @@
 
 use super::account::{Account, AccountSlot, DeviceStatus, IdConnect, Membership, Phase, ShareState, Snapshot, unix_time};
 use super::account_id_ui::{self, ApprovalAction, ListChange, ListMode, ListName, Lists, Principal, REPORT_REASONS, RosterGroup, RosterKey};
-use super::account_lines::{self, Browser, Field, LINE_PAGE_STATUS, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
+use super::account_lines::{self, Browser, Field, LINE_NEXT, LINE_PAGE_STATUS, LINE_PREV, LINE_PUBLIC_MODE, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
 use super::account_synced_relay::{self, Reference as RelayReference};
 use super::account_ui::*;
 use quietdesk_core::account::{DeviceId, SessionId, account_address, parse_account_address};
@@ -762,10 +762,29 @@ impl Main {
         if self.workspace.page() != Page::AccountLines {
             return;
         }
+        let (mode_options, mode_selected, mode_editable) = account_lines::public_mode_options(state);
+        if self.account_ui.public_mode_options != mode_options {
+            self.message(LINE_PUBLIC_MODE, CB_RESETCONTENT, 0, 0);
+            for opt in &mode_options {
+                self.message(LINE_PUBLIC_MODE, CB_ADDSTRING, 0, wide(&opt.label).as_ptr() as isize);
+            }
+            self.account_ui.public_mode_options = mode_options;
+        }
+        if !self.account_ui.public_mode_options.is_empty()
+            && self.message(LINE_PUBLIC_MODE, CB_GETCURSEL, 0, 0) != mode_selected as isize
+        {
+            self.message(LINE_PUBLIC_MODE, CB_SETCURSEL, mode_selected, 0);
+        }
+        let page_count = state.lines.len().div_ceil(LINE_ROWS).max(1);
+        if self.account_ui.line_page >= page_count {
+            self.account_ui.line_page = page_count - 1;
+        }
+        let start = self.account_ui.line_page * LINE_ROWS;
+        let visible_lines = state.lines.get(start..).unwrap_or(&[]);
         let manual = self.settings.headscale_enabled.then(|| super::tailnet::normalized_control_url(&self.settings.headscale_control_url).ok()).flatten();
         let mut visibility = [Visibility::default(); LINE_ROWS];
         self.account_ui.line_rows.clear();
-        for (row, (line, visibility)) in state.lines.iter().zip(&mut visibility).enumerate() {
+        for (row, (line, visibility)) in visible_lines.iter().zip(&mut visibility).enumerate() {
             self.account_ui.line_rows.push(line.id.clone());
             *visibility = account_lines::visibility(line, state);
             let id = |field| account_lines::control(row, field);
@@ -781,18 +800,49 @@ impl Main {
                 let _ = EnableWindow(self.item(id(Field::Dismiss)), available);
             }
         }
+        let paging = state.lines.len() > LINE_ROWS;
         self.workspace.show_account_lines(visibility);
+        self.workspace.show_account_lines_controls(!self.account_ui.public_mode_options.is_empty(), paging);
         unsafe {
             let _ = EnableWindow(self.item(LINE_WEB), !self.account_ui.dirty);
+            let _ = EnableWindow(self.item(LINE_PUBLIC_MODE), !self.account_ui.dirty && mode_editable);
+            let _ = EnableWindow(self.item(LINE_PREV), self.account_ui.line_page > 0);
+            let _ = EnableWindow(self.item(LINE_NEXT), self.account_ui.line_page + 1 < page_count);
         }
+        let paging_status = if paging {
+            format!("第 {}/{page_count} 页 · 共 {} 条线路", self.account_ui.line_page + 1, state.lines.len())
+        } else {
+            String::new()
+        };
         let message = helper_error.unwrap_or_else(|| {
-            if self.account_ui.message.is_empty() && self.account_ui.line_rows.is_empty() { "暂无账号线路" } else { &self.account_ui.message }
+            if !self.account_ui.message.is_empty() {
+                &self.account_ui.message
+            } else if state.lines.is_empty() {
+                "暂无账号线路"
+            } else {
+                &paging_status
+            }
         });
         self.set_text(LINE_PAGE_STATUS, message);
     }
 
     fn line_command(&mut self, id: usize) {
-        if self.workspace.page() != Page::AccountLines || self.account_ui.dirty {
+        if self.workspace.page() != Page::AccountLines {
+            return;
+        }
+        if id == LINE_PREV {
+            if self.account_ui.line_page > 0 {
+                self.account_ui.line_page -= 1;
+                self.refresh_account();
+            }
+            return;
+        }
+        if id == LINE_NEXT {
+            self.account_ui.line_page += 1;
+            self.refresh_account();
+            return;
+        }
+        if self.account_ui.dirty {
             return;
         }
         let Some(account) = self.account.get() else { return };
@@ -800,6 +850,11 @@ impl Main {
         let Some(owner) = state.membership() else { return };
         let (operation, params, action) = if id == LINE_WEB {
             ("account.webLink", json!({}), Action::LineWeb(owner))
+        } else if id == LINE_PUBLIC_MODE {
+            let index = self.message(LINE_PUBLIC_MODE, CB_GETCURSEL, 0, 0);
+            let Ok(index) = usize::try_from(index) else { return };
+            let Some(choice) = self.account_ui.public_mode_options.get(index) else { return };
+            ("account.publicNetwork.set", json!({"mode": choice.mode, "fixedNodeID": choice.fixed_node_id}), Action::Update)
         } else {
             let Some((row, field)) = account_lines::command(id) else { return };
             let Some(line_id) = self.account_ui.line_rows.get(row) else { return };
@@ -2182,7 +2237,8 @@ impl Main {
                 self.workspace.navigate(TAB_ACCOUNT_LINES);
                 self.refresh_account();
             }
-            (id, BN_CLICKED) if id == LINE_WEB || account_lines::command(id).is_some() => self.line_command(id),
+            (id, BN_CLICKED) if id == LINE_WEB || id == LINE_PREV || id == LINE_NEXT || account_lines::command(id).is_some() => self.line_command(id),
+            (LINE_PUBLIC_MODE, CBN_SELCHANGE) => self.line_command(LINE_PUBLIC_MODE),
             (ID_OPEN, BN_CLICKED) => self.show_id_connection(None),
             (ID_CANCEL, BN_CLICKED) => {
                 self.set_text(ID_SECRET, "");
@@ -3010,7 +3066,7 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN
             | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | ABOUT | DETAIL_READY
             | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES
-            | LINE_WEB | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK
+            | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK
             | ID_VISIT_REPORT => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }

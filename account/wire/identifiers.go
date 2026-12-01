@@ -84,8 +84,48 @@ func ValidKID(s string) bool {
 	return len(s) >= 1 && len(s) <= 16 && lowerAlnum(s)
 }
 
+const (
+	CapPublicNodes   = "public-nodes1"
+	MaxPlatformLines = 8
+	MaxLines         = MaxPlatformLines + 2
+	MaxLineLatencyMs = 60000
+)
+
+func ValidPublicNodeID(s string) bool {
+	if len(s) < 1 || len(s) > 32 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isAlnum := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')
+		if !isAlnum && (c != '-' || i == 0 || i == len(s)-1) {
+			return false
+		}
+	}
+	return true
+}
+
+func PlatformLineID(instanceID string) string {
+	return "pf_" + instanceID
+}
+
+func PlatformInstanceID(lineID string) (string, bool) {
+	if id, ok := strings.CutPrefix(lineID, "pf_"); ok && ValidPublicNodeID(id) {
+		return id, true
+	}
+	return "", false
+}
+
+func IsPlatformLineID(s string) bool {
+	if s == "platform" {
+		return true
+	}
+	_, ok := PlatformInstanceID(s)
+	return ok
+}
+
 func ValidLineID(s string) bool {
-	return s == "platform" || len(s) == 15 && strings.HasPrefix(s, "ln_") && lowerAlnum(s[3:])
+	return IsPlatformLineID(s) || len(s) == 15 && strings.HasPrefix(s, "ln_") && lowerAlnum(s[3:])
 }
 
 func ValidRelayNodeID(s string) bool {

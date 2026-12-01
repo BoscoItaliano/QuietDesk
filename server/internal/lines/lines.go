@@ -13,14 +13,16 @@ import (
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/events"
 	"quietdesk/server/internal/headscale"
 	"quietdesk/server/internal/store"
 )
 
 type device struct {
-	host    string
-	enabled bool
+	host        string
+	enabled     bool
+	publicNodes bool
 }
 
 type assignment struct {
@@ -31,10 +33,10 @@ type assignment struct {
 
 func deviceAccess(ctx context.Context, db store.DBTX, actor auth.Actor) (device, error) {
 	var nid int
-	var permissions string
-	err := db.QueryRowContext(ctx, `SELECT d.nid,a.perms_json FROM devices d JOIN accounts a ON a.id=d.account_id
+	var permissions, rawCaps string
+	err := db.QueryRowContext(ctx, `SELECT d.nid,a.perms_json,d.caps_json FROM devices d JOIN accounts a ON a.id=d.account_id
 		WHERE d.uuid=? AND d.account_id=? AND d.status='active' AND a.status='active'`,
-		actor.DeviceUUID, actor.AccountID).Scan(&nid, &permissions)
+		actor.DeviceUUID, actor.AccountID).Scan(&nid, &permissions, &rawCaps)
 	if errors.Is(err, sql.ErrNoRows) {
 		return device{}, auth.Reject(wire.CodeDeviceRevoked, "设备已被移除")
 	}
@@ -47,14 +49,66 @@ func deviceAccess(ctx context.Context, db store.DBTX, actor auth.Actor) (device,
 	if err := json.Unmarshal([]byte(permissions), &p); err != nil {
 		return device{}, err
 	}
-	return device{host: "qd-" + strconv.Itoa(nid), enabled: p.PlatformNetwork}, nil
+	var caps []string
+	if rawCaps != "" {
+		_ = json.Unmarshal([]byte(rawCaps), &caps)
+	}
+	return device{host: "qd-" + strconv.Itoa(nid), enabled: p.PlatformNetwork, publicNodes: slices.Contains(caps, wire.CapPublicNodes)}, nil
 }
 
 func readAssignment(ctx context.Context, db store.DBTX, account string) (assignment, error) {
 	var a assignment
 	err := db.QueryRowContext(ctx, `SELECT instance_id,hs_user_id,hs_user_name FROM account_hs
-		WHERE account_id=?`, account).Scan(&a.instance, &a.userID, &a.userName)
+		WHERE account_id=? ORDER BY instance_id LIMIT 1`, account).Scan(&a.instance, &a.userID, &a.userName)
 	return a, err
+}
+
+func readAssignmentForInstance(ctx context.Context, db store.DBTX, account, instanceID string) (assignment, error) {
+	var a assignment
+	err := db.QueryRowContext(ctx, `SELECT instance_id,hs_user_id,hs_user_name FROM account_hs
+		WHERE account_id=? AND instance_id=?`, account, instanceID).Scan(&a.instance, &a.userID, &a.userName)
+	return a, err
+}
+
+func readAssignments(ctx context.Context, db store.DBTX, account string) ([]assignment, error) {
+	rows, err := db.QueryContext(ctx, `SELECT instance_id,hs_user_id,hs_user_name FROM account_hs
+		WHERE account_id=? ORDER BY instance_id`, account)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []assignment
+	for rows.Next() {
+		var a assignment
+		if err := rows.Scan(&a.instance, &a.userID, &a.userName); err != nil {
+			return nil, err
+		}
+		list = append(list, a)
+	}
+	return list, rows.Err()
+}
+
+func (s *Service) readLegacyAssignment(ctx context.Context, db store.DBTX, account, preferred string) (assignment, error) {
+	if preferred != "" {
+		if a, err := readAssignmentForInstance(ctx, db, account, preferred); err == nil {
+			return a, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return assignment{}, err
+		}
+	}
+	list, err := readAssignments(ctx, db, account)
+	if err != nil {
+		return assignment{}, err
+	}
+	if len(list) == 0 {
+		return assignment{}, sql.ErrNoRows
+	}
+	for _, a := range list {
+		if item, err := instance(ctx, db, a.instance); err == nil && s.available(item.Instance) {
+			return a, nil
+		}
+	}
+	return list[0], nil
 }
 
 func (s *Service) available(item Instance) bool {
@@ -92,17 +146,37 @@ func (s *Service) List(ctx context.Context, actor auth.Actor) (wire.LinesRespons
 	if err != nil {
 		return wire.LinesResponse{}, err
 	}
-	line := wire.Line{ID: Platform, Kind: Platform, Name: "公共网络", Enrollment: "managed", Priority: 20, Hostname: d.host}
-	if !d.enabled {
-		line.Reason = "disabled"
-	} else if err := s.setPlatformAvailability(ctx, actor.AccountID, &line); err != nil {
+	settings, err := config.Read(ctx, s.db)
+	if err != nil {
 		return wire.LinesResponse{}, err
+	}
+	mode, fixedNodeID, allowOverride := settings.PublicNetwork.Effective()
+	result := wire.LinesResponse{Rev: revision}
+	if d.publicNodes {
+		policy := wire.PublicNetworkPolicy{Mode: mode, FixedNodeID: fixedNodeID, AllowClientOverride: &allowOverride}
+		result.PublicNetwork = &policy
+		platformLines, err := s.platformLines(ctx, actor.AccountID, d, mode, fixedNodeID)
+		if err != nil {
+			return wire.LinesResponse{}, err
+		}
+		result.Lines = append(result.Lines, platformLines...)
+	} else {
+		line := wire.Line{ID: Platform, Kind: Platform, Name: "公共网络", Enrollment: "managed", Priority: 20, Hostname: d.host}
+		if !d.enabled {
+			line.Reason = "disabled"
+		} else if mode == wire.PublicNetworkModeFixed && fixedNodeID != "" {
+			if err := s.setPlatformAvailabilityForInstance(ctx, actor.AccountID, fixedNodeID, &line); err != nil {
+				return wire.LinesResponse{}, err
+			}
+		} else if err := s.setPlatformAvailability(ctx, actor.AccountID, &line); err != nil {
+			return wire.LinesResponse{}, err
+		}
+		result.Lines = append(result.Lines, line)
 	}
 	personal, err := s.ListPersonal(ctx, actor.AccountID)
 	if err != nil {
 		return wire.LinesResponse{}, err
 	}
-	result := wire.LinesResponse{Rev: revision, Lines: []wire.Line{line}}
 	for _, item := range personal.Lines {
 		result.Lines = append(result.Lines, wire.Line{
 			ID: item.ID, Kind: item.Kind, Name: item.Name, ControlURL: item.ControlURL,
@@ -113,8 +187,111 @@ func (s *Service) List(ctx context.Context, actor auth.Actor) (wire.LinesRespons
 	return result, nil
 }
 
+func (s *Service) platformLines(ctx context.Context, accountID string, d device, mode, fixedNodeID string) ([]wire.Line, error) {
+	if !d.enabled {
+		return []wire.Line{{ID: Platform, Kind: Platform, Name: "公共网络", Enrollment: "managed", Priority: 20, Hostname: d.host, Reason: "disabled"}}, nil
+	}
+	all, err := instances(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	if len(all) == 0 {
+		return []wire.Line{{ID: Platform, Kind: Platform, Name: "公共网络", Enrollment: "managed", Priority: 20, Hostname: d.host, Reason: "capacity"}}, nil
+	}
+	assignedList, err := readAssignments(ctx, s.db, accountID)
+	if err != nil {
+		return nil, err
+	}
+	assigned := make(map[string]bool, len(assignedList))
+	for _, a := range assignedList {
+		assigned[a.instance] = true
+	}
+	selected := selectPlatformInstances(all, assigned, fixedNodeID, s.available)
+	result := make([]wire.Line, 0, len(selected))
+	for _, item := range selected {
+		line := wire.Line{
+			ID: wire.PlatformLineID(item.ID), Kind: Platform, Name: item.Name, NodeID: item.ID,
+			ControlURL: item.ControlURL, Enrollment: "managed", Priority: 20, Hostname: d.host,
+		}
+		switch {
+		case !item.Enabled:
+			line.Reason = "disabled"
+		case !s.available(item.Instance):
+			line.Reason = "unhealthy"
+		case assigned[item.ID] || s.acceptsAssignment(item, false):
+			line.Available = true
+		default:
+			line.Reason = "capacity"
+		}
+		result = append(result, line)
+	}
+	return result, nil
+}
+
+func selectPlatformInstances(all []storedInstance, assigned map[string]bool, fixedNodeID string, available func(Instance) bool) []storedInstance {
+	if len(all) <= wire.MaxPlatformLines {
+		return all
+	}
+	ranked := slices.Clone(all)
+	rank := func(item storedInstance) int {
+		switch {
+		case item.ID == fixedNodeID:
+			return 0
+		case assigned[item.ID] && available(item.Instance):
+			return 1
+		case available(item.Instance) && !item.Drain:
+			return 2
+		case assigned[item.ID]:
+			return 3
+		case item.Enabled:
+			return 4
+		default:
+			return 5
+		}
+	}
+	slices.SortStableFunc(ranked, func(a, b storedInstance) int {
+		if ra, rb := rank(a), rank(b); ra != rb {
+			return ra - rb
+		}
+		if a.OccupiedAccounts() != b.OccupiedAccounts() {
+			return a.OccupiedAccounts() - b.OccupiedAccounts()
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	chosen := ranked[:wire.MaxPlatformLines]
+	slices.SortFunc(chosen, func(a, b storedInstance) int { return strings.Compare(a.ID, b.ID) })
+	return chosen
+}
+
+func (s *Service) setPlatformAvailabilityForInstance(ctx context.Context, accountID, instanceID string, line *wire.Line) error {
+	item, err := instance(ctx, s.db, instanceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		line.Reason = "unhealthy"
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, assignedErr := readAssignmentForInstance(ctx, s.db, accountID, instanceID)
+	if assignedErr != nil && !errors.Is(assignedErr, sql.ErrNoRows) {
+		return assignedErr
+	}
+	line.ControlURL = item.ControlURL
+	switch {
+	case !item.Enabled:
+		line.Reason = "disabled"
+	case !s.available(item.Instance):
+		line.Reason = "unhealthy"
+	case assignedErr == nil || s.acceptsAssignment(item, false):
+		line.Available = true
+	default:
+		line.Reason = "capacity"
+	}
+	return nil
+}
+
 func (s *Service) setPlatformAvailability(ctx context.Context, accountID string, line *wire.Line) error {
-	a, err := readAssignment(ctx, s.db, accountID)
+	a, err := s.readLegacyAssignment(ctx, s.db, accountID, "")
 	switch {
 	case err == nil:
 		item, err := instance(ctx, s.db, a.instance)
@@ -154,7 +331,7 @@ func upstreamError() error {
 	return auth.Reject(wire.CodeUpstreamError, "无法访问公共网络服务")
 }
 
-func (s *Service) assign(ctx context.Context, actor auth.Actor) (assignment, headscale.Client, error) {
+func (s *Service) assign(ctx context.Context, actor auth.Actor, targetInstanceID string) (assignment, headscale.Client, error) {
 	s.changes.Lock()
 	defer s.changes.Unlock()
 	d, err := deviceAccess(ctx, s.db, actor)
@@ -164,41 +341,58 @@ func (s *Service) assign(ctx context.Context, actor auth.Actor) (assignment, hea
 	if !d.enabled {
 		return assignment{}, headscale.Client{}, lineUnavailable()
 	}
-	a, err := readAssignment(ctx, s.db, actor.AccountID)
+	settings, err := config.Read(ctx, s.db)
+	if err != nil {
+		return assignment{}, headscale.Client{}, err
+	}
+	mode, fixedNodeID, allowOverride := settings.PublicNetwork.Effective()
+	if targetInstanceID != "" {
+		if !allowOverride && mode == wire.PublicNetworkModeFixed && targetInstanceID != fixedNodeID {
+			return assignment{}, headscale.Client{}, lineUnavailable()
+		}
+	} else if mode == wire.PublicNetworkModeFixed && fixedNodeID != "" {
+		targetInstanceID = fixedNodeID
+	}
+
+	var a assignment
 	var item storedInstance
 	var newReservation bool
-	if errors.Is(err, sql.ErrNoRows) {
-		item, err = s.candidate(ctx)
+	if targetInstanceID != "" {
+		a, err = readAssignmentForInstance(ctx, s.db, actor.AccountID, targetInstanceID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return assignment{}, headscale.Client{}, auth.Reject(wire.CodeCapacity, "公共网络容量已满")
-		}
-		if err != nil {
-			return assignment{}, headscale.Client{}, err
-		}
-		compact := strings.ReplaceAll(actor.AccountID, "-", "")
-		if len(compact) < 12 {
-			return assignment{}, headscale.Client{}, errors.New("invalid stored account ID")
-		}
-		a = assignment{instance: item.ID, userID: "pending:" + actor.AccountID, userName: "qd-" + compact[:12]}
-		client, keyErr := s.client(item)
-		if keyErr != nil {
-			return assignment{}, headscale.Client{}, keyErr
-		}
-		existing, lookupErr := client.Users(ctx, a.userName)
-		if lookupErr != nil || len(existing) != 0 {
-			return assignment{}, headscale.Client{}, upstreamError()
-		}
-		err = store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
-			if err := auth.RequireActive(ctx, tx, actor); err != nil {
-				return err
+			item, err = instance(ctx, s.db, targetInstanceID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return assignment{}, headscale.Client{}, auth.Reject(wire.CodeNotFound, "找不到该公共网络节点")
 			}
-			_, err := tx.ExecContext(ctx, `INSERT INTO account_hs(account_id,instance_id,hs_user_id,hs_user_name)
-				VALUES(?,?,?,?)`, actor.AccountID, a.instance, a.userID, a.userName)
-			return err
-		})
-		newReservation = err == nil
-	} else if err == nil {
-		item, err = instance(ctx, s.db, a.instance)
+			if err != nil {
+				return assignment{}, headscale.Client{}, err
+			}
+			if !s.available(item.Instance) {
+				return assignment{}, headscale.Client{}, lineUnavailable()
+			}
+			if !s.acceptsAssignment(item, false) {
+				return assignment{}, headscale.Client{}, auth.Reject(wire.CodeCapacity, "公共网络容量已满")
+			}
+			a, err = s.reserveAssignment(ctx, actor, item)
+			newReservation = err == nil
+		} else if err == nil {
+			item, err = instance(ctx, s.db, a.instance)
+		}
+	} else {
+		a, err = s.readLegacyAssignment(ctx, s.db, actor.AccountID, "")
+		if errors.Is(err, sql.ErrNoRows) {
+			item, err = s.candidate(ctx)
+			if errors.Is(err, sql.ErrNoRows) {
+				return assignment{}, headscale.Client{}, auth.Reject(wire.CodeCapacity, "公共网络容量已满")
+			}
+			if err != nil {
+				return assignment{}, headscale.Client{}, err
+			}
+			a, err = s.reserveAssignment(ctx, actor, item)
+			newReservation = err == nil
+		} else if err == nil {
+			item, err = instance(ctx, s.db, a.instance)
+		}
 	}
 	if err != nil {
 		return assignment{}, headscale.Client{}, err
@@ -252,8 +446,44 @@ func (s *Service) assign(ctx context.Context, actor auth.Actor) (assignment, hea
 	return a, client, err
 }
 
+func (s *Service) reserveAssignment(ctx context.Context, actor auth.Actor, item storedInstance) (assignment, error) {
+	compact := strings.ReplaceAll(actor.AccountID, "-", "")
+	if len(compact) < 12 {
+		return assignment{}, errors.New("invalid stored account ID")
+	}
+	a := assignment{instance: item.ID, userID: "pending:" + actor.AccountID, userName: "qd-" + compact[:12]}
+	client, keyErr := s.client(item)
+	if keyErr != nil {
+		return assignment{}, keyErr
+	}
+	existing, lookupErr := client.Users(ctx, a.userName)
+	if lookupErr != nil || len(existing) != 0 {
+		return assignment{}, upstreamError()
+	}
+	err := store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
+		if err := auth.RequireActive(ctx, tx, actor); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO account_hs(account_id,instance_id,hs_user_id,hs_user_name)
+			VALUES(?,?,?,?)`, actor.AccountID, a.instance, a.userID, a.userName)
+		return err
+	})
+	return a, err
+}
+
 func (s *Service) Enroll(ctx context.Context, actor auth.Actor) (wire.LineEnrollResponse, error) {
-	a, client, err := s.assign(ctx, actor)
+	return s.enrollTarget(ctx, actor, "")
+}
+
+func (s *Service) EnrollInstance(ctx context.Context, actor auth.Actor, instanceID string) (wire.LineEnrollResponse, error) {
+	if !wire.ValidPublicNodeID(instanceID) {
+		return wire.LineEnrollResponse{}, auth.Reject(wire.CodeNotFound, "找不到该公共网络节点")
+	}
+	return s.enrollTarget(ctx, actor, instanceID)
+}
+
+func (s *Service) enrollTarget(ctx context.Context, actor auth.Actor, targetInstanceID string) (wire.LineEnrollResponse, error) {
+	a, client, err := s.assign(ctx, actor, targetInstanceID)
 	if err != nil {
 		return wire.LineEnrollResponse{}, err
 	}
@@ -297,7 +527,7 @@ func (s *Service) Enroll(ctx context.Context, actor auth.Actor) (wire.LineEnroll
 		if !d.enabled {
 			return lineUnavailable()
 		}
-		current, err := readAssignment(ctx, tx, actor.AccountID)
+		current, err := readAssignmentForInstance(ctx, tx, actor.AccountID, a.instance)
 		if err != nil {
 			return err
 		}
@@ -394,6 +624,17 @@ func overlayIP(ip netip.Addr) bool {
 }
 
 func (s *Service) ReportNode(ctx context.Context, actor auth.Actor, input wire.LineNodeRequest) (wire.LineNodeResponse, error) {
+	return s.reportTargetNode(ctx, actor, "", input)
+}
+
+func (s *Service) ReportInstanceNode(ctx context.Context, actor auth.Actor, instanceID string, input wire.LineNodeRequest) (wire.LineNodeResponse, error) {
+	if !wire.ValidPublicNodeID(instanceID) {
+		return wire.LineNodeResponse{}, auth.Reject(wire.CodeNotFound, "找不到该公共网络节点")
+	}
+	return s.reportTargetNode(ctx, actor, instanceID, input)
+}
+
+func (s *Service) reportTargetNode(ctx context.Context, actor auth.Actor, targetInstanceID string, input wire.LineNodeRequest) (wire.LineNodeResponse, error) {
 	d, err := deviceAccess(ctx, s.db, actor)
 	if err != nil {
 		return wire.LineNodeResponse{}, err
@@ -405,7 +646,23 @@ func (s *Service) ReportNode(ctx context.Context, actor auth.Actor, input wire.L
 	if err != nil || len(input.Hostname) > 253 {
 		return wire.LineNodeResponse{}, auth.Reject(wire.CodeBadRequest, "节点地址或主机名无效")
 	}
-	a, err := readAssignment(ctx, s.db, actor.AccountID)
+	var a assignment
+	lineID := Platform
+	if targetInstanceID != "" {
+		lineID = wire.PlatformLineID(targetInstanceID)
+		a, err = readAssignmentForInstance(ctx, s.db, actor.AccountID, targetInstanceID)
+	} else {
+		settings, readErr := config.Read(ctx, s.db)
+		if readErr != nil {
+			return wire.LineNodeResponse{}, readErr
+		}
+		mode, fixedNodeID, _ := settings.PublicNetwork.Effective()
+		preferred := ""
+		if mode == wire.PublicNetworkModeFixed {
+			preferred = fixedNodeID
+		}
+		a, err = s.readLegacyAssignment(ctx, s.db, actor.AccountID, preferred)
+	}
 	if errors.Is(err, sql.ErrNoRows) || err == nil && !headscale.ValidID(a.userID) {
 		return wire.LineNodeResponse{}, lineUnavailable()
 	}
@@ -455,7 +712,7 @@ func (s *Service) ReportNode(ctx context.Context, actor auth.Actor, input wire.L
 		if !current.enabled {
 			return lineUnavailable()
 		}
-		owner, err := readAssignment(ctx, tx, actor.AccountID)
+		owner, err := readAssignmentForInstance(ctx, tx, actor.AccountID, a.instance)
 		if err != nil {
 			return err
 		}
@@ -463,6 +720,10 @@ func (s *Service) ReportNode(ctx context.Context, actor auth.Actor, input wire.L
 			return lineUnavailable()
 		}
 		if err := requireNoCleanup(ctx, tx, a, current.host); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM device_nodes WHERE device_uuid=? AND hs_instance_id=? AND line_id<>?`,
+			actor.DeviceUUID, a.instance, lineID); err != nil {
 			return err
 		}
 		result, err := tx.ExecContext(ctx, `INSERT INTO device_nodes
@@ -473,7 +734,7 @@ func (s *Service) ReportNode(ctx context.Context, actor auth.Actor, input wire.L
 				WHERE device_nodes.verified<>excluded.verified OR device_nodes.ip<>excluded.ip
 					OR device_nodes.hs_node_id IS NOT excluded.hs_node_id OR device_nodes.account_id IS NOT excluded.account_id
 					OR device_nodes.hs_instance_id IS NOT excluded.hs_instance_id`,
-			actor.DeviceUUID, Platform, actor.AccountID, a.instance, verifiedIP, d.host, nodeID, verified, s.clock.Now().Unix())
+			actor.DeviceUUID, lineID, actor.AccountID, a.instance, verifiedIP, d.host, nodeID, verified, s.clock.Now().Unix())
 		if err != nil {
 			return err
 		}

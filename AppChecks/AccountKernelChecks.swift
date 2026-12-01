@@ -175,7 +175,23 @@ struct AccountKernelChecks {
         let decoded = try JSONDecoder().decode(DiagnosticRoute.self, from: JSONEncoder().encode(diagnostic))
         try check(decoded.accountLineName == running.name && decoded.tailnetPath == "derp",
                   "the diagnostic route lost its measured account line and DERP path")
-        print("PASS account-line visibility, kernel toggle, and one-shot interactive browser handoff")
+
+        let nodeA = AccountLineState(id: "pf_east", kind: "platform", name: "华东节点", nodeID: "east",
+                                     enrollment: "managed", enabled: true, state: .running, ip: "100.64.1.2", latencyMs: 18)
+        let nodeB = AccountLineState(id: "pf_west", kind: "platform", name: "美西节点", nodeID: "west",
+                                     enrollment: "managed", enabled: true, state: .running, ip: "100.64.2.2", latencyMs: 120)
+        let multi = AccountStateSnapshot(rev: 10, phase: .loggedIn, server: server, account: account, device: device,
+                                         lines: [nodeA, nodeB], publicNetwork: AccountPublicNetworkState(mode: "auto"))
+        await bridge.publish(multi)
+        await model.refresh(force: true)
+        model.setPublicNetworkMode("fixed", fixedNodeID: "east")
+        try await until("public network mode did not update to fixed east") {
+            model.snapshot?.publicNetwork?.mode == "fixed" && model.snapshot?.publicNetwork?.fixedNodeID == "east" && !model.busy
+        }
+        let allMutations = await bridge.lineMutations()
+        try check(allMutations.last == "publicNetwork:fixed:east",
+                  "setPublicNetworkMode did not send expected RPC: \(allMutations)")
+        print("PASS account-line visibility, kernel toggle, public node mode, and one-shot interactive browser handoff")
     }
 
     @MainActor
@@ -198,7 +214,7 @@ struct AccountKernelChecks {
 
 private actor LineFixture: AccountKernelBridge {
     private struct Request: Decodable {
-        struct Parameters: Decodable { let line: String?; let enabled: Bool? }
+        struct Parameters: Decodable { let line: String?; let enabled: Bool?; let mode: String?; let fixedNodeID: String? }
         let id: UInt64
         let op: String
         let params: Parameters
@@ -220,6 +236,17 @@ private actor LineFixture: AccountKernelBridge {
         let encoder = JSONEncoder()
         if request.op == "account.state" {
             return try encoder.encode(Reply(id: request.id, result: snapshot))
+        }
+        if request.op == "account.publicNetwork.set" {
+            let mode = request.params.mode ?? ""
+            let fixed = request.params.fixedNodeID ?? ""
+            mutations.append("publicNetwork:\(mode):\(fixed)")
+            let updated = AccountPublicNetworkState(mode: mode.isEmpty ? "auto" : mode,
+                                                    fixedNodeID: fixed.isEmpty ? nil : fixed,
+                                                    override: !mode.isEmpty)
+            snapshot = .init(rev: snapshot.rev + 1, phase: snapshot.phase, server: snapshot.server, account: snapshot.account,
+                             device: snapshot.device, lines: snapshot.lines, publicNetwork: updated)
+            return try encoder.encode(Reply(id: request.id, result: updated))
         }
         guard let id = request.params.line, let line = snapshot.lines.first(where: { $0.id == id }) else {
             throw AccountKernelError(code: "invalid", message: "Unexpected fixture request")

@@ -43,6 +43,31 @@ type Options struct {
 	AllowLoopbackHTTP bool
 	Nodes             NodeController
 	LocalAddresses    func() []netip.Addr
+	ProbeLatency      func(ctx context.Context, line wire.Line) (int, bool)
+}
+
+type PeerProbe struct {
+	Reachable bool
+	Direct    bool
+	LatencyMs int
+}
+
+type PeerPinger interface {
+	PeerPing(ctx context.Context, lineID string, ip netip.Addr) (PeerProbe, error)
+}
+
+type PublicNetworkPreference struct {
+	Mode        string `json:"mode,omitempty"`
+	FixedNodeID string `json:"fixedNodeID,omitempty"`
+}
+
+type PublicNetworkSnapshot struct {
+	Mode                string `json:"mode"`
+	FixedNodeID         string `json:"fixedNodeID,omitempty"`
+	Override            bool   `json:"override"`
+	ServerMode          string `json:"serverMode"`
+	ServerFixedNodeID   string `json:"serverFixedNodeID,omitempty"`
+	AllowClientOverride bool   `json:"allowClientOverride"`
 }
 
 type Phase string
@@ -152,6 +177,7 @@ type LineSnapshot struct {
 	ID                  string `json:"id"`
 	Kind                string `json:"kind"`
 	Name                string `json:"name"`
+	NodeID              string `json:"nodeID,omitempty"`
 	ControlURL          string `json:"controlURL,omitempty"`
 	Enrollment          string `json:"enrollment"`
 	CredentialExpiresAt *int64 `json:"credentialExpiresAt,omitempty"`
@@ -161,6 +187,7 @@ type LineSnapshot struct {
 	AuthURL             string `json:"authURL"`
 	Message             string `json:"message"`
 	Peers               int    `json:"peers"`
+	LatencyMs           int    `json:"latencyMs,omitempty"`
 }
 
 type Notice struct {
@@ -179,6 +206,7 @@ type Snapshot struct {
 	Account       *AccountSnapshot            `json:"account"`
 	Device        DeviceSnapshot              `json:"device"`
 	Lines         []LineSnapshot              `json:"lines"`
+	PublicNetwork *PublicNetworkSnapshot      `json:"publicNetwork,omitempty"`
 	RelayConfigs  []wire.RelayConfig          `json:"relayConfigs,omitempty"`
 	Devices       []PeerSnapshot              `json:"devices"`
 	Settings      Settings                    `json:"settings"`

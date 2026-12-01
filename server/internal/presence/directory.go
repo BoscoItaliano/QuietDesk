@@ -4,24 +4,38 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"slices"
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/config"
 )
 
+type rawDeviceNode struct {
+	lineID     string
+	instanceID string
+	ip         string
+}
+
 func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.DirectoryResponse, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	now := s.clock.Now()
+	settings, err := config.Read(ctx, s.db)
+	if err != nil {
+		return wire.DirectoryResponse{}, err
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT a.directory_rev,COALESCE(json_extract(a.perms_json,'$.idConnectIn'),1),
 		COALESCE(json_extract(a.perms_json,'$.idConnectOut'),1),d.uuid,d.nid,d.name,d.platform,d.model,d.app_version,
-		d.caps_json,d.native_device_id,COALESCE(d.last_seen_at,0),d.presence_epoch,n.line_id,n.ip
+		d.caps_json,d.native_device_id,COALESCE(d.last_seen_at,0),d.presence_epoch,n.line_id,n.hs_instance_id,n.ip
 		FROM accounts a JOIN devices d ON d.account_id=a.id AND d.status='active'
-		LEFT JOIN account_hs h ON h.account_id=d.account_id
 		LEFT JOIN settings server_settings ON server_settings.key='server'
 		LEFT JOIN device_nodes n ON n.device_uuid=d.uuid AND n.account_id=d.account_id AND (
-			(n.line_id='platform' AND n.verified=1 AND n.hs_instance_id=h.instance_id)
+			(
+				n.hs_instance_id IS NOT NULL AND n.verified=1
+				AND EXISTS(SELECT 1 FROM account_hs h WHERE h.account_id=d.account_id AND h.instance_id=n.hs_instance_id)
+				AND EXISTS(SELECT 1 FROM hs_instances i WHERE i.id=n.hs_instance_id AND i.enabled=1)
+			)
 			OR (
 				n.line_id<>'platform' AND n.verified=0 AND n.hs_instance_id IS NULL AND n.hs_node_id IS NULL
 				AND COALESCE(json_extract(server_settings.value_json,'$.personalLines'),?)=1
@@ -40,35 +54,43 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 	}
 	defer rows.Close()
 	reply := wire.DirectoryResponse{Devices: []wire.DirectoryDevice{}}
+	rawNodes := make(map[string][]rawDeviceNode)
+	requesterPublicNodes := false
+	requesterLegacyInstance := ""
 	for rows.Next() {
 		var device wire.DirectoryDevice
 		var permissions wire.IDConnectPermissions
 		var caps string
 		var epoch int64
-		var line, ip sql.NullString
+		var line, instanceID, ip sql.NullString
 		if err := rows.Scan(&reply.Rev, &permissions.In, &permissions.Out, &device.UUID, &device.NID, &device.Name, &device.Platform, &device.Model,
-			&device.AppVersion, &caps, &device.NativeDeviceID, &device.LastSeen, &epoch, &line, &ip); err != nil {
+			&device.AppVersion, &caps, &device.NativeDeviceID, &device.LastSeen, &epoch, &line, &instanceID, &ip); err != nil {
 			return wire.DirectoryResponse{}, err
 		}
 		if reply.Permissions == nil {
 			reply.Permissions = &permissions
 		}
-		if last := len(reply.Devices) - 1; last >= 0 && reply.Devices[last].UUID == device.UUID {
-			if reply.Devices[last].Online && line.Valid {
-				reply.Devices[last].Lines = append(reply.Devices[last].Lines, wire.DirectoryLine{Line: line.String, IP: ip.String})
+		if line.Valid {
+			rawNodes[device.UUID] = append(rawNodes[device.UUID], rawDeviceNode{
+				lineID: line.String, instanceID: instanceID.String, ip: ip.String,
+			})
+			if device.UUID == actor.DeviceUUID && instanceID.Valid && requesterLegacyInstance == "" {
+				requesterLegacyInstance = instanceID.String
 			}
+		}
+		if last := len(reply.Devices) - 1; last >= 0 && reply.Devices[last].UUID == device.UUID {
 			continue
 		}
 		if err := json.Unmarshal([]byte(caps), &device.Caps); err != nil {
 			return wire.DirectoryResponse{}, err
 		}
+		if device.UUID == actor.DeviceUUID {
+			requesterPublicNodes = slices.Contains(device.Caps, wire.CapPublicNodes)
+		}
 		if current, found := s.observations[member{actor.AccountID, device.UUID}]; found && current.epoch == epoch {
 			device.LastSeen = current.seen.Unix()
 			if current.online(now) {
 				updateOnline(&device, current.state)
-				if line.Valid {
-					device.Lines = []wire.DirectoryLine{{Line: line.String, IP: ip.String}}
-				}
 			}
 		}
 		reply.Devices = append(reply.Devices, device)
@@ -76,13 +98,24 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 	if err := rows.Err(); err != nil {
 		return wire.DirectoryResponse{}, err
 	}
+	rows.Close()
 	if len(reply.Devices) == 0 {
-		rows.Close()
 		err := auth.RequireActive(ctx, s.db, actor)
 		if err == nil {
 			err = auth.Reject(wire.CodeUnavailable, "服务暂不可用")
 		}
 		return wire.DirectoryResponse{}, err
+	}
+	legacyInstance := ""
+	if !requesterPublicNodes {
+		mode, fixedNodeID, _ := settings.PublicNetwork.Effective()
+		if mode == wire.PublicNetworkModeFixed && fixedNodeID != "" {
+			legacyInstance = fixedNodeID
+		} else if requesterLegacyInstance != "" {
+			legacyInstance = requesterLegacyInstance
+		} else {
+			_ = s.db.QueryRowContext(ctx, `SELECT instance_id FROM account_hs WHERE account_id=? ORDER BY instance_id LIMIT 1`, actor.AccountID).Scan(&legacyInstance)
+		}
 	}
 	nativeIDs := make(map[string]int, len(reply.Devices))
 	accountIDs := make(map[string]bool, len(reply.Devices))
@@ -98,8 +131,66 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 		if nativeIDs[id] > 1 || id != device.UUID && accountIDs[id] {
 			device.NativeDeviceID = ""
 		}
+		if !device.Online {
+			continue
+		}
+		nodes := rawNodes[device.UUID]
+		if len(nodes) == 0 {
+			continue
+		}
+		obs := s.observations[member{actor.AccountID, device.UUID}]
+		device.Lines = projectDirectoryLines(nodes, obs.state, requesterPublicNodes, legacyInstance)
 	}
 	return reply, nil
+}
+
+func projectDirectoryLines(nodes []rawDeviceNode, state wire.PresenceRequest, requesterPublicNodes bool, legacyInstance string) []wire.DirectoryLine {
+	peerSupportsPublicNodes := slices.Contains(state.Caps, wire.CapPublicNodes)
+	runningPlatform := make(map[string]bool)
+	latencies := make(map[string]int, len(state.Lines))
+	for _, reported := range state.Lines {
+		if reported.LatencyMs > 0 {
+			latencies[reported.Line] = reported.LatencyMs
+		}
+		if reported.State == "running" {
+			if instanceID, ok := wire.PlatformInstanceID(reported.Line); ok {
+				runningPlatform[instanceID] = true
+			}
+		}
+	}
+	seen := make(map[string]bool, len(nodes))
+	var out []wire.DirectoryLine
+	for _, node := range nodes {
+		if node.instanceID != "" {
+			if peerSupportsPublicNodes && len(runningPlatform) > 0 && !runningPlatform[node.instanceID] {
+				continue
+			}
+			lineID := "platform"
+			var latencyMs int
+			if requesterPublicNodes {
+				lineID = wire.PlatformLineID(node.instanceID)
+				if ms := latencies[lineID]; ms > 0 {
+					latencyMs = ms
+				} else if ms := latencies["platform"]; ms > 0 {
+					latencyMs = ms
+				}
+			} else if node.instanceID != legacyInstance {
+				continue
+			}
+			if seen[lineID] {
+				continue
+			}
+			seen[lineID] = true
+			out = append(out, wire.DirectoryLine{Line: lineID, IP: node.ip, LatencyMs: latencyMs})
+			continue
+		}
+		if seen[node.lineID] {
+			continue
+		}
+		seen[node.lineID] = true
+		out = append(out, wire.DirectoryLine{Line: node.lineID, IP: node.ip})
+	}
+	return out
 }
 
 func updateOnline(device *wire.DirectoryDevice, state wire.PresenceRequest) {

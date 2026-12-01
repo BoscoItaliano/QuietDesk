@@ -1,6 +1,6 @@
 //! Native controls and layout for the QuietDesk workspace.
 
-use super::account_lines::{self, Field, LINE_PAGE_STATUS, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
+use super::account_lines::{self, Field, LINE_NEXT, LINE_PAGE_STATUS, LINE_PREV, LINE_PUBLIC_MODE, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
 use super::account_ui::*;
 
 use super::device_table;
@@ -339,6 +339,8 @@ pub(super) struct Workspace {
     account_signed_in: Cell<bool>,
     account_destination: Cell<bool>,
     account_lines: Cell<[Visibility; LINE_ROWS]>,
+    account_lines_public_mode: Cell<bool>,
+    account_lines_paging: Cell<bool>,
     controls: Vec<Control>,
 }
 
@@ -735,7 +737,14 @@ impl Workspace {
         )?;
         add(
             Area::Page(AccountLines),
-            &[(title, 0, "账号线路", 0, 87, -164, 36), (Button, LINE_WEB, "管理个人线路", -137, 93, 130, 32), (small, LINE_PAGE_STATUS, "", 0, 457, 0, 23)],
+            &[
+                (title, 0, "账号线路", 0, 87, 112, 36),
+                (Combo, LINE_PUBLIC_MODE, "", 118, 94, -150, 220),
+                (Button, LINE_WEB, "管理个人线路", -137, 93, 130, 32),
+                (small, LINE_PAGE_STATUS, "", 0, 457, -150, 23),
+                (Button, LINE_PREV, "上一页", -140, 454, 66, 26),
+                (Button, LINE_NEXT, "下一页", -68, 454, 66, 26),
+            ],
         )?;
         for row in 0..LINE_ROWS {
             let y = 135 + row as i32 * 107;
@@ -866,6 +875,8 @@ impl Workspace {
             account_signed_in: Cell::new(false),
             account_destination: Cell::new(false),
             account_lines: Cell::new([Visibility::default(); LINE_ROWS]),
+            account_lines_public_mode: Cell::new(false),
+            account_lines_paging: Cell::new(false),
             controls,
         };
         workspace.update_fonts();
@@ -1045,6 +1056,14 @@ impl Workspace {
         }
     }
 
+    pub(super) fn show_account_lines_controls(&self, public_mode: bool, paging: bool) {
+        let changed = self.account_lines_public_mode.replace(public_mode) != public_mode
+            || self.account_lines_paging.replace(paging) != paging;
+        if changed && self.page.get() == Page::AccountLines {
+            self.layout();
+        }
+    }
+
     pub(super) fn account_destination(&self, account: bool) {
         if self.account_destination.replace(account) != account {
             self.layout();
@@ -1177,6 +1196,8 @@ impl Workspace {
                     EMPTY_DEVICES => self.device_count.get() == 0,
                     CONTINUE_CONNECTION => self.draft_available.get(),
                     TAB_ID_SHARING | TAB_ACCOUNT_LINES | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY => signed_in,
+                    LINE_PUBLIC_MODE => signed_in && self.account_lines_public_mode.get(),
+                    LINE_PREV | LINE_NEXT => signed_in && self.account_lines_paging.get(),
                     ID_OPEN_REASON => !signed_in,
                     _ => true,
                 };
@@ -1397,7 +1418,7 @@ impl Workspace {
             TAB_UPDATES => ButtonKind::Tab { selected: page == Page::Updates },
             TAB_TAILSCALE => ButtonKind::Tab { selected: page == Page::Tailscale },
             TAB_ACCOUNT_LINES => ButtonKind::Tab { selected: page == Page::AccountLines },
-            LINE_WEB => ButtonKind::Secondary,
+            LINE_WEB | LINE_PREV | LINE_NEXT => ButtonKind::Secondary,
             id if account_lines::command(id).is_some() => ButtonKind::Secondary,
             CONNECT | DETAIL_CONNECT | NEW_CONNECTION_PAGE | UPDATE_ACTION | TAILSCALE_LOGIN | HEADSCALE_LOGIN | RETURN_CONNECTION | FINISH_MANAGING
             | ACCOUNT_LOGIN | ACCOUNT_CONNECT | ID_CONNECT | ID_LIST_ADD => ButtonKind::Primary,

@@ -26,6 +26,9 @@ type networkPage struct {
 	GrantCounts          map[string]int
 	Migrations           []lines.Migration
 	MigrationBatches     []lines.MigrationBatch
+	RoutingMode          string
+	FixedNodeID          string
+	AllowClientOverride  bool
 }
 
 func defaultInstance() lines.InstanceConfig {
@@ -88,6 +91,15 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 			err = w.Lines.ClearOrphan(ctx, id, collected(request, "node"))
 		case "drain", "resume":
 			err = w.Lines.SetDrain(ctx, id, action == "drain")
+		case "routing":
+			allow := request.PostForm.Has("allowClientOverride")
+			actor := auth.Actor{AccountID: session.Account.ID, IP: w.ClientIP(request)}
+			err = w.Lines.SetPublicNetworkPolicy(ctx, actor, wire.PublicNetworkPolicy{
+				Mode:                collected(request, "routingMode"),
+				FixedNodeID:         collected(request, "fixedNodeID"),
+				AllowClientOverride: &allow,
+			})
+			id = "public-network"
 		case "migrate", "migrate-batch", "rollback":
 			id, committed, err = w.changeMigration(request, action)
 		default:
@@ -98,6 +110,8 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 			page.Problem = "实例已有策略。确认覆盖后重新提交，新增实例时需要重新输入 API Key。"
 		} else if err != nil && !committed {
 			_, page.Problem = displayError(err)
+		} else if action == "routing" {
+			page.Message = "公共网络调度模式已保存"
 		} else {
 			if auditErr := w.record(ctx, w.DB, session, request, "admin.network."+action, id); auditErr != nil {
 				page.Problem = "网络操作已执行，审计写入失败。"
@@ -110,7 +124,12 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 			}
 		}
 	}
-	var err error
+	settings, err := config.Read(ctx, w.DB)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	data.RoutingMode, data.FixedNodeID, data.AllowClientOverride = settings.PublicNetwork.Effective()
 	data.Instances, err = w.Lines.ListInstances(ctx)
 	if err != nil {
 		w.fail(response, request, session, err)

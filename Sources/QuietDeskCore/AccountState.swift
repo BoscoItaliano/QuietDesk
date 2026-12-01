@@ -36,15 +36,18 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public let platformRelay: Bool
     public let idConnect: Bool
     public let personalLines: Bool
+    public let publicNodeSelection: Bool?
     public let reports: Bool?
     public let mailConfigured: Bool?
 
     public init(platformNetwork: Bool = false, platformRelay: Bool = false, idConnect: Bool = false,
-                personalLines: Bool = false, reports: Bool? = nil, mailConfigured: Bool? = nil) {
+                personalLines: Bool = false, publicNodeSelection: Bool? = nil, reports: Bool? = nil,
+                mailConfigured: Bool? = nil) {
         self.platformNetwork = platformNetwork
         self.platformRelay = platformRelay
         self.idConnect = idConnect
         self.personalLines = personalLines
+        self.publicNodeSelection = publicNodeSelection
         self.reports = reports
         self.mailConfigured = mailConfigured
     }
@@ -128,6 +131,7 @@ public struct AccountLineState: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let kind: String
     public let name: String
+    public let nodeID: String?
     public let enrollment: String
     public let enabled: Bool
     public let state: Phase
@@ -135,15 +139,17 @@ public struct AccountLineState: Codable, Equatable, Identifiable, Sendable {
     public let authURL: String
     public let message: String
     public let peers: Int
+    public let latencyMs: Int?
     public let controlURL: String?
     public let credentialExpiresAt: Int64?
 
-    public init(id: String, kind: String, name: String, enrollment: String, enabled: Bool,
+    public init(id: String, kind: String, name: String, nodeID: String? = nil, enrollment: String, enabled: Bool,
                 state: Phase, ip: String = "", authURL: String = "", message: String = "", peers: Int = 0,
-                controlURL: String? = nil, credentialExpiresAt: Int64? = nil) {
+                latencyMs: Int? = nil, controlURL: String? = nil, credentialExpiresAt: Int64? = nil) {
         self.id = id
         self.kind = kind
         self.name = name
+        self.nodeID = nodeID
         self.enrollment = enrollment
         self.enabled = enabled
         self.state = state
@@ -151,8 +157,28 @@ public struct AccountLineState: Codable, Equatable, Identifiable, Sendable {
         self.authURL = authURL
         self.message = message
         self.peers = peers
+        self.latencyMs = latencyMs
         self.controlURL = controlURL
         self.credentialExpiresAt = credentialExpiresAt
+    }
+}
+
+public struct AccountPublicNetworkState: Codable, Equatable, Sendable {
+    public let mode: String
+    public let fixedNodeID: String?
+    public let override: Bool
+    public let serverMode: String
+    public let serverFixedNodeID: String?
+    public let allowClientOverride: Bool
+
+    public init(mode: String = "auto", fixedNodeID: String? = nil, override: Bool = false,
+                serverMode: String = "auto", serverFixedNodeID: String? = nil, allowClientOverride: Bool = true) {
+        self.mode = mode
+        self.fixedNodeID = fixedNodeID
+        self.override = override
+        self.serverMode = serverMode
+        self.serverFixedNodeID = serverFixedNodeID
+        self.allowClientOverride = allowClientOverride
     }
 }
 
@@ -232,6 +258,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
     public let account: AccountProfileState?
     public let device: AccountLocalDeviceState
     public let lines: [AccountLineState]
+    public let publicNetwork: AccountPublicNetworkState?
     public let devices: [AccountPeerState]
     public let settings: AccountSettingsState
     public let revoked: [UUID]
@@ -243,7 +270,8 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
 
     public init(rev: UInt64, phase: AccountPhase, server: AccountServerState = .init(),
                 login: AccountLoginState = .init(), account: AccountProfileState? = nil,
-                device: AccountLocalDeviceState, lines: [AccountLineState] = [], devices: [AccountPeerState] = [],
+                device: AccountLocalDeviceState, lines: [AccountLineState] = [],
+                publicNetwork: AccountPublicNetworkState? = nil, devices: [AccountPeerState] = [],
                 settings: AccountSettingsState = .init(), revoked: [UUID] = [], notices: [AccountNoticeState] = [],
                 revokedAt: [String: Int64]? = nil, idConnect: AccountIDConnectState? = nil,
                 endedSessions: [String]? = nil, relayConfigs: [AccountRelayConfig]? = nil) {
@@ -254,6 +282,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
         self.account = account
         self.device = device
         self.lines = lines
+        self.publicNetwork = publicNetwork
         self.devices = devices
         self.settings = settings
         self.revoked = revoked

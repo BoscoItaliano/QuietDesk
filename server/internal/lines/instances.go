@@ -16,7 +16,10 @@ import (
 	"unicode"
 
 	"quietdesk/account/wire"
+	"quietdesk/server/internal/audit"
+	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/clock"
+	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/events"
 	"quietdesk/server/internal/headscale"
 	"quietdesk/server/internal/lineprovider"
@@ -325,6 +328,15 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 		return Instance{}, err
 	}
 	err = store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
+		if !cfg.Enabled {
+			settings, readErr := config.Read(ctx, tx)
+			if readErr != nil {
+				return readErr
+			}
+			if settings.PublicNetwork.Mode == wire.PublicNetworkModeFixed && settings.PublicNetwork.FixedNodeID == cfg.ID {
+				return auth.Reject(wire.CodeNotAllowed, "该实例已设为公共网络固定节点，请先更改调度模式后再停用")
+			}
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO hs_instances
 			(id,name,control_url,management_url,api_key,api_key_expires_at,max_accounts,max_nodes,
 			isolation,grants_enabled,max_active_grants,enabled,health_json,policy_hash)
@@ -366,6 +378,13 @@ func (s *Service) DeleteInstance(ctx context.Context, id string) error {
 	worker.operation.Lock()
 	defer worker.operation.Unlock()
 	return store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
+		settings, err := config.Read(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if settings.PublicNetwork.Mode == wire.PublicNetworkModeFixed && settings.PublicNetwork.FixedNodeID == id {
+			return auth.Reject(wire.CodeNotAllowed, "该实例已设为公共网络固定节点，请先更改调度模式后再删除")
+		}
 		used, err := resourcesInUse(ctx, tx, id)
 		if err != nil {
 			return err
@@ -403,7 +422,11 @@ func (s *Service) changed(ctx context.Context, tx *sql.Tx, id string) error {
 	if err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT account_id FROM account_hs WHERE instance_id=?", id)
+	rows, err := tx.QueryContext(ctx, `SELECT account_id FROM account_hs WHERE instance_id=?
+		UNION SELECT a.id FROM accounts a
+		WHERE a.status='active' AND COALESCE(json_extract(a.perms_json,'$.platformNetwork'),1)=1
+			AND EXISTS(SELECT 1 FROM devices d WHERE d.account_id=a.id AND d.status='active'
+				AND EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?))`, id, wire.CapPublicNodes)
 	if err != nil {
 		return err
 	}
@@ -429,6 +452,83 @@ func (s *Service) changed(ctx context.Context, tx *sql.Tx, id string) error {
 		}
 	}
 	return nil
+}
+
+func (s *Service) SetPublicNetworkPolicy(ctx context.Context, actor auth.Actor, policy wire.PublicNetworkPolicy) error {
+	switch policy.Mode {
+	case "", wire.PublicNetworkModeAuto:
+		policy.Mode = wire.PublicNetworkModeAuto
+		policy.FixedNodeID = ""
+	case wire.PublicNetworkModeFixed:
+		if !wire.ValidPublicNodeID(policy.FixedNodeID) {
+			return auth.Reject(wire.CodeBadRequest, "请选择有效的固定公共网络节点")
+		}
+	default:
+		return auth.Reject(wire.CodeBadRequest, "请选择有效的公共网络调度模式")
+	}
+	if !policy.Valid() {
+		return auth.Reject(wire.CodeBadRequest, "公共网络调度策略无效")
+	}
+	s.changes.Lock()
+	defer s.changes.Unlock()
+	return store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
+		if policy.Mode == wire.PublicNetworkModeFixed {
+			item, err := instance(ctx, tx, policy.FixedNodeID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return auth.Reject(wire.CodeBadRequest, "指定的固定公共网络节点不存在")
+			}
+			if err != nil {
+				return err
+			}
+			if !item.Enabled {
+				return auth.Reject(wire.CodeBadRequest, "请先启用目标实例，再将其设为固定节点")
+			}
+		}
+		if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
+			settings.PublicNetwork = policy
+			return nil
+		}); err != nil {
+			return err
+		}
+		revision, err := bumpRevision(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if s.events != nil {
+			rows, err := tx.QueryContext(ctx, `SELECT a.id FROM accounts a
+				WHERE a.status='active' AND EXISTS(SELECT 1 FROM devices d WHERE d.account_id=a.id AND d.status='active')`)
+			if err != nil {
+				return err
+			}
+			var accounts []string
+			for rows.Next() {
+				var account string
+				if err := rows.Scan(&account); err != nil {
+					rows.Close()
+					return err
+				}
+				accounts = append(accounts, account)
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return err
+			}
+			for _, account := range accounts {
+				if err := s.events.Publish(ctx, tx, events.Notification{AccountID: account, Type: wire.EventLinesChanged, Data: wire.RevisionEvent{Rev: revision}}); err != nil {
+					return err
+				}
+				if err := s.events.Publish(ctx, tx, events.Notification{AccountID: account, Type: wire.EventDirectoryChanged}); err != nil {
+					return err
+				}
+			}
+		}
+		mode, fixedID, allowOverride := policy.Effective()
+		return (audit.Log{Clock: s.clock}).Write(ctx, tx, audit.Entry{
+			ActorKind: "admin", ActorID: actor.AccountID, Action: "admin.network.routing", Target: "public-network", IP: actor.IP,
+			Detail: map[string]any{"mode": mode, "fixedNodeID": fixedID, "allowClientOverride": allowOverride},
+		})
+	})
 }
 
 func bumpRevision(ctx context.Context, db store.DBTX) (int64, error) {

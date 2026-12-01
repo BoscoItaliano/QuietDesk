@@ -230,7 +230,7 @@ func (s *Service) currentOrphans(ctx context.Context, id string, nodes []headsca
 	rows, err := s.db.QueryContext(ctx, `SELECT n.hs_node_id,'','' FROM device_nodes n
 		JOIN devices d ON d.uuid=n.device_uuid AND n.account_id=d.account_id
 		JOIN account_hs a ON a.account_id=d.account_id AND a.instance_id=n.hs_instance_id
-		WHERE n.line_id='platform' AND n.hs_instance_id=?1 AND n.verified=1 AND d.status='active'
+		WHERE n.hs_instance_id=?1 AND n.verified=1 AND d.status='active'
 		UNION SELECT n.node_id,m.source_user_id,n.hostname FROM hs_migration_nodes n JOIN hs_migrations m ON m.account_id=n.account_id
 		WHERE m.source_id=?1 AND m.active=1 AND n.state=0`, id)
 	if err != nil {

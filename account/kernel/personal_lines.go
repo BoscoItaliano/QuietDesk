@@ -12,7 +12,7 @@ type lineLoginRequest struct {
 }
 
 func (k *Kernel) StartLineLogin(id string) error {
-	if id == "platform" || !wire.ValidLineID(id) {
+	if wire.IsPlatformLineID(id) || !wire.ValidLineID(id) {
 		return ErrInvalid
 	}
 	k.mu.Lock()
@@ -129,7 +129,7 @@ func sameLineExpiry(a, b wire.Line) bool {
 }
 
 func validPersonalLine(line wire.Line, loopback bool) bool {
-	if line.ID == "platform" || !wire.ValidDeviceName(line.Name) ||
+	if wire.IsPlatformLineID(line.ID) || !wire.ValidDeviceName(line.Name) ||
 		line.Kind == "headscale" && !wire.ValidTailnetControlURL(line.ControlURL, loopback) ||
 		line.Kind == "tailscale" && line.ControlURL != "" {
 		return false

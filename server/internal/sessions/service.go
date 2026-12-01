@@ -51,22 +51,23 @@ type Service struct {
 }
 
 type party struct {
-	actor                    auth.Actor
-	epoch                    int64
-	host                     wire.SessionHost
-	name                     string
-	active, in, out, capable bool
+	actor                                 auth.Actor
+	epoch                                 int64
+	host                                  wire.SessionHost
+	name                                  string
+	active, in, out, capable, publicNodes bool
 }
 
 const partySQL = `SELECT d.uuid,d.account_id,d.presence_epoch,d.nid,d.name,d.platform,a.display_name,
 	d.status='active' AND a.status='active', COALESCE(json_extract(a.perms_json,'$.idConnectIn'),1),
-	COALESCE(json_extract(a.perms_json,'$.idConnectOut'),1),EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value='host')
+	COALESCE(json_extract(a.perms_json,'$.idConnectOut'),1),EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value='host'),
+	EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value='public-nodes1')
 	FROM devices d JOIN accounts a ON a.id=d.account_id `
 
 func findParty(ctx context.Context, db store.DBTX, where string, value any) (party, error) {
 	var p party
 	err := db.QueryRowContext(ctx, partySQL+where, value).Scan(&p.actor.DeviceUUID, &p.actor.AccountID, &p.epoch,
-		&p.host.NID, &p.host.Name, &p.host.Platform, &p.name, &p.active, &p.in, &p.out, &p.capable)
+		&p.host.NID, &p.host.Name, &p.host.Platform, &p.name, &p.active, &p.in, &p.out, &p.capable, &p.publicNodes)
 	return p, err
 }
 
@@ -92,8 +93,12 @@ func (s *Service) readyRelay(ctx context.Context, tx *sql.Tx, online presence.On
 	return s.Relay.Ready(ctx, tx, online.Relay.Node)
 }
 
-func (s *Service) Create(ctx context.Context, actor auth.Actor, target int) (offer wire.SessionOffer, err error) {
-	if !wire.ValidNID(target) {
+func (s *Service) Create(ctx context.Context, actor auth.Actor, target int) (wire.SessionOffer, error) {
+	return s.CreateWithOptions(ctx, actor, target, "")
+}
+
+func (s *Service) CreateWithOptions(ctx context.Context, actor auth.Actor, target int, preferredLine string) (offer wire.SessionOffer, err error) {
+	if !wire.ValidNID(target) || (preferredLine != "" && !wire.IsPlatformLineID(preferredLine)) {
 		return offer, badRequest
 	}
 	var nonce [16]byte
@@ -146,7 +151,9 @@ func (s *Service) Create(ctx context.Context, actor auth.Actor, target int) (off
 			host.actor.DeviceUUID, host.actor.AccountID, host.host.NID, host.epoch, now, expires); err != nil {
 			return err
 		}
-		grantInstance, err = s.Lines.ReserveSessionGrant(ctx, tx, id, actor, host.actor, status.Port, expires)
+		viewerOnline, _ := lookup(viewer.actor.AccountID, viewer.actor.DeviceUUID, viewer.epoch)
+		selection := buildGrantSelection(settings.PublicNetwork, preferredLine, viewer.publicNodes, viewerOnline.Lines, status.Lines)
+		grantInstance, err = s.Lines.ReserveSessionGrant(ctx, tx, id, actor, host.actor, status.Port, expires, selection)
 		return err
 	})
 	if err != nil || declined != nil {
@@ -210,7 +217,11 @@ func (s *Service) Create(ctx context.Context, actor auth.Actor, target int) (off
 		if lineReady && s.Lines.SessionGrantApplied(grantInstance, id) {
 			line, err := s.Lines.SessionGrant(ctx, tx, id, status.Port)
 			if err == nil {
-				routes = append(routes, wire.SessionRoute{Kind: wire.SessionLine, Line: lines.Platform, IP: line.Address, Port: line.Port})
+				lineID := lines.Platform
+				if viewer.publicNodes {
+					lineID = wire.PlatformLineID(line.Instance)
+				}
+				routes = append(routes, wire.SessionRoute{Kind: wire.SessionLine, Line: lineID, IP: line.Address, Port: line.Port})
 			} else if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
@@ -279,6 +290,45 @@ func (s *Service) Create(ctx context.Context, actor auth.Actor, target int) (off
 		s.scheduleCleanup(ctx, removed)
 	}
 	return offer, declined
+}
+
+func buildGrantSelection(policy wire.PublicNetworkPolicy, preferredLine string, viewerPublicNodes bool, viewerLines, hostLines []wire.PresenceLine) lines.GrantSelection {
+	mode, fixedNodeID, allowOverride := policy.Effective()
+	sel := lines.GrantSelection{LegacyOnly: !viewerPublicNodes}
+	switch {
+	case !allowOverride && mode == wire.PublicNetworkModeFixed && fixedNodeID != "":
+		sel.ForcedInstanceID = fixedNodeID
+	case preferredLine != "":
+		if id, ok := wire.PlatformInstanceID(preferredLine); ok {
+			sel.ForcedInstanceID = id
+		}
+	case mode == wire.PublicNetworkModeFixed && !viewerPublicNodes && fixedNodeID != "":
+		sel.ForcedInstanceID = fixedNodeID
+	}
+	sel.ViewerLatencies, sel.ViewerRunning = extractLineSignals(viewerLines)
+	sel.HostLatencies, sel.HostRunning = extractLineSignals(hostLines)
+	return sel
+}
+
+func extractLineSignals(reported []wire.PresenceLine) (map[string]int, map[string]bool) {
+	if len(reported) == 0 {
+		return nil, nil
+	}
+	latencies := make(map[string]int)
+	running := make(map[string]bool)
+	for _, item := range reported {
+		instanceID, ok := wire.PlatformInstanceID(item.Line)
+		if !ok {
+			continue
+		}
+		if item.State == "running" {
+			running[instanceID] = true
+		}
+		if item.LatencyMs > 0 {
+			latencies[instanceID] = item.LatencyMs
+		}
+	}
+	return latencies, running
 }
 
 func (s *Service) failure(operation string, err error) {

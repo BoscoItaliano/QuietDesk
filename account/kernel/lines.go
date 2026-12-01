@@ -111,15 +111,17 @@ type lineOwner struct {
 }
 
 type linePass struct {
-	active   session
-	owner    lineOwner
-	lines    []wire.Line
-	disabled map[string]bool
-	logins   map[string]lineLoginRequest
-	host     HostStatus
-	epoch    uint64
-	refresh  bool
-	stop     context.CancelFunc
+	active           session
+	owner            lineOwner
+	lines            []wire.Line
+	publicNetwork    PublicNetworkSnapshot
+	hasPublicNetwork bool
+	disabled         map[string]bool
+	logins           map[string]lineLoginRequest
+	host             HostStatus
+	epoch            uint64
+	refresh          bool
+	stop             context.CancelFunc
 }
 
 func defaultLocalAddresses() []netip.Addr {
@@ -142,6 +144,7 @@ func (k *Kernel) linePassLocked() linePass {
 	if k.state.Account != nil && !k.loggingOut {
 		pass.owner = lineOwner{k.client, k.state.Account.ID, k.generation}
 		pass.lines = slices.Clone(k.state.Lines)
+		pass.publicNetwork, pass.hasPublicNetwork = k.effectivePublicNetworkLocked()
 		pass.disabled = k.state.DisabledLines
 		pass.logins = maps.Clone(k.lineLogins)
 	}
@@ -242,9 +245,9 @@ func (k *Kernel) watchLines() {
 		}
 		if pass.owner != previousOwner {
 			clear(runtime)
-			// Retain enough cached identity to remove old personal nodes after an app restart.
+			// Retain enough cached identity to remove old personal or deleted public nodes after an app restart.
 			for _, line := range pass.lines {
-				if line.Kind != "platform" {
+				if line.Kind != "platform" || line.NodeID != "" {
 					runtime[line.ID] = &lineRuntime{line: line, config: lineConfig(line)}
 				}
 			}
@@ -255,9 +258,12 @@ func (k *Kernel) watchLines() {
 			activePreviously = true
 			if pass.refresh || !k.clock.Now().Before(fetchAt) {
 				fetchAt = k.clock.Now().Add(lineInterval)
-				if lines, err := k.fetchLines(pass.active); err == nil {
-					if k.cacheLines(pass, lines) {
+				if lines, policy, err := k.fetchLines(pass.active); err == nil {
+					if k.cacheLines(pass, lines, policy) {
 						pass.lines = lines
+						k.mu.Lock()
+						pass.publicNetwork, pass.hasPublicNetwork = k.effectivePublicNetworkLocked()
+						k.mu.Unlock()
 					}
 				} else if pass.active.ctx.Err() != nil {
 					fetchAt = time.Time{}
@@ -297,6 +303,8 @@ func pausedLines(pass linePass, failed bool) lineUpdate {
 			view.State, view.Message = "disabled", "本机已停用此线路"
 		case !line.Available:
 			view.State, view.Message = "unavailable", lineReason(line)
+		case isInactiveFixedPlatform(pass, line):
+			view.State, view.Message = "disabled", "当前已固定使用其他公共节点"
 		default:
 			view.State, view.Message = "disabled", "账号线路已暂停"
 		}
@@ -305,13 +313,21 @@ func pausedLines(pass linePass, failed bool) lineUpdate {
 	return update
 }
 
-func (k *Kernel) fetchLines(active session) ([]wire.Line, error) {
+func (k *Kernel) fetchLines(active session) ([]wire.Line, *wire.PublicNetworkPolicy, error) {
 	var output wire.LinesResponse
 	if err := k.deviceRequest(active.ctx, active, http.MethodGet, "/lines", nil, &output); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if output.Rev < 0 || output.Lines == nil || len(output.Lines) > 3 {
-		return nil, ErrInternal
+	if output.Rev < 0 || output.Lines == nil || len(output.Lines) > wire.MaxLines {
+		return nil, nil, ErrInternal
+	}
+	var policy *wire.PublicNetworkPolicy
+	if output.PublicNetwork != nil {
+		if !output.PublicNetwork.Valid() {
+			return nil, nil, ErrInternal
+		}
+		mode, fixedID, allow := output.PublicNetwork.Effective()
+		policy = &wire.PublicNetworkPolicy{Mode: mode, FixedNodeID: fixedID, AllowClientOverride: &allow}
 	}
 	seen := make(map[string]bool, len(output.Lines))
 	result := make([]wire.Line, 0, len(output.Lines))
@@ -321,20 +337,38 @@ func (k *Kernel) fetchLines(active session) ([]wire.Line, error) {
 	expectedHostname := "qd-" + strconv.Itoa(number)
 	personalHostname := personalLineHostname(deviceName, number)
 	kinds := make(map[string]bool, 2)
+	platformCount := 0
+	legacyPlatform := false
+	multiPlatform := false
 	for _, line := range output.Lines {
 		if !wire.ValidLineID(line.ID) || seen[line.ID] {
-			return nil, ErrInternal
+			return nil, nil, ErrInternal
 		}
 		seen[line.ID] = true
 		switch line.Kind {
 		case "platform":
-			if line.ID != "platform" || line.Enrollment != "managed" || !wire.ValidDeviceName(line.Name) ||
+			if !wire.IsPlatformLineID(line.ID) || line.Enrollment != "managed" || !wire.ValidDeviceName(line.Name) ||
 				(line.Available && (!wire.ValidServerURL(line.ControlURL, k.loopback) || line.Hostname != expectedHostname)) {
-				return nil, ErrInternal
+				return nil, nil, ErrInternal
+			}
+			platformCount++
+			if nodeID, isMulti := wire.PlatformInstanceID(line.ID); isMulti {
+				if line.NodeID != nodeID {
+					return nil, nil, ErrInternal
+				}
+				multiPlatform = true
+			} else {
+				if line.NodeID != "" {
+					return nil, nil, ErrInternal
+				}
+				legacyPlatform = true
+			}
+			if (legacyPlatform && multiPlatform) || platformCount > wire.MaxPlatformLines {
+				return nil, nil, ErrInternal
 			}
 		case "headscale", "tailscale":
 			if kinds[line.Kind] || !validPersonalLine(line, k.loopback) {
-				return nil, ErrInternal
+				return nil, nil, ErrInternal
 			}
 			kinds[line.Kind] = true
 			line.Hostname = personalHostname
@@ -353,21 +387,22 @@ func (k *Kernel) fetchLines(active session) ([]wire.Line, error) {
 		}
 		return 1
 	})
-	return result, nil
+	return result, policy, nil
 }
 
-func (k *Kernel) cacheLines(pass linePass, lines []wire.Line) bool {
+func (k *Kernel) cacheLines(pass linePass, lines []wire.Line, policy *wire.PublicNetworkPolicy) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if !k.sessionCurrentLocked(pass.active) || k.phase != LoggedIn || k.loggingOut || !k.maintenanceAllowed() || pass.epoch != k.lineEpoch {
 		return false
 	}
 	k.lineRefresh = false
-	if reflect.DeepEqual(lines, k.state.Lines) {
+	if reflect.DeepEqual(lines, k.state.Lines) && reflect.DeepEqual(policy, k.state.PublicNetworkPolicy) {
 		return true
 	}
 	next := k.state
 	next.Lines = lines
+	next.PublicNetworkPolicy = policy
 	if err := k.storeLocked(next); err != nil {
 		return false
 	}
@@ -384,7 +419,7 @@ func (k *Kernel) lineFetchFailed(pass linePass) {
 
 func newLineView(line wire.Line, enabled bool) LineSnapshot {
 	return LineSnapshot{
-		ID: line.ID, Kind: line.Kind, Name: line.Name, Enrollment: line.Enrollment, Enabled: enabled,
+		ID: line.ID, Kind: line.Kind, Name: line.Name, NodeID: line.NodeID, Enrollment: line.Enrollment, Enabled: enabled,
 		ControlURL: line.ControlURL, CredentialExpiresAt: line.CredentialExpiresAt,
 	}
 }
@@ -449,7 +484,7 @@ func (k *Kernel) reconcileLines(pass linePass, runtime map[string]*lineRuntime) 
 		r.line = line
 		r.view = newLineView(line, !pass.disabled[line.ID])
 		k.reconcileLine(pass, r)
-		if r.view.State == "error" && (!r.view.Enabled || !line.Available) {
+		if r.view.State == "error" && (!r.view.Enabled || !line.Available || isInactiveFixedPlatform(pass, line)) {
 			lifecycleError = true
 		}
 		update.views = append(update.views, r.view)
@@ -518,8 +553,9 @@ func (k *Kernel) stopLine(id string) error {
 func (k *Kernel) reconcileLine(pass linePass, r *lineRuntime) {
 	line := r.line
 	view := &r.view
+	inactiveFixed := isInactiveFixedPlatform(pass, line)
 	switch {
-	case !view.Enabled || !line.Available:
+	case !view.Enabled || !line.Available || inactiveFixed:
 		k.takeLineLogin(pass, line)
 		r.interactiveStarted = false
 		switch {
@@ -540,8 +576,10 @@ func (k *Kernel) reconcileLine(pass linePass, r *lineRuntime) {
 		r.ensured, r.startAttempted, r.running, r.registeredIP = false, false, false, ""
 		if !view.Enabled {
 			view.State, view.Message = "disabled", "本机已停用此线路"
-		} else {
+		} else if !line.Available {
 			view.State, view.Message = "unavailable", lineReason(line)
+		} else {
+			view.State, view.Message = "disabled", "当前已固定使用其他公共节点"
 		}
 		return
 	}
@@ -638,7 +676,7 @@ func (k *Kernel) enrollLine(pass linePass, r *lineRuntime) (status NodeStatus, e
 	origin := result.ControlURL
 	if origin == "" {
 		var lines []wire.Line
-		lines, err = k.fetchLines(pass.active)
+		lines, _, err = k.fetchLines(pass.active)
 		if err != nil {
 			return
 		}
@@ -754,6 +792,7 @@ func (k *Kernel) publishLineUpdate(pass linePass, update lineUpdate) {
 	if pass.active.ctx != nil && (!k.sessionCurrentLocked(pass.active) || !k.maintenanceAllowed() || k.loggingOut) {
 		return
 	}
+	k.applyAndScheduleProbesLocked(pass, &update)
 	if !reflect.DeepEqual(k.linePresence, update.presence) {
 		k.linePresence = update.presence
 		k.signalPresence()
@@ -766,7 +805,7 @@ func (k *Kernel) publishLineUpdate(pass linePass, update lineUpdate) {
 }
 
 func (k *Kernel) resetLineStateLocked() error {
-	k.lineViews, k.lineRoutes, k.linePresence = nil, nil, nil
+	k.lineViews, k.lineRoutes, k.linePresence, k.lineLatencies = nil, nil, nil, nil
 	clear(k.lineLogins)
 	if k.nodes != nil {
 		return k.nodes.stopAll()

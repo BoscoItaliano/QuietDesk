@@ -48,8 +48,13 @@ func (s *Services) enrollLine(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("line")
 	ctx := r.Context()
 	actor, _ := auth.DeviceActor(ctx)
+	instanceID, isPlatformInstance := wire.PlatformInstanceID(id)
 	scope := "line-enroll-platform"
-	if id != lines.Platform {
+	switch {
+	case id == lines.Platform:
+	case isPlatformInstance:
+		scope = "line-enroll-platform:" + instanceID
+	default:
 		kind, err := s.Lines.PersonalKind(ctx, actor, id)
 		if err != nil {
 			s.reply(w, 0, nil, err)
@@ -71,9 +76,12 @@ func (s *Services) enrollLine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var result wire.LineEnrollResponse
-	if id == lines.Platform {
+	switch {
+	case id == lines.Platform:
 		result, err = s.Lines.Enroll(ctx, actor)
-	} else {
+	case isPlatformInstance:
+		result, err = s.Lines.EnrollInstance(ctx, actor, instanceID)
+	default:
 		result, err = s.Lines.EnrollPersonal(ctx, actor, id)
 	}
 	s.reply(w, http.StatusOK, result, err)
@@ -90,6 +98,11 @@ func (s *Services) reportLineNode(w http.ResponseWriter, r *http.Request) {
 	actor, _ := auth.DeviceActor(ctx)
 	if id == lines.Platform {
 		result, err := s.Lines.ReportNode(ctx, actor, request)
+		s.reply(w, http.StatusOK, result, err)
+		return
+	}
+	if instanceID, ok := wire.PlatformInstanceID(id); ok {
+		result, err := s.Lines.ReportInstanceNode(ctx, actor, instanceID, request)
 		s.reply(w, http.StatusOK, result, err)
 		return
 	}

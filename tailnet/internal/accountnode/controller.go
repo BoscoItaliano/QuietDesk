@@ -3,6 +3,7 @@ package accountnode
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -14,13 +15,18 @@ import (
 	"quietdesk/account/wire"
 	"quietdesk/tailnet/internal/node"
 
+	"tailscale.com/client/local"
 	"tailscale.com/ipn"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/logger"
 	"tailscale.com/util/dnsname"
 )
 
-var _ kernel.NodeController = (*Controller)(nil)
+var (
+	_ kernel.NodeController = (*Controller)(nil)
+	_ kernel.PeerPinger     = (*Controller)(nil)
+)
 
 type Controller struct {
 	mu            sync.Mutex
@@ -43,7 +49,7 @@ func New(lifetime context.Context, stateDir string, allowLoopbackHTTP bool) *Con
 
 func (c *Controller) Ensure(config kernel.LineConfig) error {
 	if !wire.ValidLineID(config.ID) || !filepath.IsAbs(c.root) ||
-		(config.ID == "platform") != (config.Kind == "platform") {
+		wire.IsPlatformLineID(config.ID) != (config.Kind == "platform") {
 		return kernel.ErrInvalid
 	}
 	switch config.Kind {
@@ -224,6 +230,42 @@ func (c *Controller) PeerOnline(id string, ip netip.Addr) (bool, bool, error) {
 	}
 	response, err := c.request(line, node.Request{Op: "lookup", Host: ip.String()})
 	return response.PeerFound, response.PeerOnline, err
+}
+
+func (c *Controller) PeerPing(ctx context.Context, id string, ip netip.Addr) (kernel.PeerProbe, error) {
+	c.mu.Lock()
+	line := c.lines[id]
+	var lc *local.Client
+	if line != nil && line.helper != nil {
+		lc = line.helper.Local
+	}
+	c.mu.Unlock()
+	if lc == nil {
+		return kernel.PeerProbe{}, errors.New("账号线路尚未启动")
+	}
+	if err := c.lifetime.Err(); err != nil {
+		return kernel.PeerProbe{}, err
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	defer cancel()
+	stop := context.AfterFunc(c.lifetime, cancel)
+	defer stop()
+	result, err := lc.Ping(pingCtx, ip, tailcfg.PingDisco)
+	if err != nil {
+		return kernel.PeerProbe{}, err
+	}
+	if result == nil || result.Err != "" {
+		return kernel.PeerProbe{}, nil
+	}
+	ms := int(math.Round(result.LatencySeconds * 1000))
+	if ms < 1 {
+		ms = 1
+	}
+	if ms > wire.MaxLineLatencyMs {
+		ms = wire.MaxLineLatencyMs
+	}
+	direct := result.Endpoint != "" && result.DERPRegionID == 0 && result.PeerRelay == ""
+	return kernel.PeerProbe{Reachable: true, Direct: direct, LatencyMs: ms}, nil
 }
 
 func (c *Controller) Share(port uint16, udp bool) error {

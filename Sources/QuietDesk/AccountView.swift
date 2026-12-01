@@ -234,8 +234,8 @@ struct AccountView: View {
                     Button("复制设备 ID") { copyText(formatted) }.buttonStyle(DeskButtonStyle(.secondary))
                 }
             }
-            if let platform = state.lines.first(where: { $0.kind == "platform" }) {
-                Label(publicLineTitle(platform),
+            if let summary = AccountLinePresentation.publicNetworkSummary(in: state) {
+                Label(summary,
                       systemImage: "point.3.connected.trianglepath.dotted")
                     .foregroundStyle(DeskPalette.secondary)
             }
@@ -322,17 +322,6 @@ struct AccountView: View {
                 }
             }
         }.accountCard()
-    }
-
-    private func publicLineTitle(_ line: AccountLineState) -> String {
-        if !line.message.isEmpty { return line.message }
-        switch line.state {
-        case .running: return "公共网络已连接"
-        case .starting, .needsLogin: return "公共网络正在连接"
-        case .needsApproval: return "公共网络等待批准"
-        case .disabled: return "公共网络已停用"
-        case .unavailable, .error: return "公共网络暂不可用"
-        }
     }
 
     private func peerDescription(_ peer: AccountPeerState) -> String {
