@@ -406,7 +406,7 @@ struct DeskView: View {
     @State private var showPortMapping = false
     @State private var showTypeTextSheet = false
     @State private var routeBenchmarkRunner: RouteQualityBenchmarkRunner?
-    @State private var networkSubTab: NetworkWorkspaceSubTab = .viewerMappings
+    @State private var networkSubTab: NetworkWorkspaceSubTab = .overview
     @State private var diagnosticsSubTab: DiagnosticsWorkspaceSubTab = .benchmark
     @State private var preferencesSubTab: PreferencesWorkspaceSubTab = .keyboard
     @State private var preferredMappingDeviceID: UUID?
@@ -1186,7 +1186,7 @@ struct DeskView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(workspaceContentBackground)
+                .background(DeskPalette.canvasBackground)
             }
             .background(DeskPalette.canvasBackground)
         }
@@ -1198,13 +1198,6 @@ struct DeskView: View {
                 self.workspaceDeviceID = nil
             }
         }
-    }
-
-    private var workspaceContentBackground: Color {
-        if models.workspaceSection == .connect, workspaceDeviceID != nil {
-            return DeskPalette.cardBackground
-        }
-        return DeskPalette.canvasBackground
     }
 
     @ViewBuilder
@@ -1692,6 +1685,9 @@ private struct DeskWorkspaceSidebar: View {
     let showNetwork: () -> Void
     @State private var copiedHostCode = false
     @State private var recordToRemove: ConnectionRecord?
+    @State private var deviceSearch = ""
+
+    private var isFiltering: Bool { !deviceSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     /// The device whose page shows; none while another section does. Clicking empty space keeps it.
     private var deviceSelection: Binding<UUID?> {
@@ -1736,17 +1732,8 @@ private struct DeskWorkspaceSidebar: View {
             .frame(height: 42)
             .padding(.horizontal, 12)
 
-            Button(action: newConnection) {
-                Label("新建连接", systemImage: "plus")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(DeskButtonStyle(.secondary))
-            .disabled(roleLocked)
-            .padding(.horizontal, 12)
-            .padding(.bottom, 10)
-
             VStack(spacing: 2) {
-                navigationRow(.connect, selected: models.workspaceSection == .connect && workspaceDeviceID == nil) {
+                navigationRow(.connect, selected: models.workspaceSection == .connect) {
                     workspaceDeviceID = nil
                     models.workspaceSection = .connect
                 }
@@ -1780,31 +1767,7 @@ private struct DeskWorkspaceSidebar: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 11)
             if !models.arrangedConnections.isEmpty {
-                Text("设备记录")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(DeskPalette.secondary)
-                    .accessibilityAddTraits(.isHeader)
-                    .padding(.leading, 14)
-                    .padding(.bottom, 5)
-                // A native list: arrow keys move the selection, Return or a double-click connects, a right-click
-                // opens the device's menu and a drag reorders.
-                List(selection: deviceSelection) {
-                    ForEach(models.arrangedConnections) { record in
-                        deviceRow(record)
-                            .listRowSeparator(.hidden)
-                    }
-                    .onMove { models.moveDevices(from: $0, to: $1) }
-                }
-                .listStyle(.inset)
-                .scrollContentBackground(.hidden)
-                .contentMargins(.vertical, 0, for: .scrollContent)
-                .environment(\.defaultMinListRowHeight, 35)
-                .contextMenu(forSelectionType: UUID.self) { ids in
-                    deviceMenu(ids)
-                } primaryAction: { ids in
-                    if let id = ids.first { openDevice(id) }
-                }
-                .disabled(roleLocked)
+                sidebarDeviceRecords
             } else {
                 Spacer(minLength: 0)
             }
@@ -1819,6 +1782,61 @@ private struct DeskWorkspaceSidebar: View {
         }
         .background(DeskPalette.sidebarBackground)
         .modifier(RecordRemovalAlert(record: $recordToRemove, active: true, remove: viewer.removeConnection))
+    }
+
+    @ViewBuilder
+    private var sidebarDeviceRecords: some View {
+        let records = ConnectionEntryPresentation.matching(
+            models.arrangedConnections, query: deviceSearch, relayNodeNames: viewer.relayNodeNames
+        )
+        HStack {
+            Text("设备记录").accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 4)
+            Text(records.count.formatted())
+                .monospacedDigit()
+                .accessibilityLabel(Text("\(records.count) 条设备记录"))
+        }
+        .font(.system(size: 11.5, weight: .semibold))
+        .foregroundStyle(DeskPalette.secondary)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 6)
+        DeskSearchField(placeholder: "搜索记录", text: $deviceSearch, accessibilityTitle: "搜索设备记录")
+            .padding(.horizontal, 12)
+            .padding(.bottom, 5)
+            .disabled(roleLocked)
+        if records.isEmpty {
+            Text("没有匹配的设备")
+                .font(.system(size: 12))
+                .foregroundStyle(DeskPalette.muted)
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+            Spacer(minLength: 0)
+        } else {
+            sidebarDeviceList(records)
+        }
+    }
+
+    private func sidebarDeviceList(_ records: [ConnectionRecord]) -> some View {
+        // A native list: arrow keys move the selection, Return or a double-click connects, a right-click
+        // opens the device's menu and a drag reorders.
+        List(selection: deviceSelection) {
+            ForEach(records) { record in
+                deviceRow(record)
+                    .listRowSeparator(.hidden)
+                    .moveDisabled(isFiltering)
+            }
+            .onMove { models.moveDevices(from: $0, to: $1) }
+        }
+        .listStyle(.inset)
+        .scrollContentBackground(.hidden)
+        .contentMargins(.vertical, 0, for: .scrollContent)
+        .environment(\.defaultMinListRowHeight, 35)
+        .contextMenu(forSelectionType: UUID.self) { ids in
+            deviceMenu(ids)
+        } primaryAction: { ids in
+            if let id = ids.first { openDevice(id) }
+        }
+        .disabled(roleLocked)
     }
 
     /// Brings the symbols of the list's rows in line with those of the rows below it.
@@ -1894,7 +1912,7 @@ private struct DeskWorkspaceSidebar: View {
         let isSelected = selected ?? (models.workspaceSection == section)
         return Button(action: action) {
             HStack(alignment: .center, spacing: 5) {
-                rowLabel(section.title, symbol: section.symbol)
+                rowLabel(section.title, symbol: section.symbol, selected: isSelected)
                 if let accessory {
                     Text(accessory)
                         .font(.system(size: 10.5, weight: .semibold))
@@ -1905,19 +1923,18 @@ private struct DeskWorkspaceSidebar: View {
             .foregroundStyle(isSelected ? DeskPalette.accent : DeskPalette.secondary)
         }
         .buttonStyle(DeskSidebarRowStyle(selected: isSelected))
-        .disabled(roleLocked && !isSelected)
+        .disabled(roleLocked && (!isSelected || (section == .connect && workspaceDeviceID != nil)))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private func rowLabel(_ title: String, symbol: String) -> some View {
+    private func rowLabel(_ title: String, symbol: String, selected: Bool) -> some View {
         HStack(spacing: 9) {
             Image(systemName: symbol)
                 .font(.system(size: 13))
-                .foregroundStyle(DeskPalette.secondary)
                 .frame(width: 19)
                 .accessibilityHidden(true)
             Text(title)
-                .font(.system(size: 13))
+                .font(.system(size: 13, weight: selected ? .semibold : .regular))
                 .lineLimit(1)
             Spacer(minLength: 0)
         }
@@ -1948,15 +1965,17 @@ private struct DeskWorkspaceSidebar: View {
             }
         } label: {
             HStack(spacing: 7) {
-                if host.active || host.working || host.mappingHosting || host.fileTransferHosting {
-                    Circle()
-                        .fill(host.connected || host.working ? DeskPalette.amber : DeskPalette.emerald)
-                        .frame(width: 6.5, height: 6.5)
-                        .accessibilityHidden(true)
-                }
+                Circle()
+                    .fill(host.connected || host.working ? DeskPalette.amber
+                          : host.active || host.mappingHosting || host.fileTransferHosting ? DeskPalette.emerald : DeskPalette.muted)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
                 Text(sharingStatus)
                     .lineLimit(1)
                 Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .accessibilityHidden(true)
             }
             .font(.system(size: 11.5))
             .foregroundStyle(DeskPalette.muted)

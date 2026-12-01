@@ -171,7 +171,41 @@ struct DeskSettingsPageHeading: View {
     }
 }
 
+struct DeskWorkspaceCardTitle: View {
+    let title: String
+    let symbol: String
+
+    var body: some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(DeskPalette.ink)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 8)
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(DeskPalette.accent)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+struct DeskWorkspaceGlyph: View {
+    let symbol: String
+    var size: CGFloat = 34
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: size >= 44 ? 19 : 15, weight: .medium))
+            .foregroundStyle(DeskPalette.accent)
+            .frame(width: size, height: size)
+            .background(DeskPalette.selection, in: RoundedRectangle(cornerRadius: 9))
+            .accessibilityHidden(true)
+    }
+}
+
 enum NetworkWorkspaceSubTab: String, CaseIterable, Hashable {
+    case overview
     case viewerMappings
     case tailnet
     case accountLines
@@ -196,6 +230,7 @@ private enum NetworkWorkspacePage: Hashable {
     case diagnostics(DiagnosticsWorkspaceSubTab)
 
     static let tabs: [(id: Self, title: String)] = [
+        (.network(.overview), "线路总览"),
         (.network(.viewerMappings), "端口映射"),
         (.network(.relayNodes), "自托管中继"),
         (.network(.tailnet), "Tailscale"),
@@ -211,10 +246,13 @@ struct NetworkWorkspaceView: View {
     @ObservedObject var portMappings: PortMappingManager
     @ObservedObject private var benchmarkStore: RouteQualityBenchmarkStore
     @ObservedObject private var account: AccountModel
+    @ObservedObject private var tailnet: EmbeddedTailnet
     @Binding var subTab: NetworkWorkspaceSubTab
     @Binding var preferredDeviceID: UUID?
     let openBenchmarkForRecord: (ConnectionRecord?) -> Void
     let openDiagnostics: (DiagnosticsWorkspaceSubTab) -> Void
+    @State private var showDirectRouteDetails = false
+    @State private var showAccountRouteDetails = false
 
     init(
         viewer: DeskModel,
@@ -230,6 +268,7 @@ struct NetworkWorkspaceView: View {
         self.portMappings = portMappings
         self._benchmarkStore = ObservedObject(wrappedValue: viewer.routeBenchmarkStore)
         self._account = ObservedObject(wrappedValue: viewer.services.account)
+        self._tailnet = ObservedObject(wrappedValue: viewer.services.tailnet)
         self._subTab = subTab
         self._preferredDeviceID = preferredDeviceID
         self.openBenchmarkForRecord = openBenchmarkForRecord
@@ -245,7 +284,7 @@ struct NetworkWorkspaceView: View {
     private var visiblePages: [(id: NetworkWorkspacePage, title: String)] {
         var pages = NetworkWorkspacePage.tabs
         if showsAccountLines {
-            pages.insert((.network(.accountLines), "账号线路"), at: 3)
+            pages.insert((.network(.accountLines), "账号线路"), at: 4)
         }
         return pages
     }
@@ -272,6 +311,8 @@ struct NetworkWorkspaceView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     switch visibleSubTab {
+                    case .overview:
+                        routeOverview
                     case .viewerMappings:
                         PortMappingView(
                             model: viewer,
@@ -303,9 +344,9 @@ struct NetworkWorkspaceView: View {
                             save: viewer.saveRelayConfiguration(enabled:nodes:nodeNames:deviceID:)
                         )
                     case .tailnet:
-                        TailnetSettingsView(tailnet: viewer.services.tailnet)
+                        TailnetSettingsView(tailnet: tailnet)
                     case .accountLines:
-                        AccountNetworkLinesView(account: account, tailnet: viewer.services.tailnet)
+                        AccountNetworkLinesView(account: account, tailnet: tailnet)
                     case .hostApprovals:
                         DeskSettingsPageHeading(title: "本机映射授权")
                         PortMappingHostView(
@@ -323,6 +364,138 @@ struct NetworkWorkspaceView: View {
             }
         }
         .background(DeskPalette.canvasBackground)
+    }
+
+    private var routeOverview: some View {
+        let relayNodeCount = viewer.relayNodes.count
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                DeskSettingsPageHeading(title: "网络与线路")
+                Spacer(minLength: 0)
+                Button {
+                    openDiagnostics(.benchmark)
+                } label: {
+                    Label("线路实测", systemImage: "speedometer")
+                }
+                .buttonStyle(DeskButtonStyle(.secondary))
+            }
+            DeskSurfaceCard(padding: 16, cornerRadius: 14) {
+                VStack(alignment: .leading, spacing: 10) {
+                    DeskWorkspaceCardTitle(title: "连接线路", symbol: "point.3.connected.trianglepath.dotted")
+                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 0) {
+                        GridRow {
+                            Text("线路")
+                            Text("本机状态")
+                            Text("用途")
+                            Color.clear.frame(width: 1, height: 1)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(DeskPalette.secondary)
+                        .frame(minHeight: 28, alignment: .leading)
+                        .accessibilityHidden(true)
+
+                        Divider().gridCellUnsizedAxes(.horizontal)
+                        routeRow("局域网直连", symbol: "cable.connector", status: "按需连接", detail: "按地址和端口连接") {
+                            routeDetailsButton("局域网直连") { showDirectRouteDetails = true }
+                                .popover(isPresented: $showDirectRouteDetails, arrowEdge: .bottom) {
+                                    routeExplanation("局域网直连", detail: "同一局域网内可使用被控端的共享地址与端口。实际连通性在发起连接时确认。")
+                                }
+                        }
+                        Divider().gridCellUnsizedAxes(.horizontal)
+                        tailnetRouteRow("Tailscale", snapshot: tailnet.official, detail: "官方组网")
+                        Divider().gridCellUnsizedAxes(.horizontal)
+                        tailnetRouteRow("Headscale", snapshot: tailnet.custom, detail: "自建组网")
+                        Divider().gridCellUnsizedAxes(.horizontal)
+                        routeRow(
+                            "自托管中继", symbol: "server.rack",
+                            status: relayNodeCount == 0 ? "未配置" : "已配置 \(relayNodeCount) 个",
+                            detail: "管理中继节点"
+                        ) {
+                            routeDetailsButton("自托管中继") { subTab = .relayNodes }
+                        }
+                        Divider().gridCellUnsizedAxes(.horizontal)
+                        routeRow("账号线路", symbol: "person.crop.circle", status: accountRouteStatus,
+                                 tint: account.snapshot?.phase == .suspended ? DeskPalette.amber : DeskPalette.secondary,
+                                 detail: "账号服务提供") {
+                            routeDetailsButton("账号线路") {
+                                if showsAccountLines { subTab = .accountLines }
+                                else { showAccountRouteDetails = true }
+                            }
+                            .popover(isPresented: $showAccountRouteDetails, arrowEdge: .bottom) {
+                                routeExplanation("账号线路", detail: "登录 QuietDesk 账号后，可在此查看和管理该账号的线路。")
+                            }
+                        }
+                    }
+                    Divider()
+                    Text("设备连通性和实际路径在会话建立时确认。")
+                        .font(.caption)
+                        .foregroundStyle(DeskPalette.secondary)
+                }
+            }
+        }
+    }
+
+    private var accountRouteStatus: String {
+        switch account.snapshot?.phase {
+        case .loggedIn: return account.snapshot?.lines.isEmpty == true ? "暂无线路" : "按需协商"
+        case .suspended: return "账号受限"
+        default: return "需要登录"
+        }
+    }
+
+    private func tailnetRouteRow(_ title: String, snapshot: EmbeddedTailnet.NodeSnapshot, detail: String) -> some View {
+        let status = snapshot.isRunning ? "已连接" : (snapshot.enabled ? "未连接" : "未启用")
+        return routeRow(title, symbol: "point.3.connected.trianglepath.dotted", status: status,
+                        tint: snapshot.isRunning ? DeskPalette.emerald : DeskPalette.secondary, detail: detail) {
+            routeDetailsButton(title) { subTab = .tailnet }
+        }
+    }
+
+    private func routeRow<Action: View>(
+        _ title: String, symbol: String, status: String, tint: Color = DeskPalette.secondary, detail: String,
+        @ViewBuilder action: () -> Action
+    ) -> some View {
+        GridRow {
+            HStack(spacing: 9) {
+                DeskWorkspaceGlyph(symbol: symbol)
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(DeskPalette.ink)
+            }
+            DeskPillBadge(text: status, symbol: "circle.fill", tint: tint)
+                .fixedSize()
+            Text(detail)
+                .font(.system(size: 12))
+                .foregroundStyle(DeskPalette.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            action()
+                .gridColumnAlignment(.trailing)
+        }
+        .frame(minHeight: 50, alignment: .leading)
+    }
+
+    private func routeDetailsButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text("详情")
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .fixedSize()
+        }
+        .buttonStyle(DeskButtonStyle(.quiet, compact: true))
+        .accessibilityLabel("查看\(title)详情")
+    }
+
+    private func routeExplanation(_ title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title).font(.headline)
+            Text(detail)
+                .foregroundStyle(DeskPalette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+        .frame(width: 300, alignment: .leading)
     }
 
     @ViewBuilder

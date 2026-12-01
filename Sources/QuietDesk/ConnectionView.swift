@@ -27,6 +27,7 @@ struct ConnectionView: View {
     private struct IDConnectEntry: Identifiable {
         let id = UUID()
         let nid: Int?
+        var startViewOnly = false
     }
 
     init(
@@ -132,12 +133,12 @@ struct ConnectionView: View {
                 )
             },
             connect: { draft in
-                performAttempt(with: draft) { models.connectFromHub() != nil }
+                performAttempt(with: draft) { models.connectFromHub(startViewOnly: draft.startViewOnly) != nil }
             },
             cancel: { model.stop() },
             clearFailure: model.clearConnectionError,
-            quickConnect: { record in
-                performAttempt { models.quickConnect(record) != nil }
+            quickConnect: { record, startViewOnly in
+                performAttempt { models.quickConnect(record, startViewOnly: startViewOnly) != nil }
             },
             remove: model.removeConnection,
             openOptions: { model.canvas.releaseControl(); showOptions = true },
@@ -211,10 +212,7 @@ struct ConnectionView: View {
                 return LiveDeviceSessionOverview(
                     sessionID: existing.sessionID,
                     badgeTitle: badge,
-                    connected: existing.connected,
-                    controlling: existing.controlling,
                     viewOnlyLocked: existing.viewerViewOnlyLock,
-                    effectiveCanControl: existing.effectiveViewerCanControl,
                     resolution: existing.resolution,
                     qualitySummary: existing.videoQualitySummary,
                     frameRate: existing.frameRate,
@@ -255,20 +253,26 @@ struct ConnectionView: View {
             openIDConnect: { idConnectEntry = IDConnectEntry(nid: nil) },
             idConnectUnavailable: account.snapshot?.phase == .loggedIn
                 ? (account.snapshot?.server.features.idConnect == true ? nil : "账号服务未开放 ID 连接") : "登录账号后可用",
+            idConnectionForm: { draft, startViewOnly, close in
+                AnyView(IDConnectForm(account: account, draft: draft, locked: locked, startViewOnly: startViewOnly,
+                                      close: close) { address, secret, save in
+                    connectByDeviceID(address, secret: secret, save: save, startViewOnly: startViewOnly)
+                })
+            },
             allowsStandaloneForRecord: { record in
                 guard let address = try? AccountAddress.parsed(record.address) else { return true }
                 return accountDevices?.contains { $0.nid == address.nid } == true
             }
         )
         .sheet(item: $idConnectEntry) { entry in
-            IDConnectSheet(nid: entry.nid, account: account) { address, secret, save in
-                performAttempt { models.connectByID(address, secret: secret, save: save) != nil }?.message
+            IDConnectSheet(nid: entry.nid, account: account, startViewOnly: entry.startViewOnly) { address, secret, save in
+                connectByDeviceID(address, secret: secret, save: save, startViewOnly: entry.startViewOnly)
             }
         }
-        .onChange(of: models.requestedIDCode, initial: true) { _, nid in
-            guard let nid, account.isLoggedIn else { return }
+        .onChange(of: models.requestedIDCode, initial: true) { _, request in
+            guard let request, account.isLoggedIn else { return }
             models.requestedIDCode = nil
-            idConnectEntry = IDConnectEntry(nid: nid)
+            idConnectEntry = IDConnectEntry(nid: request.nid, startViewOnly: request.startViewOnly)
             NSApp.activate()
         }
         .sheet(isPresented: $showRelaySettings) {
@@ -330,6 +334,10 @@ struct ConnectionView: View {
         return failure
     }
 
+    private func connectByDeviceID(_ address: AccountAddress, secret: String?, save: Bool, startViewOnly: Bool = false) -> String? {
+        performAttempt { models.connectByID(address, secret: secret, save: save, startViewOnly: startViewOnly) != nil }?.message
+    }
+
     private func historicalQualityBadge(for record: ConnectionRecord) -> ConnectionRecordCardBadge? {
         let descriptor = model.buildRouteBenchmarkTargetDescriptor(for: record)
         guard descriptor.hasIdentity else { return nil }
@@ -359,56 +367,110 @@ struct ConnectionView: View {
 }
 
 private struct IDConnectSheet: View {
-    @ObservedObject var account: AccountModel
+    let account: AccountModel
+    let startViewOnly: Bool
     @Environment(\.dismiss) private var dismiss
-    @State private var address: String
-    @State private var secret = ""
-    @State private var save = true
-    @State private var failure: String?
+    @State private var draft: ConnectionEntryIDDraft
     private let connect: (AccountAddress, String?, Bool) -> String?
 
-    init(nid: Int?, account: AccountModel, connect: @escaping (AccountAddress, String?, Bool) -> String?) {
-        _address = State(initialValue: nid.map(String.init) ?? "")
+    init(nid: Int?, account: AccountModel, startViewOnly: Bool, connect: @escaping (AccountAddress, String?, Bool) -> String?) {
+        _draft = State(initialValue: ConnectionEntryIDDraft(address: nid.map(String.init) ?? ""))
         self.account = account
+        self.startViewOnly = startViewOnly
         self.connect = connect
     }
 
-    private var target: AccountAddress? { try? AccountIDConnection.parseAddress(address) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("通过设备 ID 连接")
+                .font(.system(size: 20, weight: .bold))
+                .accessibilityAddTraits(.isHeader)
+                .padding(24)
+            IDConnectForm(account: account, draft: $draft, locked: false, startViewOnly: startViewOnly,
+                          close: { dismiss() }, connect: connect)
+        }
+        .frame(width: 560)
+        .background(DeskPalette.cardBackground)
+        .deskSurface()
+        .onDisappear { draft.secret = "" }
+    }
+}
+
+private struct IDConnectForm: View {
+    private enum Field: Hashable { case address, secret }
+    @ObservedObject var account: AccountModel
+    @Binding var draft: ConnectionEntryIDDraft
+    @FocusState private var focusedField: Field?
+    let locked: Bool
+    var startViewOnly = false
+    let close: () -> Void
+    let connect: (AccountAddress, String?, Bool) -> String?
+
+    private var target: AccountAddress? { try? AccountIDConnection.parseAddress(draft.address) }
     private var requiresProof: Bool {
         target.map { candidate in account.snapshot?.devices.contains { $0.nid == candidate.nid && !$0.isSelf } != true } ?? true
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("通过设备 ID 连接").font(.title2.weight(.semibold))
-            TextField("9 位设备 ID", text: $address)
-                .accessibilityLabel("设备 ID")
-                .textFieldStyle(.roundedBorder)
-            if requiresProof {
-                SecureField("验证码或固定密码", text: $secret)
-                    .accessibilityLabel("验证码或固定密码")
-                    .textFieldStyle(.roundedBorder)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 11) {
+                VStack(alignment: .leading, spacing: 6) {
+                    fieldLabel("对方设备 ID")
+                    TextField("9 位设备 ID", text: $draft.address)
+                        .accessibilityLabel("对方设备 ID")
+                        .font(.system(size: 13, design: .monospaced))
+                        .focused($focusedField, equals: .address)
+                        .deskInputBox(focused: focusedField == .address)
+                }
+                if requiresProof {
+                    VStack(alignment: .leading, spacing: 6) {
+                        fieldLabel("验证码或固定密码")
+                        SecureField("由被控端提供", text: $draft.secret)
+                            .accessibilityLabel("验证码或固定密码")
+                            .font(.system(size: 13, design: .monospaced))
+                            .focused($focusedField, equals: .secret)
+                            .deskInputBox(focused: focusedField == .secret)
+                    }
+                    Text("对方可能需要在设备上确认你的请求。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DeskPalette.secondary)
+                }
+                Toggle("连接成功后保存设备", isOn: $draft.save)
+                    .toggleStyle(.checkbox)
+                if let failure = draft.failure {
+                    DeskCalloutBox(message: failure, symbol: "exclamationmark.circle", tone: .danger)
+                }
             }
-            Toggle("连接成功后保存设备", isOn: $save)
-            if let failure { Text(failure).foregroundStyle(DeskPalette.amber).fixedSize(horizontal: false, vertical: true) }
-            HStack(spacing: 10) {
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("连接") {
+            .padding(.horizontal, 24)
+            .padding(.bottom, 16)
+
+            Divider()
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button("取消", action: close)
+                    .buttonStyle(DeskButtonStyle(.secondary))
+                    .keyboardShortcut(.cancelAction)
+                Button(startViewOnly ? "仅观看连接" : "连接") {
                     guard let target else { return }
-                    let proof = secret.isEmpty ? nil : secret
-                    secret = ""
-                    failure = connect(target, proof, save)
-                    if failure == nil { dismiss() }
+                    let proof = draft.secret.isEmpty ? nil : draft.secret
+                    draft.secret = ""
+                    draft.failure = connect(target, proof, draft.save)
+                    if draft.failure == nil { close() }
                 }.buttonStyle(DeskButtonStyle(.primary))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(target == nil || account.snapshot?.phase != .loggedIn || (requiresProof && secret.isEmpty))
+                    .disabled(locked || target == nil || account.snapshot?.phase != .loggedIn || (requiresProof && draft.secret.isEmpty))
             }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+            .background(DeskPalette.insetBackground)
         }
-        .padding(24)
-        .frame(width: 410)
-        .deskSurface()
-        .onDisappear { secret = "" }
+        .onAppear { focusedField = target != nil && requiresProof ? .secret : .address }
+    }
+
+    private func fieldLabel(_ label: String) -> some View {
+        Text(label)
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(DeskPalette.secondary)
     }
 }
 

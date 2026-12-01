@@ -4,6 +4,7 @@ import QuietDeskCore
 
 struct SharingView: View {
     @ObservedObject var model: DeskModel
+    @ObservedObject private var tailnet: EmbeddedTailnet
     let openTraffic: () -> Void
     var openRelayWorkspace: (() -> Void)? = nil
     var updates: UpdateController? = nil
@@ -13,9 +14,9 @@ struct SharingView: View {
         case quality = "默认画质"
         case background = "后台与传输"
 
-        var detail: String {
+        var detail: String? {
             switch self {
-            case .sharing: return "管理这台 Mac 的共享地址、配对码与系统权限。"
+            case .sharing: return nil
             case .quality: return "配置共享显示器、监听端口和新会话的编码上限。"
             case .background: return "管理登录启动、睡眠、文件接收及中继设置。"
             }
@@ -43,6 +44,15 @@ struct SharingView: View {
     private var locked: Bool { model.active || model.working }
     private var listenerSettingsLocked: Bool { locked || model.mappingHosting || model.fileTransferHosting }
 
+    init(model: DeskModel, openTraffic: @escaping () -> Void, openRelayWorkspace: (() -> Void)? = nil,
+         updates: UpdateController? = nil) {
+        self.model = model
+        self._tailnet = ObservedObject(wrappedValue: model.services.tailnet)
+        self.openTraffic = openTraffic
+        self.openRelayWorkspace = openRelayWorkspace
+        self.updates = updates
+    }
+
     var body: some View {
         DeskSettingsPageTabs(tabs: Page.allCases.map { ($0, $0.rawValue) }, selection: $page) {
             ScrollView {
@@ -61,11 +71,17 @@ struct SharingView: View {
                         DeskSettingsColumns(minimumColumnWidth: 340) {
                             connectionInformation
                         } trailing: {
+                            permissionHealth
+                        }
+                        DeskSettingsColumns(minimumColumnWidth: 340) {
                             VStack(alignment: .leading, spacing: 18) {
-                                permissionHealth
+                                pairingManagement
+                                approvedConnections
+                            }
+                        } trailing: {
+                            VStack(alignment: .leading, spacing: 18) {
                                 AccountSharingSettings(account: model.services.account, hasManualCode: !model.hostCode.isEmpty)
                                 AccountIDSharingSettings(account: model.services.account)
-                                approvedConnections
                                 if locked { sharingLockedNoticeGroup }
                             }
                         }
@@ -122,7 +138,7 @@ struct SharingView: View {
         .sheet(isPresented: $showQRCodeSheet) {
             ConnectionQRCodeSheet(
                 model: model,
-                tailnet: model.services.tailnet,
+                tailnet: tailnet,
                 localAddresses: localAddresses,
                 initialAddress: invitationAddress
             ) {
@@ -172,7 +188,7 @@ struct SharingView: View {
     private var sharingStatusText: String {
         if model.connected { return model.canControl ? "控制连接" : "仅观看连接" }
         if model.working { return "正在准备" }
-        return locked ? "共享运行中" : "共享已停止"
+        return locked ? "共享已开启" : "共享未开启"
     }
 
     private var sharingStatusTint: Color {
@@ -187,43 +203,25 @@ struct SharingView: View {
     }
 
     private var sharingStatus: some View {
-        DeskSurfaceCard(padding: 13) {
+        DeskSurfaceCard(padding: 16, cornerRadius: 14) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 11) {
-                    Image(systemName: "display")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(DeskPalette.accent)
-                        .frame(width: 36, height: 36)
-                        .background(DeskPalette.selection, in: RoundedRectangle(cornerRadius: 8))
-                        .accessibilityHidden(true)
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 7) {
-                            if model.working { ProgressView().controlSize(.small) }
-                            DeskPillBadge(text: sharingStatusText, symbol: "circle.fill", tint: sharingStatusTint)
-                                .fixedSize()
-                            if let serviceStatusDetail {
-                                Text(serviceStatusDetail)
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(DeskPalette.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                        Text(model.active ? "监听端口 \(model.hostPort)" : "配置端口 \(model.hostPort)")
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(DeskPalette.secondary)
-                            .textSelection(.enabled)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 14) {
+                        localSharingIdentity
+                        Spacer(minLength: 12)
+                        sharingControls
                     }
-
-                    Spacer(minLength: 8)
-                    if locked {
-                        Button("停止共享", role: .destructive) { model.stop() }
-                            .buttonStyle(DeskButtonStyle(.danger))
-                    } else {
-                        Button("开启共享") { model.startHosting() }
-                            .buttonStyle(DeskButtonStyle(.primary))
+                    VStack(alignment: .leading, spacing: 10) {
+                        localSharingIdentity
+                        sharingControls
                     }
+                }
+                if let serviceStatusDetail {
+                    Text(serviceStatusDetail)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(DeskPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
 
                 if model.connected || model.hasIncomingControlConnection {
@@ -256,30 +254,75 @@ struct SharingView: View {
         }
     }
 
+    private var localSharingIdentity: some View {
+        HStack(spacing: 12) {
+            DeskWorkspaceGlyph(symbol: "display", size: 46)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("本机 Mac")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(DeskPalette.ink)
+                Text(model.active ? "监听端口 \(model.hostPort)" : "配置端口 \(model.hostPort)")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(DeskPalette.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var sharingControls: some View {
+        HStack(spacing: 10) {
+            if model.working { ProgressView().controlSize(.small) }
+            DeskPillBadge(text: sharingStatusText, symbol: "circle.fill", tint: sharingStatusTint)
+                .fixedSize()
+            if locked {
+                Button("停止共享", role: .destructive) { model.stop() }
+                    .buttonStyle(DeskButtonStyle(.danger))
+            } else {
+                Button {
+                    model.startHosting()
+                } label: {
+                    Label("开启共享", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(DeskButtonStyle(.primary))
+            }
+        }
+        .fixedSize()
+    }
+
     private var connectionInformation: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            DeskSettingsGroup(title: "连接信息") {
+        DeskSurfaceCard(padding: 16, cornerRadius: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                DeskWorkspaceCardTitle(title: "连接信息", symbol: "link")
                 sharingValueRow("本机地址") { localAddressValue }
                     .help("同一局域网内可直接连接。跨网时，将连接信息中的地址替换为可访问的公网地址或域名。")
+                sharingValueRow("本机配对码") {
+                    HStack(spacing: 7) {
+                        pairingCodeValue
+                        Spacer(minLength: 0)
+                        Button {
+                            model.prepareHostCode()
+                            showCode.toggle()
+                        } label: {
+                            Label(showCode ? "隐藏" : "显示", systemImage: showCode ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(DeskButtonStyle(.quiet, compact: true))
+                        .disabled(model.hostCode.isEmpty)
+                    }
+                }
+                invitationActions
                 if let invitationStatus {
                     Text(invitationStatus)
                         .font(.caption)
                         .foregroundStyle(DeskPalette.secondary)
-                        .padding(.bottom, 8)
                 }
-                Divider()
-                sharingValueRow("本机配对码") {
-                    HStack(spacing: 7) {
-                        pairingCodeValue
-                        Button(showCode ? "隐藏" : "显示") {
-                            model.prepareHostCode()
-                            showCode.toggle()
-                        }
-                        .buttonStyle(DeskButtonStyle(.secondary))
-                        .disabled(model.hostCode.isEmpty)
-                    }
-                }
-                Divider()
+            }
+        }
+    }
+
+    private var pairingManagement: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DeskSettingsGroup(title: "配对码管理") {
                 DeskSettingsRow(title: "配对码操作", detail: pairingCopyStatus) { pairingActions }
 
                 if model.hostCodeNeedsSetup {
@@ -341,21 +384,18 @@ struct SharingView: View {
     }
 
     private func sharingValueRow<Value: View>(_ title: String, @ViewBuilder value: () -> Value) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
-                Text(title).fixedSize()
-                Spacer(minLength: 4)
-                value().fixedSize(horizontal: true, vertical: false)
-            }
-            VStack(alignment: .leading, spacing: 7) {
-                Text(title)
-                value()
-            }
+        let shape = RoundedRectangle(cornerRadius: 9)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(DeskPalette.secondary)
+            value()
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, minHeight: 41, alignment: .leading)
+                .background(DeskPalette.insetBackground, in: shape)
+                .overlay { shape.strokeBorder(DeskPalette.hairline) }
         }
-        .font(.system(size: 13.5))
-        .foregroundStyle(DeskPalette.ink)
-        .padding(.vertical, 9)
-        .frame(minHeight: 40)
     }
 
     private var standaloneFiles: some View {
@@ -421,67 +461,66 @@ struct SharingView: View {
     }
 
     private var hasOnlineTailnetAddress: Bool {
-        let tailnet = model.services.tailnet
         return (tailnet.official.isRunning && tailnet.official.ip != nil)
             || (tailnet.custom.isRunning && tailnet.custom.ip != nil)
     }
 
     private var canPresentQRCode: Bool {
         !model.hostCode.isEmpty && UInt16(model.hostPort).map({ $0 > 0 }) == true
-            && (invitationAddress != nil || hasOnlineTailnetAddress)
     }
 
     @ViewBuilder
     private var localAddressValue: some View {
         if let address = invitationAddress {
-            HStack(spacing: 7) {
-                if localAddresses.count > 1 {
-                    Menu {
-                        ForEach(localAddresses, id: \.self) { candidate in
-                            Button(endpointLabel(candidate)) { sharedAddress = candidate; invitationStatus = nil }
-                        }
-                    } label: {
-                        Text(endpointLabel(address))
-                            .font(.system(size: 13, design: .monospaced))
+            if localAddresses.count > 1 {
+                Menu {
+                    ForEach(localAddresses, id: \.self) { candidate in
+                        Button(endpointLabel(candidate)) { sharedAddress = candidate; invitationStatus = nil }
                     }
-                    .menuStyle(.borderlessButton)
-                    .help("这台 Mac 有多个网络地址，选择另一台 Mac 能访问到的那个")
-                    .accessibilityLabel("本机地址")
-                } else {
+                } label: {
                     Text(endpointLabel(address))
-                        .font(.system(size: 13, design: .monospaced))
-                        .foregroundStyle(DeskPalette.secondary)
-                        .textSelection(.enabled)
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
                 }
-                Button("复制连接信息") { invitationStatus = model.copyConnectionInvitation(address: address) }
-                    .buttonStyle(DeskButtonStyle(.secondary))
+                .menuStyle(.borderlessButton)
+                .help("这台 Mac 有多个网络地址，选择另一台 Mac 能访问到的那个")
+                .accessibilityLabel("本机地址")
+            } else {
+                Text(endpointLabel(address))
+                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .foregroundStyle(DeskPalette.ink)
+                    .textSelection(.enabled)
+            }
+        } else {
+            Text(hasOnlineTailnetAddress ? "通过 Tailscale 在线" : "未连接网络")
+                .font(.system(size: 13))
+                .foregroundStyle(DeskPalette.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var invitationActions: some View {
+        if invitationAddress != nil || hasOnlineTailnetAddress {
+            HStack(spacing: 7) {
+                if let address = invitationAddress {
+                    Button {
+                        invitationStatus = model.copyConnectionInvitation(address: address)
+                    } label: {
+                        Label("复制连接信息", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(DeskButtonStyle(.secondary, compact: true))
                     .disabled(model.hostCode.isEmpty)
                     .help("把地址、端口和配对码作为一段文字复制；在另一台设备的“新建连接”里粘贴即可填好")
-                Button("连接二维码…") {
+                }
+                Button {
                     model.prepareHostCode()
                     showQRCodeSheet = true
+                } label: {
+                    Label("连接二维码…", systemImage: "qrcode")
                 }
-                .buttonStyle(DeskButtonStyle(.secondary))
+                .buttonStyle(DeskButtonStyle(.secondary, compact: true))
                 .disabled(!canPresentQRCode)
                 .help("在本地离线生成 quietdesk:// 连接二维码，供手机或平板扫码连接")
             }
-        } else if hasOnlineTailnetAddress {
-            HStack(spacing: 7) {
-                Text("通过 Tailscale 在线")
-                    .font(.system(size: 13))
-                    .foregroundStyle(DeskPalette.secondary)
-                Button("连接二维码…") {
-                    model.prepareHostCode()
-                    showQRCodeSheet = true
-                }
-                .buttonStyle(DeskButtonStyle(.secondary))
-                .disabled(!canPresentQRCode)
-                .help("在本地离线生成 Tailscale 连接二维码，供手机或平板扫码连接")
-            }
-        } else {
-            Text("未连接网络")
-                .font(.system(size: 13))
-                .foregroundStyle(DeskPalette.secondary)
         }
     }
 
@@ -580,69 +619,87 @@ struct SharingView: View {
     }
 
     private var permissionHealth: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            DeskSettingsGroup(title: "系统权限 · 实际生效检测") {
-                permissionRow("屏幕录制与系统音频",
+        DeskSurfaceCard(padding: 16, cornerRadius: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                DeskWorkspaceCardTitle(title: "系统权限", symbol: "checkmark.shield")
+                permissionRow("屏幕录制与系统音频", detail: "用于发送桌面画面", symbol: "display",
                               granted: model.localScreenRecording, action: model.openScreenPermission)
                 Divider()
-                permissionRow("辅助功能", granted: model.localAccessibility, action: model.requestAccessibility)
+                permissionRow("辅助功能", detail: "用于接收远端键盘和鼠标", symbol: "keyboard",
+                              granted: model.localAccessibility, action: model.requestAccessibility)
                 Divider()
                 settingToggle("允许控制端操作键盘、鼠标与自动解锁", isOn: Binding(
                     get: { model.hostAllowsRemoteControl },
                     set: { model.setHostAllowsRemoteControl($0) }
                 ))
                 .help("关闭后仅允许查看画面，无需撤销辅助功能授权")
-            }
 
-            PermissionNextStepView(
-                step: .sharing(screenRecording: model.localScreenRecording, accessibility: model.localAccessibility,
-                               started: locked, allowsRemoteControl: model.hostAllowsRemoteControl),
-                compact: false
-            ) { action in
-                switch action {
-                case .screenRecording: model.openScreenPermission()
-                case .accessibility: model.requestAccessibility()
-                case .inputMonitoring: model.requestInputMonitoring()
-                case .recheck: model.refreshPermissions(checkScreenCapture: true, retryCapsLock: true)
+                PermissionNextStepView(
+                    step: .sharing(screenRecording: model.localScreenRecording, accessibility: model.localAccessibility,
+                                   started: locked, allowsRemoteControl: model.hostAllowsRemoteControl),
+                    compact: true
+                ) { action in
+                    switch action {
+                    case .screenRecording: model.openScreenPermission()
+                    case .accessibility: model.requestAccessibility()
+                    case .inputMonitoring: model.requestInputMonitoring()
+                    case .recheck: model.refreshPermissions(checkScreenCapture: true, retryCapsLock: true)
+                    }
                 }
-            }
 
-            Button("授权指引与重新检测") {
-                model.refreshPermissions(checkScreenCapture: true, retryCapsLock: true)
-                if !model.localScreenRecording {
-                    model.openScreenPermission()
-                } else if model.hostAllowsRemoteControl && !model.localAccessibility {
-                    model.requestAccessibility()
+                Button("授权指引与重新检测") {
+                    model.refreshPermissions(checkScreenCapture: true, retryCapsLock: true)
+                    if !model.localScreenRecording {
+                        model.openScreenPermission()
+                    } else if model.hostAllowsRemoteControl && !model.localAccessibility {
+                        model.requestAccessibility()
+                    }
                 }
-            }
-            .buttonStyle(DeskButtonStyle(.quiet))
+                .buttonStyle(DeskButtonStyle(.secondary, compact: true))
 
-            DisclosureGroup("已勾选仍未生效？查看排障与当前应用路径", isExpanded: $showPermissionTroubleshooting) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("建议先将应用移到「应用程序」再授权。系统已勾选仍未生效时，请完全退出后重开；升级覆盖安装后的旧授权记录可能需要先在系统设置中移除（-），再重新拖入当前应用一次。")
-                    Text("当前进程路径：\(Bundle.main.bundleURL.path)")
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
+                DisclosureGroup("已勾选仍未生效？查看排障与当前应用路径", isExpanded: $showPermissionTroubleshooting) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("建议先将应用移到「应用程序」再授权。系统已勾选仍未生效时，请完全退出后重开；升级覆盖安装后的旧授权记录可能需要先在系统设置中移除（-），再重新拖入当前应用一次。")
+                        Text("当前进程路径：\(Bundle.main.bundleURL.path)")
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                    .padding(.top, 6)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.top, 6)
-                .fixedSize(horizontal: false, vertical: true)
+                .font(.caption)
+                .foregroundStyle(DeskPalette.secondary)
             }
-            .font(.caption)
-            .foregroundStyle(DeskPalette.secondary)
         }
     }
 
-    private func permissionRow(_ title: String, granted: Bool, action: @escaping () -> Void) -> some View {
-        DeskSettingsRow(title: title) {
-            HStack(spacing: 8) {
-                DeskPillBadge(text: granted ? "已生效" : "尚未生效",
-                              tint: granted ? DeskPalette.emerald : DeskPalette.amber)
-                    .fixedSize()
-                Button("系统设置…", action: action)
-                    .buttonStyle(DeskButtonStyle(.secondary))
-                    .accessibilityLabel("打开\(title)系统设置")
+    private func permissionRow(
+        _ title: String, detail: String, symbol: String, granted: Bool, action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 9) {
+            DeskWorkspaceGlyph(symbol: symbol)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(DeskPalette.ink)
+                Text(detail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DeskPalette.secondary)
             }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            DeskPillBadge(text: granted ? "已生效" : "尚未生效", symbol: "circle.fill",
+                          tint: granted ? DeskPalette.emerald : DeskPalette.amber)
+                .fixedSize()
+            Button(action: action) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(DeskButtonStyle(.quiet, compact: true))
+            .help("打开\(title)系统设置")
+            .accessibilityLabel("打开\(title)系统设置")
         }
+        .frame(minHeight: 38)
     }
 
     // MARK: - 默认画质

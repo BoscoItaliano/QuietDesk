@@ -421,6 +421,7 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var relativeMouseCaptured = false
     @Published private(set) var hostAllowsRemoteControl = UserDefaults.standard.object(forKey: "hostAllowsRemoteControl") as? Bool ?? true
     @Published private(set) var viewerViewOnlyLock = UserDefaults.standard.bool(forKey: "viewerViewOnlyLock")
+    private var viewerViewOnlyLockedForLaunch = false
     var effectiveViewerCanControl: Bool { canControl && !viewerViewOnlyLock }
     var desktopActionUnavailableReason: String? {
         if !connected { return "连接后可选择远端桌面" }
@@ -1227,9 +1228,24 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func setViewerViewOnlyLock(_ locked: Bool) {
+        viewerViewOnlyLockedForLaunch = false
+        applyViewerViewOnlyLock(locked, persist: true)
+    }
+
+    func applyInitialViewerViewOnly(_ requested: Bool) {
+        if requested && !viewerViewOnlyLock {
+            viewerViewOnlyLockedForLaunch = true
+            applyViewerViewOnlyLock(true, persist: false)
+        } else if !requested && viewerViewOnlyLockedForLaunch {
+            viewerViewOnlyLockedForLaunch = false
+            applyViewerViewOnlyLock(UserDefaults.standard.bool(forKey: "viewerViewOnlyLock"), persist: false)
+        }
+    }
+
+    private func applyViewerViewOnlyLock(_ locked: Bool, persist: Bool) {
         guard viewerViewOnlyLock != locked else { return }
         viewerViewOnlyLock = locked
-        UserDefaults.standard.set(locked, forKey: "viewerViewOnlyLock")
+        if persist { UserDefaults.standard.set(locked, forKey: "viewerViewOnlyLock") }
         guard mode == .viewer else { return }
         if locked {
             cancelRemoteTypedText()

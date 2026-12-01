@@ -169,11 +169,13 @@ private struct ConnectionEntryChecks {
             let invitation = try ConnectionInvitation(address: "192.168.1.10", port: 6001, key: key)
             var draft = ConnectionEntryDraft()
             draft.address = "old.example"; draft.deviceID = "kept"; draft.recordID = records[0].id
+            draft.startViewOnly = true
             guard let filled = ConnectionEntryPresentation.adopting("  " + invitation.text + "\n", into: draft, relayEnabled: false) else {
                 throw EntryCheckFailure("A pasted invitation was not recognised")
             }
             try require(filled.address == "192.168.1.10" && filled.port == "6001" && filled.code == key.code
-                        && filled.deviceID == "kept" && filled.recordID == records[0].id && filled.strategy == .direct,
+                        && filled.deviceID == "kept" && filled.recordID == records[0].id && filled.strategy == .direct
+                        && filled.startViewOnly,
                         "The invitation did not fill address, port and code alone")
             try require(ConnectionEntryPresentation.firstIncompleteField(relayEnabled: false, strategy: filled.strategy, address: filled.address,
                                                                          port: filled.port, deviceID: filled.deviceID, code: filled.code) == nil,

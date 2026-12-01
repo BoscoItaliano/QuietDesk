@@ -150,7 +150,12 @@ final class DeskModels: ObservableObject {
     @Published var fileTransferError: String?
 
     var openSessionWindow: ((UUID) -> Void)?
-    @Published var requestedIDCode: Int?
+    struct IDCodeRequest: Equatable {
+        let nid: Int
+        let startViewOnly: Bool
+    }
+
+    @Published var requestedIDCode: IDCodeRequest?
     var onConnectionDiagnosticReport: ((ConnectionDiagnosticReport) -> Void)? {
         didSet {
             viewer.onConnectionDiagnosticReport = onConnectionDiagnosticReport
@@ -254,9 +259,9 @@ final class DeskModels: ObservableObject {
     }
 
     @discardableResult
-    func connectFromHub() -> DeskModel? {
+    func connectFromHub(startViewOnly: Bool = false) -> DeskModel? {
         guard let launch = viewer.prepareSessionLaunch(savedRelayRoute: nil) else { return nil }
-        return activateOrSpawnViewerSession(with: launch)
+        return activateOrSpawnViewerSession(with: launch, startViewOnly: startViewOnly)
     }
 
     @discardableResult
@@ -266,21 +271,22 @@ final class DeskModels: ObservableObject {
     }
 
     @discardableResult
-    func connectByID(_ address: AccountAddress, secret: String?, save: Bool) -> DeskModel? {
+    func connectByID(_ address: AccountAddress, secret: String?, save: Bool, startViewOnly: Bool = false) -> DeskModel? {
         guard let launch = viewer.prepareIDLaunch(address, save: save) else { return nil }
-        return activateOrSpawnViewerSession(with: launch, idSecret: secret)
+        return activateOrSpawnViewerSession(with: launch, idSecret: secret, startViewOnly: startViewOnly)
     }
 
     @discardableResult
-    func quickConnect(_ record: ConnectionRecord) -> DeskModel? {
+    func quickConnect(_ record: ConnectionRecord, startViewOnly: Bool = false) -> DeskModel? {
         if let existing = existingSession(for: record),
            existing.active || existing.working || existing.reconnecting {
             viewer.clearConnectionError()
+            if startViewOnly { existing.applyInitialViewerViewOnly(true) }
             focusViewerSession(existing)
             return existing
         }
         guard let launch = viewer.prepareQuickConnectLaunch(record) else { return nil }
-        return activateOrSpawnViewerSession(with: launch)
+        return activateOrSpawnViewerSession(with: launch, startViewOnly: startViewOnly)
     }
 
     @discardableResult
@@ -328,26 +334,33 @@ final class DeskModels: ObservableObject {
         return activateOrSpawnViewerSession(with: launch)
     }
 
-    private func activateOrSpawnViewerSession(with launch: DeskModel.SessionLaunch, idSecret: String? = nil) -> DeskModel {
+    private func activateOrSpawnViewerSession(
+        with launch: DeskModel.SessionLaunch, idSecret: String? = nil, startViewOnly: Bool = false
+    ) -> DeskModel {
         if let existing = existingSession(matching: launch.identity) {
-            if !existing.active && !existing.working && !existing.reconnecting {
+            let restarting = !existing.active && !existing.working && !existing.reconnecting
+            if restarting || startViewOnly { existing.applyInitialViewerViewOnly(startViewOnly) }
+            if restarting {
                 existing.startLaunchedSession(launch, idSecret: idSecret)
             }
             focusViewerSession(existing)
             return existing
         }
-        return spawnViewerSession(with: launch, idSecret: idSecret)
+        return spawnViewerSession(with: launch, idSecret: idSecret, startViewOnly: startViewOnly)
     }
 
-    private func spawnViewerSession(with launch: DeskModel.SessionLaunch, idSecret: String? = nil) -> DeskModel {
+    private func spawnViewerSession(
+        with launch: DeskModel.SessionLaunch, idSecret: String? = nil, startViewOnly: Bool = false
+    ) -> DeskModel {
         let session = DeskModel(mode: .viewer, services: services)
         session.onConnectionDiagnosticReport = onConnectionDiagnosticReport
-        session.idCodeRequested = { [weak self] nid in
-            guard let self else { return }
+        session.idCodeRequested = { [weak self, weak session] nid in
+            guard let self, let session else { return }
             self.workspaceSection = .connect
-            self.requestedIDCode = nid
+            self.requestedIDCode = IDCodeRequest(nid: nid, startViewOnly: session.viewerViewOnlyLock)
             self.mainWindow?.makeKeyAndOrderFront(nil)
         }
+        session.applyInitialViewerViewOnly(startViewOnly)
         registerViewerSession(session)
         session.startLaunchedSession(launch, idSecret: idSecret)
         openSessionWindow?(session.sessionID)

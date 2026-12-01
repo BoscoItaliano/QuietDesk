@@ -45,6 +45,7 @@ done
 APP="$DIST_ROOT/QuietDesk.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 cp "$PWD/Resources/QuietDesk.icns" "$APP/Contents/Resources/QuietDesk.icns"
+cp "$PWD/Resources/DeskDeviceIllustration.jpg" "$APP/Contents/Resources/"
 cp "$PWD/Resources/Tailnet-Licenses.txt" "$APP/Contents/Resources/"
 if [[ "${#BINARIES[@]}" == "2" ]]; then
   xcrun lipo -create "${BINARIES[@]}" -output "$APP/Contents/MacOS/QuietDesk.building"

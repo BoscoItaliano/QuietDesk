@@ -35,21 +35,21 @@ enum DeskWorkspaceSection: String, CaseIterable, Identifiable {
 }
 
 enum DeskPalette {
-    static let accent = adaptive(0x285DD6, 0x68B3FF, contrast: 0x1949AC)
-    static let actionFill = adaptive(0x285DD6, 0x0A68D0, contrast: 0x0056B3)
-    static let ink = adaptive(0x1C2839, 0xEEF1F6, contrast: 0x0E1318)
-    static let secondary = adaptive(0x55647A, 0xAEB9C6, contrast: 0x333D47)
-    static let muted = adaptive(0x63738A, 0x8F9CAB, contrast: 0x46505B)
-    static let canvasBackground = adaptive(0xFBFCFE, 0x1E2228, contrast: 0xF0F2F5, darkContrast: 0x171A1F)
-    static let cardBackground = adaptive(0xFFFFFF, 0x272C34, contrast: 0xFFFFFF, darkContrast: 0x22272F)
-    static let sidebarBackground = adaptive(0xF3F6FA, 0x232830, contrast: 0xE4E7EC, darkContrast: 0x1D2128)
-    static let insetBackground = adaptive(0xF6F8FD, 0x22272F, contrast: 0xEDEFF3, darkContrast: 0x1B1F26)
-    static let subtleFill = adaptive(0xF3F6FA, 0x313843, contrast: 0xDDE3EA, darkContrast: 0x363E4A)
-    static let selection = adaptive(0xEAF1FF, 0x384250, contrast: 0xC8D6E6, darkContrast: 0x425063)
-    static let hairline = adaptive(0xDDE5EF, 0x3D444F, contrast: 0x98A5B3, darkContrast: 0x768393)
-    static let emerald = adaptive(0x127A50, 0x5CD6A5, contrast: 0x0B5E3C)
-    static let amber = adaptive(0x94540F, 0xF3BC6E, contrast: 0x753F05)
-    static let coral = adaptive(0xB82E39, 0xFF8F96, contrast: 0x941E28)
+    static let accent = adaptive(0x463BD2, 0xBCB6FF, contrast: 0x302596, darkContrast: 0xDED9FF)
+    static let actionFill = adaptive(0x463BD2, 0x5B4BD1, contrast: 0x302596, darkContrast: 0x5140C3)
+    static let ink = adaptive(0x191B2A, 0xEFF1FA, contrast: 0x0E1318)
+    static let secondary = adaptive(0x565E76, 0xB2B9D1, contrast: 0x333D47)
+    static let muted = adaptive(0x5E6983, 0xA5AEC8, contrast: 0x46505B)
+    static let canvasBackground = adaptive(0xF7F8FC, 0x1B1E30, contrast: 0xF0F2F7, darkContrast: 0x151626)
+    static let cardBackground = adaptive(0xFFFFFF, 0x23263A, contrast: 0xFFFFFF, darkContrast: 0x222439)
+    static let sidebarBackground = adaptive(0xEFF1F8, 0x202337, contrast: 0xE5E7F0, darkContrast: 0x1C1E31)
+    static let insetBackground = adaptive(0xF2F4FA, 0x1E2134, contrast: 0xECEEF5, darkContrast: 0x181A2B)
+    static let subtleFill = adaptive(0xEEF0F8, 0x2F344E, contrast: 0xDDE1F0, darkContrast: 0x383D5B)
+    static let selection = adaptive(0xE9E8FF, 0x343363, contrast: 0xD9D4FF, darkContrast: 0x433E79)
+    static let hairline = adaptive(0xDEE2ED, 0x373C56, contrast: 0x98A0BB, darkContrast: 0x7883A6)
+    static let emerald = adaptive(0x11684F, 0x82E1BD, contrast: 0x0B5E3C)
+    static let amber = adaptive(0x805311, 0xFFCE89, contrast: 0x753F05)
+    static let coral = adaptive(0xA8273C, 0xFF9DAB, contrast: 0x941E28)
 
     private static func adaptive(
         _ light: UInt32, _ dark: UInt32, contrast: UInt32? = nil, darkContrast: UInt32? = nil
