@@ -1,0 +1,171 @@
+{{define "upgrade"}}{{$d := .Data}}{{$s := $d.Snapshot}}
+<div class="upgrade-root" data-upgrade-root data-busy="{{if $s.DaemonBusy}}true{{else}}false{{end}}" data-local-version="{{$s.LocalVersion}}" data-running-digest="{{$s.RunningDigest}}">
+  <div class="upgrade-kpi-grid">
+    <section class="panel kpi-card">
+      <span class="kpi-icon kpi-blue" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="14" height="14" rx="3"/><path d="M7 10h6m-3-3v6"/></svg></span>
+      <h2>当前运行版本</h2>
+      <p class="metric">v{{$s.LocalVersion}}</p>
+      <span class="kpi-sub">{{if $s.LocalRevision}}构建提交 <code class="mono">{{shortRev $s.LocalRevision}}</code>{{else}}只读非特权容器 · UID 65532{{end}}</span>
+    </section>
+
+    <section class="panel kpi-card">
+      <span class="kpi-icon {{if $s.UpdateAvailable}}kpi-indigo{{else}}kpi-emerald{{end}}" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14V4m0 0-3.5 3.5M10 4l3.5 3.5"/><path d="M4 13.5v1.5a1.5 1.5 0 0 0 1.5 1.5h9a1.5 1.5 0 0 0 1.5-1.5v-1.5"/></svg></span>
+      <h2>GitHub 远端镜像</h2>
+      <p class="metric">{{if $s.RemoteChecked}}{{if $s.Remote.Version}}v{{$s.Remote.Version}}{{else}}已就绪{{end}}{{else if $s.NotPublished}}待发布{{else}}未检测{{end}}</p>
+      <span class="kpi-sub">
+        {{if $s.UpdateAvailable}}<span class="badge badge-accent status-dot">发现可用新镜像</span>
+        {{else if $s.RemoteChecked}}<span class="badge badge-ok status-dot">已是最新镜像</span>
+        {{else if $s.NotPublished}}<span class="badge badge-neutral">仓库尚未发布标签</span>
+        {{else if $s.CheckError}}<span class="badge badge-warn">远端检查异常</span>
+        {{else}}<span class="badge badge-neutral">点击下方按钮检查</span>{{end}}
+      </span>
+    </section>
+
+    <section class="panel kpi-card">
+      <span class="kpi-icon {{if $s.DaemonOnline}}kpi-cyan{{else}}kpi-slate{{end}}" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5 4 5v4.5c0 3.9 2.5 6.7 6 7.8 3.5-1.1 6-3.9 6-7.8V5l-6-2.5Z"/><path d="m7.6 10 1.7 1.7 3.3-3.4"/></svg></span>
+      <h2>软升级守护容器</h2>
+      <p class="metric">{{if $s.DaemonBusy}}升级中{{else if $s.DaemonOnline}}在线就绪{{else}}未启用{{end}}</p>
+      <span class="kpi-sub">{{if $s.DaemonOnline}}隔离侧车 · 健康检查自动回滚{{else}}需通过 Docker Compose 编排启用{{end}}</span>
+    </section>
+  </div>
+
+  <section class="panel upgrade-progress-panel"{{if and (not $s.DaemonBusy) (eq $s.Daemon.LastResult "")}} hidden{{end}} data-upgrade-banner aria-live="polite">
+    <div class="panel-head">
+      <div>
+        <h2 data-upgrade-heading>{{if $s.DaemonBusy}}正在执行容器软升级{{else if eq $s.Daemon.LastResult "succeeded"}}最近一次软升级已完成{{else if eq $s.Daemon.LastResult "rolled_back"}}已执行自动回滚保护{{else}}最近一次升级结果{{end}}</h2>
+        <p class="panel-sub" data-upgrade-message>{{if $s.Daemon.Message}}{{$s.Daemon.Message}}{{else}}正在同步升级守护进程实时状态…{{end}}</p>
+      </div>
+      <span class="badge {{if $s.DaemonBusy}}badge-accent{{else if eq $s.Daemon.LastResult "succeeded"}}badge-ok{{else if eq $s.Daemon.LastResult "rolled_back"}}badge-warn{{else}}badge-danger{{end}} status-dot" data-upgrade-badge>
+        {{if eq $s.Daemon.State "pulling"}}拉取镜像
+        {{else if eq $s.Daemon.State "recreating"}}切换容器
+        {{else if eq $s.Daemon.State "verifying"}}健康检查
+        {{else if eq $s.Daemon.State "rolling_back"}}自动回滚
+        {{else if eq $s.Daemon.LastResult "succeeded"}}已完成
+        {{else if eq $s.Daemon.LastResult "rolled_back"}}已回滚
+        {{else}}已停止{{end}}
+      </span>
+    </div>
+    <ol class="upgrade-steps" data-upgrade-steps>
+      <li class="upgrade-step {{if eq $s.Daemon.State "pulling"}}is-current{{else if or (eq $s.Daemon.State "recreating") (eq $s.Daemon.State "verifying") (eq $s.Daemon.LastResult "succeeded")}}is-done{{end}}" data-step="pulling">
+        <span class="step-index">1</span>
+        <div><strong>拉取并校验镜像</strong><small>按 SHA-256 摘要拉取 GHCR 多架构镜像</small></div>
+      </li>
+      <li class="upgrade-step {{if eq $s.Daemon.State "recreating"}}is-current{{else if or (eq $s.Daemon.State "verifying") (eq $s.Daemon.LastResult "succeeded")}}is-done{{end}}" data-step="recreating">
+        <span class="step-index">2</span>
+        <div><strong>平滑重建服务容器</strong><small>保留原容器回滚快照、数据卷与网络别名</small></div>
+      </li>
+      <li class="upgrade-step {{if or (eq $s.Daemon.State "verifying") (eq $s.Daemon.State "rolling_back")}}is-current{{else if eq $s.Daemon.LastResult "succeeded"}}is-done{{end}}" data-step="verifying">
+        <span class="step-index">3</span>
+        <div><strong>健康检查与自动保护</strong><small>验证数据库与签名密钥就绪，异常即刻回滚</small></div>
+      </li>
+      <li class="upgrade-step {{if eq $s.Daemon.LastResult "succeeded"}}is-done{{end}}" data-step="done">
+        <span class="step-index">4</span>
+        <div><strong>新实例接管服务</strong><small>清理临时快照并无缝恢复当前管理员会话</small></div>
+      </li>
+    </ol>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <h2>镜像版本比对与软升级</h2>
+        <p class="panel-sub">对比本地运行容器与 GitHub Container Registry (<code class="mono">{{$s.Repository}}:{{$s.Tag}}</code>) 最新镜像摘要</p>
+      </div>
+      <form method="post" class="inline">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <button class="secondary" name="action" value="check"{{if $s.DaemonBusy}} disabled{{end}}>检查 GitHub 新镜像</button>
+      </form>
+    </div>
+
+    {{if $s.CheckError}}
+    <div class="callout callout-warn"><strong>远端镜像检查提示：</strong>{{$s.CheckError}}</div>
+    {{else if $s.NotPublished}}
+    <div class="callout">远端镜像仓库 <code class="code-pill">{{$s.Repository}}:{{$s.Tag}}</code> 尚未发布镜像。当仓库 <code class="code-pill">main</code> 分支完成 GitHub Actions 发布或在 Actions 页面手动运行 <strong>Publish account server image</strong> 后，可在此直接检测并一键软升级。</div>
+    {{else if $s.UpdateAvailable}}
+    <div class="callout callout-success">
+      <strong>发现可用新镜像{{if $s.Remote.Version}} v{{$s.Remote.Version}}{{end}}</strong>：远端镜像摘要与当前运行实例不一致，支持在保留全部账号数据、登录会话与网络配置的前提下平滑升级。
+    </div>
+    {{else if $s.RemoteChecked}}
+    <div class="callout">当前运行实例已与 GitHub 远端最新镜像保持一致，无需执行升级。</div>
+    {{end}}
+
+    <div class="upgrade-compare">
+      <div class="compare-card">
+        <div class="compare-head">
+          <strong>当前运行实例</strong>
+          <span class="badge badge-neutral">本地环境</span>
+        </div>
+        <dl class="upgrade-dl">
+          <div><dt>服务版本</dt><dd class="mono">v{{$s.LocalVersion}}</dd></div>
+          <div><dt>Git 提交</dt><dd class="mono">{{shortRev $s.LocalRevision}}</dd></div>
+          <div><dt>运行镜像摘要</dt><dd class="mono" title="{{$s.RunningDigest}}">{{shortDigest $s.RunningDigest}}</dd></div>
+          <div><dt>服务容器</dt><dd class="mono">{{if $s.Daemon.ContainerName}}{{$s.Daemon.ContainerName}}{{else}}独立运行 / 未挂载守护卷{{end}}</dd></div>
+        </dl>
+      </div>
+
+      <div class="compare-card{{if $s.UpdateAvailable}} compare-highlight{{end}}">
+        <div class="compare-head">
+          <strong>GitHub 远端目标镜像</strong>
+          <span class="badge {{if $s.UpdateAvailable}}badge-accent{{else if $s.RemoteChecked}}badge-ok{{else}}badge-neutral{{end}}">{{$s.Tag}}</span>
+        </div>
+        <dl class="upgrade-dl">
+          <div><dt>镜像仓库</dt><dd class="mono">{{$s.Repository}}</dd></div>
+          <div><dt>远端版本 / 提交</dt><dd class="mono">{{if $s.RemoteChecked}}{{if $s.Remote.Version}}v{{$s.Remote.Version}}{{else}}—{{end}} · {{shortRev $s.Remote.Revision}}{{else}}—{{end}}</dd></div>
+          <div><dt>清单摘要 (Digest)</dt><dd class="mono" title="{{$s.Remote.Digest}}">{{if $s.RemoteChecked}}{{shortDigest $s.Remote.Digest}}{{else}}—{{end}}</dd></div>
+          <div><dt>支持架构 / 检查时间</dt><dd>{{$d.PlatformsLabel}} · {{if $s.Remote.CheckedAt}}{{formatTime $s.Remote.CheckedAt}}{{else}}尚未检查{{end}}</dd></div>
+        </dl>
+      </div>
+    </div>
+
+    <div class="form-actions upgrade-actions">
+      <span class="foot-note">
+        {{if not $s.DaemonOnline}}当前未连接 <code>quietdesk-updater</code> 守护容器，网页一键软升级已禁用；您仍可使用命令行脚本完成拉取升级。
+        {{else if $s.DaemonBusy}}软升级正在后台执行，页面将自动轮询并在新容器健康就绪后刷新。
+        {{else if $s.CanTriggerUpdate}}升级前将自动固定目标镜像 SHA-256 摘要并记录管理员操作审计。
+        {{else}}当 GitHub Container Registry 发布更新的镜像版本或摘要后，此处将解锁一键软升级按钮。{{end}}
+      </span>
+      {{if $s.CanTriggerUpdate}}
+      <form method="post" class="inline" data-upgrade-form>
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="digest" value="{{$s.Remote.Digest}}">
+        <button name="action" value="apply" data-confirm="确认立即平滑软升级至新镜像？升级期间管理后台连接将短暂切换（约 3–10 秒），若新容器未通过健康检查将自动回滚至当前版本。">立即软升级{{if $s.Remote.Version}}至 v{{$s.Remote.Version}}{{end}}</button>
+      </form>
+      {{end}}
+    </div>
+  </section>
+
+  <div class="settings-pair">
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>安全隔离与自动回滚机制</h2>
+          <p class="panel-sub">零信任控制平面的容器生命周期保护策略</p>
+        </div>
+      </div>
+      <ul class="upgrade-notes">
+        <li><strong>主容器零 Docker 权限：</strong><code>quietdesk-server</code> 始终以 <code>65532:65532</code> 非 root 身份与只读根文件系统运行，不挂载 <code>/var/run/docker.sock</code>。</li>
+        <li><strong>断网侧车白名单校验：</strong><code>quietdesk-updater</code> 运行于 <code>network_mode: none</code> 无外网隔离环境，仅接受白名单仓库 <code>{{$s.Repository}}</code> 的固定 <code>sha256</code> 摘要升级请求。</li>
+        <li><strong>健康检查失败即刻回滚：</strong>切换前保留旧容器快照；新容器启动后自动轮询 <code>/healthz</code> 校验 SQLite 数据库与签名密钥环，若异常则自动销毁新容器并恢复旧容器。</li>
+      </ul>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>命令行镜像部署与升级</h2>
+          <p class="panel-sub">适用于服务器初始化部署、更新 TLS 证书或离线维护窗口</p>
+        </div>
+      </div>
+      <div class="fields">
+        <label for="manual-deploy-cmd">拉取 GHCR 预构建镜像并平滑更新</label>
+        <input class="copy-source" id="manual-deploy-cmd" value="{{$d.ManualCommand}}" readonly>
+        <div class="action-row">
+          <button class="secondary btn-sm" type="button" data-copy="manual-deploy-cmd">复制升级命令</button>
+          <small class="badge badge-neutral copy-status" role="status"></small>
+        </div>
+        <small class="muted">在仅放置 <code>server/deploy/</code> 部署目录的目标服务器上即可直接运行，无需安装 Go 工具链或拉取完整应用源码。</small>
+      </div>
+    </section>
+  </div>
+</div>
+{{end}}

@@ -31,10 +31,34 @@ services:
     restart: unless-stopped
     environment:
       QUIETDESK_SERVER_PUBLIC_URL: ${QUIETDESK_SERVER_PUBLIC_URL:?set the account HTTPS URL}
+      QUIETDESK_UPDATE_REPO: ${QUIETDESK_UPDATE_REPO:-ghcr.io/nxiaok/quietdesk-server}
+      QUIETDESK_UPDATE_TAG: ${QUIETDESK_UPDATE_TAG:-latest}
     ports:
       - "${QUIETDESK_SERVER_BIND:-127.0.0.1}:${QUIETDESK_SERVER_PORT:-8443}:8443/tcp"
     volumes:
       - account-data:/var/lib/quietdesk-server
+      - updater-ipc:/var/lib/quietdesk-updater
+  quietdesk-updater:
+    image: ${QUIETDESK_ACCOUNT_IMAGE:-ghcr.io/nxiaok/quietdesk-server:latest}
+    command: [updater]
+    user: "0:65532"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      disable: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+    environment:
+      QUIETDESK_UPDATE_REPO: ${QUIETDESK_UPDATE_REPO:-ghcr.io/nxiaok/quietdesk-server}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - updater-ipc:/var/lib/quietdesk-updater
   headscale:
     image: docker.io/headscale/headscale:0.29.8@sha256:f549a444481d7ab0ad8b506a7ee43cadb00001a20fbaec34b56f8ccb136735e0
     command: [serve]
@@ -90,6 +114,7 @@ services:
 
 volumes:
   account-data:
+  updater-ipc:
   headscale-data:
   relay-state:
   relay-tls:

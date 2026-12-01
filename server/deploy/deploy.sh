@@ -122,5 +122,5 @@ case "$state" in
         exit 1
         ;;
 esac
-docker compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 90 quietdesk-server
+docker compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 90 quietdesk-server quietdesk-updater
 printf 'QuietDesk is ready. First access: %s/setup\n' "${QUIETDESK_SERVER_PUBLIC_URL%/}"

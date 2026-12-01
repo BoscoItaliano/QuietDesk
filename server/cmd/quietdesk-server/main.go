@@ -31,6 +31,7 @@ import (
 	"quietdesk/server/internal/secret"
 	"quietdesk/server/internal/server"
 	"quietdesk/server/internal/store"
+	"quietdesk/server/internal/updater"
 )
 
 var (
@@ -72,7 +73,7 @@ type options struct {
 	metricsToken     string
 }
 
-const usage = "usage: quietdesk-server serve | init | version | backup | restore | keys list | keys rotate | keys rewrap | admin create | admin reset-password | networks status | networks ensure [options]"
+const usage = "usage: quietdesk-server serve | updater | init | version | backup | restore | keys list | keys rotate | keys rewrap | admin create | admin reset-password | networks status | networks ensure [options]"
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
@@ -86,6 +87,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		}
 		_, err := fmt.Fprintln(stdout, version)
 		return err
+	}
+	if command == "updater" {
+		return runUpdater(ctx, args, stderr)
 	}
 	if command == "keys" {
 		if len(args) == 0 || (args[0] != "list" && args[0] != "rotate" && args[0] != "rewrap") {
@@ -322,11 +326,16 @@ func serve(ctx context.Context, opts options, id string, ring keys.Ring, stderr 
 	if err != nil {
 		return err
 	}
+	updateMgr, err := updater.NewManagerFromEnv(version, revision)
+	if err != nil {
+		return err
+	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	metrics := &httpx.RequestMetrics{}
 	app := server.Options{Lifecycle: ctx, ServerID: id, Name: "QuietDesk", Version: version, Revision: revision, PublicURL: opts.publicURL,
 		Proxy: opts.proxy, Mail: mailer, CertSHA256: opts.certSHA256, RequestMetrics: metrics, MetricsTokenDigest: token,
+		Updater:  updateMgr,
 		Features: wire.ServerFeatures{PlatformNetwork: true}}
 	handler := httpx.MeasuredHandler(server.Routes(ring.DB, ring, app, logger), opts.proxy, logger, metrics)
 	listener, err := net.Listen("tcp", opts.listen)

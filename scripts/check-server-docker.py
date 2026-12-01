@@ -189,6 +189,12 @@ def main():
                     "Headscale publishes a TCP management listener")
             require(services["quietdesk-server"]["read_only"] and services["quietdesk-server"]["user"] == "65532:65532",
                     "Account container lost nonroot / read-only defaults")
+            server_targets = {mount["target"] for mount in services["quietdesk-server"]["volumes"]}
+            require("/var/run/docker.sock" not in server_targets, "Account container must not mount docker.sock")
+            updater_svc = services["quietdesk-updater"]
+            require(updater_svc["network_mode"] == "none" and updater_svc["read_only"] and updater_svc["user"] == "0:65532"
+                    and "no-new-privileges:true" in updater_svc["security_opt"],
+                    "Updater sidecar lost network_mode:none / read-only / non-escalating restrictions")
             require("relay" not in services and "relay-provision" not in services, "Relay should be opt-in")
             relay_services = json.loads(compose("--profile", "relay", "--profile", "relay-tools", "config", "--format", "json"))["services"]
             if prebuilt:
@@ -235,7 +241,13 @@ def main():
                     "Bootstrap did not add a healthy public network to the admin console")
             checked = request(account + "/admin/networks", {"csrf": fields["csrf"], "id": fields["id"], "action": "check"})
             require("网络操作已完成" in checked and "正常 v0.29.8" in checked, "Admin Headscale self-check did not complete")
-            print("PASS setup creates the first superadmin and the console validates the provisioned Headscale instance")
+            upgrade_page = request(account + "/admin/upgrade")
+            require("在线就绪" in upgrade_page and "检查 GitHub 新镜像" in upgrade_page,
+                    "Admin upgrade page did not report a live updater sidecar")
+            upgrade_status = json.loads(request(account + "/admin/upgrade/status"))
+            require(upgrade_status["daemonOnline"] is True and upgrade_status["localVersion"] == expected_version,
+                    "Admin upgrade status endpoint did not report live daemon readiness")
+            print("PASS setup creates the first superadmin and the console validates Headscale and updater sidecar")
         finally:
             compose("down", "--volumes", "--remove-orphans", timeout=180)
             if not prebuilt:

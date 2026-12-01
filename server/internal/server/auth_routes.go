@@ -26,6 +26,7 @@ import (
 	"quietdesk/server/internal/relay"
 	"quietdesk/server/internal/sessions"
 	"quietdesk/server/internal/store"
+	"quietdesk/server/internal/updater"
 )
 
 type Services struct {
@@ -42,6 +43,7 @@ type Services struct {
 	Relay       *relay.Service
 	Sessions    *sessions.Service
 	Mail        *mail.Stored
+	Updater     *updater.Manager
 
 	db      *sql.DB
 	ring    keys.Ring
@@ -74,6 +76,16 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 	abuseService := &abuse.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher, Events: eventSink, Devices: deviceService}
 	sessionService := &sessions.Service{DB: db, Clock: ring.Clock, Events: eventSink, Lines: lineService,
 		Relay: relayService, Presence: presenceService, Logger: logger}
+	updateMgr := options.Updater
+	if updateMgr == nil {
+		updateMgr = &updater.Manager{
+			Version:   options.Version,
+			Revision:  options.Revision,
+			ImageRepo: updater.DefaultImageRepo,
+			ImageTag:  updater.DefaultImageTag,
+			Now:       ring.Clock.Now,
+		}
+	}
 	return &Services{
 		Accounts: &accounts.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher,
 			Passwords: auth.NewPasswords(), Proofs: proofs, Limits: limits, Mail: sender, Events: eventSink, Audit: log, Logger: logger,
@@ -86,8 +98,8 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 		Devices: deviceService, Abuse: abuseService,
 		Guard: auth.NewGuard(db, ring.Clock, limits, options.Proxy), Proofs: proofs, Limiter: limits, Events: eventSink, Mail: sender,
 		EventStream: eventStream, Presence: presenceService, Lines: lineService, Relay: relayService,
-		Sessions: sessionService,
-		db:       db, ring: ring, options: options, logger: logger,
+		Sessions: sessionService, Updater: updateMgr,
+		db: db, ring: ring, options: options, logger: logger,
 	}
 }
 

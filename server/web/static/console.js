@@ -85,3 +85,77 @@ for (const button of document.querySelectorAll("[data-copy]")) {
     }
   });
 }
+
+const upgradeRoot = document.querySelector("[data-upgrade-root]");
+if (upgradeRoot && upgradeRoot.dataset.busy === "true") {
+  const initialVersion = upgradeRoot.dataset.localVersion || "";
+  const initialDigest = upgradeRoot.dataset.runningDigest || "";
+  const banner = upgradeRoot.querySelector("[data-upgrade-banner]");
+  const heading = upgradeRoot.querySelector("[data-upgrade-heading]");
+  const message = upgradeRoot.querySelector("[data-upgrade-message]");
+  const badge = upgradeRoot.querySelector("[data-upgrade-badge]");
+  const stepOrder = ["pulling", "recreating", "verifying", "done"];
+  let sawRestartGap = false;
+
+  const setActiveStep = state => {
+    const idx = stepOrder.indexOf(state === "rolling_back" ? "verifying" : state);
+    for (const item of upgradeRoot.querySelectorAll("[data-step]")) {
+      const itemIdx = stepOrder.indexOf(item.dataset.step);
+      item.classList.remove("is-current", "is-done");
+      if (idx >= 0 && itemIdx < idx) item.classList.add("is-done");
+      else if (idx >= 0 && itemIdx === idx) item.classList.add("is-current");
+    }
+  };
+
+  const pollUpgrade = async () => {
+    try {
+      const res = await fetch("/admin/upgrade/status", {
+        headers: {"Accept": "application/json"},
+        cache: "no-store"
+      });
+      if (!res.ok) throw new Error("unavailable");
+      const snap = await res.json();
+      if (banner) banner.hidden = false;
+      const daemon = snap.daemon || {};
+      if (snap.daemonBusy) {
+        if (heading) heading.textContent = "正在执行容器软升级";
+        if (message && daemon.message) message.textContent = daemon.message;
+        if (badge) {
+          const labels = {pulling: "拉取镜像", recreating: "切换容器", verifying: "健康检查", rolling_back: "自动回滚"};
+          badge.textContent = labels[daemon.state] || "升级中";
+        }
+        setActiveStep(daemon.state || "pulling");
+        window.setTimeout(pollUpgrade, 1500);
+        return;
+      }
+      const switched = sawRestartGap ||
+        (snap.localVersion && snap.localVersion !== initialVersion) ||
+        (snap.runningDigest && snap.runningDigest !== initialDigest) ||
+        daemon.lastResult === "succeeded" ||
+        daemon.lastResult === "rolled_back" ||
+        daemon.lastResult === "failed";
+      if (switched) {
+        const ok = daemon.lastResult === "succeeded" ||
+          (snap.localVersion && snap.localVersion !== initialVersion) ||
+          (snap.runningDigest && snap.runningDigest !== initialDigest);
+        if (ok) {
+          setActiveStep("done");
+          window.location.assign("/admin/upgrade?upgraded=1");
+        } else {
+          window.location.assign("/admin/upgrade");
+        }
+        return;
+      }
+    } catch {
+      sawRestartGap = true;
+      if (banner) banner.hidden = false;
+      if (heading) heading.textContent = "正在平滑重启并验证新容器";
+      if (message) message.textContent = "服务容器正在切换并进行健康检查，待新实例就绪后将自动恢复页面…";
+      if (badge) badge.textContent = "实例切换中";
+      setActiveStep("verifying");
+    }
+    window.setTimeout(pollUpgrade, 1500);
+  };
+
+  window.setTimeout(pollUpgrade, 1200);
+}

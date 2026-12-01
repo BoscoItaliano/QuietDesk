@@ -13,6 +13,7 @@ import (
 	"quietdesk/server/internal/httpx"
 	"quietdesk/server/internal/keys"
 	"quietdesk/server/internal/mail"
+	"quietdesk/server/internal/updater"
 )
 
 type Options struct {
@@ -30,6 +31,7 @@ type Options struct {
 	Lifecycle          context.Context
 	RequestMetrics     *httpx.RequestMetrics
 	MetricsTokenDigest []byte
+	Updater            *updater.Manager
 }
 
 func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *http.ServeMux {

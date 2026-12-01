@@ -27,6 +27,7 @@ import (
 	"quietdesk/server/internal/presence"
 	"quietdesk/server/internal/relay"
 	"quietdesk/server/internal/sessions"
+	"quietdesk/server/internal/updater"
 	webassets "quietdesk/server/web"
 )
 
@@ -51,6 +52,7 @@ type Dependencies struct {
 	Relay                *relay.Service
 	Sessions             *sessions.Service
 	Mail                 *mail.Stored
+	Updater              *updater.Manager
 	Events               events.Publisher
 	IssueEnrollment      func(context.Context, *sql.Tx, string, string) (wire.EnrollmentTokenResponse, error)
 	DeviceCodeInfo       func(context.Context, string) (wire.DeviceCodeInfoResponse, error)
@@ -142,6 +144,8 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 			return "处置异常账号与设备封禁、维护 IP 及邮箱域名黑名单并审理用户举报工单"
 		case "audit":
 			return "全量追溯关键管理动作、认证事件与策略变更轨迹，支持按条件筛选与 CSV 导出"
+		case "upgrade":
+			return "检测 GitHub 容器仓库新版本镜像，支持一键平滑软升级与健康检查自动回滚"
 		case "enroll":
 			return "通过一次性加密二维码或设备短码将新终端安全绑定至当前账号"
 		case "security":
@@ -159,6 +163,26 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 			return "—"
 		}
 		return time.Unix(seconds, 0).UTC().Format("2006-01-02 15:04 UTC")
+	},
+	"shortDigest": func(value string) string {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return "—"
+		}
+		if len(value) > 23 {
+			return value[:23] + "…"
+		}
+		return value
+	},
+	"shortRev": func(value string) string {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return "—"
+		}
+		if len(value) > 12 {
+			return value[:12]
+		}
+		return value
 	},
 	"nid": func(id int) string { value, _ := wire.FormatNID(id); return value },
 	"role": func(role string) string {
@@ -226,6 +250,9 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.protect(mux, "GET /admin/audit", "admin", w.auditPage)
 	w.protect(mux, "GET /admin/abuse", "admin", w.abuse)
 	w.protect(mux, "POST /admin/abuse", "admin", w.abuse)
+	w.protect(mux, "GET /admin/upgrade", "superadmin", w.upgradePage)
+	w.protect(mux, "POST /admin/upgrade", "superadmin", w.upgradePage)
+	w.protect(mux, "GET /admin/upgrade/status", "superadmin", w.upgradeStatus)
 }
 
 func security(handler http.Handler) http.Handler {
