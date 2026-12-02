@@ -3108,7 +3108,10 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.updateHostRecordingNotice(notice, host: host)
                 }
                 tools.register(in: host.extensions) { [weak candidate] message in candidate?.send(message) }
-                host.collaboration.register(in: host.extensions) { [weak candidate] in candidate?.send($0) }
+                host.collaboration.register(in: host.extensions) { [weak candidate] message, completion in
+                    guard let candidate else { completion?(false); return }
+                    candidate.send(message, completion: completion)
+                }
                 tools.onSnapshot = { [weak host] in host?.collaboration.updateSnapshot($0) }
                 host.collaboration.consentChanged = { [weak self = owner] in self?.refreshHostToolPermissions() }
                 host.extensions.registerOutbound(.qualityPreset)
@@ -5352,7 +5355,10 @@ final class DeskModel: ObservableObject, Identifiable {
         viewer.helloReceived = false
         if activeRouteBenchmarkOverride == nil {
             viewer.extensions.registerOutbound(.powerActionOutcome)
-            viewer.collaboration.register(in: viewer.extensions) { [weak candidate] in candidate?.send($0) }
+            viewer.collaboration.register(in: viewer.extensions) { [weak candidate] message, completion in
+                guard let candidate else { completion?(false); return }
+                candidate.send(message, completion: completion)
+            }
             canvas.collaboration = viewer.collaboration
             viewer.collaboration.layersChanged = { [weak canvas] in canvas?.updateAnnotationLayers() }
             viewer.tools.register(in: viewer.extensions, send: { [weak candidate] message in candidate?.send(message) },
@@ -6165,6 +6171,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         if hostSession.collaboration.annotationConsent { grants.insert(.annotate) }
+        grants.formUnion(hostSession.collaboration.hostVoiceGrants)
         tools.setPermissions(grants)
     }
 

@@ -250,13 +250,16 @@ final class ViewerAudioPlayer: @unchecked Sendable {
     private var playoutGeneration: UInt64 = 0
     private var reportedOutputError = false
     private let onError: ((String) -> Void)?
+    private let requireExactPacketDuration: Bool
 
     init(
         makeBackend: ((DispatchQueue) throws -> AudioPlayoutBackend)? = nil,
+        requireExactPacketDuration: Bool = false,
         onError: ((String) -> Void)? = nil
     ) {
         self.makeBackend = makeBackend ?? { queue in try AVAudioEnginePlayoutBackend(queue: queue) }
         self.onError = onError
+        self.requireExactPacketDuration = requireExactPacketDuration
     }
 
     func start(epoch: UInt32, magicCookie: Data?, paused: Bool) {
@@ -299,7 +302,7 @@ final class ViewerAudioPlayer: @unchecked Sendable {
             configuredActive = false
             configuredPaused = false
         }
-        playoutQueue.async { [weak self] in
+        let reset: @Sendable () -> Void = { [weak self] in
             guard let self else { return }
             self.playoutGeneration &+= 1
             self.inFlightBuffers = 0
@@ -312,6 +315,8 @@ final class ViewerAudioPlayer: @unchecked Sendable {
             self.backend?.stop()
             self.backend = nil
         }
+        if requireExactPacketDuration { playoutQueue.sync(execute: reset) }
+        else { playoutQueue.async(execute: reset) }
     }
 
     func receive(_ packet: RemoteAudioPacket) {
@@ -377,6 +382,7 @@ final class ViewerAudioPlayer: @unchecked Sendable {
                 guard let rawDecoded = try? decoder.decode(packet.opusPayload), !rawDecoded.isEmpty else {
                     continue
                 }
+                if requireExactPacketDuration, rawDecoded.count != RemoteAudioControl.framesPerPacket * 2 { continue }
                 let smoothed = lossConcealer.observeDecoded(rawDecoded)
                 if !scheduleChunk(smoothed) { break outer }
             }

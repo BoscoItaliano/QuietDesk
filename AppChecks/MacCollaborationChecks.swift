@@ -1,10 +1,11 @@
+import AppKit
 import Foundation
 import QuietDeskCore
 
 @main
 struct MacCollaborationChecks {
     @MainActor
-    static func main() throws {
+    static func main() async throws {
         guard #available(macOS 14.4, *) else { return }
         let first = try Participants()
         let second = try Participants()
@@ -27,7 +28,7 @@ struct MacCollaborationChecks {
         precondition(first.host.remoteLayer.isEmpty && first.host.localLayer == [[point]])
         precondition(second.host.remoteLayer.count == 1)
 
-        Thread.sleep(forTimeInterval: 0.02)
+        try await Task.sleep(for: .milliseconds(20))
         first.viewer.draw([point])
         let previousGeneration = first.host.declaration?.canvasGeneration
         first.bind(codecEpoch: 2)
@@ -39,16 +40,83 @@ struct MacCollaborationChecks {
         try second.toViewer()
         precondition(second.host.remoteLayer.isEmpty && second.viewer.localLayer.isEmpty)
         precondition(!second.viewer.drawable)
+        let voicePair = try Participants()
+        voicePair.host.speakConsent = true
+        voicePair.host.listenConsent = true
+        voicePair.viewer.speakConsent = true
+        voicePair.viewer.listenConsent = true
+        try voicePair.toViewer()
+        try await verifySpeech(sender: voicePair.viewer, listener: voicePair.host,
+                               sink: voicePair.hostSink, pump: voicePair.toHost, loseFocus: false)
+        try await verifySpeech(sender: voicePair.host, listener: voicePair.viewer,
+                               sink: voicePair.viewerSink, pump: voicePair.toViewer, loseFocus: true)
+        voicePair.viewer.voice.hold()
+        try voicePair.toHost()
+        precondition(voicePair.host.voice.receiving)
+        voicePair.host.listenConsent = false
+        precondition(!voicePair.host.voice.receiving)
+        try voicePair.toViewer()
+        precondition(!voicePair.viewer.voice.transmitting)
+        voicePair.hostExtensions.end()
+        voicePair.viewerExtensions.end()
+
         first.hostExtensions.end()
         first.viewerExtensions.end()
         precondition(!first.host.drawable && !first.viewer.drawable)
-        print("Mac collaboration passed: independent viewers and directions, view-only drawing, clear, rebind, revoke and teardown")
+        print("Mac collaboration passed: independent viewers and directions, view-only drawing, clear, rebind, revoke, teardown, and bidirectional decoded push-to-talk with release and focus loss")
+    }
+
+    @MainActor
+    private static func verifySpeech(sender: MacCollaboration, listener: MacCollaboration,
+                                     sink: SynthesizedOutput, pump: () throws -> Void, loseFocus: Bool) async throws {
+        sender.voice.hold()
+        try pump()
+        precondition(sender.voice.transmitting && listener.voice.receiving)
+        for _ in 0..<25 where sink.played == 0 {
+            try await Task.sleep(for: .milliseconds(20))
+            try pump()
+        }
+        precondition(sink.played > 0)
+        if loseFocus {
+            NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: nil)
+        } else {
+            sender.voice.release()
+        }
+        try pump()
+        precondition(!sender.voice.transmitting && !listener.voice.receiving && sink.stopped)
+    }
+
+    private final class SynthesizedOutput: AudioPlayoutBackend {
+        private let lock = NSLock()
+        private var count = 0
+        private var didStop = false
+        var played: Int { lock.withLock { count } }
+        var stopped: Bool { lock.withLock { didStop } }
+
+        func scheduleInterleavedStereo48k(_ samples: [Float], onConsumed: @escaping @Sendable () -> Void) throws {
+            precondition(samples.count == 1920)
+            lock.withLock { count += 1 }
+            onConsumed()
+        }
+        func resetPlayout() {}
+        func stop() { lock.withLock { didStop = true } }
+    }
+
+    @MainActor
+    private static func makeVoice(_ sink: SynthesizedOutput) -> MacPushToTalk {
+        MacPushToTalk(makePlaybackBackend: { _ in sink }, recordPermission: { .granted },
+                      startCapture: { _, deliver in
+            deliver(Array(repeating: Data([0xfc, 0xff, 0xfe]), count: 3), SessionClock.uptime, {})
+            return {}
+        })
     }
 
     @MainActor
     private final class Participants {
-        let host = MacCollaboration()
-        let viewer = MacCollaboration()
+        let hostSink = SynthesizedOutput()
+        let viewerSink = SynthesizedOutput()
+        let host: MacCollaboration
+        let viewer: MacCollaboration
         let hostExtensions = AppleSessionExtensions()
         let viewerExtensions = AppleSessionExtensions()
         let tools = MacHostSessionTools(binding: .init(actorID: "synthetic viewer", targetID: "synthetic host"))
@@ -58,16 +126,25 @@ struct MacCollaborationChecks {
         var viewerMessages: [Message] = []
 
         init() throws {
+            host = MacCollaboration(voice: makeVoice(hostSink))
+            viewer = MacCollaboration(voice: makeVoice(viewerSink))
             tools.register(in: hostExtensions) { [unowned self] in viewerMessages.append($0) }
             tools.onSnapshot = { [unowned self] in host.updateSnapshot($0) }
-            host.register(in: hostExtensions) { [unowned self] in viewerMessages.append($0) }
+            host.register(in: hostExtensions) { [unowned self] message, done in
+                viewerMessages.append(message)
+                done?(true)
+            }
             host.consentChanged = { [unowned self] in
-                tools.setPermissions(host.annotationConsent ? [.view, .annotate] : [.view])
+                let grants: SessionPermission = host.annotationConsent ? [.view, .annotate] : [.view]
+                tools.setPermissions(grants.union(host.hostVoiceGrants))
             }
             mirror.register(in: viewerExtensions, send: { _ in }) { [unowned self] _ in
                 viewer.updateSnapshot(mirror.snapshot)
             }
-            viewer.register(in: viewerExtensions) { [unowned self] in hostMessages.append($0) }
+            viewer.register(in: viewerExtensions) { [unowned self] message, done in
+                hostMessages.append(message)
+                done?(true)
+            }
             hostExtensions.beginHost(advertised: true)
             let offer = viewerExtensions.beginViewer(hostAdvertised: true)!
             _ = try hostExtensions.receive(offer) { viewerMessages.append($0) }

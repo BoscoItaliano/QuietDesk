@@ -17,6 +17,36 @@ final class MacCollaboration: ObservableObject {
         }
     }
 
+    @Published private(set) var canOfferTalkSend = false
+    @Published private(set) var canOfferTalkReceive = false
+    @Published private(set) var canSpeak = false
+    @Published var speakConsent = false {
+        didSet { if speakConsent != oldValue { voiceConsentChanged() } }
+    }
+    @Published var listenConsent = false {
+        didSet { if listenConsent != oldValue { voiceConsentChanged() } }
+    }
+    let voice: MacPushToTalk
+
+    init(voice: MacPushToTalk? = nil) { self.voice = voice ?? MacPushToTalk() }
+
+    private var talkSendGrant: SessionPermission?
+    private var talkReceiveGrant: SessionPermission?
+    private var transportSend: ((Message, ((Bool) -> Void)?) -> Void)?
+    private var audioRouteAvailable = true
+
+    var hostVoiceGrants: SessionPermission {
+        var result: SessionPermission = []
+        if speakConsent, canOfferTalkSend { result.insert(.talkToViewer) }
+        if listenConsent, canOfferTalkReceive { result.insert(.talkToHost) }
+        return result
+    }
+
+    private func voiceConsentChanged() {
+        consentChanged?()
+        configure()
+    }
+
     var consentChanged: (() -> Void)?
     var layersChanged: (() -> Void)?
     private var send: ((Message) -> Void)?
@@ -32,13 +62,22 @@ final class MacCollaboration: ObservableObject {
     private var generation: UInt32 = 0
     private var lastHostStream: MediaStreamID?
 
-    func register(in extensions: AppleSessionExtensions, send: @escaping (Message) -> Void) {
+    func register(in extensions: AppleSessionExtensions, send: @escaping (Message, ((Bool) -> Void)?) -> Void) {
         self.extensions = extensions
-        self.send = send
+        self.send = { send($0, nil) }
+        transportSend = send
+        // The payload kinds are shared by both directions. CollaborationAccess checks direction.
+        extensions.registerOutbound(.talkToHost)
+        extensions.registerOutbound(.talkToViewer)
+        extensions.registerLegacy(.talkControl, onEnd: { [weak self] in self?.end() }) { [weak self] in
+            try self?.receive($0)
+        }
+        extensions.registerLegacy(.talkFrame) { [weak self] in try self?.receive($0) }
+
         if #available(macOS 14.4, *) {
             extensions.register(.annotationUpdate, requiring: .annotation, consent: {
                 .init(hostAllows: true, viewerAllows: true)
-            }, onEnd: { [weak self] in self?.end() }) { [weak self] in
+            }) { [weak self] in
                 try self?.receive($0)
             }
         }
@@ -51,6 +90,22 @@ final class MacCollaboration: ObservableObject {
         self.access = access
         receiver = CollaborationReceiver(access: access)
         annotationAvailable = access.requiredPermission(for: .annotationUpdate, sending: true) != nil
+        talkSendGrant = access.requiredPermission(for: .talkControl, sending: true)
+        talkReceiveGrant = access.requiredPermission(for: .talkControl, sending: false)
+        canOfferTalkSend = talkSendGrant != nil
+        canOfferTalkReceive = talkReceiveGrant != nil
+        if let transportSend, canOfferTalkSend || canOfferTalkReceive {
+            voice.connect(revision: { [weak self] in
+                guard let self, self.canSpeak else { return nil }
+                return self.snapshot?.revision
+            }, send: transportSend, onAudioLoss: { [weak self] in
+                guard let self else { return }
+                self.audioRouteAvailable = false
+                self.configure()
+                self.audioRouteAvailable = true
+                self.configure()
+            })
+        }
         if annotationAvailable, let generation = declaration?.canvasGeneration { setCanvas(generation) }
         configure()
     }
@@ -120,7 +175,11 @@ final class MacCollaboration: ObservableObject {
     }
 
     private func configure() {
-        let grants: SessionPermission = annotationConsent ? [.view, .annotate] : [.view]
+        var grants: SessionPermission = annotationConsent ? [.view, .annotate] : [.view]
+        if listenConsent, audioRouteAvailable, let talkReceiveGrant { grants.formUnion(talkReceiveGrant) }
+        let maySpeak = speakConsent && (talkSendGrant.flatMap { snapshot?.permissions.contains($0) } == true)
+        if canSpeak != maySpeak { canSpeak = maySpeak }
+        voice.synchronize()
         let allowed = canvas != 0 && annotationAvailable && annotationConsent
             && snapshot?.permissions.contains([.view, .annotate]) == true
         if drawable != allowed { drawable = allowed }
@@ -129,7 +188,13 @@ final class MacCollaboration: ObservableObject {
         apply(effects)
     }
 
+    private func expire() {
+        let effects = receiver?.expire(now: UInt64(SessionClock.uptime * 1000)) ?? []
+        apply(effects)
+    }
+
     private func receive(_ message: Message) throws {
+        expire()
         let effects = try receiver?.receive(message, now: UInt64(SessionClock.uptime * 1000)) ?? []
         apply(effects)
     }
@@ -139,7 +204,10 @@ final class MacCollaboration: ObservableObject {
             switch effect {
             case .draw(let points): remoteLayer.append(points)
             case .clear: remoteLayer.removeAll()
-            default: continue
+            case .startTalk, .play, .stopTalk:
+                voice.receive(effect, expire: { [weak self] in self?.expire() })
+                continue
+            case .contacts: continue
             }
             layersChanged?()
         }
@@ -148,8 +216,12 @@ final class MacCollaboration: ObservableObject {
     private func end() {
         updateSnapshot(nil)
         invalidateHostBinding()
+        voice.disconnect()
         send = nil
+        transportSend = nil
         receiver = nil
+        canOfferTalkSend = false
+        canOfferTalkReceive = false
         annotationAvailable = false
     }
 }
