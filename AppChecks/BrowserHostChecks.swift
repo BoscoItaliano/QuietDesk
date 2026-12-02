@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import CoreVideo
 import CoreMedia
 import QuietDeskCore
@@ -31,12 +32,15 @@ struct BrowserHostChecks {
                 stateDirectory: stateDirectory.appendingPathComponent("account"), testLoopback: true) {
                 .init(storageKey: Data(repeating: 7, count: 32),
                     device: .init(name: "Browser test Mac", platform: "macos", model: "Fixture",
-                        appVersion: "0.8.0", osVersion: "14.0", caps: ["host"]), defaultServer: server, foreground: true)
+                        appVersion: "0.8.0", osVersion: "14.0", caps: ["host"]), defaultServer: "", foreground: true)
             }
             accountProcess = bridge
             let initial: AccountStateSnapshot = try await bridge.call("account.state", params: AccountStateParameters())
             if initial.phase == .loggedOut {
-                let _: ServerReply = try await bridge.call("account.server.set", params: ["url": server])
+                var serverParams = ["url": server]
+                serverParams["fingerprint"] = ProcessInfo.processInfo.environment["RWP61_ACCOUNT_CERT"]
+                let configured: ServerReply = try await bridge.call("account.server.set", params: serverParams)
+                guard !configured.needsPin else { throw NSError(domain: "Unexpected fixture TLS fingerprint", code: 1) }
                 let _: Acceptance = try await bridge.call("account.login.password", params: ["username": username, "password": password])
             }
             for _ in 0..<120 {
@@ -59,6 +63,23 @@ struct BrowserHostChecks {
             print("click \(x) \(y)")
             fflush(stdout)
         }
+        let injector = InputInjector(bounds: CGRect(x: 0, y: 0, width: 321, height: 181), isTrusted: { true },
+            postEvent: { event in
+                print("event \(event.type.rawValue) \(event.getIntegerValueField(.keyboardEventKeycode)) \(event.location.x) \(event.location.y)")
+                fflush(stdout)
+            }, capsLockState: { false }, pointerLocation: { nil })
+        host.onInput = { input in
+            do {
+                _ = try injector.receiveImmediate(input, validated: true)
+            } catch {
+                host.stop(error.localizedDescription)
+            }
+        }
+        host.onRelease = {
+            injector.releaseAll()
+            print("released")
+            fflush(stdout)
+        }
         var stopped = false
         host.onStop = { stopped = true }
         try host.start(settings, executable: executable, stateDirectory: stateDirectory, rendezvous: rendezvous)
@@ -69,7 +90,9 @@ struct BrowserHostChecks {
         print("pair \(invitation.code)")
         fflush(stdout)
 
-        let encoder = try BrowserHostVideoEncoder(width: 320, height: 180, output: pipe.frame) { _ in }
+        let encoder = try BrowserHostVideoEncoder(width: 320, height: 180, output: pipe.frame) { error in
+            FileHandle.standardError.write(Data((error + "\n").utf8))
+        }
         var pixel: CVPixelBuffer?
         let status = CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_32BGRA,
                                          [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixel)
@@ -92,8 +115,16 @@ struct BrowserHostChecks {
         let workers = Task {
             for await command in commands {
                 switch command {
-                case "view": host.grantView()
+                case "view":
+                    while host.running && !host.connected && !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(20))
+                    }
+                    host.grantView()
                 case "control": host.setControl(true)
+                case "continuous":
+                    if host.controlRequest != nil { host.grantContinuousControl() }
+                    print(host.continuous ? "control-approved" : "control-unavailable")
+                    fflush(stdout)
                 case "revoke": host.setControl(false)
                 case "stop": host.stop()
                 default: break
@@ -104,7 +135,13 @@ struct BrowserHostChecks {
         defer { workers.cancel() }
 
         var tick: Int64 = 0
+        var lastControlRequest: String?
         while !stopped {
+            if host.controlRequest != lastControlRequest {
+                lastControlRequest = host.controlRequest
+                print(lastControlRequest == nil ? "control-request-cleared" : "control-requested")
+                fflush(stdout)
+            }
             if host.viewing && (!singleFrame || tick == 0) {
                 encoder.encode(pixel, at: CMTime(value: tick, timescale: 10))
                 tick += 1
