@@ -785,6 +785,101 @@ final class DeskModel: ObservableObject, Identifiable {
     func inboundTools(_ id: UUID) -> MacHostSessionTools? {
         inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.tools
     }
+    private lazy var sessionDisplayMode = MacSessionDisplayMode()
+    private var sessionDisplayModeExpiry: Task<Void, Never>?
+    @Published private(set) var sessionDisplayModeNotice: String?
+
+    func canMatchSessionDisplay(_ id: UUID) -> Bool {
+        guard hostAllowsRemoteControl, !hostRestartingForUpdate, !ScreenLockState.isLockedOnConsole,
+              let model = inboundSessions.first(where: { $0.hostSession.connectionID == id }),
+              model.connected, model.activeVideoState != nil else { return false }
+        let host = model.hostSession
+        return host.permitsRemoteControl(locallyAllowed: hostAllowsRemoteControl)
+            && host.displayUpdatesSubscribed && host.capturedDisplay != nil
+            && host.settingsTask == nil && host.displayTask == nil && host.pauseTask == nil
+            && !host.paused && !host.qualityProbeRequested && host.effectsTask == nil && model.sessionEffects == .init()
+    }
+
+    private func hasLocalDisplayConfirmation(since: TimeInterval = 0) -> Bool {
+        guard !ScreenLockState.isLockedOnConsole, let event = NSApp.currentEvent, let source = event.cgEvent else { return false }
+        return PortMappingManager.acceptsApproval(type: event.type,
+            sourcePID: source.getIntegerValueField(.eventSourceUnixProcessID),
+            timestamp: event.timestamp, requestedAt: since)
+    }
+
+    func matchSessionDisplay(_ id: UUID) {
+        guard hasLocalDisplayConfirmation(), canMatchSessionDisplay(id),
+              let model = inboundSessions.first(where: { $0.hostSession.connectionID == id }),
+              let state = model.activeVideoState, let display = model.hostSession.capturedDisplay?.id else { return }
+        if sessionDisplayMode.owner == id {
+            restoreSessionDisplay(id)
+            return
+        }
+        guard sessionDisplayMode.owner == nil else {
+            sessionDisplayModeNotice = "另一会话正在临时使用本机显示模式"
+            return
+        }
+        guard let proposal = MacSessionDisplayMode.propose(display: display, width: state.width, height: state.height,
+                                                          fps: state.settings.framesPerSecond) else {
+            sessionDisplayModeNotice = "没有可匹配当前画质的显示模式"
+            return
+        }
+        guard proposal.original != proposal.target else {
+            sessionDisplayModeNotice = "当前模式已适合会话画质：\(proposal.label)"
+            return
+        }
+        let confirmation = NSAlert()
+        confirmation.messageText = "临时匹配本机显示模式"
+        confirmation.informativeText = "将正在共享的显示器设为 \(proposal.label)，最多 30 分钟。此操作也会影响正在观看同一显示器的其他会话。"
+        confirmation.addButton(withTitle: "应用")
+        confirmation.addButton(withTitle: "取消")
+        let requestedAt = ProcessInfo.processInfo.systemUptime
+        guard confirmation.runModal() == .alertFirstButtonReturn, hasLocalDisplayConfirmation(since: requestedAt),
+              canMatchSessionDisplay(id), model.activeVideoState == state,
+              model.hostSession.capturedDisplay?.id == display else { return }
+        let result = sessionDisplayMode.apply(proposal, owner: id, now: SessionClock.now)
+        sessionDisplayModeNotice = result == .applied ? "已临时应用 \(proposal.label)" : "显示模式未能匹配，请检查本机显示设置"
+        if let deadline = sessionDisplayMode.deadline, sessionDisplayMode.owner == id {
+            sessionDisplayModeExpiry?.cancel()
+            sessionDisplayModeExpiry = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(max(0, deadline - SessionClock.now))) } catch { return }
+                self?.restoreSessionDisplay(id)
+            }
+        }
+        if result == .applied, let peer = model.hostSession.peer {
+            model.scheduleHostDisplayHotUpdate(targetDisplayID: display, requestID: nil, peer: peer,
+                                               keepDisplay: model.hostSession.keepsDisplay)
+        }
+    }
+
+    func ownsSessionDisplayMode(_ id: UUID) -> Bool { sessionDisplayMode.owner == id }
+
+    func cancelSessionDisplayMatch(_ id: UUID) {
+        guard hasLocalDisplayConfirmation() else { return }
+        restoreSessionDisplay(id)
+    }
+
+    private func restoreSessionDisplay(_ id: UUID) {
+        guard sessionDisplayMode.owner == id else { return }
+        switch sessionDisplayMode.release(id) {
+        case .restored: sessionDisplayModeNotice = "已恢复本机原显示模式"
+        case .changedLocally: sessionDisplayModeNotice = "保留本机当前显示设置"
+        case .failed: sessionDisplayModeNotice = "未能恢复本机原显示模式，请检查本机显示设置"
+        default: break
+        }
+        if sessionDisplayMode.owner == nil { sessionDisplayModeExpiry?.cancel(); sessionDisplayModeExpiry = nil }
+    }
+
+    private func observeSessionDisplayMode() {
+        guard sessionDisplayMode.owner != nil else { return }
+        sessionDisplayMode.observe()
+        if sessionDisplayMode.owner == nil {
+            sessionDisplayModeExpiry?.cancel()
+            sessionDisplayModeExpiry = nil
+            sessionDisplayModeNotice = "显示设备或模式已改变，保留本机当前设置"
+        }
+    }
+
     private var hostRestartingForUpdate = false
     private var hostCaptureCleanup: Task<Void, Never>?
     private var viewerSession = ViewerSession()
@@ -1033,6 +1128,7 @@ final class DeskModel: ObservableObject, Identifiable {
             object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    if self.mode == .host, self.hostParent == nil { self.observeSessionDisplayMode() }
                     self.displayRefreshTask?.cancel()
                     self.displayRefreshTask = Task { [weak self] in
                         do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -8386,6 +8482,9 @@ final class DeskModel: ObservableObject, Identifiable {
                     host.preferredDisplayIDOverride = resolved.snapshot.id
                     host.keepsDisplay = keepDisplay
                 }
+                if let owner = host.connectionID, host.capturedDisplay?.id != resolved.snapshot.id {
+                    self.hostRoot.restoreSessionDisplay(owner)
+                }
                 host.capturedDisplay = resolved.snapshot
                 self.displayID = resolved.snapshot.id
                 self.updateDisplayFallbackNotice()
@@ -8417,6 +8516,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 if !host.paused { host.media?.resumeAfterConfiguration() }
             } catch {
                 guard self.generation == token, self.peer === peer, self.hostSession === host, !Task.isCancelled else { return }
+                if let owner = host.connectionID { self.hostRoot.restoreSessionDisplay(owner) }
                 self.recordDiagnosticFailure(.streamConfigured, error: error)
                 if mediaSuspended, !host.paused { host.media?.resumeAfterConfiguration() }
                 if let requestID, let actual = self.activeVideoState {
@@ -9035,11 +9135,13 @@ final class DeskModel: ObservableObject, Identifiable {
             root.refreshInboundClipboard()
             root.publishInboundSessions()
         }
-        if let cleanup = oldHost.captureCleanup {
+        let captureCleanup = oldHost.captureCleanup
+        if captureCleanup != nil || inboundID.map(root.ownsSessionDisplayMode) == true {
             let previous = root.hostCaptureCleanup
-            root.hostCaptureCleanup = Task {
+            root.hostCaptureCleanup = Task { [weak root] in
                 await previous?.value
-                await cleanup.value
+                await captureCleanup?.value
+                if let inboundID { root?.restoreSessionDisplay(inboundID) }
             }
         }
         if let attempt = accountAttempt {

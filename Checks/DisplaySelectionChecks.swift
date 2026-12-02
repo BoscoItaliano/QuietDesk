@@ -191,3 +191,77 @@ func runDisplaySelectionChecks() {
                   "VideoTuningSession did not adopt switched display dimensions cleanly")
     }
 }
+
+func runSessionDisplayModeChecks() {
+    func mode(_ id: Int32, _ width: Int, _ height: Int, _ scale: Int, _ hz: Int?) -> SessionDisplayMode {
+        SessionDisplayMode(id: id, width: width, height: height, pixelWidth: width * scale,
+                           pixelHeight: height * scale, refreshMilliHz: hz.map { $0 * 1000 })
+    }
+    let high = mode(1, 1920, 1080, 2, 60)
+    let smaller = mode(2, 1280, 720, 2, 60)
+    let lowDPI = mode(3, 2560, 1440, 1, 60)
+    let unknown = mode(4, 1280, 720, 2, nil)
+    let syntheticFast = mode(5, 1920, 1080, 2, 120)
+    let owner = UUID(), other = UUID()
+
+    run("Session display mode matches backing pixels and preserves mixed-DPI desktop layout") {
+        let supported = [high, smaller, lowDPI, unknown, syntheticFast]
+        try check(SessionDisplayMode.match(supported, current: high, edge: 2560, fps: 30, fixedLayout: false) == smaller,
+                  "Selected wrong pixel size, DPI or unknown timing")
+        try check(SessionDisplayMode.match(supported, current: high, edge: 2560, fps: 30, fixedLayout: true) == high,
+                  "Changed logical geometry with multiple displays")
+        try check(SessionDisplayMode.match(supported, current: high, edge: 2560, fps: 120, fixedLayout: true) == syntheticFast,
+                  "Ignored an enumerated synthetic refresh rate")
+        try check(SessionDisplayMode.match([high, unknown], current: high, edge: 1920, fps: 120, fixedLayout: false) == nil,
+                  "Claimed support for unlisted timing")
+    }
+
+    run("Session display mode restores in order and only the owning session can write") {
+        var lease = SessionDisplayLease<SessionDisplayMode>()
+        var state: SessionDisplayMode? = high
+        var writes: [SessionDisplayMode] = []
+        let read = { state }
+        let write: (SessionDisplayMode) -> Bool = { writes.append($0); state = $0; return true }
+        let applied = lease.apply(owner: owner, original: high, target: smaller, deadline: 42, read: read, write: write)
+        try check(applied == .applied && lease.deadline == 42, "Lease failed to record an expiry")
+        let competing = lease.apply(owner: other, original: smaller, target: high, deadline: 60, read: read, write: write)
+        let wrongOwner = lease.release(owner: other, read: read, write: write)
+        let restored = lease.release(owner: owner, read: read, write: write)
+        try check(competing == .busy && wrongOwner == .unchanged && restored == .restored && writes == [smaller, high],
+                  "A competing session wrote settings or restoration was out of order")
+    }
+
+    run("Session display mode keeps local changes and relinquishes ownership on detach") {
+        var lease = SessionDisplayLease<SessionDisplayMode>()
+        var state: SessionDisplayMode? = nil
+        var writes = 0
+        let read = { state }
+        let write: (SessionDisplayMode) -> Bool = { writes += 1; state = $0; return true }
+        let headless = lease.apply(owner: owner, original: high, target: smaller, deadline: 42, read: read, write: write)
+        try check(headless == .unavailable && writes == 0, "A headless target received a mode write")
+        state = high
+        _ = lease.apply(owner: owner, original: high, target: smaller, deadline: 42, read: read, write: write)
+        state = lowDPI
+        let restored = lease.release(owner: owner, read: read, write: write)
+        try check(restored == .changedLocally && writes == 1, "Overwrote a local mode")
+        state = high
+        _ = lease.apply(owner: owner, original: high, target: smaller, deadline: 42, read: read, write: write)
+        lease.observe(nil)
+        state = smaller
+        _ = lease.release(owner: owner, read: read, write: write)
+        try check(writes == 2, "Wrote to a reattached output without a current lease")
+    }
+
+    run("Session display mode preserves failed restoration for a bounded retry") {
+        var lease = SessionDisplayLease<SessionDisplayMode>()
+        var state = high
+        let read = { state }
+        let rejected = lease.apply(owner: owner, original: high, target: smaller, deadline: 42, read: read, write: { _ in false })
+        try check(rejected == .failed && lease.owner == nil, "A rejected write created a lease")
+        _ = lease.apply(owner: owner, original: high, target: smaller, deadline: 42, read: read, write: { state = $0; return true })
+        let restoreFailure = lease.release(owner: owner, read: read, write: { _ in false })
+        try check(restoreFailure == .failed && lease.owner == owner, "Loss of a retriable restoration")
+        let restored = lease.release(owner: owner, read: read, write: { state = $0; return true })
+        try check(restored == .restored && lease.owner == nil, "Could not retry the same owned restoration")
+    }
+}

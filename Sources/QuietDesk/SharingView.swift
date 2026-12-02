@@ -254,6 +254,11 @@ struct SharingView: View {
                                 } else if session.canSelect {
                                     Button("授予控制") { model.selectInboundController(session.id) }
                                 }
+                                if model.ownsSessionDisplayMode(session.id) {
+                                    Button("恢复原显示模式") { model.cancelSessionDisplayMatch(session.id) }
+                                } else if model.canMatchSessionDisplay(session.id) {
+                                    Button("匹配本机显示模式…") { model.matchSessionDisplay(session.id) }
+                                }
                                 Button("断开", role: .destructive) { model.disconnectInboundSession(session.id) }
                             }
                             if let tools = model.inboundTools(session.id) {
@@ -264,6 +269,9 @@ struct SharingView: View {
                                 }
                             }
                         }
+                    }
+                    if let displayNotice = model.sessionDisplayModeNotice {
+                        Text(displayNotice).font(.callout).foregroundStyle(DeskPalette.secondary)
                     }
                     if model.connected, let state = model.activeVideoState {
                         Divider()
