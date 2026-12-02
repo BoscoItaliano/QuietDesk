@@ -24,6 +24,7 @@ import (
 	"quietdesk/server/internal/events"
 	"quietdesk/server/internal/lines"
 	"quietdesk/server/internal/mail"
+	"quietdesk/server/internal/organizations"
 	"quietdesk/server/internal/presence"
 	"quietdesk/server/internal/relay"
 	"quietdesk/server/internal/sessions"
@@ -38,6 +39,7 @@ const (
 )
 
 type Dependencies struct {
+	Organizations        *organizations.Service
 	DB                   *sql.DB
 	Clock                clock.Clock
 	Logger               *slog.Logger
@@ -88,7 +90,20 @@ type Page struct {
 
 var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 	"navActive": func(path, href string) bool {
-		return path == href || (href == "/admin/accounts" && strings.HasPrefix(path, href+"/"))
+		return path == href || ((href == "/admin/accounts" || href == organizationHome) && strings.HasPrefix(path, href+"/"))
+	},
+	"organizationURL":      organizationURL,
+	"organizationMutation": auth.NewUUID,
+	"organizationToken":    auth.RandomToken,
+	"organizationRole": func(role wire.OrganizationRole) string {
+		switch role {
+		case wire.OrganizationOwner:
+			return "组织所有者"
+		case wire.OrganizationAdmin:
+			return "组织管理员"
+		default:
+			return "组织成员"
+		}
 	},
 	"initial": func(value string) string {
 		for _, r := range strings.TrimSpace(value) {
@@ -113,6 +128,8 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 			default:
 				return "使用成员或管理员凭据安全登录 QuietDesk 控制平面"
 			}
+		case "organizations":
+			return ""
 		case "overview":
 			if admin {
 				return "实时掌握全网设备在线率、ID 连接会话吞吐、Headscale 节点池容量与中继健康度"
@@ -223,6 +240,10 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.public(mux, "POST /link/{token}", w.webLink)
 	w.protect(mux, "POST /logout", "user", w.logout)
 	w.protect(mux, "GET /me", "user", w.me)
+	w.protect(mux, "GET "+organizationHome, "user", w.organizationPage)
+	w.protect(mux, "POST "+organizationHome, "user", w.organizationPage)
+	w.protect(mux, "GET "+organizationHome+"/{organization}", "user", w.organizationPage)
+	w.protect(mux, "POST "+organizationHome+"/{organization}", "user", w.organizationPage)
 	w.protect(mux, "GET /me/browser", "user", w.browserTargets)
 	w.protect(mux, "POST /me/browser", "user", w.browserTargets)
 	w.protect(mux, "GET /me/devices", "user", w.myDevices)

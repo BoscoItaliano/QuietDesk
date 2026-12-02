@@ -1,0 +1,112 @@
+package organizations
+
+import (
+	"context"
+	"database/sql"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/store"
+)
+
+const PageSize = 25
+
+func (s *Service) List(ctx context.Context, actor auth.Actor, req wire.OrganizationListRequest) (wire.OrganizationPage, error) {
+	page := wire.OrganizationPage{Entries: []wire.OrganizationListEntry{}}
+	if req.After != "" && !wire.ValidUUID(req.After) {
+		return page, invalid()
+	}
+	if (req.View == "organizations" && req.OrganizationID != "") ||
+		(req.View != "organizations" && !wire.ValidUUID(req.OrganizationID)) {
+		return page, invalid()
+	}
+	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		if err := active(ctx, tx, actor); err != nil {
+			return err
+		}
+		if req.OrganizationID != "" {
+			principal, err := Principal(ctx, tx, req.OrganizationID, actor.AccountID)
+			if err != nil {
+				return err
+			}
+			if req.View == "invites" && !principal.Role.Manages() {
+				return denied()
+			}
+			page.Organization = &principal
+		}
+		rows, scan, err := listRows(ctx, tx, actor.AccountID, req, s.Clock.Now().Unix())
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if len(page.Entries) == PageSize {
+				page.Next = page.Entries[PageSize-1].ID
+				break
+			}
+			var entry wire.OrganizationListEntry
+			if err := scan(rows, &entry); err != nil {
+				return err
+			}
+			page.Entries = append(page.Entries, entry)
+		}
+		return rows.Err()
+	})
+	return page, err
+}
+
+type scanEntry func(*sql.Rows, *wire.OrganizationListEntry) error
+
+func listRows(ctx context.Context, tx *sql.Tx, account string, req wire.OrganizationListRequest, now int64) (*sql.Rows, scanEntry, error) {
+	scope := req.OrganizationID
+	var query string
+	var scan scanEntry
+	var args []any
+	switch req.View {
+	case "organizations":
+		query = `SELECT o.id,o.name,CASE WHEN o.owner_id=m.account_id THEN 'owner' ELSE m.role END
+			FROM organization_members m JOIN organizations o ON o.id=m.organization_id
+			WHERE m.account_id=? AND m.organization_id>? ORDER BY m.organization_id`
+		args = []any{account, req.After}
+		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error { return r.Scan(&e.ID, &e.Name, &e.Role) }
+	case "members":
+		query = `SELECT m.account_id,a.username,CASE WHEN o.owner_id=m.account_id THEN 'owner' ELSE m.role END,
+			a.status='active' FROM organization_members m JOIN organizations o ON o.id=m.organization_id
+			JOIN accounts a ON a.id=m.account_id
+			WHERE m.organization_id=? AND m.account_id>? ORDER BY m.account_id`
+		args = []any{scope, req.After}
+		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error {
+			return r.Scan(&e.ID, &e.Name, &e.Role, &e.Active)
+		}
+	case "groups":
+		query = `SELECT id,name FROM organization_groups WHERE organization_id=? AND id>? ORDER BY id`
+		args = []any{scope, req.After}
+		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error { return r.Scan(&e.ID, &e.Name) }
+	case "machines":
+		query = `SELECT r.machine_id,d.name,r.custodian_id,COALESCE(g.id,''),COALESCE(g.name,''),a.status='active'
+			FROM organization_machines r JOIN managed_machines m ON m.id=r.machine_id
+			JOIN devices d ON d.uuid=m.device_uuid JOIN accounts a ON a.id=r.custodian_id
+			LEFT JOIN organization_groups g ON g.organization_id=r.organization_id AND g.id=r.group_id
+			WHERE r.organization_id=? AND r.machine_id>? ORDER BY r.machine_id`
+		args = []any{scope, req.After}
+		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error {
+			return r.Scan(&e.ID, &e.Name, &e.Custodian, &e.GroupID, &e.GroupName, &e.Active)
+		}
+	case "personal-machines":
+		query = `SELECT m.id,d.name FROM managed_machines m JOIN devices d ON d.uuid=m.device_uuid
+			WHERE m.account_id=? AND m.state='bound' AND d.status='active' AND m.id>?
+			AND NOT EXISTS(SELECT 1 FROM organization_machines r WHERE r.machine_id=m.id) ORDER BY m.id`
+		args = []any{account, req.After}
+		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error { return r.Scan(&e.ID, &e.Name) }
+	case "invites":
+		query = `SELECT id,expires_at,CASE WHEN consumed_at IS NOT NULL THEN 'used'
+			WHEN revoked_at IS NOT NULL THEN 'revoked' WHEN expires_at<=? THEN 'expired' ELSE 'open' END
+			FROM organization_invites WHERE organization_id=? AND id>? ORDER BY id`
+		args = []any{now, scope, req.After}
+		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error { return r.Scan(&e.ID, &e.ExpiresAt, &e.Status) }
+	default:
+		return nil, nil, invalid()
+	}
+	rows, err := tx.QueryContext(ctx, query+" LIMIT ?", append(args, PageSize+1)...)
+	return rows, scan, err
+}

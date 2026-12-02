@@ -107,6 +107,7 @@
           <p class="nav-group-label">个人中心</p>
           <a href="/me"{{if navActive $.Path "/me"}} class="is-active" aria-current="page"{{end}}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1.2"/><rect x="9" y="2" width="5" height="5" rx="1.2"/><rect x="2" y="9" width="5" height="5" rx="1.2"/><rect x="9" y="9" width="5" height="5" rx="1.2"/></svg><span>账号概览</span></a>
           <a href="/me/devices"{{if navActive $.Path "/me/devices"}} class="is-active" aria-current="page"{{end}}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="8" rx="1.5"/><path d="M5.2 13.5h5.6M8 10.5v3"/></svg><span>我的设备</span></a>
+          <a href="/me/organizations"{{if navActive $.Path "/me/organizations"}} class="is-active" aria-current="page"{{end}}>组织</a>
           <a href="/me/browser"{{if navActive $.Path "/me/browser"}} class="is-active" aria-current="page"{{end}}>浏览器接入</a>
           <a href="/me/enroll"{{if navActive $.Path "/me/enroll"}} class="is-active" aria-current="page"{{end}}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg><span>添加设备</span></a>
           <a href="/me/security"{{if navActive $.Path "/me/security"}} class="is-active" aria-current="page"{{end}}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7" width="9.6" height="6.8" rx="1.5"/><path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/></svg><span>账号安全</span></a>
@@ -154,7 +155,7 @@
       <div class="page-hero">
         <div class="page-hero-copy">
           <h1>{{.Title}}</h1>
-          <p class="page-lead">{{pageLead .View $adminShell .Title}}</p>
+          {{with pageLead .View $adminShell .Title}}<p class="page-lead">{{.}}</p>{{end}}
         </div>
       </div>
       {{if .Message}}<p class="notice" role="status">{{.Message}}</p>{{end}}
@@ -164,7 +165,7 @@
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <button>进入个人中心</button>
       </form>
-      {{else if eq .View "overview"}}{{template "overview" .}}{{else if eq .View "browser"}}{{template "browser" .}}{{else if eq .View "devices"}}{{template "devices" .}}{{else if eq .View "enroll"}}{{template "enroll" .}}{{else if eq .View "security"}}{{template "security" .}}{{else if eq .View "accounts"}}{{template "accounts" .}}{{else if eq .View "account"}}{{template "account" .}}{{else if eq .View "networks"}}{{template "networks" .}}{{else if eq .View "invites"}}{{template "invites" .}}{{else if eq .View "settings"}}{{template "settings" .}}{{else if eq .View "upgrade"}}{{template "upgrade" .}}{{else if eq .View "personal-lines"}}{{template "personal-lines" .}}{{else if eq .View "traffic"}}{{template "traffic" .}}{{else if eq .View "relays"}}{{template "relays" .}}{{else if eq .View "sessions"}}{{template "sessions" .}}{{else if eq .View "abuse"}}{{template "abuse" .}}{{else if eq .View "audit"}}{{template "audit" .}}{{else}}<div class="panel"><a class="btn-secondary" href="/">返回账号服务</a></div>{{end}}
+      {{else if eq .View "overview"}}{{template "overview" .}}{{else if eq .View "organizations"}}{{template "organizations" .}}{{else if eq .View "browser"}}{{template "browser" .}}{{else if eq .View "devices"}}{{template "devices" .}}{{else if eq .View "enroll"}}{{template "enroll" .}}{{else if eq .View "security"}}{{template "security" .}}{{else if eq .View "accounts"}}{{template "accounts" .}}{{else if eq .View "account"}}{{template "account" .}}{{else if eq .View "networks"}}{{template "networks" .}}{{else if eq .View "invites"}}{{template "invites" .}}{{else if eq .View "settings"}}{{template "settings" .}}{{else if eq .View "upgrade"}}{{template "upgrade" .}}{{else if eq .View "personal-lines"}}{{template "personal-lines" .}}{{else if eq .View "traffic"}}{{template "traffic" .}}{{else if eq .View "relays"}}{{template "relays" .}}{{else if eq .View "sessions"}}{{template "sessions" .}}{{else if eq .View "abuse"}}{{template "abuse" .}}{{else if eq .View "audit"}}{{template "audit" .}}{{else}}<div class="panel"><a class="btn-secondary" href="/">返回账号服务</a></div>{{end}}
     </main>
   </div>
 </div>

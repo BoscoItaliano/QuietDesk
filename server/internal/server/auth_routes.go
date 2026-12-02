@@ -21,6 +21,7 @@ import (
 	"quietdesk/server/internal/keys"
 	"quietdesk/server/internal/lines"
 	"quietdesk/server/internal/mail"
+	"quietdesk/server/internal/organizations"
 	"quietdesk/server/internal/presence"
 	"quietdesk/server/internal/ratelimit"
 	"quietdesk/server/internal/relay"
@@ -30,20 +31,21 @@ import (
 )
 
 type Services struct {
-	Abuse       *abuse.Service
-	Accounts    *accounts.Service
-	Devices     *devices.Service
-	Guard       *auth.Guard
-	Proofs      *auth.Proofs
-	Limiter     *ratelimit.Limiter
-	Events      events.Publisher
-	EventStream *events.Stream
-	Presence    *presence.Service
-	Lines       *lines.Service
-	Relay       *relay.Service
-	Sessions    *sessions.Service
-	Mail        *mail.Stored
-	Updater     *updater.Manager
+	Organizations *organizations.Service
+	Abuse         *abuse.Service
+	Accounts      *accounts.Service
+	Devices       *devices.Service
+	Guard         *auth.Guard
+	Proofs        *auth.Proofs
+	Limiter       *ratelimit.Limiter
+	Events        events.Publisher
+	EventStream   *events.Stream
+	Presence      *presence.Service
+	Lines         *lines.Service
+	Relay         *relay.Service
+	Sessions      *sessions.Service
+	Mail          *mail.Stored
+	Updater       *updater.Manager
 
 	db      *sql.DB
 	ring    keys.Ring
@@ -87,6 +89,7 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 		}
 	}
 	return &Services{
+		Organizations: &organizations.Service{DB: db, Clock: ring.Clock, Audit: log},
 		Accounts: &accounts.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher,
 			Passwords: auth.NewPasswords(), Proofs: proofs, Limits: limits, Mail: sender, Events: eventSink, Audit: log, Logger: logger,
 			BeforeDelete: func(ctx context.Context, tx *sql.Tx, account string) ([]string, error) {
