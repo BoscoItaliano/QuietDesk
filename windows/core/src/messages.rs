@@ -146,6 +146,8 @@ pub struct Hello {
     pub initial_cursor_negotiation_v1: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_switching_v1: Option<bool>,
+    #[serde(rename = "displayWindowsV1", skip_serializing_if = "Option::is_none")]
+    pub display_windows_v1: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub displays: Option<Vec<RemoteDisplayInfo>>,
     #[serde(rename = "selectedDisplayID", skip_serializing_if = "Option::is_none")]
@@ -1031,6 +1033,7 @@ mod tests {
             initial_stream_negotiation_v1: None,
             initial_cursor_negotiation_v1: None,
             display_switching_v1: None,
+            display_windows_v1: None,
             displays: None,
             selected_display_id: None,
             type_text_v1: None,

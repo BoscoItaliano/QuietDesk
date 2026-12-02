@@ -271,8 +271,73 @@ private struct RemoteCanvasChecks {
         NSApp.setActivationPolicy(.accessory)
         var passed = 0, failed = 0
         func run(_ name: String, _ body: () throws -> Void) {
+            if CommandLine.arguments.contains("--display-windows") && !name.hasPrefix("RWP32 ") { return }
             do { try body(); passed += 1; print("PASS \(name)") }
             catch { failed += 1; print("FAIL \(name): \(error)") }
+        }
+
+        run("RWP32 two display windows reject an unrelated presented stream") {
+            guard #available(macOS 14.4, *) else { return }
+            let main = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 360, height: 240))
+            let side = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 200, height: 300))
+            let mainWindow = NSWindow(contentRect: main.bounds, styleMask: .titled, backing: .buffered, defer: false)
+            let sideWindow = NSWindow(contentRect: side.bounds, styleMask: .titled, backing: .buffered, defer: false)
+            for (window, canvas, name, x) in [(mainWindow, main, "Main", 80.0), (sideWindow, side, "Portrait", 460.0)] {
+                window.isReleasedWhenClosed = false
+                window.title = "Synthetic · \(name)"
+                window.contentView = canvas
+                window.setFrameOrigin(NSPoint(x: x, y: 80))
+                window.orderFrontRegardless()
+            }
+            defer { main.reset(); side.reset(); mainWindow.close(); sideWindow.close() }
+            let mainDecoder = CanvasDecoderProbe()
+            let sideDecoders = CanvasLocked<[CanvasDecoderProbe]>([])
+            let mainReceiver = main.makeMediaReceiver(makeDecoder: { _ in mainDecoder })
+            let sideReceiver = side.makeMediaReceiver(makeDecoder: { _ in
+                let decoder = CanvasDecoderProbe()
+                sideDecoders.update { $0.append(decoder) }
+                return decoder
+            })
+            let first = MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1)
+            let second = MediaStreamID(sessionID: UUID(), transportEpoch: 2, codecEpoch: 1)
+            let previous = MediaStreamID(sessionID: second.sessionID, transportEpoch: 1, codecEpoch: 1)
+            let firstPixel = try decoderLikePixel(width: 64, height: 48, luma: 235)
+            let secondPixel = try decoderLikePixel(width: 48, height: 64, luma: 100)
+            let previousPixel = try decoderLikePixel(width: 48, height: 64, luma: 40)
+
+            @MainActor func present(_ stream: MediaStreamID, _ pixel: CVPixelBuffer, _ receiver: MediaCanvasReceiver,
+                         _ decoder: @autoclosure () -> CanvasDecoderProbe) throws {
+                receiver.receive(try mediaFrame(stream: stream, id: 1, keyFrame: true)) { _ in }
+                decoder().finish(1, .success(pixel))
+                try require(receiver.commit(stream: stream), "Synthetic stream failed to commit")
+            }
+            @MainActor func declare(_ canvas: RemoteCanvas, _ stream: MediaStreamID, width: Int, height: Int) {
+                canvas.declareAnnotationCanvas(VideoStreamState(settings: .init(), width: width, height: height,
+                                                                 canvasGeneration: 1, canvasBinding: .init(stream)))
+                canvas.confirmDisplayWindowSelection()
+            }
+            main.requiresDisplayWindowBinding = true
+            side.requiresDisplayWindowBinding = true
+            declare(main, first, width: 64, height: 48)
+            declare(side, second, width: 48, height: 64)
+            try present(first, firstPixel, mainReceiver, mainDecoder)
+            try present(previous, previousPixel, sideReceiver, sideDecoders.read()[0])
+            for _ in 0..<20 where !main.displayWindowReady { drainCanvasDisplay() }
+            try require(main.displayWindowReady && !side.displayWindowReady, "The portrait window accepted the main window stream")
+            try present(second, secondPixel, sideReceiver, sideDecoders.read()[1])
+            for _ in 0..<20 where !side.displayWindowReady { drainCanvasDisplay() }
+            try require(side.displayWindowReady && main.displayWindowReady, "Both separately bound pictures did not become ready")
+            if let directory = ProcessInfo.processInfo.environment["QUIETDESK_DISPLAY_WINDOW_EVIDENCE"] {
+                for (canvas, name) in [(main, "landscape"), (side, "portrait")] {
+                    guard let frame = canvas.displayedFrame, let png = RemoteFrameSnapshot(frame: frame).pngData() else {
+                        throw CanvasCheckFailure("Could not export rendered synthetic \(name) frame")
+                    }
+                    try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("RWP32-synthetic-\(name).png"))
+                }
+            }
+            side.reset()
+            sideWindow.close()
+            try require(main.displayWindowReady && !side.displayWindowReady, "Closing the portrait window reset the main binding")
         }
 
         run("A precise AppKit scroll reaches the wire input callback with both axes") {

@@ -10,7 +10,7 @@ use crate::capabilities::{SessionCapabilities, SessionCapability};
 use crate::clipboard_session::SessionClipboard;
 use crate::cursor::{CursorControl, CursorOperation, CursorPosition, CursorPresentationState, CursorShape};
 use crate::datagram_path::{DatagramPath, PathEvent};
-use crate::display::{DisplayControl, RemoteDisplayInfo};
+use crate::display::{DisplayControl, DisplayWindow, RemoteDisplayInfo};
 use crate::error::{DeskError, Result};
 use crate::media::fragment::{ReceiveEvent, Receiver};
 use crate::media::{DecodeReceipt, MediaControl, MediaStreamId, ViewerMedia, ViewerMediaEvent};
@@ -144,6 +144,7 @@ pub enum ViewerEvent {
         restart_system: bool,
         shut_down_system: bool,
         host_platform: Option<String>,
+        display_windows: bool,
     },
     /// The stream now has this size and quality; `error` says why a requested change was not applied.
     Stream {
@@ -215,6 +216,8 @@ impl From<DeskError> for ViewerEnd {
 }
 
 pub trait ViewerPlatform {
+    fn display_window(&self) -> Option<DisplayWindow> { None }
+
     fn start_voice_capture(&mut self, _epoch: std::num::NonZeroU32) -> Result<crate::audio_session::AudioCapture> {
         Err(DeskError::platform("本机麦克风不可用"))
     }
@@ -309,6 +312,8 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     selected_display: Option<u32>,
     display_revision: u64,
     display_request: Option<(Uuid, u32, Instant)>,
+    display_window: Option<DisplayWindow>,
+    display_window_confirmed: bool,
     pending_settings: Option<SettingsRequest>,
     pending_pause: Option<Uuid>,
     tracks_tool_replies: bool,
@@ -352,6 +357,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     mut acknowledgements: mpsc::UnboundedReceiver<DecodeReceipt>,
 ) -> ViewerEnd {
     let Attempt { quality, mut commands, progress, auxiliary, datagram } = attempt;
+    let display_window = platform.display_window();
     let mut session = ViewerSession {
         capabilities: SessionCapabilities::viewer(false, &[]),
         tools: ViewerTools::default(),
@@ -380,6 +386,8 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         selected_display: None,
         display_revision: 0,
         display_request: None,
+        display_window,
+        display_window_confirmed: false,
         pending_settings: None,
         pending_pause: None,
         pending_type_text: None,
@@ -479,9 +487,15 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
                 Err(DeskError::Network("光标模式切换超时，重新建立会话".into()))
             }
             _ = tokio::time::sleep_until(display_by.unwrap_or(hello_by)), if display_by.is_some() => {
-                session.display_request = None;
-                session.display_event(Some("切换显示器超时，请稍后重试".into()));
-                Ok(())
+                if session.display_window.is_some() {
+                    Err(DeskError::invalid("分窗显示器切换超时"))
+                } else if session.hello.as_ref().is_some_and(|hello| hello.display_windows_v1 == Some(true)) {
+                    Err(DeskError::Network("切换显示器超时，重新建立会话".into()))
+                } else {
+                    session.display_request = None;
+                    session.display_event(Some("切换显示器超时，请稍后重试".into()));
+                    Ok(())
+                }
             }
             _ = tokio::time::sleep_until(typing_by.unwrap_or(hello_by)), if typing_by.is_some() => {
                 let (id, _) = session.pending_type_text.take().unwrap();
@@ -927,6 +941,15 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn connected(&mut self, mut hello: Hello) -> Result<()> {
+        let display_windows = hello.display_windows_v1 == Some(true) && hello.display_switching_v1 == Some(true);
+        if let Some(display) = self.display_window {
+            if display.host.is_some() && display.host != hello.device_id {
+                return Err(DeskError::invalid("分窗连接的主机身份已变化"));
+            }
+            if !display_windows || !hello.displays.as_ref().is_some_and(|list| list.iter().any(|item| item.id == display.id)) {
+                return Err(DeskError::invalid("对端无法共享所选分窗显示器"));
+            }
+        }
         let tool_capabilities: &[SessionCapability] = &self
             .platform
             .session_capabilities()
@@ -950,6 +973,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             remote_audio: self.audio.supported,
             clipboard_sync: self.clipboard.is_some(),
             name: device_display_name(&hello.name),
+            display_windows,
             device_id: hello.device_id,
             can_control: hello.can_control,
             stream,
@@ -990,7 +1014,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         if hello.display_switching_v1 == Some(true) {
             self.displays = hello.displays.take().unwrap_or_default();
             self.selected_display = hello.selected_display_id.or_else(|| self.displays.first().map(|display| display.id));
-            self.display_event(None);
+            if self.display_window.is_none() {
+                self.display_event(None);
+            }
             self.peer.send(&DisplayControl::Subscribe.message()?)?;
         }
         if hello.media_transport_v1 == Some(true) {
@@ -1026,9 +1052,14 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 request.cursor_request_id = Some(self.begin_cursor_request());
                 request.independent_cursor = Some(true);
             }
-            return self.send_settings(request, selection, false);
+            self.send_settings(request, selection, false)?;
+        } else {
+            self.request_settings()?;
         }
-        self.request_settings()
+        if let Some(display) = self.display_window {
+            self.select_display(display.id, true)?;
+        }
+        Ok(())
     }
 
     fn display_event(&mut self, error: Option<String>) {
@@ -1041,8 +1072,27 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         });
     }
 
+    fn select_display(&mut self, id: u32, keep_display: bool) -> Result<()> {
+        if self.display_request.is_some() || (!keep_display && self.selected_display == Some(id)) {
+            self.display_event(None);
+            return Ok(());
+        }
+        if !self.displays.iter().any(|display| display.id == id) {
+            self.display_event(Some("所选显示器当前不可用".into()));
+            return Ok(());
+        }
+        let request = Uuid::new_v4();
+        self.cancel_input_replies(true)?;
+        let keep_display = self.hello.as_ref().is_some_and(|hello| hello.display_windows_v1 == Some(true)).then_some(keep_display);
+        self.peer.send(&DisplayControl::Select { id: request, display_id: id, keep_display }.message()?)?;
+        self.display_request = Some((request, id, Instant::now() + Duration::from_secs(15)));
+        self.display_event(None);
+        Ok(())
+    }
+
     fn receive_displays(&mut self, control: DisplayControl) -> Result<()> {
-        let restarted = matches!(control, DisplayControl::State { video_state: Some(_), .. });
+        let restarted = matches!(control, DisplayControl::State { video_state: Some(state), .. }
+            if state.canvas_binding.is_none() || self.stream.and_then(|previous| previous.canvas_binding) != state.canvas_binding);
         let (displays, selected, state, error) = match control {
             DisplayControl::State { displays, selected, video_state } => (displays, selected, video_state, None),
             DisplayControl::Result { id, displays, selected, video_state, error } => {
@@ -1050,10 +1100,19 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     return Ok(());
                 }
                 self.display_request = None;
+                if let Some(expected) = self.display_window {
+                    if error.is_some() || selected != expected.id {
+                        return Err(DeskError::invalid(error.unwrap_or_else(|| "分窗显示器不匹配".into())));
+                    }
+                    self.display_window_confirmed = true;
+                }
                 (displays, selected, error.is_none().then_some(video_state), error)
             }
             _ => return Err(DeskError::invalid("显示器控制消息方向无效")),
         };
+        if self.display_window_confirmed && self.display_window.map(|display| display.id) != Some(selected) {
+            return Err(DeskError::invalid("分窗显示器已变化"));
+        }
         if let Some(previous) = self.displays.iter().find(|screen| Some(screen.id) == self.selected_display)
             && error.is_none()
             && (restarted
@@ -1428,22 +1487,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 }
             },
             ViewerCommand::ReleaseInput => self.cancel_input_replies(true),
-            ViewerCommand::SelectDisplay(id) => {
-                if self.display_request.is_some() || self.selected_display == Some(id) {
-                    self.display_event(None);
-                    return Ok(());
-                }
-                if !self.displays.iter().any(|display| display.id == id) {
-                    self.display_event(Some("所选显示器当前不可用".into()));
-                    return Ok(());
-                }
-                let request = Uuid::new_v4();
-                self.cancel_input_replies(true)?;
-                self.peer.send(&DisplayControl::Select { id: request, display_id: id }.message()?)?;
-                self.display_request = Some((request, id, Instant::now() + Duration::from_secs(15)));
-                self.display_event(None);
-                Ok(())
-            }
+            ViewerCommand::SelectDisplay(id) if self.display_window.is_none() => self.select_display(id, false),
+            ViewerCommand::SelectDisplay(_) => Ok(()),
             ViewerCommand::RemoteAudio(enabled) => {
                 let playing = self.audio.playing();
                 self.audio.request(enabled, self.peer, self.platform)?;

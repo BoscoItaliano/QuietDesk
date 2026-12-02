@@ -430,7 +430,11 @@ struct DeskView: View {
     }
     private var sessionLayout: Bool { isDedicatedSessionWindow || (model.mode == .viewer && viewerHasSession) }
     private var immersive: Bool { sessionLayout && model.isFullScreen }
-    private var remoteTitle: String { model.sessionWindowTitle }
+    private var remoteTitle: String {
+        guard let id = model.displayWindowTarget,
+              let display = model.remoteDisplays.first(where: { $0.id == id }) else { return model.sessionWindowTitle }
+        return "\(model.sessionWindowTitle) · \(display.name)"
+    }
     private var remoteSubtitle: String {
         let phase: String
         if model.connected {
@@ -721,7 +725,18 @@ struct DeskView: View {
                                 Text(display.summary)
                             }
                         }
-                        .disabled(display.id == model.remoteSelectedDisplayID || model.displaySwitchWorking || !model.connected)
+                        .disabled(display.id == model.remoteSelectedDisplayID || model.displaySwitchWorking
+                                  || !model.connected || model.displayWindowTarget != nil
+                                  || !models.displayAvailable(display.id, beside: model))
+                    }
+                }
+                if model.supportsDisplayWindows, model.displayWindowLaunch != nil, model.remoteDisplays.count > 1 {
+                    Section("在新窗口打开") {
+                        ForEach(model.remoteDisplays.filter { $0.id != model.remoteSelectedDisplayID }) { display in
+                            Button(display.summary) { models.openDisplayWindow(display.id, beside: model) }
+                                .disabled(!model.connected || model.displaySwitchWorking
+                                          || !models.displayAvailable(display.id, beside: model))
+                        }
                     }
                 }
                 Divider()

@@ -349,11 +349,37 @@ final class DeskModels: ObservableObject {
         return spawnViewerSession(with: launch, idSecret: idSecret, startViewOnly: startViewOnly)
     }
 
+    func displayAvailable(_ displayID: UInt32, beside source: DeskModel) -> Bool {
+        !viewerSessions.contains { session in
+            session !== source && session.displayWindowGroup == source.displayWindowGroup
+                && (session.displayWindowTarget == displayID
+                    || (session.connected && (session.remoteSelectedDisplayID == displayID
+                        || session.pendingRemoteDisplayID == displayID)))
+        }
+    }
+
+    func openDisplayWindow(_ displayID: UInt32, beside source: DeskModel) {
+        guard source.connected, source.supportsDisplayWindows, !source.displaySwitchWorking,
+              displayID != source.remoteSelectedDisplayID,
+              displayAvailable(displayID, beside: source),
+              source.remoteDisplays.contains(where: { $0.id == displayID }),
+              let launch = source.displayWindowLaunch else { return }
+        spawnViewerSession(with: launch, startViewOnly: source.viewerViewOnlyLock,
+                           displayWindow: displayID, displayHostID: source.authenticatedDisplayHostID, group: source.displayWindowGroup)
+    }
+
+    @discardableResult
     private func spawnViewerSession(
-        with launch: DeskModel.SessionLaunch, idSecret: String? = nil, startViewOnly: Bool = false
+        with launch: DeskModel.SessionLaunch, idSecret: String? = nil, startViewOnly: Bool = false,
+        displayWindow: UInt32? = nil, displayHostID: UUID? = nil, group: UUID = UUID()
     ) -> DeskModel {
         let session = DeskModel(mode: .viewer, services: services)
         session.onConnectionDiagnosticReport = onConnectionDiagnosticReport
+        session.displayWindowGroup = group
+        session.displayAvailableInWindow = { [weak self, weak session] display in
+            guard let self, let session else { return false }
+            return self.displayAvailable(display, beside: session)
+        }
         session.idCodeRequested = { [weak self, weak session] nid in
             guard let self, let session else { return }
             self.workspaceSection = .connect
@@ -362,7 +388,7 @@ final class DeskModels: ObservableObject {
         }
         session.applyInitialViewerViewOnly(startViewOnly)
         registerViewerSession(session)
-        session.startLaunchedSession(launch, idSecret: idSecret)
+        session.startLaunchedSession(launch, idSecret: idSecret, displayWindow: displayWindow, displayHostID: displayHostID)
         openSessionWindow?(session.sessionID)
         return session
     }

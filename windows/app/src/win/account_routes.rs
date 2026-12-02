@@ -90,6 +90,19 @@ impl ViewerTarget {
         }
     }
 
+    pub(super) fn for_display_window(&self) -> Self {
+        Self {
+            account: self.account.clone(),
+            membership: self.membership.clone(),
+            nid: self.nid,
+            expected: self.expected,
+            secret: Mutex::new(None),
+            trusted: Mutex::new(self.trusted.lock().unwrap().clone()),
+            cached: Mutex::new(None),
+            needs_secret: AtomicBool::new(false),
+        }
+    }
+
     pub fn address(&self) -> String {
         quietdesk_core::account::account_address(self.nid)
     }

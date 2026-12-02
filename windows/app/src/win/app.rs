@@ -935,6 +935,7 @@ struct WindowsViewer<S: ViewerSink> {
     sink: Arc<S>,
     display: Option<DisplayGeometry>,
     media_display: Option<DisplayGeometry>,
+    display_window: Option<quietdesk_core::display::DisplayWindow>,
     relay: Option<Arc<quietdesk_core::relay::RelayViewerBridge>>,
 }
 
@@ -1027,6 +1028,10 @@ impl<S: ViewerSink> Drop for WindowsViewer<S> {
 }
 
 impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
+    fn display_window(&self) -> Option<quietdesk_core::display::DisplayWindow> {
+        self.display_window
+    }
+
     fn start_voice_capture(&mut self, epoch: std::num::NonZeroU32) -> Result<quietdesk_core::audio_session::AudioCapture> {
         super::audio::start_microphone(epoch)
     }
@@ -1290,17 +1295,18 @@ pub async fn run_viewer<S: ViewerSink>(
     frame: Arc<Mutex<Frame>>,
     sink: Arc<S>,
 ) -> ViewerEnd {
-    run_prepared_viewer(target.into(), Some(key), quality, auto_reconnect, controls, frame, sink).await
+    run_prepared_viewer(Arc::new(target.into()), Some(key), quality, auto_reconnect, controls, frame, sink, None).await
 }
 
 pub(super) async fn run_prepared_viewer<S: ViewerSink>(
-    target: ViewerTarget,
+    target: Arc<ViewerTarget>,
     key: Option<PairingKey>,
     quality: StreamSettings,
     auto_reconnect: bool,
     controls: mpsc::UnboundedReceiver<ViewerControl>,
     frame: Arc<Mutex<Frame>>,
     sink: Arc<S>,
+    display_window: Option<quietdesk_core::display::DisplayWindow>,
 ) -> ViewerEnd {
     reliability::run(
         quality,
@@ -1332,7 +1338,7 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                         sink.account_identity(route.device.clone(), route.credential.persistent.then(|| route.credential.clone()));
                         sink.account_tools(route.tools());
                         sink.diagnostic_control_route(route.diagnostic_control_route());
-                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), route.relay());
+                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), route.relay(), display_window);
                         let valid = async {
                             while route.valid() {
                                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1361,7 +1367,7 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                         sink.diagnostic_control_route(DiagnosticControlRoute::Relay);
                         sink.tailnet_route(None);
                         sink.account_route(route.label.clone());
-                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, Some(route.bridge.clone()));
+                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, Some(route.bridge.clone()), display_window);
                         tokio::select! {
                             end = session => end,
                             () = route.withdrawn() => ViewerEnd {
@@ -1373,12 +1379,12 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                     ViewerRoute::Direct => {
                         sink.diagnostic_control_route(DiagnosticControlRoute::Direct);
                         sink.tailnet_route(None);
-                        viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, None).await
+                        viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, None, display_window).await
                     }
                     ViewerRoute::Tailnet(bridge, mut previous) => {
                         sink.diagnostic_control_route(DiagnosticControlRoute::Tailnet);
                         sink.tailnet_route(Some(bridge.route(previous.clone())));
-                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), None);
+                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), None, display_window);
                         let updates = async {
                             loop {
                                 tokio::time::sleep(std::time::Duration::from_secs(4)).await;
@@ -1408,6 +1414,7 @@ async fn viewer_session<S: ViewerSink>(
     frame: Arc<Mutex<Frame>>,
     sink: Arc<S>,
     relay: Option<Arc<quietdesk_core::relay::RelayViewerBridge>>,
+    display_window: Option<quietdesk_core::display::DisplayWindow>,
 ) -> ViewerEnd {
     let packets = Arc::new(DecodeQueue::new(window::MAX_BUFFERED_BYTES));
     let (acknowledgements, acknowledged) = mpsc::unbounded_channel();
@@ -1432,7 +1439,7 @@ async fn viewer_session<S: ViewerSink>(
         };
     };
     let (peer, incoming) = peer::spawn_with_initial_message(stream, PeerConfig::default(), initial_hello);
-    let mut platform = WindowsViewer { packets, hevc_decodable, sink, display: None, media_display: None, relay };
+    let mut platform = WindowsViewer { packets, hevc_decodable, sink, display: None, media_display: None, relay, display_window };
     let mut end = attempt.run(peer.clone(), incoming, &mut platform, acknowledged).await;
     drop(platform);
     let (_, decode_result) = tokio::join!(peer.finished(), decode_result);
