@@ -16,7 +16,9 @@ import (
 func (c *Controller) nodeProblem(line *entry) string {
 	ctx, cancel := context.WithTimeout(c.lifetime, time.Second)
 	defer cancel()
-	watcher, err := line.helper.Local.WatchIPNBus(ctx, ipn.NotifyInitialHealthState)
+	// The pinned LocalBackend emits an initial notification only when another
+	// initial bit is also set. Request the state so health arrives in that snapshot.
+	watcher, err := line.helper.Local.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialHealthState)
 	if err != nil {
 		return ""
 	}
@@ -39,12 +41,15 @@ func classifyProblem(state *health.State, controlURL string) string {
 			"auth-key has already been used", "authkey already used":
 			return kernel.NodeProblemInvalidKey
 		}
-		if strings.HasPrefix(detail, "fetch control key: ") || strings.HasPrefix(detail, "register request: ") {
+		if strings.HasPrefix(detail, "fetch control key: 503 ") || strings.HasPrefix(detail, "register request: http 503:") {
+			return kernel.NodeProblemControlUnavailable
+		}
+		// Match HTTP client errors separately from text supplied in an HTTP response.
+		if strings.HasPrefix(detail, "fetch control key: get \"") || strings.HasPrefix(detail, "register request: post \"") {
 			if strings.HasSuffix(detail, "connection refused") || strings.HasSuffix(detail, "no such host") ||
 				strings.HasSuffix(detail, "network is unreachable") || strings.HasSuffix(detail, "no route to host") ||
 				strings.HasSuffix(detail, "i/o timeout") || strings.HasSuffix(detail, "context deadline exceeded") ||
-				strings.HasSuffix(detail, "client.timeout exceeded while awaiting headers)") ||
-				strings.HasPrefix(detail, "fetch control key: 503 ") || strings.HasPrefix(detail, "register request: http 503:") {
+				strings.HasSuffix(detail, "client.timeout exceeded while awaiting headers)") {
 				return kernel.NodeProblemControlUnavailable
 			}
 		}

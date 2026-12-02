@@ -23,3 +23,21 @@ func TestNodeProblemDistinguishesControlTLSFromOtherWarnings(t *testing.T) {
 		t.Fatal("TLS failure to the configured control server was missed")
 	}
 }
+
+func TestNodeProblemUsesHTTPStatusInsteadOfRegistrationResponseText(t *testing.T) {
+	warnings := map[health.WarnableCode]health.UnhealthyState{}
+	state := &health.State{Warnings: warnings}
+	const control = "https://control.example"
+	warnings[tsconst.HealthWarnableLoginState] = health.UnhealthyState{
+		Args: health.Args{health.ArgError: "register request: http 403: connection refused"},
+	}
+	if problem := classifyProblem(state, control); problem != "" {
+		t.Fatalf("HTTP rejection body reported as a network problem: %s", problem)
+	}
+	warnings[tsconst.HealthWarnableLoginState] = health.UnhealthyState{
+		Args: health.Args{health.ArgError: "register request: http 503: service unavailable"},
+	}
+	if problem := classifyProblem(state, control); problem != kernel.NodeProblemControlUnavailable {
+		t.Fatalf("HTTP 503 reported as %q", problem)
+	}
+}
