@@ -283,10 +283,10 @@ public final class Peer {
     }
 
     public func send(_ message: Message, completion: ((Bool) -> Void)? = nil) {
-        send(message, committing: { $0() }, completion: completion)
+        sendGuarded(message, committing: { $0() }, completion: completion)
     }
 
-    func send(_ message: Message, committing: @escaping (@escaping () -> Void) -> Void,
+    func sendGuarded(_ message: Message, committing: @escaping (@escaping () -> Void) -> Void,
               completion: ((Bool) -> Void)? = nil) {
         let queuedAt = diagnostics?.start()
         let kind = message.kind

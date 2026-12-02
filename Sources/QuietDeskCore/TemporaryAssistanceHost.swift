@@ -72,7 +72,7 @@ public final class TemporaryAssistanceHost {
         guard let peer else { return { _ in } }
         return { [gate, weak peer] packet in
             guard let payload = try? packet.encode() else { return }
-            peer?.send(Message(.video, payload), committing: { commit in
+            peer?.sendGuarded(Message(.video, payload), committing: { commit in
                 // Viewing lasts until the connection ends. Input changes must not drop video frames.
                 gate.performIfGranted(.view, commit)
             })
