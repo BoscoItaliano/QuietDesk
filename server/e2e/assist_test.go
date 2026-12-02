@@ -12,10 +12,14 @@ import (
 	"quietdesk/account/wire"
 	protocol "quietdesk/relay"
 	"quietdesk/server/internal/accounts"
+	"quietdesk/server/internal/config"
 )
 
 func TestTemporaryAssistKernelsUseScopedRelayHandoff(t *testing.T) {
 	f := runServer(t)
+	if err := config.Update(t.Context(), f.db, func(s *config.Settings) error { s.TemporaryAssist = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
 	address, trust := accountIDRelay(t, f)
 	const username = "assist-tech"
 	if _, err := f.service.Accounts.CreateAdmin(t.Context(), accounts.NewAccount{Username: username, Password: password}); err != nil {

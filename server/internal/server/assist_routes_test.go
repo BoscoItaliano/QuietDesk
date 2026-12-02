@@ -19,6 +19,52 @@ import (
 	"quietdesk/server/internal/testclient"
 )
 
+func setTemporaryAssist(t *testing.T, f *fixture, enabled bool) {
+	t.Helper()
+	if err := config.Update(t.Context(), f.db, func(s *config.Settings) error {
+		s.TemporaryAssist = enabled
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newAssistFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t, false)
+	setTemporaryAssist(t, f, true)
+	return f
+}
+
+func TestTemporaryAssistOperatorOptIn(t *testing.T) {
+	f := newFixture(t, false)
+	f.now.Store(time.Now().Unix())
+	platformRelay(t, f, "r1")
+	info := func() wire.ServerFeatures {
+		t.Helper()
+		response, err := f.test.Client().Get(f.test.URL + wire.APIPrefix + "/server/info")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decodeResponse[wire.ServerInfo](t, response, http.StatusOK).Features
+	}
+	if features := info(); !features.IDConnect || !features.PlatformRelay || features.TemporaryAssist {
+		t.Fatal("existing ID and relay settings must not enable temporary assistance")
+	}
+	token, req := assistGuestToken(t), assistInvitation(t)
+	guestAssist(t, f, token, req, http.StatusForbidden)
+	setTemporaryAssist(t, f, true)
+	if !info().TemporaryAssist {
+		t.Fatal("assistance is unavailable after opt-in")
+	}
+	guestAssist(t, f, token, req, http.StatusOK)
+	setTemporaryAssist(t, f, false)
+	state := guestAssist(t, f, token, wire.AssistRequest{Action: wire.AssistStatus, Invite: req.Invite}, http.StatusOK)
+	if state.State != wire.AssistRevoked || state.Reason != "service_disabled" {
+		t.Fatalf("operator disable did not revoke invitation: %v", state.State)
+	}
+}
+
 func guestAssist(t *testing.T, f *fixture, token string, req wire.AssistRequest, status int) wire.AssistStatusResponse {
 	t.Helper()
 	req.GuestToken = token
@@ -52,7 +98,7 @@ func assistGuestToken(t *testing.T) string {
 }
 
 func TestAssistAtomicClaimRestartAndConfirmationTimeout(t *testing.T) {
-	f := newFixture(t, false)
+	f := newAssistFixture(t)
 	tech1, _ := sessionDevice(f, "assist-first")
 	tech2, _ := sessionDevice(f, "assist-second")
 	token, create := assistGuestToken(t), assistInvitation(t)
@@ -145,7 +191,7 @@ func TestAssistAtomicClaimRestartAndConfirmationTimeout(t *testing.T) {
 }
 
 func TestAssistDenialRevocationAndAccountSwitch(t *testing.T) {
-	f := newFixture(t, false)
+	f := newAssistFixture(t)
 	tech, _ := sessionDevice(f, "assist-originator")
 	run := func() (wire.AssistRequest, string) {
 		create, token := assistInvitation(t), assistGuestToken(t)
@@ -188,7 +234,7 @@ func TestAssistDenialRevocationAndAccountSwitch(t *testing.T) {
 }
 
 func TestAssistGuestCodeGuessLimit(t *testing.T) {
-	f := newFixture(t, false)
+	f := newAssistFixture(t)
 	f.update(func(settings *config.Settings) { settings.Limits.SessionIP = config.Bucket{Count: 1, Seconds: 60} })
 	token := assistGuestToken(t)
 	invite := assistInvitation(t)
@@ -200,7 +246,7 @@ func TestAssistGuestCodeGuessLimit(t *testing.T) {
 }
 
 func TestAssistGuestKernelCannotReadAccountDirectory(t *testing.T) {
-	f := newFixture(t, false)
+	f := newAssistFixture(t)
 	k, err := kernel.Open(kernel.Options{StateDir: filepath.Join(t.TempDir(), "account"), StorageKey: make([]byte, 32), DefaultServer: f.test.URL, AllowLoopbackHTTP: true,
 		Device: kernel.DeviceMetadata{Name: "Guest fixture", Platform: "macos", AppVersion: "0.8.0", OSVersion: "14"}})
 	if err != nil {
@@ -244,7 +290,7 @@ func TestAssistGuestKernelCannotReadAccountDirectory(t *testing.T) {
 }
 
 func TestAssistRelayUnavailableRetainsConfirmation(t *testing.T) {
-	f := newFixture(t, false)
+	f := newAssistFixture(t)
 	f.now.Store(time.Now().Unix())
 	tech, _ := sessionDevice(f, "assist-fallback")
 	token, create := assistGuestToken(t), assistInvitation(t)

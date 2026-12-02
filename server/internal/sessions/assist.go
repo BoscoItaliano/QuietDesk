@@ -109,7 +109,7 @@ func (s *Service) Assist(ctx context.Context, actor auth.Actor, guest bool, req 
 			return err
 		}
 		now := s.Clock.Now().Unix()
-		enabled := settings.IDConnect && settings.PlatformRelay
+		enabled := settings.TemporaryAssist && settings.IDConnect && settings.PlatformRelay
 		filter, value := "id", any(req.Invite)
 		if req.Action == wire.AssistClaim {
 			filter, value = "code_digest", digest[:]

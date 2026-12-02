@@ -357,6 +357,7 @@ func (w *Web) setSettings(request *http.Request, session *Session) error {
 		case "id-policy":
 			if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
 				settings.IDConnect = request.PostForm.Has("idConnect")
+				settings.TemporaryAssist = request.PostForm.Has("temporaryAssist")
 				fields := []struct {
 					name    string
 					value   *int
