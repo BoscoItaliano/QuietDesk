@@ -91,6 +91,7 @@ WINDOWS_EXACT_FILES = frozenset({
     "windows/rustfmt.toml",
     "windows/wine-check.Dockerfile",
     "scripts/build-windows.sh",
+    "scripts/build-windows-assist.sh",
     "scripts/windows-toolchain.sh",
     "scripts/windows-openssl-arm64.sh",
     "scripts/package-windows-installer.py",
