@@ -1,7 +1,73 @@
 use crate::media::{MediaControl, MediaPath, MediaStreamId};
-use crate::messages::StreamSettings;
+use crate::messages::{Hello, StreamSettings, VideoCodec};
+use serde::Deserialize;
 use std::time::Duration;
 use tokio::time::Instant;
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecoderCapability {
+    pub codec: VideoCodec,
+    pub maximum_frame_rate: i64,
+    pub maximum_megabits: i64,
+}
+
+/// The Windows and Android renderers consume 8-bit 4:2:0. Each entry describes
+/// one decoder on that path. Display cadence is measured independently.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerVideoCapabilities {
+    pub decoders: Vec<DecoderCapability>,
+    pub display_refresh_hz: Option<i64>,
+}
+
+impl Default for ViewerVideoCapabilities {
+    fn default() -> Self {
+        Self { decoders: vec![DecoderCapability { codec: VideoCodec::H264, maximum_frame_rate: 60, maximum_megabits: 100 }], display_refresh_hz: None }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Selection {
+    pub settings: StreamSettings,
+    pub codec: VideoCodec,
+}
+
+impl ViewerVideoCapabilities {
+    pub(super) fn select(&self, hello: &Hello, preferred: StreamSettings, hevc_allowed: bool) -> Option<Selection> {
+        let decoder = [VideoCodec::Hevc, VideoCodec::H264].into_iter().find_map(|codec| {
+            if codec == VideoCodec::Hevc && (!hevc_allowed || hello.hevc_video_v1 != Some(true) || hello.live_settings != Some(true)) {
+                return None;
+            }
+            self.decoders.iter().find(|decoder| decoder.codec == codec && decoder.maximum_frame_rate >= 10 && decoder.maximum_megabits >= 1)
+        })?;
+        let extended = hello.extended_video_settings == Some(true);
+        let refresh = if extended && hello.high_refresh_video_settings == Some(true) {
+            if hello.higher_frame_rate_video_v1 == Some(true) { 240 } else { 60 }
+        } else {
+            30
+        };
+        let display = self.display_refresh_hz.filter(|hz| *hz >= 10).unwrap_or(60);
+        let limit = StreamSettings::new(
+            if extended { StreamSettings::NATIVE_LONGEST_EDGE } else { 3840 },
+            refresh.min(display).min(decoder.maximum_frame_rate),
+            (if refresh >= 60 {
+                100
+            } else if extended {
+                30
+            } else {
+                12
+            })
+            .min(decoder.maximum_megabits),
+        );
+        let preferred = hello.maximum_video_settings.map_or(preferred, |maximum| preferred.limited_to(&maximum));
+        let mut settings = preferred.limited_to(&limit);
+        if !extended {
+            settings.megabits = StreamSettings::LEGACY_BIT_RATES.into_iter().rev().find(|rate| *rate <= settings.megabits).unwrap_or(1);
+        }
+        Some(Selection { settings, codec: decoder.codec })
+    }
+}
 
 const SAMPLE_WINDOW: Duration = Duration::from_secs(1);
 const BASE_RECOVERY_HOLD: Duration = Duration::from_secs(8);
@@ -260,6 +326,29 @@ mod tests {
 
     fn traffic(delivery_ms: Option<f64>, megabits: f64) -> Sample {
         Sample { duration: SAMPLE_WINDOW, frames: 40, megabits, delivery_ms, rtt_growth_ms: Some(5.0), encode_ms: None, repair: false }
+    }
+
+    #[test]
+    fn quality_selection_matches_the_paired_golden_vectors() {
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            viewer: ViewerVideoCapabilities,
+            advertised: serde_json::Map<String, serde_json::Value>,
+            user: StreamSettings,
+            settings: Option<StreamSettings>,
+            codec: Option<VideoCodec>,
+        }
+        let cases: Vec<Case> = serde_json::from_str(include_str!("../../../../protocol/fixtures/rwp-10/selections.json")).unwrap();
+        for case in cases {
+            let mut hello = serde_json::json!({"version":1,"name":"host","width":1280,"height":720,"canControl":false,"liveSettings":true,
+                "settings":StreamSettings::new(1920,30,8)});
+            hello.as_object_mut().unwrap().extend(case.advertised);
+            let hello: Hello = serde_json::from_value(hello).unwrap();
+            hello.validate().unwrap();
+            let want = case.settings.zip(case.codec).map(|(settings, codec)| Selection { settings, codec });
+            assert_eq!(case.viewer.select(&hello, case.user, true), want, "{}", case.name);
+        }
     }
 
     #[test]

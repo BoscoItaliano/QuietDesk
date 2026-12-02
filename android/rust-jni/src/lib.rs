@@ -47,7 +47,9 @@ use quietdesk_core::relay::{
 use quietdesk_core::reliability::{self, RetryStatus, ViewerControl};
 use quietdesk_core::tls;
 use quietdesk_core::video::VideoPacket;
-use quietdesk_core::viewer::{ViewerCommand, ViewerEvent, ViewerPlatform, read_initial_hello};
+use quietdesk_core::viewer::{
+    ViewerCommand, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities, read_initial_hello,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -186,6 +188,7 @@ struct StartViewerConfig {
     frames_per_second: i64,
     #[serde(default = "default_mbps")]
     megabits: i64,
+    video_capabilities: Option<ViewerVideoCapabilities>,
     #[serde(default = "default_true")]
     auto_reconnect: bool,
     #[serde(default = "default_true")]
@@ -339,12 +342,17 @@ enum BridgeCommand {
 
 struct BridgeViewerPlatform {
     shared: Arc<ViewerBridgeSession>,
+    video_capabilities: ViewerVideoCapabilities,
     identity: Option<DeviceIdentity>,
     storage_dir: Option<PathBuf>,
     relay_bridge: Option<Arc<RelayViewerBridge>>,
 }
 
 impl ViewerPlatform for BridgeViewerPlatform {
+    fn video_capabilities(&self) -> ViewerVideoCapabilities {
+        self.video_capabilities.clone()
+    }
+
     fn supports_audio_playback(&self) -> bool {
         true
     }
@@ -1345,6 +1353,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
     } else {
         None
     };
+    let video_capabilities = cfg.video_capabilities.unwrap_or_default();
     let approved_id = cfg.approved_id;
     let quality = StreamSettings::new(cfg.longest_edge, cfg.frames_per_second, cfg.megabits);
     let identity = cfg
@@ -1585,6 +1594,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                 let platform_ref = run_ref.clone();
                 let identity = run_identity.clone();
                 let attempt_storage = run_storage.clone();
+                let video_capabilities = video_capabilities.clone();
                 async move {
                     let (peer, incoming) =
                         peer::spawn_with_initial_message(stream, PeerConfig::default(), hello);
@@ -1598,6 +1608,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     }
                     let mut platform = BridgeViewerPlatform {
                         shared: platform_ref.clone(),
+                        video_capabilities,
                         identity,
                         storage_dir: attempt_storage,
                         relay_bridge: relay_bridge.clone(),
