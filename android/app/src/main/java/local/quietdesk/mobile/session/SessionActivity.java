@@ -408,8 +408,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
             }
 
             @Override
-            public boolean onGenericMotionEvent(MotionEvent event) {
+            protected boolean dispatchHoverEvent(MotionEvent event) {
                 if (collaboration != null) collaboration.penLeft(event);
+                return super.dispatchHoverEvent(event);
+            }
+
+            @Override
+            public boolean onGenericMotionEvent(MotionEvent event) {
                 return (touchController != null && touchController.onGenericMotionEvent(event))
                         || super.onGenericMotionEvent(event);
             }
