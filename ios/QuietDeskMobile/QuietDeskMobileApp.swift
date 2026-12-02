@@ -166,6 +166,13 @@ final class MobileHomeViewModel: ObservableObject {
         ), address: address, secret: secret)
     }
 
+    func connectTeamDevice(_ device: AccountTeamDevice) {
+        let session = MobileViewerSession(store: store, tailnet: tailnet, portMappingTraffic: portMappings.traffic,
+                                          account: account)
+        activeSession = session
+        session.startTeam(.init(displayTitle: device.name, host: device.reference, port: 5908, key: nil, autoReconnect: false), device: device)
+    }
+
     func connectAccount(_ peer: AccountPeerState, record: ConnectionRecord? = nil) {
         guard account.snapshot?.phase == .loggedIn else {
             alertMessage = "请先登录账号"

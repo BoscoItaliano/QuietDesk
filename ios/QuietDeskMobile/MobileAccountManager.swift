@@ -446,6 +446,14 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         return route
     }
 
+    func openTeamRoute(to device: AccountTeamDevice,
+                       onAwaitingHostResult: @escaping @Sendable () async -> Void) async throws -> MobileAccountRoute {
+        guard let membership = MobileAccountMembership(snapshot) else {
+            throw AccountKernelError(code: "not_logged_in", message: "请先登录账号")
+        }
+        return try await executor.open(team: device, membership: membership, onAwaitingHostResult: onAwaitingHostResult)
+    }
+
     func openIDRoute(to address: AccountAddress, secret: String?, approval: MobileIDApproval?,
                      onAwaitingHostResult: @escaping @Sendable () async -> Void) async throws -> MobileAccountRoute {
         guard let membership = MobileAccountMembership(snapshot) else {

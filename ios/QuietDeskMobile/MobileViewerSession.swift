@@ -203,6 +203,7 @@ public final class MobileViewerSession: ObservableObject {
     private var accountTask: Task<Void, Never>?
     private var activeAccountRoute: MobileAccountRoute?
     private var accountSessionStartedAt: Int64?
+    private var teamDevice: AccountTeamDevice?
     private var idMembership: MobileAccountMembership?
     private var idSecret: String?
     private var idSessionStarting = false
@@ -365,11 +366,16 @@ public final class MobileViewerSession: ObservableObject {
         start(target, idAddress: address, secret: secret)
     }
 
-    private func start(_ target: Target, idAddress: AccountAddress?, secret: String?) {
+    func startTeam(_ target: Target, device: AccountTeamDevice) {
+        start(target, idAddress: nil, secret: nil, team: device)
+    }
+
+    private func start(_ target: Target, idAddress: AccountAddress?, secret: String?, team: AccountTeamDevice? = nil) {
         stopInternal(reason: nil, resetTarget: true)
         diagnosticEndingLocally = false
         diagnosticExport = .begin(platform: .iOS, environment: Self.diagnosticEnvironment)
         self.idAddress = idAddress
+        teamDevice = team
         idMembership = idAddress == nil ? nil : MobileAccountMembership(account?.snapshot)
         idSecret = secret
         self.target = target
@@ -944,7 +950,7 @@ public final class MobileViewerSession: ObservableObject {
         relayPeerPathState = .relay
 
         let trimmedHost = target.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if idAddress != nil || target.accountDeviceID != nil || AccountAddress.hasPrefix(trimmedHost) {
+        if teamDevice != nil || idAddress != nil || target.accountDeviceID != nil || AccountAddress.hasPrefix(trimmedHost) {
             dialAccount(target: target, generation: generation)
             return
         }
@@ -1095,7 +1101,7 @@ public final class MobileViewerSession: ObservableObject {
         let directoryID = address == nil ? target.accountDeviceID ?? (try? AccountAddress.parsed(target.host)).flatMap { parsed in
             account.snapshot?.devices.first(where: { $0.nid == parsed.nid })?.uuid
         } : nil
-        guard address != nil || directoryID != nil else {
+        guard teamDevice != nil || address != nil || directoryID != nil else {
             phase = .ended(reason: "未在本账号目录中找到该设备")
             return
         }
@@ -1115,7 +1121,11 @@ public final class MobileViewerSession: ObservableObject {
             guard let self, self.attemptGeneration == generation else { return }
             self.awaitingIDConfirmation = true
         }
+        let team = teamDevice
         openAccountRoute(target: target, generation: generation) {
+            if let team {
+                return try await account.openTeamRoute(to: team, onAwaitingHostResult: waitForHost)
+            }
             if let address {
                 return try await account.openIDRoute(to: address, secret: secret, approval: approval,
                                                      onAwaitingHostResult: waitForHost)
@@ -1137,7 +1147,7 @@ public final class MobileViewerSession: ObservableObject {
                 self.accountTask = nil
                 self.awaitingIDConfirmation = false
                 self.activeAccountRoute = route
-                if route.offer == nil { self.accountTargetID = route.target.uuid }
+                if route.offer == nil && self.teamDevice == nil { self.accountTargetID = route.target.uuid }
                 self.accountLineLabel = route.lineName
                 self.sessionPairingKey = route.credential.pairingKey
                 self.relayBridge = route.relayBridge
@@ -1169,6 +1179,10 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func handleAccountState(_ state: AccountStateSnapshot?) {
+        if let teamDevice, AccountTeamScope(state) != teamDevice.scope {
+            stopInternal(reason: "账号状态已更改，请重新发起连接。", resetTarget: true)
+            return
+        }
         guard let state else { return }
         if state.phase == .loggedOut {
             stopInternal(reason: "此设备已被移出账号，需要重新登录。", resetTarget: true)
@@ -1428,7 +1442,7 @@ public final class MobileViewerSession: ObservableObject {
                 if let offer = extensions?.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true,
                                                         outbound: outboundTools) { peer.send(offer) }
                 connectedAtUptime = SessionClock.uptime
-                if activeAccountRoute?.offer == nil && activeAccountRoute != nil {
+                if teamDevice == nil && activeAccountRoute?.offer == nil && activeAccountRoute != nil {
                     accountSessionStartedAt = Int64(Date().timeIntervalSince1970)
                     accountSessionPreviouslyEstablished = true
                 }
@@ -1482,7 +1496,7 @@ public final class MobileViewerSession: ObservableObject {
                         remoteRelayNodeDigests: hello.relayNodeDigests
                     )
                 }
-                if activeAccountRoute?.offer == nil, hello.deviceIdentityExchange == true, let identity = store?.localIdentity {
+                if teamDevice == nil, activeAccountRoute?.offer == nil, hello.deviceIdentityExchange == true, let identity = store?.localIdentity {
                     peer.send(try Wire.json(.deviceIdentity, identity))
                 }
                 if hello.sessionTerminationV1 == true {
@@ -1992,6 +2006,10 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func scheduleReconnect(reason: String, hadEstablishedSession: Bool, peerRetryable: Bool) {
+        if teamDevice != nil {
+            stopInternal(reason: reason, resetTarget: true)
+            return
+        }
         guard let target else { return }
         let shouldRetry = target.autoReconnect && (peerRetryable || hadEstablishedSession || hostUpdateRestartStartedAt != nil)
         guard shouldRetry else {
@@ -2151,6 +2169,7 @@ public final class MobileViewerSession: ObservableObject {
         if resetTarget {
             idAddress = nil
             idMembership = nil
+            teamDevice = nil
             idSecret = nil
             needsIDCode = false
             savedIDRecordID = nil

@@ -7,12 +7,14 @@ struct MobileAccountDevicesSection: View {
     @ObservedObject private var book: AccountAddressBook
     var onConnect: (AccountPeerState) -> Void
     let query: String
+    let onTeamConnect: (AccountTeamDevice) -> Void
     @State private var editor: AccountDeviceReference?
     @State private var wakeDevice: AccountPeerState?
 
-    init(account: MobileAccountManager, query: String = "", onConnect: @escaping (AccountPeerState) -> Void) {
+    init(account: MobileAccountManager, query: String = "", onTeamConnect: @escaping (AccountTeamDevice) -> Void, onConnect: @escaping (AccountPeerState) -> Void) {
         self.account = account
         self.book = account.addressBook
+        self.onTeamConnect = onTeamConnect
         self.onConnect = onConnect
         self.query = query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -28,7 +30,7 @@ struct MobileAccountDevicesSection: View {
                     book.details($0)?.localizedCaseInsensitiveContains(query) == true
             })
             VStack(alignment: .leading, spacing: 8) {
-                Text("我的设备")
+                Text("我的设备 · 个人空间")
                     .font(.headline)
                     .foregroundStyle(MobilePalette.ink)
                     .accessibilityAddTraits(.isHeader)
@@ -78,6 +80,10 @@ struct MobileAccountDevicesSection: View {
                         }
                     }
                     .mobileCard()
+                }
+                if let scope = AccountTeamScope(state) {
+                    AccountTeamDirectory(bridge: account, scope: scope, currentScope: { AccountTeamScope(account.snapshot) },
+                                         connect: onTeamConnect)
                 }
             }
             .sheet(item: $wakeDevice) { peer in

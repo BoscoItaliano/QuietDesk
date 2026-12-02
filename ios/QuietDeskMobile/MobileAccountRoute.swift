@@ -130,6 +130,7 @@ final class MobileAccountRouteExecutor {
     private struct CloseRequest: Encodable { let localPort: UInt16 }
     private enum Authentication {
         case account(AccountDeviceIdentity, reuse: Bool)
+        case organization(AccountTeamDevice, AccountDeviceIdentity)
         case code(ExchangeCode)
         case persistent(MobileIDApproval)
     }
@@ -181,6 +182,17 @@ final class MobileAccountRouteExecutor {
                                 authentication: .account(identity, reuse: reuse), membership: membership, offer: nil)
     }
 
+    func open(team device: AccountTeamDevice, membership: MobileAccountMembership,
+              onAwaitingHostResult: @escaping @Sendable () async -> Void) async throws -> MobileAccountRoute {
+        guard let bridge else { throw CancellationError() }
+        let plan = try await device.routes(through: bridge)
+        guard AccountTeamScope(bridge.snapshot) == device.scope, plan.mode == .organization, plan.session == nil, let identity = plan.target.identity else {
+            throw DeskError.invalid("团队线路计划无效")
+        }
+        return try await select(from: plan.routes[...], name: device.name, authentication: .organization(device, identity),
+                                membership: membership, offer: nil, onAwaitingHostResult: onAwaitingHostResult)
+    }
+
     func open(address: AccountAddress, membership: MobileAccountMembership, secret: String?,
               approval: MobileIDApproval?, onAwaitingHostResult: @escaping @Sendable () async -> Void) async throws -> MobileAccountRoute {
         guard let bridge else { throw DeskError.invalid("账号内核尚未启动") }
@@ -190,6 +202,8 @@ final class MobileAccountRouteExecutor {
             guard MobileAccountMembership(bridge.snapshot) == membership else { throw CancellationError() }
             let authentication: Authentication
             switch plan.mode {
+            case .organization:
+                throw DeskError.invalid("设备 ID 线路计划无效")
             case .account:
                 guard offer == nil, let identity = plan.target.identity else { throw DeskError.invalid("账号线路计划无效") }
                 authentication = .account(identity, reuse: true)
@@ -301,6 +315,8 @@ final class MobileAccountRouteExecutor {
                         return selected(identity, cached.credential, reused: true)
                     }
                     exchange = .account(identity.uuid)
+                case .organization(let device, let identity):
+                    exchange = device.exchangeTarget(audience: identity.uuid)
                 case .code(let code):
                     guard let offer else { throw DeskError.invalid("连接已过期，请重新发起。") }
                     exchange = .code(nid: code.nid, secret: code.secret, session: offer.id)
@@ -337,7 +353,7 @@ final class MobileAccountRouteExecutor {
                     continue
                 }
                 let result = try await AccountExchange.request(connection: connection, bridge: bridge, target: exchange,
-                                                               onAwaitingHostResult: offer == nil ? nil : onAwaitingHostResult)
+                                                               onAwaitingHostResult: onAwaitingHostResult)
                 switch result {
                 case .approved(let credential, let peer):
                     switch authentication {
@@ -346,6 +362,11 @@ final class MobileAccountRouteExecutor {
                             throw DeskError.invalid("对端返回的账号权限无效")
                         }
                         cache[peer.uuid] = CacheEntry(account: membership.accountID, credential: credential)
+                    case .organization(let device, let identity):
+                        guard AccountTeamScope(bridge.snapshot) == device.scope, peer.uuid == identity.uuid, peer.nid == identity.nid,
+                              credential.scope == .desktop, !credential.persistent else {
+                            throw DeskError.invalid("对端返回的团队权限无效")
+                        }
                     case .code(let code):
                         guard peer.nid == code.nid, credential.scope == .desktop,
                               candidate.relay.map({ $0.deviceID == peer.uuid }) ?? true else {
@@ -353,6 +374,8 @@ final class MobileAccountRouteExecutor {
                         }
                     case .persistent: break
                     }
+                    try Task.checkCancellation()
+                    guard MobileAccountMembership(bridge.snapshot) == membership else { throw CancellationError() }
                     return selected(peer, credential, reused: false)
                 case .rejected(let rejection):
                     throw AccountKernelError(code: rejection.reason, message: AccountIDConnection.message(for: rejection))
@@ -360,6 +383,9 @@ final class MobileAccountRouteExecutor {
             } catch let error as AccountExchangeFailure {
                 let relayFailure = relay?.setupFailure
                 lease()
+                if case .organization = authentication, !error.sentPrefix, error.underlyingError is AccountKernelError {
+                    throw error.underlyingError
+                }
                 guard error.allowsAlternateRoute else { throw error.underlyingError }
                 failure = relayFailure ?? error
                 if relayFailure == nil { stages.append(error) }
@@ -369,6 +395,7 @@ final class MobileAccountRouteExecutor {
             }
         }
         if !stages.isEmpty, stages.count == routes.count, stages.allSatisfy(\.closedAfterPrefix) {
+            if case .organization = authentication { throw DeskError.invalid("对端无法建立团队桌面连接") }
             throw DeskError.invalid(offer == nil
                 ? "对端版本不支持账号直连，请升级对端或改用配对码连接。"
                 : "对端版本过低。")
