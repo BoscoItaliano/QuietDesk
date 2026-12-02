@@ -346,7 +346,7 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
-    pub(super) fn new(window: HWND, dpi: u32, port: u16, update_status: &str) -> windows::core::Result<Self> {
+    pub(super) fn new(window: HWND, dpi: u32, port: u16, update_status: &str, managed_install: bool) -> windows::core::Result<Self> {
         use Kind::*;
         use Page::*;
         let common_controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
@@ -852,13 +852,22 @@ impl Workspace {
                 (subtitle, 0, "查看已安装版本、更新状态和安装策略。", 0, 129, 0, 23),
                 (section, 0, concat!("QuietDesk ", env!("QUIETDESK_VERSION")), 14, 177, -223, 24),
                 (Button, UPDATE_NOTES, "更新说明", -219, 173, 86, 33),
-                (Button, UPDATE_ACTION, "检查更新", -125, 173, 111, 33),
+                (Button, UPDATE_ACTION, if managed_install { "刷新状态" } else { "检查更新" }, -125, 173, 111, 33),
                 (label, UPDATE_STATUS, update_status, 14, 219, -14, 24),
-                (section, 0, "更新策略", 14, 278, -14, 24),
-                (Check, AUTO_CHECK_UPDATES, "自动检查更新（每天一次）", 14, 314, -14, 26),
-                (Check, AUTO_INSTALL_UPDATES, "非远程控制空闲时自动下载并安装", 14, 354, -14, 26),
             ],
         )?;
+        if managed_install {
+            add(Area::Page(Updates), &[(section, 0, "受管安装", 14, 278, -14, 24), (label, 0, "请联系管理员使用受管安装包维护此版本。", 14, 314, -14, 26)])?;
+        } else {
+            add(
+                Area::Page(Updates),
+                &[
+                    (section, 0, "更新策略", 14, 278, -14, 24),
+                    (Check, AUTO_CHECK_UPDATES, "自动检查更新（每天一次）", 14, 314, -14, 26),
+                    (Check, AUTO_INSTALL_UPDATES, "非远程控制空闲时自动下载并安装", 14, 354, -14, 26),
+                ],
+            )?;
+        }
 
         let workspace = Self {
             window,

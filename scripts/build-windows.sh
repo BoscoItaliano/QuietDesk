@@ -1,6 +1,6 @@
 #!/bin/bash
 # Cross-builds QuietDesk for Windows (x64 and/or arm64) on macOS and packages portable ZIP archives.
-# Usage: ./scripts/build-windows.sh [all|x64|arm64] [--build-only]
+# Usage: ./scripts/build-windows.sh [all|x64|arm64] [--build-only] [--with-managed-service]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -8,11 +8,12 @@ python3 scripts/check-wire-registry.py
 
 arch_selection=""
 build_only=false
+managed_service=false
 for arg in "$@"; do
     case "$arg" in
         all|x64|arm64)
             if [[ -n "$arch_selection" ]]; then
-                echo "用法: ./scripts/build-windows.sh [all|x64|arm64] [--build-only]" >&2
+                echo "用法: ./scripts/build-windows.sh [all|x64|arm64] [--build-only] [--with-managed-service]" >&2
                 exit 1
             fi
             arch_selection="$arg"
@@ -20,8 +21,11 @@ for arg in "$@"; do
         --build-only)
             build_only=true
             ;;
+        --with-managed-service)
+            managed_service=true
+            ;;
         *)
-            echo "用法: ./scripts/build-windows.sh [all|x64|arm64] [--build-only]" >&2
+            echo "用法: ./scripts/build-windows.sh [all|x64|arm64] [--build-only] [--with-managed-service]" >&2
             exit 1
             ;;
     esac
@@ -44,6 +48,10 @@ fi
 source scripts/windows-toolchain.sh
 version="${QUIETDESK_VERSION:-$(python3 scripts/version.py current | head -1)}"
 output="${QUIETDESK_WINDOWS_DIST_DIR:-$PWD/outputs/windows}"
+if [[ "$managed_service" == true ]]; then
+    export QUIETDESK_VERSION="$version"
+    export QUIETDESK_BUILD_NUMBER="${QUIETDESK_BUILD_NUMBER:-$(python3 scripts/version.py current | tail -1)}"
+fi
 
 for arch in "${arches[@]}"; do
     case "$arch" in
@@ -59,7 +67,11 @@ for arch in "${arches[@]}"; do
             ;;
     esac
 
-    (cd windows && cargo build --locked --release --target "$rust_target" -p quietdesk-app)
+    bins=(--bin QuietDesk --bin quietdesk-wincheck)
+    if [[ "$managed_service" == true ]]; then
+        bins+=(--bin QuietDeskManagedService)
+    fi
+    (cd windows && cargo build --locked --release --target "$rust_target" -p quietdesk-app "${bins[@]}")
     built="$CARGO_TARGET_DIR/$rust_target/release"
     if [[ "$build_only" == true ]]; then
         continue
@@ -74,11 +86,16 @@ for arch in "${arches[@]}"; do
     fi
     file "$built/QuietDesk.exe" | grep -q "$pe_pattern"
 
+    if [[ "$managed_service" == true ]]; then
+        mkdir -p "$output/managed-input/$arch"
+        cp "$built/QuietDeskManagedService.exe" "$output/managed-input/$arch/"
+    fi
+
     archive="$output/QuietDesk-$version-Windows-$arch.zip"
     staging="$(mktemp -d)"
     mkdir -p "$output"
     cp "$built/QuietDesk.exe" windows/licenses/THIRD-PARTY-OPUS.txt "$staging/"
-    cat LICENSE Resources/Tailnet-Licenses.txt > "$staging/LICENSE"
+    cat LICENSE Resources/Tailnet-Licenses.txt windows/licenses/THIRD-PARTY-WINDOWS-SERVICE.txt > "$staging/LICENSE"
     rm -f "$archive"
     (cd "$staging" && zip -q -X "$archive" QuietDesk.exe LICENSE THIRD-PARTY-OPUS.txt)
     rm -rf "$staging"
