@@ -1,0 +1,49 @@
+package wire
+
+const (
+	OrganizationPolicyReadPath   = "/organizations/policy/read"
+	OrganizationPolicyWritePath  = "/organizations/policy/write"
+	OrganizationPolicyCapability = "org-policy1"
+)
+
+// OrganizationPermissionProfile contains additive restrictions. False inherits
+// whatever limits the other scopes and the host already enforce.
+type OrganizationPermissionProfile struct {
+	DenyControl      bool `json:"denyControl"`
+	RequireWatermark bool `json:"requireWatermark"`
+}
+
+type OrganizationPolicySource struct {
+	Scope    string `json:"scope"`
+	TargetID string `json:"targetId"`
+	Version  int64  `json:"version"`
+	OrganizationPermissionProfile
+}
+
+type OrganizationSessionPolicy struct {
+	OrganizationPermissionProfile
+	Sources []OrganizationPolicySource `json:"sources"`
+}
+
+type OrganizationPolicyRead struct {
+	OrganizationID string `json:"organizationId"`
+	MachineID      string `json:"machineId"`
+}
+
+type OrganizationPolicyView struct {
+	Revision  int64                     `json:"revision"`
+	Effective OrganizationSessionPolicy `json:"effective"`
+}
+
+type OrganizationPolicyWrite struct {
+	OrganizationID string                         `json:"organizationId"`
+	Scope          string                         `json:"scope"`
+	TargetID       string                         `json:"targetId"`
+	IfRevision     int64                          `json:"ifRevision"`
+	Profile        *OrganizationPermissionProfile `json:"profile,omitempty"`
+	RestoreVersion int64                          `json:"restoreVersion,omitempty"`
+}
+
+type OrganizationPolicyWritten struct {
+	Revision int64 `json:"revision"`
+}

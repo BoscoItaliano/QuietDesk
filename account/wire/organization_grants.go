@@ -24,17 +24,19 @@ type OrganizationGrant struct {
 }
 
 type OrganizationGrantCheck struct {
-	ID             string `json:"id,omitempty"`
-	Token          string `json:"token,omitempty"`
-	SubjectAccount string `json:"subjectAccount,omitempty"`
-	SubjectDevice  string `json:"subjectDevice,omitempty"`
-	Action         string `json:"action"`
+	PolicyCapability string `json:"policyCapability,omitempty"`
+	ID               string `json:"id,omitempty"`
+	Token            string `json:"token,omitempty"`
+	SubjectAccount   string `json:"subjectAccount,omitempty"`
+	SubjectDevice    string `json:"subjectDevice,omitempty"`
+	Action           string `json:"action"`
 }
 
 type OrganizationGrantLease struct {
-	ID              string `json:"id"`
-	ExpiresAt       int64  `json:"expiresAt"`
-	RemainingMillis int64  `json:"remainingMillis"`
+	Policy          *OrganizationSessionPolicy `json:"policy,omitempty"`
+	ID              string                     `json:"id"`
+	ExpiresAt       int64                      `json:"expiresAt"`
+	RemainingMillis int64                      `json:"remainingMillis"`
 }
 
 type OrganizationGrantRevoke struct {

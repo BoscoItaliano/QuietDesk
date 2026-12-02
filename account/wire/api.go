@@ -433,37 +433,38 @@ type OKResponse struct {
 type ErrorCode string
 
 const (
-	CodeBadRequest           ErrorCode = "bad_request"
-	CodeClockSkew            ErrorCode = "clock_skew"
-	CodeBadSignature         ErrorCode = "bad_signature"
-	CodeDeviceRevoked        ErrorCode = "device_revoked"
-	CodeInvalidCredentials   ErrorCode = "invalid_credentials"
-	CodeTOTPRequired         ErrorCode = "totp_required"
-	CodeTOTPSetupRequired    ErrorCode = "totp_setup_required"
-	CodeTOTPInvalid          ErrorCode = "totp_invalid"
-	CodeAccountDisabled      ErrorCode = "account_disabled"
-	CodeEmailUnverified      ErrorCode = "email_unverified"
-	CodeNotAllowed           ErrorCode = "not_allowed"
-	CodeDenied               ErrorCode = "denied"
-	CodeNotFound             ErrorCode = "not_found"
-	CodeTargetUnavailable    ErrorCode = "target_unavailable"
-	CodeOrganizationConflict ErrorCode = "organization_conflict"
-	CodeDeviceConflict       ErrorCode = "device_conflict"
-	CodeDeviceLimit          ErrorCode = "device_limit"
-	CodeNoRoute              ErrorCode = "no_route"
-	CodeLineUnavailable      ErrorCode = "line_unavailable"
-	CodeCapacity             ErrorCode = "capacity"
-	CodeExpired              ErrorCode = "expired"
-	CodeTokenInvalid         ErrorCode = "token_invalid"
-	CodeClientTooOld         ErrorCode = "client_too_old"
-	CodePOWRequired          ErrorCode = "pow_required"
-	CodePOWInvalid           ErrorCode = "pow_invalid"
-	CodeRateLimited          ErrorCode = "rate_limited"
-	CodeQuotaExceeded        ErrorCode = "quota_exceeded"
-	CodeReplay               ErrorCode = "replay"
-	CodeUpstreamError        ErrorCode = "upstream_error"
-	CodeRelayUnavailable     ErrorCode = "relay_unavailable"
-	CodeUnavailable          ErrorCode = "unavailable"
+	CodeBadRequest                    ErrorCode = "bad_request"
+	CodeClockSkew                     ErrorCode = "clock_skew"
+	CodeBadSignature                  ErrorCode = "bad_signature"
+	CodeDeviceRevoked                 ErrorCode = "device_revoked"
+	CodeInvalidCredentials            ErrorCode = "invalid_credentials"
+	CodeTOTPRequired                  ErrorCode = "totp_required"
+	CodeTOTPSetupRequired             ErrorCode = "totp_setup_required"
+	CodeTOTPInvalid                   ErrorCode = "totp_invalid"
+	CodeAccountDisabled               ErrorCode = "account_disabled"
+	CodeEmailUnverified               ErrorCode = "email_unverified"
+	CodeNotAllowed                    ErrorCode = "not_allowed"
+	CodeDenied                        ErrorCode = "denied"
+	CodeNotFound                      ErrorCode = "not_found"
+	CodeTargetUnavailable             ErrorCode = "target_unavailable"
+	CodeOrganizationPolicyUnsupported ErrorCode = "organization_policy_unsupported"
+	CodeOrganizationConflict          ErrorCode = "organization_conflict"
+	CodeDeviceConflict                ErrorCode = "device_conflict"
+	CodeDeviceLimit                   ErrorCode = "device_limit"
+	CodeNoRoute                       ErrorCode = "no_route"
+	CodeLineUnavailable               ErrorCode = "line_unavailable"
+	CodeCapacity                      ErrorCode = "capacity"
+	CodeExpired                       ErrorCode = "expired"
+	CodeTokenInvalid                  ErrorCode = "token_invalid"
+	CodeClientTooOld                  ErrorCode = "client_too_old"
+	CodePOWRequired                   ErrorCode = "pow_required"
+	CodePOWInvalid                    ErrorCode = "pow_invalid"
+	CodeRateLimited                   ErrorCode = "rate_limited"
+	CodeQuotaExceeded                 ErrorCode = "quota_exceeded"
+	CodeReplay                        ErrorCode = "replay"
+	CodeUpstreamError                 ErrorCode = "upstream_error"
+	CodeRelayUnavailable              ErrorCode = "relay_unavailable"
+	CodeUnavailable                   ErrorCode = "unavailable"
 )
 
 func (code ErrorCode) HTTPStatus() int {
@@ -472,7 +473,7 @@ func (code ErrorCode) HTTPStatus() int {
 		return http.StatusBadRequest
 	case CodeBadSignature, CodeDeviceRevoked, CodeInvalidCredentials, CodeTOTPRequired, CodeTOTPInvalid:
 		return http.StatusUnauthorized
-	case CodeAccountDisabled, CodeEmailUnverified, CodeNotAllowed, CodeDenied, CodeTOTPSetupRequired:
+	case CodeAccountDisabled, CodeEmailUnverified, CodeNotAllowed, CodeDenied, CodeOrganizationPolicyUnsupported, CodeTOTPSetupRequired:
 		return http.StatusForbidden
 	case CodeNotFound, CodeTargetUnavailable:
 		return http.StatusNotFound
