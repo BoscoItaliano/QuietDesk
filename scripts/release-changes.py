@@ -63,6 +63,8 @@ ALL_TARGET_EXACT_FILES = frozenset({
 })
 
 CLIENT_SHARED_FILES = frozenset({
+    "protocol/registry.json",
+    "scripts/check-wire-registry.py",
     "Resources/update-feed.json",
     "Resources/Tailnet-Licenses.txt",
 })
@@ -131,6 +133,7 @@ RELAY_ONLY_EXACT_FILES = frozenset({
 })
 
 IGNORED_EXACT_FILES = frozenset({
+    "protocol/README.md",
     "README.md",
     "README.en.md",
     "AGENTS.md",
@@ -150,6 +153,7 @@ IGNORED_EXACT_FILES = frozenset({
 })
 
 IGNORED_PREFIXES = (
+    "protocol/fixtures/",
     "docs/",
     ".devin/",
     "generated_images/",

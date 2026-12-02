@@ -136,6 +136,8 @@ class PathClassificationTests(unittest.TestCase):
             ("Resources/update-feed.json", {"macos", "windows", "ios", "android"}),
             ("Resources/Tailnet-Licenses.txt", {"macos", "windows", "ios", "android"}),
             ("Sources/QuietDeskUpdateTool/main.swift", {"macos", "windows", "ios", "android"}),
+            ("protocol/registry.json", {"macos", "windows", "ios", "android"}),
+            ("scripts/check-wire-registry.py", {"macos", "windows", "ios", "android"}),
             ("Sources/QuietDeskCore/Network.swift", {"macos", "ios"}),
             ("Package.swift", {"macos", "ios"}),
             ("windows/core/src/lib.rs", {"windows", "android"}),
@@ -155,6 +157,8 @@ class PathClassificationTests(unittest.TestCase):
         ignored = [
             "README.md",
             "README.en.md",
+            "protocol/README.md",
+            "protocol/fixtures/rwp-01/swift.json",
             "AGENTS.md",
             "BUILD-AND-CHECKS.md",
             "docs/account/08-security.md",
