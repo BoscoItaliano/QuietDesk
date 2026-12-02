@@ -179,6 +179,39 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
             )
         self.assertEqual(list(dist.glob("*-Managed-Setup.exe")), [])
 
+    def test_formal_retry_after_timestamp_failure_preserves_unsigned_inputs(self):
+        dist = self.work / "dist"
+        inputs = {}
+        for arch, machine in module.EXPECTED_EXE_MACHINE.items():
+            source = self.make_portable_zip(dist, "0.8.0", arch, synthetic_pe(machine))
+            inputs[source] = source.read_bytes()
+        signer = module.AuthenticodeSigning(self.make_fake_iscc(), "A" * 40, "https://tsa.example.test")
+        appends = []
+
+        def fake_sign(path, version):
+            self.assertEqual(version, "0.8.0.31")
+            if failed and path.parent.name == "arm64":
+                raise module.subprocess.CalledProcessError(2, "timestamp fixture")
+            path.write_bytes(path.read_bytes() + b"fixture signed")
+            appends.append(path.parent.name)
+
+        options = dict(dist_dir=dist, version="0.8.0", build=31, iscc_path=signer.signtool, signing=signer)
+        with patch.object(signer, "sign_component", side_effect=fake_sign), patch.object(signer, "verify"):
+            failed = True
+            with self.assertRaises(module.subprocess.CalledProcessError):
+                module.build_installers(**options)
+            self.assertEqual({p: p.read_bytes() for p in dist.iterdir()}, inputs)
+
+            failed = False
+            installers, checksums = module.build_installers(**options)
+            self.assertEqual(len(installers), 2)
+            self.assertEqual(appends, ["x64", "x64", "arm64"])
+            for source in inputs:
+                with zipfile.ZipFile(source) as archive:
+                    self.assertTrue(archive.read("QuietDesk.exe").endswith(b"fixture signed"))
+                self.assertIn(hashlib.sha256(source.read_bytes()).hexdigest(), checksums.read_text())
+        self.assertEqual(signer.sign_args[-6:], ["/fd", "SHA256", "/tr", "https://tsa.example.test", "/td", "SHA256"])
+
     def test_rejects_mismatched_pe_architecture_or_console_subsystem(self):
         dist = self.work / "bad"
         self.make_portable_zip(dist, "0.8.0", "arm64", synthetic_pe(0x8664))

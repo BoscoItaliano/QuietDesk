@@ -3,6 +3,10 @@ set -euo pipefail
 set +x
 
 PREFLIGHT=0
+DEVELOPER_ID=0
+if [[ "${1:-}" == "--developer-id" ]]; then
+    DEVELOPER_ID=1
+fi
 if [[ "${1:-}" == "--preflight" ]]; then
     PREFLIGHT=1
 fi
@@ -88,8 +92,8 @@ if ! /usr/bin/openssl x509 -in "$CERT_PEM" -noout -checkend 0 >/dev/null 2>&1; t
     exit 1
 fi
 
-KEY_COUNT="$(/usr/bin/openssl pkcs12 -in "$P12_FILE" -passin env:QUIETDESK_CODESIGN_P12_PASSWORD -nocerts -nodes 2>/dev/null | grep -c "PRIVATE KEY" || true)"
-if [[ "$KEY_COUNT" -lt 1 ]]; then
+BAGS="$(/usr/bin/openssl pkcs12 -in "$P12_FILE" -passin env:QUIETDESK_CODESIGN_P12_PASSWORD -info -noout 2>&1)"
+if ! grep -Eiq "^[[:space:]]*(shrouded keybag|key bag|keybag)(:|[[:space:]]*$)" <<< "$BAGS"; then
     echo "::error::PKCS#12 中未包含私钥，无法用于代码签名。" >&2
     exit 1
 fi
@@ -105,6 +109,11 @@ if [[ -n "$PINNED_SHA1" ]]; then
         echo "::error::导入证书的 SHA-1 ($LEAF_SHA1) 与 QUIETDESK_SIGNING_LEAF_SHA1 ($EXPECTED) 不一致。" >&2
         exit 1
     fi
+fi
+
+if [[ "$DEVELOPER_ID" == "1" && ( -z "$PINNED_SHA1" || "$SUBJECT" == "$ISSUER" ) ]]; then
+    echo "::error::Developer ID import requires a pinned, CA-issued identity." >&2
+    exit 1
 fi
 
 if [[ "$PREFLIGHT" == "1" ]]; then
@@ -147,7 +156,9 @@ fi
 
 VALID_IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" 2>/dev/null || true)"
 SELECTED_IDENTITY=""
-if [[ -n "$REQUESTED_IDENTITY" ]]; then
+if [[ "$DEVELOPER_ID" == "1" ]]; then
+    SELECTED_IDENTITY="$(awk -v leaf="$LEAF_SHA1" '$2 == leaf && index($0, "\"Developer ID Application: ") { print $2; exit }' <<< "$VALID_IDENTITIES")"
+elif [[ -n "$REQUESTED_IDENTITY" ]]; then
     SELECTED_IDENTITY="$REQUESTED_IDENTITY"
 elif printf '%s\n' "$VALID_IDENTITIES" | grep -qi "$LEAF_SHA1"; then
     SELECTED_IDENTITY="$LEAF_SHA1"

@@ -210,7 +210,16 @@ jobs:
         env:
           QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
           QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}
-        run: ./scripts/build-windows.sh all
+          SIGNING_RUNNER: ${{ vars.QUIETDESK_WINDOWS_SIGNING_RUNNER }}
+        run: |
+          if [[ -n "$SIGNING_RUNNER" ]]; then
+            ./scripts/build-windows.sh all --with-managed-service
+            export QUIETDESK_WINDOWS_ASSIST_DIST_DIR="$PWD/outputs/windows/assist-input"
+            ./scripts/build-windows-assist.sh x64
+            ./scripts/build-windows-assist.sh arm64
+          else
+            ./scripts/build-windows.sh all
+          fi
       - name: Upload Windows portable packages
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -218,13 +227,17 @@ jobs:
           path: |
             outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-x64.zip
             outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-arm64.zip
+            outputs/windows/managed-input/
+            outputs/windows/assist-input/
           if-no-files-found: error
           overwrite: true
           compression-level: 0
   windows-installer:
     needs: [release-version, windows-portable]
     if: github.ref == 'refs/heads/main' && needs.release-version.outputs.windows == 'true'
-    runs-on: windows-latest
+    runs-on: ${{ vars.QUIETDESK_WINDOWS_SIGNING_RUNNER || 'windows-latest' }}
+    outputs:
+      authenticode: ${{ steps.setup.outputs.authenticode }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -239,16 +252,34 @@ jobs:
           WIN_VERSION: ${{ needs.release-version.outputs.version }}
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path outputs/windows | Out-Null
           gh run download "$env:GITHUB_RUN_ID" --repo "$env:GITHUB_REPOSITORY" --name "QuietDesk-Windows-Portable-$env:WIN_VERSION" --dir outputs/windows
       - name: Build Windows x64 and ARM64 Setup installers
+        id: setup
         env:
           WIN_VERSION: ${{ needs.release-version.outputs.version }}
           WIN_BUILD: ${{ needs.release-version.outputs.build }}
+          SIGNING_RUNNER: ${{ vars.QUIETDESK_WINDOWS_SIGNING_RUNNER }}
+          SIGNTOOL: ${{ vars.QUIETDESK_WINDOWS_SIGNTOOL }}
+          WIN_SIGNER: ${{ vars.QUIETDESK_WINDOWS_SIGNER }}
+          TIMESTAMP_URL: ${{ vars.QUIETDESK_WINDOWS_TIMESTAMP_URL }}
         shell: pwsh
-        run: python scripts/package-windows-installer.py --dist-dir outputs/windows --version "$env:WIN_VERSION" --build "$env:WIN_BUILD"
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $arguments = @("--dist-dir", "outputs/windows", "--version", $env:WIN_VERSION, "--build", $env:WIN_BUILD)
+          if ($env:SIGNING_RUNNER) {
+            if (!$env:SIGNTOOL -or !$env:WIN_SIGNER -or !$env:TIMESTAMP_URL) {
+              throw "The release signing runner requires SignTool, a pinned store identity, and a timestamp URL."
+            }
+            $arguments += @("--signtool", $env:SIGNTOOL, "--signer", $env:WIN_SIGNER,
+              "--timestamp-url", $env:TIMESTAMP_URL, "--with-managed", "--assist-dir", "outputs/windows/assist-input")
+          }
+          python scripts/package-windows-installer.py @arguments
+          if ($env:SIGNING_RUNNER) { "authenticode=true" >> $env:GITHUB_OUTPUT }
       - name: Verify silent install and uninstall on Windows x64
         env:
+          WIN_SIGNER: ${{ steps.setup.outputs.authenticode == 'true' && vars.QUIETDESK_WINDOWS_SIGNER || '' }}
           WIN_VERSION: ${{ needs.release-version.outputs.version }}
         shell: pwsh
         run: |
@@ -258,6 +289,16 @@ jobs:
           if ($proc.ExitCode -ne 0) { throw "Installer exited with $($proc.ExitCode)" }
           foreach ($file in @("QuietDesk.exe", "LICENSE", "THIRD-PARTY-OPUS.txt", "unins000.exe")) {
             if (-not (Test-Path (Join-Path $installDir $file))) { throw "Missing installed file: $file" }
+          }
+          if ($env:WIN_SIGNER) {
+            # Verify the installed payload and the Inno-generated uninstaller before uninstalling.
+            foreach ($name in @("QuietDesk.exe", "unins000.exe")) {
+              $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $installDir $name)
+              if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+                  $signature.SignerCertificate.Thumbprint -ne $env:WIN_SIGNER -or !$signature.TimeStamperCertificate) {
+                throw "Invalid signature or timestamp on installed $name"
+              }
+            }
           }
           $unins = Start-Process -FilePath (Join-Path $installDir "unins000.exe") -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
           if ($unins.ExitCode -ne 0) { throw "Uninstaller exited with $($unins.ExitCode)" }
@@ -274,8 +315,11 @@ jobs:
             outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-x64-Setup.exe
             outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-arm64.zip
             outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-arm64-Setup.exe
+            outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-*-Managed-Setup.exe
+            outputs/windows/QuietDesk-Assist-${{ needs.release-version.outputs.version }}-Windows-*.zip
             outputs/windows/SHA256SUMS-${{ needs.release-version.outputs.version }}-Windows.txt
           if-no-files-found: error
+          overwrite: true
   ios-package:
     needs: release-version
     if: github.ref == 'refs/heads/main' && needs.release-version.outputs.ios == 'true'
@@ -414,7 +458,9 @@ jobs:
     needs: release-version
     if: github.ref == 'refs/heads/main' && needs.release-version.outputs.macos == 'true'
     runs-on: macos-26
-    timeout-minutes: 35
+    timeout-minutes: 100
+    outputs:
+      notarized: ${{ steps.notarize.outputs.verified }}
     permissions:
       contents: read
     steps:
@@ -456,6 +502,44 @@ jobs:
       - name: Remove temporary code signing keychain
         if: always()
         run: ./scripts/cleanup-ci-cert.sh
+      - name: Build independent macOS assistance application
+        if: vars.QUIETDESK_MACOS_NOTARIZE == 'true'
+        env:
+          QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
+          QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}
+          QUIETDESK_ASSIST_OUTPUT_DIR: ${{ github.workspace }}/work/macos-release-assist
+        run: |
+          ./scripts/build-mac-assist.sh
+          ditto -x -k "$QUIETDESK_ASSIST_OUTPUT_DIR/QuietDeskAssist-$QUIETDESK_VERSION-macos-universal.zip" "$QUIETDESK_ASSIST_OUTPUT_DIR"
+      - name: Import pinned Developer ID Application identity
+        if: vars.QUIETDESK_MACOS_NOTARIZE == 'true'
+        env:
+          QUIETDESK_CODESIGN_P12_BASE64: ${{ secrets.QUIETDESK_DEVELOPER_ID_P12_BASE64 }}
+          QUIETDESK_CODESIGN_P12_PASSWORD: ${{ secrets.QUIETDESK_DEVELOPER_ID_P12_PASSWORD }}
+          QUIETDESK_SIGNING_LEAF_SHA1: ${{ vars.QUIETDESK_DEVELOPER_ID_LEAF_SHA1 }}
+        run: |
+          [[ -n "$QUIETDESK_CODESIGN_P12_BASE64" && -n "$QUIETDESK_SIGNING_LEAF_SHA1" ]] || {
+            echo '::error::Notarized downloads require a Developer ID Application identity and leaf pin.'
+            exit 1
+          }
+          ./scripts/import-ci-cert.sh --developer-id
+      - name: Sign, notarize, staple and verify the independent downloads
+        id: notarize
+        if: vars.QUIETDESK_MACOS_NOTARIZE == 'true'
+        env:
+          QUIETDESK_NOTARY_KEY_BASE64: ${{ secrets.QUIETDESK_NOTARY_KEY_BASE64 }}
+          QUIETDESK_NOTARY_KEY_ID: ${{ vars.QUIETDESK_NOTARY_KEY_ID }}
+          QUIETDESK_NOTARY_ISSUER: ${{ vars.QUIETDESK_NOTARY_ISSUER }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+          RELEASE_BUILD: ${{ needs.release-version.outputs.build }}
+        run: |
+          python3 scripts/package-notarized-macos.py --output dist --version "$RELEASE_VERSION" \
+            --build "$RELEASE_BUILD" --revision "$GITHUB_SHA" \
+            dist/QuietDesk.app work/macos-release-assist/QuietDeskAssist.app
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+      - name: Remove temporary Developer ID keychain
+        if: always() && vars.QUIETDESK_MACOS_NOTARIZE == 'true'
+        run: ./scripts/cleanup-ci-cert.sh
       - name: Upload macOS packages
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -464,6 +548,10 @@ jobs:
             dist/QuietDesk-${{ needs.release-version.outputs.version }}-macOS-universal.dmg
             dist/QuietDesk-${{ needs.release-version.outputs.version }}-macOS-universal.zip
             dist/QuietDesk-${{ needs.release-version.outputs.version }}-Source.zip
+            dist/QuietDesk-${{ needs.release-version.outputs.version }}-macOS-universal-notarized.dmg
+            dist/QuietDesk-${{ needs.release-version.outputs.version }}-macOS-universal-notarized.zip
+            dist/QuietDeskAssist-${{ needs.release-version.outputs.version }}-macOS-universal-notarized.zip
+            dist/SHA256SUMS-*-macOS-universal-notarized.txt
             dist/SHA256SUMS-${{ needs.release-version.outputs.version }}.txt
           if-no-files-found: error
           overwrite: true
@@ -549,12 +637,17 @@ jobs:
       - name: Download verified macOS packages
         if: needs.release-version.outputs.macos == 'true'
         env:
+          MACOS_NOTARIZED: ${{ needs.macos-package.outputs.notarized }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
           RELEASE_BUILD: ${{ needs.release-version.outputs.build }}
         run: |
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "QuietDesk-macOS-Packages-$RELEASE_VERSION" --dir dist
           (cd dist && shasum -a 256 -c "SHA256SUMS-$RELEASE_VERSION.txt")
+          if [[ "$MACOS_NOTARIZED" == true ]]; then
+            (cd dist && shasum -a 256 -c "SHA256SUMS-QuietDesk-$RELEASE_VERSION-macOS-universal-notarized.txt" \
+              "SHA256SUMS-QuietDeskAssist-$RELEASE_VERSION-macOS-universal-notarized.txt")
+          fi
           # The update tool reads Info.plist from --app.
           metadata="$RUNNER_TEMP/quietdesk-macos-metadata"
           mkdir -p "$metadata/Contents"
@@ -639,6 +732,8 @@ jobs:
           RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
           RELEASE_BUILD: ${{ needs.release-version.outputs.build }}
           RELEASE_TAG: ${{ needs.release-version.outputs.tag }}
+          MACOS_NOTARIZED: ${{ needs.macos-package.outputs.notarized }}
+          WINDOWS_AUTHENTICODE: ${{ needs.windows-installer.outputs.authenticode }}
           BUILD_MACOS: ${{ needs.release-version.outputs.macos }}
           BUILD_WINDOWS: ${{ needs.release-version.outputs.windows }}
           BUILD_IOS: ${{ needs.release-version.outputs.ios }}
@@ -671,6 +766,15 @@ jobs:
               "dist/SHA256SUMS-$RELEASE_VERSION.txt"
             )
           fi
+          if [[ "$MACOS_NOTARIZED" == true ]]; then
+            assets+=(
+              "dist/QuietDesk-$RELEASE_VERSION-macOS-universal-notarized.dmg"
+              "dist/QuietDesk-$RELEASE_VERSION-macOS-universal-notarized.zip"
+              "dist/QuietDeskAssist-$RELEASE_VERSION-macOS-universal-notarized.zip"
+              "dist/SHA256SUMS-QuietDesk-$RELEASE_VERSION-macOS-universal-notarized.txt"
+              "dist/SHA256SUMS-QuietDeskAssist-$RELEASE_VERSION-macOS-universal-notarized.txt"
+            )
+          fi
           if [[ "$BUILD_WINDOWS" == true ]]; then
             assets+=(
               "outputs/windows/QuietDesk-$RELEASE_VERSION-Windows-x64.zip"
@@ -679,6 +783,14 @@ jobs:
               "outputs/windows/QuietDesk-$RELEASE_VERSION-Windows-arm64-Setup.exe"
               "outputs/windows/SHA256SUMS-$RELEASE_VERSION-Windows.txt"
             )
+          fi
+          if [[ "$WINDOWS_AUTHENTICODE" == true ]]; then
+            for arch in x64 arm64; do
+              assets+=(
+                "outputs/windows/QuietDesk-$RELEASE_VERSION-Windows-$arch-Managed-Setup.exe"
+                "outputs/windows/QuietDesk-Assist-$RELEASE_VERSION-Windows-$arch.zip"
+              )
+            done
           fi
           if [[ "$BUILD_IOS" == true ]]; then
             assets+=(
