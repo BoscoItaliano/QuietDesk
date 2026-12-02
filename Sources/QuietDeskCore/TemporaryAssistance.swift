@@ -37,6 +37,8 @@ public enum TemporaryAssistance {
         public var endingMessage: String {
             switch reason {
             case "host_denied": "求助者拒绝了邀请"
+            case "helpdesk_transferred": "工单已转派。请提交新邀请并重新确认技术员。"
+            case "helpdesk_closed", "helpdesk_cancelled": "工单已结束，协助授权已撤销。"
             case "participant_revoked": "邀请已撤回"
             case "participant_ended": "协助已结束"
             case "technician_unavailable": "技术员已离线"

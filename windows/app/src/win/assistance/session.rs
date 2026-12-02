@@ -165,6 +165,8 @@ fn deadline(status: &Status, sent: Instant) -> Result<Instant> {
 fn ended(status: Status) -> String {
     match status.reason.as_deref() {
         Some("host_denied") => "已拒绝邀请",
+        Some("helpdesk_transferred") => "工单已转派。请提交新邀请并重新确认技术员。",
+        Some("helpdesk_closed" | "helpdesk_cancelled") => "工单已结束，协助授权已撤销。",
         Some("participant_revoked") => "邀请已撤回",
         Some("participant_ended") => "协助已结束",
         Some("service_disabled") => "临时协助服务已关闭",

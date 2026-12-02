@@ -33,7 +33,10 @@ func Lock(directory string, exclusive bool) (*os.File, error) {
 
 type SnapshotVerifier func(context.Context, *sql.DB) error
 
-const organizationManagementTokenSchemaVersion = 25
+const (
+	organizationManagementTokenSchemaVersion = 25
+	helpdeskSchemaVersion                    = 28
+)
 
 // Backup opens the current schema without triggering a migration.
 func Backup(ctx context.Context, directory, output string, verify SnapshotVerifier) error {
@@ -115,8 +118,8 @@ func Restore(ctx context.Context, directory, input string, verify SnapshotVerifi
 		return fmt.Errorf("validate restore snapshot: %w", err)
 	}
 	if version >= organizationManagementTokenSchemaVersion {
-		if err := revokeRestoredManagementTokens(ctx, stage.Name()); err != nil {
-			return fmt.Errorf("revoke restored organization management tokens: %w", err)
+		if err := revokeRestoredOrganizationCredentials(ctx, stage.Name(), version); err != nil {
+			return fmt.Errorf("revoke restored organization credentials: %w", err)
 		}
 	}
 	file, err := os.Open(stage.Name())
@@ -179,7 +182,7 @@ func verifySnapshot(ctx context.Context, name string, verify SnapshotVerifier) (
 	return version, verify(ctx, db)
 }
 
-func revokeRestoredManagementTokens(ctx context.Context, name string) (err error) {
+func revokeRestoredOrganizationCredentials(ctx context.Context, name string, version int) (err error) {
 	db, err := openDatabase(name, "rw")
 	if err != nil {
 		return err
@@ -194,9 +197,22 @@ func revokeRestoredManagementTokens(ctx context.Context, name string) (err error
 	if mode != "delete" {
 		return fmt.Errorf("unexpected restore journal mode %q", mode)
 	}
-	_, err = db.ExecContext(ctx, `UPDATE organization_management_tokens
-		SET revoked_at=unixepoch() WHERE revoked_at IS NULL`)
-	return err
+	return Transaction(ctx, db, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE organization_management_tokens
+			SET revoked_at=unixepoch() WHERE revoked_at IS NULL`)
+		if err != nil || version < helpdeskSchemaVersion {
+			return err
+		}
+		// A snapshot taken before a transfer cannot give the former technician a fresh lease.
+		_, err = tx.ExecContext(ctx, `UPDATE assist_sessions SET handoff=NULL WHERE invite IN
+			(SELECT id FROM assist_invites WHERE helpdesk_ticket<>'' AND closed_at IS NULL);
+			UPDATE helpdesk_attempts SET state='revoked',ended_at=MIN(unixepoch(),(
+				SELECT expires_at FROM assist_invites WHERE id=helpdesk_attempts.invite))
+				WHERE ended_at IS NULL;
+			UPDATE assist_invites SET state='revoked',reason='participant_revoked',closed_at=unixepoch()
+				WHERE helpdesk_ticket<>'' AND closed_at IS NULL;`)
+		return err
+	})
 }
 
 func prepareRestore(ctx context.Context, target string, source os.FileInfo) error {

@@ -253,6 +253,7 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.protect(mux, "POST /logout", "user", w.logout)
 	w.protect(mux, "GET /me", "user", w.me)
 	w.mountOrganizationActivity(mux)
+	w.mountHelpdesk(mux)
 	w.protect(mux, "GET "+organizationHome, "user", w.organizationPage)
 	w.protect(mux, "POST "+organizationHome, "user", w.organizationPage)
 	w.protect(mux, "GET "+organizationHome+"/{organization}", "user", w.organizationPage)

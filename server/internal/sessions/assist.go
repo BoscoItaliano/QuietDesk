@@ -32,6 +32,7 @@ type assistInvite struct {
 	guestInitiated          bool
 	technician              auth.Actor
 	epoch                   int64
+	deskTicket              string
 }
 
 type assistRoutes struct {
@@ -53,12 +54,12 @@ func (c assistCaller) participant(x assistInvite) bool {
 }
 
 const assistFields = `id,code_digest,issued_by_guest,guest_digest,technician_device,technician_account,
-	technician_epoch,technician_name,state,reason,expires_at`
+	technician_epoch,technician_name,state,reason,expires_at,helpdesk_ticket`
 
 func scanAssist(row scanner) (assistInvite, error) {
 	var x assistInvite
 	err := row.Scan(&x.Invite, &x.codeDigest, &x.guestInitiated, &x.guestDigest, &x.technician.DeviceUUID,
-		&x.technician.AccountID, &x.epoch, &x.Technician, &x.State, &x.Reason, &x.ExpiresAt)
+		&x.technician.AccountID, &x.epoch, &x.Technician, &x.State, &x.Reason, &x.ExpiresAt, &x.deskTicket)
 	return x, err
 }
 
@@ -135,6 +136,15 @@ func (s *Service) Assist(ctx context.Context, actor auth.Actor, guest bool, req 
 			if req.Action == wire.AssistClaim && !participant {
 				if x.State != wire.AssistWaiting {
 					return notFound
+				}
+				if x.deskTicket != "" {
+					allowed, err := deskAssistAllowed(ctx, tx, x.deskTicket, caller.AccountID)
+					if err != nil {
+						return err
+					}
+					if !allowed {
+						return notFound
+					}
 				}
 				if err := s.refreshAssist(ctx, tx, &x, now, enabled); err != nil {
 					return err
@@ -228,9 +238,9 @@ func (s *Service) createAssist(ctx context.Context, tx *sql.Tx, c assistCaller, 
 	}
 	// The client retains its request ID and code across a lost create response.
 	err := tx.QueryRowContext(ctx, `INSERT INTO assist_invites (`+assistFields+`)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`,
 		x.Invite, x.codeDigest, x.guestInitiated, x.guestDigest, x.technician.DeviceUUID, x.technician.AccountID,
-		x.epoch, x.Technician, x.State, "", x.ExpiresAt).Scan(&id)
+		x.epoch, x.Technician, x.State, "", x.ExpiresAt, "").Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return x, notFound
 	}
@@ -272,6 +282,15 @@ func (s *Service) refreshAssist(ctx context.Context, tx *sql.Tx, x *assistInvite
 	}
 	if x.technician.DeviceUUID == "" {
 		return nil
+	}
+	if x.deskTicket != "" {
+		allowed, err := deskAssistAllowed(ctx, tx, x.deskTicket, x.technician.AccountID)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return s.transitionAssist(ctx, tx, assistCaller{}, x, wire.AssistRevoked, "technician_unavailable", now)
+		}
 	}
 	p, err := findParty(ctx, tx, "WHERE d.uuid=?", x.technician.DeviceUUID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -402,6 +421,11 @@ func (s *Service) transitionAssist(ctx context.Context, tx *sql.Tx, c assistCall
 		x.State, x.Reason, x.ExpiresAt, closed, x.Invite); err != nil {
 		return err
 	}
+	if x.deskTicket != "" {
+		if err := recordDeskAssist(ctx, tx, *x, now); err != nil {
+			return err
+		}
+	}
 	return s.auditAssist(ctx, tx, c, *x)
 }
 
@@ -411,9 +435,19 @@ func (s *Service) auditAssist(ctx context.Context, tx *sql.Tx, c assistCaller, x
 		kind, id = "assist_guest", x.Invite
 	} else if c.DeviceUUID != "" {
 		kind, id = "device", c.DeviceUUID
+	} else if c.AccountID != "" {
+		kind, id = "account", c.AccountID
 	}
-	return (audit.Log{Clock: s.Clock}).Write(ctx, tx, audit.Entry{ActorKind: kind, ActorID: id, AccountID: x.technician.AccountID,
-		Action: "assist." + string(x.State), Target: x.Invite, IP: c.IP, Detail: map[string]any{"reason": x.Reason}})
+	entry := audit.Entry{ActorKind: kind, ActorID: id, AccountID: x.technician.AccountID,
+		Action: "assist." + string(x.State), Target: x.Invite, IP: c.IP, Detail: map[string]any{"reason": x.Reason}}
+	if x.deskTicket != "" {
+		err := tx.QueryRowContext(ctx, `SELECT organization_id FROM helpdesk_tickets WHERE id=?`, x.deskTicket).Scan(&entry.OrganizationID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		entry.OrganizationResource, entry.CorrelationID, entry.Outcome = x.deskTicket, x.Invite, string(x.State)
+	}
+	return (audit.Log{Clock: s.Clock}).Write(ctx, tx, entry)
 }
 
 func (s *Service) sweepAssist(ctx context.Context, tx *sql.Tx, now int64) error {
