@@ -266,6 +266,7 @@ public final class ClipboardTransfer {
     private let allowsOnDemandClipboard: Bool
     private let allowsPhysicalFilePaste: Bool
     private let allowsFileRootNames: Bool
+    private let singleFileReceiveLimit: UInt64?
     private let availableCapacity: (URL) throws -> UInt64
     private var partialStorage: ClipboardPartialStorage?
     private let origin = UUID()
@@ -414,13 +415,14 @@ public final class ClipboardTransfer {
     public init(storage: URL, requireFileApproval: Bool = false, allowsChunkWindow: Bool = false,
                 allowsDecoupledFileTransfer: Bool = false, allowsOnDemandClipboard: Bool = false,
                 allowsPhysicalFilePaste: Bool = false, allowsFileRootNames: Bool = false,
-                availableCapacity: ((URL) throws -> UInt64)? = nil) {
+                singleFileReceiveLimit: UInt64? = nil, availableCapacity: ((URL) throws -> UInt64)? = nil) {
         self.storage = storage; self.requireFileApproval = requireFileApproval
         self.allowsChunkWindow = allowsChunkWindow
         self.allowsDecoupledFileTransfer = allowsDecoupledFileTransfer
         self.allowsOnDemandClipboard = allowsOnDemandClipboard
         self.allowsPhysicalFilePaste = allowsPhysicalFilePaste && allowsOnDemandClipboard && requireFileApproval
         self.allowsFileRootNames = self.allowsPhysicalFilePaste && allowsFileRootNames
+        self.singleFileReceiveLimit = singleFileReceiveLimit
         self.availableCapacity = availableCapacity ?? ClipboardPartialStorage.availableCapacity
         queue.async { try? ClipboardPartialStorage.removeAbandoned(storage: storage) }
     }
@@ -1009,6 +1011,10 @@ public final class ClipboardTransfer {
                 default: break
                 }
             } catch {
+                if singleFileReceiveLimit != nil, fileIncoming == nil, incoming == nil, pendingFileOffer == nil {
+                    onFileResult?(ClipboardFileResult(direction: .receiving, outcome: .failed,
+                                                       message: error.localizedDescription))
+                }
                 onStatus?("剪贴板同步失败：\(error.localizedDescription)")
                 invalidateFilePaste(reason: error.localizedDescription)
                 if let incoming { sendJSON(.clipboardCancel, ClipboardReceipt(revision: incoming.begin.revision, sequence: incoming.sequence, reason: error.localizedDescription)) }
@@ -1169,6 +1175,13 @@ public final class ClipboardTransfer {
     }
 
     private func begin(_ value: ClipboardBegin) throws {
+        if let limit = singleFileReceiveLimit {
+            guard value.type == "files", value.count == 1, value.bytes > 0, value.bytes <= limit,
+                  let names = value.names, names.count == 1, let name = names.first else {
+                throw DeskError.invalid("接收任务只允许一个符合大小限制的文件")
+            }
+            try FileTransferPath.validateName(name)
+        }
         clock = max(clock, value.revision.counter)
         guard value.independentFileLane != true || (allowsDecoupledFileTransfer && value.type == "files") else {
             throw DeskError.invalid("对端未协商独立文件传输通道")
@@ -1351,6 +1364,10 @@ public final class ClipboardTransfer {
               value.mode >= 0, value.mode <= 0o7777, activeIncoming.received <= activeIncoming.begin.bytes,
               value.bytes <= activeIncoming.begin.bytes - activeIncoming.received,
               !value.directory || value.bytes == 0 else { throw DeskError.invalid("文件传输顺序或参数无效") }
+        if singleFileReceiveLimit != nil,
+           value.directory || value.path != activeIncoming.begin.names?.first {
+            throw DeskError.invalid("文件名与已确认的接收任务不一致")
+        }
         try activeIncoming.handle?.close(); activeIncoming.handle = nil
         let url = try ClipboardPaths.destination(root: activeIncoming.directory, relative: value.path)
         guard !FileManager.default.fileExists(atPath: url.path) else { throw DeskError.invalid("接收的文件路径重复") }

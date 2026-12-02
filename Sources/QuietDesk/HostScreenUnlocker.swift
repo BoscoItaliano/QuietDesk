@@ -10,6 +10,11 @@ enum ScreenLockState {
         return isLocked(session) && session?["kCGSSessionOnConsoleKey"] as? Bool == true
     }
 
+    static var isUnlockedOnConsole: Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return session?["kCGSSessionOnConsoleKey"] as? Bool == true && !isLocked(session)
+    }
+
     static func isLocked(_ session: [String: Any]?) -> Bool {
         session?["CGSSessionScreenIsLocked"] as? Bool == true
     }

@@ -17,6 +17,8 @@ pub enum SessionCapability {
     TouchInput = 9,
     TalkToHost = 10,
     TalkToViewer = 11,
+    LocalCamera = 12,
+    SessionPDFPrint = 13,
 }
 
 const MAXIMUM_CAPABILITY_OFFER_BYTES: usize = 128;

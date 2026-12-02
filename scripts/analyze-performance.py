@@ -88,6 +88,10 @@ MESSAGE_KINDS = {
     61: "touchUpdate",
     62: "talkControl",
     63: "talkFrame",
+    64: "cameraControl",
+    65: "cameraJPEG",
+    66: "pdfPrintControl",
+    67: "pdfPrintFile",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

@@ -680,7 +680,7 @@ final class DeskModel: ObservableObject, Identifiable {
         pendingAccountApproval != nil || pendingConnectionApproval != nil || portMappings.hostApprovalPending
             || inboundSessions.contains {
                 if case .requested = $0.hostSession.tools?.recordingNotice { return true }
-                return $0.inboundFileApproval
+                return $0.inboundFileApproval || $0.hostSession.camera.selecting || $0.hostSession.pdfPrint.selecting
             }
     }
 
@@ -785,6 +785,30 @@ final class DeskModel: ObservableObject, Identifiable {
     func inboundTools(_ id: UUID) -> MacHostSessionTools? {
         inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.tools
     }
+    func inboundPDFPrint(_ id: UUID) -> MacSessionPDFPrint? {
+        inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.pdfPrint
+    }
+
+    func chooseInboundPDF(_ id: UUID) {
+        guard ScreenLockState.isUnlockedOnConsole, hasLocalDisplayConfirmation(), !hostApprovalBlocksInput else { return }
+        inboundPDFPrint(id)?.choosePDF()
+    }
+
+    func inboundCamera(_ id: UUID) -> MacSessionCamera? {
+        inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.camera
+    }
+
+    func chooseInboundCamera(_ id: UUID) {
+        guard hasLocalDisplayConfirmation(), !hostApprovalBlocksInput, let camera = inboundCamera(id),
+              !inboundSessions.contains(where: {
+                  let other = $0.hostSession.camera
+                  return other !== camera && (other.active || other.selecting)
+              }) else { return }
+        camera.chooseDevice(sessionName: inboundSessionRows.first(where: { $0.id == id })?.name ?? "控制端") {
+            [weak self] since in self?.hasLocalDisplayConfirmation(since: since) == true
+        }
+    }
+
     private lazy var sessionDisplayMode = MacSessionDisplayMode()
     private var sessionDisplayModeExpiry: Task<Void, Never>?
     private var sessionDisplayRevision = 0
@@ -3275,6 +3299,19 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.updateHostRecordingNotice(notice, host: host)
                 }
                 tools.register(in: host.extensions) { [weak candidate] message in candidate?.send(message) }
+                if host.organizationPolicy == nil && host.accountConnection?.organization != true && identity.permitsStandalone {
+                    host.pdfPrint.selectionChanged = { [weak self = owner] in self?.refreshHostApprovalInputGate() }
+                    host.pdfPrint.register(in: host.extensions, allowed: { [weak self = owner, weak host] in
+                        self?.connected == true && host?.paused == false
+                            && host?.tools?.gate.snapshot.permissions.contains(.filesToViewer) == true
+                    }) { [weak candidate] message in candidate?.send(message) }
+                    host.camera.selectionChanged = { [weak self = owner] in self?.refreshHostApprovalInputGate() }
+                    host.camera.register(in: host.extensions, allowed: { [weak self = owner, weak host] in
+                        self?.connected == true && self?.sessionEffects.privacy == false
+                            && self?.sessionEffects.dimBuiltInDisplay == false && host?.paused == false
+                            && host?.tools?.gate.snapshot.permissions.contains(.view) == true
+                    }) { [weak candidate] message in candidate?.send(message) }
+                }
                 host.collaboration.register(in: host.extensions) { [weak candidate] message, completion in
                     guard let candidate else { completion?(false); return }
                     candidate.send(message, completion: completion)
@@ -5564,6 +5601,12 @@ final class DeskModel: ObservableObject, Identifiable {
         viewer.usesRelayControl = viaRelay; viewer.transportHost = host; viewer.transportPort = port
         viewer.helloReceived = false
         if activeRouteBenchmarkOverride == nil {
+            viewer.pdfPrint.register(in: viewer.extensions, allowed: { [weak self, weak viewer] in
+                self?.clipboardEnabled == true && viewer?.tools.allows(.filesToViewer) == true
+            }) { [weak candidate] message in candidate?.send(message) }
+            viewer.camera.register(in: viewer.extensions, allowed: { [weak viewer] in
+                viewer?.tools.allows(.view) == true
+            }) { [weak candidate] message in candidate?.send(message) }
             viewer.extensions.registerOutbound(.powerActionOutcome)
             viewer.collaboration.register(in: viewer.extensions, viewer: true) { [weak candidate] message, completion in
                 guard let candidate else { completion?(false); return }
@@ -5574,6 +5617,8 @@ final class DeskModel: ObservableObject, Identifiable {
             viewer.tools.register(in: viewer.extensions, send: { [weak candidate] message in candidate?.send(message) },
                                   permissionsChanged: { [weak self] removed in
                 guard let self else { return }
+                self.viewerSession.pdfPrint.accessChanged()
+                if removed.contains(.view) { self.viewerSession.camera.stop() }
                 self.viewerSession.collaboration.updateSnapshot(self.viewerSession.tools.snapshot)
                 if removed.contains(.input) || !self.effectiveViewerCanControl { self.canvas.releaseControl() }
                 self.canvas.canControl = self.effectiveViewerCanControl
@@ -6346,6 +6391,10 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    var viewerPDFPrint: MacSessionPDFPrint { viewerSession.pdfPrint }
+
+    var viewerCamera: MacSessionCamera { viewerSession.camera }
+
     var viewerSessionTools: ViewerSessionTools { viewerSession.tools }
 
     func viewerPermits(_ permission: SessionPermission) -> Bool {
@@ -6385,6 +6434,8 @@ final class DeskModel: ObservableObject, Identifiable {
         if hostSession.collaboration.annotationConsent { grants.insert(.annotate) }
         grants.formUnion(hostSession.collaboration.hostVoiceGrants)
         tools.setPermissions(grants)
+        hostSession.camera.accessChanged()
+        hostSession.pdfPrint.accessChanged()
     }
 
     private func receiveControlStatusSubscription(_ message: Message, peer: Peer) throws {
@@ -6401,6 +6452,7 @@ final class DeskModel: ObservableObject, Identifiable {
             if message.kind == .capabilityOffer {
                 hostSession.collaboration.negotiated()
                 try hostSession.tools?.negotiated()
+                hostSession.pdfPrint.accessChanged()
                 sendHostCollaborationCanvas(hostSession, to: peer)
                 hostRoot.publishInboundSessions()
             }
@@ -7809,6 +7861,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 DiagnosticLog.shared.record(.displayDim, role: .host, state: state.dimBuiltInDisplay ? .enabled : .disabled)
             }
             self.sessionEffects = state
+            host.camera.accessChanged()
             self.sessionEffectsStatus = message ?? "被控端设置已生效"
             if let result = try? Wire.json(.sessionEffectsResult, SessionEffectsResult(state: state, error: message)) { peer.send(result) }
             if !state.privacy, host.effectsTask == nil, let streamer = host.streamer {
@@ -7880,6 +7933,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 await display?.value
                 await audio?.value
                 try Task.checkCancellation()
+                if request.state.privacy || request.state.dimBuiltInDisplay { host.camera.stop() }
                 _ = try await effects.apply(request.state) { try await streamer.setExcludedWindows($0) }
             } catch { failure = error.localizedDescription }
             guard self.generation == token, self.peer === peer, self.hostSession === host, host.effects === effects, !Task.isCancelled else { return }
@@ -7895,6 +7949,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 DiagnosticLog.shared.record(.displayDim, role: .host, state: effects.state.dimBuiltInDisplay ? .enabled : .disabled)
             }
             self.sessionEffects = effects.state
+            host.camera.accessChanged()
             failure = failure ?? effects.cursorNotice
             self.sessionEffectsStatus = failure ?? "被控端设置已生效"
             if let reply = try? Wire.json(.sessionEffectsResult, SessionEffectsResult(id: request.id, state: effects.state, error: failure)) { peer.send(reply) }
@@ -8212,6 +8267,8 @@ final class DeskModel: ObservableObject, Identifiable {
             if let reply = try? Wire.json(.sessionPauseResult, SessionPauseResult(id: request.id, paused: host.paused, error: failure)) {
                 peer.send(reply)
             }
+            host.camera.accessChanged()
+            host.pdfPrint.accessChanged()
             host.media?.setPaused(host.paused)
             host.audioSender?.setPaused(host.paused)
             if host.paused { host.cursorSampler?.stop() }
@@ -8626,6 +8683,7 @@ final class DeskModel: ObservableObject, Identifiable {
     func setClipboardEnabled(_ enabled: Bool) {
         guard clipboardEnabled != enabled else { return }
         clipboardEnabled = enabled
+        viewerSession.pdfPrint.accessChanged()
         UserDefaults.standard.set(enabled, forKey: "clipboardEnabled")
         for other in services.otherModels(excluding: self) + Array(inboundModels.values) {
             other.setClipboardEnabled(enabled)
