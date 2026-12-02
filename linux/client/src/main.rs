@@ -1,4 +1,6 @@
 mod account;
+#[cfg(feature = "desktop")]
+mod desktop;
 
 use quietdesk_core::{PairingKey, account::AccountBridge, messages::Hello, tls, viewer};
 use serde::Deserialize;
@@ -135,12 +137,24 @@ fn login(bridge: &account::Bridge, username: &str, password: String, totp: Strin
 
 fn run(args: &[&str]) -> Result<()> {
     match args {
-        [] | ["--help"] | ["-h"] => println!("{USAGE}"),
+        [] | ["--help"] | ["-h"] => {
+            println!("{USAGE}");
+            #[cfg(feature = "desktop")]
+            println!(
+                "\n  quietdesk view [address HOST PORT | invite | account UUID]\n\nAddress and invite read their pairing secret from stdin."
+            );
+        }
         ["--version"] => {
             let version = version();
             println!("QuietDesk {} ({})", version.version, version.build);
         }
         ["lan", "probe", host, port] => lan_probe(host, port)?,
+        #[cfg(feature = "desktop")]
+        ["view", args @ ..] => desktop::run(args)?,
+        #[cfg(not(feature = "desktop"))]
+        ["view", ..] => {
+            return Err("This build contains the CLI only. Install the desktop package.".into());
+        }
         ["account", "server", url] | ["account", "server", url, _] => {
             let fingerprint = args.get(3).unwrap_or(&"");
             let response = account::Bridge::open()?.request(
