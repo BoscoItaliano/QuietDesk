@@ -269,7 +269,7 @@ public final class VideoSurfaceDecoder {
         }
     }
 
-    private MediaCodec createConfiguredDecoder(String mime, MediaFormat format, int minimumInputBytes) throws IOException {
+    MediaCodec createConfiguredDecoder(String mime, MediaFormat format, int minimumInputBytes) throws IOException {
         format.setInteger(MediaFormat.KEY_PRIORITY, 0);
         // Some codecs otherwise choose an input buffer smaller than a detailed desktop IDR.
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Math.max(minimumInputBytes, streamWidth * streamHeight * 3 / 4));
@@ -340,7 +340,7 @@ public final class VideoSurfaceDecoder {
         }
     }
 
-    private static void safeRelease(MediaCodec codec) {
+    static void safeRelease(MediaCodec codec) {
         try {
             codec.stop();
         } catch (Exception ignored) {
