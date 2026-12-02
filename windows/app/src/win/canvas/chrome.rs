@@ -30,6 +30,10 @@ const TOOL_SETTINGS: usize = 114;
 pub(super) const MENU_RELEASE: usize = 115;
 pub(super) const MENU_PORT_MAPPING: usize = 116;
 pub(super) const MENU_EXTENSIONS: usize = 117;
+pub(super) const MENU_ANNOTATE: usize = 135;
+pub(super) const MENU_CLEAR_ANNOTATION: usize = 136;
+pub(super) const MENU_TALK: usize = 137;
+pub(super) const MENU_LISTEN: usize = 138;
 pub(super) const MENU_QUALITY: usize = 200;
 pub(super) const MENU_PRESET: usize = 210;
 pub(super) const MENU_DISPLAY: usize = 300;
@@ -167,6 +171,10 @@ impl Chrome {
                 (MENU_RELATIVE_MOUSE, w!("相对鼠标")),
                 (MENU_PORT_MAPPING, w!("TCP 端口映射…")),
                 (MENU_EXTENSIONS, w!("会话工具…")),
+                (MENU_ANNOTATE, w!("画面标注")),
+                (MENU_CLEAR_ANNOTATION, w!("清除标注")),
+                (MENU_TALK, w!("按住 F8 说话")),
+                (MENU_LISTEN, w!("接收远端语音")),
                 (0, PCWSTR::null()),
                 (super::tools::TYPE_TEXT, w!("模拟键入…")),
                 (super::tools::CANCEL_TYPING, w!("取消模拟键入")),
@@ -338,7 +346,7 @@ impl Chrome {
         unsafe {
             match id {
                 MENU_CAPS_ACTIONS | MENU_AUTO_CLIPBOARD => self.settings.set_item(id, enabled, selected),
-                MENU_RELATIVE_MOUSE => self.more.set_item(id, enabled, selected),
+                MENU_RELATIVE_MOUSE | MENU_ANNOTATE | MENU_CLEAR_ANNOTATION | MENU_TALK | MENU_LISTEN => self.more.set_item(id, enabled, selected),
                 MENU_REMOTE_AUDIO => {
                     let button = self.button(id);
                     let label = if selected { w!("关闭声音") } else { w!("开启声音") };

@@ -15,7 +15,7 @@ pub enum Surface {
 }
 
 impl Surface {
-    fn kind(self) -> MessageKind {
+    pub(crate) fn kind(self) -> MessageKind {
         match self {
             Self::Annotation => MessageKind::AnnotationUpdate,
             Self::Pen => MessageKind::PenUpdate,
@@ -122,6 +122,7 @@ impl TalkControl {
     }
 }
 
+#[derive(Debug)]
 pub enum Packet {
     Surface(Surface, SurfaceUpdate),
     TalkControl(TalkControl),
@@ -230,8 +231,8 @@ struct SurfaceState {
 }
 
 /// Serialize policy changes, timers, incoming messages and effect commits per connection.
-pub struct Receiver<'a> {
-    access: Access<'a>,
+pub struct Receiver {
+    capabilities: SessionCapabilities,
     snapshot: Option<SessionPermissionSnapshot>,
     local: SessionPermission,
     canvas: u32,
@@ -244,10 +245,10 @@ pub struct Receiver<'a> {
     last_talk_frame: Option<u64>,
 }
 
-impl<'a> Receiver<'a> {
-    pub fn new(access: Access<'a>) -> Self {
+impl Receiver {
+    pub fn new(access: Access<'_>) -> Self {
         Self {
-            access,
+            capabilities: access.0.clone(),
             snapshot: None,
             local: SessionPermission::default(),
             canvas: 0,
@@ -281,6 +282,14 @@ impl<'a> Receiver<'a> {
             effects.extend(self.stop_talk());
         }
         effects
+    }
+
+    pub fn next_expiry(&self) -> Option<u64> {
+        self.surfaces.iter().filter_map(|surface| surface.contact_deadline).chain(self.talk_deadline).min()
+    }
+
+    pub fn release_contacts(&mut self) -> impl Iterator<Item = Effect> {
+        [self.release(Surface::Pen), self.release(Surface::Touch)].into_iter().flatten()
     }
 
     /// Supply elapsed milliseconds from a local monotonic clock, including during silence.
@@ -335,7 +344,7 @@ impl<'a> Receiver<'a> {
     }
 
     fn allows(&self, kind: MessageKind) -> bool {
-        self.access
+        Access::new(&self.capabilities)
             .required_permission(kind, false)
             .is_some_and(|required| self.local.contains(required) && self.snapshot.is_some_and(|snapshot| snapshot.permissions().contains(required)))
     }
@@ -363,7 +372,7 @@ impl<'a> Receiver<'a> {
                 } else {
                     state.contact_deadline.is_some_and(|deadline| now < deadline)
                 };
-                if !valid_phase || !spaced(state.last_update, now, 8) {
+                if !valid_phase || (update.action == SurfaceAction::Update && !spaced(state.last_update, now, 8)) {
                     return Vec::new();
                 }
                 state.last_update = Some(now);
@@ -407,4 +416,106 @@ impl<'a> Receiver<'a> {
 
 fn spaced(last: Option<u64>, now: u64, interval: u64) -> bool {
     last.is_none_or(|last| now.checked_sub(last).is_some_and(|elapsed| elapsed >= interval))
+}
+
+/// One push-to-talk sender and one independent peer playback worker.
+#[derive(Default)]
+pub(crate) struct Voice {
+    epoch: u32,
+    capture: Option<crate::audio_session::AudioCapture>,
+    announced: bool,
+    playback: Option<crate::audio_session::AudioPlayback>,
+}
+
+impl Voice {
+    pub(crate) fn held(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    pub(crate) fn hold(
+        &mut self,
+        open: impl FnOnce(std::num::NonZeroU32) -> Result<crate::audio_session::AudioCapture>,
+    ) -> Result<()> {
+        if !self.held() {
+            let epoch = self.epoch.checked_add(1).and_then(std::num::NonZeroU32::new)
+                .ok_or_else(|| DeskError::platform("语音轨代次已耗尽，请重新连接"))?;
+            self.epoch = epoch.get();
+            self.capture = Some(open(epoch)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release(&mut self, revision: Option<u64>, peer: &crate::peer::PeerHandle) -> Result<()> {
+        self.capture = None;
+        if std::mem::take(&mut self.announced) && let Some(revision) = revision {
+            peer.send(&Packet::TalkControl(TalkControl { revision, epoch: self.epoch, action: TalkAction::Stop }).message()?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn next(&mut self) -> crate::audio_session::CaptureEvent {
+        match &mut self.capture {
+            Some(capture) => capture.next().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) fn deliver(
+        &mut self,
+        event: crate::audio_session::CaptureEvent,
+        revision: u64,
+        peer: &crate::peer::PeerHandle,
+    ) -> Result<()> {
+        use crate::audio_session::CaptureEvent;
+        match event {
+            CaptureEvent::Ready => {
+                peer.send(&Packet::TalkControl(TalkControl { revision, epoch: self.epoch, action: TalkAction::Start }).message()?)?;
+                self.announced = true;
+            }
+            CaptureEvent::Packet(packet, _) if self.announced => {
+                peer.send(&Packet::TalkFrame { revision, packet }.message()?)?;
+            }
+            CaptureEvent::Failed(error) => return Err(error),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn play(
+        &mut self,
+        effect: Effect,
+        open: impl FnOnce(std::num::NonZeroU32) -> Result<crate::audio_session::AudioPlayback>,
+    ) -> Result<()> {
+        match effect {
+            Effect::StartTalk(epoch) => {
+                self.playback = Some(open(std::num::NonZeroU32::new(epoch).expect("validated talk epoch"))?);
+            }
+            Effect::Play(packet) => {
+                if let Some(playback) = &self.playback {
+                    playback.play(packet)?;
+                }
+            }
+            Effect::StopTalk => self.stop_playback(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stop_playback(&mut self) {
+        if let Some(playback) = self.playback.take() {
+            playback.pause(true);
+        }
+    }
+}
+
+impl Drop for Voice {
+    fn drop(&mut self) {
+        self.stop_playback();
+    }
+}
+
+pub(crate) fn negotiated(capabilities: &SessionCapabilities) -> bool {
+    use SessionCapability::*;
+    capabilities.supports(SessionPermissions)
+        && [Annotation, PenInput, TouchInput, TalkToHost, TalkToViewer].into_iter().any(|capability| capabilities.supports(capability))
 }

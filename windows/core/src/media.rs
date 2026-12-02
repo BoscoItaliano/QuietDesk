@@ -672,6 +672,10 @@ impl HostMedia {
         }
     }
 
+    pub(crate) fn committed_canvas(&self) -> Option<MediaStreamId> {
+        self.active.filter(|_| self.gate() == Gate::Open).map(|route| route.stream)
+    }
+
     /// Whether a stream is open or being opened, which is when the viewer may negotiate what depends on one.
     pub fn has_stream(&self) -> bool {
         self.active.is_some() || self.transaction.is_some()

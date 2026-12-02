@@ -483,6 +483,7 @@ impl BridgeViewerPlatform {
                 chat,
                 recording,
                 summary,
+                ..
             } => {
                 self.shared.shared.lock().unwrap().events.push_back(json!({
                     "event": "sessionCapabilities", "chat": chat, "recording": recording, "systemSummary": summary,
@@ -678,6 +679,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
 
     fn event(&mut self, event: ViewerEvent) {
         let serialized = match event {
+            ViewerEvent::Annotation { .. } => return,
             ViewerEvent::Connected {
                 name,
                 device_id,

@@ -63,7 +63,7 @@ fn wasapi_virtual_stereo_roundtrip_pause_resume() {
     let epoch = NonZeroU32::MIN;
     let (capture_events, mut captured) = mpsc::channel(16);
     let (capture_pause, paused) = watch::channel(AudioRunState { paused: false, revision: 0 });
-    let capture = thread::spawn(move || capture_worker(epoch, true, CaptureWorker { events: capture_events, paused }));
+    let capture = thread::spawn(move || capture_worker(epoch, true, CaptureWorker { events: capture_events, paused }, CaptureSource::System));
     let (packets, receiver) = mpsc::channel(5);
     let (play_events, mut played) = mpsc::channel(2);
     let (play_pause, paused) = watch::channel(AudioRunState { paused: false, revision: 0 });

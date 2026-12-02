@@ -16,6 +16,11 @@ pub(super) struct ToolView {
     pub chat: bool,
     pub summary: bool,
     pub recording: bool,
+    pub annotation: bool,
+    pub pen: bool,
+    pub touch: bool,
+    pub talk_to_host: bool,
+    pub talk_to_viewer: bool,
     pub recording_status: Option<RecordingStatus>,
     awaiting_finalize: bool,
     pub local_chat: bool,
@@ -31,11 +36,16 @@ impl ToolView {
 
     pub fn apply(&mut self, event: SessionToolEvent) -> Option<String> {
         match event {
-            SessionToolEvent::Permissions { snapshot, chat, summary, recording } => {
+            SessionToolEvent::Permissions { snapshot, chat, summary, recording, annotation, pen, touch, talk_to_host, talk_to_viewer } => {
                 self.snapshot = Some(snapshot);
                 self.chat = chat;
                 self.summary = summary;
                 self.recording = recording;
+                self.annotation = annotation;
+                self.pen = pen;
+                self.touch = touch;
+                self.talk_to_host = talk_to_host;
+                self.talk_to_viewer = talk_to_viewer;
                 if !self.allowed(SessionPermission::CHAT) {
                     self.local_chat = false;
                     self.peer_chat = false;
@@ -285,6 +295,28 @@ impl ToolView {
         use quietdesk_core::session_tools::HostToolCommand as Command;
         let mut choices = Vec::new();
         self.chat_choices(&mut choices);
+        if self.annotation {
+            let allowed = self.allowed(SessionPermission::ANNOTATE);
+            choices.push((if allowed { "收回画面标注权限" } else { "允许观看者标注画面" }, Choice::AllowAnnotation(!allowed)));
+        }
+        if self.allowed(SessionPermission::INPUT) {
+            if self.pen {
+                let allowed = self.allowed(SessionPermission::PEN);
+                choices.push((if allowed { "收回压感笔权限" } else { "允许压感笔输入" }, Choice::AllowPen(!allowed)));
+            }
+            if self.touch {
+                let allowed = self.allowed(SessionPermission::TOUCH);
+                choices.push((if allowed { "收回多点触控权限" } else { "允许多点触控输入" }, Choice::AllowTouch(!allowed)));
+            }
+        }
+        if self.talk_to_host {
+            let allowed = self.allowed(SessionPermission::TALK_TO_HOST);
+            choices.push((if allowed { "停止接收对方语音" } else { "允许对方按住 F8 说话" }, Choice::AllowTalkToHost(!allowed)));
+        }
+        if self.talk_to_viewer {
+            let allowed = self.allowed(SessionPermission::TALK_TO_VIEWER);
+            choices.push((if allowed { "关闭本机通话麦克风" } else { "允许本机按住 F8 说话" }, Choice::AllowTalkToViewer(!allowed)));
+        }
         let summary_allowed = self.allowed(SessionPermission::SYSTEM_SUMMARY);
         if self.summary {
             let text = if summary_allowed { "收回系统摘要权限" } else { "允许对方请求系统摘要" };
@@ -307,6 +339,11 @@ impl ToolView {
             Choice::ChatConsent(allow) => Some(Command::ChatConsent(allow)),
             Choice::ChatText => compose(parent).map(Command::ChatText),
             Choice::Summary => Some(Command::AllowSummary(!summary_allowed)),
+            Choice::AllowAnnotation(allow) => Some(Command::AllowAnnotation(allow)),
+            Choice::AllowPen(allow) => Some(Command::AllowPen(allow)),
+            Choice::AllowTouch(allow) => Some(Command::AllowTouch(allow)),
+            Choice::AllowTalkToHost(allow) => Some(Command::AllowTalkToHost(allow)),
+            Choice::AllowTalkToViewer(allow) => Some(Command::AllowTalkToViewer(allow)),
             Choice::AllowRecording(allow) => Some(Command::AllowRecording(allow)),
             Choice::DecideRecording(ticket, allow) => Some(Command::DecideRecording(ticket, allow)),
             Choice::StopRecording => Some(Command::StopRecording),
@@ -347,5 +384,10 @@ enum Choice {
     StartRecording(bool),
     StopRecording,
     AllowRecording(bool),
+    AllowAnnotation(bool),
+    AllowPen(bool),
+    AllowTouch(bool),
+    AllowTalkToHost(bool),
+    AllowTalkToViewer(bool),
     DecideRecording(quietdesk_core::recording_consent::RecordingTicket, bool),
 }
