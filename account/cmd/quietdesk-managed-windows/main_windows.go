@@ -1,0 +1,188 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"quietdesk/account/managed"
+)
+
+const servicePrincipal = `NT SERVICE\QuietDeskManaged`
+
+func main() {
+	exe, err := os.Executable()
+	if err == nil {
+		err = run(filepath.Join(filepath.Dir(exe), "MachineState"), os.Args[1:])
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(base string, args []string) error {
+	r := managed.Runtime{Private: filepath.Join(base, "Private"), Control: filepath.Join(base, "Control"),
+		Public: filepath.Join(base, "Public"), Seal: protect, Open: unprotect}
+	if len(args) == 0 {
+		return errors.New("specify provision, prove, status, or disable")
+	}
+	switch args[0] {
+	case "--init":
+		return initialize(&r, base)
+	case "--run":
+		return serve(&r)
+	case "status":
+		var result managed.Status
+		if err := managed.Read(filepath.Join(r.Public, "status.json"), &result); err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	command := managed.Command{ID: hex.EncodeToString(nonce[:]), Action: args[0]}
+	switch command.Action {
+	case "provision":
+		if len(args) < 3 || len(args) > 4 {
+			return errors.New("usage: provision HTTPS-origin personal-device-UUID [certificate-SHA256]")
+		}
+		command.Server, command.Device = args[1], args[2]
+		if len(args) == 4 {
+			command.Fingerprint = args[3]
+		}
+	case "prove":
+		if len(args) != 3 {
+			return errors.New("usage: prove machine-UUID reservation-version")
+		}
+		version, err := strconv.ParseInt(args[2], 10, 64)
+		if err != nil {
+			return errors.New("invalid reservation version")
+		}
+		command.Machine, command.Version = args[1], version
+	case "disable":
+		if len(args) != 1 {
+			return errors.New("usage: disable")
+		}
+	default:
+		return errors.New("unknown machine command")
+	}
+	if err := managed.Write(filepath.Join(r.Control, "command.json"), command); err != nil {
+		return err
+	}
+	fmt.Printf("Submitted %s. Use status to check the result.\n", command.ID)
+	return nil
+}
+
+func serve(r *managed.Runtime) error {
+	sid, _, _, err := windows.LookupSID("", servicePrincipal)
+	if err != nil {
+		return err
+	}
+	member, err := windows.Token(0).IsMember(sid)
+	if err != nil {
+		return err
+	}
+	if !member {
+		return errors.New("start the machine runtime through QuietDeskManaged")
+	}
+	if err := r.Load(); err != nil {
+		return err
+	}
+	defer r.Close()
+	if _, err := os.Stdout.Write([]byte{1}); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		cancel()
+	}()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if err := r.Tick(ctx); err != nil {
+			log.Print("machine status update: ", err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	shutdown, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	return r.Stop(shutdown)
+}
+
+func initialize(r *managed.Runtime, base string) error {
+	sid, _, _, err := windows.LookupSID("", servicePrincipal)
+	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(base, 0700); err != nil {
+		return err
+	}
+	for _, entry := range []struct{ path, service, readers string }{
+		{r.Private, "FA", ""},
+		{r.Control, "FRFX", ""},
+		{r.Public, "FA", "(A;OICI;FRFX;;;IU)"},
+	} {
+		desc, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;" +
+			entry.service + ";;;" + sid.String() + ")" + entry.readers)
+		if err != nil {
+			return err
+		}
+		dacl, _, err := desc.DACL()
+		if err != nil {
+			return err
+		}
+		if err := os.Mkdir(entry.path, 0700); err != nil {
+			return err
+		}
+		if err := windows.SetNamedSecurityInfo(entry.path, windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func protect(data []byte) ([]byte, error) {
+	input, output := blob(data), windows.DataBlob{}
+	err := windows.CryptProtectData(&input, nil, nil, 0, nil,
+		windows.CRYPTPROTECT_LOCAL_MACHINE|windows.CRYPTPROTECT_UI_FORBIDDEN, &output)
+	return copyBlob(output, err)
+}
+
+func unprotect(data []byte) ([]byte, error) {
+	input, output := blob(data), windows.DataBlob{}
+	err := windows.CryptUnprotectData(&input, nil, nil, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &output)
+	return copyBlob(output, err)
+}
+
+func blob(data []byte) windows.DataBlob {
+	return windows.DataBlob{Size: uint32(len(data)), Data: unsafe.SliceData(data)}
+}
+
+func copyBlob(output windows.DataBlob, err error) ([]byte, error) {
+	if err != nil {
+		return nil, err
+	}
+	data := unsafe.Slice(output.Data, output.Size)
+	defer windows.LocalFree(windows.Handle(unsafe.Pointer(output.Data)))
+	defer clear(data)
+	return append([]byte(nil), data...), nil
+}

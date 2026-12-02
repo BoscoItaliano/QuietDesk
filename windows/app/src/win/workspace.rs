@@ -52,6 +52,16 @@ pub(super) const AUTHORIZED_DEVICES: usize = 1113;
 pub(super) const UPDATE_STATUS: usize = 1201;
 pub(super) const UPDATE_ACTION: usize = 1202;
 pub(super) const UPDATE_NOTES: usize = 1203;
+pub(super) const MACHINE_LOCAL: usize = 1204;
+pub(super) const MACHINE_DESKTOP: usize = 1205;
+pub(super) const MACHINE_DISABLE: usize = 1206;
+pub(super) const MACHINE_RESERVE: usize = 1207;
+pub(super) const MACHINE_LOOKUP: usize = 1208;
+pub(super) const MACHINE_CONFIRM: usize = 1209;
+pub(super) const MACHINE_REVOKE: usize = 1210;
+pub(super) const MACHINE_ID: usize = 1211;
+pub(super) const MACHINE_OWNER: usize = 1212;
+pub(super) const MACHINE_DEVICE: usize = 1213;
 pub(super) const AUTO_CHECK_UPDATES: usize = 1204;
 pub(super) const AUTO_INSTALL_UPDATES: usize = 1205;
 pub(super) const NEW_CONNECTION: usize = 1301;
@@ -333,6 +343,7 @@ pub(super) struct Workspace {
     page: Cell<Page>,
     sharing_page: Cell<Page>,
     settings_page: Cell<Page>,
+    managed_install: bool,
     device_count: Cell<usize>,
     record_count: Cell<usize>,
     draft_available: Cell<bool>,
@@ -863,7 +874,24 @@ impl Workspace {
             ],
         )?;
         if managed_install {
-            add(Area::Page(Updates), &[(section, 0, "受管安装", 14, 278, -14, 24), (label, 0, "请联系管理员使用受管安装包维护此版本。", 14, 314, -14, 26)])?;
+            add(
+                Area::Page(Updates),
+                &[
+                    (section, 0, "受管机器", 14, 269, -14, 24),
+                    (label, MACHINE_LOCAL, "", 14, 296, -14, 21),
+                    (label, MACHINE_DESKTOP, "", 14, 320, -14, 21),
+                    (label, 0, "管理员运行 QuietDeskMachine.exe 登记及证明。", 14, 344, -14, 21),
+                    (Button, MACHINE_DISABLE, "停用机器身份…", 14, 371, 130, 28),
+                    (Button, MACHINE_RESERVE, "提交本机登记", 154, 371, 128, 28),
+                    (Button, MACHINE_DEVICE, "本机设备 UUID…", 292, 371, 147, 28),
+                    (label, 0, "机器 UUID", 14, 408, 91, 22),
+                    (entry, MACHINE_ID, "", 105, 404, -14, 28),
+                    (Button, MACHINE_LOOKUP, "查询", 14, 438, 66, 28),
+                    (Button, MACHINE_CONFIRM, "确认绑定…", 90, 438, 98, 28),
+                    (Button, MACHINE_REVOKE, "永久撤销…", 198, 438, 98, 28),
+                    (label, MACHINE_OWNER, "登录机器所在服务器的所有者账号。", 14, 468, -14, 21),
+                ],
+            )?;
         } else {
             add(
                 Area::Page(Updates),
@@ -882,6 +910,7 @@ impl Workspace {
             page: Cell::new(Connection),
             sharing_page: Cell::new(Sharing),
             settings_page: Cell::new(Keyboard),
+            managed_install,
             device_count: Cell::new(0),
             record_count: Cell::new(0),
             draft_available: Cell::new(false),
@@ -1330,7 +1359,7 @@ impl Workspace {
             Page::Privacy => full(160, 313),
             Page::Updates => {
                 full(160, 252);
-                full(261, 397);
+                full(261, if self.managed_install { 490 } else { 397 });
             }
             Page::Tailscale => columns(160, 456),
             Page::AccountLines => {
@@ -1448,6 +1477,7 @@ impl Workspace {
             | ACCOUNT_ENROLL | ACCOUNT_LOOKUP | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER | ACCOUNT_RESET | ACCOUNT_FILES | ACCOUNT_MAPPING | ID_OPEN
             | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO
             | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => ButtonKind::Secondary,
+            MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => ButtonKind::Secondary,
             _ => return false,
         };
         self.theme.borrow().draw_button(item, button);

@@ -4,8 +4,40 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 pub const SERVICE_NAME: &str = "QuietDeskManaged";
 
+const WORKER: &str = "QuietDeskMachine.exe";
+
+fn install_directory() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None).ok()?;
+        let directory = std::path::PathBuf::from(std::ffi::OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(Some(path.0.cast()));
+        Some(directory.join("QuietDesk Managed"))
+    }
+}
+
 pub fn is_managed_app() -> bool {
-    std::env::current_exe().ok().and_then(|path| path.file_name().map(|name| name.eq_ignore_ascii_case("QuietDesk-Managed.exe"))).unwrap_or(false)
+    let Some(directory) = install_directory() else { return false };
+    let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) else { return false };
+    std::fs::canonicalize(directory.join("QuietDesk-Managed.exe")).is_ok_and(|installed| exe == installed)
+}
+
+pub fn machine_status() -> Option<serde_json::Value> {
+    let path = install_directory()?.join("MachineState").join("Public").join("status.json");
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+pub fn disable(window: windows::Win32::Foundation::HWND) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{PCWSTR, w};
+    let Some(directory) = install_directory() else { return false };
+    let path: Vec<_> = directory.join(WORKER).as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe { ShellExecuteW(Some(window), w!("runas"), PCWSTR(path.as_ptr()), w!("disable"), None, SW_SHOWNORMAL).0 as isize > 32 }
 }
 
 pub fn status_text() -> &'static str {

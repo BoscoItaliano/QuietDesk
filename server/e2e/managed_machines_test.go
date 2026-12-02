@@ -1,9 +1,11 @@
 package e2e
 
 import (
+	"path/filepath"
 	"testing"
 
 	"quietdesk/account/kernel"
+	"quietdesk/account/managed"
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/accounts"
 )
@@ -96,4 +98,126 @@ func TestManagedMachineUsesSeparateKernelCredential(t *testing.T) {
 	waitSnapshot(t, owner.Kernel, func(s kernel.Snapshot) bool {
 		return len(s.Devices) == 2 && s.Devices[0].ManagedMachine == nil && s.Devices[1].ManagedMachine == nil
 	})
+}
+
+func TestWindowsMachineRuntimeEnrollmentRevocationAndDisable(t *testing.T) {
+	f := runServer(t)
+	ctx := t.Context()
+	login := func(username string) installation {
+		t.Helper()
+		if _, err := f.service.Accounts.CreateAdmin(ctx, accounts.NewAccount{Username: username, Password: password}); err != nil {
+			t.Fatal(err)
+		}
+		device := openKernel(t, f.url, "Same Windows workstation")
+		if err := device.LoginPassword(kernel.PasswordLogin{Username: username, Password: password}); err != nil {
+			t.Fatal(err)
+		}
+		waitSnapshot(t, device.Kernel, func(s kernel.Snapshot) bool { return s.Phase == kernel.LoggedIn })
+		return device
+	}
+	owner, otherUser := login("windows-owner"), login("windows-other")
+	dir := t.TempDir()
+	// The Windows executable supplies DPAPI. This fixture exercises the same durable
+	// runtime with an isolated temporary store and a real signed loopback service.
+	copyBytes := func(data []byte) ([]byte, error) { return append([]byte(nil), data...), nil }
+	restart := func() *managed.Runtime {
+		r := &managed.Runtime{Private: dir, Control: dir, Public: dir, Seal: copyBytes, Open: copyBytes, AllowLoopback: true}
+		t.Cleanup(r.Close)
+		if err := r.Load(); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	read := func(r *managed.Runtime, command *managed.Command) managed.Status {
+		t.Helper()
+		if command != nil {
+			if err := managed.Write(filepath.Join(dir, "command.json"), command); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var status managed.Status
+		if err := managed.Read(filepath.Join(dir, "status.json"), &status); err != nil {
+			t.Fatal(err)
+		}
+		return status
+	}
+	enroll := func(r *managed.Runtime, sequence string) (managed.Status, wire.ManagedMachineStatus) {
+		t.Helper()
+		status := read(r, &managed.Command{ID: sequence + "-provision", Action: "provision", Server: f.url, Device: owner.Snapshot().Device.UUID})
+		if status.Reservation == nil || status.Disabled || status.Error != nil || status.Server != f.url {
+			t.Fatalf("runtime provision = %+v", status)
+		}
+		pending, err := owner.ManageMachine(ctx, *status.Reservation)
+		if err != nil || pending.State != wire.MachinePending {
+			t.Fatalf("reserve = %+v, %v", pending, err)
+		}
+		confirm := wire.ManagedMachineOwnerRequest{Action: wire.MachineConfirm, ID: pending.ID, Version: pending.Version}
+		if _, err := owner.ManageMachine(ctx, confirm); kernel.PublicError(err).Code != string(wire.CodeDeviceConflict) {
+			t.Fatalf("owner confirmed without proof: %v", err)
+		}
+		out := read(r, &managed.Command{ID: sequence + "-proof", Action: "prove", Machine: pending.ID, Version: pending.Version})
+		if out.Machine == nil || out.Machine.State != wire.MachineProved || out.Machine.OnlineRole != "" {
+			t.Fatalf("proof appeared online: %+v", out)
+		}
+		if _, err := otherUser.ManageMachine(ctx, confirm); err == nil {
+			t.Fatal("another user's confirmation succeeded")
+		}
+		if _, err := owner.ManageMachine(ctx, confirm); err != nil {
+			t.Fatal(err)
+		}
+		return status, pending
+	}
+	r := restart()
+	first, pending := enroll(r, "first")
+	r.Close()
+	r = restart()
+	out := read(r, nil)
+	if out.Machine == nil || out.Machine.OnlineRole != wire.MachineAgent {
+		t.Fatalf("restart did not resume the agent-only heartbeat: %+v", out)
+	}
+	inspect := wire.ManagedMachineOwnerRequest{Action: wire.MachineInspect, ID: pending.ID}
+	if _, err := otherUser.ManageMachine(ctx, inspect); err == nil {
+		t.Fatal("another user could inspect the owner binding")
+	}
+	revoke := wire.ManagedMachineOwnerRequest{Action: wire.MachineRevoke, ID: pending.ID, Version: pending.Version}
+	if _, err := owner.ManageMachine(ctx, revoke); err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	r = restart()
+	out = read(r, nil)
+	if !out.Retired || out.Machine != nil || out.ReportError == nil || out.ReportError.Code != string(wire.CodeDeviceRevoked) {
+		t.Fatalf("revoked key rejoined after restart: %+v", out)
+	}
+	r.Close()
+	r = restart()
+	if out := read(r, nil); !out.Retired || out.Machine != nil {
+		t.Fatalf("terminal state was not durable: %+v", out)
+	}
+	out = read(r, &managed.Command{ID: "disable-revoked", Action: "disable"})
+	if !out.Disabled || out.Reservation != nil || out.Error != nil {
+		t.Fatalf("disable retained retired credential: %+v", out)
+	}
+	second, binding := enroll(r, "second")
+	if first.Reservation.ID == second.Reservation.ID || first.Reservation.SignPub == second.Reservation.SignPub {
+		t.Fatal("new enrollment reused the revoked identity")
+	}
+	if out = read(r, nil); out.Machine == nil || out.Machine.OnlineRole != wire.MachineAgent {
+		t.Fatalf("second machine never came online: %+v", out)
+	}
+	out = read(r, &managed.Command{ID: "disable-bound", Action: "disable"})
+	if !out.Disabled || out.Reservation != nil || out.Error != nil {
+		t.Fatalf("disable failed: %+v", out)
+	}
+	inspect.ID = binding.ID
+	bound, err := owner.ManageMachine(ctx, inspect)
+	if err != nil || bound.State != wire.MachineBound || bound.OnlineRole != "" {
+		t.Fatalf("disable changed the owner binding or left the lease active: %+v, %v", bound, err)
+	}
+	if owner.Snapshot().Device.UUID != second.Reservation.DeviceUUID {
+		t.Fatal("machine disable changed the existing personal device identity")
+	}
 }

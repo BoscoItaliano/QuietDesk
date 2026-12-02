@@ -56,11 +56,13 @@ fi
 for arch in "${arches[@]}"; do
     case "$arch" in
         x64)
+            go_arch=amd64
             rust_target=x86_64-pc-windows-gnullvm
             objdump_bin=x86_64-w64-mingw32-objdump
             pe_pattern='PE32+ executable (GUI) x86-64'
             ;;
         arm64)
+            go_arch=arm64
             rust_target=aarch64-pc-windows-gnullvm
             objdump_bin=aarch64-w64-mingw32-objdump
             pe_pattern='PE32+ executable (GUI) Aarch64'
@@ -73,6 +75,10 @@ for arch in "${arches[@]}"; do
     fi
     (cd windows && cargo build --locked --release --target "$rust_target" -p quietdesk-app "${bins[@]}")
     built="$CARGO_TARGET_DIR/$rust_target/release"
+    if [[ "$managed_service" == true ]]; then
+        (cd account && CGO_ENABLED=0 GOOS=windows GOARCH="$go_arch" go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w" \
+            -o "$built/QuietDeskMachine.exe" ./cmd/quietdesk-managed-windows)
+    fi
     if [[ "$build_only" == true ]]; then
         continue
     fi
@@ -88,7 +94,7 @@ for arch in "${arches[@]}"; do
 
     if [[ "$managed_service" == true ]]; then
         mkdir -p "$output/managed-input/$arch"
-        cp "$built/QuietDeskManagedService.exe" "$output/managed-input/$arch/"
+        cp "$built/QuietDeskManagedService.exe" "$built/QuietDeskMachine.exe" "$output/managed-input/$arch/"
     fi
 
     archive="$output/QuietDesk-$version-Windows-$arch.zip"

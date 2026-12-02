@@ -8,7 +8,7 @@ use super::account_lines::{
 use super::account_synced_relay::{self, Reference as RelayReference};
 use super::account_ui::*;
 use quietdesk_core::account::{DeviceId, SessionId, account_address, parse_account_address};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::account_host::ApprovalChoice;
@@ -21,6 +21,7 @@ use super::settings::{
 };
 use super::tailnet::{Panel as TailnetPanel, ViewerTarget};
 use super::util::{display_label, from_wide, wide};
+use super::desktop_session::DesktopLease;
 use super::workspace::*;
 use super::{device_table, displays, qr_dialog, relay_dialog};
 use quietdesk_core::display::RemoteDisplayInfo;
@@ -119,10 +120,22 @@ struct Main {
     viewers: Vec<(canvas::ViewerWindow, Option<ViewerHistory>)>,
     updater: super::update::WindowUpdater,
     managed_install: bool,
+    machine_result: Option<(super::account::Membership, Value)>,
     tailnet: TailnetPanel,
     account: AccountSlot,
     account_ui: super::account_ui::Ui,
     account_share: ShareState,
+}
+
+fn machine_state_label(state: &Value) -> &str {
+    match state.as_str() {
+        Some("pending") => "等待本机证明",
+        Some("proved") => "已证明 · 等待所有者确认",
+        Some("bound") => "已绑定",
+        Some("detached") => "已解绑",
+        Some("revoked") => "已撤销",
+        _ => "机器状态不可用",
+    }
 }
 
 impl Drop for Main {
@@ -174,9 +187,131 @@ impl Main {
         self.modal_prompt_open.store(false, Ordering::Release);
     }
 
+    fn refresh_machine_controls(&self) {
+        let status = crate::managed::machine_status();
+        let live = status.as_ref();
+        let online = |status: &Value| status["machine"]["onlineUntil"].as_i64().is_some_and(|until| until > super::account::unix_time());
+        let text = match live {
+            Some(status) if status["retired"] == true => "机器身份已撤销或解绑",
+            Some(status) if online(status) && status["reportError"].is_object() => "机器租约尚有效 · 最近报告失败",
+            Some(status) if online(status) => "已收到机器心跳",
+            Some(status) if status["reportError"].is_object() => "机器心跳不可用",
+            Some(status) if status["reservation"].is_object() => "已登记本机身份 · 等待确认或心跳",
+            Some(status) if status["disabled"] == true => "本机机器身份已停用",
+            Some(status) if status["error"].is_object() => "机器身份操作未完成",
+            Some(_) => "机器身份未启用",
+            None => "等待读取机器身份状态",
+        };
+        self.set_text(MACHINE_LOCAL, text);
+        let text = match DesktopLease::acquire().initial_status() {
+            Err(wait) => wait.message(),
+            Ok(()) if !self.account_share.sharing => "当前用户会话 · 桌面共享未开启",
+            Ok(()) if self.settings.allow_control => "当前用户会话 · 桌面可共享 · 键鼠须经连接授权",
+            Ok(()) => "当前用户会话 · 桌面可共享 · 键鼠已关闭",
+        };
+        self.set_text(MACHINE_DESKTOP, text);
+        let snapshot = self.account.get().and_then(|account| account.snapshot());
+        let member = snapshot.as_ref().and_then(|state| state.membership());
+        let supported = snapshot.as_ref().is_some_and(|state| state.server.features.managed_machines);
+        let ready = !self.account_ui.dirty && member.is_some() && supported;
+        let result = self
+            .machine_result
+            .as_ref()
+            .filter(|(owner, reply)| Some(owner) == member.as_ref() && self.text(MACHINE_ID).parse::<Uuid>().ok().is_some_and(|id| reply["id"] == json!(id)));
+        let reserve = live.zip(snapshot.as_ref()).is_some_and(|(status, state)| {
+            !status["retired"].as_bool().unwrap_or_default()
+                && !status["machine"].is_object()
+                && status["server"] == state.server.url
+                && status["reservation"]["deviceUUID"] == json!(state.device.uuid)
+        });
+        let owner_status = if member.is_none() {
+            "登录机器所在服务器的所有者账号。".into()
+        } else if !supported {
+            "当前账号服务器未启用机器登记。".into()
+        } else if self.account_ui.dirty {
+            "正在处理账号请求…".into()
+        } else if let Some((_, reply)) = result {
+            let presence = if reply["onlineUntil"].as_i64().is_some_and(|until| until > super::account::unix_time()) {
+                "机器在线"
+            } else {
+                "未收到有效机器心跳"
+            };
+            format!("{} · {} · 版本 {}", machine_state_label(&reply["state"]), presence, reply["version"])
+        } else if let Some(error) = live.and_then(|status| status["error"]["message"].as_str()) {
+            error.to_owned()
+        } else {
+            "提交本机登记，或输入已有机器 UUID 查询。".into()
+        };
+        self.set_text(MACHINE_OWNER, &owner_status);
+        for (id, enabled) in [
+            (MACHINE_RESERVE, ready && reserve),
+            (MACHINE_DEVICE, member.is_some()),
+            (MACHINE_DISABLE, live.is_some_and(|status| status["reservation"].is_object())),
+            (MACHINE_LOOKUP, ready),
+            (MACHINE_CONFIRM, ready && result.is_some_and(|(_, reply)| reply["state"] == "proved")),
+            (MACHINE_REVOKE, ready && result.is_some_and(|(_, reply)| reply["state"] != "revoked")),
+        ] {
+            let _ = unsafe { EnableWindow(self.item(id), enabled) };
+        }
+    }
+
+    fn machine_command(&mut self, id: usize) {
+        if id == MACHINE_DISABLE {
+            if self.confirm_account_action("停用本机机器身份并移除本地凭据？如需永久撤销，请使用所有者账号撤销绑定。") && !crate::managed::disable(self.window)
+            {
+                self.alert("停用请求未启动。请由本机管理员确认 Windows 授权。");
+            }
+            return;
+        }
+        let Some(account) = self.account.get() else { return };
+        let Some(state) = account.snapshot() else { return };
+        let Some(member) = state.membership() else { return };
+        if id == MACHINE_DEVICE {
+            let details = wide(&format!("{}\n{}", state.server.url, state.device.uuid));
+            self.modal_prompt_open.store(true, Ordering::Release);
+            unsafe { MessageBoxW(Some(self.window), PCWSTR(details.as_ptr()), w!("本机账号设备 UUID"), MB_OK | MB_ICONINFORMATION) };
+            self.modal_prompt_open.store(false, Ordering::Release);
+            return;
+        }
+        let desktop = DesktopLease::acquire();
+        if !state.server.features.managed_machines || self.account_ui.dirty || desktop.initial_status().is_err() {
+            return;
+        }
+        let params = if id == MACHINE_RESERVE {
+            let Some(status) = crate::managed::machine_status() else { return };
+            if status["server"] != state.server.url || status["reservation"]["deviceUUID"] != json!(state.device.uuid) {
+                return self.alert("登记请求与当前服务器或本机设备 UUID 不匹配。");
+            }
+            status["reservation"].clone()
+        } else {
+            let Ok(machine) = self.text(MACHINE_ID).parse::<Uuid>() else { return self.alert("请输入机器 UUID。") };
+            if id == MACHINE_LOOKUP {
+                json!({"action":"inspect","id":machine})
+            } else {
+                let Some((owner, reply)) = &self.machine_result else { return };
+                if owner != &member || reply["id"] != json!(machine) {
+                    return self.alert("请先查询此机器。");
+                }
+                let target = reply["deviceUUID"].as_str().unwrap_or("已解绑");
+                let action = if id == MACHINE_CONFIRM { "confirm" } else { "revoke" };
+                let prompt = if id == MACHINE_CONFIRM { "确认此机器的证明并建立绑定？" } else { "永久撤销此机器凭据？" };
+                if !self.confirm_account_action(&format!("{prompt}\n\n机器 {machine}\n目标设备 {target}\n{}", machine_state_label(&reply["state"]))) {
+                    return;
+                }
+                if desktop.check().is_err() {
+                    return;
+                }
+                json!({"action":action,"id":machine,"version":reply["version"]})
+            }
+        };
+        self.account_ui.begin(account, "account.machines.manage", params, Action::Machine(member));
+        self.refresh_machine_controls();
+    }
+
     fn refresh_update_controls(&self) {
         if self.managed_install {
             self.set_text(UPDATE_STATUS, crate::managed::status_text());
+            self.refresh_machine_controls();
             return;
         }
         self.set_text(UPDATE_STATUS, &self.updater.status_text);
@@ -543,7 +678,7 @@ impl Main {
             }
         }
         let account_reply = self.account_ui.poll();
-        if let Some((Action::IdReport(owner), Err(error))) = &account_reply
+        if let Some((Action::IdReport(owner) | Action::Machine(owner), Err(error))) = &account_reply
             && account.snapshot().and_then(|state| state.membership()).as_ref() == Some(owner)
         {
             self.alert(&error.message);
@@ -551,6 +686,15 @@ impl Main {
         if let Some((action, Ok(reply))) = account_reply {
             match action {
                 Action::Update | Action::IdSetting => {}
+                Action::Machine(owner) => {
+                    if account.snapshot().and_then(|state| state.membership()).as_ref() == Some(&owner) {
+                        if let Some(id) = reply["id"].as_str() {
+                            self.set_text(MACHINE_ID, id);
+                        }
+                        self.machine_result = Some((owner, reply));
+                    }
+                    self.refresh_machine_controls();
+                }
                 Action::IdLists { owner, updated } => {
                     if account.snapshot().and_then(|state| state.membership()).as_ref() == Some(&owner) {
                         match serde_json::from_value::<Lists>(reply) {
@@ -631,6 +775,10 @@ impl Main {
             return;
         };
         let member = state.membership();
+        if self.machine_result.as_ref().is_some_and(|(owner, _)| Some(owner) != member.as_ref()) {
+            self.machine_result = None;
+            self.set_text(MACHINE_ID, "");
+        }
         let signed_in = member.is_some();
         self.workspace.show_account(signed_in);
         self.refresh_account_lines(&state, account.error().as_deref());
@@ -2387,6 +2535,9 @@ impl Main {
                 BN_CLICKED,
             ) => {
                 self.workspace.navigate(id);
+                if self.managed_install && self.workspace.page() == Page::Updates {
+                    self.refresh_update_controls();
+                }
                 if self.host_code_visible && self.workspace.page() != Page::Sharing {
                     self.host_code_visible = false;
                     self.refresh_host_code();
@@ -2556,6 +2707,10 @@ impl Main {
             (MAC_MODIFIERS, CBN_SELCHANGE) => {
                 self.settings.mac_modifiers = if chosen(self, id) == 0 { MacModifierMapping::CommandAsControl } else { MacModifierMapping::Standard };
                 self.save();
+            }
+            (MACHINE_ID, EN_CHANGE) if self.managed_install => self.refresh_machine_controls(),
+            (MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE, BN_CLICKED) if self.managed_install => {
+                self.machine_command(id)
             }
             (UPDATE_ACTION, BN_CLICKED) if self.managed_install => self.refresh_update_controls(),
             (UPDATE_ACTION, BN_CLICKED) => {
@@ -3064,6 +3219,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             viewers: Vec::new(),
             updater,
             managed_install,
+            machine_result: None,
             tailnet: TailnetPanel::default(),
             account: AccountSlot::default(),
             account_ui: super::account_ui::Ui::default(),
@@ -3116,6 +3272,9 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             ADDRESS | PORT | CODE => {
                 SendMessageW(window, WM_COMMAND, Some(WPARAM(CONNECT)), Some(LPARAM(0)));
             }
+            MACHINE_ID => {
+                SendMessageW(window, WM_COMMAND, Some(WPARAM(MACHINE_LOOKUP)), Some(LPARAM(0)));
+            }
             RECENT => {
                 SendMessageW(window, WM_COMMAND, Some(WPARAM(RECENT | (LBN_DBLCLK as usize) << 16)), Some(LPARAM(0)));
             }
@@ -3132,7 +3291,8 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT
             | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET
             | TAB_ACCOUNT_LINES | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD
-            | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT => {
+            | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT
+            | MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             id if account_lines::command(id).is_some() => {

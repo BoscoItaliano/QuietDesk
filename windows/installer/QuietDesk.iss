@@ -146,6 +146,7 @@ Name: "autostart"; Description: "登录 Windows 后自动启动 QuietDesk(&A)"; 
 [Files]
 #ifdef ManagedServicePath
 Source: "{#ManagedServicePath}"; DestDir: "{app}"; DestName: "QuietDeskManagedService.exe"; Flags: ignoreversion
+Source: "{#ManagedMachinePath}"; DestDir: "{app}"; DestName: "QuietDeskMachine.exe"; Flags: ignoreversion
 #endif
 Source: "{#BinaryPath}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 Source: "{#ExtractFileDir(BinaryPath)}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

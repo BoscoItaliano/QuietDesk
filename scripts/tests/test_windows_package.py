@@ -60,6 +60,7 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
             "suffix = '-Managed' if 'ManagedServicePath' in defines else ''\n"
             "if suffix:\n"
             "    assert pathlib.Path(defines['ManagedServicePath']).is_file()\n"
+            "    assert pathlib.Path(defines['ManagedMachinePath']).is_file()\n"
             "    assert any(arg.startswith('/Smanaged=') for arg in sys.argv[1:])\n"
             "out = pathlib.Path(defines['OutputDir']) / f\"QuietDesk-{defines['MyAppVersion']}-Windows-{defines['TargetArch']}{suffix}-Setup.exe\"\n"
             f"out.write_bytes(bytes.fromhex('{stub_hex}'))\n",
@@ -124,13 +125,14 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
             },
         )
 
-    def test_managed_build_verifies_both_payloads_and_keeps_portable_archive(self):
+    def test_managed_build_signs_all_payloads_and_keeps_portable_archive(self):
         dist = self.work / "dist"
         for arch, machine in module.EXPECTED_EXE_MACHINE.items():
             portable = self.make_portable_zip(dist, "0.8.0", arch, synthetic_pe(machine))
             service = dist / "managed-input" / arch / "QuietDeskManagedService.exe"
             service.parent.mkdir(parents=True)
             service.write_bytes(synthetic_pe(machine))
+            service.with_name("QuietDeskMachine.exe").write_bytes(synthetic_pe(machine, subsystem=3))
         portable_before = portable.read_bytes()
         signing = Mock()
         signing.inno_argument.return_value = "/Smanaged=fixture $f"
@@ -145,6 +147,7 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
         self.assertEqual([(call.args[0].name, call.args[1]) for call in signing.sign_component.call_args_list],
                          [("QuietDesk.exe", "0.8.0.31"), ("QuietDeskManagedService.exe", "0.8.0.31")] * 2)
         self.assertEqual([call.args[0].name for call in signing.verify.call_args_list], [p.name for p in installers])
+        self.assertEqual([call.args[0].name for call in signing.sign.call_args_list], ["QuietDeskMachine.exe"] * 2)
         self.assertIn(installers[1].name, checksums.read_text())
         self.assertEqual(portable.read_bytes(), portable_before)
 
@@ -168,6 +171,7 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
         service = dist / "managed-input" / "x64" / "QuietDeskManagedService.exe"
         service.parent.mkdir(parents=True)
         service.write_bytes(synthetic_pe(0x8664))
+        service.with_name("QuietDeskMachine.exe").write_bytes(synthetic_pe(0x8664, subsystem=3))
         signing = Mock()
         signing.inno_argument.return_value = "/Smanaged=fixture $f"
         signing.verify.side_effect = ValueError("unexpected signer")

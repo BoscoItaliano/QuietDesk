@@ -56,6 +56,10 @@ impl DesktopLease {
         }))
     }
 
+    pub(super) fn initial_status(&self) -> Result<(), DesktopWait> {
+        self.0.map(drop)
+    }
+
     pub(super) fn release_after_return(&self, release: impl FnOnce() + Send + 'static) {
         if self.0.is_ok()
             && let Some(monitor) = MONITOR.get()
