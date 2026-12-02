@@ -310,11 +310,21 @@ pub trait HostPlatform {
 
 
 
+    fn supports_chat(&self) -> bool {
+        false
+    }
+
+    fn receive_chat(&mut self, _message: &Message, _peer: &PeerHandle) -> Result<()> {
+        Err(DeskError::invalid("当前未协商会话聊天"))
+    }
+
+    fn chat_command(&mut self, _id: Uuid, _command: ChatCommand, _peer: &PeerHandle) -> Result<()> {
+        Ok(())
+    }
 
 
 
-
-
+    fn session_capabilities(&mut self, _capabilities: &SessionCapabilities) {}
 
     fn supports_quality_presets(&self) -> bool {
         false
@@ -460,11 +470,18 @@ pub struct HostOptions {
 }
 
 #[derive(Debug)]
+pub enum ChatCommand {
+    Consent(bool),
+    Send(String),
+}
+
+#[derive(Debug)]
 pub enum HostCommand {
     /// The user ended the session; a subscribed viewer is told so and does not reconnect by itself.
     End,
     AllowControl(bool),
     Clipboard(bool),
+    Chat(Uuid, ChatCommand),
     SelectDisplay(Option<u32>),
     RefreshDisplays,
 }
@@ -812,6 +829,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
                         self.options.clipboard = enabled;
                         self.clipboard.as_ref().map_or(Ok(()), |copy| copy.preferences(enabled, !self.paused))
                     }
+                    Some(HostCommand::Chat(id, command)) => {
+                        self.platform.chat_command(id, command, self.peer).and_then(|()| self.publish_permission_snapshot())
+                    }
                     Some(HostCommand::RefreshDisplays) => self.change_display(DisplayChange::Refresh, events).await,
                     Some(HostCommand::SelectDisplay(id)) => self.change_display(DisplayChange::Local(id), events).await,
                 },
@@ -896,6 +916,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
         } else {
             if self.platform.permission_snapshot().is_some() {
                 implemented.push(SessionCapability::SessionPermissions);
+                if self.platform.supports_chat() {
+                    implemented.push(SessionCapability::TextChat);
+                }
             }
             if self.platform.supports_quality_presets() {
                 implemented.push(SessionCapability::QualityPreset);
@@ -1609,8 +1632,12 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     let snapshot = scope.gate.snapshot().message(&self.capabilities)?.ok_or_else(|| DeskError::invalid("技术员端未协商临时协助权限"))?;
                     self.peer.send(&snapshot)?;
                 } else {
+                    self.platform.session_capabilities(&self.capabilities);
                     self.publish_permission_snapshot()?;
                 }
+            }
+            MessageKind::SessionChat if self.capabilities.supports(SessionCapability::TextChat) => {
+                self.platform.receive_chat(&message, self.peer)?;
             }
             MessageKind::DeviceIdentity if self.options.device_id.is_some() => {
                 let mut identity: DeviceIdentity = message.read_json()?;

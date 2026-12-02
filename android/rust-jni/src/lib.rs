@@ -20,6 +20,9 @@ use jni_ffi::{
     JNIEnv, jboolean, jbyteArray, jclass, jfloatArray, jint, jlong, jstring, make_jbyte_array,
     make_jfloat_array, make_jstring, read_jbyte_array, read_jstring,
 };
+use quietdesk_core::capabilities::{SessionCapabilities, SessionCapability};
+use quietdesk_core::host::ChatCommand;
+use quietdesk_core::session_chat::SessionChatEvent;
 use quietdesk_core::session_permissions::{SessionPermission, SessionPermissionSnapshot};
 use quietdesk_core::account::parse_account_address;
 use quietdesk_core::audio::{AudioPlayout, INTERLEAVED_SAMPLES};
@@ -258,6 +261,8 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum BridgeCommand {
+    ChatConsent { allowed: bool },
+    SendChat { text: String },
     Disconnect,
     Idle {
         idle: bool,
@@ -382,6 +387,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
             "sessionID": snapshot.map(|s| s.session_id),
             "input": permissions.map(|p| p.contains(SessionPermission::INPUT)),
             "power": permissions.map(|p| p.contains(SessionPermission::POWER)),
+            "chat": permissions.map(|p| p.contains(SessionPermission::CHAT)),
             "filesToHost": permissions.map(|p| p.contains(SessionPermission::FILES_TO_HOST)),
             "clipboardToHost": permissions.map(|p| p.contains(SessionPermission::CLIPBOARD_TO_HOST)),
             "clipboardToViewer": permissions.map(|p| p.contains(SessionPermission::CLIPBOARD_TO_VIEWER)),
@@ -392,11 +398,33 @@ impl ViewerPlatform for BridgeViewerPlatform {
 
 
 
+    fn supports_chat(&self) -> bool {
+        true
+    }
+
+    fn chat_event(&mut self, event: SessionChatEvent) {
+        let event = match event {
+            SessionChatEvent::PeerConsent(allowed) => json!({ "event": "chatPeer", "allowed": allowed }),
+            SessionChatEvent::Text(text) => json!({ "event": "chatText", "text": text }),
+        };
+        self.shared.shared.lock().unwrap().events.push_back(event);
+    }
+
+    fn chat_local_consent(&mut self, allowed: bool) {
+        self.shared.shared.lock().unwrap().events.push_back(json!({ "event": "chatLocal", "allowed": allowed }));
+    }
+
+    fn chat_sent(&mut self, text: &str) {
+        self.shared.shared.lock().unwrap().events.push_back(json!({ "event": "chatText", "text": text, "local": true }));
+    }
 
 
-
-
-
+    fn session_capabilities(&mut self, capabilities: &SessionCapabilities) {
+        self.shared.shared.lock().unwrap().events.push_back(json!({
+            "event": "sessionCapabilities",
+            "chat": capabilities.supports(SessionCapability::TextChat),
+        }));
+    }
 
 
     fn tracks_desktop_action_replies(&self) -> bool {
@@ -1776,6 +1804,8 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
         }
     };
     match parsed {
+        BridgeCommand::ChatConsent { allowed } => send_one(ViewerCommand::Chat(ChatCommand::Consent(allowed)).into()),
+        BridgeCommand::SendChat { text } => send_one(ViewerCommand::Chat(ChatCommand::Send(text)).into()),
         BridgeCommand::Disconnect => send_one(ViewerCommand::Disconnect.into()),
         BridgeCommand::Idle { idle } => send_one(ViewerControl::Idle(idle)),
         BridgeCommand::RetryNow => send_one(ViewerControl::RetryNow),

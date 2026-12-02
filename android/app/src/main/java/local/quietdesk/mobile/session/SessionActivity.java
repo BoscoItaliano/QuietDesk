@@ -250,6 +250,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean remoteScreenLocked;
     private boolean supportsDesktopActions;
     private JSONObject sessionPermissions;
+    private boolean supportsChat;
+    private final SessionChatPanel chat = new SessionChatPanel();
     private boolean supportsShowDesktop;
     private boolean supportsLockScreenAction;
     private boolean supportsRestartSystem;
@@ -1604,6 +1606,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     protected void onStop() {
         started = false;
+        chat.close();
         if (touchController != null) {
             touchController.cancelInteractions();
             touchController.releasePointerCaptureIfHeld();
@@ -1688,8 +1691,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 }
                 String kind = ev.optString("event", "");
                 switch (kind) {
+                    case "sessionCapabilities": {
+                        supportsChat = ev.optBoolean("chat");
+                        break;
+                    }
+                    case "chatPeer", "chatLocal", "chatText": {
+                        chat.receive(ev);
+                        break;
+                    }
                     case "sessionPermissions": {
                         sessionPermissions = ev.isNull("sessionID") ? null : ev;
+                        chat.permission(sessionPermissions != null && allows("chat"));
                         if (!canInjectControl()) {
                             touchController.cancelInteractions();
                             clearAllStickyModifiers();
@@ -1700,6 +1712,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     }
                     case "connected": {
                         sessionPermissions = null;
+                        supportsChat = false;
+                        chat.reset();
                         connected = true;
                         hostCanControl = ev.optBoolean("canControl", false);
                         supportsLiveSettings = ev.optBoolean("liveSettings", false);
@@ -2191,7 +2205,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean control = canInjectControl();
         boolean display = supportsLiveSettings || !remoteDisplays.isEmpty();
         boolean security = supportsSessionEffects || (supportsSessionUnlock && hostCanControl) || control;
-        boolean more = receivedFiles != null || supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions)) || touchController.getZoomScale() > 1.02f;
+        boolean more = supportsChat || receivedFiles != null || supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions)) || touchController.getZoomScale() > 1.02f;
         boolean system = control && allows("power") && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
         if (control || display || security || more || system) addSection("操作");
         if (control) {
@@ -2418,6 +2432,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void buildMorePage() {
         LinearLayout card = SessionWidgets.card(this);
+        if (supportsChat && sessionPermissions != null) {
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "会话聊天", null, true,
+                    () -> chat.show(this, allows("chat"), this::sendChatCommand)));
+        }
         if (receivedFiles != null && exportingFiles == null && !savingReceivedFiles) {
             SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "保存已接收的文件",
                     receivedFiles.size() + " 项", true, this::chooseReceivedFilesDirectory));
@@ -2458,6 +2476,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
 
 
+    private void sendChatCommand(Boolean consent, String text) {
+        try {
+            JSONObject command = consent == null ? new JSONObject().put("op", "sendChat").put("text", text)
+                    : new JSONObject().put("op", "chatConsent").put("allowed", consent);
+            NativeBridge.viewerCommand(sessionHandle, command.toString());
+        } catch (JSONException ignored) {}
+    }
 
     private void buildSystemPage() {
         LinearLayout card = SessionWidgets.card(this);

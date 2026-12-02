@@ -25,6 +25,8 @@ use crate::peer::{PeerEvent, PeerHandle, input_echo};
 use crate::reliability::{Attempt, AttemptProgress};
 use crate::tls::AuxiliaryRole;
 use crate::video::VideoPacket;
+use crate::host::ChatCommand;
+use crate::session_chat::{SessionChat, SessionChatEvent};
 use crate::session_permissions::{SessionPermission, SessionPermissionMirror, SessionPermissionSnapshot};
 use crate::wire::{self, Message, MessageKind};
 use quality::{AdaptiveQuality, Selection};
@@ -107,6 +109,7 @@ pub enum ViewerCommand {
     SessionEffects(SessionEffectsState),
     UnlockSession(String),
     DesktopAction(RemoteDesktopAction),
+    Chat(ChatCommand),
     Disconnect,
 }
 
@@ -214,6 +217,13 @@ pub trait ViewerPlatform {
         false
     }
     fn permission_snapshot_changed(&mut self, _snapshot: Option<SessionPermissionSnapshot>) {}
+    fn supports_chat(&self) -> bool {
+        false
+    }
+    fn chat_event(&mut self, _event: SessionChatEvent) {}
+    fn chat_local_consent(&mut self, _allowed: bool) {}
+    fn chat_sent(&mut self, _text: &str) {}
+    fn session_capabilities(&mut self, _capabilities: &SessionCapabilities) {}
     fn tracks_desktop_action_replies(&self) -> bool {
         self.tracks_tool_replies()
     }
@@ -271,6 +281,7 @@ struct SettingsRequest {
 struct ViewerSession<'a, P: ViewerPlatform> {
     capabilities: SessionCapabilities,
     permissions: SessionPermissionMirror,
+    chat: Option<SessionChat>,
     peer: &'a PeerHandle,
     platform: &'a mut P,
     hello: Option<Hello>,
@@ -336,6 +347,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     let mut session = ViewerSession {
         capabilities: SessionCapabilities::viewer(false, &[]),
         permissions: SessionPermissionMirror::default(),
+        chat: None,
         peer: &peer,
         video_capabilities: platform.video_capabilities(),
         tracks_tool_replies: platform.tracks_tool_replies(),
@@ -487,17 +499,36 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         match message.kind {
             MessageKind::CapabilityOffer => {
                 self.capabilities.receive(&message.payload)?;
+                self.platform.session_capabilities(&self.capabilities);
             }
             MessageKind::SessionPermissions => {
                 let removed = self.permissions.receive(&message, &self.capabilities)?;
                 let snapshot = self.permissions.snapshot().expect("accepted permission snapshot");
                 self.platform.permission_snapshot_changed(Some(snapshot));
+                if self.chat.is_none() {
+                    self.chat = SessionChat::new(snapshot.session_id, &self.capabilities);
+                }
+                if removed.contains(SessionPermission::CHAT) && let Some(chat) = &mut self.chat {
+                    chat.reset_consent();
+                    self.peer.send(&chat.set_consent(false)?)?;
+                    self.platform.chat_local_consent(false);
+                    self.platform.chat_event(SessionChatEvent::PeerConsent(false));
+                }
                 if removed.contains(SessionPermission::INPUT) {
                     self.cancel_input_replies(true)?;
                 }
                 if !snapshot.permissions().contains(SessionPermission::VIEW) {
                     self.host_ended = true;
                     return Err(DeskError::Network("远端已停止观看许可".into()));
+                }
+            }
+            MessageKind::SessionChat => {
+                let allowed = self.permits(SessionPermission::CHAT);
+                let chat = self.chat.as_mut().ok_or_else(|| DeskError::invalid("当前未协商会话聊天"))?;
+                if let Some(event) = chat.receive(&message, Instant::now().into_std())?
+                    && (allowed || matches!(event, SessionChatEvent::PeerConsent(_)))
+                {
+                    self.platform.chat_event(event);
                 }
             }
             MessageKind::Video => {
@@ -715,6 +746,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         }
         if self.platform.supports_permission_snapshots() {
             tool_capabilities.push(SessionCapability::SessionPermissions);
+            if self.platform.supports_chat() {
+                tool_capabilities.push(SessionCapability::TextChat);
+            }
         }
         self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), &tool_capabilities);
         if let Some(offer) = self.capabilities.initial_offer() {
@@ -1333,6 +1367,26 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     self.pending_desktop_action = Some((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
                 }
                 self.peer.send(&Message::json(MessageKind::DesktopActionRequest, &req)?)
+            }
+            ViewerCommand::Chat(command) => {
+                let allowed = self.permits(SessionPermission::CHAT);
+                let Some(chat) = &mut self.chat else { return Ok(()) };
+                match command {
+                    ChatCommand::Consent(consent) => {
+                        let consent = consent && allowed;
+                        self.peer.send(&chat.set_consent(consent)?)?;
+                        self.platform.chat_local_consent(consent);
+                        Ok(())
+                    }
+                    ChatCommand::Send(text) if allowed => {
+                        if let Ok(Some(message)) = chat.send(&text, Instant::now().into_std()) {
+                            self.peer.send(&message)?;
+                            self.platform.chat_sent(&text);
+                        }
+                        Ok(())
+                    }
+                    ChatCommand::Send(_) => Ok(()),
+                }
             }
             ViewerCommand::Disconnect => Ok(()),
         }

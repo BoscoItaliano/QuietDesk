@@ -35,6 +35,7 @@ import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.AccountHostTrustStore;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
+import local.quietdesk.mobile.session.SessionChatPanel;
 import local.quietdesk.mobile.storage.RelayNodeStore;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -168,6 +169,8 @@ public final class HostCaptureService extends Service {
     private final Runnable refreshTailnet = this::refreshTailnetPublication;
     private String relaySummary = "未配置";
     private boolean viewerConnected = false;
+    private final SessionChatPanel chat = new SessionChatPanel();
+    private String chatSessionId;
     private String viewerName = "";
     private String streamSummary = "";
     private String lastError = "";
@@ -235,8 +238,29 @@ public final class HostCaptureService extends Service {
 
 
 
+    public static boolean hasSessionChat() {
+        HostCaptureService svc = sActiveService;
+        return svc != null && svc.chatSessionId != null;
+    }
 
+    public static void closeSessionChat() {
+        HostCaptureService svc = sActiveService;
+        if (svc != null) svc.chat.close();
+    }
 
+    public static void showSessionChat(android.app.Activity activity) {
+        HostCaptureService svc = sActiveService;
+        if (svc == null || svc.chatSessionId == null) return;
+        String id = svc.chatSessionId;
+        svc.chat.show(activity, true, (consent, text) -> {
+            if (svc.hostHandle == 0 || !id.equals(svc.chatSessionId)) return;
+            try {
+                JSONObject command = consent == null ? new JSONObject().put("cmd", "sendChat").put("text", text)
+                        : new JSONObject().put("cmd", "chatConsent").put("allowed", consent);
+                NativeBridge.hostCommand(svc.hostHandle, command.put("id", id).toString());
+            } catch (JSONException ignored) {}
+        });
+    }
 
     public static void disconnectCurrentViewer() {
         HostCaptureService svc = sActiveService;
@@ -747,7 +771,26 @@ public final class HostCaptureService extends Service {
                         dirty = true;
                         break;
                     }
+                    case "chatAvailable": {
+                        mainHandler.post(() -> {
+                            if (hostHandle != handle) return;
+                            chat.reset();
+                            chatSessionId = ev.optBoolean("supported") ? ev.optString("id") : null;
+                            publishSnapshot();
+                        });
+                        break;
+                    }
+                    case "chatPeer", "chatLocal", "chatText": {
+                        mainHandler.post(() -> { if (hostHandle == handle) chat.receive(ev); });
+                        break;
+                    }
                     case "viewerDisconnected": {
+                        mainHandler.post(() -> {
+                            chatSessionId = null;
+                            chat.reset();
+                            updateForegroundBanner();
+                            publishSnapshot();
+                        });
                         if (idViewer.getAndSet(false)) mainHandler.post(this::lockAfterIDSession);
                         viewerConnected = false;
                         viewerName = "";

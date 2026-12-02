@@ -83,6 +83,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private TextView sharingTitle;
     private TextView viewerBanner;
     private Button disconnectViewerBtn;
+    private Button sessionChatBtn;
     private Button toggleShareBtn;
 
     private TextView a11yStatusText;
@@ -189,6 +190,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
 
     @Override
     protected void onStop() {
+        HostCaptureService.closeSessionChat();
         HostCaptureService.removeListener(this);
         account.removeListener(accountListener);
         super.onStop();
@@ -259,6 +261,10 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         disconnectParams.setMarginStart(dp(8));
         actions.addView(disconnectViewerBtn, disconnectParams);
         sharingCard.addView(actions, spaced(12));
+        sessionChatBtn = button("会话聊天", false);
+        sessionChatBtn.setVisibility(View.GONE);
+        sessionChatBtn.setOnClickListener(v -> HostCaptureService.showSessionChat(this));
+        sharingCard.addView(sessionChatBtn, spaced(8));
         content.addView(sharingCard, spaced(16));
 
         accountPanel = ui.vertical();
@@ -1095,6 +1101,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         }
     }
 
+
     private void renderSnapshot(HostCaptureService.HostSnapshot snap) {
         statusBadge.setText(snap.sharing ? "正在共享" : "未共享");
         statusBadge.setTextColor(snap.sharing ? ui.success : ui.muted);
@@ -1109,6 +1116,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
 
         boolean hasViewer = snap.sharing && snap.viewerConnected;
         disconnectViewerBtn.setVisibility(hasViewer ? View.VISIBLE : View.GONE);
+        sessionChatBtn.setVisibility(hasViewer && HostCaptureService.hasSessionChat() ? View.VISIBLE : View.GONE);
         if (hasViewer) {
             String name = snap.viewerName == null ? "" : snap.viewerName.trim();
             sharingTitle.setText(name.isEmpty() ? "远端已连接" : name + " 已连接");
