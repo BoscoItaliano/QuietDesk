@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 pub(super) enum Decision {
     View,
     Deny,
-    EnableControl,
+    SetControl(bool),
 }
 
 pub(super) enum Update {
@@ -232,7 +232,7 @@ async fn live_session(
                 }
                 choice = decisions.recv(), if reported => {
                     match choice {
-                        Some(Decision::EnableControl) => { let _ = commands.send(HostCommand::AllowControl(true)); }
+                        Some(Decision::SetControl(allowed)) => { let _ = commands.send(HostCommand::AllowControl(allowed)); }
                         _ => {}
                     }
                 }

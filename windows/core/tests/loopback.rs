@@ -1710,6 +1710,18 @@ async fn temporary_assistance_starts_in_view_only_and_cancellation_releases_inpu
         assert_eq!(mirror.snapshot().unwrap().permissions(), SessionPermission::VIEW | SessionPermission::INPUT);
         viewer.send(&input).unwrap();
         until("the approved key reaches the host", || !host_log.lock().unwrap().injected.is_empty()).await;
+        control.send(HostCommand::AllowControl(false)).unwrap();
+        mirror.receive(&next_assist_message(&mut incoming, MessageKind::SessionPermissions).await, &capabilities).unwrap();
+        assert_eq!(mirror.snapshot().unwrap().permissions(), SessionPermission::VIEW);
+        let key_events = || host_log.lock().unwrap().injected.iter().filter(|op| matches!(op, InjectOp::Key { .. })).count();
+        until("withdrawing input releases the held key", || key_events() == 2).await;
+        viewer.send(&input).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(key_events(), 2);
+        control.send(HostCommand::AllowControl(true)).unwrap();
+        mirror.receive(&next_assist_message(&mut incoming, MessageKind::SessionPermissions).await, &capabilities).unwrap();
+        viewer.send(&input).unwrap();
+        until("new local approval enables input again", || key_events() == 3).await;
     };
     {
         tokio::pin!(host, viewer_scenario);
@@ -1730,7 +1742,7 @@ async fn temporary_assistance_starts_in_view_only_and_cancellation_releases_inpu
         })
         .collect();
     let key = quietdesk_core::keymap::pc_key(0).unwrap();
-    assert_eq!(keystrokes, [(key, true), (key, false)], "a held key must be released during cancellation");
+    assert_eq!(keystrokes, [(key, true), (key, false), (key, true), (key, false)], "withdrawing permission and ending each release a held key");
     producer.abort();
 }
 

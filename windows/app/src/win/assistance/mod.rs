@@ -4,6 +4,7 @@ use super::util::{from_wide, wide};
 use session::{Decision, Update};
 use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
@@ -37,6 +38,8 @@ struct Window {
     status: HWND,
     session: Option<Session>,
     exit_requested: bool,
+    close_at: Option<Instant>,
+    live_control: Option<bool>,
     technician: String,
 }
 
@@ -112,6 +115,13 @@ impl Window {
     }
 
     fn tick(&mut self) {
+        if self.close_at.is_some_and(|deadline| Instant::now() >= deadline) {
+            self.close_at = None;
+            unsafe {
+                let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
         let Some(session) = &self.session else { return };
         loop {
             let update = match session.updates.try_recv() {
@@ -141,22 +151,29 @@ impl Window {
                     label(self.status, &format!("技术员  {}\r\n正在建立加密连接。", self.technician));
                 }
                 Update::Viewing(control) => {
-                    self.choices(false, !control);
+                    self.live_control = Some(control);
+                    self.choices(false, true);
+                    label(self.control, if control { "收回键鼠控制" } else { "允许键鼠控制" });
                     let status = if control { "正在共享屏幕，已允许键鼠控制。" } else { "正在共享屏幕，仅允许观看。" };
                     label(self.status, &format!("技术员  {}\r\n{status}", self.technician));
                 }
                 Update::Finished(reason) => {
+                    let completed = self.live_control.take().is_some() || !self.technician.is_empty() || *session.stop.borrow();
                     self.session = None;
                     self.technician.clear();
                     self.choices(false, false);
-                    self.idle(true);
+                    self.idle(!completed);
+                    enabled(self.end, false);
                     label(self.code, "");
+                    label(self.control, "允许键鼠控制");
                     label(self.end, "结束协助");
                     label(self.status, &reason);
                     if self.exit_requested {
                         unsafe {
-                            let _ = DestroyWindow(self.window);
+                            let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
+                    } else if completed {
+                        self.close_at = Some(Instant::now() + Duration::from_secs(2));
                     }
                     return;
                 }
@@ -173,7 +190,8 @@ impl Window {
                 }
                 CONTROL => {
                     self.choices(false, false);
-                    Decision::EnableControl
+                    let Some(allowed) = self.live_control else { return };
+                    Decision::SetControl(!allowed)
                 }
                 END => {
                     if unsafe { IsWindowEnabled(self.view).as_bool() } {
@@ -188,7 +206,7 @@ impl Window {
                 _ => return,
             };
             let _ = session.decisions.send(choice);
-        } else if id == JOIN || id == CREATE {
+        } else if self.close_at.is_none() && (id == JOIN || id == CREATE) {
             self.start(id == JOIN);
         }
     }
@@ -297,7 +315,22 @@ fn launch() -> windows::core::Result<()> {
         let view = button(w!("仅允许观看"), 20, 264, 106, VIEW)?;
         let control = button(w!("允许键鼠控制"), 133, 264, 116, CONTROL)?;
         let end = button(w!("结束协助"), 385, 264, 125, END)?;
-        let state = Window { window, server, code, join, create, view, control, end, status, session: None, exit_requested: false, technician: String::new() };
+        let state = Window {
+            window,
+            server,
+            code,
+            join,
+            create,
+            view,
+            control,
+            end,
+            status,
+            session: None,
+            exit_requested: false,
+            close_at: None,
+            live_control: None,
+            technician: String::new(),
+        };
         state.choices(false, false);
         state.idle(true);
         WINDOW.with(|shared| *shared.borrow_mut() = Some(state));
