@@ -228,6 +228,9 @@ public final class MobileViewerSession: ObservableObject {
     private var attemptGeneration: UInt64 = 0
     private var controlPeer: Peer?
     private var extensions: AppleSessionExtensions?
+    let sessionTools = MobileSessionTools()
+    private var toolsObservation: AnyCancellable?
+    private var queuedQualityPresetID: String?
     private var mediaSession: MediaSession?
     private var decoder = VideoDecoder()
     private var tuning: VideoTuningSession?
@@ -268,6 +271,7 @@ public final class MobileViewerSession: ObservableObject {
         self.relayStore = relayStore
         self.audioPlayer = MobileAudioPlayer(enableHardwareOutput: enableHardwareAudioOutput)
         self.clipboardBaseDirectory = clipboardBaseDirectory
+        toolsObservation = sessionTools.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
     }
 
     public var decodedAudioChunks: Int {
@@ -275,7 +279,14 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public var effectiveCanControl: Bool {
-        phase == .connected && canControl && !viewOnly && !isPaused && !isBackgrounded
+        phase == .connected && canControl && permitsSessionOperation(.input) && !viewOnly && !isPaused && !isBackgrounded
+    }
+
+    func permitsSessionOperation(_ permission: SessionPermission) -> Bool {
+        if extensions?.capabilities?.negotiated.contains(.sessionPermissions) == true {
+            return sessionTools.allows(permission)
+        }
+        return true
     }
 
     var usesWindowsKeyboard: Bool { hostPlatform == "windows" }
@@ -614,7 +625,8 @@ public final class MobileViewerSession: ObservableObject {
     public func chooseQuality(
         settings: StreamSettings,
         codec: VideoCodec? = nil,
-        chroma: VideoChromaSubsampling? = nil
+        chroma: VideoChromaSubsampling? = nil,
+        presetID: String? = nil
     ) throws {
         guard hostSupportsLiveSettings, let peer = controlPeer, var videoTuning = tuning else { return }
         try videoTuning.choose(settings)
@@ -632,10 +644,20 @@ public final class MobileViewerSession: ObservableObject {
                 videoTuning.chooseChromaSubsampling(.yuv420)
             }
         }
+        queuedQualityPresetID = presetID
         if let req = videoTuning.nextRequest() {
-            peer.send(try Wire.json(.streamSettingsRequest, req))
+            try sendQualityRequest(req, via: peer)
         }
         tuning = videoTuning
+    }
+
+    private func sendQualityRequest(_ request: StreamSettingsRequest, via peer: Peer) throws {
+        var request = request
+        if let capabilities = extensions?.capabilities {
+            request.setPresetID(queuedQualityPresetID, using: capabilities)
+        }
+        queuedQualityPresetID = nil
+        peer.send(try Wire.json(.streamSettingsRequest, request))
     }
 
     public func setSessionEffects(_ next: SessionEffectsState) {
@@ -688,25 +710,29 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func pushClipboardText(_ text: String) {
+        guard permitsSessionOperation(.clipboardToHost) else { return }
         clipboardCoordinator?.pushText(text)
     }
 
     public func pushClipboardPNG(_ pngData: Data) {
+        guard permitsSessionOperation(.clipboardToHost) else { return }
         clipboardCoordinator?.pushPNG(pngData)
     }
 
     public func pullRemoteClipboard() {
+        guard permitsSessionOperation(.clipboardToViewer) else { return }
         clipboardCoordinator?.pullRemoteClipboard()
     }
 
     public func sendFiles(_ urls: [URL]) {
+        guard permitsSessionOperation(.filesToHost) else { return }
         clipboardCoordinator?.sendFiles(urls)
     }
 
     public func respondToFileOffer(accept: Bool) {
         guard let offer = pendingFileOffer else { return }
         pendingFileOffer = nil
-        clipboardCoordinator?.respondToFileOffer(id: offer.id, accept: accept)
+        clipboardCoordinator?.respondToFileOffer(id: offer.id, accept: accept && permitsSessionOperation(.filesToViewer))
     }
 
     private func activeModifierFlags() -> UInt64 {
@@ -1117,6 +1143,11 @@ public final class MobileViewerSession: ObservableObject {
                 let status = try Wire.readJSON(ControlStatus.self, message.payload)
                 self?.canControl = status.canControl
             }
+            sessionTools.register(in: extensions, send: { [weak peer] in peer?.send($0) }) { [weak self] removed in
+                guard let self else { return }
+                if removed.contains(.input) { self.releaseAllInputs() }
+                if removed.contains(.filesToViewer) { self.respondToFileOffer(accept: false) }
+            }
             self.extensions = extensions
 
             peer.onRoundTripMilliseconds = { [weak self] ms in
@@ -1225,7 +1256,10 @@ public final class MobileViewerSession: ObservableObject {
         if mediaSession?.receive(message) == true { return }
         if clipboardCoordinator?.receive(message) == true { return }
         do {
-            if try extensions?.receive(message, reply: { peer.send($0) }) == true { return }
+            if try extensions?.receive(message, reply: { peer.send($0) }) == true {
+                if message.kind == .capabilityOffer { objectWillChange.send() }
+                return
+            }
             switch message.kind {
             case .hello:
                 guard connectedAtUptime == nil else { throw DeskError.invalid("重复的会话信息") }
@@ -1241,7 +1275,9 @@ public final class MobileViewerSession: ObservableObject {
                         return
                     }
                 }
-                if let offer = extensions?.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true) { peer.send(offer) }
+                let outboundTools: Set<SessionCapability> = hello.liveSettings == true ? [.qualityPreset] : []
+                if let offer = extensions?.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true,
+                                                        outbound: outboundTools) { peer.send(offer) }
                 connectedAtUptime = SessionClock.uptime
                 if activeAccountRoute?.offer == nil && activeAccountRoute != nil {
                     accountSessionStartedAt = Int64(Date().timeIntervalSince1970)
@@ -1348,7 +1384,11 @@ public final class MobileViewerSession: ObservableObject {
                     clip.onFileOffer = { [weak self] offer in
                         Task { @MainActor [weak self] in
                             guard let self, self.attemptGeneration == generation else { return }
-                            self.pendingFileOffer = offer
+                            if let offer, !self.permitsSessionOperation(.filesToViewer) {
+                                self.clipboardCoordinator?.respondToFileOffer(id: offer.id, accept: false)
+                            } else {
+                                self.pendingFileOffer = offer
+                            }
                         }
                     }
                     clip.onFilesSaved = { [weak self] urls in
@@ -1470,6 +1510,7 @@ public final class MobileViewerSession: ObservableObject {
                         audioPlayer.push(packet)
                     }
                     media.onVideo = { [weak self] frame, ack in
+                        let receivedAt = SessionClock.uptime
                         activeDecoder.decode(frame.packet) { result in
                             switch result {
                             case .success(let pixelBuffer):
@@ -1482,6 +1523,8 @@ public final class MobileViewerSession: ObservableObject {
                                     self.videoWidth = w
                                     self.videoHeight = h
                                     self.recordDiagnosticFrame(frame.packet.codec)
+                                    self.sessionTools.record(frame.packet, stream: frame.header.stream,
+                                                             frameID: frame.header.frameID, receivedAt: receivedAt)
                                 }
                             case .failure:
                                 ack(false)
@@ -1510,7 +1553,9 @@ public final class MobileViewerSession: ObservableObject {
                     videoWidth = videoTuning.applied.width
                     videoHeight = videoTuning.applied.height
                     if let followUp = videoTuning.nextRequest() {
-                        peer.send(try Wire.json(.streamSettingsRequest, followUp))
+                        try sendQualityRequest(followUp, via: peer)
+                    } else {
+                        queuedQualityPresetID = nil
                     }
                     tuning = videoTuning
                     requestIndependentCursorIfNeeded()
@@ -1651,6 +1696,7 @@ public final class MobileViewerSession: ObservableObject {
                 hostUpdateRestartStartedAt = SessionClock.uptime
 
             case .video:
+                let receivedAt = SessionClock.uptime
                 let packet = try VideoPacket.decode(message.payload)
                 let activeDecoder = self.decoder
                 let frameMailbox = self.mailbox
@@ -1669,6 +1715,7 @@ public final class MobileViewerSession: ObservableObject {
                             self.videoWidth = w
                             self.videoHeight = h
                             self.recordDiagnosticFrame(packet.codec)
+                            self.sessionTools.record(packet, receivedAt: receivedAt)
                         }
                     }
                 }
@@ -1899,6 +1946,7 @@ public final class MobileViewerSession: ObservableObject {
         relayBridge = nil
         activeTailnetBridge = nil
         tuning = nil
+        queuedQualityPresetID = nil
         pendingAudioRequestID = nil
         pendingDisplayRequestID = nil
         effectsMemory.cancel()

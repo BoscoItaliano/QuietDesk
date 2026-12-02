@@ -105,6 +105,7 @@ struct MobileSessionContainerView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { setKeyboardMode(nil) }
+            if phase == .background { session.sessionTools.stopRecording(reason: "应用已进入后台，录制已停止") }
             session.setSceneBackgrounded(phase != .active)
         }
         .onChange(of: session.effectiveCanControl) { _, canControl in
@@ -144,7 +145,8 @@ struct MobileSessionContainerView: View {
                     zoomScale: $zoomScale,
                     landscape: $landscape
                 )
-                if session.effectiveCanControl && !controlsHidden && keyboardMode == nil &&
+                .allowsHitTesting(!operationsVisible)
+                if session.effectiveCanControl && !operationsVisible && !controlsHidden && keyboardMode == nil &&
                     ((session.touchMode == .directTouch && showVirtualMouse) ||
                      (session.touchMode == .trackpad && showPointerButtons)) {
                     MobilePointerAids(session: session, mapping: mapping, landscape: landscape,
@@ -176,6 +178,17 @@ struct MobileSessionContainerView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .topTrailing) { stageStatus }
+            .overlay(alignment: .topLeading) {
+                let state = session.sessionTools.recordingState
+                if state.canStop || state == .finalizing, let status = state.label {
+                    Label(status, systemImage: "record.circle")
+                        .font(.caption.weight(.semibold))
+                        .padding(8)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if controlsHidden { showControlsButton }
             }
@@ -337,6 +350,7 @@ struct MobileSessionContainerView: View {
     private var operationButton: some View {
         toolbarButton("操作", symbol: "switch.2", selected: operationsVisible) {
             setKeyboardMode(nil)
+            if !operationsVisible { session.releaseAllInputs() }
             withAnimation(.easeInOut(duration: 0.15)) { operationsVisible.toggle() }
         }
     }

@@ -5,12 +5,13 @@ import SwiftUI
 struct MobileOperationsPanel: View {
     private enum Page: String {
         case root, display = "显示", resolution = "分辨率", security = "安全", more = "更多"
+        case permissions = "会话授权", chat = "聊天", summary = "系统摘要", recording = "本地录制"
         case system = "系统快捷操作", details = "连接详情", clipboard = "剪贴板与文件"
 
         var parent: Page {
             switch self {
             case .resolution: return .display
-            case .clipboard: return .more
+            case .clipboard, .permissions, .chat, .summary, .recording: return .more
             default: return .root
             }
         }
@@ -32,6 +33,9 @@ struct MobileOperationsPanel: View {
     @State private var customBitrate = false
     @State private var sliderIndex = 0.0
     @State private var draggingBitrate = false
+    @State private var exportingRecordings = false
+    @State private var recordingExportStatus: String?
+    @State private var chatDraft = ""
     @State private var unlockPrompt = false
     @State private var unlockPassword = ""
     @ScaledMetric(relativeTo: .body) private var headingSize: CGFloat = 18
@@ -80,6 +84,10 @@ struct MobileOperationsPanel: View {
                     case .system: system
                     case .details: details
                     case .clipboard: MobileSessionClipboardPage(session: session)
+                    case .permissions: permissions
+                    case .chat: chat
+                    case .summary: summary
+                    case .recording: recording
                     }
                 }
                 .padding(.horizontal, 19)
@@ -90,12 +98,24 @@ struct MobileOperationsPanel: View {
             .id(page)
         }
         .background(MobilePalette.Session.panel)
+        .contentShape(Rectangle())
+        .onChange(of: session.sessionTools.allows(.chat)) { _, allowed in
+            if !allowed { chatDraft = "" }
+        }
         .onAppear {
             customBitrate = !presets.contains(session.appliedSettings.megabits)
             sliderIndex = bitrateIndex(session.appliedSettings.megabits)
         }
         .onChange(of: session.appliedSettings.megabits) { _, value in
             sliderIndex = bitrateIndex(value)
+        }
+        .sheet(isPresented: $exportingRecordings, onDismiss: {
+            if recordingExportStatus == nil { recordingExportStatus = "已取消导出" }
+        }) {
+            MobileSessionDocumentExport(urls: session.sessionTools.recordingURLs) { saved in
+                exportingRecordings = false
+                recordingExportStatus = saved ? "已导出录制" : "已取消导出"
+            }
         }
         .alert("远端锁屏密码解锁", isPresented: $unlockPrompt) {
             SecureField("输入被控电脑锁屏密码", text: $unlockPassword)
@@ -215,7 +235,10 @@ struct MobileOperationsPanel: View {
                     } else {
                         SessionSegments(labels: ["流畅\n4M", "高清\n8M", "超清\n15M", "原画\n30M"],
                                         selected: presets.firstIndex(of: session.appliedSettings.megabits) ?? -1,
-                                        height: 58) { quality(mbps: presets[$0]) }
+                                        height: 58) {
+                            let mbps = presets[$0]
+                            quality(mbps: mbps, presetID: "mobile.bitrate.\(mbps)m")
+                        }
                             .padding(.horizontal, 5).padding(.bottom, 5)
                     }
                 }
@@ -276,7 +299,7 @@ struct MobileOperationsPanel: View {
     }
 
     private func quality(edge: Int? = nil, fps: Int? = nil, mbps: Int? = nil,
-                         codec: VideoCodec? = nil, chroma: VideoChromaSubsampling? = nil) {
+                         codec: VideoCodec? = nil, chroma: VideoChromaSubsampling? = nil, presetID: String? = nil) {
         let current = session.desiredSettings
         do {
             try session.chooseQuality(
@@ -284,7 +307,8 @@ struct MobileOperationsPanel: View {
                                          framesPerSecond: fps ?? current.framesPerSecond,
                                          megabits: mbps ?? current.megabits),
                 codec: codec ?? session.desiredCodec,
-                chroma: chroma ?? (codec == .h264 ? .yuv420 : session.desiredChroma)
+                chroma: chroma ?? (codec == .h264 ? .yuv420 : session.desiredChroma),
+                presetID: presetID
             )
         } catch { onMessage(error.localizedDescription) }
     }
@@ -363,6 +387,24 @@ struct MobileOperationsPanel: View {
                 }
                 SessionSwitchRow(title: "快捷键栏", value: $shortcutsVisible)
             }
+            if session.sessionTools.snapshot != nil {
+                SessionCard {
+                    SessionRow(title: "会话授权", symbol: "checkmark.shield", chevron: true) { page = .permissions }
+                    if session.sessionTools.hasChat {
+                        SessionDivider()
+                        SessionRow(title: "聊天", symbol: "bubble.left.and.bubble.right", chevron: true) { page = .chat }
+                    }
+                    if session.sessionTools.hasSummary {
+                        SessionDivider()
+                        SessionRow(title: "系统摘要", symbol: "desktopcomputer", chevron: true) { page = .summary }
+                    }
+                }
+            }
+            if session.sessionTools.hasRecording || !session.sessionTools.recordingURLs.isEmpty {
+                SessionCard {
+                    SessionRow(title: "本地录制", symbol: "record.circle", chevron: true) { page = .recording }
+                }
+            }
             if session.effectiveCanControl && session.supportsDesktopActions {
                 SessionCard {
                     SessionRow(title: "远端桌面空间")
@@ -374,6 +416,145 @@ struct MobileOperationsPanel: View {
                 }
             }
         }
+    }
+
+    private var permissions: some View {
+        let rows: [(String, SessionPermission)] = [
+            ("观看画面", .view), ("键鼠控制", .input), ("发送剪贴板", .clipboardToHost),
+            ("接收剪贴板", .clipboardToViewer), ("发送文件", .filesToHost), ("接收文件", .filesToViewer),
+            ("录制画面", .recording), ("聊天", .chat), ("系统摘要", .systemSummary), ("电源操作", .power)
+        ]
+        return VStack(alignment: .leading, spacing: 14) {
+            section("远端授权")
+            SessionCard {
+                ForEach(rows.indices, id: \.self) { index in
+                    if index > 0 { SessionDivider() }
+                    let row = rows[index]
+                    SessionRow(title: row.0, value: session.sessionTools.allows(row.1) ? "已授权" : "未授权")
+                }
+            }
+        }
+    }
+
+    private var chat: some View {
+        let tools = session.sessionTools
+        return VStack(alignment: .leading, spacing: 14) {
+            if tools.allows(.chat) {
+                SessionCard {
+                    SessionSwitchRow(title: "同意会话聊天", value: Binding(
+                        get: { tools.localChatConsent },
+                        set: { allows in perform { try tools.setChatConsent(allows) } }
+                    ))
+                    SessionDivider()
+                    SessionRow(title: "远端同意", value: tools.peerChatConsent ? "已同意" : "尚未同意")
+                }
+                if tools.localChatConsent && tools.peerChatConsent {
+                    ForEach(tools.transcript) { line in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(line.incoming ? "远端" : "我").font(.caption)
+                                .foregroundStyle(MobilePalette.Session.secondary)
+                            Text(verbatim: line.text).font(.body)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    SessionCard {
+                        TextField("输入消息", text: $chatDraft)
+                            .padding(.horizontal, 14).frame(minHeight: 44)
+                        SessionDivider()
+                        SessionRow(title: "发送消息") {
+                            perform {
+                                try tools.sendChat(chatDraft)
+                                chatDraft = ""
+                            }
+                        }
+                        .disabled(!(1...1024).contains(chatDraft.utf8.count))
+                    }
+                }
+            } else {
+                section("远端未授权聊天")
+            }
+        }
+    }
+
+    private var summary: some View {
+        let tools = session.sessionTools
+        return VStack(alignment: .leading, spacing: 14) {
+            if tools.allows(.systemSummary) {
+                SessionCard {
+                    SessionRow(title: tools.summaryPending ? "正在请求…" : "获取系统摘要") {
+                        perform { try tools.requestSummary() }
+                    }.disabled(tools.summaryPending)
+                    if case .available(let info) = tools.summary {
+                        if let value = info.osVersion {
+                            SessionDivider()
+                            SessionRow(title: "操作系统", value: value)
+                        }
+                        if let value = info.architecture {
+                            SessionDivider()
+                            SessionRow(title: "架构", value: value)
+                        }
+                        if let value = info.hardwareModel {
+                            SessionDivider()
+                            SessionRow(title: "硬件型号", value: value)
+                        }
+                        if let count = info.logicalProcessors {
+                            SessionDivider()
+                            SessionRow(title: "逻辑处理器", value: "\(count)")
+                        }
+                        if let memory = info.memoryMiB {
+                            SessionDivider()
+                            SessionRow(title: "内存", value: "\(memory) MiB")
+                        }
+                    } else if case .failed(let failure) = tools.summary {
+                        SessionDivider()
+                        SessionRow(title: failure == .denied ? "远端拒绝提供摘要" : "暂时无法取得摘要")
+                    }
+                }
+            } else {
+                section("远端未授权系统摘要")
+            }
+        }
+    }
+
+    private var recording: some View {
+        let tools = session.sessionTools
+        return VStack(alignment: .leading, spacing: 14) {
+            SessionCard {
+                SessionRow(title: "录制内容", value: "远端视频")
+                if let status = tools.recordingState.label {
+                    SessionDivider()
+                    SessionRow(title: status)
+                }
+                if tools.recordingState.canStop {
+                    SessionDivider()
+                    SessionRow(title: tools.recordingState == .awaitingConsent ? "取消请求" : "停止录制",
+                               symbol: "stop.circle") { tools.stopRecording() }
+                } else if tools.hasRecording {
+                    SessionDivider()
+                    SessionRow(title: "请求远端同意录制", symbol: "record.circle") {
+                        recordingExportStatus = nil
+                        perform { try tools.requestRecording() }
+                    }.disabled(!tools.mayRequestRecording)
+                }
+            }
+            if tools.hasRecording && !tools.allows([.view, .recording]) {
+                section("远端未授权录制")
+            }
+            if !tools.recordingURLs.isEmpty {
+                SessionCard {
+                    SessionRow(title: "导出录制…", symbol: "square.and.arrow.up",
+                               value: "\(tools.recordingURLs.count) 段") {
+                        recordingExportStatus = nil
+                        exportingRecordings = true
+                    }
+                }
+            }
+            if let recordingExportStatus { section(recordingExportStatus) }
+        }
+    }
+
+    private func perform(_ action: () throws -> Void) {
+        do { try action() } catch { onMessage(error.localizedDescription) }
     }
 
     private func spaceButton(_ title: String, action: RemoteDesktopAction) -> some View {
