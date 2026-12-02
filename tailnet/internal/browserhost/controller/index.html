@@ -8,7 +8,8 @@
   [hidden] { display: none !important }
   label { display: block; margin: 1rem 0 }
   textarea, input:not([type=checkbox]) { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem }
-  code { overflow-wrap: anywhere }
+  code, #chat-received, #file-status { overflow-wrap: anywhere }
+  #chat > summary, #clipboard > summary, #files > summary { min-height: 44px; line-height: 44px }
   video { display: block; width: 100%; height: auto }
   button, select { min-height: 44px; padding: .5rem .8rem }
   :focus-visible { outline: 3px solid Highlight; outline-offset: 3px }
