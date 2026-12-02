@@ -37,4 +37,14 @@ func TestOrganizationGrantSignedRoutes(t *testing.T) {
 		signed[wire.EmptyRequest](t, host, http.MethodPost, wire.OrganizationGrantRevokePath, revoke, http.StatusOK)
 	}
 	fail(t, host, http.MethodPost, wire.OrganizationGrantCheckPath, wire.OrganizationGrantCheck{ID: g.ID, Action: issue.Action}, wire.CodeDenied)
+	finish := wire.OrganizationGrantEnd{ID: g.ID}
+	fail(t, viewer, http.MethodPost, wire.OrganizationGrantEndPath, finish, wire.CodeDenied)
+	for range 2 {
+		signed[wire.EmptyRequest](t, host, http.MethodPost, wire.OrganizationGrantEndPath, finish, http.StatusOK)
+	}
+	var ended int
+	if err := f.db.QueryRow(`SELECT count(*) FROM audit WHERE organization_id=? AND correlation_id=?
+		AND organization_resource=? AND action='organization.session.ended'`, org, g.ID, machine).Scan(&ended); err != nil || ended != 1 {
+		t.Fatalf("duplicate or uncorrelated session end: %d, %v", ended, err)
+	}
 }

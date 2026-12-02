@@ -504,6 +504,12 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, err
 		}
 		return k.ViewerStartOrganization(ctx, params)
+	case "qdax.host.organizationEnded":
+		var params wire.OrganizationGrantEnd
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return struct{}{}, k.ReportOrganizationEnd(ctx, params)
 	case "qdax.host.organizationActive":
 		var params struct {
 			Credential string `json:"credential"`
