@@ -12,7 +12,6 @@ use super::viewer_gestures::{TouchGestures, Touchpad};
 use super::workspace_style::{ButtonKind, FontRole, Surface, TextTone};
 use chrome::*;
 use quietdesk_core::collaboration::{Point as Mark, Surface as RemoteSurface, SurfaceAction, SurfaceUpdate};
-use quietdesk_core::session_permissions::SessionPermission;
 use quietdesk_core::cursor::CursorPresentationState;
 use quietdesk_core::display::{DisplayWindow, RemoteDisplayInfo};
 use quietdesk_core::input::{CapsLockPress, DoubleClick, PcKeyEvent, ViewerInputTranslator};
@@ -20,6 +19,7 @@ use quietdesk_core::media::MediaStreamId;
 use quietdesk_core::messages::{DeviceIdentity, InputKind, RemoteDesktopAction, RemoteInput};
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::reliability::{RetryStatus, ViewerControl};
+use quietdesk_core::session_permissions::SessionPermission;
 use quietdesk_core::viewer::{ViewerCommand, ViewerEnd, ViewerEvent};
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
@@ -38,12 +38,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::HRAWINPUT;
-use windows::Win32::UI::Input::Pointer::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetFocus, GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F8, VK_F10, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB,
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F8, VK_F10, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB,
 };
+use windows::Win32::UI::Input::Pointer::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -356,18 +356,30 @@ pub(super) fn open(
 
 // The workspace has already checked that the source belongs to its viewer window list.
 pub(super) unsafe fn open_display_window(
-    source: HWND, id: u32, settings: &Settings, auto_reconnect: watch::Receiver<bool>,
+    source: HWND,
+    id: u32,
+    settings: &Settings,
+    auto_reconnect: watch::Receiver<bool>,
 ) -> windows::core::Result<Option<ViewerWindow>> {
     let Some(source) = (unsafe { (GetWindowLongPtrW(source, GWLP_USERDATA) as *const Canvas).as_ref() }) else { return Ok(None) };
-    if !source.connected || source.closing || !source.display_windows || source.displays.pending
-        || !source.current_generation() || !source.displays.ids.contains(&id) || !source.can_open_display(id)
+    if !source.connected
+        || source.closing
+        || !source.display_windows
+        || source.displays.pending
+        || !source.current_generation()
+        || !source.displays.ids.contains(&id)
+        || !source.can_open_display(id)
     {
         return Ok(None);
     }
     let display = DisplayWindow { id, host: source.display_host };
     let (runtime, owner, target, key, identity, group) = (
-        source.runtime.clone(), source.owner, source.launch.for_display_window(),
-        source.launch_key.clone(), source.mailbox.local_identity.clone(), source.display_group.clone(),
+        source.runtime.clone(),
+        source.owner,
+        source.launch.for_display_window(),
+        source.launch_key.clone(),
+        source.mailbox.local_identity.clone(),
+        source.display_group.clone(),
     );
     open_window(&runtime, owner, target, key, settings, identity, auto_reconnect, Some(display), group).map(Some)
 }
@@ -607,7 +619,14 @@ impl DisplayMenu {
         Ok(Self { popup, ids: Vec::new(), selected: None, pending: false })
     }
 
-    unsafe fn update(&mut self, displays: &[RemoteDisplayInfo], selected: Option<DisplayGeometry>, pending: bool, opens_windows: bool, pinned: bool) -> windows::core::Result<()> {
+    unsafe fn update(
+        &mut self,
+        displays: &[RemoteDisplayInfo],
+        selected: Option<DisplayGeometry>,
+        pending: bool,
+        opens_windows: bool,
+        pinned: bool,
+    ) -> windows::core::Result<()> {
         self.selected = selected;
         self.pending = pending;
         self.ids.clear();
@@ -616,8 +635,12 @@ impl DisplayMenu {
             let mut ids = Vec::with_capacity(displays.len());
             for display in displays {
                 let mut flags = MF_STRING;
-                if Some(display.id) == selected.map(|s| s.id) { flags |= MF_CHECKED; }
-                if pinned { flags |= MF_GRAYED; }
+                if Some(display.id) == selected.map(|s| s.id) {
+                    flags |= MF_CHECKED;
+                }
+                if pinned {
+                    flags |= MF_GRAYED;
+                }
                 let label = wide(&display_label(display).replace('&', "&&"));
                 AppendMenuW(popup.0, flags, MENU_DISPLAY + ids.len(), PCWSTR(label.as_ptr()))?;
                 ids.push(display.id);
@@ -739,8 +762,12 @@ fn retry_title(status: &RetryStatus, now: Instant) -> String {
 impl Canvas {
     fn surface_target(&self) -> Option<(u32, MediaStreamId)> {
         let (generation, stream) = self.annotation_canvas?;
-        (self.connected && self.current_generation() && !self.closing && !self.paused
-            && !self.displays.pending && self.fresh_after.is_none()
+        (self.connected
+            && self.current_generation()
+            && !self.closing
+            && !self.paused
+            && !self.displays.pending
+            && self.fresh_after.is_none()
             && self.presented_stream == Some(stream)
             && self.presented_display == self.uploaded_display)
             .then_some((generation, stream))
@@ -773,9 +800,11 @@ impl Canvas {
         let Some((canvas, stream)) = self.surface_target() else { return };
         let Some(snapshot) = self.extension_tools.snapshot else { return };
         self.annotation_sequence += 1;
-        self.send(ViewerCommand::Surface(surface, SurfaceUpdate {
-            revision: snapshot.revision, sequence: self.annotation_sequence, canvas, action, points,
-        }, stream));
+        self.send(ViewerCommand::Surface(
+            surface,
+            SurfaceUpdate { revision: snapshot.revision, sequence: self.annotation_sequence, canvas, action, points },
+            stream,
+        ));
     }
 
     fn release_contacts(&mut self) {
@@ -790,7 +819,10 @@ impl Canvas {
             RemoteSurface::Touch => SessionPermission::TOUCH,
             RemoteSurface::Annotation => return false,
         };
-        !self.marking && self.relative_mouse.is_none() && self.can_control && self.surface_target().is_some()
+        !self.marking
+            && self.relative_mouse.is_none()
+            && self.can_control
+            && self.surface_target().is_some()
             && self.extension_tools.allowed(SessionPermission::INPUT | required)
     }
 
@@ -826,7 +858,9 @@ impl Canvas {
         let position = converted.then(|| self.fraction(client.x, client.y)).flatten();
         let up = message == WM_POINTERUP || info.pointerFlags.0 & POINTER_FLAG_CANCELED.0 != 0;
         if message == WM_POINTERDOWN && !up && position.is_some_and(Self::inside_picture) {
-            unsafe { let _ = SetFocus(Some(self.window)); }
+            unsafe {
+                let _ = SetFocus(Some(self.window));
+            }
         }
         let contacts = if surface == RemoteSurface::Pen { &mut self.pen } else { &mut self.touches };
         let existing = contacts.iter().position(|(key, _)| *key == id);
@@ -840,10 +874,13 @@ impl Canvas {
                 return true;
             }
             let mut point = Mark {
-                id: existing.map_or_else(|| (0..limit as u8).find(|slot| contacts.iter().all(|(_, point)| point.id != *slot)).unwrap(), |index| contacts[index].1.id),
+                id: existing
+                    .map_or_else(|| (0..limit as u8).find(|slot| contacts.iter().all(|(_, point)| point.id != *slot)).unwrap(), |index| contacts[index].1.id),
                 x: (x.clamp(0.0, 1.0) * 10_000.0).round() as u16,
                 y: (y.clamp(0.0, 1.0) * 10_000.0).round() as u16,
-                pressure: None, tilt_x: None, tilt_y: None,
+                pressure: None,
+                tilt_x: None,
+                tilt_y: None,
             };
             if surface == RemoteSurface::Pen {
                 let mut pen = POINTER_PEN_INFO::default();
@@ -860,7 +897,13 @@ impl Canvas {
                 contacts.push((id, point));
             }
         }
-        let action = if contacts.is_empty() { SurfaceAction::End } else if was_empty { SurfaceAction::Begin } else { SurfaceAction::Update };
+        let action = if contacts.is_empty() {
+            SurfaceAction::End
+        } else if was_empty {
+            SurfaceAction::Begin
+        } else {
+            SurfaceAction::Update
+        };
         let points = contacts.iter().map(|(_, point)| point.clone()).collect();
         let index = usize::from(surface == RemoteSurface::Touch);
         if action != SurfaceAction::Update || self.contact_paced[index].is_none_or(|last| last.elapsed() >= MOVE_INTERVAL) {
@@ -878,17 +921,16 @@ impl Canvas {
     }
 
     fn mark(&mut self, action: SurfaceAction, position: Option<(i32, i32)>) {
-        if self.annotation_target().is_none() { return; }
+        if self.annotation_target().is_none() {
+            return;
+        }
         let points = if let Some((x, y)) = position {
             let Some((x, y)) = self.fraction(x, y).filter(|position| Self::inside_picture(*position)) else { return };
             if self.annotation_time.is_some_and(|last| last.elapsed() < Duration::from_millis(20)) {
                 return;
             }
             self.annotation_time = Some(Instant::now());
-            vec![Mark {
-                id: 0, x: (x * 10_000.0).round() as u16, y: (y * 10_000.0).round() as u16,
-                pressure: None, tilt_x: None, tilt_y: None,
-            }]
+            vec![Mark { id: 0, x: (x * 10_000.0).round() as u16, y: (y * 10_000.0).round() as u16, pressure: None, tilt_x: None, tilt_y: None }]
         } else {
             Vec::new()
         };
@@ -1042,8 +1084,10 @@ impl Canvas {
     }
 
     fn display_in_another_window(&self, id: u32) -> bool {
-        self.display_group.borrow().iter().any(|(&window, &(selected, pending))|
-            window != self.window.0 as isize && (selected == Some(id) || pending == Some(id)))
+        self.display_group
+            .borrow()
+            .iter()
+            .any(|(&window, &(selected, pending))| window != self.window.0 as isize && (selected == Some(id) || pending == Some(id)))
     }
 
     fn can_open_display(&self, id: u32) -> bool {
@@ -1704,9 +1748,7 @@ impl Canvas {
             }
             ViewerEvent::MediaCommitted(_) => {}
             ViewerEvent::Annotation { stream, generation, points } => {
-                if self.annotation_canvas == Some((generation, stream))
-                    && self.extension_tools.allowed(SessionPermission::ANNOTATE)
-                {
+                if self.annotation_canvas == Some((generation, stream)) && self.extension_tools.allowed(SessionPermission::ANNOTATE) {
                     if let Some(points) = points {
                         self.annotation_points.extend(points);
                     } else {
@@ -2026,7 +2068,12 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 let _ = DestroyWindow(window);
             }
             WM_SIZE => {
-                if !canvas.pen.is_empty() || !canvas.touches.is_empty() || canvas.relative_mouse.is_some() || canvas.touchpad.as_ref().is_some_and(Touchpad::active) || canvas.touch_gestures.active() {
+                if !canvas.pen.is_empty()
+                    || !canvas.touches.is_empty()
+                    || canvas.relative_mouse.is_some()
+                    || canvas.touchpad.as_ref().is_some_and(Touchpad::active)
+                    || canvas.touch_gestures.active()
+                {
                     canvas.release();
                 }
                 canvas.update_attention(GetForegroundWindow() == window, IsWindowVisible(window).as_bool(), wparam.0 as u32 == SIZE_MINIMIZED);
@@ -2150,7 +2197,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             }
             WM_TIMER if wparam.0 == CONTACT_TIMER => canvas.contact_heartbeat(),
             WM_MOVE | WM_ENTERSIZEMOVE | WM_ENTERMENULOOP | WM_CANCELMODE
-                if canvas.relative_mouse.is_some() || !canvas.pen.is_empty() || !canvas.touches.is_empty() => {
+                if canvas.relative_mouse.is_some() || !canvas.pen.is_empty() || !canvas.touches.is_empty() =>
+            {
                 canvas.release();
                 return DefWindowProcW(window, message, wparam, lparam);
             }
@@ -2329,12 +2377,16 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 CANCEL_RETRY | MENU_DISCONNECT => canvas.disconnect(),
                 id if (MENU_DISPLAY_WINDOW..MENU_DISPLAY_WINDOW + quietdesk_core::display::MAX_DISPLAYS).contains(&id) => {
                     if let Some(&target) = canvas.displays.ids.get(id - MENU_DISPLAY_WINDOW) {
-                        let _ = PostMessageW(Some(canvas.owner), WM_CANVAS_OPEN_DISPLAY,
-                                             WPARAM(window.0 as usize), LPARAM(target as isize));
+                        let _ = PostMessageW(Some(canvas.owner), WM_CANVAS_OPEN_DISPLAY, WPARAM(window.0 as usize), LPARAM(target as isize));
                     }
                 }
                 id if (MENU_DISPLAY..MENU_DISPLAY + quietdesk_core::display::MAX_DISPLAYS).contains(&id)
-                    && canvas.display_window.is_none() && canvas.connected && canvas.current_generation() && !canvas.closing && !canvas.displays.pending => {
+                    && canvas.display_window.is_none()
+                    && canvas.connected
+                    && canvas.current_generation()
+                    && !canvas.closing
+                    && !canvas.displays.pending =>
+                {
                     if let Some(&target) = canvas.displays.ids.get(id - MENU_DISPLAY)
                         && Some(target) != canvas.displays.selected.map(|display| display.id)
                         && !canvas.display_in_another_window(target)

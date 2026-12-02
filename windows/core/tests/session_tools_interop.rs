@@ -115,7 +115,10 @@ impl HostPlatform for HostModel {
         self.capture.send(sink).unwrap();
         Ok(VideoStreamState {
             canvas_generation: self.marks.as_ref().map(|_| std::num::NonZeroU32::MIN),
-            canvas_binding: None, settings, width: 640, height: 360,
+            canvas_binding: None,
+            settings,
+            width: 640,
+            height: 360,
         })
     }
 
@@ -231,7 +234,8 @@ async fn exchange(android_host: bool) {
         (binding, gate)
     });
     let mut host = HostModel { android: android.clone(), capture, marks: None, contacts: None, voice: Default::default() };
-    let mut viewer = ViewerModel { tools: viewer_tools, canvas: None, voice: Default::default(), pictures, decoded, windows_writer_opens: 0, android_muxer_samples: 0 };
+    let mut viewer =
+        ViewerModel { tools: viewer_tools, canvas: None, voice: Default::default(), pictures, decoded, windows_writer_opens: 0, android_muxer_samples: 0 };
     let quality = StreamSettings::new(1280, 30, 4);
     let options = HostOptions {
         name: "synthetic interoperability host".into(),
@@ -383,20 +387,37 @@ async fn view_only_annotation_requires_a_committed_canvas_and_explicit_grant() {
 
     let quality = StreamSettings::new(1280, 30, 4);
     let options = HostOptions {
-        name: "synthetic annotation host".into(), device_id: None, allow_control: false, clipboard: false,
-        preferred: quality, limit: quality, modifiers: Default::default(), preferred_display: None,
+        name: "synthetic annotation host".into(),
+        device_id: None,
+        allow_control: false,
+        clipboard: false,
+        preferred: quality,
+        limit: quality,
+        modifiers: Default::default(),
+        preferred_display: None,
     };
     let mut host = HostModel { android: None, capture, marks: Some(marks), contacts: Some(contacts), voice: Default::default() };
-    let mut viewer = ViewerModel { tools: viewer_tools, canvas: Some(canvas), voice: Default::default(), pictures, decoded, windows_writer_opens: 0, android_muxer_samples: 0 };
+    let mut viewer = ViewerModel {
+        tools: viewer_tools,
+        canvas: Some(canvas),
+        voice: Default::default(),
+        pictures,
+        decoded,
+        windows_writer_opens: 0,
+        android_muxer_samples: 0,
+    };
     let steps = async {
         let SessionToolEvent::Permissions { snapshot, annotation: true, .. } =
             wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { .. })).await
-        else { panic!("annotation did not negotiate") };
+        else {
+            panic!("annotation did not negotiate")
+        };
         assert!(!snapshot.permissions().contains(Permission::ANNOTATE));
         host_tx.send(HostCommand::Tool(snapshot.session_id, HostToolCommand::AllowAnnotation(true))).unwrap();
-        let SessionToolEvent::Permissions { snapshot, .. } =
-            wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { .. })).await
-        else { unreachable!() };
+        let SessionToolEvent::Permissions { snapshot, .. } = wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { .. })).await
+        else {
+            unreachable!()
+        };
         assert!(snapshot.permissions().contains(Permission::ANNOTATE));
         assert!(!snapshot.permissions().contains(Permission::INPUT));
 
@@ -424,11 +445,11 @@ async fn view_only_annotation_requires_a_committed_canvas_and_explicit_grant() {
         };
         assert_ne!(generation, 0);
         let points = vec![Point { id: 0, x: 5000, y: 5000, pressure: None, tilt_x: None, tilt_y: None }];
-        let update = |sequence, canvas| SurfaceUpdate {
-            revision: snapshot.revision, sequence, canvas, action: SurfaceAction::Points, points: points.clone(),
-        };
+        let update = |sequence, canvas| SurfaceUpdate { revision: snapshot.revision, sequence, canvas, action: SurfaceAction::Points, points: points.clone() };
         raw_viewer.send(&Packet::Surface(Surface::Annotation, update(2, generation + 1)).message().unwrap()).unwrap();
-        viewer_tx.send(ViewerCommand::Surface(Surface::Annotation, update(1, generation), MediaStreamId { codec_epoch: stream.codec_epoch + 1, ..stream })).unwrap();
+        viewer_tx
+            .send(ViewerCommand::Surface(Surface::Annotation, update(1, generation), MediaStreamId { codec_epoch: stream.codec_epoch + 1, ..stream }))
+            .unwrap();
         viewer_tx.send(ViewerCommand::Surface(Surface::Annotation, update(1, generation), stream)).unwrap();
         assert_eq!(received_marks.recv().await.unwrap(), points);
         loop {
@@ -439,7 +460,11 @@ async fn view_only_annotation_requires_a_committed_canvas_and_explicit_grant() {
         }
 
         host_tx.send(HostCommand::Tool(snapshot.session_id, HostToolCommand::AllowAnnotation(false))).unwrap();
-        wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { snapshot, .. } if !snapshot.permissions().contains(Permission::ANNOTATE))).await;
+        wait_tool(
+            &mut viewer_events,
+            |event| matches!(event, SessionToolEvent::Permissions { snapshot, .. } if !snapshot.permissions().contains(Permission::ANNOTATE)),
+        )
+        .await;
         raw_viewer.send(&Packet::Surface(Surface::Annotation, update(3, generation)).message().unwrap()).unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(60), received_marks.recv()).await.is_err());
 
@@ -475,7 +500,9 @@ async fn view_only_annotation_requires_a_committed_canvas_and_explicit_grant() {
             viewer::run(viewer_peer, viewer_incoming, &mut viewer, quality, viewer_rx, decode_rx),
             steps
         )
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -494,25 +521,43 @@ async fn push_to_talk_tracks_are_independent_of_input_and_stop_on_local_withdraw
     let (viewer_mic, mut viewer_mics) = mpsc::unbounded_channel();
     let (viewer_speaker, mut viewer_speakers) = mpsc::unbounded_channel();
 
-    let mut host = HostModel { android: None, capture, marks: None, contacts: None, voice: SyntheticVoice { capture: Some(host_mic), playback: Some(host_speaker) } };
+    let mut host =
+        HostModel { android: None, capture, marks: None, contacts: None, voice: SyntheticVoice { capture: Some(host_mic), playback: Some(host_speaker) } };
     let mut viewer = ViewerModel {
-        tools: viewer_tools, canvas: None, pictures, decoded, windows_writer_opens: 0, android_muxer_samples: 0,
+        tools: viewer_tools,
+        canvas: None,
+        pictures,
+        decoded,
+        windows_writer_opens: 0,
+        android_muxer_samples: 0,
         voice: SyntheticVoice { capture: Some(viewer_mic), playback: Some(viewer_speaker) },
     };
     let quality = StreamSettings::new(1280, 30, 4);
     let options = HostOptions {
-        name: "synthetic voice host".into(), device_id: None, allow_control: true, clipboard: false,
-        preferred: quality, limit: quality, modifiers: Default::default(), preferred_display: None,
+        name: "synthetic voice host".into(),
+        device_id: None,
+        allow_control: true,
+        clipboard: false,
+        preferred: quality,
+        limit: quality,
+        modifiers: Default::default(),
+        preferred_display: None,
     };
     let steps = async {
         let SessionToolEvent::Permissions { snapshot, talk_to_host: true, talk_to_viewer: true, .. } =
             wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { .. })).await
-        else { panic!("voice did not negotiate") };
+        else {
+            panic!("voice did not negotiate")
+        };
         assert!(!snapshot.permissions().contains(Permission::TALK_TO_HOST));
         assert!(!snapshot.permissions().contains(Permission::TALK_TO_VIEWER));
         let host_tool = |command| host_tx.send(HostCommand::Tool(snapshot.session_id, command)).unwrap();
         host_tool(HostToolCommand::AllowTalkToHost(true));
-        wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { snapshot, .. } if snapshot.permissions().contains(Permission::TALK_TO_HOST))).await;
+        wait_tool(
+            &mut viewer_events,
+            |event| matches!(event, SessionToolEvent::Permissions { snapshot, .. } if snapshot.permissions().contains(Permission::TALK_TO_HOST)),
+        )
+        .await;
 
         host_tool(HostToolCommand::TalkPressed(true));
         assert!(tokio::time::timeout(Duration::from_millis(40), host_mics.recv()).await.is_err());
@@ -527,7 +572,11 @@ async fn push_to_talk_tracks_are_independent_of_input_and_stop_on_local_withdraw
         assert_eq!(host_playback.packets.recv().await.unwrap(), packet);
 
         host_tool(HostToolCommand::AllowTalkToViewer(true));
-        wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { snapshot, .. } if snapshot.permissions().contains(Permission::TALK_TO_VIEWER))).await;
+        wait_tool(
+            &mut viewer_events,
+            |event| matches!(event, SessionToolEvent::Permissions { snapshot, .. } if snapshot.permissions().contains(Permission::TALK_TO_VIEWER)),
+        )
+        .await;
         viewer_tx.send(ViewerCommand::ListenToVoice(true)).unwrap();
         host_tool(HostToolCommand::TalkPressed(true));
         let (epoch, host_mic) = host_mics.recv().await.unwrap();
@@ -536,7 +585,11 @@ async fn push_to_talk_tracks_are_independent_of_input_and_stop_on_local_withdraw
         let mut viewer_playback = viewer_speakers.recv().await.unwrap();
 
         host_tx.send(HostCommand::AllowControl(false)).unwrap();
-        wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { snapshot, .. } if !snapshot.permissions().contains(Permission::INPUT))).await;
+        wait_tool(
+            &mut viewer_events,
+            |event| matches!(event, SessionToolEvent::Permissions { snapshot, .. } if !snapshot.permissions().contains(Permission::INPUT)),
+        )
+        .await;
         let packet = host_encoder.encode(&samples).unwrap();
         host_mic.events.send(CaptureEvent::Packet(packet.clone(), 0)).await.unwrap();
         assert_eq!(viewer_playback.packets.recv().await.unwrap(), packet);
@@ -563,5 +616,7 @@ async fn push_to_talk_tracks_are_independent_of_input_and_stop_on_local_withdraw
             viewer::run(viewer_peer, viewer_incoming, &mut viewer, quality, viewer_rx, decode_rx),
             steps
         )
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }

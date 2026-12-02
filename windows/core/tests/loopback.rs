@@ -67,7 +67,9 @@ struct FakeHost {
 }
 
 impl HostPlatform for FakeHost {
-    fn supports_display_windows(&self) -> bool { true }
+    fn supports_display_windows(&self) -> bool {
+        true
+    }
 
     fn desktop_interrupted(&self) -> impl Future<Output = quietdesk_core::messages::DesktopWait> + Send + 'static {
         let receiver = self.log.lock().unwrap().desktop.clone();
@@ -328,7 +330,9 @@ impl FakeViewer {
 }
 
 impl ViewerPlatform for FakeViewer {
-    fn display_window(&self) -> Option<DisplayWindow> { self.log.lock().unwrap().display_window }
+    fn display_window(&self) -> Option<DisplayWindow> {
+        self.log.lock().unwrap().display_window
+    }
 
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
         let mut capabilities = ViewerVideoCapabilities::default();
@@ -508,7 +512,10 @@ fn host_options() -> HostOptions {
 
 #[tokio::test]
 async fn rwp32_two_authenticated_display_windows_keep_separate_capture_and_hotplug_lifetimes() {
-    use quietdesk_core::{PairingKey, tls::{self, Acceptor}};
+    use quietdesk_core::{
+        PairingKey,
+        tls::{self, Acceptor},
+    };
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -544,7 +551,11 @@ async fn rwp32_two_authenticated_display_windows_keep_separate_capture_and_hotpl
     let (main_receipts, main_decoded) = mpsc::unbounded_channel();
     let (side_receipts, side_decoded) = mpsc::unbounded_channel();
     let mut main_viewer = FakeViewer { log: Arc::default(), acknowledgements: main_receipts, identity: None };
-    let mut side_viewer = FakeViewer { log: Arc::new(Mutex::new(ViewerLog { display_window: Some(DisplayWindow { id: 2, host: None }), ..Default::default() })), acknowledgements: side_receipts, identity: None };
+    let mut side_viewer = FakeViewer {
+        log: Arc::new(Mutex::new(ViewerLog { display_window: Some(DisplayWindow { id: 2, host: None }), ..Default::default() })),
+        acknowledgements: side_receipts,
+        identity: None,
+    };
     let main_view_log = main_viewer.log.clone();
     let side_view_log = side_viewer.log.clone();
     let quality = StreamSettings::new(1920, 30, 8);
@@ -556,9 +567,13 @@ async fn rwp32_two_authenticated_display_windows_keep_separate_capture_and_hotpl
                 ViewerEvent::Displays { selected, pending: None, .. } => *selected,
                 _ => None,
             });
-            (selected == Some(id) && log.events.iter().any(|event| matches!(event,
-                ViewerEvent::Stream { stream: state, error: None } if state.canvas_generation.is_some() && state.canvas_binding == Some(*stream)
-            ))).then_some(*stream)
+            (selected == Some(id)
+                && log.events.iter().any(|event| {
+                    matches!(event,
+                        ViewerEvent::Stream { stream: state, error: None } if state.canvas_generation.is_some() && state.canvas_binding == Some(*stream)
+                    )
+                }))
+            .then_some(*stream)
         };
         until("both windows have a separately bound frame", || bound(&main_view_log, 1).is_some() && bound(&side_view_log, 2).is_some()).await;
         assert_ne!(bound(&main_view_log, 1), bound(&side_view_log, 2));
@@ -596,7 +611,9 @@ async fn rwp32_two_authenticated_display_windows_keep_separate_capture_and_hotpl
             viewer::run(side_view, side_messages, &mut side_viewer, quality, side_queue, side_decoded),
             scenario,
         )
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert!(side_end.host_ended);
     main_producer.abort();
     side_producer.abort();

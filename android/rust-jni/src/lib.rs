@@ -32,10 +32,10 @@ use quietdesk_core::clipboard::{
     Payload as ClipPayload, Revision as ClipRevision, Role as ClipRole,
 };
 use quietdesk_core::clipboard_session::SessionClipboard;
+use quietdesk_core::collaboration::{Effect, Point, Surface, SurfaceAction};
 use quietdesk_core::cursor::CursorImage;
 use quietdesk_core::invitation::ConnectionInvitation;
 use quietdesk_core::keymap::{self, mac};
-use quietdesk_core::collaboration::{Effect, Point, Surface, SurfaceAction};
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId, window};
 use quietdesk_core::messages::{
     DeviceIdentity, InputAction, InputKind, RemoteDesktopAction, RemoteInput, SessionEffectsState,
@@ -61,7 +61,8 @@ use quietdesk_core::session_tools::{
 use quietdesk_core::tls;
 use quietdesk_core::video::VideoPacket;
 use quietdesk_core::viewer::{
-    CollaborationCommand, ViewerCommand, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities, read_initial_hello,
+    CollaborationCommand, ViewerCommand, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities,
+    read_initial_hello,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -277,10 +278,24 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum BridgeCommand {
-    CanvasPresented { stream: Option<MediaStreamId>, width: Option<i64>, height: Option<i64> },
-    AnnotationConsent { enabled: bool },
-    CollaborationListen { enabled: bool },
-    CollaborationSurface { lane: u8, canvas: u32, revision: u64, action: SurfaceAction, points: Vec<Point> },
+    CanvasPresented {
+        stream: Option<MediaStreamId>,
+        width: Option<i64>,
+        height: Option<i64>,
+    },
+    AnnotationConsent {
+        enabled: bool,
+    },
+    CollaborationListen {
+        enabled: bool,
+    },
+    CollaborationSurface {
+        lane: u8,
+        canvas: u32,
+        revision: u64,
+        action: SurfaceAction,
+        points: Vec<Point>,
+    },
     SystemSummary,
     StartRecording,
     StopRecording,
@@ -537,10 +552,15 @@ impl ViewerPlatform for BridgeViewerPlatform {
         self.collaboration
     }
 
-    fn collaboration_negotiated(&mut self, capabilities: &quietdesk_core::capabilities::SessionCapabilities) {
+    fn collaboration_negotiated(
+        &mut self,
+        capabilities: &quietdesk_core::capabilities::SessionCapabilities,
+    ) {
         if self.collaboration {
             use SessionCapability::*;
-            let enabled = |feature| capabilities.supports(SessionPermissions) && capabilities.supports(feature);
+            let enabled = |feature| {
+                capabilities.supports(SessionPermissions) && capabilities.supports(feature)
+            };
             self.shared.shared.lock().unwrap().events.push_back(json!({
                 "event": "collaborationCapabilities",
                 "annotation": enabled(Annotation), "pen": enabled(PenInput), "touch": enabled(TouchInput),
@@ -566,7 +586,10 @@ impl ViewerPlatform for BridgeViewerPlatform {
             let event = match effect {
                 Effect::Draw(points) => json!({ "event": "collaborationDraw", "points": points }),
                 Effect::Clear => json!({ "event": "collaborationClear" }),
-                voice => match shared.voice.apply(voice) { Some(event) => event, None => continue },
+                voice => match shared.voice.apply(voice) {
+                    Some(event) => event,
+                    None => continue,
+                },
             };
             if shared.events.len() >= 512 {
                 shared.events.pop_front();
@@ -1669,7 +1692,8 @@ fn start_viewer_internal(config_json: &str) -> u64 {
 
     let storage_dir = cfg.storage_dir.as_deref().map(PathBuf::from);
     let (command_tx, command_rx) = mpsc::unbounded_channel();
-    let collaboration = cfg!(target_os = "android") && cfg.collaboration && cfg.storage_dir.is_some();
+    let collaboration =
+        cfg!(target_os = "android") && cfg.collaboration && cfg.storage_dir.is_some();
     let collaboration_mic = cfg.collaboration_mic;
     let bridge = Arc::new(ViewerBridgeSession {
         voice_slot: collaboration_bridge::sample_slot(),
@@ -2025,23 +2049,48 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
         }
     };
     match parsed {
-        BridgeCommand::CanvasPresented { stream, width, height } => send_one(
-            ViewerCommand::Collaboration(CollaborationCommand::Presented(stream.zip(width).zip(height).map(|((stream, width), height)| (stream, width, height)))).into()
+        BridgeCommand::CanvasPresented {
+            stream,
+            width,
+            height,
+        } => send_one(
+            ViewerCommand::Collaboration(CollaborationCommand::Presented(
+                stream
+                    .zip(width)
+                    .zip(height)
+                    .map(|((stream, width), height)| (stream, width, height)),
+            ))
+            .into(),
         ),
-        BridgeCommand::CollaborationListen { enabled } => send_one(
-            ViewerCommand::Collaboration(CollaborationCommand::Listen(enabled)).into()
-        ),
+        BridgeCommand::CollaborationListen { enabled } => {
+            send_one(ViewerCommand::Collaboration(CollaborationCommand::Listen(enabled)).into())
+        }
         BridgeCommand::AnnotationConsent { enabled } => send_one(
-            ViewerCommand::Collaboration(CollaborationCommand::AnnotationConsent(enabled)).into()
+            ViewerCommand::Collaboration(CollaborationCommand::AnnotationConsent(enabled)).into(),
         ),
-        BridgeCommand::CollaborationSurface { lane, canvas, revision, action, points } => {
+        BridgeCommand::CollaborationSurface {
+            lane,
+            canvas,
+            revision,
+            action,
+            points,
+        } => {
             let surface = match lane {
                 0 => Surface::Annotation,
                 1 => Surface::Pen,
                 2 => Surface::Touch,
                 _ => return -2,
             };
-            send_one(ViewerCommand::Collaboration(CollaborationCommand::Surface { surface, canvas, revision, action, points }).into())
+            send_one(
+                ViewerCommand::Collaboration(CollaborationCommand::Surface {
+                    surface,
+                    canvas,
+                    revision,
+                    action,
+                    points,
+                })
+                .into(),
+            )
         }
         BridgeCommand::ChatConsent { allowed } => {
             send_one(ViewerCommand::Tool(SessionToolCommand::ChatConsent(allowed)).into())

@@ -606,12 +606,9 @@ impl ViewerTarget {
             Endpoint::Direct(address, port) => Endpoint::Direct(address.clone(), *port),
             Endpoint::Account(target) => Endpoint::Account(Box::new(target.for_display_window())),
             Endpoint::SelfHostedRelay(target) => Endpoint::SelfHostedRelay(target.clone()),
-            Endpoint::Embedded { address, port, router, preference } => Endpoint::Embedded {
-                address: *address,
-                port: *port,
-                router: router.clone(),
-                preference: Mutex::new(preference.lock().unwrap().clone()),
-            },
+            Endpoint::Embedded { address, port, router, preference } => {
+                Endpoint::Embedded { address: *address, port: *port, router: router.clone(), preference: Mutex::new(preference.lock().unwrap().clone()) }
+            }
         })
     }
 

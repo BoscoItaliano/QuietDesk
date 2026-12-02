@@ -503,8 +503,7 @@ struct Stroke {
 
 impl Stroke {
     fn on_target(&self, display: Option<RECT>) -> bool {
-        display == Some(self.bounds) && self.origin == origin()
-            && unsafe { GetForegroundWindow().0 as isize == self.foreground }
+        display == Some(self.bounds) && self.origin == origin() && unsafe { GetForegroundWindow().0 as isize == self.foreground }
     }
 
     fn position(&self, point: &quietdesk_core::collaboration::Point) -> POINT {
@@ -521,14 +520,16 @@ impl Stroke {
             ..Default::default()
         };
         let details = if self.kind == PT_PEN {
-            POINTER_TYPE_INFO_0 { penInfo: POINTER_PEN_INFO {
-                pointerInfo: pointer,
-                penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
-                pressure: (u32::from(point.pressure.unwrap()) * 1024 + 5000) / 10_000,
-                tiltX: i32::from(point.tilt_x.unwrap()) / 100,
-                tiltY: i32::from(point.tilt_y.unwrap()) / 100,
-                ..Default::default()
-            } }
+            POINTER_TYPE_INFO_0 {
+                penInfo: POINTER_PEN_INFO {
+                    pointerInfo: pointer,
+                    penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+                    pressure: (u32::from(point.pressure.unwrap()) * 1024 + 5000) / 10_000,
+                    tiltX: i32::from(point.tilt_x.unwrap()) / 100,
+                    tiltY: i32::from(point.tilt_y.unwrap()) / 100,
+                    ..Default::default()
+                },
+            }
         } else {
             POINTER_TYPE_INFO_0 { touchInfo: POINTER_TOUCH_INFO { pointerInfo: pointer, ..Default::default() } }
         };
@@ -537,12 +538,16 @@ impl Stroke {
 
     fn frame(&mut self, points: &[quietdesk_core::collaboration::Point]) -> bool {
         let active = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-        let frame: Vec<_> = self.points.iter().filter(|old| !points.iter().any(|new| new.id == old.id))
+        let frame: Vec<_> = self
+            .points
+            .iter()
+            .filter(|old| !points.iter().any(|new| new.id == old.id))
             .map(|old| self.contact(old, POINTER_FLAG_UP))
             .chain(points.iter().map(|point| {
                 let action = if self.points.iter().any(|old| old.id == point.id) { POINTER_FLAG_UPDATE } else { POINTER_FLAG_DOWN };
                 self.contact(point, active | action)
-            })).collect();
+            }))
+            .collect();
         if !frame.is_empty() && !self.device.send(&frame) {
             return false;
         }
@@ -577,7 +582,10 @@ impl FineInput {
         }
         let starting = slot.is_none();
         if starting {
-            let Some(device) = TouchDevice::open_type(kind, count) else { *blocked = true; return };
+            let Some(device) = TouchDevice::open_type(kind, count) else {
+                *blocked = true;
+                return;
+            };
             let foreground = unsafe { GetForegroundWindow() };
             if foreground.is_invalid() {
                 *blocked = true;
@@ -587,9 +595,10 @@ impl FineInput {
         }
         let stroke = slot.as_mut().unwrap();
         // A new contact must land on the foreground window. Existing contacts retain Windows pointer capture.
-        let valid = points.iter().filter(|new| !stroke.points.iter().any(|old| new.id == old.id)).all(|point| unsafe {
-            GetAncestor(WindowFromPoint(stroke.position(point)), GA_ROOT).0 as isize == stroke.foreground
-        });
+        let valid = points
+            .iter()
+            .filter(|new| !stroke.points.iter().any(|old| new.id == old.id))
+            .all(|point| unsafe { GetAncestor(WindowFromPoint(stroke.position(point)), GA_ROOT).0 as isize == stroke.foreground });
         if !valid || !stroke.frame(points) {
             slot.take();
             *blocked = true;

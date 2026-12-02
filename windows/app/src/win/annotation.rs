@@ -19,17 +19,20 @@ impl Overlay {
     pub fn open(bounds: RECT) -> Result<Self> {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
-            RegisterClassW(&WNDCLASSW {
-                lpfnWndProc: Some(window_proc),
-                hInstance: instance,
-                lpszClassName: CLASS,
-                ..Default::default()
-            });
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, lpszClassName: CLASS, ..Default::default() });
             let window = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                CLASS, w!("QuietDesk"), WS_POPUP,
-                bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
-                None, None, Some(instance), None,
+                CLASS,
+                w!("QuietDesk"),
+                WS_POPUP,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                None,
+                None,
+                Some(instance),
+                None,
             )?;
             let mut overlay = Self { window, bounds, points: Box::default() };
             SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE)?;

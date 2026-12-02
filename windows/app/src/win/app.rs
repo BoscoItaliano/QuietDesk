@@ -1367,7 +1367,8 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                         sink.diagnostic_control_route(DiagnosticControlRoute::Relay);
                         sink.tailnet_route(None);
                         sink.account_route(route.label.clone());
-                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, Some(route.bridge.clone()), display_window);
+                        let session =
+                            viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, Some(route.bridge.clone()), display_window);
                         tokio::select! {
                             end = session => end,
                             () = route.withdrawn() => ViewerEnd {

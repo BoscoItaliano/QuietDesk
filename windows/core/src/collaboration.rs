@@ -432,13 +432,9 @@ impl Voice {
         self.capture.is_some()
     }
 
-    pub(crate) fn hold(
-        &mut self,
-        open: impl FnOnce(std::num::NonZeroU32) -> Result<crate::audio_session::AudioCapture>,
-    ) -> Result<()> {
+    pub(crate) fn hold(&mut self, open: impl FnOnce(std::num::NonZeroU32) -> Result<crate::audio_session::AudioCapture>) -> Result<()> {
         if !self.held() {
-            let epoch = self.epoch.checked_add(1).and_then(std::num::NonZeroU32::new)
-                .ok_or_else(|| DeskError::platform("语音轨代次已耗尽，请重新连接"))?;
+            let epoch = self.epoch.checked_add(1).and_then(std::num::NonZeroU32::new).ok_or_else(|| DeskError::platform("语音轨代次已耗尽，请重新连接"))?;
             self.epoch = epoch.get();
             self.capture = Some(open(epoch)?);
         }
@@ -447,7 +443,9 @@ impl Voice {
 
     pub(crate) fn release(&mut self, revision: Option<u64>, peer: &crate::peer::PeerHandle) -> Result<()> {
         self.capture = None;
-        if std::mem::take(&mut self.announced) && let Some(revision) = revision {
+        if std::mem::take(&mut self.announced)
+            && let Some(revision) = revision
+        {
             peer.send(&Packet::TalkControl(TalkControl { revision, epoch: self.epoch, action: TalkAction::Stop }).message()?)?;
         }
         Ok(())
@@ -460,12 +458,7 @@ impl Voice {
         }
     }
 
-    pub(crate) fn deliver(
-        &mut self,
-        event: crate::audio_session::CaptureEvent,
-        revision: u64,
-        peer: &crate::peer::PeerHandle,
-    ) -> Result<()> {
+    pub(crate) fn deliver(&mut self, event: crate::audio_session::CaptureEvent, revision: u64, peer: &crate::peer::PeerHandle) -> Result<()> {
         use crate::audio_session::CaptureEvent;
         match event {
             CaptureEvent::Ready => {
@@ -481,11 +474,7 @@ impl Voice {
         Ok(())
     }
 
-    pub(crate) fn play(
-        &mut self,
-        effect: Effect,
-        open: impl FnOnce(std::num::NonZeroU32) -> Result<crate::audio_session::AudioPlayback>,
-    ) -> Result<()> {
+    pub(crate) fn play(&mut self, effect: Effect, open: impl FnOnce(std::num::NonZeroU32) -> Result<crate::audio_session::AudioPlayback>) -> Result<()> {
         match effect {
             Effect::StartTalk(epoch) => {
                 self.playback = Some(open(std::num::NonZeroU32::new(epoch).expect("validated talk epoch"))?);

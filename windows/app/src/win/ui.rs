@@ -2410,7 +2410,10 @@ impl Main {
             let Some(snapshot) = self.extension_tools.snapshot.filter(|snapshot| snapshot.permissions().contains(SessionPermission::TALK_TO_VIEWER)) else {
                 return false;
             };
-            if !repeated && self.talk_pressed.is_none() && let Some(sharing) = &self.sharing {
+            if !repeated
+                && self.talk_pressed.is_none()
+                && let Some(sharing) = &self.sharing
+            {
                 if sharing.send(HostCommand::Tool(snapshot.session_id, HostToolCommand::TalkPressed(true))).is_ok() {
                     self.talk_pressed = Some(snapshot.session_id);
                 }
@@ -2509,7 +2512,9 @@ impl Main {
                 }
                 if !self.annotations.contains_key(&id) {
                     match super::annotation::Overlay::open(bounds) {
-                        Ok(overlay) => { self.annotations.insert(id, overlay); }
+                        Ok(overlay) => {
+                            self.annotations.insert(id, overlay);
+                        }
                         Err(error) => self.update_session_status(format!("本机无法显示标注：{error}")),
                     }
                 }

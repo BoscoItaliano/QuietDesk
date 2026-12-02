@@ -893,7 +893,8 @@ pub struct WindowsHost {
 
 impl WindowsHost {
     pub fn bind_annotation(
-        &mut self, update: impl Fn(Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>) + Send + Sync + 'static,
+        &mut self,
+        update: impl Fn(Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>) + Send + Sync + 'static,
     ) {
         self.annotation = Some(Box::new(update));
     }
@@ -1141,7 +1142,9 @@ impl HostPlatform for WindowsHost {
         true
     }
 
-    fn supports_display_windows(&self) -> bool { true }
+    fn supports_display_windows(&self) -> bool {
+        true
+    }
 
     fn host_platform(&self) -> Option<&'static str> {
         Some("windows")

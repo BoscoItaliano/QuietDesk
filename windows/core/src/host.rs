@@ -474,7 +474,9 @@ pub trait HostPlatform {
     fn supports_system_action(&self, _action: RemoteDesktopAction) -> bool {
         false
     }
-    fn supports_display_windows(&self) -> bool { false }
+    fn supports_display_windows(&self) -> bool {
+        false
+    }
 
     fn host_platform(&self) -> Option<&'static str> {
         None
@@ -872,7 +874,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
             let udp_by = self.udp_frames.as_ref().map(DatagramFrames::deadline);
             let bulk = self.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
             let admitted = self.assist.is_none() || self.capabilities.supports(SessionCapability::SessionPermissions);
-            let contact_by = self.collaboration.as_ref().and_then(crate::collaboration::Receiver::next_expiry)
+            let contact_by = self
+                .collaboration
+                .as_ref()
+                .and_then(crate::collaboration::Receiver::next_expiry)
                 .map(|time| self.collaboration_started + Duration::from_millis(time));
             let outcome = tokio::select! {
                 _ = tokio::time::sleep_until(contact_by.unwrap_or(start_by)), if contact_by.is_some() => {
@@ -1323,11 +1328,13 @@ impl<P: HostPlatform> HostSession<'_, P> {
     fn finish_preparation(&mut self) -> Result<()> {
         if let Some(stream) = self.media.preparing() {
             if let Some(mut state) = self.state.filter(|state| state.canvas_generation.is_some()) {
-                if [SessionCapability::Annotation, SessionCapability::PenInput, SessionCapability::TouchInput].into_iter().any(|cap| self.capabilities.supports(cap)) {
+                if [SessionCapability::Annotation, SessionCapability::PenInput, SessionCapability::TouchInput]
+                    .into_iter()
+                    .any(|cap| self.capabilities.supports(cap))
+                {
                     self.platform.annotation(None);
                     self.release_contacts();
-                    self.binding_generation = self.binding_generation.checked_add(1)
-                        .ok_or_else(|| DeskError::platform("屏幕画布代次已耗尽，请重新连接"))?;
+                    self.binding_generation = self.binding_generation.checked_add(1).ok_or_else(|| DeskError::platform("屏幕画布代次已耗尽，请重新连接"))?;
                     state.canvas_generation = std::num::NonZeroU32::new(self.binding_generation);
                 }
                 state.canvas_binding = Some(stream);
@@ -2018,19 +2025,19 @@ impl<P: HostPlatform> HostSession<'_, P> {
     fn refresh_collaboration(&mut self) {
         use crate::collaboration::Effect;
         let Some(tools) = &self.tools else { return };
-        let canvas = self.state.and_then(|state| {
-            let binding = state.canvas_binding?;
-            (!self.paused && Some(binding) == self.media.committed_canvas() && self.platform.canvas_available())
-                .then_some(state.canvas_generation?.get())
-        }).unwrap_or(0);
+        let canvas = self
+            .state
+            .and_then(|state| {
+                let binding = state.canvas_binding?;
+                (!self.paused && Some(binding) == self.media.committed_canvas() && self.platform.canvas_available()).then_some(state.canvas_generation?.get())
+            })
+            .unwrap_or(0);
         let Some(receiver) = &mut self.collaboration else { return };
         let snapshot = tools.snapshot();
         if !snapshot.permissions().contains(SessionPermission::VIEW | SessionPermission::TALK_TO_VIEWER) {
             let _ = self.voice.release(Some(snapshot.revision), self.peer);
         }
-        let local = if self.options.allow_control { snapshot.permissions() } else {
-            snapshot.permissions().removing(SessionPermission::INPUT)
-        };
+        let local = if self.options.allow_control { snapshot.permissions() } else { snapshot.permissions().removing(SessionPermission::INPUT) };
         let mut effects = receiver.configure(Some(snapshot), local, canvas);
         effects.extend(receiver.expire(self.collaboration_started.elapsed().as_millis() as u64));
         for effect in effects {
@@ -2075,7 +2082,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 let _ = self.voice.release(Some(tools.snapshot().revision), self.peer);
                 events(HostEvent::Tool(SessionToolEvent::Status(error.to_string())));
             }
-            None => { let _ = self.voice.release(Some(tools.snapshot().revision), self.peer); }
+            None => {
+                let _ = self.voice.release(Some(tools.snapshot().revision), self.peer);
+            }
             _ => {}
         }
     }
@@ -2087,27 +2096,29 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let Some(required) = Access::new(&self.capabilities).required_permission(message.kind, false) else { return Ok(()) };
         let Some(ticket) = tools.authorize(required) else { return Ok(()) };
         let now = self.collaboration_started.elapsed().as_millis() as u64;
-        tools.commit(&ticket, required, || {
-            for effect in receiver.receive(message, now)? {
-                match effect {
-                    Effect::Draw(points) => self.platform.annotation(Some(&points)),
-                    Effect::Clear => self.platform.annotation(None),
-                    Effect::Contacts(surface, points) => {
-                        self.platform.contacts(surface, &points);
-                        continue;
-                    }
-                    voice => {
-                        if let Err(error) = self.voice.play(voice, |epoch| self.platform.start_voice_playback(epoch)) {
-                            self.voice.stop_playback();
-                            events(HostEvent::Tool(SessionToolEvent::Status(error.to_string())));
+        tools
+            .commit(&ticket, required, || {
+                for effect in receiver.receive(message, now)? {
+                    match effect {
+                        Effect::Draw(points) => self.platform.annotation(Some(&points)),
+                        Effect::Clear => self.platform.annotation(None),
+                        Effect::Contacts(surface, points) => {
+                            self.platform.contacts(surface, &points);
+                            continue;
                         }
-                        continue;
+                        voice => {
+                            if let Err(error) = self.voice.play(voice, |epoch| self.platform.start_voice_playback(epoch)) {
+                                self.voice.stop_playback();
+                                events(HostEvent::Tool(SessionToolEvent::Status(error.to_string())));
+                            }
+                            continue;
+                        }
                     }
+                    self.peer.send(message)?;
                 }
-                self.peer.send(message)?;
-            }
-            Ok(())
-        }).unwrap_or(Ok(()))
+                Ok(())
+            })
+            .unwrap_or(Ok(()))
     }
 
     async fn receive(&mut self, message: Message, events: &impl Fn(HostEvent)) -> Result<()> {
@@ -2193,7 +2204,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 }
                 DisplayControl::Select { id, display_id, keep_display } => {
                     self.display_subscribed = true;
-                    self.change_display(DisplayChange::Remote(id, display_id, keep_display == Some(true) && self.platform.supports_display_windows()), events).await?;
+                    self.change_display(DisplayChange::Remote(id, display_id, keep_display == Some(true) && self.platform.supports_display_windows()), events)
+                        .await?;
                 }
                 _ => return Err(DeskError::invalid("显示器控制消息方向无效")),
             },
