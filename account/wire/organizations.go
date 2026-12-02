@@ -47,17 +47,18 @@ type OrganizationRoute struct {
 }
 
 type OrganizationListEntry struct {
-	OwnerName     string           `json:"ownerName,omitempty"`
-	DesktopAccess string           `json:"desktopAccess,omitempty"`
-	ID            string           `json:"id"`
-	Name          string           `json:"name,omitempty"`
-	Role          OrganizationRole `json:"role,omitempty"`
-	Active        bool             `json:"active,omitempty"`
-	GroupID       string           `json:"groupId,omitempty"`
-	GroupName     string           `json:"groupName,omitempty"`
-	Custodian     string           `json:"custodianId,omitempty"`
-	ExpiresAt     int64            `json:"expiresAt,omitempty"`
-	Status        string           `json:"status,omitempty"`
+	OwnerName     string `json:"ownerName,omitempty"`
+	DesktopAccess string `json:"desktopAccess,omitempty"`
+
+	ID        string           `json:"id"`
+	Name      string           `json:"name,omitempty"`
+	Role      OrganizationRole `json:"role,omitempty"`
+	Active    bool             `json:"active,omitempty"`
+	GroupID   string           `json:"groupId,omitempty"`
+	GroupName string           `json:"groupName,omitempty"`
+	Custodian string           `json:"custodianId,omitempty"`
+	ExpiresAt int64            `json:"expiresAt,omitempty"`
+	Status    string           `json:"status,omitempty"`
 }
 
 type OrganizationPage struct {
