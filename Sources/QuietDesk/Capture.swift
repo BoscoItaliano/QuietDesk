@@ -477,7 +477,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var qualityProbeTicks: UInt64 = 0
     private let encoderCleanupQueue = DispatchQueue(label: "quietdesk.capture.encoder-cleanup", qos: .userInitiated)
 
-    init(diagnostics: PerformanceDiagnostics? = nil) {
+    private let watermark: OrganizationWatermark?
+
+    init(diagnostics: PerformanceDiagnostics? = nil, requiresOrganizationWatermark: Bool = false) {
+        watermark = requiresOrganizationWatermark ? OrganizationWatermark() : nil
         self.diagnostics = diagnostics
         super.init()
         queue.setSpecific(key: queueIdentity, value: true)
@@ -1883,7 +1886,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         let submitTiming = diagnostics?.start()
         do {
-            try encoder.encode(latest.0, time: presentationTime, sequence: frame.sequence,
+            let frameBuffer = try watermark?.apply(to: latest.0) ?? latest.0
+            try encoder.encode(frameBuffer, time: presentationTime, sequence: frame.sequence,
                                forceKeyFrame: frame.forceKeyFrame,
                                refinementPass: frame.isRefinement ? (submittedRefinementPass ?? 1) : nil)
             diagnostics?.record(.encodeSubmit, since: submitTiming, kind: .video, identifier: UInt64(frame.sequence))

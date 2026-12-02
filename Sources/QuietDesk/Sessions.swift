@@ -119,6 +119,7 @@ final class HostSession {
     var deviceIdentityAdvertised = false
     var remoteDeviceID: UUID?
     var accountConnection: AccountHostSession?
+    var organizationPolicy: OrganizationSessionPolicy?
     var qualityProbeRequested = false
     var desktopActions: RemoteDesktopActionExecutor?
     var desktopActionTask: Task<Void, Never>?
@@ -133,10 +134,14 @@ final class HostSession {
 
     @discardableResult
     func updateControl(accessibilityGranted: Bool, locallyAllowed: Bool) -> Bool {
-        let allowed = accessibilityGranted && locallyAllowed
+        let allowed = accessibilityGranted && permitsRemoteControl(locallyAllowed: locallyAllowed)
         guard allowed != canControl else { return false }
         canControl = allowed
         return true
+    }
+
+    func permitsRemoteControl(locallyAllowed: Bool) -> Bool {
+        locallyAllowed && organizationPolicy?.denyControl != true
     }
 
     nonisolated func acceptsAuxiliary(key: PairingKey) -> Bool {

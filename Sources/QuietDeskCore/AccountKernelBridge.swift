@@ -195,6 +195,21 @@ public struct AccountSessionCredential: Codable, Equatable, Sendable {
     }
 }
 
+public struct OrganizationSessionPolicy: Codable, Equatable, Sendable {
+    public struct Source: Codable, Equatable, Sendable {
+        public enum Scope: String, Codable, Sendable { case organization, group, device }
+        public let scope: Scope
+        public let targetId: UUID
+        public let version: Int64
+        public let denyControl: Bool
+        public let requireWatermark: Bool
+    }
+
+    public let denyControl: Bool
+    public let requireWatermark: Bool
+    public let sources: [Source]
+}
+
 public struct AccountExchangeDecision: Codable, Equatable, Sendable {
     public enum Action: String, Codable, Sendable { case approve, confirm }
 
@@ -219,6 +234,7 @@ public struct AccountExchangeDecision: Codable, Equatable, Sendable {
     public let expiresInMs: Int64?
     public let session: String?
     public let peer: Peer
+    public let policy: OrganizationSessionPolicy?
 }
 
 public struct AccountExchangeRejection: Codable, Equatable, Sendable {

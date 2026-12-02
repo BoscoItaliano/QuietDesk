@@ -486,6 +486,18 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, err
 		}
 		return ok{true}, k.LineClose(params.LocalPort)
+	case "account.organization.policy.read":
+		var params wire.OrganizationPolicyRead
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.ReadOrganizationPolicy(ctx, params)
+	case "account.organization.policy.write":
+		var params wire.OrganizationPolicyWrite
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.WriteOrganizationPolicy(ctx, params)
 	case "qdax.viewer.organization":
 		var params wire.OrganizationGrantIssue
 		if err := read(request.Params, &params); err != nil {
@@ -499,7 +511,7 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		if err := read(request.Params, &params); err != nil || !wire.ValidUUID(params.Credential) {
 			return nil, kernel.ErrInvalid
 		}
-		return ok{k.OrganizationCredentialActive(ctx, params.Credential)}, nil
+		return k.OrganizationCredentialStatus(ctx, params.Credential), nil
 	case "qdax.viewer.start":
 		var params struct {
 			Mode    string `json:"mode"`

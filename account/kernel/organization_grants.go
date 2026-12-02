@@ -13,6 +13,7 @@ const organizationCheckTimeout = 1200 * time.Millisecond
 
 type organizationHostGrant struct {
 	id         string
+	policy     *wire.OrganizationSessionPolicy
 	peer       wire.Certificate
 	generation uint64
 	deadline   time.Time
@@ -60,6 +61,9 @@ func (k *Kernel) checkOrganizationGrant(ctx context.Context, active session, req
 	ctx, cancel := context.WithTimeout(ctx, organizationCheckTimeout)
 	defer cancel()
 	req.Action = wire.OrganizationDesktopAction
+	if slices.Contains(k.metadata.Caps, wire.OrganizationPolicyCapability) {
+		req.PolicyCapability = wire.OrganizationPolicyCapability
+	}
 	var lease wire.OrganizationGrantLease
 	err := k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationGrantCheckPath, req, &lease)
 	if err == nil && (!wire.ValidUUID(lease.ID) || req.ID != "" && req.ID != lease.ID ||
@@ -83,6 +87,9 @@ func (k *Kernel) hostOrganizationProofLocked(ctx context.Context, id string, s *
 	if k.exchanges[id] != s || !k.sessionCurrentLocked(active) || ctx.Err() != nil {
 		return ExchangeStep{}, errHandshake
 	}
+	if serviceCode(err) == wire.CodeOrganizationPolicyUnsupported {
+		return encryptedRejection(s, wire.ExchangeUnsupported)
+	}
 	if _, localErr := k.localExchangeLocked(); err != nil || localErr != nil || !k.organizationAllowedLocked(peer) {
 		return encryptedRejection(s, wire.ExchangeNotAllowed)
 	}
@@ -95,9 +102,9 @@ func (k *Kernel) hostOrganizationProofLocked(ctx context.Context, id string, s *
 		return encryptedRejection(s, wire.ExchangeNotAllowed)
 	}
 	s.phase, s.peer, s.decisionExpiry = hostWaitDecision, peer, exp
-	s.organizationGrant = organizationHostGrant{lease.ID, peer, k.generation, deadline}
+	s.organizationGrant = organizationHostGrant{id: lease.ID, policy: lease.Policy, peer: peer, generation: k.generation, deadline: deadline}
 	return ExchangeStep{Decision: &ExchangeDecision{
-		Mode: "organization", Action: "confirm", Scope: wire.ScopeDesktop, ExpiresAt: exp, ExpiresInMS: ms,
+		Mode: "organization", Policy: lease.Policy, Action: "confirm", Scope: wire.ScopeDesktop, ExpiresAt: exp, ExpiresInMS: ms,
 		Peer: ExchangePeer{ExchangeTarget: targetFromCert(peer), AccountID: peer.AccountID, SameAccount: peer.AccountID == k.state.Account.ID},
 	}}, nil
 }
@@ -130,28 +137,80 @@ func (k *Kernel) liveOrganizationGrantLocked(grant organizationHostGrant) bool {
 		k.clock.Now().Before(grant.deadline) && k.organizationAllowedLocked(grant.peer)
 }
 
-// OrganizationCredentialActive polls an already claimed grant. A transient
-// transport failure preserves only the remainder of the original local lease.
+func sameOrganizationPolicy(a, b *wire.OrganizationSessionPolicy) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.OrganizationPermissionProfile == b.OrganizationPermissionProfile && slices.Equal(a.Sources, b.Sources)
+}
+
+type OrganizationCredentialStatus struct {
+	OK    bool   `json:"ok"`
+	State string `json:"state"`
+}
+
 func (k *Kernel) OrganizationCredentialActive(ctx context.Context, credential string) bool {
+	return k.OrganizationCredentialStatus(ctx, credential).OK
+}
+
+// OrganizationCredentialStatus rechecks the effective sources bound during
+// onsite approval. Offline use only consumes the original monotonic lease.
+func (k *Kernel) OrganizationCredentialStatus(ctx context.Context, credential string) OrganizationCredentialStatus {
 	k.mu.Lock()
 	grant := k.organizationGrants[credential]
 	if !k.liveOrganizationGrantLocked(grant) {
 		delete(k.organizationGrants, credential)
 		k.mu.Unlock()
-		return false
+		return k.inactiveOrganizationStatus(grant)
 	}
 	active := k.sessionLocked(k.work)
 	k.mu.Unlock()
-	_, err := k.checkOrganizationGrant(ctx, active, wire.OrganizationGrantCheck{ID: grant.id})
+	lease, err := k.checkOrganizationGrant(ctx, active, wire.OrganizationGrantCheck{ID: grant.id})
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.organizationGrants[credential].id != grant.id {
-		return false
+		return OrganizationCredentialStatus{State: "revoked"}
 	}
-	if !k.liveOrganizationGrantLocked(grant) ||
-		err != nil && PublicError(err).Code != ErrNetwork.Code {
+	if !k.liveOrganizationGrantLocked(grant) {
 		delete(k.organizationGrants, credential)
-		return false
+		return k.inactiveOrganizationStatus(grant)
 	}
-	return true
+	if err == nil && sameOrganizationPolicy(grant.policy, lease.Policy) {
+		return OrganizationCredentialStatus{OK: true, State: "online"}
+	}
+	if err != nil && PublicError(err).Code == ErrNetwork.Code {
+		return OrganizationCredentialStatus{OK: true, State: "offline"}
+	}
+	delete(k.organizationGrants, credential)
+	if err == nil || serviceCode(err) == wire.CodeOrganizationPolicyUnsupported {
+		return OrganizationCredentialStatus{State: "policy_changed"}
+	}
+	return OrganizationCredentialStatus{State: "revoked"}
+}
+
+func (k *Kernel) inactiveOrganizationStatus(grant organizationHostGrant) OrganizationCredentialStatus {
+	if grant.id != "" && !k.clock.Now().Before(grant.deadline) {
+		return OrganizationCredentialStatus{State: "expired"}
+	}
+	return OrganizationCredentialStatus{State: "revoked"}
+}
+
+func (k *Kernel) ReadOrganizationPolicy(ctx context.Context, req wire.OrganizationPolicyRead) (wire.OrganizationPolicyView, error) {
+	var reply wire.OrganizationPolicyView
+	active, err := k.activeSession()
+	if err != nil {
+		return reply, err
+	}
+	err = k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationPolicyReadPath, req, &reply)
+	return reply, err
+}
+
+func (k *Kernel) WriteOrganizationPolicy(ctx context.Context, req wire.OrganizationPolicyWrite) (wire.OrganizationPolicyWritten, error) {
+	var reply wire.OrganizationPolicyWritten
+	active, err := k.activeSession()
+	if err != nil {
+		return reply, err
+	}
+	err = k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationPolicyWritePath, req, &reply)
+	return reply, err
 }

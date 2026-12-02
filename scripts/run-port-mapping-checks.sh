@@ -12,7 +12,7 @@ if [[ "${1:-}" == --benchmark ]]; then swift_build+=(--configuration release); f
 bin="$("${swift_build[@]}" --show-bin-path)"
 swiftc -O -parse-as-library -target "$(uname -m)-apple-macosx14.0" -I "$bin/Modules" \
     -module-cache-path "$CLANG_MODULE_CACHE_PATH" "$bin"/QuietDeskCore.build/*.swift.o \
-    Sources/QuietDesk/Capture.swift Sources/QuietDesk/CaptureLifecycle.swift Sources/QuietDesk/InputSources.swift Sources/QuietDesk/InputSourceContext.swift \
+    Sources/QuietDesk/Capture.swift Sources/QuietDesk/OrganizationWatermark.swift Sources/QuietDesk/CaptureLifecycle.swift Sources/QuietDesk/InputSources.swift Sources/QuietDesk/InputSourceContext.swift \
     AppChecks/RelayOpaqueProxy.swift AppChecks/PortMappingChecks.swift AppChecks/PortMappingPerformanceChecks.swift \
     -o "$bin/PortMappingChecks"
 fixture="$(mktemp -d "$check_root/mapped-file.XXXXXX")"

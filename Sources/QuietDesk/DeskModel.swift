@@ -1204,6 +1204,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func hostControlSharingStatus(effectiveControl: Bool, accessibilityGranted: Bool) -> String {
         if effectiveControl { return "正在共享 · 允许键盘鼠标控制" }
+        if hostSession.organizationPolicy?.denyControl == true { return "正在共享 · 组织策略已禁止远端键鼠控制" }
         if !hostAllowsRemoteControl { return "正在共享 · 仅允许观看（已在本机禁止远端键鼠控制）" }
         return accessibilityGranted ? "正在共享 · 仅观看" : "正在共享 · 仅观看（辅助功能未生效）"
     }
@@ -2507,6 +2508,11 @@ final class DeskModel: ObservableObject, Identifiable {
                                                     visitActions: visitActions) {
                         [weak self] choice in self?.finishAccountApproval(id: id, choice: choice)
                     }
+                } else if decision.mode == .organization {
+                    panel = ConnectionApprovalPanel(organizationDeviceName: device.name, deviceID: address,
+                                                    policy: decision.policy) { [weak self] allowed in
+                        self?.finishAccountApproval(id: id, allowed: allowed)
+                    }
                 } else {
                     panel = ConnectionApprovalPanel(accountDeviceName: device.name, deviceID: address) { [weak self] allowed in
                         self?.finishAccountApproval(id: id, allowed: allowed)
@@ -2821,6 +2827,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     trustedIDViewer = try? credentialStore.idViewer(for: credentialID)
                 }
                 let host = HostSession(peer: candidate, key: key, inputGate: activeInputGate)
+                host.organizationPolicy = identity.account?.policy
                 if let account = identity.account, account.session == nil {
                     guard credentials.key(for: account.credential.id) != nil else {
                         candidate.close("账号会话凭据已失效", retryable: false)
@@ -2828,7 +2835,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                     host.accountConnection = AccountHostSession(
                         credentialID: account.credential.id, peer: account.peer,
-                        route: relayed ? .relay : (loopback ? .line : .lan), startedAt: Date()
+                        route: relayed ? .relay : (loopback ? .line : .lan), startedAt: Date(),
+                        organization: account.mode == .organization
                     )
                 } else if identity.account?.session != nil || trustedIDViewer != nil {
                     guard let id = key.approvedConnectionID, platformRelayed || (loopback && !relayed),
@@ -2939,7 +2947,8 @@ final class DeskModel: ObservableObject, Identifiable {
                         host.injector = InputInjector(displayID: display.displayID)
                         self.syncHostInputGate(host)
                         host.deviceIdentityAdvertised = self.trafficHistoryStore.localDeviceID != nil
-                        let streamer = ScreenStreamer(diagnostics: diagnostics)
+                        let streamer = ScreenStreamer(diagnostics: diagnostics,
+                            requiresOrganizationWatermark: host.organizationPolicy?.requireWatermark == true)
                         host.streamer = streamer
                         let media = try MediaSession.host(control: candidate, key: key, port: listeningPort, settings: settings,
                                                           relayRouting: true)
@@ -3084,7 +3093,8 @@ final class DeskModel: ObservableObject, Identifiable {
                                 .prefix(RelayNodeNaming.maximumNodeDigests).map(RelayNodeNaming.endpointDigest)) : nil,
                             showDesktopV1: true, lockScreenActionV1: true,
                             restartSystemV1: true, shutDownSystemV1: true,
-                            hostPlatform: "macos").announceCapabilities()
+                            hostPlatform: "macos",
+                            organizationWatermark: host.organizationPolicy?.requireWatermark == true ? true : nil).announceCapabilities()
                         self.refreshHostToolPermissions()
                         host.extensions.beginHost(advertised: hello.advertised)
                         candidate.send(hello.message)
@@ -6154,6 +6164,8 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             connectionDiagnostics?.anonymousExport?.connected(hello: hello)
             viewerSession.helloReceived = true
+            canvas.setAccessibilityElement(true)
+            canvas.setAccessibilityLabel(hello.organizationWatermark == true ? "远端画面，带组织会话水印" : "远端画面")
             if let offer = viewerSession.extensions.beginViewer(
                 hostAdvertised: hello.capabilityNegotiationV1 == true,
                 outbound: hello.liveSettings == true ? [.qualityPreset] : []) { peer.send(offer) }
@@ -7053,7 +7065,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 error: "等待现场解锁")) { peer.send(reply) }
             return
         }
-        if !hostAllowsRemoteControl {
+        if !host.permitsRemoteControl(locallyAllowed: hostAllowsRemoteControl) {
             if let reply = try? Wire.json(.sessionUnlockResult, SessionUnlockResult(id: request.id, outcome: .failed,
                 error: "被控端已设为仅允许观看，禁止远端自动输入锁屏密码")) { peer.send(reply) }
             return
@@ -7329,7 +7341,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func applyHostSessionEffects(_ request: SessionEffectsRequest, peer: Peer) {
         let host = hostSession
         guard let effects = host.effects, let streamer = host.streamer else { return }
-        if !hostAllowsRemoteControl, request.state != effects.state {
+        if !host.permitsRemoteControl(locallyAllowed: hostAllowsRemoteControl), request.state != effects.state {
             if let reply = try? Wire.json(.sessionEffectsResult, SessionEffectsResult(id: request.id, state: effects.state,
                 error: "被控端已设为仅允许观看，禁止远端修改本机防窥或静音状态")) { peer.send(reply) }
             return
@@ -8772,6 +8784,7 @@ final class DeskModel: ObservableObject, Identifiable {
         canvas.usesCapsLockActions = false
         canvas.capsLockMonitor.stop()
         canvas.reset()
+        canvas.setAccessibilityLabel("远端画面")
     }
 
     /// The curtain exists only for a live control session. Covers that no live session owns, for

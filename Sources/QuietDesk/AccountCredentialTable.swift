@@ -8,6 +8,7 @@ final class AccountCredentialTable: @unchecked Sendable {
         let session: String?
         let mode: AccountExchangeDecision.Mode
         let deadline: ContinuousClock.Instant
+        let policy: OrganizationSessionPolicy?
     }
 
     private struct Stored {
@@ -40,14 +41,15 @@ final class AccountCredentialTable: @unchecked Sendable {
         let credential = try credential ?? AccountSessionCredential(id: UUID(), key: PairingKey.generate().data, scope: decision.scope,
                                                                     exp: decision.exp, persistent: false)
         guard credential.scope == decision.scope else { return nil }
-        let entry = Entry(credential: credential, peer: decision.peer, session: decision.session, mode: decision.mode, deadline: deadline)
+        let entry = Entry(credential: credential, peer: decision.peer, session: decision.session, mode: decision.mode,
+                          deadline: deadline, policy: decision.policy)
         return lock.withLock {
             guard deadline > ContinuousClock.now, storage.count < Self.maximumCredentials else { return nil }
             let id = credential.id
             let expiry = Task { [weak self] in
                 do { try await ContinuousClock().sleep(until: deadline) }
                 catch { return }
-                self?.remove(id, reason: "账号会话凭据已到期")
+                self?.remove(id, reason: entry.mode == .organization ? "组织会话租约已到期，请联网后重新连接" : "账号会话凭据已到期")
             }
             storage[id] = Stored(entry: entry, expiry: expiry)
             return entry
@@ -61,7 +63,18 @@ final class AccountCredentialTable: @unchecked Sendable {
         }
     }
 
-    private struct OrganizationStatus: Decodable { let ok: Bool }
+    private struct OrganizationStatus: Decodable {
+        let ok: Bool
+        let state: String?
+
+        var endReason: String {
+            switch state {
+            case "policy_changed": "组织会话策略已更新，请重新连接"
+            case "expired": "组织会话租约已到期，请联网后重新连接"
+            default: "组织会话授权已失效"
+            }
+        }
+    }
 
     func watchOrganization(_ credential: UUID, through bridge: any AccountKernelBridge) {
         lock.withLock {
@@ -73,7 +86,7 @@ final class AccountCredentialTable: @unchecked Sendable {
                     let status: OrganizationStatus? = try? await bridge.call("qdax.host.organizationActive",
                         params: ["credential": credential.uuidString.lowercased()])
                     if status?.ok == true { continue }
-                    if !Task.isCancelled { self?.remove(credential, reason: "组织会话授权已失效") }
+                    if !Task.isCancelled { self?.remove(credential, reason: status?.endReason ?? "组织会话授权已失效") }
                     return
                 }
             }

@@ -13,7 +13,7 @@ build_directory="$("${swift_build[@]}" --show-bin-path)"
 core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
-    "${core_objects[@]}" Sources/QuietDesk/Capture.swift Sources/QuietDesk/CaptureLifecycle.swift Sources/QuietDesk/InputSources.swift Sources/QuietDesk/InputSourceContext.swift AppChecks/InputInjectorChecks.swift \
+    "${core_objects[@]}" Sources/QuietDesk/Capture.swift Sources/QuietDesk/OrganizationWatermark.swift Sources/QuietDesk/CaptureLifecycle.swift Sources/QuietDesk/InputSources.swift Sources/QuietDesk/InputSourceContext.swift AppChecks/InputInjectorChecks.swift \
     -o "$build_directory/InputInjectorChecks"
 "$build_directory/InputInjectorChecks"
 
@@ -32,7 +32,7 @@ cat > "$canvas_check_app/Contents/Info.plist" <<'PLIST'
 PLIST
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
-    "${core_objects[@]}" Sources/QuietDesk/DeskTheme.swift Sources/QuietDesk/RemoteCanvas.swift Sources/QuietDesk/FullScreenStatusOverlay.swift Sources/QuietDesk/FullScreenControls.swift Sources/QuietDesk/SessionToolsView.swift Sources/QuietDesk/CapsLockMonitor.swift \
+    "${core_objects[@]}" Sources/QuietDesk/DeskTheme.swift Sources/QuietDesk/RemoteCanvas.swift Sources/QuietDesk/RemoteFrameSnapshot.swift Sources/QuietDesk/FullScreenStatusOverlay.swift Sources/QuietDesk/FullScreenControls.swift Sources/QuietDesk/SessionToolsView.swift Sources/QuietDesk/CapsLockMonitor.swift \
     Sources/QuietDesk/SessionWindowFit.swift \
     Sources/QuietDesk/SystemShortcutMonitor.swift AppChecks/RemoteCanvasChecks.swift \
     -o "$canvas_check_app/Contents/MacOS/RemoteCanvasChecks"
