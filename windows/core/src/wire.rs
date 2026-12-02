@@ -62,6 +62,7 @@ pub enum MessageKind {
     FileControl = 49,
     FileData = 50,
     CapabilityOffer = 51,
+    SessionPermissions = 52,
 }
 
 impl MessageKind {
@@ -117,6 +118,7 @@ impl MessageKind {
             49 => Some(Self::FileControl),
             50 => Some(Self::FileData),
             51 => Some(Self::CapabilityOffer),
+            52 => Some(Self::SessionPermissions),
             _ => None,
         }
     }

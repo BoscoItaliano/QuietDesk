@@ -76,6 +76,7 @@ MESSAGE_KINDS = {
     49: "fileControl",
     50: "fileData",
     51: "capabilityOffer",
+    52: "sessionPermissions",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

@@ -3,6 +3,7 @@ import Foundation
 // BEGIN WIRE REGISTRY
 public enum SessionCapability: UInt16, CaseIterable, Sendable {
     case textChat = 1
+    case sessionPermissions = 2
 }
 
 private let maximumCapabilityOfferBytes = 128

@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 #[repr(u16)]
 pub enum SessionCapability {
     TextChat = 1,
+    SessionPermissions = 2,
 }
 
 const MAXIMUM_CAPABILITY_OFFER_BYTES: usize = 128;

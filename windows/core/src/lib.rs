@@ -38,6 +38,7 @@ pub mod qr;
 pub mod qr_decode;
 pub mod relay;
 pub mod reliability;
+pub mod session_permissions;
 pub mod standalone_host;
 pub mod tailnet;
 pub mod tls;

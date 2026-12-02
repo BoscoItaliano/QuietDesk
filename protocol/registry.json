@@ -636,6 +636,18 @@
       "requires": "capabilityNegotiationV1; viewer offers first",
       "max_payload_bytes": 128,
       "example": "fixtures/rwp-01/swift.json#offer"
+    },
+    {
+      "id": 52,
+      "swift": "sessionPermissions",
+      "rust": "SessionPermissions",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/sessionPermissions.bin"
     }
   ],
   "capabilities": [
@@ -646,6 +658,14 @@
       "direction": "both",
       "requires": "mutual capability plus current host and viewer chat consent",
       "example": "fixtures/rwp-01/vectors.json"
+    },
+    {
+      "id": 2,
+      "swift": "sessionPermissions",
+      "rust": "SessionPermissions",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/sessionPermissions.bin"
     }
   ],
   "fixtures": "fixtures/rwp-01",

@@ -62,3 +62,38 @@ including through an opaque TCP forwarder.
 Run `scripts/run-windows-interop-checks.sh --capabilities-only`. To check a
 specific old Rust build, set `QUIETDESK_BASELINE_PROBE` to its absolute
 executable path. The script runs it as both viewer and host.
+
+### Session permission snapshots (RWP-18)
+
+Capability 2 allows kind 52 on the authenticated desktop control channel from
+host to viewer. After capability agreement, the host sends its current snapshot
+and subsequent revisions. The JSON object contains `sessionID` (UUID),
+`revision` (positive UInt64, strictly increasing within the session), and
+`grants` (UInt32). Bits 0–9 are view, input, clipboard to host, clipboard to
+viewer, files to host, files to viewer, recording, chat, system summary, and
+power. Unknown bits convey no permission to an implementation without the
+corresponding operation. A viewer drops old revisions and refuses a different
+session ID on the same connection. Reconnect creates a fresh mirror.
+
+Use one `SessionPermissionGate` at the host per admitted session and locally
+authenticated actor/target. The host creates the session ID. Viewer identity
+and target binding come from authenticated admission and never from the peer's
+message body. Authorize at queue admission and call `perform` with the same
+ticket and required permission at the final bounded effect. A policy change
+invalidates previously issued tickets, including after regrant. Policy updates
+and effects share a lock. An already committed effect may finish. Queue
+handlers must return to the gate before each independent write, delivery, or
+input injection. Indefinite tasks must use the removed permissions returned by
+`replace`/`end` to cancel subscriptions or transfers and release pressed keys.
+Schedule `end` and the same cleanup at the local grant deadline. The monotonic
+deadline also denies further effects if that callback is delayed.
+
+Map platform and legacy inputs to the same gate, including data sent through an
+auxiliary channel and pending callbacks. Long-lived pairings may seed the gate
+from current legacy settings, including existing OS and clipboard policies.
+Temporary assistance (RWP-28) supplies explicit grants, a short local deadline,
+and a new binding per admission. If the peer cannot represent the restrictions
+required by a workflow, the admitting host may decline admission. The mirror
+is display and outbound policy information. The host gate remains authoritative.
+The shipping capability offers stay empty until the native handlers own these
+entry points. RWP-02, 19–22 and 28 can use the same contract on each platform.
