@@ -253,7 +253,14 @@ struct ConnectionView: View {
                 AccountDeviceSection(
                     devices: devices, book: account.addressBook, locked: locked || account.snapshot?.phase != .loggedIn,
                     openAccountDevice: { peer in _ = performAttempt { models.connectAccountDevice(peer) != nil } },
-                    openFileTransfer: models.openFileTransfer, allPeers: account.snapshot?.devices ?? devices,
+                    openFileTransfer: models.openFileTransfer,
+                    teamDirectory: AccountTeamScope(account.snapshot).map { scope in
+                        AccountTeamDirectory(bridge: account.bridge, scope: scope, disabled: locked,
+                                             currentScope: { AccountTeamScope(account.snapshot) }) { device in
+                            _ = performAttempt { models.connectTeamDevice(device) != nil }
+                        }
+                    },
+                    allPeers: account.snapshot?.devices ?? devices,
                     wakeControls: account.snapshot?.phase == .loggedIn && account.snapshot?.server.features.wakeRelay == true
                         ? .init(wake: account.wake, bridge: account.bridge) : nil
                 )

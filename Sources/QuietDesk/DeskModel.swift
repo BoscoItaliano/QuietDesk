@@ -316,7 +316,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var lastRouteBenchmarkReport: ConnectionDiagnosticReport?
     private var effectiveMediaTCPOnly: Bool { activeRouteBenchmarkOverride?.mediaTCPOnly ?? mediaTCPOnly }
     private var effectiveRelayPeerAssist: RelayPeerAssistMode { activeRouteBenchmarkOverride?.relayPeerAssist ?? relayPeerAssist }
-    private var effectiveAutoReconnect: Bool { activeRouteBenchmarkOverride == nil && autoReconnect }
+    private var effectiveAutoReconnect: Bool { activeRouteBenchmarkOverride == nil && accountAttempt?.destination.teamDevice == nil && autoReconnect }
     @Published private(set) var performanceDiagnosticsEnabled = false
     @Published var showFullScreenStatistics = UserDefaults.standard.bool(forKey: "showFullScreenStatistics") {
         didSet { UserDefaults.standard.set(showFullScreenStatistics, forKey: "showFullScreenStatistics") }
@@ -4315,6 +4315,16 @@ final class DeskModel: ObservableObject, Identifiable {
             connectionError = error.localizedDescription
             return nil
         }
+    }
+
+    func prepareTeamLaunch(_ device: AccountTeamDevice) -> SessionLaunch? {
+        guard let snapshot = services.account.snapshot, snapshot.phase == .loggedIn, let account = snapshot.account else {
+            connectionError = "请先登录账号"
+            return nil
+        }
+        return accountLaunch(AccountLaunchTarget(peer: nil, nid: 0, accountID: account.id,
+            installationID: snapshot.device.uuid, serverURL: snapshot.server.url, recordID: nil,
+            savesRecord: false, teamDevice: device))
     }
 
     private func accountLaunch(_ account: AccountLaunchTarget) -> SessionLaunch {

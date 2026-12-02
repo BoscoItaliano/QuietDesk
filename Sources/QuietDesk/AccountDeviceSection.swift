@@ -9,6 +9,7 @@ struct AccountDeviceSection: View {
     let locked: Bool
     let openAccountDevice: (AccountPeerState) -> Void
     let openFileTransfer: (AccountPeerState) -> Void
+    var teamDirectory: AccountTeamDirectory?
     var allPeers: [AccountPeerState] = []
     var wakeControls: WakeControls?
 
@@ -19,7 +20,7 @@ struct AccountDeviceSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("我的设备").font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Text("我的设备 · 个人空间").font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
             if devices.isEmpty {
                 Text("此账号下暂无其他设备").font(.system(size: 13)).foregroundStyle(DeskPalette.secondary)
             }
@@ -61,6 +62,7 @@ struct AccountDeviceSection: View {
                 .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 8))
                 .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(DeskPalette.hairline) }
             }
+            teamDirectory
         }
         .sheet(item: $editor) { ref in
             NavigationStack { AccountBookEditor(book: book, ref: ref, title: "地址簿资料") }

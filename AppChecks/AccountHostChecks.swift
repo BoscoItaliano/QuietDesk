@@ -366,7 +366,31 @@ struct AccountHostChecks {
         }
         try JSONEncoder().encode(devices).write(to: root.appendingPathComponent("devices.json"), options: .atomic)
         let target = try await JSONDecoder().decode(Target.self, from: waitFile("target.json"))
-        let exchangeTarget = AccountExchangeTarget.organization(id: target.organizationId, machine: target.machineId)
+        struct DirectoryQuery: Encodable {
+            let view = "team-devices"
+            let organizationId: String
+            let directoryEpoch: UInt64
+        }
+        struct DirectoryPage: Decodable {
+            struct Entry: Decodable {
+                let id: UUID
+                let ownerName: String
+                let desktopAccess: String
+            }
+            let entries: [Entry]
+        }
+        guard let epoch = viewer.directoryEpoch else { throw HostCheckFailure("Missing viewer directory epoch") }
+        do {
+            let _: DirectoryPage = try await bridge.call("account.organization.list", params: DirectoryQuery(
+                organizationId: target.organizationId.uuidString.lowercased(), directoryEpoch: 0))
+            throw HostCheckFailure("A restored login epoch escaped into the current team directory")
+        } catch let error as AccountKernelError where error.code == "not_logged_in" {}
+        let page: DirectoryPage = try await bridge.call("account.organization.list", params: DirectoryQuery(
+            organizationId: target.organizationId.uuidString.lowercased(), directoryEpoch: epoch))
+        try requireHost(page.entries.contains { $0.id == target.machineId && !$0.ownerName.isEmpty && $0.desktopAccess == "available" },
+                        "Organization target missing from viewer directory")
+        let exchangeTarget = AccountExchangeTarget.organization(id: target.organizationId, machine: target.machineId,
+                                                                 audience: host.device.uuid, directoryEpoch: epoch)
         listener.confirmation = .deny
         try reject(try await exchange(with: bridge, target: exchangeTarget, endpoint: endpoint), reason: "denied")
         print("PASS mandatory organization policy preserves onsite refusal")
