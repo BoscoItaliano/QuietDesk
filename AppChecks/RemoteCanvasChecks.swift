@@ -1892,7 +1892,13 @@ private struct RemoteCanvasChecks {
             content.layoutSubtreeIfNeeded()
             // The fit follows the layout pass rather than resizing the window inside it.
             try require(window.frame == start, "The window was resized inside the layout pass")
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+            var fitQueueDrained = false
+            DispatchQueue.main.async { fitQueueDrained = true }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !fitQueueDrained && ContinuousClock.now < deadline {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+            }
+            try require(fitQueueDrained, "The main queue did not drain after the layout pass")
             try require(area() == CGSize(width: 1220, height: 686), "A 16:9 picture did not set the height: \(area())")
             try require(window.frame.minX == start.minX && window.frame.maxY == start.maxY && window.frame.width == start.width,
                         "Fitting moved the top-left corner or the width: \(window.frame)")
