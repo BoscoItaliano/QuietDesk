@@ -158,16 +158,17 @@ struct MobileSessionToolsChecks {
         }
         try check(tools.recordingState == .recording(.h264), "Valid video encoded no samples")
         // The next encoded format closes the old movie before any new-format samples are written.
-        let changed = try await makeRecordingFrames(width: 480, height: 320)
-        tools.record(changed[0], receivedAt: SessionClock.uptime)
+        let nextCodec: VideoCodec = VideoEncoder.hardwareHEVCAvailable ? .hevc : .h264
+        let changed = try await makeRecordingFrames(width: 480, height: 320, codec: nextCodec)
+        let changedBase = SessionClock.uptime
+        tools.record(changed[0], receivedAt: changedBase)
         let formatDeadline = ContinuousClock.now + .seconds(5)
-        while tools.recordingState == .recording(.h264), ContinuousClock.now < formatDeadline {
+        while tools.recordingURLs.isEmpty, ContinuousClock.now < formatDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
-        try check(tools.recordingState == .awaitingFrame && tools.recordingURLs.count == 1,
-                  "Resolution change did not close the first movie")
-        let changedBase = SessionClock.uptime
-        for (index, packet) in changed.enumerated() {
+        try check(tools.recordingState == .recording(nextCodec) && tools.recordingURLs.count == 1,
+                  "Format change failed to save the old movie and start the next one on its first keyframe")
+        for (index, packet) in changed.enumerated().dropFirst() {
             tools.record(packet, receivedAt: changedBase + Double(index) / 30)
             try await Task.sleep(for: .milliseconds(12))
         }
@@ -233,13 +234,14 @@ struct MobileSessionToolsChecks {
         try deliverRequests()
         try check(host.recordingNotice == nil, "Storage failure did not clear host consent")
         viewer.end()
-        print("Mobile recording: refused, waiting, stale sample, revoke, decoded \(count) H.264 frames, no audio, resolution segments, storage failure")
+        print("Mobile recording: refused, waiting, stale sample, revoke, decoded \(count) H.264 frames, no audio, resolution/\(nextCodec) segments, storage failure")
     }
 
-    private static func makeRecordingFrames(width: Int = 320, height: Int = 240) async throws -> [VideoPacket] {
+    private static func makeRecordingFrames(width: Int = 320, height: Int = 240,
+                                            codec: VideoCodec = .h264) async throws -> [VideoPacket] {
         let count = 8
         let settings = StreamSettings(longestEdge: 1280, framesPerSecond: 30, megabits: 4)
-        let encoder = try VideoEncoder(width: width, height: height, settings: settings, codec: .h264)
+        let encoder = try VideoEncoder(width: width, height: height, settings: settings, codec: codec)
         defer { encoder.stop() }
         return try await withCheckedThrowingContinuation { continuation in
             let collector = RecordingFrameCollector(remaining: count, continuation: continuation)

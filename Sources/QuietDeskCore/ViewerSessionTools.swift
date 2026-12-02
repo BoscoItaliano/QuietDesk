@@ -60,6 +60,7 @@ public final class ViewerSessionTools: ObservableObject {
     private var movie: SessionMovie?
     private var movieStream: MediaStreamID?
     private var finalizingMovie = false
+    private var nextSegmentKeyframe: (packet: VideoPacket, stream: MediaStreamID?, frameID: UInt64?, time: TimeInterval)?
     private var completionNote: String?
 #if os(iOS)
     private var recordingBackgroundTask = UIBackgroundTaskIdentifier.invalid
@@ -181,6 +182,7 @@ public final class ViewerSessionTools: ObservableObject {
         recordingTimeout?.cancel()
         recordingTimeout = nil
         approvedAt = nil
+        nextSegmentKeyframe = nil
         completionNote = reason
         if movie != nil { finalizeMovie() }
         recordingState = finalizingMovie ? .finalizing : .stopped(reason)
@@ -188,11 +190,18 @@ public final class ViewerSessionTools: ObservableObject {
 
     public func record(_ packet: VideoPacket, stream: MediaStreamID? = nil, frameID: UInt64? = nil,
                 receivedAt time: TimeInterval) {
-        guard let approvedAt, time >= approvedAt, !finalizingMovie,
-              let ticket = recordingConsent?.ticket else { return }
+        guard let approvedAt, time >= approvedAt, let ticket = recordingConsent?.ticket else { return }
+        let keyframe = packet.hasParameterSets ? (packet, stream, frameID, time) : nil
+        if finalizingMovie {
+            if let keyframe, time > (nextSegmentKeyframe?.time ?? -.infinity) {
+                nextSegmentKeyframe = keyframe
+            }
+            return
+        }
         do {
             _ = try recordingConsent?.writeSample(ticket) {
                 if let movie, stream != movieStream || (packet.hasParameterSets && time - movie.startedAt >= 60) {
+                    nextSegmentKeyframe = keyframe
                     finalizeMovie()
                     return
                 }
@@ -210,6 +219,7 @@ public final class ViewerSessionTools: ObservableObject {
                 case .skipped:
                     break
                 case .newFormat:
+                    nextSegmentKeyframe = keyframe
                     finalizeMovie()
                 }
             }
@@ -269,6 +279,10 @@ public final class ViewerSessionTools: ObservableObject {
                 recordingState = .stopped(failure)
             } else if approvedAt != nil {
                 awaitKeyframe()
+                if let next = nextSegmentKeyframe {
+                    nextSegmentKeyframe = nil
+                    record(next.packet, stream: next.stream, frameID: next.frameID, receivedAt: next.time)
+                }
             } else {
                 recordingState = .stopped(completionNote ?? "录制已停止")
             }
