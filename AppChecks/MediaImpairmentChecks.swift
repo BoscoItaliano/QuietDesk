@@ -121,6 +121,7 @@ private final class ImpairmentProxy: @unchecked Sendable {
     struct Counts {
         var forwarded = 0, dropped = 0, bytes = 0, promptCopies = 0
         var reliableBytes = 0
+        var maxReleaseLag: TimeInterval = 0
     }
     private enum CopyReceipt { case dropped(at: TimeInterval), repeated }
     private struct Direction {
@@ -182,10 +183,10 @@ private final class ImpairmentProxy: @unchecked Sendable {
             self.controlDelay = controlDelay
             self.limitTCPDownlink = limitTCPDownlink
             self.downlink = downlink; self.uplink = uplink
-            armedAt = SessionClock.now
+            armedAt = SessionClock.uptime
             measurementEndsAt = armedAt + measurementDuration
             toViewer.index = 0; toHost.index = 0
-            toViewer.counts.reliableBytes = 0
+            toViewer.counts = Counts(); toHost.counts = Counts()
             toViewer.copiesBySize.removeAll(); toHost.copiesBySize.removeAll()
         }
     }
@@ -233,7 +234,7 @@ private final class ImpairmentProxy: @unchecked Sendable {
                 source.cancel(); lane.destination.cancel()
                 return
             }
-            let now = SessionClock.now
+            let now = SessionClock.uptime
             let serializedAt = if lane.reliableDownlink, self.limitTCPDownlink, let rate = self.downlink?.bytesPerSecond {
                 self.toViewer.serialize(bytes: data.count, arrivedAt: now, rate: rate)
             } else { now }
@@ -275,17 +276,21 @@ private final class ImpairmentProxy: @unchecked Sendable {
             guard let self, !self.stopped, error == nil, let data, !data.isEmpty else { return }
             if let release = self.schedule(bytes: data.count, towardViewer: towardViewer) {
                 lane.pending.append((release, data))
-                self.drain(lane)
+                self.drain(lane, udpTowardViewer: towardViewer)
             }
             self.copyDatagrams(from: source, lane: lane, towardViewer: towardViewer)
         }
     }
 
-    private func drain(_ lane: Lane) {
+    private func drain(_ lane: Lane, udpTowardViewer: Bool? = nil) {
         guard !stopped else { return }
-        let now = SessionClock.now
+        let now = SessionClock.uptime
         while lane.head < lane.pending.count, lane.pending[lane.head].release <= now + 0.000_2 {
-            let data = lane.pending[lane.head].data
+            let (release, data) = lane.pending[lane.head]
+            if now < measurementEndsAt, let udpTowardViewer {
+                if udpTowardViewer { toViewer.counts.maxReleaseLag = max(toViewer.counts.maxReleaseLag, now - release) }
+                else { toHost.counts.maxReleaseLag = max(toHost.counts.maxReleaseLag, now - release) }
+            }
             lane.destination.send(content: data, completion: .idempotent)
             if lane.reliableDownlink, now < measurementEndsAt { toViewer.counts.reliableBytes += data.count }
             lane.head += 1
@@ -296,13 +301,13 @@ private final class ImpairmentProxy: @unchecked Sendable {
         lane.scheduled = true
         queue.asyncAfter(deadline: .now() + max(0.000_2, lane.pending[lane.head].release - now)) { [weak self] in
             lane.scheduled = false
-            self?.drain(lane)
+            self?.drain(lane, udpTowardViewer: udpTowardViewer)
         }
     }
 
     // Returns when the datagram leaves the impaired link, or nil when the link drops it.
     private func schedule(bytes: Int, towardViewer: Bool) -> TimeInterval? {
-        let now = SessionClock.now
+        let now = SessionClock.uptime
         let model = towardViewer ? downlink : uplink
         var state = towardViewer ? toViewer : toHost
         defer { if towardViewer { toViewer = state } else { toHost = state } }
@@ -380,6 +385,7 @@ private struct Outcome {
     var decodedBytes = 0
     var submitted = 0
     var creditBlocked = 0
+    var missedCaptureTicks: UInt = 0
     var recoveries = 0
     var states: [String] = []
     var reductions = 0
@@ -397,6 +403,7 @@ private struct Outcome {
     // Diagnostic codes of the causes that moved video to another path (see MediaSwitchCause).
     var switches: [Int] = []
     var toViewer = ImpairmentProxy.Counts()
+    var toHost = ImpairmentProxy.Counts()
     var usedTCP: Bool { states.contains { $0 != "UDP 视频" && $0.contains("TCP") } }
     /// Frame latency in milliseconds at a share of the decoded frames, 0 without frames.
     func latency(_ share: Double) -> Int {
@@ -409,6 +416,7 @@ private struct Outcome {
             + "final=\(finalSettings.summary) latency p50/p95/max=\(latency(0.5))/\(latency(0.95))/\(latency(1))ms "
             + "longestGap=\(Int(longestGap * 1_000))ms loss=\(String(format: "%.3f", highestLoss)) "
             + "linkDropped=\(toViewer.dropped)/\(toViewer.dropped + toViewer.forwarded) tcp=\(usedTCP) tcpBytes=\(toViewer.reliableBytes) switches=\(switches) "
+            + "captureTicksCoalesced=\(missedCaptureTicks) proxyReleaseLagDown/Up=\(Int(toViewer.maxReleaseLag * 1_000))/\(Int(toHost.maxReleaseLag * 1_000))ms "
             + "recoveryMs=\(recoveryTimes.map { Int($0 * 1_000) }) timeline=\(timeline.joined(separator: " "))"
     }
 }
@@ -446,14 +454,14 @@ private func play(_ scenario: Scenario) throws -> Outcome {
     var applied = scenario.settings, sequence: UInt32 = 0, frameIndex = 0
     var outstanding = Set<UInt32>(), window = MediaBufferLimits.legacyFrameWindow
     var producing = false, held = true, timer: DispatchSourceTimer?
-    var sizes: [UInt32: (idr: Bool, bytes: Int, at: TimeInterval)] = [:]
-    let sizeLock = NSLock()
+    let submitted = Shared<[UInt32: (idr: Bool, packet: VideoPacket, at: TimeInterval)]>([:])
     func submit(idr: Bool, bytes: Int, to media: MediaSession) {
         sequence &+= 1
         outstanding.insert(sequence)
-        sizeLock.withLock { sizes[sequence] = (idr, bytes, SessionClock.now) }
+        let packet = fixturePacket(sequence: sequence, idr: idr, bytes: bytes)
+        submitted.update { $0[sequence] = (idr, packet, SessionClock.uptime) }
         outcome.update { $0.submitted += 1 }
-        media.sendVideo(fixturePacket(sequence: sequence, idr: idr, bytes: bytes))
+        media.sendVideo(packet)
     }
     func tick() {
         guard producing, !held, let media = hostMedia.get() else { return }
@@ -467,7 +475,12 @@ private func play(_ scenario: Scenario) throws -> Outcome {
         let source = DispatchSource.makeTimerSource(flags: .strict, queue: work)
         let interval = 1 / Double(applied.framesPerSecond)
         source.schedule(deadline: .now() + interval, repeating: interval, leeway: .microseconds(500))
-        source.setEventHandler { tick() }
+        source.setEventHandler {
+            if let expirations = timer?.data, expirations > 1 {
+                outcome.update { $0.missedCaptureTicks += expirations - 1 }
+            }
+            tick()
+        }
         timer = source
         source.resume()
     }
@@ -577,14 +590,16 @@ private func play(_ scenario: Scenario) throws -> Outcome {
             }
             media.onSample = { sample in work.async { if let next = quality.observe(sample, now: SessionClock.now) { apply(next) } } }
             media.onVideo = { frame, complete in
-                let expected = sizeLock.withLock { sizes.removeValue(forKey: frame.packet.sequence) }
+                var expected: (idr: Bool, packet: VideoPacket, at: TimeInterval)?
+                submitted.update { expected = $0.removeValue(forKey: frame.packet.sequence) }
                 guard let expected, expected.idr == frame.header.isIDR,
-                      frame.packet.avcc == fixturePacket(sequence: frame.packet.sequence, idr: expected.idr, bytes: expected.bytes).avcc else {
+                      frame.packet.avcc == expected.packet.avcc, frame.packet.sps == expected.packet.sps,
+                      frame.packet.pps == expected.packet.pps else {
                     fail("frame \(frame.packet.sequence) changed in transit")
                     complete(false)
                     return
                 }
-                let now = SessionClock.now
+                let now = SessionClock.uptime
                 work.async {
                     if producing, let last = lastDecodedAt { outcome.update { $0.longestGap = max($0.longestGap, now - last) } }
                     lastDecodedAt = now
@@ -608,9 +623,10 @@ private func play(_ scenario: Scenario) throws -> Outcome {
               limitTCPDownlink: scenario.limitTCPDownlink, measurementDuration: scenario.seconds)
     armedAt.update { $0 = SessionClock.now }
     Thread.sleep(forTimeInterval: scenario.seconds)
-    let toViewer = proxy.counts().toViewer
+    let counts = proxy.counts()
     var result = outcome.get()
-    result.toViewer = toViewer
+    result.toViewer = counts.toViewer
+    result.toHost = counts.toHost
     return result
 }
 
