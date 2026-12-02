@@ -822,6 +822,10 @@ impl<S: ViewerSink> Drop for WindowsViewer<S> {
 }
 
 impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
+    fn tracks_tool_replies(&self) -> bool {
+        true
+    }
+
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
         ViewerVideoCapabilities { display_refresh_hz: self.sink.display_refresh_hz(), ..ViewerVideoCapabilities::default() }
     }

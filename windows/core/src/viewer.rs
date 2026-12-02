@@ -204,6 +204,10 @@ impl From<DeskError> for ViewerEnd {
 }
 
 pub trait ViewerPlatform {
+    /// Interactive tool menus can serialize requests and wait for a correlated result.
+    fn tracks_tool_replies(&self) -> bool {
+        false
+    }
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
         ViewerVideoCapabilities::default()
     }
@@ -274,6 +278,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     display_request: Option<(Uuid, u32, Instant)>,
     pending_settings: Option<SettingsRequest>,
     pending_pause: Option<Uuid>,
+    tracks_tool_replies: bool,
     pending_type_text: Option<(Uuid, Instant)>,
     pending_desktop_action: Option<(DesktopActionRequest, Instant)>,
     paused: bool,
@@ -317,6 +322,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         capabilities: SessionCapabilities::viewer(false, &[]),
         peer: &peer,
         video_capabilities: platform.video_capabilities(),
+        tracks_tool_replies: platform.tracks_tool_replies(),
         platform,
         hello: None,
         media: None,
@@ -360,7 +366,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let cursor_by = session.pending_cursor.map(|(_, deadline)| deadline);
         let display_by = session.display_request.map(|(_, _, deadline)| deadline);
         let input_by = session.input_reply_deadline;
-        let typing_by = session.pending_type_text.map(|(_, deadline)| deadline);
+        let typing_by = session.pending_type_text.filter(|_| session.tracks_tool_replies).map(|(_, deadline)| deadline);
         let desktop_by = session.pending_desktop_action.as_ref().map(|(_, deadline)| *deadline);
         let fragment_by = session.udp_receiver.as_ref().map(|receiver| receiver.poll_at);
         let bulk = session.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
@@ -632,7 +638,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             MessageKind::TypeTextResult if hello.type_text_v1 == Some(true) => {
                 let res: TypeTextResult = message.read_json()?;
-                if self.pending_type_text.take_if(|(id, _)| *id == res.id).is_some() {
+                let matched = self.pending_type_text.take_if(|(id, _)| *id == res.id).is_some();
+                if matched || !self.tracks_tool_replies {
                     res.validate()?;
                     self.platform.event(ViewerEvent::TypeTextResult(res));
                 }
@@ -647,6 +654,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             MessageKind::DesktopActionResult if hello.desktop_actions_v1 == Some(true) => {
                 let mut res: DesktopActionResult = message.read_json()?;
+                if !self.tracks_tool_replies {
+                    self.platform.event(ViewerEvent::DesktopAction(res));
+                    return Ok(());
+                }
                 if let Some((request, _)) = self.pending_desktop_action.take_if(|(request, _)| request.id == res.id) {
                     if request.action.is_power_action() && self.capabilities.supports(SessionCapability::PowerActionOutcome) {
                         let outcome = res.negotiated_power_outcome(&request, &self.capabilities).unwrap_or(DesktopPowerOutcome::Unconfirmed);
@@ -661,7 +672,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn connected(&mut self, mut hello: Hello) -> Result<()> {
-        self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), &[SessionCapability::PowerActionOutcome]);
+        let tool_capabilities: &[SessionCapability] = if self.tracks_tool_replies { &[SessionCapability::PowerActionOutcome] } else { &[] };
+        self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), tool_capabilities);
         if let Some(offer) = self.capabilities.initial_offer() {
             self.peer.send(&offer)?;
         }
@@ -1162,11 +1174,15 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::TypeText { text, submit_return } => {
                 let Some(hello) = &self.hello else { return Ok(()) };
-                if self.pending_type_text.is_some() {
+                if self.tracks_tool_replies && self.pending_type_text.is_some() {
+                    return Ok(());
+                }
+                let available = hello.can_control && !self.paused && hello.type_text_v1 == Some(true);
+                if !available && !self.tracks_tool_replies {
                     return Ok(());
                 }
                 let req = TypeTextRequest::new(&text, submit_return)?;
-                if !hello.can_control || self.paused || self.pending_pause.is_some() || hello.type_text_v1 != Some(true) {
+                if !available || self.tracks_tool_replies && self.pending_pause.is_some() {
                     self.platform.event(ViewerEvent::TypeTextResult(TypeTextResult {
                         id: req.id,
                         typed_count: 0,
@@ -1179,7 +1195,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.peer.send(&Message::json(MessageKind::TypeTextRequest, &req)?)
             }
             ViewerCommand::CancelTypeText => {
-                if let Some((id, _)) = self.pending_type_text
+                let pending = if self.tracks_tool_replies { self.pending_type_text } else { self.pending_type_text.take() };
+                if let Some((id, _)) = pending
                     && self.hello.as_ref().is_some_and(|h| h.type_text_v1 == Some(true))
                 {
                     let req = TypeTextRequest::cancel(id);
@@ -1215,11 +1232,17 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     return Ok(());
                 }
                 let req = DesktopActionRequest { id: Uuid::new_v4(), action };
-                if !hello.can_control || self.paused || self.pending_pause.is_some() || !action.supported_by(hello) {
-                    self.platform.event(ViewerEvent::DesktopAction(DesktopActionResult::new(req.id, Some("当前会话无法执行此操作".into()))));
+                let available = hello.can_control && action.supported_by(hello);
+                if !self.tracks_tool_replies && !available {
                     return Ok(());
                 }
-                self.pending_desktop_action = Some((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
+                if self.tracks_tool_replies {
+                    if !available || self.paused || self.pending_pause.is_some() {
+                        self.platform.event(ViewerEvent::DesktopAction(DesktopActionResult::new(req.id, Some("当前会话无法执行此操作".into()))));
+                        return Ok(());
+                    }
+                    self.pending_desktop_action = Some((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
+                }
                 self.peer.send(&Message::json(MessageKind::DesktopActionRequest, &req)?)
             }
             ViewerCommand::Disconnect => Ok(()),
@@ -1406,8 +1429,11 @@ mod tests {
         assert!(end.local_stop);
     }
 
-    struct Observer(mpsc::UnboundedSender<ViewerEvent>);
+    struct Observer(mpsc::UnboundedSender<ViewerEvent>, bool);
     impl ViewerPlatform for Observer {
+        fn tracks_tool_replies(&self) -> bool {
+            self.1
+        }
         fn video(&mut self, _: VideoPacket) -> Result<()> {
             unreachable!()
         }
@@ -1427,7 +1453,7 @@ mod tests {
         let (input, commands) = mpsc::unbounded_channel();
         let (_decoder, acks) = mpsc::unbounded_channel();
         let (notices, mut events) = mpsc::unbounded_channel();
-        let mut observer = Observer(notices);
+        let mut observer = Observer(notices, true);
         let quality = StreamSettings::new(1920, 30, 8);
         let exchange = async {
             let hello = serde_json::json!({
@@ -1462,7 +1488,7 @@ mod tests {
             let (input, commands) = mpsc::unbounded_channel();
             let (_decoder, acks) = mpsc::unbounded_channel();
             let (notices, mut events) = mpsc::unbounded_channel();
-            let mut observer = Observer(notices);
+            let mut observer = Observer(notices, true);
             let quality = StreamSettings::new(1920, 30, 8);
             let exchange = async {
                 let mut hello = serde_json::json!({
@@ -1507,6 +1533,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_viewer_without_reply_tracking_can_send_continuous_ime_text() {
+        let (left, right) = tokio::io::duplex(8192);
+        let (host, mut from_viewer) = peer::spawn(left, PeerConfig::default());
+        let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+        let (input, commands) = mpsc::unbounded_channel();
+        let (_decoder, acks) = mpsc::unbounded_channel();
+        let (notices, mut events) = mpsc::unbounded_channel();
+        let mut observer = Observer(notices, false);
+        let quality = StreamSettings::new(1920, 30, 8);
+        let exchange = async {
+            let hello = serde_json::json!({
+                "version": 1, "name": "synthetic", "width": 1280, "height": 720,
+                "settings": quality, "canControl": true, "typeTextV1": true
+            });
+            host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+            assert!(matches!(events.recv().await.unwrap(), ViewerEvent::Connected { .. }));
+            for text in ["甲", "乙"] {
+                input.send(ViewerCommand::TypeText { text: text.into(), submit_return: false }).unwrap();
+            }
+            for text in ["甲", "乙"] {
+                let request: TypeTextRequest = next(&mut from_viewer).await.read_json().unwrap();
+                assert_eq!(request.text, text);
+            }
+            input.send(ViewerCommand::Disconnect).unwrap();
+        };
+        let (end, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run(viewer, incoming, &mut observer, quality, commands, acks), exchange) })
+                .await
+                .unwrap();
+        assert!(end.local_stop);
+    }
+
+    #[tokio::test]
     async fn tool_receipts_match_the_active_request_and_revocation_stops_new_commands() {
         let (left, right) = tokio::io::duplex(8192);
         let (host, mut from_viewer) = peer::spawn(left, PeerConfig::default());
@@ -1514,7 +1573,7 @@ mod tests {
         let (input, commands) = mpsc::unbounded_channel();
         let (_decoder, acks) = mpsc::unbounded_channel();
         let (notices, mut events) = mpsc::unbounded_channel();
-        let mut observer = Observer(notices);
+        let mut observer = Observer(notices, true);
         let quality = StreamSettings::new(1920, 30, 8);
         let exchange = async {
             let hello = serde_json::json!({
@@ -1573,7 +1632,7 @@ mod tests {
             let (input, commands) = mpsc::unbounded_channel();
             let (_decoder, acks) = mpsc::unbounded_channel();
             let (notices, mut events) = mpsc::unbounded_channel();
-            let mut observer = Observer(notices);
+            let mut observer = Observer(notices, true);
             let quality = StreamSettings::new(1920, 30, 8);
             let exchange = async {
                 let mut hello = serde_json::json!({"version":1,"name":"host","width":1280,"height":720,"settings":quality,"canControl":true});
@@ -1630,7 +1689,7 @@ mod tests {
         let (input, commands) = mpsc::unbounded_channel();
         let (_decoder, acks) = mpsc::unbounded_channel();
         let (notices, mut events) = mpsc::unbounded_channel();
-        let mut observer = Observer(notices);
+        let mut observer = Observer(notices, true);
         let quality = StreamSettings::new(1920, 30, 8);
         let session = run(viewer, incoming, &mut observer, quality, commands, acks);
         let exchange = async {
@@ -1697,7 +1756,7 @@ mod tests {
         let (input, commands) = mpsc::unbounded_channel();
         let (_decoder, acks) = mpsc::unbounded_channel();
         let (notices, mut events) = mpsc::unbounded_channel();
-        let mut observer = Observer(notices);
+        let mut observer = Observer(notices, true);
         let quality = StreamSettings::new(1920, 30, 8);
         let session = run(viewer, incoming, &mut observer, quality, commands, acks);
         let exchange = async {
@@ -2168,7 +2227,7 @@ mod tests {
         let (commands, queue) = mpsc::unbounded_channel();
         let (_decoder, acknowledgements) = mpsc::unbounded_channel();
         let (observer, mut events) = mpsc::unbounded_channel();
-        let mut observer = Observer(observer);
+        let mut observer = Observer(observer, false);
         let quality = StreamSettings::new(1920, 30, 8);
         let session = Attempt::new(quality, queue).with_datagrams(address).run(viewer, incoming, &mut observer, acknowledgements);
         let exchange = async {
