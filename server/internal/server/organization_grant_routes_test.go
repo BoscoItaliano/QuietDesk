@@ -55,16 +55,26 @@ func TestOrganizationTeamDirectoryAndRoute(t *testing.T) {
 	member, viewer := organizationFixtureAccount(t, f, "team-directory-viewer", "user")
 	org := organizationCreate(t, host, "Team route")
 	other := organizationCreate(t, host, "Other team")
+	otherHost := f.device()
+	otherHost.Device.Name = host.Device.Name
+	f.logIn(otherHost, "team-directory-host")
+	otherMachine := organizationBind(t, f, otherHost)
+	organizationWrite(t, otherHost, organizationCommand(t, "assign-machine", other, otherMachine))
 	machine := organizationBind(t, f, host)
 	organizationWrite(t, host, organizationCommand(t, "assign-machine", org, machine))
 	code, _ := organizationInvite(t, host, org)
 	organizationWrite(t, viewer, organizationAccept(t, code))
+	otherCode, _ := organizationInvite(t, host, other)
+	organizationWrite(t, viewer, organizationAccept(t, otherCode))
 
 	report := hostReport()
 	report.Caps = append(report.Caps, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability)
 	report.AccountDirect = true
 	report.LAN = []string{"192.168.44.12"}
 	publishPresence(t, host, report)
+	otherReport := report
+	otherReport.LAN = []string{"192.168.44.13"}
+	publishPresence(t, otherHost, otherReport)
 	ref := wire.OrganizationDeviceReference{OrganizationID: org, MachineID: machine}
 	page := organizationList(t, viewer, org, "team-devices", "")
 	if len(page.Entries) != 1 || page.Entries[0].ID != machine || page.Entries[0].OwnerName == "" || page.Entries[0].DesktopAccess != "denied" {
@@ -76,6 +86,9 @@ func TestOrganizationTeamDirectoryAndRoute(t *testing.T) {
 	role := organizationCommand(t, "set-role", org, member.ID)
 	role.Role = wire.OrganizationAdmin
 	organizationWrite(t, host, role)
+	otherRole := organizationCommand(t, "set-role", other, member.ID)
+	otherRole.Role = wire.OrganizationAdmin
+	organizationWrite(t, host, otherRole)
 	policy := wire.OrganizationPolicyWrite{OrganizationID: org, TargetID: org, Scope: "organization",
 		Profile: &wire.OrganizationPermissionProfile{DenyControl: true}}
 	signed[wire.OrganizationPolicyWritten](t, host, http.MethodPost, wire.OrganizationPolicyWritePath, policy, http.StatusOK)
@@ -87,7 +100,13 @@ func TestOrganizationTeamDirectoryAndRoute(t *testing.T) {
 	if route.Device.UUID != host.Device.UUID || route.Port != 5908 || len(route.LAN) != 1 || route.LAN[0] != report.LAN[0] {
 		t.Fatalf("unexpected team route: %+v", route)
 	}
-	issue := wire.OrganizationGrantIssue{OrganizationID: org, MachineID: machine, Action: wire.OrganizationDesktopAction, ExpectedAudience: viewer.Device.UUID}
+	otherRef := wire.OrganizationDeviceReference{OrganizationID: other, MachineID: otherMachine}
+	otherRoute := signed[wire.OrganizationRoute](t, viewer, http.MethodPost, wire.OrganizationRoutePath, otherRef, http.StatusOK)
+	if otherRoute.Device.Name != route.Device.Name || otherRoute.Device.UUID != otherHost.Device.UUID ||
+		len(otherRoute.LAN) != 1 || otherRoute.LAN[0] != otherReport.LAN[0] {
+		t.Fatalf("same-name second device routed incorrectly: %+v", otherRoute)
+	}
+	issue := wire.OrganizationGrantIssue{OrganizationID: org, MachineID: machine, Action: wire.OrganizationDesktopAction, ExpectedAudience: otherHost.Device.UUID}
 	fail(t, viewer, http.MethodPost, wire.OrganizationGrantIssuePath, issue, wire.CodeDenied)
 	issue.ExpectedAudience = route.Device.UUID
 	grant := signed[wire.OrganizationGrant](t, viewer, http.MethodPost, wire.OrganizationGrantIssuePath, issue, http.StatusOK)
@@ -100,6 +119,7 @@ func TestOrganizationTeamDirectoryAndRoute(t *testing.T) {
 	organizationWrite(t, viewer, organizationCommand(t, "leave", org, ""))
 	fail(t, viewer, http.MethodPost, wire.OrganizationListPath, wire.OrganizationListRequest{OrganizationID: org, View: "team-devices"}, wire.CodeNotFound)
 	fail(t, viewer, http.MethodPost, wire.OrganizationRoutePath, ref, wire.CodeNotFound)
+	signed[wire.OrganizationRoute](t, viewer, http.MethodPost, wire.OrganizationRoutePath, otherRef, http.StatusOK)
 	claim.ID, claim.Token, claim.SubjectAccount, claim.SubjectDevice = grant.ID, "", "", ""
 	fail(t, host, http.MethodPost, wire.OrganizationGrantCheckPath, claim, wire.CodeDenied)
 }
