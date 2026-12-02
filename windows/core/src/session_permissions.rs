@@ -105,6 +105,7 @@ impl SessionPermissionMirror {
     }
 }
 
+#[derive(Debug)]
 pub struct SessionPermissionTicket {
     gate_id: Uuid,
     revision: u64,
@@ -114,6 +115,7 @@ pub struct SessionPermissionTicket {
 struct Policy {
     snapshot: SessionPermissionSnapshot,
     ended: bool,
+    deadline: Option<Instant>,
 }
 
 impl Policy {
@@ -132,18 +134,29 @@ impl Policy {
 pub struct SessionPermissionGate {
     gate_id: Uuid,
     binding: SessionPermissionBinding,
-    deadline: Option<Instant>,
     policy: Mutex<Policy>,
 }
 
 impl SessionPermissionGate {
     pub fn new(binding: SessionPermissionBinding, permissions: SessionPermission, deadline: Option<Instant>) -> Self {
         let snapshot = SessionPermissionSnapshot { session_id: binding.session_id, revision: 1, grants: permissions.0 };
-        Self { gate_id: Uuid::new_v4(), binding, deadline, policy: Mutex::new(Policy { snapshot, ended: false }) }
+        Self { gate_id: Uuid::new_v4(), binding, policy: Mutex::new(Policy { snapshot, ended: false, deadline }) }
     }
 
     fn active(&self, policy: &Policy) -> bool {
-        !policy.ended && self.deadline.is_none_or(|deadline| Instant::now() < deadline)
+        !policy.ended && policy.deadline.is_none_or(|deadline| Instant::now() < deadline)
+    }
+
+    pub fn renew(&self, deadline: Instant) -> bool {
+        let mut policy = self.policy.lock().unwrap();
+        if !self.active(&policy) || deadline <= Instant::now() {
+            return false;
+        }
+        if let Some(current) = policy.deadline.as_mut() {
+            *current = (*current).max(deadline);
+            return true;
+        }
+        false
     }
 
     pub fn snapshot(&self) -> SessionPermissionSnapshot {

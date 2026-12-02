@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"net/http"
+	"strings"
 	"sync"
 
 	"quietdesk/account/wire"
@@ -51,12 +52,33 @@ func (k *Kernel) NewAssistGuest() (*AssistGuest, error) {
 	if k.client == nil {
 		return nil, ErrNoServer
 	}
+	return newAssistGuest(k.work, k.client)
+}
+
+// OpenPortableAssistGuest opens a single invitation without initializing account storage or device identity.
+func OpenPortableAssistGuest(ctx context.Context, origin string, allowLoopback bool) (*AssistGuest, error) {
+	origin = strings.TrimSpace(origin)
+	if !wire.ValidServerURL(origin, allowLoopback) {
+		return nil, ErrInvalid
+	}
+	client := newAPIClient(origin, "", nil, realClock{}, rand.Reader, 0)
+	info, err := client.info(ctx, allowLoopback)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Features.TemporaryAssist {
+		return nil, Error{Code: "not_available", Message: "此账号服务器未开启临时协助"}
+	}
+	return newAssistGuest(context.Background(), client)
+}
+
+func newAssistGuest(parent context.Context, client *apiClient) (*AssistGuest, error) {
 	token, err := wire.GenerateEnrollmentToken()
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(k.work)
-	return &AssistGuest{client: k.client, ctx: ctx, cancel: cancel, token: token}, nil
+	ctx, cancel := context.WithCancel(parent)
+	return &AssistGuest{client: client, ctx: ctx, cancel: cancel, token: token}, nil
 }
 
 func (g *AssistGuest) Request(caller context.Context, req wire.AssistRequest) (reply wire.AssistStatusResponse, err error) {

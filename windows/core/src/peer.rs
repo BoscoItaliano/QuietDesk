@@ -2,6 +2,9 @@
 //! `Sources/QuietDeskCore/Transport.swift`.
 
 use crate::error::{DeskError, Result};
+use crate::messages::RemoteInput;
+use crate::session_permissions::SessionPermissionTicket;
+use crate::temporary_assistance::AssistScope;
 use crate::video_pacing::VideoPacer;
 use crate::wire::{self, MAXIMUM_MESSAGE_BYTES, Message, MessageKind};
 use std::io;
@@ -31,6 +34,7 @@ impl Default for PeerConfig {
 #[derive(Debug)]
 pub enum PeerEvent {
     Message(Message),
+    AssistanceInput(Box<RemoteInput>, SessionPermissionTicket),
     /// Round trip of an application heartbeat in milliseconds, queueing on both sides included.
     RoundTrip(f64),
     /// Always the last event.
@@ -150,6 +154,20 @@ pub fn spawn_with_initial_message<S>(stream: S, config: PeerConfig, initial_mess
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
+    spawn_peer(stream, config, initial_message, None)
+}
+
+pub fn spawn_assistance<S>(stream: S, config: PeerConfig, scope: Arc<AssistScope>) -> (PeerHandle, mpsc::Receiver<PeerEvent>)
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    spawn_peer(stream, config, None, Some(scope))
+}
+
+fn spawn_peer<S>(stream: S, config: PeerConfig, initial_message: Option<Message>, assist: Option<Arc<AssistScope>>) -> (PeerHandle, mpsc::Receiver<PeerEvent>)
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
     let (reader, mut writer) = tokio::io::split(stream);
     let (outgoing, mut queued) = mpsc::unbounded_channel();
     // A full channel stops reading, which lets TCP push back on a peer that sends faster than the session consumes.
@@ -192,7 +210,22 @@ where
                     }
                 }
                 _ => {
-                    if read_events.send(PeerEvent::Message(message)).await.is_err() {
+                    let event = if let Some(scope) = &assist
+                        && message.kind == MessageKind::Input
+                    {
+                        let Some(ticket) = scope.authorize_input() else { continue };
+                        let input: RemoteInput = match message.read_json() {
+                            Ok(input) => input,
+                            Err(error) => return error,
+                        };
+                        if let Err(error) = input.validate() {
+                            return error;
+                        }
+                        PeerEvent::AssistanceInput(Box::new(input), ticket)
+                    } else {
+                        PeerEvent::Message(message)
+                    };
+                    if read_events.send(event).await.is_err() {
                         return DeskError::Network("已断开连接".to_string());
                     }
                 }
@@ -292,7 +325,7 @@ mod tests {
         loop {
             match events.recv().await? {
                 PeerEvent::Message(message) => return Some(message),
-                PeerEvent::RoundTrip(_) => {}
+                PeerEvent::RoundTrip(_) | PeerEvent::AssistanceInput(..) => {}
                 PeerEvent::Closed(_) => return None,
             }
         }
@@ -312,7 +345,7 @@ mod tests {
         let round_trip = loop {
             match sender_events.recv().await.unwrap() {
                 PeerEvent::RoundTrip(milliseconds) => break milliseconds,
-                PeerEvent::Message(_) => {}
+                PeerEvent::Message(_) | PeerEvent::AssistanceInput(..) => {}
                 PeerEvent::Closed(reason) => panic!("closed: {reason}"),
             }
         };

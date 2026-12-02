@@ -3,7 +3,7 @@
 
 use crate::audio_session::{AudioCapture, HostAudio};
 use crate::auxiliary::{Accepted, Auxiliary, AuxiliaryEvent};
-use crate::capabilities::SessionCapabilities;
+use crate::capabilities::{SessionCapabilities, SessionCapability};
 use crate::clipboard_session::SessionClipboard;
 use crate::cursor::{CursorControl, CursorImage, CursorOperation, CursorPosition, CursorReason, CursorShape};
 use crate::datagram_frames::{DatagramFrames, LossHistory};
@@ -22,6 +22,8 @@ use crate::messages::{
     VideoStreamState, device_display_name,
 };
 use crate::peer::{PeerEvent, PeerHandle};
+use crate::session_permissions::{SessionPermission, SessionPermissionTicket};
+use crate::temporary_assistance::AssistScope;
 use crate::tls::AuxiliaryRole;
 use crate::video::EncodedFrame;
 use crate::video_pacing::VideoPacer;
@@ -426,6 +428,7 @@ pub enum HostEvent {
     Displays { displays: Vec<RemoteDisplayInfo>, selected: u32, error: Option<String> },
     LocalDisplaySelected(Option<u32>),
     ClipboardStatus(String),
+    AssistanceControl(bool),
 }
 
 enum DisplayChange {
@@ -444,6 +447,7 @@ pub enum InputActionOutcome {
 type PendingInputAction = Pin<Box<dyn Future<Output = Result<InputActionOutcome>> + Send>>;
 
 struct HostSession<'a, P: HostPlatform> {
+    assist: Option<&'a AssistScope>,
     capabilities: SessionCapabilities,
     peer: &'a PeerHandle,
     platform: &'a mut P,
@@ -536,23 +540,50 @@ pub async fn run_with_auxiliary<P: HostPlatform>(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_with_relay_assist<P: HostPlatform>(
     peer: PeerHandle,
+    incoming: mpsc::Receiver<PeerEvent>,
+    platform: &mut P,
+    options: HostOptions,
+    commands: mpsc::UnboundedReceiver<HostCommand>,
+    events: impl Fn(HostEvent),
+    connections: impl Into<HostConnections>,
+    peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
+) -> DeskError {
+    run_session(peer, incoming, platform, options, commands, events, connections.into(), peer_assist_observer, None).await
+}
+
+pub async fn run_temporary_assistance<P: HostPlatform>(
+    peer: PeerHandle,
+    incoming: mpsc::Receiver<PeerEvent>,
+    platform: &mut P,
+    options: HostOptions,
+    commands: mpsc::UnboundedReceiver<HostCommand>,
+    events: impl Fn(HostEvent),
+    scope: &AssistScope,
+) -> DeskError {
+    run_session(peer, incoming, platform, options, commands, events, None.into(), None, Some(scope)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session<P: HostPlatform>(
+    peer: PeerHandle,
     mut incoming: mpsc::Receiver<PeerEvent>,
     platform: &mut P,
     options: HostOptions,
     mut commands: mpsc::UnboundedReceiver<HostCommand>,
     events: impl Fn(HostEvent),
-    connections: impl Into<HostConnections>,
+    connections: HostConnections,
     peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
+    assist: Option<&AssistScope>,
 ) -> DeskError {
-    let connections = connections.into();
     let translator = HostInputTranslator::new(options.modifiers);
-    let input_actions = platform.supports_input_actions();
-    let relative_mouse = platform.supports_relative_mouse();
-    let trackpad_gestures = platform.supports_trackpad_gestures();
-    let clipboard = platform.open_clipboard(options.clipboard);
+    let input_actions = assist.is_none() && platform.supports_input_actions();
+    let relative_mouse = assist.is_none() && platform.supports_relative_mouse();
+    let trackpad_gestures = assist.is_none() && platform.supports_trackpad_gestures();
+    let clipboard = if assist.is_none() { platform.open_clipboard(options.clipboard) } else { None };
     let mut session = HostSession {
+        assist,
         capabilities: SessionCapabilities::host(false, &[]),
-        supports_audio: platform.supports_audio_capture(),
+        supports_audio: assist.is_none() && platform.supports_audio_capture(),
         audio: HostAudio::default(),
         auxiliary: Auxiliary::host(connections.auxiliary),
         datagrams: DatagramPath::new(connections.datagram),
@@ -595,13 +626,26 @@ pub async fn run_with_relay_assist<P: HostPlatform>(
     };
     session.datagrams.host_observer = connections.datagram_observer;
     let reason = session.serve(&mut incoming, &mut commands, &events).await;
-    session.release_input();
-    if session.lock_on_disconnect && session.platform.supports_session_lock() {
-        let _ = session.platform.lock_screen();
+    if assist.is_none() {
+        session.release_input();
+        if session.lock_on_disconnect && session.platform.supports_session_lock() {
+            let _ = session.platform.lock_screen();
+        }
+        session.platform.stop();
+        peer.close();
     }
-    session.platform.stop();
-    peer.close();
     reason
+}
+
+impl<P: HostPlatform> Drop for HostSession<'_, P> {
+    fn drop(&mut self) {
+        if let Some(scope) = self.assist {
+            scope.gate.end();
+            self.peer.abort();
+            self.release_input();
+            self.platform.stop();
+        }
+    }
 }
 
 impl<P: HostPlatform> HostSession<'_, P> {
@@ -616,6 +660,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             Err(error) => return error,
         };
         let start_by = Instant::now() + INITIAL_SETTINGS_GRACE;
+        let negotiate_by = Instant::now() + Duration::from_secs(8);
         let mut statistics = tokio::time::interval(Duration::from_secs(1));
         statistics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -633,9 +678,16 @@ impl<P: HostPlatform> HostSession<'_, P> {
             let gesture_check = self.platform.gesture_check_at();
             let udp_by = self.udp_frames.as_ref().map(DatagramFrames::deadline);
             let bulk = self.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
+            let admitted = self.assist.is_none() || self.capabilities.supports(SessionCapability::SessionPermissions);
             let outcome = tokio::select! {
+                _ = tokio::time::sleep_until(negotiate_by), if !admitted => Err(DeskError::invalid("技术员端未协商临时协助权限")),
+
                 event = incoming.recv() => match event {
                     Some(PeerEvent::Message(message)) => self.receive(message, events).await,
+                    Some(PeerEvent::AssistanceInput(input, ticket)) => {
+                        self.receive_assistance_input(&input, &ticket);
+                        Ok(())
+                    }
                     Some(PeerEvent::RoundTrip(milliseconds)) => {
                         self.round_trips.record_control(Instant::now(), milliseconds);
                         self.sync_gate();
@@ -644,7 +696,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     Some(PeerEvent::Closed(reason)) => Err(reason),
                     None => Err(DeskError::Network("连接已关闭".to_string())),
                 },
-                _ = tokio::time::sleep_until(start_by), if self.state.is_none() => self.start(initial, events).await.map(drop),
+                _ = tokio::time::sleep_until(start_by), if admitted && self.state.is_none() => self.start(initial, events).await.map(drop),
                 _ = statistics.tick() => self.report_statistics(),
                 _ = tokio::time::sleep_until(media_deadline.unwrap_or(start_by)), if !self.paused && media_deadline.is_some() => self.tick_media(),
                 _ = tokio::time::sleep_until(gesture_check.unwrap_or(start_by)), if gesture_check.is_some() => { self.platform.check_gestures(); Ok(()) }
@@ -670,7 +722,11 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 },
                 command = commands.recv() => match command {
                     Some(HostCommand::End) | None => Err(self.end()),
-                    Some(HostCommand::AllowControl(allowed)) => self.allow_control(allowed),
+                    Some(HostCommand::AllowControl(allowed)) => self.allow_control(allowed).map(|()| {
+                        if let Some(scope) = self.assist {
+                            events(HostEvent::AssistanceControl(scope.gate.snapshot().permissions().contains(SessionPermission::INPUT)));
+                        }
+                    }),
                     Some(HostCommand::Clipboard(enabled)) => {
                         self.options.clipboard = enabled;
                         self.clipboard.as_ref().map_or(Ok(()), |copy| copy.preferences(enabled, !self.paused))
@@ -723,7 +779,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             preferred_high_refresh_settings: Some(preferred.high_refresh_compatible()),
             adaptive_video_v1: self.platform.supports_adaptive_video().then_some(true),
             session_pause: Some(true),
-            media_transport_v1: Some(true),
+            media_transport_v1: self.assist.is_none().then_some(true),
             independent_cursor_v1: self.platform.supports_independent_cursor().then_some(true),
             initial_cursor_negotiation_v1: None,
             session_termination_v1: Some(true),
@@ -749,7 +805,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             host_platform: self.platform.host_platform().map(str::to_owned),
         }
         .announce_capabilities()?;
-        self.capabilities = SessionCapabilities::host(advertised, &[]);
+        self.capabilities = SessionCapabilities::host(advertised, if self.assist.is_some() { &[SessionCapability::SessionPermissions] } else { &[] });
         self.peer.send(&hello)?;
         Ok(initial)
     }
@@ -784,6 +840,13 @@ impl<P: HostPlatform> HostSession<'_, P> {
         if self.paused || captured.generation != self.window.lock().unwrap().generation {
             return Ok(());
         }
+        if let Some(scope) = self.assist {
+            return scope.perform(SessionPermission::VIEW, || self.deliver_frame(captured)).unwrap_or_else(|| Err(DeskError::invalid("临时协助许可已结束")));
+        }
+        self.deliver_frame(captured)
+    }
+
+    fn deliver_frame(&mut self, captured: CapturedFrame) -> Result<()> {
         self.sequence = self.sequence.wrapping_add(1);
         match self.media.frame(self.sequence, captured.frame)? {
             HostFrame::Legacy(packet) => {
@@ -1246,6 +1309,12 @@ impl<P: HostPlatform> HostSession<'_, P> {
         if self.options.allow_control == allowed {
             return Ok(());
         }
+        if let Some(scope) = self.assist {
+            scope.gate.replace(AssistScope::grants(allowed));
+            if let Some(snapshot) = scope.gate.snapshot().message(&self.capabilities)? {
+                self.peer.send(&snapshot)?;
+            }
+        }
         self.options.allow_control = allowed;
         if !allowed {
             self.release_input();
@@ -1324,11 +1393,25 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 }));
             }
         } else {
-            let operations = self.translator.translate(input);
-            let accepted = self.platform.inject(&operations);
-            if accepted && self.keyboard_needs_click && operations.iter().any(|op| matches!(op, InjectOp::Button { down: true, .. })) {
-                self.keyboard_needs_click = false;
-            }
+            self.apply_input(input);
+        }
+    }
+
+    fn apply_input(&mut self, input: &RemoteInput) {
+        let operations = self.translator.translate(input);
+        if self.platform.inject(&operations) && self.keyboard_needs_click && operations.iter().any(|op| matches!(op, InjectOp::Button { down: true, .. })) {
+            self.keyboard_needs_click = false;
+        }
+    }
+
+    fn receive_assistance_input(&mut self, input: &RemoteInput, ticket: &SessionPermissionTicket) {
+        if let Some(scope) = self.assist
+            && self.state.is_some()
+            && input.relative_mouse != Some(true)
+            && !input.kind.is_gesture()
+            && input.kind.action().is_none()
+        {
+            scope.gate.perform(ticket, SessionPermission::INPUT, || self.apply_input(input));
         }
     }
 
@@ -1357,10 +1440,22 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     async fn receive(&mut self, message: Message, events: &impl Fn(HostEvent)) -> Result<()> {
+        if self.assist.is_some() {
+            let admitted = self.capabilities.supports(SessionCapability::SessionPermissions);
+            match message.kind {
+                MessageKind::CapabilityOffer | MessageKind::Ping => {}
+                MessageKind::ReleaseInput | MessageKind::Acknowledgement if admitted => {}
+                _ => return Ok(()),
+            }
+        }
         match message.kind {
             MessageKind::CapabilityOffer => {
                 if let Some(reply) = self.capabilities.receive(&message.payload)? {
                     self.peer.send(&reply)?;
+                }
+                if let Some(scope) = self.assist {
+                    let snapshot = scope.gate.snapshot().message(&self.capabilities)?.ok_or_else(|| DeskError::invalid("技术员端未协商临时协助权限"))?;
+                    self.peer.send(&snapshot)?;
                 }
             }
             MessageKind::DeviceIdentity if self.options.device_id.is_some() => {
@@ -1753,7 +1848,7 @@ mod tests {
                     match input.recv().await.unwrap() {
                         PeerEvent::Message(message) => return message,
                         PeerEvent::Closed(error) => panic!("control ended: {error}"),
-                        PeerEvent::RoundTrip(_) => {}
+                        PeerEvent::RoundTrip(_) | PeerEvent::AssistanceInput(..) => {}
                     }
                 }
             }

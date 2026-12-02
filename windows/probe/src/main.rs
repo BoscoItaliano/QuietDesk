@@ -5,6 +5,7 @@
 //! receives where the application would decode and draw. Everything in between is the code that ships.
 
 mod account_fixture;
+mod assistance_fixture;
 mod audio;
 mod clipboard;
 mod id_fixture;
@@ -913,6 +914,7 @@ fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("the runtime starts");
     let result = runtime.block_on(async {
         match role.as_str() {
+            "assistance-fixture" => assistance_fixture::run().await.map(|()| ExitCode::SUCCESS),
             "host" => run_host(&options).await.map(|()| ExitCode::SUCCESS),
             "viewer" => run_viewer(&options).await,
             "qr-invitation" => run_qr_invitation(&options),
