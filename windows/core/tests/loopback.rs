@@ -37,6 +37,7 @@ struct HostLog {
     actions: Vec<(InputAction, tokio::sync::oneshot::Sender<Result<InputActionOutcome>>)>,
     supports_actions: bool,
     supports_desktop_actions: bool,
+    desktop_requests: Vec<quietdesk_core::messages::RemoteDesktopAction>,
     supports_gestures: bool,
     gesture_check: Option<tokio::time::Instant>,
     checked_gesture: bool,
@@ -58,6 +59,11 @@ struct FakeHost {
 impl HostPlatform for FakeHost {
     fn supports_desktop_actions(&self) -> bool {
         self.log.lock().unwrap().supports_desktop_actions
+    }
+
+    fn desktop_action(&mut self, action: quietdesk_core::messages::RemoteDesktopAction) -> Result<()> {
+        self.log.lock().unwrap().desktop_requests.push(action);
+        Ok(())
     }
 
     fn supports_audio_capture(&self) -> bool {
@@ -709,6 +715,66 @@ async fn an_unknown_capability_cannot_enable_control_or_file_transfer() {
             .await
             .unwrap();
     assert!(matches!(reason, DeskError::Invalid(ref message) if message.contains("不支持")));
+}
+
+#[tokio::test]
+async fn same_loopback_target_accepts_the_same_action_over_pairing_and_an_account_grant() {
+    use quietdesk_core::PairingKey;
+    use quietdesk_core::messages::{DesktopActionRequest, DesktopActionResult, RemoteDesktopAction};
+    use quietdesk_core::pairing_approval::{Incoming, classify};
+    use quietdesk_core::tls::{self, Acceptor};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let manual = PairingKey::generate().unwrap();
+    let account = PairingKey::generate().unwrap();
+    let grant = Uuid::new_v4();
+    let log = Arc::new(Mutex::new(HostLog { supports_desktop_actions: true, ..HostLog::default() }));
+    let serve = async {
+        for expected in [Incoming::Legacy, Incoming::Trusted(grant)] {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let incoming = classify(&mut tcp).await.unwrap();
+            assert_eq!(incoming, expected);
+            let acceptor = match incoming {
+                Incoming::Legacy => Acceptor::new(&manual),
+                Incoming::Trusted(id) => Acceptor::new_trusted(id, &account),
+                _ => unreachable!(),
+            }
+            .unwrap();
+            let (peer, messages) = peer::spawn(acceptor.accept(tcp).await.unwrap(), PeerConfig::default());
+            let (_commands, queue) = mpsc::unbounded_channel();
+            let mut platform = FakeHost { log: log.clone(), sink: Arc::default() };
+            host::run(peer, messages, &mut platform, host_options(), queue, |_| {}).await;
+        }
+    };
+    let use_action = async {
+        for (index, trusted) in [false, true].into_iter().enumerate() {
+            let mut stream = if trusted {
+                tls::connect_trusted("127.0.0.1", port, grant, &account).await.unwrap()
+            } else {
+                tls::connect("127.0.0.1", port, &manual).await.unwrap()
+            };
+            let hello: Hello = viewer::read_initial_hello(&mut stream).await.unwrap().read_json().unwrap();
+            assert!(hello.can_control);
+            until("synthetic capture is ready", || log.lock().unwrap().configured.len() > index).await;
+            let action = RemoteDesktopAction::MissionControl;
+            assert!(action.supported_by(&hello));
+            let request = DesktopActionRequest { id: Uuid::new_v4(), action };
+            stream.write_all(&Message::json(MessageKind::DesktopActionRequest, &request).unwrap().framed().unwrap()).await.unwrap();
+            loop {
+                let reply = quietdesk_core::wire::read_message(&mut stream).await.unwrap().unwrap();
+                if reply.kind == MessageKind::DesktopActionResult {
+                    assert_eq!(reply.read_json::<DesktopActionResult>().unwrap(), DesktopActionResult::new(request.id, None));
+                    break;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, use_action) }).await.unwrap();
+    assert_eq!(log.lock().unwrap().desktop_requests, [RemoteDesktopAction::MissionControl; 2]);
 }
 
 #[tokio::test]

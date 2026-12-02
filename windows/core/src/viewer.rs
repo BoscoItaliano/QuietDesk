@@ -6,7 +6,7 @@ mod quality;
 use crate::audio::{self, AudioPacket};
 use crate::audio_session::{AudioPlayback, ViewerAudio};
 use crate::auxiliary::{Auxiliary, AuxiliaryEvent};
-use crate::capabilities::SessionCapabilities;
+use crate::capabilities::{SessionCapabilities, SessionCapability};
 use crate::clipboard_session::SessionClipboard;
 use crate::cursor::{CursorControl, CursorOperation, CursorPosition, CursorPresentationState, CursorShape};
 use crate::datagram_path::{DatagramPath, PathEvent};
@@ -16,10 +16,10 @@ use crate::media::fragment::{ReceiveEvent, Receiver};
 use crate::media::{DecodeReceipt, MediaControl, MediaStreamId, ViewerMedia, ViewerMediaEvent};
 use crate::media::{FeedbackKind, MediaFeedback, MediaOperation, MediaPath};
 use crate::messages::{
-    ChromaSubsampling, ControlStatus, DesktopActionRequest, DesktopActionResult, DeviceIdentity, HOST_ENDED_REASON, Hello, InputFeedback, RemoteDesktopAction,
-    RemoteInput, SessionEffectsRequest, SessionEffectsResult, SessionEffectsState, SessionPauseRequest, SessionPauseResult, SessionTermination,
-    SessionUnlockRequest, SessionUnlockResult, StreamSettings, StreamSettingsRequest, StreamSettingsResult, TerminationOperation, TypeTextRequest,
-    TypeTextResult, VideoCodec, VideoStreamState, device_display_name,
+    ChromaSubsampling, ControlStatus, DesktopActionRequest, DesktopActionResult, DesktopPowerOutcome, DeviceIdentity, HOST_ENDED_REASON, Hello, InputFeedback,
+    RemoteDesktopAction, RemoteInput, SessionEffectsRequest, SessionEffectsResult, SessionEffectsState, SessionPauseRequest, SessionPauseResult,
+    SessionTermination, SessionUnlockRequest, SessionUnlockResult, StreamSettings, StreamSettingsRequest, StreamSettingsResult, TerminationOperation,
+    TypeTextRequest, TypeTextResult, VideoCodec, VideoStreamState, device_display_name,
 };
 use crate::peer::{PeerEvent, PeerHandle, input_echo};
 use crate::reliability::{Attempt, AttemptProgress};
@@ -40,6 +40,7 @@ use uuid::Uuid;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a requested clipboard text is still accepted.
 const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const TOOL_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
 /// A host that does not confirm a quality change in this time has stopped responding.
 const SETTINGS_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
@@ -273,7 +274,8 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     display_request: Option<(Uuid, u32, Instant)>,
     pending_settings: Option<SettingsRequest>,
     pending_pause: Option<Uuid>,
-    pending_type_text: Option<Uuid>,
+    pending_type_text: Option<(Uuid, Instant)>,
+    pending_desktop_action: Option<(DesktopActionRequest, Instant)>,
     paused: bool,
     input_reply_deadline: Option<Instant>,
     queued_input: VecDeque<(RemoteInput, bool)>,
@@ -334,6 +336,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         pending_settings: None,
         pending_pause: None,
         pending_type_text: None,
+        pending_desktop_action: None,
         paused: false,
         input_reply_deadline: None,
         queued_input: VecDeque::new(),
@@ -357,6 +360,8 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let cursor_by = session.pending_cursor.map(|(_, deadline)| deadline);
         let display_by = session.display_request.map(|(_, _, deadline)| deadline);
         let input_by = session.input_reply_deadline;
+        let typing_by = session.pending_type_text.map(|(_, deadline)| deadline);
+        let desktop_by = session.pending_desktop_action.as_ref().map(|(_, deadline)| *deadline);
         let fragment_by = session.udp_receiver.as_ref().map(|receiver| receiver.poll_at);
         let bulk = session.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
         let outcome = tokio::select! {
@@ -406,6 +411,20 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             _ = tokio::time::sleep_until(display_by.unwrap_or(hello_by)), if display_by.is_some() => {
                 session.display_request = None;
                 session.display_event(Some("切换显示器超时，请稍后重试".into()));
+                Ok(())
+            }
+            _ = tokio::time::sleep_until(typing_by.unwrap_or(hello_by)), if typing_by.is_some() => {
+                let (id, _) = session.pending_type_text.take().unwrap();
+                session.platform.event(ViewerEvent::TypeTextResult(TypeTextResult {
+                    id, typed_count: 0, cancelled: false, error: Some("未收到结果，实际输入量未知".into()),
+                }));
+                Ok(())
+            }
+            _ = tokio::time::sleep_until(desktop_by.unwrap_or(hello_by)), if desktop_by.is_some() => {
+                let (request, _) = session.pending_desktop_action.take().unwrap();
+                session.platform.event(ViewerEvent::DesktopAction(DesktopActionResult::new(
+                    request.id, Some("未收到回执，执行结果未知".into()),
+                )));
                 Ok(())
             }
             _ = tokio::time::sleep_until(input_by.unwrap_or(hello_by)), if input_by.is_some() => session.input_timeout(),
@@ -613,11 +632,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             MessageKind::TypeTextResult if hello.type_text_v1 == Some(true) => {
                 let res: TypeTextResult = message.read_json()?;
-                res.validate()?;
-                if self.pending_type_text == Some(res.id) {
-                    self.pending_type_text = None;
+                if self.pending_type_text.take_if(|(id, _)| *id == res.id).is_some() {
+                    res.validate()?;
+                    self.platform.event(ViewerEvent::TypeTextResult(res));
                 }
-                self.platform.event(ViewerEvent::TypeTextResult(res));
             }
             MessageKind::SessionEffectsResult if hello.session_effects == Some(true) => {
                 let res: SessionEffectsResult = message.read_json()?;
@@ -628,8 +646,14 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.platform.event(ViewerEvent::SessionUnlock(res));
             }
             MessageKind::DesktopActionResult if hello.desktop_actions_v1 == Some(true) => {
-                let res: DesktopActionResult = message.read_json()?;
-                self.platform.event(ViewerEvent::DesktopAction(res));
+                let mut res: DesktopActionResult = message.read_json()?;
+                if let Some((request, _)) = self.pending_desktop_action.take_if(|(request, _)| request.id == res.id) {
+                    if request.action.is_power_action() && self.capabilities.supports(SessionCapability::PowerActionOutcome) {
+                        let outcome = res.negotiated_power_outcome(&request, &self.capabilities).unwrap_or(DesktopPowerOutcome::Unconfirmed);
+                        res.error = res.error.or_else(|| outcome.fallback_error().map(str::to_owned));
+                    }
+                    self.platform.event(ViewerEvent::DesktopAction(res));
+                }
             }
             _ => return Err(DeskError::invalid("收到当前角色不支持的消息")),
         }
@@ -637,7 +661,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn connected(&mut self, mut hello: Hello) -> Result<()> {
-        self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), &[]);
+        self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), &[SessionCapability::PowerActionOutcome]);
         if let Some(offer) = self.capabilities.initial_offer() {
             self.peer.send(&offer)?;
         }
@@ -1138,15 +1162,24 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::TypeText { text, submit_return } => {
                 let Some(hello) = &self.hello else { return Ok(()) };
-                if !hello.can_control || self.paused || hello.type_text_v1 != Some(true) {
+                if self.pending_type_text.is_some() {
                     return Ok(());
                 }
                 let req = TypeTextRequest::new(&text, submit_return)?;
-                self.pending_type_text = Some(req.id);
+                if !hello.can_control || self.paused || self.pending_pause.is_some() || hello.type_text_v1 != Some(true) {
+                    self.platform.event(ViewerEvent::TypeTextResult(TypeTextResult {
+                        id: req.id,
+                        typed_count: 0,
+                        cancelled: false,
+                        error: Some("当前会话无法模拟键入".into()),
+                    }));
+                    return Ok(());
+                }
+                self.pending_type_text = Some((req.id, Instant::now() + TOOL_REPLY_TIMEOUT));
                 self.peer.send(&Message::json(MessageKind::TypeTextRequest, &req)?)
             }
             ViewerCommand::CancelTypeText => {
-                if let Some(id) = self.pending_type_text.take()
+                if let Some((id, _)) = self.pending_type_text
                     && self.hello.as_ref().is_some_and(|h| h.type_text_v1 == Some(true))
                 {
                     let req = TypeTextRequest::cancel(id);
@@ -1178,10 +1211,15 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::DesktopAction(action) => {
                 let Some(hello) = &self.hello else { return Ok(()) };
-                if !hello.can_control || !action.supported_by(hello) {
+                if self.pending_desktop_action.is_some() {
                     return Ok(());
                 }
                 let req = DesktopActionRequest { id: Uuid::new_v4(), action };
+                if !hello.can_control || self.paused || self.pending_pause.is_some() || !action.supported_by(hello) {
+                    self.platform.event(ViewerEvent::DesktopAction(DesktopActionResult::new(req.id, Some("当前会话无法执行此操作".into()))));
+                    return Ok(());
+                }
+                self.pending_desktop_action = Some((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
                 self.peer.send(&Message::json(MessageKind::DesktopActionRequest, &req)?)
             }
             ViewerCommand::Disconnect => Ok(()),
@@ -1443,11 +1481,19 @@ mod tests {
                 assert_eq!(show_desktop, supported);
                 assert_eq!(host_platform.as_deref(), platform);
                 input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::ShowDesktop)).unwrap();
-                input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::MissionControl)).unwrap();
                 if supported {
                     let desktop: DesktopActionRequest = next(&mut from_viewer).await.read_json().unwrap();
                     assert_eq!(desktop.action, RemoteDesktopAction::ShowDesktop);
+                    let reply = DesktopActionResult::new(desktop.id, None);
+                    host.send(&Message::json(MessageKind::DesktopActionResult, &reply).unwrap()).unwrap();
                 }
+                loop {
+                    if let ViewerEvent::DesktopAction(result) = events.recv().await.unwrap() {
+                        assert_eq!(result.error.is_none(), supported);
+                        break;
+                    }
+                }
+                input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::MissionControl)).unwrap();
                 let windows: DesktopActionRequest = next(&mut from_viewer).await.read_json().unwrap();
                 assert_eq!(windows.action, RemoteDesktopAction::MissionControl);
                 input.send(ViewerCommand::Disconnect).unwrap();
@@ -1458,6 +1504,63 @@ mod tests {
                     .unwrap();
             assert!(end.local_stop);
         }
+    }
+
+    #[tokio::test]
+    async fn tool_receipts_match_the_active_request_and_revocation_stops_new_commands() {
+        let (left, right) = tokio::io::duplex(8192);
+        let (host, mut from_viewer) = peer::spawn(left, PeerConfig::default());
+        let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+        let (input, commands) = mpsc::unbounded_channel();
+        let (_decoder, acks) = mpsc::unbounded_channel();
+        let (notices, mut events) = mpsc::unbounded_channel();
+        let mut observer = Observer(notices);
+        let quality = StreamSettings::new(1920, 30, 8);
+        let exchange = async {
+            let hello = serde_json::json!({
+                "version": 1, "name": "synthetic", "width": 1280, "height": 720,
+                "settings": quality, "canControl": true, "controlStatusUpdates": true,
+                "desktopActionsV1": true, "restartSystemV1": true, "typeTextV1": true
+            });
+            host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+            assert!(matches!(events.recv().await.unwrap(), ViewerEvent::Connected { .. }));
+            assert_eq!(next(&mut from_viewer).await.kind, MessageKind::ControlStatus);
+            input.send(ViewerCommand::TypeText { text: "AZ".into(), submit_return: false }).unwrap();
+            let typed: TypeTextRequest = next(&mut from_viewer).await.read_json().unwrap();
+            input.send(ViewerCommand::CancelTypeText).unwrap();
+            let cancel: TypeTextRequest = next(&mut from_viewer).await.read_json().unwrap();
+            assert_eq!(cancel, TypeTextRequest::cancel(typed.id));
+
+            let mut receipt = TypeTextResult { id: Uuid::new_v4(), typed_count: 0, cancelled: false, error: None };
+            host.send(&Message::json(MessageKind::TypeTextResult, &receipt).unwrap()).unwrap();
+            receipt.id = typed.id;
+            receipt.cancelled = true;
+            receipt.typed_count = 1;
+            host.send(&Message::json(MessageKind::TypeTextResult, &receipt).unwrap()).unwrap();
+            loop {
+                if let ViewerEvent::TypeTextResult(result) = events.recv().await.unwrap() {
+                    assert_eq!(result, receipt);
+                    break;
+                }
+            }
+
+            host.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: false }).unwrap()).unwrap();
+            loop {
+                if let ViewerEvent::Control(can_control) = events.recv().await.unwrap() {
+                    assert!(!can_control);
+                    break;
+                }
+            }
+            input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::RestartSystem)).unwrap();
+            assert!(matches!(events.recv().await.unwrap(), ViewerEvent::DesktopAction(result) if result.error.is_some()));
+            assert!(tokio::time::timeout(Duration::from_millis(100), next(&mut from_viewer)).await.is_err());
+            input.send(ViewerCommand::Disconnect).unwrap();
+        };
+        let (end, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run(viewer, incoming, &mut observer, quality, commands, acks), exchange) })
+                .await
+                .unwrap();
+        assert!(end.local_stop);
     }
 
     #[tokio::test]

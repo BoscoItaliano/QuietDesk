@@ -863,7 +863,7 @@ pub enum DesktopPowerOutcome {
 }
 
 impl DesktopPowerOutcome {
-    fn fallback_error(self) -> Option<&'static str> {
+    pub(crate) fn fallback_error(self) -> Option<&'static str> {
         match self {
             Self::Submitted => None,
             Self::Denied => Some("被控端拒绝电源操作"),
