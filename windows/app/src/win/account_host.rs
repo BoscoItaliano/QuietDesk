@@ -7,6 +7,7 @@ use quietdesk_core::PairingKey;
 use quietdesk_core::account::{AccountBridge, AccountBridgeError, AccountCredential, DecisionAction, ExchangeMode, SessionId};
 use quietdesk_core::account_exchange::{self, ExchangeError};
 use quietdesk_core::error::{DeskError, Result};
+use quietdesk_core::organization_session::OrganizationGrant;
 use quietdesk_core::tls::CredentialScope;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -31,6 +32,7 @@ pub struct Approval {
     pub name: String,
     pub nid: String,
     pub account: Option<String>,
+    pub organization_view_only: Option<bool>,
     pub(super) visitor: Option<PendingVisitor>,
     pub reply: oneshot::Sender<ApprovalChoice>,
 }
@@ -46,6 +48,7 @@ pub(super) enum GrantOrigin {
     Manual,
     Account,
     Code(SessionId),
+    Organization(Arc<OrganizationGrant>),
     TrustedId(IdOrigin),
 }
 
@@ -118,7 +121,7 @@ impl Host {
 
     pub async fn id_session(&self, origin: GrantOrigin, route: &'static str) -> Result<Option<IdSession>> {
         match origin {
-            GrantOrigin::Manual | GrantOrigin::Account => Ok(None),
+            GrantOrigin::Manual | GrantOrigin::Account | GrantOrigin::Organization(_) => Ok(None),
             GrantOrigin::Code(id) => {
                 let account = self.slot.get().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
                 let member = account.snapshot().and_then(|s| s.membership()).ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
@@ -197,6 +200,12 @@ impl Host {
                     };
                     (GrantOrigin::Code(session), Some(IdOrigin { peer, account: peer_account, local: membership.clone() }))
                 }
+                (ExchangeMode::Organization, CredentialScope::Desktop) if decision.action == DecisionAction::Confirm => {
+                    let Some(grant) = OrganizationGrant::new(&decision, Arc::new(callback_account.clone()), deadline) else {
+                        return Ok(None);
+                    };
+                    (GrantOrigin::Organization(grant), None)
+                }
                 _ => return Ok(None),
             };
             let choice = if decision.action == DecisionAction::Confirm {
@@ -205,6 +214,10 @@ impl Host {
                     name: decision.peer.device.name.clone(),
                     nid: decision.peer.device.nid.grouped(),
                     account: id_origin.as_ref().map(|_| decision.peer.account.clone()),
+                    organization_view_only: match &origin {
+                        GrantOrigin::Organization(grant) => Some(grant.deny_control()),
+                        _ => None,
+                    },
                     visitor: match &origin {
                         GrantOrigin::Code(session) => Some(PendingVisitor { owner: membership.clone(), session: session.clone() }),
                         _ => None,
@@ -260,7 +273,11 @@ impl Host {
         })
         .await;
         if matches!(exchanged, Ok(account_exchange::HostExchangeResult::Approved)) {
-            pending.id = None;
+            if let Some(id) = pending.id.take()
+                && let Some((_, GrantOrigin::Organization(grant), _, _)) = self.lookup(id)
+            {
+                grant.watch(id);
+            }
             if let Some(session) = pending.failure.take() {
                 session.disarm();
             }
@@ -277,7 +294,8 @@ fn valid(grant: &Grant) -> bool {
                 return false;
             }
             match &grant.origin {
-                GrantOrigin::Account => {
+                GrantOrigin::Organization(organization) if !organization.valid() => false,
+                GrantOrigin::Account | GrantOrigin::Organization(_) => {
                     grant.epoch == grant.account.host_epoch()
                         && state.settings.account_direct
                         && state.id_connect.as_ref().is_none_or(|id| id.permission != "none")

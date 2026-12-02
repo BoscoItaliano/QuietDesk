@@ -354,6 +354,7 @@ pub struct Participant {
     pub(super) id: Uuid,
     pub(super) name: String,
     pub(super) controls: bool,
+    pub(super) deny_control: bool,
 }
 
 struct ActiveViewer {
@@ -520,6 +521,17 @@ pub(super) async fn serve_host_with_account(
                 } else {
                     source.filter(|address| address.ip().is_loopback()).map(|_| "line")
                 };
+                let organization = grant.as_ref().and_then(|grant| match &grant.origin {
+                    GrantOrigin::Organization(organization) => Some(organization.clone()),
+                    _ => None,
+                });
+                let deny_control = organization.as_ref().is_some_and(|organization| organization.deny_control());
+                let organization_session = if let Some(organization) = &organization {
+                    let Some(session) = organization.begin() else { continue };
+                    Some(session)
+                } else {
+                    None
+                };
                 if activity_guard.is_none() {
                     let Some(guard) = activity.start_session() else { continue };
                     activity_guard = Some(guard);
@@ -535,7 +547,7 @@ pub(super) async fn serve_host_with_account(
                 let description = source.map_or_else(|| "观看者".into(), |address| format!("观看者 {address}"));
                 let control = session_commands.clone();
                 let route_registration = registration.clone();
-                let can_control = current.allow_control;
+                let can_control = current.allow_control && !deny_control;
                 let lock_after_session = first.then(|| lock_next_session.take()).flatten();
                 let events = events.clone();
                 let report = notify.clone();
@@ -544,6 +556,14 @@ pub(super) async fn serve_host_with_account(
                 let input_suspended = input_suspended.clone();
                 let shared_capture = shared_capture.clone();
                 let task = sessions.spawn(async move {
+                    let _organization_session = organization_session;
+                    let revoked = async {
+                        match organization {
+                            Some(organization) => organization.invalidated().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::pin!(revoked);
                     let run = async {
                         let mut id_session = if let Some(grant) = &grant
                             && matches!(grant.origin, GrantOrigin::Code(_) | GrantOrigin::TrustedId(_))
@@ -574,6 +594,7 @@ pub(super) async fn serve_host_with_account(
                         let media_report = report.clone();
                         let connections = HostConnections {
                             routed_auxiliary: Some(accepted),
+                            deny_control,
                             datagram: address,
                             datagram_observer: address.filter(|a| !via_sync && a.ip() == std::net::Ipv4Addr::LOCALHOST).map(|_| {
                                 Arc::new(move |active, socket| media_report(HostNotice::MediaSocket(active, socket))) as quietdesk_core::datagram_transport::HostSocketObserver
@@ -613,6 +634,10 @@ pub(super) async fn serve_host_with_account(
                         let reason = loop {
                             tokio::select! {
                                 reason = &mut session => break reason,
+                                _ = &mut revoked, if !revoking => {
+                                    revoking = true;
+                                    let _ = session_commands.send(HostCommand::End);
+                                }
                                 _ = checks.tick(), if !revoking => {
                                     if grant_ended() {
                                         revoking = true;
@@ -649,7 +674,7 @@ pub(super) async fn serve_host_with_account(
                     (id, run.unwrap_or_else(|error| error.to_string()))
                 });
                 viewers.insert(id, ActiveViewer {
-                    participant: Participant { id, name: description, controls: can_control },
+                    participant: Participant { id, name: description, controls: can_control, deny_control },
                     commands: control, auxiliary, credential, source, via_sync, registration: route_registration, ready: false, ending: false, release_pending: false, task: task.id(),
                 });
                 if can_control {
@@ -753,7 +778,7 @@ pub(super) async fn serve_host_with_account(
                     }
                     HostCommand::Participant(id, ParticipantAction::GrantInput) => {
                         let input_enabled = options.lock().unwrap().allow_control;
-                        if input_enabled && viewers.get(&id).is_some_and(|viewer| viewer.ready && !viewer.ending)
+                        if input_enabled && viewers.get(&id).is_some_and(|viewer| viewer.ready && !viewer.ending && !viewer.participant.deny_control)
                             && input_owner != Some(id) && relinquish(&mut viewers, &mut input_owner).await
                         {
                             grant_input(&mut viewers, &mut input_owner, id);
@@ -836,6 +861,7 @@ async fn relinquish(viewers: &mut BTreeMap<Uuid, ActiveViewer>, owner: &mut Opti
 fn grant_input(viewers: &mut BTreeMap<Uuid, ActiveViewer>, owner: &mut Option<Uuid>, id: Uuid) {
     if let Some(viewer) = viewers.get_mut(&id)
         && !viewer.ending
+        && !viewer.participant.deny_control
         && viewer.commands.send(HostCommand::AllowControl(true)).is_ok()
     {
         viewer.participant.controls = true;

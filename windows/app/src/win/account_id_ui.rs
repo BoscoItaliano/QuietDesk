@@ -205,10 +205,15 @@ pub(super) enum ApprovalAction {
 }
 
 pub(super) fn approval_dialog(parent: HWND, request: &Approval, can_manage: bool, can_report: bool) -> ApprovalAction {
-    let body = wide(&request.account.as_ref().map_or_else(
-        || format!("「{}」（{}）请求连接此设备。它与此设备登录了同一账号。", request.name, request.nid),
-        |account| format!("「{}」（账号 {}，设备 ID {}）请求远程此设备。验证码已核对正确。", request.name, account, request.nid),
-    ));
+    let body = wide(&if let Some(view_only) = request.organization_view_only {
+        let access = if view_only { "仅观看桌面" } else { "连接桌面" };
+        format!("团队设备「{}」（{}）请求{}，此批准仅本次有效。", request.name, request.nid, access)
+    } else {
+        request.account.as_ref().map_or_else(
+            || format!("「{}」（{}）请求连接此设备。它与此设备登录了同一账号。", request.name, request.nid),
+            |account| format!("「{}」（账号 {}，设备 ID {}）请求远程此设备。验证码已核对正确。", request.name, account, request.nid),
+        )
+    });
     let mut buttons = vec![
         TASKDIALOG_BUTTON { nButtonID: IDYES.0, pszButtonText: w!("同意") },
         TASKDIALOG_BUTTON { nButtonID: APPROVE_AND_TRUST, pszButtonText: w!("同意并信任") },

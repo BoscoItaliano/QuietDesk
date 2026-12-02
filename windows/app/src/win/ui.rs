@@ -710,7 +710,7 @@ impl Main {
         {
             self.alert(&error.message);
         }
-        if let Some((Action::Team { owner, epoch, .. }, Err(error))) = &account_reply
+        if let Some((Action::Team { owner, epoch, .. } | Action::TeamRegister(owner, epoch), Err(error))) = &account_reply
             && account.snapshot().is_some_and(|state| state.directory_epoch == *epoch && state.membership().as_ref() == Some(owner))
         {
             self.alert(&error.message);
@@ -720,6 +720,11 @@ impl Main {
                 Action::Update | Action::IdSetting => {}
                 Action::Team { owner, epoch, organization } => {
                     self.show_team_directory(account.clone(), owner, epoch, organization, reply);
+                }
+                Action::TeamRegister(owner, epoch) => {
+                    if account.snapshot().is_some_and(|state| state.directory_epoch == epoch && state.membership().as_ref() == Some(&owner)) {
+                        self.alert("本机已加入团队目录。共享桌面时，团队连接仍需本机批准。");
+                    }
                 }
                 Action::Wake(target, action) => {
                     if target.current(&account) {
@@ -1569,11 +1574,14 @@ impl Main {
         let Some(rows) = reply["entries"].as_array() else {
             return;
         };
-        if rows.is_empty() {
+        let can_register = organization.is_some()
+            && account.snapshot().is_some_and(|state| state.server.features.managed_machines)
+            && rows.iter().all(|row| row["desktopAccess"] != "self");
+        if rows.is_empty() && !can_register {
             self.alert(if organization.is_some() { "此团队暂无设备" } else { "当前账号尚未加入团队" });
             return;
         }
-        let labels: Vec<String> = rows
+        let mut labels: Vec<String> = rows
             .iter()
             .map(|row| {
                 let name = row["name"].as_str().unwrap_or("未命名");
@@ -1597,6 +1605,9 @@ impl Main {
                 format!("{name} · 所有者：{owner} · {access}")
             })
             .collect();
+        if can_register {
+            labels.push("将本机加入此团队".into());
+        }
         let prompt = organization.as_ref().map_or("选择团队空间", |(_, name)| name);
         let watcher = organization.as_ref().zip(reply["revision"].as_i64()).map(|((id, _), revision)| watch_team(&account, *id, epoch, revision));
         let still_current = || current() && watcher.as_ref().is_none_or(|watch| watch());
@@ -1612,6 +1623,16 @@ impl Main {
         self.modal_prompt_open.store(false, Ordering::Release);
         let Some(index) = selected else { return };
         if !still_current() {
+            return;
+        }
+        if index == rows.len() && let Some((organization_id, name)) = organization.as_ref() {
+            if self.confirm_account_action(&format!("将本机加入「{name}」？团队管理员可在本机共享桌面时请求连接，连接仍需本机批准。")) && still_current() {
+                self.account_ui.begin(
+                    account, "account.organization.registerDevice",
+                    json!({"organizationId":organization_id, "directoryEpoch":epoch}),
+                    Action::TeamRegister(owner, epoch),
+                );
+            }
             return;
         }
         let row = &rows[index];
@@ -2689,7 +2710,7 @@ impl Main {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                 let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(header.as_ptr()));
                 let access = if viewer.controls { w!("降为仅观看") } else { w!("交接键鼠控制") };
-                let flags = if self.settings.allow_control { MF_STRING } else { MF_STRING | MF_GRAYED };
+                let flags = if self.settings.allow_control && !viewer.deny_control { MF_STRING } else { MF_STRING | MF_GRAYED };
                 let _ = AppendMenuW(menu, flags, base, access);
                 let _ = AppendMenuW(menu, MF_STRING, base + 1, w!("移除观看者"));
             }
