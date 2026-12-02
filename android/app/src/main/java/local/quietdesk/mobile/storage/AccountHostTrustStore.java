@@ -67,6 +67,31 @@ public final class AccountHostTrustStore {
         return read(id, owner) != null && secrets.removeHostTrust(id);
     }
 
+    public record ManualViewer(String id, String name) {}
+
+    public List<ManualViewer> manualViewers() {
+        List<ManualViewer> result = new ArrayList<>();
+        for (String id : secrets.hostTrustIDs()) {
+            JSONObject record = readManual(id);
+            if (record != null) result.add(new ManualViewer(id, record.optString("name")));
+        }
+        result.sort(Comparator.comparing(ManualViewer::name).thenComparing(ManualViewer::id));
+        return result;
+    }
+
+    public boolean revokeManualWhileStopped(String id) {
+        return readManual(id) != null && secrets.removeHostTrust(id);
+    }
+
+    private JSONObject readManual(String id) {
+        try {
+            String stored = secrets.loadHostTrust(id);
+            return stored == null ? null : new JSONObject(stored).optJSONObject("manual_pairing");
+        } catch (Exception error) {
+            return null;
+        }
+    }
+
     private JSONObject read(String id, Owner owner) {
         if (owner == null) return null;
         try {

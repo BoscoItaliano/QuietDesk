@@ -18,7 +18,9 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.util.Base64;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.view.WindowManager;
+import android.widget.Toast;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -52,6 +54,9 @@ public final class HostCaptureService extends Service {
     public static final String EXTRA_ACCOUNT_SHARING = "account_sharing";
 
     private static final String CHANNEL_ID = "quietdesk_host_sharing";
+    private static final java.util.concurrent.Executor TAILNET_WORKER =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "qd-host-tailnet"));
+    private static final String[] TAILNET_SOURCES = {"official", "custom"};
     private static final int NOTIFICATION_ID = 5908;
     private static final String HOST_PAIRING_RECORD_ID = "__android_local_host__";
 
@@ -63,11 +68,13 @@ public final class HostCaptureService extends Service {
         public final String deviceId;
         public final String pairingCode;
         public final List<String> lanAddresses;
+        public final List<String> publishedTailnetAddresses;
         public final String relaySummary;
         public final boolean viewerConnected;
         public final String viewerName;
         public final String streamSummary;
         public final String lastError;
+        public final PairingApproval pairingApproval;
         public final List<AccountApproval> accountApprovals;
         public final List<MappingApproval> mappingApprovals;
 
@@ -79,11 +86,13 @@ public final class HostCaptureService extends Service {
                 String deviceId,
                 String pairingCode,
                 List<String> lanAddresses,
+                List<String> publishedTailnetAddresses,
                 String relaySummary,
                 boolean viewerConnected,
                 String viewerName,
                 String streamSummary,
                 String lastError,
+                PairingApproval pairingApproval,
                 List<AccountApproval> accountApprovals,
                 List<MappingApproval> mappingApprovals) {
             this.sharing = sharing;
@@ -93,17 +102,20 @@ public final class HostCaptureService extends Service {
             this.deviceId = deviceId;
             this.pairingCode = pairingCode;
             this.lanAddresses = Collections.unmodifiableList(new ArrayList<>(lanAddresses));
+            this.publishedTailnetAddresses = Collections.unmodifiableList(new ArrayList<>(publishedTailnetAddresses));
             this.relaySummary = relaySummary;
             this.viewerConnected = viewerConnected;
             this.viewerName = viewerName;
             this.streamSummary = streamSummary;
             this.lastError = lastError;
+            this.pairingApproval = pairingApproval;
             this.accountApprovals = Collections.unmodifiableList(new ArrayList<>(accountApprovals));
             this.mappingApprovals = Collections.unmodifiableList(new ArrayList<>(mappingApprovals));
         }
     }
 
     public record AccountVisitor(String accountID, long deviceID, String session) {}
+    public record PairingApproval(String id, String name, String code) {}
     public record MappingApproval(String id, String address) {}
 
     public record AccountApproval(String id, String deviceName, long deviceId, String mode, String accountName,
@@ -129,8 +141,8 @@ public final class HostCaptureService extends Service {
             new CopyOnWriteArrayList<>();
     private static volatile HostCaptureService sActiveService = null;
     private static volatile HostSnapshot sLatestSnapshot = new HostSnapshot(
-            false, true, false, 5908, "", "", Collections.emptyList(), "未启用", false, "", "", "",
-            Collections.emptyList(), Collections.emptyList());
+            false, true, false, 5908, "", "", Collections.emptyList(), Collections.emptyList(), "未启用", false, "", "", "",
+            null, Collections.emptyList(), Collections.emptyList());
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private HandlerThread pollThread;
@@ -151,6 +163,8 @@ public final class HostCaptureService extends Service {
     private String deviceId = "";
     private String pairingCode = "";
     private final List<String> lanAddresses = new ArrayList<>();
+    private List<String> publishedTailnetAddresses = Collections.emptyList();
+    private final Runnable refreshTailnet = this::refreshTailnetPublication;
     private String relaySummary = "未配置";
     private boolean viewerConnected = false;
     private String viewerName = "";
@@ -159,6 +173,7 @@ public final class HostCaptureService extends Service {
     private AccountManager account;
     private DeviceRecordStore relayStore;
     private byte[] relayConfigurationHash;
+    private PairingApproval pairingApproval;
     private final LinkedHashMap<String, AccountApproval> accountApprovals = new LinkedHashMap<>();
     private final LinkedHashMap<String, MappingApproval> mappingApprovals = new LinkedHashMap<>();
     private final AccountManager.Listener accountListener = (state, failure) -> {
@@ -242,6 +257,27 @@ public final class HostCaptureService extends Service {
         }
     }
 
+    static boolean decidePairing(String id, boolean allow) {
+        return pairingCommand("decidePairing", id, allow);
+    }
+
+    static boolean revokePairing(AccountHostTrustStore store, String id) {
+        HostCaptureService svc = sActiveService;
+        if (svc == null || svc.hostHandle == 0L) return store.revokeManualWhileStopped(id);
+        return pairingCommand("revokePairing", id, null);
+    }
+
+    private static boolean pairingCommand(String operation, String id, Boolean allow) {
+        HostCaptureService svc = sActiveService;
+        if (svc == null || svc.hostHandle == 0L) return false;
+        try {
+            JSONObject command = new JSONObject().put("cmd", operation).put("id", id).put("allow", allow);
+            return new JSONObject(NativeBridge.hostCommand(svc.hostHandle, command.toString())).optBoolean("ok");
+        } catch (Exception error) {
+            return false;
+        }
+    }
+
     static boolean revokeAccountTrust(AccountHostTrustStore store, AccountHostTrustStore.Owner owner,
                                       String id) {
         HostCaptureService svc = sActiveService;
@@ -266,8 +302,9 @@ public final class HostCaptureService extends Service {
                     String next = obj.optString("pairingCode", "");
                     if (!next.isEmpty()) {
                         store.secrets.savePairingCode(HOST_PAIRING_RECORD_ID, next);
-                        if (svc.pairingCode.isEmpty()) svc.publishPortOnEmbeddedTailnet(svc.localPort);
+                        boolean startTailnet = svc.pairingCode.isEmpty();
                         svc.pairingCode = next;
+                        if (startTailnet) svc.refreshTailnetPublication();
                         svc.publishSnapshot();
                         return next;
                     }
@@ -296,7 +333,7 @@ public final class HostCaptureService extends Service {
     }
 
     private boolean hasLocalConsent() {
-        return !accountApprovals.isEmpty() || !mappingApprovals.isEmpty();
+        return pairingApproval != null || !accountApprovals.isEmpty() || !mappingApprovals.isEmpty();
     }
 
     public static String readPersistedPairingCode(DeviceRecordStore store) {
@@ -464,7 +501,7 @@ public final class HostCaptureService extends Service {
 
             this.videoEncoder = new ScreenSurfaceEncoder(this.projection, this.hostHandle, density);
             this.videoEncoder.prepareCapture(screenW, screenH);
-            if (!pairingCode.isEmpty()) publishPortOnEmbeddedTailnet(this.localPort);
+            if (!pairingCode.isEmpty()) refreshTailnetPublication();
             account.updateHostService(true, localPort, udp);
             account.addListener(accountListener);
             if (hostHandle == 0L) return;
@@ -545,23 +582,52 @@ public final class HostCaptureService extends Service {
         return out;
     }
 
-    private void publishPortOnEmbeddedTailnet(final int port) {
-        new Thread(
-                        () -> {
-                            for (String src : new String[]{"official", "custom"}) {
-                                try {
-                                    JSONObject cmd = new JSONObject();
-                                    cmd.put("op", "share");
-                                    cmd.put("source", src);
-                                    cmd.put("port", port);
-                                    cmd.put("udp", port > 0);
-                                    NativeBridge.tailnetCommand(cmd.toString());
-                                } catch (Exception ignored) {
-                                }
-                            }
-                        },
-                        "qd-host-tailnet-share")
-                .start();
+    private void refreshTailnetPublication() {
+        long handle = hostHandle;
+        int port = localPort;
+        TAILNET_WORKER.execute(() -> {
+            List<String> published = new ArrayList<>();
+            for (String source : TAILNET_SOURCES) {
+                JSONObject status = tailnetStatus(source);
+                if (!"Running".equals(status.optString("state")) || status.optString("ip").isEmpty()) continue;
+                if (status.optInt("port") != port || !status.optBoolean("udp")) {
+                    if (hostHandle != handle) return;
+                    shareOnTailnet(source, port);
+                    status = tailnetStatus(source);
+                }
+                String address = status.optString("ip");
+                if ("Running".equals(status.optString("state")) && status.optInt("port") == port && !address.isEmpty()) {
+                    published.add((source.equals("official") ? "tailscale:" : "headscale:") + address);
+                }
+            }
+            mainHandler.post(() -> {
+                if (hostHandle != handle) return;
+                if (!publishedTailnetAddresses.equals(published)) {
+                    publishedTailnetAddresses = published;
+                    publishSnapshot();
+                }
+                mainHandler.postDelayed(refreshTailnet, 2000);
+            });
+        });
+    }
+
+    private static JSONObject tailnetStatus(String source) {
+        try {
+            String raw = NativeBridge.tailnetCommand(new JSONObject().put("op", "status")
+                    .put("source", source).toString());
+            return new JSONObject(raw).getJSONObject("status");
+        } catch (Exception error) {
+            return new JSONObject();
+        }
+    }
+
+    private static void shareOnTailnet(String source, int port) {
+        try {
+            NativeBridge.tailnetCommand(new JSONObject().put("op", "share").put("source", source)
+                    .put("port", port).put("udp", port > 0).toString());
+        } catch (Exception error) {
+            Log.w("QuietDeskHost", "Unable to update Tailnet port", error);
+        }
     }
 
     private void startEventPoller() {
@@ -682,6 +748,35 @@ public final class HostCaptureService extends Service {
                         }
                         dirty = true;
                         mainHandler.post(this::updateForegroundBanner);
+                        break;
+                    }
+                    case "pairingApproval":
+                    case "pairingApprovalDismissed": {
+                        String id = ev.getString("id");
+                        PairingApproval request = "pairingApproval".equals(type)
+                                ? new PairingApproval(id, ev.getString("name"), ev.getString("code"))
+                                : null;
+                        if (request != null) {
+                            awaitingLocalConsent = true;
+                            QuietDeskAccessibilityService.cancelActiveGesture();
+                        }
+                        mainHandler.post(() -> {
+                            if (hostHandle != handle) return;
+                            if (request != null || (pairingApproval != null && id.equals(pairingApproval.id()))) {
+                                pairingApproval = request;
+                            }
+                            awaitingLocalConsent = hasLocalConsent();
+                            syncEffectiveControl();
+                            updateForegroundBanner();
+                            publishSnapshot();
+                        });
+                        break;
+                    }
+                    case "pairingTrustSaveFailed": {
+                        mainHandler.post(() -> {
+                            if (hostHandle != handle) return;
+                            Toast.makeText(this, "无法保存传统连接授权", Toast.LENGTH_LONG).show();
+                        });
                         break;
                     }
                     case "accountApproval":
@@ -935,7 +1030,12 @@ public final class HostCaptureService extends Service {
         hostHandle = 0L;
         if (handle != 0L) {
             NativeBridge.hostStop(handle);
-            if (!pairingCode.isEmpty()) publishPortOnEmbeddedTailnet(0);
+            if (!pairingCode.isEmpty()) {
+                mainHandler.removeCallbacks(refreshTailnet);
+                TAILNET_WORKER.execute(() -> {
+                    for (String source : TAILNET_SOURCES) shareOnTailnet(source, 0);
+                });
+            }
         }
         MediaProjection previous = projection;
         projection = null;
@@ -945,6 +1045,8 @@ public final class HostCaptureService extends Service {
             } catch (Exception ignored) {
             }
         }
+        publishedTailnetAddresses = Collections.emptyList();
+        pairingApproval = null;
         accountApprovals.clear();
         mappingApprovals.clear();
         awaitingLocalConsent = false;
@@ -981,11 +1083,13 @@ public final class HostCaptureService extends Service {
                 deviceId,
                 pairingCode,
                 lanAddresses,
+                publishedTailnetAddresses,
                 relaySummary,
                 viewerConnected,
                 viewerName,
                 streamSummary,
                 lastError,
+                pairingApproval,
                 new ArrayList<>(accountApprovals.values()),
                 new ArrayList<>(mappingApprovals.values()));
         sLatestSnapshot = snap;

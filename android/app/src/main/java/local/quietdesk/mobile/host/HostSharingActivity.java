@@ -114,6 +114,9 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private boolean pendingAccountSharing;
     private String approvalId;
     private AlertDialog accountApprovalDialog;
+    private AlertDialog pairingApprovalDialog;
+    private String pairingApprovalId;
+    private AlertDialog manualTrustDialog;
     private AlertDialog mappingApprovalDialog;
     private String mappingApprovalId;
     private AlertDialog idSettingsDialog;
@@ -122,7 +125,6 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
 
     private AlertDialog activeQrDialog;
     private AlertDialog connectionInfoDialog;
-    private final List<String> cachedTailnetAddresses = new ArrayList<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -137,7 +139,6 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         desiredAllowControl = snap.allowControl;
         desiredAudioEnabled = snap.audioEnabled;
         buildUi();
-        refreshTailnetAddressesAsync();
     }
 
     @Override
@@ -147,7 +148,6 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         account.addListener(accountListener);
         if (account.willRestore()) account.ensureStarted();
         refreshPermissionAndAddressState();
-        refreshTailnetAddressesAsync();
     }
 
     @Override
@@ -170,6 +170,8 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     protected void onPause() {
         resumed = false;
         dismissApprovalDialog();
+        dismissPairingApproval();
+        if (manualTrustDialog != null) manualTrustDialog.dismiss();
         dismissMappingApproval();
         if (idSettingsDialog != null) idSettingsDialog.dismiss();
         dismissTrustDialogs();
@@ -386,14 +388,17 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         });
         content.addView(allow, spaced(8));
         Button settings = button("前往无障碍设置", true);
-        settings.setOnClickListener(v -> openAccessibilitySettings());
         content.addView(settings, spaced(8));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             Button guide = button("受限设置指引", false);
             guide.setOnClickListener(v -> showRestrictedSettingsGuide());
             content.addView(guide, spaced(8));
         }
-        showDetails("远端控制", content);
+        AlertDialog dialog = showDetails("远端控制", content);
+        settings.setOnClickListener(v -> {
+            dialog.dismiss();
+            openAccessibilitySettings();
+        });
     }
 
     private void openAccessibilitySettings() {
@@ -447,6 +452,10 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         rotateParams.setMarginStart(dp(8));
         codeActions.addView(rotate, rotateParams);
         content.addView(codeActions, spaced(8));
+
+        Button manualTrust = button("管理传统连接授权", false);
+        manualTrust.setOnClickListener(v -> showManualTrust());
+        content.addView(manualTrust, spaced(8));
 
         Button copyInvite = copyInviteButton = button("复制连接信息", false);
         copyInvite.setOnClickListener(v -> copyFirstInvitationToClipboard());
@@ -850,6 +859,63 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         trustedOwner = null;
     }
 
+    private void showManualTrust() {
+        AccountHostTrustStore credentials = new AccountHostTrustStore(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        List<AccountHostTrustStore.ManualViewer> viewers = credentials.manualViewers();
+        if (viewers.isEmpty()) content.addView(ui.text("暂无传统连接授权", 14, ui.muted, false));
+        for (AccountHostTrustStore.ManualViewer viewer : viewers) {
+            String label = viewer.name() + " · " + viewer.id().split("-", 2)[0];
+            Button revoke = button("撤销 " + label, false);
+            revoke.setOnClickListener(view -> {
+                manualTrustDialog.dismiss();
+                manualTrustDialog = ui.alert().setTitle("撤销传统连接授权？")
+                        .setMessage(label + "\n撤销后，当前连接会结束，此设备需要重新申请。")
+                        .setPositiveButton("撤销", (dialog, which) -> {
+                            if (!HostCaptureService.revokePairing(credentials, viewer.id())) {
+                                Toast.makeText(this, "无法撤销授权", Toast.LENGTH_SHORT).show();
+                            }
+                            showManualTrust();
+                        })
+                        .setNegativeButton("取消", null).show();
+            });
+            content.addView(revoke, spaced(8));
+        }
+        manualTrustDialog = showDetails("传统连接授权", content);
+    }
+
+    private void showPairingApproval(HostCaptureService.HostSnapshot snap) {
+        HostCaptureService.PairingApproval next = snap.pairingApproval;
+        if (!resumed || next == null || !snap.accountApprovals.isEmpty()) {
+            dismissPairingApproval();
+            return;
+        }
+        if (next.id().equals(pairingApprovalId)) return;
+        dismissPairingApproval();
+        pairingApprovalId = next.id();
+        pairingApprovalDialog = ui.alert().setTitle("确认传统连接")
+                .setMessage("「" + next.name() + "」请求连接。\n校验号 " + next.code()
+                        + "\n请与主控端核对。号码一致时，双方分别确认。可在「连接信息」撤销此设备的授权。")
+                .setPositiveButton("同意并信任", (dialog, which) -> decidePairing(next.id(), true))
+                .setNegativeButton("拒绝", (dialog, which) -> decidePairing(next.id(), false))
+                .setOnCancelListener(dialog -> decidePairing(next.id(), false))
+                .show();
+    }
+
+    private void decidePairing(String id, boolean allow) {
+        pairingApprovalDialog = null;
+        if (!HostCaptureService.decidePairing(id, allow)) {
+            Toast.makeText(this, "确认请求已结束", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void dismissPairingApproval() {
+        if (pairingApprovalDialog != null) pairingApprovalDialog.dismiss();
+        pairingApprovalDialog = null;
+        pairingApprovalId = null;
+    }
+
     private void showPendingApproval(HostCaptureService.HostSnapshot snap) {
         HostCaptureService.AccountApproval next = snap.accountApprovals.isEmpty()
                 ? null : snap.accountApprovals.get(0);
@@ -913,7 +979,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
 
     private void showMappingApproval(HostCaptureService.HostSnapshot snap) {
         HostCaptureService.MappingApproval next = snap.mappingApprovals.isEmpty() ? null : snap.mappingApprovals.get(0);
-        if (!resumed || !snap.sharing || next == null || !snap.accountApprovals.isEmpty()) {
+        if (!resumed || !snap.sharing || next == null || (!snap.accountApprovals.isEmpty() || snap.pairingApproval != null)) {
             dismissMappingApproval();
             return;
         }
@@ -1087,6 +1153,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         refreshPermissionAndAddressState();
         updatePairingCodeDisplay();
         showMappingApproval(snap);
+        showPairingApproval(snap);
         showPendingApproval(snap);
     }
 
@@ -1173,12 +1240,8 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                 }
             }
         }
-        synchronized (cachedTailnetAddresses) {
-            for (String tn : cachedTailnetAddresses) {
-                if (!list.contains(tn)) {
-                    list.add(tn);
-                }
-            }
+        for (String address : snap.publishedTailnetAddresses) {
+            if (!list.contains(address)) list.add(address);
         }
         return list;
     }
@@ -1202,37 +1265,6 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         } catch (Exception ignored) {
         }
         return out;
-    }
-
-    private void refreshTailnetAddressesAsync() {
-        new Thread(
-                        () -> {
-                            List<String> found = new ArrayList<>();
-                            try {
-                                String raw = NativeBridge.tailnetCommand("{\"op\":\"status\"}");
-                                JSONObject obj = new JSONObject(raw);
-                                JSONObject off = obj.optJSONObject("official");
-                                if (off != null
-                                        && "Running".equalsIgnoreCase(off.optString("state", ""))
-                                        && !off.optString("ip", "").isEmpty()) {
-                                    found.add("tailscale:" + off.optString("ip", ""));
-                                }
-                                JSONObject cus = obj.optJSONObject("custom");
-                                if (cus != null
-                                        && "Running".equalsIgnoreCase(cus.optString("state", ""))
-                                        && !cus.optString("ip", "").isEmpty()) {
-                                    found.add("headscale:" + cus.optString("ip", ""));
-                                }
-                            } catch (Exception ignored) {
-                            }
-                            synchronized (cachedTailnetAddresses) {
-                                cachedTailnetAddresses.clear();
-                                cachedTailnetAddresses.addAll(found);
-                            }
-                            runOnUiThread(this::refreshPermissionAndAddressState);
-                        },
-                        "qd-host-tailnet-ip")
-                .start();
     }
 
     private void copyFirstInvitationToClipboard() {

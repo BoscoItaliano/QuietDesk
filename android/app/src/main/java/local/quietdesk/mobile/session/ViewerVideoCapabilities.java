@@ -12,6 +12,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.util.List;
 import local.quietdesk.mobile.R;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -20,6 +21,8 @@ import org.json.JSONObject;
 final class ViewerVideoCapabilities {
     private static final String TAG = "QuietDeskVideo";
     private static final int MAX_RENDER_FRAME_RATE = 60;
+    private static final int BASELINE_FRAME_RATE = 30;
+    private static final int BASELINE_MEGABITS = 12;
     private static final int MAX_STREAM_MEGABITS = 100;
 
     private ViewerVideoCapabilities() {}
@@ -41,7 +44,7 @@ final class ViewerVideoCapabilities {
         } catch (IOException | RuntimeException failure) {
             Log.i(TAG, "Viewer decoder capability unavailable for h264", failure);
             // Retain legacy request limits only if the AVC decoder itself could be created.
-            return decoder == null ? null : limits("h264", MAX_RENDER_FRAME_RATE, MAX_STREAM_MEGABITS);
+            return decoder == null ? null : limits("h264", BASELINE_FRAME_RATE, BASELINE_MEGABITS);
         } finally {
             if (decoder != null) VideoSurfaceDecoder.safeRelease(decoder);
         }
@@ -105,11 +108,25 @@ final class ViewerVideoCapabilities {
     }
 
     private static JSONObject limits(MediaCodec decoder, String mime, String codec) {
-        MediaCodecInfo.VideoCapabilities caps = decoder.getCodecInfo().getCapabilitiesForType(mime).getVideoCapabilities();
-        int fps = Math.min(MAX_RENDER_FRAME_RATE, caps.getSupportedFrameRates().getUpper());
+        MediaCodecInfo info = decoder.getCodecInfo();
+        MediaCodecInfo.VideoCapabilities caps = info.getCapabilitiesForType(mime).getVideoCapabilities();
+        int fps = Math.min(realtimeFrameRate(info, caps), caps.getSupportedFrameRates().getUpper());
         int mbps = Math.min(MAX_STREAM_MEGABITS, caps.getBitrateRange().getUpper() / 1_000_000);
-        Log.i(TAG, "Viewer decoder " + codec + " via " + decoder.getName() + ", limit " + fps + " fps / " + mbps + " Mbps");
+        Log.i(TAG, "Viewer decoder " + codec + " via " + decoder.getName()
+                + ", hardware=" + info.isHardwareAccelerated() + ", request ceiling " + fps + " fps / " + mbps + " Mbps");
         return limits(codec, fps, mbps);
+    }
+
+    private static int realtimeFrameRate(MediaCodecInfo info, MediaCodecInfo.VideoCapabilities caps) {
+        if (!info.isHardwareAccelerated()) return BASELINE_FRAME_RATE;
+        List<MediaCodecInfo.VideoCapabilities.PerformancePoint> points = caps.getSupportedPerformancePoints();
+        if (points == null) return BASELINE_FRAME_RATE;
+        // Older renderers and devices with undeclared throughput use the 30-fps request ceiling.
+        var target = MediaCodecInfo.VideoCapabilities.PerformancePoint.FHD_60;
+        for (var point : points) {
+            if (point.covers(target)) return MAX_RENDER_FRAME_RATE;
+        }
+        return BASELINE_FRAME_RATE;
     }
 
     private static JSONObject limits(String codec, int fps, int mbps) {

@@ -7,6 +7,7 @@
 
 mod account;
 mod platform_relay;
+mod pairings;
 mod trust;
 
 use crate::account_session::RouteKind;
@@ -182,6 +183,8 @@ enum HostBridgeCommand {
         #[serde(default)]
         trust: bool,
     },
+    DecidePairing { id: Uuid, allow: bool },
+    RevokePairing { id: Uuid },
     RevokeAccountTrust {
         id: Uuid,
     },
@@ -306,6 +309,7 @@ struct MobileHostInstance {
     relay_identity: Option<HostRelayIdentity>,
     platform_relay: Mutex<Option<Arc<RelayHostRegistration>>>,
     accounts: account::Accounts,
+    pairings: pairings::Pairings,
     mapping_approvals: Mutex<std::collections::HashMap<Uuid, oneshot::Sender<bool>>>,
 }
 
@@ -588,6 +592,7 @@ fn start_host(runtime: &Runtime, req_json: &str, store: Option<Box<dyn trust::St
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = watch::channel(false);
 
+    let store = store.map(Arc::from);
     let instance = Arc::new(MobileHostInstance {
         mapping_approvals: Mutex::default(),
         shared: Mutex::new(HostSharedState {
@@ -621,7 +626,8 @@ fn start_host(runtime: &Runtime, req_json: &str, store: Option<Box<dyn trust::St
             local_port,
         }),
         platform_relay: Mutex::new(None),
-        accounts: account::Accounts::new(store),
+        accounts: account::Accounts::new(store.clone()),
+        pairings: pairings::Pairings::new(store),
     });
 
     if let Err(err) = instance.replace_relays(parsed_relays) {
@@ -658,6 +664,7 @@ fn start_host(runtime: &Runtime, req_json: &str, store: Option<Box<dyn trust::St
 
 enum Authorization {
     Manual(u64),
+    Pairing(Uuid, Arc<watch::Sender<bool>>),
     Account(Arc<account::Grant>),
 }
 
@@ -665,6 +672,7 @@ impl Authorization {
     fn matches(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Manual(a), Self::Manual(b)) => a == b,
+            (Self::Pairing(a, _), Self::Pairing(b, _)) => a == b,
             (Self::Account(a), Self::Account(b)) => a.id == b.id,
             _ => false,
         }
@@ -673,6 +681,9 @@ impl Authorization {
     async fn invalidated(&self) {
         match self {
             Self::Manual(_) => std::future::pending().await,
+            Self::Pairing(_, signal) => {
+                let _ = signal.subscribe().wait_for(|revoked| *revoked).await;
+            }
             Self::Account(grant) => grant.invalidated().await,
         }
     }
@@ -680,13 +691,15 @@ impl Authorization {
 
 enum Authentication {
     Ready(tls::Acceptor, Authorization),
-    Stored(Arc<MobileHostInstance>, Uuid),
+    Stored(Uuid, bool, bool),
 }
 
 struct Ingress {
     manual: Option<tls::Acceptor>,
     manual_epoch: u64,
-    classified: JoinSet<Result<(Incoming, TcpStream, IpAddr)>>,
+    device_name: String,
+    pairing: JoinSet<()>,
+    classified: JoinSet<Result<(Incoming, TcpStream, SocketAddr)>>,
     secured: JoinSet<Result<(tls::ChannelRole, tls::SecureStream, Authorization)>>,
     exchanges: JoinSet<()>,
     standalone: quietdesk_core::standalone_host::StandaloneHost,
@@ -697,11 +710,14 @@ struct Ingress {
 impl Ingress {
     fn new(
         manual: Option<tls::Acceptor>,
+        device_name: String,
         files: Option<quietdesk_core::file_transfer::FileTransferHost>,
     ) -> Self {
         Self {
             manual,
             manual_epoch: 0,
+            device_name,
+            pairing: JoinSet::new(),
             classified: JoinSet::new(),
             secured: JoinSet::new(),
             exchanges: JoinSet::new(),
@@ -721,7 +737,7 @@ impl Ingress {
             let _ = stream.set_nodelay(true);
             self.classified.spawn(async move {
                 let kind = classify(&mut stream).await?;
-                Ok((kind, stream, source.ip()))
+                Ok((kind, stream, source))
             });
         }
     }
@@ -731,18 +747,15 @@ impl Ingress {
         instance: &Arc<MobileHostInstance>,
         stream: TcpStream,
         kind: Incoming,
-        source: IpAddr,
+        source: SocketAddr,
         active: Option<&Authorization>,
     ) {
         let pending = match kind {
             Incoming::Exchange => {
                 if self.exchanges.len() < 4
-                    && self.admission.allow(source, tokio::time::Instant::now())
+                    && self.admission.allow(source.ip(), tokio::time::Instant::now())
                 {
-                    let route = stream
-                        .peer_addr()
-                        .ok()
-                        .and_then(|peer| instance.account_route(peer));
+                    let route = instance.account_route(source);
                     self.exchanges
                         .spawn(account::serve(instance.clone(), stream, route));
                 }
@@ -751,17 +764,21 @@ impl Ingress {
             Incoming::Trusted(id) => {
                 if let Some(grant) = instance.accounts.lookup(id) {
                     Authentication::Ready(grant.acceptor.clone(), Authorization::Account(grant))
-                } else if active.is_none()
-                    && instance.accounts.has_store()
-                    && stream
-                        .peer_addr()
-                        .ok()
-                        .and_then(|peer| instance.account_route(peer))
-                        .is_some()
-                {
-                    Authentication::Stored(instance.clone(), id)
                 } else {
-                    return;
+                    let account_route = instance.account_route(source);
+                    let allow_pairing = self.allows_pairing(instance, source, account_route);
+                    match active {
+                        Some(Authorization::Pairing(current, _))
+                            if *current == id && allow_pairing =>
+                        {
+                            Authentication::Stored(id, true, false)
+                        }
+                        None if allow_pairing || (account_route.is_some() && instance.accounts.has_store()) =>
+                        {
+                            Authentication::Stored(id, allow_pairing, account_route.is_some())
+                        }
+                        _ => return,
+                    }
                 }
             }
             Incoming::Legacy => {
@@ -770,7 +787,15 @@ impl Ingress {
                 };
                 Authentication::Ready(acceptor, Authorization::Manual(self.manual_epoch))
             }
-            Incoming::Approval => return,
+            Incoming::Approval => {
+                if active.is_none() && self.pairing.is_empty()
+                    && self.allows_pairing(instance, source, instance.account_route(source))
+                    && self.admission.allow(source.ip(), tokio::time::Instant::now())
+                {
+                    self.pairing.spawn(pairings::serve(instance.clone(), stream, self.device_name.clone()));
+                }
+                return;
+            }
         };
         let standalone_only = match &pending {
             Authentication::Ready(_, authorization)
@@ -785,18 +810,24 @@ impl Ingress {
             _ => false,
         };
         if self.secured.len() < 4 {
+            let instance = instance.clone();
             self.secured.spawn(async move {
                 let (acceptor, authorization) = match pending {
                     Authentication::Ready(acceptor, authorization) => (acceptor, authorization),
-                    Authentication::Stored(instance, id) => {
-                        let grant = tokio::task::spawn_blocking(move || {
-                            instance.accounts.lookup_trusted(id)
+                    Authentication::Stored(id, allow_pairing, account_route) => {
+                        tokio::task::spawn_blocking(move || {
+                            if allow_pairing
+                                && let Some((acceptor, signal)) = instance.pairings.acceptor(id)
+                            {
+                                return Some((acceptor, Authorization::Pairing(id, signal)));
+                            }
+                            let grant = account_route.then(|| instance.accounts.lookup_trusted(id)).flatten()?;
+                            Some((grant.acceptor.clone(), Authorization::Account(grant)))
                         })
                         .await
                         .ok()
                         .flatten()
-                        .ok_or_else(|| DeskError::invalid("设备未获准连接"))?;
-                        (grant.acceptor.clone(), Authorization::Account(grant))
+                        .ok_or_else(|| DeskError::invalid("设备未获准连接"))?
                     }
                 };
                 let (role, stream) = acceptor.accept_channel(stream).await?;
@@ -808,6 +839,17 @@ impl Ingress {
                 Ok((role, stream, authorization))
             });
         }
+    }
+
+    fn allows_pairing(
+        &self,
+        instance: &MobileHostInstance,
+        peer: SocketAddr,
+        account_route: Option<RouteKind>,
+    ) -> bool {
+        // Both relay adapters enter through loopback. Only the embedded line is used for pairing.
+        self.manual.is_some() && instance.pairings.available()
+            && (!peer.ip().is_loopback() || account_route == Some(RouteKind::Line))
     }
 
     async fn next(
@@ -832,6 +874,7 @@ impl Ingress {
                     if let Some(Ok(Ok((role, stream, authorization)))) = secured {
                         let current = match &authorization {
                             Authorization::Manual(epoch) => *epoch == self.manual_epoch,
+                            Authorization::Pairing(_, signal) => !*signal.borrow(),
                             Authorization::Account(grant) => grant.valid(),
                         };
                         if !current { continue; }
@@ -850,6 +893,7 @@ impl Ingress {
                     }
                 }
                 _ = self.exchanges.join_next(), if !self.exchanges.is_empty() => {}
+                _ = self.pairing.join_next(), if !self.pairing.is_empty() => {}
                 _ = self.poll.tick() => {
                     if let Ok(kernel) = crate::account_bridge::active() {
                         let _ = kernel.refresh_state();
@@ -888,7 +932,7 @@ async fn serve_mobile_host(
         )
         .ok()
     });
-    let mut ingress = Ingress::new(manual, files);
+    let mut ingress = Ingress::new(manual, device_name.clone(), files);
     loop {
         if *stop_rx.borrow() {
             break;
@@ -980,7 +1024,7 @@ async fn serve_mobile_host(
                 }));
                 true
             }
-            Authorization::Manual(_) => {
+            Authorization::Manual(_) | Authorization::Pairing(_, _) => {
                 instance.emit(json!({ "event": "viewerConnected" }));
                 false
             }
@@ -2228,6 +2272,12 @@ pub fn host_command_json(handle: u64, cmd_json: &str) -> String {
             } else {
                 json!({ "ok": false, "error": "确认请求已结束" }).to_string()
             }
+        }
+        HostBridgeCommand::DecidePairing { id, allow } => {
+            json!({ "ok": inst.pairings.decide(id, allow) }).to_string()
+        }
+        HostBridgeCommand::RevokePairing { id } => {
+            json!({ "ok": inst.pairings.revoke(id) }).to_string()
         }
         HostBridgeCommand::RevokeAccountTrust { id } => {
             json!({ "ok": inst.accounts.revoke(id) }).to_string()

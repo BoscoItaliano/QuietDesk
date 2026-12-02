@@ -177,4 +177,34 @@ func TestMobileDualNodesBridgeTCPAndUDPConcurrently(t *testing.T) {
 	if _, err := io.ReadFull(udpConn, udpReply); err != nil || string(udpReply) != "udp-mobile-frame" {
 		t.Fatalf("UDP round-trip mismatch: %q, %v", udpReply, err)
 	}
+
+	stopReq, _ := json.Marshal(node.Request{ID: 14, Op: "share", Port: 0})
+	var stopped node.Response
+	_ = json.Unmarshal([]byte(RequestJSON(hostB, string(stopReq))), &stopped)
+	if stopped.Error != "" {
+		t.Fatalf("unpublish failed: %+v", stopped)
+	}
+	_ = tcpConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := tcpConn.Read(reply); err != io.EOF {
+		t.Fatalf("unpublish left established TCP tunnel open: %v", err)
+	}
+
+	statusReq, _ := json.Marshal(node.Request{ID: 15, Op: "status"})
+	var status node.Response
+	_ = json.Unmarshal([]byte(RequestJSON(hostB, string(statusReq))), &status)
+	if status.IP != hostIP || status.Port != 0 || status.UDP {
+		t.Fatalf("expected address without a published listener: %+v", status)
+	}
+
+	// The viewer's local bridge still accepts, but it must no longer connect to the host.
+	closed, err := net.DialTimeout("tcp", dest, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closed.Close()
+	_ = closed.SetReadDeadline(time.Now().Add(7 * time.Second))
+	if _, err := closed.Read(reply); err != io.EOF {
+		t.Fatalf("unpublished TCP port stayed reachable: %v", err)
+	}
+
 }
