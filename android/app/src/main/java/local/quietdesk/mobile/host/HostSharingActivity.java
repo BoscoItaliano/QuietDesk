@@ -125,7 +125,6 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
 
     private AlertDialog activeQrDialog;
     private AlertDialog connectionInfoDialog;
-    private final List<String> cachedTailnetAddresses = new ArrayList<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -140,7 +139,6 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         desiredAllowControl = snap.allowControl;
         desiredAudioEnabled = snap.audioEnabled;
         buildUi();
-        refreshTailnetAddressesAsync();
     }
 
     @Override
@@ -150,7 +148,6 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         account.addListener(accountListener);
         if (account.willRestore()) account.ensureStarted();
         refreshPermissionAndAddressState();
-        refreshTailnetAddressesAsync();
     }
 
     @Override
@@ -1240,12 +1237,8 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                 }
             }
         }
-        synchronized (cachedTailnetAddresses) {
-            for (String tn : cachedTailnetAddresses) {
-                if (!list.contains(tn)) {
-                    list.add(tn);
-                }
-            }
+        for (String address : snap.publishedTailnetAddresses) {
+            if (!list.contains(address)) list.add(address);
         }
         return list;
     }
@@ -1269,37 +1262,6 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         } catch (Exception ignored) {
         }
         return out;
-    }
-
-    private void refreshTailnetAddressesAsync() {
-        new Thread(
-                        () -> {
-                            List<String> found = new ArrayList<>();
-                            try {
-                                String raw = NativeBridge.tailnetCommand("{\"op\":\"status\"}");
-                                JSONObject obj = new JSONObject(raw);
-                                JSONObject off = obj.optJSONObject("official");
-                                if (off != null
-                                        && "Running".equalsIgnoreCase(off.optString("state", ""))
-                                        && !off.optString("ip", "").isEmpty()) {
-                                    found.add("tailscale:" + off.optString("ip", ""));
-                                }
-                                JSONObject cus = obj.optJSONObject("custom");
-                                if (cus != null
-                                        && "Running".equalsIgnoreCase(cus.optString("state", ""))
-                                        && !cus.optString("ip", "").isEmpty()) {
-                                    found.add("headscale:" + cus.optString("ip", ""));
-                                }
-                            } catch (Exception ignored) {
-                            }
-                            synchronized (cachedTailnetAddresses) {
-                                cachedTailnetAddresses.clear();
-                                cachedTailnetAddresses.addAll(found);
-                            }
-                            runOnUiThread(this::refreshPermissionAndAddressState);
-                        },
-                        "qd-host-tailnet-ip")
-                .start();
     }
 
     private void copyFirstInvitationToClipboard() {
