@@ -451,7 +451,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 if let Some(media) = &mut self.media {
                     media.legacy(packet.sequence, message.payload.len())?;
                 }
-                if self.accepts_packet(&packet)? {
+                if self.accepts_packet(&packet, packet.is_key_frame())? {
                     self.platform.video(packet)?;
                 }
             }
@@ -929,7 +929,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     {
                         quality.received(stream, packet.avcc.len());
                     }
-                    if self.accepts_packet(&packet)? {
+                    if self.accepts_packet(&packet, first_in_stream)? {
                         self.platform.media_video(packet, stream, first_in_stream)?;
                     }
                 }
@@ -1000,6 +1000,17 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn decoded(&mut self, receipt: DecodeReceipt) -> Result<()> {
+        if let DecodeReceipt::HevcFailed = receipt {
+            if !self.allow_hevc {
+                return Ok(());
+            }
+            self.allow_hevc = false;
+            self.awaiting_h264 = true;
+            // A pending request can also carry initial cursor negotiation. Keep its
+            // acknowledgement independent of the replacement quality request.
+            let fallback = self.selection(self.desired)?;
+            return self.send_selection(fallback, false);
+        }
         if let Some(media) = &mut self.media {
             let events = media.decoded(receipt)?;
             return self.apply_media_events(events);
@@ -1016,13 +1027,18 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             .ok_or_else(|| DeskError::platform("没有双方都支持的视频解码格式"))
     }
 
-    fn accepts_packet(&self, packet: &VideoPacket) -> Result<bool> {
+    fn accepts_packet(&mut self, packet: &VideoPacket, opening: bool) -> Result<bool> {
         if self.awaiting_h264 {
             return Ok(false);
         }
         // The first media keyframe can arrive before the initial settings result.
         let requested = self.pending_settings.as_ref().is_some_and(|pending| pending.selection.codec == packet.codec);
         let decodable = self.video_capabilities.decoders.iter().any(|decoder| decoder.codec == packet.codec);
+        if decodable && opening && packet.is_key_frame() && packet.codec == VideoCodec::H264 && self.applied_codec == VideoCodec::Hevc {
+            self.allow_hevc = false;
+            self.applied_codec = VideoCodec::H264;
+            return Ok(true);
+        }
         if decodable && (packet.codec == self.applied_codec || requested) {
             return Ok(true);
         }
@@ -1089,6 +1105,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             ViewerCommand::Input(input) => self.queue_input(input, false),
             ViewerCommand::FlushPointer(input) => self.queue_input(*input, true),
             ViewerCommand::DecoderFailed(receipt) => match receipt {
+                DecodeReceipt::HevcFailed => self.decoded(receipt),
                 DecodeReceipt::Media(stream, sequence) => self.update_media(|media| media.decoder_failed(stream, sequence, Instant::now())),
                 DecodeReceipt::Legacy(sequence) => {
                     if let Some(media) = self.media.as_mut().filter(|media| media.has_offer()) {
@@ -1295,6 +1312,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_profile_is_retried_once_and_playback_and_manual_changes_continue_in_h264() {
+        check_h264_fallback(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_decoder_failure_requests_h264_and_preserves_manual_quality() {
+        check_h264_fallback(true).await;
+    }
+
+    async fn check_h264_fallback(decoder_failure: bool) {
         struct ReceivingViewer(mpsc::UnboundedSender<VideoCodec>);
         impl ViewerPlatform for ReceivingViewer {
             fn video_capabilities(&self) -> ViewerVideoCapabilities {
@@ -1315,7 +1341,7 @@ mod tests {
         let (viewer, incoming) = peer::spawn(client, PeerConfig::default());
         let (host, mut requests) = peer::spawn(server, PeerConfig::default());
         let (control, commands) = mpsc::unbounded_channel();
-        let (_acks, receivers) = mpsc::unbounded_channel();
+        let (acks, receivers) = mpsc::unbounded_channel();
         let (pictures, mut decoded) = mpsc::unbounded_channel();
         let mut platform = ReceivingViewer(pictures);
         let desired = StreamSettings::new(3840, 60, 30);
@@ -1338,14 +1364,19 @@ mod tests {
             let initial: StreamSettingsRequest = next(&mut requests).await.read_json().unwrap();
             assert_eq!((initial.codec, initial.settings), (Some(VideoCodec::Hevc), limit));
             control.send(ViewerCommand::Quality(StreamSettings::new(1280, 60, 30))).unwrap();
-            host.send(&reply(initial.id, "future-profile", limit)).unwrap();
+            if decoder_failure {
+                acks.send(DecodeReceipt::HevcFailed).unwrap();
+            } else {
+                host.send(&reply(initial.id, "future-profile", limit)).unwrap();
+            }
             let fallback: StreamSettingsRequest = next(&mut requests).await.read_json().unwrap();
             assert_eq!(fallback.codec, Some(VideoCodec::H264));
             assert_ne!(initial.id, fallback.id);
             // A result for the retired ID must not cancel the H.264 request.
             host.send(&reply(initial.id, "future-profile", limit)).unwrap();
             host.send(&reply(fallback.id, "h264", fallback.settings)).unwrap();
-            let packet = VideoPacket::h264(1, EncodedFrame { sps: vec![0x67], pps: vec![0x68], avcc: vec![0, 0, 0, 1, 0x65] });
+            let packet =
+                VideoPacket::h264(1, EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![0x67], pps: vec![0x68], avcc: vec![0, 0, 0, 1, 0x65] });
             host.send(&Message::new(MessageKind::Video, packet.encode().unwrap())).unwrap();
             assert_eq!(decoded.recv().await, Some(VideoCodec::H264));
             let manual = StreamSettings::new(1920, 15, 8);
@@ -1669,7 +1700,8 @@ mod tests {
         let (_decoder, acknowledgements) = mpsc::unbounded_channel();
         let termination = SessionTermination { operation: TerminationOperation::Ended };
         events.try_send(PeerEvent::Message(Message::json(MessageKind::Hello, &hello).unwrap())).unwrap();
-        let packet = VideoPacket::h264(1, EncodedFrame { sps: vec![0x67], pps: vec![0x68], avcc: vec![0, 0, 0, 1, 0x65] });
+        let packet =
+            VideoPacket::h264(1, EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![0x67], pps: vec![0x68], avcc: vec![0, 0, 0, 1, 0x65] });
         events.try_send(PeerEvent::Message(Message::new(MessageKind::Video, packet.encode().unwrap()))).unwrap();
         events.try_send(PeerEvent::Message(Message::json(MessageKind::SessionTermination, &termination).unwrap())).unwrap();
 
@@ -1828,7 +1860,7 @@ mod tests {
             let mut avcc = 1500u32.to_be_bytes().to_vec();
             avcc.push(0x65);
             avcc.resize(1504, 7);
-            let encoded = EncodedFrame { sps: vec![0x67], pps: vec![0x68], avcc };
+            let encoded = EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![0x67], pps: vec![0x68], avcc };
             let HostFrame::Datagram(frame) = media.frame(3, encoded).unwrap() else { panic!("expected UDP IDR") };
             let now = Instant::now();
             let mut cache = RepairCache::new(stream);
@@ -1852,7 +1884,7 @@ mod tests {
             media.control(&committed, false).unwrap();
             let mut buffered = None;
             for sequence in 4..=12 {
-                let delta = EncodedFrame { sps: vec![], pps: vec![], avcc: vec![0, 0, 0, 2, 0x41, sequence as u8] };
+                let delta = EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![0, 0, 0, 2, 0x41, sequence as u8] };
                 let HostFrame::Datagram(source) = media.frame(sequence, delta).unwrap() else { panic!("expected UDP P frame") };
                 let now = Instant::now();
                 let parts = cache.insert(&source, now, now + Duration::from_secs(2)).unwrap();
@@ -1983,7 +2015,7 @@ mod tests {
                 host.send(&media.prepared().unwrap().message().unwrap()).unwrap();
                 let ready = MediaControl::read(&next(&mut events).await).unwrap();
                 assert_eq!(media.control(&ready, false).unwrap(), vec![HostMediaEvent::ProduceKeyFrame]);
-                let frame = EncodedFrame { sps: vec![0x67], pps: vec![0x68], avcc: vec![0, 0, 0, 1, 0x65] };
+                let frame = EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![0x67], pps: vec![0x68], avcc: vec![0, 0, 0, 1, 0x65] };
                 let crate::media::HostFrame::Media(frame) = media.frame(1, frame).unwrap() else { panic!("expected shared IDR") };
                 host.send(&frame).unwrap();
                 assert_eq!(MediaFeedback::decode(&next(&mut events).await.payload).unwrap().kind, FeedbackKind::Reassembled);
@@ -2032,7 +2064,10 @@ mod tests {
                 "settings": quality, "canControl": false, "mediaTransportV1": true});
             host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
             let request = MediaControl::read(&next(&mut events).await).unwrap();
-            let packet = VideoPacket::h264(17, EncodedFrame { sps: vec![0x67, 1], pps: vec![0x68, 2], avcc: vec![0, 0, 0, 2, 0x65, 3] });
+            let packet = VideoPacket::h264(
+                17,
+                EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![0x67, 1], pps: vec![0x68, 2], avcc: vec![0, 0, 0, 2, 0x65, 3] },
+            );
             host.send(&Message::new(MessageKind::Video, packet.encode().unwrap())).unwrap();
             let mut media = HostMedia::default();
             let Some(HostMediaEvent::Send(offer)) = media.control(&request, false).unwrap().pop() else { panic!("expected offer") };

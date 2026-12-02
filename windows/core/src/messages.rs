@@ -24,7 +24,7 @@ impl StreamSettings {
     pub const FRAME_RATES: [i64; 10] = [10, 15, 30, 60, 75, 90, 120, 144, 165, 240];
     pub const LEGACY_BIT_RATES: [i64; 6] = [1, 2, 3, 5, 8, 12];
     pub const BIT_RATES: [i64; 18] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60, 80, 100];
-    const MAXIMUM_PIXELS: f64 = 36_000_000.0;
+    pub const MAXIMUM_PIXELS: usize = 36_000_000;
 
     pub const fn new(longest_edge: i64, frames_per_second: i64, megabits: i64) -> Self {
         Self { longest_edge, frames_per_second, megabits }
@@ -72,7 +72,7 @@ impl StreamSettings {
     pub fn dimensions(&self, width: u32, height: u32) -> (u32, u32) {
         let (source_width, source_height) = (f64::from(width.max(1)), f64::from(height.max(1)));
         let edge = self.longest_edge.min(Self::NATIVE_LONGEST_EDGE) as f64;
-        let scale = 1f64.min(edge / source_width.max(source_height)).min((Self::MAXIMUM_PIXELS / (source_width * source_height)).sqrt());
+        let scale = 1f64.min(edge / source_width.max(source_height)).min((Self::MAXIMUM_PIXELS as f64 / (source_width * source_height)).sqrt());
         let even = |value: u32| (((f64::from(value) * scale) as u32) / 2 * 2).max(2);
         (even(width), even(height))
     }
@@ -221,7 +221,7 @@ impl Hello {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let size = (2..=8192).contains(&self.width) && (2..=8192).contains(&self.height) && self.width * self.height <= 36_000_000;
+        let size = (2..=8192).contains(&self.width) && (2..=8192).contains(&self.height) && self.width * self.height <= StreamSettings::MAXIMUM_PIXELS as i64;
         if self.version != wire::VERSION || !size || !(1..=60).contains(&self.settings.frames_per_second) || !(1..=30).contains(&self.settings.megabits) {
             return Err(DeskError::invalid("远端版本或画面参数不兼容"));
         }
@@ -267,7 +267,7 @@ impl VideoStreamState {
     pub fn validate(&self) -> Result<()> {
         self.settings.validate_control_values()?;
         let even = |value: i64| (2..=8192).contains(&value) && value % 2 == 0;
-        if even(self.width) && even(self.height) && self.width * self.height <= 36_000_000 {
+        if even(self.width) && even(self.height) && self.width * self.height <= StreamSettings::MAXIMUM_PIXELS as i64 {
             Ok(())
         } else {
             Err(DeskError::invalid("画质回复的分辨率无效"))

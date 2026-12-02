@@ -10,7 +10,8 @@ use path_policy::UdpTrials;
 pub mod window;
 
 use crate::error::{DeskError, Result};
-use crate::video::{EncodedFrame, VideoPacket, nal_units};
+use crate::messages::VideoCodec;
+use crate::video::{EncodedFrame, VideoPacket, hevc_nal_type, nal_units};
 use crate::wire::{ByteReader, MAXIMUM_MESSAGE_BYTES, Message, MessageKind};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -101,10 +102,15 @@ fn read_header(reader: &mut ByteReader, record: u8) -> Result<MediaFrameHeader> 
     }
 }
 
-/// Whether an H.264 access unit holds an IDR slice, with the header checks the macOS side applies.
-fn contains_idr(avcc: &[u8]) -> Result<bool> {
+/// Whether this access unit can start an independent decoding epoch.
+fn contains_idr(avcc: &[u8], codec: VideoCodec) -> Result<bool> {
     let mut idr = false;
     for unit in nal_units(avcc)? {
+        if codec == VideoCodec::Hevc {
+            let kind = hevc_nal_type(unit).ok_or_else(|| DeskError::invalid("HEVC NAL 头无效"))?;
+            idr |= (16..=21).contains(&kind);
+            continue;
+        }
         let header = unit[0];
         if header & 0x80 != 0 || header & 0x1F == 0 {
             return Err(DeskError::invalid("H.264 NAL 头无效"));
@@ -132,14 +138,15 @@ impl MediaFrame {
 
     /// A stream changes format only at a keyframe: an IDR carries its parameter sets, other frames none.
     fn check(packet: &VideoPacket) -> Result<bool> {
-        if packet.codec != crate::messages::VideoCodec::H264 {
-            return Err(DeskError::invalid("媒体帧使用了未协商的编码"));
-        }
-        let idr = contains_idr(&packet.avcc)?;
-        let sets = packet.sps.first().is_some_and(|byte| byte & 0x9F == 7) && packet.pps.first().is_some_and(|byte| byte & 0x9F == 8);
+        let sets = match packet.codec {
+            VideoCodec::H264 => packet.sps.first().is_some_and(|byte| byte & 0x9F == 7) && packet.pps.first().is_some_and(|byte| byte & 0x9F == 8),
+            VideoCodec::Hevc => hevc_nal_type(&packet.vps) == Some(32) && hevc_nal_type(&packet.sps) == Some(33) && hevc_nal_type(&packet.pps) == Some(34),
+            _ => return Err(DeskError::invalid("媒体帧使用了未知的编码")),
+        };
+        let idr = contains_idr(&packet.avcc, packet.codec)?;
         match idr {
-            true if !sets => Err(DeskError::invalid("独立恢复帧缺少有效 SPS/PPS")),
-            false if !packet.sps.is_empty() || !packet.pps.is_empty() => Err(DeskError::invalid("媒体格式变化必须以 IDR 开始")),
+            true if !sets => Err(DeskError::invalid("独立恢复帧缺少有效参数集")),
+            false if !packet.vps.is_empty() || !packet.sps.is_empty() || !packet.pps.is_empty() => Err(DeskError::invalid("媒体格式变化必须以 IDR 开始")),
             _ => Ok(idr),
         }
     }
@@ -887,10 +894,10 @@ impl HostMedia {
             None if self.hold => return Ok(HostFrame::Dropped),
             None => match self.active {
                 Some(route) => route,
-                None => return Ok(HostFrame::Legacy(VideoPacket::h264(sequence, frame))),
+                None => return Ok(HostFrame::Legacy(VideoPacket::from_encoded(sequence, frame))),
             },
         };
-        let frame = MediaFrame::new(route.stream, self.next_frame, VideoPacket::h264(sequence, frame))?;
+        let frame = MediaFrame::new(route.stream, self.next_frame, VideoPacket::from_encoded(sequence, frame))?;
         let header = frame.header;
         let output = if route.path == MediaPath::Udp { HostFrame::Datagram(frame) } else { HostFrame::Media(frame.message()?) };
         self.next_frame = self.next_frame.checked_add(1).ok_or_else(|| DeskError::Network("媒体帧序号已耗尽，需要重新连接".to_string()))?;
@@ -998,6 +1005,7 @@ struct ViewerTransaction {
 pub enum DecodeReceipt {
     Legacy(u32),
     Media(MediaStreamId, u32),
+    HevcFailed,
 }
 
 struct PendingMediaDecode {
@@ -1456,6 +1464,7 @@ impl ViewerMedia {
                 return Ok(vec![ViewerMediaEvent::Send(Message::new(MessageKind::Acknowledgement, sequence.to_be_bytes().to_vec()))]);
             }
             DecodeReceipt::Media(stream, sequence) => (stream, sequence),
+            DecodeReceipt::HevcFailed => return Ok(Vec::new()),
         };
         if self.transaction.as_ref().and_then(|tx| tx.fast.as_ref()).is_some_and(|f| f.held.is_some()) {
             return Ok(Vec::new());
@@ -1588,11 +1597,11 @@ mod tests {
     }
 
     fn key_frame() -> EncodedFrame {
-        EncodedFrame { sps: vec![0x67, 0x42], pps: vec![0x68, 0xCE], avcc: vec![0, 0, 0, 2, 0x65, 0x88] }
+        EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![0x67, 0x42], pps: vec![0x68, 0xCE], avcc: vec![0, 0, 0, 2, 0x65, 0x88] }
     }
 
     fn dependent_frame() -> EncodedFrame {
-        EncodedFrame { sps: Vec::new(), pps: Vec::new(), avcc: vec![0, 0, 0, 2, 0x41, 0x9A] }
+        EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: Vec::new(), pps: Vec::new(), avcc: vec![0, 0, 0, 2, 0x41, 0x9A] }
     }
 
     #[test]
@@ -1631,6 +1640,17 @@ mod tests {
         assert!(MediaFrame::new(stream(1), 2, VideoPacket::h264(2, sets_on_dependent)).is_err());
         let unreferenced_idr = EncodedFrame { avcc: vec![0, 0, 0, 2, 0x05, 0x88], ..key_frame() };
         assert!(MediaFrame::new(stream(1), 1, VideoPacket::h264(1, unreferenced_idr)).is_err());
+    }
+
+    #[test]
+    fn hevc_opening_requires_base_layer_headers_and_all_parameter_sets() {
+        let packet =
+            VideoPacket { sequence: 1, codec: VideoCodec::Hevc, vps: vec![0x40, 1], sps: vec![0x42, 1], pps: vec![0x44, 1], avcc: vec![0, 0, 0, 2, 0x26, 1] };
+        let frame = MediaFrame::new(stream(1), 1, packet.clone()).unwrap();
+        assert!(frame.header.is_idr);
+        assert_eq!(MediaFrame::decode(&frame.message().unwrap().payload).unwrap(), frame);
+        assert!(MediaFrame::new(stream(1), 1, VideoPacket { vps: vec![], ..packet.clone() }).is_err());
+        assert!(MediaFrame::new(stream(1), 1, VideoPacket { avcc: vec![0, 0, 0, 2, 0x26, 0], ..packet }).is_err());
     }
 
     #[test]

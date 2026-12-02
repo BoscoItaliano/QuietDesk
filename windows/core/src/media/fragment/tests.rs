@@ -15,7 +15,13 @@ fn frame(id: u64, bytes: usize) -> MediaFrame {
     avcc.extend((1..bytes).map(|i| i as u8));
     let packet = VideoPacket::h264(
         0x11223343 + id as u32,
-        EncodedFrame { sps: if idr { vec![0x67, 0x64] } else { vec![] }, pps: if idr { vec![0x68] } else { vec![] }, avcc },
+        EncodedFrame {
+            codec: crate::messages::VideoCodec::H264,
+            vps: vec![],
+            sps: if idr { vec![0x67, 0x64] } else { vec![] },
+            pps: if idr { vec![0x68] } else { vec![] },
+            avcc,
+        },
     );
     MediaFrame::new(stream(), id, packet).unwrap()
 }

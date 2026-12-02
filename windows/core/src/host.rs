@@ -314,6 +314,21 @@ pub trait HostPlatform {
     /// Starts or restarts capture and encoding with these settings, delivering to `frames` from a keyframe on.
     /// Returns the size actually encoded and the settings actually in effect.
     fn configure(&mut self, settings: StreamSettings, frames: FrameSink) -> impl Future<Output = Result<VideoStreamState>> + Send;
+    /// Probes the configured capture adapter before offering HEVC in Hello.
+    fn probe_hevc(&mut self, _settings: StreamSettings) -> impl Future<Output = bool> + Send {
+        std::future::ready(false)
+    }
+
+    fn configure_codec(
+        &mut self,
+        settings: StreamSettings,
+        _codec: VideoCodec,
+        frames: FrameSink,
+    ) -> impl Future<Output = Result<(VideoStreamState, VideoCodec)>> + Send {
+        let configure = self.configure(settings, frames);
+        async { configure.await.map(|state| (state, VideoCodec::H264)) }
+    }
+
     fn supports_adaptive_video(&self) -> bool {
         false
     }
@@ -471,6 +486,8 @@ struct HostSession<'a, P: HostPlatform> {
     input_action: Option<PendingInputAction>,
     queued_input: VecDeque<(RemoteInput, bool)>,
     keyboard_needs_click: bool,
+    hevc_offered: bool,
+    video_codec: VideoCodec,
     /// `None` until the stream has started.
     state: Option<VideoStreamState>,
     frames: Option<mpsc::UnboundedReceiver<CapturedFrame>>,
@@ -605,6 +622,8 @@ async fn run_session<P: HostPlatform>(
         input_action: None,
         queued_input: VecDeque::new(),
         keyboard_needs_click: false,
+        hevc_offered: false,
+        video_codec: VideoCodec::H264,
         state: None,
         frames: None,
         window: Arc::new(Mutex::new(FrameWindow::new(Gate::Open))),
@@ -754,6 +773,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
         }
         let preferred = self.options.preferred.limited_to(&self.options.limit);
         let initial = preferred.legacy_compatible();
+        self.hevc_offered = self.platform.probe_hevc(preferred.high_refresh_compatible()).await;
         let (width, height) = initial.dimensions(pixel_width, pixel_height);
         let (hello, advertised) = Hello {
             capability_negotiation_v1: None,
@@ -778,7 +798,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             high_refresh_video_settings: Some(true),
             preferred_high_refresh_settings: Some(preferred.high_refresh_compatible()),
             higher_frame_rate_video_v1: None,
-            hevc_video_v1: None,
+            hevc_video_v1: self.hevc_offered.then_some(true),
             maximum_video_settings: Some(self.options.limit),
             adaptive_video_v1: self.platform.supports_adaptive_video().then_some(true),
             session_pause: Some(true),
@@ -814,6 +834,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     async fn start(&mut self, settings: StreamSettings, events: &impl Fn(HostEvent)) -> Result<VideoStreamState> {
+        self.start_codec(settings, VideoCodec::H264, events).await
+    }
+
+    async fn start_codec(&mut self, settings: StreamSettings, codec: VideoCodec, events: &impl Fn(HostEvent)) -> Result<VideoStreamState> {
         if self.state.take().is_some() {
             self.interrupt_media()?;
         }
@@ -822,9 +846,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
         self.window = Arc::new(Mutex::new(FrameWindow::new(self.capture_gate())));
         self.unacknowledged.clear();
         self.frames = None;
-        let result = self.platform.configure(settings, FrameSink { frames: sender, window: self.window.clone() }).await;
+        let result = self.platform.configure_codec(settings, codec, FrameSink { frames: sender, window: self.window.clone() }).await;
         self.audio.configuration_finished(self.peer)?;
-        let state = result?;
+        let (state, codec) = result?;
+        self.video_codec = codec;
         if self.paused {
             self.platform.set_paused(true).await?;
         }
@@ -850,6 +875,17 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     fn deliver_frame(&mut self, captured: CapturedFrame) -> Result<()> {
+        if captured.frame.codec != self.video_codec {
+            if self.video_codec != VideoCodec::Hevc || captured.frame.codec != VideoCodec::H264 || !captured.frame.is_key_frame() {
+                return Err(DeskError::platform("编码器在没有恢复帧的情况下更改了视频格式"));
+            }
+            self.hevc_offered = false;
+            self.video_codec = VideoCodec::H264;
+            if self.media.has_stream() && self.media.gate() == Gate::Open {
+                self.interrupt_media()?;
+                return Ok(());
+            }
+        }
         self.sequence = self.sequence.wrapping_add(1);
         match self.media.frame(self.sequence, captured.frame)? {
             HostFrame::Legacy(packet) => {
@@ -1651,12 +1687,20 @@ impl<P: HostPlatform> HostSession<'_, P> {
         }
         let display_restarted = !Arc::ptr_eq(&old_window, &self.window);
         let adaptive = self.platform.supports_adaptive_video();
-        let reply = |state: VideoStreamState, error: Option<String>, restarted: bool| StreamSettingsResult {
+        let previous_codec = self.video_codec;
+        let codec = if self.hevc_offered
+            && request.codec == Some(VideoCodec::Hevc)
+            && request.chroma_subsampling.is_none_or(|chroma| chroma == crate::messages::ChromaSubsampling::Yuv420)
+        {
+            VideoCodec::Hevc
+        } else {
+            VideoCodec::H264
+        };
+        let reply = |state: VideoStreamState, actual_codec, error: Option<String>, restarted: bool| StreamSettingsResult {
             id: request.id,
             state,
             error,
-            // This host encodes H.264 only; a viewer that named a codec hears which one it gets.
-            codec: request.codec.map(|_| VideoCodec::H264),
+            codec: request.codec.map(|_| actual_codec),
             chroma_subsampling: request.chroma_subsampling.map(|_| crate::messages::ChromaSubsampling::Yuv420),
             restarts_stream: adaptive.then_some(restarted),
         };
@@ -1669,12 +1713,13 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     Some(state) => state,
                     None => self.start(self.options.preferred.limited_to(&self.options.limit).legacy_compatible(), events).await?,
                 };
-                return self.peer.send(&Message::json(MessageKind::StreamSettingsResult, &reply(state, Some(error.to_string()), restarted))?);
+                return self.peer.send(&Message::json(MessageKind::StreamSettingsResult, &reply(state, self.video_codec, Some(error.to_string()), restarted))?);
             }
         };
         let in_place = adaptive && request.in_place_bitrate_v1 == Some(true);
         self.adaptive_viewer |= in_place;
         if let Some(mut state) = self.state
+            && codec == previous_codec
             && in_place
             && !display_restarted
             && self.media.gate() == Gate::Open
@@ -1690,20 +1735,20 @@ impl<P: HostPlatform> HostSession<'_, P> {
                         frames.set_bitrate(requested.megabits, Instant::now());
                     }
                     events(HostEvent::Streaming(state));
-                    return self.peer.send(&Message::json(MessageKind::StreamSettingsResult, &reply(state, None, false))?);
+                    return self.peer.send(&Message::json(MessageKind::StreamSettingsResult, &reply(state, self.video_codec, None, false))?);
                 }
                 Err(error) => log::info!("encoder could not change bitrate in place: {error}"),
             }
         }
         let result = match self.state {
-            Some(state) if state.settings == requested => reply(state, None, display_restarted),
-            previous => match self.start(requested, events).await {
-                Ok(state) => reply(state, None, true),
+            Some(state) if state.settings == requested && codec == previous_codec => reply(state, self.video_codec, None, display_restarted),
+            previous => match self.start_codec(requested, codec, events).await {
+                Ok(state) => reply(state, self.video_codec, None, true),
                 Err(error) => {
                     // The failed attempt stopped the stream. Return to what worked, or end the session.
                     let Some(previous) = previous else { return Err(error) };
                     log::warn!("stream settings {requested:?} failed, restoring {:?}: {error}", previous.settings);
-                    reply(self.start(previous.settings, events).await?, Some(error.to_string()), true)
+                    reply(self.start_codec(previous.settings, previous_codec, events).await?, self.video_codec, Some(error.to_string()), true)
                 }
             },
         };
@@ -1754,8 +1799,8 @@ mod tests {
         let (frames, mut queue) = mpsc::unbounded_channel();
         let window = Arc::new(Mutex::new(FrameWindow::new(Gate::Open)));
         let sink = FrameSink { frames, window: window.clone() };
-        let key = EncodedFrame { sps: vec![0x67, 1], pps: vec![0x68, 2], avcc: vec![0, 0, 0, 2, 0x65, 3] };
-        let delta = EncodedFrame { sps: vec![], pps: vec![], avcc: vec![0, 0, 0, 2, 0x41, 4] };
+        let key = EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![0x67, 1], pps: vec![0x68, 2], avcc: vec![0, 0, 0, 2, 0x65, 3] };
+        let delta = EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![0, 0, 0, 2, 0x41, 4] };
         assert_eq!(sink.available_credit(), FrameSink::WINDOW);
         assert_eq!(sink.try_submit(key.clone()), FrameSubmission::Queued);
         window.lock().unwrap().set_gate(Gate::Closed);
@@ -1784,7 +1829,7 @@ mod tests {
         let window = Arc::new(Mutex::new(FrameWindow::new(Gate::Open)));
         window.lock().unwrap().limit = window::MAX_DYNAMIC_FRAMES;
         let sink = FrameSink { frames, window: window.clone() };
-        let sized = |bytes| EncodedFrame { sps: vec![], pps: vec![], avcc: vec![0; bytes - 8] };
+        let sized = |bytes| EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![0; bytes - 8] };
         let cost = window::MAX_BUFFERED_BYTES / 3;
         for _ in 0..3 {
             assert_eq!(sink.try_submit(sized(cost)), FrameSubmission::Queued);
@@ -1808,7 +1853,7 @@ mod tests {
     fn a_full_window_drops_frames_without_consuming_credit_and_a_closed_receiver_stops_capture() {
         let (frames, queue) = mpsc::unbounded_channel();
         let sink = FrameSink { frames, window: Arc::new(Mutex::new(FrameWindow::new(Gate::Open))) };
-        let frame = EncodedFrame { sps: vec![], pps: vec![], avcc: vec![0, 0, 0, 2, 0x41, 1] };
+        let frame = EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![0, 0, 0, 2, 0x41, 1] };
         for _ in 0..FrameSink::WINDOW {
             assert_eq!(sink.try_submit(frame.clone()), FrameSubmission::Queued);
         }

@@ -1,7 +1,10 @@
-//! The host's capture thread: screen to NV12 to H.264 to the session, paced by the viewer's acknowledgements.
+//! The host's capture thread converts screen images to NV12 and encodes them within the viewer's frame credits.
 
 use super::capture::ScreenCapture;
-use super::codec::{H264Encoder, H264HardwareEncoder, MediaFoundation};
+
+#[path = "capture_clock.rs"]
+mod capture_clock;
+use super::codec::{H264Encoder, HardwareEncoder, MediaFoundation, encoder_texture};
 use super::displays::{self, Display};
 use super::gesture_host::GestureHost;
 use super::gpu_video::GpuScaler;
@@ -9,11 +12,12 @@ use super::host_cursor::{CursorTarget, CursorWorker};
 use super::util::{Com, failed};
 use super::video_stats::VideoStats;
 use super::{clipboard, inject};
+use capture_clock::CaptureCadence;
 use quietdesk_core::display::{DisplaySwitch, HostDisplays};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{FrameSink, FrameSubmission, HostCursorSample, HostPlatform, InputActionOutcome};
 use quietdesk_core::input::InjectOp;
-use quietdesk_core::messages::{InputAction, RemoteDesktopAction, StreamSettings, VideoStreamState};
+use quietdesk_core::messages::{InputAction, RemoteDesktopAction, StreamSettings, VideoCodec, VideoStreamState};
 use quietdesk_core::pixel::{Nv12Converter, draw_pointer};
 use quietdesk_core::session_permissions::SessionPermission;
 use quietdesk_core::temporary_assistance::AssistScope;
@@ -23,7 +27,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::Interface;
 
@@ -31,31 +34,12 @@ enum Command {
     Size(Sender<Result<(u32, u32)>>),
     Displays(oneshot::Sender<Result<HostDisplays>>),
     SwitchDisplay(u32, StreamSettings, FrameSink, oneshot::Sender<Result<DisplaySwitch>>),
-    Configure(StreamSettings, FrameSink, oneshot::Sender<Result<VideoStreamState>>),
+    ProbeHevc(StreamSettings, oneshot::Sender<bool>),
+    Configure(StreamSettings, VideoCodec, FrameSink, oneshot::Sender<Result<(VideoStreamState, VideoCodec)>>),
     Bitrate(i64, oneshot::Sender<Result<()>>),
     Pause(bool, oneshot::Sender<Result<()>>),
     KeyFrame(oneshot::Sender<Result<()>>),
     Cursor(Option<watch::Sender<Option<HostCursorSample>>>, oneshot::Sender<Result<()>>),
-}
-
-struct CaptureCadence {
-    interval: Duration,
-    due: Instant,
-}
-
-impl CaptureCadence {
-    fn wait(&self, now: Instant) -> Duration {
-        self.due.saturating_duration_since(now)
-    }
-
-    fn take_slot(&mut self, now: Instant) -> bool {
-        if now < self.due {
-            return false;
-        }
-        // Capture and encoding share the interval. A late start schedules only one capture.
-        self.due = now + self.interval;
-        true
-    }
 }
 
 struct PictureConversion {
@@ -123,39 +107,23 @@ impl PictureConversion {
 }
 
 struct HardwareVideo {
-    encoder: H264HardwareEncoder,
+    encoder: HardwareEncoder,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     flush_cpu_upload: bool,
 }
 
 impl HardwareVideo {
-    fn new(device: &ID3D11Device, width: u32, height: u32, settings: StreamSettings) -> Result<Self> {
+    fn new(device: &ID3D11Device, width: u32, height: u32, settings: StreamSettings, codec: VideoCodec) -> Result<Self> {
         let context = unsafe { device.GetImmediateContext() }.map_err(failed("读取硬件编码设备上下文"))?;
         let adapter = unsafe { device.cast::<IDXGIDevice>().and_then(|device| device.GetAdapter()).and_then(|adapter| adapter.GetDesc()) }
             .map_err(failed("读取硬件编码显卡"))?;
-        let encoder = H264HardwareEncoder::new(width, height, settings, device)?;
+        let encoder = HardwareEncoder::new(width, height, settings, device, codec)?;
         Ok(Self { encoder, device: device.clone(), context, flush_cpu_upload: adapter.VendorId == 0x10de })
     }
 
     fn submit(&mut self, picture: &PictureConversion) -> Result<bool> {
-        let size = picture.size;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: size.0,
-            Height: size.1,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_VIDEO_ENCODER.0 as u32,
-            ..Default::default()
-        };
-        let initial = D3D11_SUBRESOURCE_DATA { pSysMem: picture.nv12.as_ptr().cast(), SysMemPitch: size.0, ..Default::default() };
-        let mut texture = None;
-        unsafe { self.device.CreateTexture2D(&desc, (!picture.gpu_picture).then_some(&initial as *const _), Some(&mut texture)) }
-            .map_err(failed("创建硬件编码输入纹理"))?;
-        let texture = texture.ok_or_else(|| DeskError::platform("没有硬件编码输入纹理"))?;
+        let texture = encoder_texture(&self.device, picture.size, (!picture.gpu_picture).then_some(picture.nv12.as_slice()))?;
         if picture.gpu_picture {
             // The transform may still own the submitted texture at the next desktop update.
             let scaled = picture.gpu.as_ref().expect("GPU picture was produced by a scaler").texture();
@@ -191,6 +159,13 @@ struct Stream {
 }
 
 impl Stream {
+    fn codec(&self) -> VideoCodec {
+        match &self.encoder {
+            Encoder::Hardware(hardware) => hardware.encoder.codec(),
+            Encoder::Software(_) => VideoCodec::H264,
+        }
+    }
+
     fn set_bitrate(&mut self, megabits: i64) -> Result<()> {
         match &mut self.encoder {
             Encoder::Hardware(hardware) => hardware.encoder.set_bitrate(megabits),
@@ -202,9 +177,9 @@ impl Stream {
 
     fn use_software(&mut self, error: &DeskError) -> Result<()> {
         let (width, height) = self.picture.size;
-        log::warn!("H.264 hardware encoding stopped; resuming with software at {width}x{height}: {error}");
+        log::warn!("{:?} hardware encoding stopped; resuming with software H.264 at {width}x{height}: {error}", self.codec());
         self.encoder = Encoder::Software(H264Encoder::new(width, height, self.settings)?);
-        self.cadence.due = Instant::now();
+        self.cadence.resume(Instant::now());
         self.restart_from_key_frame(false)
     }
 
@@ -304,8 +279,24 @@ fn request_stream_key_frame(stream: &mut Option<Stream>, discard_software_pendin
 }
 
 /// The stream for these settings, at the largest of the standard sizes the encoder accepts.
-fn open_stream(screen: &ScreenCapture, settings: StreamSettings, sink: FrameSink, hardware_allowed: bool) -> Result<(Stream, VideoStreamState)> {
+fn open_stream(
+    screen: &ScreenCapture,
+    settings: StreamSettings,
+    codec: VideoCodec,
+    sink: FrameSink,
+    hardware_allowed: bool,
+) -> Result<(Stream, VideoStreamState)> {
     let source = (screen.width(), screen.height());
+    let settings = settings.high_refresh_compatible();
+    let (width, height) = settings.dimensions(source.0 as u32, source.1 as u32);
+    if codec == VideoCodec::Hevc
+        && let Some(device) = screen.gpu_device().filter(|_| hardware_allowed)
+    {
+        match HardwareVideo::new(device, width, height, settings, codec) {
+            Ok(hardware) => return Ok(build_stream(source, (width, height), settings, Encoder::Hardware(Box::new(hardware)), sink)),
+            Err(error) => log::info!("HEVC at {width}x{height} was unavailable; opening H.264: {error}"),
+        }
+    }
     let edges = [settings.longest_edge, 3840, 2560, 1920, 1280];
     let mut failure = None;
     for edge in edges.into_iter().enumerate().filter(|(index, edge)| *index == 0 || *edge < settings.longest_edge).map(|(_, edge)| edge) {
@@ -315,19 +306,12 @@ fn open_stream(screen: &ScreenCapture, settings: StreamSettings, sink: FrameSink
             Ok(encoder) => {
                 let mut encoder = Encoder::Software(encoder);
                 if let Some(device) = screen.gpu_device().filter(|_| hardware_allowed) {
-                    match HardwareVideo::new(device, width, height, applied) {
-                        Ok(hardware) => {
-                            log::info!("H.264 hardware encoding selected for {width}x{height}");
-                            encoder = Encoder::Hardware(Box::new(hardware));
-                        }
+                    match HardwareVideo::new(device, width, height, applied, VideoCodec::H264) {
+                        Ok(hardware) => encoder = Encoder::Hardware(Box::new(hardware)),
                         Err(error) => log::info!("H.264 hardware encoding unavailable; using software: {error}"),
                     }
                 }
-                let picture = PictureConversion::new(source, (width, height), applied.frames_per_second.clamp(1, 60) as u32);
-                let interval = Duration::from_secs_f64(1.0 / applied.frames_per_second.clamp(1, 60) as f64);
-                let cadence = CaptureCadence { interval, due: Instant::now() };
-                let stream = Stream { stats: None, picture, encoder, settings: applied, sink, cadence, fresh: true, refused_key_frames: 0, fed: 0, flush: 0 };
-                return Ok((stream, VideoStreamState { settings: applied, width: i64::from(width), height: i64::from(height) }));
+                return Ok(build_stream(source, (width, height), applied, encoder, sink));
             }
             Err(error) => {
                 log::warn!("H.264 encoder refused {width}x{height}: {error}");
@@ -336,6 +320,19 @@ fn open_stream(screen: &ScreenCapture, settings: StreamSettings, sink: FrameSink
         }
     }
     Err(failure.unwrap_or_else(|| DeskError::platform("没有可用的 H.264 编码尺寸")))
+}
+
+fn build_stream(
+    source: (usize, usize),
+    (width, height): (u32, u32),
+    settings: StreamSettings,
+    encoder: Encoder,
+    sink: FrameSink,
+) -> (Stream, VideoStreamState) {
+    let picture = PictureConversion::new(source, (width, height), settings.frames_per_second as u32);
+    let cadence = CaptureCadence::new(Instant::now(), settings.frames_per_second as u32);
+    let stream = Stream { stats: None, picture, encoder, settings, sink, cadence, fresh: true, refused_key_frames: 0, fed: 0, flush: 0 };
+    (stream, VideoStreamState { settings, width: i64::from(width), height: i64::from(height) })
 }
 
 fn run(
@@ -412,7 +409,8 @@ fn run(
                             Some(ScreenCapture::for_cursor_mode(display, sampler.is_some())?.ready()?)
                         };
                         let screen = replacement.as_ref().or(capture.as_ref()).expect("the target capture was opened above");
-                        let new_stream = open_stream(screen, settings, sink, hardware_allowed)?;
+                        let codec = stream.as_ref().map_or(VideoCodec::H264, Stream::codec);
+                        let new_stream = open_stream(screen, settings, codec, sink, hardware_allowed)?;
                         if !display.still_at_bounds() {
                             return Err(DeskError::platform("准备采集期间显示器布局已改变"));
                         }
@@ -440,18 +438,31 @@ fn run(
                 })();
                 let _ = reply.send(result);
             }
-            Ok(Command::Configure(settings, sink, reply)) => {
+            Ok(Command::ProbeHevc(settings, reply)) => {
+                let available = media.is_ok()
+                    && capture
+                        .as_ref()
+                        .and_then(|screen| {
+                            let device = screen.gpu_device()?;
+                            let (width, height) = settings.dimensions(screen.width() as u32, screen.height() as u32);
+                            HardwareEncoder::new(width, height, settings, device, VideoCodec::Hevc).ok()
+                        })
+                        .is_some();
+                let _ = reply.send(available);
+            }
+            Ok(Command::Configure(settings, codec, sink, reply)) => {
                 stream = None;
                 let opened = match &media {
                     Ok(_) => open(&mut capture, &mut selected, sampler.as_ref(), paused).and_then(|_| {
                         let screen = capture.as_ref().expect("capture was opened above");
-                        open_stream(screen, settings, sink, hardware_allowed)
+                        open_stream(screen, settings, codec, sink, hardware_allowed)
                     }),
                     Err(error) => Err(DeskError::platform(error.to_string())),
                 };
                 let _ = reply.send(opened.map(|(opened, state)| {
+                    let codec = opened.codec();
                     stream = Some(opened);
-                    state
+                    (state, codec)
                 }));
             }
             Ok(Command::Bitrate(megabits, reply)) => {
@@ -549,7 +560,7 @@ fn run(
         }
         let hardware = matches!(active.encoder, Encoder::Hardware(_));
         let stats = active.stats.as_mut().expect("statistics were started above");
-        let current = match active.picture.prepare(screen).and_then(|()| {
+        let (converted, changed) = match active.picture.prepare(screen).and_then(|()| {
             let start = Instant::now();
             let mut waited = Duration::ZERO;
             let captured = match &assist {
@@ -557,16 +568,17 @@ fn run(
                 None => screen.grab_timed(0, &mut waited),
             };
             stats.captured(screen.backend(), start.elapsed(), waited, matches!(captured, Ok(true)));
+            stats.desktop_updates(screen.accumulated_frames());
             let changed = captured?;
             if !screen.has_frame() || !(changed || active.fresh) {
-                return Ok(false);
+                return Ok((false, false));
             }
             let start = Instant::now();
             active.picture.convert(screen, hardware)?;
             stats.convert.record(start.elapsed());
-            Ok(true)
+            Ok((true, changed))
         }) {
-            Ok(current) => current,
+            Ok(picture) => picture,
             Err(error) => {
                 // The desktop was switched (lock screen, elevation prompt) or the display mode changed.
                 log::warn!("screen capture was interrupted: {error}");
@@ -586,14 +598,14 @@ fn run(
         if !screen.has_frame() {
             continue;
         }
-        if !current && active.flush == 0 {
+        if !converted && active.flush == 0 {
             continue;
         }
         let start = Instant::now();
         if let Encoder::Hardware(hardware) = &mut active.encoder {
             match hardware.submit(&active.picture) {
                 Ok(true) => {
-                    stats.encoded(start.elapsed(), !current);
+                    stats.encoded(start.elapsed(), !changed, active.picture.gpu_picture);
                     active.fed += 1;
                 }
                 Ok(false) => {}
@@ -610,7 +622,7 @@ fn run(
         let Encoder::Software(software) = &mut active.encoder else { unreachable!() };
         let encoded = software.encode(&active.picture.nv12, &mut outputs);
         let elapsed = start.elapsed();
-        stats.encoded(elapsed, !current);
+        stats.encoded(elapsed, !changed, false);
         if encoded.is_ok() {
             active.sink.record_encode_time(elapsed);
         }
@@ -622,7 +634,7 @@ fn run(
         active.fed += 1;
         // A one-in-one-out encoder holds nothing and needs no repeats. One that delays its output would
         // keep the newest picture, and the pointer in it, until the screen changes again.
-        active.flush = if current { software.pending() } else { active.flush - 1 };
+        active.flush = if converted { software.pending() } else { active.flush - 1 };
         let produced = !outputs.is_empty();
         match active.output(&mut outputs) {
             FrameSubmission::Dropped => {
@@ -800,8 +812,17 @@ impl HostPlatform for WindowsHost {
     }
 
     async fn configure(&mut self, settings: StreamSettings, frames: FrameSink) -> Result<VideoStreamState> {
+        self.configure_codec(settings, VideoCodec::H264, frames).await.map(|(state, _)| state)
+    }
+
+    async fn probe_hevc(&mut self, settings: StreamSettings) -> bool {
         let (reply, answer) = oneshot::channel();
-        self.commands.send(Command::Configure(settings, frames, reply)).map_err(|_| stopped())?;
+        self.commands.send(Command::ProbeHevc(settings, reply)).is_ok() && answer.await.unwrap_or(false)
+    }
+
+    async fn configure_codec(&mut self, settings: StreamSettings, codec: VideoCodec, frames: FrameSink) -> Result<(VideoStreamState, VideoCodec)> {
+        let (reply, answer) = oneshot::channel();
+        self.commands.send(Command::Configure(settings, codec, frames, reply)).map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
     }
 
@@ -853,23 +874,6 @@ impl HostPlatform for WindowsHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn capture_cadence_counts_processing_time_and_skips_missed_slots() {
-        let start = Instant::now();
-        let interval = Duration::from_nanos(16_666_667);
-        let work = Duration::from_millis(8);
-        let mut cadence = CaptureCadence { interval, due: start };
-        assert!(cadence.take_slot(start));
-        assert_eq!(cadence.wait(start + work), interval - work);
-        assert!(!cadence.take_slot(start + work));
-        assert!(cadence.take_slot(start + interval));
-
-        let resumed = start + 4 * interval;
-        assert!(cadence.take_slot(resumed));
-        assert!(!cadence.take_slot(resumed + work));
-        assert!(cadence.take_slot(resumed + interval));
-    }
 
     #[tokio::test]
     async fn slow_display_enumeration_yields_the_network_thread_and_preserves_worker_errors() {

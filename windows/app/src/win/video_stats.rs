@@ -51,6 +51,9 @@ pub(super) struct VideoStats {
     capture: Stage,
     waited: Duration,
     changed: u64,
+    desktop_images: u64,
+    desktop_coalesced: u64,
+    gpu_inputs: u64,
     pub(super) convert: Stage,
     encode: Stage,
     repeats: u64,
@@ -71,6 +74,9 @@ impl VideoStats {
             capture: Stage::default(),
             waited: Duration::ZERO,
             changed: 0,
+            desktop_images: 0,
+            desktop_coalesced: 0,
+            gpu_inputs: 0,
             convert: Stage::default(),
             encode: Stage::default(),
             repeats: 0,
@@ -88,9 +94,15 @@ impl VideoStats {
         self.changed += u64::from(changed);
     }
 
-    pub(super) fn encoded(&mut self, elapsed: Duration, repeat: bool) {
+    pub(super) fn desktop_updates(&mut self, accumulated_frames: u32) {
+        self.desktop_images += u64::from(accumulated_frames > 0);
+        self.desktop_coalesced += u64::from(accumulated_frames.saturating_sub(1));
+    }
+
+    pub(super) fn encoded(&mut self, elapsed: Duration, repeat: bool, gpu_input: bool) {
         self.encode.record(elapsed);
         self.repeats += u64::from(repeat);
+        self.gpu_inputs += u64::from(gpu_input);
     }
 
     pub(super) fn output(&mut self, submission: FrameSubmission) {
@@ -107,13 +119,16 @@ impl VideoStats {
         }
         let cpu = process_cpu_ticks();
         log::info!(
-            "host video stats window_ms={} source={} capture_calls={} changed={} convert_calls={} encode_calls={} repeats={} output={} queued={} dropped={} capture_avg_ms={} capture_wait_avg_ms={} capture_work_avg_ms={} convert_avg_ms={} encode_avg_ms={} process_cpu_ms_per_s={}",
+            "host video stats window_ms={} source={} capture_calls={} changed={} dxgi_acquired_images={} dxgi_coalesced={} convert_calls={} encode_calls={} gpu_inputs={} repeats={} output={} queued={} dropped={} capture_avg_ms={} capture_wait_avg_ms={} capture_work_avg_ms={} convert_avg_ms={} encode_avg_ms={} process_cpu_ms_per_s={}",
             window.as_millis(),
             self.source,
             self.capture.calls,
             self.changed,
+            self.desktop_images,
+            self.desktop_coalesced,
             self.convert.calls,
             self.encode.calls,
+            self.gpu_inputs,
             self.repeats,
             self.queued + self.dropped,
             self.queued,
@@ -140,8 +155,8 @@ mod tests {
         stats.captured("dxgi", Duration::from_millis(10), Duration::from_millis(7), false);
         stats.captured("gdi", Duration::from_millis(6), Duration::from_millis(3), true);
         stats.convert.record(Duration::from_millis(4));
-        stats.encoded(Duration::from_millis(8), false);
-        stats.encoded(Duration::from_millis(2), true);
+        stats.encoded(Duration::from_millis(8), false, true);
+        stats.encoded(Duration::from_millis(2), true, false);
         stats.output(FrameSubmission::Queued);
         stats.output(FrameSubmission::Dropped);
         stats.output(FrameSubmission::Closed);

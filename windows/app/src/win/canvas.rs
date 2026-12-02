@@ -205,6 +205,26 @@ pub(super) struct ViewerWindow {
     pub connected: Rc<Cell<Option<ConnectedHost>>>,
 }
 
+#[derive(Default)]
+struct DrawStats {
+    since: Option<Instant>,
+    submitted: u64,
+    superseded: u64,
+}
+
+impl DrawStats {
+    fn record(&mut self, now: Instant, previous: Option<u64>, serial: u64) {
+        let elapsed = now.duration_since(*self.since.get_or_insert(now));
+        self.submitted += 1;
+        self.superseded += previous.map_or(0, |last| serial.saturating_sub(last).saturating_sub(1));
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        log::info!("viewer draw stats window_ms={} submitted={} superseded={}", elapsed.as_millis(), self.submitted, self.superseded,);
+        *self = Self { since: Some(now), ..Self::default() };
+    }
+}
+
 struct Canvas {
     diagnostic: Arc<super::diagnostic_export::Recording>,
     host_details: Weak<Cell<Option<ConnectedHost>>>,
@@ -218,6 +238,7 @@ struct Canvas {
     bitmap: Option<(ID2D1Bitmap, usize, usize)>,
     uploaded_serial: Option<u64>,
     presented_serial: Option<u64>,
+    draw_stats: DrawStats,
     uploaded_codec: Option<quietdesk_core::messages::VideoCodec>,
     uploaded_display: Option<DisplayGeometry>,
     presented_display: Option<DisplayGeometry>,
@@ -371,6 +392,7 @@ pub(super) fn open(
             bitmap: None,
             uploaded_serial: None,
             presented_serial: None,
+            draw_stats: DrawStats::default(),
             uploaded_codec: None,
             uploaded_display: None,
             presented_display: None,
@@ -913,7 +935,10 @@ impl Canvas {
                     }
                 }
             }
-            let _ = target.Resize(&size);
+            let current = target.GetPixelSize();
+            if (current.width, current.height) != (size.width, size.height) {
+                let _ = target.Resize(&size);
+            }
             target.BeginDraw();
             target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
             if self.full_screen.is_none() {
@@ -956,6 +981,9 @@ impl Canvas {
                 self.bitmap = None;
             } else if painted {
                 if let Some((_, width, height)) = self.bitmap.as_ref().filter(|_| self.presented_serial != self.uploaded_serial) {
+                    if let Some(serial) = self.uploaded_serial {
+                        self.draw_stats.record(Instant::now(), self.presented_serial, serial);
+                    }
                     self.presented_serial = self.uploaded_serial;
                     self.diagnostic.frame(*width, *height, self.uploaded_codec);
                 }

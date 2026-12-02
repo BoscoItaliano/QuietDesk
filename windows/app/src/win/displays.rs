@@ -14,6 +14,7 @@ pub(super) struct Display {
     pub bounds: RECT,
     monitor: isize,
     device: [u16; 32],
+    refresh_hz: Option<i64>,
 }
 
 impl Display {
@@ -22,7 +23,11 @@ impl Display {
     }
 
     pub(super) fn same_surface(&self, other: &Self) -> bool {
-        self.info.id == other.info.id && self.bounds == other.bounds && self.device == other.device && self.monitor == other.monitor
+        self.info.id == other.info.id
+            && self.bounds == other.bounds
+            && self.device == other.device
+            && self.monitor == other.monitor
+            && self.refresh_hz.zip(other.refresh_hz).is_none_or(|(before, after)| before == after)
     }
 
     pub(super) fn still_at_bounds(&self) -> bool {
@@ -38,9 +43,12 @@ fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
 
 pub(super) fn refresh_rate(window: HWND) -> Option<i64> {
     let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
-    let source = monitor_info(monitor)?;
+    current_refresh_rate(&monitor_info(monitor)?.szDevice)
+}
+
+fn current_refresh_rate(device: &[u16; 32]) -> Option<i64> {
     let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
-    if unsafe { EnumDisplaySettingsW(PCWSTR(source.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool()
+    if unsafe { EnumDisplaySettingsW(PCWSTR(device.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool()
         && mode.dmFields.contains(DM_DISPLAYFREQUENCY)
         && mode.dmDisplayFrequency > 1
     {
@@ -98,7 +106,7 @@ pub(super) fn outputs() -> Result<Vec<Display>> {
             (height as u32).clamp(MIN_DISPLAY_DIMENSION, MAX_DISPLAY_DIMENSION),
             source.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
         );
-        displays.push(Display { info, bounds, monitor: monitor.0 as isize, device: source.szDevice });
+        displays.push(Display { info, bounds, monitor: monitor.0 as isize, device: source.szDevice, refresh_hz: current_refresh_rate(&source.szDevice) });
     }
     displays.sort_by_key(|d| (!d.info.is_main, d.info.id));
     if displays.is_empty() {
@@ -140,6 +148,7 @@ mod tests {
             bounds: RECT { left: -1920, top: 0, right: 0, bottom: 1080 },
             monitor: 1,
             device: [0; 32],
+            refresh_hz: Some(60),
         }
     }
 
@@ -157,6 +166,16 @@ mod tests {
         assert!(original.same_surface(&moved));
         moved.bounds = RECT { left: 0, top: -1080, right: 1920, bottom: 0 };
         assert!(!original.same_surface(&moved));
+    }
+
+    #[test]
+    fn refresh_mode_change_reopens_capture_at_the_same_resolution() {
+        let standard = external(7);
+        let mut high = standard.clone();
+        high.refresh_hz = Some(120);
+        assert!(!high.same_surface(&standard));
+        high.refresh_hz = None;
+        assert!(high.same_surface(&standard));
     }
 
     #[test]

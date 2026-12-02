@@ -17,7 +17,7 @@ fn main() {
     use quietdesk_core::viewer::ViewerEvent;
     use quietdesk_windows::win::app::{DisplayGeometry, Frame, ViewerSink, network_runtime, run_viewer, serve_host};
     use quietdesk_windows::win::capture::ScreenCapture;
-    use quietdesk_windows::win::codec::{H264Decoder, H264Encoder, MediaFoundation};
+    use quietdesk_windows::win::codec::{H264Encoder, MediaFoundation, VideoDecoder};
     use quietdesk_windows::win::util::Com;
     use std::sync::{Arc, Mutex};
 
@@ -133,7 +133,7 @@ fn main() {
             let (width, height) = (640usize, 360usize);
             let settings = StreamSettings::new(1920, 30, 4);
             let mut encoder = H264Encoder::new(width as u32, height as u32, settings).unwrap_or_else(|error| fail("create encoder", error));
-            let mut decoder = H264Decoder::new().unwrap_or_else(|error| fail("create decoder", error));
+            let mut decoder = VideoDecoder::new().unwrap_or_else(|error| fail("create decoder", error));
             let converter = Nv12Converter::new((width, height), (width, height));
             let mut nv12 = vec![0u8; converter.output_bytes()];
             let mut outputs = Vec::new();
