@@ -2874,6 +2874,10 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 self.status = "正在准备连接画面…"
                 let host = self.hostSession
+                host.extensions.registerLegacy(.controlStatus) { [weak self, weak candidate] message in
+                    guard let self, let candidate else { return }
+                    try self.receiveControlStatusSubscription(message, peer: candidate)
+                }
                 host.startupDeadline.arm { [weak self, weak candidate, weak host] in
                     guard let self, let candidate, let host, self.generation == token,
                           self.peer === candidate, self.hostSession === host else { return }
@@ -3066,8 +3070,8 @@ final class DeskModel: ObservableObject, Identifiable {
                             showDesktopV1: true, lockScreenActionV1: true,
                             restartSystemV1: true, shutDownSystemV1: true,
                             hostPlatform: "macos").announceCapabilities()
+                        host.extensions.beginHost(advertised: hello.advertised)
                         candidate.send(hello.message)
-                        host.capabilities = .host(advertised: hello.advertised)
                         host.connectionID = UUID()
                         self.objectWillChange.send()
                         candidate.setVideoPacing(VideoSendPacing(megabits: settings.megabits))
@@ -5091,6 +5095,9 @@ final class DeskModel: ObservableObject, Identifiable {
         let viewer = viewerSession
         viewer.usesRelayControl = viaRelay; viewer.transportHost = host; viewer.transportPort = port
         viewer.helloReceived = false
+        viewer.extensions.registerLegacy(.controlStatus) { [weak self] message in
+            try self?.receiveControlStatusUpdate(message)
+        }
         let accountLineName = accountAttempt.flatMap { $0.lease?.route.kind == .line ? $0.label : nil }
         connectionDiagnostics?.attach(channel, relayed: viaRelay, node: target.relay?.endpoint.address,
                                       tailnet: target.tailnetHost != nil && !viaRelay, tailnetSource: viewer.tailnetBridge?.source,
@@ -5827,10 +5834,17 @@ final class DeskModel: ObservableObject, Identifiable {
         UserDefaults.standard.set(lastDisconnect, forKey: "lastDisconnect")
     }
 
+    private func receiveControlStatusSubscription(_ message: Message, peer: Peer) throws {
+        guard message.payload.isEmpty else { throw DeskError.invalid("控制权限订阅消息无效") }
+        refreshPermissions()
+        controlStatusUpdatesEnabled = true
+        status = hostControlSharingStatus(effectiveControl: canControl, accessibilityGranted: localAccessibility)
+        peer.send(try Wire.json(.controlStatus, ControlStatus(canControl: canControl)))
+    }
+
     private func handleHost(_ message: Message, peer: Peer) async throws {
+        if try hostSession.extensions.receive(message, reply: { peer.send($0) }) { return }
         switch message.kind {
-        case .capabilityOffer:
-            if let reply = try hostSession.capabilities.receive(message.payload) { peer.send(reply) }
         case .desktopActionRequest:
             applyHostDesktopAction(try Wire.readJSON(DesktopActionRequest.self, message.payload), peer: peer)
         case .displayControl:
@@ -5888,12 +5902,6 @@ final class DeskModel: ObservableObject, Identifiable {
             if !hostSession.qualityProbeRequested, hostSession.accountConnection == nil {
                 portMappings.recordRemoteDevice(identity)
             }
-        case .controlStatus:
-            guard message.payload.isEmpty else { throw DeskError.invalid("控制权限订阅消息无效") }
-            refreshPermissions()
-            controlStatusUpdatesEnabled = true
-            status = hostControlSharingStatus(effectiveControl: canControl, accessibilityGranted: localAccessibility)
-            peer.send(try Wire.json(.controlStatus, ControlStatus(canControl: canControl)))
         case .acknowledgement: break // Routed through SessionDataChannel; a late one has no frame to release.
         case .input:
             let input = try Wire.readJSON(RemoteInput.self, message.payload)
@@ -5965,10 +5973,23 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    private func receiveControlStatusUpdate(_ message: Message) throws {
+        guard viewerSession.helloReceived, controlStatusUpdatesEnabled else { throw DeskError.invalid("对端不支持控制权限更新") }
+        let permission = try Wire.readJSON(ControlStatus.self, message.payload)
+        if canControl != permission.canControl {
+            if !permission.canControl { canvas.releaseControl() }
+            canControl = permission.canControl
+            canvas.canControl = effectiveViewerCanControl
+            canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
+            status = !permission.canControl
+                ? "已连接 · 仅观看（被控端已关闭控制权限或辅助功能未生效）"
+                : (viewerViewOnlyLock ? "已连接 · 被控端允许控制（本机仅观看防误触锁定中）" : "已连接 · 控制权限已生效，点击画面开始操作")
+        }
+    }
+
     private func handleViewer(_ message: Message, peer: Peer) throws {
+        if try viewerSession.extensions.receive(message, reply: { peer.send($0) }) { return }
         switch message.kind {
-        case .capabilityOffer:
-            try viewerSession.capabilities.receive(message.payload)
         case .desktopActionResult:
             guard supportsDesktopActions else { throw DeskError.invalid("桌面操作未协商") }
             let result = try Wire.readJSON(DesktopActionResult.self, message.payload)
@@ -6054,8 +6075,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             connectionDiagnostics?.anonymousExport?.connected(hello: hello)
             viewerSession.helloReceived = true
-            viewerSession.capabilities = SessionCapabilities.viewer(hostAdvertised: hello.capabilityNegotiationV1 == true)
-            if let offer = viewerSession.capabilities.initialOffer() { peer.send(offer) }
+            if let offer = viewerSession.extensions.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true) { peer.send(offer) }
             remotePhysicalFilePaste = hello.clipboardSync == true && hello.physicalFilePasteV1 == true
             viewerSession.helloDeadline.cancel()
             if var override = activeRouteBenchmarkOverride {
@@ -6355,18 +6375,6 @@ final class DeskModel: ObservableObject, Identifiable {
         case .sessionUnlockResult:
             guard viewerSession.helloReceived, supportsSessionUnlock else { throw DeskError.invalid("当前连接未启用自动解锁") }
             receiveUnlockResult(try Wire.readJSON(SessionUnlockResult.self, message.payload))
-        case .controlStatus:
-            guard viewerSession.helloReceived, controlStatusUpdatesEnabled else { throw DeskError.invalid("对端不支持控制权限更新") }
-            let permission = try Wire.readJSON(ControlStatus.self, message.payload)
-            if canControl != permission.canControl {
-                if !permission.canControl { canvas.releaseControl() }
-                canControl = permission.canControl
-                canvas.canControl = effectiveViewerCanControl
-                canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
-                status = !permission.canControl
-                    ? "已连接 · 仅观看（被控端已关闭控制权限或辅助功能未生效）"
-                    : (viewerViewOnlyLock ? "已连接 · 被控端允许控制（本机仅观看防误触锁定中）" : "已连接 · 控制权限已生效，点击画面开始操作")
-            }
         case .video:
             throw DeskError.invalid("视频会话尚未就绪")
         case .clipboard:
@@ -8462,6 +8470,8 @@ final class DeskModel: ObservableObject, Identifiable {
         if mode == .viewer, target != nil, sessionInputSuspended { freshFrameRequiredOnReconnect = true }
         let oldHost = hostSession
         let oldViewer = viewerSession
+        oldHost.extensions.end()
+        oldViewer.extensions.end()
         oldHost.startupDeadline.cancel()
         oldViewer.helloDeadline.cancel()
         oldHost.media?.stop()

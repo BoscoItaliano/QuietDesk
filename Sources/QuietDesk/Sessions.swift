@@ -39,7 +39,7 @@ final class HostInputGate: @unchecked Sendable {
 // These resources belong to one connection. Reconnect intent and UI state live in DeskModel.
 @MainActor
 final class HostSession {
-    var capabilities = SessionCapabilities.host(advertised: false)
+    let extensions = AppleSessionExtensions()
     let inputGate = HostInputGate()
     let startupDeadline = ConnectionStartupDeadline()
     var startupPhase = DiagnosticLog.StartupPhase.sessionPreparation
@@ -127,7 +127,7 @@ final class HostSession {
 
 @MainActor
 final class ViewerSession {
-    var capabilities = SessionCapabilities.viewer(hostAdvertised: false)
+    let extensions = AppleSessionExtensions()
     struct HostUpdateWait {
         let version: String
         let startedAt: TimeInterval

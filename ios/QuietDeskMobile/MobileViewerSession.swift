@@ -227,7 +227,7 @@ public final class MobileViewerSession: ObservableObject {
     private var pendingApprovedConnection: ApprovedConnectionCredential?
     private var attemptGeneration: UInt64 = 0
     private var controlPeer: Peer?
-    private var capabilities = SessionCapabilities.viewer(hostAdvertised: false)
+    private var extensions: AppleSessionExtensions?
     private var mediaSession: MediaSession?
     private var decoder = VideoDecoder()
     private var tuning: VideoTuningSession?
@@ -1112,6 +1112,12 @@ public final class MobileViewerSession: ObservableObject {
             let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: tlsParams)
             let peer = Peer(connection: connection, handshakeTimeout: handshakeTimeout)
             self.controlPeer = peer
+            let extensions = AppleSessionExtensions()
+            extensions.registerLegacy(.controlStatus) { [weak self] message in
+                let status = try Wire.readJSON(ControlStatus.self, message.payload)
+                self?.canControl = status.canControl
+            }
+            self.extensions = extensions
 
             peer.onRoundTripMilliseconds = { [weak self] ms in
                 Task { @MainActor [weak self] in
@@ -1127,7 +1133,7 @@ public final class MobileViewerSession: ObservableObject {
                 let authenticated = authenticatedControl
                 let retryable = peer?.closeIsRetryable ?? false
                 let allowsAlternate = peer?.closeAllowsAlternateRoute ?? false
-                Task { @MainActor [weak self, weak peer] in
+                DispatchQueue.main.async { [weak self, weak peer] in
                     guard let self, let peer, self.attemptGeneration == generation, self.controlPeer === peer else { return }
                     if self.handleIDControlFailure(reason: reason, retryable: retryable,
                                                    authenticated: authenticated, allowsAlternate: allowsAlternate) { return }
@@ -1148,8 +1154,7 @@ public final class MobileViewerSession: ObservableObject {
             }
 
             peer.onMessage = { [weak self, weak peer] message in
-                guard let self, let peer else { return }
-                Task { @MainActor [weak self, weak peer] in
+                DispatchQueue.main.async { [weak self, weak peer] in
                     guard let self, let peer, self.attemptGeneration == generation, self.controlPeer === peer else { return }
                     self.handleControlMessage(message, peer: peer, target: target, generation: generation)
                 }
@@ -1220,9 +1225,8 @@ public final class MobileViewerSession: ObservableObject {
         if mediaSession?.receive(message) == true { return }
         if clipboardCoordinator?.receive(message) == true { return }
         do {
+            if try extensions?.receive(message, reply: { peer.send($0) }) == true { return }
             switch message.kind {
-            case .capabilityOffer:
-                try capabilities.receive(message.payload)
             case .hello:
                 guard connectedAtUptime == nil else { throw DeskError.invalid("重复的会话信息") }
                 let hello: Hello
@@ -1237,9 +1241,7 @@ public final class MobileViewerSession: ObservableObject {
                         return
                     }
                 }
-                let negotiation = SessionCapabilities.viewer(hostAdvertised: hello.capabilityNegotiationV1 == true)
-                capabilities = negotiation
-                if let offer = negotiation.initialOffer() { peer.send(offer) }
+                if let offer = extensions?.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true) { peer.send(offer) }
                 connectedAtUptime = SessionClock.uptime
                 if activeAccountRoute?.offer == nil && activeAccountRoute != nil {
                     accountSessionStartedAt = Int64(Date().timeIntervalSince1970)
@@ -1632,10 +1634,6 @@ public final class MobileViewerSession: ObservableObject {
                 guard supportsTypeText else { return }
                 lastTypeTextResult = try Wire.readJSON(TypeTextResult.self, message.payload)
 
-            case .controlStatus:
-                let status = try Wire.readJSON(ControlStatus.self, message.payload)
-                canControl = status.canControl
-
             case .sessionPauseResult:
                 let res = try Wire.readJSON(SessionPauseResult.self, message.payload)
                 if res.error == nil {
@@ -1866,7 +1864,9 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func teardownActiveTransport(result: String = "ok", reason: String = "") {
-        capabilities = SessionCapabilities.viewer(hostAdvertised: false)
+        let oldExtensions = extensions
+        extensions = nil
+        oldExtensions?.end()
         accountTask?.cancel()
         accountTask = nil
         let accountRoute = activeAccountRoute
