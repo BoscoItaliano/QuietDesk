@@ -711,6 +711,9 @@ async fn display_topology(commands: &Sender<Command>) -> Result<HostDisplays> {
 }
 
 impl HostPlatform for WindowsHost {
+    fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
+        &[quietdesk_core::capabilities::SessionCapability::QualityPreset]
+    }
     fn supports_audio_capture(&self) -> bool {
         true
     }

@@ -301,6 +301,9 @@ impl HostCursor {
 
 /// What a host needs from its machine. The session calls these from one task, never concurrently.
 pub trait HostPlatform {
+    fn session_capabilities(&self) -> &[SessionCapability] {
+        &[]
+    }
     /// Pixel size of the display that will be shared.
     fn display_size(&mut self) -> Result<(u32, u32)>;
     /// Current topology and the actual source (or the available replacement after removal).
@@ -828,7 +831,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
             host_platform: self.platform.host_platform().map(str::to_owned),
         }
         .announce_capabilities()?;
-        self.capabilities = SessionCapabilities::host(advertised, if self.assist.is_some() { &[SessionCapability::SessionPermissions] } else { &[] });
+        self.capabilities = SessionCapabilities::host(
+            advertised,
+            if self.assist.is_some() { &[SessionCapability::SessionPermissions] } else { self.platform.session_capabilities() },
+        );
         self.peer.send(&hello)?;
         Ok(initial)
     }

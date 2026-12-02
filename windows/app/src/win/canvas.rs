@@ -4,7 +4,7 @@ use super::account_routes::ViewerToolsRoute;
 use super::app::{DisplayGeometry, Frame, ViewerSink, ViewerTarget};
 use super::clipboard;
 use super::relative_mouse::RelativeMouse;
-use super::settings::{Settings, TailnetSource, VIEWER_QUALITIES};
+use super::settings::{SESSION_QUALITY_PRESETS, Settings, TailnetSource, VIEWER_QUALITIES};
 use super::tailnet::TailnetRoute;
 use super::util::{display_label, wide};
 use super::viewer_cursor::ViewerCursor;
@@ -1865,8 +1865,17 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                         canvas.send(ViewerCommand::SelectDisplay(target));
                     }
                 }
+                id if canvas.connected && !canvas.closing && (MENU_PRESET..MENU_PRESET + SESSION_QUALITY_PRESETS.len()).contains(&id) => {
+                    let (_, settings, preset) = SESSION_QUALITY_PRESETS[id - MENU_PRESET];
+                    canvas.send(ViewerCommand::QualityPreset(settings, preset));
+                }
                 id if canvas.connected && !canvas.closing && (MENU_QUALITY..MENU_QUALITY + VIEWER_QUALITIES.len()).contains(&id) => {
-                    canvas.send(ViewerCommand::Quality(VIEWER_QUALITIES[id - MENU_QUALITY].1))
+                    let index = id - MENU_QUALITY;
+                    let settings = VIEWER_QUALITIES[index].1;
+                    canvas.send(match index {
+                        0 => ViewerCommand::QualityPreset(settings, "dataSaver"),
+                        _ => ViewerCommand::Quality(settings),
+                    });
                 }
                 _ => {}
             },

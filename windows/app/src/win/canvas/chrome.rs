@@ -1,4 +1,4 @@
-use super::super::settings::VIEWER_QUALITIES;
+use super::super::settings::{SESSION_QUALITY_PRESETS, VIEWER_QUALITIES};
 use super::super::util::wide;
 use super::super::workspace_style::{ButtonKind, FontRole, Surface, TextTone, Theme};
 use quietdesk_core::messages::VideoStreamState;
@@ -30,6 +30,7 @@ const TOOL_SETTINGS: usize = 114;
 pub(super) const MENU_RELEASE: usize = 115;
 pub(super) const MENU_PORT_MAPPING: usize = 116;
 pub(super) const MENU_QUALITY: usize = 200;
+pub(super) const MENU_PRESET: usize = 210;
 pub(super) const MENU_DISPLAY: usize = 300;
 
 const TOOLBAR_HEIGHT: i32 = 48;
@@ -154,6 +155,9 @@ impl Chrome {
             let quality = Popup::new()?;
             for (index, (label, _)) in VIEWER_QUALITIES.iter().enumerate() {
                 AppendMenuW(quality.0, MF_STRING, MENU_QUALITY + index, PCWSTR(wide(label).as_ptr()))?;
+            }
+            for (index, (label, _, _)) in SESSION_QUALITY_PRESETS.iter().enumerate() {
+                AppendMenuW(quality.0, MF_STRING, MENU_PRESET + index, PCWSTR(wide(label).as_ptr()))?;
             }
             let clipboard = Popup::items(&[(MENU_SEND_CLIPBOARD, w!("发送本机剪贴板文字")), (MENU_REQUEST_CLIPBOARD, w!("获取远端剪贴板文字"))])?;
             let more = Popup::items(&[
@@ -377,6 +381,9 @@ impl Chrome {
         self.resolution = format!("{} × {}", stream.width, stream.height);
         for (index, (_, settings)) in VIEWER_QUALITIES.iter().enumerate() {
             unsafe { self.quality.set_item(MENU_QUALITY + index, true, stream.settings == *settings) };
+        }
+        for (index, (_, settings, _)) in SESSION_QUALITY_PRESETS.iter().enumerate() {
+            unsafe { self.quality.set_item(MENU_PRESET + index, true, stream.settings == *settings) };
         }
         self.update_metrics_text();
     }

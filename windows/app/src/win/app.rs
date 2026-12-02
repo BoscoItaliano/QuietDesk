@@ -823,6 +823,9 @@ impl<S: ViewerSink> Drop for WindowsViewer<S> {
 }
 
 impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
+    fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
+        &[quietdesk_core::capabilities::SessionCapability::QualityPreset]
+    }
     fn tracks_tool_replies(&self) -> bool {
         true
     }

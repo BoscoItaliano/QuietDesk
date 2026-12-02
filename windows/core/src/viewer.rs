@@ -86,6 +86,7 @@ pub enum ViewerCommand {
     /// The window lost the keyboard: the host lets go of every key and button.
     ReleaseInput,
     Quality(StreamSettings),
+    QualityPreset(StreamSettings, &'static str),
     SelectDisplay(u32),
     RemoteAudio(bool),
     SendClipboard(String),
@@ -204,6 +205,9 @@ impl From<DeskError> for ViewerEnd {
 }
 
 pub trait ViewerPlatform {
+    fn session_capabilities(&self) -> &[SessionCapability] {
+        &[]
+    }
     /// Interactive tool menus can serialize requests and wait for a correlated result.
     fn tracks_tool_replies(&self) -> bool {
         false
@@ -267,6 +271,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     pending_cursor: Option<(Uuid, Instant)>,
     stream: Option<VideoStreamState>,
     desired: StreamSettings,
+    desired_preset: Option<&'static str>,
     video_capabilities: ViewerVideoCapabilities,
     applied_codec: VideoCodec,
     allow_hevc: bool,
@@ -331,6 +336,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         pending_cursor: None,
         stream: None,
         desired: quality,
+        desired_preset: None,
         applied_codec: VideoCodec::H264,
         allow_hevc: true,
         awaiting_h264: false,
@@ -673,7 +679,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn connected(&mut self, mut hello: Hello) -> Result<()> {
-        let tool_capabilities: &[SessionCapability] = if self.tracks_tool_replies { &[SessionCapability::PowerActionOutcome] } else { &[] };
+        let tool_capabilities: &[SessionCapability] = &self
+            .platform
+            .session_capabilities()
+            .iter()
+            .copied()
+            .chain(self.tracks_tool_replies.then_some(SessionCapability::PowerActionOutcome))
+            .collect::<Vec<_>>();
         self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), tool_capabilities);
         if let Some(offer) = self.capabilities.initial_offer() {
             self.peer.send(&offer)?;
@@ -1090,7 +1102,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         if self.stream.is_some_and(|stream| stream.settings == desired.settings) && self.applied_codec == desired.codec {
             return Ok(());
         }
-        self.send_selection(desired, false)
+        let mut request = StreamSettingsRequest::new(desired.settings);
+        request.set_preset_id(self.desired_preset, &self.capabilities);
+        self.send_settings(request, desired, false)
     }
 
     fn send_selection(&mut self, selection: Selection, automatic: bool) -> Result<()> {
@@ -1128,7 +1142,11 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
 
     fn command(&mut self, command: ViewerCommand) -> Result<()> {
         match command {
-            ViewerCommand::Quality(settings) => {
+            ViewerCommand::Quality(settings) | ViewerCommand::QualityPreset(settings, _) => {
+                self.desired_preset = match command {
+                    ViewerCommand::QualityPreset(_, id) => Some(id),
+                    _ => None,
+                };
                 settings.validate_control_values()?;
                 if self.hello.is_some() {
                     let selection = self.selection(settings)?;
@@ -1465,6 +1483,9 @@ mod tests {
 
     struct Observer(mpsc::UnboundedSender<ViewerEvent>, bool);
     impl ViewerPlatform for Observer {
+        fn session_capabilities(&self) -> &[SessionCapability] {
+            &[SessionCapability::QualityPreset]
+        }
         fn tracks_tool_replies(&self) -> bool {
             self.1
         }
@@ -1476,6 +1497,52 @@ mod tests {
         }
         fn event(&mut self, event: ViewerEvent) {
             self.0.send(event).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn preset_selection_sends_explicit_settings_and_a_negotiated_tag() {
+        for negotiated in [false, true] {
+            let (left, right) = tokio::io::duplex(8192);
+            let (host, mut requests) = peer::spawn(left, PeerConfig::default());
+            let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+            let (input, commands) = mpsc::unbounded_channel();
+            let (_decoder, acks) = mpsc::unbounded_channel();
+            let (notices, mut events) = mpsc::unbounded_channel();
+            let mut observer = Observer(notices, true);
+            let quality = StreamSettings::new(1920, 30, 8);
+            let preset = StreamSettings::new(1280, 30, 3);
+            let exchange = async {
+                let hello = serde_json::json!({
+                    "version": 1, "name": "host", "width": 1280, "height": 720,
+                    "settings": quality, "canControl": true, "liveSettings": true,
+                    "capabilityNegotiationV1": negotiated, "controlStatusUpdates": true
+                });
+                host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+                assert!(matches!(events.recv().await.unwrap(), ViewerEvent::Connected { .. }));
+                if negotiated {
+                    let offer = next(&mut requests).await;
+                    assert_eq!(offer.kind, MessageKind::CapabilityOffer);
+                    let mut caps = SessionCapabilities::host(true, &[SessionCapability::QualityPreset]);
+                    host.send(&caps.receive(&offer.payload).unwrap().unwrap()).unwrap();
+                    host.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: true }).unwrap()).unwrap();
+                    assert!(matches!(events.recv().await.unwrap(), ViewerEvent::Control(true)));
+                }
+                input.send(ViewerCommand::QualityPreset(preset, "dataSaver")).unwrap();
+                loop {
+                    let request = next(&mut requests).await;
+                    if request.kind == MessageKind::StreamSettingsRequest {
+                        let json: serde_json::Value = request.read_json().unwrap();
+                        assert_eq!(json["settings"], serde_json::to_value(preset).unwrap());
+                        assert_eq!(json["presetID"].as_str(), negotiated.then_some("dataSaver"));
+                        break;
+                    }
+                }
+                input.send(ViewerCommand::Disconnect).unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run(viewer, incoming, &mut observer, quality, commands, acks), exchange) })
+                .await
+                .unwrap();
         }
     }
 
