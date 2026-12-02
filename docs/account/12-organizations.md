@@ -39,7 +39,7 @@ An invite code is an unpadded base64url encoding of 32 random bytes, using the s
 
 ## RWP-48 integration
 
-Within the authorization transaction, resolve the caller using `organizations.Principal(ctx, tx, organizationID, accountID)` and the target using `organizations.Machine(ctx, tx, organizationID, machineID)`. The latter returns the organization, group, custodian, bound device UUID, machine identity version, and organization authorization revision. Resolve both against the same organization and snapshot. The revision advances when membership, roles, ownership, custodian status, or machine access relationships change, including database cascades. A detached/revoked binding drops the assignment, and a disabled custodian's machine is ineligible for authorization. RWP-47 supplies the resource and membership state. Shared remote-session authorization and revocation delivery are RWP-48 responsibilities.
+Within the authorization transaction, resolve the caller using `organizations.Principal(ctx, tx, organizationID, accountID)` and the target using `organizations.Machine(ctx, tx, organizationID, machineID)`. The latter returns the organization, group, custodian, bound device UUID, machine identity version, and organization authorization revision. Resolve both against the same organization and snapshot. The revision advances when membership, roles, ownership, custodian status, or machine access relationships change, including database cascades. A detached/revoked binding drops the assignment, and a disabled custodian's machine is ineligible for authorization. RWP-47 supplies the resource and membership state. Shared remote-session authorization uses [organization desktop grants](13-organization-grants.md).
 
 ## Rollback
 

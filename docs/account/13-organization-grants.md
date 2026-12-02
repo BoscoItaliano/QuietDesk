@@ -1,0 +1,30 @@
+# Organization desktop grants
+
+An organization owner or administrator can request one desktop connection from their enrolled device to a bound machine in that organization. Regular members have directory access under RWP-47. The grant uses the existing organization role, resource and revision. Issuance is limited to the caller's own account and device. Delegated technician approvals and per-group policies require their own policy contracts.
+
+The grant expires at most 120 seconds after issuance. The host must have desktop sharing and account direct access enabled, satisfy the local account/device list, and obtain on-device approval. A desktop grant can authenticate one control channel and its associated media channels. Independent file transfer, port mapping and persistent trust require separate authorization.
+
+## Device-signed API
+
+All routes use `POST /api/v1/organizations/grants/` followed by the operation below. Device request signing uses the existing account wire protocol.
+
+| Operation | Request | Response |
+| --- | --- | --- |
+| `issue` | `organizationId`, `machineId`, `action: "desktop"` | `id`, one-use `token`, host device UUID in `audience`, `expiresAt` in Unix seconds |
+| `check` to claim | `token`, `subjectAccount`, `subjectDevice`, `action: "desktop"` | `id`, `expiresAt`, `remainingMillis` |
+| `check` after claim | `id`, `action: "desktop"` | Same lease fields while valid |
+| `revoke` | `organizationId`, `id` | Empty acknowledgement for an authorized manager. Retries have the same effect. |
+
+The issue and claim routes use the organization and machine snapshots from the same transaction. Checks require the authenticated audience, the exact organization revision and managed machine version, and an active subject account/device. QDAX V1 uses mode byte `3` and the target device UUID. The viewer sends `organizationToken` in encrypted V2 after validating the host certificate, UUID and transcript signature. The host verifies the viewer certificate and transcript signature before claiming the token with the attested account and device. The server consumes it once and stores its digest. Issue, claim and explicit revoke use the grant UUID as their audit target. Device deactivation or reassignment invalidates outstanding grants even if the subject later signs in again.
+
+The macOS host checks online at claim and again after local confirmation. Its live credential polls every two seconds with a 1.2-second request budget. Authoritative denial removes the credential and closes all attached channels. Transport failures leave an established session active only for the original monotonic lease, with a maximum offline exposure of 120 seconds from issuance. Restoring network access does not extend the lease. Full timing also depends on process scheduling and transport close delivery.
+
+## Platforms and rollback
+
+- **macOS** uses the normal native desktop ingress, QDAX exchange, credential store and authenticated control/media attachments. Hosts advertise `org-grant1`. Native code can request an organization exchange via `AccountExchangeTarget.organization(id:machine:)` on an already resolved TCP endpoint. Team directory selection, route discovery and grant management UI are separate work.
+- **Windows and Android** require native adapters to confirm the organization decision, enforce desktop-only scope and terminate control and auxiliary connections based on grant status. The Go host requires explicit support through `org-grant1`.
+- **iOS** requires a viewer entry point and organization route selection. Browser transport has a separate handshake and requires an independent adapter.
+
+To disable the macOS organization path locally, disable account direct access or sharing. For a server rollback on an upgraded database, keep migration 023 in the rollback build. An older binary that only knows schema 022 refuses to open a schema 023 database. Restoring a pre-upgrade backup for that binary also rolls back later database writes. A deployed host that loses access to the check endpoint retains an existing connection up to the original lease on transport errors. Previously issued grants cannot be used by the legacy QDAX modes.
+
+Run `scripts/run-organization-grant-checks.sh` on macOS. The fixture uses loopback, temporary SQLite and process-local synthetic identities, along with the regular native QDAX and PSK control/media protocol. It observes channel closure without capturing a screen or injecting input. The offline phase uses an eight-second fixture lease and the same production expiry path. The Go fixture exercises destination and subject binding, invalid action, one-use claim, expiry, seven-minute local clock skew, account switch and membership removal.

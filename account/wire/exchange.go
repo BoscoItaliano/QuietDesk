@@ -22,8 +22,9 @@ const (
 type ExchangeMode byte
 
 const (
-	ExchangeAccount ExchangeMode = 1
-	ExchangeSecret  ExchangeMode = 2
+	ExchangeAccount      ExchangeMode = 1
+	ExchangeSecret       ExchangeMode = 2
+	ExchangeOrganization ExchangeMode = 3
 )
 
 type ViewerHello struct {
@@ -35,7 +36,7 @@ type ViewerHello struct {
 
 func (hello ViewerHello) validTarget() bool {
 	switch hello.Mode {
-	case ExchangeAccount:
+	case ExchangeAccount, ExchangeOrganization:
 		return ValidDeviceUUID(hello.Target)
 	case ExchangeSecret:
 		nid, err := strconv.Atoi(hello.Target)
@@ -200,10 +201,11 @@ func VerifyViewerProof(key ed25519.PublicKey, th1 Transcript, signature string) 
 }
 
 type ViewerProof struct {
-	Certificate string `json:"cert"`
-	Signature   string `json:"sig"`
-	Secret      string `json:"secret,omitempty"`
-	SessionID   string `json:"sid,omitempty"`
+	Certificate       string `json:"cert"`
+	Signature         string `json:"sig"`
+	Secret            string `json:"secret,omitempty"`
+	SessionID         string `json:"sid,omitempty"`
+	OrganizationToken string `json:"organizationToken,omitempty"`
 }
 
 func SealV2(key [32]byte, th1 Transcript, proof ViewerProof) ([]byte, error) {

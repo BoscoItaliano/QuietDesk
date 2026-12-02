@@ -150,7 +150,7 @@ type installation struct {
 	opts kernel.Options
 }
 
-func openKernel(t *testing.T, serverURL, name string) installation {
+func openKernel(t *testing.T, serverURL, name string, caps ...string) installation {
 	t.Helper()
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
@@ -159,7 +159,7 @@ func openKernel(t *testing.T, serverURL, name string) installation {
 	options := kernel.Options{StateDir: filepath.Join(t.TempDir(), "account"), StorageKey: key, Foreground: true,
 		DefaultServer: serverURL, AllowLoopbackHTTP: true, Clock: quickPoll{},
 		Device: kernel.DeviceMetadata{Name: name, Platform: "macos", Model: "Fixture", AppVersion: "0.8.0",
-			OSVersion: "14", Caps: []string{"host", "viewer", "qdax1", "scope-full1"}}}
+			OSVersion: "14", Caps: append([]string{"host", "viewer", "qdax1", "scope-full1"}, caps...)}}
 	k, err := kernel.Open(options)
 	if err != nil {
 		t.Fatal(err)

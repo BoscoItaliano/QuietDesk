@@ -47,6 +47,7 @@ type Kernel struct {
 	directoryCheckedAt time.Time
 	directoryEpoch     uint64
 	exchanges          map[string]*exchangeSession
+	organizationGrants map[string]organizationHostGrant
 	exchangeSweeping   bool
 	roster             *rosterCheck
 	idSessions         map[string]*idSession
@@ -215,6 +216,7 @@ func (k *Kernel) resetWorkLocked() {
 		k.stopMaint = nil
 	}
 	k.generation++
+	k.organizationGrants = nil
 	k.idSessions, k.endedID, k.pendingIDEnds, k.idWatch = nil, nil, nil, false
 	k.idPolicyBlocked = false
 	k.hostRelayTicket, k.platformRelay = nil, nil

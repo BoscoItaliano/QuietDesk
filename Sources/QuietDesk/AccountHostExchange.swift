@@ -41,7 +41,10 @@ final class AccountHostExchange {
             await self.decide(decision, startedAt: startedAt, permits: authorize, confirm: confirm)
         })
         if let issuanceFailure { throw issuanceFailure }
-        if case .approved = result {
+        if case .approved(let credential, _) = result {
+            if issued?.mode == .organization {
+                credentials.watchOrganization(credential.id, through: bridge)
+            }
             issued = nil
             issuedTrust = nil
         }

@@ -6,16 +6,20 @@ final class AccountCredentialTable: @unchecked Sendable {
         let credential: AccountSessionCredential
         let peer: AccountExchangeDecision.Peer
         let session: String?
+        let mode: AccountExchangeDecision.Mode
         let deadline: ContinuousClock.Instant
     }
 
     private struct Stored {
         let entry: Entry
         let expiry: Task<Void, Never>
+        var authorization: Task<Void, Never>?
+        var controlConnection: UUID?
         var connections: [UUID: @Sendable (String) -> Void] = [:]
 
         func close(_ reason: String) {
             expiry.cancel()
+            authorization?.cancel()
             for close in connections.values { close(reason) }
         }
     }
@@ -36,7 +40,7 @@ final class AccountCredentialTable: @unchecked Sendable {
         let credential = try credential ?? AccountSessionCredential(id: UUID(), key: PairingKey.generate().data, scope: decision.scope,
                                                                     exp: decision.exp, persistent: false)
         guard credential.scope == decision.scope else { return nil }
-        let entry = Entry(credential: credential, peer: decision.peer, session: decision.session, deadline: deadline)
+        let entry = Entry(credential: credential, peer: decision.peer, session: decision.session, mode: decision.mode, deadline: deadline)
         return lock.withLock {
             guard deadline > ContinuousClock.now, storage.count < Self.maximumCredentials else { return nil }
             let id = credential.id
@@ -57,16 +61,51 @@ final class AccountCredentialTable: @unchecked Sendable {
         }
     }
 
-    func attach(connection: UUID, credential: UUID, close: @escaping @Sendable (String) -> Void) -> Entry? {
+    private struct OrganizationStatus: Decodable { let ok: Bool }
+
+    func watchOrganization(_ credential: UUID, through bridge: any AccountKernelBridge) {
+        lock.withLock {
+            guard storage[credential]?.entry.mode == .organization else { return }
+            storage[credential]?.authorization = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled else { return }
+                    let status: OrganizationStatus? = try? await bridge.call("qdax.host.organizationActive",
+                        params: ["credential": credential.uuidString.lowercased()])
+                    if status?.ok == true { continue }
+                    if !Task.isCancelled { self?.remove(credential, reason: "组织会话授权已失效") }
+                    return
+                }
+            }
+        }
+    }
+
+    func attach(connection: UUID, credential: UUID, role: MediaChannelRole? = nil, close: @escaping @Sendable (String) -> Void) -> Entry? {
         lock.withLock {
             guard let entry = storage[credential]?.entry, entry.deadline > ContinuousClock.now else { return nil }
+            if entry.mode == .organization {
+                switch role {
+                case .fileTransfer, .portMapping:
+                    return nil
+                case .control, nil:
+                    guard storage[credential]?.controlConnection == nil else { return nil }
+                    storage[credential]?.controlConnection = connection
+                default:
+                    guard storage[credential]?.controlConnection != nil else { return nil }
+                }
+            }
             storage[credential]?.connections[connection] = close
             return entry
         }
     }
 
     func detach(connection: UUID, credential: UUID) {
-        _ = lock.withLock { storage[credential]?.connections.removeValue(forKey: connection) }
+        let removed: Stored? = lock.withLock {
+            storage[credential]?.connections.removeValue(forKey: connection)
+            guard storage[credential]?.controlConnection == connection else { return nil }
+            return storage.removeValue(forKey: credential)
+        }
+        removed?.close("组织桌面会话已结束")
     }
 
     func remove(_ credential: UUID, reason: String) {
@@ -82,8 +121,8 @@ final class AccountCredentialTable: @unchecked Sendable {
         removeEntries(reason: reason) { $0.session.map(sessions.contains) ?? false }
     }
 
-    func removeMode(_ mode: AccountExchangeMode, reason: String) {
-        removeEntries(reason: reason) { mode == .account ? $0.session == nil : $0.session != nil }
+    func removeMode(_ mode: AccountExchangeDecision.Mode, reason: String) {
+        removeEntries(reason: reason) { $0.mode == mode }
     }
 
     func removeAll(reason: String) {

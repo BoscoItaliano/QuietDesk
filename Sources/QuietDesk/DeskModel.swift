@@ -2761,7 +2761,7 @@ final class DeskModel: ObservableObject, Identifiable {
             let role = MediaSecureTransport.negotiatedRole(on: connection)
             guard let candidate,
                   let identity = AccountHostChannelIdentity.authenticate(connection, peer: candidate, connectionID: id,
-                                                                         credentials: credentials) else {
+                                                                         credentials: credentials, approved: credentialStore) else {
                 candidate?.close("账号会话凭据已失效", retryable: false)
                 return
             }

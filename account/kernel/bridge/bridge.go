@@ -473,6 +473,20 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, err
 		}
 		return ok{true}, k.LineClose(params.LocalPort)
+	case "qdax.viewer.organization":
+		var params wire.OrganizationGrantIssue
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.ViewerStartOrganization(ctx, params)
+	case "qdax.host.organizationActive":
+		var params struct {
+			Credential string `json:"credential"`
+		}
+		if err := read(request.Params, &params); err != nil || !wire.ValidUUID(params.Credential) {
+			return nil, kernel.ErrInvalid
+		}
+		return ok{k.OrganizationCredentialActive(ctx, params.Credential)}, nil
 	case "qdax.viewer.start":
 		var params struct {
 			Mode    string `json:"mode"`
@@ -591,7 +605,7 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		if params.Credential != nil {
 			defer clear(params.Credential.Key)
 		}
-		return k.HostFinish(params.Session, *params.Allow, params.Credential)
+		return k.HostFinishContext(ctx, params.Session, *params.Allow, params.Credential)
 	case "qdax.cancel":
 		var params struct {
 			Session string `json:"session"`
