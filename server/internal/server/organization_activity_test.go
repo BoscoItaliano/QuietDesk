@@ -71,6 +71,17 @@ func TestOrganizationActivityWebAndScopedAPI(t *testing.T) {
 		return out
 	}
 
+	// A read snapshot must remain available while another connection owns the SQLite writer lock.
+	writer, err := f.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	read(api, readToken, http.StatusOK)
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
 	var first, second organizations.AuditPage
 	if err := json.Unmarshal(read(api+"?limit=1", readToken, http.StatusOK).Body.Bytes(), &first); err != nil || len(first.Records) != 1 || first.Next == 0 {
 		t.Fatalf("first page did not have a continuation: %v", err)

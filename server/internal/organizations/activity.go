@@ -105,35 +105,37 @@ func requireManager(ctx context.Context, db store.DBTX, org, account string) err
 // AuditPage pairs the role check and tenant-filtered read in the same database snapshot.
 func (s *Service) ReadAudit(ctx context.Context, principal AuditPrincipal, org string, f AuditFilter) (AuditPage, error) {
 	page := AuditPage{Records: []AuditRecord{}}
-	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
-		account, err := principal(ctx, tx)
-		if err != nil {
-			return err
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return page, err
+	}
+	defer tx.Rollback()
+	account, err := principal(ctx, tx)
+	if err != nil {
+		return page, err
+	}
+	if err := requireManager(ctx, tx, org, account); err != nil {
+		return page, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id,at,actor_kind,actor_id,organization_resource,action,outcome,COALESCE(correlation_id,'')
+		FROM audit WHERE organization_id=? AND at>=? AND at<? AND id<?
+		ORDER BY id DESC LIMIT ?`, org, f.From, f.Until, cursorUpper(f.Before), f.Limit+1)
+	if err != nil {
+		return page, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if len(page.Records) == f.Limit {
+			page.Next = page.Records[f.Limit-1].ID
+			break
 		}
-		if err := requireManager(ctx, tx, org, account); err != nil {
-			return err
+		var record AuditRecord
+		if err := rows.Scan(&record.ID, &record.At, &record.ActorKind, &record.Actor, &record.Target, &record.Action, &record.Outcome, &record.CorrelationID); err != nil {
+			return page, err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT id,at,actor_kind,actor_id,organization_resource,action,outcome,COALESCE(correlation_id,'')
-			FROM audit WHERE organization_id=? AND at>=? AND at<? AND id<?
-			ORDER BY id DESC LIMIT ?`, org, f.From, f.Until, cursorUpper(f.Before), f.Limit+1)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			if len(page.Records) == f.Limit {
-				page.Next = page.Records[f.Limit-1].ID
-				break
-			}
-			var record AuditRecord
-			if err := rows.Scan(&record.ID, &record.At, &record.ActorKind, &record.Actor, &record.Target, &record.Action, &record.Outcome, &record.CorrelationID); err != nil {
-				return err
-			}
-			page.Records = append(page.Records, record)
-		}
-		return rows.Err()
-	})
-	return page, err
+		page.Records = append(page.Records, record)
+	}
+	return page, rows.Err()
 }
 
 func cursorUpper(before int64) int64 {
