@@ -64,7 +64,7 @@
 
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
-| [RWP-42　远端显示模式匹配与无头可行性](cards/RWP-42.md) | 媒体 | RWP-01、RWP-03 | Mac 临时模式及 Windows 枚举已合入，Windows 写入和异常恢复补齐中 |
+| [RWP-42　远端显示模式匹配与无头可行性](cards/RWP-42.md) | 媒体 | RWP-01、RWP-03 | Mac 启动核对和 Windows 现场批准的临时模式已合入，强制退出、真实驱动及热插拔待验 |
 | [RWP-43　虚拟显示器与扩展屏](cards/RWP-43.md) | 媒体 | RWP-42、RWP-16 | 待领取 |
 | [RWP-44　AV1 分平台编解码](cards/RWP-44.md) | 媒体 | RWP-10、RWP-03 | 待领取 |
 | [RWP-45　10-bit HDR 与跨平台色彩](cards/RWP-45.md) | 媒体 | RWP-10、RWP-03 | 待领取 |
@@ -205,6 +205,7 @@
 - **49–53** 的团队目录、主机策略、审计、企业登录和设备入组分别包含 `8cc32bd`、`d5cf07b`、`6300db2`、`5187f03`、`abe580a`。团队目录复用现有数据表，部署入组实际使用迁移 **027**。Mac 主机逐会话编码水印。企业网页登录目前限只属于一个组织的普通账号。[策略](../account/14-organization-session-policy.md) · [审计](../account/15-organization-audit.md) · [企业登录](enterprise-oidc.md) · [设备入组](../../server/deploy/enterprise/README.md)
 
 - **32 / 39 / 42** 后续切片包括 `d6140af` 的双端缩略图与只看拼接、`a4fb123` 的四端出站代理以及 `ce1a043` 的显示模式枚举和 Mac 临时模式。Web 代理服从浏览器/系统设置。缩略图取自各会话已呈现的真实画面；缺帧时显示未取得画面。[显示模式](rwp42-display-modes.md) · [出站代理](rwp-39-outbound-proxy.md)
+- **42** 的 `e42fb02` 增加 Mac 启动时对上次临时显示模式的核对，`3ed2679` 增加 Windows 现场批准的会话内模式切换及常规恢复。Windows 进程强制退出可能留下临时模式，此时需在系统显示设置中核对。[两端恢复边界](rwp42-display-modes.md)
 - **48–54** 在 `dc94c1c` 加入 Windows/Android 以团队授权作为普通桌面被控端。遇必须在编码前烧录水印的策略，两者拒绝准入。部署入组为 027。RWP-54 的隔离矩阵与 026↔027 演练已合入，企业上线仍需执行现场验证；正式恢复命令在发布恢复库前通过 `3a6f2dc` 封存快照内的管理令牌。[企业验收矩阵](rwp54-enterprise-acceptance.md)
 - **55** 的 `7ff867d` 交付可重复打包的 Debian amd64 原生 CLI 与账户桥。ELF 启动打印版本，隔离 dpkg 检查安装/升级/卸载。Linux 实际账户与 LAN 网络、桌面和其他发行版待验。[Linux 构建与操作](../../linux/README.md)
 
