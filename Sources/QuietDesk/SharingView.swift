@@ -258,6 +258,9 @@ struct SharingView: View {
                             }
                             if let tools = model.inboundTools(session.id) {
                                 MacHostSessionToolsControls(tools: tools)
+                                if let collaboration = model.inboundCollaboration(session.id) {
+                                    MacAnnotationControls(collaboration: collaboration, host: true)
+                                }
                             }
                         }
                     }

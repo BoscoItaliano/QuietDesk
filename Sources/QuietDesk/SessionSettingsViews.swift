@@ -760,6 +760,8 @@ struct SessionControlsView: View {
             settings: VStack(alignment: .leading, spacing: 8) {
                 ConnectionOptionsSections(model: model, compact: true)
                 MacViewerSessionToolsControls(tools: model.viewerSessionTools)
+                MacAnnotationControls(collaboration: model.viewerCollaboration,
+                                      drawingChanged: model.setViewerAnnotationDrawing)
             },
             keyboard: CapsLockDetails(model: model, compact: true),
             desktop: RemoteDesktopActionsView(unavailableReason: model.desktopActionUnavailableReason,

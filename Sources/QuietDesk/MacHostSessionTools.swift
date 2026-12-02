@@ -20,6 +20,7 @@ final class MacHostSessionTools: ObservableObject {
     private var recordingTimeout: Task<Void, Never>?
     private static let recordingGrants: SessionPermission = [.view, .recording]
 
+    var onSnapshot: ((SessionPermissionSnapshot) -> Void)?
     let gate: SessionPermissionGate
     private weak var extensions: AppleSessionExtensions?
     private var send: ((Message) -> Void)?
@@ -194,6 +195,7 @@ final class MacHostSessionTools: ObservableObject {
     }
 
     private func sendSnapshot() throws {
+        onSnapshot?(gate.snapshot)
         guard let capabilities = extensions?.capabilities,
               let packet = try gate.snapshot.message(using: capabilities) else { return }
         send?(packet)

@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import ImageIO
+import IOSurface
 import QuietDeskCore
 import SwiftUI
 import VideoToolbox
@@ -421,6 +422,78 @@ final class RemoteCanvas: NSView {
     private var mediaReceiver: MediaCanvasReceiver?
     private var mediaReceiverID: UUID?
     private var displayStream: MediaStreamID?
+    weak var collaboration: MacCollaboration?
+    var annotationDrawing = false { didSet { annotationPrevious = nil } }
+    private var annotationPrevious: CollaborationPoint?
+    private var annotationGesture = false
+    private var annotationDeclaration: VideoStreamState?
+    private var annotationDisplayCandidates: [CVPixelBuffer] = []
+    private var provedAnnotationGeometry: (stream: MediaStreamID, width: Int, height: Int)?
+    private let localAnnotations = CAShapeLayer()
+    private let remoteAnnotations = CAShapeLayer()
+
+    func declareAnnotationCanvas(_ state: VideoStreamState?) {
+        guard annotationDeclaration != state else { return }
+        if let old = annotationDeclaration?.canvasGeneration, let new = state?.canvasGeneration,
+           new <= old { return }
+        annotationDeclaration = state?.canvasBinding != nil ? state : nil
+        collaboration?.setCanvas(0)
+        updateAnnotationReadiness()
+        if waitingForAnnotationPresentation { ensureDisplayLink()?.isPaused = false }
+    }
+
+    private func updateAnnotationReadiness() {
+        guard #available(macOS 14.4, *), let collaboration, let window, window.isVisible,
+              window.occlusionState.contains(.visible), let stream = displayStream,
+              let frame = annotationDisplayCandidates.last else { return }
+        let width = CVPixelBufferGetWidth(frame)
+        let height = CVPixelBufferGetHeight(frame)
+        if provedAnnotationGeometry?.stream != stream || provedAnnotationGeometry?.width != width
+            || provedAnnotationGeometry?.height != height {
+            guard let displayed = videoLayer.sampleBufferRenderer.displayedPixelBuffer(),
+                  CVPixelBufferGetWidth(displayed) == width, CVPixelBufferGetHeight(displayed) == height else { return }
+            let surface = CVPixelBufferGetIOSurface(displayed).map { IOSurfaceGetID($0.takeUnretainedValue()) }
+            guard annotationDisplayCandidates.contains(where: { candidate in
+                candidate === displayed || surface.map { id in
+                    CVPixelBufferGetIOSurface(candidate).map { IOSurfaceGetID($0.takeUnretainedValue()) } == id
+                } == true
+            }) else { return }
+            provedAnnotationGeometry = (stream, width, height)
+        }
+        guard let state = annotationDeclaration, state.canvasBinding?.stream == stream,
+              state.width == width, state.height == height else { return }
+        collaboration.setCanvas(state.canvasGeneration ?? 0)
+    }
+
+    private var waitingForAnnotationPresentation: Bool {
+        guard let state = annotationDeclaration, state.canvasBinding?.stream == displayStream,
+              let window, window.isVisible, window.occlusionState.contains(.visible) else { return false }
+        return provedAnnotationGeometry?.stream != displayStream
+            || provedAnnotationGeometry?.width != state.width || provedAnnotationGeometry?.height != state.height
+    }
+
+    func updateAnnotationLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        localAnnotations.frame = bounds
+        remoteAnnotations.frame = bounds
+        let isFlipped = layer?.isGeometryFlipped == true
+        localAnnotations.path = annotationPath(collaboration?.localLayer ?? [], in: pictureRect, flipped: isFlipped)
+        remoteAnnotations.path = annotationPath(collaboration?.remoteLayer ?? [], in: pictureRect, flipped: isFlipped)
+        CATransaction.commit()
+    }
+
+    private func annotationPointer(_ event: NSEvent) {
+        guard let collaboration, collaboration.drawable,
+              let point = normalizedAnnotationPoint(convert(event.locationInWindow, from: nil),
+                                                    in: pictureRect, flipped: isFlipped) else {
+            annotationPrevious = nil
+            return
+        }
+        if collaboration.draw(annotationPrevious.map { [$0, point] } ?? [point]) {
+            annotationPrevious = point
+        }
+    }
     private var displayReadinessRequest: UUID?
     /// The decoded frame most recently handed to the display layer; the curtain is never part of it.
     private(set) var displayedFrame: CVPixelBuffer?
@@ -594,6 +667,14 @@ final class RemoteCanvas: NSView {
         layer?.backgroundColor = NSColor.black.cgColor
         videoLayer.videoGravity = .resizeAspect
         layer?.addSublayer(videoLayer)
+        for (shape, color) in [(remoteAnnotations, NSColor.systemOrange), (localAnnotations, NSColor.systemCyan)] {
+            shape.strokeColor = color.cgColor
+            shape.fillColor = nil
+            shape.lineWidth = 3
+            shape.lineCap = .round
+            layer?.addSublayer(shape)
+        }
+
         remoteCursorView.isHidden = true
         remoteCursorView.wantsLayer = true
         remoteCursorView.layer?.zPosition = 1
@@ -652,6 +733,8 @@ final class RemoteCanvas: NSView {
         onLayout?()
         updateVideoViewport()
         updateLayerFrame()
+        updateAnnotationLayers()
+        updateAnnotationReadiness()
         if videoLayer.status == .failed || displayedFrame == nil || mailbox.hasPendingFrame {
             showLatestFrame()
         }
@@ -980,6 +1063,9 @@ final class RemoteCanvas: NSView {
                            makeDecoder: (PerformanceDiagnostics?) -> MediaCanvasDecoding = { VideoDecoder(diagnostics: $0) }) -> (VideoPacket, @escaping () -> Void) -> Void {
         mediaReceiverID = nil
         displayStream = nil
+        annotationDisplayCandidates.removeAll()
+        provedAnnotationGeometry = nil
+        collaboration?.setCanvas(0)
         mediaReceiver?.stop()
         mediaReceiver = nil
         decoder.stop()
@@ -1022,15 +1108,19 @@ final class RemoteCanvas: NSView {
         let token = UUID()
         mediaReceiverID = token
         let receiver = MediaCanvasReceiver(diagnostics: diagnostics, makeDecoder: makeDecoder, willDisplay: { [weak self] stream in
-            guard let self, self.mediaReceiverID == token else { return }
+            guard let self, self.mediaReceiverID == token, self.displayStream != stream else { return }
             self.displayStream = stream
+            self.annotationPrevious = nil
+            self.annotationDisplayCandidates.removeAll()
+            self.provedAnnotationGeometry = nil
+            self.collaboration?.setCanvas(0)
         }) { [weak self] inbox in
             guard let self, self.mediaReceiverID == token else { return }
             if self.mailbox !== inbox {
                 self.decoder.stop()
                 self.mailbox.stopDiagnostics()
                 self.cancelDisplayReadiness()
-                self.videoLayer.flush()
+                self.videoLayer.flushAndRemoveImage()
                 self.displayedFrame = nil
                 self.formatCache.reset()
                 self.mailbox = inbox
@@ -1055,8 +1145,9 @@ final class RemoteCanvas: NSView {
     }
 
     fileprivate func displayLinkFired(_ link: CADisplayLink) {
+        updateAnnotationReadiness()
         guard mailbox.hasPendingFrame else {
-            link.isPaused = true
+            link.isPaused = !waitingForAnnotationPresentation
             return
         }
         showLatestFrame()
@@ -1120,6 +1211,19 @@ final class RemoteCanvas: NSView {
         }
         videoLayer.enqueue(sample)
         displayedFrame = image
+        if collaboration?.annotationAvailable == true, displayStream != nil {
+            if let last = annotationDisplayCandidates.last,
+               CVPixelBufferGetWidth(last) != CVPixelBufferGetWidth(image)
+                || CVPixelBufferGetHeight(last) != CVPixelBufferGetHeight(image) {
+                annotationDisplayCandidates.removeAll()
+                provedAnnotationGeometry = nil
+                collaboration?.setCanvas(0)
+            }
+            annotationDisplayCandidates.append(image)
+            if annotationDisplayCandidates.count > 4 { annotationDisplayCandidates.removeFirst() }
+            updateAnnotationReadiness()
+            if waitingForAnnotationPresentation { ensureDisplayLink()?.isPaused = false }
+        }
         lastPresentedAt = SessionClock.uptime
         // Enqueue completion does not confirm that the frame has reached the screen.
         diagnostics?.record(.decodeToDisplay, since: received.decodedAt, kind: .video, identifier: received.sequence.map(UInt64.init))
@@ -1149,6 +1253,14 @@ final class RemoteCanvas: NSView {
         canControl = false
         mediaReceiverID = nil
         displayStream = nil
+        annotationDeclaration = nil
+        annotationDisplayCandidates.removeAll()
+        provedAnnotationGeometry = nil
+        annotationDrawing = false
+        annotationGesture = false
+        collaboration?.setCanvas(0)
+        collaboration = nil
+        updateAnnotationLayers()
         mediaReceiver?.stop()
         mediaReceiver = nil
         decoder.stop()
@@ -1502,13 +1614,26 @@ final class RemoteCanvas: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if annotationDrawing, collaboration?.drawable == true {
+            annotationGesture = true
+            annotationPrevious = nil
+            annotationPointer(event)
+            return
+        }
         guard canControl, isRelativeMouseCaptured || pictureRect.contains(convert(event.locationInWindow, from: nil)) else { return }
         let wasFocused = window?.firstResponder === self
         if !wasFocused { window?.makeFirstResponder(self) }
         pointer(event, .down)
         if !wasFocused { reconcileRelativeMouseCapture() }
     }
-    override func mouseUp(with event: NSEvent) { pointer(event, .up) }
+    override func mouseUp(with event: NSEvent) {
+        if annotationGesture {
+            annotationGesture = false
+            annotationPrevious = nil
+            return
+        }
+        pointer(event, .up)
+    }
     override func rightMouseDown(with event: NSEvent) {
         let wasFocused = window?.firstResponder === self
         if !wasFocused { window?.makeFirstResponder(self) }
@@ -1523,7 +1648,10 @@ final class RemoteCanvas: NSView {
         if !wasFocused { reconcileRelativeMouseCapture() }
     }
     override func otherMouseUp(with event: NSEvent) { pointer(event, .up) }
-    override func mouseDragged(with event: NSEvent) { pointer(event, .drag) }
+    override func mouseDragged(with event: NSEvent) {
+        if annotationGesture { annotationPointer(event) }
+        else { pointer(event, .drag) }
+    }
     override func rightMouseDragged(with event: NSEvent) { pointer(event, .drag) }
     override func otherMouseDragged(with event: NSEvent) { pointer(event, .drag) }
     override func scrollWheel(with event: NSEvent) { pointer(event, .scroll) }
