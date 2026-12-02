@@ -52,6 +52,14 @@ public final class QuietDeskAccessibilityService extends AccessibilityService {
         return service != null && service.offersLockScreen();
     }
 
+    static String submitRemoteLockScreen() {
+        QuietDeskAccessibilityService service = ACTIVE.get();
+        if (service == null || !HostCaptureService.isRemoteControlAllowed() || !service.offersLockScreen()) {
+            return "denied";
+        }
+        return service.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) ? "submitted" : "failed";
+    }
+
     static void lockScreenAfterIDSession() {
         QuietDeskAccessibilityService service = ACTIVE.get();
         if (service != null && service.offersLockScreen()) service.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
@@ -120,6 +128,11 @@ public final class QuietDeskAccessibilityService extends AccessibilityService {
         super.onServiceConnected();
         resetPointerState();
         ACTIVE.set(this);
+        HostCaptureService.refreshControlConnection();
+    }
+
+    @Override
+    public void onSystemActionsChanged() {
         HostCaptureService.refreshControlConnection();
     }
 

@@ -327,6 +327,10 @@ async fn desktop(
     let (ack, mut decoded) = mpsc::unbounded_channel();
     session.shared.lock().unwrap().ack_sender = Some(ack);
     let mut platform = BridgeViewerPlatform {
+        #[cfg(target_os = "android")]
+        recorder: crate::recording::VideoRecorder::default(),
+        #[cfg(target_os = "android")]
+        recording_writing: false,
         shared: session.clone(),
         video_capabilities: Default::default(),
         identity: None,

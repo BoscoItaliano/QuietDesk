@@ -21,6 +21,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
@@ -115,7 +116,26 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
     private static final String IME_SENTINEL = "\u200B";
     private static final int REQ_PICK_SEND_FILES = 401;
-    private static final long[] QUALITY_PRESETS = {4, 8, 15, 30};
+    private static final int REQ_PICK_SAVE_FILES = 402;
+    private ArrayList<String> receivedFiles;
+    private ArrayList<String> exportingFiles;
+    private boolean savingReceivedFiles;
+    private enum BitratePreset {
+        SMOOTH("流畅", 4, "android.smooth"),
+        HD("高清", 8, "android.hd"),
+        ULTRA_HD("超清", 15, "android.ultraHD"),
+        ORIGINAL("原画", 30, "android.original");
+
+        final String title;
+        final long megabits;
+        final String id;
+
+        BitratePreset(String title, long megabits, String id) {
+            this.title = title;
+            this.megabits = megabits;
+            this.id = id;
+        }
+    }
 
     private static final long FLAG_CONTROL = (1L << 18) | 0x01L;
     private static final long FLAG_SHIFT = (1L << 17) | 0x02L;
@@ -229,6 +249,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean supportsSessionUnlock;
     private boolean remoteScreenLocked;
     private boolean supportsDesktopActions;
+    private JSONObject sessionPermissions;
+    private boolean supportsSystemSummary;
+    private boolean supportsChat;
+    private final SessionChatPanel chat = new SessionChatPanel();
+    private boolean supportsRecording;
+    private TextView recordingBadge;
+    private AlertDialog systemSummaryDialog;
     private boolean supportsShowDesktop;
     private boolean supportsLockScreenAction;
     private boolean supportsRestartSystem;
@@ -314,6 +341,15 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            receivedFiles = savedInstanceState.getStringArrayList("receivedFiles");
+            exportingFiles = savedInstanceState.getStringArrayList("exportingFiles");
+        }
+        File directory = new File(getFilesDir(), "session_clipboard/recordings");
+        File[] existingRecordings = directory.listFiles((parent, name) -> name.endsWith(".mp4"));
+        if (existingRecordings != null) {
+            for (File file : existingRecordings) addExportPath(file.getAbsolutePath());
+        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         store = new DeviceRecordStore(this);
@@ -888,6 +924,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
         params.bottomMargin = dp(12);
         stageLayout.addView(transientMessage, params);
         transientMessage.setVisibility(View.GONE);
+
+        recordingBadge = SessionWidgets.text(this, "", 14, SessionPalette.LABEL, true);
+        recordingBadge.setPadding(dp(12), dp(12), dp(12), dp(12));
+        recordingBadge.setBackground(SessionWidgets.shape(this, SessionPalette.TOAST, 10));
+        recordingBadge.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        recordingBadge.setOnClickListener(v -> sendCommandJson("{\"op\":\"stopRecording\"}"));
+        FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+        badgeParams.setMargins(dp(8), dp(8), dp(8), 0);
+        stageLayout.addView(recordingBadge, badgeParams);
+        recordingBadge.setVisibility(View.GONE);
     }
 
     private void showTransientMessage(String text, int color, long duration) {
@@ -1494,7 +1540,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     public boolean canInjectControl() {
-        return connected && hostCanControl && !viewOnly;
+        return connected && hostCanControl && allows("input") && !viewOnly;
+    }
+
+    private boolean allows(String permission) {
+        return sessionPermissions == null || sessionPermissions.optBoolean(permission);
     }
 
     @Override
@@ -1566,8 +1616,18 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putStringArrayList("receivedFiles", receivedFiles);
+        state.putStringArrayList("exportingFiles", exportingFiles);
+    }
+
+    @Override
     protected void onStop() {
         started = false;
+        if (sessionHandle != 0) sendCommandJson("{\"op\":\"stopRecording\"}");
+        chat.close();
+        closeSystemSummary();
         if (touchController != null) {
             touchController.cancelInteractions();
             touchController.releasePointerCaptureIfHeld();
@@ -1652,7 +1712,43 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 }
                 String kind = ev.optString("event", "");
                 switch (kind) {
+                    case "sessionCapabilities": {
+                        supportsSystemSummary = ev.optBoolean("systemSummary");
+                        supportsChat = ev.optBoolean("chat");
+                        supportsRecording = ev.optBoolean("recording");
+                        break;
+                    }
+                    case "chatPeer", "chatLocal", "chatText": {
+                        chat.receive(ev);
+                        break;
+                    }
+                    case "recording": {
+                        showRecordingState(ev);
+                        break;
+                    }
+                    case "systemSummary": {
+                        showSystemSummary(ev);
+                        break;
+                    }
+                    case "sessionPermissions": {
+                        sessionPermissions = ev.isNull("sessionID") ? null : ev;
+                        chat.permission(sessionPermissions != null && allows("chat"));
+                        if (sessionPermissions == null || !allows("systemSummary")) closeSystemSummary();
+                        if (!canInjectControl()) {
+                            touchController.cancelInteractions();
+                            clearAllStickyModifiers();
+                        }
+                        updateSessionChrome();
+                        refreshOperationsPage(true);
+                        break;
+                    }
                     case "connected": {
+                        sessionPermissions = null;
+                        supportsSystemSummary = false;
+                        supportsChat = false;
+                        supportsRecording = false;
+                        chat.reset();
+                        closeSystemSummary();
                         connected = true;
                         hostCanControl = ev.optBoolean("canControl", false);
                         supportsLiveSettings = ev.optBoolean("liveSettings", false);
@@ -1825,8 +1921,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     }
                     case "desktopAction": {
                         String err = ev.isNull("error") ? null : ev.optString("error", null);
-                        if (err != null && !err.isEmpty()) {
-                            showTransientMessage("操作失败：" + err, SessionPalette.LABEL, 5000);
+                        String outcome = ev.optString("powerOutcome", "");
+                        String message = switch (outcome) {
+                            case "submitted" -> "远端系统已接受操作请求";
+                            case "denied" -> "电源操作被拒绝";
+                            case "failed" -> "电源操作提交失败";
+                            case "unconfirmed" -> "电源操作结果未确认";
+                            default -> err == null ? null : "操作失败";
+                        };
+                        if (message != null) {
+                            showTransientMessage(err == null ? message : err, SessionPalette.LABEL, 5000);
                         }
                         break;
                     }
@@ -1863,10 +1967,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     case "filesReceived": {
                         boolean ok = ev.optBoolean("success", false);
                         JSONArray paths = ev.optJSONArray("paths");
-                        int count = paths != null ? paths.length() : 0;
-                        Toast.makeText(
-                                this,
-                                ok ? ("已接收并保存 " + count + " 个文件") : "接收文件保存时部分失败",
+                        if (paths != null && paths.length() > 0) {
+                            for (int path = 0; path < paths.length(); path++) {
+                                addExportPath(paths.getString(path));
+                            }
+                            refreshOperationsPage(true);
+                        }
+                        Toast.makeText(this, ok ? "文件已接收，可在「更多」中选择保存位置" : "部分文件接收失败",
                                 Toast.LENGTH_LONG).show();
                         break;
                     }
@@ -2040,8 +2147,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void openOperationsPage(OperationsPage page) {
         if (page == OperationsPage.DISPLAY && operationsPage != OperationsPage.RESOLUTION) {
             customBitrate = true;
-            for (long preset : QUALITY_PRESETS) {
-                if (appliedMbps == preset) customBitrate = false;
+            for (BitratePreset preset : BitratePreset.values()) {
+                if (appliedMbps == preset.megabits) customBitrate = false;
             }
         }
         operationsPage = page;
@@ -2133,8 +2240,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean control = canInjectControl();
         boolean display = supportsLiveSettings || !remoteDisplays.isEmpty();
         boolean security = supportsSessionEffects || (supportsSessionUnlock && hostCanControl) || control;
-        boolean more = supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions)) || touchController.getZoomScale() > 1.02f;
-        boolean system = control && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
+        boolean more = supportsRecording || supportsChat || receivedFiles != null || supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions)) || touchController.getZoomScale() > 1.02f;
+        boolean system = control && allows("power") && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
         if (control || display || security || more || system) addSection("操作");
         if (control) {
             LinearLayout card = SessionWidgets.card(this);
@@ -2234,9 +2341,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 quality.addView(sliderRow);
             } else {
                 int selected = -1;
-                for (int i = 0; i < QUALITY_PRESETS.length; i++) if (QUALITY_PRESETS[i] == appliedMbps) selected = i;
-                LinearLayout presets = SessionWidgets.segments(this, new String[] {"流畅\n4M", "高清\n8M", "超清\n15M", "原画\n30M"},
-                        selected, index -> sendQuality(appliedLongestEdge, appliedFps, QUALITY_PRESETS[index]));
+                BitratePreset[] choices = BitratePreset.values();
+                String[] labels = new String[choices.length];
+                for (int i = 0; i < choices.length; i++) {
+                    BitratePreset choice = choices[i];
+                    labels[i] = choice.title + "\n" + choice.megabits + "M";
+                    if (choice.megabits == appliedMbps) selected = i;
+                }
+                LinearLayout presets = SessionWidgets.segments(this, labels, selected, index -> {
+                    BitratePreset choice = choices[index];
+                    sendQuality(appliedLongestEdge, appliedFps, choice.megabits, choice.id);
+                });
                 LinearLayout.LayoutParams presetParams = new LinearLayout.LayoutParams(-1, dp(58));
                 presetParams.setMargins(dp(5), 0, dp(5), dp(5));
                 quality.addView(presets, presetParams);
@@ -2293,12 +2408,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void sendQuality(long edge, long fps, long mbps) {
+        sendQuality(edge, fps, mbps, null);
+    }
+
+    private void sendQuality(long edge, long fps, long mbps, String presetId) {
         try {
             JSONObject cmd = new JSONObject();
             cmd.put("op", "quality");
             cmd.put("longestEdge", edge);
             cmd.put("framesPerSecond", fps);
             cmd.put("megabits", mbps);
+            cmd.put("presetId", presetId);
             NativeBridge.viewerCommand(sessionHandle, cmd.toString());
         } catch (JSONException ignored) {}
     }
@@ -2347,6 +2467,22 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void buildMorePage() {
         LinearLayout card = SessionWidgets.card(this);
+        if (supportsRecording && sessionPermissions != null && allows("recording")) {
+            boolean active = recordingBadge.getVisibility() == View.VISIBLE;
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, active ? "停止录制" : "录制到本机",
+                    active ? null : "H.264 视频", true, () -> {
+                        if (active) sendCommandJson("{\"op\":\"stopRecording\"}");
+                        else showRecordingRequest();
+                    }));
+        }
+        if (supportsChat && sessionPermissions != null) {
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "会话聊天", null, true,
+                    () -> chat.show(this, allows("chat"), this::sendChatCommand)));
+        }
+        if (receivedFiles != null && exportingFiles == null && !savingReceivedFiles) {
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "保存文件到所选目录",
+                    receivedFiles.size() + " 项", true, this::chooseReceivedFilesDirectory));
+        }
         if (supportsClipboardSync) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "剪贴板与文件", null, true, this::showClipboardAndFilesDialog));
         if (supportsInputActions && canInjectControl()) SessionWidgets.addRow(card,
                 SessionWidgets.row(this, 0, "切换远端输入源", null, false,
@@ -2374,6 +2510,61 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (touchController.getZoomScale() > 1.02f) SessionWidgets.addRow(card,
                 SessionWidgets.row(this, 0, "重置画面缩放", null, false, touchController::resetZoom));
         if (card.getChildCount() > 0) addBlock(card);
+    }
+
+    private void addExportPath(String path) {
+        if (receivedFiles == null) receivedFiles = new ArrayList<>();
+        if (!receivedFiles.contains(path)) receivedFiles.add(path);
+    }
+
+    private void showRecordingRequest() {
+        new AlertDialog.Builder(this).setTitle("请求录制会话")
+                .setMessage("对方同意后才会写入文件。保存 H.264 视频。声音和独立光标不写入。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("向对方请求", (d, w) -> sendCommandJson("{\"op\":\"startRecording\"}"))
+                .show();
+    }
+
+    private void showRecordingState(JSONObject event) {
+        String recordingState = event.optString("state");
+        String indicator = switch (recordingState) {
+            case "pending" -> "等待录制同意 · 取消";
+            case "approved" -> "已同意 · 等待关键帧";
+            case "writing" -> "正在录制 · 停止";
+            default -> null;
+        };
+        recordingBadge.setText(indicator);
+        recordingBadge.setVisibility(indicator == null ? View.GONE : View.VISIBLE);
+        if (indicator != null) recordingBadge.bringToFront();
+        JSONArray segments = event.optJSONArray("segments");
+        int count = segments == null ? 0 : segments.length();
+        for (int index = 0; index < count; index++) addExportPath(segments.optString(index));
+        String error = event.isNull("error") ? "" : event.optString("error");
+        String result = switch (recordingState) {
+            case "denied" -> "录制未获同意";
+            case "failed", "stopped" -> count > 0 ? "已完成 " + count + " 段，可选择保存目录" : "没有已完成的录制片段";
+            default -> null;
+        };
+        if (result != null && started) {
+            String message = error.isEmpty() ? result : error + "。 " + result;
+            if (count > 0) {
+                new AlertDialog.Builder(this).setTitle("录制结束").setMessage(message)
+                        .setNegativeButton("稍后", null)
+                        .setPositiveButton("选择目录", (d, w) -> chooseReceivedFilesDirectory())
+                        .show();
+            } else {
+                showTransientMessage(message, SessionPalette.LABEL, 4000);
+            }
+        }
+        refreshOperationsPage(true);
+    }
+
+    private void sendChatCommand(Boolean consent, String text) {
+        try {
+            JSONObject command = consent == null ? new JSONObject().put("op", "sendChat").put("text", text)
+                    : new JSONObject().put("op", "chatConsent").put("allowed", consent);
+            NativeBridge.viewerCommand(sessionHandle, command.toString());
+        } catch (JSONException ignored) {}
     }
 
     private void buildSystemPage() {
@@ -2404,9 +2595,40 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 }).show();
     }
 
+    private void closeSystemSummary() {
+        if (systemSummaryDialog != null) systemSummaryDialog.dismiss();
+        systemSummaryDialog = null;
+    }
+
+    private void showSystemSummary(JSONObject event) {
+        closeSystemSummary();
+        if (!started || sessionPermissions == null || !allows("systemSummary")) return;
+        JSONObject summary = event.optJSONObject("summary");
+        String message;
+        if (summary == null) {
+            if (event.isNull("failure")) return;
+            message = "denied".equals(event.optString("failure")) ? "对方未允许查看系统摘要" : "未能获取系统摘要";
+        } else {
+            List<String> detail = new ArrayList<>();
+            if (!summary.isNull("osVersion")) detail.add("系统版本  " + summary.optString("osVersion"));
+            if (!summary.isNull("architecture")) detail.add("处理器架构  " + summary.optString("architecture"));
+            if (!summary.isNull("hardwareModel")) detail.add("型号  " + summary.optString("hardwareModel"));
+            if (!summary.isNull("logicalProcessors")) detail.add("逻辑处理器  " + summary.optInt("logicalProcessors"));
+            if (!summary.isNull("memoryMib")) detail.add("内存  " + summary.optInt("memoryMib") + " MiB");
+            message = String.join("\n", detail);
+        }
+        systemSummaryDialog = new AlertDialog.Builder(this).setTitle("远端系统摘要")
+                .setMessage(message).setPositiveButton("关闭", null).show();
+    }
+
     private void buildConnectionPage() {
         LinearLayout card = SessionWidgets.card(this);
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "设备", currentHostName(), false, null));
+        if (supportsSystemSummary && sessionPermissions != null) {
+            boolean allowed = allows("systemSummary");
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "远端系统摘要", allowed ? null : "等待对方许可",
+                    allowed, allowed ? () -> sendCommandJson("{\"op\":\"systemSummary\"}") : null));
+        }
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "状态", "已连接", false, null));
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "本机型号", Build.MODEL + " · Android " + Build.VERSION.RELEASE, false, null));
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "实际线路", liveRouteLabel(), false, null));
@@ -2424,9 +2646,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean sendDesktopAction(String action) {
         boolean supported = switch (action) {
             case "showDesktop" -> supportsShowDesktop;
-            case "lockScreen" -> supportsLockScreenAction;
-            case "restartSystem" -> supportsRestartSystem;
-            case "shutDownSystem" -> supportsShutDownSystem;
+            case "lockScreen" -> supportsLockScreenAction && allows("power");
+            case "restartSystem" -> supportsRestartSystem && allows("power");
+            case "shutDownSystem" -> supportsShutDownSystem && allows("power");
             default -> supportsDesktopActions;
         };
         if (supported && canInjectControl()) {
@@ -2557,9 +2779,53 @@ public final class SessionActivity extends Activity implements TouchInputControl
         startActivityForResult(intent, REQ_PICK_SEND_FILES);
     }
 
+    private void chooseReceivedFilesDirectory() {
+        if (receivedFiles == null || exportingFiles != null || savingReceivedFiles) return;
+        exportingFiles = new ArrayList<>(receivedFiles);
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_SAVE_FILES);
+        } catch (android.content.ActivityNotFoundException error) {
+            exportingFiles = null;
+            Toast.makeText(this, "系统文件选择器不可用", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void saveReceivedFiles(Uri directory) {
+        ArrayList<String> batch = exportingFiles;
+        exportingFiles = null;
+        if (batch == null || directory == null || !DocumentsContract.isTreeUri(directory)) {
+            refreshOperationsPage(true);
+            return;
+        }
+        savingReceivedFiles = true;
+        refreshOperationsPage(true);
+        new Thread(() -> {
+            ArrayList<String> remaining = ReceivedFileExport.save(getContentResolver(), directory, batch);
+            runOnUiThread(() -> {
+                savingReceivedFiles = false;
+                if (receivedFiles != null) {
+                    batch.removeAll(remaining);
+                    receivedFiles.removeAll(batch);
+                    if (receivedFiles.isEmpty()) receivedFiles = null;
+                }
+                if (!isDestroyed()) {
+                    refreshOperationsPage(true);
+                    int saved = batch.size();
+                    String message = remaining.isEmpty() ? "已保存 " + saved + " 项"
+                            : "已保存 " + saved + " 项，另有 " + remaining.size() + " 项未完成，可重新选择保存位置";
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "quietdesk-file-export").start();
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_SAVE_FILES) {
+            saveReceivedFiles(resultCode == RESULT_OK && data != null ? data.getData() : null);
+            return;
+        }
         if (requestCode != REQ_PICK_SEND_FILES || resultCode != Activity.RESULT_OK || data == null || sessionHandle == 0) {
             return;
         }
@@ -2656,7 +2922,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         new AlertDialog.Builder(this)
                 .setTitle("接收远端文件确认")
                 .setMessage(sb.toString().trim())
-                .setPositiveButton("接收保存", (d, w) -> {
+                .setPositiveButton("接收", (d, w) -> {
                     responded[0] = true;
                     sendCommandJson("{\"op\":\"respondFileOffer\",\"accept\":true}");
                 })

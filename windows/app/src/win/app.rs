@@ -435,7 +435,7 @@ pub(super) async fn serve_host_with_account(
     let remember = |options: &Mutex<HostOptions>, command: &HostCommand| match command {
         HostCommand::AllowControl(allowed) => options.lock().unwrap().allow_control = *allowed,
         HostCommand::Clipboard(enabled) => options.lock().unwrap().clipboard = *enabled,
-        HostCommand::End | HostCommand::SelectDisplay(_) | HostCommand::RefreshDisplays | HostCommand::Tool(..) => {}
+        HostCommand::End | HostCommand::SelectDisplay(_) | HostCommand::RefreshDisplays | HostCommand::RefreshToolPolicy | HostCommand::Tool(..) => {}
     };
     loop {
         let mut waiting = JoinSet::new();

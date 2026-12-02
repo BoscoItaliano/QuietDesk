@@ -22,7 +22,7 @@ use crate::messages::{
     VideoCodec, VideoStreamState, device_display_name,
 };
 use crate::peer::{PeerEvent, PeerHandle};
-use crate::session_permissions::{SessionPermission, SessionPermissionTicket};
+use crate::session_permissions::{SessionPermission, SessionPermissionBinding, SessionPermissionGate, SessionPermissionTicket};
 use crate::session_recording::RecordingStatus;
 use crate::session_system_summary::{SessionSummaryFailure, SessionSummaryOutcome};
 use crate::session_tools::{HostToolCommand, HostTools, SessionToolEvent};
@@ -317,6 +317,25 @@ pub trait HostPlatform {
     fn session_tool_binding(&self) -> Option<(String, String)> {
         None
     }
+    fn shared_session_policy(&self) -> Option<(SessionPermissionBinding, Arc<SessionPermissionGate>)> {
+        None
+    }
+    fn session_authorized(&self) -> bool {
+        true
+    }
+    fn recording_accepts_remote_audio(&self) -> bool {
+        true
+    }
+    fn reports_async_power_outcomes(&self) -> bool {
+        false
+    }
+    fn submit_power_action(
+        &mut self,
+        _action: RemoteDesktopAction,
+        _ticket: Option<SessionPermissionTicket>,
+    ) -> impl Future<Output = DesktopPowerOutcome> + Send {
+        std::future::ready(DesktopPowerOutcome::Unconfirmed)
+    }
     fn system_summary(&mut self) -> SessionSummaryOutcome {
         Err(SessionSummaryFailure::Unavailable)
     }
@@ -455,6 +474,7 @@ pub enum HostCommand {
     SelectDisplay(Option<u32>),
     RefreshDisplays,
     Tool(Uuid, HostToolCommand),
+    RefreshToolPolicy,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -488,6 +508,7 @@ type PendingInputAction = Pin<Box<dyn Future<Output = Result<InputActionOutcome>
 struct HostSession<'a, P: HostPlatform> {
     assist: Option<&'a AssistScope>,
     tools: Option<HostTools>,
+    published_tool_revision: Option<u64>,
     capabilities: SessionCapabilities,
     peer: &'a PeerHandle,
     platform: &'a mut P,
@@ -625,10 +646,14 @@ async fn run_session<P: HostPlatform>(
     let mut session = HostSession {
         assist,
         tools: if assist.is_none() {
-            platform.session_tool_binding().map(|(actor, target)| HostTools::new(actor, target, options.allow_control, options.clipboard))
+            platform
+                .shared_session_policy()
+                .map(|(binding, gate)| HostTools::shared(binding, gate))
+                .or_else(|| platform.session_tool_binding().map(|(actor, target)| HostTools::new(actor, target, options.allow_control, options.clipboard)))
         } else {
             None
         },
+        published_tool_revision: None,
         capabilities: SessionCapabilities::host(false, &[]),
         supports_audio: assist.is_none() && platform.supports_audio_capture(),
         audio: HostAudio::default(),
@@ -699,6 +724,9 @@ async fn run_session<P: HostPlatform>(
 
 impl<P: HostPlatform> Drop for HostSession<'_, P> {
     fn drop(&mut self) {
+        if let Some(tools) = &self.tools {
+            tools.end();
+        }
         if let Some(scope) = self.assist {
             scope.gate.end();
             self.peer.abort();
@@ -809,6 +837,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                         self.clipboard.as_ref().map_or(Ok(()), |copy| copy.preferences(enabled, !self.paused))
                             .and_then(|()| self.update_tool_policy(events))
                     }
+                    Some(HostCommand::RefreshToolPolicy) => self.publish_tool_policy(events),
                     Some(HostCommand::Tool(id, command)) => self.tool_command(id, command, events).await,
                     Some(HostCommand::RefreshDisplays) => self.change_display(DisplayChange::Refresh, events).await,
                     Some(HostCommand::SelectDisplay(id)) => self.change_display(DisplayChange::Local(id), events).await,
@@ -1452,30 +1481,30 @@ impl<P: HostPlatform> HostSession<'_, P> {
         Ok(())
     }
 
-    fn publish_tool_policy(&self, events: &impl Fn(HostEvent)) -> Result<()> {
-        if let Some(tools) = &self.tools
-            && let Some(snapshot) = tools.snapshot().message(&self.capabilities)?
-        {
-            self.peer.send(&snapshot)?;
-            events(HostEvent::Tool(tools.event(&self.capabilities)));
+    fn publish_tool_policy(&mut self, events: &impl Fn(HostEvent)) -> Result<()> {
+        if let Some(tools) = &self.tools {
+            let snapshot = tools.snapshot();
+            if self.published_tool_revision != Some(snapshot.revision)
+                && let Some(message) = snapshot.message(&self.capabilities)?
+            {
+                self.peer.send(&message)?;
+                self.published_tool_revision = Some(snapshot.revision);
+                events(HostEvent::Tool(tools.event(snapshot, &self.capabilities)));
+            }
         }
         Ok(())
     }
 
     fn update_tool_policy(&mut self, events: &impl Fn(HostEvent)) -> Result<()> {
         if let Some(tools) = &mut self.tools {
-            let revision = tools.snapshot().revision;
             tools.update(self.options.allow_control, self.options.clipboard);
-            if revision != tools.snapshot().revision {
-                self.publish_tool_policy(events)?;
-            }
         }
-        Ok(())
+        self.publish_tool_policy(events)
     }
 
     async fn tool_command(&mut self, id: Uuid, command: HostToolCommand, events: &impl Fn(HostEvent)) -> Result<()> {
         let Some(tools) = &mut self.tools else { return Ok(()) };
-        if tools.snapshot().session_id != id {
+        if !self.platform.session_authorized() || tools.snapshot().session_id != id {
             return Ok(());
         }
         match command {
@@ -1505,8 +1534,16 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 Ok(())
             }
             HostToolCommand::StopRecording => self.stop_recording(false, events),
+            HostToolCommand::StopRecordingTicket(ticket) => {
+                if tools.matches_recording(ticket) {
+                    self.stop_recording(false, events)?;
+                }
+                Ok(())
+            }
             command => {
-                if let Some(event) = tools.command_chat(command, self.peer)? {
+                let event = tools.command_chat(command, self.peer)?;
+                self.publish_tool_policy(events)?;
+                if let Some(event) = event {
                     events(HostEvent::Tool(event));
                 }
                 Ok(())
@@ -1646,6 +1683,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 _ => return Ok(()),
             }
         }
+        if !self.platform.session_authorized() {
+            return Err(self.end());
+        }
         match message.kind {
             MessageKind::CapabilityOffer => {
                 if let Some(reply) = self.capabilities.receive(&message.payload)? {
@@ -1669,7 +1709,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
             }
             MessageKind::RecordingRequest | MessageKind::RecordingStop => {
                 if let Some(tools) = &mut self.tools
-                    && let Some(status) = tools.recording_message(&message, self.paused || self.state.is_none(), self.peer)?
+                    && let Some(status) =
+                        tools.recording_message(&message, self.paused || self.state.is_none(), self.platform.recording_accepts_remote_audio(), self.peer)?
                 {
                     events(HostEvent::Tool(SessionToolEvent::Recording(status)));
                 }
@@ -1826,24 +1867,24 @@ impl<P: HostPlatform> HostSession<'_, P> {
             MessageKind::DesktopActionRequest if self.platform.supports_desktop_actions() => {
                 let req: DesktopActionRequest = message.read_json()?;
                 let action = req.action;
-                let (outcome, error) = if self.paused || self.state.is_none() || (self.tools.is_none() && !self.options.allow_control) {
+                let required = action.required_session_permissions();
+                let ticket = self.tools.as_ref().and_then(|tools| tools.authorize(required));
+                let allowed = self.tools.as_ref().map_or(self.options.allow_control, |_| ticket.is_some());
+                let (outcome, error) = if self.paused || self.state.is_none() || !allowed {
                     (DesktopPowerOutcome::Denied, Some("当前未允许远端控制".into()))
                 } else if action == RemoteDesktopAction::ShowDesktop && !self.platform.supports_show_desktop() {
                     (DesktopPowerOutcome::Failed, Some("当前系统不支持显示远端桌面".into()))
                 } else if action.is_power_action() && !self.platform.supports_system_action(action) {
                     (DesktopPowerOutcome::Failed, Some("当前系统不支持该远端操作".into()))
+                } else if action.is_power_action() && self.platform.reports_async_power_outcomes() {
+                    self.release_input();
+                    (self.platform.submit_power_action(action, ticket).await, None)
                 } else {
-                    let result = if let Some(tools) = &self.tools {
-                        let required = action.required_session_permissions();
-                        if let Some(ticket) = tools.authorize(required) {
-                            self.release_input();
-                            self.tools.as_ref().unwrap().commit(&ticket, required, || self.platform.desktop_action(action))
-                        } else {
-                            None
-                        }
-                    } else {
-                        self.release_input();
-                        Some(self.platform.desktop_action(action))
+                    self.release_input();
+                    let result = match self.tools.as_ref().zip(ticket.as_ref()) {
+                        Some((tools, ticket)) if !tools.has_shared_policy() => tools.commit(ticket, required, || self.platform.desktop_action(action)),
+                        // Android's bridge validates the latest permission under its event queue lock.
+                        _ => Some(self.platform.desktop_action(action)),
                     };
                     match result {
                         Some(Ok(())) => (DesktopPowerOutcome::Submitted, None),

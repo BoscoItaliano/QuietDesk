@@ -1908,13 +1908,13 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 }
                 id if canvas.connected && !canvas.closing && (MENU_PRESET..MENU_PRESET + SESSION_QUALITY_PRESETS.len()).contains(&id) => {
                     let (_, settings, preset) = SESSION_QUALITY_PRESETS[id - MENU_PRESET];
-                    canvas.send(ViewerCommand::QualityPreset(settings, preset));
+                    canvas.send(ViewerCommand::QualityPreset(settings, preset.into()));
                 }
                 id if canvas.connected && !canvas.closing && (MENU_QUALITY..MENU_QUALITY + VIEWER_QUALITIES.len()).contains(&id) => {
                     let index = id - MENU_QUALITY;
                     let settings = VIEWER_QUALITIES[index].1;
                     canvas.send(match index {
-                        0 => ViewerCommand::QualityPreset(settings, "dataSaver"),
+                        0 => ViewerCommand::QualityPreset(settings, "dataSaver".into()),
                         _ => ViewerCommand::Quality(settings),
                     });
                 }
