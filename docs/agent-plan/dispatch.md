@@ -13,12 +13,12 @@
 | [RWP-03　实机台账与用户主动导出诊断](cards/RWP-03.md) | 质量 | 可直接开始 | 四端已接入，移动模拟器已验，物理机基线待验 |
 | [RWP-04　用户设备与受管主机身份关联](cards/RWP-04.md) | 服务端 | 可直接开始 | 服务端与 Go 内核已验收 |
 | [RWP-05　可选的 Windows 受管安装与服务生命周期](cards/RWP-05.md) | Windows | RWP-03 | 受管包与权限边界已验，原生 Windows 生命周期待验 |
-| [RWP-06　锁屏、登录及重启后的会话恢复](cards/RWP-06.md) | Windows | RWP-01、RWP-05 | 待领取 |
+| [RWP-06　锁屏、登录及重启后的会话恢复](cards/RWP-06.md) | Windows | RWP-01、RWP-05 | 开发中 |
 | [RWP-07　机器身份、可见性和撤销](cards/RWP-07.md) | Windows | RWP-04、RWP-06 | 待领取 |
 | [RWP-08　服务更新、回滚和卸载](cards/RWP-08.md) | Windows | RWP-07 | 待领取 |
 | [RWP-09　隐私屏、静音、结束锁屏和本地控制](cards/RWP-09.md) | Windows | RWP-01、RWP-05 | 待领取 |
 | [RWP-10　Rust 主控画质协商](cards/RWP-10.md) | 协议 | RWP-01 | 画质协商已验；物理高刷待验 |
-| [RWP-11　Windows HEVC 与高刷新率](cards/RWP-11.md) | 媒体 | RWP-10 | HEVC 候选待集成；90/120 Hz 实现及实机验收待完成 |
+| [RWP-11　Windows HEVC 与高刷新率](cards/RWP-11.md) | 媒体 | RWP-10 | HEVC 双端接入与回退已合并；仍限 60 fps，暂无高刷实机 |
 | [RWP-12　Windows 主控工具与线路入口补差](cards/RWP-12.md) | Windows | RWP-01 | 开发中 |
 | [RWP-13　macOS 被控连接生命周期拆分](cards/RWP-13.md) | Apple | RWP-02 | 入站生命周期与双窗隔离已验，真实采集与 TCC 待验 |
 | [RWP-14　macOS 重启后可达性与登录态交接](cards/RWP-14.md) | Apple | RWP-04、RWP-13 | 开发中 |
@@ -40,7 +40,7 @@
 | [RWP-25　Apple 设备列表、同步与唤醒](cards/RWP-25.md) | Apple | RWP-23、RWP-24 | 待领取 |
 | [RWP-26　Windows 与 Android 设备列表](cards/RWP-26.md) | 移动 | RWP-23、RWP-24 | 待领取 |
 | [RWP-27　一次性临时协助邀请](cards/RWP-27.md) | 服务端 | 可直接开始 | 已验收服务端与内核，原生交互归 28 |
-| [RWP-28　临时协助精简包与主控入口](cards/RWP-28.md) | 桌面 | RWP-27、RWP-18 | Win 求助＋Mac 主控已入 main；Mac 求助验收中，移动主控开发中 |
+| [RWP-28　临时协助精简包与主控入口](cards/RWP-28.md) | 桌面 | RWP-27、RWP-18 | Win/Mac 求助端与 Mac 主控已合并；移动主控开发中，物理机待验 |
 | [RWP-29　日常协助里程碑联调](cards/RWP-29.md) | 质量 | RWP-19、RWP-20、RWP-21、RWP-22、RWP-25、RWP-26、RWP-28 | 待领取 |
 
 ## C　多人、多屏与会话工具
@@ -92,7 +92,7 @@
 | [RWP-57　Linux X11 被控](cards/RWP-57.md) | Linux | RWP-55 | 待领取 |
 | [RWP-58　Wayland 被控与恢复边界](cards/RWP-58.md) | Linux | RWP-55 | 待领取 |
 | [RWP-59　浏览器端到端互通原型](cards/RWP-59.md) | Web | RWP-01 | 双浏览器原型已验；新版主机 WebRTC 配对方案已选定 |
-| [RWP-60　中继浏览器入口和短期网页设备](cards/RWP-60.md) | Web | RWP-59、RWP-04 | 开发中，首次使用主机二维码或指纹配对 |
+| [RWP-60　中继浏览器入口和短期网页设备](cards/RWP-60.md) | Web | RWP-59、RWP-04 | Mac 主机二维码／指纹配对切片已验；账号接入、复用信任及双公网待验 |
 | [RWP-61　网页主控首个闭环](cards/RWP-61.md) | Web | RWP-60 | 待领取 |
 | [RWP-62　网页端文件、剪贴板与协作](cards/RWP-62.md) | Web | RWP-61、RWP-18 | 待领取 |
 | [RWP-63　iPhone/iPad 发起仅观看共享](cards/RWP-63.md) | 移动 | RWP-01、RWP-03 | 待领取 |
@@ -172,6 +172,10 @@
 - **05 / 10 / 13 / 18 / 21** 分别包含 `c1fcb8a`、`d5b0a9e`、`4cef90e`、`82fbcf0`、`900625e`。Windows 受管包仅在显式选择后安装，保护目录以外登记服务被拒；Wine 无法执行完整的受管服务配置。RWP-18 的权限撤回、重授权后旧票失效以及拒录零写入均已复测。iOS 模拟器录制经独立解码，本批只验证视频。
 - **28** 的 Win 求助＋Mac 技术员切片（`57118c8`、`dcde218`）已完成通过隔离服务和 TLS 中继的首帧、单独授予/撤回键鼠、结束与旧码失效检查。洁净物理 Windows 与已有配对机器待验。[首个切片](cards/RWP-28-win-mac.md)
 - **59 / 60** 的 Chrome、WebKit 同机试验都解码了 H.264 首帧，拒绝了被更换的主机身份和错误票据。按 2026-12-02 的产品决定，60 使用新版主机 WebRTC，首次经主机二维码或指纹配对；原型与实际客户端接入分别验收。[浏览器验证](../../prototypes/browser-control/README.md)
+
+- **11** 在 `8309335` 接入 Windows 的 HEVC 首帧探测与 H.264 回退，并在 `a4ce9f6` 合并时保留临时求助授权门。x64 和 ARM64 的整合目标均交叉检查通过；0.7.3 本地候选的高刷放行仍要求支持硬编解码的 GPU、120 Hz 或以上显示器及独立 Windows 实机。用户已确认目前没有这套设备，列为待验。
+- **28 Mac 求助端** 已在 `11a9f85` 实现，`2689571` 合并。独立 bundle 的合成会话验证了主机收到授权后才传画面、键鼠权限可单独撤回、结束及轮询失联后停流。原生系统授权与物理输入待验。[Mac 求助端](cards/RWP-28-mac-guest.md)
+- **60 Mac 主机切片** 已在 `3c6a0eb` 实现，并在 `e445cd5` 合并。主机本地入口为「本机共享 → 浏览器接入」。已用真实 helper、Swift 主机和合成画面验证独立可信网页、主机指纹、一次性邀请、撤销，以及经 TURN 交付的 H.264 静止首帧。网页账号目录、再次访问的主机信任复用及远端公共部署仍需后续切片。[配对与部署](browser-host-pairing.md)
 
 ## 领取登记
 
