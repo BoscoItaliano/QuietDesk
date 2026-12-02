@@ -9,13 +9,14 @@ import (
 )
 
 type Entry struct {
-	ActorKind string
-	ActorID   string
-	AccountID string
-	Action    string
-	Target    string
-	IP        string
-	Detail    map[string]any
+	ActorKind                                                    string
+	ActorID                                                      string
+	AccountID                                                    string
+	Action                                                       string
+	Target                                                       string
+	IP                                                           string
+	Detail                                                       map[string]any
+	OrganizationID, Outcome, CorrelationID, OrganizationResource string
 }
 
 type operator struct{ accountID, ip string }
@@ -42,7 +43,8 @@ func (l Log) Write(ctx context.Context, db store.DBTX, entry Entry) error {
 		return err
 	}
 	_, err = db.ExecContext(ctx, `INSERT INTO audit
-		(at, actor_kind, actor_id, action, target, ip, detail_json, account_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		l.Clock.Now().Unix(), entry.ActorKind, entry.ActorID, entry.Action, entry.Target, entry.IP, string(encoded), entry.AccountID)
+		(at, actor_kind, actor_id, action, target, ip, detail_json, account_id, organization_id, outcome, correlation_id, organization_resource)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?,''), NULLIF(?,''), NULLIF(?,''), NULLIF(?,''))`,
+		l.Clock.Now().Unix(), entry.ActorKind, entry.ActorID, entry.Action, entry.Target, entry.IP, string(encoded), entry.AccountID, entry.OrganizationID, entry.Outcome, entry.CorrelationID, entry.OrganizationResource)
 	return err
 }
