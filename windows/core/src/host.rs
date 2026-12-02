@@ -305,6 +305,8 @@ impl HostCursor {
 
 /// What a host needs from its machine. The session calls these from one task, never concurrently.
 pub trait HostPlatform {
+    fn annotation(&mut self, _points: Option<&[crate::collaboration::Point]>) {}
+
     fn desktop_status(&self) -> std::result::Result<(), DesktopWait> {
         Ok(())
     }
@@ -586,6 +588,10 @@ struct HostSession<'a, P: HostPlatform> {
     video_codec: VideoCodec,
     /// `None` until the stream has started.
     state: Option<VideoStreamState>,
+    collaboration: Option<crate::collaboration::Receiver>,
+    collaboration_started: Instant,
+    binding_generation: u32,
+    capture_generation: Option<std::num::NonZeroU32>,
     canvas_lost: bool,
     canvas_transition: bool,
     stopped: bool,
@@ -739,6 +745,10 @@ async fn run_session<P: HostPlatform>(
         hevc_offered: false,
         video_codec: VideoCodec::H264,
         state: None,
+        collaboration: None,
+        collaboration_started: Instant::now(),
+        binding_generation: 0,
+        capture_generation: None,
         canvas_lost: false,
         canvas_transition: false,
         stopped: false,
@@ -790,6 +800,7 @@ async fn run_session<P: HostPlatform>(
 
 impl<P: HostPlatform> Drop for HostSession<'_, P> {
     fn drop(&mut self) {
+        self.platform.annotation(None);
         if let Some(tools) = &self.tools {
             tools.end();
         }
@@ -1026,7 +1037,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let result = self.platform.configure_codec(settings, codec, FrameSink { frames: sender, window: self.window.clone() }).await;
         self.audio.configuration_finished(self.peer)?;
         let (state, codec) = result?;
-        if state.canvas_generation.is_some() && previous.and_then(|state| state.canvas_generation) != state.canvas_generation {
+        let prior_generation = std::mem::replace(&mut self.capture_generation, state.canvas_generation);
+        if state.canvas_generation.is_some() && prior_generation != state.canvas_generation {
             if previous.is_some() {
                 self.release_input();
                 self.canvas_transition = self.media.has_stream();
@@ -1282,6 +1294,12 @@ impl<P: HostPlatform> HostSession<'_, P> {
     fn finish_preparation(&mut self) -> Result<()> {
         if let Some(stream) = self.media.preparing() {
             if let Some(mut state) = self.state.filter(|state| state.canvas_generation.is_some()) {
+                if self.capabilities.supports(SessionCapability::Annotation) {
+                    self.platform.annotation(None);
+                    self.binding_generation = self.binding_generation.checked_add(1)
+                        .ok_or_else(|| DeskError::platform("屏幕画布代次已耗尽，请重新连接"))?;
+                    state.canvas_generation = std::num::NonZeroU32::new(self.binding_generation);
+                }
                 state.canvas_binding = Some(stream);
                 self.state = Some(state);
                 if self.display_subscribed {
@@ -1333,6 +1351,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
 
     fn hold_for_configuration(&mut self) -> Result<()> {
         let (settled, controls) = self.media.interrupted();
+        self.platform.annotation(None);
         if let Some(state) = &mut self.state {
             state.canvas_binding = None;
         }
@@ -1445,6 +1464,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 self.window = window;
                 self.frames = Some(receiver);
                 self.unacknowledged.clear();
+                self.capture_generation = state.canvas_generation;
                 self.state = Some(state);
                 self.canvas_lost = false;
                 self.canvas_transition = state.canvas_generation.is_some() && self.media.has_stream();
@@ -1542,6 +1562,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     fn interrupt_media(&mut self) -> Result<()> {
+        self.platform.annotation(None);
         self.delivery = DeliverySamples::default();
         let update = self.media.interrupted();
         self.apply_media_update(update)
@@ -1660,6 +1681,19 @@ impl<P: HostPlatform> HostSession<'_, P> {
             return Ok(());
         }
         match command {
+            HostToolCommand::AllowAnnotation(allow) => {
+                if self.capabilities.supports(SessionCapability::Annotation) {
+                    tools.allow_annotation(allow);
+                    if !allow {
+                        if let Some(receiver) = &mut self.collaboration {
+                            receiver.configure(None, SessionPermission::default(), 0);
+                        }
+                        self.platform.annotation(None);
+                    }
+                    self.publish_tool_policy(events)?;
+                }
+                Ok(())
+            }
             HostToolCommand::AllowSummary(allow) => {
                 tools.allow_summary(allow);
                 self.update_tool_policy(events)
@@ -1906,6 +1940,37 @@ impl<P: HostPlatform> HostSession<'_, P> {
         self.reply_effects(Some(request.id), error, events)
     }
 
+    fn receive_annotation(&mut self, message: &Message) -> Result<()> {
+        use crate::collaboration::Effect;
+        let Some(tools) = &self.tools else { return Ok(()) };
+        let canvas = self.state.and_then(|state| {
+            let binding = state.canvas_binding?;
+            (!self.paused && Some(binding) == self.media.committed_canvas() && self.platform.canvas_available())
+                .then_some(state.canvas_generation?.get())
+        }).unwrap_or(0);
+        let Some(receiver) = &mut self.collaboration else { return Ok(()) };
+        let snapshot = tools.snapshot();
+        for effect in receiver.configure(Some(snapshot), snapshot.permissions(), canvas) {
+            if effect == Effect::Clear {
+                self.platform.annotation(None);
+            }
+        }
+        let required = SessionPermission::VIEW | SessionPermission::ANNOTATE;
+        let Some(ticket) = tools.authorize(required) else { return Ok(()) };
+        let now = self.collaboration_started.elapsed().as_millis() as u64;
+        tools.commit(&ticket, required, || {
+            for effect in receiver.receive(message, now)? {
+                match effect {
+                    Effect::Draw(points) => self.platform.annotation(Some(&points)),
+                    Effect::Clear => self.platform.annotation(None),
+                    _ => continue,
+                }
+                self.peer.send(message)?;
+            }
+            Ok(())
+        }).unwrap_or(Ok(()))
+    }
+
     async fn receive(&mut self, message: Message, events: &impl Fn(HostEvent)) -> Result<()> {
         if self.assist.is_some() {
             let admitted = self.capabilities.supports(SessionCapability::SessionPermissions);
@@ -1923,6 +1988,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 if let Some(reply) = self.capabilities.receive(&message.payload)? {
                     self.peer.send(&reply)?;
                 }
+                if self.capabilities.supports(SessionCapability::Annotation) {
+                    self.collaboration = Some(crate::collaboration::Receiver::new(crate::collaboration::Access::new(&self.capabilities)));
+                }
                 if let Some(scope) = self.assist {
                     let snapshot = scope.gate.snapshot().message(&self.capabilities)?.ok_or_else(|| DeskError::invalid("技术员端未协商临时协助权限"))?;
                     self.peer.send(&snapshot)?;
@@ -1932,6 +2000,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     self.publish_tool_policy(events)?;
                 }
             }
+            MessageKind::AnnotationUpdate => self.receive_annotation(&message)?,
             MessageKind::SessionChat => {
                 if let Some(tools) = &mut self.tools
                     && let Some(event) = tools.receive_chat(&message)?

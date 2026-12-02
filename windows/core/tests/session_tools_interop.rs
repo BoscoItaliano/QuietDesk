@@ -1,4 +1,6 @@
 use quietdesk_core::capabilities::SessionCapability;
+use quietdesk_core::collaboration::{Packet, Point, Surface, SurfaceAction, SurfaceUpdate};
+use quietdesk_core::display::{HostDisplays, RemoteDisplayInfo};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{self, FrameSink, FrameSubmission, HostCommand, HostEvent, HostOptions, HostPlatform};
 use quietdesk_core::input::InjectOp;
@@ -23,11 +25,30 @@ type SharedPolicy = (SessionPermissionBinding, Arc<SessionPermissionGate>);
 struct HostModel {
     android: Option<SharedPolicy>,
     capture: mpsc::UnboundedSender<FrameSink>,
+    marks: Option<mpsc::UnboundedSender<Vec<Point>>>,
 }
 
 impl HostPlatform for HostModel {
     fn session_capabilities(&self) -> &[SessionCapability] {
-        INTERACTIVE_CAPABILITIES
+        if self.marks.is_some() {
+            &[SessionCapability::SessionPermissions, SessionCapability::Annotation]
+        } else {
+            INTERACTIVE_CAPABILITIES
+        }
+    }
+
+    async fn displays(&mut self) -> Result<Option<HostDisplays>> {
+        Ok(self.marks.as_ref().map(|_| HostDisplays {
+            displays: vec![RemoteDisplayInfo::new(1, "Synthetic", 640, 360, true)],
+            selected_display_id: 1,
+            needs_restart: false,
+        }))
+    }
+
+    fn annotation(&mut self, points: Option<&[Point]>) {
+        if let (Some(marks), Some(points)) = (&self.marks, points) {
+            marks.send(points.to_vec()).unwrap();
+        }
     }
 
     fn session_tool_binding(&self) -> Option<(String, String)> {
@@ -52,7 +73,10 @@ impl HostPlatform for HostModel {
 
     async fn configure(&mut self, settings: StreamSettings, sink: FrameSink) -> Result<VideoStreamState> {
         self.capture.send(sink).unwrap();
-        Ok(VideoStreamState { canvas_generation: None, canvas_binding: None, settings, width: 640, height: 360 })
+        Ok(VideoStreamState {
+            canvas_generation: self.marks.as_ref().map(|_| std::num::NonZeroU32::MIN),
+            canvas_binding: None, settings, width: 640, height: 360,
+        })
     }
 
     async fn request_key_frame(&mut self) -> Result<()> {
@@ -63,7 +87,8 @@ impl HostPlatform for HostModel {
         Ok(())
     }
 
-    fn inject(&mut self, _: &[InjectOp]) -> bool {
+    fn inject(&mut self, operations: &[InjectOp]) -> bool {
+        assert!(self.marks.is_none() || operations.is_empty(), "annotation performed system input");
         true
     }
 
@@ -80,6 +105,7 @@ impl HostPlatform for HostModel {
 
 struct ViewerModel {
     tools: mpsc::UnboundedSender<SessionToolEvent>,
+    canvas: Option<mpsc::UnboundedSender<ViewerEvent>>,
     pictures: mpsc::UnboundedSender<()>,
     decoded: mpsc::UnboundedSender<DecodeReceipt>,
     windows_writer_opens: usize,
@@ -88,12 +114,18 @@ struct ViewerModel {
 
 impl ViewerPlatform for ViewerModel {
     fn session_capabilities(&self) -> &[SessionCapability] {
-        INTERACTIVE_CAPABILITIES
+        if self.canvas.is_some() {
+            &[SessionCapability::SessionPermissions, SessionCapability::Annotation]
+        } else {
+            INTERACTIVE_CAPABILITIES
+        }
     }
 
     fn event(&mut self, event: ViewerEvent) {
         if let ViewerEvent::Tool(event) = event {
             let _ = self.tools.send(event);
+        } else if let Some(canvas) = &self.canvas {
+            let _ = canvas.send(event);
         }
     }
 
@@ -147,8 +179,8 @@ async fn exchange(android_host: bool) {
         let gate = Arc::new(SessionPermissionGate::new(binding.clone(), Permission::VIEW | Permission::RECORDING, None));
         (binding, gate)
     });
-    let mut host = HostModel { android: android.clone(), capture };
-    let mut viewer = ViewerModel { tools: viewer_tools, pictures, decoded, windows_writer_opens: 0, android_muxer_samples: 0 };
+    let mut host = HostModel { android: android.clone(), capture, marks: None };
+    let mut viewer = ViewerModel { tools: viewer_tools, canvas: None, pictures, decoded, windows_writer_opens: 0, android_muxer_samples: 0 };
     let quality = StreamSettings::new(1280, 30, 4);
     let options = HostOptions {
         name: "synthetic interoperability host".into(),
@@ -161,7 +193,7 @@ async fn exchange(android_host: bool) {
         preferred_display: None,
     };
     let steps = async {
-        let SessionToolEvent::Permissions { snapshot, chat: true, recording: true, summary: true } =
+        let SessionToolEvent::Permissions { snapshot, chat: true, recording: true, summary: true, .. } =
             wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { .. })).await
         else {
             panic!("shared tool capabilities failed to negotiate");
@@ -280,4 +312,92 @@ async fn windows_viewer_and_android_host_use_the_same_tool_session() {
 #[tokio::test]
 async fn android_viewer_and_windows_host_use_the_same_tool_session() {
     exchange(false).await;
+}
+
+#[tokio::test]
+async fn view_only_annotation_requires_a_committed_canvas_and_explicit_grant() {
+    let (left, right) = tokio::io::duplex(8192);
+    let (host_peer, host_incoming) = peer::spawn(left, PeerConfig::default());
+    let (viewer_peer, viewer_incoming) = peer::spawn(right, PeerConfig::default());
+    let raw_viewer = viewer_peer.clone();
+    let (host_tx, host_rx) = mpsc::unbounded_channel();
+    let (viewer_tx, viewer_rx) = mpsc::unbounded_channel();
+    let (viewer_tools, mut viewer_events) = mpsc::unbounded_channel();
+    let (canvas, mut canvas_events) = mpsc::unbounded_channel();
+    let (capture, mut captures) = mpsc::unbounded_channel();
+    let (decoded, decode_rx) = mpsc::unbounded_channel();
+    let (pictures, mut frames) = mpsc::unbounded_channel();
+    let (marks, mut received_marks) = mpsc::unbounded_channel();
+
+    let quality = StreamSettings::new(1280, 30, 4);
+    let options = HostOptions {
+        name: "synthetic annotation host".into(), device_id: None, allow_control: false, clipboard: false,
+        preferred: quality, limit: quality, modifiers: Default::default(), preferred_display: None,
+    };
+    let mut host = HostModel { android: None, capture, marks: Some(marks) };
+    let mut viewer = ViewerModel { tools: viewer_tools, canvas: Some(canvas), pictures, decoded, windows_writer_opens: 0, android_muxer_samples: 0 };
+    let steps = async {
+        let SessionToolEvent::Permissions { snapshot, annotation: true, .. } =
+            wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { .. })).await
+        else { panic!("annotation did not negotiate") };
+        assert!(!snapshot.permissions().contains(Permission::ANNOTATE));
+        host_tx.send(HostCommand::Tool(snapshot.session_id, HostToolCommand::AllowAnnotation(true))).unwrap();
+        let SessionToolEvent::Permissions { snapshot, .. } =
+            wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { .. })).await
+        else { unreachable!() };
+        assert!(snapshot.permissions().contains(Permission::ANNOTATE));
+        assert!(!snapshot.permissions().contains(Permission::INPUT));
+
+        let sink = captures.recv().await.unwrap();
+        let mut generation = 0;
+        let stream = loop {
+            tokio::select! {
+                event = canvas_events.recv() => match event.unwrap() {
+                    ViewerEvent::Stream { stream, .. } if stream.canvas_binding.is_some() => {
+                        generation = stream.canvas_generation.unwrap().get();
+                    }
+                    ViewerEvent::MediaCommitted(stream) => break stream,
+                    _ => {}
+                },
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                    if sink.has_credit() {
+                        sink.try_submit(EncodedFrame {
+                            codec: VideoCodec::H264, vps: vec![], sps: vec![0x67, 1], pps: vec![0x68, 2],
+                            avcc: vec![0, 0, 0, 2, 0x65, 3],
+                        });
+                        let _ = frames.try_recv();
+                    }
+                }
+            }
+        };
+        assert_ne!(generation, 0);
+        let points = vec![Point { id: 0, x: 5000, y: 5000, pressure: None, tilt_x: None, tilt_y: None }];
+        let update = |sequence, canvas| SurfaceUpdate {
+            revision: snapshot.revision, sequence, canvas, action: SurfaceAction::Points, points: points.clone(),
+        };
+        raw_viewer.send(&Packet::Surface(Surface::Annotation, update(2, generation + 1)).message().unwrap()).unwrap();
+        viewer_tx.send(ViewerCommand::Surface(Surface::Annotation, update(1, generation), MediaStreamId { codec_epoch: stream.codec_epoch + 1, ..stream })).unwrap();
+        viewer_tx.send(ViewerCommand::Surface(Surface::Annotation, update(1, generation), stream)).unwrap();
+        assert_eq!(received_marks.recv().await.unwrap(), points);
+        loop {
+            if let ViewerEvent::Annotation { stream: drawn, generation: canvas, points: Some(mark) } = canvas_events.recv().await.unwrap() {
+                assert_eq!((drawn, canvas, mark), (stream, generation, points.clone()));
+                break;
+            }
+        }
+
+        host_tx.send(HostCommand::Tool(snapshot.session_id, HostToolCommand::AllowAnnotation(false))).unwrap();
+        wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { snapshot, .. } if !snapshot.permissions().contains(Permission::ANNOTATE))).await;
+        raw_viewer.send(&Packet::Surface(Surface::Annotation, update(3, generation)).message().unwrap()).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(60), received_marks.recv()).await.is_err());
+        viewer_tx.send(ViewerCommand::Disconnect).unwrap();
+        host_tx.send(HostCommand::End).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            host::run(host_peer, host_incoming, &mut host, options, host_rx, |_| {}),
+            viewer::run(viewer_peer, viewer_incoming, &mut viewer, quality, viewer_rx, decode_rx),
+            steps
+        )
+    }).await.unwrap();
 }

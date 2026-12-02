@@ -16,6 +16,7 @@ pub(super) struct ToolView {
     pub chat: bool,
     pub summary: bool,
     pub recording: bool,
+    pub annotation: bool,
     pub recording_status: Option<RecordingStatus>,
     awaiting_finalize: bool,
     pub local_chat: bool,
@@ -31,11 +32,12 @@ impl ToolView {
 
     pub fn apply(&mut self, event: SessionToolEvent) -> Option<String> {
         match event {
-            SessionToolEvent::Permissions { snapshot, chat, summary, recording } => {
+            SessionToolEvent::Permissions { snapshot, chat, summary, recording, annotation } => {
                 self.snapshot = Some(snapshot);
                 self.chat = chat;
                 self.summary = summary;
                 self.recording = recording;
+                self.annotation = annotation;
                 if !self.allowed(SessionPermission::CHAT) {
                     self.local_chat = false;
                     self.peer_chat = false;
@@ -285,6 +287,10 @@ impl ToolView {
         use quietdesk_core::session_tools::HostToolCommand as Command;
         let mut choices = Vec::new();
         self.chat_choices(&mut choices);
+        if self.annotation {
+            let allowed = self.allowed(SessionPermission::ANNOTATE);
+            choices.push((if allowed { "收回画面标注权限" } else { "允许观看者标注画面" }, Choice::AllowAnnotation(!allowed)));
+        }
         let summary_allowed = self.allowed(SessionPermission::SYSTEM_SUMMARY);
         if self.summary {
             let text = if summary_allowed { "收回系统摘要权限" } else { "允许对方请求系统摘要" };
@@ -307,6 +313,7 @@ impl ToolView {
             Choice::ChatConsent(allow) => Some(Command::ChatConsent(allow)),
             Choice::ChatText => compose(parent).map(Command::ChatText),
             Choice::Summary => Some(Command::AllowSummary(!summary_allowed)),
+            Choice::AllowAnnotation(allow) => Some(Command::AllowAnnotation(allow)),
             Choice::AllowRecording(allow) => Some(Command::AllowRecording(allow)),
             Choice::DecideRecording(ticket, allow) => Some(Command::DecideRecording(ticket, allow)),
             Choice::StopRecording => Some(Command::StopRecording),
@@ -347,5 +354,6 @@ enum Choice {
     StartRecording(bool),
     StopRecording,
     AllowRecording(bool),
+    AllowAnnotation(bool),
     DecideRecording(quietdesk_core::recording_consent::RecordingTicket, bool),
 }

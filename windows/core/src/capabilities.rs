@@ -40,13 +40,14 @@ impl From<CapabilityNegotiationError> for DeskError {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Role {
     Unavailable,
     Host,
     Viewer,
 }
 
+#[derive(Clone)]
 pub struct SessionCapabilities {
     role: Role,
     local: BTreeSet<SessionCapability>,

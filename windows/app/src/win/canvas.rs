@@ -11,6 +11,8 @@ use super::viewer_cursor::ViewerCursor;
 use super::viewer_gestures::{TouchGestures, Touchpad};
 use super::workspace_style::{ButtonKind, FontRole, Surface, TextTone};
 use chrome::*;
+use quietdesk_core::collaboration::{Point as Mark, Surface as RemoteSurface, SurfaceAction, SurfaceUpdate};
+use quietdesk_core::session_permissions::SessionPermission;
 use quietdesk_core::cursor::CursorPresentationState;
 use quietdesk_core::display::RemoteDisplayInfo;
 use quietdesk_core::input::{CapsLockPress, DoubleClick, PcKeyEvent, ViewerInputTranslator};
@@ -248,6 +250,13 @@ struct Canvas {
     presented_display: Option<DisplayGeometry>,
     displays: DisplayMenu,
     drawn_stream: Option<MediaStreamId>,
+    presented_stream: Option<MediaStreamId>,
+    annotation_canvas: Option<(u32, MediaStreamId)>,
+    annotation_points: Vec<Mark>,
+    marking: bool,
+    marker_down: bool,
+    annotation_sequence: u64,
+    annotation_time: Option<Instant>,
     latest_cursor: Arc<CursorPresentationState>,
     shown_cursor: Option<Arc<CursorPresentationState>>,
     cursor: ViewerCursor,
@@ -404,6 +413,13 @@ pub(super) fn open(
             presented_display: None,
             displays,
             drawn_stream: None,
+            presented_stream: None,
+            annotation_canvas: None,
+            annotation_points: Vec::new(),
+            marking: false,
+            marker_down: false,
+            annotation_sequence: 0,
+            annotation_time: None,
             latest_cursor: Arc::default(),
             shown_cursor: None,
             cursor: ViewerCursor::default(),
@@ -643,6 +659,38 @@ fn retry_title(status: &RetryStatus, now: Instant) -> String {
 }
 
 impl Canvas {
+    fn annotation_target(&self) -> Option<(u32, MediaStreamId)> {
+        let (generation, stream) = self.annotation_canvas?;
+        (self.connected && self.current_generation() && !self.closing && !self.paused
+            && !self.displays.pending && self.fresh_after.is_none()
+            && self.presented_stream == Some(stream)
+            && self.presented_display == self.uploaded_display
+            && self.extension_tools.allowed(SessionPermission::ANNOTATE))
+            .then_some((generation, stream))
+    }
+
+    fn mark(&mut self, action: SurfaceAction, position: Option<(i32, i32)>) {
+        let Some((canvas, stream)) = self.annotation_target() else { return };
+        let points = if let Some((x, y)) = position {
+            let Some((x, y)) = self.fraction(x, y).filter(|position| Self::inside_picture(*position)) else { return };
+            if self.annotation_time.is_some_and(|last| last.elapsed() < Duration::from_millis(20)) {
+                return;
+            }
+            self.annotation_time = Some(Instant::now());
+            vec![Mark {
+                id: 0, x: (x * 10_000.0).round() as u16, y: (y * 10_000.0).round() as u16,
+                pressure: None, tilt_x: None, tilt_y: None,
+            }]
+        } else {
+            Vec::new()
+        };
+        self.annotation_sequence += 1;
+        self.send(ViewerCommand::Surface(RemoteSurface::Annotation, SurfaceUpdate {
+            revision: self.extension_tools.snapshot.unwrap().revision,
+            sequence: self.annotation_sequence, canvas, action, points,
+        }, stream));
+    }
+
     fn send(&self, mut command: ViewerCommand) {
         let input = match &mut command {
             ViewerCommand::Input(input) => Some(input),
@@ -693,6 +741,8 @@ impl Canvas {
             (MENU_RELATIVE_MOUSE, self.relative_supported, self.relative_enabled),
             (MENU_AUTO_CLIPBOARD, self.supports_clipboard, self.mailbox.clipboard_enabled.load(Ordering::Relaxed)),
             (MENU_REMOTE_AUDIO, self.supports_audio && !self.audio_pending, self.audio_playing),
+            (MENU_ANNOTATE, self.annotation_target().is_some(), self.marking),
+            (MENU_CLEAR_ANNOTATION, self.annotation_target().is_some(), false),
         ] {
             self.chrome.set_action(id, self.connected && supported, selected);
         }
@@ -958,6 +1008,14 @@ impl Canvas {
             let painted = if let (Some((bitmap, _, _)), Some((left, top, width, height))) = (&self.bitmap, picture) {
                 let area = D2D_RECT_F { left, top, right: left + width, bottom: top + height };
                 target.DrawBitmap(bitmap, Some(&area), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                if self.annotation_canvas.is_some_and(|(_, stream)| self.drawn_stream == Some(stream)) {
+                    chrome_brush.SetColor(&D2D1_COLOR_F { r: 1.0, g: 0.32, b: 0.1, a: 1.0 });
+                    for point in &self.annotation_points {
+                        let x = left + (width - 1.0) * f32::from(point.x) / 10_000.0;
+                        let y = top + (height - 1.0) * f32::from(point.y) / 10_000.0;
+                        target.FillRectangle(&D2D_RECT_F { left: x - 3.0, top: y - 3.0, right: x + 4.0, bottom: y + 4.0 }, &chrome_brush);
+                    }
+                }
                 true
             } else {
                 false
@@ -984,9 +1042,11 @@ impl Canvas {
                 log::debug!("could not draw the independent cursor: {error}");
             }
             if target.EndDraw(None, None).is_err() {
+                self.presented_stream = None;
                 self.target = None;
                 self.bitmap = None;
             } else if painted {
+                self.presented_stream = self.drawn_stream;
                 if let Some((_, width, height)) = self.bitmap.as_ref().filter(|_| self.presented_serial != self.uploaded_serial) {
                     if let Some(serial) = self.uploaded_serial {
                         self.draw_stats.record(Instant::now(), self.presented_serial, serial);
@@ -1008,6 +1068,7 @@ impl Canvas {
 
     /// Stops forwarding keys and tells the host to let go of everything.
     unsafe fn release(&mut self) {
+        self.marker_down = false;
         self.caps_press.reset();
         if let Some(pad) = &mut self.touchpad {
             pad.reset();
@@ -1136,6 +1197,10 @@ impl Canvas {
             self.chrome.enable_button(TOOL_DISPLAY, false);
             self.can_control = false;
             self.extension_tools = Default::default();
+            self.annotation_canvas = None;
+            self.annotation_points.clear();
+            self.marking = false;
+            self.annotation_sequence = 0;
             self.release();
             self.paused = false;
             self.pending_pause = None;
@@ -1283,6 +1348,13 @@ impl Canvas {
                 }
             }
             ViewerEvent::Stream { stream, error } => {
+                let next = stream.canvas_generation.zip(stream.canvas_binding).map(|(generation, stream)| (generation.get(), stream));
+                if self.annotation_canvas != next {
+                    self.annotation_canvas = next;
+                    self.annotation_points.clear();
+                    self.marker_down = false;
+                    unsafe { self.draw() };
+                }
                 self.diagnostic.stream(stream);
                 self.chrome.set_stream(stream);
                 match error {
@@ -1338,6 +1410,11 @@ impl Canvas {
                 if let Some(status) = self.extension_tools.apply(event) {
                     self.set_status(&status);
                 }
+                if !self.extension_tools.allowed(SessionPermission::ANNOTATE) {
+                    self.annotation_points.clear();
+                    self.marking = false;
+                    self.marker_down = false;
+                }
                 self.chrome.set_recording_indicator(self.extension_tools.recording_indicator(true));
                 unsafe {
                     self.layout_chrome();
@@ -1363,6 +1440,18 @@ impl Canvas {
                 self.chrome.set_latency(milliseconds);
             }
             ViewerEvent::MediaCommitted(_) => {}
+            ViewerEvent::Annotation { stream, generation, points } => {
+                if self.annotation_canvas == Some((generation, stream))
+                    && self.extension_tools.allowed(SessionPermission::ANNOTATE)
+                {
+                    if let Some(points) = points {
+                        self.annotation_points.extend(points);
+                    } else {
+                        self.annotation_points.clear();
+                    }
+                    unsafe { self.draw() };
+                }
+            }
             ViewerEvent::Audio { enabled, pending, error } => {
                 self.audio_playing = enabled;
                 self.audio_pending = pending;
@@ -1483,6 +1572,19 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         }
         if message == WM_COMMAND {
             let id = wparam.0 & 0xFFFF;
+            if matches!(id, MENU_ANNOTATE | MENU_CLEAR_ANNOTATION) {
+                let current = &mut *canvas;
+                if current.annotation_target().is_some() {
+                    if id == MENU_ANNOTATE {
+                        current.release();
+                        current.marking = !current.marking;
+                        current.set_status(if current.marking { "标注模式 · 在画面上按住左键标记" } else { "已退出标注模式" });
+                    } else {
+                        current.mark(SurfaceAction::Clear, None);
+                    }
+                }
+                return LRESULT(0);
+            }
             if id == MENU_EXTENSIONS {
                 let (view, mailbox, generation, audio_playing) = {
                     let current = &mut *canvas;
@@ -1520,6 +1622,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     (*canvas).draw();
                 }
                 if id == TOOL_MORE {
+                    (*canvas).update_input_menu();
                     (*canvas).refresh_tools();
                 }
                 // Tracking a popup pumps window messages, including a possible session end or display-list change.
@@ -1751,6 +1854,28 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 canvas.release();
                 return DefWindowProcW(window, message, wparam, lparam);
             }
+            WM_LBUTTONDOWN if canvas.marking => {
+                if canvas.annotation_target().is_some() {
+                    let _ = SetFocus(Some(window));
+                    SetCapture(window);
+                    canvas.marker_down = true;
+                    canvas.mark(SurfaceAction::Points, Some(point(lparam)));
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP if canvas.marking => {
+                canvas.marker_down = false;
+                if GetCapture() == window {
+                    let _ = ReleaseCapture();
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if canvas.marking => {
+                if canvas.marker_down && GetCapture() == window {
+                    canvas.mark(SurfaceAction::Points, Some(point(lparam)));
+                }
+                return LRESULT(0);
+            }
             WM_MOUSEMOVE => {
                 if canvas.independent() {
                     let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
@@ -1785,7 +1910,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 canvas.update_attention(GetForegroundWindow() == window, IsWindowVisible(window).as_bool(), IsIconic(window).as_bool());
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP
-                if canvas.controlling() =>
+                if canvas.controlling() && !canvas.marking =>
             {
                 let down = matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
                 let (x, y) = point(lparam);

@@ -59,6 +59,7 @@ pub enum HostNotice {
         consent: MappingConsent,
         reply: oneshot::Sender<bool>,
     },
+    Annotation(Uuid, Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>),
     DisplayError(String),
     Connected,
     Participants(Vec<Participant>),
@@ -590,6 +591,8 @@ pub(super) async fn serve_host_with_account(
                         let actor = credential.map_or_else(|| format!("pairing:{id}"), |id| id.to_string());
                         let target = current.device_id.map_or_else(|| "local-installation".into(), |id| id.to_string());
                         platform.bind_session_tools(actor, target);
+                        let annotations = report.clone();
+                        platform.bind_annotation(move |update| annotations(HostNotice::Annotation(id, update)));
                         platform.suspend_input_while(input_suspended);
                         platform.bind_effects_dialog(move |add, consent, reply| report(HostNotice::EffectsApproval { add, consent, reply }));
                         let relay_assist = registration.map(|relay| Arc::new(move |secret| relay.enable_peer_assist(secret)) as Arc<dyn Fn([u8; 32]) + Send + Sync>);
@@ -667,6 +670,7 @@ pub(super) async fn serve_host_with_account(
                     None => continue,
                 };
                 viewers.remove(&id);
+                notify(HostNotice::Annotation(id, None));
                 if input_owner == Some(id) {
                     input_owner = None;
                 }
@@ -1025,7 +1029,8 @@ impl<S: ViewerSink> Drop for WindowsViewer<S> {
 impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
     fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
         if self.sink.session_tools() {
-            quietdesk_core::session_tools::INTERACTIVE_CAPABILITIES
+            use quietdesk_core::capabilities::SessionCapability::*;
+            &[SessionPermissions, TextChat, SystemSummary, QualityPreset, RecordingConsent, Annotation]
         } else {
             &[quietdesk_core::capabilities::SessionCapability::QualityPreset]
         }

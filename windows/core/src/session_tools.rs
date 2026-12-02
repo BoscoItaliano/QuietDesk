@@ -24,7 +24,7 @@ pub const INTERACTIVE_CAPABILITIES: &[SessionCapability] = &[
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionToolEvent {
-    Permissions { snapshot: SessionPermissionSnapshot, chat: bool, summary: bool, recording: bool },
+    Permissions { snapshot: SessionPermissionSnapshot, chat: bool, summary: bool, recording: bool, annotation: bool },
     Chat(SessionChatEvent),
     LocalChatConsent(bool),
     ChatSent(String),
@@ -50,6 +50,7 @@ pub enum HostToolCommand {
     ChatConsent(bool),
     ChatText(String),
     AllowSummary(bool),
+    AllowAnnotation(bool),
     AllowRecording(bool),
     DecideRecording(RecordingTicket, bool),
     StopRecordingTicket(RecordingTicket),
@@ -121,6 +122,7 @@ impl HostTools {
             chat: self.chat.is_some(),
             summary: caps.supports(SessionCapability::SystemSummary),
             recording: self.recording.is_some(),
+            annotation: caps.supports(SessionCapability::Annotation),
         }
     }
 
@@ -128,6 +130,10 @@ impl HostTools {
         if !self.shared_policy {
             self.gate.replace_grants(CONTROL_GRANT | CLIPBOARD_GRANT, control_grants(input, clipboard));
         }
+    }
+
+    pub fn allow_annotation(&mut self, allowed: bool) {
+        self.gate.set_grant(SessionPermission::ANNOTATE, allowed);
     }
 
     pub fn allow_summary(&mut self, allowed: bool) {
@@ -273,6 +279,10 @@ pub(crate) struct ViewerTools {
 }
 
 impl ViewerTools {
+    pub fn snapshot(&self) -> Option<SessionPermissionSnapshot> {
+        self.mirror.snapshot()
+    }
+
     pub fn allowed(&self, permission: SessionPermission) -> bool {
         self.mirror.snapshot().is_some_and(|snapshot| snapshot.permissions().contains(permission))
     }
@@ -299,7 +309,7 @@ impl ViewerTools {
                 {
                     summary.cancel();
                 }
-                Some(SessionToolEvent::Permissions { snapshot, chat: self.chat.is_some(), summary: self.summary.is_some(), recording: self.consent.is_some() })
+                Some(SessionToolEvent::Permissions { snapshot, chat: self.chat.is_some(), summary: self.summary.is_some(), recording: self.consent.is_some(), annotation: caps.supports(SessionCapability::Annotation) })
             }
             MessageKind::SessionChat => {
                 let allowed = self.allowed(SessionPermission::CHAT);

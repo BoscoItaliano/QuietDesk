@@ -15,7 +15,7 @@ pub enum Surface {
 }
 
 impl Surface {
-    fn kind(self) -> MessageKind {
+    pub(crate) fn kind(self) -> MessageKind {
         match self {
             Self::Annotation => MessageKind::AnnotationUpdate,
             Self::Pen => MessageKind::PenUpdate,
@@ -122,6 +122,7 @@ impl TalkControl {
     }
 }
 
+#[derive(Debug)]
 pub enum Packet {
     Surface(Surface, SurfaceUpdate),
     TalkControl(TalkControl),
@@ -230,8 +231,8 @@ struct SurfaceState {
 }
 
 /// Serialize policy changes, timers, incoming messages and effect commits per connection.
-pub struct Receiver<'a> {
-    access: Access<'a>,
+pub struct Receiver {
+    capabilities: SessionCapabilities,
     snapshot: Option<SessionPermissionSnapshot>,
     local: SessionPermission,
     canvas: u32,
@@ -244,10 +245,10 @@ pub struct Receiver<'a> {
     last_talk_frame: Option<u64>,
 }
 
-impl<'a> Receiver<'a> {
-    pub fn new(access: Access<'a>) -> Self {
+impl Receiver {
+    pub fn new(access: Access<'_>) -> Self {
         Self {
-            access,
+            capabilities: access.0.clone(),
             snapshot: None,
             local: SessionPermission::default(),
             canvas: 0,
@@ -335,7 +336,7 @@ impl<'a> Receiver<'a> {
     }
 
     fn allows(&self, kind: MessageKind) -> bool {
-        self.access
+        Access::new(&self.capabilities)
             .required_permission(kind, false)
             .is_some_and(|required| self.local.contains(required) && self.snapshot.is_some_and(|snapshot| snapshot.permissions().contains(required)))
     }

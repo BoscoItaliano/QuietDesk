@@ -6,6 +6,7 @@ mod account_relay;
 mod account_routes;
 mod account_synced_relay;
 mod account_ui;
+mod annotation;
 pub mod app;
 mod approved_connections;
 #[cfg(feature = "portable-assistance")]

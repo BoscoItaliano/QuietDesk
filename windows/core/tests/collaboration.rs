@@ -101,11 +101,11 @@ fn check(samples: Samples) {
     );
     let mut receiver = Receiver::new(Access::new(&host));
     assert!(receiver.configure(Some(gate.snapshot()), Grant::VIEW | Grant::ANNOTATE, 1).is_empty());
-    let receive = |receiver: &mut Receiver<'_>, key, now| {
+    let receive = |receiver: &mut Receiver, key, now| {
         assert!(receiver.expire(now).is_empty());
         receiver.receive(&message(key), now)
     };
-    let expect = |receiver: &mut Receiver<'_>, key, now, effects: &[&str]| {
+    let expect = |receiver: &mut Receiver, key, now, effects: &[&str]| {
         assert_eq!(labels(receive(receiver, key, now).unwrap()), effects, "{key}");
     };
     expect(&mut receiver, "penBegin", 0, &[]);

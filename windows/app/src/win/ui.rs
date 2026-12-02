@@ -108,6 +108,7 @@ struct Main {
     local_identity: Option<DeviceIdentity>,
     viewer_name: Option<String>,
     extension_tools: super::session_tools::ToolView,
+    annotations: std::collections::BTreeMap<uuid::Uuid, super::annotation::Overlay>,
     participants: Vec<Participant>,
     session_status: String,
     host_effects: quietdesk_core::messages::SessionEffectsState,
@@ -2375,6 +2376,23 @@ impl Main {
                 self.viewer_name = Some(device.name);
                 self.show_session_status();
             }
+            HostNotice::Annotation(id, Some((bounds, points))) => {
+                if self.annotations.get(&id).is_some_and(|overlay| overlay.bounds() != bounds) {
+                    self.annotations.remove(&id);
+                }
+                if !self.annotations.contains_key(&id) {
+                    match super::annotation::Overlay::open(bounds) {
+                        Ok(overlay) => { self.annotations.insert(id, overlay); }
+                        Err(error) => self.update_session_status(format!("本机无法显示标注：{error}")),
+                    }
+                }
+                if let Some(overlay) = self.annotations.get_mut(&id) {
+                    overlay.add(points);
+                }
+            }
+            HostNotice::Annotation(id, None) => {
+                self.annotations.remove(&id);
+            }
             HostNotice::DisplayError(reason) => self.set_text(HOST_STATUS, &format!("无法读取显示器：{reason}")),
             HostNotice::Session(HostEvent::Streaming(stream)) => {
                 self.update_session_status(format!("正在共享 · {} × {} · {}", stream.width, stream.height, stream.settings.summary()));
@@ -3482,6 +3500,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             local_identity: local_device_id().map(|id| DeviceIdentity { id, name: device_display_name(&computer_name()) }),
             viewer_name: None,
             extension_tools: Default::default(),
+            annotations: Default::default(),
             participants: Vec::new(),
             session_status: String::new(),
             host_effects: Default::default(),

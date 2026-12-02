@@ -885,11 +885,18 @@ pub struct WindowsHost {
     desktop: DesktopLease,
     session_tool_identity: Option<(String, String)>,
     effects_dialog: Option<EffectsDialog>,
+    annotation: Option<Box<dyn Fn(Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>) + Send + Sync>>,
     local_mute: Option<super::local_mute::Lease>,
     privacy: Arc<PrivacyState>,
 }
 
 impl WindowsHost {
+    pub fn bind_annotation(
+        &mut self, update: impl Fn(Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>) + Send + Sync + 'static,
+    ) {
+        self.annotation = Some(Box::new(update));
+    }
+
     fn input_bounds(&self) -> Option<windows::Win32::Foundation::RECT> {
         self.input_display.lock().unwrap().as_ref().filter(|d| d.still_on_surface()).map(|d| d.bounds)
     }
@@ -941,6 +948,7 @@ impl WindowsHost {
             desktop,
             session_tool_identity: None,
             effects_dialog: None,
+            annotation: None,
             local_mute: None,
             privacy,
         }
@@ -979,6 +987,12 @@ async fn display_topology(commands: &Sender<Command>) -> Result<HostDisplays> {
 }
 
 impl HostPlatform for WindowsHost {
+    fn annotation(&mut self, points: Option<&[quietdesk_core::collaboration::Point]>) {
+        if let Some(update) = &self.annotation {
+            update(points.and_then(|points| self.input_bounds().map(|bounds| (bounds, points.to_vec()))));
+        }
+    }
+
     fn desktop_status(&self) -> std::result::Result<(), DesktopWait> {
         self.desktop.check()
     }
@@ -1052,6 +1066,7 @@ impl HostPlatform for WindowsHost {
         if self.session_tool_identity.is_some() {
             &[
                 SessionCapability::SessionPermissions,
+                SessionCapability::Annotation,
                 SessionCapability::TextChat,
                 SessionCapability::SystemSummary,
                 SessionCapability::QualityPreset,

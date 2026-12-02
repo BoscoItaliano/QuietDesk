@@ -111,6 +111,7 @@ pub enum ViewerCommand {
     UnlockSession(String),
     DesktopAction(RemoteDesktopAction),
     Tool(SessionToolCommand),
+    Surface(crate::collaboration::Surface, crate::collaboration::SurfaceUpdate, MediaStreamId),
     Disconnect,
 }
 
@@ -181,6 +182,7 @@ pub enum ViewerEvent {
     SessionUnlock(SessionUnlockResult),
     DesktopAction(DesktopActionResult),
     Tool(SessionToolEvent),
+    Annotation { stream: MediaStreamId, generation: u32, points: Option<Vec<crate::collaboration::Point>> },
 }
 
 /// Why a session ended.
@@ -278,6 +280,8 @@ struct SettingsRequest {
 struct ViewerSession<'a, P: ViewerPlatform> {
     capabilities: SessionCapabilities,
     tools: ViewerTools,
+    collaboration: Option<crate::collaboration::Receiver>,
+    collaboration_started: Instant,
     peer: &'a PeerHandle,
     platform: &'a mut P,
     hello: Option<Hello>,
@@ -343,6 +347,8 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     let mut session = ViewerSession {
         capabilities: SessionCapabilities::viewer(false, &[]),
         tools: ViewerTools::default(),
+        collaboration: None,
+        collaboration_started: Instant::now(),
         peer: &peer,
         video_capabilities: platform.video_capabilities(),
         tracks_tool_replies: platform.tracks_tool_replies(),
@@ -521,6 +527,31 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
 }
 
 impl<P: ViewerPlatform> ViewerSession<'_, P> {
+    fn collaboration_canvas(&self) -> Option<(u32, MediaStreamId)> {
+        let state = self.stream?;
+        let stream = state.canvas_binding?;
+        let (current, _) = self.media.as_ref()?.quality_route()?;
+        (!self.paused && self.display_request.is_none() && current == stream).then_some((state.canvas_generation?.get(), stream))
+    }
+
+    fn receive_annotation(&mut self, message: &Message) -> Result<()> {
+        use crate::collaboration::Effect;
+        let Some((generation, stream)) = self.collaboration_canvas() else { return Ok(()) };
+        let Some(receiver) = &mut self.collaboration else { return Ok(()) };
+        let Some(snapshot) = self.tools.snapshot() else { return Ok(()) };
+        let mut effects = receiver.configure(Some(snapshot), snapshot.permissions(), generation);
+        effects.extend(receiver.receive(message, self.collaboration_started.elapsed().as_millis() as u64)?);
+        for effect in effects {
+            let points = match effect {
+                Effect::Draw(points) => Some(points),
+                Effect::Clear => None,
+                _ => continue,
+            };
+            self.platform.event(ViewerEvent::Annotation { stream, generation, points });
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, message: Message) -> Result<()> {
         let Some(hello) = &self.hello else {
             return self.connected(initial_hello(&message)?);
@@ -528,6 +559,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         match message.kind {
             MessageKind::CapabilityOffer => {
                 self.capabilities.receive(&message.payload)?;
+                if self.capabilities.supports(SessionCapability::Annotation) {
+                    self.collaboration = Some(crate::collaboration::Receiver::new(crate::collaboration::Access::new(&self.capabilities)));
+                }
             }
             MessageKind::SessionPermissions | MessageKind::SessionChat | MessageKind::SessionSystemSummaryResult => {
                 let allowed_input = self.tools.allowed(SessionPermission::INPUT);
@@ -538,6 +572,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     };
                     self.platform.event(ViewerEvent::Tool(event));
                     if let Some(grants) = permissions {
+                        let canvas = self.collaboration_canvas().map_or(0, |(canvas, _)| canvas);
+                        if let Some(receiver) = &mut self.collaboration {
+                            receiver.configure(self.tools.snapshot(), grants, canvas);
+                        }
                         let notice = self.tools.cancel_on_policy(self.peer);
                         self.report_recording(notice)?;
                         if allowed_input && !grants.contains(SessionPermission::INPUT) {
@@ -550,6 +588,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     }
                 }
             }
+            MessageKind::AnnotationUpdate => self.receive_annotation(&message)?,
             MessageKind::RecordingDecision | MessageKind::RecordingStop => {
                 let notice = self.tools.receive_recording(&message, self.peer, |track| self.platform.open_recording(track));
                 self.report_recording(notice)?;
@@ -1448,6 +1487,16 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     self.pending_desktop_actions.push_back((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
                 }
                 self.peer.send(&Message::json(MessageKind::DesktopActionRequest, &req)?)
+            }
+            ViewerCommand::Surface(surface, update, stream) => {
+                use crate::collaboration::{Access, Packet};
+                if self.collaboration_canvas() == Some((update.canvas, stream))
+                    && let Some(required) = Access::new(&self.capabilities).required_permission(surface.kind(), true)
+                    && self.tools.snapshot().is_some_and(|snapshot| snapshot.revision == update.revision && snapshot.permissions().contains(required))
+                {
+                    self.peer.send(&Packet::Surface(surface, update).message()?)?;
+                }
+                Ok(())
             }
             ViewerCommand::Tool(SessionToolCommand::StartRecording { path, remote_audio }) => {
                 if self.paused || self.pending_pause.is_some() || remote_audio && !self.audio.playing() {
