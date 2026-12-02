@@ -19,7 +19,7 @@ async function verify() {
     const address = (await waitFor(() => relayEvents.find(line => line.startsWith("turn ")))).slice(5);
     const turn = `turn:${address}?transport=tcp`;
 
-    const browser = await chromium.launch({channel: "chrome"});
+    const browser = await chromium.launch({channel: "chromium"});
     try {
         const context = await browser.newContext();
         const account = await context.newPage();
@@ -108,6 +108,7 @@ async function verify() {
         await page.click("#forget");
         assert.equal(await page.locator("#saved-hosts option").count(), 0);
         assert(!await verified.isChecked());
+        await account.goto(accountURL + "/me/browser");
         await account.locator('button[value=revoke]').click();
         await waitFor(() => rotated.events.includes("stopped"));
         console.log("Account browser flow and native H.264 frame passed in Chrome", browser.version());

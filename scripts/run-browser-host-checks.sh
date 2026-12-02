@@ -16,4 +16,4 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
 GOFLAGS=-p=2 go -C tailnet build -mod=readonly -tags ts_omit_logtail -o "$root/QuietDeskTailnet" .
 GOFLAGS=-p=2 go -C prototypes/browser-control build -mod=readonly -o "$root/turn-fixture" .
 node scripts/browser-host-checks.cjs "$root"
-RWP60_CHECK_ROOT="$root" GOFLAGS=-p=2 go -C server test -mod=readonly ./internal/server -run '^TestBrowserHostNativeFlow$' -count=1 -v
+RWP60_CHECK_ROOT="$root" GOFLAGS=-p=2 go -C server test -mod=readonly ./internal/server -run '^TestBrowserHostNativeFlow$' -count=1 -timeout=2m -v

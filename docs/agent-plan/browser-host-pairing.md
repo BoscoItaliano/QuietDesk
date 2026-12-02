@@ -35,7 +35,7 @@ The Go standard library and Web Crypto implement the signature, hash and HMAC. P
 mkdir -p work/rwp60/npm
 npm install --prefix work/rwp60/npm --no-audit --no-fund playwright@1.61.1
 export PLAYWRIGHT_BROWSERS_PATH="$PWD/work/rwp60/browsers"
-work/rwp60/npm/node_modules/.bin/playwright install webkit
+work/rwp60/npm/node_modules/.bin/playwright install chromium webkit
 ./scripts/run-browser-host-checks.sh
 GOFLAGS=-p=2 go -C tailnet test -race -mod=readonly ./internal/browserhost
 ```
