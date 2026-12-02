@@ -3,7 +3,7 @@ import QuietDeskCore
 
 @MainActor
 final class MacSessionDisplayMode {
-    struct Output: Equatable {
+    struct Output: Equatable, Codable {
         let id: CGDirectDisplayID
         let vendor: UInt32
         let model: UInt32
@@ -30,6 +30,55 @@ final class MacSessionDisplayMode {
 
     static let duration: TimeInterval = 30 * 60
     private var lease = SessionDisplayLease<[Output]>()
+    private typealias Recovery = InterruptedDisplayMode<[Output]>
+    private let journal: URL
+    private var journalLock: Int32 = -1
+
+    init() {
+        let bundle = Bundle.main.bundleIdentifier ?? "local.quietdesk.app.command-line"
+        journal = URL.applicationSupportDirectory.appending(path: bundle, directoryHint: .isDirectory)
+            .appending(path: "session-display-recovery-v1.json")
+    }
+
+    deinit {
+        if journalLock >= 0 { close(journalLock) }
+    }
+
+    private func lockJournal() -> Bool {
+        if journalLock >= 0 { return true }
+        do {
+            try FileManager.default.createDirectory(at: journal.deletingLastPathComponent(), withIntermediateDirectories: true)
+        } catch { return false }
+        let fd = open(journal.appendingPathExtension("lock").path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return false }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); return false }
+        journalLock = fd
+        return true
+    }
+
+    private func unlockJournal(remove: Bool) {
+        guard journalLock >= 0 else { return }
+        if remove { try? FileManager.default.removeItem(at: journal) }
+        close(journalLock)
+        journalLock = -1
+    }
+
+    func recoverInterruptedChange() -> String? {
+        guard FileManager.default.fileExists(atPath: journal.path), lockJournal() else { return nil }
+        guard let data = try? Data(contentsOf: journal), let record = try? JSONDecoder().decode(Recovery.self, from: data) else {
+            unlockJournal(remove: true)
+            return "无法读取上次显示模式恢复记录，请检查本机显示设置"
+        }
+        let status = record.status(read: Self.current)
+        unlockJournal(remove: status != .unavailable)
+        switch status {
+        case .original: return "本机当前已处于上次会话前的显示模式"
+        case .targetStillActive: return "上次会话的临时模式仍在使用，请在系统设置中检查显示模式"
+        case .changed: return "本机显示设置已变化，已保留当前设置"
+        case .unavailable: return "暂时无法确认上次会话后的显示模式，请检查本机显示设置"
+        }
+    }
+
     private var display: CGDirectDisplayID?
     var owner: UUID? { lease.owner }
     var deadline: TimeInterval? { lease.deadline }
@@ -60,23 +109,33 @@ final class MacSessionDisplayMode {
     }
 
     func apply(_ proposal: Proposal, owner: UUID, now: TimeInterval) -> SessionDisplayLease<[Output]>.Outcome {
+        guard lease.owner == nil else { return .busy }
+        guard lockJournal() else { return .unavailable }
+        let record = Recovery(original: proposal.original, target: proposal.target)
+        do {
+            try JSONEncoder().encode(record).write(to: journal, options: .atomic)
+        } catch {
+            unlockJournal(remove: false)
+            return .failed
+        }
         let result = lease.apply(owner: owner, original: proposal.original, target: proposal.target,
                                  deadline: now + Self.duration, read: Self.current) {
             Self.write($0, display: proposal.display)
         }
         if lease.owner == owner { display = proposal.display }
+        else { unlockJournal(remove: result != .failed) }
         return result
     }
 
     func observe() {
         lease.observe(Self.current())
-        if owner == nil { display = nil }
+        if owner == nil { display = nil; unlockJournal(remove: true) }
     }
 
     func release(_ owner: UUID) -> SessionDisplayLease<[Output]>.Outcome {
         guard let display else { return .unchanged }
         let result = lease.release(owner: owner, read: Self.current) { Self.write($0, display: display) }
-        if lease.owner == nil { self.display = nil }
+        if lease.owner == nil { self.display = nil; unlockJournal(remove: result != .failed) }
         return result
     }
 

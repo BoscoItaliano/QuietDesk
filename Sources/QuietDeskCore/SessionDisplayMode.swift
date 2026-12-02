@@ -1,7 +1,7 @@
 import Foundation
 
 /// Dimensions describe the native mode before display rotation. A nil refresh is unknown.
-public struct SessionDisplayMode: Equatable, Sendable {
+public struct SessionDisplayMode: Equatable, Codable, Sendable {
     public let id: Int32
     public let width: Int
     public let height: Int
@@ -89,5 +89,28 @@ public struct SessionDisplayLease<State: Equatable> {
         let current = read()
         if current != record.applied { self.record = nil }
         return succeeded && current == record.original ? .restored : .failed
+    }
+}
+
+
+/// Evidence left by an interrupted app-only transaction. Quartz owns reversion on exit.
+public struct InterruptedDisplayMode<State: Codable & Equatable>: Codable {
+    public enum Status: Equatable {
+        case original, targetStillActive, changed, unavailable
+    }
+
+    public let original: State
+    public let target: State
+
+    public init(original: State, target: State) {
+        self.original = original
+        self.target = target
+    }
+
+    public func status(read: () -> State?) -> Status {
+        guard let current = read() else { return .unavailable }
+        if current == original { return .original }
+        if current == target { return .targetStillActive }
+        return .changed
     }
 }

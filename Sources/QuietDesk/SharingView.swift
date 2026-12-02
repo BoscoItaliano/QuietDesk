@@ -270,9 +270,6 @@ struct SharingView: View {
                             }
                         }
                     }
-                    if let displayNotice = model.sessionDisplayModeNotice {
-                        Text(displayNotice).font(.callout).foregroundStyle(DeskPalette.secondary)
-                    }
                     if model.connected, let state = model.activeVideoState {
                         Divider()
                         DeskSettingsRow(title: "当前生效画面", detail: model.hostAppliedPresetTitle.map { "控制端选择：\($0)" }
@@ -282,6 +279,9 @@ struct SharingView: View {
                                 .foregroundStyle(DeskPalette.secondary)
                         }
                     }
+                }
+                if let displayNotice = model.sessionDisplayModeNotice {
+                    Text(displayNotice).font(.callout).foregroundStyle(DeskPalette.secondary)
                 }
             }
         }
