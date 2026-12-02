@@ -201,23 +201,24 @@ type Notice struct {
 }
 
 type Snapshot struct {
-	Rev           uint64                      `json:"rev"`
-	Phase         Phase                       `json:"phase"`
-	Server        ServerSnapshot              `json:"server"`
-	Login         LoginSnapshot               `json:"login"`
-	Account       *AccountSnapshot            `json:"account"`
-	Device        DeviceSnapshot              `json:"device"`
-	Lines         []LineSnapshot              `json:"lines"`
-	PublicNetwork *PublicNetworkSnapshot      `json:"publicNetwork,omitempty"`
-	RelayConfigs  []wire.RelayConfig          `json:"relayConfigs,omitempty"`
-	Devices       []PeerSnapshot              `json:"devices"`
-	Settings      Settings                    `json:"settings"`
-	Revoked       []string                    `json:"revoked"`
-	RevokedAt     map[string]int64            `json:"revokedAt,omitempty"`
-	Notices       []Notice                    `json:"notices"`
-	IDConnect     *IDConnectSnapshot          `json:"idConnect,omitempty"`
-	Incoming      []wire.SessionIncomingEvent `json:"incoming,omitempty"`
-	EndedSessions []string                    `json:"endedSessions,omitempty"`
+	DirectoryEpoch uint64                      `json:"directoryEpoch"`
+	Rev            uint64                      `json:"rev"`
+	Phase          Phase                       `json:"phase"`
+	Server         ServerSnapshot              `json:"server"`
+	Login          LoginSnapshot               `json:"login"`
+	Account        *AccountSnapshot            `json:"account"`
+	Device         DeviceSnapshot              `json:"device"`
+	Lines          []LineSnapshot              `json:"lines"`
+	PublicNetwork  *PublicNetworkSnapshot      `json:"publicNetwork,omitempty"`
+	RelayConfigs   []wire.RelayConfig          `json:"relayConfigs,omitempty"`
+	Devices        []PeerSnapshot              `json:"devices"`
+	Settings       Settings                    `json:"settings"`
+	Revoked        []string                    `json:"revoked"`
+	RevokedAt      map[string]int64            `json:"revokedAt,omitempty"`
+	Notices        []Notice                    `json:"notices"`
+	IDConnect      *IDConnectSnapshot          `json:"idConnect,omitempty"`
+	Incoming       []wire.SessionIncomingEvent `json:"incoming,omitempty"`
+	EndedSessions  []string                    `json:"endedSessions,omitempty"`
 }
 
 type ServerProbe struct {

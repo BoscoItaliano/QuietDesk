@@ -32,6 +32,8 @@ pub(super) const ACCOUNT_WEB: usize = 1422;
 pub(super) const ACCOUNT_LOGOUT: usize = 1423;
 pub(super) const ACCOUNT_MINE: usize = 1424;
 pub(super) const ACCOUNT_CONNECT: usize = 1425;
+pub(super) const ACCOUNT_BOOK_EDIT: usize = 1688;
+pub(super) const ACCOUNT_BOOK_GROUPS: usize = 1689;
 pub(super) const ACCOUNT_DIRECT: usize = 1426;
 pub(super) const ACCOUNT_CONFIRM_DIRECT: usize = 1427;
 pub(super) const ACCOUNT_PORT_LABEL: usize = 1428;
@@ -97,6 +99,7 @@ pub(super) const ID_CHOICES: [IdChoices; 4] = [
 pub(super) enum Action {
     Update,
     Machine(Membership),
+    Wake(super::site_wake::Target, &'static str),
     IdSetting,
     IdLists { owner: Membership, updated: bool },
     IdReport(Membership),
@@ -177,13 +180,14 @@ impl Ui {
                     Action::IdLists { owner, .. } | Action::IdReport(owner) | Action::Machine(owner) => Some(owner),
                     _ => None,
                 };
-                let response = if owner.is_some() && account.snapshot().and_then(|state| state.membership()).as_ref() != owner {
+                let stale_wake = matches!(&action, Action::Wake(target, _) if !target.current(&account));
+                let response = if stale_wake || owner.is_some() && account.snapshot().and_then(|state| state.membership()).as_ref() != owner {
                     Err(AccountBridgeError { code: "not_logged_in".into(), message: "本机账号会话已更换".into() })
                 } else {
                     account.request(operation, params)
                 };
-                account.wake();
                 let _ = queue.send((action, response));
+                account.wake();
             })
             .is_err()
         {

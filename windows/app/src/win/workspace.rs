@@ -443,6 +443,8 @@ impl Workspace {
                 (section, 0, "我的设备", 0, 126, -111, 22),
                 (List, ACCOUNT_MINE, "", 0, 152, -111, 103),
                 (Button, ACCOUNT_CONNECT, "连接账号设备", -101, 152, 101, 30),
+                (Button, ACCOUNT_BOOK_EDIT, "设备操作", -101, 187, 101, 30),
+                (Button, ACCOUNT_BOOK_GROUPS, "地址簿与分组", -101, 222, 101, 30),
             ],
         )?;
         add(

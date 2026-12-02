@@ -67,7 +67,14 @@ func (k *Kernel) relayWake(ctx context.Context, credential MachineIdentity, vers
 	}
 	req.ID = job.ID
 	req.Reason = send(dispatch, interfaceName, wakePacket(mac))
-	return requestWake(ctx, client, id, req)
+	receiptContext, cancelReceipt := context.WithTimeout(ctx, 3*time.Second)
+	receipt, err := requestWake(receiptContext, client, id, req)
+	retry := err != nil && ctx.Err() == nil && PublicError(err).Code == ErrNetwork.Code
+	cancelReceipt()
+	if retry {
+		return requestWake(ctx, client, id, req)
+	}
+	return receipt, err
 }
 
 func requestWake(ctx context.Context, client *apiClient, id identity, req wire.WakeRuntimeRequest) (wire.WakeRuntimeReply, error) {

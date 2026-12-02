@@ -458,11 +458,11 @@ public final class AccountActivity extends Activity {
     }
 
     private static String textOf(EditText field) { return field == null ? "" : field.getText().toString(); }
-    private static JSONObject object(JSONObject value, String name) {
+    static JSONObject object(JSONObject value, String name) {
         JSONObject object = value.optJSONObject(name);
         return object == null ? new JSONObject() : object;
     }
-    private static JSONObject data(Object... entries) {
+    static JSONObject data(Object... entries) {
         JSONObject object = new JSONObject();
         for (int i = 0; i < entries.length; i += 2) put(object, (String) entries[i], entries[i + 1]);
         return object;

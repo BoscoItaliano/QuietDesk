@@ -26,9 +26,13 @@ type Command struct {
 	Fingerprint string `json:"fingerprint,omitempty"`
 	Machine     string `json:"machine,omitempty"`
 	Version     int64  `json:"version,omitempty"`
+	Site        string `json:"site,omitempty"`
+	Interface   string `json:"interface,omitempty"`
 }
 
 type Status struct {
+	WakeSite    string                           `json:"wakeSite,omitempty"`
+	WakeIssue   string                           `json:"wakeIssue,omitempty"`
 	Command     string                           `json:"command,omitempty"`
 	Reservation *wire.ManagedMachineOwnerRequest `json:"reservation,omitempty"`
 	Server      string                           `json:"server,omitempty"`
@@ -39,7 +43,12 @@ type Status struct {
 	Error       *kernel.Error                    `json:"error,omitempty"`
 }
 
+type windowsWake struct {
+	Site, Interface, Binding string
+}
+
 type enrollment struct {
+	Wake       *windowsWake                    `json:"wake,omitempty"`
 	Credential kernel.MachineIdentity          `json:"credential"`
 	Key        []byte                          `json:"key"`
 	Version    int64                           `json:"version"`
@@ -53,6 +62,7 @@ type Runtime struct {
 	Private, Control, Public string
 	Seal, Open               func([]byte) ([]byte, error)
 	AllowLoopback            bool
+	WakeBinding              func(string) (string, error)
 	state                    *enrollment
 	bridge                   *bridge.Bridge
 	status                   Status
@@ -128,6 +138,7 @@ func (r *Runtime) Tick(ctx context.Context) error {
 	default:
 		return err
 	}
+	r.runWake(ctx)
 	if r.publishStatus {
 		if err := Write(filepath.Join(r.Public, "status.json"), r.status); err != nil {
 			return err
@@ -138,8 +149,15 @@ func (r *Runtime) Tick(ctx context.Context) error {
 }
 
 func (r *Runtime) Stop(ctx context.Context) error {
+	if r.status.WakeSite != "" {
+		r.status.WakeIssue = "受管服务已停止代发"
+		r.publishStatus = true
+	}
 	if r.status.Machine != nil && r.status.Machine.State == wire.MachineBound && r.status.Machine.OnlineRole != "" {
 		r.report(ctx, wire.MachineOffline)
+		r.publishStatus = true
+	}
+	if r.publishStatus {
 		return Write(filepath.Join(r.Public, "status.json"), r.status)
 	}
 	return nil
@@ -147,6 +165,8 @@ func (r *Runtime) Stop(ctx context.Context) error {
 
 func (r *Runtime) apply(ctx context.Context, command Command) error {
 	switch command.Action {
+	case "wake-enable", "wake-disable":
+		return r.configureWake(command)
 	case "provision":
 		if r.state != nil {
 			return kernel.Error{Code: "already_configured", Message: "请先停用当前机器身份"}

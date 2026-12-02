@@ -125,6 +125,8 @@ struct Main {
     tailnet: TailnetPanel,
     account: AccountSlot,
     account_ui: super::account_ui::Ui,
+    directory: super::device_directory::Directory,
+    directory_member: Option<(super::account::Membership, u64)>,
     account_share: ShareState,
 }
 
@@ -203,7 +205,15 @@ impl Main {
             Some(_) => "机器身份未启用",
             None => "等待机器身份状态 · 首次安装可能需要重启 Windows",
         };
-        self.set_text(MACHINE_LOCAL, text);
+        let wake = live
+            .and_then(|status| {
+                status["wakeSite"].as_str().map(|site| {
+                    let issue = status["wakeIssue"].as_str().unwrap_or("本机代发已配置");
+                    format!(" · {issue}（{site}）")
+                })
+            })
+            .unwrap_or_default();
+        self.set_text(MACHINE_LOCAL, &format!("{text}{wake}"));
         let text = match DesktopLease::acquire().initial_status() {
             Err(wait) => wait.message(),
             Ok(()) if !self.account_share.sharing => "当前用户会话 · 桌面共享未开启",
@@ -663,6 +673,12 @@ impl Main {
             .and_then(|account| account.snapshot())
             .is_some_and(|state| state.devices.iter().any(|peer| Some(peer.device.uuid) == wanted && peer.status == DeviceStatus::Connectable));
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_CONNECT), ready) };
+        let book_ready = self.directory.available() && !self.directory.busy();
+        let wake_ready = self.account.get().and_then(|account| account.snapshot()).is_some_and(|state| {
+            state.server.features.wake_relay && state.devices.iter().any(|peer| Some(peer.device.uuid) == wanted && peer.managed_machine.is_some())
+        });
+        let _ = unsafe { EnableWindow(self.item(ACCOUNT_BOOK_EDIT), (book_ready || wake_ready) && wanted.is_some()) };
+        let _ = unsafe { EnableWindow(self.item(ACCOUNT_BOOK_GROUPS), book_ready) };
     }
 
     fn refresh_account(&mut self) {
@@ -684,9 +700,24 @@ impl Main {
         {
             self.alert(&error.message);
         }
+        if let Some((Action::Wake(target, _), Err(error))) = &account_reply
+            && target.current(&account)
+        {
+            self.alert(&error.message);
+        }
         if let Some((action, Ok(reply))) = account_reply {
             match action {
                 Action::Update | Action::IdSetting => {}
+                Action::Wake(target, action) => {
+                    if target.current(&account) {
+                        self.modal_prompt_open.store(true, Ordering::Release);
+                        let choice = target.show(self.window, &reply, action);
+                        self.modal_prompt_open.store(false, Ordering::Release);
+                        if let Some((action, params)) = choice {
+                            target.request(&mut self.account_ui, account.clone(), action, params);
+                        }
+                    }
+                }
                 Action::Machine(owner) => {
                     if account.snapshot().and_then(|state| state.membership()).as_ref() == Some(&owner) {
                         if let Some(id) = reply["id"].as_str() {
@@ -793,7 +824,11 @@ impl Main {
             self.toggle_sharing();
         }
         let revision = Some((state.device.uuid, state.rev));
-        if self.account_ui.revision != revision {
+        let directory_member = member.clone().map(|member| (member, state.directory_epoch));
+        let scope_changed = self.directory_member != directory_member;
+        self.directory_member = directory_member.clone();
+        let book_changed = self.directory.reconcile(&account, directory_member.filter(|_| state.server.features.address_book), state.server.reachable);
+        if scope_changed || book_changed || self.account_ui.revision != revision {
             let first_snapshot = self.account_ui.revision.is_none();
             self.account_ui.revision = revision;
             self.refresh_host_code();
@@ -801,25 +836,39 @@ impl Main {
                 self.set_text(ACCOUNT_SERVER, &state.server.url);
             }
             for (list, omit_self) in [(ACCOUNT_MINE, true), (ACCOUNT_DEVICES, false)] {
-                let selected = self.account_selected(list);
+                let selected = if scope_changed { None } else { self.account_selected(list) };
                 self.message(list, LB_RESETCONTENT, 0, 0);
                 let mut rows = Vec::new();
                 if signed_in {
-                    for peer in state.devices.iter().filter(|peer| !omit_self || !peer.local) {
+                    let mut peers = state.devices.iter().filter(|peer| !omit_self || !peer.local).collect::<Vec<_>>();
+                    if omit_self {
+                        peers.sort_by_key(|peer| self.directory.value("personal", peer.device.uuid)["pinned"] != true);
+                    }
+                    for peer in peers {
                         let offline = if peer.status == DeviceStatus::Offline && peer.last_seen > 0 {
                             format!(" · 最后在线于 {} 分钟前", unix_time().saturating_sub(peer.last_seen).max(0) / 60)
                         } else {
                             String::new()
                         };
                         let record = self.settings.connections.iter().find(|record| peer.matches_saved_device_id(record.device_id));
+                        let alias = self.directory.value("personal", peer.device.uuid)["alias"].as_str().filter(|text| !text.is_empty());
+                        let details = if omit_self { self.directory.details("personal", peer.device.uuid) } else { String::new() };
+                        let managed = peer
+                            .managed_machine
+                            .as_ref()
+                            .filter(|_| omit_self)
+                            .map(|machine| self.directory.details("machine", machine.id))
+                            .unwrap_or_default();
                         let label = format!(
-                            "{} · {} · {} · {}{}{}",
-                            peer.device.name,
+                            "{} · {} · {} · {}{}{}{}{}",
+                            if omit_self { alias.unwrap_or(&peer.device.name) } else { &peer.device.name },
                             peer.device.platform,
                             peer.device.nid.grouped(),
                             peer.status.label(),
                             offline,
-                            if record.is_some() { " · 已有连接记录" } else { "" }
+                            if record.is_some() { " · 已有连接记录" } else { "" },
+                            if details.is_empty() { String::new() } else { format!(" · {details}") },
+                            if managed.is_empty() { String::new() } else { format!(" · 受管机器 {managed}") }
                         );
                         self.message(list, LB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
                         rows.push(peer.device.uuid);
@@ -1500,10 +1549,55 @@ impl Main {
     }
 
     fn account_command(&mut self, id: usize) {
+        if matches!(id, ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS) {
+            let Some(account) = self.account.get() else { return };
+            let Some(state) = account.snapshot() else { return };
+            let Some(owner) = state.membership() else { return };
+            if Some((owner.clone(), state.directory_epoch)) != self.directory_member {
+                return;
+            }
+            self.modal_prompt_open.store(true, Ordering::Release);
+            let book_ready = self.directory.available() && !self.directory.busy();
+            if id == ACCOUNT_BOOK_GROUPS && book_ready {
+                self.directory.groups(self.window, &account, state.devices.iter().map(|peer| (peer.device.uuid, peer.managed_machine.as_ref().map(|m| m.id))));
+            } else if id == ACCOUNT_BOOK_EDIT
+                && let Some(uuid) = self.account_selected(ACCOUNT_MINE)
+                && let Some(peer) = state.devices.iter().find(|peer| peer.device.uuid == uuid)
+            {
+                if let Some(machine) = &peer.managed_machine {
+                    let mut labels = Vec::new();
+                    if book_ready {
+                        labels.extend(["个人设备资料", "受管机器资料"]);
+                    }
+                    if state.server.features.wake_relay {
+                        labels.push("站点唤醒");
+                    }
+                    let choice = (!labels.is_empty()).then(|| super::device_directory::choose(self.window, "设备操作", &labels)).flatten();
+                    match choice.map(|index| labels[index]) {
+                        Some("个人设备资料") => self.directory.edit(self.window, &account, "personal", uuid),
+                        Some("受管机器资料") => self.directory.edit(self.window, &account, "machine", machine.id),
+                        Some("站点唤醒") => {
+                            let target = super::site_wake::Target { owner, epoch: state.directory_epoch, machine: machine.id, name: peer.device.name.clone() };
+                            target.request(&mut self.account_ui, account.clone(), "inspect", json!({}));
+                        }
+                        _ => {}
+                    }
+                } else if book_ready {
+                    self.directory.edit(self.window, &account, "personal", uuid);
+                }
+            }
+            self.modal_prompt_open.store(false, Ordering::Release);
+            if id == ACCOUNT_BOOK_GROUPS && !self.directory.issue.is_empty() {
+                self.alert(&self.directory.issue);
+            }
+            self.refresh_account_connect();
+            return;
+        }
         if id == ACCOUNT_CONNECT {
             if let Some(uuid) = self.account_selected(ACCOUNT_MINE)
                 && let Some(state) = self.account.get().and_then(|account| account.snapshot())
-                && let Some(device) = state.devices.iter().find(|peer| peer.device.uuid == uuid)
+                && state.membership().map(|member| (member, state.directory_epoch)) == self.directory_member
+                && let Some(device) = state.devices.iter().find(|peer| peer.device.uuid == uuid && peer.status == DeviceStatus::Connectable)
             {
                 self.open_account_device(device.device.nid, false);
             }
@@ -2413,6 +2507,8 @@ impl Main {
                 | ACCOUNT_DIRECT
                 | ACCOUNT_CONFIRM_DIRECT
                 | ACCOUNT_CONNECT
+                | ACCOUNT_BOOK_EDIT
+                | ACCOUNT_BOOK_GROUPS
                 | ACCOUNT_REGISTER
                 | ACCOUNT_RESET
                 | ACCOUNT_FILES
@@ -3272,6 +3368,8 @@ unsafe fn run_window() -> windows::core::Result<()> {
             tailnet: TailnetPanel::default(),
             account: AccountSlot::default(),
             account_ui: super::account_ui::Ui::default(),
+            directory: Default::default(),
+            directory_member: None,
             account_share: ShareState::default(),
         };
         main.initialize_controls();
@@ -3336,11 +3434,11 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | HEADSCALE_LOGOUT | HEADSCALE_COPY | CONTINUE_CONNECTION | CONNECT | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES
             | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT
             | DETAIL_MENU | DIRECT_MODE | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE
-            | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE
-            | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY
-            | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO
-            | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT | HOST_SESSION_TOOLS | MACHINE_DISABLE
-            | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => {
+            | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | NEW_OPTIONS
+            | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY | MANAGE_RECORDS
+            | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB
+            | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK
+            | ID_VISIT_REPORT | HOST_SESSION_TOOLS | MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             id if account_lines::command(id).is_some() => {

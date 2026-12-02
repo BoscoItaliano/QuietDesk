@@ -49,6 +49,8 @@ import local.quietdesk.mobile.account.AccountActivity;
 import local.quietdesk.mobile.account.AccountLinesDialog;
 import local.quietdesk.mobile.account.AccountAddress;
 import local.quietdesk.mobile.account.AccountManager;
+import local.quietdesk.mobile.account.DeviceDirectory;
+import local.quietdesk.mobile.account.SiteWake;
 import local.quietdesk.mobile.files.AccountFilesActivity;
 import local.quietdesk.mobile.qr.QrScannerActivity;
 import local.quietdesk.mobile.session.SessionActivity;
@@ -86,10 +88,14 @@ public final class MainActivity extends Activity {
     private TextView idConnectReason;
     private TextView devicesHeading;
     private View accountLineSettings;
+    private DeviceDirectory directory;
+    private SiteWake siteWake;
     private final AccountManager.Listener accountListener = (state, error) -> {
         if (accountLineSettings != null) {
             accountLineSettings.setVisibility("loggedIn".equals(state.optString("phase")) ? View.VISIBLE : View.GONE);
         }
+        directory.reconcile(state);
+        siteWake.reconcile(state);
         renderLists();
     };
     private LinearLayout bottomBar;
@@ -142,6 +148,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (directory == null) directory = new DeviceDirectory(this, this::renderLists);
+        if (siteWake == null) siteWake = new SiteWake(this);
         lanDiscovery.start();
         AccountManager.get(this).addListener(accountListener);
         renderLists();
@@ -150,9 +158,23 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        siteWake.resume(AccountManager.get(this).state());
+        renderLists();
+    }
+
+    @Override
+    protected void onPause() {
+        siteWake.stop();
+        super.onPause();
+    }
+
+    @Override
     protected void onStop() {
         HostCaptureService.removeListener(sharingListener);
         AccountManager.get(this).removeListener(accountListener);
+        directory.stop();
         lanDiscovery.stop();
         discoveredHosts = new ArrayList<>();
         super.onStop();
@@ -490,13 +512,25 @@ public final class MainActivity extends Activity {
         boolean active = "loggedIn".equals(state.optString("phase"));
         accountSection.setVisibility(active ? View.VISIBLE : View.GONE);
         if (devicesHeading != null) devicesHeading.setText(active ? "设备" : "我的设备");
-        if (!active) return merged;
+        if (!active || directory == null) return merged;
         addSpaced(accountSection, sectionTitle("我的设备"), 14);
         LinearLayout rows = group();
         JSONArray devices = state.optJSONArray("devices");
+        long epoch = state.optLong("directoryEpoch");
+        if (directory.available()) {
+            Button groups = ui.button("地址簿与分组", false);
+            groups.setOnClickListener(view -> directory.openGroups(ui, devices));
+            addSpaced(accountSection, groups, 6);
+        }
+        if (!directory.issue().isEmpty()) addSpaced(accountSection, ui.text(directory.issue(), 13, ui.muted, false), 6);
         List<DeviceRecord> saved = store.list();
+        List<JSONObject> peers = new ArrayList<>();
         if (devices != null) for (int i = 0; i < devices.length(); i++) {
-            JSONObject device = devices.optJSONObject(i);
+            JSONObject peer = devices.optJSONObject(i);
+            if (peer != null) peers.add(peer);
+        }
+        peers.sort((a, b) -> Boolean.compare(directory.pinned(b.optString("uuid")), directory.pinned(a.optString("uuid"))));
+        for (JSONObject device : peers) {
             if (device == null || device.optBoolean("self")) continue;
             String name = device.optString("name");
             String uuid = device.optString("uuid").toLowerCase(Locale.ROOT);
@@ -507,21 +541,25 @@ public final class MainActivity extends Activity {
             DeviceRecord retained = null;
             for (DeviceRecord record : saved) {
                 if (uuid.equalsIgnoreCase(record.remoteDeviceId)
-                        || AccountAddress.deviceId(record.address) == nid
                         || (!nativeDeviceID.isEmpty() && nativeDeviceID.equalsIgnoreCase(record.remoteDeviceId))) {
                     retained = record;
                     break;
                 }
             }
-            String title = retained == null ? name : retained.displayTitle();
-            if (!matches(query, name, formatted) && !matches(query, title, formatted)) continue;
+            String title = directory.title(uuid, retained == null ? name : retained.displayTitle());
+            String labels = directory.details("personal", uuid);
+            JSONObject machine = device.optJSONObject("managedMachine");
+            String managed = machine == null ? "" : directory.details("machine", machine.optString("id"));
+            if (!matches(query, name, formatted) && !matches(query, title, labels) && !matches(query, managed, "")) continue;
             if (retained != null) merged.add(retained.id);
             final DeviceRecord savedRecord = retained;
             String status = AccountActivity.deviceStatus(device);
             boolean connectable = "connectable".equals(device.optString("status"));
-            String subtitle = (name.equals(title) ? "" : name + " · ") + formatted + " · " + status;
+            String subtitle = (name.equals(title) ? "" : name + " · ") + formatted + " · " + status
+                    + (labels.isEmpty() ? "" : " · " + labels) + (managed.isEmpty() ? "" : " · 受管机器 " + managed);
             View row = detailRow(Icon.MONITOR, title, subtitle,
                     connectable ? ui.success : ui.muted, Icon.CHEVRON, v -> {
+                        if (epoch != AccountManager.get(this).state().optLong("directoryEpoch")) return;
                         if (connectable) {
                             String recordId = savedRecord != null && AccountAddress.deviceId(savedRecord.address) == nid
                                     ? savedRecord.id : null;
@@ -544,6 +582,15 @@ public final class MainActivity extends Activity {
                     .putExtra(AccountFilesActivity.EXTRA_PEER, uuid)
                     .putExtra(AccountFilesActivity.EXTRA_NAME, title)));
             item.addView(files, new LinearLayout.LayoutParams(WRAP, WRAP));
+            if (directory.available() || siteWake.available(device)) {
+                ImageView more = ui.iconButton(Icon.MORE, title + "的设备操作");
+                more.setOnClickListener(view -> {
+                    if (epoch != AccountManager.get(this).state().optLong("directoryEpoch")) return;
+                    if (!directory.available()) { siteWake.open(ui, device); return; }
+                    directory.openDevice(ui, device, siteWake.available(device) ? () -> siteWake.open(ui, device) : null);
+                });
+                item.addView(more, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            }
             addRow(rows, item);
         }
         if (rows.getChildCount() > 0) addSpaced(accountSection, rows, 6);
