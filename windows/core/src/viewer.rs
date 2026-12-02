@@ -23,6 +23,7 @@ use crate::messages::{
 };
 use crate::peer::{PeerEvent, PeerHandle, input_echo};
 use crate::reliability::{Attempt, AttemptProgress};
+use crate::session_permissions::SessionPermission;
 use crate::session_recording::{RecordingSample, RecordingStatus, RecordingTrack, RecordingWriter};
 use crate::session_tools::{SessionToolCommand, SessionToolEvent, ViewerTools};
 use crate::tls::AuxiliaryRole;
@@ -42,6 +43,7 @@ use uuid::Uuid;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a requested clipboard text is still accepted.
 const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING_DESKTOP_ACTIONS: usize = 8;
 const TOOL_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
 /// A host that does not confirm a quality change in this time has stopped responding.
@@ -88,7 +90,7 @@ pub enum ViewerCommand {
     /// The window lost the keyboard: the host lets go of every key and button.
     ReleaseInput,
     Quality(StreamSettings),
-    QualityPreset(StreamSettings, &'static str),
+    QualityPreset(StreamSettings, String),
     SelectDisplay(u32),
     RemoteAudio(bool),
     SendClipboard(String),
@@ -219,6 +221,12 @@ pub trait ViewerPlatform {
     fn open_recording(&mut self, _track: RecordingTrack) -> Result<RecordingWriter> {
         Err(DeskError::platform("当前控制端无法录制"))
     }
+    fn record_platform_video(&mut self, _packet: &VideoPacket, _size: (i64, i64), _new_stream: bool) -> Result<()> {
+        Ok(())
+    }
+    fn tracks_desktop_action_replies(&self) -> bool {
+        self.tracks_tool_replies()
+    }
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
         ViewerVideoCapabilities::default()
     }
@@ -279,7 +287,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     pending_cursor: Option<(Uuid, Instant)>,
     stream: Option<VideoStreamState>,
     desired: StreamSettings,
-    desired_preset: Option<&'static str>,
+    desired_preset: Option<String>,
     video_capabilities: ViewerVideoCapabilities,
     applied_codec: VideoCodec,
     allow_hevc: bool,
@@ -292,8 +300,9 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     pending_settings: Option<SettingsRequest>,
     pending_pause: Option<Uuid>,
     tracks_tool_replies: bool,
+    tracks_desktop_action_replies: bool,
     pending_type_text: Option<(Uuid, Instant)>,
-    pending_desktop_action: Option<(DesktopActionRequest, Instant)>,
+    pending_desktop_actions: VecDeque<(DesktopActionRequest, Instant)>,
     paused: bool,
     input_reply_deadline: Option<Instant>,
     queued_input: VecDeque<(RemoteInput, bool)>,
@@ -337,6 +346,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         peer: &peer,
         video_capabilities: platform.video_capabilities(),
         tracks_tool_replies: platform.tracks_tool_replies(),
+        tracks_desktop_action_replies: platform.tracks_desktop_action_replies(),
         platform,
         hello: None,
         media: None,
@@ -357,7 +367,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         pending_settings: None,
         pending_pause: None,
         pending_type_text: None,
-        pending_desktop_action: None,
+        pending_desktop_actions: VecDeque::new(),
         paused: false,
         input_reply_deadline: None,
         queued_input: VecDeque::new(),
@@ -382,7 +392,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let display_by = session.display_request.map(|(_, _, deadline)| deadline);
         let input_by = session.input_reply_deadline;
         let typing_by = session.pending_type_text.filter(|_| session.tracks_tool_replies).map(|(_, deadline)| deadline);
-        let desktop_by = session.pending_desktop_action.as_ref().map(|(_, deadline)| *deadline);
+        let desktop_by = session.pending_desktop_actions.front().map(|(_, deadline)| *deadline);
         let tool_by = session.tools.deadline().map(Instant::from_std);
         let fragment_by = session.udp_receiver.as_ref().map(|receiver| receiver.poll_at);
         let bulk = session.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
@@ -458,10 +468,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
                 Ok(())
             }
             _ = tokio::time::sleep_until(desktop_by.unwrap_or(hello_by)), if desktop_by.is_some() => {
-                let (request, _) = session.pending_desktop_action.take().unwrap();
-                session.platform.event(ViewerEvent::DesktopAction(DesktopActionResult::new(
-                    request.id, Some("未收到回执，执行结果未知".into()),
-                )));
+                session.expire_desktop_action();
                 Ok(())
             }
             _ = tokio::time::sleep_until(input_by.unwrap_or(hello_by)), if input_by.is_some() => session.input_timeout(),
@@ -487,6 +494,9 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             break end;
         }
     };
+    while !session.pending_desktop_actions.is_empty() {
+        session.expire_desktop_action();
+    }
     let stop = session.tools.stop_recording(&peer);
     let _ = session.report_recording(stop);
     if session.tools.writer.is_some() {
@@ -502,7 +512,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             session.platform.event(ViewerEvent::Tool(SessionToolEvent::Status("录制仍在完成写盘，请检查所选位置".into())));
         }
     }
-    if session.capabilities.supports(SessionCapability::SessionPermissions) && !session.platform.session_capabilities().is_empty() {
+    if !session.platform.session_capabilities().is_empty() {
         session.platform.event(ViewerEvent::Tool(SessionToolEvent::Closed));
     }
     let _ = progress.end.set(std::time::Instant::now());
@@ -520,11 +530,24 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.capabilities.receive(&message.payload)?;
             }
             MessageKind::SessionPermissions | MessageKind::SessionChat | MessageKind::SessionSystemSummaryResult => {
+                let allowed_input = self.tools.allowed(SessionPermission::INPUT);
                 if let Some(event) = self.tools.receive(message, &self.capabilities, self.peer)? {
-                    let policy = matches!(event, SessionToolEvent::Permissions { .. });
-                    let notice = if policy { self.tools.cancel_on_policy(self.peer) } else { Ok(None) };
+                    let permissions = match &event {
+                        SessionToolEvent::Permissions { snapshot, .. } => Some(snapshot.permissions()),
+                        _ => None,
+                    };
                     self.platform.event(ViewerEvent::Tool(event));
-                    self.report_recording(notice)?;
+                    if let Some(grants) = permissions {
+                        let notice = self.tools.cancel_on_policy(self.peer);
+                        self.report_recording(notice)?;
+                        if allowed_input && !grants.contains(SessionPermission::INPUT) {
+                            self.cancel_input_replies(true)?;
+                        }
+                        if !grants.contains(SessionPermission::VIEW) {
+                            self.host_ended = true;
+                            return Err(DeskError::Network("远端已停止观看许可".into()));
+                        }
+                    }
                 }
             }
             MessageKind::RecordingDecision | MessageKind::RecordingStop => {
@@ -705,7 +728,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             MessageKind::Clipboard => {
                 // Only text this viewer asked for moments ago is taken.
-                if self.clipboard_requested.take().is_some_and(|asked| asked.elapsed() <= CLIPBOARD_REPLY_TIMEOUT) {
+                if self.clipboard_requested.take().is_some_and(|asked| asked.elapsed() <= CLIPBOARD_REPLY_TIMEOUT)
+                    && self.permits(SessionPermission::CLIPBOARD_TO_VIEWER)
+                {
                     let text = String::from_utf8(message.payload).ok().filter(|text| text.len() <= wire::MAXIMUM_CLIPBOARD_BYTES);
                     self.platform.event(ViewerEvent::ClipboardText(text.ok_or_else(|| DeskError::invalid("剪贴板文字过大或编码无效"))?));
                 }
@@ -728,14 +753,17 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             MessageKind::DesktopActionResult if hello.desktop_actions_v1 == Some(true) => {
                 let mut res: DesktopActionResult = message.read_json()?;
-                if !self.tracks_tool_replies {
+                if !self.tracks_desktop_action_replies {
                     self.platform.event(ViewerEvent::DesktopAction(res));
                     return Ok(());
                 }
-                if let Some((request, _)) = self.pending_desktop_action.take_if(|(request, _)| request.id == res.id) {
-                    if request.action.is_power_action() && self.capabilities.supports(SessionCapability::PowerActionOutcome) {
+                if let Some(index) = self.pending_desktop_actions.iter().position(|(request, _)| request.id == res.id) {
+                    let (request, _) = self.pending_desktop_actions.remove(index).expect("active desktop action");
+                    if request.action.is_power_action() {
                         let outcome = res.negotiated_power_outcome(&request, &self.capabilities).unwrap_or(DesktopPowerOutcome::Unconfirmed);
-                        res.error = res.error.or_else(|| outcome.fallback_error().map(str::to_owned));
+                        res = DesktopActionResult::local_power_result(res.id, outcome, res.error);
+                    } else {
+                        res = DesktopActionResult::new(res.id, res.error);
                     }
                     self.platform.event(ViewerEvent::DesktopAction(res));
                 }
@@ -767,6 +795,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             let notice =
                 self.tools.sample(false, || RecordingSample::Video { format, time: std::time::Instant::now(), packet: packet.clone(), opening }, self.peer);
             self.report_recording(notice)?;
+            if let Some(Err(error)) = self.tools.platform_video_sample(|| self.platform.record_platform_video(packet, (format.width, format.height), opening)) {
+                self.tools.stop_recording(self.peer)?;
+                self.report_recording(Ok(Some(RecordingStatus::Failed { files: Vec::new(), error: error.to_string() })))?;
+            }
         }
         Ok(())
     }
@@ -788,7 +820,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             .session_capabilities()
             .iter()
             .copied()
-            .chain(self.tracks_tool_replies.then_some(SessionCapability::PowerActionOutcome))
+            .chain(self.tracks_desktop_action_replies.then_some(SessionCapability::PowerActionOutcome))
             .collect::<Vec<_>>();
         self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), tool_capabilities);
         if let Some(offer) = self.capabilities.initial_offer() {
@@ -1210,7 +1242,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             return Ok(());
         }
         let mut request = StreamSettingsRequest::new(desired.settings);
-        request.set_preset_id(self.desired_preset, &self.capabilities);
+        request.set_preset_id(self.desired_preset.as_deref(), &self.capabilities);
         self.send_settings(request, desired, false)
     }
 
@@ -1247,23 +1279,27 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         Ok(())
     }
 
+    fn permits(&self, required: SessionPermission) -> bool {
+        !self.capabilities.supports(SessionCapability::SessionPermissions) || self.tools.allowed(required)
+    }
+
+    fn choose_quality(&mut self, settings: StreamSettings, preset: Option<String>) -> Result<()> {
+        settings.validate_control_values()?;
+        if self.hello.is_some() {
+            let selection = self.selection(settings)?;
+            if let Some(adaptive) = &mut self.adaptive {
+                adaptive.choose(selection.settings.megabits, Instant::now());
+            }
+        }
+        self.desired = settings;
+        self.desired_preset = preset;
+        self.request_settings()
+    }
+
     fn command(&mut self, command: ViewerCommand) -> Result<()> {
         match command {
-            ViewerCommand::Quality(settings) | ViewerCommand::QualityPreset(settings, _) => {
-                self.desired_preset = match command {
-                    ViewerCommand::QualityPreset(_, id) => Some(id),
-                    _ => None,
-                };
-                settings.validate_control_values()?;
-                if self.hello.is_some() {
-                    let selection = self.selection(settings)?;
-                    if let Some(adaptive) = &mut self.adaptive {
-                        adaptive.choose(selection.settings.megabits, Instant::now());
-                    }
-                }
-                self.desired = settings;
-                self.request_settings()
-            }
+            ViewerCommand::Quality(settings) => self.choose_quality(settings, None),
+            ViewerCommand::QualityPreset(settings, id) => self.choose_quality(settings, Some(id)),
             _ if self.hello.is_none() => Ok(()),
             ViewerCommand::Input(input) => self.queue_input(input, false),
             ViewerCommand::FlushPointer(input) => self.queue_input(*input, true),
@@ -1302,6 +1338,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.audio_changed(playing)
             }
             ViewerCommand::SendClipboard(text) => {
+                if !self.permits(SessionPermission::CLIPBOARD_TO_HOST) {
+                    return Ok(());
+                }
                 if text.len() > wire::MAXIMUM_CLIPBOARD_BYTES {
                     return Err(DeskError::invalid("文字剪贴板最大支持 1 MB"));
                 }
@@ -1309,6 +1348,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::AutomaticClipboard { enabled, receives } => self.clipboard.as_ref().map_or(Ok(()), |copy| copy.preferences(enabled, receives)),
             ViewerCommand::RequestClipboard => {
+                if !self.permits(SessionPermission::CLIPBOARD_TO_VIEWER) {
+                    return Ok(());
+                }
                 self.clipboard_requested = Some(Instant::now());
                 self.peer.send(&Message::empty(MessageKind::RequestClipboard))
             }
@@ -1330,7 +1372,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 if self.tracks_tool_replies && self.pending_type_text.is_some() {
                     return Ok(());
                 }
-                let available = hello.can_control && !self.paused && hello.type_text_v1 == Some(true);
+                let available = hello.can_control && !self.paused && hello.type_text_v1 == Some(true) && self.permits(SessionPermission::INPUT);
                 if !available && !self.tracks_tool_replies {
                     return Ok(());
                 }
@@ -1381,21 +1423,29 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::DesktopAction(action) => {
                 let Some(hello) = &self.hello else { return Ok(()) };
-                if self.pending_desktop_action.is_some() {
+                if self.tracks_tool_replies && !self.pending_desktop_actions.is_empty()
+                    || self.pending_desktop_actions.len() >= MAX_PENDING_DESKTOP_ACTIONS
+                    || self.pending_desktop_actions.iter().any(|(request, _)| action.is_power_action() && request.action == action)
+                {
                     return Ok(());
                 }
                 let req = DesktopActionRequest { id: Uuid::new_v4(), action };
-                let permitted = !self.capabilities.supports(SessionCapability::SessionPermissions) || self.tools.allowed(action.required_session_permissions());
-                let available = hello.can_control && action.supported_by(hello) && permitted;
-                if !self.tracks_tool_replies && !available {
+                let available = hello.can_control && action.supported_by(hello) && self.permits(action.required_session_permissions());
+                if !self.tracks_desktop_action_replies && !available {
                     return Ok(());
                 }
-                if self.tracks_tool_replies {
+                if self.tracks_desktop_action_replies {
                     if !available || self.paused || self.pending_pause.is_some() {
-                        self.platform.event(ViewerEvent::DesktopAction(DesktopActionResult::new(req.id, Some("当前会话无法执行此操作".into()))));
+                        let error = Some("当前会话无法执行此操作".into());
+                        let result = if req.action.is_power_action() {
+                            DesktopActionResult::local_power_result(req.id, DesktopPowerOutcome::Denied, error)
+                        } else {
+                            DesktopActionResult::new(req.id, error)
+                        };
+                        self.platform.event(ViewerEvent::DesktopAction(result));
                         return Ok(());
                     }
-                    self.pending_desktop_action = Some((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
+                    self.pending_desktop_actions.push_back((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
                 }
                 self.peer.send(&Message::json(MessageKind::DesktopActionRequest, &req)?)
             }
@@ -1404,7 +1454,14 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     self.platform.event(ViewerEvent::Tool(SessionToolEvent::Status("请确认画面和所选声音正在播放".into())));
                     return Ok(());
                 }
-                let notice = self.tools.start_recording(path, remote_audio, self.peer);
+                let notice = self.tools.start_recording(Some(path), remote_audio, self.peer);
+                self.report_recording(notice)
+            }
+            ViewerCommand::Tool(SessionToolCommand::StartPlatformRecording) => {
+                if self.paused || self.pending_pause.is_some() {
+                    return self.report_recording(Ok(Some(RecordingStatus::Denied)));
+                }
+                let notice = self.tools.start_recording(None, false, self.peer);
                 self.report_recording(notice)
             }
             ViewerCommand::Tool(SessionToolCommand::StopRecording) => {
@@ -1439,7 +1496,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
 
     fn queue_input(&mut self, mut input: RemoteInput, flush: bool) -> Result<()> {
         let hello = self.hello.as_ref().unwrap();
-        if !hello.can_control || self.paused || self.pending_pause.is_some() || self.display_request.is_some() {
+        if !hello.can_control || !self.permits(SessionPermission::INPUT) || self.paused || self.pending_pause.is_some() || self.display_request.is_some() {
             return Ok(());
         }
         if input.relative_mouse == Some(true) && hello.relative_mouse_v1 != Some(true) {
@@ -1489,6 +1546,18 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         self.peer.send(&message)
     }
 
+    fn expire_desktop_action(&mut self) {
+        if let Some((request, _)) = self.pending_desktop_actions.pop_front() {
+            let error = Some("未收到回执，执行结果未知".into());
+            let result = if request.action.is_power_action() {
+                DesktopActionResult::local_power_result(request.id, DesktopPowerOutcome::Unconfirmed, error)
+            } else {
+                DesktopActionResult::new(request.id, error)
+            };
+            self.platform.event(ViewerEvent::DesktopAction(result));
+        }
+    }
+
     fn input_timeout(&mut self) -> Result<()> {
         self.cancel_input_replies(false)?;
         self.platform.event(ViewerEvent::InputActionTimeout);
@@ -1506,6 +1575,9 @@ mod tests {
     struct Decoder;
 
     impl ViewerPlatform for Decoder {
+        fn session_capabilities(&self) -> &[SessionCapability] {
+            &[SessionCapability::QualityPreset]
+        }
         fn video(&mut self, _: VideoPacket) -> Result<()> {
             Ok(())
         }
@@ -1522,6 +1594,59 @@ mod tests {
                 PeerEvent::RoundTrip(_) | PeerEvent::AssistanceInput(..) => {}
                 PeerEvent::Closed(error) => panic!("session ended before expected message: {error}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_preset_is_tagged_only_after_agreement() {
+        for negotiated in [false, true] {
+            let (left, right) = tokio::io::duplex(8192);
+            let (host, mut requests) = peer::spawn(left, PeerConfig::default());
+            let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+            let (input, commands) = mpsc::unbounded_channel();
+            let (_decoder, acks) = mpsc::unbounded_channel();
+            let initial = StreamSettings::new(1920, 30, 8);
+            let mut capabilities = SessionCapabilities::host(negotiated, &[SessionCapability::QualityPreset]);
+            let exchange = async {
+                let mut hello = serde_json::json!({
+                    "version": 1, "name": "host", "width": 1920, "height": 1080,
+                    "settings": initial, "canControl": false, "liveSettings": true,
+                    "initialStreamNegotiationV1": true
+                });
+                if negotiated {
+                    hello["capabilityNegotiationV1"] = true.into();
+                }
+                host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+                if negotiated {
+                    let offer = next(&mut requests).await;
+                    assert_eq!(offer.kind, MessageKind::CapabilityOffer);
+                    host.send(&capabilities.receive(&offer.payload).unwrap().unwrap()).unwrap();
+                }
+                let first: StreamSettingsRequest = next(&mut requests).await.read_json().unwrap();
+                let applied = StreamSettingsResult {
+                    id: first.id,
+                    state: VideoStreamState { settings: initial, width: 1920, height: 1080 },
+                    codec: None,
+                    chroma_subsampling: None,
+                    restarts_stream: None,
+                    error: None,
+                };
+                host.send(&Message::json(MessageKind::StreamSettingsResult, &applied).unwrap()).unwrap();
+                let chosen = StreamSettings::new(1920, 30, 4);
+                input.send(ViewerCommand::QualityPreset(chosen, "android.smooth".into())).unwrap();
+                let request = next(&mut requests).await;
+                let body: serde_json::Value = request.read_json().unwrap();
+                let request: StreamSettingsRequest = request.read_json().unwrap();
+                assert_eq!(request.settings, StreamSettings::new(1920, 30, 3));
+                assert_eq!(body["presetID"].as_str(), negotiated.then_some("android.smooth"));
+                input.send(ViewerCommand::Disconnect).unwrap();
+            };
+            let mut platform = Decoder;
+            let (end, ()) =
+                tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run(viewer, incoming, &mut platform, initial, commands, acks), exchange) })
+                    .await
+                    .unwrap();
+            assert!(end.local_stop);
         }
     }
 
@@ -1662,7 +1787,7 @@ mod tests {
                     host.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: true }).unwrap()).unwrap();
                     while !matches!(events.recv().await.unwrap(), ViewerEvent::Control(true)) {}
                 }
-                input.send(ViewerCommand::QualityPreset(preset, "dataSaver")).unwrap();
+                input.send(ViewerCommand::QualityPreset(preset, "dataSaver".into())).unwrap();
                 loop {
                     let request = next(&mut requests).await;
                     if request.kind == MessageKind::StreamSettingsRequest {
@@ -1705,6 +1830,16 @@ mod tests {
             input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::LockScreen)).unwrap();
             let request: DesktopActionRequest = next(&mut from_viewer).await.read_json().unwrap();
             assert_eq!(request.action, RemoteDesktopAction::LockScreen);
+            let response = DesktopActionResult::new(request.id, None);
+            host.send(&Message::json(MessageKind::DesktopActionResult, &response).unwrap()).unwrap();
+            loop {
+                if let ViewerEvent::DesktopAction(result) = events.recv().await.unwrap()
+                    && result.id == request.id
+                {
+                    assert_eq!(result.power_outcome(), Some(DesktopPowerOutcome::Unconfirmed));
+                    break;
+                }
+            }
             input.send(ViewerCommand::Disconnect).unwrap();
         };
         let (end, ()) =
@@ -1849,13 +1984,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::RestartSystem)).unwrap();
             loop {
-                match events.recv().await.unwrap() {
-                    ViewerEvent::RoundTrip(_) => continue,
-                    ViewerEvent::DesktopAction(result) => {
-                        assert!(result.error.is_some());
-                        break;
-                    }
-                    event => panic!("unexpected event after control withdrawal: {event:?}"),
+                if let ViewerEvent::DesktopAction(result) = events.recv().await.unwrap() {
+                    assert_eq!(result.power_outcome(), Some(DesktopPowerOutcome::Denied));
+                    break;
                 }
             }
             assert!(tokio::time::timeout(Duration::from_millis(100), next(&mut from_viewer)).await.is_err());

@@ -10,6 +10,7 @@ use crate::session_recording::{RecordingSample, RecordingStatus, RecordingTrack,
 use crate::session_system_summary::{SessionSummaryFailure, SessionSummaryOutcome, SessionSystemSummaryQuery, SessionSystemSummaryRequest};
 use crate::wire::{Message, MessageKind};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -26,7 +27,9 @@ pub enum SessionToolEvent {
     Permissions { snapshot: SessionPermissionSnapshot, chat: bool, summary: bool, recording: bool },
     Chat(SessionChatEvent),
     LocalChatConsent(bool),
+    ChatSent(String),
     Summary(SessionSummaryOutcome),
+    SummaryTimedOut,
     Recording(RecordingStatus),
     Status(String),
     Closed,
@@ -38,6 +41,7 @@ pub enum SessionToolCommand {
     ChatText(String),
     Summary,
     StartRecording { path: PathBuf, remote_audio: bool },
+    StartPlatformRecording,
     StopRecording,
 }
 
@@ -48,33 +52,33 @@ pub enum HostToolCommand {
     AllowSummary(bool),
     AllowRecording(bool),
     DecideRecording(RecordingTicket, bool),
+    StopRecordingTicket(RecordingTicket),
     StopRecording,
 }
 
 pub(crate) struct HostTools {
     binding: SessionPermissionBinding,
-    gate: SessionPermissionGate,
+    gate: Arc<SessionPermissionGate>,
+    shared_policy: bool,
     chat: Option<SessionChat>,
-    summary: bool,
     cached_summary: Option<SessionSummaryOutcome>,
     recording: Option<RecordingConsent>,
-    recording_allowed: bool,
     pending_recording: Option<(RecordingTicket, SessionPermissionTicket)>,
 }
 
-fn grants(input: bool, clipboard: bool, summary: bool, recording: bool) -> SessionPermission {
-    let mut grants = SessionPermission::VIEW | SessionPermission::CHAT;
+const CLIPBOARD_GRANT: SessionPermission = SessionPermission::CLIPBOARD_TO_HOST
+    .union(SessionPermission::CLIPBOARD_TO_VIEWER)
+    .union(SessionPermission::FILES_TO_HOST)
+    .union(SessionPermission::FILES_TO_VIEWER);
+const CONTROL_GRANT: SessionPermission = SessionPermission::INPUT.union(SessionPermission::POWER);
+
+fn control_grants(input: bool, clipboard: bool) -> SessionPermission {
+    let mut grants = SessionPermission::default();
     if input {
-        grants = grants | SessionPermission::INPUT | SessionPermission::POWER;
+        grants = grants | CONTROL_GRANT;
     }
     if clipboard {
-        grants = grants | SessionPermission::CLIPBOARD_TO_HOST | SessionPermission::CLIPBOARD_TO_VIEWER;
-    }
-    if summary {
-        grants = grants | SessionPermission::SYSTEM_SUMMARY;
-    }
-    if recording {
-        grants = grants | SessionPermission::RECORDING;
+        grants = grants | CLIPBOARD_GRANT;
     }
     grants
 }
@@ -82,8 +86,24 @@ fn grants(input: bool, clipboard: bool, summary: bool, recording: bool) -> Sessi
 impl HostTools {
     pub fn new(actor_id: String, target_id: String, input: bool, clipboard: bool) -> Self {
         let binding = SessionPermissionBinding { session_id: Uuid::new_v4(), actor_id, target_id };
-        let gate = SessionPermissionGate::new(binding.clone(), grants(input, clipboard, false, true), None);
-        Self { binding, gate, chat: None, summary: false, cached_summary: None, recording: None, recording_allowed: true, pending_recording: None }
+        let gate = Arc::new(SessionPermissionGate::new(
+            binding.clone(),
+            control_grants(input, clipboard) | SessionPermission::VIEW | SessionPermission::CHAT | SessionPermission::RECORDING,
+            None,
+        ));
+        Self::new_with_gate(binding, gate, false)
+    }
+
+    pub fn shared(binding: SessionPermissionBinding, gate: Arc<SessionPermissionGate>) -> Self {
+        Self::new_with_gate(binding, gate, true)
+    }
+
+    fn new_with_gate(binding: SessionPermissionBinding, gate: Arc<SessionPermissionGate>, shared_policy: bool) -> Self {
+        Self { binding, gate, shared_policy, chat: None, cached_summary: None, recording: None, pending_recording: None }
+    }
+
+    pub fn end(&self) {
+        self.gate.end();
     }
 
     pub fn negotiated(&mut self, caps: &SessionCapabilities) {
@@ -95,9 +115,9 @@ impl HostTools {
         self.gate.snapshot()
     }
 
-    pub fn event(&self, caps: &SessionCapabilities) -> SessionToolEvent {
+    pub fn event(&self, snapshot: SessionPermissionSnapshot, caps: &SessionCapabilities) -> SessionToolEvent {
         SessionToolEvent::Permissions {
-            snapshot: self.snapshot(),
+            snapshot,
             chat: self.chat.is_some(),
             summary: caps.supports(SessionCapability::SystemSummary),
             recording: self.recording.is_some(),
@@ -105,15 +125,21 @@ impl HostTools {
     }
 
     pub fn update(&mut self, input: bool, clipboard: bool) {
-        self.gate.replace(grants(input, clipboard, self.summary, self.recording_allowed));
+        if !self.shared_policy {
+            self.gate.replace_grants(CONTROL_GRANT | CLIPBOARD_GRANT, control_grants(input, clipboard));
+        }
     }
 
     pub fn allow_summary(&mut self, allowed: bool) {
-        self.summary = allowed;
+        self.gate.set_grant(SessionPermission::SYSTEM_SUMMARY, allowed);
     }
 
     pub fn allow_recording(&mut self, allowed: bool) {
-        self.recording_allowed = allowed;
+        self.gate.set_grant(SessionPermission::RECORDING, allowed);
+    }
+
+    pub fn has_shared_policy(&self) -> bool {
+        self.shared_policy
     }
 
     pub fn authorize(&self, required: SessionPermission) -> Option<SessionPermissionTicket> {
@@ -142,6 +168,14 @@ impl HostTools {
         let Some(chat) = &mut self.chat else { return Ok(None) };
         match command {
             HostToolCommand::ChatConsent(allow) => {
+                if self.shared_policy {
+                    if self.gate.snapshot().permissions().contains(SessionPermission::CHAT) != allow {
+                        return Ok(None);
+                    }
+                    if !allow {
+                        chat.reset_consent();
+                    }
+                }
                 peer.send(&chat.set_consent(allow)?)?;
                 Ok(Some(SessionToolEvent::LocalChatConsent(allow)))
             }
@@ -155,12 +189,12 @@ impl HostTools {
         }
     }
 
-    pub fn recording_message(&mut self, message: &Message, paused: bool, peer: &PeerHandle) -> Result<Option<RecordingStatus>> {
+    pub fn recording_message(&mut self, message: &Message, paused: bool, accepts_audio: bool, peer: &PeerHandle) -> Result<Option<RecordingStatus>> {
         let Some(recording) = &mut self.recording else { return Ok(None) };
         let now = Instant::now();
         match recording.receive(message, now)? {
             Some(RecordingConsentEvent::Requested { ticket, remote_audio }) => {
-                let policy = (!paused).then(|| self.gate.authorize(RECORDING_GRANT, &self.binding)).flatten();
+                let policy = (!paused && (!remote_audio || accepts_audio)).then(|| self.gate.authorize(RECORDING_GRANT, &self.binding)).flatten();
                 if let Some(policy) = policy {
                     self.pending_recording = Some((ticket, policy));
                     Ok(Some(RecordingStatus::Requested { ticket, remote_audio }))
@@ -186,6 +220,11 @@ impl HostTools {
             Ok(Some(if allowed { RecordingStatus::Approved } else { RecordingStatus::Stopped }))
         };
         if allowed && let Some(result) = self.gate.perform(&policy, RECORDING_GRANT, || decide(recording, true)) { result } else { decide(recording, false) }
+    }
+
+    pub fn matches_recording(&self, ticket: RecordingTicket) -> bool {
+        self.pending_recording.as_ref().is_some_and(|(pending, _)| *pending == ticket)
+            || self.recording.as_ref().and_then(RecordingConsent::ticket) == Some(ticket)
     }
 
     pub fn stop_recording(&mut self, peer: &PeerHandle, expired: bool) -> Result<Option<RecordingStatus>> {
@@ -227,7 +266,7 @@ pub(crate) struct ViewerTools {
     chat: Option<SessionChat>,
     summary: Option<SessionSystemSummaryQuery>,
     consent: Option<RecordingConsent>,
-    destination: Option<(PathBuf, bool)>,
+    destination: Option<(Option<PathBuf>, bool)>,
     awaiting_frame: Option<Instant>,
     pub writer: Option<RecordingWriter>,
     stopped_with_error: Option<String>,
@@ -293,7 +332,10 @@ impl ViewerTools {
                 }
             }
             SessionToolCommand::ChatText(text) if self.allowed(SessionPermission::CHAT) => self.chat.as_mut().and_then(|chat| send_chat(chat, &text, peer)),
-            SessionToolCommand::Summary if self.allowed(SessionPermission::SYSTEM_SUMMARY) => {
+            SessionToolCommand::Summary if !self.allowed(SessionPermission::SYSTEM_SUMMARY) => {
+                Some(SessionToolEvent::Summary(Err(SessionSummaryFailure::Denied)))
+            }
+            SessionToolCommand::Summary => {
                 if let Some(query) = &mut self.summary
                     && let Some(message) = query.request(Uuid::new_v4(), now)?
                 {
@@ -316,18 +358,21 @@ impl ViewerTools {
     }
 
     pub fn expire_summary(&mut self) -> Option<SessionToolEvent> {
-        self.summary.as_mut()?.expire(Instant::now()).then(|| SessionToolEvent::Status("系统摘要请求超时".into()))
+        self.summary.as_mut()?.expire(Instant::now()).then_some(SessionToolEvent::SummaryTimedOut)
     }
 }
 
 const RECORDING_GRANT: SessionPermission = SessionPermission::VIEW.union(SessionPermission::RECORDING);
 
 impl ViewerTools {
-    pub fn start_recording(&mut self, path: PathBuf, remote_audio: bool, peer: &PeerHandle) -> Result<Option<RecordingStatus>> {
-        if !self.allowed(RECORDING_GRANT) || self.destination.is_some() || self.writer.is_some() {
+    pub fn start_recording(&mut self, path: Option<PathBuf>, remote_audio: bool, peer: &PeerHandle) -> Result<Option<RecordingStatus>> {
+        if !self.allowed(RECORDING_GRANT) || self.consent.is_none() {
+            return Ok(Some(RecordingStatus::Denied));
+        }
+        if self.writer.is_some() {
             return Ok(None);
         }
-        let Some(consent) = &mut self.consent else { return Ok(None) };
+        let consent = self.consent.as_mut().unwrap();
         let Some(message) = consent.request(remote_audio, Instant::now())? else { return Ok(None) };
         peer.send(&message)?;
         self.destination = Some((path, remote_audio));
@@ -344,6 +389,7 @@ impl ViewerTools {
         match consent.receive(message, Instant::now())? {
             Some(RecordingConsentEvent::Decided(true)) => {
                 let (path, remote_audio) = self.destination.take().expect("approval belongs to a pending destination");
+                let Some(path) = path else { return Ok(Some(RecordingStatus::Approved)) };
                 let ticket = consent.ticket().expect("approval supplies a ticket");
                 match consent.write_sample(ticket, false, || open(RecordingTrack { path, remote_audio, ticket })) {
                     Some(Ok(writer)) => {
@@ -360,9 +406,12 @@ impl ViewerTools {
             }
             Some(RecordingConsentEvent::Decided(false)) => {
                 self.stop_recording(peer)?;
-                Ok(Some(RecordingStatus::Failed { files: Vec::new(), error: "被控端未批准录制".into() }))
+                Ok(Some(RecordingStatus::Denied))
             }
-            Some(RecordingConsentEvent::Stopped) => self.stop_recording(peer),
+            Some(RecordingConsentEvent::Stopped) => {
+                self.stop_recording(peer)?;
+                Ok(Some(RecordingStatus::Stopped))
+            }
             _ => Ok(None),
         }
     }
@@ -374,10 +423,11 @@ impl ViewerTools {
         if let Some(writer) = &mut self.writer {
             writer.stop();
         }
+        let active = pending || self.writer.is_some() || message.is_some();
         if let Some(message) = message {
             peer.send(&message)?;
         }
-        Ok((pending || self.writer.is_some()).then_some(RecordingStatus::Stopped))
+        Ok(active.then_some(RecordingStatus::Stopped))
     }
 
     pub fn audio_stopped(&mut self, peer: &PeerHandle) -> Result<Option<RecordingStatus>> {
@@ -415,6 +465,14 @@ impl ViewerTools {
             return self.stop_recording(peer);
         }
         Ok(None)
+    }
+
+    pub fn platform_video_sample<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        if self.writer.is_some() {
+            return None;
+        }
+        let consent = self.consent.as_ref()?;
+        consent.write_sample(consent.ticket()?, false, write)
     }
 
     pub fn sample(&mut self, remote_audio: bool, make_sample: impl FnOnce() -> RecordingSample, peer: &PeerHandle) -> Result<Option<RecordingStatus>> {
@@ -463,7 +521,10 @@ impl ViewerTools {
 
 fn send_chat(chat: &mut SessionChat, text: &str, peer: &PeerHandle) -> Option<SessionToolEvent> {
     match chat.send(text, Instant::now()) {
-        Ok(Some(message)) => peer.send(&message).err().map(|error| SessionToolEvent::Status(error.to_string())),
+        Ok(Some(message)) => Some(match peer.send(&message) {
+            Ok(()) => SessionToolEvent::ChatSent(text.into()),
+            Err(error) => SessionToolEvent::Status(error.to_string()),
+        }),
         Ok(None) => Some(SessionToolEvent::Status("请等待双方开启聊天，或稍后再发".into())),
         Err(error) => Some(SessionToolEvent::Status(error.to_string())),
     }
@@ -667,16 +728,16 @@ mod recording_tests {
         viewer.receive(snapshot.message(&host_caps).unwrap().unwrap(), &viewer_caps, &viewer_peer).unwrap();
         let path = PathBuf::from("unused-synthetic-path.mp4");
 
-        viewer.start_recording(path.clone(), false, &viewer_peer).unwrap();
+        viewer.start_recording(Some(path.clone()), false, &viewer_peer).unwrap();
         viewer.sample(false, || panic!("pending recording constructed a sample"), &viewer_peer).unwrap();
         let denied = request(&mut incoming, &mut host).await;
         let response = host.decide(denied, false, Instant::now()).unwrap().unwrap();
         assert!(matches!(
             viewer.receive_recording(&response, &viewer_peer, |_| panic!("denied recording opened storage")).unwrap(),
-            Some(RecordingStatus::Failed { .. })
+            Some(RecordingStatus::Denied)
         ));
 
-        viewer.start_recording(path, false, &viewer_peer).unwrap();
+        viewer.start_recording(Some(path), false, &viewer_peer).unwrap();
         let approved = request(&mut incoming, &mut host).await;
         let response = host.decide(approved, true, Instant::now()).unwrap().unwrap();
         let mut worker = None;

@@ -98,6 +98,8 @@ async fn chat_requires_current_bilateral_consent_and_deduplicates_on_resume() {
     let foreign = golden("textChat", &first).await;
     assert_eq!(host.receive(&foreign, now).unwrap(), Some(SessionChatEvent::Text("SYNTHETIC 双向".into())));
     assert!(viewer.send("rate", now).unwrap().is_none());
+    let burst = viewer.send("burst", now + Duration::from_millis(100)).unwrap().unwrap();
+    assert_eq!(host.receive(&burst, now + Duration::from_millis(5)).unwrap(), None);
     let late = viewer.send("late", now + Duration::from_secs(1)).unwrap().unwrap();
     viewer.receive(&host.set_consent(false).unwrap(), now).unwrap();
     host.set_consent(true).unwrap();

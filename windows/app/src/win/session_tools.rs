@@ -46,6 +46,7 @@ impl ToolView {
                 }
                 None
             }
+            SessionToolEvent::ChatSent(_) => None,
             SessionToolEvent::LocalChatConsent(allowed) => {
                 self.local_chat = allowed;
                 if !allowed {
@@ -61,6 +62,7 @@ impl ToolView {
                 self.last_text = Some(text);
                 Some("收到聊天消息 · 打开会话工具查看".into())
             }
+            SessionToolEvent::SummaryTimedOut => Some("系统摘要请求超时".into()),
             SessionToolEvent::Summary(result) => match result {
                 Ok(summary) => {
                     let notice = summary_text(&summary);
@@ -76,6 +78,7 @@ impl ToolView {
                         Some(if *remote_audio { "对方请求录制画面和远端声音" } else { "对方请求录制画面" }.into())
                     }
                     RecordingStatus::Waiting => Some("等待被控端批准录制".into()),
+                    RecordingStatus::Denied => Some("被控端未批准录制".into()),
                     RecordingStatus::Approved => Some("录制已获批准".into()),
                     RecordingStatus::Writing { remote_audio } => Some(if *remote_audio { "正在录制画面和远端声音" } else { "正在录制画面" }.into()),
                     RecordingStatus::Stopped => Some("录制已停止".into()),

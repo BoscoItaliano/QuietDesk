@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 pub enum RecordingStatus {
     Requested { ticket: RecordingTicket, remote_audio: bool },
     Waiting,
+    Denied,
     Approved,
     Writing { remote_audio: bool },
     Stopped,

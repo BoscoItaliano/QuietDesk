@@ -1,0 +1,283 @@
+use quietdesk_core::capabilities::SessionCapability;
+use quietdesk_core::error::{DeskError, Result};
+use quietdesk_core::host::{self, FrameSink, FrameSubmission, HostCommand, HostEvent, HostOptions, HostPlatform};
+use quietdesk_core::input::InjectOp;
+use quietdesk_core::media::{DecodeReceipt, MediaStreamId};
+use quietdesk_core::messages::{StreamSettings, VideoCodec, VideoStreamState};
+use quietdesk_core::peer::{self, PeerConfig};
+use quietdesk_core::session_chat::SessionChatEvent;
+use quietdesk_core::session_permissions::{SessionPermission as Permission, SessionPermissionBinding, SessionPermissionGate};
+use quietdesk_core::session_recording::{RecordingStatus, RecordingTrack, RecordingWriter};
+use quietdesk_core::session_system_summary::{SessionSummaryFailure, SessionSummaryOutcome, SessionSystemSummary};
+use quietdesk_core::session_tools::{HostToolCommand, INTERACTIVE_CAPABILITIES, SessionToolCommand, SessionToolEvent};
+use quietdesk_core::video::{EncodedFrame, VideoPacket};
+use quietdesk_core::viewer::{self, ViewerCommand, ViewerEvent, ViewerPlatform};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+type SharedPolicy = (SessionPermissionBinding, Arc<SessionPermissionGate>);
+
+struct HostModel {
+    android: Option<SharedPolicy>,
+    capture: mpsc::UnboundedSender<FrameSink>,
+}
+
+impl HostPlatform for HostModel {
+    fn session_capabilities(&self) -> &[SessionCapability] {
+        INTERACTIVE_CAPABILITIES
+    }
+
+    fn session_tool_binding(&self) -> Option<(String, String)> {
+        Some(("synthetic-android-viewer".into(), "synthetic-windows-host".into()))
+    }
+
+    fn shared_session_policy(&self) -> Option<SharedPolicy> {
+        self.android.clone()
+    }
+
+    fn recording_accepts_remote_audio(&self) -> bool {
+        self.android.is_none()
+    }
+
+    fn system_summary(&mut self) -> SessionSummaryOutcome {
+        Ok(SessionSystemSummary { os_version: Some(if self.android.is_some() { "Android 15" } else { "Windows 11" }.into()), ..Default::default() })
+    }
+
+    fn display_size(&mut self) -> Result<(u32, u32)> {
+        Ok((640, 360))
+    }
+
+    async fn configure(&mut self, settings: StreamSettings, sink: FrameSink) -> Result<VideoStreamState> {
+        self.capture.send(sink).unwrap();
+        Ok(VideoStreamState { settings, width: 640, height: 360 })
+    }
+
+    async fn request_key_frame(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn set_paused(&mut self, _: bool) -> Result<()> {
+        Ok(())
+    }
+
+    fn inject(&mut self, _: &[InjectOp]) -> bool {
+        true
+    }
+
+    fn clipboard_text(&mut self) -> Option<String> {
+        None
+    }
+
+    fn set_clipboard_text(&mut self, _: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn stop(&mut self) {}
+}
+
+struct ViewerModel {
+    tools: mpsc::UnboundedSender<SessionToolEvent>,
+    pictures: mpsc::UnboundedSender<()>,
+    decoded: mpsc::UnboundedSender<DecodeReceipt>,
+    windows_writer_opens: usize,
+    android_muxer_samples: usize,
+}
+
+impl ViewerPlatform for ViewerModel {
+    fn session_capabilities(&self) -> &[SessionCapability] {
+        INTERACTIVE_CAPABILITIES
+    }
+
+    fn event(&mut self, event: ViewerEvent) {
+        if let ViewerEvent::Tool(event) = event {
+            let _ = self.tools.send(event);
+        }
+    }
+
+    fn video(&mut self, packet: VideoPacket) -> Result<()> {
+        self.decoded.send(DecodeReceipt::Legacy(packet.sequence)).unwrap();
+        self.pictures.send(()).unwrap();
+        Ok(())
+    }
+
+    fn media_video(&mut self, packet: VideoPacket, stream: MediaStreamId, _: bool) -> Result<()> {
+        self.decoded.send(DecodeReceipt::Media(stream, packet.sequence)).unwrap();
+        self.pictures.send(()).unwrap();
+        Ok(())
+    }
+
+    fn open_recording(&mut self, _: RecordingTrack) -> Result<RecordingWriter> {
+        self.windows_writer_opens += 1;
+        Err(DeskError::platform("synthetic Windows recording writer"))
+    }
+
+    fn record_platform_video(&mut self, _: &VideoPacket, _: (i64, i64), _: bool) -> Result<()> {
+        self.android_muxer_samples += 1;
+        Ok(())
+    }
+}
+
+async fn wait_tool(events: &mut mpsc::UnboundedReceiver<SessionToolEvent>, matches: impl Fn(&SessionToolEvent) -> bool) -> SessionToolEvent {
+    loop {
+        let event = events.recv().await.expect("tool event before session ends");
+        if matches(&event) {
+            return event;
+        }
+    }
+}
+
+async fn exchange(android_host: bool) {
+    let (left, right) = tokio::io::duplex(8192);
+    let (host_peer, host_incoming) = peer::spawn(left, PeerConfig::default());
+    let (viewer_peer, viewer_incoming) = peer::spawn(right, PeerConfig::default());
+    let (host_tx, host_rx) = mpsc::unbounded_channel();
+    let (viewer_tx, viewer_rx) = mpsc::unbounded_channel();
+    let (host_tools, mut host_events) = mpsc::unbounded_channel();
+    let (viewer_tools, mut viewer_events) = mpsc::unbounded_channel();
+    let (capture, mut captures) = mpsc::unbounded_channel();
+    let (decoded, decode_rx) = mpsc::unbounded_channel();
+    let (pictures, mut frames) = mpsc::unbounded_channel();
+
+    let android = android_host.then(|| {
+        let binding =
+            SessionPermissionBinding { session_id: Uuid::new_v4(), actor_id: "synthetic-windows-viewer".into(), target_id: "synthetic-android-host".into() };
+        let gate = Arc::new(SessionPermissionGate::new(binding.clone(), Permission::VIEW | Permission::RECORDING, None));
+        (binding, gate)
+    });
+    let mut host = HostModel { android: android.clone(), capture };
+    let mut viewer = ViewerModel { tools: viewer_tools, pictures, decoded, windows_writer_opens: 0, android_muxer_samples: 0 };
+    let quality = StreamSettings::new(1280, 30, 4);
+    let options = HostOptions {
+        name: "synthetic interoperability host".into(),
+        device_id: None,
+        allow_control: false,
+        clipboard: false,
+        preferred: quality,
+        limit: quality,
+        modifiers: Default::default(),
+        preferred_display: None,
+    };
+    let steps = async {
+        let SessionToolEvent::Permissions { snapshot, chat: true, recording: true, summary: true } =
+            wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { .. })).await
+        else {
+            panic!("shared tool capabilities failed to negotiate");
+        };
+        let id = snapshot.session_id;
+        let host_command = |command| host_tx.send(HostCommand::Tool(id, command)).unwrap();
+        let viewer_command = |command| viewer_tx.send(ViewerCommand::Tool(command)).unwrap();
+        let set_grant = |grant, allowed, command| {
+            if let Some((binding, gate)) = &android {
+                assert_eq!(binding.session_id, id);
+                gate.set_grant(grant, allowed);
+                host_tx.send(HostCommand::RefreshToolPolicy).unwrap();
+            } else {
+                host_command(command);
+            }
+        };
+        let permission = |grant, want| move |event: &SessionToolEvent| matches!(event, SessionToolEvent::Permissions { snapshot, .. } if snapshot.permissions().contains(grant) == want);
+
+        viewer_command(SessionToolCommand::Summary);
+        wait_tool(&mut viewer_events, |event| *event == SessionToolEvent::Summary(Err(SessionSummaryFailure::Denied))).await;
+        set_grant(Permission::SYSTEM_SUMMARY, true, HostToolCommand::AllowSummary(true));
+        wait_tool(&mut viewer_events, permission(Permission::SYSTEM_SUMMARY, true)).await;
+        viewer_command(SessionToolCommand::Summary);
+        let SessionToolEvent::Summary(Ok(summary)) = wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Summary(_))).await else {
+            panic!("host summary was not delivered");
+        };
+        assert_eq!(summary.os_version.as_deref(), Some(if android_host { "Android 15" } else { "Windows 11" }));
+        set_grant(Permission::SYSTEM_SUMMARY, false, HostToolCommand::AllowSummary(false));
+        wait_tool(&mut viewer_events, permission(Permission::SYSTEM_SUMMARY, false)).await;
+        viewer_command(SessionToolCommand::Summary);
+        wait_tool(&mut viewer_events, |event| *event == SessionToolEvent::Summary(Err(SessionSummaryFailure::Denied))).await;
+
+        if let Some((_, gate)) = &android {
+            gate.set_grant(Permission::CHAT, true);
+        }
+        host_command(HostToolCommand::ChatConsent(true));
+        wait_tool(&mut viewer_events, |event| *event == SessionToolEvent::Chat(SessionChatEvent::PeerConsent(true))).await;
+        if android_host {
+            wait_tool(&mut viewer_events, permission(Permission::CHAT, true)).await;
+        }
+        viewer_command(SessionToolCommand::ChatText("before viewer consent".into()));
+        wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Status(_))).await;
+        viewer_command(SessionToolCommand::ChatConsent(true));
+        wait_tool(&mut host_events, |event| *event == SessionToolEvent::Chat(SessionChatEvent::PeerConsent(true))).await;
+        viewer_command(SessionToolCommand::ChatText("synthetic viewer to host".into()));
+        assert_eq!(
+            wait_tool(&mut host_events, |event| matches!(event, SessionToolEvent::Chat(SessionChatEvent::Text(_)))).await,
+            SessionToolEvent::Chat(SessionChatEvent::Text("synthetic viewer to host".into()))
+        );
+        host_command(HostToolCommand::ChatText("synthetic host to viewer".into()));
+        assert_eq!(
+            wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Chat(SessionChatEvent::Text(_)))).await,
+            SessionToolEvent::Chat(SessionChatEvent::Text("synthetic host to viewer".into()))
+        );
+
+        if let Some((_, gate)) = &android {
+            gate.set_grant(Permission::CHAT, false);
+            host_tx.send(HostCommand::RefreshToolPolicy).unwrap();
+            wait_tool(&mut viewer_events, permission(Permission::CHAT, false)).await;
+        }
+        host_command(HostToolCommand::ChatConsent(false));
+        wait_tool(&mut viewer_events, |event| *event == SessionToolEvent::Chat(SessionChatEvent::PeerConsent(false))).await;
+        viewer_command(SessionToolCommand::ChatText("after withdrawal".into()));
+        wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Status(_))).await;
+
+        let sink = captures.recv().await.unwrap();
+        let frame = || EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![0x67, 1], pps: vec![0x68, 2], avcc: vec![0, 0, 0, 2, 0x65, 3] };
+        viewer_command(if android_host {
+            SessionToolCommand::StartRecording { path: PathBuf::from("synthetic-must-not-open.mp4"), remote_audio: false }
+        } else {
+            SessionToolCommand::StartPlatformRecording
+        });
+        let SessionToolEvent::Recording(RecordingStatus::Requested { ticket, remote_audio: false }) =
+            wait_tool(&mut host_events, |event| matches!(event, SessionToolEvent::Recording(RecordingStatus::Requested { .. }))).await
+        else {
+            panic!("missing video-only consent prompt");
+        };
+        while !sink.has_credit() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(sink.try_submit(frame()), FrameSubmission::Queued);
+        frames.recv().await.unwrap();
+        host_command(HostToolCommand::DecideRecording(ticket, false));
+        wait_tool(&mut viewer_events, |event| *event == SessionToolEvent::Recording(RecordingStatus::Denied)).await;
+        while !sink.has_credit() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(sink.try_submit(frame()), FrameSubmission::Queued);
+        frames.recv().await.unwrap();
+
+        viewer_tx.send(ViewerCommand::Disconnect).unwrap();
+        host_tx.send(HostCommand::End).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            host::run(host_peer, host_incoming, &mut host, options, host_rx, |event| {
+                if let HostEvent::Tool(event) = event {
+                    let _ = host_tools.send(event);
+                }
+            }),
+            viewer::run(viewer_peer, viewer_incoming, &mut viewer, quality, viewer_rx, decode_rx),
+            steps
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(viewer.windows_writer_opens, 0);
+    assert_eq!(viewer.android_muxer_samples, 0);
+}
+
+#[tokio::test]
+async fn windows_viewer_and_android_host_use_the_same_tool_session() {
+    exchange(true).await;
+}
+
+#[tokio::test]
+async fn android_viewer_and_windows_host_use_the_same_tool_session() {
+    exchange(false).await;
+}

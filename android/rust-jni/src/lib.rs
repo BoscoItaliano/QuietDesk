@@ -20,9 +20,12 @@ use jni_ffi::{
     JNIEnv, jboolean, jbyteArray, jclass, jfloatArray, jint, jlong, jstring, make_jbyte_array,
     make_jfloat_array, make_jstring, read_jbyte_array, read_jstring,
 };
+#[cfg(target_os = "android")]
+mod recording;
 use quietdesk_core::account::parse_account_address;
 use quietdesk_core::audio::{AudioPlayout, INTERLEAVED_SAMPLES};
 use quietdesk_core::audio_session::{AudioPlayback, PlaybackEvent};
+use quietdesk_core::capabilities::SessionCapability;
 use quietdesk_core::clipboard::{
     self, Action as ClipAction, Exchange as ClipExchange, Input as ClipInput, Kind as ClipKind,
     Payload as ClipPayload, Revision as ClipRevision, Role as ClipRole,
@@ -46,6 +49,13 @@ use quietdesk_core::relay::{
     RelayPeerAssistMode, RelayTrust, RelayViewerBridge, RelayViewerConfig,
 };
 use quietdesk_core::reliability::{self, RetryStatus, ViewerControl};
+use quietdesk_core::session_chat::SessionChatEvent;
+use quietdesk_core::session_permissions::{SessionPermission, SessionPermissionSnapshot};
+use quietdesk_core::session_recording::RecordingStatus;
+use quietdesk_core::session_system_summary::{SessionSummaryFailure, SessionSummaryOutcome};
+use quietdesk_core::session_tools::{
+    INTERACTIVE_CAPABILITIES, SessionToolCommand, SessionToolEvent,
+};
 use quietdesk_core::tls;
 use quietdesk_core::video::VideoPacket;
 use quietdesk_core::viewer::{
@@ -157,6 +167,7 @@ struct ViewerSharedState {
     ack_sender: Option<mpsc::UnboundedSender<DecodeReceipt>>,
     cursor_image: Option<Arc<CursorImage>>,
     cursor_image_seq: u64,
+    permissions: Option<SessionPermissionSnapshot>,
     clipboard_tx: Option<mpsc::Sender<ClipInput>>,
     local_clip_token: u64,
     staged_clipboard: Option<ClipPayload>,
@@ -165,6 +176,12 @@ struct ViewerSharedState {
     received_png: Option<Vec<u8>>,
     received_files_dir: Option<PathBuf>,
     relay_bridge: Option<Arc<RelayViewerBridge>>,
+}
+
+impl ViewerSharedState {
+    fn permits(&self, required: SessionPermission) -> bool {
+        self.permissions.is_none_or(|snapshot| snapshot.permissions().contains(required))
+    }
 }
 
 struct ViewerBridgeSession {
@@ -250,6 +267,11 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum BridgeCommand {
+    SystemSummary,
+    StartRecording,
+    StopRecording,
+    ChatConsent { allowed: bool },
+    SendChat { text: String },
     Disconnect,
     Idle {
         idle: bool,
@@ -266,6 +288,7 @@ enum BridgeCommand {
         longest_edge: i64,
         frames_per_second: i64,
         megabits: i64,
+        preset_id: Option<String>,
     },
     SelectDisplay {
         display_id: u32,
@@ -350,9 +373,173 @@ struct BridgeViewerPlatform {
     identity: Option<DeviceIdentity>,
     storage_dir: Option<PathBuf>,
     relay_bridge: Option<Arc<RelayViewerBridge>>,
+    #[cfg(target_os = "android")]
+    recorder: recording::VideoRecorder,
+    #[cfg(target_os = "android")]
+    recording_writing: bool,
+}
+
+impl BridgeViewerPlatform {
+    fn permission_snapshot_changed(&mut self, snapshot: Option<SessionPermissionSnapshot>) {
+        let mut shared = self.shared.shared.lock().unwrap();
+        shared.permissions = snapshot;
+        if snapshot.is_none() {
+            shared.clipboard_tx = None;
+            shared.staged_clipboard = None;
+            shared.remote_manifest = None;
+            shared.pending_file_offer = None;
+            shared.received_png = None;
+        }
+        let permissions = snapshot.map(SessionPermissionSnapshot::permissions);
+        let event = json!({
+            "event": "sessionPermissions",
+            "sessionID": snapshot.map(|s| s.session_id),
+            "input": permissions.map(|p| p.contains(SessionPermission::INPUT)),
+            "power": permissions.map(|p| p.contains(SessionPermission::POWER)),
+            "systemSummary": permissions.map(|p| p.contains(SessionPermission::SYSTEM_SUMMARY)),
+            "chat": permissions.map(|p| p.contains(SessionPermission::CHAT)),
+            "recording": permissions.map(|p| p.contains(SessionPermission::RECORDING)),
+            "filesToHost": permissions.map(|p| p.contains(SessionPermission::FILES_TO_HOST)),
+            "clipboardToHost": permissions.map(|p| p.contains(SessionPermission::CLIPBOARD_TO_HOST)),
+            "clipboardToViewer": permissions.map(|p| p.contains(SessionPermission::CLIPBOARD_TO_VIEWER)),
+        });
+        shared.events.push_back(event);
+    }
+
+    fn recording_state(&mut self, status: RecordingStatus) {
+        let (state, error) = match status {
+            RecordingStatus::Waiting => ("pending", None),
+            RecordingStatus::Approved => ("approved", None),
+            RecordingStatus::Denied => ("denied", None),
+            RecordingStatus::Stopped => ("stopped", None),
+            RecordingStatus::Failed { error, .. } => ("failed", Some(error)),
+            _ => return,
+        };
+        #[cfg(target_os = "android")]
+        let (segments, error) = if matches!(state, "stopped" | "failed") {
+            self.recording_writing = false;
+            let (segments, finish_error) = self.recorder.finish();
+            (segments, error.or(finish_error))
+        } else {
+            (Vec::new(), error)
+        };
+        #[cfg(not(target_os = "android"))]
+        let segments: Vec<PathBuf> = Vec::new();
+        self.shared.shared.lock().unwrap().events.push_back(json!({
+            "event": "recording", "state": state, "error": error, "segments": segments,
+        }));
+    }
+
+    fn chat_event(&mut self, event: SessionChatEvent) {
+        let event = match event {
+            SessionChatEvent::PeerConsent(allowed) => {
+                json!({ "event": "chatPeer", "allowed": allowed })
+            }
+            SessionChatEvent::Text(text) => json!({ "event": "chatText", "text": text }),
+        };
+        self.shared.shared.lock().unwrap().events.push_back(event);
+    }
+
+    fn chat_local_consent(&mut self, allowed: bool) {
+        self.shared.shared.lock().unwrap().events.push_back(json!({ "event": "chatLocal", "allowed": allowed }));
+    }
+
+    fn chat_sent(&mut self, text: &str) {
+        self.shared
+            .shared
+            .lock()
+            .unwrap()
+            .events
+            .push_back(json!({ "event": "chatText", "text": text, "local": true }));
+    }
+
+    fn system_summary_result(&mut self, outcome: Option<SessionSummaryOutcome>) {
+        let (summary, failure) = match outcome {
+            Some(Ok(summary)) => (Some(summary), None),
+            Some(Err(failure)) => (None, Some(failure)),
+            None => (None, None),
+        };
+        self.shared.shared.lock().unwrap().events.push_back(json!({
+            "event": "systemSummary",
+            "summary": summary,
+            "failure": failure,
+        }));
+    }
+
+    fn tool_event(&mut self, event: SessionToolEvent) {
+        match event {
+            SessionToolEvent::Permissions {
+                snapshot,
+                chat,
+                recording,
+                summary,
+            } => {
+                self.shared.shared.lock().unwrap().events.push_back(json!({
+                    "event": "sessionCapabilities", "chat": chat, "recording": recording, "systemSummary": summary,
+                }));
+                self.permission_snapshot_changed(Some(snapshot));
+            }
+            SessionToolEvent::Closed => {
+                #[cfg(target_os = "android")]
+                if self.recording_writing {
+                    self.recording_state(RecordingStatus::Stopped);
+                }
+                self.permission_snapshot_changed(None);
+            }
+            SessionToolEvent::Chat(event) => self.chat_event(event),
+            SessionToolEvent::LocalChatConsent(allowed) => self.chat_local_consent(allowed),
+            SessionToolEvent::ChatSent(text) => self.chat_sent(&text),
+            SessionToolEvent::Summary(outcome) => self.system_summary_result(Some(outcome)),
+            SessionToolEvent::SummaryTimedOut => self.system_summary_result(Some(Err(SessionSummaryFailure::Unavailable))),
+            SessionToolEvent::Recording(status) => self.recording_state(status),
+            SessionToolEvent::Status(_) => {}
+        }
+    }
 }
 
 impl ViewerPlatform for BridgeViewerPlatform {
+    fn session_capabilities(&self) -> &[SessionCapability] {
+        if cfg!(target_os = "android") && self.storage_dir.is_some() {
+            INTERACTIVE_CAPABILITIES
+        } else {
+            &[
+                SessionCapability::SessionPermissions,
+                SessionCapability::TextChat,
+                SessionCapability::SystemSummary,
+                SessionCapability::QualityPreset,
+            ]
+        }
+    }
+
+    fn tracks_desktop_action_replies(&self) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "android")]
+    fn record_platform_video(
+        &mut self,
+        packet: &VideoPacket,
+        size: (i64, i64),
+        new_stream: bool,
+    ) -> quietdesk_core::error::Result<()> {
+        let directory = self
+            .storage_dir
+            .as_ref()
+            .expect("recording requires app storage")
+            .join("recordings");
+        let wrote = self.recorder.write(&directory, packet, size, new_stream)?;
+        if wrote && !self.recording_writing {
+            self.recording_writing = true;
+            self.shared
+                .shared
+                .lock()
+                .unwrap()
+                .events
+                .push_back(json!({ "event": "recording", "state": "writing" }));
+        }
+        Ok(())
+    }
+
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
         self.video_capabilities.clone()
     }
@@ -661,9 +848,13 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 "outcome": res.outcome,
                 "error": res.error,
             }),
-            ViewerEvent::Tool(_) => return,
+            ViewerEvent::Tool(event) => {
+                self.tool_event(event);
+                return;
+            }
             ViewerEvent::DesktopAction(res) => json!({
                 "event": "desktopAction",
+                "powerOutcome": res.power_outcome(),
                 "error": res.error,
             }),
         };
@@ -729,6 +920,7 @@ fn handle_clipboard_native_action(
             let payload = {
                 let guard = shared.shared.lock().unwrap();
                 match (&guard.staged_clipboard, kind) {
+                    (_, _) if !guard.permits(SessionPermission::CLIPBOARD_TO_HOST) => None,
                     (Some(ClipPayload::Text(t)), ClipKind::Text) => {
                         Some(ClipPayload::Text(t.clone()))
                     }
@@ -758,6 +950,10 @@ fn handle_clipboard_native_action(
         }
         ClipAction::FileOffer(offer) => {
             let mut guard = shared.shared.lock().unwrap();
+            if !guard.permits(SessionPermission::FILES_TO_VIEWER) {
+                let _ = input_tx.try_send(ClipInput::Decision { revision: offer.revision, accept: false });
+                return;
+            }
             guard.pending_file_offer = Some(offer.revision);
             guard.events.push_back(json!({
                 "event": "fileOffer",
@@ -770,52 +966,63 @@ fn handle_clipboard_native_action(
         }
         ClipAction::Apply {
             revision, payload, ..
-        } => match payload {
-            ClipPayload::Text(text) => {
-                let _ = input_tx.try_send(ClipInput::Applied {
-                    revision,
-                    success: true,
-                });
-                shared.shared.lock().unwrap().events.push_back(json!({
-                    "event": "clipboardText",
-                    "text": text,
-                }));
+        } => {
+            let required = match &payload {
+                ClipPayload::Files(_) => SessionPermission::FILES_TO_VIEWER,
+                _ => SessionPermission::CLIPBOARD_TO_VIEWER,
+            };
+            if !shared.shared.lock().unwrap().permits(required) {
+                let _ = input_tx.try_send(ClipInput::Applied { revision, success: false });
+                return;
             }
-            ClipPayload::Png(png) => {
-                let _ = input_tx.try_send(ClipInput::Applied {
-                    revision,
-                    success: true,
-                });
-                let mut guard = shared.shared.lock().unwrap();
-                guard.received_png = Some(png);
-                guard.events.push_back(json!({
-                    "event": "clipboardPng",
-                }));
-            }
-            ClipPayload::Files(paths) => {
-                let mut saved_paths = Vec::new();
-                let mut ok = true;
-                for src in &paths {
-                    if let Some(name) = src.file_name() {
-                        let dst = received_dir.join(name);
-                        if copy_path_recursive(src, &dst).is_ok() {
-                            saved_paths.push(dst.to_string_lossy().into_owned());
-                        } else {
-                            ok = false;
+            match payload {
+                ClipPayload::Text(text) => {
+                    let _ = input_tx.try_send(ClipInput::Applied {
+                        revision,
+                        success: true,
+                    });
+                    shared.shared.lock().unwrap().events.push_back(json!({
+                        "event": "clipboardText",
+                        "text": text,
+                    }));
+                }
+                ClipPayload::Png(png) => {
+                    let _ = input_tx.try_send(ClipInput::Applied {
+                        revision,
+                        success: true,
+                    });
+                    let mut guard = shared.shared.lock().unwrap();
+                    guard.received_png = Some(png);
+                    guard.events.push_back(json!({
+                        "event": "clipboardPng",
+                    }));
+                }
+                ClipPayload::Files(paths) => {
+                    let mut saved_paths = Vec::new();
+                    let mut ok = true;
+                    let batch_dir = received_dir.join(Uuid::new_v4().to_string());
+                    for src in &paths {
+                        if let Some(name) = src.file_name() {
+                            let dst = batch_dir.join(name);
+                            if copy_path_recursive(src, &dst).is_ok() {
+                                saved_paths.push(dst.to_string_lossy().into_owned());
+                            } else {
+                                ok = false;
+                            }
                         }
                     }
+                    let _ = input_tx.try_send(ClipInput::Applied {
+                        revision,
+                        success: ok,
+                    });
+                    shared.shared.lock().unwrap().events.push_back(json!({
+                        "event": "filesReceived",
+                        "success": ok,
+                        "paths": saved_paths,
+                    }));
                 }
-                let _ = input_tx.try_send(ClipInput::Applied {
-                    revision,
-                    success: ok,
-                });
-                shared.shared.lock().unwrap().events.push_back(json!({
-                    "event": "filesReceived",
-                    "success": ok,
-                    "paths": saved_paths,
-                }));
             }
-        },
+        }
         ClipAction::Status(status) => {
             shared.shared.lock().unwrap().events.push_back(json!({
                 "event": "clipboardStatus",
@@ -1601,6 +1808,10 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         guard.relay_bridge = relay_bridge.clone();
                     }
                     let mut platform = BridgeViewerPlatform {
+                        #[cfg(target_os = "android")]
+                        recorder: recording::VideoRecorder::default(),
+                        #[cfg(target_os = "android")]
+                        recording_writing: false,
                         shared: platform_ref.clone(),
                         video_capabilities,
                         identity,
@@ -1706,6 +1917,21 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
         }
     };
     match parsed {
+        BridgeCommand::ChatConsent { allowed } => {
+            send_one(ViewerCommand::Tool(SessionToolCommand::ChatConsent(allowed)).into())
+        }
+        BridgeCommand::SendChat { text } => {
+            send_one(ViewerCommand::Tool(SessionToolCommand::ChatText(text)).into())
+        }
+        BridgeCommand::StartRecording => {
+            send_one(ViewerCommand::Tool(SessionToolCommand::StartPlatformRecording).into())
+        }
+        BridgeCommand::StopRecording => {
+            send_one(ViewerCommand::Tool(SessionToolCommand::StopRecording).into())
+        }
+        BridgeCommand::SystemSummary => {
+            send_one(ViewerCommand::Tool(SessionToolCommand::Summary).into())
+        }
         BridgeCommand::Disconnect => send_one(ViewerCommand::Disconnect.into()),
         BridgeCommand::Idle { idle } => send_one(ViewerControl::Idle(idle)),
         BridgeCommand::RetryNow => send_one(ViewerControl::RetryNow),
@@ -1716,14 +1942,15 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
             longest_edge,
             frames_per_second,
             megabits,
-        } => send_one(
-            ViewerCommand::Quality(StreamSettings::new(
-                longest_edge,
-                frames_per_second,
-                megabits,
-            ))
-            .into(),
-        ),
+            preset_id,
+        } => {
+            let settings = StreamSettings::new(longest_edge, frames_per_second, megabits);
+            let command = match preset_id {
+                Some(id) => ViewerCommand::QualityPreset(settings, id),
+                None => ViewerCommand::Quality(settings),
+            };
+            send_one(command.into())
+        }
         BridgeCommand::SelectDisplay { display_id } => {
             send_one(ViewerCommand::SelectDisplay(display_id).into())
         }
@@ -1834,6 +2061,7 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
         }
         BridgeCommand::PushClipboardText { text } => {
             let mut guard = session.shared.lock().unwrap();
+            if !guard.permits(SessionPermission::CLIPBOARD_TO_HOST) { return -3; }
             if let Some(tx) = guard.clipboard_tx.clone() {
                 guard.local_clip_token = guard.local_clip_token.wrapping_add(1);
                 let token = guard.local_clip_token;
@@ -1858,6 +2086,10 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
         BridgeCommand::PullRemoteClipboard => {
             let (tx_opt, manifest_opt) = {
                 let guard = session.shared.lock().unwrap();
+                if let Some((_, kind)) = guard.remote_manifest {
+                    let required = if kind == ClipKind::Files { SessionPermission::FILES_TO_VIEWER } else { SessionPermission::CLIPBOARD_TO_VIEWER };
+                    if !guard.permits(required) { return -3; }
+                }
                 (guard.clipboard_tx.clone(), guard.remote_manifest)
             };
             if let (Some(tx), Some((rev, _))) = (tx_opt, manifest_opt) {
@@ -1871,8 +2103,13 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
             }
         }
         BridgeCommand::SendFiles { paths } => {
-            let tx_opt = session.shared.lock().unwrap().clipboard_tx.clone();
-            let Some(tx) = tx_opt else { return -3 };
+            let guard = session.shared.lock().unwrap();
+            if !guard.permits(SessionPermission::FILES_TO_HOST) {
+                return -3;
+            }
+            let Some(tx) = &guard.clipboard_tx else {
+                return -3;
+            };
             let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
             if tx.try_send(ClipInput::DropFiles(path_bufs)).is_ok() {
                 0
@@ -1881,9 +2118,10 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
             }
         }
         BridgeCommand::RespondFileOffer { accept } => {
-            let (tx_opt, rev_opt) = {
+            let (tx_opt, rev_opt, accept) = {
                 let mut guard = session.shared.lock().unwrap();
-                (guard.clipboard_tx.clone(), guard.pending_file_offer.take())
+                let accept = accept && guard.permits(SessionPermission::FILES_TO_VIEWER);
+                (guard.clipboard_tx.clone(), guard.pending_file_offer.take(), accept)
             };
             let (Some(tx), Some(revision)) = (tx_opt, rev_opt) else {
                 return -3;
@@ -1926,6 +2164,9 @@ fn stage_viewer_clipboard_png_internal(handle: u64, png_bytes: Vec<u8>) -> i32 {
         return -1;
     };
     let mut guard = session.shared.lock().unwrap();
+    if !guard.permits(SessionPermission::CLIPBOARD_TO_HOST) {
+        return -3;
+    }
     let Some(tx) = guard.clipboard_tx.clone() else {
         return -3;
     };

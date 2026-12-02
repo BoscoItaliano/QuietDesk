@@ -179,6 +179,18 @@ impl SessionPermissionGate {
         policy.update(next)
     }
 
+    pub fn set_grant(&self, grant: SessionPermission, allowed: bool) {
+        self.replace_grants(grant, if allowed { grant } else { SessionPermission::default() });
+    }
+
+    pub fn replace_grants(&self, managed: SessionPermission, grants: SessionPermission) {
+        let mut policy = self.policy.lock().unwrap();
+        if self.active(&policy) {
+            let previous = policy.snapshot.permissions();
+            policy.update(previous.removing(managed) | SessionPermission(grants.0 & managed.0));
+        }
+    }
+
     pub fn end(&self) -> SessionPermission {
         let mut policy = self.policy.lock().unwrap();
         policy.ended = true;

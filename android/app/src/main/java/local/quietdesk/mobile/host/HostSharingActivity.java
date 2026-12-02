@@ -83,6 +83,9 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private TextView sharingTitle;
     private TextView viewerBanner;
     private Button disconnectViewerBtn;
+    private Button summaryPermissionBtn;
+    private Button sessionChatBtn;
+    private Button sessionRecordingBtn;
     private Button toggleShareBtn;
 
     private TextView a11yStatusText;
@@ -189,6 +192,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
 
     @Override
     protected void onStop() {
+        HostCaptureService.closeSessionChat();
         HostCaptureService.removeListener(this);
         account.removeListener(accountListener);
         super.onStop();
@@ -258,7 +262,22 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         LinearLayout.LayoutParams disconnectParams = new LinearLayout.LayoutParams(0, -2, 1f);
         disconnectParams.setMarginStart(dp(8));
         actions.addView(disconnectViewerBtn, disconnectParams);
+        summaryPermissionBtn = button("允许查看系统摘要", false);
+        summaryPermissionBtn.setVisibility(View.GONE);
+        summaryPermissionBtn.setOnClickListener(v -> {
+            HostCaptureService.SummaryPermission permission = HostCaptureService.currentSummaryPermission();
+            if (permission != null) HostCaptureService.setSummaryPermission(permission, !permission.allowed());
+        });
         sharingCard.addView(actions, spaced(12));
+        sharingCard.addView(summaryPermissionBtn, spaced(8));
+        sessionChatBtn = button("会话聊天", false);
+        sessionChatBtn.setVisibility(View.GONE);
+        sessionChatBtn.setOnClickListener(v -> HostCaptureService.showSessionChat(this));
+        sharingCard.addView(sessionChatBtn, spaced(8));
+        sessionRecordingBtn = button("查看录制请求", false);
+        sessionRecordingBtn.setVisibility(View.GONE);
+        sessionRecordingBtn.setOnClickListener(v -> showRecordingNotice());
+        sharingCard.addView(sessionRecordingBtn, spaced(8));
         content.addView(sharingCard, spaced(16));
 
         accountPanel = ui.vertical();
@@ -1095,6 +1114,20 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         }
     }
 
+    private void showRecordingNotice() {
+        HostCaptureService.RecordingNotice notice = HostCaptureService.currentRecordingNotice();
+        if (notice == null) return;
+        if (notice.approved()) {
+            HostCaptureService.answerRecording(notice, false);
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("允许对方录制本次会话？")
+                .setMessage("对方将把屏幕视频保存在其设备上。你可以在共享页面或通知中停止录制。")
+                .setNegativeButton("拒绝", (d, w) -> HostCaptureService.answerRecording(notice, false))
+                .setPositiveButton("允许录制", (d, w) -> HostCaptureService.answerRecording(notice, true))
+                .show();
+    }
+
     private void renderSnapshot(HostCaptureService.HostSnapshot snap) {
         statusBadge.setText(snap.sharing ? "正在共享" : "未共享");
         statusBadge.setTextColor(snap.sharing ? ui.success : ui.muted);
@@ -1109,11 +1142,23 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
 
         boolean hasViewer = snap.sharing && snap.viewerConnected;
         disconnectViewerBtn.setVisibility(hasViewer ? View.VISIBLE : View.GONE);
+        sessionChatBtn.setVisibility(hasViewer && HostCaptureService.hasSessionChat() ? View.VISIBLE : View.GONE);
+        HostCaptureService.RecordingNotice recording = HostCaptureService.currentRecordingNotice();
+        sessionRecordingBtn.setVisibility(hasViewer && recording != null ? View.VISIBLE : View.GONE);
+        if (recording != null) sessionRecordingBtn.setText(recording.approved() ? "停止远端录制" : "查看录制请求");
+        HostCaptureService.SummaryPermission summary = HostCaptureService.currentSummaryPermission();
+        summaryPermissionBtn.setVisibility(hasViewer && summary != null ? View.VISIBLE : View.GONE);
+        if (summary != null) {
+            summaryPermissionBtn.setText(summary.allowed() ? "撤销系统摘要许可" : "允许查看系统摘要");
+        }
         if (hasViewer) {
             String name = snap.viewerName == null ? "" : snap.viewerName.trim();
             sharingTitle.setText(name.isEmpty() ? "远端已连接" : name + " 已连接");
             boolean controlLive = HostCaptureService.isRemoteControlAllowed();
             String detail = controlLive ? "当前会话 · 允许控制" : "当前会话 · 仅观看";
+            if (recording != null) {
+                detail += recording.approved() ? "\n已允许对方录制视频" : "\n对方正在请求录制";
+            }
             if (snap.streamSummary != null && !snap.streamSummary.isEmpty()) {
                 detail += "\n" + snap.streamSummary;
             }
