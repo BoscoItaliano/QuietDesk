@@ -30,6 +30,7 @@ type activityView struct {
 	Filter             organizations.AuditFilter
 	Records            []organizations.AuditRecord
 	Tokens             []organizations.ManagementToken
+	Subscribed         bool
 	Secret             string
 }
 
@@ -60,6 +61,13 @@ func (w *Web) organizationActivity(response http.ResponseWriter, request *http.R
 			var token organizations.ManagementToken
 			token, err = w.Organizations.IssueManagementToken(ctx, actor, org, collected(request, "scope"), hours)
 			view.Secret = token.Secret
+		case "notice-on", "notice-off":
+			enabled := collected(request, "action") == "notice-on"
+			_, err = w.Organizations.NoticeSubscription(ctx, org, actor.AccountID, &enabled)
+			if err == nil {
+				http.Redirect(response, request, path, http.StatusSeeOther)
+				return
+			}
 		case "revoke":
 			err = w.Organizations.RevokeManagementToken(ctx, actor, org, collected(request, "id"))
 			if err == nil {
@@ -80,6 +88,11 @@ func (w *Web) organizationActivity(response http.ResponseWriter, request *http.R
 		return
 	}
 	view.Tokens, err = w.Organizations.ManagementTokens(ctx, auth.Actor{AccountID: session.Account.ID}, org)
+	if err != nil {
+		fail(err)
+		return
+	}
+	view.Subscribed, err = w.Organizations.NoticeSubscription(ctx, org, session.Account.ID, nil)
 	if err != nil {
 		fail(err)
 		return

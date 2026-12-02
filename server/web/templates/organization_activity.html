@@ -15,6 +15,13 @@
   {{if $d.Next}}<a href="{{$d.Next}}">下一页</a>{{end}}
 </section>
 <section class="panel">
+  <h2>来访与离线通知</h2>
+  <form method="post" action="{{$d.Path}}">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    {{if $d.Subscribed}}<button class="secondary" name="action" value="notice-off">关闭邮件通知</button>{{else}}<button class="secondary" name="action" value="notice-on">向我的已验证邮箱发送通知</button>{{end}}
+  </form>
+</section>
+<section class="panel">
   <h2>我的管理令牌</h2>
   {{if $d.Secret}}<label>立即复制令牌，此页仅显示一次<input type="text" readonly value="{{$d.Secret}}" spellcheck="false"></label>{{end}}
   <form method="post" action="{{$d.Path}}">

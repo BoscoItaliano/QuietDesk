@@ -49,6 +49,26 @@ func (s *Services) startDirectory(ctx context.Context) {
 	}()
 }
 
+func (s *Services) startOrganizationNotices(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := s.Organizations.DeliverNotice(ctx, s.Mail); err != nil && ctx.Err() == nil && s.logger != nil {
+					s.logger.Warn("organization notice delivery failed")
+				}
+			}
+		}
+	}()
+}
+
 func (s *Services) directory(w http.ResponseWriter, r *http.Request) {
 	actor, _ := auth.DeviceActor(r.Context())
 	reply, err := s.Presence.Directory(r.Context(), actor)
