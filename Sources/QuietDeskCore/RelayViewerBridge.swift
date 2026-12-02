@@ -77,7 +77,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
         self.udpEnabled = udpEnabled; authorities = certificateAuthorities
         self.trustedCertificate = trustedCertificate; self.leafPin = leafPin
         self.preferredLoopbackPort = preferredLoopbackPort
-        self.peerAssist = peerAssist; self.peerInterfaceCandidates = peerInterfaceCandidates
+        self.peerAssist = OutboundProxyRouting.required(.relay) ? .off : peerAssist; self.peerInterfaceCandidates = peerInterfaceCandidates
     }
 
     /// The desktop session authenticated the relayed DTLS flow; `secret` is derived from its media key.
@@ -107,7 +107,11 @@ public final class RelayViewerBridge: @unchecked Sendable {
     }
 
     public func setPeerAssistMode(_ mode: RelayPeerAssistMode) {
-        queue.async { [self] in peerAssist = mode; datagramPipe?.setMode(mode) }
+        queue.async { [self] in
+            guard !OutboundProxyRouting.required(.relay) else { return }
+            peerAssist = mode
+            datagramPipe?.setMode(mode)
+        }
     }
 
     private func matchesDatagramEndpoint(_ endpoint: NWEndpoint) -> Bool {

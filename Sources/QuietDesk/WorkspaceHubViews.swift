@@ -313,6 +313,7 @@ struct NetworkWorkspaceView: View {
                     switch visibleSubTab {
                     case .overview:
                         routeOverview
+                        OutboundProxySettingsView()
                     case .viewerMappings:
                         PortMappingView(
                             model: viewer,

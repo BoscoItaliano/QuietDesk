@@ -1,0 +1,23 @@
+# RWP-39 outbound proxy routing
+
+On macOS, open the network overview and find **出站代理**. Select Account Control, App Relay, or Device Direct. Enable mandatory proxy routing and enter a proxy host and port. HTTP CONNECT supports Basic authentication. SOCKS5 supports no authentication or username and password. Each scope has its own profile. Save the profile and quit and reopen QuietDesk to apply it. The account helper receives the account profile on its existing private startup pipe. Profiles store the endpoint and a credential reference in preferences. The macOS Keychain stores the username and password.
+
+An enabled scope passes destination names to the proxy for remote DNS. Numeric targets stay numeric, with IPv6 represented in the protocol’s native format. The proxy’s own hostname is resolved by the operating system. A disabled scope keeps its existing DNS behavior. Both proxy protocols use a TCP connection to the proxy, so use a trusted network and proxy when supplying credentials. TLS and pairing identity checks still run against the destination through the tunnel.
+
+| Platform and entry point | Coverage |
+| --- | --- |
+| macOS account helper | Account HTTPS, including login, signed requests, events, and account-side relay ticket acquisition. HTTP 407, an unreachable proxy, and account TLS identity failures have distinct diagnostics. |
+| macOS app relay | Viewer and host registration, data circuits, RTT probes, and certificate inspection through the relay profile. The target service TLS chain or fingerprint is checked inside the tunnel. Peer-assisted UDP punching is disabled for this scope. Datagram media can still use the relay’s TCP tunnel. |
+| macOS device direct | Manual device connections and account LAN exchange, encrypted control, and auxiliary TCP media. Standalone file transfer and port mapping apply the same profile to direct legs. For direct sessions through a proxy, media uses TCP. |
+| macOS overlay and separate products | Embedded Tailscale and Headscale paths use their own transport. Browser links, updater traffic, managed daemons, and the portable assist helper use separate settings or transport. An automatic fallback after attempting a mandatory-proxy route cannot switch to an unproxied route within that selection. |
+| iOS, Windows, Android, and web | No product settings or activation in this change. The shared Go bridge accepts an optional startup profile, but these products do not send it. iOS uses shared Apple relay code with the outbound proxy resolver disabled. |
+
+If a profile is enabled and its Keychain item cannot be read, the affected scope reports a configuration error and does not dial the target. A tunnel denied by HTTP CONNECT exposes the 407 diagnostic when applicable. SOCKS5 authentication and other tunnel failures identify the checks to make. To revert the configuration, disable the affected scope, save, and reopen the app.
+
+## Reproduction
+
+- Run `scripts/run-outbound-proxy-checks.sh` on macOS. An optional argument is an IP already assigned to the test Mac. This adds a listening non-loopback target to the mandatory-proxy failure check. The fixture listens locally, permits only fixed synthetic targets, negotiates both protocol types, and generates credentials in memory. It checks remote DNS, IPv6, authentication rejection, fragmented replies, certificate replacement, and recovery after reconnecting to the same proxy port.
+- Run `cd account && go test -p 2 ./kernel/... -count=1`. The Go tests verify the configured account client’s authenticated CONNECT, explicit 407, remote DNS and IPv6 target encoding, pin mismatch, and fail-closed retries, plus the standard transport’s SOCKS5 name forwarding.
+- Native checks compile the proxy client separately for the macOS 14 deployment target and use a disposable local TLS endpoint. They do not test a GUI session, real Keychain access, or Intel hardware. Universal packaging, signing, and app installation are verified at integration.
+
+The Go account client uses the standard HTTP transport. Apple’s built-in proxy configuration was evaluated on macOS 26.5.2 and bypassed both loopback and a local interface address with failover disabled. The Apple transport therefore uses a Network.framework framer for only the CONNECT or SOCKS5 handshake. Its TCP peer is always the configured proxy. Existing destination TLS remains above the framer. [Apple ProxyConfiguration](https://developer.apple.com/documentation/network/proxyconfiguration) · [HTTP CONNECT](https://www.rfc-editor.org/rfc/rfc9110.html#name-connect) · [SOCKS5](https://www.rfc-editor.org/rfc/rfc1928) · [SOCKS5 username and password](https://www.rfc-editor.org/rfc/rfc1929)

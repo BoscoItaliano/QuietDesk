@@ -60,6 +60,8 @@ type Kernel struct {
 	relayConfigs       []wire.RelayConfig
 	relayRefreshEpoch  uint64
 
+	requireOutboundProxy bool
+
 	generation     uint64
 	work           context.Context
 	cancelWork     context.CancelFunc
@@ -84,6 +86,14 @@ func Open(options Options) (*Kernel, error) {
 		options.Device.NativeDeviceID != "" && !wire.ValidDeviceUUID(options.Device.NativeDeviceID) ||
 		options.DefaultServer != "" && !wire.ValidServerURL(options.DefaultServer, options.AllowLoopbackHTTP) {
 		return nil, ErrInvalid
+	}
+	source := options.Transport
+	if options.OutboundProxy != nil {
+		var err error
+		source, err = options.OutboundProxy.accountTransport(source)
+		if err != nil {
+			return nil, err
+		}
 	}
 	c := options.Clock
 	if c == nil {
@@ -123,8 +133,9 @@ func Open(options Options) (*Kernel, error) {
 		return nil, err
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	k := &Kernel{ctx: ctx, stop: stop, clock: c, random: random, source: options.Transport, loopback: options.AllowLoopbackHTTP,
-		store: store, metadata: options.Device, state: state, phase: LoggedOut, login: LoginSnapshot{Stage: "idle"},
+	k := &Kernel{ctx: ctx, stop: stop, clock: c, random: random, source: source, loopback: options.AllowLoopbackHTTP,
+		requireOutboundProxy: options.OutboundProxy != nil,
+		store:                store, metadata: options.Device, state: state, phase: LoggedOut, login: LoginSnapshot{Stage: "idle"},
 		foreground: options.Foreground, wakePresence: make(chan struct{}, 1), changed: make(chan struct{}), exchanges: make(map[string]*exchangeSession)}
 	k.metadata.Caps = slices.Clone(options.Device.Caps)
 	k.localPrefixes = options.LocalPrefixes
@@ -173,6 +184,7 @@ func Open(options Options) (*Kernel, error) {
 
 func (k *Kernel) configuredClient(origin, fingerprint string, offset time.Duration) *apiClient {
 	c := newAPIClient(origin, fingerprint, k.source, k.clock, k.random, offset)
+	c.requireOutboundProxy = k.requireOutboundProxy
 	c.onReachable = func(changed *apiClient) {
 		k.mu.Lock()
 		defer k.mu.Unlock()

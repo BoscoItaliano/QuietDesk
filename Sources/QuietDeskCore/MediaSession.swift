@@ -204,6 +204,7 @@ public final class MediaSession: @unchecked Sendable {
     private let key: PairingKey
     private let side: Side
     private let host: String?
+    private let outboundProxy: OutboundProxy?
     private let port: UInt16
     private let udpEnabled: Bool
     private let relayRoutingEnabled: Bool
@@ -345,17 +346,20 @@ public final class MediaSession: @unchecked Sendable {
 
     public static func viewer(control: Peer, key: PairingKey, host: String, port: UInt16,
                               settings: StreamSettings, udpEnabled: Bool = true, relayRouting: Bool = false,
-                              relayedDatagram: Bool = false) throws -> MediaSession {
+                              relayedDatagram: Bool = false, outboundProxy: OutboundProxy? = nil) throws -> MediaSession {
         guard !host.isEmpty else { throw DeskError.invalid("媒体目标地址为空") }
         return try MediaSession(control: control, key: key, side: .viewer, host: host, port: port,
-                                settings: settings, udpEnabled: udpEnabled, relayRouting: relayRouting, relayedDatagram: relayedDatagram)
+                                settings: settings, udpEnabled: udpEnabled && outboundProxy == nil, relayRouting: relayRouting,
+                                relayedDatagram: relayedDatagram, outboundProxy: outboundProxy)
     }
 
     private init(control: Peer, key: PairingKey, side: Side, host: String?, port: UInt16,
-                 settings: StreamSettings, udpEnabled: Bool, relayRouting: Bool, relayedDatagram: Bool) throws {
+                 settings: StreamSettings, udpEnabled: Bool, relayRouting: Bool, relayedDatagram: Bool,
+                 outboundProxy: OutboundProxy? = nil) throws {
         try settings.validateControlValues()
         guard port > 0 else { throw DeskError.invalid("媒体端口无效") }
         self.control = control; self.key = key; self.side = side; self.host = host
+        self.outboundProxy = outboundProxy
         self.port = port; self.settings = settings; self.udpEnabled = udpEnabled
         relayRoutingEnabled = relayRouting
         initialDatagramRelayed = relayedDatagram
@@ -1053,9 +1057,12 @@ public final class MediaSession: @unchecked Sendable {
     private func openAuxiliary(_ role: MediaChannelRole) {
         guard let host, role.isMediaAuxiliary else { return }
         do {
-            let connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!,
-                using: try MediaSecureTransport.tlsParameters(key: key, roles: [role]))
-            let peer = Peer(connection: connection, handshakeTimeout: 5)
+            let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: [role])
+            let port = NWEndpoint.Port(rawValue: port)!
+            let endpoint = try outboundProxy?.endpoint(for: host, port: port, using: parameters)
+                ?? .hostPort(host: NWEndpoint.Host(host), port: port)
+            let connection = NWConnection(to: endpoint, using: parameters)
+            let peer = Peer(connection: connection, handshakeTimeout: 5, usesProxy: outboundProxy != nil)
             if role == .video { videoPeer = peer; peer.setVideoPacing(VideoSendPacing(megabits: settings.megabits)) }
             else { bulkPeer = peer }
             installAuxiliaryHandlers(peer, role: role, accepting: false)

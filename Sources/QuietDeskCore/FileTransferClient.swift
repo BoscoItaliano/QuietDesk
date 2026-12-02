@@ -90,13 +90,16 @@ public actor FileTransferClient {
 
     public init(host: String, port: UInt16, key: PairingKey, clientName: String = ProcessInfo.processInfo.hostName,
                 deviceID: UUID? = nil, localScope: FileTransferAccessScope = .userAndVolumes,
-                traffic: PortMappingTraffic? = nil, onDisconnect: @escaping @Sendable (FileTransferClientError) -> Void = { _ in }) throws {
+                traffic: PortMappingTraffic? = nil, outboundProxy: OutboundProxy? = nil, onDisconnect: @escaping @Sendable (FileTransferClientError) -> Void = { _ in }) throws {
         let host = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
         guard !host.isEmpty, let port = NWEndpoint.Port(rawValue: port), port != .any else {
             throw DeskError.invalid("远端地址或端口无效")
         }
         let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: [.fileTransfer])
-        peer = Peer(connection: NWConnection(host: NWEndpoint.Host(host), port: port, using: parameters), qos: .utility)
+        let endpoint = try outboundProxy?.endpoint(for: host, port: port, using: parameters)
+            ?? .hostPort(host: NWEndpoint.Host(host), port: port)
+        peer = Peer(connection: NWConnection(to: endpoint, using: parameters), qos: .utility,
+                    usesProxy: outboundProxy != nil)
         name = String(clientName.prefix(96))
         self.deviceID = deviceID
         files = FileTransferFileSystem(scope: localScope)

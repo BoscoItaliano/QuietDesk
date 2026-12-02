@@ -21,6 +21,7 @@ struct QuietDeskApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     init() {
+        OutboundProxySettings.install()
         let models = DeskModels()
         _models = StateObject(wrappedValue: models)
         let updater = UpdateController(sessionContext: { [weak models] in

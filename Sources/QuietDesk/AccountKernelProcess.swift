@@ -17,6 +17,7 @@ struct AccountKernelStart: Encodable, Sendable {
     let device: Device
     let defaultServer: String
     let foreground: Bool
+    var outboundProxy: OutboundProxy? = nil
 
     static func desktop(defaultServer: String, nativeDeviceID: UUID?) throws -> Self {
         let keyAccount = "account.kernel.storage"
@@ -49,7 +50,7 @@ struct AccountKernelStart: Encodable, Sendable {
             name: name, platform: "macos", model: hardwareModel(), appVersion: version,
             osVersion: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
             caps: ["host", "viewer", "qdax1", "scope-full1", "org-grant1", "org-policy1", "public-nodes1"], nativeDeviceID: nativeDeviceID?.uuidString.lowercased()
-        ), defaultServer: defaultServer, foreground: true)
+        ), defaultServer: defaultServer, foreground: true, outboundProxy: try OutboundProxyRouting.proxy(.account))
     }
 
     private static func hardwareModel() -> String {

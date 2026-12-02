@@ -278,9 +278,9 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         let current = Attempt(candidate)
         attempt = current
         do {
-            let close = try candidate.open({ [weak self, weak current] host, port, key, tailnet in
+            let close = try candidate.open({ [weak self, weak current] host, port, key, tailnet, direct in
                 guard let self, let current, self.attempt === current, current.client == nil else { return }
-                self.openClient(host: host, port: port, key: key, tailnet: tailnet, in: current)
+                self.openClient(host: host, port: port, key: key, tailnet: tailnet, direct: direct, in: current)
             }, { [weak self, weak current] failure in
                 guard let self, let current, self.attempt === current, !current.opened else { return }
                 self.routeFailed(current, failure: failure)
@@ -293,12 +293,13 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     }
 
     private func openClient(host: String, port: UInt16, key: PairingKey,
-                            tailnet: PortMappingManager.TailnetRoute?, in current: Attempt) {
+                            tailnet: PortMappingManager.TailnetRoute?, direct: Bool, in current: Attempt) {
         current.tailnet = tailnet
         let client: FileTransferClient
         do {
             client = try FileTransferClient(host: host, port: port, key: key, clientName: Host.current().localizedName ?? "QuietDesk Mac",
-                                            deviceID: deviceID, localScope: localScope, traffic: traffic) { [weak self, weak current] error in
+                                            deviceID: deviceID, localScope: localScope, traffic: traffic,
+                                            outboundProxy: direct ? try OutboundProxyRouting.proxy(.direct) : nil) { [weak self, weak current] error in
                 Task { @MainActor in
                     guard let self, let current, self.attempt === current, current.opened else { return }
                     self.connectionLost(error)

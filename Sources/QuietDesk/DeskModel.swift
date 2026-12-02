@@ -865,6 +865,7 @@ final class DeskModel: ObservableObject, Identifiable {
         var startedAt: Date?
         var lastPathProbe: ContinuousClock.Instant?
         var reusedCredential = false
+        var requiresProxy = false
         var serviceSession: String?
         var secret: String?
         var label = ""
@@ -3977,12 +3978,13 @@ final class DeskModel: ObservableObject, Identifiable {
                         return
                     }
                     lease = resolved.lease
-                    ready(resolved.lease.host, resolved.lease.port, resolved.cache.credential.pairingKey)
+                    ready(resolved.lease.host, resolved.lease.port, resolved.cache.credential.pairingKey, resolved.lease.route.kind == .lan)
                 } catch is CancellationError {
                     return
                 } catch {
                     if !Task.isCancelled {
-                        if (error as? AccountKernelError)?.code == "no_route" {
+                        if (error as? AccountKernelError)?.code == "no_route",
+                           !OutboundProxyRouting.required(.direct), !OutboundProxyRouting.required(.relay) {
                             failed(.network(error.localizedDescription))
                         } else {
                             failed(.terminal(error.localizedDescription))
@@ -4230,7 +4232,7 @@ final class DeskModel: ObservableObject, Identifiable {
         return .init(label: "中继 · \(relayNodeDisplayName(endpoint.address))", viewerNetworkFailure: { message in
             // A loopback socket can report its closure before the bridge's upstream error reaches the main actor.
             guard let bridge = openedBridge, bridge.failedBeforeDesktopStream, let failure = bridge.lastFailure else {
-                return .network(message)
+                return OutboundProxyRouting.required(.relay) ? .terminal(message) : .network(message)
             }
             return Self.mappingRelayFailure(failure)
         }, classifiedOpen: { [weak self] ready, failed in
@@ -4243,7 +4245,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 trustedCertificate: current == nil ? active?.relayCertificate ?? configured?.certificate : current?.certificate,
                 leafPin: current == nil ? active?.relayLeafPin ?? configured?.leafPin : current?.leafPin)
             openedBridge = bridge
-            bridge.onReady = { localPort in DispatchQueue.main.async { ready("127.0.0.1", localPort, key) } }
+            bridge.onReady = { localPort in DispatchQueue.main.async { ready("127.0.0.1", localPort, key, false) } }
             bridge.onClose = { [weak bridge] error in
                 // Once bytes are forwarded the viewer owns the end-to-end TLS and authorization result.
                 guard bridge?.failedBeforeDesktopStream == true else { return }
@@ -4255,6 +4257,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private static func mappingRelayFailure(_ error: Error) -> PortMappingManager.RouteOpenFailure {
+        if OutboundProxyRouting.required(.relay) { return .terminal(error.localizedDescription) }
         switch error {
         case RelayTransportError.network, RelayTransportError.timeout, RelayServiceError.offline, RelayServiceError.timeout:
             return .network(error.localizedDescription)
@@ -4477,7 +4480,7 @@ final class DeskModel: ObservableObject, Identifiable {
             guard let self, let attempt else { return }
             do {
                 let resolved = try await runner.connect(requested, cached: reuseCredential ? attempt.cache : nil,
-                    secret: secret, trusted: trusted, peerAssist: effectiveRelayPeerAssist,
+                    secret: secret, trusted: trusted, peerAssist: effectiveRelayPeerAssist, requireProxy: attempt.requiresProxy,
                     onAwaitingHostResult: { [weak self, weak attempt] in
                         await self?.waitingForIDResult(attempt, generation: token)
                     })
@@ -4492,6 +4495,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     return
                 }
                 attempt.lease = resolved.lease
+                attempt.requiresProxy = AccountRouteRunner.requiresProxy(resolved.lease.route)
                 attempt.lastPathProbe = nil
                 attempt.cache = resolved.cache
                 attempt.serviceSession = resolved.session
@@ -4575,7 +4579,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let renderer = canvas.makeMediaReceiver(diagnostics: performanceDiagnostics)
         let media = try MediaSession.viewer(control: peer, key: target.key, host: viewer.transportHost ?? target.address, port: viewer.transportPort ?? target.port,
                                             settings: settings, udpEnabled: !effectiveMediaTCPOnly, relayRouting: relayRouting,
-                                            relayedDatagram: viewer.usesRelayControl)
+                                            relayedDatagram: viewer.usesRelayControl, outboundProxy: viewer.directProxy)
         media.diagnostics = performanceDiagnostics
         if let diagnostics = connectionDiagnostics {
             media.onDiagnosticVideoPath = { diagnostics.setVideoPath($0, on: channel) }
@@ -4715,7 +4719,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         if relayRouting {
-            if !viewer.usesRelayControl, viewer.relayTargetVerified,
+            if !viewer.usesRelayControl, viewer.directProxy == nil, viewer.relayTargetVerified,
                let relay = target.relay, relay.strategy == .automatic, let access = target.relayAccessKey {
                 media.prepareAlternateDatagramPath = { [weak self, weak viewer, weak media] completion in
                     DispatchQueue.main.async {
@@ -4761,7 +4765,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 DispatchQueue.main.async {
                     guard let self, let viewer, let peer, self.viewerSession === viewer, self.peer === peer,
                           !self.systemSleeping, !self.idlePolicy.isPaused, !self.pauseTransmission.desiredPaused else { return }
-                    if !viewer.usesRelayControl, viewer.relayTargetVerified, target.relay?.strategy == .automatic,
+                    if !viewer.usesRelayControl, (viewer.directProxy == nil || OutboundProxyRouting.required(.relay)),
+                       viewer.relayTargetVerified, target.relay?.strategy == .automatic,
                        self.effectiveAutoReconnect || !viewer.mediaCommitted {
                         // A recent relay fallback failed: keep recovering over the direct route instead of alternating.
                         guard self.relayFallbackCooldown.allows(now: SessionClock.now) else { return }
@@ -5304,7 +5309,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         guard let self, let viewer, let bridge, self.generation == token, self.viewerSession === viewer,
                               viewer.relayBridge === bridge, self.active else { return }
                         let serviceError = error as? RelayServiceError
-                        let retryable = serviceError?.retryable ?? (error as? RelayTransportError)?.retryable ?? false
+                        let retryable = serviceError?.retryable ?? (error as? RelayTransportError)?.retryable ?? (error as? OutboundProxy.Failure)?.retryable ?? false
                         let reason = self.relayConnectionFailure(error, endpoint: relay.endpoint)
                         if let peer = self.peer {
                             if bridge.failedBeforeDesktopStream { peer.close(reason, retryable: retryable) }
@@ -5320,7 +5325,8 @@ final class DeskModel: ObservableObject, Identifiable {
                                self.failOverRelay(from: target, reason: reason) { return }
                             if retryable, self.effectiveAutoReconnect, self.target != nil,
                                serviceError != .offline || !target.reuseSavedRecord || self.reconnecting {
-                                if relay.strategy == .automatic, !target.address.isEmpty {
+                                if relay.strategy == .automatic, !target.address.isEmpty,
+                                   !OutboundProxyRouting.required(.relay) || OutboundProxyRouting.required(.direct) {
                                     self.relaySelectedForTarget = false; self.relayFallbackFailed()
                                 }
                                 self.scheduleReconnect(reason)
@@ -5385,13 +5391,26 @@ final class DeskModel: ObservableObject, Identifiable {
     private func beginPeerConnection(_ target: Target, host: String, port: UInt16, viaRelay: Bool) {
         guard peer == nil, !systemSleeping, !expireHostUpdateWaitIfNeeded() else { return }
         let diagnostics = PerformanceDiagnostics(enabled: performanceDiagnosticsEnabled)
-        let connection = NWConnection(host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(rawValue: port)!, using: SecureTransport.parameters(key: target.key, responsiveAcknowledgements: true))
-        let ackStretchingDisabled = (connection.parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)?.disableAckStretching
         let accountLine = accountAttempt?.lease?.route.kind == .line
+        let parameters = SecureTransport.parameters(key: target.key, responsiveAcknowledgements: true)
+        let directProxy: OutboundProxy?
+        let endpoint: NWEndpoint
+        do {
+            directProxy = viaRelay || target.tailnetHost != nil || accountLine ? nil : try OutboundProxyRouting.proxy(.direct)
+            let port = NWEndpoint.Port(rawValue: port)!
+            endpoint = try directProxy?.endpoint(for: host, port: port, using: parameters)
+                ?? .hostPort(host: NWEndpoint.Host(host), port: port)
+        } catch {
+            let message = error.localizedDescription
+            stop(reason: message); connectionError = message; status = message
+            return
+        }
+        let connection = NWConnection(to: endpoint, using: parameters)
+        let ackStretchingDisabled = (connection.parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)?.disableAckStretching
         let handshakeTimeout: TimeInterval = accountAttempt?.reusedCredential == true ? 4 : (viaRelay ? 25 : 15)
         let candidate = Peer(connection: connection, handshakeTimeout: handshakeTimeout, diagnostics: diagnostics,
-                             transportDiagnosticsSupported: !viaRelay && target.tailnetHost == nil && !accountLine)
+                             transportDiagnosticsSupported: !viaRelay && target.tailnetHost == nil && !accountLine && directProxy == nil,
+                             usesProxy: directProxy != nil)
         attachPerformanceDiagnostics(diagnostics, role: .viewer)
         DiagnosticLog.shared.record(.connectionStarted, role: .viewer, state: .requested)
         trafficSession = makeTrafficSession(for: candidate, endpoint: target.trafficEndpoint)
@@ -5404,6 +5423,7 @@ final class DeskModel: ObservableObject, Identifiable {
         active = true
         working = true
         let viewer = viewerSession
+        viewer.directProxy = directProxy
         viewer.usesRelayControl = viaRelay; viewer.transportHost = host; viewer.transportPort = port
         viewer.helloReceived = false
         if activeRouteBenchmarkOverride == nil {
@@ -5483,6 +5503,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     ? (viewer.tailnetBridge?.source.title ?? "Tailscale") + " 控制"
                     : (viaRelay ? "中继控制" : "直连控制")
                 }
+                let proxy = viaRelay ? (try? OutboundProxyRouting.proxy(.relay)) : directProxy
+                if let proxy { self.controlTransportStatus += " · " + proxy.kind.title }
                 self.status = viewer.awaitingHostUpdate?.status
                     ?? (viaRelay ? "中继连接已端到端加密，等待画面…" : "连接已加密，等待画面…")
             }
@@ -5510,7 +5532,7 @@ final class DeskModel: ObservableObject, Identifiable {
         candidate.onClose = { [weak self, weak candidate, weak relayBridge, weak viewer] originalReason in
             history.requestFlush()
             let relayError = relayBridge?.failedBeforeDesktopStream == true ? relayBridge?.lastFailure : nil
-            let retryable = (relayError as? RelayServiceError)?.retryable ?? (relayError as? RelayTransportError)?.retryable ?? (candidate?.closeIsRetryable == true)
+            let retryable = (relayError as? RelayServiceError)?.retryable ?? (relayError as? RelayTransportError)?.retryable ?? (relayError as? OutboundProxy.Failure)?.retryable ?? (candidate?.closeIsRetryable == true)
             let mayTryAlternate = candidate?.closeAllowsAlternateRoute == true
             DispatchQueue.main.async {
                 guard let self, let candidate, self.peer === candidate else { return }
@@ -5573,7 +5595,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.clearSession()
                 if viaRelay, relayError != nil, !wasConnected, retryable || !target.reuseSavedRecord,
                    self.failOverRelay(from: target, reason: reason) { return }
-                if !viaRelay, mayTryAlternate || mediaFallback, target.relay?.strategy == .automatic,
+                if !viaRelay, directProxy == nil || OutboundProxyRouting.required(.relay),
+                   mayTryAlternate || mediaFallback, target.relay?.strategy == .automatic,
                    !wasConnected || self.effectiveAutoReconnect || mediaFallback,
                    !wasConnected || verifiedTarget {
                     self.relaySelectedForTarget = true
@@ -5583,7 +5606,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.beginConnection(target)
                 } else if retryable, self.effectiveAutoReconnect, self.target != nil,
                           (relayError as? RelayServiceError) != .offline || !target.reuseSavedRecord || wasConnected || self.reconnecting {
-                    if viaRelay, target.relay?.strategy == .automatic, !target.address.isEmpty {
+                    if viaRelay, target.relay?.strategy == .automatic, !target.address.isEmpty,
+                       !OutboundProxyRouting.required(.relay) || OutboundProxyRouting.required(.direct) {
                         self.relaySelectedForTarget = false; self.relayFallbackFailed()
                     }
                     self.scheduleReconnect(reason)

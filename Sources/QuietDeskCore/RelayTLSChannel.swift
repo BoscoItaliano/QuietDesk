@@ -32,6 +32,7 @@ public final class RelayTLSChannel: @unchecked Sendable {
     public var onClose: ((Error) -> Void)?
     public let queue: DispatchQueue
     private let connection: NWConnection
+    private let usesProxy: Bool
     private var started = false
     private var ready = false
     private var closed = false
@@ -106,8 +107,19 @@ public final class RelayTLSChannel: @unchecked Sendable {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true; tcp.disableAckStretching = true; tcp.connectionTimeout = 10
         tcp.enableKeepalive = true; tcp.keepaliveIdle = 15
-        connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: NWEndpoint.Port(rawValue: endpoint.port)!,
-                                  using: NWParameters(tls: tls, tcp: tcp))
+        let parameters = NWParameters(tls: tls, tcp: tcp)
+        let proxy = try OutboundProxyRouting.proxy(.relay)
+        let port = NWEndpoint.Port(rawValue: endpoint.port)!
+        let upstream = try proxy?.endpoint(for: endpoint.host, port: port, using: parameters)
+            ?? .hostPort(host: NWEndpoint.Host(endpoint.host), port: port)
+        usesProxy = proxy != nil
+        connection = NWConnection(to: upstream, using: parameters)
+    }
+
+    private func connectionFailure(_ error: NWError) -> Error {
+        let failure = Self.failure(for: error)
+        if usesProxy, failure == .network, !ready { return OutboundProxy.Failure(transportError: error) }
+        return failure
     }
 
     public func start() {
@@ -123,7 +135,7 @@ public final class RelayTLSChannel: @unchecked Sendable {
                 case .ready:
                     self.ready = true; self.handshakeID = nil; self.handshakeDeadline = 0; self.onReady?()
                 case .failed(let error):
-                    self.finish(Self.failure(for: error))
+                    self.finish(self.connectionFailure(error))
                 case .waiting(let error):
                     if case .tls = error { self.finish(Self.failure(for: error)) }
                 case .cancelled: self.finish(RelayTransportError.network)
@@ -144,8 +156,9 @@ public final class RelayTLSChannel: @unchecked Sendable {
             let now = SessionClock.uptime
             self.handshakeGrace.observe(now: now, interval: delay, allowance: 5)
             self.handshakeDeadline = max(self.handshakeDeadline, self.handshakeGrace.until)
-            if now >= self.handshakeDeadline { self.finish(RelayTransportError.timeout) }
-            else { self.arm(handshake: id) }
+            if now >= self.handshakeDeadline { if self.usesProxy { self.finish(OutboundProxy.Failure.connection) }
+                else { self.finish(RelayTransportError.timeout) }
+            } else { self.arm(handshake: id) }
         }
     }
 

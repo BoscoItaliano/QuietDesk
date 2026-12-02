@@ -46,16 +46,17 @@ func (errorCandidate pinCandidate) Error() string {
 var errPinMismatch = errors.New("account server leaf fingerprint changed")
 
 type apiClient struct {
-	origin      string
-	hostname    string
-	fingerprint string
-	wallClock   Clock
-	random      io.Reader
-	http        *http.Client
-	transport   *http.Transport
-	offset      atomic.Int64
-	reachable   atomic.Bool
-	onReachable func(*apiClient)
+	origin               string
+	hostname             string
+	requireOutboundProxy bool
+	fingerprint          string
+	wallClock            Clock
+	random               io.Reader
+	http                 *http.Client
+	transport            *http.Transport
+	offset               atomic.Int64
+	reachable            atomic.Bool
+	onReachable          func(*apiClient)
 }
 
 func newAPIClient(origin, fingerprint string, source *http.Transport, c Clock, random io.Reader, offset time.Duration) *apiClient {
@@ -150,10 +151,23 @@ func (c *apiClient) classifyTransport(err error) error {
 		}
 		return Error{"network", "无法验证账号服务器证书"}
 	}
+	if c.requireOutboundProxy {
+		switch {
+		case errors.Is(err, errProxyAuth):
+			return Error{"network", "账号代理要求认证（HTTP 407），请检查代理用户名和密码"}
+		case errors.Is(err, errProxyEndpoint):
+			return Error{"network", "无法连接账号代理，请检查代理地址、端口和网络"}
+		default:
+			return Error{"network", "账号代理隧道失败，请检查代理类型、认证、远端 DNS 和目标访问规则"}
+		}
+	}
 	return ErrNetwork
 }
 
 func (c *apiClient) request(ctx context.Context, method, path string, body any, id *identity, output any) (int, error) {
+	if c.requireOutboundProxy && !strings.HasPrefix(c.origin, "https://") {
+		return 0, Error{"network", "账号必经代理要求 HTTPS 服务器地址"}
+	}
 	var payload []byte
 	if body != nil {
 		var err error

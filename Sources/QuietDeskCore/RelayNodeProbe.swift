@@ -72,7 +72,13 @@ public enum RelayNodeProbe {
     static func connectTime(_ endpoint: RelayEndpoint, timeout: TimeInterval) async -> Double? {
         guard let port = NWEndpoint.Port(rawValue: endpoint.port) else { return nil }
         let queue = DispatchQueue(label: "quietdesk.relay-probe")
-        let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: port, using: .tcp)
+        let parameters = NWParameters.tcp
+        let upstream: NWEndpoint
+        do {
+            upstream = try OutboundProxyRouting.proxy(.relay)?.endpoint(for: endpoint.host, port: port, using: parameters)
+                ?? .hostPort(host: NWEndpoint.Host(endpoint.host), port: port)
+        } catch { return nil }
+        let connection = NWConnection(to: upstream, using: parameters)
         return await withCheckedContinuation { continuation in
             let attempt = Attempt(connection, continuation)
             let started = DispatchTime.now().uptimeNanoseconds
