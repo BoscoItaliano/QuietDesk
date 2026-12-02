@@ -4,8 +4,8 @@ cd "$(dirname "$0")/.."
 
 architecture="${1:-amd64}"
 case "$architecture" in
-    amd64) target=x86_64-unknown-linux-musl ;;
-    arm64) target=aarch64-unknown-linux-musl ;;
+    amd64) processor=x86_64 ;;
+    arm64) processor=aarch64 ;;
     *) echo "Usage: $0 [amd64|arm64]" >&2; exit 2 ;;
 esac
 if [[ $# -gt 1 ]]; then
@@ -15,6 +15,19 @@ fi
 if ! command -v dpkg-deb >/dev/null; then
     echo "dpkg-deb is required to package the Linux client" >&2
     exit 1
+fi
+
+if [[ "${QUIETDESK_LINUX_CLI_ONLY:-0}" == 1 ]]; then
+    target="$processor-unknown-linux-musl"
+    cargo_features=()
+else
+    target="$processor-unknown-linux-gnu"
+    cargo_features=(--features desktop)
+    if [[ "$(uname -s)" != Linux || "$(dpkg --print-architecture)" != "$architecture" ]] ||
+        ! command -v dpkg-shlibdeps >/dev/null; then
+        echo "Build desktop packages on a matching Debian-family host with dpkg-dev." >&2
+        exit 1
+    fi
 fi
 
 root="$PWD"
@@ -45,10 +58,31 @@ package="$stage/root"
 install -d -m 0755 "$package/DEBIAN" "$package/usr/bin" "$package/usr/lib/quietdesk" "$package/usr/share/doc/quietdesk-client"
 
 cargo "+$channel" build --manifest-path windows/Cargo.toml --locked --release --jobs 2 \
-    --target "$target" --package quietdesk-linux
+    --target "$target" --package quietdesk-linux ${cargo_features[@]+"${cargo_features[@]}"}
 install -m 0755 "$CARGO_TARGET_DIR/$target/release/quietdesk" "$package/usr/bin/quietdesk"
 CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" go -C tailnet build -p 2 -mod=readonly -trimpath -buildvcs=false \
     -ldflags '-s -w -buildid=' -o "$package/usr/lib/quietdesk/quietdesk-account-bridge" .
+
+depends=ca-certificates
+description='Command-line account sign-in and authenticated LAN pairing check.'
+if [[ "${QUIETDESK_LINUX_CLI_ONLY:-0}" != 1 ]]; then
+    install -D -m 0644 linux/quietdesk.desktop "$package/usr/share/applications/quietdesk.desktop"
+    mkdir "$stage/debian"
+    cat > "$stage/debian/control" <<'SHLIBS'
+Source: quietdesk-client
+Section: net
+Priority: optional
+Maintainer: QuietDesk
+Build-Depends: libsdl2-dev (>= 2.26)
+
+Package: quietdesk-client
+Architecture: any
+Description: QuietDesk native Linux client
+SHLIBS
+    shlib_depends="$(cd "$stage" && dpkg-shlibdeps -O -e "$package/usr/bin/quietdesk")"
+    depends="$depends, zenity, ${shlib_depends#shlibs:Depends=}"
+    description='Remote desktop viewer, account sign-in and authenticated LAN pairing.'
+fi
 
 cat LICENSE Resources/Tailnet-Licenses.txt windows/licenses/THIRD-PARTY-OPUS.txt \
     > "$package/usr/share/doc/quietdesk-client/copyright"
@@ -59,9 +93,9 @@ Architecture: $architecture
 Section: net
 Priority: optional
 Maintainer: QuietDesk
-Depends: ca-certificates
+Depends: $depends
 Description: QuietDesk native Linux client
- Command-line account sign-in and authenticated LAN pairing check.
+ $description
 CONTROL
 python3 - "$package" <<'PY'
 import os

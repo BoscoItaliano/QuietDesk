@@ -1,22 +1,19 @@
 # QuietDesk for Linux
 
-The native command-line client supports account sign-in and an authenticated LAN pairing check. It uses the shared Rust protocol and the existing Go account bridge. Account records identify the device as Linux. The package installs the client and its per-user account helper.
+The Linux client includes a native remote desktop viewer, account sign-in, and an authenticated LAN pairing check. It uses the shared Rust viewer and the existing Go account bridge. The package installs the QuietDesk launcher and its per-user account helper.
 
 ## Build a Debian package
 
-Use the Rust version pinned in `windows/rust-toolchain.toml` and the Go toolchain declared by `tailnet/go.mod`. The build also needs Python 3, Perl, Make, CMake, dpkg-deb (Debian 12 or equivalent), and a C toolchain targeting Linux musl. On an amd64 Debian/Ubuntu build host, install the system prerequisites:
+Build on a Debian-family system for the matching amd64 or arm64 architecture. Use the Rust version pinned in `windows/rust-toolchain.toml` and the Go toolchain declared by `tailnet/go.mod`. For a Debian 12 build host, install the development packages and build:
 
 ```sh
-sudo apt install build-essential cmake musl-tools perl python3 dpkg-dev
-channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
-rustup toolchain install "$channel" --profile minimal
-rustup target add --toolchain "$channel" x86_64-unknown-linux-musl
-export CC_x86_64_unknown_linux_musl=musl-gcc
-export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+sudo apt install build-essential cmake perl pkg-config python3 dpkg-dev libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev
 ./scripts/build-linux-client.sh amd64
 ```
 
-The package and its SHA-256 checksum go into `outputs/linux-client/`. Use `SOURCE_DATE_EPOCH` to set a fixed package timestamp. The default is the source commit timestamp, or zero when building from an archive without Git metadata. Byte-for-byte comparison also depends on the compiler versions, dependency cache paths, and build directory. The package builder normalizes archive ownership and timestamps. For an arm64 build, select `arm64`, install the `aarch64-unknown-linux-musl` Rust target, and configure its matching compiler and linker.
+Select `arm64` on an arm64 build host. The package depends on the distro's SDL2 and FFmpeg shared libraries and Zenity for SDL dialogs on Wayland. Build against the intended distribution's library ABI. Set `QUIETDESK_LINUX_CLI_ONLY=1` to build the RWP-55-style CLI package with the appropriate Rust Linux musl target and matching C toolchain.
+
+The package and its SHA-256 checksum go into `outputs/linux-client/`. Use `SOURCE_DATE_EPOCH` to set a fixed package timestamp. The default is the source commit timestamp, or zero when building from an archive without Git metadata. Byte-for-byte comparison also depends on the compiler versions, dependency cache paths, and build directory. The package builder normalizes archive ownership and timestamps.
 
 ## Install and use
 
@@ -49,8 +46,39 @@ printf '%s\n' "$pairing" | quietdesk lan probe 192.168.1.10 9999
 unset pairing
 ```
 
-The LAN command authenticates with the existing TLS pairing protocol, validates the host's first application message, and prints the name and dimensions reported by the host. Video presentation, X11 and Wayland integration, capture, and input are deferred to later cards.
+The LAN probe authenticates with the existing TLS pairing protocol, validates the host's first application message, and prints the name and dimensions reported by the host.
+
+### Open a remote desktop
+
+Open **QuietDesk** from the system launcher or run `quietdesk view`. Pick an address and pairing code, paste a `quietdesk://...#...` pairing invitation, or choose a same-account device by UUID. The first two entries can also read secrets from standard input.
+
+```sh
+quietdesk view address 192.168.1.10 9999 < pairing-code.txt
+quietdesk view invite < pairing-invitation.txt
+quietdesk view account DEVICE_UUID
+```
+
+Address and invitation connections use TCP over the installed network routes, including system-routed Tailnet addresses. The viewer supports same-account LAN and embedded-line routes published by the account bridge, subject to host authorization. Platform relay, ID/password exchange, scoped temporary-assistance links, and Linux hosting are outside this viewer build.
+
+The title bar reports the current SDL video backend, the active decoder once a picture arrives, and remote control and audio state. Native Wayland window rendering requires an EGL/OpenGL ES 2 implementation exposed to SDL. SDL may use X11 through XWayland, in which case the title reports X11. Software video decoding remains available on either backend. FFmpeg uses H.264 or negotiated HEVC. VA-API appears only after a frame is decoded on a working device. Software decoding is available when the driver or codec profile is unsuitable. Set `QUIETDESK_SOFTWARE_DECODE=1` to force software decoding.
+
+| Local shortcut | Action |
+| --- | --- |
+| Ctrl+Alt+Shift+1 | View controls |
+| Ctrl+Alt+Shift+2 | Toggle aspect fit and actual pixels |
+| Ctrl+Alt+Shift+3 | Toggle remote audio |
+| Ctrl+Alt+Shift+4 | Review and approve sending local clipboard text |
+| Ctrl+Alt+Shift+5 | Request remote clipboard text, then review and approve replacing the local clipboard |
+| Ctrl+Alt+Shift+6 | Select the system default or a named audio output |
+
+Actual-pixel mode centers the image and crops it when the window is smaller. The viewer forwards focused keyboard and pointer input while the host allows control. System shortcuts that the compositor consumes stay local. Audio starts off and requires compatible host capture and a working local output. Clipboard transfers require explicit confirmation. Retryable disconnects reconnect while the window is attended. Closing the window cancels the session and its retries. A deliberate remote termination ends the session.
 
 To upgrade, install the newer `.deb` with APT. To roll back, reinstall the previous package with `apt install --allow-downgrades ./previous-package.deb`. Sign out using `quietdesk account logout` before removing the package if the account session should end. `sudo apt remove quietdesk-client` removes the packaged files. APT leaves user-owned account state in place so reinstalling can recover it. The Linux server and relay packages have separate binaries and paths.
 
 From a source checkout, run `./scripts/run-linux-client-checks.sh /usr/bin/quietdesk` to exercise certificate pinning, login rejection, successful sign-in, persistence across invocations, and logout with an isolated local account service. The Rust test `cli_authenticates_and_reads_the_frozen_swift_legacy_hello` checks the LAN entry with a loopback TLS peer and the existing Swift wire fixture. Set `QUIETDESK_LAN_CHECK_CLIENT=/usr/bin/quietdesk` when running the test against an installed binary.
+
+Run the software-decode and paired TCP loopback checks using the synthetic frame and the existing Swift legacy handshake fixture:
+
+```sh
+cargo test --manifest-path windows/Cargo.toml --locked -p quietdesk-linux --features desktop
+```
