@@ -983,7 +983,7 @@ async fn next_message(messages: &mut mpsc::Receiver<PeerEvent>) -> Message {
     loop {
         match messages.recv().await.unwrap() {
             PeerEvent::Message(reply) => return reply,
-            PeerEvent::RoundTrip(_) => continue,
+            PeerEvent::RoundTrip(_) | PeerEvent::AssistanceInput(..) => continue,
             PeerEvent::Closed(reason) => panic!("session closed while waiting for a message: {reason}"),
         }
     }
@@ -1653,4 +1653,110 @@ mod account_exchange {
             bridge.verify();
         }
     }
+}
+
+#[tokio::test]
+async fn temporary_assistance_starts_in_view_only_and_cancellation_releases_input() {
+    use quietdesk_core::capabilities::{SessionCapabilities, SessionCapability};
+    use quietdesk_core::session_permissions::{SessionPermission, SessionPermissionMirror};
+    use quietdesk_core::temporary_assistance::AssistScope;
+    use std::time::Instant;
+    use uuid::Uuid;
+
+    let host_log = Arc::new(Mutex::new(HostLog::default()));
+    let sink = Arc::new(Mutex::new(None));
+    let producer = tokio::spawn(produce_frames(sink.clone(), host_log.clone()));
+    let mut platform = FakeHost { log: host_log.clone(), sink };
+    let (client, server) = tokio::io::duplex(65536);
+    let scope = Arc::new(AssistScope::new(Uuid::new_v4(), "fixture-invite".into(), false, Instant::now() + Duration::from_secs(5)));
+    let (host_peer, host_incoming) = peer::spawn_assistance(server, PeerConfig::default(), scope.clone());
+    let (viewer, mut incoming) = peer::spawn(client, PeerConfig::default());
+    let (control, commands) = mpsc::unbounded_channel();
+    let options = HostOptions { allow_control: false, clipboard: false, ..host_options() };
+
+    let host = host::run_temporary_assistance(host_peer, host_incoming, &mut platform, options, commands, |_| {}, &scope);
+    let viewer_scenario = async {
+        let hello: Hello = next_assist_message(&mut incoming, MessageKind::Hello).await.read_json().unwrap();
+        let mut capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), &[SessionCapability::SessionPermissions]);
+        assert!(!hello.can_control);
+        let too_early = tokio::time::timeout(Duration::from_millis(300), async {
+            while let Some(event) = incoming.recv().await {
+                if matches!(event, PeerEvent::Message(message) if message.kind == MessageKind::Video) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert!(too_early.is_err());
+
+        assert!(host_log.lock().unwrap().configured.is_empty());
+        viewer.send(&capabilities.initial_offer().unwrap()).unwrap();
+        capabilities.receive(&next_assist_message(&mut incoming, MessageKind::CapabilityOffer).await.payload).unwrap();
+        let mut mirror = SessionPermissionMirror::default();
+        mirror.receive(&next_assist_message(&mut incoming, MessageKind::SessionPermissions).await, &capabilities).unwrap();
+        assert_eq!(mirror.snapshot().unwrap().permissions(), SessionPermission::VIEW);
+
+        let video = next_assist_message(&mut incoming, MessageKind::Video).await;
+        assert!(VideoPacket::decode(&video.payload).unwrap().is_key_frame());
+        let mut key = RemoteInput::new(InputKind::KeyDown);
+        key.key_code = 0;
+        let input = Message::json(MessageKind::Input, &key).unwrap();
+        viewer.send(&input).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(host_log.lock().unwrap().injected.is_empty());
+        control.send(HostCommand::AllowControl(true)).unwrap();
+        mirror.receive(&next_assist_message(&mut incoming, MessageKind::SessionPermissions).await, &capabilities).unwrap();
+        assert_eq!(mirror.snapshot().unwrap().permissions(), SessionPermission::VIEW | SessionPermission::INPUT);
+        viewer.send(&input).unwrap();
+        until("the approved key reaches the host", || !host_log.lock().unwrap().injected.is_empty()).await;
+        control.send(HostCommand::AllowControl(false)).unwrap();
+        mirror.receive(&next_assist_message(&mut incoming, MessageKind::SessionPermissions).await, &capabilities).unwrap();
+        assert_eq!(mirror.snapshot().unwrap().permissions(), SessionPermission::VIEW);
+        let key_events = || host_log.lock().unwrap().injected.iter().filter(|op| matches!(op, InjectOp::Key { .. })).count();
+        until("withdrawing input releases the held key", || key_events() == 2).await;
+        viewer.send(&input).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(key_events(), 2);
+        control.send(HostCommand::AllowControl(true)).unwrap();
+        mirror.receive(&next_assist_message(&mut incoming, MessageKind::SessionPermissions).await, &capabilities).unwrap();
+        viewer.send(&input).unwrap();
+        until("new local approval enables input again", || key_events() == 3).await;
+    };
+    {
+        tokio::pin!(host, viewer_scenario);
+        tokio::select! {
+            _ = &mut host => panic!("assistance unexpectedly stopped"),
+            () = &mut viewer_scenario => {}
+        }
+    }
+    assert!(host_log.lock().unwrap().stopped);
+    assert!(scope.gate.snapshot().permissions().is_empty());
+    let log = host_log.lock().unwrap();
+    let keystrokes: Vec<_> = log
+        .injected
+        .iter()
+        .filter_map(|op| match op {
+            InjectOp::Key { key, down } => Some((*key, *down)),
+            _ => None,
+        })
+        .collect();
+    let key = quietdesk_core::keymap::pc_key(0).unwrap();
+    assert_eq!(keystrokes, [(key, true), (key, false), (key, true), (key, false)], "withdrawing permission and ending each release a held key");
+    producer.abort();
+}
+
+async fn next_assist_message(incoming: &mut mpsc::Receiver<PeerEvent>, kind: MessageKind) -> Message {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(event) = incoming.recv().await {
+            if let PeerEvent::Message(message) = event
+                && message.kind == kind
+            {
+                return message;
+            }
+        }
+        panic!("the host disconnected before sending {kind:?}");
+    })
+    .await
+    .unwrap()
 }

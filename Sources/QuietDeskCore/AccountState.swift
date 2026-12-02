@@ -39,10 +39,11 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public let publicNodeSelection: Bool?
     public let reports: Bool?
     public let mailConfigured: Bool?
+    public let temporaryAssist: Bool?
 
     public init(platformNetwork: Bool = false, platformRelay: Bool = false, idConnect: Bool = false,
                 personalLines: Bool = false, publicNodeSelection: Bool? = nil, reports: Bool? = nil,
-                mailConfigured: Bool? = nil) {
+                mailConfigured: Bool? = nil, temporaryAssist: Bool? = nil) {
         self.platformNetwork = platformNetwork
         self.platformRelay = platformRelay
         self.idConnect = idConnect
@@ -50,6 +51,7 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
         self.publicNodeSelection = publicNodeSelection
         self.reports = reports
         self.mailConfigured = mailConfigured
+        self.temporaryAssist = temporaryAssist
     }
 }
 

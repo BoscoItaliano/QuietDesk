@@ -431,7 +431,7 @@ mod tests {
                             assert_eq!(AudioPacket::read(&message.payload).unwrap(), expected);
                             break;
                         }
-                        PeerEvent::RoundTrip(_) => {}
+                        PeerEvent::RoundTrip(_) | PeerEvent::AssistanceInput(..) => {}
                         PeerEvent::Closed(error) => panic!("{error}"),
                     }
                 }

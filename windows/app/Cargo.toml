@@ -19,6 +19,14 @@ path = "src/main.rs"
 name = "QuietDeskManagedService"
 path = "src/bin/managed_service.rs"
 
+[[bin]]
+name = "QuietDeskAssist"
+path = "src/bin/assist.rs"
+required-features = ["portable-assistance"]
+
+[features]
+portable-assistance = []
+
 # Console entry to the same platform code, for checks on Windows or under Wine. It is not packaged.
 [[bin]]
 name = "quietdesk-wincheck"

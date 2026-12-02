@@ -8,6 +8,8 @@ mod account_synced_relay;
 mod account_ui;
 pub mod app;
 mod approved_connections;
+#[cfg(feature = "portable-assistance")]
+pub mod assistance;
 mod audio;
 pub mod canvas;
 pub mod capture;

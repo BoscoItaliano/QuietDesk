@@ -368,6 +368,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
                     }
                     session.platform.event(ViewerEvent::RoundTrip(milliseconds)); Ok(())
                 }
+                Some(PeerEvent::AssistanceInput(..)) => Err(DeskError::invalid("会话输入角色无效")),
                 Some(PeerEvent::Closed(reason)) => Err(reason),
                 None => Err(DeskError::Network("连接已关闭".to_string())),
             },
@@ -1286,7 +1287,7 @@ mod tests {
         loop {
             match events.recv().await.unwrap() {
                 PeerEvent::Message(message) => return message,
-                PeerEvent::RoundTrip(_) => {}
+                PeerEvent::RoundTrip(_) | PeerEvent::AssistanceInput(..) => {}
                 PeerEvent::Closed(error) => panic!("session ended before expected message: {error}"),
             }
         }

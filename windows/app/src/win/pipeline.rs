@@ -15,6 +15,8 @@ use quietdesk_core::host::{FrameSink, FrameSubmission, HostCursorSample, HostPla
 use quietdesk_core::input::InjectOp;
 use quietdesk_core::messages::{InputAction, RemoteDesktopAction, StreamSettings, VideoStreamState};
 use quietdesk_core::pixel::{Nv12Converter, draw_pointer};
+use quietdesk_core::session_permissions::SessionPermission;
+use quietdesk_core::temporary_assistance::AssistScope;
 use quietdesk_core::video::EncodedFrame;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -336,7 +338,13 @@ fn open_stream(screen: &ScreenCapture, settings: StreamSettings, sink: FrameSink
     Err(failure.unwrap_or_else(|| DeskError::platform("没有可用的 H.264 编码尺寸")))
 }
 
-fn run(commands: Receiver<Command>, input_display: Arc<Mutex<Option<Display>>>, preferred: Option<u32>, capture_lost: impl Fn() -> bool) {
+fn run(
+    commands: Receiver<Command>,
+    input_display: Arc<Mutex<Option<Display>>>,
+    preferred: Option<u32>,
+    capture_lost: impl Fn() -> bool,
+    assist: Option<Arc<AssistScope>>,
+) {
     let _com = Com::enter();
     let media = MediaFoundation::start();
     let mut capture: Option<ScreenCapture> = None;
@@ -353,7 +361,10 @@ fn run(commands: Receiver<Command>, input_display: Arc<Mutex<Option<Display>>>, 
             if selected.is_some_and(|id| id != target.info.id) {
                 return Err(DeskError::platform("原共享显示器已断开，正在重新选择"));
             }
-            let opened = ScreenCapture::for_cursor_mode(target, cursor.is_some())?;
+            let opened = match &assist {
+                Some(scope) => scope.perform(SessionPermission::VIEW, || ScreenCapture::for_cursor_mode(target, false)).ok_or_else(stopped)??,
+                None => ScreenCapture::for_cursor_mode(target, cursor.is_some())?,
+            };
             if let Some(cursor) = cursor
                 && !paused
             {
@@ -541,7 +552,10 @@ fn run(commands: Receiver<Command>, input_display: Arc<Mutex<Option<Display>>>, 
         let current = match active.picture.prepare(screen).and_then(|()| {
             let start = Instant::now();
             let mut waited = Duration::ZERO;
-            let captured = screen.grab_timed(0, &mut waited);
+            let captured = match &assist {
+                Some(scope) => scope.perform(SessionPermission::VIEW, || screen.grab_timed(0, &mut waited)).ok_or_else(stopped)?,
+                None => screen.grab_timed(0, &mut waited),
+            };
             stats.captured(screen.backend(), start.elapsed(), waited, matches!(captured, Ok(true)));
             let changed = captured?;
             if !screen.has_frame() || !(changed || active.fresh) {
@@ -651,10 +665,21 @@ impl WindowsHost {
     }
 
     pub(super) fn start_notifying(preferred: Option<u32>, capture_lost: impl Fn() -> bool + Send + 'static) -> Self {
+        Self::start_capture(preferred, capture_lost, None)
+    }
+
+    pub(super) fn start_assistance(scope: Arc<AssistScope>) -> Self {
+        Self::start_capture(None, || false, Some(scope))
+    }
+
+    fn start_capture(preferred: Option<u32>, capture_lost: impl Fn() -> bool + Send + 'static, assist: Option<Arc<AssistScope>>) -> Self {
         let (commands, queue) = channel();
         let input_display = Arc::new(Mutex::new(None));
         let shared = input_display.clone();
-        std::thread::Builder::new().name("capture".to_string()).spawn(move || run(queue, shared, preferred, capture_lost)).expect("the capture thread starts");
+        std::thread::Builder::new()
+            .name("capture".to_string())
+            .spawn(move || run(queue, shared, preferred, capture_lost, assist))
+            .expect("the capture thread starts");
         Self { commands, buttons: inject::MouseButtons::default(), gestures: GestureHost::new(), input_display, input_suspended: Arc::default() }
     }
 

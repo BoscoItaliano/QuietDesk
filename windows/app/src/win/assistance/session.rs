@@ -1,0 +1,326 @@
+use super::super::pipeline::WindowsHost;
+use quietdesk_core::error::{DeskError, Result};
+use quietdesk_core::host::{self, FrameSink, HostCommand, HostEvent, HostOptions, HostPlatform};
+use quietdesk_core::input::InjectOp;
+use quietdesk_core::messages::{StreamSettings, VideoStreamState};
+use quietdesk_core::peer;
+use quietdesk_core::temporary_assistance::{AssistHostRoute, AssistScope};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc::Sender};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+#[derive(Clone, Copy)]
+pub(super) enum Decision {
+    View,
+    Deny,
+    SetControl(bool),
+}
+
+pub(super) enum Update {
+    Waiting(String),
+    Confirm { technician: String, error: Option<String> },
+    Connecting,
+    Viewing(bool),
+    Finished(String),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    invite: String,
+    state: String,
+    reason: Option<String>,
+    poll_after: Option<u64>,
+    lease: Option<u64>,
+    technician: Option<String>,
+    handoff: Option<AssistHostRoute>,
+}
+
+#[derive(Deserialize)]
+struct Reply<T> {
+    result: Option<T>,
+    error: Option<ServiceError>,
+}
+
+#[derive(Deserialize)]
+struct ServiceError {
+    message: String,
+    code: String,
+}
+
+struct Process {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+}
+
+impl Process {
+    fn launch() -> Result<Self> {
+        let executable = std::env::current_exe()?.with_file_name("QuietDeskAssistKernel.exe");
+        let mut child = Command::new(executable)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| DeskError::platform("找不到临时协助组件，请完整解压安装包后重试"))?;
+        let input = child.stdin.take();
+        let output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        Ok(Self { child, input, output })
+    }
+
+    fn request<T: DeserializeOwned>(&mut self, body: Value) -> Result<T> {
+        let input = self.input.as_mut().expect("piped stdin");
+        serde_json::to_writer(&mut *input, &body).map_err(|_| DeskError::platform("无法发送临时协助请求"))?;
+        input.write_all(b"\n")?;
+        let mut line = String::new();
+        self.output.read_line(&mut line)?;
+        let reply: Reply<T> = serde_json::from_str(&line).map_err(|_| DeskError::platform("临时协助组件已停止"))?;
+        reply.result.ok_or_else(|| match reply.error {
+            Some(error) if error.code == "network" => DeskError::Network(error.message),
+            Some(error) if error.code == "not_found" => DeskError::invalid("协助码已失效或已被领取，请获取新码"),
+            Some(error) => DeskError::platform(error.message),
+            None => DeskError::platform("临时协助服务未返回结果"),
+        })
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.input.take();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Clone)]
+struct Guest(Arc<Mutex<Process>>);
+
+impl Guest {
+    async fn request<T: DeserializeOwned + Send + 'static>(&self, body: Value) -> Result<T> {
+        let process = self.0.clone();
+        tokio::task::spawn_blocking(move || process.lock().unwrap().request(body)).await.map_err(|_| DeskError::platform("临时协助组件已停止"))?
+    }
+}
+
+struct PortableHost(WindowsHost);
+
+impl HostPlatform for PortableHost {
+    fn host_platform(&self) -> Option<&'static str> {
+        self.0.host_platform()
+    }
+    fn display_size(&mut self) -> Result<(u32, u32)> {
+        let outputs = super::super::displays::outputs()?;
+        let target = super::super::displays::preferred(&outputs, None);
+        Ok((target.info.width, target.info.height))
+    }
+    async fn configure(&mut self, settings: StreamSettings, frames: FrameSink) -> Result<VideoStreamState> {
+        self.0.configure(settings, frames).await.map_err(|error| DeskError::platform(format!("无法共享当前 Windows 桌面，请检查桌面是否已解锁。{error}")))
+    }
+    async fn request_key_frame(&mut self) -> Result<()> {
+        self.0.request_key_frame().await
+    }
+    async fn set_paused(&mut self, paused: bool) -> Result<()> {
+        self.0.set_paused(paused).await
+    }
+    fn inject(&mut self, operations: &[InjectOp]) -> bool {
+        self.0.inject(operations)
+    }
+    fn clipboard_text(&mut self) -> Option<String> {
+        None
+    }
+    fn set_clipboard_text(&mut self, _: &str) -> Result<()> {
+        Err(DeskError::invalid("临时协助无法访问剪贴板"))
+    }
+    fn stop(&mut self) {
+        self.0.stop();
+    }
+}
+
+fn timeout() -> DeskError {
+    DeskError::invalid("临时协助授权已过期")
+}
+
+fn deadline(status: &Status, sent: Instant) -> Result<Instant> {
+    let seconds = status.lease.filter(|seconds| (1..=10).contains(seconds)).ok_or_else(timeout)?;
+    Ok(sent + Duration::from_secs(seconds))
+}
+
+fn ended(status: Status) -> String {
+    match status.reason.as_deref() {
+        Some("host_denied") => "已拒绝邀请",
+        Some("participant_revoked") => "邀请已撤回",
+        Some("participant_ended") => "协助已结束",
+        Some("service_disabled") => "临时协助服务已关闭",
+        Some("technician_unavailable") => "技术员已离线",
+        _ => "协助已过期",
+    }
+    .into()
+}
+
+fn poll_delay(status: &Status) -> Duration {
+    Duration::from_secs(status.poll_after.unwrap_or(2).clamp(1, 10))
+}
+
+async fn live_session(
+    guest: &Guest,
+    status: Status,
+    initial_deadline: Instant,
+    decisions: &mut mpsc::UnboundedReceiver<Decision>,
+    ui: &Sender<Update>,
+) -> Result<String> {
+    let invite = status.invite.clone();
+    let route = status.handoff.ok_or_else(|| DeskError::invalid("中继凭据不可用"))?;
+    let scope = Arc::new(AssistScope::new(route.session, invite.clone(), false, initial_deadline));
+    let transport = route.register().await?;
+    let (commands, inbox) = mpsc::unbounded_channel();
+    let (authenticated, mut streaming) = watch::channel(false);
+    let guarded = scope.clone();
+    let host = async {
+        let stream = transport.accept().await?;
+        let (peer, incoming) = peer::spawn_assistance(stream, peer::PeerConfig::default(), guarded.clone());
+        let mut platform = PortableHost(WindowsHost::start_assistance(guarded.clone()));
+        let quality = StreamSettings::new(1920, 15, 3);
+        let options = HostOptions {
+            name: "QuietDesk 临时协助".into(),
+            device_id: None,
+            allow_control: false,
+            clipboard: false,
+            preferred: quality,
+            limit: quality,
+            modifiers: Default::default(),
+            preferred_display: None,
+        };
+        let reason = host::run_temporary_assistance(
+            peer,
+            incoming,
+            &mut platform,
+            options,
+            inbox,
+            |event| match event {
+                HostEvent::Streaming(_) => {
+                    authenticated.send_replace(true);
+                }
+                HostEvent::AssistanceControl(allowed) => {
+                    let _ = ui.send(Update::Viewing(allowed));
+                }
+                _ => {}
+            },
+            &guarded,
+        )
+        .await;
+        Err::<(), _>(reason)
+    };
+    let monitor = async {
+        let mut expires = initial_deadline;
+        let mut next_poll = Instant::now() + Duration::from_secs(1);
+        let mut reported = false;
+        let mut connected = false;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(expires.into()) => return Err(timeout()),
+                changed = streaming.changed(), if !reported => {
+                    changed.map_err(|_| timeout())?;
+                    reported = true;
+                    next_poll = Instant::now();
+                    let _ = ui.send(Update::Viewing(false));
+                }
+                choice = decisions.recv(), if reported => {
+                    match choice {
+                        Some(Decision::SetControl(allowed)) => { let _ = commands.send(HostCommand::AllowControl(allowed)); }
+                        _ => {}
+                    }
+                }
+                _ = tokio::time::sleep_until(next_poll.into()) => {
+                    let sent = Instant::now();
+                    let action = if reported && !connected { "connected" } else { "status" };
+                    let renewed = tokio::time::timeout_at(expires.into(), guest.request::<Status>(json!({"action": action, "invite":invite}))).await;
+                    match renewed {
+                        Ok(Ok(next)) if matches!(next.state.as_str(), "approved" | "connected") => {
+                            connected = next.state == "connected";
+                            let next_deadline = deadline(&next, sent)?;
+                            if !scope.gate.renew(next_deadline) { return Err(timeout()); }
+                            expires = expires.max(next_deadline);
+                            next_poll = Instant::now() + poll_delay(&next);
+                        }
+                        Ok(Ok(next)) => return Ok(ended(next)),
+                        Ok(Err(_)) => next_poll = Instant::now() + Duration::from_secs(1),
+                        Err(_) => return Err(timeout()),
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        result = monitor => result,
+        result = host => result.map(|()| "协助已结束".into()),
+    }
+}
+
+async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::UnboundedReceiver<Decision>, ui: &Sender<Update>) -> Result<String> {
+    let request = if code.is_empty() { guest.request(json!({"new":true})).await? } else { json!({"action":"claim", "code":code}) };
+    let mut status: Status = match guest.request(request.clone()).await {
+        Err(DeskError::Network(_)) => guest.request(request.clone()).await?,
+        result => result?,
+    };
+    let invite = status.invite.clone();
+    let mut approval_error = None;
+    loop {
+        match status.state.as_str() {
+            "waiting" => {
+                let _ = ui.send(Update::Waiting(request["code"].as_str().unwrap_or_default().to_string()));
+            }
+            "confirmation" => {
+                let name = status.technician.as_deref().unwrap_or("").replace(char::is_control, " ");
+                let _ = ui.send(Update::Confirm { technician: name, error: approval_error.clone() });
+            }
+            "approved" => {
+                let _ = ui.send(Update::Connecting);
+                let started = Instant::now();
+                status = guest.request(json!({"action":"handoff", "invite":invite})).await?;
+                if status.state != "approved" {
+                    return Ok(ended(status));
+                }
+                let expires = deadline(&status, started)?;
+                return live_session(guest, status, expires, decisions, ui).await;
+            }
+            _ => return Ok(ended(status)),
+        }
+        let next = tokio::select! {
+            _ = tokio::time::sleep(poll_delay(&status)) => json!({"action":"status", "invite":invite}),
+            choice = decisions.recv(), if status.state == "confirmation" => {
+                let decision = match choice {
+                    Some(Decision::View) => "view",
+                    Some(Decision::Deny) => "deny",
+                    _ => continue,
+                };
+                json!({"action":"decide", "invite":invite,"decision":decision})
+            }
+        };
+        let approving = next["decision"] == "view";
+        match guest.request(next).await {
+            Ok(result) => status = result,
+            Err(error) if approving => approval_error = Some(error.to_string()),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(super) async fn run(server: String, code: String, mut decisions: mpsc::UnboundedReceiver<Decision>, mut stop: watch::Receiver<bool>, ui: Sender<Update>) {
+    let result = async {
+        let guest = Guest(Arc::new(Mutex::new(Process::launch()?)));
+        let _: bool = guest.request(json!({"server":server})).await?;
+        invitation(&guest, code, &mut decisions, &ui).await
+    };
+    let result = tokio::select! {
+        _ = stop.changed() => Ok("已取消或结束协助".into()),
+        result = result => result,
+    };
+    let _ = ui.send(Update::Finished(result.unwrap_or_else(|error: DeskError| error.to_string())));
+}

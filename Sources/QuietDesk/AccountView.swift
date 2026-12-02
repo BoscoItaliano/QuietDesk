@@ -26,6 +26,7 @@ struct AccountView: View {
     @State private var link = ""
     @State private var deviceCode = ""
     @State private var showLogout = false
+    @State private var showTemporaryAssistance = false
     @State private var deviceToRename: AccountPeerState?
     @State private var deviceToRemove: AccountPeerState?
     @State private var newName = ""
@@ -66,6 +67,10 @@ struct AccountView: View {
                     }
                     if let state = model.snapshot, model.isLoggedIn, let account = state.account {
                         signedIn(state, account: account)
+                        if state.phase == .loggedIn, state.server.features.temporaryAssist == true {
+                            Button("临时协助") { showTemporaryAssistance = true }
+                                .buttonStyle(DeskButtonStyle(.secondary))
+                        }
                     } else {
                         serverConfiguration
                         loginSection
@@ -93,6 +98,9 @@ struct AccountView: View {
                 totp = ""
                 link = ""
             }
+        }
+        .sheet(isPresented: $showTemporaryAssistance) {
+            TemporaryAssistanceView(account: model)
         }
         .sheet(item: $deviceToRename) { device in
             VStack(alignment: .leading, spacing: 15) {
