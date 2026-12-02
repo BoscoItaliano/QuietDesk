@@ -1,4 +1,4 @@
-//! H.264 through the Media Foundation transforms that ship with Windows.
+//! H.264 and HEVC through Windows Media Foundation transforms.
 
 use super::util::failed;
 use quietdesk_core::error::{DeskError, Result};

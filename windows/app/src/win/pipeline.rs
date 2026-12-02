@@ -1,4 +1,4 @@
-//! The host's capture thread: screen to NV12 to H.264 to the session, paced by the viewer's acknowledgements.
+//! The host's capture thread converts screen images to NV12 and encodes them within the viewer's frame credits.
 
 use super::capture::ScreenCapture;
 

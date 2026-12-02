@@ -1,4 +1,4 @@
-//! The `video` message body and the H.264 byte-stream handling around it.
+//! The `video` message body and H.264/HEVC byte-stream handling.
 //!
 //! On the wire a frame is `VideoPacket` from `Sources/QuietDeskCore/Protocol.swift`: a sequence number,
 //! the parameter sets (on keyframes only) and the access unit as length-prefixed NAL units. Windows codecs
@@ -187,6 +187,8 @@ pub struct FrameAssembler {
     sps: Vec<u8>,
     pps: Vec<u8>,
 }
+
+pub use FrameAssembler as H264FrameAssembler;
 
 impl Default for FrameAssembler {
     fn default() -> Self {
