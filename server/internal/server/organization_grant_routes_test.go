@@ -1,10 +1,14 @@
 package server
 
 import (
+	"encoding/csv"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"quietdesk/account/wire"
+	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/organizations"
 )
 
 func TestOrganizationGrantSignedRoutes(t *testing.T) {
@@ -51,20 +55,20 @@ func TestOrganizationGrantSignedRoutes(t *testing.T) {
 
 func TestOrganizationTeamDirectoryAndRoute(t *testing.T) {
 	f := newFixture(t, false)
-	_, host := organizationFixtureAccount(t, f, "team-directory-host", "user")
+	owner, host := organizationFixtureAccount(t, f, "team-directory-host", "user")
 	member, viewer := organizationFixtureAccount(t, f, "team-directory-viewer", "user")
+	_, otherHost := organizationFixtureAccount(t, f, "team-directory-other-owner", "user")
+	_, siteAdmin := organizationFixtureAccount(t, f, "team-directory-site-admin", "admin")
 	org := organizationCreate(t, host, "Team route")
-	other := organizationCreate(t, host, "Other team")
-	otherHost := f.device()
+	other := organizationCreate(t, otherHost, "Other team")
 	otherHost.Device.Name = host.Device.Name
-	f.logIn(otherHost, "team-directory-host")
 	otherMachine := organizationBind(t, f, otherHost)
 	organizationWrite(t, otherHost, organizationCommand(t, "assign-machine", other, otherMachine))
 	machine := organizationBind(t, f, host)
 	organizationWrite(t, host, organizationCommand(t, "assign-machine", org, machine))
 	code, _ := organizationInvite(t, host, org)
 	organizationWrite(t, viewer, organizationAccept(t, code))
-	otherCode, _ := organizationInvite(t, host, other)
+	otherCode, _ := organizationInvite(t, otherHost, other)
 	organizationWrite(t, viewer, organizationAccept(t, otherCode))
 
 	report := hostReport()
@@ -81,16 +85,17 @@ func TestOrganizationTeamDirectoryAndRoute(t *testing.T) {
 		t.Fatalf("unexpected member directory: %+v", page.Entries)
 	}
 	fail(t, viewer, http.MethodPost, wire.OrganizationRoutePath, ref, wire.CodeDenied)
-	fail(t, host, http.MethodPost, wire.OrganizationRoutePath,
+	fail(t, otherHost, http.MethodPost, wire.OrganizationRoutePath,
 		wire.OrganizationDeviceReference{OrganizationID: other, MachineID: machine}, wire.CodeNotFound)
+	fail(t, siteAdmin, http.MethodPost, wire.OrganizationRoutePath, ref, wire.CodeNotFound)
 	role := organizationCommand(t, "set-role", org, member.ID)
 	role.Role = wire.OrganizationAdmin
 	organizationWrite(t, host, role)
 	otherRole := organizationCommand(t, "set-role", other, member.ID)
 	otherRole.Role = wire.OrganizationAdmin
-	organizationWrite(t, host, otherRole)
+	organizationWrite(t, otherHost, otherRole)
 	policy := wire.OrganizationPolicyWrite{OrganizationID: org, TargetID: org, Scope: "organization",
-		Profile: &wire.OrganizationPermissionProfile{DenyControl: true}}
+		Profile: &wire.OrganizationPermissionProfile{DenyControl: true, RequireWatermark: true}}
 	signed[wire.OrganizationPolicyWritten](t, host, http.MethodPost, wire.OrganizationPolicyWritePath, policy, http.StatusOK)
 	page = organizationList(t, viewer, org, "team-devices", "")
 	if len(page.Entries) != 1 || page.Entries[0].DesktopAccess != "view" {
@@ -113,13 +118,56 @@ func TestOrganizationTeamDirectoryAndRoute(t *testing.T) {
 	claim := wire.OrganizationGrantCheck{Action: issue.Action, Token: grant.Token, SubjectAccount: member.ID,
 		SubjectDevice: viewer.Device.UUID, PolicyCapability: wire.OrganizationPolicyCapability}
 	lease := signed[wire.OrganizationGrantLease](t, host, http.MethodPost, wire.OrganizationGrantCheckPath, claim, http.StatusOK)
-	if lease.Policy == nil || !lease.Policy.DenyControl {
-		t.Fatal("directory view-only claim did not enforce control denial")
+	if lease.Policy == nil || !lease.Policy.DenyControl || !lease.Policy.RequireWatermark {
+		t.Fatal("team claim did not carry mandatory view-only and watermark policy")
 	}
-	organizationWrite(t, viewer, organizationCommand(t, "leave", org, ""))
+	f.now.Add(1)
+	organizationWrite(t, host, organizationCommand(t, "remove-member", org, member.ID))
 	fail(t, viewer, http.MethodPost, wire.OrganizationListPath, wire.OrganizationListRequest{OrganizationID: org, View: "team-devices"}, wire.CodeNotFound)
 	fail(t, viewer, http.MethodPost, wire.OrganizationRoutePath, ref, wire.CodeNotFound)
 	signed[wire.OrganizationRoute](t, viewer, http.MethodPost, wire.OrganizationRoutePath, otherRef, http.StatusOK)
 	claim.ID, claim.Token, claim.SubjectAccount, claim.SubjectDevice = grant.ID, "", "", ""
 	fail(t, host, http.MethodPost, wire.OrganizationGrantCheckPath, claim, wire.CodeDenied)
+	signed[wire.EmptyRequest](t, host, http.MethodPost, wire.OrganizationGrantEndPath,
+		wire.OrganizationGrantEnd{ID: grant.ID}, http.StatusOK)
+
+	token, err := f.service.Organizations.IssueManagementToken(t.Context(), auth.Actor{AccountID: owner.ID}, org, organizations.AuditExport, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	export := func(tenant string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, wire.APIPrefix+"/organizations/"+tenant+"/audit/export", nil)
+		req.Header.Set("Authorization", "Bearer "+token.Secret)
+		out := httptest.NewRecorder()
+		f.test.Config.Handler.ServeHTTP(out, req)
+		return out
+	}
+	if out := export(other); out.Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant audit export: %d", out.Code)
+	}
+	out := export(org)
+	rows, err := csv.NewReader(out.Body).ReadAll()
+	if out.Code != http.StatusOK || out.Result().Trailer.Get("X-QuietDesk-Export-Status") != "complete" || err != nil {
+		t.Fatalf("tenant audit export failed: status=%d, CSV error=%v", out.Code, err)
+	}
+	var started, ended string
+	for _, row := range rows[1:] {
+		if row[4] == otherMachine {
+			t.Fatal("tenant export contained the other tenant's machine")
+		}
+		if row[7] != grant.ID || row[4] != machine || row[3] != host.Device.UUID {
+			continue
+		}
+		switch row[5] {
+		case "organization.grant.claimed":
+			started = row[1]
+		case "organization.session.ended":
+			ended = row[1]
+		}
+	}
+	if started == "" || ended <= started {
+		t.Fatalf("CSV did not correlate start and end in order: start=%q end=%q", started, ended)
+	}
+	t.Logf("Correlated tenant CSV records: claim %s, host closure %s (fixture clock)", started, ended)
 }
