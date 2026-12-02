@@ -2514,8 +2514,8 @@ final class InputInjector: @unchecked Sendable {
         engine.updateBounds(next)
     }
 
-    func receive(_ input: RemoteInput) async throws -> InputFeedback? {
-        try input.validate()
+    func receive(_ input: RemoteInput, validated: Bool = false) async throws -> InputFeedback? {
+        if !validated { try input.validate() }
         guard engine.checkTrustedOrRelease() else { return nil }
         if input.kind == .switchInputSource, engine.prepareSwitchInputSource(input) {
             do {
