@@ -525,6 +525,8 @@ private final class MacViewer: @unchecked Sendable {
         var ready = false
         var closed: (reason: String, retryable: Bool)?
         var hello: Hello?
+        var capabilities = SessionCapabilities.viewer(hostAdvertised: false)
+        var receivedCapabilityOffer = false
         var media: MediaSession?
         var commits: [MediaStreamID] = []
         var commitPaths: [String] = []
@@ -565,12 +567,14 @@ private final class MacViewer: @unchecked Sendable {
     private let auxiliaryPort: UInt16
     private let key: PairingKey
     private let useMedia: Bool
+    private let negotiateCapabilities: Bool
     private let udp: Bool
     private let identity: DeviceIdentity?
     private let clipboard: InteropClipboard?
 
     init(port: UInt16, key: PairingKey, preferred: StreamSettings, useMedia: Bool, identity: DeviceIdentity? = nil,
-         clipboard: InteropClipboard? = nil, auxiliaryPort: UInt16? = nil, udp: Bool = false) {
+         clipboard: InteropClipboard? = nil, auxiliaryPort: UInt16? = nil, udp: Bool = false, negotiateCapabilities: Bool = true) {
+        self.negotiateCapabilities = negotiateCapabilities
         self.udp = udp
         self.auxiliaryPort = auxiliaryPort ?? port
         self.key = key
@@ -611,9 +615,17 @@ private final class MacViewer: @unchecked Sendable {
             if media.receive(message) { return }
         }
         switch message.kind {
+        case .capabilityOffer:
+            try state.update { state in
+                _ = try state.capabilities.receive(message.payload)
+                state.receivedCapabilityOffer = true
+            }
         case .hello:
             let hello = try Wire.readJSON(Hello.self, message.payload)
             try hello.validate()
+            let negotiation = SessionCapabilities.viewer(hostAdvertised: negotiateCapabilities && hello.capabilityNegotiationV1 == true, local: [.textChat])
+            state.update { $0.capabilities = negotiation }
+            if let offer = negotiation.initialOffer() { peer.send(offer) }
             if let clipboard {
                 try require(hello.clipboardSync == true && hello.physicalFilePasteV1 == true, "The Windows host omitted clipboard capabilities")
                 try clipboard.greet(peer, id: UUID())
@@ -1276,6 +1288,7 @@ private final class MacHost: @unchecked Sendable {
         var recoverySequences: [UInt32] = []
         var requests: [StreamSettingsRequest] = []
         var applied: VideoStreamState
+        var capabilities = SessionCapabilities.viewer(hostAdvertised: false)
         var subscribedTermination = false
         var subscribedControl = false
         var subscribedDisplays = false
@@ -1297,6 +1310,7 @@ private final class MacHost: @unchecked Sendable {
     let state: Shared<State>
     let port: UInt16
     private let advertiseMedia: Bool
+    private let advertiseCapabilities: Bool
     private let fec: CheckFEC?
     private let legacyMedia: Bool
     private let cursorImage: CursorImage?
@@ -1324,7 +1338,8 @@ private final class MacHost: @unchecked Sendable {
          initialCursorNegotiation: Bool = true, externalPackets: [VideoPacket] = [], inputActions: Bool = true, relativeMouse: Bool = true, trackpadGestures: Bool = true,
          deviceID: UUID? = UUID(), identityExchange: Bool? = true, prepareHello: @escaping (Message) throws -> Message = { $0 },
          on port: NWEndpoint.Port = .any, clipboard: InteropClipboard? = nil, advertiseAudio: Bool = true, fec: CheckFEC? = nil, legacyMedia: Bool = false,
-         datagramReadiness: (@Sendable (NWListener, Bool) -> Void)? = nil) throws {
+         datagramReadiness: (@Sendable (NWListener, Bool) -> Void)? = nil, advertiseCapabilities: Bool = false) throws {
+        self.advertiseCapabilities = advertiseCapabilities
         self.legacyMedia = legacyMedia
         self.fec = fec
         self.advertiseAudio = advertiseAudio
@@ -1435,7 +1450,7 @@ private final class MacHost: @unchecked Sendable {
                 self.startPump()
                 // The capability set the application announces, with the fields of this Mac filled in.
                 let preferred = StreamSettings(longestEdge: 2560, framesPerSecond: 60, megabits: 20)
-                let hello = try Wire.json(.hello, Hello(name: "检查用 Mac", width: applied.width, height: applied.height, settings: applied.settings,
+                let hello = Hello(name: "检查用 Mac", width: applied.width, height: applied.height, settings: applied.settings,
                     canControl: true, inputActions: self.inputActions ? true : nil, preferredSettings: preferred.extendedCompatible, deviceID: self.deviceID, deviceIdentityExchange: self.identityExchange,
                     highRefreshVideoSettings: true, preferredHighRefreshSettings: preferred.highRefreshCompatible,
                     sessionEffects: true, sessionPause: true, mediaTransportV1: self.advertiseMedia ? true : nil,
@@ -1449,8 +1464,10 @@ private final class MacHost: @unchecked Sendable {
                     selectedDisplayID: self.externalPackets.isEmpty ? nil : self.state.get().selectedDisplay,
                     remoteAudioV1: self.advertiseAudio ? true : nil, relativeMouseV1: self.relativeMouse ? true : nil, trackpadGesturesV1: self.trackpadGestures ? true : nil,
                     initialCursorNegotiationV1: self.cursorImage != nil && self.initialCursorNegotiation ? true : nil, qualityProbeV1: true, typeTextV1: true,
-                    physicalFilePasteV1: self.clipboard?.physical == true ? true : nil))
-                peer.send(try self.prepareHello(hello))
+                    physicalFilePasteV1: self.clipboard?.physical == true ? true : nil)
+                let announcement = try self.advertiseCapabilities ? hello.announceCapabilities() : (Wire.json(.hello, hello), false)
+                self.state.update { $0.capabilities = .host(advertised: announcement.1, local: [.textChat]) }
+                peer.send(try self.prepareHello(announcement.0))
                 // The application waits this long for the viewer's first settings before it starts capture.
                 DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in self?.state.update { $0.streaming = true } }
             } catch {
@@ -1571,6 +1588,9 @@ private final class MacHost: @unchecked Sendable {
             if media?.receive(message) == true { return }
         }
         switch message.kind {
+        case .capabilityOffer:
+            let reply = try state.update { try $0.capabilities.receive(message.payload) }
+            if let reply { peer.send(reply) }
         case .audioControl where advertiseAudio:
             let request = try RemoteAudioControl.read(message.payload)
             try require(request.operation == .request, "The Windows viewer sent an audio status")
@@ -2326,7 +2346,116 @@ private func runWindowsIDChecks(probePath: String, port: UInt16) async throws {
 
 @main
 private struct WindowsInteropChecks {
+    private static func checkCapabilitySessions(probePath: String, work: String, baselineProbe: String?) throws {
+        let size = (width: 640, height: 360)
+        let packets = try encodeFrames(width: size.width, height: size.height, count: 8)
+        let recording = work + "/capabilities.h264"
+        _ = try writeRecording(packets, to: recording)
+        let key = try PairingKey.generate()
+        let quality = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
+
+        func rustHost(_ path: String, viewerSupports: Bool, expectOffer: Bool, proxy: Bool = false, rejectDuplicate: Bool = false) throws {
+            let probe = try Probe(path, ["host", "--code", key.code, "--recording", recording,
+                                        "--size", "\(size.width)x\(size.height)", "--no-udp"])
+            defer { probe.stop() }
+            guard let number = try probe.next("listening")["port"] as? Int, let port = UInt16(exactly: number) else {
+                throw Failure("Rust host did not report its port")
+            }
+            let forwarder = try proxy ? RelayOpaqueProxy(target: port) : nil
+            defer { forwarder?.stop() }
+            let viewerPort: UInt16
+            if let forwarder {
+                let ready = DispatchSemaphore(value: 0)
+                forwarder.onReady = { ready.signal() }
+                forwarder.start()
+                guard ready.wait(timeout: .now() + 5) == .success, let forwardedPort = forwarder.port else {
+                    throw Failure("The opaque TLS forwarding fixture did not start")
+                }
+                viewerPort = forwardedPort
+            } else {
+                viewerPort = port
+            }
+            let viewer = MacViewer(port: viewerPort, key: key, preferred: quality, useMedia: false, negotiateCapabilities: viewerSupports)
+            defer { viewer.stop() }
+            try until("Swift decodes first H.264 keyframe and receives negotiation when available") {
+                let state = viewer.state.get()
+                return state.decoded.first?.sequence == 1 && state.decoded.first?.key == true
+                    && state.receivedCapabilityOffer == expectOffer
+                    && state.capabilities.negotiated.isEmpty
+            }
+            try require(viewer.state.get().failures.isEmpty, "Swift viewer rejected a host message")
+            if rejectDuplicate {
+                viewer.peer.send(Message(.capabilityOffer, Data([0, 1])))
+                let end = try probe.next("ended")
+                try require(end["reason"] as? String == CapabilityNegotiationError.duplicate.localizedDescription,
+                            "A duplicate offer did not end the established control session")
+            }
+            let route = proxy ? "opaque TCP proxy" : "direct TCP"
+            print("PASS Rust host → Swift viewer over \(route). Capability offer: \(expectOffer)")
+        }
+
+        func swiftHost(_ path: String, hostSupports: Bool, expectOffer: Bool) throws {
+            let host = try MacHost(key: key, packets: packets, size: size, advertiseMedia: false, cursorImage: nil,
+                                   inputActions: false, deviceID: nil, advertiseAudio: false, advertiseCapabilities: hostSupports)
+            defer { host.stop() }
+            let probe = try Probe(path, ["viewer", "--port", "\(host.port)", "--code", key.code, "--no-udp"])
+            defer { probe.stop() }
+            _ = try probe.next("frame")
+            try until("Rust returns first-frame credit and offers capabilities when available") {
+                let state = host.state.get()
+                return state.received.contains(.acknowledgement)
+                    && state.received.contains(.capabilityOffer) == expectOffer
+                    && state.capabilities.negotiated.isEmpty
+            }
+            try require(host.state.get().received.contains(.capabilityOffer) == expectOffer
+                        && host.state.get().failures.isEmpty, "Swift host received an unexpected offer or rejected a message")
+            print("PASS Swift host → Rust viewer. Capability offer: \(expectOffer)")
+        }
+
+        try rustHost(probePath, viewerSupports: true, expectOffer: true, proxy: true, rejectDuplicate: true)
+        try swiftHost(probePath, hostSupports: true, expectOffer: true)
+        try rustHost(probePath, viewerSupports: false, expectOffer: false)
+        try swiftHost(probePath, hostSupports: false, expectOffer: false)
+        if let baselineProbe {
+            print("Checking old Rust probe as host and viewer")
+            try rustHost(baselineProbe, viewerSupports: true, expectOffer: false)
+            try swiftHost(baselineProbe, hostSupports: true, expectOffer: false)
+        }
+    }
+
     static func main() async {
+        let vectors = URL(fileURLWithPath: "protocol/fixtures/rwp-01", isDirectory: true)
+        if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--write-wire-fixtures" {
+            do {
+                let first = try encodeFrames(width: 32, height: 32, count: 1)[0]
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                try (encoder.encode(WireSamples.swift(firstFrame: first)) + Data([10]))
+                    .write(to: vectors.appendingPathComponent("swift.json"))
+            } catch {
+                print("FAIL generate Swift wire fixture: \(error)")
+                exit(1)
+            }
+            return
+        }
+        if (4...5).contains(CommandLine.arguments.count), CommandLine.arguments[3] == "--capabilities-only" {
+            do {
+                let swift = try WireSamples.read(vectors.appendingPathComponent("swift.json"))
+                let rust = try WireSamples.read(vectors.appendingPathComponent("rust.json"))
+                try rust.check()
+                try swift.check()
+                try WireSamples.checkHelloLimit()
+                let cases = try JSONDecoder().decode([CapabilityVector].self, from: Data(contentsOf: vectors.appendingPathComponent("vectors.json")))
+                for vector in cases { try vector.check() }
+                print("PASS Swift consumes frozen Rust and Swift legacy frames and checks negotiation vectors")
+                try checkCapabilitySessions(probePath: CommandLine.arguments[1], work: CommandLine.arguments[2],
+                                            baselineProbe: CommandLine.arguments.dropFirst(4).first)
+            } catch {
+                print("FAIL capability session interop: \(error)")
+                exit(1)
+            }
+            return
+        }
         if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--state-dir" {
             do { try InteropTailnet.runHelper() }
             catch { exit(1) }

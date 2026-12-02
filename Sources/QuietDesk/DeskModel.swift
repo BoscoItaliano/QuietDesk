@@ -3032,7 +3032,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         media.start()
                         let initialDisplays = self.hostRemoteDisplays(selectedID: snapshot.id, fallbackSnapshot: snapshot)
                         host.lastSentDisplays = initialDisplays
-                        candidate.send(try Wire.json(.hello, Hello(name: Host.current().localizedName ?? "家里 Mac",
+                        let hello = try Hello(name: Host.current().localizedName ?? "家里 Mac",
                             width: width, height: height, settings: settings, canControl: self.canControl,
                             preferredSettings: preferredSettings.extendedCompatible, deviceID: self.trafficHistoryStore.localDeviceID,
                             deviceIdentityExchange: host.deviceIdentityAdvertised ? true : nil,
@@ -3065,7 +3065,9 @@ final class DeskModel: ObservableObject, Identifiable {
                                 .prefix(RelayNodeNaming.maximumNodeDigests).map(RelayNodeNaming.endpointDigest)) : nil,
                             showDesktopV1: true, lockScreenActionV1: true,
                             restartSystemV1: true, shutDownSystemV1: true,
-                            hostPlatform: "macos")))
+                            hostPlatform: "macos").announceCapabilities()
+                        candidate.send(hello.message)
+                        host.capabilities = .host(advertised: hello.advertised)
                         host.connectionID = UUID()
                         self.objectWillChange.send()
                         candidate.setVideoPacing(VideoSendPacing(megabits: settings.megabits))
@@ -3250,7 +3252,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                     do {
                         try await self.handleHost(message, peer: candidate)
-                        if self.peer === candidate { self.markHostUpdateCheckReady() }
+                        if self.peer === candidate, message.kind != .capabilityOffer { self.markHostUpdateCheckReady() }
                     } catch {
                         self.recordDiagnosticFailure(.connectionFailed, error: error)
                         candidate.close(error.localizedDescription)
@@ -5827,6 +5829,8 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func handleHost(_ message: Message, peer: Peer) async throws {
         switch message.kind {
+        case .capabilityOffer:
+            if let reply = try hostSession.capabilities.receive(message.payload) { peer.send(reply) }
         case .desktopActionRequest:
             applyHostDesktopAction(try Wire.readJSON(DesktopActionRequest.self, message.payload), peer: peer)
         case .displayControl:
@@ -5963,6 +5967,8 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func handleViewer(_ message: Message, peer: Peer) throws {
         switch message.kind {
+        case .capabilityOffer:
+            try viewerSession.capabilities.receive(message.payload)
         case .desktopActionResult:
             guard supportsDesktopActions else { throw DeskError.invalid("桌面操作未协商") }
             let result = try Wire.readJSON(DesktopActionResult.self, message.payload)
@@ -6048,6 +6054,8 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             connectionDiagnostics?.anonymousExport?.connected(hello: hello)
             viewerSession.helloReceived = true
+            viewerSession.capabilities = SessionCapabilities.viewer(hostAdvertised: hello.capabilityNegotiationV1 == true)
+            if let offer = viewerSession.capabilities.initialOffer() { peer.send(offer) }
             remotePhysicalFilePaste = hello.clipboardSync == true && hello.physicalFilePasteV1 == true
             viewerSession.helloDeadline.cancel()
             if var override = activeRouteBenchmarkOverride {

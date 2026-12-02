@@ -227,6 +227,7 @@ public final class MobileViewerSession: ObservableObject {
     private var pendingApprovedConnection: ApprovedConnectionCredential?
     private var attemptGeneration: UInt64 = 0
     private var controlPeer: Peer?
+    private var capabilities = SessionCapabilities.viewer(hostAdvertised: false)
     private var mediaSession: MediaSession?
     private var decoder = VideoDecoder()
     private var tuning: VideoTuningSession?
@@ -1220,7 +1221,10 @@ public final class MobileViewerSession: ObservableObject {
         if clipboardCoordinator?.receive(message) == true { return }
         do {
             switch message.kind {
+            case .capabilityOffer:
+                try capabilities.receive(message.payload)
             case .hello:
+                guard connectedAtUptime == nil else { throw DeskError.invalid("重复的会话信息") }
                 let hello: Hello
                 if let validatedIDHello {
                     hello = validatedIDHello
@@ -1233,6 +1237,9 @@ public final class MobileViewerSession: ObservableObject {
                         return
                     }
                 }
+                let negotiation = SessionCapabilities.viewer(hostAdvertised: hello.capabilityNegotiationV1 == true)
+                capabilities = negotiation
+                if let offer = negotiation.initialOffer() { peer.send(offer) }
                 connectedAtUptime = SessionClock.uptime
                 if activeAccountRoute?.offer == nil && activeAccountRoute != nil {
                     accountSessionStartedAt = Int64(Date().timeIntervalSince1970)
@@ -1859,6 +1866,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func teardownActiveTransport(result: String = "ok", reason: String = "") {
+        capabilities = SessionCapabilities.viewer(hostAdvertised: false)
         accountTask?.cancel()
         accountTask = nil
         let accountRoute = activeAccountRoute

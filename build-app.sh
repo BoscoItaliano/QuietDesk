@@ -8,6 +8,8 @@ if [[ "$ARCH" != "arm64" && "$ARCH" != "x86_64" && "$ARCH" != "universal" ]]; th
   exit 1
 fi
 
+python3 scripts/check-wire-registry.py
+
 VERSION_INFO=("${(@f)$(python3 scripts/version.py current)}")
 APP_VERSION="${VERSION_INFO[1]}"
 APP_BUILD="${VERSION_INFO[2]}"

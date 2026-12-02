@@ -8,8 +8,7 @@ pub const MAXIMUM_CLIPBOARD_BYTES: usize = 1024 * 1024;
 /// JSON control messages are small; the macOS application rejects larger ones before decoding.
 pub const MAXIMUM_CONTROL_BYTES: usize = 4096;
 
-/// Message numbers of `MessageKind` in `Sources/QuietDeskCore/Protocol.swift`. A number outside this
-/// list ends the connection on either platform, so a peer sends optional kinds only after negotiation.
+// BEGIN WIRE REGISTRY
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MessageKind {
@@ -62,67 +61,67 @@ pub enum MessageKind {
     TypeTextResult = 47,
     FileControl = 49,
     FileData = 50,
+    CapabilityOffer = 51,
 }
 
 impl MessageKind {
-    const ALL: [Self; 47] = [
-        Self::Hello,
-        Self::Video,
-        Self::Acknowledgement,
-        Self::Input,
-        Self::Ping,
-        Self::Pong,
-        Self::Clipboard,
-        Self::RequestClipboard,
-        Self::ReleaseInput,
-        Self::InputStatus,
-        Self::ClipboardSettings,
-        Self::ClipboardBegin,
-        Self::ClipboardEntry,
-        Self::ClipboardChunk,
-        Self::ClipboardEnd,
-        Self::ClipboardReceipt,
-        Self::ClipboardCancel,
-        Self::StreamSettingsRequest,
-        Self::StreamSettingsResult,
-        Self::ControlStatus,
-        Self::DeviceIdentity,
-        Self::SessionEffectsRequest,
-        Self::SessionEffectsResult,
-        Self::SessionPauseRequest,
-        Self::SessionPauseResult,
-        Self::MediaControl,
-        Self::MediaFrame,
-        Self::MediaFeedback,
-        Self::CursorControl,
-        Self::CursorShape,
-        Self::CursorPosition,
-        Self::SessionUnlockRequest,
-        Self::SessionUnlockResult,
-        Self::SessionTermination,
-        Self::DesktopActionRequest,
-        Self::DesktopActionResult,
-        Self::DisplayControl,
-        Self::AudioControl,
-        Self::AudioFrame,
-        Self::QualityProbeControl,
-        Self::ClipboardManifest,
-        Self::ClipboardPull,
-        Self::MappingControl,
-        Self::MappingData,
-        Self::MappingEof,
-        Self::TypeTextRequest,
-        Self::TypeTextResult,
-    ];
-
     pub fn from_number(number: u8) -> Option<Self> {
         match number {
+            1 => Some(Self::Hello),
+            2 => Some(Self::Video),
+            3 => Some(Self::Acknowledgement),
+            4 => Some(Self::Input),
+            5 => Some(Self::Ping),
+            6 => Some(Self::Pong),
+            7 => Some(Self::Clipboard),
+            8 => Some(Self::RequestClipboard),
+            9 => Some(Self::ReleaseInput),
+            10 => Some(Self::InputStatus),
+            11 => Some(Self::ClipboardSettings),
+            12 => Some(Self::ClipboardBegin),
+            13 => Some(Self::ClipboardEntry),
+            14 => Some(Self::ClipboardChunk),
+            15 => Some(Self::ClipboardEnd),
+            16 => Some(Self::ClipboardReceipt),
+            17 => Some(Self::ClipboardCancel),
+            18 => Some(Self::StreamSettingsRequest),
+            19 => Some(Self::StreamSettingsResult),
+            20 => Some(Self::ControlStatus),
+            21 => Some(Self::DeviceIdentity),
+            22 => Some(Self::SessionEffectsRequest),
+            23 => Some(Self::SessionEffectsResult),
+            24 => Some(Self::SessionPauseRequest),
+            25 => Some(Self::SessionPauseResult),
+            26 => Some(Self::MediaControl),
+            27 => Some(Self::MediaFrame),
+            28 => Some(Self::MediaFeedback),
+            29 => Some(Self::CursorControl),
+            30 => Some(Self::CursorShape),
+            31 => Some(Self::CursorPosition),
+            32 => Some(Self::SessionUnlockRequest),
+            33 => Some(Self::SessionUnlockResult),
+            34 => Some(Self::SessionTermination),
+            35 => Some(Self::DesktopActionRequest),
+            36 => Some(Self::DesktopActionResult),
+            37 => Some(Self::DisplayControl),
+            38 => Some(Self::AudioControl),
+            39 => Some(Self::AudioFrame),
+            40 => Some(Self::QualityProbeControl),
+            41 => Some(Self::ClipboardManifest),
+            42 => Some(Self::ClipboardPull),
+            43 => Some(Self::MappingControl),
+            44 => Some(Self::MappingData),
+            45 => Some(Self::MappingEof),
+            46 => Some(Self::TypeTextRequest),
+            47 => Some(Self::TypeTextResult),
             49 => Some(Self::FileControl),
             50 => Some(Self::FileData),
-            _ => Self::ALL.get(usize::from(number).checked_sub(1)?).copied(),
+            51 => Some(Self::CapabilityOffer),
+            _ => None,
         }
     }
 }
+// END WIRE REGISTRY
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
@@ -172,11 +171,11 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
 
 pub(crate) async fn read_message_limited<R: AsyncRead + Unpin>(reader: &mut R, maximum: usize) -> Result<Option<Message>> {
     let mut header = [0u8; 4];
-    match reader.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let read = reader.read(&mut header).await?;
+    if read == 0 {
+        return Ok(None);
     }
+    reader.read_exact(&mut header[read..]).await?;
     let size = u32::from_be_bytes(header) as usize;
     if !(1..=maximum).contains(&size) {
         return Err(DeskError::invalid("无效的消息长度"));
@@ -252,6 +251,11 @@ mod tests {
         let mut stream = framed.as_slice();
         assert_eq!(read_message(&mut stream).await.unwrap(), Some(message));
         assert_eq!(read_message(&mut stream).await.unwrap(), None);
+
+        let mut truncated_header: &[u8] = &[0, 0, 0];
+        assert!(read_message(&mut truncated_header).await.is_err());
+        let mut truncated_body: &[u8] = &[0, 0, 0, 3, 51, 0];
+        assert!(read_message(&mut truncated_body).await.is_err());
 
         let mut empty_body: &[u8] = &[0, 0, 0, 0];
         assert!(read_message(&mut empty_body).await.is_err());

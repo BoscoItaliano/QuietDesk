@@ -12,6 +12,7 @@ pub mod account_exchange;
 pub mod audio;
 pub mod audio_session;
 mod auxiliary;
+pub mod capabilities;
 pub mod clipboard;
 pub mod clipboard_session;
 pub mod cursor;

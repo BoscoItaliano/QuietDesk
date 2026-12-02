@@ -1,0 +1,76 @@
+import Foundation
+
+// BEGIN WIRE REGISTRY
+public enum SessionCapability: UInt16, CaseIterable, Sendable {
+    case textChat = 1
+}
+
+private let maximumCapabilityOfferBytes = 128
+// END WIRE REGISTRY
+
+public enum CapabilityNegotiationError: String, Codable, LocalizedError {
+    case unexpected, duplicate, oversized, truncated
+
+    public var errorDescription: String? {
+        switch self {
+        case .unexpected: "当前连接未协商扩展能力"
+        case .duplicate: "重复的扩展能力消息"
+        case .oversized: "扩展能力消息过大"
+        case .truncated: "扩展能力消息被截断"
+        }
+    }
+}
+
+public struct SessionCapabilities: Sendable {
+    private enum Role: Sendable { case unavailable, viewer, host }
+
+    private let role: Role
+    private let local: Set<SessionCapability>
+    private var agreement: Set<SessionCapability>?
+
+    private init(role: Role, local: Set<SessionCapability>) {
+        self.role = role
+        self.local = local
+    }
+
+    public static func host(advertised: Bool = true, local: Set<SessionCapability> = []) -> Self {
+        Self(role: advertised ? .host : .unavailable, local: local)
+    }
+
+    public static func viewer(hostAdvertised: Bool, local: Set<SessionCapability> = []) -> Self {
+        Self(role: hostAdvertised ? .viewer : .unavailable, local: local)
+    }
+
+    public var negotiated: Set<SessionCapability> { agreement ?? [] }
+
+    public func initialOffer() -> Message? {
+        role == .viewer ? offer() : nil
+    }
+
+    private func offer() -> Message {
+        var payload = Data()
+        for number in local.map(\.rawValue).sorted() { payload.put(number) }
+        return Message(.capabilityOffer, payload)
+    }
+
+    @discardableResult
+    public mutating func receive(_ payload: Data) throws -> Message? {
+        guard role != .unavailable else { throw CapabilityNegotiationError.unexpected }
+        guard agreement == nil else { throw CapabilityNegotiationError.duplicate }
+        guard payload.count <= maximumCapabilityOfferBytes else { throw CapabilityNegotiationError.oversized }
+        guard payload.count.isMultiple(of: 2) else { throw CapabilityNegotiationError.truncated }
+        var reader = ByteReader(payload)
+        var intersection: Set<SessionCapability> = []
+        while reader.remaining > 0 {
+            if let capability = SessionCapability(rawValue: try reader.take()), local.contains(capability) {
+                intersection.insert(capability)
+            }
+        }
+        agreement = intersection
+        return role == .host ? offer() : nil
+    }
+
+    public func permits(_ capability: SessionCapability, hostAllows: Bool, viewerAllows: Bool) -> Bool {
+        hostAllows && viewerAllows && negotiated.contains(capability)
+    }
+}

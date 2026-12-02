@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+python3 scripts/check-wire-registry.py
+
 mode="${1:-all}"
 if [[ "$mode" != "all" && "$mode" != "ipa" && "$mode" != "simulator" ]]; then
     echo "用法: ./scripts/build-ios.sh [all|ipa|simulator]" >&2
