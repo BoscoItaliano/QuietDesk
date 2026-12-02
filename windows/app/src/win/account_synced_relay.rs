@@ -437,6 +437,7 @@ pub fn verify_relay_sync(manifest: &str, password: &str, withdraw_config: impl F
                 queue,
                 activity.clone(),
                 host_slot.clone(),
+                None,
                 move |notice| {
                     let _ = events.send(notice);
                 },

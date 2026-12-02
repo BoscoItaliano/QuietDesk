@@ -11,6 +11,7 @@ use super::codec::{MediaFoundation, Picture, VideoDecoder};
 use super::desktop_session::DesktopLease;
 pub use super::diagnostic_export::ControlRoute as DiagnosticControlRoute;
 use super::pipeline::WindowsHost;
+use super::session_effects::EndLock;
 pub use super::tailnet::{TailnetRoute, ViewerTarget};
 use super::util::Com;
 use quietdesk_core::clipboard::{Exchange, Role};
@@ -18,7 +19,7 @@ use quietdesk_core::clipboard_session::SessionClipboard;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{self, HostCommand, HostConnections, HostEvent, HostOptions};
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId, window};
-use quietdesk_core::messages::{DeviceIdentity, StreamSettings, VideoCodec};
+use quietdesk_core::messages::{DesktopWait, DeviceIdentity, RemoteDesktopAction, StreamSettings, VideoCodec};
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::pairing_approval::{self, APPROVAL_TIMEOUT, HostPending, Incoming};
 use quietdesk_core::peer::{self, PeerConfig};
@@ -379,9 +380,10 @@ pub async fn serve_host(
     activity: Arc<HostActivity>,
     notify: impl Fn(HostNotice) + Clone + Send + Sync + 'static,
 ) {
-    serve_host_with_account(port, Some(key), options, commands, activity, super::account::AccountSlot::default(), notify).await;
+    serve_host_with_account(port, Some(key), options, commands, activity, super::account::AccountSlot::default(), None, notify).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_host_with_account(
     port: u16,
     key: Option<PairingKey>,
@@ -389,6 +391,7 @@ pub(super) async fn serve_host_with_account(
     mut commands: mpsc::UnboundedReceiver<HostCommand>,
     activity: Arc<HostActivity>,
     account: super::account::AccountSlot,
+    mut lock_next_session: Option<Arc<EndLock>>,
     notify: impl Fn(HostNotice) + Clone + Send + Sync + 'static,
 ) {
     let listener = match TcpListener::bind(("0.0.0.0", port)).await {
@@ -540,6 +543,11 @@ pub(super) async fn serve_host_with_account(
         };
         let ephemeral_grant = grant.as_ref().filter(|grant| !grant.persistent).map(|grant| grant.id);
         let trusted_id_grant = grant.as_ref().filter(|grant| grant.persistent && id_session.is_some()).map(|grant| grant.id);
+        let grant_ended = || {
+            ephemeral_grant.is_some_and(|id| account.lookup(id).is_none())
+                || trusted_id_grant.is_some_and(|id| !approved.as_ref().is_some_and(|store| store.contains(id)))
+                || id_session.as_ref().is_some_and(|id| !id.valid() || !account.may_keep_code())
+        };
         if commands.is_closed() {
             return;
         }
@@ -563,6 +571,8 @@ pub(super) async fn serve_host_with_account(
                 Arc::new(move |active, socket| report(HostNotice::MediaSocket(active, socket))) as quietdesk_core::datagram_transport::HostSocketObserver
             }),
         };
+        let lock_after_session = lock_next_session.take();
+        let lock_choice = lock_after_session.as_deref();
         notify(HostNotice::Connected);
         let (peer, incoming) = peer::spawn(stream, PeerConfig::default());
         let (session_commands, queue) = mpsc::unbounded_channel();
@@ -583,6 +593,11 @@ pub(super) async fn serve_host_with_account(
             current,
             queue,
             move |event| {
+                if let HostEvent::Streaming(_) = &event
+                    && let Some(choice) = lock_choice
+                {
+                    choice.stream_started();
+                }
                 if let HostEvent::LocalDisplaySelected(preferred) = &event {
                     saved.lock().unwrap().preferred_display = *preferred;
                 }
@@ -638,10 +653,7 @@ pub(super) async fn serve_host_with_account(
                 _ = account_exchanges.join_next(), if !account_exchanges.is_empty() => {},
                 // A headless host has no WM_DISPLAYCHANGE for newly connected, unselected outputs.
                 _ = display_check.tick(), if !stopping => {
-                    let ended = ephemeral_grant.is_some_and(|id| account.lookup(id).is_none())
-                        || trusted_id_grant.is_some_and(|id| !approved.as_ref().is_some_and(|store| store.contains(id)))
-                        || id_session.as_ref().is_some_and(|id| !id.valid() || !account.may_keep_code());
-                    if !revoking && ended {
+                    if !revoking && grant_ended() {
                         revoking = true;
                         let _ = session_commands.send(HostCommand::End);
                     } else {
@@ -656,17 +668,32 @@ pub(super) async fn serve_host_with_account(
         };
         drop(active);
         peer.finished().await;
+        let local_lock = lock_choice.is_some_and(EndLock::take_request) && !revoking && !grant_ended();
+        let available = desktop.check().is_ok();
+        let mut id_lock = false;
         if let Some(mut id_session) = id_session.take() {
-            let available = desktop.check().is_ok();
-            let lock = available && id_session.lock_after_session();
+            id_lock = id_session.lock_after_session();
             id_session.set_result(if revoking || !available { "failed" } else { "ok" });
             drop(id_session);
-            if lock && let Err(error) = super::inject::desktop_action(quietdesk_core::messages::RemoteDesktopAction::LockScreen) {
-                log::warn!("could not lock the workstation after an ID session: {error}");
+        }
+        let mut detail = if revoking { ACCOUNT_GRANT_ENDED.into() } else { reason.to_string() };
+        if (id_lock || local_lock) && desktop.check().is_ok() {
+            match super::inject::desktop_action(RemoteDesktopAction::LockScreen) {
+                Ok(()) if local_lock => {
+                    let observed = tokio::time::timeout(Duration::from_secs(1), desktop.interrupted()).await;
+                    if !matches!(observed, Ok(DesktopWait::Locked)) {
+                        detail.push_str(" · 已请求 Windows 锁屏，锁定状态尚未确认");
+                    }
+                }
+                Ok(()) => {}
+                Err(error) => {
+                    log::warn!("could not request workstation lock: {error}");
+                    detail = format!("{detail} · {error}");
+                }
             }
         }
         drop(session_activity);
-        notify(HostNotice::Ended(if revoking { ACCOUNT_GRANT_ENDED.into() } else { reason.to_string() }));
+        notify(HostNotice::Ended(detail));
         if stopping {
             return;
         }
@@ -1496,6 +1523,7 @@ pub fn verify_account_host(origin: &str, password: &str) -> std::result::Result<
                 receiver,
                 activity.clone(),
                 AccountSlot::fixture(host.clone()),
+                None,
                 move |notice| {
                     let _ = events.send(notice);
                 },
@@ -1738,6 +1766,7 @@ pub fn verify_id_connection(manifest: &str, host_password: &str, viewer_password
                 receiver,
                 Arc::new(HostActivity::default()),
                 host_slot.clone(),
+                None,
                 move |notice| {
                     let _ = events.send(notice);
                 },

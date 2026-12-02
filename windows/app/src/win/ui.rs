@@ -117,6 +117,7 @@ struct Main {
     runtime: tokio::runtime::Handle,
     /// Present while this PC is shared; closing it stops the listener and ends the session.
     sharing: Option<UnboundedSender<HostCommand>>,
+    end_lock: Option<Arc<super::session_effects::EndLock>>,
     notices: Arc<Mutex<VecDeque<HostNotice>>>,
     viewers: Vec<(canvas::ViewerWindow, Option<ViewerHistory>)>,
     updater: super::update::WindowUpdater,
@@ -2134,6 +2135,9 @@ impl Main {
             self.active_display = None;
             self.refresh_displays();
             self.set_text(SHARE, "开始共享");
+            self.end_lock = None;
+            self.message(HOST_LOCK_NEXT, BM_SETCHECK, 0, 0);
+            let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), true) };
             self.extension_tools = Default::default();
             self.update_host_tool_indicator();
             self.set_text(HOST_STATUS, "未共享");
@@ -2141,6 +2145,10 @@ impl Main {
             self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
             self.refresh_update_controls();
             return;
+        }
+        let lock_next_session = self.message(HOST_LOCK_NEXT, BM_GETCHECK, 0, 0) == 1;
+        if lock_next_session && self.host_activity.connected() {
+            return self.alert("请在当前会话结束后，再为下一次会话选择结束锁屏。");
         }
         let Ok(port) = self.text(HOST_PORT).parse::<u16>() else { return self.alert("端口应为 1 到 65535 的数字") };
         let account_only =
@@ -2170,7 +2178,18 @@ impl Main {
             notices.lock().unwrap().push_back(notice);
             let _ = unsafe { PostMessageW(Some(HWND(window as _)), WM_HOST_NOTICE, WPARAM(0), LPARAM(0)) };
         };
-        self.runtime.spawn(serve_host_with_account(port, key, Arc::new(Mutex::new(options)), queue, self.host_activity.clone(), self.account.clone(), notify));
+        self.end_lock = lock_next_session.then(|| Arc::new(super::session_effects::EndLock::new()));
+        self.runtime.spawn(serve_host_with_account(
+            port,
+            key,
+            Arc::new(Mutex::new(options)),
+            queue,
+            self.host_activity.clone(),
+            self.account.clone(),
+            self.end_lock.clone(),
+            notify,
+        ));
+        let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), lock_next_session) };
         self.sharing = Some(commands);
         self.set_text(SHARE, "停止共享");
         self.set_text(HOST_STATUS, "正在开启共享…");
@@ -2227,7 +2246,9 @@ impl Main {
                 self.account_share = ShareState::default();
                 self.account.share(self.account_share.clone());
                 self.sharing = None;
+                self.end_lock = None;
                 self.set_text(SHARE, "开始共享");
+                let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), true) };
                 self.set_text(HOST_STATUS, &format!("共享未开启：{reason}"));
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
@@ -2269,6 +2290,11 @@ impl Main {
             HostNotice::Session(HostEvent::Paused(true)) => self.update_session_status("控制端已暂停画面，连接保持".into()),
             HostNotice::Session(_) => {}
             HostNotice::Ended(reason) => {
+                if self.end_lock.as_ref().is_some_and(|choice| !choice.is_armed()) {
+                    self.message(HOST_LOCK_NEXT, BM_SETCHECK, 0, 0);
+                    let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), false) };
+                    self.end_lock = None;
+                }
                 self.viewer_name = None;
                 self.extension_tools = Default::default();
                 self.update_host_tool_indicator();
@@ -2680,6 +2706,13 @@ impl Main {
                 }
             }
             (SHARE, BN_CLICKED) => self.toggle_sharing(),
+            (HOST_LOCK_NEXT, BN_CLICKED) if self.sharing.is_some() => {
+                if let Some(choice) = self.end_lock.take() {
+                    choice.cancel();
+                }
+                self.message(HOST_LOCK_NEXT, BM_SETCHECK, 0, 0);
+                let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), false) };
+            }
             (HOST_SHOW_CODE, BN_CLICKED) => {
                 self.host_code_visible = !self.host_code_visible;
                 self.refresh_host_code();
@@ -2726,10 +2759,18 @@ impl Main {
             }
             (ALLOW_CONTROL, BN_CLICKED) => {
                 self.settings.allow_control = checked(self, id);
-                self.save();
                 if let Some(sharing) = &self.sharing {
+                    if !self.settings.allow_control
+                        && self.host_activity.connected()
+                        && let Some(choice) = self.end_lock.take()
+                    {
+                        choice.cancel();
+                        self.message(HOST_LOCK_NEXT, BM_SETCHECK, 0, 0);
+                        let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), false) };
+                    }
                     let _ = sharing.send(HostCommand::AllowControl(self.settings.allow_control));
                 }
+                self.save();
             }
             (ALLOW_CLIPBOARD, BN_CLICKED) => {
                 self.settings.clipboard = checked(self, id);
@@ -3264,6 +3305,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             modal_prompt_open: AtomicBool::new(false),
             runtime: network_runtime(),
             sharing: None,
+            end_lock: None,
             notices: Arc::new(Mutex::new(VecDeque::new())),
             viewers: Vec::new(),
             updater,
