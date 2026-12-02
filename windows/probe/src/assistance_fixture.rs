@@ -83,6 +83,9 @@ pub async fn run() -> Result<()> {
                 Some("control") => {
                     let _ = command.send(HostCommand::AllowControl(true));
                 }
+                Some("withdraw") => {
+                    let _ = command.send(HostCommand::AllowControl(false));
+                }
                 Some("end") => break,
                 _ => {}
             }

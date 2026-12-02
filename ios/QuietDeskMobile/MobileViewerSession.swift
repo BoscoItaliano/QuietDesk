@@ -278,6 +278,40 @@ public final class MobileViewerSession: ObservableObject {
         audioPlayer.decodedChunks
     }
 
+    private var assistanceInput: (() -> Peer?)?
+
+    private var inputPeer: Peer? {
+        if let assistanceInput { return assistanceInput() }
+        return controlPeer
+    }
+
+    func configureAssistanceInput(_ transport: @escaping () -> Peer?) {
+        assistanceInput = transport
+        touchMode = .directTouch
+    }
+
+    func updateAssistanceInput(hello: Hello) {
+        videoWidth = hello.width
+        videoHeight = hello.height
+        hostPlatform = hello.hostPlatform
+    }
+
+    func updateAssistanceFrame(width: Int, height: Int) {
+        if videoWidth != width { videoWidth = width }
+        if videoHeight != height { videoHeight = height }
+        if phase != .connected { phase = .connected }
+    }
+
+    func updateAssistanceControl(_ allowed: Bool) {
+        canControl = allowed
+        if !allowed { releaseAllInputs() }
+    }
+
+    func clearAssistanceFrame() {
+        phase = .idle
+        mailbox.clear()
+    }
+
     public var effectiveCanControl: Bool {
         phase == .connected && canControl && permitsSessionOperation(.input) && !viewOnly && !isPaused && !isBackgrounded
     }
@@ -351,7 +385,7 @@ public final class MobileViewerSession: ObservableObject {
         stickyModifiers.clearAll()
         physicalModifierFlags = 0
         isDraggingButton = nil
-        controlPeer?.send(Message(.releaseInput))
+        inputPeer?.send(Message(.releaseInput))
     }
 
     // MARK: - Pointer & Gesture Input (M-WP3)
@@ -464,7 +498,7 @@ public final class MobileViewerSession: ObservableObject {
     // MARK: - Keyboard & Text Typing (M-WP3)
 
     public func sendPhysicalKey(keyCode: UInt16, down: Bool, isRepeat: Bool = false, extraFlags: UInt64 = 0) {
-        guard effectiveCanControl, let peer = controlPeer else { return }
+        guard effectiveCanControl, let peer = inputPeer else { return }
         if keyCode == 57 { // Caps Lock
             if down && supportsInputActions {
                 sendInputAction(.toggleCapsLock)
@@ -497,7 +531,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     func tapKey(_ keyCode: UInt16, extraFlags: UInt64 = 0) {
-        guard effectiveCanControl, let peer = controlPeer else { return }
+        guard effectiveCanControl, let peer = inputPeer else { return }
         if let flags = MobileKeyMap.modifierBits(for: keyCode) {
             guard physicalModifierFlags & flags != flags else { return }
             sendModifierFlags(keyCode: keyCode, flags: physicalModifierFlags | flags, peer: peer)
@@ -535,7 +569,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func sendInputAction(_ kind: RemoteInput.Kind) {
-        guard effectiveCanControl, supportsInputActions, let peer = controlPeer else { return }
+        guard effectiveCanControl, supportsInputActions, let peer = inputPeer else { return }
         guard kind == .switchInputSource || kind == .toggleCapsLock else { return }
         var input = RemoteInput(kind: kind)
         input.independentCapsLock = true
@@ -547,7 +581,7 @@ public final class MobileViewerSession: ObservableObject {
     /// Routes soft-keyboard text commits: single ASCII with active modifiers uses keystrokes;
     /// multi-character or non-ASCII (e.g. Chinese IME) uses `typeTextV1` when negotiated.
     public func sendCommittedText(_ text: String, submitReturn: Bool = false) {
-        guard effectiveCanControl, !text.isEmpty, let peer = controlPeer else { return }
+        guard effectiveCanControl, !text.isEmpty, let peer = inputPeer else { return }
 
         if text.count == 1, let onlyChar = text.first, let (code, needsShift) = MobileKeyMap.asciiKey(for: onlyChar) {
             if stickyModifiers.hasNonShiftActive || !supportsTypeText {
@@ -755,7 +789,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func dispatchPointer(_ base: RemoteInput, flush: Bool) {
-        guard let peer = controlPeer else { return }
+        guard let peer = inputPeer else { return }
         pointerSequence &+= 1
         var input = base
         input.pointerSequence = pointerSequence
