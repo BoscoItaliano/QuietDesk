@@ -46,13 +46,18 @@ const (
 
 func (r ManagedMachineRole) Live() bool { return r == MachineAgent || r == MachineHost }
 
+const (
+	DeviceReferencePersonal = "personal"
+	DeviceReferenceMachine  = "machine"
+)
+
 type DeviceReference struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
 }
 
 func (d DirectoryDevice) Reference() DeviceReference {
-	return DeviceReference{Kind: "personal", ID: d.UUID}
+	return DeviceReference{Kind: DeviceReferencePersonal, ID: d.UUID}
 }
 
 type ManagedMachinePresence struct {
@@ -65,7 +70,7 @@ type ManagedMachinePresence struct {
 }
 
 func (m ManagedMachinePresence) Reference() DeviceReference {
-	return DeviceReference{Kind: "machine", ID: m.ID}
+	return DeviceReference{Kind: DeviceReferenceMachine, ID: m.ID}
 }
 
 func (m ManagedMachinePresence) At(now int64) ManagedMachinePresence {

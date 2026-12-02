@@ -34,6 +34,7 @@ type ServerFeatures struct {
 	PlatformRelay       bool  `json:"platformRelay"`
 	IDConnect           bool  `json:"idConnect"`
 	WakeRelay           bool  `json:"wakeRelay,omitempty"`
+	AddressBook         bool  `json:"addressBook,omitempty"`
 	ManagedMachines     bool  `json:"managedMachines,omitempty"`
 	TemporaryAssist     bool  `json:"temporaryAssist,omitempty"`
 	PersonalLines       bool  `json:"personalLines"`

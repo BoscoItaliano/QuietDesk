@@ -13,6 +13,10 @@ import (
 func (k *Kernel) activeSession() (session, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	return k.activeSessionLocked()
+}
+
+func (k *Kernel) activeSessionLocked() (session, error) {
 	if k.closed {
 		return session{}, ErrInternal
 	}

@@ -227,6 +227,23 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return empty(request, k.CancelLogin)
 	case "account.logout":
 		return empty(request, func() error { return k.Logout(ctx) })
+	case "account.addressBook.scope":
+		if err := read(request.Params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return k.AddressBookScope()
+	case "account.addressBook.pull":
+		var params wire.AddressBookPullRequest
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.PullAddressBook(ctx, params)
+	case "account.addressBook.write":
+		var params wire.AddressBookWriteRequest
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.WriteAddressBook(ctx, params)
 	case "account.machines.manage":
 		var params wire.ManagedMachineOwnerRequest
 		if err := read(request.Params, &params); err != nil {
