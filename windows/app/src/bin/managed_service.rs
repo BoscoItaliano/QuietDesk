@@ -2,7 +2,8 @@
 
 #[cfg(windows)]
 fn main() {
-    if platform::run().is_err() {
+    if let Err(error) = platform::run() {
+        eprintln!("QuietDesk managed service: {error}");
         std::process::exit(1);
     }
 }
@@ -15,7 +16,9 @@ fn main() {
 #[cfg(windows)]
 mod platform {
     use std::ffi::{OsStr, OsString};
-    use std::os::windows::ffi::OsStrExt;
+    use std::fs;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::thread;
@@ -25,10 +28,13 @@ mod platform {
     use windows::Win32::Foundation::{ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
     use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, ENUM_SERVICE_TYPE, SC_HANDLE, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_ERROR, SERVICE_NO_CHANGE,
         SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_START_TYPE, SetServiceObjectSecurity,
     };
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     use windows::core::{PCWSTR, PWSTR, w};
     use windows_service::define_windows_service;
     use windows_service::service::{
@@ -90,7 +96,28 @@ mod platform {
         status.set_service_status(state)
     }
 
+    fn installed_service_path(executable: &Path) -> Result<PathBuf> {
+        let program_files = unsafe {
+            let path = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)?;
+            let directory = PathBuf::from(OsString::from_wide(path.as_wide()));
+            CoTaskMemFree(Some(path.0.cast()));
+            directory
+        };
+        let directory = program_files.join("QuietDesk Managed");
+        let installed = directory.join("QuietDeskManagedService.exe");
+        for path in [&directory, &installed] {
+            if fs::symlink_metadata(path)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return Err("The managed installation contains a redirected path".into());
+            }
+        }
+        if fs::canonicalize(executable)? != fs::canonicalize(&installed)? {
+            return Err("Register the component installed by managed setup".into());
+        }
+        Ok(installed)
+    }
+
     fn install(executable: &Path) -> Result<()> {
+        let executable = installed_service_path(executable)?;
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
         let service = manager.create_service(
             &ServiceInfo {
@@ -99,7 +126,7 @@ mod platform {
                 service_type: ServiceType::OWN_PROCESS,
                 start_type: ServiceStartType::OnDemand,
                 error_control: ServiceErrorControl::Normal,
-                executable_path: executable.to_owned(),
+                executable_path: executable,
                 launch_arguments: vec![],
                 dependencies: vec![],
                 account_name: Some(ACCOUNT.into()),
