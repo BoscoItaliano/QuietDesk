@@ -66,7 +66,7 @@ impl SessionPermissionSnapshot {
     }
 
     pub fn message(self, capabilities: &SessionCapabilities) -> Result<Option<Message>> {
-        if !capabilities.negotiated().any(|cap| cap == SessionCapability::SessionPermissions) {
+        if !capabilities.is_host() || !capabilities.supports(SessionCapability::SessionPermissions) {
             return Ok(None);
         }
         Message::json(MessageKind::SessionPermissions, &self).map(Some)
@@ -85,7 +85,7 @@ impl SessionPermissionMirror {
     }
 
     pub fn receive(&mut self, message: &Message, capabilities: &SessionCapabilities) -> Result<SessionPermission> {
-        if message.kind != MessageKind::SessionPermissions || !capabilities.negotiated().any(|cap| cap == SessionCapability::SessionPermissions) {
+        if message.kind != MessageKind::SessionPermissions || !capabilities.is_viewer() || !capabilities.supports(SessionCapability::SessionPermissions) {
             return Err(DeskError::invalid("会话未协商权限快照"));
         }
         let incoming: SessionPermissionSnapshot = message.read_json()?;

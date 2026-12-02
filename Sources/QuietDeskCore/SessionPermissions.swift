@@ -43,7 +43,7 @@ public struct SessionPermissionSnapshot: Codable, Equatable, Sendable {
     }
 
     public func message(using capabilities: SessionCapabilities) throws -> Message? {
-        guard capabilities.negotiated.contains(.sessionPermissions) else { return nil }
+        guard capabilities.isHost, capabilities.negotiated.contains(.sessionPermissions) else { return nil }
         return try Wire.json(.sessionPermissions, self)
     }
 }
@@ -55,7 +55,7 @@ public struct SessionPermissionMirror {
 
     @discardableResult
     public mutating func receive(_ message: Message, using capabilities: SessionCapabilities) throws -> SessionPermission {
-        guard message.kind == .sessionPermissions, capabilities.negotiated.contains(.sessionPermissions) else {
+        guard message.kind == .sessionPermissions, capabilities.isViewer, capabilities.negotiated.contains(.sessionPermissions) else {
             throw SessionPermissionError.unexpected
         }
         let incoming = try Wire.readJSON(SessionPermissionSnapshot.self, message.payload)

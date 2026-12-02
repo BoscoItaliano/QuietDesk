@@ -321,7 +321,7 @@ impl StreamSettingsRequest {
 
     fn preset_identifier<'a>(id: Option<&'a str>, capabilities: &SessionCapabilities) -> Option<&'a str> {
         id.filter(|id| {
-            capabilities.negotiated().any(|cap| cap == SessionCapability::QualityPreset)
+            capabilities.supports(SessionCapability::QualityPreset)
                 && (1..=64).contains(&id.len())
                 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         })
@@ -882,14 +882,14 @@ impl DesktopActionResult {
         Self {
             id: request.id,
             error: outcome.fallback_error().map(|fallback| error.unwrap_or_else(|| fallback.into())),
-            power_outcome: (request.action.is_power_action() && capabilities.negotiated().any(|cap| cap == SessionCapability::PowerActionOutcome))
+            power_outcome: (request.action.is_power_action() && capabilities.supports(SessionCapability::PowerActionOutcome))
                 .then_some(outcome),
         }
     }
 
     pub fn negotiated_power_outcome(&self, request: &DesktopActionRequest, capabilities: &SessionCapabilities) -> Option<DesktopPowerOutcome> {
         if self.id != request.id || !request.action.is_power_action()
-            || !capabilities.negotiated().any(|cap| cap == SessionCapability::PowerActionOutcome) {
+            || !capabilities.supports(SessionCapability::PowerActionOutcome) {
             return None;
         }
         match self.power_outcome {

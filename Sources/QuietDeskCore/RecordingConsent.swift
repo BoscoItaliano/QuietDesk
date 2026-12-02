@@ -34,7 +34,8 @@ public struct RecordingConsent {
     private var current: Request?
 
     public init?(sessionID: UUID, role: Role, capabilities: SessionCapabilities) {
-        guard capabilities.negotiated.isSuperset(of: [.recordingConsent, .sessionPermissions]) else { return nil }
+        guard (role == .host ? capabilities.isHost : capabilities.isViewer),
+              capabilities.negotiated.isSuperset(of: [.recordingConsent, .sessionPermissions]) else { return nil }
         self.sessionID = sessionID
         self.role = role
     }

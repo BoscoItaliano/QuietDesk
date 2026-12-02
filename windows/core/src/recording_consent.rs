@@ -52,9 +52,11 @@ pub struct RecordingConsent {
 
 impl RecordingConsent {
     pub fn new(session_id: Uuid, role: RecordingRole, capabilities: &SessionCapabilities) -> Option<Self> {
-        [SessionCapability::RecordingConsent, SessionCapability::SessionPermissions]
-            .into_iter()
-            .all(|cap| capabilities.negotiated().any(|negotiated| negotiated == cap))
+        let role_matches = match role {
+            RecordingRole::Host => capabilities.is_host(),
+            RecordingRole::Viewer => capabilities.is_viewer(),
+        };
+        (role_matches && capabilities.supports(SessionCapability::RecordingConsent) && capabilities.supports(SessionCapability::SessionPermissions))
             .then_some(Self { session_id, role, last_request: 0, current: None })
     }
 

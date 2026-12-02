@@ -44,8 +44,10 @@ async fn permissions_isolate_subject_and_session_and_cancel_late_work() {
     wrong_target.target_id = "other".into();
     assert!(first.authorize(Permission::VIEW, &wrong_target).is_none());
     let stale = first.authorize(Permission::INPUT, &owner).unwrap();
+    assert!(first.snapshot().message(&viewer).unwrap().is_none());
     let snapshot = golden("sessionPermissions", &first.snapshot().message(&host).unwrap().unwrap()).await;
     let mut mirror = SessionPermissionMirror::default();
+    assert!(mirror.receive(&snapshot, &host).is_err());
     mirror.receive(&snapshot, &viewer).unwrap();
     assert_eq!(mirror.snapshot(), Some(first.snapshot()));
     assert!(first.snapshot().message(&SessionCapabilities::host(false, &[])).unwrap().is_none());

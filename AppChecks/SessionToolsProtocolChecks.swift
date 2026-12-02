@@ -39,8 +39,14 @@ struct SessionToolsProtocolChecks {
         precondition(second.authorize(.view, for: owner) == nil)
         precondition(second.authorize(.input, for: guest) == nil)
         precondition(second.authorize(.view, for: guest) != nil)
+        let wrongDirection = try first.snapshot.message(using: viewer)
+        precondition(wrongDirection == nil)
         let snapshot = try golden("sessionPermissions", first.snapshot.message(using: host)!)
         var mirror = SessionPermissionMirror()
+        do {
+            try mirror.receive(snapshot, using: host)
+            preconditionFailure("host accepted a viewer snapshot")
+        } catch SessionPermissionError.unexpected {}
         try mirror.receive(snapshot, using: viewer)
         precondition(mirror.snapshot == first.snapshot)
         let legacy = try first.snapshot.message(using: .viewer(hostAdvertised: false))

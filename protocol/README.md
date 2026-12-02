@@ -31,15 +31,12 @@ to the current authenticated control connection and are discarded with that
 connection. Capture, initial stream settings, and first-frame credits proceed
 without waiting for negotiation.
 
-Capability 1, `textChat`, is the RWP-01 demonstration contract. Each side
-computes the intersection of its implemented capabilities and the received offer.
-Shipping endpoints currently send an empty offer. The wire fixtures opt in to
-text chat to exercise its agreement and consent rules until a chat handler ships.
-At use time, `permits` also requires current, separate viewer and host consent.
-A host withdrawal therefore takes effect with the next check without changing
-the intersection. Existing control, clipboard, and standalone file admission
-keep their own gates. RWP-18 owns the chat payload, consent events, and use of
-that gate by the eventual chat handler.
+Each side computes the intersection of its implemented capabilities and the
+received offer. Capability 1, `textChat`, retains its RWP-01 identifier and
+consent vectors. Shipping endpoints currently send an empty offer. The
+fixtures opt in to the relevant capabilities to exercise the full contracts
+below. Production control, clipboard and standalone file admission continue
+to use their existing gates until the platform handlers integrate this policy.
 
 ### Updating and checking
 
@@ -189,3 +186,18 @@ For lock, restart and shutdown, the outcome can be `submitted`, `denied`,
 request for execution. It conveys no observation about the final machine
 state. A lost reply, disconnect or unfamiliar outcome remains unconfirmed.
 Keep the existing timeout and avoid automatic retries of power actions.
+
+### Handler integration
+
+| Work package | Integration boundary |
+| --- | --- |
+| RWP-02 and RWP-19 | Register a host gate and viewer mirror in each Apple session. Use the gate for legacy and extended operations at their existing dispatch points. Serialize recorder commits, render consent on both sides, and report actual disk and system outcomes. |
+| RWP-20 | Bind the Rust control and auxiliary handlers to the same host gate. Dispatch the per-session tool state alongside the Windows recorder and platform actions. |
+| RWP-21 and RWP-22 | Read the viewer mirror and current tool state through the Swift session or Rust JNI. Clear pending requests, consent and subscriptions on lifecycle teardown. Publish capability IDs only for implemented paths. |
+| RWP-28 | Create a separate binding and local expiry for each approved guest. Seed only the grants explicitly approved for that session. For files to the guest, obtain the host user's selection and limit each local ticket to that approved transfer in the handler. |
+
+Run `scripts/run-session-tools-protocol-checks.sh` for the isolated handlers
+and [RWP-18 framed samples](fixtures/rwp-18/). Both cores emit and consume the
+other core's frames. The checks use synthetic policy, text, recorder callbacks
+and OS facts. Run the RWP-01 loopback check for first-frame and baseline
+connection compatibility.

@@ -61,6 +61,18 @@ impl SessionCapabilities {
         Self::new(if host_advertised { Role::Viewer } else { Role::Unavailable }, local)
     }
 
+    pub(crate) fn is_host(&self) -> bool {
+        self.role == Role::Host
+    }
+
+    pub(crate) fn is_viewer(&self) -> bool {
+        self.role == Role::Viewer
+    }
+
+    pub fn supports(&self, capability: SessionCapability) -> bool {
+        self.agreement.as_ref().is_some_and(|agreement| agreement.contains(&capability))
+    }
+
     pub fn negotiated(&self) -> impl Iterator<Item = SessionCapability> + '_ {
         self.agreement.iter().flatten().copied()
     }
@@ -93,6 +105,6 @@ impl SessionCapabilities {
     }
 
     pub fn permits(&self, capability: SessionCapability, host_allows: bool, viewer_allows: bool) -> bool {
-        host_allows && viewer_allows && self.agreement.as_ref().is_some_and(|agreement| agreement.contains(&capability))
+        host_allows && viewer_allows && self.supports(capability)
     }
 }

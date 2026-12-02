@@ -229,7 +229,10 @@
       ],
       "requires": "liveSettings",
       "max_payload_bytes": 4096,
-      "example": "../Checks/LiveSettingsChecks.swift"
+      "example": "../Checks/LiveSettingsChecks.swift",
+      "optional_fields": {
+        "presetID": "qualityPreset"
+      }
     },
     {
       "id": 19,
@@ -452,7 +455,10 @@
       ],
       "requires": "desktopActionsV1",
       "max_payload_bytes": 4096,
-      "example": "../Checks/DesktopActionsChecks.swift"
+      "example": "../Checks/DesktopActionsChecks.swift",
+      "optional_fields": {
+        "powerOutcome": "powerActionOutcome"
+      }
     },
     {
       "id": 37,
@@ -657,7 +663,7 @@
       "channels": [
         "control"
       ],
-      "requires": "textChat",
+      "requires": "textChat + sessionPermissions",
       "max_payload_bytes": 4096,
       "example": "fixtures/rwp-18/swift/textChat.bin"
     },
@@ -669,7 +675,7 @@
       "channels": [
         "control"
       ],
-      "requires": "recordingConsent",
+      "requires": "recordingConsent + sessionPermissions",
       "max_payload_bytes": 4096,
       "example": "fixtures/rwp-18/swift/recordingConsent.bin"
     },
@@ -681,7 +687,7 @@
       "channels": [
         "control"
       ],
-      "requires": "recordingConsent",
+      "requires": "recordingConsent + sessionPermissions",
       "max_payload_bytes": 4096,
       "example": "fixtures/rwp-18/swift/recordingDecision.bin"
     },
@@ -693,7 +699,7 @@
       "channels": [
         "control"
       ],
-      "requires": "recordingConsent",
+      "requires": "recordingConsent + sessionPermissions",
       "max_payload_bytes": 4096,
       "example": "fixtures/rwp-18/swift/recordingStop.bin"
     },
@@ -705,7 +711,7 @@
       "channels": [
         "control"
       ],
-      "requires": "systemSummary",
+      "requires": "systemSummary + sessionPermissions",
       "max_payload_bytes": 4096,
       "example": "fixtures/rwp-18/swift/systemSummary.bin"
     },
@@ -717,7 +723,7 @@
       "channels": [
         "control"
       ],
-      "requires": "systemSummary",
+      "requires": "systemSummary + sessionPermissions",
       "max_payload_bytes": 4096,
       "example": "fixtures/rwp-18/swift/systemSummaryResult.bin"
     }

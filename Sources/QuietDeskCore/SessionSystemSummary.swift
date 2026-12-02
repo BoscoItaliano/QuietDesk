@@ -49,7 +49,7 @@ public struct SessionSystemSummaryRequest: Codable, Sendable {
     public let id: UUID
 
     public static func receive(_ message: Message, sessionID: UUID, using capabilities: SessionCapabilities) throws -> Self {
-        guard message.kind == .sessionSystemSummaryRequest, Self.enabled(capabilities) else {
+        guard message.kind == .sessionSystemSummaryRequest, capabilities.isHost, Self.enabled(capabilities) else {
             throw DeskError.invalid("会话未协商系统摘要")
         }
         let request = try Wire.readJSON(Self.self, message.payload)
@@ -84,7 +84,7 @@ public struct SessionSystemSummaryQuery {
     private var pending: (id: UUID, deadline: ContinuousClock.Instant)?
 
     public init?(sessionID: UUID, capabilities: SessionCapabilities) {
-        guard SessionSystemSummaryRequest.enabled(capabilities) else { return nil }
+        guard capabilities.isViewer, SessionSystemSummaryRequest.enabled(capabilities) else { return nil }
         self.sessionID = sessionID
     }
 

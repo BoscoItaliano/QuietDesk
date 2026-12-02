@@ -67,7 +67,7 @@ pub struct SessionSystemSummaryRequest {
 
 impl SessionSystemSummaryRequest {
     pub fn receive(message: &Message, session_id: Uuid, capabilities: &SessionCapabilities) -> Result<Self> {
-        if message.kind != MessageKind::SessionSystemSummaryRequest || !enabled(capabilities) {
+        if message.kind != MessageKind::SessionSystemSummaryRequest || !capabilities.is_host() || !enabled(capabilities) {
             return Err(DeskError::invalid("会话未协商系统摘要"));
         }
         let request: Self = message.read_json()?;
@@ -87,9 +87,7 @@ impl SessionSystemSummaryRequest {
 }
 
 fn enabled(capabilities: &SessionCapabilities) -> bool {
-    [SessionCapability::SessionPermissions, SessionCapability::SystemSummary]
-        .into_iter()
-        .all(|cap| capabilities.negotiated().any(|negotiated| negotiated == cap))
+    [SessionCapability::SessionPermissions, SessionCapability::SystemSummary].into_iter().all(|cap| capabilities.supports(cap))
 }
 
 /// One outstanding viewer request per control connection.
@@ -100,7 +98,7 @@ pub struct SessionSystemSummaryQuery {
 
 impl SessionSystemSummaryQuery {
     pub fn new(session_id: Uuid, capabilities: &SessionCapabilities) -> Option<Self> {
-        enabled(capabilities).then_some(Self { session_id, pending: None })
+        (capabilities.is_viewer() && enabled(capabilities)).then_some(Self { session_id, pending: None })
     }
 
     pub fn request(&mut self, id: Uuid, now: Instant) -> Result<Option<Message>> {

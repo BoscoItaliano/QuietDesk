@@ -38,10 +38,15 @@ pub struct SessionChat {
 
 impl SessionChat {
     pub fn new(session_id: Uuid, capabilities: &SessionCapabilities) -> Option<Self> {
-        [SessionCapability::TextChat, SessionCapability::SessionPermissions]
-            .into_iter()
-            .all(|cap| capabilities.negotiated().any(|negotiated| negotiated == cap))
-            .then_some(Self { session_id, sent: 0, received: 0, local_consent: None, peer_consent: None, last_sent: None, last_received: None })
+        [SessionCapability::TextChat, SessionCapability::SessionPermissions].into_iter().all(|cap| capabilities.supports(cap)).then_some(Self {
+            session_id,
+            sent: 0,
+            received: 0,
+            local_consent: None,
+            peer_consent: None,
+            last_sent: None,
+            last_received: None,
+        })
     }
 
     pub fn reset_consent(&mut self) {

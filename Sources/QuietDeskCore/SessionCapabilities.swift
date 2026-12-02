@@ -46,6 +46,9 @@ public struct SessionCapabilities: Sendable {
         Self(role: hostAdvertised ? .viewer : .unavailable, local: local)
     }
 
+    var isHost: Bool { role == .host }
+    var isViewer: Bool { role == .viewer }
+
     public var negotiated: Set<SessionCapability> { agreement ?? [] }
 
     public func initialOffer() -> Message? {
