@@ -1509,8 +1509,15 @@ mod display_tests {
             |sequence, len| VideoPacket::h264(sequence, EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![0; len] });
         let size = packet(1, 9).encoded_len();
         let queue = Arc::new(DecodeQueue::new(4 * size));
-        let mut viewer =
-            WindowsViewer { packets: queue.clone(), hevc_decodable: false, sink: Arc::new(Silent), display: None, media_display: None, relay: None };
+        let mut viewer = WindowsViewer {
+            packets: queue.clone(),
+            hevc_decodable: false,
+            sink: Arc::new(Silent),
+            display: None,
+            media_display: None,
+            relay: None,
+            display_window: None,
+        };
         let stream = MediaStreamId { session_id: Default::default(), transport_epoch: 1, codec_epoch: 1 };
         viewer.media_receiving(Some(stream));
         viewer.media_video(packet(1, 9), stream, true).unwrap();
@@ -1552,8 +1559,15 @@ mod display_tests {
     #[test]
     fn a_late_packet_keeps_the_screen_that_opened_its_stream() {
         let queue = Arc::new(DecodeQueue::new(window::MAX_BUFFERED_BYTES));
-        let mut viewer =
-            WindowsViewer { packets: queue.clone(), hevc_decodable: false, sink: Arc::new(Silent), display: None, media_display: None, relay: None };
+        let mut viewer = WindowsViewer {
+            packets: queue.clone(),
+            hevc_decodable: false,
+            sink: Arc::new(Silent),
+            display: None,
+            media_display: None,
+            relay: None,
+            display_window: None,
+        };
         let displays = vec![RemoteDisplayInfo::new(8, "左", 1920, 1080, true), RemoteDisplayInfo::new(9, "右", 1920, 1080, false)];
         let selection = |id, revision| ViewerEvent::Displays { displays: displays.clone(), selected: Some(id), pending: None, error: None, revision };
         let packet = |sequence| VideoPacket::h264(sequence, EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![] });
