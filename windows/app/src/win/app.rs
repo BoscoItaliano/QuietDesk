@@ -8,8 +8,8 @@ use super::account_synced_relay::HostRelay;
 pub use super::account_synced_relay::verify_relay_sync;
 use super::approved_connections::ApprovedConnections;
 use super::codec::{H264Decoder, MediaFoundation, Picture};
-use super::pipeline::WindowsHost;
 pub use super::diagnostic_export::ControlRoute as DiagnosticControlRoute;
+use super::pipeline::WindowsHost;
 pub use super::tailnet::{TailnetRoute, ViewerTarget};
 use super::util::Com;
 use quietdesk_core::clipboard::{Exchange, Role};
@@ -26,7 +26,7 @@ use quietdesk_core::reliability::{self, Attempt, RetryStatus, ViewerControl};
 use quietdesk_core::tls;
 use quietdesk_core::tls::{ChannelRole, CredentialScope};
 use quietdesk_core::video::VideoPacket;
-use quietdesk_core::viewer::{ViewerEnd, ViewerEvent, ViewerPlatform};
+use quietdesk_core::viewer::{ViewerEnd, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Condvar, Mutex};
@@ -701,6 +701,9 @@ pub(super) fn open_clipboard(role: Role, enabled: bool) -> Option<SessionClipboa
 
 /// Where a viewer session reports to. Called from the network and decode threads.
 pub trait ViewerSink: Send + Sync + 'static {
+    fn display_refresh_hz(&self) -> Option<i64> {
+        None
+    }
     fn plays_audio(&self) -> bool {
         false
     }
@@ -819,6 +822,10 @@ impl<S: ViewerSink> Drop for WindowsViewer<S> {
 }
 
 impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
+    fn video_capabilities(&self) -> ViewerVideoCapabilities {
+        ViewerVideoCapabilities { display_refresh_hz: self.sink.display_refresh_hz(), ..ViewerVideoCapabilities::default() }
+    }
+
     fn datagram_authenticated(&mut self, secret: [u8; 32]) {
         if let Some(relay) = &self.relay {
             relay.enable_peer_assist(secret);
@@ -885,9 +892,19 @@ fn present_opening(
     Ok(applied.transpose()?.is_some())
 }
 
-fn decode<S: ViewerSink>(packets: &DecodeQueue, acknowledgements: mpsc::UnboundedSender<DecodeReceipt>, frame: Arc<Mutex<Frame>>, sink: Arc<S>) -> Result<()> {
+fn decode<S: ViewerSink>(
+    packets: &DecodeQueue,
+    acknowledgements: mpsc::UnboundedSender<DecodeReceipt>,
+    frame: Arc<Mutex<Frame>>,
+    sink: Arc<S>,
+    ready: tokio::sync::oneshot::Sender<()>,
+) -> Result<()> {
     let _com = Com::enter();
     let _media = MediaFoundation::start()?;
+    let mut first_decoder = Some(H264Decoder::new()?);
+    if ready.send(()).is_err() {
+        return Ok(());
+    }
     let mut legacy_decoder = None;
     let mut legacy_display = None;
     let mut media_decoder = None;
@@ -913,7 +930,7 @@ fn decode<S: ViewerSink>(packets: &DecodeQueue, acknowledgements: mpsc::Unbounde
                 }
                 let decoder = match &mut legacy_decoder {
                     Some(decoder) => decoder,
-                    None => legacy_decoder.insert(H264Decoder::new()?),
+                    None => legacy_decoder.insert(first_decoder.take().map_or_else(H264Decoder::new, Ok)?),
                 };
                 decoder.decode(&packet.annex_b()?, &packet.sps, |picture| {
                     {
@@ -937,7 +954,7 @@ fn decode<S: ViewerSink>(packets: &DecodeQueue, acknowledgements: mpsc::Unbounde
         let outcome = (|| {
             // A fresh MFT isolates the candidate from buffered pictures and timestamps of retired streams.
             if first {
-                media_decoder = Some(H264Decoder::new()?);
+                media_decoder = Some(first_decoder.take().map_or_else(H264Decoder::new, Ok)?);
                 pending.clear();
                 candidate = None;
             }
@@ -1125,9 +1142,10 @@ async fn viewer_session<S: ViewerSink>(
     let packets = Arc::new(DecodeQueue::new(window::MAX_BUFFERED_BYTES));
     let (acknowledgements, acknowledged) = mpsc::unbounded_channel();
     let (finished, decode_result) = tokio::sync::oneshot::channel();
+    let (ready, decode_ready) = tokio::sync::oneshot::channel();
     let (decode_queue, decode_sink) = (packets.clone(), sink.clone());
     let decoding = std::thread::Builder::new().name("decode".to_string()).spawn(move || {
-        let result = decode(&decode_queue, acknowledgements, frame, decode_sink);
+        let result = decode(&decode_queue, acknowledgements, frame, decode_sink, ready);
         decode_queue.close();
         if let Err(error) = &result {
             log::error!("decoding stopped: {error}");
@@ -1136,6 +1154,12 @@ async fn viewer_session<S: ViewerSink>(
     });
     if let Err(error) = decoding {
         return ViewerEnd { reason: format!("无法启动解码线程：{error}"), host_ended: false, retryable: false, local_stop: false };
+    }
+    if decode_ready.await.is_err() {
+        return match decode_result.await {
+            Ok(Err(error)) => error.into(),
+            _ => DeskError::platform("视频解码已停止").into(),
+        };
     }
     let (peer, incoming) = peer::spawn_with_initial_message(stream, PeerConfig::default(), initial_hello);
     let mut platform = WindowsViewer { packets, sink, display: None, media_display: None, relay };

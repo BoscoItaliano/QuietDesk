@@ -3,7 +3,7 @@
 use super::util::from_wide;
 use quietdesk_core::display::{MAX_DISPLAY_DIMENSION, MAX_DISPLAYS, MIN_DISPLAY_DIMENSION, RemoteDisplayInfo};
 use quietdesk_core::error::{DeskError, Result};
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{EDD_GET_DEVICE_INTERFACE_NAME, MONITORINFOF_PRIMARY};
 use windows::core::{BOOL, PCWSTR};
@@ -34,6 +34,20 @@ fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool().then_some(info)
+}
+
+pub(super) fn refresh_rate(window: HWND) -> Option<i64> {
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let source = monitor_info(monitor)?;
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    if unsafe { EnumDisplaySettingsW(PCWSTR(source.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool()
+        && mode.dmFields.contains(DM_DISPLAYFREQUENCY)
+        && mode.dmDisplayFrequency > 1
+    {
+        Some(i64::from(mode.dmDisplayFrequency))
+    } else {
+        None
+    }
 }
 
 // FNV-1a provides the same wire ID across launches, including after the desktop origin moves.

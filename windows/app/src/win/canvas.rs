@@ -93,6 +93,10 @@ impl Mailbox {
 }
 
 impl ViewerSink for Mailbox {
+    fn display_refresh_hz(&self) -> Option<i64> {
+        super::displays::refresh_rate(HWND(self.window as _))
+    }
+
     fn plays_audio(&self) -> bool {
         true
     }

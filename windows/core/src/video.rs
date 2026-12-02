@@ -46,7 +46,8 @@ impl VideoPacket {
         let hevc = self.codec == VideoCodec::Hevc;
         let overhead = if hevc { 12_299 } else { 8201 };
         let sets = [&self.vps, &self.sps, &self.pps];
-        if sets.iter().any(|set| set.len() > MAXIMUM_PARAMETER_SET_BYTES)
+        if self.codec == VideoCodec::Unknown
+            || sets.iter().any(|set| set.len() > MAXIMUM_PARAMETER_SET_BYTES)
             || (!hevc && !self.vps.is_empty())
             || self.avcc.is_empty()
             || self.avcc.len() >= MAXIMUM_MESSAGE_BYTES - overhead

@@ -121,6 +121,12 @@ pub struct Hello {
     pub high_refresh_video_settings: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_high_refresh_settings: Option<StreamSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub higher_frame_rate_video_v1: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hevc_video_v1: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maximum_video_settings: Option<StreamSettings>,
     #[serde(rename = "adaptiveVideoV1", default, skip_serializing_if = "Option::is_none")]
     pub adaptive_video_v1: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,7 +207,10 @@ impl DeviceIdentity {
 impl Hello {
     pub fn announce_capabilities(mut self) -> Result<(wire::Message, bool)> {
         self.capability_negotiation_v1 = Some(true);
-        let extended = wire::Message::json(wire::MessageKind::Hello, &self)?;
+        let mut extended = wire::Message::json(wire::MessageKind::Hello, &self)?;
+        if extended.payload.len() > wire::MAXIMUM_CONTROL_BYTES && self.maximum_video_settings.take().is_some() {
+            extended = wire::Message::json(wire::MessageKind::Hello, &self)?;
+        }
         if extended.payload.len() <= wire::MAXIMUM_CONTROL_BYTES {
             return Ok((extended, true));
         }
@@ -213,6 +222,9 @@ impl Hello {
         let size = (2..=8192).contains(&self.width) && (2..=8192).contains(&self.height) && self.width * self.height <= 36_000_000;
         if self.version != wire::VERSION || !size || !(1..=60).contains(&self.settings.frames_per_second) || !(1..=30).contains(&self.settings.megabits) {
             return Err(DeskError::invalid("远端版本或画面参数不兼容"));
+        }
+        if let Some(limit) = self.maximum_video_settings {
+            limit.validate_control_values()?;
         }
         for preferred in [
             self.preferred_settings.filter(|_| self.extended_video_settings == Some(true)),
@@ -266,6 +278,8 @@ impl VideoStreamState {
 pub enum VideoCodec {
     H264,
     Hevc,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +287,8 @@ pub enum VideoCodec {
 pub enum ChromaSubsampling {
     Yuv420,
     Yuv444,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -875,6 +891,9 @@ mod tests {
             preferred_settings: None,
             high_refresh_video_settings: None,
             preferred_high_refresh_settings: None,
+            higher_frame_rate_video_v1: None,
+            hevc_video_v1: None,
+            maximum_video_settings: None,
             adaptive_video_v1: None,
             session_pause: None,
             media_transport_v1: None,

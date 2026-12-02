@@ -144,6 +144,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private DeviceRecordStore store;
     private DeviceRecord record;
     private long sessionHandle;
+    private boolean started;
+    private Thread decoderProbe;
+    private Runnable pendingNativeStart;
     private long approvalHandle;
     private String approvalComparisonCode;
     private boolean comparisonConfirmed;
@@ -392,22 +395,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
-                if (sessionHandle != 0) {
-                    stopDecoder();
-                    decoder = new VideoSurfaceDecoder(
-                            sessionHandle,
-                            holder.getSurface(),
-                            videoWidth,
-                            videoHeight,
-                            () -> runOnUiThread(() -> {
-                                if (connected) {
-                                    pictureReady = true;
-                                    if (decoder != null) diagnosticReport.frame(videoWidth, videoHeight, decoder.currentCodec());
-                                    centerOverlay.setVisibility(View.GONE);
-                                }
-                            }));
-                    decoder.start();
-                }
+                startDecoderIfReady(holder);
             }
 
             @Override
@@ -1197,7 +1185,48 @@ public final class SessionActivity extends Activity implements TouchInputControl
         approvalHandle = 0;
     }
 
+    private void startDecoderIfReady(SurfaceHolder holder) {
+        if (sessionHandle == 0 || decoder != null || !holder.getSurface().isValid()) return;
+        decoder = new VideoSurfaceDecoder(
+                sessionHandle,
+                holder.getSurface(),
+                videoWidth,
+                videoHeight,
+                () -> runOnUiThread(() -> {
+                    if (connected) {
+                        pictureReady = true;
+                        if (decoder != null) diagnosticReport.frame(videoWidth, videoHeight, decoder.currentCodec());
+                        centerOverlay.setVisibility(View.GONE);
+                    }
+                }));
+        decoder.start();
+    }
+
     private void startNativeSession(String pairingCode, String approvedID) {
+        if (decoderProbe != null) decoderProbe.interrupt();
+        pendingNativeStart = null;
+        Context context = getApplicationContext();
+        decoderProbe = new Thread(() -> {
+            Thread probe = Thread.currentThread();
+            var decoders = ViewerVideoCapabilities.detectDecoders(context);
+            runOnUiThread(() -> {
+                if (decoderProbe != probe || isFinishing() || isDestroyed()) return;
+                decoderProbe = null;
+                pendingNativeStart = () -> openNativeSession(pairingCode, approvedID, decoders);
+                startWhenVisible();
+            });
+        }, "quietdesk-video-capabilities");
+        decoderProbe.start();
+    }
+
+    private void startWhenVisible() {
+        if (!started || pendingNativeStart == null || isFinishing()) return;
+        Runnable open = pendingNativeStart;
+        pendingNativeStart = null;
+        open.run();
+    }
+
+    private void openNativeSession(String pairingCode, String approvedID, org.json.JSONArray decoders) {
         try {
             appliedLongestEdge = record.longestEdge;
             appliedFps = record.framesPerSecond;
@@ -1223,6 +1252,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
             cfg.put("framesPerSecond", record.framesPerSecond);
             cfg.put("megabits", record.megabits);
             cfg.put("autoReconnect", true);
+            JSONObject videoCapabilities = new JSONObject().put("decoders", decoders);
+            android.view.Display display = surfaceView.getDisplay();
+            if (display != null) videoCapabilities.put("displayRefreshHz", Math.round(display.getRefreshRate()));
+            cfg.put("videoCapabilities", videoCapabilities);
             cfg.put("storageDir", clipStorage.getAbsolutePath());
 
             sessionHandle = NativeBridge.viewerStart(cfg.toString());
@@ -1231,6 +1264,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 showOverlay("无法启动会话", accountViewer ? "无法初始化账号连接" : "连接配置或中继密钥无效，请检查地址与配对码", null, null, "返回");
                 return;
             }
+            startDecoderIfReady(surfaceView.getHolder());
             registerNetworkHandoffMonitor();
             polling = true;
             uiHandler.post(pollTask);
@@ -1523,6 +1557,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     protected void onStart() {
         super.onStart();
+        started = true;
+        startWhenVisible();
         if (sessionHandle != 0) {
             sendCommandJson("{\"op\":\"idle\",\"idle\":false}");
             sendCommandJson("{\"op\":\"pause\",\"paused\":false}");
@@ -1531,6 +1567,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onStop() {
+        started = false;
         if (touchController != null) {
             touchController.cancelInteractions();
             touchController.releasePointerCaptureIfHeld();
@@ -1546,6 +1583,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onDestroy() {
+        if (decoderProbe != null) decoderProbe.interrupt();
+        decoderProbe = null;
+        pendingNativeStart = null;
         if (relaySessionAccount != null) relaySessionAccount.removeListener(relayMembership);
         polling = false;
         uiHandler.removeCallbacksAndMessages(null);
