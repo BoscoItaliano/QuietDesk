@@ -790,18 +790,25 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
                     };
                     let _guard = runtime.enter();
                     let mapping = PortMappingViewerConfig {
-                            remote_host: route.endpoint.ip().to_string(),
-                            remote_port: route.endpoint.port(),
-                            key: route.credential.key.clone(),
-                            target: target.clone(),
-                            local_port,
-                            device_id: dev_uuid,
-                            on_state: None,
+                        remote_host: route.endpoint.ip().to_string(),
+                        remote_port: route.endpoint.port(),
+                        key: route.credential.key.clone(),
+                        target: target.clone(),
+                        local_port,
+                        device_id: dev_uuid,
+                        on_state: None,
                     };
                     let viewer = if route.proxied_direct() {
-                        PortMappingViewer::start_device(mapping, Some((route.credential.id, route.credential.scope)))
+                        PortMappingViewer::start_device(
+                            mapping,
+                            Some((route.credential.id, route.credential.scope)),
+                        )
                     } else {
-                        PortMappingViewer::start_trusted(mapping, route.credential.id, route.credential.scope)
+                        PortMappingViewer::start_trusted(
+                            mapping,
+                            route.credential.id,
+                            route.credential.scope,
+                        )
                     };
                     let mut mappings = MAPPINGS.lock().unwrap();
                     let rule_id = id.clone();
@@ -939,7 +946,11 @@ pub fn execute_port_mapping_command(runtime: &tokio::runtime::Runtime, cmd_json:
                 device_id: dev_uuid,
                 on_state: None,
             };
-            let viewer = if relay_bridge.is_none() && tailnet_bridge.is_none() && quietdesk_core::outbound_proxy::required(quietdesk_core::outbound_proxy::Scope::Direct) {
+            let viewer = if relay_bridge.is_none()
+                && tailnet_bridge.is_none()
+                && quietdesk_core::outbound_proxy::required(
+                    quietdesk_core::outbound_proxy::Scope::Direct,
+                ) {
                 PortMappingViewer::start_device(mapping, None)
             } else {
                 PortMappingViewer::start(mapping)

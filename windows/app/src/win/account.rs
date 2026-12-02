@@ -560,9 +560,10 @@ impl Account {
         let channel = process.channel.clone();
         let mut startup = self.0.startup.clone();
         if !self.0.test_loopback {
-            let outbound = quietdesk_core::outbound_proxy::account_startup()
-                .map_err(|error| failure("proxy_configuration", &error.to_string()))?;
-            if let Some(profile) = outbound { startup["outboundProxy"] = json!(profile); }
+            let outbound = quietdesk_core::outbound_proxy::account_startup().map_err(|error| failure("proxy_configuration", &error.to_string()))?;
+            if let Some(profile) = outbound {
+                startup["outboundProxy"] = json!(profile);
+            }
         }
         channel.send("account.start", startup, START_TIMEOUT)?;
         state.process = Some(process);

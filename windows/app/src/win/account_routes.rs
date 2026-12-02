@@ -179,7 +179,9 @@ impl ViewerTarget {
         let mut attempted_proxy = false;
         for route in routes {
             let proxied = requires_proxy(&route);
-            if attempted_proxy && !proxied { continue; }
+            if attempted_proxy && !proxied {
+                continue;
+            }
             attempted_proxy = proxied;
             let (dial, tcp) = match self.open(&route, None).await {
                 Ok(result) => result,
@@ -269,7 +271,9 @@ impl ViewerTarget {
             return Ok((stream, hello, self.connection(target, route, credential, dial, None, cached_cutoff)));
         }
         self.cached.lock().unwrap().take();
-        if require_proxy { routes.retain(requires_proxy); }
+        if require_proxy {
+            routes.retain(requires_proxy);
+        }
 
         let (route, credential, dial) = self.authorize_account(target.uuid, routes).await?;
         let (stream, hello) = dial.trusted(&credential).await?;
@@ -286,7 +290,9 @@ impl ViewerTarget {
         let mut attempted_proxy = false;
         for route in routes {
             let proxied = requires_proxy(&route);
-            if attempted_proxy && !proxied { continue; }
+            if attempted_proxy && !proxied {
+                continue;
+            }
             attempted_proxy = proxied;
             let (dial, tcp) = match self.open(&route, None).await {
                 Ok(result) => result,
@@ -335,7 +341,9 @@ impl ViewerTarget {
         let mut attempted_proxy = false;
         for route in routes {
             let proxied = requires_proxy(&route);
-            if attempted_proxy && !proxied { continue; }
+            if attempted_proxy && !proxied {
+                continue;
+            }
             attempted_proxy = proxied;
             let (dial, tcp) = match self.open(&route, Some(session.id())).await {
                 Ok(result) => result,

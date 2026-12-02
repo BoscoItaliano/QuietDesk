@@ -3,6 +3,7 @@
 //! `Sources/QuietDeskCore/Relay*.swift` and `docs/relay-protocol.md`.
 
 use crate::error::{DeskError, Result};
+use crate::outbound_proxy::{self, Scope};
 use openssl::asn1::Asn1Time;
 use openssl::hash::MessageDigest;
 use openssl::memcmp;
@@ -23,7 +24,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use crate::outbound_proxy::{self, Scope};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket, lookup_host};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;

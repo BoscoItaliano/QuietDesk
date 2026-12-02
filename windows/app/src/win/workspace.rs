@@ -799,7 +799,11 @@ impl Workspace {
         )?;
         add(
             Area::Page(Tailscale),
-            &[(title, 0, "Tailscale", 0, 88, -108, 36), (Button, OUTBOUND_PROXY, "出站代理…", -105, 92, 105, 30), (subtitle, 0, "官方和自建网络可同时在线。QuietDesk 会自动识别对端归属。", 0, 129, 0, 23)],
+            &[
+                (title, 0, "Tailscale", 0, 88, -108, 36),
+                (Button, OUTBOUND_PROXY, "出站代理…", -105, 92, 105, 30),
+                (subtitle, 0, "官方和自建网络可同时在线。QuietDesk 会自动识别对端归属。", 0, 129, 0, 23),
+            ],
         )?;
         add(
             Area::Left(Tailscale),

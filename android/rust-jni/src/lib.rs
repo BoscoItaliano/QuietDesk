@@ -1548,7 +1548,8 @@ async fn connect_for_approval(
         ("127.0.0.1", bridge.0.local_port)
     });
     let stream = if bridge.is_some() {
-        tokio::time::timeout(timeout, TcpStream::connect((addr, port))).await
+        tokio::time::timeout(timeout, TcpStream::connect((addr, port)))
+            .await
             .map_err(|_| quietdesk_core::DeskError::Network("连接被控端的授权入口超时".into()))??
     } else {
         outbound_proxy::connect(ProxyScope::Direct, addr, port, timeout).await?
@@ -1568,15 +1569,17 @@ async fn request_viewer_approval(
             connect_for_approval(cfg.host, cfg.port, Duration::from_secs(10)).await?;
         return pairing_approval::request_on(stream, &name, on_comparison).await;
     }
-    if strategy == RelayConnectionStrategy::Automatic
-        && !cfg.host.trim().is_empty()
-        && cfg.port > 0
+    if strategy == RelayConnectionStrategy::Automatic && !cfg.host.trim().is_empty() && cfg.port > 0
     {
         let mandatory = quietdesk_core::tailnet::embedded_host(&cfg.host).is_none()
             && outbound_proxy::required(ProxyScope::Direct);
         match connect_for_approval(cfg.host, cfg.port, Duration::from_millis(3500)).await {
-            Ok((stream, _bridge)) => return pairing_approval::request_on(stream, &name, on_comparison).await,
-            Err(error) if mandatory && !outbound_proxy::required(ProxyScope::Relay) => return Err(error),
+            Ok((stream, _bridge)) => {
+                return pairing_approval::request_on(stream, &name, on_comparison).await;
+            }
+            Err(error) if mandatory && !outbound_proxy::required(ProxyScope::Relay) => {
+                return Err(error);
+            }
             Err(_) => {}
         }
     }
@@ -2787,7 +2790,9 @@ use quietdesk_core::outbound_proxy::{self, Scope as ProxyScope};
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_configureOutboundProxy(
-    env: *mut JNIEnv, _class: jclass, profiles: jstring,
+    env: *mut JNIEnv,
+    _class: jclass,
+    profiles: jstring,
 ) {
     let raw = unsafe { read_jstring(env, profiles) }.unwrap_or_default();
     let scopes: Value = serde_json::from_str(&raw)
@@ -2797,10 +2802,14 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_conf
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_validateOutboundProxy(
-    env: *mut JNIEnv, _class: jclass, profile: jstring,
+    env: *mut JNIEnv,
+    _class: jclass,
+    profile: jstring,
 ) -> jni_ffi::jboolean {
     let raw = unsafe { read_jstring(env, profile) }.unwrap_or_default();
-    serde_json::from_str(&raw).is_ok_and(|value| outbound_proxy::Profile::parse(value).is_ok()).into()
+    serde_json::from_str(&raw)
+        .is_ok_and(|value| outbound_proxy::Profile::parse(value).is_ok())
+        .into()
 }
 
 #[unsafe(no_mangle)]
