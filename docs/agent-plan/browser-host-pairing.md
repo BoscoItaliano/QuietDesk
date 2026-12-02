@@ -46,4 +46,4 @@ The account-path test runs the production account handlers, SQLite migrations an
 
 Public egress from two networks, operator HTTPS deployment, actual Safari and mobile browsers, the QR camera scan, physical capture and input remain outside this isolated run.
 
-Migration 021 retires any pending browser registration when a host switches owners or its device or account is deactivated. A new owner must explicitly open a new host session. Previously issued browser tickets cannot be used to continue the retired route.
+On upgrade from 020, pending routes expire once because their original owner was not stored. Host identity keys and saved browser trust are unaffected. Migration 021 retires any pending browser registration when a host switches owners or its device or account is deactivated. A new owner must explicitly open a new host session. Previously issued browser tickets cannot be used to continue the retired route.

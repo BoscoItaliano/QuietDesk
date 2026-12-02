@@ -1,3 +1,6 @@
+-- The previous format did not record the account that opened each short-lived route.
+DELETE FROM browser_host_sessions;
+
 CREATE TRIGGER browser_host_device_changed
 AFTER UPDATE OF account_id, status ON devices
 WHEN OLD.account_id <> NEW.account_id OR OLD.status <> NEW.status
