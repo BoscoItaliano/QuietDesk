@@ -404,6 +404,8 @@ struct DeskView: View {
     @State private var showEndSessionConfirmation = false
     @StateObject private var fullScreenToolbar = FullScreenToolbarController()
     @State private var showTrafficStatistics = false
+    @State private var showDisplayOverview = false
+    @State private var stitchDisplays = false
     @State private var showSessionEffects = false
     @State private var showPortMapping = false
     @State private var showTypeTextSheet = false
@@ -537,6 +539,9 @@ struct DeskView: View {
         }
         .sheet(isPresented: $showCapsSettings) {
             CapsLockSettingsView(model: model, done: { showCapsSettings = false })
+        }
+        .sheet(isPresented: $showDisplayOverview, onDismiss: { model.setDisplayOverviewActive(false) }) {
+            DisplayOverview(models: models, source: model, stitched: $stitchDisplays) { showDisplayOverview = false }
         }
         .sheet(isPresented: $showTrafficStatistics) {
             TrafficStatisticsView(model: model, history: model.trafficHistory, reportHistory: model.connectionReportHistory,
@@ -703,6 +708,12 @@ struct DeskView: View {
         .accessibilityLabel("远程会话工具栏")
     }
 
+    private func openDisplayOverview(stitched: Bool) {
+        model.setDisplayOverviewActive(true)
+        stitchDisplays = stitched
+        showDisplayOverview = true
+    }
+
     private var sessionScreenAndSpacesMenu: some View {
         let selectedDisplayTitle: String = {
             if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
@@ -715,6 +726,10 @@ struct DeskView: View {
 
         return Menu {
             if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
+                Section("多屏观看") {
+                    Button("缩略图…") { openDisplayOverview(stitched: false) }
+                    Button("拼接观看…") { openDisplayOverview(stitched: true) }
+                }
                 Section("屏幕与远端空间") {
                     ForEach(model.remoteDisplays) { display in
                         Button {

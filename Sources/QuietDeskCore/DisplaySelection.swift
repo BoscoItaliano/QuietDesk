@@ -39,6 +39,30 @@ public enum DisplaySelection {
     }
 }
 
+public struct RemoteDisplayBounds: Codable, Equatable, Sendable {
+    public let x: Int
+    public let y: Int
+    public let width: Int
+    public let height: Int
+
+    public init?(rect: CGRect) {
+        guard let x = Int(exactly: rect.minX.rounded()), let y = Int(exactly: rect.minY.rounded()),
+              let width = Int(exactly: rect.width.rounded()), let height = Int(exactly: rect.height.rounded()) else { return nil }
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        guard isValid else { return nil }
+    }
+
+    fileprivate var isValid: Bool {
+        (-262_144...262_144).contains(x) && (-262_144...262_144).contains(y)
+            && (1...32_768).contains(width) && (1...32_768).contains(height)
+    }
+
+    public var rect: CGRect { CGRect(x: x, y: y, width: width, height: height) }
+}
+
 public struct RemoteDisplayInfo: Codable, Equatable, Identifiable, Sendable {
     public static let maximumNameLength = 96
     public let id: UInt32
@@ -46,13 +70,15 @@ public struct RemoteDisplayInfo: Codable, Equatable, Identifiable, Sendable {
     public let width: Int
     public let height: Int
     public let isMain: Bool
+    public let bounds: RemoteDisplayBounds?
 
-    public init(id: UInt32, name: String, width: Int, height: Int, isMain: Bool) {
+    public init(id: UInt32, name: String, width: Int, height: Int, isMain: Bool, bounds: RemoteDisplayBounds? = nil) {
         self.id = id
         self.name = String(name.prefix(Self.maximumNameLength))
         self.width = width
         self.height = height
         self.isMain = isMain
+        self.bounds = bounds
     }
 
     public var summary: String {
@@ -66,7 +92,7 @@ public struct RemoteDisplayInfo: Codable, Equatable, Identifiable, Sendable {
               !trimmed.isEmpty,
               name.count <= Self.maximumNameLength,
               (2...16_384).contains(width),
-              (2...16_384).contains(height) else {
+              (2...16_384).contains(height), bounds?.isValid != false else {
             throw DeskError.invalid("远端显示器信息无效")
         }
     }
@@ -106,23 +132,25 @@ public struct DisplayControl: Codable, Equatable, Sendable {
     public let displays: [RemoteDisplayInfo]?
     /// A modern selection requests a presented-canvas binding. True also ends the session if its display disappears.
     public let keepDisplay: Bool?
+    public let presentationBinding: Bool?
     public let videoState: VideoStreamState?
     public let error: String?
 
     private init(operation: Operation, id: UUID? = nil, displayID: UInt32? = nil, selectedDisplayID: UInt32? = nil,
-                 displays: [RemoteDisplayInfo]? = nil, keepDisplay: Bool? = nil, videoState: VideoStreamState? = nil, error: String? = nil) {
+                 displays: [RemoteDisplayInfo]? = nil, keepDisplay: Bool? = nil, presentationBinding: Bool? = nil, videoState: VideoStreamState? = nil, error: String? = nil) {
         self.operation = operation
         self.id = id
         self.displayID = displayID
         self.selectedDisplayID = selectedDisplayID
         self.displays = displays
         self.keepDisplay = keepDisplay
+        self.presentationBinding = presentationBinding
         self.videoState = videoState
         self.error = error
     }
 
-    public static func subscribe() -> DisplayControl {
-        DisplayControl(operation: .subscribe)
+    public static func subscribe(presentationBinding: Bool? = nil) -> DisplayControl {
+        DisplayControl(operation: .subscribe, presentationBinding: presentationBinding)
     }
 
     public static func state(displays: [RemoteDisplayInfo], selectedDisplayID: UInt32,
@@ -143,6 +171,9 @@ public struct DisplayControl: Codable, Equatable, Sendable {
     public func validate() throws {
         if let error, error.count > 512 {
             throw DeskError.invalid("显示器切换错误信息过长")
+        }
+        if presentationBinding != nil, operation != .subscribe {
+            throw DeskError.invalid("显示器呈现绑定字段无效")
         }
         if keepDisplay != nil, operation != .select {
             throw DeskError.invalid("显示器分窗请求字段无效")

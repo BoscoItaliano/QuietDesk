@@ -420,6 +420,27 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         return launch
     }
+    private var previewDisplayBinding: (display: RemoteDisplayInfo, stream: MediaStreamID)?
+
+    func previewFrame(for display: RemoteDisplayInfo) -> RemoteCanvas.DisplayPreview? {
+        guard previewDisplayBinding?.display == display, let preview = canvas.presentedDisplayPreview(),
+              preview.stream == previewDisplayBinding?.stream else { return nil }
+        return preview
+    }
+
+    private func updatePreviewDisplayBinding(_ state: VideoStreamState?) {
+        let display = remoteDisplays.first { $0.id == remoteSelectedDisplayID }
+        if let display, let stream = state?.canvasBinding?.stream {
+            // A changed display configuration must commit a different stream before exposing pixels.
+            if let previous = previewDisplayBinding, previous.stream == stream,
+               previous.display.id != display.id || previous.display.bounds != display.bounds
+                    || previous.display.width != display.width || previous.display.height != display.height { return }
+            previewDisplayBinding = (display, stream)
+        } else if state != nil || previewDisplayBinding?.display != display {
+            previewDisplayBinding = nil
+        }
+    }
+
     var displayWindowGroup = UUID()
     var displayAvailableInWindow: ((UInt32) -> Bool)?
     private var displayWindowConfirmed = false
@@ -439,12 +460,14 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var hostAllowsRemoteControl = UserDefaults.standard.object(forKey: "hostAllowsRemoteControl") as? Bool ?? true
     @Published private(set) var viewerViewOnlyLock = UserDefaults.standard.bool(forKey: "viewerViewOnlyLock")
     private var viewerViewOnlyLockedForLaunch = false
+    private var displayOverviewActive = false
     var effectiveViewerCanControl: Bool {
-        canControl && !viewerViewOnlyLock && viewerPermits(.input) && !displaySwitchWorking && canvas.displayWindowReady
+        !displayOverviewActive && canControl && !viewerViewOnlyLock && viewerPermits(.input) && !displaySwitchWorking && canvas.displayWindowReady
     }
     var desktopActionUnavailableReason: String? {
         if !connected { return "连接后可选择远端桌面" }
         if !supportsDesktopActions { return "被控端需更新后才能使用桌面操作" }
+        if displayOverviewActive { return "返回会话后可操作远端桌面" }
         if !canControl { return "当前仅观看，需被控端允许控制且辅助功能生效" }
         if viewerViewOnlyLock { return "已开启本机仅观看防误触锁定，关闭后可操作远端桌面" }
         if sessionInputSuspended { return "画面暂停或恢复中，请稍候" }
@@ -461,6 +484,7 @@ final class DeskModel: ObservableObject, Identifiable {
     var remoteTypingUnavailableReason: String? {
         if !connected { return "连接后可使用模拟键入" }
         if !supportsRemoteTextTyping { return "被控端需更新后才能使用模拟键入" }
+        if displayOverviewActive { return "返回会话后可模拟键入" }
         if !canControl { return "当前仅观看，需被控端允许控制且辅助功能生效" }
         if viewerViewOnlyLock { return "已开启本机仅观看防误触锁定，关闭后可模拟键入" }
         if sessionInputSuspended { return "画面暂停或恢复中，请稍候" }
@@ -1442,6 +1466,16 @@ final class DeskModel: ObservableObject, Identifiable {
         publishInboundSessions()
     }
 
+    func setDisplayOverviewActive(_ active: Bool) {
+        if active {
+            cancelRemoteTypedText()
+            canvas.releaseControl()
+        }
+        displayOverviewActive = active
+        canvas.canControl = effectiveViewerCanControl
+        publishSessionPause()
+    }
+
     func setViewerViewOnlyLock(_ locked: Bool) {
         viewerViewOnlyLockedForLaunch = false
         applyViewerViewOnlyLock(locked, persist: true)
@@ -1620,14 +1654,14 @@ final class DeskModel: ObservableObject, Identifiable {
             let trimmed = screen.name.trimmingCharacters(in: .whitespacesAndNewlines)
             let name = trimmed.isEmpty ? "显示器 \(index + 1)" : trimmed
             result.append(RemoteDisplayInfo(id: screen.id, name: name, width: width, height: height,
-                                            isMain: screen.id == mainID))
+                                            isMain: screen.id == mainID, bounds: RemoteDisplayBounds(rect: snapshot.bounds)))
         }
         if selectedID != 0, !seen.contains(selectedID) {
             let snapshot = fallbackSnapshot ?? displaySnapshot(selectedID)
             let width = min(16_384, max(2, snapshot.pixelWidth))
             let height = min(16_384, max(2, snapshot.pixelHeight))
             result.insert(RemoteDisplayInfo(id: selectedID, name: "当前显示器", width: width, height: height,
-                                            isMain: selectedID == mainID), at: 0)
+                                            isMain: selectedID == mainID, bounds: RemoteDisplayBounds(rect: snapshot.bounds)), at: 0)
         }
         if result.count > DisplayControl.maximumDisplays {
             var trimmed = Array(result.prefix(DisplayControl.maximumDisplays))
@@ -6276,6 +6310,7 @@ final class DeskModel: ObservableObject, Identifiable {
             let control = try DisplayControl.read(message.payload)
             switch control.operation {
             case .subscribe:
+                if control.presentationBinding == true { hostSession.publishesDisplayBinding = true }
                 hostSession.displayUpdatesSubscribed = true
                 if let captured = hostSession.capturedDisplay {
                     let displays = hostRemoteDisplays(selectedID: captured.id, fallbackSnapshot: captured)
@@ -6611,7 +6646,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 remoteSelectedDisplayID = hello.selectedDisplayID ?? remoteDisplays.first?.id ?? 0
                 displaySwitchStatus = currentRemoteDisplaySummary
                 viewerSession.displayUpdatesSubscribed = true
-                peer.send(try DisplayControl.subscribe().message())
+                peer.send(try DisplayControl.subscribe(presentationBinding: supportsDisplayWindows ? true : nil).message())
             } else {
                 remoteDisplays = []
                 remoteSelectedDisplayID = 0
@@ -6908,6 +6943,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 remoteDisplays = control.displays ?? []
                 if let selected = control.selectedDisplayID { remoteSelectedDisplayID = selected }
+                updatePreviewDisplayBinding(control.videoState)
                 if let videoState = control.videoState {
                     try applyViewerDisplayVideoState(videoState)
                 }
@@ -6928,6 +6964,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 remoteDisplays = control.displays ?? remoteDisplays
                 if let selected = control.selectedDisplayID { remoteSelectedDisplayID = selected }
+                if control.error == nil { updatePreviewDisplayBinding(control.videoState) }
                 if control.error == nil, let videoState = control.videoState {
                     try applyViewerDisplayVideoState(videoState)
                 }
@@ -9124,6 +9161,7 @@ final class DeskModel: ObservableObject, Identifiable {
         remoteTypingNoticeTask?.cancel()
         remoteTypingNotice = nil
         supportsDisplaySwitching = false
+        previewDisplayBinding = nil
         remoteDisplays = []
         remoteSelectedDisplayID = 0
         supportsDisplayWindows = false

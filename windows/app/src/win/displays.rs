@@ -1,7 +1,7 @@
 //! Active, independently addressable Windows desktop outputs.
 
 use super::util::from_wide;
-use quietdesk_core::display::{MAX_DISPLAY_DIMENSION, MAX_DISPLAYS, MIN_DISPLAY_DIMENSION, RemoteDisplayInfo};
+use quietdesk_core::display::{MAX_DISPLAY_DIMENSION, MAX_DISPLAYS, MIN_DISPLAY_DIMENSION, RemoteDisplayBounds, RemoteDisplayInfo};
 use quietdesk_core::error::{DeskError, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::*;
@@ -110,13 +110,18 @@ pub(super) fn outputs() -> Result<Vec<Display>> {
         let label = from_wide(&device.DeviceString);
         let id = display_id(if interface.is_empty() { &device_name } else { &interface });
         let name = if label.trim().is_empty() { device_name.trim_start_matches(r"\\.\").to_owned() } else { label };
-        let info = RemoteDisplayInfo::new(
+        let mut info = RemoteDisplayInfo::new(
             id,
             &name,
             (width as u32).clamp(MIN_DISPLAY_DIMENSION, MAX_DISPLAY_DIMENSION),
             (height as u32).clamp(MIN_DISPLAY_DIMENSION, MAX_DISPLAY_DIMENSION),
             source.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
         );
+        if (-262_144..=262_144).contains(&bounds.left) && (-262_144..=262_144).contains(&bounds.top)
+            && width <= 32_768 && height <= 32_768
+        {
+            info.bounds = Some(RemoteDisplayBounds { x: bounds.left, y: bounds.top, width, height });
+        }
         let mode = current_mode(&source.szDevice);
         displays.push(Display {
             info,
