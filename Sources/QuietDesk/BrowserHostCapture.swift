@@ -65,6 +65,19 @@ final class BrowserHostCapture {
         }
     }
 
+    private final class AudioOutput: NSObject, SCStreamOutput, @unchecked Sendable {
+        let sender: HostAudioSender
+
+        init(sender: HostAudioSender) { self.sender = sender }
+
+        func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+            sender.enqueue(sampleBuffer)
+        }
+    }
+
+    private let width: Int
+    private let height: Int
+    private var audio: AudioOutput?
     private let stream: SCStream
     private let output: Output
     private let lifecycle: CaptureLifecycle
@@ -74,8 +87,8 @@ final class BrowserHostCapture {
          onError: @escaping (String) -> Void) throws {
         displayID = display.displayID
         let reduction = min(1, 640.0 / Double(max(display.width, display.height)))
-        let width = max(2, Int(Double(display.width) * reduction) / 2 * 2)
-        let height = max(2, Int(Double(display.height) * reduction) / 2 * 2)
+        width = max(2, Int(Double(display.width) * reduction) / 2 * 2)
+        height = max(2, Int(Double(display.height) * reduction) / 2 * 2)
         let ownApps = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
         let filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
         let encoder = try BrowserHostVideoEncoder(width: width, height: height, output: pipe.frame, onError: onError)
@@ -87,5 +100,34 @@ final class BrowserHostCapture {
     }
 
     func start() async throws { try await lifecycle.start() }
-    func stop() async { await lifecycle.stop() }
+    func stop() async {
+        audio?.sender.stop()
+        await lifecycle.stop()
+    }
+
+    func enableAudio(pipe: BrowserHostPipe, grant: String) async throws {
+        let sender = try HostAudioSender(epoch: 1) { packet in pipe.audio(packet.opusPayload, grant: grant) }
+        let output = AudioOutput(sender: sender)
+        try stream.addStreamOutput(output, type: .audio,
+            sampleHandlerQueue: DispatchQueue(label: "quietdesk.browser-host.audio"))
+        do {
+            try await stream.updateConfiguration(ScreenStreamer.configuration(
+                width: width, height: height, settings: BrowserHostVideoEncoder.settings, capturesAudio: true))
+            try Task.checkCancellation()
+            audio = output
+        } catch {
+            sender.stop()
+            try? stream.removeStreamOutput(output, type: .audio)
+            throw error
+        }
+    }
+
+    func disableAudio() async throws {
+        guard let previous = audio else { return }
+        audio = nil
+        previous.sender.stop()
+        try stream.removeStreamOutput(previous, type: .audio)
+        try await stream.updateConfiguration(ScreenStreamer.configuration(
+            width: width, height: height, settings: BrowserHostVideoEncoder.settings))
+    }
 }

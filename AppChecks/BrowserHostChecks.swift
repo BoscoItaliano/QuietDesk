@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import CoreGraphics
 import CoreVideo
@@ -112,6 +113,19 @@ struct BrowserHostChecks {
                 continuation.finish()
             }
         }
+        func publishFixtureDisplays(selected: String) {
+            host.sendDisplayOptions("""
+            {"selected":"\(selected)","displays":[{"id":"100","name":"Fixture display 1"},{"id":"200","name":"Fixture display 2"}]}
+            """)
+        }
+        host.onSelectDisplay = { id in
+            print("display-selected \(id)")
+            fflush(stdout)
+            publishFixtureDisplays(selected: id)
+        }
+        let receivePath = stateDirectory.appendingPathComponent("fixture-received.bin")
+        let sendPath = stateDirectory.appendingPathComponent("fixture-offer.bin")
+        var fixtureAudioGrant: String?
         let workers = Task {
             for await command in commands {
                 switch command {
@@ -126,6 +140,42 @@ struct BrowserHostChecks {
                     print(host.continuous ? "control-approved" : "control-unavailable")
                     fflush(stdout)
                 case "revoke": host.setControl(false)
+                case "approve-text":
+                    while host.running && !host.collaborationReady && !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(20))
+                    }
+                    host.setCollaboration("clipboard", enabled: true)
+                    host.setCollaboration("chat", enabled: true)
+                    host.sendText("Fixture host chat", feature: "chat")
+                case "approve-displays":
+                    host.setCollaboration("displays", enabled: true)
+                    publishFixtureDisplays(selected: "100")
+                case "revoke-displays":
+                    host.setCollaboration("displays", enabled: false)
+                case "approve-files":
+                    host.setCollaboration("files", enabled: true)
+                    print("files-browser-save \(host.browserReceivesFiles)")
+                    fflush(stdout)
+                case "accept-file":
+                    host.files.accept(receivePath)
+                case "offer-file":
+                    try? Data(repeating: 0x6a, count: 40_000).write(to: sendPath)
+                    host.files.offer(sendPath)
+                case "inspect-file":
+                    let bytes = (try? Data(contentsOf: receivePath)) ?? Data()
+                    print("file-contents \(FileManager.default.fileExists(atPath: receivePath.path)) \(bytes.count) \(bytes.allSatisfy { $0 == 0x52 })")
+                    fflush(stdout)
+                case "approve-audio":
+                    if host.collaborationFeatures.contains("audio") {
+                        let grant = UUID().uuidString
+                        fixtureAudioGrant = grant
+                        host.setCollaboration("audio", enabled: true, grant: grant)
+                    }
+                case "revoke-audio":
+                    host.setCollaboration("audio", enabled: false)
+                case "revoke-text":
+                    host.setCollaboration("clipboard", enabled: false)
+                    host.setCollaboration("chat", enabled: false)
                 case "stop": host.stop()
                 default: break
                 }
@@ -134,9 +184,22 @@ struct BrowserHostChecks {
         }
         defer { workers.cancel() }
 
+        let audioEncoder = try? OpusAudioEncoder()
+        let silence = Array(repeating: Float(0), count: RemoteAudioControl.framesPerPacket * RemoteAudioControl.channels * 5)
         var tick: Int64 = 0
         var lastControlRequest: String?
+        let fileStatus = host.files.$status.sink { status in
+            print("file-status \(status)")
+            fflush(stdout)
+        }
+        defer { fileStatus.cancel() }
+        var lastText: [String: String] = [:]
         while !stopped {
+            for (feature, value) in host.receivedText where lastText[feature] != value {
+                print("text \(feature) \(value)")
+                fflush(stdout)
+            }
+            lastText = host.receivedText
             if host.controlRequest != lastControlRequest {
                 lastControlRequest = host.controlRequest
                 print(lastControlRequest == nil ? "control-request-cleared" : "control-requested")
@@ -145,6 +208,9 @@ struct BrowserHostChecks {
             if host.viewing && (!singleFrame || tick == 0) {
                 encoder.encode(pixel, at: CMTime(value: tick, timescale: 10))
                 tick += 1
+            }
+            if let grant = fixtureAudioGrant, let packets = try audioEncoder?.encode(interleavedStereoSamples: silence) {
+                for packet in packets { pipe.audio(packet, grant: grant) }
             }
             try await Task.sleep(for: .milliseconds(100))
         }

@@ -21,6 +21,7 @@ struct BrowserHostInvitation: Codable {
     let fingerprint: String
     let ticket: String
     let expires: Int64
+    let audio: Bool?
 
     var code: String {
         guard let data = try? JSONEncoder().encode(self) else { return "" }
@@ -87,16 +88,29 @@ struct BrowserHostAccount: Sendable {
     }
 }
 
+struct BrowserCollaboration: Codable {
+    var feature: String
+    var action: String
+    var grant: String
+    var text: String? = nil
+    var id: String? = nil
+    var size: Int64? = nil
+    var offset: Int64? = nil
+    var bytes: Data? = nil
+}
+
 final class BrowserHostPipe: @unchecked Sendable {
     private struct Command: Encodable {
         let type: String
         var frame: Data?
         var grant: String?
         var request: String?
+        var collaboration: BrowserCollaboration? = nil
     }
 
     private let input: FileHandle
     private let queue = DispatchQueue(label: "quietdesk.browser-host.pipe")
+    private let audioSlots = DispatchSemaphore(value: 4)
     private let frameSlot = DispatchSemaphore(value: 1)
     private let commandSlots = DispatchSemaphore(value: 8)
 
@@ -109,13 +123,21 @@ final class BrowserHostPipe: @unchecked Sendable {
         queue.async { [self] in write(value) }
     }
 
-    func command(_ type: String, grant: String? = nil, request: String? = nil) -> Bool {
+    func command(_ type: String, grant: String? = nil, request: String? = nil, collaboration: BrowserCollaboration? = nil) -> Bool {
         guard commandSlots.wait(timeout: .now()) == .success else { return false }
         queue.async { [self] in
             defer { commandSlots.signal() }
-            write(Command(type: type, grant: grant, request: request))
+            write(Command(type: type, grant: grant, request: request, collaboration: collaboration))
         }
         return true
+    }
+
+    func audio(_ data: Data, grant: String) {
+        guard audioSlots.wait(timeout: .now()) == .success else { return }
+        queue.async { [self] in
+            defer { audioSlots.signal() }
+            write(Command(type: "audio", frame: data, grant: grant))
+        }
     }
 
     func frame(_ data: Data) {
@@ -180,6 +202,9 @@ final class BrowserHostSession: ObservableObject {
         let grant: String?
         let request: String?
         let input: BrowserInput?
+        let collaboration: BrowserCollaboration?
+        let receiveFiles: Bool?
+        let features: [String]?
     }
 
     @Published private(set) var invitation: BrowserHostInvitation?
@@ -191,6 +216,49 @@ final class BrowserHostSession: ObservableObject {
     @Published private(set) var controlRequest: String?
     @Published private(set) var status = ""
 
+    let files = BrowserHostFiles()
+    @Published private(set) var browserReceivesFiles = false
+    @Published private(set) var collaborationFeatures: Set<String> = []
+    var collaborationReady: Bool { !collaborationFeatures.isEmpty }
+    @Published private(set) var collaborationGrants: [String: String] = [:]
+    @Published private(set) var chatTranscript: [String] = []
+    @Published private(set) var receivedText: [String: String] = [:]
+
+    func setCollaboration(_ feature: String, enabled: Bool, grant explicitGrant: String? = nil) {
+        guard viewing, collaborationFeatures.contains(feature) else { return }
+        let grant = enabled ? (explicitGrant ?? UUID().uuidString) : ""
+        collaborationGrants[feature] = enabled ? grant : nil
+        receivedText[feature] = nil
+        if feature == "files" { files.reset() }
+        if feature == "chat" { chatTranscript.removeAll() }
+        sendCollaboration(.init(feature: feature, action: "permission", grant: grant))
+    }
+
+    func sendText(_ text: String, feature: String) {
+        guard let grant = collaborationGrants[feature], !text.isEmpty, text.utf8.count <= (feature == "chat" ? 1024 : 4096) else { return }
+        if sendCollaboration(.init(feature: feature, action: "text", grant: grant, text: text)), feature == "chat" {
+            appendChat("我：" + text)
+        }
+    }
+
+    private func appendChat(_ message: String) {
+        if chatTranscript.count == 20 { chatTranscript.removeFirst() }
+        chatTranscript.append(message)
+    }
+
+    @discardableResult
+    private func sendCollaboration(_ message: BrowserCollaboration) -> Bool {
+        if writer?.command("collaboration", collaboration: message) == true { return true }
+        stop("网页会话繁忙，已结束")
+        return false
+    }
+
+    func sendDisplayOptions(_ options: String) {
+        guard let grant = collaborationGrants["displays"] else { return }
+        sendCollaboration(.init(feature: "displays", action: "options", grant: grant, text: options))
+    }
+
+    var onSelectDisplay: ((String) -> Void)?
     var onClick: ((Double, Double) -> Void)?
     var onStop: (() -> Void)?
     var onInput: ((RemoteInput) -> Void)?
@@ -221,6 +289,12 @@ final class BrowserHostSession: ObservableObject {
 
         let pipe = BrowserHostPipe(input: input.fileHandleForWriting)
         writer = pipe
+        files.send = { [weak self] message in
+            guard let self, let grant = self.collaborationGrants["files"] else { return }
+            var authorized = message
+            authorized.grant = grant
+            self.sendCollaboration(authorized)
+        }
         process = child
         running = true
         status = "正在创建邀请"
@@ -318,11 +392,19 @@ final class BrowserHostSession: ObservableObject {
         running = false
         connected = false
         viewing = false
+        collaborationFeatures.removeAll()
+        browserReceivesFiles = false
+        files.reset()
+        files.send = nil
+        collaborationGrants.removeAll()
+        receivedText.removeAll()
+        chatTranscript.removeAll()
         clearControl(release: true)
         invitation = nil
         status = message
         let cleanup = onStop
         onStop = nil
+        onSelectDisplay = nil
         onClick = nil
         onInput = nil
         onRelease = nil
@@ -392,6 +474,21 @@ final class BrowserHostSession: ObservableObject {
             invitation = nil
             connected = true
             status = "浏览器已配对，等待本机批准观看"
+        case "collaboration-ready":
+            if viewing { collaborationFeatures = Set(event.features ?? []) }
+            browserReceivesFiles = event.receiveFiles == true
+        case "collaboration":
+            guard let message = event.collaboration, collaborationGrants[message.feature] == message.grant else { return }
+            if message.feature == "displays" {
+                if let id = message.text { onSelectDisplay?(id) }
+                return
+            }
+            if message.feature == "files" {
+                files.receive(message)
+                return
+            }
+            receivedText[message.feature] = message.text
+            if message.feature == "chat", let text = message.text { appendChat("网页：" + text) }
         case "request-control":
             clearControl(release: false)
             controlRequest = event.request

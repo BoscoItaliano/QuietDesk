@@ -12,8 +12,13 @@ struct BrowserHostView: View {
     @State private var configuration = BrowserHostConfiguration()
     @State private var upstreamPort = ""
     @State private var capture: BrowserHostCapture?
+    @State private var captureGeneration = UUID()
     @State private var captureTask: Task<Void, Never>?
+    @State private var audioError = ""
+    @State private var displays: [BrowserDisplayOption] = []
     @State private var injector: InputInjector?
+
+    @State private var drafts: [String: String] = [:]
 
     var body: some View {
         DeskSurfaceCard(padding: 14) {
@@ -69,6 +74,7 @@ struct BrowserHostView: View {
                         }
                         Button("结束网页会话", role: .destructive) { session.stop() }
                     }
+                    collaborationControls
                 } else {
                     DisclosureGroup("配置并创建一次性邀请") {
                         VStack(alignment: .leading, spacing: 8) {
@@ -114,8 +120,86 @@ struct BrowserHostView: View {
         }
     }
 
+    @ViewBuilder
+    private var collaborationControls: some View {
+        if session.collaborationFeatures.contains("chat") {
+            collaborationRow("chat", title: "聊天")
+        }
+        if session.collaborationFeatures.contains("clipboard") {
+            collaborationRow("clipboard", title: "共享剪贴板文本")
+        }
+        if session.collaborationFeatures.contains("audio") {
+            let audioOn = session.collaborationGrants["audio"] != nil
+            Button(audioOn ? "撤销系统声音" : "允许本次会话共享系统声音") { toggleAudio(!audioOn) }
+                .disabled(captureTask != nil || capture == nil)
+            if !audioError.isEmpty { Text(audioError).font(.footnote) }
+        }
+        if session.collaborationFeatures.contains("displays"), displays.count > 1 {
+            let canSwitch = session.collaborationGrants["displays"] != nil
+            Button(canSwitch ? "撤销网页切换显示器" : "允许网页切换显示器") {
+                session.setCollaboration("displays", enabled: !canSwitch)
+                publishDisplays()
+            }
+            .disabled(!canSwitch && captureTask != nil)
+        }
+        if session.collaborationFeatures.contains("files") {
+            let filesAllowed = session.collaborationGrants["files"] != nil
+            Button(filesAllowed ? "撤销文件传输" : "允许本次会话传输文件") {
+                session.setCollaboration("files", enabled: !filesAllowed)
+            }
+            if filesAllowed {
+                BrowserHostFilesView(files: session.files, canSend: session.browserReceivesFiles)
+            }
+        }
+    }
+
+    private func collaborationRow(_ feature: String, title: String) -> some View {
+        let allowed = session.collaborationGrants[feature] != nil
+        let draft = Binding(get: { drafts[feature, default: ""] }, set: { drafts[feature] = $0 })
+        return VStack(alignment: .leading, spacing: 6) {
+            Button(allowed ? "撤销" + title : "允许本次会话" + title) {
+                session.setCollaboration(feature, enabled: !allowed)
+                drafts[feature] = nil
+            }
+            if allowed {
+                if feature == "chat", !session.chatTranscript.isEmpty {
+                    ScrollView {
+                        Text(session.chatTranscript.joined(separator: "\n")).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 100)
+                } else if let text = session.receivedText[feature] {
+                    Text(text).textSelection(.enabled)
+                    if feature == "clipboard" {
+                        Button("复制收到的文本") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                        }
+                    }
+                }
+                if feature == "clipboard" {
+                    Button("读取剪贴板到草稿") {
+                        if let text = NSPasteboard.general.string(forType: .string), text.utf8.count <= 4096 {
+                            draft.wrappedValue = text
+                        }
+                    }
+                }
+                TextField(title, text: draft)
+                Button("发送") {
+                    session.sendText(draft.wrappedValue, feature: feature)
+                    draft.wrappedValue = ""
+                }
+                .disabled(draft.wrappedValue.isEmpty || draft.wrappedValue.utf8.count > (feature == "chat" ? 1024 : 4096))
+            }
+        }
+    }
+
     private func start() {
         session.onStop = {
+            audioError = ""
+            drafts.removeAll()
+            displays.removeAll()
+            captureGeneration = UUID()
             captureTask?.cancel()
             captureTask = nil
             injector = nil
@@ -124,6 +208,7 @@ struct BrowserHostView: View {
                 Task { await previous.stop() }
             }
         }
+        session.onSelectDisplay = selectDisplay
         session.onRelease = { injector?.releaseAll() }
         session.onInput = inject
         session.onClick = { x, y in
@@ -167,21 +252,120 @@ struct BrowserHostView: View {
         }
     }
 
-    private func startCapture() {
-        guard CGPreflightScreenCaptureAccess(), let pipe = session.writer else {
-            session.stop("屏幕录制权限未生效，已结束网页会话")
+    private struct BrowserDisplayOption: Encodable {
+        let id: String
+        let name: String
+    }
+
+    private struct BrowserDisplayOptions: Encodable {
+        let selected: String
+        let displays: [BrowserDisplayOption]
+    }
+
+    private func publishDisplays() {
+        guard session.collaborationGrants["displays"] != nil, let capture else { return }
+        let options = BrowserDisplayOptions(selected: String(capture.displayID), displays: displays)
+        if let encoded = try? JSONEncoder().encode(options) {
+            session.sendDisplayOptions(String(decoding: encoded, as: UTF8.self))
+        }
+    }
+
+    private func selectDisplay(_ id: String) {
+        guard let grant = session.collaborationGrants["displays"] else { return }
+        guard captureTask == nil, displays.contains(where: { $0.id == id }),
+              let displayID = CGDirectDisplayID(id), displayID != capture?.displayID else {
+            publishDisplays()
+            return
+        }
+        startCapture(displayID: displayID, displayGrant: grant)
+    }
+
+    private func toggleAudio(_ enabled: Bool) {
+        guard captureTask == nil, let capture, let pipe = session.writer else { return }
+        audioError = ""
+        if !enabled { session.setCollaboration("audio", enabled: false) }
+        else if !CGPreflightScreenCaptureAccess() {
+            audioError = "屏幕与系统音频录制权限未生效"
             return
         }
         captureTask = Task {
             do {
+                if enabled {
+                    let grant = UUID().uuidString
+                    try await capture.enableAudio(pipe: pipe, grant: grant)
+                    if session.writer === pipe {
+                        session.setCollaboration("audio", enabled: true, grant: grant)
+                    }
+                } else {
+                    try await capture.disableAudio()
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard session.writer === pipe else { return }
+                if enabled {
+                    audioError = error.localizedDescription
+                } else {
+                    session.stop("无法停止系统声音，已结束网页会话")
+                }
+            }
+            if session.writer === pipe { captureTask = nil }
+        }
+    }
+
+    private func startCapture() { startCapture(displayID: CGMainDisplayID()) }
+
+    private func startCapture(displayID: CGDirectDisplayID, displayGrant: String? = nil) {
+        guard CGPreflightScreenCaptureAccess(), let pipe = session.writer else {
+            session.stop("屏幕录制权限未生效，已结束网页会话")
+            return
+        }
+        if session.viewing { session.setControl(false) }
+        injector?.releaseAll()
+        injector = nil
+        captureTask = Task {
+            do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
                 try Task.checkCancellation()
-                guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
-                    throw DeskError.invalid("找不到主显示器")
+                if let displayGrant, session.collaborationGrants["displays"] != displayGrant {
+                    if let capture { injector = InputInjector(displayID: capture.displayID) }
+                    captureTask = nil
+                    return
+                }
+                let activeDisplays = content.displays.filter { CGDisplayIsActive($0.displayID) != 0 }
+                displays = activeDisplays.prefix(16).enumerated().map { index, display in
+                    .init(id: String(display.displayID),
+                          name: "显示器 \(index + 1) · \(display.width) × \(display.height)")
+                }
+                if displays.count < 2 && session.collaborationGrants["displays"] != nil {
+                    session.setCollaboration("displays", enabled: false)
+                }
+                guard var display = activeDisplays.first(where: { $0.displayID == displayID }) else {
+                    if capture != nil {
+                        if let capture { injector = InputInjector(displayID: capture.displayID) }
+                        captureTask = nil
+                        publishDisplays()
+                        return
+                    }
+                    throw DeskError.invalid("找不到共享显示器")
+                }
+                let generation = UUID()
+                captureGeneration = generation
+                if let previous = capture {
+                    if session.collaborationGrants["audio"] != nil { session.setCollaboration("audio", enabled: false) }
+                    capture = nil
+                    await previous.stop()
+                    try Task.checkCancellation()
+                    if let displayGrant, session.collaborationGrants["displays"] != displayGrant {
+                        guard let original = activeDisplays.first(where: { $0.displayID == previous.displayID }) else {
+                            throw DeskError.invalid("原共享显示器已断开")
+                        }
+                        display = original
+                    }
                 }
                 let stream = try BrowserHostCapture(content: content, display: display, pipe: pipe) { error in
                     Task { @MainActor in
-                        if session.writer === pipe { session.stop(error) }
+                        if session.writer === pipe, captureGeneration == generation { session.stop(error) }
                     }
                 }
                 capture = stream
@@ -191,6 +375,7 @@ struct BrowserHostView: View {
                 try Task.checkCancellation()
                 injector = InputInjector(displayID: stream.displayID)
                 captureTask = nil
+                publishDisplays()
             } catch is CancellationError {
                 return
             } catch {
@@ -209,5 +394,21 @@ struct BrowserHostView: View {
             .transformed(by: CGAffineTransform(scaleX: 6, y: 6))
         guard let cg = CIContext().createCGImage(padded, from: padded.extent) else { return nil }
         return NSImage(cgImage: cg, size: .zero)
+    }
+}
+
+private struct BrowserHostFilesView: View {
+    @ObservedObject var files: BrowserHostFiles
+    let canSend: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !files.status.isEmpty { Text(files.status).font(.footnote) }
+            HStack {
+                if canSend { Button("选择要发送的文件", action: files.chooseSource).disabled(files.busy) }
+                if files.awaitingSave { Button("选择保存位置", action: files.chooseDestination) }
+                if files.busy { Button("取消传输", action: files.cancel) }
+            }
+        }
     }
 }

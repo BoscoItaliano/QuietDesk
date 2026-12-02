@@ -8,6 +8,7 @@ const digest = async bytes => Array.from(new Uint8Array(await crypto.subtle.dige
     byte => byte.toString(16).padStart(2, "0")).join("");
 const trustPrefix = "quietdesk.host.";
 const video = $("video");
+const audio = $("audio");
 const accountPath = "/api/v1/browser/signal";
 let active;
 let pairing = false;
@@ -93,6 +94,12 @@ function finish(session, message, sendEnd = false) {
     if (active !== session) return;
     active = undefined;
     session.abort.abort();
+    for (const feature of textFeatures) clearTextFeature(feature);
+    resetFile(session);
+    $("display-choice").hidden = true;
+    $("displays").replaceChildren();
+    $("files").hidden = true;
+    $("files").open = false;
     if (session.account) {
         void accountRequest(session.account, {close: true}, undefined, true).catch(() => {});
     }
@@ -100,6 +107,11 @@ function finish(session, message, sendEnd = false) {
         try { session.channel.send('{"type":"end"}'); } catch {}
     }
     session.peer.close();
+    stopAudio();
+    audio.srcObject = null;
+    $("listen").hidden = true;
+    if (document.fullscreenElement === $("viewport")) void document.exitFullscreen().catch(() => {});
+    if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen?.();
     clearTimeout(session.expiry);
     clearTimeout(session.decodeDeadline);
     resetInput(session);
@@ -178,7 +190,7 @@ async function pair() {
         });
         const peer = new RTCPeerConnection({certificates: [certificate], iceServers, iceTransportPolicy: turn ? "relay" : "all"});
         session = {peer, account, abort: new AbortController(), channel: peer.createDataChannel(version),
-            control: "", keys: new Set(), buttons: new Set()};
+            collaborationGrants: new Map(), control: "", keys: new Set(), buttons: new Set()};
         active = session;
         $("invite").disabled = true;
         $("invite").value = "";
@@ -197,7 +209,13 @@ async function pair() {
                 return;
             }
             if (session.ending) return;
-            if (data === "continuous-available") {
+            if (data.startsWith("collaboration:")) {
+                receiveCollaboration(session, data);
+                return;
+            }
+            if (data === "collaboration-available") {
+                session.supportsCollaboration = true;
+            } else if (data === "continuous-available") {
                 session.supportsControl = true;
             } else if (data.startsWith("continuous:")) {
                 if (!session.request || session.releasing) return;
@@ -217,6 +235,10 @@ async function pair() {
                     }, 12000);
                 }
                 session.viewing = true;
+                if (session.supportsCollaboration && !session.collaborationStarted) {
+                    session.collaborationStarted = true;
+                    if (!sendCollaboration(session, {action: "hello", features: collaborationFeatures, receiveFiles: canSaveFiles})) return;
+                }
                 session.control = "";
                 if (data === "viewing") {
                     resetInput(session);
@@ -235,8 +257,16 @@ async function pair() {
             if (["failed", "disconnected"].includes(peer.connectionState)) finish(session, "WebRTC connection ended.");
         };
         peer.addTransceiver("video", {direction: "recvonly"});
+        if (invite.audio === true && window.RTCRtpReceiver?.getCapabilities?.("audio")?.codecs?.some(codec => codec.mimeType.toLowerCase() === "audio/opus")) {
+            peer.addTransceiver("audio", {direction: "recvonly"});
+        }
         peer.ontrack = ({track}) => {
             if (active !== session) return;
+            if (track.kind === "audio") {
+                audio.srcObject = new MediaStream([track]);
+                updateSession(session);
+                return;
+            }
             video.srcObject = new MediaStream([track]);
             void video.play().catch(() => {});
         };
@@ -342,7 +372,11 @@ function updateSession(session) {
     const mediaStatus = frameReady() ? "H.264 ready" : session.decodeDelayed
         ? "No decoded frame. Check browser H.264 support and the host connection."
         : session.viewing ? "Waiting for a decoded H.264 frame" : "Waiting for host approval";
-    const media = "Video · " + mediaStatus + " | Audio · unavailable";
+    const canListen = !!session.collaborationGrants.get("audio") && !!audio.srcObject;
+    $("listen").hidden = !canListen;
+    const audioStatus = canListen ? (audio.paused ? "ready to play" : "playing")
+        : session.collaborationGrants.has("audio") ? "waiting for host approval" : "unavailable";
+    const media = "Video · " + mediaStatus + " | Audio · " + audioStatus;
     if ($("media").textContent !== media) $("media").textContent = media;
     $("request-control").hidden = !session.supportsControl || !!session.request;
     $("request-control").disabled = !session.viewing || !frameReady();
@@ -350,6 +384,8 @@ function updateSession(session) {
     $("view-only").disabled = !!session.releasing;
     $("input-help").hidden = !session.grant;
     video.tabIndex = session.grant ? 0 : -1;
+    $("fullscreen").hidden = !(document.fullscreenEnabled || video.webkitSupportsFullscreen);
+    $("fullscreen").disabled = !session.viewing || !frameReady();
 }
 
 function send(session, message) {
@@ -363,6 +399,277 @@ function send(session, message) {
     finish(session, "The input connection ended.");
     return false;
 }
+
+const textFeatures = ["chat", "clipboard"];
+const collaborationFeatures = [...textFeatures, "files", "displays", "audio"];
+
+function sendCollaboration(session, collaboration) {
+    return send(session, {type: "collaboration", collaboration});
+}
+
+function textLimit(feature) { return feature === "chat" ? 1024 : 4096; }
+
+function appendChat(label, text) {
+    const log = $("chat-received");
+    if (log.childElementCount === 20) log.firstElementChild.remove();
+    const message = document.createElement("li");
+    message.textContent = label + text;
+    log.append(message);
+}
+
+function clearTextFeature(feature) {
+    $(feature).hidden = true;
+    $(feature).open = false;
+    $(feature + "-draft").value = "";
+    if (feature === "chat") $("chat-received").textContent = "";
+    else {
+        $("clipboard-received").value = "";
+        $("clipboard-status").textContent = "You can also paste or copy text manually in these fields.";
+    }
+}
+
+function receiveCollaboration(session, data) {
+    if (!session.collaborationStarted || data.length > 32 * 1024) return;
+    let message;
+    try { message = JSON.parse(data.slice("collaboration:".length)); } catch { return; }
+    if (!message || !collaborationFeatures.includes(message.feature)) return;
+    const {feature, action, grant, text} = message;
+    if (action === "available" && !session.collaborationGrants.has(feature)) {
+        session.collaborationGrants.set(feature, "");
+        if (feature === "audio") updateSession(session);
+    } else if (action === "permission" && session.collaborationGrants.has(feature)) {
+        if (feature === "files") {
+            resetFile(session);
+            $("files").open = false;
+        } else if (feature === "audio") {
+            stopAudio();
+        } else if (feature === "displays") {
+            $("display-choice").hidden = true;
+            $("displays").replaceChildren();
+        } else {
+            clearTextFeature(feature);
+        }
+        session.collaborationGrants.set(feature, grant || "");
+        if (feature === "audio") updateSession(session);
+        else if (feature !== "displays") $(feature).hidden = !grant;
+    } else if (feature === "files" && grant && session.collaborationGrants.get(feature) === grant) {
+        void receiveFile(session, message);
+    } else if (feature === "displays" && action === "options" && grant &&
+        session.collaborationGrants.get(feature) === grant) {
+        try {
+            const {displays, selected} = JSON.parse(text);
+            if (!Array.isArray(displays) || displays.length < 2 || displays.length > 16 ||
+                !displays.every(item => typeof item.name === "string" && /^\d{1,10}$/.test(item.id))) return;
+            $("displays").replaceChildren(...displays.map(display => new Option(display.name, display.id)));
+            session.sharedDisplay = selected;
+            $("displays").value = selected;
+            $("displays").disabled = false;
+            $("switch-display").disabled = true;
+            $("display-choice").hidden = false;
+        } catch {}
+    } else if (action === "text" && grant && session.collaborationGrants.get(feature) === grant &&
+        typeof text === "string" && utf8.encode(text).length <= textLimit(feature)) {
+        if (feature === "chat") appendChat("Mac: ", text);
+        else $("clipboard-received").value = text;
+    }
+}
+
+for (const feature of textFeatures) {
+    $(feature + "-send").onclick = event => {
+        const session = active;
+        const grant = session?.collaborationGrants.get(feature);
+        const draft = $(feature + "-draft");
+        if (!event.isTrusted || document.hidden || !grant || !draft.value || utf8.encode(draft.value).length > textLimit(feature)) return;
+        if (sendCollaboration(session, {feature, action: "text", grant, text: draft.value})) {
+            if (feature === "chat") appendChat("You: ", draft.value);
+            draft.value = "";
+        }
+    };
+}
+$("clipboard-read").hidden = typeof navigator.clipboard?.readText !== "function";
+$("clipboard-copy").hidden = typeof navigator.clipboard?.writeText !== "function";
+$("clipboard-read").onclick = async event => {
+    const session = active;
+    const grant = session?.collaborationGrants.get("clipboard");
+    if (!event.isTrusted || document.hidden || !grant) return;
+    const current = () => active === session && !document.hidden && session.collaborationGrants.get("clipboard") === grant;
+    try {
+        const text = await navigator.clipboard.readText();
+        if (!current()) return;
+        if (utf8.encode(text).length > 4096) {
+            $("clipboard-status").textContent = "Clipboard text exceeds 4 KB. Paste a shorter selection manually.";
+            return;
+        }
+        $("clipboard-draft").value = text;
+        $("clipboard-status").textContent = "Review the draft and select Send text to share it.";
+    } catch {
+        if (current()) $("clipboard-status").textContent = "Clipboard access was denied. Paste text into the draft manually.";
+    }
+};
+$("clipboard-copy").onclick = async event => {
+    const session = active;
+    const grant = session?.collaborationGrants.get("clipboard");
+    const text = $("clipboard-received").value;
+    if (!event.isTrusted || document.hidden || !grant || !text) return;
+    try { await navigator.clipboard.writeText(text); }
+    catch {
+        if (active === session && session.collaborationGrants.get("clipboard") === grant) {
+            $("clipboard-status").textContent = "Clipboard access was denied. Select and copy the received text manually.";
+        }
+    }
+};
+
+const fileChunkBytes = 12 * 1024;
+const fileSizeLimit = 1024 ** 3;
+const canSaveFiles = typeof window.showSaveFilePicker === "function";
+const fileInput = $("file-source");
+
+function setFileStatus(session, status = "") {
+    const transfer = session.fileTransfer;
+    $("file-status").textContent = status;
+    $("file-source").disabled = $("file-send").disabled = !!transfer;
+    $("file-save").hidden = !transfer || !!transfer.source || !!transfer.sink || transfer.pending;
+    $("file-cancel").hidden = !transfer || !!transfer.committing;
+}
+
+function resetFile(session, status = "", notify = false) {
+    const transfer = session.fileTransfer;
+    session.fileTransfer = undefined;
+    if (transfer) {
+        if (notify) fileMessage(session, transfer, "cancel");
+        void transfer.sink?.abort().catch(() => {});
+    }
+    fileInput.value = "";
+    setFileStatus(session, status);
+}
+
+function fileMessage(session, transfer, action, details = {}) {
+    return sendCollaboration(session, {feature: "files", action, grant: transfer.grant, id: transfer.id, ...details});
+}
+
+function currentFile(session, transfer) {
+    return active === session && session.fileTransfer === transfer && !document.hidden &&
+        session.collaborationGrants.get("files") === transfer.grant;
+}
+
+$("file-send").onclick = event => {
+    const session = active;
+    const grant = session?.collaborationGrants.get("files");
+    if (!event.isTrusted || document.hidden || !grant || session.fileTransfer) return;
+    const source = fileInput.files[0];
+    if (!source || source.size > fileSizeLimit || utf8.encode(source.name).length > 255 || /[\u0000-\u001f\u007f-\u009f/\\:]/u.test(source.name)) {
+        setFileStatus(session, "Choose a file with a valid name, up to 1 GiB.");
+        return;
+    }
+    const transfer = {id: crypto.randomUUID(), grant, source, size: source.size, offset: 0};
+    session.fileTransfer = transfer;
+    fileInput.value = "";
+    setFileStatus(session, "Waiting for the Mac to accept " + source.name);
+    fileMessage(session, transfer, "offer", {text: source.name, size: source.size});
+};
+
+$("file-save").onclick = async event => {
+    const session = active;
+    const transfer = session?.fileTransfer;
+    if (!event.isTrusted || !transfer || !currentFile(session, transfer) || transfer.pending || transfer.sink) return;
+    transfer.pending = true;
+    setFileStatus(session, "Choose where to save " + transfer.name);
+    try {
+        const handle = await window.showSaveFilePicker({suggestedName: transfer.name});
+        if (!currentFile(session, transfer)) return;
+        const sink = await handle.createWritable();
+        if (!currentFile(session, transfer)) {
+            await sink.abort();
+            return;
+        }
+        transfer.sink = sink;
+        transfer.pending = false;
+        setFileStatus(session, "Receiving " + transfer.name);
+        fileMessage(session, transfer, "accept");
+    } catch {
+        if (currentFile(session, transfer)) resetFile(session, "File save canceled or denied.", true);
+    }
+};
+
+$("file-cancel").onclick = event => {
+    if (event.isTrusted && active?.fileTransfer && !active.fileTransfer.committing) resetFile(active, "Transfer canceled.", true);
+};
+
+async function receiveFile(session, message) {
+    const {id, grant, action, text, size, offset, bytes} = message;
+    const transfer = session.fileTransfer;
+    if (action === "offer") {
+        if (!canSaveFiles || transfer || document.hidden || typeof text !== "string" ||
+            !text || !Number.isSafeInteger(size) || size < 0 || size > fileSizeLimit) {
+            fileMessage(session, {id, grant}, "cancel");
+            return;
+        }
+        session.fileTransfer = {id, grant, name: text, size, offset: 0};
+        setFileStatus(session, `The Mac offers ${text} (${size.toLocaleString()} bytes).`);
+        return;
+    }
+    if (!transfer || id !== transfer.id) return;
+    if (action === "cancel") {
+        resetFile(session, "The Mac canceled the transfer.");
+        return;
+    }
+    if (!currentFile(session, transfer) || transfer.pending) {
+        resetFile(session, "Transfer interrupted.", true);
+        return;
+    }
+    transfer.pending = true;
+    try {
+        if (transfer.source && ((action === "accept" && !transfer.started) ||
+            (action === "ack" && transfer.started && !transfer.finishing && offset === transfer.offset))) {
+            transfer.started = true;
+            if (transfer.offset === transfer.size) {
+                transfer.finishing = true;
+                fileMessage(session, transfer, "finish");
+            } else {
+                const start = transfer.offset;
+                const data = await transfer.source.slice(start, start + fileChunkBytes).arrayBuffer();
+                if (!currentFile(session, transfer)) return;
+                transfer.offset += data.byteLength;
+                setFileStatus(session, `Sending ${transfer.source.name} · ${transfer.offset.toLocaleString()} bytes`);
+                fileMessage(session, transfer, "chunk", {offset: start, bytes: btoa(String.fromCharCode(...new Uint8Array(data)))});
+            }
+        } else if (action === "chunk" && transfer.sink && offset === transfer.offset) {
+            const data = decode(bytes);
+            if (!data.length || data.length > fileChunkBytes || data.length > transfer.size - transfer.offset) {
+                throw new Error("Invalid chunk");
+            }
+            await transfer.sink.write(data);
+            if (!currentFile(session, transfer)) return;
+            transfer.offset += data.length;
+            setFileStatus(session, `Receiving ${transfer.name} · ${transfer.offset.toLocaleString()} bytes`);
+            fileMessage(session, transfer, "ack", {offset: transfer.offset});
+        } else if (action === "finish" && transfer.sink && transfer.offset === transfer.size) {
+            transfer.committing = true;
+            setFileStatus(session, "Saving " + transfer.name);
+            await transfer.sink.close();
+            transfer.sink = undefined;
+            if (active !== session || session.fileTransfer !== transfer) return;
+            fileMessage(session, transfer, "complete");
+            resetFile(session, "Saved " + transfer.name);
+        } else if (action === "complete" && transfer.finishing) {
+            resetFile(session, "The Mac saved " + transfer.source.name);
+        } else {
+            throw new Error("Invalid transfer state");
+        }
+    } catch {
+        if (currentFile(session, transfer)) resetFile(session, "Could not complete the file transfer.", true);
+    } finally {
+        transfer.pending = false;
+    }
+}
+
+function interruptFiles() {
+    if (active?.fileTransfer && !active.fileTransfer.committing) resetFile(active, "Transfer interrupted.", true);
+    fileInput.value = "";
+}
+if (screen.orientation) screen.orientation.addEventListener("change", interruptFiles);
+else window.addEventListener("orientationchange", interruptFiles);
+document.addEventListener("visibilitychange", () => { if (document.hidden) interruptFiles(); });
 
 $("request-control").onclick = () => {
     const session = active;
@@ -385,6 +692,72 @@ $("view-only").onclick = () => {
     $("status").textContent = "Switching to viewing only…";
     updateSession(session);
 };
+function stopAudio() {
+    audio.muted = true;
+    audio.pause();
+    $("listen").textContent = "Play shared sound";
+}
+$("listen").onclick = async event => {
+    const session = active;
+    const grant = session?.collaborationGrants.get("audio");
+    if (!event.isTrusted || document.hidden || !grant || !audio.srcObject) return;
+    if (!audio.paused) stopAudio();
+    else {
+        audio.muted = false;
+        try {
+            await audio.play();
+            if (active === session && session.collaborationGrants.get("audio") === grant && !document.hidden && !audio.paused) {
+                $("listen").textContent = "Mute shared sound";
+            }
+        } catch {
+            if (active === session && session.collaborationGrants.get("audio") === grant) {
+                stopAudio();
+                $("status").textContent = "The browser did not allow sound playback.";
+            }
+        }
+    }
+    if (active === session) updateSession(session);
+};
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden && active) {
+        stopAudio();
+        updateSession(active);
+    }
+});
+
+$("fullscreen").onclick = async event => {
+    if (!event.isTrusted || $("fullscreen").disabled || document.hidden) return;
+    leaveScreen();
+    try {
+        if (document.fullscreenElement === $("viewport")) await document.exitFullscreen();
+        else if (document.fullscreenEnabled) await $("viewport").requestFullscreen();
+        else video.webkitEnterFullscreen();
+    } catch {
+        $("status").textContent = "The browser did not allow full screen.";
+    }
+};
+function syncFullscreen() {
+    leaveScreen();
+    $("fullscreen").textContent = document.fullscreenElement === $("viewport") ? "Exit full screen" : "Enter full screen";
+}
+document.addEventListener("fullscreenchange", syncFullscreen);
+video.addEventListener("webkitbeginfullscreen", syncFullscreen);
+video.addEventListener("webkitendfullscreen", syncFullscreen);
+
+$("displays").onchange = event => {
+    $("switch-display").disabled = event.target.value === active?.sharedDisplay;
+};
+$("switch-display").onclick = event => {
+    const session = active;
+    const grant = session?.collaborationGrants.get("displays");
+    const select = $("displays");
+    if (!event.isTrusted || document.hidden || !grant || event.target.disabled) return;
+    leaveScreen();
+    if (sendCollaboration(session, {feature: "displays", action: "select", grant, text: select.value})) {
+        select.disabled = true;
+        event.target.disabled = true;
+    }
+};
 $("zoom").onchange = event => { video.dataset.zoom = event.target.value; };
 for (const event of ["loadeddata", "resize", "emptied"]) {
     video.addEventListener(event, () => { if (active && !active.ending) updateSession(active); });
@@ -395,8 +768,11 @@ video.oncontextmenu = event => { if (active?.grant) event.preventDefault(); };
 function point(event, clamp = false) {
     const rect = video.getBoundingClientRect();
     if (!rect.width || !rect.height || !frameReady()) return null;
-    const x = (event.clientX - rect.left) / rect.width;
-    const y = (event.clientY - rect.top) / rect.height;
+    const scale = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
+    const width = video.videoWidth * scale;
+    const height = video.videoHeight * scale;
+    const x = (event.clientX - rect.left - (rect.width - width) / 2) / width;
+    const y = (event.clientY - rect.top - (rect.height - height) / 2) / height;
     if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
     return {x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y))};
 }
@@ -463,12 +839,19 @@ video.addEventListener("compositionstart", releaseInput);
 function inputSession(event) {
     if (event.isTrusted && active?.grant && !document.hidden && document.activeElement === video) return active;
 }
+const browserShortcuts = new Set(["KeyL", "KeyN", "KeyR", "KeyT", "KeyW"]);
+
 function keyEvent(event) {
     const session = inputSession(event);
     if (!session) return;
     if (event.code === "Escape") {
-        event.preventDefault();
+        if (!document.fullscreenElement) event.preventDefault();
         $("view-only").focus();
+        return;
+    }
+    if (event.code === "F5" || event.code === "F11" ||
+        ((event.metaKey || event.ctrlKey) && browserShortcuts.has(event.code))) {
+        leaveScreen();
         return;
     }
     if (event.isComposing || event.keyCode === 229 || !Object.hasOwn(keyCodes, event.code)) return;
