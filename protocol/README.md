@@ -117,3 +117,27 @@ the old connection, retain both high-water counters and reset both consents.
 Exchange fresh consent and accept only text addressed to the new consent epoch.
 A new session starts with fresh counters and no consent. The core has no
 transcript, retry queue, or command execution.
+
+### Recording consent
+
+Capabilities 2 and 3 enable viewer-to-host request 54, host-to-viewer decision
+55, and bilateral stop 56. Each carries `sessionID` and a positive monotonic
+UInt64 `request` scoped to the connection. A request also carries Boolean
+`remoteAudio`, false by default at the local viewer. A decision carries
+Boolean `allowed`. Stop has no additional fields. There is one active consent
+exchange and a 30-second local pending deadline at each end. A host UI response
+must use the ticket from that request. On the host, authorize view and
+recording at request time and recheck the original permission ticket before
+approval. Hold the recording indicator at both endpoints during the authorized
+period, and show actual file and track state from the local recorder.
+
+The viewer request follows an explicit local recording action. The viewer may
+open/write the recording only using an approved `RecordingTicket`; queued
+sample writes carry that exact ticket. Stop, permission withdrawal, disconnect
+and lifecycle teardown invalidate it before finalizing any already written
+segments. Apply a revoked snapshot and any stop on the same serial owner used
+for sample commits. A previous approval cannot authorise a new recording.
+The default omits remote audio and local microphone consent is a separate
+platform concern. Use a fresh state machine and request on reconnect. The
+consent result conveys permission, and the recorder reports disk/format
+outcomes independently.

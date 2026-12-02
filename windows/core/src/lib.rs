@@ -37,6 +37,7 @@ pub mod port_mapping;
 pub mod qr;
 pub mod qr_decode;
 pub mod relay;
+pub mod recording_consent;
 pub mod reliability;
 pub mod session_chat;
 pub mod session_permissions;

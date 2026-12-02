@@ -17,7 +17,7 @@ fn negotiate(local: &[SessionCapability]) -> (SessionCapabilities, SessionCapabi
 async fn golden(name: &str, outbound: &Message) -> Message {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../protocol/fixtures/rwp-18");
     let rust = root.join("rust").join(format!("{name}.bin"));
-    if std::env::var("QUIETDESK_UPDATE_RWP18").as_deref() == Ok("1") {
+    if std::env::var("QUIETDESK_UPDATE_RWP18").is_ok_and(|names| names.split(',').any(|candidate| candidate == name)) {
         std::fs::write(&rust, outbound.framed().unwrap()).unwrap();
     }
     let rust_bytes = std::fs::read(rust).unwrap();
@@ -95,4 +95,60 @@ async fn chat_requires_current_bilateral_consent_and_deduplicates_on_resume() {
     assert_eq!(host.receive(&first, now + Duration::from_secs(2)).unwrap(), None);
     let oversized = Message::new(first.kind, vec![b' '; quietdesk_core::wire::MAXIMUM_CONTROL_BYTES + 1]);
     assert!(host.receive(&oversized, now).is_err());
+}
+
+#[tokio::test]
+async fn recording_denial_and_withdrawal_skip_the_writer() {
+    use quietdesk_core::recording_consent::{RecordingConsent, RecordingConsentEvent as Event, RecordingRole};
+    let (host_caps, viewer_caps) = negotiate(&[SessionCapability::SessionPermissions, SessionCapability::RecordingConsent]);
+    let id = "01020304-0506-4708-890a-0b0c0d0e0f10".parse().unwrap();
+    let mut host = RecordingConsent::new(id, RecordingRole::Host, &host_caps).unwrap();
+    let mut viewer = RecordingConsent::new(id, RecordingRole::Viewer, &viewer_caps).unwrap();
+    let now = Instant::now();
+    let request = golden("recordingConsent", &viewer.request(false, now).unwrap().unwrap()).await;
+    let Some(Event::Requested { ticket: denied, remote_audio: false }) = host.receive(&request, now).unwrap() else {
+        panic!("expected video-only request");
+    };
+    let mut bytes = 0;
+    macro_rules! sample {
+        ($ticket:expr, $audio:expr) => {
+            if let Some(ticket) = $ticket {
+                viewer.write_sample(ticket, $audio, || bytes += 4);
+            }
+        };
+    }
+    sample!(viewer.ticket(), false);
+    let denial = golden("recordingDecision", &host.decide(denied, false, now).unwrap().unwrap()).await;
+    assert_eq!(viewer.receive(&denial, now).unwrap(), Some(Event::Decided(false)));
+    sample!(viewer.ticket(), false);
+    assert_eq!(bytes, 0);
+    let Some(Event::Requested { ticket: next, .. }) = host.receive(&viewer.request(false, now).unwrap().unwrap(), now).unwrap() else {
+        panic!("expected second request");
+    };
+    assert!(host.decide(denied, true, now).unwrap().is_none());
+    let approval = host.decide(next, true, now).unwrap().unwrap();
+    viewer.receive(&approval, now).unwrap();
+    let old_ticket = viewer.ticket();
+    sample!(old_ticket, false);
+    sample!(old_ticket, true);
+    assert_eq!(bytes, 4);
+    let stop = golden("recordingStop", &host.stop().unwrap().unwrap()).await;
+    assert_eq!(viewer.receive(&stop, now).unwrap(), Some(Event::Stopped));
+    sample!(old_ticket, false);
+    assert_eq!(bytes, 4);
+    assert_eq!(viewer.receive(&approval, now).unwrap(), None);
+
+    let Some(Event::Requested { ticket: third, .. }) = host.receive(&viewer.request(false, now).unwrap().unwrap(), now).unwrap() else {
+        panic!("expected third request");
+    };
+    viewer.receive(&host.decide(third, true, now).unwrap().unwrap(), now).unwrap();
+    sample!(old_ticket, false);
+    sample!(viewer.ticket(), false);
+    assert_eq!(bytes, 8);
+    host.receive(&viewer.stop().unwrap().unwrap(), now).unwrap();
+    let Some(Event::Requested { ticket: expiring, .. }) = host.receive(&viewer.request(false, now).unwrap().unwrap(), now).unwrap() else {
+        panic!("expected pending request");
+    };
+    assert!(host.decide(expiring, true, now + Duration::from_secs(30)).unwrap().is_none());
+    assert!(viewer.expire(now + Duration::from_secs(30)));
 }

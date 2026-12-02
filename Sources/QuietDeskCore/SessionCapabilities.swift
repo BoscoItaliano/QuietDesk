@@ -4,6 +4,7 @@ import Foundation
 public enum SessionCapability: UInt16, CaseIterable, Sendable {
     case textChat = 1
     case sessionPermissions = 2
+    case recordingConsent = 3
 }
 
 private let maximumCapabilityOfferBytes = 128

@@ -17,7 +17,7 @@ struct SessionToolsProtocolChecks {
         let root = URL(fileURLWithPath: "protocol/fixtures/rwp-18")
         let swift = root.appendingPathComponent("swift/" + name + ".bin")
         let frame = try outbound.framed()
-        if ProcessInfo.processInfo.environment["QUIETDESK_UPDATE_RWP18"] == "1" {
+        if ProcessInfo.processInfo.environment["QUIETDESK_UPDATE_RWP18"]?.split(separator: ",").contains(Substring(name)) == true {
             try frame.write(to: swift)
         }
         let swiftGolden = try MessageFrame.read(swift)
@@ -69,6 +69,7 @@ struct SessionToolsProtocolChecks {
         let expired = SessionPermissionGate(binding: guest, permissions: [.view], deadline: .now - .seconds(1))
         precondition(expired.authorize(.view, for: guest) == nil)
         try checkChat()
+        try checkRecording()
         print("Swift isolated session tools passed")
     }
     static func checkChat() throws {
@@ -109,6 +110,60 @@ struct SessionToolsProtocolChecks {
             _ = try host.receive(oversizedPacket)
             preconditionFailure("oversized wire frame accepted")
         } catch DeskError.invalid {}
+    }
+
+    static func checkRecording() throws {
+        let (hostCaps, viewerCaps) = try negotiate([.sessionPermissions, .recordingConsent])
+        var host = RecordingConsent(sessionID: sessionID, role: .host, capabilities: hostCaps)!
+        var viewer = RecordingConsent(sessionID: sessionID, role: .viewer, capabilities: viewerCaps)!
+        let now = ContinuousClock.now
+        let request = try golden("recordingConsent", viewer.request(now: now)!)
+        guard case .requested(let denied, remoteAudio: false) = try host.receive(request, now: now) else {
+            preconditionFailure("expected video-only request")
+        }
+        var bytes = 0
+        func sample(using approval: RecordingTicket?, remoteAudio: Bool = false) {
+            if let approval { viewer.writeSample(approval, remoteAudio: remoteAudio) { bytes += 4 } }
+        }
+        sample(using: viewer.ticket)
+        let denial = try golden("recordingDecision", host.decide(denied, allow: false, now: now)!)
+        let result = try viewer.receive(denial, now: now)
+        precondition(result == .decided(false))
+        sample(using: viewer.ticket)
+        precondition(bytes == 0)
+
+        guard case .requested(let next, _) = try host.receive(viewer.request(now: now)!, now: now) else {
+            preconditionFailure("expected second request")
+        }
+        let stale = try host.decide(denied, allow: true, now: now)
+        precondition(stale == nil)
+        let approval = try host.decide(next, allow: true, now: now)!
+        _ = try viewer.receive(approval, now: now)
+        let ticket = viewer.ticket!
+        sample(using: ticket)
+        sample(using: ticket, remoteAudio: true)
+        precondition(bytes == 4)
+        let stop = try golden("recordingStop", host.stop()!)
+        let stopped = try viewer.receive(stop, now: now)
+        precondition(stopped == .stopped)
+        sample(using: ticket)
+        let late = try viewer.receive(approval, now: now)
+        precondition(bytes == 4 && late == nil)
+
+        guard case .requested(let third, _) = try host.receive(viewer.request(now: now)!, now: now) else {
+            preconditionFailure("expected third request")
+        }
+        _ = try viewer.receive(host.decide(third, allow: true, now: now)!, now: now)
+        sample(using: ticket)
+        sample(using: viewer.ticket)
+        precondition(bytes == 8)
+        _ = try host.receive(viewer.stop()!, now: now)
+
+        guard case .requested(let expiring, _) = try host.receive(viewer.request(now: now)!, now: now) else {
+            preconditionFailure("expected pending request")
+        }
+        let expires = try host.decide(expiring, allow: true, now: now + .seconds(30))
+        precondition(expires == nil && viewer.expire(now: now + .seconds(30)))
     }
 
 }

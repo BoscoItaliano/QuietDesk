@@ -78,6 +78,9 @@ MESSAGE_KINDS = {
     51: "capabilityOffer",
     52: "sessionPermissions",
     53: "sessionChat",
+    54: "recordingRequest",
+    55: "recordingDecision",
+    56: "recordingStop",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

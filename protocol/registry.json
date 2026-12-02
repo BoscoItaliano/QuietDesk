@@ -660,6 +660,42 @@
       "requires": "textChat",
       "max_payload_bytes": 4096,
       "example": "fixtures/rwp-18/swift/textChat.bin"
+    },
+    {
+      "id": 54,
+      "swift": "recordingRequest",
+      "rust": "RecordingRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "recordingConsent",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/recordingConsent.bin"
+    },
+    {
+      "id": 55,
+      "swift": "recordingDecision",
+      "rust": "RecordingDecision",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "recordingConsent",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/recordingDecision.bin"
+    },
+    {
+      "id": 56,
+      "swift": "recordingStop",
+      "rust": "RecordingStop",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "recordingConsent",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/recordingStop.bin"
     }
   ],
   "capabilities": [
@@ -678,6 +714,14 @@
       "direction": "both",
       "requires": "mutual capability; see README.md for current permission and role requirements",
       "example": "fixtures/rwp-18/swift/sessionPermissions.bin"
+    },
+    {
+      "id": 3,
+      "swift": "recordingConsent",
+      "rust": "RecordingConsent",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/recordingConsent.bin"
     }
   ],
   "fixtures": "fixtures/rwp-01",

@@ -64,6 +64,9 @@ pub enum MessageKind {
     CapabilityOffer = 51,
     SessionPermissions = 52,
     SessionChat = 53,
+    RecordingRequest = 54,
+    RecordingDecision = 55,
+    RecordingStop = 56,
 }
 
 impl MessageKind {
@@ -121,6 +124,9 @@ impl MessageKind {
             51 => Some(Self::CapabilityOffer),
             52 => Some(Self::SessionPermissions),
             53 => Some(Self::SessionChat),
+            54 => Some(Self::RecordingRequest),
+            55 => Some(Self::RecordingDecision),
+            56 => Some(Self::RecordingStop),
             _ => None,
         }
     }
