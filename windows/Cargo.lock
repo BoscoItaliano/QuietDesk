@@ -479,11 +479,14 @@ dependencies = [
 name = "quietdesk-linux"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "openssl",
+ "pkg-config",
  "quietdesk-core",
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

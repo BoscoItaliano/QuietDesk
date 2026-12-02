@@ -17,3 +17,11 @@ quietdesk-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+uuid = { workspace = true, optional = true }
+
+[features]
+desktop = ["dep:cc", "dep:pkg-config", "dep:uuid"]
+
+[build-dependencies]
+cc = { version = "1.11.1", optional = true }
+pkg-config = { version = "0.3.34", optional = true }
