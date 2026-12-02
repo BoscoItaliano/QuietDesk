@@ -230,6 +230,7 @@ public final class MobileViewerSession: ObservableObject {
     private var extensions: AppleSessionExtensions?
     let sessionTools = MobileSessionTools()
     private var toolsObservation: AnyCancellable?
+    private var queuedQualityPresetID: String?
     private var mediaSession: MediaSession?
     private var decoder = VideoDecoder()
     private var tuning: VideoTuningSession?
@@ -624,7 +625,8 @@ public final class MobileViewerSession: ObservableObject {
     public func chooseQuality(
         settings: StreamSettings,
         codec: VideoCodec? = nil,
-        chroma: VideoChromaSubsampling? = nil
+        chroma: VideoChromaSubsampling? = nil,
+        presetID: String? = nil
     ) throws {
         guard hostSupportsLiveSettings, let peer = controlPeer, var videoTuning = tuning else { return }
         try videoTuning.choose(settings)
@@ -642,10 +644,20 @@ public final class MobileViewerSession: ObservableObject {
                 videoTuning.chooseChromaSubsampling(.yuv420)
             }
         }
+        queuedQualityPresetID = presetID
         if let req = videoTuning.nextRequest() {
-            peer.send(try Wire.json(.streamSettingsRequest, req))
+            try sendQualityRequest(req, via: peer)
         }
         tuning = videoTuning
+    }
+
+    private func sendQualityRequest(_ request: StreamSettingsRequest, via peer: Peer) throws {
+        var request = request
+        if let capabilities = extensions?.capabilities {
+            request.setPresetID(queuedQualityPresetID, using: capabilities)
+        }
+        queuedQualityPresetID = nil
+        peer.send(try Wire.json(.streamSettingsRequest, request))
     }
 
     public func setSessionEffects(_ next: SessionEffectsState) {
@@ -1263,7 +1275,9 @@ public final class MobileViewerSession: ObservableObject {
                         return
                     }
                 }
-                if let offer = extensions?.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true) { peer.send(offer) }
+                let outboundTools: Set<SessionCapability> = hello.liveSettings == true ? [.qualityPreset] : []
+                if let offer = extensions?.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true,
+                                                        outbound: outboundTools) { peer.send(offer) }
                 connectedAtUptime = SessionClock.uptime
                 if activeAccountRoute?.offer == nil && activeAccountRoute != nil {
                     accountSessionStartedAt = Int64(Date().timeIntervalSince1970)
@@ -1536,7 +1550,9 @@ public final class MobileViewerSession: ObservableObject {
                     videoWidth = videoTuning.applied.width
                     videoHeight = videoTuning.applied.height
                     if let followUp = videoTuning.nextRequest() {
-                        peer.send(try Wire.json(.streamSettingsRequest, followUp))
+                        try sendQualityRequest(followUp, via: peer)
+                    } else {
+                        queuedQualityPresetID = nil
                     }
                     tuning = videoTuning
                     requestIndependentCursorIfNeeded()
@@ -1925,6 +1941,7 @@ public final class MobileViewerSession: ObservableObject {
         relayBridge = nil
         activeTailnetBridge = nil
         tuning = nil
+        queuedQualityPresetID = nil
         pendingAudioRequestID = nil
         pendingDisplayRequestID = nil
         effectsMemory.cancel()

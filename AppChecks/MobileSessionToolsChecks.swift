@@ -67,6 +67,28 @@ struct MobileSessionToolsChecks {
         try check(tools.transcript.isEmpty && tools.summary == nil && !tools.summaryPending, "Revoked content or request survived")
         viewer.end()
         try check(tools.snapshot == nil && !tools.hasChat && !tools.hasSummary, "Disconnect retained negotiated session state")
+        try checkQualityAttribution()
         print("Mobile session tools: legacy, snapshot, two-way consent, text, summary, withdrawal and teardown passed")
     }
+    @MainActor
+    private static func checkQualityAttribution() throws {
+        let viewer = AppleSessionExtensions()
+        var host = SessionCapabilities.host(local: [.qualityPreset])
+        guard let offer = viewer.beginViewer(hostAdvertised: true, outbound: [.qualityPreset]),
+              let reply = try host.receive(offer.payload) else { throw Failure(detail: "Missing quality offer") }
+        _ = try viewer.receive(reply, reply: { _ in })
+        guard let negotiated = viewer.capabilities else { throw Failure(detail: "Missing viewer agreement") }
+        let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
+        var request = StreamSettingsRequest(settings: settings)
+        request.setPresetID("mobile.bitrate.8m", using: negotiated)
+        let packet = try Wire.json(.streamSettingsRequest, request)
+        let decoded = try Wire.readJSON(StreamSettingsRequest.self, packet.payload)
+        try check(decoded.settings == settings, "Tag changed the requested picture settings")
+        try check(decoded.negotiatedPresetID(using: host) == "mobile.bitrate.8m", "Negotiated host lost the preset tag")
+        request.setPresetID("mobile.bitrate.8m", using: .viewer(hostAdvertised: false))
+        let legacy = try Wire.json(.streamSettingsRequest, request)
+        try check(try Wire.readJSON(StreamSettingsRequest.self, legacy.payload).negotiatedPresetID(using: host) == nil,
+                  "Legacy host received a preset field")
+    }
+
 }

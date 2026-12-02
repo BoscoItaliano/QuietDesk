@@ -52,8 +52,10 @@ public final class AppleSessionExtensions {
         capabilities = .host(advertised: advertised, local: Set(handlers.values.compactMap(\.capability)))
     }
 
-    public func beginViewer(hostAdvertised: Bool) -> Message? {
-        capabilities = .viewer(hostAdvertised: hostAdvertised, local: Set(handlers.values.compactMap(\.capability)))
+    /// Outbound tools can use an existing response handler, as live quality settings do.
+    public func beginViewer(hostAdvertised: Bool, outbound: Set<SessionCapability> = []) -> Message? {
+        let local = Set(handlers.values.compactMap(\.capability)).union(outbound)
+        capabilities = .viewer(hostAdvertised: hostAdvertised, local: local)
         return capabilities?.initialOffer()
     }
 

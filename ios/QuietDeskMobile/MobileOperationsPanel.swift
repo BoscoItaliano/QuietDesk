@@ -224,7 +224,10 @@ struct MobileOperationsPanel: View {
                     } else {
                         SessionSegments(labels: ["流畅\n4M", "高清\n8M", "超清\n15M", "原画\n30M"],
                                         selected: presets.firstIndex(of: session.appliedSettings.megabits) ?? -1,
-                                        height: 58) { quality(mbps: presets[$0]) }
+                                        height: 58) {
+                            let mbps = presets[$0]
+                            quality(mbps: mbps, presetID: "mobile.bitrate.\(mbps)m")
+                        }
                             .padding(.horizontal, 5).padding(.bottom, 5)
                     }
                 }
@@ -285,7 +288,7 @@ struct MobileOperationsPanel: View {
     }
 
     private func quality(edge: Int? = nil, fps: Int? = nil, mbps: Int? = nil,
-                         codec: VideoCodec? = nil, chroma: VideoChromaSubsampling? = nil) {
+                         codec: VideoCodec? = nil, chroma: VideoChromaSubsampling? = nil, presetID: String? = nil) {
         let current = session.desiredSettings
         do {
             try session.chooseQuality(
@@ -293,7 +296,8 @@ struct MobileOperationsPanel: View {
                                          framesPerSecond: fps ?? current.framesPerSecond,
                                          megabits: mbps ?? current.megabits),
                 codec: codec ?? session.desiredCodec,
-                chroma: chroma ?? (codec == .h264 ? .yuv420 : session.desiredChroma)
+                chroma: chroma ?? (codec == .h264 ? .yuv420 : session.desiredChroma),
+                presetID: presetID
             )
         } catch { onMessage(error.localizedDescription) }
     }
