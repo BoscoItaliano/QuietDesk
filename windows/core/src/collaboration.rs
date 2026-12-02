@@ -417,3 +417,105 @@ impl Receiver {
 fn spaced(last: Option<u64>, now: u64, interval: u64) -> bool {
     last.is_none_or(|last| now.checked_sub(last).is_some_and(|elapsed| elapsed >= interval))
 }
+
+/// One push-to-talk sender and one independent peer playback worker.
+#[derive(Default)]
+pub(crate) struct Voice {
+    epoch: u32,
+    capture: Option<crate::audio_session::AudioCapture>,
+    announced: bool,
+    playback: Option<crate::audio_session::AudioPlayback>,
+}
+
+impl Voice {
+    pub(crate) fn held(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    pub(crate) fn hold(
+        &mut self,
+        open: impl FnOnce(std::num::NonZeroU32) -> Result<crate::audio_session::AudioCapture>,
+    ) -> Result<()> {
+        if !self.held() {
+            let epoch = self.epoch.checked_add(1).and_then(std::num::NonZeroU32::new)
+                .ok_or_else(|| DeskError::platform("语音轨代次已耗尽，请重新连接"))?;
+            self.epoch = epoch.get();
+            self.capture = Some(open(epoch)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release(&mut self, revision: Option<u64>, peer: &crate::peer::PeerHandle) -> Result<()> {
+        self.capture = None;
+        if std::mem::take(&mut self.announced) && let Some(revision) = revision {
+            peer.send(&Packet::TalkControl(TalkControl { revision, epoch: self.epoch, action: TalkAction::Stop }).message()?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn next(&mut self) -> crate::audio_session::CaptureEvent {
+        match &mut self.capture {
+            Some(capture) => capture.next().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) fn deliver(
+        &mut self,
+        event: crate::audio_session::CaptureEvent,
+        revision: u64,
+        peer: &crate::peer::PeerHandle,
+    ) -> Result<()> {
+        use crate::audio_session::CaptureEvent;
+        match event {
+            CaptureEvent::Ready => {
+                peer.send(&Packet::TalkControl(TalkControl { revision, epoch: self.epoch, action: TalkAction::Start }).message()?)?;
+                self.announced = true;
+            }
+            CaptureEvent::Packet(packet, _) if self.announced => {
+                peer.send(&Packet::TalkFrame { revision, packet }.message()?)?;
+            }
+            CaptureEvent::Failed(error) => return Err(error),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn play(
+        &mut self,
+        effect: Effect,
+        open: impl FnOnce(std::num::NonZeroU32) -> Result<crate::audio_session::AudioPlayback>,
+    ) -> Result<()> {
+        match effect {
+            Effect::StartTalk(epoch) => {
+                self.playback = Some(open(std::num::NonZeroU32::new(epoch).expect("validated talk epoch"))?);
+            }
+            Effect::Play(packet) => {
+                if let Some(playback) = &self.playback {
+                    playback.play(packet)?;
+                }
+            }
+            Effect::StopTalk => self.stop_playback(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stop_playback(&mut self) {
+        if let Some(playback) = self.playback.take() {
+            playback.pause(true);
+        }
+    }
+}
+
+impl Drop for Voice {
+    fn drop(&mut self) {
+        self.stop_playback();
+    }
+}
+
+pub(crate) fn negotiated(capabilities: &SessionCapabilities) -> bool {
+    use SessionCapability::*;
+    capabilities.supports(SessionPermissions)
+        && [Annotation, PenInput, TouchInput, TalkToHost, TalkToViewer].into_iter().any(|capability| capabilities.supports(capability))
+}

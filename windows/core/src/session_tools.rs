@@ -24,7 +24,7 @@ pub const INTERACTIVE_CAPABILITIES: &[SessionCapability] = &[
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionToolEvent {
-    Permissions { snapshot: SessionPermissionSnapshot, chat: bool, summary: bool, recording: bool, annotation: bool, pen: bool, touch: bool },
+    Permissions { snapshot: SessionPermissionSnapshot, chat: bool, summary: bool, recording: bool, annotation: bool, pen: bool, touch: bool, talk_to_host: bool, talk_to_viewer: bool },
     Chat(SessionChatEvent),
     LocalChatConsent(bool),
     ChatSent(String),
@@ -53,6 +53,9 @@ pub enum HostToolCommand {
     AllowAnnotation(bool),
     AllowPen(bool),
     AllowTouch(bool),
+    AllowTalkToHost(bool),
+    AllowTalkToViewer(bool),
+    TalkPressed(bool),
     AllowRecording(bool),
     DecideRecording(RecordingTicket, bool),
     StopRecordingTicket(RecordingTicket),
@@ -127,6 +130,8 @@ impl HostTools {
             annotation: caps.supports(SessionCapability::Annotation),
             pen: caps.supports(SessionCapability::PenInput),
             touch: caps.supports(SessionCapability::TouchInput),
+            talk_to_host: caps.supports(SessionCapability::TalkToHost),
+            talk_to_viewer: caps.supports(SessionCapability::TalkToViewer),
         }
     }
 
@@ -315,7 +320,7 @@ impl ViewerTools {
                 {
                     summary.cancel();
                 }
-                Some(SessionToolEvent::Permissions { snapshot, chat: self.chat.is_some(), summary: self.summary.is_some(), recording: self.consent.is_some(), annotation: caps.supports(SessionCapability::Annotation), pen: caps.supports(SessionCapability::PenInput), touch: caps.supports(SessionCapability::TouchInput) })
+                Some(SessionToolEvent::Permissions { snapshot, chat: self.chat.is_some(), summary: self.summary.is_some(), recording: self.consent.is_some(), annotation: caps.supports(SessionCapability::Annotation), pen: caps.supports(SessionCapability::PenInput), touch: caps.supports(SessionCapability::TouchInput), talk_to_host: caps.supports(SessionCapability::TalkToHost), talk_to_viewer: caps.supports(SessionCapability::TalkToViewer) })
             }
             MessageKind::SessionChat => {
                 let allowed = self.allowed(SessionPermission::CHAT);

@@ -305,6 +305,14 @@ impl HostCursor {
 
 /// What a host needs from its machine. The session calls these from one task, never concurrently.
 pub trait HostPlatform {
+    fn start_voice_capture(&mut self, _epoch: std::num::NonZeroU32) -> Result<AudioCapture> {
+        Err(DeskError::platform("本机麦克风不可用"))
+    }
+
+    fn start_voice_playback(&mut self, _epoch: std::num::NonZeroU32) -> Result<crate::audio_session::AudioPlayback> {
+        Err(DeskError::platform("本机语音播放不可用"))
+    }
+
     fn annotation(&mut self, _points: Option<&[crate::collaboration::Point]>) {}
     fn contacts(&mut self, _surface: crate::collaboration::Surface, _points: &[crate::collaboration::Point]) {}
 
@@ -590,6 +598,7 @@ struct HostSession<'a, P: HostPlatform> {
     /// `None` until the stream has started.
     state: Option<VideoStreamState>,
     collaboration: Option<crate::collaboration::Receiver>,
+    voice: crate::collaboration::Voice,
     collaboration_started: Instant,
     binding_generation: u32,
     capture_generation: Option<std::num::NonZeroU32>,
@@ -747,6 +756,7 @@ async fn run_session<P: HostPlatform>(
         video_codec: VideoCodec::H264,
         state: None,
         collaboration: None,
+        voice: Default::default(),
         collaboration_started: Instant::now(),
         binding_generation: 0,
         capture_generation: None,
@@ -787,6 +797,8 @@ async fn run_session<P: HostPlatform>(
         Err(wait) => return session.end_for_desktop(wait).await,
     };
     if assist.is_none() {
+        let _ = session.voice.release(session.tools.as_ref().map(|tools| tools.snapshot().revision), &peer);
+        session.voice.stop_playback();
         session.release_input();
         session.platform.clear_session_effects();
         if session.lock_on_disconnect && session.platform.supports_session_lock() && session.platform.desktop_status().is_ok() {
@@ -894,6 +906,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 },
                 _ = tokio::time::sleep_until(media_deadline.unwrap_or(start_by)), if !self.paused && media_deadline.is_some() => self.tick_media(),
                 _ = tokio::time::sleep_until(gesture_check.unwrap_or(start_by)), if gesture_check.is_some() => { self.platform.check_gestures(); Ok(()) }
+                voice = self.voice.next() => {
+                    self.voice_capture_event(voice, events);
+                    Ok(())
+                }
                 audio = self.audio.next() => self.audio.deliver(audio, self.paused, self.peer, self.media.datagram_audio.then_some(&self.datagrams)),
                 event = self.datagrams.next() => self.datagram_event(event).await,
                 _ = tokio::time::sleep_until(udp_by.unwrap_or(start_by)), if udp_by.is_some() && !self.paused => {
@@ -1703,6 +1719,19 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 }
                 Ok(())
             }
+            HostToolCommand::AllowTalkToHost(allow) | HostToolCommand::AllowTalkToViewer(allow) => {
+                let (capability, permission) = if matches!(command, HostToolCommand::AllowTalkToHost(_)) {
+                    (SessionCapability::TalkToHost, SessionPermission::TALK_TO_HOST)
+                } else {
+                    (SessionCapability::TalkToViewer, SessionPermission::TALK_TO_VIEWER)
+                };
+                if self.capabilities.supports(capability) {
+                    tools.allow_collaboration(permission, allow);
+                    self.publish_tool_policy(events)?;
+                }
+                Ok(())
+            }
+            HostToolCommand::TalkPressed(held) => self.hold_voice(held, events),
             HostToolCommand::AllowSummary(allow) => {
                 tools.allow_summary(allow);
                 self.update_tool_policy(events)
@@ -1970,6 +1999,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
         }).unwrap_or(0);
         let Some(receiver) = &mut self.collaboration else { return };
         let snapshot = tools.snapshot();
+        if !snapshot.permissions().contains(SessionPermission::VIEW | SessionPermission::TALK_TO_VIEWER) {
+            let _ = self.voice.release(Some(snapshot.revision), self.peer);
+        }
         let local = if self.options.allow_control { snapshot.permissions() } else {
             snapshot.permissions().removing(SessionPermission::INPUT)
         };
@@ -1979,12 +2011,50 @@ impl<P: HostPlatform> HostSession<'_, P> {
             match effect {
                 Effect::Clear => self.platform.annotation(None),
                 Effect::Contacts(surface, points) => self.platform.contacts(surface, &points),
+                Effect::StopTalk => self.voice.stop_playback(),
                 _ => {}
             }
         }
     }
 
-    fn receive_surface(&mut self, message: &Message) -> Result<()> {
+    fn hold_voice(&mut self, held: bool, events: &impl Fn(HostEvent)) -> Result<()> {
+        let Some(tools) = &self.tools else { return Ok(()) };
+        if !held {
+            if self.voice.held() {
+                events(HostEvent::Tool(SessionToolEvent::Status("麦克风已关闭".into())));
+            }
+            return self.voice.release(Some(tools.snapshot().revision), self.peer);
+        }
+        let required = SessionPermission::VIEW | SessionPermission::TALK_TO_VIEWER;
+        if self.capabilities.supports(SessionCapability::TalkToViewer)
+            && let Some(ticket) = tools.authorize(required)
+            && let Some(Err(error)) = tools.commit(&ticket, required, || self.voice.hold(|epoch| self.platform.start_voice_capture(epoch)))
+        {
+            events(HostEvent::Tool(SessionToolEvent::Status(error.to_string())));
+        }
+        Ok(())
+    }
+
+    fn voice_capture_event(&mut self, event: crate::audio_session::CaptureEvent, events: &impl Fn(HostEvent)) {
+        let Some(tools) = &self.tools else { return };
+        let required = SessionPermission::VIEW | SessionPermission::TALK_TO_VIEWER;
+        let ready = matches!(event, crate::audio_session::CaptureEvent::Ready);
+        let result = tools.authorize(required).and_then(|ticket| {
+            let revision = tools.snapshot().revision;
+            tools.commit(&ticket, required, || self.voice.deliver(event, revision, self.peer))
+        });
+        match result {
+            Some(Ok(())) if ready => events(HostEvent::Tool(SessionToolEvent::Status("麦克风已开启 · 松开 F8 关闭".into()))),
+            Some(Err(error)) => {
+                let _ = self.voice.release(Some(tools.snapshot().revision), self.peer);
+                events(HostEvent::Tool(SessionToolEvent::Status(error.to_string())));
+            }
+            None => { let _ = self.voice.release(Some(tools.snapshot().revision), self.peer); }
+            _ => {}
+        }
+    }
+
+    fn receive_collaboration(&mut self, message: &Message, events: &impl Fn(HostEvent)) -> Result<()> {
         use crate::collaboration::{Access, Effect};
         self.refresh_collaboration();
         let Some((tools, receiver)) = self.tools.as_ref().zip(self.collaboration.as_mut()) else { return Ok(()) };
@@ -2000,7 +2070,13 @@ impl<P: HostPlatform> HostSession<'_, P> {
                         self.platform.contacts(surface, &points);
                         continue;
                     }
-                    _ => continue,
+                    voice => {
+                        if let Err(error) = self.voice.play(voice, |epoch| self.platform.start_voice_playback(epoch)) {
+                            self.voice.stop_playback();
+                            events(HostEvent::Tool(SessionToolEvent::Status(error.to_string())));
+                        }
+                        continue;
+                    }
                 }
                 self.peer.send(message)?;
             }
@@ -2025,7 +2101,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 if let Some(reply) = self.capabilities.receive(&message.payload)? {
                     self.peer.send(&reply)?;
                 }
-                if [SessionCapability::Annotation, SessionCapability::PenInput, SessionCapability::TouchInput].into_iter().any(|cap| self.capabilities.supports(cap)) {
+                if crate::collaboration::negotiated(&self.capabilities) {
                     self.collaboration = Some(crate::collaboration::Receiver::new(crate::collaboration::Access::new(&self.capabilities)));
                 }
                 if let Some(scope) = self.assist {
@@ -2037,7 +2113,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     self.publish_tool_policy(events)?;
                 }
             }
-            MessageKind::AnnotationUpdate | MessageKind::TouchUpdate | MessageKind::PenUpdate => self.receive_surface(&message)?,
+            MessageKind::AnnotationUpdate | MessageKind::TouchUpdate | MessageKind::PenUpdate | MessageKind::TalkControl | MessageKind::TalkFrame => {
+                self.receive_collaboration(&message, events)?;
+            }
             MessageKind::SessionChat => {
                 if let Some(tools) = &mut self.tools
                     && let Some(event) = tools.receive_chat(&message)?

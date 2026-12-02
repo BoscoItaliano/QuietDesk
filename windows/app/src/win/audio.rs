@@ -1,4 +1,4 @@
-//! Shared-mode audio on the default render endpoint. The capture client taps its system mix.
+//! Shared-mode WASAPI playback, system loopback, and push-to-talk microphone capture.
 use quietdesk_core::audio::{AudioEncoder, AudioPacket, AudioPlayout, CHANNELS, FRAMES_PER_PACKET, INTERLEAVED_SAMPLES, SAMPLE_RATE};
 use quietdesk_core::audio_session::{AudioCapture, AudioPlayback, AudioRunState, CaptureEvent, CaptureWorker, PlaybackEvent, PlaybackWorker};
 use quietdesk_core::error::{DeskError, Result};
@@ -12,13 +12,27 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, Co
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Error as WinError, Interface, Result as WinResult};
 
+#[derive(Clone, Copy)]
+enum CaptureSource {
+    System,
+    Microphone,
+}
+
 pub(super) fn start_capture(epoch: NonZeroU32, redundant: bool, paused: bool) -> Result<AudioCapture> {
+    open_capture(epoch, redundant, paused, CaptureSource::System)
+}
+
+pub(super) fn start_microphone(epoch: NonZeroU32) -> Result<AudioCapture> {
+    open_capture(epoch, false, false, CaptureSource::Microphone)
+}
+
+fn open_capture(epoch: NonZeroU32, redundant: bool, paused: bool, source: CaptureSource) -> Result<AudioCapture> {
     let (capture, worker) = AudioCapture::channel(paused);
     std::thread::Builder::new()
         .name("quietdesk-audio-capture".into())
         .spawn(move || {
             let events = worker.events.clone();
-            if let Err(error) = capture_worker(epoch, redundant, worker) {
+            if let Err(error) = capture_worker(epoch, redundant, worker, source) {
                 let _ = events.blocking_send(CaptureEvent::Failed(error));
             }
         })
@@ -40,16 +54,19 @@ pub(super) fn start_playback(epoch: NonZeroU32, paused: bool) -> Result<AudioPla
     Ok(playback)
 }
 
-fn capture_worker(epoch: NonZeroU32, redundant: bool, worker: CaptureWorker) -> Result<()> {
+fn capture_worker(epoch: NonZeroU32, redundant: bool, worker: CaptureWorker, source: CaptureSource) -> Result<()> {
     let CaptureWorker { events, paused } = worker;
     let mut capture = Capture { encoder: AudioEncoder::new(epoch, redundant)?, pcm: [0.0; INTERLEAVED_SAMPLES], filled: 0, events };
-    run(&mut capture, paused)
+    match source {
+        CaptureSource::System => run(&mut capture, paused, eRender, eConsole, AUDCLNT_STREAMFLAGS_LOOPBACK),
+        CaptureSource::Microphone => run(&mut capture, paused, eCapture, eCommunications, 0),
+    }
 }
 
 fn playback_worker(epoch: NonZeroU32, worker: PlaybackWorker) -> Result<()> {
     let PlaybackWorker { packets, events, paused } = worker;
     let mut playback = Playback { decoder: AudioPlayout::new(epoch)?, epoch, packets, events, staged: None };
-    run(&mut playback, paused)
+    run(&mut playback, paused, eRender, eConsole, 0)
 }
 
 struct Apartment;
@@ -178,7 +195,6 @@ impl From<DeskError> for PumpError {
 
 trait Pump {
     type Service: Interface;
-    const FLAGS: u32;
     fn ready(&self) -> bool;
     fn clear(&mut self) -> Result<()>;
     /// Returns true when the engine already has another packet to service.
@@ -189,11 +205,11 @@ fn device_error(error: WinError) -> DeskError {
     DeskError::platform(format!("系统声音设备不可用（0x{:08X}）", error.code().0))
 }
 
-fn run<P: Pump>(pump: &mut P, mut paused: watch::Receiver<AudioRunState>) -> Result<()> {
+fn run<P: Pump>(pump: &mut P, mut paused: watch::Receiver<AudioRunState>, flow: EDataFlow, role: ERole, flags: u32) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(device_error)?;
     let _apartment = Apartment;
     let devices: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) }.map_err(device_error)?;
-    let default = || unsafe { devices.GetDefaultAudioEndpoint(eRender, eConsole) };
+    let default = || unsafe { devices.GetDefaultAudioEndpoint(flow, role) };
     let runtime = tokio::runtime::Builder::new_current_thread().build().map_err(|_| DeskError::platform("无法等待声音设备恢复"))?;
     let mut ready = false;
     let mut last_recovery = None;
@@ -204,7 +220,7 @@ fn run<P: Pump>(pump: &mut P, mut paused: watch::Receiver<AudioRunState>) -> Res
         let state = *paused.borrow_and_update();
         if !ready || !state.paused {
             let device = default().map_err(device_error)?;
-            let stream = Stream::open(&device, P::FLAGS, state.revision).map_err(device_error)?;
+            let stream = Stream::open(&device, flags, state.revision).map_err(device_error)?;
             if !state.paused {
                 unsafe { stream.client.Start() }.map_err(device_error)?;
             }
@@ -264,7 +280,6 @@ struct Capture {
 
 impl Pump for Capture {
     type Service = IAudioCaptureClient;
-    const FLAGS: u32 = AUDCLNT_STREAMFLAGS_LOOPBACK;
     fn ready(&self) -> bool {
         self.events.blocking_send(CaptureEvent::Ready).is_ok()
     }
@@ -329,7 +344,6 @@ struct Playback {
 
 impl Pump for Playback {
     type Service = IAudioRenderClient;
-    const FLAGS: u32 = 0;
     fn ready(&self) -> bool {
         self.events.blocking_send(PlaybackEvent::Ready).is_ok()
     }

@@ -41,7 +41,7 @@ use windows::Win32::UI::Input::HRAWINPUT;
 use windows::Win32::UI::Input::Pointer::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetFocus, GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F10, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F8, VK_F10, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
     VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -257,6 +257,9 @@ struct Canvas {
     annotation_points: Vec<Mark>,
     marking: bool,
     marker_down: bool,
+    voice_out: bool,
+    voice_held: bool,
+    voice_in: bool,
     annotation_sequence: u64,
     annotation_time: Option<Instant>,
     contact_paced: [Option<Instant>; 2],
@@ -423,6 +426,9 @@ pub(super) fn open(
             annotation_points: Vec::new(),
             marking: false,
             marker_down: false,
+            voice_out: false,
+            voice_held: false,
+            voice_in: false,
             annotation_sequence: 0,
             annotation_time: None,
             contact_paced: [None; 2],
@@ -676,6 +682,25 @@ impl Canvas {
             .then_some((generation, stream))
     }
 
+    fn talk_key(&mut self, down: bool, repeated: bool) -> bool {
+        if !self.voice_held && (!self.voice_out || !self.extension_tools.allowed(SessionPermission::TALK_TO_HOST)) {
+            return false;
+        }
+        if down && !repeated && !self.voice_held {
+            self.voice_held = true;
+            self.send(ViewerCommand::TalkPressed(true));
+        } else if !down {
+            self.stop_talk();
+        }
+        true
+    }
+
+    fn stop_talk(&mut self) {
+        if std::mem::take(&mut self.voice_held) {
+            self.send(ViewerCommand::TalkPressed(false));
+        }
+    }
+
     fn annotation_target(&self) -> Option<(u32, MediaStreamId)> {
         self.surface_target().filter(|_| self.extension_tools.allowed(SessionPermission::ANNOTATE))
     }
@@ -858,6 +883,8 @@ impl Canvas {
             (MENU_REMOTE_AUDIO, self.supports_audio && !self.audio_pending, self.audio_playing),
             (MENU_ANNOTATE, self.annotation_target().is_some(), self.marking),
             (MENU_CLEAR_ANNOTATION, self.annotation_target().is_some(), false),
+            (MENU_TALK, self.extension_tools.allowed(SessionPermission::TALK_TO_HOST), self.voice_out),
+            (MENU_LISTEN, self.extension_tools.allowed(SessionPermission::TALK_TO_VIEWER), self.voice_in),
         ] {
             self.chrome.set_action(id, self.connected && supported, selected);
         }
@@ -1246,6 +1273,9 @@ impl Canvas {
         if !down {
             self.held.remove(&(scan_code, extended));
         }
+        if physical_key == VK_F8.0 && self.talk_key(down, repeat) {
+            return true;
+        }
         let (control, alt) =
             (self.held.contains(&(0x1D, false)) || self.held.contains(&(0x1D, true)), self.held.contains(&(0x38, false)) || self.held.contains(&(0x38, true)));
         if control && alt && down && (virtual_key == u32::from(VK_RETURN.0) || virtual_key == u32::from(VK_ESCAPE.0)) {
@@ -1316,6 +1346,9 @@ impl Canvas {
             self.annotation_canvas = None;
             self.annotation_points.clear();
             self.marking = false;
+            self.voice_held = false;
+            self.voice_out = false;
+            self.voice_in = false;
             self.annotation_sequence = 0;
             self.release();
             self.paused = false;
@@ -1532,6 +1565,13 @@ impl Canvas {
                     self.marking = false;
                     self.marker_down = false;
                 }
+                if !self.extension_tools.allowed(SessionPermission::TALK_TO_HOST) {
+                    self.stop_talk();
+                    self.voice_out = false;
+                }
+                if !self.extension_tools.allowed(SessionPermission::TALK_TO_VIEWER) && std::mem::take(&mut self.voice_in) {
+                    self.send(ViewerCommand::ListenToVoice(false));
+                }
                 if (!self.pen.is_empty() && !self.precise_enabled(RemoteSurface::Pen))
                     || (!self.touches.is_empty() && !self.precise_enabled(RemoteSurface::Touch))
                 {
@@ -1694,6 +1734,20 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         }
         if message == WM_COMMAND {
             let id = wparam.0 & 0xFFFF;
+            (*canvas).stop_talk();
+            if matches!(id, MENU_TALK | MENU_LISTEN) {
+                let current = &mut *canvas;
+                if id == MENU_TALK && current.extension_tools.allowed(SessionPermission::TALK_TO_HOST) {
+                    current.voice_out = !current.voice_out;
+                    current.stop_talk();
+                    current.set_status(if current.voice_out { "在画面窗口内按住 F8 说话" } else { "本机麦克风已关闭" });
+                } else if id == MENU_LISTEN && current.extension_tools.allowed(SessionPermission::TALK_TO_VIEWER) {
+                    current.voice_in = !current.voice_in;
+                    current.send(ViewerCommand::ListenToVoice(current.voice_in));
+                    current.set_status(if current.voice_in { "已开启接收远端语音" } else { "已关闭接收远端语音" });
+                }
+                return LRESULT(0);
+            }
             if matches!(id, MENU_ANNOTATE | MENU_CLEAR_ANNOTATION) {
                 let current = &mut *canvas;
                 if current.annotation_target().is_some() {
@@ -1886,6 +1940,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 canvas.draw();
             }
             WM_KILLFOCUS => {
+                canvas.stop_talk();
                 canvas.release();
                 canvas.draw();
             }
@@ -2095,6 +2150,12 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 }
             }
             // Without the hook, keys still arrive as messages, minus the ones Windows keeps.
+            WM_KEYDOWN | WM_KEYUP if canvas.hook.is_none() && wparam.0 == usize::from(VK_F8.0) && canvas.voice_out => {
+                if canvas.talk_key(message == WM_KEYDOWN, lparam.0 & (1 << 30) != 0) {
+                    return LRESULT(0);
+                }
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP if canvas.hook.is_none() && canvas.controlling() && canvas.owns_input() => {
                 let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
                 if !canvas.key(wparam.0 as u32, ((lparam.0 >> 16) & 0xFF) as u32, lparam.0 & (1 << 24) != 0, down) {

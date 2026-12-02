@@ -1027,10 +1027,14 @@ impl<S: ViewerSink> Drop for WindowsViewer<S> {
 }
 
 impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
+    fn start_voice_capture(&mut self, epoch: std::num::NonZeroU32) -> Result<quietdesk_core::audio_session::AudioCapture> {
+        super::audio::start_microphone(epoch)
+    }
+
     fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
         if self.sink.session_tools() {
             use quietdesk_core::capabilities::SessionCapability::*;
-            &[SessionPermissions, TextChat, SystemSummary, QualityPreset, RecordingConsent, Annotation, PenInput, TouchInput]
+            &[SessionPermissions, TextChat, SystemSummary, QualityPreset, RecordingConsent, Annotation, PenInput, TouchInput, TalkToHost, TalkToViewer]
         } else {
             &[quietdesk_core::capabilities::SessionCapability::QualityPreset]
         }

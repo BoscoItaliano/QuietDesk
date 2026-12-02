@@ -989,6 +989,14 @@ async fn display_topology(commands: &Sender<Command>) -> Result<HostDisplays> {
 }
 
 impl HostPlatform for WindowsHost {
+    fn start_voice_capture(&mut self, epoch: NonZeroU32) -> Result<quietdesk_core::audio_session::AudioCapture> {
+        super::audio::start_microphone(epoch)
+    }
+
+    fn start_voice_playback(&mut self, epoch: NonZeroU32) -> Result<quietdesk_core::audio_session::AudioPlayback> {
+        super::audio::start_playback(epoch, false)
+    }
+
     fn contacts(&mut self, surface: quietdesk_core::collaboration::Surface, points: &[quietdesk_core::collaboration::Point]) {
         let bounds = self.input_bounds();
         let can_inject = self.desktop.check().is_ok() && !*self.input_suspended.lock().unwrap();
@@ -1077,6 +1085,8 @@ impl HostPlatform for WindowsHost {
                 SessionCapability::Annotation,
                 SessionCapability::PenInput,
                 SessionCapability::TouchInput,
+                SessionCapability::TalkToHost,
+                SessionCapability::TalkToViewer,
                 SessionCapability::TextChat,
                 SessionCapability::SystemSummary,
                 SessionCapability::QualityPreset,
