@@ -57,7 +57,7 @@
 | [RWP-37　Android 标注、手写笔、触控与语音](cards/RWP-37.md) | 移动 | RWP-15、RWP-33 | Android 画布、笔触、标注及独立音轨已合入，隔离 AVD 已验，真机待验 |
 | [RWP-38　授权的交互式终端](cards/RWP-38.md) | 桌面 | RWP-18 | 待领取 |
 | [RWP-39　HTTP CONNECT、SOCKS5 与线路诊断](cards/RWP-39.md) | 网络 | RWP-03 | 四端三类出站代理配置已合入，认证与必经代理隔离测试通过；真机凭据和切网待验 |
-| [RWP-40　看远端摄像头与 PDF 打印](cards/RWP-40.md) | 桌面 | RWP-18、RWP-33 | Mac 桌面端摄像头共享和 PDF 打印已合入，合成回归通过，真实设备、系统面板与打包待验 |
+| [RWP-40　看远端摄像头与 PDF 打印](cards/RWP-40.md) | 桌面 | RWP-18、RWP-33 | Mac 桌面端两项流程及 Universal 临时签名包已验，真实外设、系统面板与正式签名待验 |
 | [RWP-41　协作与会话工具联调](cards/RWP-41.md) | 质量 | RWP-32、RWP-34、RWP-35、RWP-36、RWP-37、RWP-38、RWP-39、RWP-40 | 待领取 |
 
 ## D　显示、编解码与游戏
@@ -89,20 +89,20 @@
 | --- | --- | --- | --- |
 | [RWP-55　Linux 工程、打包与账号内核接入](cards/RWP-55.md) | Linux | RWP-01 | Linux 原生 CLI、账户桥与 amd64 deb 已合入；尝试联网需真实 Linux 验证 |
 | [RWP-56　Linux 原生主控](cards/RWP-56.md) | Linux | RWP-55 | Ubuntu ARM64 GNU ELF、桌面 deb 及 X11/Weston 的 TLS 首帧、控制撤销与会话结束已实测，amd64 桌面包和实机互通待验 |
-| [RWP-57　Linux X11 被控](cards/RWP-57.md) | Linux | RWP-55 | 待领取 |
+| [RWP-57　Linux X11 被控](cards/RWP-57.md) | Linux | RWP-55 | 开发中，X11 登录会话共享与本机撤销 |
 | [RWP-58　Wayland 被控与恢复边界](cards/RWP-58.md) | Linux | RWP-55 | 待领取 |
 | [RWP-59　浏览器端到端互通原型](cards/RWP-59.md) | Web | RWP-01 | 双浏览器原型已验；新版主机 WebRTC 配对方案已选定 |
 | [RWP-60　中继浏览器入口和短期网页设备](cards/RWP-60.md) | Web | RWP-59、RWP-04 | 新版主机配对、短期浏览器身份及账号会合已合并；生产 HTTPS、双公网待验 |
 | [RWP-61　网页主控首个闭环](cards/RWP-61.md) | Web | RWP-60 | 已合入，Chrome/WebKit 账号会话、持续键鼠和撤回已验；正式 Safari 与公网待验 |
 | [RWP-62　网页端文件、剪贴板与协作](cards/RWP-62.md) | Web | RWP-61、RWP-18 | 已合入，双浏览器通过逐项授权、文件中断与协作回环；系统采音和物理多屏待验 |
-| [RWP-63　iPhone/iPad 发起仅观看共享](cards/RWP-63.md) | 移动 | RWP-01、RWP-03 | 待领取 |
+| [RWP-63　iPhone/iPad 发起仅观看共享](cards/RWP-63.md) | 移动 | RWP-01、RWP-03 | 开发中，ReplayKit 主动发起的仅观看共享 |
 | [RWP-64　新平台互通与可用性表](cards/RWP-64.md) | 质量 | RWP-56、RWP-57、RWP-58、RWP-62、RWP-63 | 待领取 |
 
 ## G　工程、国际化与基础验收
 
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
-| [RWP-65　分拆 DeskModel 与观察范围](cards/RWP-65.md) | Apple | RWP-02、RWP-03 | 待领取 |
+| [RWP-65　分拆 DeskModel 与观察范围](cards/RWP-65.md) | Apple | RWP-02、RWP-03 | 开发中，状态归属与界面更新测量 |
 | [RWP-66　Swift 严格并发与采集生命周期](cards/RWP-66.md) | Apple | RWP-65 | 待领取 |
 | [RWP-67　macOS、iOS 国际化与无障碍](cards/RWP-67.md) | Apple | RWP-02 | 待领取 |
 | [RWP-68　Windows、Android、Web 国际化](cards/RWP-68.md) | 桌面 | RWP-18、RWP-62 | 待领取 |
@@ -208,11 +208,14 @@
 - **42** 的 `e42fb02` 增加 Mac 启动时对上次临时显示模式的核对，`3ed2679` 增加 Windows 现场批准的会话内模式切换及常规恢复。Windows 进程强制退出可能留下临时模式，此时需在系统显示设置中核对。[两端恢复边界](rwp42-display-modes.md)
 - **48–54** 在 `dc94c1c` 加入 Windows/Android 以团队授权作为普通桌面被控端。遇必须在编码前烧录水印的策略，两者拒绝准入。部署入组为 027。RWP-54 的隔离矩阵与 026↔027 演练已合入，企业上线仍需执行现场验证；正式恢复命令在发布恢复库前通过 `3a6f2dc` 封存快照内的管理令牌。[企业验收矩阵](rwp54-enterprise-acceptance.md)
 - **55** 的 `7ff867d` 交付可重复打包的 Debian amd64 原生 CLI 与账户桥。ELF 启动打印版本，隔离 dpkg 检查安装/升级/卸载。Linux 实际账户与 LAN 网络、桌面和其他发行版待验。[Linux 构建与操作](../../linux/README.md)
-- **56** 的 `c3ea48c` 和 `852047a` 增加 Linux 主控窗口、桌面入口和 Debian 构建选项。原生 Linux 适配层在 Ubuntu ARM64 的 Xvfb 下验证了 H.264 解码和渲染、合成按键、缩放及虚拟音频。完整 Linux 桌面程序链接、Debian 安装包和原生 Wayland 仍待验。[Linux 构建和验收边界](../../linux/README.md)
-- **40** 的 `7c7c9b8`、`4ac1ca5`、`aa53df4` 实现 Mac 现场批准与持续状态提示的摄像头共享，并将显式选择和接受的 PDF 交给主控系统打印面板。摄像头和 PDF 的模拟复跑通过，实体设备、Universal 打包及签名待验。[外设权限与复验](../../protocol/SessionPeripherals.md)
+- **56** 的 `c3ea48c` 和 `852047a` 增加 Linux 主控窗口、桌面入口和 Debian 构建选项。原生 Linux 适配层在 Ubuntu ARM64 的 Xvfb 下验证了 H.264 解码和渲染、合成按键、缩放及虚拟音频。后续 ARM64 桌面包和软件 EGL 下的 Wayland 已通过 RWP-56 复验，amd64 桌面包仍待验。[Linux 构建和验收边界](../../linux/README.md)
+- **40** 的 `7c7c9b8`、`4ac1ca5`、`aa53df4` 实现 Mac 现场批准与持续状态提示的摄像头共享，并将显式选择和接受的 PDF 交给主控系统打印面板。摄像头和 PDF 的模拟复跑通过，实体设备和正式签名待验。[外设权限与复验](../../protocol/SessionPeripherals.md)
 - **70** 的 `a4abb608` 加入组织服务台。转派会在同一事务里撤销旧邀请及续租资格，新技术员由受助人重新批准。迁移 `028` 启用工单，恢复快照时封存其中仍活跃的工单协助授权。旧客户端实机停画时点待验。[任务卡](cards/RWP-70.md)
 
 - **43** 的 `303d4e8` 增加 Windows 管理员本机临时设备验收入口。父任务复跑了独占、启动失败与进程退出三项模拟检查，x64 和 ARM64 验收工具均通过交叉编译检查。实际桌面输出依赖单独部署的受支持签名驱动，须在 Windows 现场验证。Mac 可选择系统已提供的外接显示器或 Sidecar 输出。[部署与回退边界](rwp43-temporary-displays.md)
+
+- **40 / 42 / 70 集成包**绑定 `7c5cd33`。在 Apple 芯片 Mac 上验证普通与受管预览默认入口、摄像头/PDF 合成流程、转派后旧查看端断开与现场重新批准。两个 helper 和主程序的双架构均已核验。Intel 实机、实际外设、TCC 与正式签名待验。
+- **56** 在 `4302959` 合入 GNU 链接顺序及 Debian EGL/GLES 依赖修复。Ubuntu 24.04.3 ARM64 上从安装后的桌面入口在 X11 与 Weston 各显示 H.264 首帧。撤销控制后保持观看，挂断后清除画面。硬件 GPU、amd64 桌面包与实际 Mac/Windows 被控端仍待验。[Linux 主控验收](cards/RWP-56.md)
 
 ## 领取登记
 
