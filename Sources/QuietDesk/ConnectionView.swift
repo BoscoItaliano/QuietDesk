@@ -93,7 +93,7 @@ struct ConnectionView: View {
     }
 
     private var accountDevices: [AccountPeerState]? {
-        guard let snapshot = account.snapshot, snapshot.phase == .loggedIn else { return nil }
+        guard let snapshot = account.snapshot, [.loggedIn, .suspended].contains(snapshot.phase) else { return nil }
         return snapshot.devices.filter { !$0.isSelf }
     }
 
@@ -101,8 +101,9 @@ struct ConnectionView: View {
         guard let accountDevices else { return model.connections }
         return model.connections.filter { record in
             !accountDevices.contains { peer in
-                record.address == "qd:\(peer.nid)" || peer.matchesSavedDeviceID(record.deviceID) ||
-                    (record.deviceID != nil && record.deviceID == models.services.nativeID(forAccountPeer: peer.uuid))
+                peer.matchesSavedDeviceID(record.deviceID) ||
+                    (peer.nativeDeviceID == nil && record.deviceID != nil &&
+                     record.deviceID == models.services.nativeID(forAccountPeer: peer.uuid))
             }
         }
     }
@@ -249,6 +250,8 @@ struct ConnectionView: View {
             fileTransferRecordRequest: $fileTransferRecordRequest,
             hasFileTransferCredential: models.canOpenFileTransferWithoutPrompt,
             accountDevices: accountDevices,
+            accountBook: account.addressBook,
+            accountDevicesOnline: account.snapshot?.phase == .loggedIn,
             openAccountDevice: { peer in _ = performAttempt { models.connectAccountDevice(peer) != nil } },
             openAccountFileTransfer: models.openFileTransfer,
             openIDConnect: { idConnectEntry = IDConnectEntry(nid: nil) },

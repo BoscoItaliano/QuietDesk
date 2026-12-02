@@ -26,12 +26,13 @@ struct MobileRootView: View {
     }
 
     private enum DeviceFilter: CaseIterable {
-        case saved, nearby
+        case saved, nearby, account
 
         var title: LocalizedStringKey {
             switch self {
             case .saved: "已保存"
             case .nearby: "附近设备"
+            case .account: "账号设备"
             }
         }
     }
@@ -387,6 +388,12 @@ struct MobileRootView: View {
                 switch filter {
                 case .saved: savedDeviceRows
                 case .nearby: nearbyDeviceRows
+                case .account:
+                    if AccountDirectoryMembership(account.snapshot) != nil {
+                        MobileAccountDevicesSection(account: account, query: viewModel.searchText) { viewModel.connectAccount($0) }
+                    } else {
+                        MobileEmptyState(title: "账号设备", message: "登录账号后可查看和同步设备。", symbol: "person.crop.circle")
+                    }
                 }
             }
         }

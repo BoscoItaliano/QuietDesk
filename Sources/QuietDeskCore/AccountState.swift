@@ -40,11 +40,14 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public let reports: Bool?
     public let mailConfigured: Bool?
     public let temporaryAssist: Bool?
+    public let addressBook: Bool?
+    public let wakeRelay: Bool?
     public let browserHost: Bool?
 
     public init(platformNetwork: Bool = false, platformRelay: Bool = false, idConnect: Bool = false,
                 personalLines: Bool = false, publicNodeSelection: Bool? = nil, reports: Bool? = nil,
-                mailConfigured: Bool? = nil, temporaryAssist: Bool? = nil, browserHost: Bool? = nil) {
+                mailConfigured: Bool? = nil, temporaryAssist: Bool? = nil, browserHost: Bool? = nil,
+                addressBook: Bool? = nil, wakeRelay: Bool? = nil) {
         self.platformNetwork = platformNetwork
         self.platformRelay = platformRelay
         self.idConnect = idConnect
@@ -53,6 +56,8 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
         self.reports = reports
         self.mailConfigured = mailConfigured
         self.temporaryAssist = temporaryAssist
+        self.addressBook = addressBook
+        self.wakeRelay = wakeRelay
         self.browserHost = browserHost
     }
 }
@@ -188,6 +193,12 @@ public struct AccountPublicNetworkState: Codable, Equatable, Sendable {
 
 public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
     public let uuid: UUID
+    public struct ManagedMachine: Codable, Equatable, Sendable {
+        public let id: UUID
+        public let onlineRole: String?
+    }
+
+    public let managedMachine: ManagedMachine?
     public let nativeDeviceID: UUID?
     public let nid: Int
     public let name: String
@@ -202,15 +213,16 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID { uuid }
 
     private enum CodingKeys: String, CodingKey {
-        case uuid, nativeDeviceID, nid, name, platform, model, appVersion, online, lastSeen, status
+        case uuid, nativeDeviceID, managedMachine, nid, name, platform, model, appVersion, online, lastSeen, status
         case isSelf = "self"
     }
 
     public init(uuid: UUID, nid: Int, name: String, platform: String, model: String = "",
                 appVersion: String = "", isSelf: Bool = false, online: Bool, lastSeen: Int64 = 0,
-                status: AccountDeviceStatus, nativeDeviceID: UUID? = nil) {
+                status: AccountDeviceStatus, nativeDeviceID: UUID? = nil, managedMachine: ManagedMachine? = nil) {
         self.uuid = uuid
         self.nativeDeviceID = nativeDeviceID
+        self.managedMachine = managedMachine
         self.nid = nid
         self.name = name
         self.platform = platform
@@ -221,6 +233,8 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
         self.lastSeen = lastSeen
         self.status = status
     }
+
+    public var bookReference: AccountDeviceReference { .init(.personal, uuid) }
 
     public func matchesSavedDeviceID(_ value: UUID?) -> Bool {
         guard let value else { return false }

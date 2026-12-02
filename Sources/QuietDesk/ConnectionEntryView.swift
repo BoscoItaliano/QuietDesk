@@ -245,6 +245,8 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     var fileTransferRecordRequest: Binding<UUID?> = .constant(nil)
     var hasFileTransferCredential: (ConnectionRecord) -> Bool = { _ in true }
     var accountDevices: [AccountPeerState]? = nil
+    var accountBook: AccountAddressBook? = nil
+    var accountDevicesOnline = true
     var openAccountDevice: (AccountPeerState) -> Void = { _ in }
     var openAccountFileTransfer: (AccountPeerState) -> Void = { _ in }
     var openIDConnect: (() -> Void)? = nil
@@ -355,8 +357,8 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     failureNotice(failure)
                 }
 
-                if selectedRecord == nil, let accountDevices {
-                    AccountDeviceSection(devices: accountDevices, locked: locked, openAccountDevice: openAccountDevice,
+                if selectedRecord == nil, let accountDevices, let accountBook {
+                    AccountDeviceSection(devices: accountDevices, book: accountBook, locked: locked || !accountDevicesOnline, openAccountDevice: openAccountDevice,
                                          openFileTransfer: openAccountFileTransfer)
                 }
                 if let selectedRecord {
