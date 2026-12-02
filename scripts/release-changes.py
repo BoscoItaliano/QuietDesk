@@ -136,6 +136,7 @@ RELAY_ONLY_EXACT_FILES = frozenset({
 
 IGNORED_EXACT_FILES = frozenset({
     "scripts/browser-host-checks.cjs",
+    "scripts/browser-account-checks.cjs",
     "protocol/README.md",
     "README.md",
     "README.en.md",

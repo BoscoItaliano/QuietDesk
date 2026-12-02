@@ -141,7 +141,12 @@ func newFixture(t *testing.T, withMail bool) *fixture {
 	return f
 }
 
-func (f *fixture) clock() time.Time { return time.Unix(f.now.Load(), 0) }
+func (f *fixture) clock() time.Time {
+	if unix := f.now.Load(); unix != 0 {
+		return time.Unix(unix, 0)
+	}
+	return time.Now()
+}
 
 func (f *fixture) update(change func(*config.Settings)) {
 	f.t.Helper()

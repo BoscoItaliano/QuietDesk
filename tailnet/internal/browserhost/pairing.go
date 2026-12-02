@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"quietdesk/account/wire"
 )
 
 const version = "quietdesk-webrtc-1"
@@ -24,6 +26,7 @@ const version = "quietdesk-webrtc-1"
 var b64 = base64.RawURLEncoding
 
 type config struct {
+	Target string `json:"target"`
 	Origin string `json:"origin"`
 	Signal string `json:"signal"`
 	Port   int    `json:"port"`
@@ -33,6 +36,7 @@ type config struct {
 }
 
 type invitation struct {
+	Target      string `json:"target,omitempty"`
 	Version     string `json:"version"`
 	Origin      string `json:"origin"`
 	Signal      string `json:"signal"`
@@ -71,6 +75,12 @@ func (c *config) validate() error {
 	u, _ := url.Parse(c.Origin)
 	if u.Path != "" {
 		return errors.New("controller origin must have no path")
+	}
+	if c.Target != "" {
+		signal, _ := url.Parse(c.Signal)
+		if !wire.ValidDeviceUUID(c.Target) || signal.Path != wire.BrowserSignalPrefix || c.Origin == signal.Scheme+"://"+signal.Host {
+			return errors.New("account signaling requires a separate controller origin")
+		}
 	}
 	if c.TURN != "" && ((!strings.HasPrefix(c.TURN, "turn:") && !strings.HasPrefix(c.TURN, "turns:")) ||
 		c.User == "" || c.Pass == "") {

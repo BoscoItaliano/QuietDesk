@@ -46,6 +46,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 	services.mountLines(mux)
 	services.mountSessions(mux)
 	services.mountAssist(mux)
+	services.mountBrowserHost(mux)
 	services.mountWeb(mux)
 	services.mountMetrics(mux)
 	services.startDirectory(options.Lifecycle)
@@ -75,6 +76,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		features.ManagedMachines = true
 		features.WakeRelay = true
 		features.AddressBook = true
+		features.BrowserHost = true
 		features.RelayConfigs = true
 		features.Reports = true
 		features.PersonalLines = settings.PersonalLines

@@ -195,7 +195,9 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
     }
 }
 
-(async () => {
+module.exports = {child, waitFor, lines, freePort, url, decode, scratch, children};
+
+if (require.main === module) (async () => {
     try {
         const port = await freePort();
         const origin = url(port);

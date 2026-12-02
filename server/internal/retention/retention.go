@@ -125,6 +125,7 @@ func pruneTokens(ctx context.Context, tx *sql.Tx, now time.Time, settings config
 		{"DELETE FROM device_approvals WHERE expires_at<=?", []any{cutoff}},
 		{"DELETE FROM invites WHERE expires_at<=? OR exhausted_at<=?", []any{cutoff, cutoff}},
 		{"DELETE FROM web_sessions WHERE expires_at<=? OR last_seen_at<=?", []any{cutoff, cutoff - 12*3600}},
+		{"DELETE FROM browser_host_sessions WHERE expires_at<=?", []any{now.Unix()}},
 		{"DELETE FROM request_nonces WHERE expires_ns<=?", []any{now.UnixNano()}},
 		{"DELETE FROM wake_jobs WHERE expires<=?", []any{now.Add(-24 * time.Hour).Unix()}},
 		{"DELETE FROM public_derp_usage_series WHERE day<=?", []any{now.Unix()/86400 - wire.PublicDERPUsageDays}},

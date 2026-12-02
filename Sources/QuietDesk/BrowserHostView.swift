@@ -6,6 +6,8 @@ import QuietDeskCore
 
 struct BrowserHostView: View {
     let blocked: Bool
+    @ObservedObject var account: AccountModel
+    @State private var accountSignaling = false
     @StateObject private var session = BrowserHostSession()
     @State private var configuration = BrowserHostConfiguration()
     @State private var upstreamPort = ""
@@ -24,6 +26,9 @@ struct BrowserHostView: View {
                             Image(nsImage: qr).interpolation(.none).resizable()
                                 .frame(width: 240, height: 240)
                                 .accessibilityLabel("网页配对二维码")
+                        }
+                        if invite.target != nil {
+                            Button("打开账户浏览器目录") { account.openPublicPage("/me/browser") }
                         }
                         Text(invite.fingerprint).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
                         DisclosureGroup("手动配对码") {
@@ -53,14 +58,25 @@ struct BrowserHostView: View {
                     DisclosureGroup("配置并创建一次性邀请") {
                         VStack(alignment: .leading, spacing: 8) {
                             TextField("可信网页来源（HTTPS）", text: $configuration.origin)
-                            TextField("信令代理地址（可选）", text: $configuration.signal)
-                            TextField("本机信令端口（代理部署时填写）", text: $upstreamPort)
+                            Toggle("通过账户服务转发信令", isOn: $accountSignaling)
+                            if accountSignaling {
+                                if account.snapshot?.phase != .loggedIn {
+                                    Text("请先在 QuietDesk 登录账户。")
+                                } else if account.snapshot?.server.features.browserHost != true {
+                                    Text("当前账户服务未提供浏览器接入。")
+                                }
+                            } else {
+                                TextField("信令代理地址（可选）", text: $configuration.signal)
+                                TextField("本机信令端口（代理部署时填写）", text: $upstreamPort)
+                            }
                             TextField("TURN 地址（可选）", text: $configuration.turn)
                             if !configuration.turn.isEmpty {
                                 TextField("TURN 用户名", text: $configuration.user)
                                 SecureField("TURN 密码", text: $configuration.pass)
                             }
-                            Button("创建邀请", action: start).disabled(blocked || configuration.origin.isEmpty)
+                            Button("创建邀请", action: start).disabled(blocked || configuration.origin.isEmpty ||
+                                (accountSignaling && (account.snapshot?.phase != .loggedIn ||
+                                    account.snapshot?.server.features.browserHost != true)))
                         }
                         .textFieldStyle(.roundedBorder)
                     }
@@ -111,11 +127,17 @@ struct BrowserHostView: View {
         }
         var cfg = configuration
         cfg.port = upstreamPort.isEmpty ? 0 : (Int(upstreamPort) ?? -1)
+        var rendezvous: BrowserHostRendezvous?
+        if accountSignaling, let snapshot = account.snapshot {
+            let connection = BrowserHostAccount(bridge: account.bridge, snapshot: snapshot)
+            connection.configure(&cfg)
+            rendezvous = { request in try await connection.exchange(request) }
+        }
         let dir = URL.applicationSupportDirectory
             .appendingPathComponent(AppDataLocation.folderName(), isDirectory: true)
             .appendingPathComponent("BrowserHost", isDirectory: true)
         do {
-            try session.start(cfg, stateDirectory: dir)
+            try session.start(cfg, stateDirectory: dir, rendezvous: rendezvous)
         } catch {
             session.stop(error.localizedDescription)
         }
