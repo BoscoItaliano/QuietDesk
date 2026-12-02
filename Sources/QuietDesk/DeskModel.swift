@@ -5976,10 +5976,11 @@ final class DeskModel: ObservableObject, Identifiable {
             let notification = try SessionTermination.read(message.payload)
             guard notification.operation == .ended else { throw DeskError.invalid("结束连接消息方向无效") }
             // Invalidate this attempt before the transport's EOF/failure or a relay fallback can retry it.
-            recordDisconnect(SessionTermination.hostEndedReason)
-            stop(reason: SessionTermination.hostEndedReason)
-            status = SessionTermination.hostEndedReason
-            connectionError = SessionTermination.hostEndedReason
+            let reason = notification.endReason
+            recordDisconnect(reason)
+            stop(reason: reason)
+            status = reason
+            connectionError = reason
         case .cursorControl:
             guard supportsIndependentCursor else { throw DeskError.invalid("光标功能未协商") }
             dataChannel?.flushCursorPosition()

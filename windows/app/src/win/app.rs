@@ -8,6 +8,7 @@ use super::account_synced_relay::HostRelay;
 pub use super::account_synced_relay::verify_relay_sync;
 use super::approved_connections::ApprovedConnections;
 use super::codec::{H264Decoder, MediaFoundation, Picture};
+use super::desktop_session::DesktopLease;
 pub use super::diagnostic_export::ControlRoute as DiagnosticControlRoute;
 use super::pipeline::WindowsHost;
 pub use super::tailnet::{TailnetRoute, ViewerTarget};
@@ -224,7 +225,13 @@ fn start_account_exchange(
     }
 }
 
-async fn settle_approval(mut pending: HostPending, address: Option<SocketAddr>, store: ApprovedConnections, notify: impl Fn(HostNotice)) -> Result<()> {
+async fn settle_approval(
+    mut pending: HostPending,
+    address: Option<SocketAddr>,
+    store: ApprovedConnections,
+    desktop: DesktopLease,
+    notify: impl Fn(HostNotice),
+) -> Result<()> {
     let (reply, decision) = oneshot::channel();
     notify(HostNotice::Approval(ConnectionApproval {
         name: pending.display_name().to_owned(),
@@ -233,10 +240,12 @@ async fn settle_approval(mut pending: HostPending, address: Option<SocketAddr>, 
         reply,
     }));
     let accepted = tokio::select! {
+        biased;
+        _ = desktop.clone().interrupted() => false,
         r = tokio::time::timeout(APPROVAL_TIMEOUT, decision) => matches!(r, Ok(Ok(true))),
         _ = pending.disconnected() => return Ok(()),
     };
-    if !accepted {
+    if !accepted || desktop.check().is_err() {
         return pending.finish(None).await;
     }
     let grant = match store.issue(pending.display_name()) {
@@ -418,12 +427,13 @@ pub(super) async fn serve_host_with_account(
     loop {
         let mut waiting = JoinSet::new();
         let mut approvals = JoinSet::new();
-        let (stream, grant, via_sync) = loop {
+        let (stream, grant, via_sync, desktop) = loop {
             tokio::select! {
                 accepted = accept_host(&listener, synced_relay.as_ref()) => {
                     if let Ok((tcp, via_sync)) = accepted && waiting.len() < 4 {
                         let opening = open_host_connection(tcp, acceptor.clone(), approved.clone(), host_name.clone(), account.clone(), via_sync);
-                        waiting.spawn(async move { opening.await.map(|opening| (opening, via_sync)) });
+                        let desktop = DesktopLease::acquire();
+                        waiting.spawn(async move { opening.await.map(|opening| (opening, via_sync, desktop)) });
                     }
                 }
                 command = commands.recv() => match command {
@@ -456,17 +466,17 @@ pub(super) async fn serve_host_with_account(
                     None => return,
                 },
                 secured = waiting.join_next(), if !waiting.is_empty() => match secured {
-                    Some(Ok(Ok((HostOpening::Control { stream, grant }, via_sync)))) => break (stream, grant, via_sync),
-                    Some(Ok(Ok((HostOpening::Approval { pending, address, store }, _)))) => {
-                        if approvals.is_empty() && Instant::now() >= next_approval {
+                    Some(Ok(Ok((HostOpening::Control { stream, grant }, via_sync, desktop)))) => break (stream, grant, via_sync, desktop),
+                    Some(Ok(Ok((HostOpening::Approval { pending, address, store }, _, desktop)))) => {
+                        if desktop.check().is_ok() && approvals.is_empty() && Instant::now() >= next_approval {
                             next_approval = Instant::now() + Duration::from_secs(5);
-                            approvals.spawn(settle_approval(*pending, address, store, notify.clone()));
+                            approvals.spawn(settle_approval(*pending, address, store, desktop, notify.clone()));
                         }
                     }
-                    Some(Ok(Ok((HostOpening::AccountExchange(tcp), _)))) => {
+                    Some(Ok(Ok((HostOpening::AccountExchange(tcp), _, _)))) => {
                         start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), notify.clone());
                     }
-                    Some(Ok(Ok((HostOpening::Standalone(role, id, stream), false)))) => {
+                    Some(Ok(Ok((HostOpening::Standalone(role, id, stream), false, _)))) => {
                         serve_standalone(&mut standalone, role, id, stream, account.clone(), input_suspended.clone(), notify.clone());
                     }
                     Some(Ok(Err(error))) => log::info!("a connection did not complete the pairing handshake: {error}"),
@@ -482,6 +492,10 @@ pub(super) async fn serve_host_with_account(
         };
         drop(approvals);
         drop(waiting);
+        if let Err(reason) = desktop.check() {
+            notify(HostNotice::Ended(reason.message().into()));
+            continue;
+        }
         let Some(session_activity) = activity.start_session() else { continue };
         let source = stream.get_ref().peer_addr().ok();
         let registration = source
@@ -541,7 +555,7 @@ pub(super) async fn serve_host_with_account(
         let (session_commands, queue) = mpsc::unbounded_channel();
         let current = options.lock().unwrap().clone();
         let rescan = session_commands.clone();
-        let mut platform = WindowsHost::start_notifying(current.preferred_display, move || rescan.send(HostCommand::RefreshDisplays).is_ok());
+        let mut platform = WindowsHost::start_notifying(current.preferred_display, desktop.clone(), move || rescan.send(HostCommand::RefreshDisplays).is_ok());
         platform.suspend_input_while(input_suspended.clone());
         let report = notify.clone();
         let saved = options.clone();
@@ -627,8 +641,9 @@ pub(super) async fn serve_host_with_account(
         drop(active);
         peer.finished().await;
         if let Some(mut id_session) = id_session.take() {
-            let lock = id_session.lock_after_session();
-            id_session.set_result(if revoking { "failed" } else { "ok" });
+            let available = desktop.check().is_ok();
+            let lock = available && id_session.lock_after_session();
+            id_session.set_result(if revoking || !available { "failed" } else { "ok" });
             drop(id_session);
             if lock && let Err(error) = super::inject::desktop_action(quietdesk_core::messages::RemoteDesktopAction::LockScreen) {
                 log::warn!("could not lock the workstation after an ID session: {error}");

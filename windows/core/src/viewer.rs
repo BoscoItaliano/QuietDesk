@@ -598,7 +598,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     return Err(DeskError::invalid("结束连接消息方向无效"));
                 }
                 self.host_ended = true;
-                return Err(DeskError::Network(HOST_ENDED_REASON.to_string()));
+                return Err(DeskError::Network(notice.desktop.map_or(HOST_ENDED_REASON, |state| state.message()).into()));
             }
             MessageKind::AudioControl if self.audio.supported => self.audio.status(&message, self.platform, self.paused, self.peer)?,
             MessageKind::AudioFrame if self.audio.supported => self.audio.frame(&message, self.paused, self.peer, self.platform)?,
@@ -685,7 +685,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             self.peer.order_input_echoes(MessageKind::Pong);
         }
         if hello.session_termination_v1 == Some(true) {
-            self.peer.send(&Message::json(MessageKind::SessionTermination, &SessionTermination { operation: TerminationOperation::Subscribe })?)?;
+            self.peer
+                .send(&Message::json(MessageKind::SessionTermination, &SessionTermination { operation: TerminationOperation::Subscribe, desktop: None })?)?;
         }
         if hello.control_status_updates == Some(true) {
             self.peer.send(&Message::empty(MessageKind::ControlStatus))?;
@@ -1667,7 +1668,7 @@ mod tests {
             "settings": quality, "canControl": false, "sessionTerminationV1": true});
         let (_controls, commands) = mpsc::unbounded_channel();
         let (_decoder, acknowledgements) = mpsc::unbounded_channel();
-        let termination = SessionTermination { operation: TerminationOperation::Ended };
+        let termination = SessionTermination { operation: TerminationOperation::Ended, desktop: None };
         events.try_send(PeerEvent::Message(Message::json(MessageKind::Hello, &hello).unwrap())).unwrap();
         let packet = VideoPacket::h264(1, EncodedFrame { sps: vec![0x67], pps: vec![0x68], avcc: vec![0, 0, 0, 1, 0x65] });
         events.try_send(PeerEvent::Message(Message::new(MessageKind::Video, packet.encode().unwrap()))).unwrap();

@@ -250,7 +250,8 @@ public final class MobileViewerSession: ObservableObject {
     private var connectedAtUptime: TimeInterval?
     private var hostSupportsPause = false
     @Published public private(set) var hostSupportsLiveSettings = false
-    private var hostEndedExplicitly = false
+    private var hostEndReason: String?
+    private var hostEndedExplicitly: Bool { hostEndReason != nil }
     private var hostUpdateRestartStartedAt: TimeInterval?
     private var isBackgrounded = false
     private var deferredReconnectReason: String?
@@ -320,7 +321,7 @@ public final class MobileViewerSession: ObservableObject {
         self.backoff.reset()
         self.decodedFrameCount = 0
         self.isPaused = false
-        self.hostEndedExplicitly = false
+        self.hostEndReason = nil
         self.hostUpdateRestartStartedAt = nil
         self.deferredReconnectReason = nil
         self.forceRelayNextAttempt = false
@@ -818,7 +819,7 @@ public final class MobileViewerSession: ObservableObject {
         needsIDCode = false
         roundTripMilliseconds = nil
         connectedAtUptime = nil
-        hostEndedExplicitly = false
+        hostEndReason = nil
         cursorState = CursorPresentationState()
         pendingCursorRequestID = nil
         cursorRequested = false
@@ -1688,7 +1689,7 @@ public final class MobileViewerSession: ObservableObject {
             case .sessionTermination:
                 let term = try SessionTermination.read(message.payload)
                 if term.operation == .ended {
-                    hostEndedExplicitly = true
+                    hostEndReason = term.endReason
                 }
 
             case .hostUpdateRestart:
@@ -1805,8 +1806,9 @@ public final class MobileViewerSession: ObservableObject {
             phase = .ended(reason: reason)
             return
         }
-        if hostEndedExplicitly {
-            phase = .ended(reason: SessionTermination.hostEndedReason)
+        if let hostEndReason {
+            mailbox.clear()
+            phase = .ended(reason: hostEndReason)
             return
         }
         if idRoute, (target?.recordID ?? savedIDRecordID).flatMap({ store?.secrets.loadIDApproval(for: $0) }) == nil {

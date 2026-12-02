@@ -2,6 +2,7 @@
 
 use super::capture::ScreenCapture;
 use super::codec::{H264Encoder, H264HardwareEncoder, MediaFoundation};
+use super::desktop_session::DesktopLease;
 use super::displays::{self, Display};
 use super::gesture_host::GestureHost;
 use super::gpu_video::GpuScaler;
@@ -13,6 +14,7 @@ use quietdesk_core::display::{DisplaySwitch, HostDisplays};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{FrameSink, FrameSubmission, HostCursorSample, HostPlatform, InputActionOutcome};
 use quietdesk_core::input::InjectOp;
+use quietdesk_core::messages::DesktopWait;
 use quietdesk_core::messages::{InputAction, RemoteDesktopAction, StreamSettings, VideoStreamState};
 use quietdesk_core::pixel::{Nv12Converter, draw_pointer};
 use quietdesk_core::session_permissions::SessionPermission;
@@ -28,6 +30,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::Interface;
 
 enum Command {
+    Stop,
     Size(Sender<Result<(u32, u32)>>),
     Displays(oneshot::Sender<Result<HostDisplays>>),
     SwitchDisplay(u32, StreamSettings, FrameSink, oneshot::Sender<Result<DisplaySwitch>>),
@@ -344,6 +347,7 @@ fn run(
     preferred: Option<u32>,
     capture_lost: impl Fn() -> bool,
     assist: Option<Arc<AssistScope>>,
+    desktop: DesktopLease,
 ) {
     let _com = Com::enter();
     let media = MediaFoundation::start();
@@ -385,6 +389,10 @@ fn run(
             Some(wait) => commands.recv_timeout(wait),
             None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
+        if desktop.check().is_err() {
+            *input_display.lock().unwrap() = None;
+            return;
+        }
         match command {
             Ok(Command::Size(reply)) => {
                 let _ = reply.send(open(&mut capture, &mut selected, sampler.as_ref(), paused).map(|(width, height)| (width as u32, height as u32)));
@@ -500,7 +508,7 @@ fn run(
                 })();
                 let _ = reply.send(result);
             }
-            Err(RecvTimeoutError::Disconnected) => return,
+            Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
         }
         let (Some(active), Some(screen), false) = (&mut stream, &mut capture, paused) else {
@@ -653,6 +661,7 @@ pub struct WindowsHost {
     gestures: GestureHost,
     input_display: Arc<Mutex<Option<Display>>>,
     input_suspended: Arc<Mutex<bool>>,
+    desktop: DesktopLease,
 }
 
 impl WindowsHost {
@@ -661,26 +670,32 @@ impl WindowsHost {
     }
 
     pub fn start(preferred: Option<u32>) -> Self {
-        Self::start_notifying(preferred, || false)
+        Self::start_notifying(preferred, DesktopLease::acquire(), || false)
     }
 
-    pub(super) fn start_notifying(preferred: Option<u32>, capture_lost: impl Fn() -> bool + Send + 'static) -> Self {
-        Self::start_capture(preferred, capture_lost, None)
+    pub(super) fn start_notifying(preferred: Option<u32>, desktop: DesktopLease, capture_lost: impl Fn() -> bool + Send + 'static) -> Self {
+        Self::start_capture(preferred, desktop, capture_lost, None)
     }
 
-    pub(super) fn start_assistance(scope: Arc<AssistScope>) -> Self {
-        Self::start_capture(None, || false, Some(scope))
+    pub(super) fn start_assistance(scope: Arc<AssistScope>, desktop: DesktopLease) -> Self {
+        Self::start_capture(None, desktop, || false, Some(scope))
     }
 
-    fn start_capture(preferred: Option<u32>, capture_lost: impl Fn() -> bool + Send + 'static, assist: Option<Arc<AssistScope>>) -> Self {
+    fn start_capture(
+        preferred: Option<u32>,
+        desktop: DesktopLease,
+        capture_lost: impl Fn() -> bool + Send + 'static,
+        assist: Option<Arc<AssistScope>>,
+    ) -> Self {
         let (commands, queue) = channel();
         let input_display = Arc::new(Mutex::new(None));
         let shared = input_display.clone();
+        let capture_desktop = desktop.clone();
         std::thread::Builder::new()
             .name("capture".to_string())
-            .spawn(move || run(queue, shared, preferred, capture_lost, assist))
+            .spawn(move || run(queue, shared, preferred, capture_lost, assist, capture_desktop))
             .expect("the capture thread starts");
-        Self { commands, buttons: inject::MouseButtons::default(), gestures: GestureHost::new(), input_display, input_suspended: Arc::default() }
+        Self { commands, buttons: inject::MouseButtons::default(), gestures: GestureHost::new(), input_display, input_suspended: Arc::default(), desktop }
     }
 
     pub(super) fn suspend_input_while(&mut self, suspended: Arc<Mutex<bool>>) {
@@ -699,6 +714,14 @@ async fn display_topology(commands: &Sender<Command>) -> Result<HostDisplays> {
 }
 
 impl HostPlatform for WindowsHost {
+    fn desktop_status(&self) -> std::result::Result<(), DesktopWait> {
+        self.desktop.check()
+    }
+
+    fn desktop_interrupted(&self) -> impl std::future::Future<Output = DesktopWait> + Send + 'static {
+        self.desktop.clone().interrupted()
+    }
+
     fn supports_audio_capture(&self) -> bool {
         true
     }
@@ -718,6 +741,9 @@ impl HostPlatform for WindowsHost {
     }
 
     fn check_gestures(&mut self) {
+        if self.desktop.check().is_err() {
+            return;
+        }
         if *self.input_suspended.lock().unwrap() {
             self.gestures.cancel();
             return;
@@ -746,6 +772,7 @@ impl HostPlatform for WindowsHost {
     }
 
     fn desktop_action(&mut self, action: RemoteDesktopAction) -> Result<()> {
+        self.desktop.check().map_err(|reason| DeskError::platform(reason.message()))?;
         if *self.input_suspended.lock().unwrap() {
             return Err(DeskError::invalid("本机正在确认端口映射"));
         }
@@ -757,6 +784,7 @@ impl HostPlatform for WindowsHost {
     }
 
     fn type_text(&mut self, text: &str, submit_return: bool) -> Result<usize> {
+        self.desktop.check().map_err(|reason| DeskError::platform(reason.message()))?;
         if *self.input_suspended.lock().unwrap() {
             return Err(DeskError::invalid("本机正在确认端口映射"));
         }
@@ -770,7 +798,10 @@ impl HostPlatform for WindowsHost {
     fn input_action(&mut self, action: InputAction) -> impl Future<Output = Result<InputActionOutcome>> + Send + 'static {
         let display = self.input_display.clone();
         let suspended = self.input_suspended.clone();
-        inject::input_action(action, move || !*suspended.lock().unwrap() && display.lock().unwrap().as_ref().is_some_and(Display::still_at_bounds))
+        let desktop = self.desktop.clone();
+        inject::input_action(action, move || {
+            desktop.check().is_ok() && !*suspended.lock().unwrap() && display.lock().unwrap().as_ref().is_some_and(Display::still_at_bounds)
+        })
     }
 
     async fn displays(&mut self) -> Result<Option<HostDisplays>> {
@@ -828,12 +859,29 @@ impl HostPlatform for WindowsHost {
     }
 
     fn inject(&mut self, operations: &[InjectOp]) -> bool {
+        if self.desktop.check().is_err() {
+            return false;
+        }
         if *self.input_suspended.lock().unwrap() {
             self.gestures.cancel();
             self.buttons.release_all();
             return false;
         }
         inject::inject(operations, self.input_bounds(), &mut self.buttons, &mut self.gestures)
+    }
+
+    fn release_input(&mut self, operations: &[InjectOp]) {
+        if self.desktop.check().is_ok() {
+            inject::inject(operations, self.input_bounds(), &mut self.buttons, &mut self.gestures);
+        } else {
+            self.gestures.discard();
+            let operations = operations.to_vec();
+            let mut buttons = std::mem::take(&mut self.buttons);
+            self.desktop.release_after_return(move || {
+                inject::release_keys(&operations);
+                buttons.release_all();
+            });
+        }
     }
 
     fn clipboard_text(&mut self) -> Option<String> {
@@ -845,8 +893,11 @@ impl HostPlatform for WindowsHost {
     }
 
     fn stop(&mut self) {
-        self.gestures.cancel();
-        self.buttons.release_all();
+        let _ = self.commands.send(Command::Stop);
+        if self.desktop.check().is_ok() {
+            self.gestures.cancel();
+            self.buttons.release_all();
+        }
     }
 }
 

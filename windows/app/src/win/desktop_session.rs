@@ -1,0 +1,259 @@
+use super::desktop_gate::DesktopState;
+use quietdesk_core::messages::DesktopWait;
+use std::cell::Cell;
+use std::mem::{size_of, size_of_val};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::watch;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::StationsAndDesktops::*;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, PWSTR, w};
+
+struct Monitor {
+    session: u32,
+    state: watch::Sender<DesktopState>,
+    releases: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+}
+
+static MONITOR: OnceLock<Monitor> = OnceLock::new();
+static STARTED: OnceLock<()> = OnceLock::new();
+thread_local! {
+    static LOGON: Cell<Option<i64>> = const { Cell::new(None) };
+    static ENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone)]
+pub(super) struct DesktopLease(Result<u64, DesktopWait>);
+
+impl DesktopLease {
+    pub(super) fn acquire() -> Self {
+        STARTED.get_or_init(|| {
+            let mut session = 0;
+            if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.is_err() || session == 0 {
+                return;
+            }
+            let (state, _) = watch::channel(DesktopState::new());
+            let monitor = MONITOR.get_or_init(|| Monitor { session, state, releases: Mutex::default() });
+            let (ready, started) = sync_channel(1);
+            if std::thread::Builder::new().name("desktop-session".into()).spawn(move || monitor.run(ready)).is_ok() {
+                let _ = started.recv_timeout(Duration::from_secs(2));
+            }
+        });
+        Self(MONITOR.get().ok_or(DesktopWait::Unavailable).and_then(|monitor| {
+            monitor.state.borrow().authorize().and_then(|generation| {
+                if !monitor.releases.lock().unwrap().is_empty() {
+                    return Err(DesktopWait::Unavailable);
+                }
+                monitor.live_desktop()?;
+                Ok(generation)
+            })
+        }))
+    }
+
+    pub(super) fn release_after_return(&self, release: impl FnOnce() + Send + 'static) {
+        if self.0.is_ok()
+            && let Some(monitor) = MONITOR.get()
+        {
+            monitor.releases.lock().unwrap().push(Box::new(release));
+        }
+    }
+
+    pub(super) async fn interrupted(self) -> DesktopWait {
+        let Some(monitor) = MONITOR.get() else { return DesktopWait::Unavailable };
+        let mut changes = monitor.state.subscribe();
+        loop {
+            if let Err(reason) = self.check() {
+                return reason;
+            }
+            // Protected-desktop events may be inaccessible to a normal user process.
+            let _ = tokio::time::timeout(Duration::from_millis(100), changes.changed()).await;
+        }
+    }
+
+    pub(super) fn check(&self) -> Result<(), DesktopWait> {
+        let generation = self.0?;
+        let monitor = MONITOR.get().expect("a lease belongs to a running monitor");
+        monitor.state.borrow().check(generation)?;
+        if let Err(reason) = monitor.live_desktop() {
+            monitor.observe(Some(reason));
+            return Err(reason);
+        }
+        Ok(())
+    }
+}
+
+impl Monitor {
+    fn observe(&self, reason: Option<DesktopWait>) {
+        self.state.send_if_modified(|state| state.observe(reason));
+    }
+
+    fn live_desktop(&self) -> Result<(), DesktopWait> {
+        if unsafe { WTSGetActiveConsoleSessionId() } != self.session {
+            return Err(DesktopWait::SessionChanged);
+        }
+        let desktop = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }
+            .map_err(|error| if error.code() == windows::Win32::Foundation::E_ACCESSDENIED { DesktopWait::Protected } else { DesktopWait::Unavailable })?;
+        let default = is_default(desktop);
+        let _ = unsafe { CloseDesktop(desktop) };
+        if default? && is_default(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.map_err(|_| DesktopWait::Unavailable)?)? {
+            Ok(())
+        } else {
+            Err(DesktopWait::Protected)
+        }
+    }
+
+    fn snapshot(&self) -> Result<(), DesktopWait> {
+        if unsafe { WTSGetActiveConsoleSessionId() } != self.session {
+            return Err(DesktopWait::SessionChanged);
+        }
+        let mut buffer = PWSTR::null();
+        let mut bytes = 0;
+        unsafe { WTSQuerySessionInformationW(None, self.session, WTSSessionInfoEx, &mut buffer, &mut bytes) }.map_err(|_| DesktopWait::Unavailable)?;
+        let info = if !buffer.is_null() && bytes as usize >= size_of::<WTSINFOEXW>() {
+            let info = unsafe { buffer.0.cast::<WTSINFOEXW>().read_unaligned() };
+            (info.Level == 1).then(|| unsafe { info.Data.WTSInfoExLevel1 })
+        } else {
+            None
+        };
+        unsafe { WTSFreeMemory(buffer.0.cast()) };
+        let info = info.ok_or(DesktopWait::Unavailable)?;
+        if info.SessionId != self.session || info.SessionState != WTSActive {
+            return Err(DesktopWait::SessionChanged);
+        }
+        if info.LogonTime <= 0 || info.UserName[0] == 0 {
+            return Err(DesktopWait::SignedOut);
+        }
+        if LOGON.with(|logon| {
+            logon.get().unwrap_or_else(|| {
+                logon.set(Some(info.LogonTime));
+                info.LogonTime
+            })
+        }) != info.LogonTime
+        {
+            self.releases.lock().unwrap().clear();
+            return Err(DesktopWait::SessionChanged);
+        }
+        match info.SessionFlags as u32 {
+            WTS_SESSIONSTATE_LOCK => Err(DesktopWait::Locked),
+            WTS_SESSIONSTATE_UNLOCK => self.live_desktop(),
+            _ => Err(DesktopWait::Unavailable),
+        }
+    }
+
+    fn refresh(&self) {
+        if !ENDING.get() {
+            let reason = self.snapshot().err();
+            if reason.is_none() {
+                for release in self.releases.lock().unwrap().drain(..) {
+                    release();
+                }
+            }
+            self.observe(reason);
+        }
+    }
+
+    fn run(&self, ready: std::sync::mpsc::SyncSender<()>) {
+        let initialized = unsafe {
+            (|| -> windows::core::Result<_> {
+                let instance = GetModuleHandleW(None)?.into();
+                let class = w!("QuietDeskDesktopSession");
+                let window_class = WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, lpszClassName: class, ..Default::default() };
+                if RegisterClassW(&window_class) == 0 {
+                    return Err(windows::core::Error::from_thread());
+                }
+                CreateWindowExW(WINDOW_EX_STYLE(0), class, PCWSTR::null(), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(instance), None)
+            })()
+        };
+        let Ok(window) = initialized else { return };
+        let registered = unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) }.is_ok();
+        let hook = unsafe { SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, None, Some(desktop_switch), 0, 0, WINEVENT_OUTOFCONTEXT) };
+        if registered && !hook.is_invalid() && unsafe { SetTimer(Some(window), 1, 250, None) } != 0 {
+            self.refresh();
+            let _ = ready.send(());
+            let mut msg = MSG::default();
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                unsafe { DispatchMessageW(&msg) };
+            }
+        }
+        self.observe(Some(DesktopWait::Unavailable));
+        if !hook.is_invalid() {
+            let _ = unsafe { UnhookWinEvent(hook) };
+        }
+        if registered {
+            let _ = unsafe { WTSUnRegisterSessionNotification(window) };
+        }
+        let _ = unsafe { DestroyWindow(window) };
+    }
+}
+
+fn is_default(desktop: HDESK) -> Result<bool, DesktopWait> {
+    let mut name = [0u16; 32];
+    unsafe { GetUserObjectInformationW(HANDLE(desktop.0), UOI_NAME, Some(name.as_mut_ptr().cast()), size_of_val(&name) as u32, None) }
+        .map_err(|_| DesktopWait::Unavailable)?;
+    Ok(name.into_iter().take_while(|unit| *unit != 0).eq("Default".encode_utf16()))
+}
+
+unsafe extern "system" fn desktop_switch(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if let Some(monitor) = MONITOR.get()
+        && !ENDING.get()
+    {
+        // An out-of-context notification can arrive after the desktop has switched back.
+        if monitor.state.borrow().authorize().is_ok() {
+            monitor.observe(Some(DesktopWait::Protected));
+        }
+        monitor.refresh();
+    }
+}
+
+unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(monitor) = MONITOR.get() {
+        match message {
+            WM_WTSSESSION_CHANGE if lparam.0 == monitor.session as isize && !ENDING.get() => {
+                match wparam.0 as u32 {
+                    WTS_SESSION_LOCK => monitor.observe(Some(DesktopWait::Locked)),
+                    WTS_SESSION_LOGOFF => monitor.observe(Some(DesktopWait::SignedOut)),
+                    WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => monitor.observe(Some(DesktopWait::SessionChanged)),
+                    WTS_SESSION_UNLOCK | WTS_SESSION_LOGON | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => monitor.refresh(),
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == 1 => {
+                if monitor.state.borrow().authorize().is_err() || !monitor.releases.lock().unwrap().is_empty() {
+                    monitor.refresh();
+                }
+                return LRESULT(0);
+            }
+            WM_QUERYENDSESSION => {
+                ENDING.set(true);
+                let reason = if lparam.0 as u32 & ENDSESSION_LOGOFF != 0 { DesktopWait::SignedOut } else { DesktopWait::SystemEnding };
+                monitor.observe(Some(reason));
+                return LRESULT(1);
+            }
+            WM_ENDSESSION if wparam.0 == 0 => {
+                ENDING.set(false);
+                monitor.refresh();
+                return LRESULT(0);
+            }
+            WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => {
+                ENDING.set(true);
+                monitor.observe(Some(DesktopWait::Suspended));
+                return LRESULT(1);
+            }
+            WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
+                monitor.observe(Some(DesktopWait::Resumed));
+                ENDING.set(false);
+                monitor.refresh();
+                return LRESULT(1);
+            }
+            _ => {}
+        }
+    }
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}

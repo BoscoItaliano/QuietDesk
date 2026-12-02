@@ -1537,6 +1537,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     let _ = KillTimer(Some(window), RETRY_TIMER);
                     canvas.retry_panel.visible(false);
                     canvas.set_status(&format!("已结束：{}", end.reason));
+                    *canvas.mailbox.frame.lock().unwrap() = Frame::default();
+                    canvas.bitmap = None;
+                    canvas.draw();
                     let text = wide(&end.reason);
                     MessageBoxW(Some(window), PCWSTR(text.as_ptr()), w!("QuietDesk"), MB_OK | MB_ICONINFORMATION);
                 }

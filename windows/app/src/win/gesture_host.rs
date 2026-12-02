@@ -237,6 +237,11 @@ impl GestureHost {
         self.end(POINTER_FLAG_CANCELED | POINTER_FLAG_UP)
     }
 
+    pub(super) fn discard(&mut self) {
+        self.session = None;
+        self.device = None;
+    }
+
     fn end(&mut self, flags: POINTER_FLAGS) -> bool {
         let Some(s) = self.session.take() else { return true };
         let Some(last) = s.contacts.last else { return true };
