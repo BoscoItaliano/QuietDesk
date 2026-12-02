@@ -45,3 +45,5 @@ The browser test runs the same Swift host session, the shipped Go helper, and Qu
 The account-path test runs the production account handlers, SQLite migrations and signed account kernel with synthetic credentials, on a separate loopback origin from the embedded controller. It checks directory-issued tickets, one-time account signaling, decoded H.264 after consent, refresh and logout, saved identity reuse and host key rotation. The signed helper and controller remain the native and browser entry points for RWP-61. Browser/server signaling is confined to negotiation, and media and input travel on the existing authenticated WebRTC peer.
 
 Public egress from two networks, operator HTTPS deployment, actual Safari and mobile browsers, the QR camera scan, physical capture and input remain outside this isolated run.
+
+Migration 021 retires any pending browser registration when a host switches owners or its device or account is deactivated. A new owner must explicitly open a new host session. Previously issued browser tickets cannot be used to continue the retired route.

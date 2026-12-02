@@ -117,6 +117,15 @@ func TestBrowserHostAccountScopeAndTicket(t *testing.T) {
 	fail(t, device, "POST", wire.BrowserHostPath, host, wire.CodeExpired)
 	exchange(browserhost.BrowserRequest{Route: host.Route, Token: token}, origin, wire.CodeExpired.HTTPStatus())
 	f.assertLogSafe(token, offer.SDP, offer.MAC)
+
+	host = open(strings.Repeat("E", 26))
+	token = grant(browser, host.Route, "grant", http.StatusOK)
+	f.logIn(device, stranger.Username)
+	exchange(browserhost.BrowserRequest{Route: host.Route, Token: token}, origin, wire.CodeExpired.HTTPStatus())
+	if strings.Contains(other.get("/me/browser", http.StatusOK).body, host.Route) {
+		t.Fatal("a device changing account carried its old browser route to the new owner")
+	}
+	fail(t, device, "POST", wire.BrowserHostPath, host, wire.CodeExpired)
 }
 
 func TestBrowserHostNativeFlow(t *testing.T) {
