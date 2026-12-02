@@ -575,7 +575,7 @@ pub(super) enum ViewerRoute {
     Direct,
     Tailnet(Bridge, PeerRoute),
     Account(Box<super::account_routes::ViewerRoute>),
-    SyncedRelay(super::account_synced_relay::Connection),
+    SelfHostedRelay(super::account_synced_relay::Connection),
 }
 
 /// Preserve the entered host for history and allocate forwarding sockets for each TLS attempt.
@@ -584,7 +584,7 @@ pub struct ViewerTarget(Endpoint);
 enum Endpoint {
     Direct(String, u16),
     Account(Box<super::account_routes::ViewerTarget>),
-    SyncedRelay(Box<super::account_synced_relay::Target>),
+    SelfHostedRelay(Box<super::account_synced_relay::Target>),
     Embedded { address: Ipv4Addr, port: u16, router: Router, preference: Mutex<RoutePreference> },
 }
 
@@ -605,8 +605,8 @@ impl ViewerTarget {
         Self(Endpoint::Account(Box::new(target)))
     }
 
-    pub(super) fn synced_relay(target: super::account_synced_relay::Target) -> Self {
-        Self(Endpoint::SyncedRelay(Box::new(target)))
+    pub(super) fn relayed(target: super::account_synced_relay::Target) -> Self {
+        Self(Endpoint::SelfHostedRelay(Box::new(target)))
     }
 
     pub(super) fn embedded_host(address: &str) -> Option<&str> {
@@ -639,7 +639,7 @@ impl ViewerTarget {
         match &self.0 {
             Endpoint::Direct(host, _) => host.clone(),
             Endpoint::Account(target) => target.address(),
-            Endpoint::SyncedRelay(target) => target.label(),
+            Endpoint::SelfHostedRelay(target) => target.label(),
             Endpoint::Embedded { address, .. } => format!("tailscale:{address}"),
         }
     }
@@ -662,9 +662,9 @@ impl ViewerTarget {
             Endpoint::Direct(host, port) => {
                 return Ok(ViewerConnection { stream: tls::connect(host, *port, key).await?, initial_hello: None, route: ViewerRoute::Direct });
             }
-            Endpoint::SyncedRelay(target) => {
+            Endpoint::SelfHostedRelay(target) => {
                 let (stream, hello, route) = target.connect(key).await?;
-                return Ok(ViewerConnection { stream, initial_hello: Some(hello), route: ViewerRoute::SyncedRelay(route) });
+                return Ok(ViewerConnection { stream, initial_hello: Some(hello), route: ViewerRoute::SelfHostedRelay(route) });
             }
             Endpoint::Embedded { address, port, router, preference } => (*address, *port, router, preference),
             Endpoint::Account(_) => unreachable!("handled above"),

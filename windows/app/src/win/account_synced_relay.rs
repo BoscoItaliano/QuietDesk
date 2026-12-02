@@ -143,19 +143,6 @@ impl Selection {
         Ok(Self { slot, member, reference, node })
     }
 
-    async fn start_bridge(&self) -> Result<RelayViewerBridge> {
-        RelayViewerBridge::start(RelayViewerConfig {
-            endpoint: self.node.endpoint.clone(),
-            credential: self.node.credential(),
-            device_id: self.reference.device,
-            trust: self.node.trust(),
-            udp_enabled: true,
-            peer_assist: RelayPeerAssistMode::Automatic,
-            on_peer_path: None,
-        })
-        .await
-    }
-
     fn valid(&self) -> bool {
         self.slot.get().and_then(|account| account.snapshot()).is_some_and(|status| {
             status.membership().as_ref() == Some(&self.member) && status.relay_configs.iter().any(|current| self.node.same_transport(current))
@@ -171,30 +158,49 @@ pub(super) async fn probe(slot: AccountSlot, reference: Reference) -> Result<Rel
 }
 
 pub(super) struct Target {
-    selected: Selection,
+    config: RelayViewerConfig,
+    selected: Option<Selection>,
 }
 
 impl Target {
     pub fn new(slot: AccountSlot, reference: Reference) -> Result<Self> {
-        Ok(Self { selected: Selection::current(slot, reference)? })
+        let selected = Selection::current(slot, reference)?;
+        let config = Self::config(selected.node.endpoint.clone(), selected.node.credential(), selected.node.trust(), selected.reference.device);
+        Ok(Self { config, selected: Some(selected) })
+    }
+
+    pub fn manual(address: &str, access_key: &str, fingerprint: &str, device: &str) -> Result<Self> {
+        let endpoint = RelayEndpoint::parse(address.trim())?;
+        let credential = RelayCredential::AccessKey(parse_access_key(access_key)?);
+        let trust = RelayTrust::from_fingerprint(Some(fingerprint.trim()))?;
+        let device =
+            Uuid::parse_str(device.trim()).ok().filter(|device| !device.is_nil()).ok_or_else(|| DeskError::invalid("请输入被控端的中继设备标识（UUID）"))?;
+        Ok(Self { config: Self::config(endpoint, credential, trust, device), selected: None })
+    }
+
+    fn config(endpoint: RelayEndpoint, credential: RelayCredential, trust: RelayTrust, device_id: Uuid) -> RelayViewerConfig {
+        RelayViewerConfig { endpoint, credential, device_id, trust, udp_enabled: true, peer_assist: RelayPeerAssistMode::Automatic, on_peer_path: None }
     }
 
     pub fn label(&self) -> String {
-        self.selected.reference.label()
+        format!("relay:{}", self.config.device_id)
     }
 
     pub async fn connect(&self, key: &PairingKey) -> Result<(SecureStream, Message, Connection)> {
-        if !self.selected.valid() {
+        if self.selected.as_ref().is_some_and(|selected| !selected.valid()) {
             return Err(unavailable());
         }
-        let selected = self.selected.clone();
-        let bridge = Arc::new(selected.start_bridge().await?);
-        let connection = Connection { selected, bridge };
+        let bridge = Arc::new(RelayViewerBridge::start(self.config.clone()).await?);
+        let label = self
+            .selected
+            .as_ref()
+            .map_or_else(|| format!("手动自托管中继 · {}", self.config.endpoint.address()), |selected| format!("账号自托管中继 · {}", selected.node.name));
+        let connection = Connection { selected: self.selected.clone(), bridge, label };
         let connect = async {
             let tcp = connection.bridge.connect_tcp().await?;
             let mut stream = tls::connect_on(tcp, key).await?;
             let hello = read_initial_hello(&mut stream).await?;
-            if !connection.selected.valid() {
+            if connection.selected.as_ref().is_some_and(|selected| !selected.valid()) {
                 return Err(unavailable());
             }
             Ok((stream, hello))
@@ -208,17 +214,17 @@ impl Target {
 }
 
 pub(super) struct Connection {
-    selected: Selection,
+    selected: Option<Selection>,
     pub bridge: Arc<RelayViewerBridge>,
+    pub label: String,
 }
 
 impl Connection {
-    pub fn label(&self) -> String {
-        format!("账号自托管中继 · {}", self.selected.node.name)
-    }
-
     pub async fn withdrawn(&self) {
-        while self.selected.valid() {
+        let Some(selected) = &self.selected else {
+            return std::future::pending().await;
+        };
+        while selected.valid() {
             tokio::time::sleep(REFRESH).await;
         }
         self.bridge.stop();
@@ -450,7 +456,7 @@ pub fn verify_relay_sync(manifest: &str, password: &str, withdraw_config: impl F
                     tokio::time::sleep(Duration::from_millis(150)).await;
                 }
                 let target = Target::new(viewer_slot.clone(), reference).map_err(|error| error.to_string())?;
-                let access_only = target.selected.start_bridge().await.map_err(|error| error.to_string())?;
+                let access_only = RelayViewerBridge::start(target.config.clone()).await.map_err(|error| error.to_string())?;
                 let raw = access_only.connect_tcp().await.map_err(|error| error.to_string())?;
                 if quietdesk_core::account_exchange::request_account(raw, &viewer, host_status.device.uuid).await.is_ok() {
                     return Err("access-key relay accepted an account exchange".into());
@@ -492,6 +498,66 @@ pub fn verify_relay_sync(manifest: &str, password: &str, withdraw_config: impl F
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn manual_relay_uses_the_supplied_leaf_pin_and_target_without_an_account() {
+        let key = "73".repeat(32);
+        let pin = "5a".repeat(32);
+        let device = Uuid::new_v4();
+        let address = "tls://127.0.0.1:19443";
+        let target = Target::manual(address, &key, &pin, &device.to_string()).unwrap();
+        assert!(target.selected.is_none());
+        assert_eq!(target.config.device_id, device);
+        assert!(matches!(target.config.trust, RelayTrust::Fingerprint(digest) if digest == [0x5a; 32]));
+        assert!(Target::manual(address, &key, "incomplete", &device.to_string()).is_err());
+        assert!(Target::manual(address, &key, &pin, &Uuid::nil().to_string()).is_err());
+    }
+
+    #[tokio::test]
+    async fn manual_relay_rejects_a_different_leaf_before_sending_credentials() {
+        use openssl::asn1::Asn1Time;
+        use openssl::hash::MessageDigest;
+        use openssl::pkey::PKey;
+        use openssl::rsa::Rsa;
+        use openssl::ssl::{SslAcceptor, SslMethod};
+        use openssl::x509::{X509, X509NameBuilder};
+        use std::io::Read;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = format!("tls://{}", listener.local_addr().unwrap());
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "SYNTHETIC").unwrap();
+        let name = name.build();
+        let mut cert = X509::builder().unwrap();
+        cert.set_subject_name(&name).unwrap();
+        cert.set_issuer_name(&name).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor.set_private_key(&key).unwrap();
+        acceptor.set_certificate(&cert.build()).unwrap();
+        let acceptor = acceptor.build();
+
+        let target = Target::manual(&address, &"73".repeat(32), &"5a".repeat(32), &Uuid::new_v4().to_string()).unwrap();
+        let pairing = PairingKey::generate().unwrap();
+        let peer = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tcp = tcp.into_std().unwrap();
+            tokio::task::spawn_blocking(move || {
+                tcp.set_nonblocking(false).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut stream = acceptor.accept(tcp).unwrap();
+                assert!(!matches!(stream.read(&mut [0]), Ok(n) if n > 0));
+            })
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(target.connect(&pairing), peer) }).await.unwrap();
+        assert!(matches!(result, Err(DeskError::Pairing(reason)) if reason.contains("指纹")));
+    }
 
     #[test]
     fn missing_config_field_and_invalid_pin_keep_relay_unavailable() {

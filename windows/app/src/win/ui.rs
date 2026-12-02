@@ -116,7 +116,7 @@ struct Main {
     /// Present while this PC is shared; closing it stops the listener and ends the session.
     sharing: Option<UnboundedSender<HostCommand>>,
     notices: Arc<Mutex<VecDeque<HostNotice>>>,
-    viewers: Vec<(canvas::ViewerWindow, ViewerHistory)>,
+    viewers: Vec<(canvas::ViewerWindow, Option<ViewerHistory>)>,
     updater: super::update::WindowUpdater,
     managed_install: bool,
     tailnet: TailnetPanel,
@@ -1315,9 +1315,9 @@ impl Main {
         if peer.is_none() && secret.is_none() && trusted.is_none() {
             return self.show_id_connection(Some(nid));
         }
-        if let Some((viewer, _)) =
-            self.viewers.iter().find(|(_, history)| history.account.as_ref().is_some_and(|(member, id, _)| member == &scope && *id == nid))
-            && secret.is_none()
+        if let Some((viewer, _)) = self.viewers.iter().find(|(_, history)| {
+            history.as_ref().and_then(|history| history.account.as_ref()).is_some_and(|(member, id, _)| member == &scope && *id == nid)
+        }) && secret.is_none()
         {
             unsafe {
                 let _ = ShowWindow(viewer.window, SW_RESTORE);
@@ -1340,7 +1340,10 @@ impl Main {
         };
         let target = ViewerTarget::account(super::account_routes::ViewerTarget::new(account, scope.clone(), nid, expected, secret, trusted));
         match canvas::open(&self.runtime, self.window, target, None, &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
-            Ok(window) => self.viewers.push((window, ViewerHistory { connection, previous: None, confirmed: false, account: Some((scope, nid, remember)) })),
+            Ok(window) => {
+                let history = ViewerHistory { connection, previous: None, confirmed: false, account: Some((scope, nid, remember)) };
+                self.viewers.push((window, Some(history)));
+            }
             Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
         }
     }
@@ -1904,7 +1907,7 @@ impl Main {
 
     fn connect_synced_relay(&mut self, relay: RelayReference, code: &str, previous: Option<Connection>) {
         let target = match account_synced_relay::Target::new(self.account.clone(), relay.clone()) {
-            Ok(target) => ViewerTarget::synced_relay(target),
+            Ok(target) => ViewerTarget::relayed(target),
             Err(error) => return self.alert(&error.to_string()),
         };
         self.open_manual_viewer(Ok(target), 0, code, Some(relay), previous);
@@ -1943,7 +1946,7 @@ impl Main {
         };
         let previous = previous.filter(|record| unprotect(&record.code).and_then(|code| PairingKey::parse(&code).ok()).as_ref() == Some(&key));
         match canvas::open(&self.runtime, self.window, target, Some(key), &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
-            Ok(window) => self.viewers.push((window, ViewerHistory { connection, previous, confirmed: false, account: None })),
+            Ok(window) => self.viewers.push((window, Some(ViewerHistory { connection, previous, confirmed: false, account: None }))),
             Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
         }
     }
@@ -2274,6 +2277,22 @@ impl Main {
             (CANCEL_CONNECTION, BN_CLICKED) => {
                 self.reset_draft();
                 self.workspace.select(if self.selected().is_some() { Page::Detail } else { Page::Devices });
+            }
+            (MANUAL_RELAY, BN_CLICKED) => {
+                self.modal_prompt_open.store(true, Ordering::Release);
+                let result = relay_dialog::manual(self.window);
+                self.modal_prompt_open.store(false, Ordering::Release);
+                match result {
+                    Ok(Some((target, key))) => {
+                        let target = ViewerTarget::relayed(target);
+                        match canvas::open(&self.runtime, self.window, target, Some(key), &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
+                            Ok(window) => self.viewers.push((window, None)),
+                            Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
+                        }
+                    }
+                    Ok(None) => self.set_text(DEVICE_DETAIL, "已取消手动中继连接。"),
+                    Err(error) => self.alert(&format!("无法打开手动中继窗口：{error}")),
+                }
             }
             (LAN_DISCOVER, BN_CLICKED) => {
                 self.modal_prompt_open.store(true, Ordering::Release);
@@ -2637,7 +2656,7 @@ impl Main {
             WM_CANVAS_CONNECTED => self.remember_viewer(wparam.0),
             WM_ID_SECRET_REQUIRED => {
                 if let Some((_, nid, _)) =
-                    self.viewers.iter().find(|(viewer, _)| viewer.window.0 as usize == wparam.0).and_then(|(_, history)| history.account.as_ref())
+                    self.viewers.iter().find(|(viewer, _)| viewer.window.0 as usize == wparam.0).and_then(|(_, history)| history.as_ref()?.account.as_ref())
                 {
                     self.show_id_connection(Some(*nid));
                     let _ = unsafe { SetForegroundWindow(self.window) };
@@ -2660,6 +2679,7 @@ impl Main {
         let mut selection = self.selected().map(|index| self.settings.connections[index].clone());
         let Some((viewer, history)) = self.viewers.iter_mut().find(|(viewer, _)| viewer.window.0 as usize == window) else { return };
         let Some(host) = viewer.connected.take() else { return };
+        let Some(history) = history else { return };
         if let Some((member, _, remember)) = history.account.as_ref() {
             if *remember
                 && !history.confirmed
@@ -3107,8 +3127,8 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | TAILSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_SAVE | HEADSCALE_LOGIN | HEADSCALE_DISABLE | HEADSCALE_LOGOUT | HEADSCALE_COPY
             | CONTINUE_CONNECTION | CONNECT | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE
             | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE
-            | TAILNET_MODE | LAN_DISCOVER | LAN_WAKE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN
-            | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY
+            | TAILNET_MODE | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION
+            | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY
             | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES
             | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE
             | ID_VISIT_BLOCK | ID_VISIT_REPORT => {
