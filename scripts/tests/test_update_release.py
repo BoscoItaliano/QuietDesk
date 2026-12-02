@@ -77,7 +77,8 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
     def test_macos_checks_run_independently_and_gate_publishing(self):
         checks = self.jobs["macos-checks"]
         release = self.jobs["release"]
-        self.assertNotIn("needs:", checks)
+        self.assertRegex(checks, r"(?m)^    needs: release-version$")
+        self.assertRegex(checks, r"(?m)^    if: github.ref == 'refs/heads/main' && needs\.release-version\.outputs\.macos == 'true'$")
         self.assertNotIn("secrets.", checks)
         self.assertNotIn("continue-on-error:", checks)
         self.assertIn("ref: ${{ github.sha }}", checks)
@@ -89,11 +90,29 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
             [job.strip() for job in dependencies.group(1).split(",")],
             ["release-version", "relay-docker", "account-server", "windows-installer", "macos-checks", "ios-package", "android-package"],
         )
-        self.assertRegex(release, r"(?m)^    if: github.ref == 'refs/heads/main'$")
+        self.assertIn("github.ref == 'refs/heads/main'", release)
+        self.assertIn("!cancelled()", release)
+        self.assertIn("needs.release-version.result == 'success'", release)
+        self.assertIn("needs.release-version.outputs.any_release == 'true'", release)
+        for job_name, output_name in (
+            ("relay-docker", "relay"),
+            ("account-server", "server"),
+            ("windows-installer", "windows"),
+            ("macos-checks", "macos"),
+            ("ios-package", "ios"),
+            ("android-package", "android"),
+        ):
+            with self.subTest(job=job_name):
+                self.assertIn(
+                    f"(needs.{job_name}.result == 'success' || (needs.release-version.outputs.{output_name} != 'true' && needs.{job_name}.result == 'skipped'))",
+                    release,
+                )
 
     def test_preflight_runs_before_any_release_side_effect(self):
         value = self.jobs["release"]
         self.assertLess(value.index("name: Preflight update signing"), value.index("git tag -a"))
+        self.assertLess(value.index("name: Carry forward unchanged update manifests"), value.index("name: Create draft release and upload packages"))
+        self.assertIn("scripts/release-changes.py validate-carried-manifest", value)
         self.assertIn("echo 'skip=true'", value)
         self.assertIn("if: steps.draft.outputs.skip != 'true' &&", value)
         self.assertLess(value.index('"$tool" verify'), value.index("name: Publish verified release"))
@@ -105,16 +124,19 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         publish = value[value.index("name: Publish verified release"):]
         self.assertNotIn("QUIETDESK_UPDATE_SIGNING_KEY", publish)
         self.assertIn("dist/QuietDesk-windows-update.json", publish)
+        self.assertIn("scripts/release-changes.py render-notes", publish)
         self.assertLess(publish.index("gh release upload"), publish.index("--draft=false"))
+        self.assertLess(publish.index("scripts/release-changes.py render-notes"), publish.index("--draft=false"))
 
     def test_mobile_builds_use_the_shared_release_version(self):
         self.assertEqual(self.workflow.count("scripts/version.py next"), 1)
         self.assertIn("scripts/version.py next", self.jobs["release-version"])
+        self.assertIn("scripts/release-changes.py detect", self.jobs["release-version"])
 
-        for job, command in (("ios-package", "build-ios.sh ipa"), ("android-package", "build-android.sh all")):
+        for job, target, command in (("ios-package", "ios", "build-ios.sh ipa"), ("android-package", "android", "build-android.sh all")):
             with self.subTest(job=job):
                 value = self.jobs[job]
-                self.assertRegex(value, r"(?m)^    if: github.ref == 'refs/heads/main'$")
+                self.assertRegex(value, rf"(?m)^    if: github.ref == 'refs/heads/main' && needs\.release-version\.outputs\.{target} == 'true'$")
                 self.assertIn("QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}", value)
                 self.assertIn("QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}", value)
                 self.assertIn(f"./scripts/{command}", value)
