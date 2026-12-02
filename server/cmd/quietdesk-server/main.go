@@ -28,6 +28,7 @@ import (
 	"quietdesk/server/internal/httpx"
 	"quietdesk/server/internal/keys"
 	"quietdesk/server/internal/mail"
+	"quietdesk/server/internal/oidclogin"
 	"quietdesk/server/internal/secret"
 	"quietdesk/server/internal/server"
 	"quietdesk/server/internal/store"
@@ -332,10 +333,14 @@ func serve(ctx context.Context, opts options, id string, ring keys.Ring, stderr 
 	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	providers, err := oidclogin.Load(os.Getenv("QUIETDESK_SERVER_OIDC_CONFIG_FILE"), opts.publicURL)
+	if err != nil {
+		return err
+	}
 	metrics := &httpx.RequestMetrics{}
 	app := server.Options{Lifecycle: ctx, ServerID: id, Name: "QuietDesk", Version: version, Revision: revision, PublicURL: opts.publicURL,
 		Proxy: opts.proxy, Mail: mailer, CertSHA256: opts.certSHA256, RequestMetrics: metrics, MetricsTokenDigest: token,
-		Updater:  updateMgr,
+		Updater: updateMgr, OIDC: providers,
 		Features: wire.ServerFeatures{PlatformNetwork: true}}
 	handler := httpx.MeasuredHandler(server.Routes(ring.DB, ring, app, logger), opts.proxy, logger, metrics)
 	listener, err := net.Listen("tcp", opts.listen)

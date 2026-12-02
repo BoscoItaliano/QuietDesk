@@ -167,6 +167,7 @@
   <tbody>{{range $d.Entries}}<tr><td><a href="{{organizationURL .ID "machines" "" ""}}">{{.Name}}</a></td><td>{{organizationRole .Role}}</td></tr>
     {{else}}<tr><td colspan="2" class="empty-cell">你还没有加入任何组织</td></tr>{{end}}</tbody></table></div>
 </section>
+{{if not .Session.EnterpriseOrg}}
 <div class="cards account-actions">
   <section class="panel">
     <h2>创建组织</h2>
@@ -183,6 +184,7 @@
     </form>
   </section>
 </div>
+{{end}}
 {{end}}
 {{if $d.NextURL}}<div class="form-actions"><a class="btn-secondary" href="{{$d.NextURL}}">下一页</a></div>{{end}}
 {{end}}

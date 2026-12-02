@@ -43,15 +43,32 @@ func (w *Web) session(request *http.Request) (*Session, error) {
 	now := w.Clock.Now()
 	var session Session
 	var previous int64
-	err = w.DB.QueryRowContext(request.Context(), `SELECT a.id,a.username,a.display_name,a.role,s.csrf,s.last_seen_at
-		FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.id_hash=? AND a.status='active'
+	var linkID sql.NullInt64
+	var organization, issuer, clientID sql.NullString
+	var eligible bool
+	err = w.DB.QueryRowContext(request.Context(), `SELECT a.id,a.username,a.display_name,a.role,s.csrf,s.last_seen_at,s.oidc_link_id,l.organization_id,l.issuer,l.client_id,
+		EXISTS(SELECT 1 FROM oidc_eligible_accounts e WHERE e.account_id=a.id AND e.organization_id=l.organization_id)
+		FROM web_sessions s JOIN accounts a ON a.id=s.account_id LEFT JOIN oidc_links l ON l.id=s.oidc_link_id WHERE s.id_hash=? AND a.status='active'
 		AND s.expires_at>? AND s.last_seen_at>?`, hash, now.Unix(), now.Add(-12*time.Hour).Unix()).
-		Scan(&session.Account.ID, &session.Account.Username, &session.Account.DisplayName, &session.Account.Role, &session.CSRF, &previous)
+		Scan(&session.Account.ID, &session.Account.Username, &session.Account.DisplayName, &session.Account.Role, &session.CSRF, &previous, &linkID, &organization, &issuer, &clientID, &eligible)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if linkID.Valid {
+		active := false
+		for _, provider := range w.OIDC.List() {
+			if provider.Organization == organization.String && provider.Issuer == issuer.String && provider.ClientID == clientID.String {
+				active = true
+				break
+			}
+		}
+		if !eligible || !active {
+			return nil, nil
+		}
+		session.EnterpriseOrg = organization.String
 	}
 	if previous < now.Add(-time.Minute).Unix() {
 		if _, err := w.DB.ExecContext(request.Context(), `UPDATE web_sessions SET last_seen_at=max(last_seen_at,?) WHERE id_hash=?`, now.Unix(), hash); err != nil {

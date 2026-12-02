@@ -38,6 +38,13 @@
 <span data-proof-status class="muted" role="status"></span>
 <button class="btn-lg">{{if eq $f.Mode "setup"}}创建超级管理员{{else if eq $f.Mode "register"}}注册账号{{else if eq $f.Mode "verify"}}验证邮箱{{else if eq $f.Mode "forgot"}}发送验证码{{else if eq $f.Mode "reset"}}重置密码{{else}}安全登录{{end}}</button>
 </form>
+{{with $f.Providers}}
+<form method="post" action="/oidc/start" class="panel fields">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <label>企业身份提供方<select name="provider">{{range .}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select></label>
+  <button>企业登录</button>
+</form>
+{{end}}
 <div class="auth-footer">
   <span class="auth-divider"><span>账号自助入口</span></span>
   <div class="links auth-links">{{if eq $f.Mode "login"}}{{if ne $f.Registration "closed"}}<a href="/register">注册账号</a>{{end}}<a href="/forgot">找回密码</a><a href="/verify">验证邮箱</a>{{else}}<a href="/login">返回登录</a>{{end}}</div>

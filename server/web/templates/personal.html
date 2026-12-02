@@ -142,6 +142,7 @@
 <input name="code" placeholder="XXXX-XXXX" required></label>
 <div class="form-actions"><button name="action" value="lookup">查询设备</button></div></form>{{end}}</section></div>{{end}}
 {{define "security"}}{{$d := .Data}}
+{{if and (not .Session.SetupOnly) $d.EnterpriseLinks}}<p><a href="/me/oidc">管理企业账号关联</a></p>{{end}}
 {{if .Session.SetupOnly}}<p class="notice">服务要求此账号先开启两步验证。</p>{{end}}
 <div class="cards">
 {{if not .Session.SetupOnly}}<section class="panel">

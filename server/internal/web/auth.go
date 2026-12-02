@@ -11,10 +11,12 @@ import (
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/mail"
+	"quietdesk/server/internal/oidclogin"
 	"quietdesk/server/internal/store"
 )
 
 type authForm struct {
+	Providers    []*oidclogin.Provider
 	Mode         string
 	Origin       string
 	Registration string
@@ -120,6 +122,9 @@ func formProof(request *http.Request) *wire.POWSolution {
 }
 
 func (w *Web) authError(response http.ResponseWriter, request *http.Request, form authForm, err error) {
+	if form.Mode == "login" {
+		form.Providers = w.OIDC.List()
+	}
 	var failure auth.Failure
 	if errors.As(err, &failure) {
 		form.Challenge = failure.Response.Challenge
@@ -135,7 +140,7 @@ func (w *Web) login(response http.ResponseWriter, request *http.Request, _ *Sess
 		w.fail(response, request, nil, err)
 		return
 	}
-	form := authForm{Mode: "login", Registration: settings.Registration, Username: collected(request, "username")}
+	form := authForm{Providers: w.OIDC.List(), Mode: "login", Registration: settings.Registration, Username: collected(request, "username")}
 	if request.Method == http.MethodGet {
 		w.render(response, request, http.StatusOK, Page{Title: "登录", View: "auth", Data: form})
 		return

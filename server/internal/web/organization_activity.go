@@ -37,6 +37,10 @@ type activityView struct {
 func (w *Web) organizationActivity(response http.ResponseWriter, request *http.Request, session *Session) {
 	ctx := request.Context()
 	org := request.PathValue("organization")
+	if session.EnterpriseOrg != "" && org != session.EnterpriseOrg {
+		w.errorPage(response, request, session, http.StatusNotFound, "没有找到对应记录")
+		return
+	}
 	path := organizationHome + "/" + org + "/activity"
 	principal := organizations.WebAuditPrincipal(session.Account.ID)
 	f, err := w.Organizations.ParseAuditFilter(request.URL.Query())
@@ -57,6 +61,10 @@ func (w *Web) organizationActivity(response http.ResponseWriter, request *http.R
 		actor := auth.Actor{AccountID: session.Account.ID}
 		switch collected(request, "action") {
 		case "issue":
+			if session.EnterpriseOrg != "" {
+				fail(localLoginRequired)
+				return
+			}
 			hours, _ := strconv.Atoi(collected(request, "hours"))
 			var token organizations.ManagementToken
 			token, err = w.Organizations.IssueManagementToken(ctx, actor, org, collected(request, "scope"), hours)

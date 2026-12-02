@@ -96,6 +96,10 @@ type fixture struct {
 }
 
 func newFixture(t *testing.T, withMail bool) *fixture {
+	return newFixtureWithOptions(t, withMail, nil)
+}
+
+func newFixtureWithOptions(t *testing.T, withMail bool, configure func(*fixture, *Options)) *fixture {
 	t.Helper()
 	db, err := store.Open(t.Context(), t.TempDir(), true)
 	if err != nil {
@@ -135,8 +139,16 @@ func newFixture(t *testing.T, withMail bool) *fixture {
 		f.mail = &testMailbox{messages: map[string]string{}}
 		options.Mail = f.mail
 	}
+	if configure != nil {
+		options.PublicURL = "https://" + f.test.Listener.Addr().String()
+		configure(f, &options)
+	}
 	f.test.Config.Handler = httpx.Handler(Routes(db, f.ring, options, logger), httpx.ProxyPolicy{}, logger)
-	f.test.Start()
+	if configure != nil {
+		f.test.StartTLS()
+	} else {
+		f.test.Start()
+	}
 	t.Cleanup(f.test.Close)
 	return f
 }

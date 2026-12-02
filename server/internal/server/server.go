@@ -13,10 +13,12 @@ import (
 	"quietdesk/server/internal/httpx"
 	"quietdesk/server/internal/keys"
 	"quietdesk/server/internal/mail"
+	"quietdesk/server/internal/oidclogin"
 	"quietdesk/server/internal/updater"
 )
 
 type Options struct {
+	OIDC               *oidclogin.Registry
 	ServerID           string
 	Name               string
 	Version            string

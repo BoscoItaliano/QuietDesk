@@ -120,6 +120,8 @@ func pruneTokens(ctx context.Context, tx *sql.Tx, now time.Time, settings config
 	}{
 		{"DELETE FROM email_codes WHERE expires_at<=?", []any{cutoff}},
 		{"DELETE FROM enroll_tokens WHERE expires_at<=? OR used_at<=?", []any{cutoff, cutoff}},
+		{"DELETE FROM oidc_flows WHERE expires_at<=?", []any{now.Unix()}},
+		{"DELETE FROM oidc_pending WHERE expires_at<=?", []any{now.Unix()}},
 		{"DELETE FROM web_links WHERE expires_at<=? OR used_at<=?", []any{cutoff, cutoff}},
 		{"DELETE FROM device_codes WHERE expires_at<=?", []any{cutoff}},
 		{"DELETE FROM device_approvals WHERE expires_at<=?", []any{cutoff}},

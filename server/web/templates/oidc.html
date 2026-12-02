@@ -1,0 +1,46 @@
+{{define "oidc-forward"}}
+<div class="panel fields">
+<a id="oidc-provider-link" class="btn-secondary" href="{{.Data.URL}}" rel="noreferrer">前往 {{.Data.Name}}</a>
+<a href="{{if .Session}}/me/oidc{{else}}/login{{end}}">返回</a>
+</div>
+{{end}}
+
+{{define "oidc-confirm"}}{{$d := .Data}}
+<form method="post" action="{{if $d.Link}}/me{{end}}/oidc/confirm" class="panel fields"{{with $d.Challenge}} data-pow="login" data-proof-id="{{.ID}}" data-proof-salt="{{.Salt}}" data-proof-bits="{{.Bits}}"{{end}}>
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="pow-id">
+<input type="hidden" name="pow-nonce">
+<p>身份提供方　{{$d.Name}}</p>
+{{if $d.Link}}
+<p>将企业身份 <code>{{$d.Subject}}</code> 关联到 {{.Session.Account.Username}}。</p>
+<label>本地密码<input name="password" type="password" autocomplete="current-password" required></label>
+{{end}}
+{{if or $d.Link (not $d.MFA)}}
+<label>动态验证码或恢复码{{if $d.Link}}（已开启两步验证时必填）{{end}}
+<input name="totp" autocomplete="one-time-code" {{if not $d.Link}}required{{end}}></label>
+{{end}}
+<span data-proof-status class="muted" role="status"></span>
+<button>{{if $d.Link}}确认关联{{else}}继续登录{{end}}</button>
+<a href="{{if $d.Link}}/me/oidc{{else}}/login{{end}}">返回</a>
+</form>
+{{end}}
+
+{{define "oidc-settings"}}{{$d := .Data}}
+{{if $d.Providers}}
+<form method="post" action="/me/oidc/start" class="panel fields">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>企业身份提供方<select name="provider">{{range $d.Providers}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select></label>
+<button>关联企业账号</button>
+</form>
+{{end}}
+{{range $d.Links}}
+<form method="post" action="/me/oidc/unlink" class="panel fields">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="link" value="{{.ID}}">
+<p>{{.Organization}} · {{.Issuer}}</p>
+<button>解除关联并退出该方式建立的会话</button>
+</form>
+{{else}}
+<p>当前账号还没有关联企业身份。</p>
+{{end}}
+{{end}}

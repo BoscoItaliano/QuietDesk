@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"net/url"
+	"slices"
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/auth"
@@ -46,6 +47,10 @@ func (w *Web) organizationPage(response http.ResponseWriter, request *http.Reque
 	ctx := request.Context()
 	query := request.URL.Query()
 	org := request.PathValue("organization")
+	if session.EnterpriseOrg != "" && org != "" && org != session.EnterpriseOrg {
+		w.errorPage(response, request, session, http.StatusNotFound, "没有找到对应记录")
+		return
+	}
 	view := query.Get("view")
 	if org == "" {
 		view = "organizations"
@@ -59,6 +64,10 @@ func (w *Web) organizationPage(response http.ResponseWriter, request *http.Reque
 			Action: collected(request, "action"), TargetID: collected(request, "target"), Name: collected(request, "name"),
 			GroupID: collected(request, "group"), Role: wire.OrganizationRole(collected(request, "role")),
 			InviteCode: collected(request, "code")}
+		if session.EnterpriseOrg != "" && (req.Action == "create" || req.Action == "accept") {
+			w.fail(response, request, session, localLoginRequired)
+			return
+		}
 		reply, err := w.Organizations.Write(ctx, actor, req)
 		if err != nil {
 			status, problem := displayError(err)
@@ -95,6 +104,11 @@ func (w *Web) organizationPage(response http.ResponseWriter, request *http.Reque
 	if err != nil {
 		w.fail(response, request, session, err)
 		return
+	}
+	if session.EnterpriseOrg != "" && org == "" {
+		page.Entries = slices.DeleteFunc(page.Entries, func(entry wire.OrganizationListEntry) bool {
+			return entry.ID != session.EnterpriseOrg
+		})
 	}
 	data.OrganizationPage = page
 	machine := query.Get("machine")
