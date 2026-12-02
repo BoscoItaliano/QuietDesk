@@ -261,7 +261,7 @@ unsafe extern "system" fn approval_event(hwnd: HWND, notification: TASKDIALOG_NO
     S_OK
 }
 
-pub(super) fn pick_option(parent: HWND, prompt: PCWSTR, options: &[&str]) -> Option<usize> {
+pub(super) fn pick_option(parent: HWND, title: PCWSTR, prompt: PCWSTR, options: &[&str]) -> Option<usize> {
     let labels: Vec<_> = options.iter().map(|label| wide(label)).collect();
     let choices: Vec<_> =
         labels.iter().enumerate().map(|(index, label)| TASKDIALOG_BUTTON { nButtonID: 1000 + index as i32, pszButtonText: PCWSTR(label.as_ptr()) }).collect();
@@ -271,7 +271,7 @@ pub(super) fn pick_option(parent: HWND, prompt: PCWSTR, options: &[&str]) -> Opt
         hwndParent: parent,
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_NO_DEFAULT_RADIO_BUTTON,
         dwCommonButtons: TDCBF_CANCEL_BUTTON,
-        pszWindowTitle: w!("QuietDesk · 设备 ID"),
+        pszWindowTitle: title,
         pszMainInstruction: prompt,
         cButtons: 1,
         pButtons: &confirm,

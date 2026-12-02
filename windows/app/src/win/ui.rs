@@ -1108,7 +1108,7 @@ impl Main {
             return;
         }
         self.modal_prompt_open.store(true, Ordering::Release);
-        let choice = account_id_ui::pick_option(self.window, w!("选择举报原因"), &REPORT_REASONS.map(|(_, label)| label));
+        let choice = account_id_ui::pick_option(self.window, w!("QuietDesk · 设备 ID"), w!("选择举报原因"), &REPORT_REASONS.map(|(_, label)| label));
         self.modal_prompt_open.store(false, Ordering::Release);
         if let Some(choice) = choice {
             let (reason, label) = REPORT_REASONS[choice];
@@ -1167,6 +1167,7 @@ impl Main {
                                 self.modal_prompt_open.store(true, Ordering::Release);
                                 let selection = account_id_ui::pick_option(
                                     self.window,
+                                    w!("QuietDesk · 设备 ID"),
                                     w!("选择名单与加入方式"),
                                     &["将该设备加入黑名单", "将该账号加入黑名单", "将该设备加入白名单", "将该账号加入白名单"],
                                 );
@@ -2274,6 +2275,16 @@ impl Main {
                 self.reset_draft();
                 self.workspace.select(if self.selected().is_some() { Page::Detail } else { Page::Devices });
             }
+            (LAN_WAKE, BN_CLICKED) => {
+                self.modal_prompt_open.store(true, Ordering::Release);
+                let result = super::lan_tools::wake(self.window);
+                self.modal_prompt_open.store(false, Ordering::Release);
+                match result {
+                    Ok(Some(message)) => self.set_text(DEVICE_DETAIL, message),
+                    Ok(None) => self.set_text(DEVICE_DETAIL, "已取消局域网唤醒。"),
+                    Err(error) => self.alert(&error),
+                }
+            }
             (DIRECT_MODE | TAILNET_MODE, BN_CLICKED) => self.select_connection_mode(id == TAILNET_MODE),
             (SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY, BN_CLICKED) => self.show_synced_relay(),
             (ADDRESS | PORT | CODE, EN_CHANGE) => {
@@ -3080,7 +3091,7 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | TAILSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_SAVE | HEADSCALE_LOGIN | HEADSCALE_DISABLE | HEADSCALE_LOGOUT | HEADSCALE_COPY
             | CONTINUE_CONNECTION | CONNECT | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE
             | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE
-            | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN
+            | TAILNET_MODE | LAN_WAKE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN
             | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY
             | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES
             | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE
