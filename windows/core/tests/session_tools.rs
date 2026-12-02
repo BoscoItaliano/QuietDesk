@@ -223,4 +223,7 @@ async fn power_outcome_reuses_the_action_and_preserves_legacy_failures() {
     let legacy_message = Message::json(MessageKind::DesktopActionResult, &uncertain).unwrap();
     assert!(legacy_message.read_json::<serde_json::Value>().unwrap().get("powerOutcome").is_none());
     assert!(uncertain.error.is_some());
+    let partial = DesktopActionResult::for_power_action(&request, DesktopPowerOutcome::Submitted, Some("SYNTHETIC incomplete".into()), &host);
+    assert_eq!(partial.error.as_deref(), Some("SYNTHETIC incomplete"));
+    assert_eq!(partial.negotiated_power_outcome(&request, &viewer), Some(DesktopPowerOutcome::Unconfirmed));
 }

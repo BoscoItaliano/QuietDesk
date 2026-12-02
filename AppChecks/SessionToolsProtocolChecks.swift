@@ -238,6 +238,9 @@ struct SessionToolsProtocolChecks {
         let legacyMessage = try Wire.json(.desktopActionResult, uncertain)
         let fields = try JSONSerialization.jsonObject(with: legacyMessage.payload) as! [String: Any]
         precondition(fields["powerOutcome"] == nil && uncertain.error != nil)
+        let partial = DesktopActionResult(for: request, powerOutcome: .submitted, error: "SYNTHETIC incomplete", using: host)
+        precondition(partial.error == "SYNTHETIC incomplete")
+        precondition(partial.negotiatedPowerOutcome(for: request, using: viewer) == .unconfirmed)
     }
 
 }

@@ -49,9 +49,10 @@ public struct DesktopActionResult: Codable, Equatable, Sendable {
 
     public init(for request: DesktopActionRequest, powerOutcome: DesktopPowerOutcome,
                 error: String? = nil, using capabilities: SessionCapabilities) {
+        let isPower = request.action.isPowerAction
         self.id = request.id
-        self.error = powerOutcome.fallbackError.map { error ?? $0 }
-        self.powerOutcome = request.action.isPowerAction && capabilities.negotiated.contains(.powerActionOutcome)
+        self.error = error ?? (isPower ? powerOutcome.fallbackError : nil)
+        self.powerOutcome = isPower && capabilities.negotiated.contains(.powerActionOutcome)
             ? powerOutcome.rawValue : nil
     }
 

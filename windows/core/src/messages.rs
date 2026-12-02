@@ -879,11 +879,12 @@ impl DesktopActionResult {
         error: Option<String>,
         capabilities: &SessionCapabilities,
     ) -> Self {
+        let is_power = request.action.is_power_action();
+        let fallback = if is_power { outcome.fallback_error() } else { None };
         Self {
             id: request.id,
-            error: outcome.fallback_error().map(|fallback| error.unwrap_or_else(|| fallback.into())),
-            power_outcome: (request.action.is_power_action() && capabilities.supports(SessionCapability::PowerActionOutcome))
-                .then_some(outcome),
+            error: error.or_else(|| fallback.map(str::to_owned)),
+            power_outcome: (is_power && capabilities.supports(SessionCapability::PowerActionOutcome)).then_some(outcome),
         }
     }
 

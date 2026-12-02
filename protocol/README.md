@@ -184,7 +184,8 @@ the ordinary result ID and error string for older viewers.
 For lock, restart and shutdown, the outcome can be `submitted`, `denied`,
 `failed` or `unconfirmed`. Submitted means the local system accepted the
 request for execution. It conveys no observation about the final machine
-state. A lost reply, disconnect or unfamiliar outcome remains unconfirmed.
+state. A lost reply, disconnect or unfamiliar outcome remains unconfirmed. An
+explicit system error is preserved even if the result also says submitted.
 Keep the existing timeout and avoid automatic retries of power actions.
 
 ### Handler integration
