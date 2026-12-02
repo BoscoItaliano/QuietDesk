@@ -1,7 +1,9 @@
 use super::account::{Account, LineLease, Membership, unix_time};
 use super::id_session::IdSession;
-use quietdesk_core::account::{AccountBridge, AccountCredential, AccountDevice, AccountRoute, DeviceId, ExchangeResult, RoutePlan, SessionId};
-use quietdesk_core::account_exchange::{request_account, request_code};
+use quietdesk_core::account::{
+    AccountBridge, AccountCredential, AccountDevice, AccountRoute, DeviceId, ExchangeResult, RoutePlan, SessionId, TeamDeviceReference, TeamRoutePlan,
+};
+use quietdesk_core::account_exchange::{request_account, request_code, request_team};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::relay::{RelayPeerPathState, RelayViewerBridge};
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
@@ -19,7 +21,8 @@ use uuid::Uuid;
 pub(super) struct ViewerTarget {
     account: Account,
     membership: Membership,
-    nid: DeviceId,
+    nid: Option<DeviceId>,
+    team: Option<TeamDeviceReference>,
     expected: Option<Uuid>,
     secret: Mutex<Option<String>>,
     trusted: Mutex<Option<(Uuid, AccountCredential)>>,
@@ -38,6 +41,7 @@ pub(super) struct ViewerRoute {
     id_session: Option<IdSession>,
     started: i64,
     cutoff: i64,
+    team_epoch: Option<u64>,
 }
 
 struct Dial {
@@ -81,7 +85,8 @@ impl ViewerTarget {
         Self {
             account,
             membership,
-            nid,
+            nid: Some(nid),
+            team: None,
             expected,
             secret: Mutex::new(secret),
             trusted: Mutex::new(expected.zip(trusted)),
@@ -90,8 +95,30 @@ impl ViewerTarget {
         }
     }
 
+    pub fn team(account: Account, membership: Membership, team: TeamDeviceReference) -> Self {
+        Self {
+            account,
+            membership,
+            nid: None,
+            team: Some(team),
+            expected: None,
+            secret: Mutex::new(None),
+            trusted: Mutex::new(None),
+            cached: Mutex::new(None),
+            needs_secret: AtomicBool::new(false),
+        }
+    }
+
+    pub fn is_team(&self) -> bool {
+        self.team.is_some()
+    }
+
     pub fn address(&self) -> String {
-        quietdesk_core::account::account_address(self.nid)
+        if let Some(team) = self.team {
+            format!("organization:{}/{}", team.organization_id, team.machine_id)
+        } else {
+            quietdesk_core::account::account_address(self.nid.expect("personal target has a device ID"))
+        }
     }
 
     pub fn take_secret_required(&self) -> bool {
@@ -104,6 +131,9 @@ impl ViewerTarget {
     }
 
     pub(super) async fn connect(&self) -> Result<(SecureStream, Message, ViewerRoute)> {
+        if let Some(team) = self.team {
+            return self.connect_team(team).await;
+        }
         match self.route_plan(json!({"nid": self.nid, "ticketRelay": true})).await? {
             RoutePlan::Account { target, routes } => self.connect_account(target, routes).await,
             RoutePlan::Code { session, target, routes } => {
@@ -111,6 +141,55 @@ impl ViewerTarget {
                 self.connect_code(lease, target.nid, routes).await
             }
         }
+    }
+
+    async fn connect_team(&self, team: TeamDeviceReference) -> Result<(SecureStream, Message, ViewerRoute)> {
+        let current = || {
+            self.account.snapshot().is_some_and(|state| state.directory_epoch == team.directory_epoch && state.membership().as_ref() == Some(&self.membership))
+        };
+        if !current() {
+            return Err(DeskError::invalid("团队会话登录已失效"));
+        }
+        let account = self.account.clone();
+        let reply = tokio::task::spawn_blocking(move || account.request("account.organization.route", json!(team)))
+            .await
+            .map_err(|_| DeskError::platform("无法读取团队线路"))?
+            .map_err(|error| DeskError::Network(error.message))?;
+        let TeamRoutePlan { target, routes } = serde_json::from_value(reply).map_err(|_| DeskError::invalid("团队线路计划无效"))?;
+        let mut failure = no_route();
+        for route in routes {
+            let (dial, tcp) = match self.open(&route, None).await {
+                Ok(result) => result,
+                Err(error) => {
+                    failure = error;
+                    continue;
+                }
+            };
+            let credential = match request_team(tcp, Arc::new(self.account.clone()), team, target.uuid).await {
+                Ok(ExchangeResult::Approved { credential, host })
+                    if host.uuid == target.uuid
+                        && host.nid == target.nid
+                        && credential.scope == CredentialScope::Desktop
+                        && !credential.persistent
+                        && credential.exp > unix_time() =>
+                {
+                    credential
+                }
+                Ok(ExchangeResult::Approved { .. }) => return Err(DeskError::invalid("团队会话凭据无效")),
+                Ok(ExchangeResult::Rejected(rejection)) => return Err(DeskError::invalid(rejection.message)),
+                Err(error) if error.retry_next_route() => {
+                    failure = DeskError::Network(error.to_string());
+                    continue;
+                }
+                Err(error) => return Err(DeskError::invalid(error.to_string())),
+            };
+            let (stream, hello) = dial.trusted(&credential).await?;
+            if !current() {
+                return Err(DeskError::invalid("团队会话登录已失效"));
+            }
+            return Ok((stream, hello, self.connection(target, route, credential, dial, None, 0)));
+        }
+        Err(failure)
     }
 
     async fn route_plan(&self, params: Value) -> Result<RoutePlan> {
@@ -216,7 +295,7 @@ impl ViewerTarget {
     }
 
     async fn connect_code(&self, mut session: IdSession, nid: DeviceId, routes: Vec<AccountRoute>) -> Result<(SecureStream, Message, ViewerRoute)> {
-        if nid != self.nid {
+        if Some(nid) != self.nid {
             return Err(DeskError::invalid("账号线路的目标设备 ID 不一致"));
         }
         let secret = self.secret.lock().unwrap().take();
@@ -349,6 +428,7 @@ impl ViewerTarget {
             id_session,
             started: unix_time(),
             cutoff,
+            team_epoch: self.team.map(|team| team.directory_epoch),
         }
     }
 }
@@ -393,7 +473,9 @@ impl ViewerRoute {
 
     pub fn valid(&self) -> bool {
         credential_current(&self.credential)
-            && if let Some(id) = &self.id_session {
+            && if let Some(epoch) = self.team_epoch {
+                self.account.snapshot().is_some_and(|state| state.directory_epoch == epoch && state.membership().as_ref() == Some(&self.membership))
+            } else if let Some(id) = &self.id_session {
                 id.valid()
             } else {
                 self.account.peer_cutoff(&self.membership, self.device.uuid).is_some_and(|current| current <= self.cutoff)
@@ -429,6 +511,9 @@ impl ViewerRoute {
     }
 
     pub fn report(&mut self, end: &ViewerEnd) {
+        if self.team_epoch.is_some() {
+            return;
+        }
         let result = if end.host_ended || end.local_stop { "ok" } else { "failed" };
         if let Some(id) = &mut self.id_session {
             id.set_result(result);

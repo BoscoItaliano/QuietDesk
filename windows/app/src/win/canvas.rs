@@ -400,7 +400,8 @@ pub(super) fn open(
         let double_click = DoubleClick { interval: Duration::from_millis(u64::from(GetDoubleClickTime())), distance: GetSystemMetrics(SM_CXDOUBLECLK) / 2 };
         let quality = settings.viewer_quality();
         let preferences = commands.clone();
-        let enabled = *auto_reconnect.borrow_and_update();
+        let is_team = target.is_team();
+        let enabled = !is_team && *auto_reconnect.borrow_and_update();
         let host_details = Rc::new(Cell::new(None));
         let canvas = Box::new(Canvas {
             diagnostic,
@@ -492,7 +493,7 @@ pub(super) fn open(
             let end = loop {
                 tokio::select! {
                     end = &mut session => break end,
-                    changed = auto_reconnect.changed() => {
+                    changed = auto_reconnect.changed(), if !is_team => {
                         if changed.is_err() { break session.await; }
                         let _ = preferences.send(ViewerControl::AutoReconnect(*auto_reconnect.borrow_and_update()));
                     }

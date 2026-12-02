@@ -710,9 +710,17 @@ impl Main {
         {
             self.alert(&error.message);
         }
+        if let Some((Action::Team { owner, epoch, .. }, Err(error))) = &account_reply
+            && account.snapshot().is_some_and(|state| state.directory_epoch == *epoch && state.membership().as_ref() == Some(owner))
+        {
+            self.alert(&error.message);
+        }
         if let Some((action, Ok(reply))) = account_reply {
             match action {
                 Action::Update | Action::IdSetting => {}
+                Action::Team { owner, epoch, organization } => {
+                    self.show_team_directory(account.clone(), owner, epoch, organization, reply);
+                }
                 Action::Wake(target, action) => {
                     if target.current(&account) {
                         self.modal_prompt_open.store(true, Ordering::Release);
@@ -1553,7 +1561,103 @@ impl Main {
         }
     }
 
+    fn show_team_directory(&mut self, account: Account, owner: Membership, epoch: u64, organization: Option<(Uuid, String)>, reply: Value) {
+        let current = || account.snapshot().is_some_and(|state| state.directory_epoch == epoch && state.membership().as_ref() == Some(&owner));
+        if !current() {
+            return;
+        }
+        let Some(rows) = reply["entries"].as_array() else {
+            return;
+        };
+        if rows.is_empty() {
+            self.alert(if organization.is_some() { "此团队暂无设备" } else { "当前账号尚未加入团队" });
+            return;
+        }
+        let labels: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let name = row["name"].as_str().unwrap_or("未命名");
+                let id = row["id"].as_str().unwrap_or_default();
+                let name = if rows.iter().any(|other| other["id"] != row["id"] && other["name"] == row["name"]) {
+                    format!("{name} · {}", id.get(..8).unwrap_or(id))
+                } else {
+                    name.to_owned()
+                };
+                if organization.is_none() {
+                    return name;
+                }
+                let owner = row["ownerName"].as_str().unwrap_or("未知");
+                let access = match row["desktopAccess"].as_str() {
+                    Some("available") => "桌面访问，需现场批准",
+                    Some("view") => "仅查看，需现场批准",
+                    Some("denied") => "当前角色无桌面访问权限",
+                    Some("self") => "本机",
+                    _ => "此设备不支持团队桌面访问",
+                };
+                format!("{name} · 所有者：{owner} · {access}")
+            })
+            .collect();
+        let prompt = organization.as_ref().map_or("选择团队空间", |(_, name)| name);
+        let watcher = organization.as_ref().zip(reply["revision"].as_i64()).map(|((id, _), revision)| watch_team(&account, *id, epoch, revision));
+        let still_current = || current() && watcher.as_ref().is_none_or(|watch| watch());
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let prompt = wide(prompt);
+        let selected = account_id_ui::pick_option_while(
+            self.window,
+            w!("QuietDesk · 团队设备"),
+            PCWSTR(prompt.as_ptr()),
+            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+            Some(&still_current),
+        );
+        self.modal_prompt_open.store(false, Ordering::Release);
+        let Some(index) = selected else { return };
+        if !still_current() {
+            return;
+        }
+        let row = &rows[index];
+        let Some(id) = row["id"].as_str().and_then(|id| id.parse::<Uuid>().ok()) else {
+            return;
+        };
+        let name = row["name"].as_str().unwrap_or("未命名");
+        if let Some((organization_id, _)) = organization {
+            if !matches!(row["desktopAccess"].as_str(), Some("available" | "view")) {
+                self.alert(&labels[index]);
+                return;
+            }
+            if !self.confirm_account_action(&format!("连接「{}」？需要对端现场批准。", labels[index])) || !still_current() {
+                return;
+            }
+            let reference = quietdesk_core::account::TeamDeviceReference { organization_id, machine_id: id, directory_epoch: epoch };
+            let target = ViewerTarget::account(super::account_routes::ViewerTarget::team(account, owner, reference));
+            match canvas::open(&self.runtime, self.window, target, None, &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
+                Ok(window) => self.viewers.push((window, None)),
+                Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
+            }
+        } else {
+            self.account_ui.begin(
+                account,
+                "account.organization.list",
+                json!({"view":"team-devices", "organizationId":id, "directoryEpoch":epoch}),
+                Action::Team { owner, epoch, organization: Some((id, name.to_owned())) },
+            );
+        }
+    }
+
     fn account_command(&mut self, id: usize) {
+        if id == ACCOUNT_TEAM {
+            if let Some(account) = self.account.get()
+                && let Some(state) = account.snapshot()
+                && let Some(owner) = state.membership()
+            {
+                self.account_ui.begin(
+                    account,
+                    "account.organization.list",
+                    json!({"view":"organizations", "directoryEpoch":state.directory_epoch}),
+                    Action::Team { owner, epoch: state.directory_epoch, organization: None },
+                );
+            }
+            return;
+        }
         if matches!(id, ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS) {
             let Some(account) = self.account.get() else { return };
             let Some(state) = account.snapshot() else { return };
@@ -2672,6 +2776,7 @@ impl Main {
                 | ACCOUNT_CONNECT
                 | ACCOUNT_BOOK_EDIT
                 | ACCOUNT_BOOK_GROUPS
+                | ACCOUNT_TEAM
                 | ACCOUNT_REGISTER
                 | ACCOUNT_RESET
                 | ACCOUNT_FILES
@@ -3632,8 +3737,8 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | HEADSCALE_LOGOUT | HEADSCALE_COPY | CONTINUE_CONNECTION | CONNECT | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES
             | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT
             | DETAIL_MENU | DIRECT_MODE | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE
-            | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | NEW_OPTIONS
-            | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY | MANAGE_RECORDS
+            | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | ACCOUNT_TEAM
+            | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY | MANAGE_RECORDS
             | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB
             | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK
             | ID_VISIT_REPORT | HOST_SESSION_TOOLS | MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => {

@@ -644,6 +644,10 @@ impl ViewerTarget {
         }
     }
 
+    pub(super) fn is_team(&self) -> bool {
+        matches!(&self.0, Endpoint::Account(target) if target.is_team())
+    }
+
     pub(super) fn take_secret_required(&self) -> bool {
         if let Endpoint::Account(target) = &self.0 { target.take_secret_required() } else { false }
     }

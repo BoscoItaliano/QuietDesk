@@ -135,6 +135,20 @@ pub enum RoutePlan {
     Code { session: SessionId, target: AccountTarget, routes: Vec<AccountRoute> },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamDeviceReference {
+    pub organization_id: Uuid,
+    pub machine_id: Uuid,
+    pub directory_epoch: u64,
+}
+
+#[derive(Deserialize)]
+pub struct TeamRoutePlan {
+    pub target: AccountDevice,
+    pub routes: Vec<AccountRoute>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AccountRelayRoute {
     pub node: String,

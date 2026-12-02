@@ -1,9 +1,11 @@
 use super::account::{Account, Membership};
 use super::account_lines::Login;
 use quietdesk_core::account::{AccountBridge, AccountBridgeError};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub(super) const NAV_ACCOUNT: usize = 1400;
@@ -34,6 +36,7 @@ pub(super) const ACCOUNT_MINE: usize = 1424;
 pub(super) const ACCOUNT_CONNECT: usize = 1425;
 pub(super) const ACCOUNT_BOOK_EDIT: usize = 1688;
 pub(super) const ACCOUNT_BOOK_GROUPS: usize = 1689;
+pub(super) const ACCOUNT_TEAM: usize = 1690;
 pub(super) const ACCOUNT_DIRECT: usize = 1426;
 pub(super) const ACCOUNT_CONFIRM_DIRECT: usize = 1427;
 pub(super) const ACCOUNT_PORT_LABEL: usize = 1428;
@@ -98,6 +101,7 @@ pub(super) const ID_CHOICES: [IdChoices; 4] = [
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Update,
+    Team { owner: Membership, epoch: u64, organization: Option<(Uuid, String)> },
     Machine(Membership),
     Wake(super::site_wake::Target, &'static str),
     IdSetting,
@@ -177,14 +181,17 @@ impl Ui {
             .name("quietdesk-account-command".into())
             .spawn(move || {
                 let owner = match &action {
-                    Action::IdLists { owner, .. } | Action::IdReport(owner) | Action::Machine(owner) => Some(owner),
+                    Action::IdLists { owner, .. } | Action::IdReport(owner) | Action::Machine(owner) | Action::Team { owner, .. } => Some(owner),
                     _ => None,
                 };
                 let stale_wake = matches!(&action, Action::Wake(target, _) if !target.current(&account));
                 let response = if stale_wake || owner.is_some() && account.snapshot().and_then(|state| state.membership()).as_ref() != owner {
                     Err(AccountBridgeError { code: "not_logged_in".into(), message: "本机账号会话已更换".into() })
                 } else {
-                    account.request(operation, params)
+                    match action {
+                        Action::Team { .. } => team_pages(&account, params),
+                        _ => account.request(operation, params),
+                    }
                 };
                 let _ = queue.send((action, response));
                 account.wake();
@@ -203,5 +210,74 @@ impl Ui {
         let target = if reply.0.is_id() { &mut self.id_message } else { &mut self.message };
         *target = reply.1.as_ref().err().map(|error| error.message.clone()).unwrap_or_default();
         Some(reply)
+    }
+}
+
+fn team_pages(account: &Account, mut params: Value) -> Result<Value, AccountBridgeError> {
+    let mut entries = Vec::new();
+    let mut revision = None;
+    loop {
+        let mut page = account.request("account.organization.list", params.clone())?;
+        let current_revision = page["organization"]["revision"].as_i64();
+        if revision.is_some() && revision != current_revision {
+            return Err(AccountBridgeError { code: "conflict".into(), message: "团队目录已更新，请重新选择".into() });
+        }
+        revision = current_revision;
+        let Value::Array(rows) = page["entries"].take() else {
+            return Err(AccountBridgeError { code: "internal".into(), message: "团队目录响应无效".into() });
+        };
+        entries.extend(rows);
+        let Some(next) = page["next"].as_str().filter(|next| !next.is_empty()) else {
+            return Ok(json!({"entries":entries, "revision":revision}));
+        };
+        params["after"] = Value::String(next.to_owned());
+    }
+}
+
+pub(super) fn watch_team(account: &Account, organization: Uuid, epoch: u64, revision: i64) -> impl Fn() -> bool + use<> {
+    let next = RefCell::new(Instant::now() + Duration::from_secs(5));
+    let pending: RefCell<Option<mpsc::Receiver<bool>>> = RefCell::new(None);
+    let account = account.clone();
+    let valid = RefCell::new(true);
+    move || {
+        if !*valid.borrow() {
+            return false;
+        }
+        let mut pending = pending.borrow_mut();
+        if let Some(reply) = &*pending {
+            match reply.try_recv() {
+                Ok(true) => *pending = None,
+                Err(mpsc::TryRecvError::Empty) => return true,
+                _ => {
+                    *valid.borrow_mut() = false;
+                    return false;
+                }
+            }
+        }
+        let now = Instant::now();
+        if now >= *next.borrow() {
+            *next.borrow_mut() = now + Duration::from_secs(5);
+            let (send, receive) = mpsc::channel();
+            let account = account.clone();
+            if thread::Builder::new()
+                .name("quietdesk-team-scope".into())
+                .spawn(move || {
+                    let result = account.request(
+                        "account.organization.list",
+                        json!({
+                            "organizationId":organization, "directoryEpoch":epoch, "view":"team-devices"
+                        }),
+                    );
+                    let _ = send.send(result.is_ok_and(|page| page["organization"]["revision"].as_i64() == Some(revision)));
+                })
+                .is_ok()
+            {
+                *pending = Some(receive);
+            } else {
+                *valid.borrow_mut() = false;
+                return false;
+            }
+        }
+        true
     }
 }
