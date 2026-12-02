@@ -2,9 +2,9 @@
 //! side does not know is ignored there, and a field missing here keeps the older behaviour.
 
 use crate::capabilities::{SessionCapabilities, SessionCapability};
-use crate::session_permissions::SessionPermission;
 use crate::display::{self, RemoteDisplayInfo};
 use crate::error::{DeskError, Result};
+use crate::session_permissions::SessionPermission;
 use crate::wire;
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
@@ -342,7 +342,6 @@ impl StreamSettingsRequest {
                 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         })
     }
-
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -823,11 +822,7 @@ impl RemoteDesktopAction {
     }
 
     pub fn required_session_permissions(self) -> SessionPermission {
-        if self.is_power_action() {
-            SessionPermission::INPUT | SessionPermission::POWER
-        } else {
-            SessionPermission::INPUT
-        }
+        if self.is_power_action() { SessionPermission::INPUT | SessionPermission::POWER } else { SessionPermission::INPUT }
     }
 
     pub fn supported_by(self, hello: &Hello) -> bool {
@@ -889,12 +884,7 @@ impl DesktopActionResult {
         Self { id, error, power_outcome: None }
     }
 
-    pub fn for_power_action(
-        request: &DesktopActionRequest,
-        outcome: DesktopPowerOutcome,
-        error: Option<String>,
-        capabilities: &SessionCapabilities,
-    ) -> Self {
+    pub fn for_power_action(request: &DesktopActionRequest, outcome: DesktopPowerOutcome, error: Option<String>, capabilities: &SessionCapabilities) -> Self {
         let is_power = request.action.is_power_action();
         let fallback = if is_power { outcome.fallback_error() } else { None };
         Self {
@@ -905,8 +895,7 @@ impl DesktopActionResult {
     }
 
     pub fn negotiated_power_outcome(&self, request: &DesktopActionRequest, capabilities: &SessionCapabilities) -> Option<DesktopPowerOutcome> {
-        if self.id != request.id || !request.action.is_power_action()
-            || !capabilities.supports(SessionCapability::PowerActionOutcome) {
+        if self.id != request.id || !request.action.is_power_action() || !capabilities.supports(SessionCapability::PowerActionOutcome) {
             return None;
         }
         match self.power_outcome {
