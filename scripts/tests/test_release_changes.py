@@ -162,6 +162,7 @@ class PathClassificationTests(unittest.TestCase):
             "README.en.md",
             "prototypes/browser-control/controller.js",
             "scripts/browser-host-checks.cjs",
+            "scripts/browser-account-checks.cjs",
             "protocol/README.md",
             "protocol/fixtures/rwp-01/swift.json",
             "AGENTS.md",

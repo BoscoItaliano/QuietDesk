@@ -1,6 +1,7 @@
 import Foundation
 import CoreVideo
 import CoreMedia
+import QuietDeskCore
 
 @main
 struct BrowserHostChecks {
@@ -17,6 +18,42 @@ struct BrowserHostChecks {
         }
 
         let singleFrame = args[7] == "session"
+        var rendezvous: BrowserHostRendezvous?
+        let executable = URL(fileURLWithPath: args[1])
+        let stateDirectory = URL(fileURLWithPath: args[2])
+        var accountProcess: AccountKernelProcess?
+        if let username = ProcessInfo.processInfo.environment["RWP60_ACCOUNT_USER"],
+           let password = ProcessInfo.processInfo.environment["RWP60_ACCOUNT_PASSWORD"] {
+            struct ServerReply: Decodable { let needsPin: Bool }
+            struct Acceptance: Decodable { let accepted: Bool }
+            let server = settings.signal
+            let bridge = AccountKernelProcess(executable: executable,
+                stateDirectory: stateDirectory.appendingPathComponent("account"), testLoopback: true) {
+                .init(storageKey: Data(repeating: 7, count: 32),
+                    device: .init(name: "Browser test Mac", platform: "macos", model: "Fixture",
+                        appVersion: "0.8.0", osVersion: "14.0", caps: ["host"]), defaultServer: server, foreground: true)
+            }
+            accountProcess = bridge
+            let initial: AccountStateSnapshot = try await bridge.call("account.state", params: AccountStateParameters())
+            if initial.phase == .loggedOut {
+                let _: ServerReply = try await bridge.call("account.server.set", params: ["url": server])
+                let _: Acceptance = try await bridge.call("account.login.password", params: ["username": username, "password": password])
+            }
+            for _ in 0..<120 {
+                let snapshot: AccountStateSnapshot = try await bridge.call("account.state", params: AccountStateParameters())
+                if snapshot.phase == .loggedIn {
+                    let account = BrowserHostAccount(bridge: bridge, snapshot: snapshot)
+                    account.configure(&settings)
+                    rendezvous = { request in try await account.exchange(request) }
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard rendezvous != nil else { throw NSError(domain: "Synthetic account failed to log in", code: 1) }
+        }
+        defer {
+            if let accountProcess { Task { await accountProcess.stop() } }
+        }
         let host = BrowserHostSession()
         host.onClick = { x, y in
             print("click \(x) \(y)")
@@ -24,8 +61,7 @@ struct BrowserHostChecks {
         }
         var stopped = false
         host.onStop = { stopped = true }
-        try host.start(settings, executable: URL(fileURLWithPath: args[1]),
-                       stateDirectory: URL(fileURLWithPath: args[2]))
+        try host.start(settings, executable: executable, stateDirectory: stateDirectory, rendezvous: rendezvous)
         while host.invitation == nil && host.running { try await Task.sleep(for: .milliseconds(20)) }
         guard let invitation = host.invitation, let pipe = host.writer else {
             throw NSError(domain: host.status, code: 1)

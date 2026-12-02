@@ -12,11 +12,11 @@ import (
 )
 
 func (s *Services) mountAddressBook(mux *http.ServeMux) {
-	mux.Handle("POST "+wire.APIPrefix+wire.AddressBookPullPath, s.Guard.Device(addressBookHandler(s, s.Devices.PullAddressBook)))
-	mux.Handle("POST "+wire.APIPrefix+wire.AddressBookWritePath, s.Guard.Device(addressBookHandler(s, s.Devices.WriteAddressBook)))
+	mux.Handle("POST "+wire.APIPrefix+wire.AddressBookPullPath, s.Guard.Device(deviceJSONHandler(s, s.Devices.PullAddressBook)))
+	mux.Handle("POST "+wire.APIPrefix+wire.AddressBookWritePath, s.Guard.Device(deviceJSONHandler(s, s.Devices.WriteAddressBook)))
 }
 
-func addressBookHandler[Request, Reply any](s *Services, handle func(context.Context, auth.Actor, Request) (Reply, error)) http.HandlerFunc {
+func deviceJSONHandler[Request, Reply any](s *Services, handle func(context.Context, auth.Actor, Request) (Reply, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		ctx := r.Context()

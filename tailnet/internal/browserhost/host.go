@@ -19,6 +19,7 @@ import (
 	"github.com/pion/dtls/v3"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
+	"quietdesk/account/wire"
 )
 
 const offerPath = "/offer/"
@@ -30,22 +31,21 @@ var h264 = webrtc.RTPCodecCapability{
 }
 
 type event struct {
-	Type  string      `json:"type"`
-	Pair  *invitation `json:"pair,omitempty"`
-	X     *float64    `json:"x,omitempty"`
-	Y     *float64    `json:"y,omitempty"`
-	Grant string      `json:"grant,omitempty"`
+	Type   string              `json:"type"`
+	Answer *wire.BrowserAnswer `json:"answer,omitempty"`
+	Pair   *invitation         `json:"pair,omitempty"`
+	X      *float64            `json:"x,omitempty"`
+	Y      *float64            `json:"y,omitempty"`
+	Grant  string              `json:"grant,omitempty"`
 }
 
-type signalRequest struct {
-	SDP string `json:"sdp"`
-	MAC string `json:"mac"`
-}
+type signalRequest = wire.BrowserOffer
 
 type command struct {
-	Type  string `json:"type"`
-	Frame []byte `json:"frame"`
-	Grant string `json:"grant"`
+	Offer *wire.BrowserOffer `json:"offer"`
+	Type  string             `json:"type"`
+	Frame []byte             `json:"frame"`
+	Grant string             `json:"grant"`
 }
 
 type session struct {
@@ -71,13 +71,17 @@ func Run(dir string) error {
 	if err := json.Unmarshal(reader.Bytes(), &cfg); err != nil {
 		return err
 	}
-	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: cfg.Port})
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-	if cfg.Signal == "" {
-		cfg.Signal = "http://" + listener.Addr().String()
+	var listener *net.TCPListener
+	if cfg.Target == "" {
+		var err error
+		listener, err = net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: cfg.Port})
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		if cfg.Signal == "" {
+			cfg.Signal = "http://" + listener.Addr().String()
+		}
 	}
 	if err := cfg.validate(); err != nil {
 		return err
@@ -94,7 +98,7 @@ func Run(dir string) error {
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	invite := invitation{
-		Version: version, Origin: cfg.Origin, Signal: cfg.Signal, Route: rand.Text(),
+		Target: cfg.Target, Version: version, Origin: cfg.Origin, Signal: cfg.Signal, Route: rand.Text(),
 		Fingerprint: digest(public), Ticket: rand.Text(), Expires: deadline.Unix(),
 	}
 	encoder := json.NewEncoder(os.Stdout)
@@ -112,19 +116,22 @@ func Run(dir string) error {
 	}
 	defer peer.Close()
 
-	handler := http.NewServeMux()
-	handler.HandleFunc(offerPath+invite.Route, func(w http.ResponseWriter, r *http.Request) {
-		s.signal(ctx, w, r, peer, identity, b64.EncodeToString(public), invite)
-	})
-	server := http.Server{
-		Handler: handler, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second,
-		WriteTimeout: 18 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 4096,
+	spki := b64.EncodeToString(public)
+	if listener != nil {
+		handler := http.NewServeMux()
+		handler.HandleFunc(offerPath+invite.Route, func(w http.ResponseWriter, r *http.Request) {
+			s.signal(ctx, w, r, peer, identity, spki, invite)
+		})
+		server := http.Server{
+			Handler: handler, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second,
+			WriteTimeout: 18 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 4096,
+		}
+		defer server.Close()
+		go func() {
+			_ = server.Serve(&limitedListener{Listener: listener, slots: make(chan struct{}, 8)})
+			cancel()
+		}()
 	}
-	defer server.Close()
-	go func() {
-		_ = server.Serve(&limitedListener{Listener: listener, slots: make(chan struct{}, 8)})
-		cancel()
-	}()
 	s.emit(event{Type: "pair", Pair: &invite})
 	go func() {
 		defer cancel()
@@ -132,6 +139,14 @@ func Run(dir string) error {
 			var msg command
 			if json.Unmarshal(reader.Bytes(), &msg) != nil {
 				return
+			}
+			if msg.Type == "offer" && invite.Target != "" && msg.Offer != nil {
+				answer, status := s.negotiate(ctx, peer, identity, spki, invite, *msg.Offer)
+				if status != http.StatusOK {
+					return
+				}
+				s.emit(event{Type: "answer", Answer: &answer})
+				continue
 			}
 			s.local(msg)
 		}
@@ -193,32 +208,43 @@ func (s *session) signal(ctx context.Context, w http.ResponseWriter, r *http.Req
 	}
 	var request signalRequest
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSDP))
-	if err != nil || json.Unmarshal(body, &request) != nil || !invite.authenticates(request.SDP, request.MAC) {
+	if err != nil || json.Unmarshal(body, &request) != nil {
 		http.Error(w, "offer rejected", http.StatusForbidden)
 		return
+	}
+	answer, status := s.negotiate(ctx, peer, identity, spki, invite, request)
+	if status != http.StatusOK {
+		http.Error(w, http.StatusText(status), status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(answer)
+}
+
+func (s *session) negotiate(ctx context.Context, peer *webrtc.PeerConnection, identity *ecdsa.PrivateKey,
+	spki string, invite invitation, request wire.BrowserOffer) (wire.BrowserAnswer, int) {
+	var reply wire.BrowserAnswer
+	if !invite.authenticates(request.SDP, request.MAC) {
+		return reply, http.StatusForbidden
 	}
 	s.mu.Lock()
 	claimed := s.claimed
 	s.claimed = true
 	s.mu.Unlock()
 	if claimed {
-		http.Error(w, "ticket spent", http.StatusGone)
-		return
+		return reply, http.StatusGone
 	}
 	answer, err := answerSDP(ctx, peer, request.SDP)
 	if err != nil {
-		http.Error(w, "negotiation failed", http.StatusBadRequest)
 		s.stop()
-		return
+		return reply, http.StatusBadRequest
 	}
-	statement, signature, err := signAnswer(identity, spki, invite, request.SDP, answer)
+	reply.Statement, reply.Signature, err = signAnswer(identity, spki, invite, request.SDP, answer)
 	if err != nil {
-		http.Error(w, "signing failed", http.StatusInternalServerError)
 		s.stop()
-		return
+		return reply, http.StatusInternalServerError
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{"statement": statement, "signature": signature})
+	return reply, http.StatusOK
 }
 
 func answerSDP(ctx context.Context, peer *webrtc.PeerConnection, offer string) (string, error) {

@@ -1,0 +1,28 @@
+{{define "browser"}}
+<section class="panel">
+  {{if .Data.Token}}
+  <p>将此一次性账户票据粘贴到你独立信任的控制器。主机邀请请从本机直接获取。</p>
+  <label>账户票据 <input id="browser-account-ticket" readonly value="{{.Data.Token}}" autocomplete="off"></label>
+  <p><a href="/me/browser">返回浏览器接入目录</a></p>
+  {{else}}
+  {{range .Data.Targets}}
+  <article>
+    <h2>{{.Name}}</h2>
+    <p>控制器来源 <code>{{.Origin}}</code></p>
+    <p>设备申报的指纹 <code>{{.Fingerprint}}</code></p>
+    <form method="post" action="/me/browser">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <input type="hidden" name="route" value="{{.Route}}">
+      {{if .Issued}}
+      <button name="action" value="revoke">撤销网页会话</button>
+      {{else}}
+      <button name="action" value="grant">登记临时网页设备并签发账户票据</button>
+      {{end}}
+    </form>
+  </article>
+  {{else}}
+  <p>暂无开启浏览器接入的账户设备。请先在主机创建邀请。</p>
+  {{end}}
+  {{end}}
+</section>
+{{end}}

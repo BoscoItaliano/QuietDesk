@@ -1,8 +1,10 @@
 import AppKit
 import Foundation
+import QuietDeskCore
 
 struct BrowserHostConfiguration: Encodable {
     var origin = ""
+    var target: String?
     var signal = ""
     var port = 0
     var turn = ""
@@ -12,6 +14,7 @@ struct BrowserHostConfiguration: Encodable {
 
 struct BrowserHostInvitation: Codable {
     let version: String
+    let target: String?
     let origin: String
     let signal: String
     let route: String
@@ -25,6 +28,62 @@ struct BrowserHostInvitation: Codable {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
+    }
+}
+
+struct BrowserHostOffer: Codable, Sendable {
+    let sdp: String
+    let mac: String
+}
+
+struct BrowserHostAnswer: Codable, Sendable {
+    let statement: String
+    let signature: String
+}
+
+struct BrowserHostExchange: Encodable, Sendable {
+    struct Registration: Encodable, Sendable {
+        let origin: String
+        let fingerprint: String
+        let expires: Int64
+    }
+    let route: String
+    var open: Registration?
+    var answer: BrowserHostAnswer?
+    var close = false
+}
+
+struct BrowserHostReply: Decodable, Sendable {
+    let offer: BrowserHostOffer?
+}
+
+typealias BrowserHostRendezvous = @Sendable (BrowserHostExchange) async throws -> BrowserHostReply
+
+struct BrowserHostAccount: Sendable {
+    private struct Parameters: Encodable {
+        let server: String
+        let device: String
+        let request: BrowserHostExchange
+    }
+
+    let bridge: any AccountKernelBridge
+    let server: String
+    let device: String
+
+    init(bridge: any AccountKernelBridge, snapshot: AccountStateSnapshot) {
+        self.bridge = bridge
+        self.server = snapshot.server.url
+        self.device = snapshot.device.uuid.uuidString.lowercased()
+    }
+
+    func configure(_ configuration: inout BrowserHostConfiguration) {
+        configuration.target = device
+        configuration.signal = server + "/api/v1/browser/signal"
+        configuration.port = 0
+    }
+
+    func exchange(_ request: BrowserHostExchange) async throws -> BrowserHostReply {
+        try await bridge.call("account.browserHost", params: Parameters(server: server, device: device, request: request))
     }
 }
 
@@ -77,6 +136,7 @@ final class BrowserHostSession: ObservableObject {
     private struct Event: Decodable {
         let type: String
         let pair: BrowserHostInvitation?
+        let answer: BrowserHostAnswer?
         let x: Double?
         let y: Double?
         let grant: String?
@@ -93,12 +153,17 @@ final class BrowserHostSession: ObservableObject {
     var onStop: (() -> Void)?
     private var process: Process?
     private var controlGrant: String?
+    private var accountTask: Task<Void, Never>?
+    private var leaseTask: Task<Void, Never>?
+    private var closeAccountRoute: (() -> Void)?
+    private var pendingAnswer: BrowserHostAnswer?
     private(set) var writer: BrowserHostPipe?
 
     func start(
         _ configuration: BrowserHostConfiguration,
         executable: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/QuietDeskTailnet"),
-        stateDirectory: URL
+        stateDirectory: URL,
+        rendezvous: BrowserHostRendezvous? = nil
     ) throws {
         guard !running else { return }
         let child = Process()
@@ -138,7 +203,7 @@ final class BrowserHostSession: ObservableObject {
         Task { [weak self] in
             for await event in events {
                 guard let self, self.process === child else { return }
-                self.receive(event)
+                self.receive(event, rendezvous: rendezvous)
             }
             guard let self, self.process === child else { return }
             self.stop(self.invitation == nil && !self.connected ? "网页接入未能启动，请检查接入配置" : "网页会话已结束")
@@ -162,6 +227,13 @@ final class BrowserHostSession: ObservableObject {
     func stop(_ message: String = "网页会话已结束") {
         let child = process
         process = nil
+        accountTask?.cancel()
+        accountTask = nil
+        leaseTask?.cancel()
+        leaseTask = nil
+        pendingAnswer = nil
+        closeAccountRoute?()
+        closeAccountRoute = nil
         if child?.isRunning == true { child?.terminate() }
         writer = nil
         running = false
@@ -177,11 +249,65 @@ final class BrowserHostSession: ObservableObject {
         cleanup?()
     }
 
-    private func receive(_ event: Event) {
+    private func renewAccountLease() {
+        leaseTask?.cancel()
+        leaseTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            self?.stop("账号信令连接超时")
+        }
+    }
+
+    private func openAccountRoute(_ invite: BrowserHostInvitation, rendezvous: @escaping BrowserHostRendezvous) {
+        guard let pipe = writer else { return }
+        status = "正在登记账号接入"
+        renewAccountLease()
+        accountTask = Task { [weak self] in
+            do {
+                let registration = BrowserHostExchange.Registration(
+                    origin: invite.origin, fingerprint: invite.fingerprint, expires: invite.expires)
+                _ = try await rendezvous(.init(route: invite.route, open: registration))
+                guard let self, self.writer === pipe, !Task.isCancelled else {
+                    _ = try? await Task.detached { try await rendezvous(.init(route: invite.route, close: true)) }.value
+                    return
+                }
+                self.closeAccountRoute = {
+                    Task { _ = try? await rendezvous(.init(route: invite.route, close: true)) }
+                }
+                self.invitation = invite
+                self.status = "等待浏览器配对"
+                self.renewAccountLease()
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .seconds(2))
+                    let answer = self.pendingAnswer
+                    self.pendingAnswer = nil
+                    let reply = try await rendezvous(.init(route: invite.route, answer: answer))
+                    guard self.writer === pipe, !Task.isCancelled else { return }
+                    self.renewAccountLease()
+                    if let offer = reply.offer {
+                        struct OfferCommand: Encodable {
+                            let type = "offer"
+                            let offer: BrowserHostOffer
+                        }
+                        pipe.send(OfferCommand(offer: offer))
+                    }
+                }
+            } catch {
+                if self?.writer === pipe, !Task.isCancelled { self?.stop(error.localizedDescription) }
+            }
+        }
+    }
+
+    private func receive(_ event: Event, rendezvous: BrowserHostRendezvous?) {
         switch event.type {
         case "pair":
+            if let invite = event.pair, let rendezvous {
+                openAccountRoute(invite, rendezvous: rendezvous)
+                return
+            }
             invitation = event.pair
             status = "等待浏览器配对"
+        case "answer":
+            pendingAnswer = event.answer
         case "connected":
             invitation = nil
             connected = true

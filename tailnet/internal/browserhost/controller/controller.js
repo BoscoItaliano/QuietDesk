@@ -6,7 +6,39 @@ const decode = value => Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_
 const encode = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const digest = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
     byte => byte.toString(16).padStart(2, "0")).join("");
+const trustPrefix = "quietdesk.host.";
+const accountPath = "/api/v1/browser/signal";
 let active;
+let pairing = false;
+
+function trustKey(invite) {
+    return trustPrefix + invite.signal + "|" + (invite.target || invite.fingerprint);
+}
+
+function savedFingerprint(invite) {
+    try { return localStorage.getItem(trustKey(invite)); }
+    catch { return null; }
+}
+
+function refreshSavedHosts() {
+    const hosts = $("saved-hosts");
+    hosts.replaceChildren();
+    try {
+        for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (!key.startsWith(trustPrefix)) continue;
+            hosts.add(new Option(localStorage.getItem(key) + " · " + key.slice(trustPrefix.length), key));
+        }
+    } catch {
+        $("trust-status").textContent = "This browser does not allow persistent host trust.";
+    }
+    $("forget").disabled = !hosts.length;
+}
+
+function updateConnect() {
+    $("connect").disabled = !!active || pairing || !$("fingerprint").textContent ||
+        !$("verified").checked || (!$("account-ticket").hidden && !/^[A-Za-z0-9_-]{43}$/.test($("account-token").value.trim()));
+}
 
 function inviteFromField() {
     const raw = $("invite").value.trim();
@@ -15,6 +47,9 @@ function inviteFromField() {
     if (invite.version !== version || invite.origin !== location.origin ||
         !/^[a-f0-9]{64}$/.test(invite.fingerprint) ||
         !/^[A-Z2-7]{26}$/.test(invite.ticket) || !/^[A-Z2-7]{26}$/.test(invite.route) ||
+        (invite.target !== undefined &&
+            (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(invite.target) ||
+             signal.origin === location.origin || signal.pathname !== accountPath)) ||
         !Number.isSafeInteger(invite.expires) || invite.expires <= Date.now() / 1000 ||
         signal.username || signal.password || signal.hash || signal.search ||
         !(signal.protocol === "https:" || signal.protocol === "http:" && signal.hostname === "127.0.0.1")) {
@@ -25,12 +60,24 @@ function inviteFromField() {
 
 function updateInvite() {
     $("verified").checked = false;
+    $("remember").checked = false;
+    $("save-trust").hidden = false;
+    $("account-ticket").hidden = true;
     $("connect").disabled = true;
     $("fingerprint").textContent = "";
     if (!$("invite").value.trim()) return;
     try {
-        $("fingerprint").textContent = inviteFromField().fingerprint;
-        $("status").textContent = "Verify the Mac’s fingerprint before pairing.";
+        const invite = inviteFromField();
+        const saved = savedFingerprint(invite);
+        $("account-ticket").hidden = !invite.target;
+        $("fingerprint").textContent = invite.fingerprint;
+        const trusted = saved === invite.fingerprint;
+        $("verified").checked = trusted;
+        $("save-trust").hidden = trusted;
+        $("status").textContent = trusted ? "Saved host. Pair with a fresh invitation." : saved
+            ? "Host identity changed. Compare the new fingerprint with the Mac before pairing."
+            : "Verify the Mac’s fingerprint before pairing.";
+        updateConnect();
     } catch (error) {
         $("status").textContent = error.message;
     }
@@ -40,6 +87,9 @@ function finish(session, message, sendEnd = false) {
     if (active !== session) return;
     active = undefined;
     session.abort.abort();
+    if (session.account?.submitted) {
+        void accountRequest(session.account, {close: true}, undefined, true).catch(() => {});
+    }
     if (sendEnd && session.channel.readyState === "open") session.channel.send('{"type":"end"}');
     session.peer.close();
     clearTimeout(session.expiry);
@@ -47,6 +97,7 @@ function finish(session, message, sendEnd = false) {
     $("invite").disabled = false;
     $("invite").value = "";
     $("pass").value = "";
+    $("account-token").value = "";
     $("end").disabled = true;
     updateInvite();
     $("status").textContent = message;
@@ -72,22 +123,50 @@ function gather(peer, abort) {
     });
 }
 
+function accountRequest(account, input, signal, keepalive = false) {
+    return fetch(account.endpoint, {
+        method: "POST", headers: {"Content-Type": "text/plain"},
+        body: JSON.stringify({route: account.route, token: account.token, ...input}),
+        credentials: "omit", redirect: "error", signal, keepalive
+    });
+}
+
+async function exchangeAccountOffer(session, offer) {
+    const signal = session.abort.signal;
+    const accepted = await accountRequest(session.account, {offer}, signal);
+    if (!accepted.ok) throw new Error("Account signal rejected (" + accepted.status + ").");
+    session.account.submitted = true;
+    while (!signal.aborted) {
+        const response = await accountRequest(session.account, {}, signal);
+        if (response.status !== 204) return response;
+        await new Promise(resolve => setTimeout(resolve, 1250));
+    }
+    throw new Error("Session ended.");
+}
+
 async function pair() {
-    if (active || $("connect").disabled) return;
-    $("connect").disabled = true;
+    if (active || pairing || $("connect").disabled) return;
+    pairing = true;
+    updateConnect();
+    $("invite").disabled = true;
     let session;
     try {
         const invite = inviteFromField();
+        const account = invite.target ? {
+            endpoint: invite.signal, route: invite.route, token: $("account-token").value.trim()
+        } : undefined;
+        const remember = $("remember").checked;
         const turn = $("turn").value.trim();
         const iceServers = turn ? [{urls: turn, username: $("user").value, credential: $("pass").value}] : [];
         const certificate = await RTCPeerConnection.generateCertificate({
             name: "ECDSA", namedCurve: "P-256", expires: Math.max(1, invite.expires * 1000 - Date.now())
         });
         const peer = new RTCPeerConnection({certificates: [certificate], iceServers, iceTransportPolicy: turn ? "relay" : "all"});
-        session = {peer, abort: new AbortController(), channel: peer.createDataChannel(version), control: ""};
+        session = {peer, account, abort: new AbortController(), channel: peer.createDataChannel(version), control: ""};
         active = session;
         $("invite").disabled = true;
         $("invite").value = "";
+        $("account-token").value = "";
         $("pass").value = "";
         $("end").disabled = false;
         $("status").textContent = "Pairing…";
@@ -129,7 +208,7 @@ async function pair() {
             {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
         const mac = encode(await crypto.subtle.sign("HMAC", ticket, utf8.encode(Object.values(binding).join("\n"))));
         const endpoint = invite.signal.replace(/\/$/, "") + "/offer/" + invite.route;
-        const response = await fetch(endpoint, {
+        const response = account ? await exchangeAccountOffer(session, {sdp, mac}) : await fetch(endpoint, {
             method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({sdp, mac}),
             credentials: "omit", redirect: "error", signal: session.abort.signal
         });
@@ -157,17 +236,44 @@ async function pair() {
             throw new Error("Host identity signature is invalid.");
         }
         await peer.setRemoteDescription({type: "answer", sdp: proof.answer});
+        if (remember && active === session) {
+            try {
+                localStorage.setItem(trustKey(invite), invite.fingerprint);
+                refreshSavedHosts();
+                $("trust-status").textContent = "Verified host saved.";
+            } catch {
+                $("trust-status").textContent = "The host was verified for this session. Saving was unavailable.";
+            }
+        }
     } catch (error) {
-        if (session) finish(session, error.message);
+        if (session) finish(session, session.account && error instanceof TypeError
+            ? "Account signal unavailable or revoked." : error.message);
         else {
+            $("invite").disabled = false;
             updateInvite();
             $("status").textContent = error.message;
         }
+    } finally {
+        pairing = false;
+        updateConnect();
     }
 }
 
-$("invite").addEventListener("input", updateInvite);
-$("verified").onchange = () => { $("connect").disabled = !$("verified").checked || !$("fingerprint").textContent; };
+$("invite").addEventListener("input", () => {
+    $("account-token").value = "";
+    updateInvite();
+});
+$("verified").onchange = updateConnect;
+$("account-token").oninput = updateConnect;
+$("forget").onclick = () => {
+    const key = $("saved-hosts").value;
+    if (!key) return;
+    localStorage.removeItem(key);
+    refreshSavedHosts();
+    $("trust-status").textContent = "Host trust removed.";
+    if (!active && !pairing) updateInvite();
+};
+refreshSavedHosts();
 $("connect").onclick = pair;
 $("end").onclick = () => {
     if (!active) return;
@@ -191,8 +297,15 @@ $("video").onclick = event => {
     active.channel.send(JSON.stringify({type: "click", grant, x: (event.clientX - rect.left) / rect.width,
         y: (event.clientY - rect.top) / rect.height}));
 };
-if (location.hash.startsWith("#pair=")) {
-    $("invite").value = location.hash.slice(6);
+function readInvitationFragment() {
+    if (!location.hash.startsWith("#pair=")) return;
+    const code = location.hash.slice(6);
     history.replaceState(null, "", location.pathname);
+    if (active || pairing) return;
+    $("invite").value = code;
+    $("account-token").value = "";
     updateInvite();
 }
+
+window.addEventListener("hashchange", readInvitationFragment);
+readInvitationFragment();

@@ -5,6 +5,7 @@
 <title>QuietDesk browser pairing</title>
 <style>
   body { max-width: 48rem; margin: 3rem auto; padding: 0 1rem; font: 1rem system-ui; color-scheme: light dark }
+  [hidden] { display: none !important }
   label { display: block; margin: 1rem 0 }
   textarea, input:not([type=checkbox]) { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem }
   code { overflow-wrap: anywhere }
@@ -13,8 +14,18 @@
 </style>
 <h1>QuietDesk browser pairing</h1>
 <label>Invitation from the host <textarea id="invite" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
+<label id="account-ticket" hidden>Account ticket from the browser directory
+  <input id="account-token" type="password" autocomplete="off" spellcheck="false">
+</label>
 <p>Host fingerprint <code id="fingerprint"></code></p>
 <label><input id="verified" type="checkbox"> I scanned the QR on the Mac or compared this fingerprint with the Mac’s display.</label>
+<label id="save-trust"><input id="remember" type="checkbox"> Save this verified host on this controller.</label>
+<details>
+  <summary>Saved hosts</summary>
+  <label>Host identity <select id="saved-hosts"></select></label>
+  <button id="forget" disabled>Forget selected host</button>
+  <p id="trust-status" role="status"></p>
+</details>
 <details>
   <summary>TURN allocation</summary>
   <label>TURN URL <input id="turn" autocomplete="off"></label>

@@ -223,6 +223,8 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.public(mux, "POST /link/{token}", w.webLink)
 	w.protect(mux, "POST /logout", "user", w.logout)
 	w.protect(mux, "GET /me", "user", w.me)
+	w.protect(mux, "GET /me/browser", "user", w.browserTargets)
+	w.protect(mux, "POST /me/browser", "user", w.browserTargets)
 	w.protect(mux, "GET /me/devices", "user", w.myDevices)
 	w.protect(mux, "POST /me/devices", "user", w.myDevices)
 	w.protect(mux, "GET /me/enroll", "user", w.enrollment)
