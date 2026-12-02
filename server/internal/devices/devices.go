@@ -98,6 +98,14 @@ func (s *Service) Register(ctx context.Context, tx *sql.Tx, account wire.Account
 	if err := auth.CheckDeviceBan(ctx, tx, device.UUID, input.Key); err != nil {
 		return wire.LoginResponse{}, err
 	}
+	var machineIdentity bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_machines WHERE id=? OR sign_pub=?)`,
+		device.UUID, []byte(input.Key)).Scan(&machineIdentity); err != nil {
+		return wire.LoginResponse{}, err
+	}
+	if machineIdentity {
+		return wire.LoginResponse{}, auth.Reject(wire.CodeDeviceConflict, "设备标识或密钥已用于机器身份")
+	}
 	settings, err := config.Read(ctx, tx)
 	if err != nil {
 		return wire.LoginResponse{}, err

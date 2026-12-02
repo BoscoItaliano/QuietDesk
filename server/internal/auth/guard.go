@@ -120,20 +120,32 @@ func (g *Guard) authenticate(r *http.Request) (verifiedRequest, error) {
 	if err := checkStatus(deviceStatus, accountStatus); err != nil {
 		return verified, err
 	}
-	settings, err := config.Read(r.Context(), g.DB)
-	if err != nil {
-		return verified, err
-	}
-	if err := g.admitNonce(r.Context(), headers, now, &g.registered, func() error {
-		if delay := g.Limiter.Allow(ratelimit.Key{Scope: "device-api", Value: headers.Device}, settings.Limits.DeviceAPI); delay > 0 {
-			return Limited(delay)
-		}
-		return nil
-	}); err != nil {
+	if err := g.admitRegistered(r.Context(), headers, now); err != nil {
 		return verified, err
 	}
 	verified.Actor.DeviceUUID, verified.Actor.IP = headers.Device, g.IP(r)
 	return verified, nil
+}
+
+func (g *Guard) VerifyMachine(r *http.Request, body []byte, headers wire.RequestHeaders, key ed25519.PublicKey) error {
+	now := g.Clock.Now()
+	if err := verifySignature(r, body, headers, key, now); err != nil {
+		return err
+	}
+	return g.admitRegistered(r.Context(), headers, now)
+}
+
+func (g *Guard) admitRegistered(ctx context.Context, headers wire.RequestHeaders, now time.Time) error {
+	settings, err := config.Read(ctx, g.DB)
+	if err != nil {
+		return err
+	}
+	return g.admitNonce(ctx, headers, now, &g.registered, func() error {
+		if delay := g.Limiter.Allow(ratelimit.Key{Scope: "device-api", Value: headers.Device}, settings.Limits.DeviceAPI); delay > 0 {
+			return Limited(delay)
+		}
+		return nil
+	})
 }
 
 func (g *Guard) Device(next http.Handler) http.Handler {

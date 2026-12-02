@@ -1,6 +1,6 @@
 # RWP-04 用户设备与受管主机身份关联
 
-[派工表](../dispatch.md) · [技术约定与验收矩阵](../acceptance.md) · [范围与来源](../coverage.md)
+[派工表](../dispatch.md) · [技术约定与验收矩阵](../acceptance.md) · [范围与来源](../coverage.md) · [Managed machine API](../managed-machines.md)
 
 **主责**　服务端 agent。**前置**　可以首批领取。
 

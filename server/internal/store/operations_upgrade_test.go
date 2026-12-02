@@ -60,18 +60,19 @@ func TestPhaseFourOperationsUpgradePreservesExistingState(t *testing.T) {
 	defer upgraded.Close()
 	var version, newTables, nid int
 	var address, ciphertext string
-	var drain, verified bool
+	var drain, verified, managed bool
 	if err := upgraded.QueryRow(`SELECT
 		(SELECT value FROM meta WHERE key='schema_version'),
-		(SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('reports','relay_usage_issues','device_approvals','hs_migrations','assist_invites','assist_sessions')),
-		d.nid,n.ip,hex(h.api_key),h.drain,n.verified
+		(SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('reports','relay_usage_issues','device_approvals','hs_migrations','assist_invites','assist_sessions','managed_machines')),
+		d.nid,n.ip,hex(h.api_key),h.drain,n.verified, m.id IS NOT NULL
 		FROM devices d JOIN device_nodes n ON n.device_uuid=d.uuid
 		JOIN account_hs a ON a.account_id=d.account_id AND a.instance_id=n.hs_instance_id
-		JOIN hs_instances h ON h.id=a.instance_id WHERE d.uuid='d'`).
-		Scan(&version, &newTables, &nid, &address, &ciphertext, &drain, &verified); err != nil {
+		JOIN hs_instances h ON h.id=a.instance_id
+		LEFT JOIN managed_machines m ON m.device_uuid=d.uuid WHERE d.uuid='d'`).
+		Scan(&version, &newTables, &nid, &address, &ciphertext, &drain, &verified, &managed); err != nil {
 		t.Fatal(err)
 	}
-	if version != len(files) || newTables != 6 || nid != 100000001 || address != "100.64.0.17" || ciphertext != "CAFE" || drain || !verified {
+	if version != len(files) || newTables != 7 || nid != 100000001 || address != "100.64.0.17" || ciphertext != "CAFE" || drain || !verified || managed {
 		t.Fatal("upgrade did not preserve the original assigned device and credential")
 	}
 	matches, err := filepath.Glob(filename + ".backup-*")

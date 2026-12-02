@@ -363,12 +363,19 @@ func (k *Kernel) fetchDirectory(active session) (wire.DirectoryResponse, error) 
 		return directory, ErrInternal
 	}
 	seen := make(map[string]bool, len(directory.Devices))
+	machines := make(map[string]bool)
 	for _, device := range directory.Devices {
 		if !wire.ValidDeviceUUID(device.UUID) || !wire.ValidNID(device.NID) || !wire.ValidDeviceName(device.Name) ||
 			device.NativeDeviceID != "" && !wire.ValidDeviceUUID(device.NativeDeviceID) ||
 			!wire.ValidPlatform(device.Platform) || seen[device.UUID] || device.LastSeen < 0 ||
 			device.Port < 0 || device.Port > 65535 || len(device.LAN) > 4 || len(device.Caps) > 64 {
 			return directory, ErrInternal
+		}
+		if machine := device.ManagedMachine; machine != nil {
+			if !machine.Valid() || machines[machine.ID] {
+				return directory, ErrInternal
+			}
+			machines[machine.ID] = true
 		}
 		for _, address := range device.LAN {
 			if !validLAN(address) {

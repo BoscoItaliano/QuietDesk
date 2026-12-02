@@ -39,6 +39,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 	services := NewServices(db, ring, options, logger)
 	services.mountAuth(mux)
 	services.mountDirectory(mux)
+	services.mountManagedMachines(mux)
 	services.mountReports(mux)
 	services.mountLines(mux)
 	services.mountSessions(mux)
@@ -69,6 +70,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		features.PublicNodeSelection = true
 		features.PublicDERPUsage = true
 		features.DeviceRecordID = true
+		features.ManagedMachines = true
 		features.RelayConfigs = true
 		features.Reports = true
 		features.PersonalLines = settings.PersonalLines
