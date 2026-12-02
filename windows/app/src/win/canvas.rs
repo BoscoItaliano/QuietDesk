@@ -15,7 +15,7 @@ use quietdesk_core::cursor::CursorPresentationState;
 use quietdesk_core::display::RemoteDisplayInfo;
 use quietdesk_core::input::{CapsLockPress, DoubleClick, PcKeyEvent, ViewerInputTranslator};
 use quietdesk_core::media::MediaStreamId;
-use quietdesk_core::messages::{DeviceIdentity, InputKind, RemoteInput};
+use quietdesk_core::messages::{DeviceIdentity, InputKind, RemoteDesktopAction, RemoteInput};
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::reliability::{RetryStatus, ViewerControl};
 use quietdesk_core::viewer::{ViewerCommand, ViewerEnd, ViewerEvent};
@@ -46,6 +46,7 @@ use windows::core::{PCWSTR, w};
 
 mod chrome;
 mod mapping;
+mod tools;
 
 const CANVAS_CLASS: PCWSTR = w!("QuietDeskCanvas");
 const WM_SESSION_EVENT: u32 = WM_APP + 1;
@@ -257,6 +258,7 @@ struct Canvas {
     tailnet_route: Option<TailnetRoute>,
     tools: Option<ViewerToolsRoute>,
     can_control: bool,
+    session_tools: tools::Tools,
     supports_pause: bool,
     supports_clipboard: bool,
     supports_audio: bool,
@@ -411,6 +413,7 @@ pub(super) fn open(
             tailnet_route: None,
             tools: None,
             can_control: false,
+            session_tools: tools::Tools::default(),
             supports_pause: false,
             supports_clipboard: false,
             supports_audio: false,
@@ -680,7 +683,6 @@ impl Canvas {
     }
 
     fn update_input_menu(&self) {
-        self.chrome.set_action(MENU_PORT_MAPPING, self.account_tools().is_some(), false);
         for (id, supported, selected) in [
             (MENU_CAPS_ACTIONS, self.supports_input_actions, self.caps_forwarding),
             (MENU_RELATIVE_MOUSE, self.relative_supported, self.relative_enabled),
@@ -1214,6 +1216,12 @@ impl Canvas {
                 trackpad_gestures,
                 clipboard_sync,
                 remote_audio,
+                type_text,
+                desktop_actions,
+                show_desktop,
+                lock_screen_action,
+                restart_system,
+                shut_down_system,
                 ..
             } => {
                 if self.retry.take().is_some() {
@@ -1226,6 +1234,15 @@ impl Canvas {
                 self.name = name;
                 self.connected = true;
                 self.can_control = can_control;
+                self.session_tools = tools::Tools::default();
+                self.session_tools.typing = type_text;
+                self.session_tools.desktop = tools::DESKTOP.map(|(_, action, _)| match action {
+                    RemoteDesktopAction::ShowDesktop => show_desktop,
+                    RemoteDesktopAction::LockScreen => lock_screen_action,
+                    RemoteDesktopAction::RestartSystem => restart_system,
+                    RemoteDesktopAction::ShutDownSystem => shut_down_system,
+                    _ => desktop_actions,
+                });
                 self.supports_pause = session_pause;
                 self.supports_clipboard = clipboard_sync;
                 self.supports_audio = remote_audio;
@@ -1350,15 +1367,12 @@ impl Canvas {
                 Ok(()) => self.set_status("已接收远端剪贴板文字"),
                 Err(error) => self.set_status(&error.to_string()),
             },
-            ViewerEvent::TypeTextResult(result) => {
-                if let Some(error) = result.error {
-                    self.set_status(&format!("模拟键入失败：{error}"));
-                }
-            }
+            ViewerEvent::TypeTextResult(result) => self.typing_result(result),
+            ViewerEvent::DesktopAction(result) => self.desktop_result(result),
             ViewerEvent::SessionEffects { error: Some(error), .. } => {
                 self.set_status(&format!("被控端效果设置失败：{error}"));
             }
-            ViewerEvent::SessionEffects { .. } | ViewerEvent::SessionUnlock(_) | ViewerEvent::DesktopAction(_) => {}
+            ViewerEvent::SessionEffects { .. } | ViewerEvent::SessionUnlock(_) => {}
         }
     }
 }
@@ -1453,6 +1467,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         }
         if message == WM_COMMAND {
             let id = wparam.0 & 0xFFFF;
+            if tools::command(window, canvas, id) {
+                return LRESULT(0);
+            }
             if id == MENU_FULL_SCREEN {
                 toggle_full_screen(window, canvas);
                 return LRESULT(0);
@@ -1463,6 +1480,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 if (*canvas).owns_input() {
                     (*canvas).release();
                     (*canvas).draw();
+                }
+                if id == TOOL_MORE {
+                    (*canvas).refresh_tools();
                 }
                 // Tracking a popup pumps window messages, including a possible session end or display-list change.
                 let command = popup.track(window, HWND(lparam.0 as _));
@@ -1544,7 +1564,6 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                             Notice::AccountRoute(label) if canvas.current_generation() => canvas.chrome.set_tailnet_route(Some(label)),
                             Notice::AccountTools(route) if canvas.current_generation() => {
                                 canvas.tools = route;
-                                canvas.chrome.set_action(MENU_PORT_MAPPING, canvas.account_tools().is_some(), false);
                             }
                             Notice::Session(_) | Notice::TailnetRoute(_) | Notice::AccountRoute(_) | Notice::AccountTools(_) => {}
                             Notice::Retry { status, serial, generation } => {
@@ -1565,7 +1584,11 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     let _ = KillTimer(Some(window), RETRY_TIMER);
                     canvas.retry_panel.visible(false);
                     canvas.set_status(&format!("已结束：{}", end.reason));
-                    let text = wide(&end.reason);
+                    let detail = canvas
+                        .session_tools
+                        .unconfirmed_on_disconnect()
+                        .map_or_else(|| end.reason.clone(), |tool| format!("{}\n\n{tool}：连接断开前未收到被控端回执，执行结果未知。", end.reason));
+                    let text = wide(&detail);
                     MessageBoxW(Some(window), PCWSTR(text.as_ptr()), w!("QuietDesk"), MB_OK | MB_ICONINFORMATION);
                 }
                 let _ = DestroyWindow(window);

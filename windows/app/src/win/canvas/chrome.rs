@@ -25,7 +25,7 @@ pub(super) const MENU_REMOTE_AUDIO: usize = 109;
 pub(super) const TOOL_DISPLAY: usize = 110;
 const TOOL_QUALITY: usize = 111;
 const TOOL_CLIPBOARD: usize = 112;
-const TOOL_MORE: usize = 113;
+pub(super) const TOOL_MORE: usize = 113;
 const TOOL_SETTINGS: usize = 114;
 pub(super) const MENU_RELEASE: usize = 115;
 pub(super) const MENU_PORT_MAPPING: usize = 116;
@@ -161,8 +161,16 @@ impl Chrome {
                 (MENU_RELATIVE_MOUSE, w!("相对鼠标")),
                 (MENU_PORT_MAPPING, w!("TCP 端口映射…")),
                 (0, PCWSTR::null()),
+                (super::tools::TYPE_TEXT, w!("模拟键入…")),
+                (super::tools::CANCEL_TYPING, w!("取消模拟键入")),
+                (0, PCWSTR::null()),
                 (MENU_DISCONNECT, w!("断开远程连接")),
             ])?;
+            for (id, _, label) in super::tools::DESKTOP {
+                let title = wide(label);
+                // Keep disconnect at the bottom of the native menu.
+                InsertMenuW(more.0, MENU_DISCONNECT as u32, MF_BYCOMMAND | MF_STRING, id, PCWSTR(title.as_ptr()))?;
+            }
             let settings = Popup::items(&[
                 (MENU_CAPS_ACTIONS, w!("独立转发 Caps Lock（短按切输入法，长按切大写）")),
                 (MENU_AUTO_CLIPBOARD, w!("自动同步剪贴板")),
@@ -306,11 +314,19 @@ impl Chrome {
         }
     }
 
+    pub(super) fn set_tool(&self, id: usize, label: &str, reason: Option<&str>) {
+        let label = wide(&reason.map_or_else(|| label.to_owned(), |reason| format!("{label}（{reason}）")));
+        unsafe {
+            let _ = ModifyMenuW(self.more.0, id as u32, MF_BYCOMMAND | MF_STRING, id, PCWSTR(label.as_ptr()));
+            self.more.set_item(id, reason.is_none(), false);
+        }
+    }
+
     pub(super) fn set_action(&self, id: usize, enabled: bool, selected: bool) {
         unsafe {
             match id {
                 MENU_CAPS_ACTIONS | MENU_AUTO_CLIPBOARD => self.settings.set_item(id, enabled, selected),
-                MENU_RELATIVE_MOUSE | MENU_PORT_MAPPING => self.more.set_item(id, enabled, selected),
+                MENU_RELATIVE_MOUSE => self.more.set_item(id, enabled, selected),
                 MENU_REMOTE_AUDIO => {
                     let button = self.button(id);
                     let label = if selected { w!("关闭声音") } else { w!("开启声音") };

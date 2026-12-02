@@ -823,6 +823,10 @@ impl<S: ViewerSink> Drop for WindowsViewer<S> {
 }
 
 impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
+    fn tracks_tool_replies(&self) -> bool {
+        true
+    }
+
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
         let mut caps = ViewerVideoCapabilities { display_refresh_hz: self.sink.display_refresh_hz(), ..ViewerVideoCapabilities::default() };
         if self.hevc_decodable {
@@ -1133,10 +1137,10 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                         route.report(&end);
                         end
                     }
-                    ViewerRoute::SyncedRelay(route) => {
+                    ViewerRoute::SelfHostedRelay(route) => {
                         sink.diagnostic_control_route(DiagnosticControlRoute::Relay);
                         sink.tailnet_route(None);
-                        sink.account_route(route.label());
+                        sink.account_route(route.label.clone());
                         let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, Some(route.bridge.clone()));
                         tokio::select! {
                             end = session => end,

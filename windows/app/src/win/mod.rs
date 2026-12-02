@@ -32,6 +32,7 @@ mod viewer_cursor;
 mod viewer_gestures;
 pub use viewer_cursor::read_back_cursor;
 pub mod inject;
+mod lan_tools;
 pub mod pipeline;
 mod qr_dialog;
 mod relative_mouse;

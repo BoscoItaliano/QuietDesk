@@ -72,3 +72,64 @@ pub(super) fn show(parent: HWND, nodes: &[Node], host_enabled: bool, device: Opt
         _ => None,
     }
 }
+
+pub(super) fn manual(parent: HWND) -> windows::core::Result<Option<(super::account_synced_relay::Target, quietdesk_core::PairingKey)>> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::DialogBoxParamW;
+
+    let mut choice: Option<(super::account_synced_relay::Target, quietdesk_core::PairingKey)> = None;
+    let instance = unsafe { GetModuleHandleW(None) }?;
+    let result = unsafe {
+        DialogBoxParamW(Some(instance.into()), PCWSTR(203usize as _), Some(parent), Some(manual_proc), LPARAM(std::ptr::from_mut(&mut choice) as isize))
+    };
+    if result == -1 { Err(windows::core::Error::from_thread()) } else { Ok(choice) }
+}
+
+unsafe extern "system" fn manual_proc(
+    dialog: HWND,
+    message: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> isize {
+    use super::account_synced_relay::Target;
+    use quietdesk_core::PairingKey;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::Controls::EM_SETLIMITTEXT;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    unsafe {
+        match message {
+            WM_INITDIALOG => {
+                SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam.0);
+                for field in 501..=505 {
+                    SendDlgItemMessageW(dialog, field, EM_SETLIMITTEXT, WPARAM(512), LPARAM(0));
+                }
+                1
+            }
+            WM_COMMAND if wparam.0 as u16 == IDOK.0 as u16 => {
+                let read = |id| {
+                    let mut buffer = [0u16; 513];
+                    let len = GetDlgItemTextW(dialog, id, &mut buffer) as usize;
+                    String::from_utf16_lossy(&buffer[..len])
+                };
+                match Target::manual(&read(501), &read(502), &read(503), &read(504)).and_then(|target| PairingKey::parse(&read(505)).map(|key| (target, key))) {
+                    Ok(choice) => {
+                        *(GetWindowLongPtrW(dialog, GWLP_USERDATA) as *mut Option<(Target, PairingKey)>) = Some(choice);
+                        let _ = EndDialog(dialog, IDOK.0 as isize);
+                    }
+                    Err(error) => {
+                        let error = wide(&error.to_string());
+                        let _ = SetDlgItemTextW(dialog, 506, PCWSTR(error.as_ptr()));
+                    }
+                }
+                1
+            }
+            WM_CLOSE | WM_COMMAND if message == WM_CLOSE || wparam.0 as u16 == IDCANCEL.0 as u16 => {
+                let _ = EndDialog(dialog, IDCANCEL.0 as isize);
+                1
+            }
+            _ => 0,
+        }
+    }
+}
