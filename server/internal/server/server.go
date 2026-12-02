@@ -42,6 +42,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 	services.mountReports(mux)
 	services.mountLines(mux)
 	services.mountSessions(mux)
+	services.mountAssist(mux)
 	services.mountWeb(mux)
 	services.mountMetrics(mux)
 	services.startDirectory(options.Lifecycle)
@@ -86,6 +87,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 			httpx.Error(w, wire.CodeUnavailable, "服务暂不可用")
 			return
 		}
+		features.TemporaryAssist = settings.TemporaryAssist && settings.IDConnect && features.PlatformRelay
 		features.MailConfigured = nil
 		if configured, mailErr := services.Mail.AvailableIn(ctx, db); mailErr == nil {
 			features.MailConfigured = &configured

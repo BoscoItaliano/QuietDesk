@@ -167,7 +167,12 @@ func openKernel(t *testing.T, serverURL, name string) installation {
 
 func waitSnapshot(t *testing.T, target *kernel.Kernel, satisfied func(kernel.Snapshot) bool) kernel.Snapshot {
 	t.Helper()
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); {
+	return waitSnapshotWithin(t, target, 5*time.Second, satisfied)
+}
+
+func waitSnapshotWithin(t *testing.T, target *kernel.Kernel, timeout time.Duration, satisfied func(kernel.Snapshot) bool) kernel.Snapshot {
+	t.Helper()
+	for end := time.Now().Add(timeout); time.Now().Before(end); {
 		snapshot := target.Snapshot()
 		if satisfied(snapshot) {
 			return snapshot

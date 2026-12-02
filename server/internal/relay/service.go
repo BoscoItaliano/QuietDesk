@@ -239,7 +239,24 @@ func (s *Service) Issue(ctx context.Context, tx *sql.Tx, node Node, kind wire.Ti
 		ticket, _, err := s.issue(ctx, tx, node, kind, actor.DeviceUUID, target.DeviceUUID)
 		return ticket, err
 	}
-	overrides, err := ReadUsageOverrides(ctx, tx, actor.AccountID)
+	return s.issueViewer(ctx, tx, node, actor.AccountID, actor.DeviceUUID, target.DeviceUUID, target.AccountID, defaults,
+		s.Ring.Clock.Now().Add(viewerTicketTTL).Unix())
+}
+
+// IssueAssist signs both roles for an isolated relay address while billing the technician's account.
+func (s *Service) IssueAssist(ctx context.Context, tx *sql.Tx, node Node, account, viewer, host string,
+	defaults config.RelayPolicy, deadline int64) (wire.RelayTicketResponse, wire.RelayTicketResponse, error) {
+	hostTicket, _, err := s.sign(ctx, tx, node, wire.TicketHost, host, "", "", 0, deadline)
+	if err != nil {
+		return wire.RelayTicketResponse{}, wire.RelayTicketResponse{}, err
+	}
+	viewerTicket, err := s.issueViewer(ctx, tx, node, account, viewer, host, "", defaults, deadline)
+	return hostTicket, viewerTicket, err
+}
+
+func (s *Service) issueViewer(ctx context.Context, tx *sql.Tx, node Node, account, viewer, target, targetAccount string,
+	defaults config.RelayPolicy, deadline int64) (wire.RelayTicketResponse, error) {
+	overrides, err := ReadUsageOverrides(ctx, tx, account)
 	if err != nil {
 		return wire.RelayTicketResponse{}, err
 	}
@@ -247,7 +264,7 @@ func (s *Service) Issue(ctx context.Context, tx *sql.Tx, node Node, kind wire.Ti
 	now := s.Ring.Clock.Now()
 	day := protocol.UsageDay(now)
 	if policy.DailyBytes > 0 {
-		usage, err := AccountUsage(ctx, tx, actor.AccountID, day, day)
+		usage, err := AccountUsage(ctx, tx, account, day, day)
 		if err != nil {
 			return wire.RelayTicketResponse{}, err
 		}
@@ -267,13 +284,13 @@ func (s *Service) Issue(ctx context.Context, tx *sql.Tx, node Node, kind wire.Ti
 			return wire.RelayTicketResponse{}, err
 		}
 	}
-	ticket, _, err := s.sign(ctx, tx, node, kind, actor.DeviceUUID, target.DeviceUUID, uid, policy.Kbps)
+	ticket, _, err := s.sign(ctx, tx, node, wire.TicketViewer, viewer, target, uid, policy.Kbps, deadline)
 	if err != nil {
 		return wire.RelayTicketResponse{}, err
 	}
 	if uid != "" {
 		if _, err := tx.ExecContext(ctx, "INSERT INTO relay_usage_issues(uid,node,account,device,target,target_account,issued_day) VALUES(?,?,?,?,?,?,?)",
-			uid, node.ID, actor.AccountID, actor.DeviceUUID, target.DeviceUUID, target.AccountID, day); err != nil {
+			uid, node.ID, account, viewer, target, targetAccount, day); err != nil {
 			return wire.RelayTicketResponse{}, err
 		}
 	}
@@ -281,16 +298,15 @@ func (s *Service) Issue(ctx context.Context, tx *sql.Tx, node Node, kind wire.Ti
 }
 
 func (s *Service) issue(ctx context.Context, tx *sql.Tx, node Node, kind wire.TicketKind, device, target string) (wire.RelayTicketResponse, string, error) {
-	return s.sign(ctx, tx, node, kind, device, target, "", 0)
-}
-
-func (s *Service) sign(ctx context.Context, tx *sql.Tx, node Node, kind wire.TicketKind,
-	device, target, uid string, kbps int64) (wire.RelayTicketResponse, string, error) {
 	ttl := viewerTicketTTL
 	if kind == wire.TicketHost {
 		ttl = hostTicketTTL
 	}
-	exp := s.Ring.Clock.Now().Add(ttl).Unix()
+	return s.sign(ctx, tx, node, kind, device, target, "", 0, s.Ring.Clock.Now().Add(ttl).Unix())
+}
+
+func (s *Service) sign(ctx context.Context, tx *sql.Tx, node Node, kind wire.TicketKind,
+	device, target, uid string, kbps, exp int64) (wire.RelayTicketResponse, string, error) {
 	ticket, kid, err := s.Ring.SignTicketWithKeyID(ctx, tx, wire.RelayTicket{Version: 1, Issuer: s.ServerID,
 		Node: node.ID, Kind: kind, DeviceUUID: device, Target: target, ExpiresAt: exp, Kbps: kbps, UsageID: uid})
 	if err != nil {

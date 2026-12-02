@@ -57,6 +57,7 @@ type Settings struct {
 	PlatformRelay         bool                     `json:"platformRelay"`
 	Relay                 RelayPolicy              `json:"relay"`
 	PublicNetwork         wire.PublicNetworkPolicy `json:"publicNetwork,omitzero"`
+	TemporaryAssist       bool                     `json:"temporaryAssist,omitempty"`
 	IDConnect             bool                     `json:"idConnect"`
 	PersonalLines         bool                     `json:"personalLines"`
 	PersonalLineAllowlist []string                 `json:"personalLineAllowlist,omitempty"`

@@ -84,6 +84,10 @@ func TestRewrapRollsBackAllFieldsAndCanBeRetried(t *testing.T) {
 	type fixture struct {
 		insert, selectSQL, aad, data string
 	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO assist_invites(id,code_digest,issued_by_guest,state,expires_at)
+		VALUES ('invite',X'001122',1,'approved',2000)`); err != nil {
+		t.Fatal(err)
+	}
 	cases := []fixture{
 		{"INSERT INTO accounts (id,username,display_name,password_hash,created_at,updated_at,totp_secret) VALUES ('owner','fixture','Fixture','x',0,0,?)",
 			"SELECT totp_secret FROM accounts WHERE id='owner'", "QuietDesk TOTP owner", "test-totp"},
@@ -99,6 +103,8 @@ func TestRewrapRollsBackAllFieldsAndCanBeRetried(t *testing.T) {
 			"SELECT note FROM reports WHERE id='note'", string(secret.AbuseReportAAD("note")), "test-report"},
 		{"INSERT INTO relay_nodes(id,name,address,usage_key_ciphertext) VALUES ('usage-node','Fixture','tls://usage.example.test:7443',?)",
 			"SELECT usage_key_ciphertext FROM relay_nodes WHERE id='usage-node'", string(secret.RelayUsageKeyAAD("usage-node")), strings.Repeat("a", 32)},
+		{"INSERT INTO assist_sessions(invite,id,permission,handoff) VALUES ('invite','session','view',?)",
+			"SELECT handoff FROM assist_sessions WHERE invite='invite'", string(secret.AssistHandoffAAD("invite")), "test-handoff"},
 	}
 	for _, c := range cases {
 		if _, err := db.ExecContext(ctx, c.insert, old.Seal([]byte(c.data), []byte(c.aad))); err != nil {

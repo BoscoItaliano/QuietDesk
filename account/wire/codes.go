@@ -16,6 +16,7 @@ const (
 	SecretDigits6 SecretKind = "digits6"
 	SecretAlnum6  SecretKind = "alnum6"
 	SecretAlnum8  SecretKind = "alnum8"
+	SecretAssist  SecretKind = "assist16"
 )
 
 func (kind SecretKind) alphabetAndLength() (string, int) {
@@ -26,6 +27,8 @@ func (kind SecretKind) alphabetAndLength() (string, int) {
 		return deviceCodeAlphabet, 6
 	case SecretAlnum8:
 		return deviceCodeAlphabet, 8
+	case SecretAssist:
+		return deviceCodeAlphabet, 16
 	default:
 		return "", 0
 	}

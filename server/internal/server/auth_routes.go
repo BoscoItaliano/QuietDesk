@@ -75,7 +75,7 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 	deviceService := &devices.Service{DB: db, Clock: ring.Clock, Ring: ring, ServerID: options.ServerID, Events: eventSink, Audit: log}
 	abuseService := &abuse.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher, Events: eventSink, Devices: deviceService}
 	sessionService := &sessions.Service{DB: db, Clock: ring.Clock, Events: eventSink, Lines: lineService,
-		Relay: relayService, Presence: presenceService, Logger: logger}
+		Relay: relayService, Presence: presenceService, Logger: logger, Limiter: limits}
 	updateMgr := options.Updater
 	if updateMgr == nil {
 		updateMgr = &updater.Manager{

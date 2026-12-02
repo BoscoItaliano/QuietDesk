@@ -18,6 +18,7 @@ import (
 	"quietdesk/server/internal/events"
 	"quietdesk/server/internal/lines"
 	"quietdesk/server/internal/presence"
+	"quietdesk/server/internal/ratelimit"
 	"quietdesk/server/internal/relay"
 	"quietdesk/server/internal/store"
 )
@@ -45,6 +46,7 @@ type Service struct {
 	Relay    *relay.Service
 	Presence *presence.Service
 	Logger   *slog.Logger
+	Limiter  *ratelimit.Limiter
 	// Synchronization failures remain queued until the sweep can hand them to the policy worker.
 	policies sync.Mutex
 	dirty    map[string]struct{}

@@ -279,6 +279,7 @@
 <section class="panel"><div class="panel-head"><div><h2>ID 连接策略</h2><p class="panel-sub">管理跨账号 ID 远程连接的并发度、呼叫频次与错误熔断阈值</p></div></div><form method="post" class="form-grid cols-2">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label class="checkbox span-all"><input type="checkbox" name="idConnect"{{if $d.Settings.IDConnect}} checked{{end}}>开启 ID 连接</label>
+<label class="checkbox span-all"><input type="checkbox" name="temporaryAssist"{{if $d.Settings.TemporaryAssist}} checked{{end}}>允许一次性临时协助（需要 ID 连接和平台中继）</label>
 <label>每账号发起次数（每 {{$d.Settings.Limits.SessionAccount.Seconds}} 秒）<input name="sessionAccount" type="number" min="1" max="100000" value="{{$d.Settings.Limits.SessionAccount.Count}}" required></label>
 <label>每账号对同一目标次数（每 {{$d.Settings.Limits.SessionTarget.Seconds}} 秒）<input name="sessionTarget" type="number" min="1" max="100000" value="{{$d.Settings.Limits.SessionTarget.Count}}" required></label>
 <label>每账号并发会话数<input name="sessionConcurrent" type="number" min="1" max="100000" value="{{$d.Settings.Limits.SessionConcurrent}}" required></label>
