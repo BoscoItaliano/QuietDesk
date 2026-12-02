@@ -70,6 +70,22 @@ async function checkCollaboration(page, host, events) {
     console.log("Chat and clipboard approval, denied clipboard read, manual send and revocation passed");
 }
 
+async function checkDisplays(page, host, events) {
+    await page.locator("#display-choice").waitFor({state: "hidden"});
+    host.stdin.write("approve-displays\n");
+    await page.locator("#display-choice").waitFor({state: "visible"});
+    const displays = page.locator("#displays");
+    assert.equal(await displays.inputValue(), "100");
+    await displays.selectOption("200");
+    await page.click("#switch-display");
+    await waitFor(() => events.includes("display-selected 200"));
+    await page.waitForFunction(() => !document.querySelector("#displays").disabled);
+    assert.equal(await displays.inputValue(), "200");
+    host.stdin.write("revoke-displays\n");
+    await page.locator("#display-choice").waitFor({state: "hidden"});
+    console.log("Approved display options, selection and revocation passed with synthetic sources");
+}
+
 async function checkFiles(page, host, events) {
     await page.locator("#files").waitFor({state: "hidden"});
     host.stdin.write("approve-files\n");
@@ -88,7 +104,7 @@ async function checkFiles(page, host, events) {
     await page.waitForFunction(() => document.querySelector("#file-status").textContent === "Transfer canceled.");
     await waitFor(() => events.some(line => line === "file-status 对方取消了文件传输"));
     host.stdin.write("inspect-file\n");
-    await waitFor(() => events.includes("file-contents 0 true"));
+    await waitFor(() => events.includes("file-contents false 0 true"));
 
     const startInterruptibleTransfer = async () => {
         const before = events.filter(line => line.startsWith("file-status 网页请求发送")).length;
@@ -98,7 +114,7 @@ async function checkFiles(page, host, events) {
         await page.waitForFunction(() => document.querySelector("#file-status").textContent.startsWith("Sending"));
     };
     const confirmInterruption = async () => {
-        await page.waitForFunction(() => document.querySelector("#file-status").textContent === "Transfer interrupted.");
+        await page.waitForFunction(() => document.querySelector("#file-status").textContent === "Transfer interrupted.", null, {polling: 60});
         await page.locator("#file-cancel").waitFor({state: "hidden"});
     };
     await startInterruptibleTransfer();
@@ -126,6 +142,9 @@ async function checkFiles(page, host, events) {
         await cdp.send("Emulation.setDeviceMetricsOverride", {width: 844, height: 390, deviceScaleFactor: 1, mobile: true,
             screenOrientation: {type: "landscapePrimary", angle: 90}});
         await confirmInterruption();
+        await cdp.send("Emulation.setDeviceMetricsOverride", {width: 390, height: 844, deviceScaleFactor: 1, mobile: true,
+            screenOrientation: {type: "portraitPrimary", angle: 0}});
+        await page.waitForFunction(() => screen.orientation.type === "portrait-primary");
         await cdp.send("Emulation.clearDeviceMetricsOverride");
         await cdp.detach();
         console.log("Chromium mobile orientation emulation interrupted the transfer");
@@ -137,7 +156,7 @@ async function checkFiles(page, host, events) {
     host.stdin.write("accept-file\n");
     await page.waitForFunction(() => document.querySelector("#file-status").textContent === "The Mac saved fixture-upload.bin");
     host.stdin.write("inspect-file\n");
-    await waitFor(() => events.includes("file-contents 32000 true"));
+    await waitFor(() => events.includes("file-contents true 32000 true"));
 
     if (events.includes("files-browser-save true")) {
         host.stdin.write("offer-file\n");
@@ -199,7 +218,8 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
         }
     });
 
-    const page = await browser.newPage();
+    const context = await browser.newContext();
+    const page = await context.newPage();
     try {
         await page.addInitScript(() => {
             Object.defineProperty(navigator, "clipboard", {
@@ -291,6 +311,7 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
         } else {
             await checkCollaboration(page, host, events);
             await checkFiles(page, host, events);
+            if (page.context().browser().browserType().name() === "chromium") await checkDisplays(page, host, events);
             if (await page.evaluate(() => document.fullscreenEnabled)) {
                 await page.click("#fullscreen");
                 await page.waitForFunction(() => document.fullscreenElement?.id === "viewport");
@@ -331,7 +352,7 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
         throw error;
     } finally {
         host?.stdin.end();
-        await page.close();
+        await context.close();
         proxy.closeAllConnections();
         proxy.close();
     }

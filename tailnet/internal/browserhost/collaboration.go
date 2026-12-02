@@ -3,6 +3,7 @@ package browserhost
 import (
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -39,7 +40,7 @@ func (s *session) receiveCollaboration(msg collaboration) {
 	if msg.Action == "hello" && s.features == nil {
 		s.features = make(map[string]string)
 		var agreed []string
-		for _, feature := range []string{"clipboard", "chat", "files"} {
+		for _, feature := range []string{"clipboard", "chat", "files", "displays"} {
 			if slices.Contains(msg.Features, feature) {
 				s.features[feature] = ""
 				agreed = append(agreed, feature)
@@ -51,7 +52,7 @@ func (s *session) receiveCollaboration(msg collaboration) {
 		return
 	}
 	grant := s.features[msg.Feature]
-	if grant != "" && msg.Grant == grant && validCollaborationPayload(msg) {
+	if grant != "" && msg.Grant == grant && validCollaborationPayload(msg, true) {
 		s.emit(event{Type: "collaboration", Collaboration: &msg})
 	}
 }
@@ -66,7 +67,7 @@ func (s *session) localCollaboration(msg collaboration) {
 		s.features[msg.Feature] = msg.Grant
 		s.sendCollaboration(msg)
 	default:
-		if grant != "" && msg.Grant == grant && validCollaborationPayload(msg) &&
+		if grant != "" && msg.Grant == grant && validCollaborationPayload(msg, false) &&
 			(msg.Feature != "files" || msg.Action != "offer" || s.browserReceivesFiles) {
 			s.sendCollaboration(msg)
 		}
@@ -80,7 +81,14 @@ func collaborationTextLimit(feature string) int {
 	return textLimit
 }
 
-func validCollaborationPayload(msg collaboration) bool {
+func validCollaborationPayload(msg collaboration, fromBrowser bool) bool {
+	if msg.Feature == "displays" {
+		if fromBrowser {
+			_, err := strconv.ParseUint(msg.Text, 10, 32)
+			return msg.Action == "select" && err == nil
+		}
+		return msg.Action == "options" && len(msg.Text) <= textLimit
+	}
 	if msg.Feature != "files" {
 		return msg.Action == "text" && len(msg.Text) > 0 && len(msg.Text) <= collaborationTextLimit(msg.Feature)
 	}

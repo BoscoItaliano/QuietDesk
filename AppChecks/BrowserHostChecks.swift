@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import CoreGraphics
 import CoreVideo
@@ -112,6 +113,16 @@ struct BrowserHostChecks {
                 continuation.finish()
             }
         }
+        func publishFixtureDisplays(selected: String) {
+            host.sendDisplayOptions("""
+            {"selected":"\(selected)","displays":[{"id":"100","name":"Fixture display 1"},{"id":"200","name":"Fixture display 2"}]}
+            """)
+        }
+        host.onSelectDisplay = { id in
+            print("display-selected \(id)")
+            fflush(stdout)
+            publishFixtureDisplays(selected: id)
+        }
         let receivePath = stateDirectory.appendingPathComponent("fixture-received.bin")
         let sendPath = stateDirectory.appendingPathComponent("fixture-offer.bin")
         let workers = Task {
@@ -135,6 +146,11 @@ struct BrowserHostChecks {
                     host.setCollaboration("clipboard", enabled: true)
                     host.setCollaboration("chat", enabled: true)
                     host.sendText("Fixture host chat", feature: "chat")
+                case "approve-displays":
+                    host.setCollaboration("displays", enabled: true)
+                    publishFixtureDisplays(selected: "100")
+                case "revoke-displays":
+                    host.setCollaboration("displays", enabled: false)
                 case "approve-files":
                     host.setCollaboration("files", enabled: true)
                     print("files-browser-save \(host.browserReceivesFiles)")
@@ -146,7 +162,7 @@ struct BrowserHostChecks {
                     host.files.offer(sendPath)
                 case "inspect-file":
                     let bytes = (try? Data(contentsOf: receivePath)) ?? Data()
-                    print("file-contents \(bytes.count) \(bytes.allSatisfy { $0 == 0x52 })")
+                    print("file-contents \(FileManager.default.fileExists(atPath: receivePath.path)) \(bytes.count) \(bytes.allSatisfy { $0 == 0x52 })")
                     fflush(stdout)
                 case "revoke-text":
                     host.setCollaboration("clipboard", enabled: false)
@@ -161,14 +177,13 @@ struct BrowserHostChecks {
 
         var tick: Int64 = 0
         var lastControlRequest: String?
-        var lastFileStatus = ""
+        let fileStatus = host.files.$status.sink { status in
+            print("file-status \(status)")
+            fflush(stdout)
+        }
+        defer { fileStatus.cancel() }
         var lastText: [String: String] = [:]
         while !stopped {
-            if host.files.status != lastFileStatus {
-                lastFileStatus = host.files.status
-                print("file-status \(lastFileStatus)")
-                fflush(stdout)
-            }
             for (feature, value) in host.receivedText where lastText[feature] != value {
                 print("text \(feature) \(value)")
                 fflush(stdout)

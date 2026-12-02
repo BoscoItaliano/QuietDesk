@@ -12,7 +12,9 @@ struct BrowserHostView: View {
     @State private var configuration = BrowserHostConfiguration()
     @State private var upstreamPort = ""
     @State private var capture: BrowserHostCapture?
+    @State private var captureGeneration = UUID()
     @State private var captureTask: Task<Void, Never>?
+    @State private var displays: [BrowserDisplayOption] = []
     @State private var injector: InputInjector?
 
     @State private var drafts: [String: String] = [:]
@@ -77,6 +79,14 @@ struct BrowserHostView: View {
                         }
                         if session.collaborationFeatures.contains("clipboard") {
                             collaborationRow("clipboard", title: "共享剪贴板文本")
+                        }
+                        if session.collaborationFeatures.contains("displays"), displays.count > 1 {
+                            let canSwitch = session.collaborationGrants["displays"] != nil
+                            Button(canSwitch ? "撤销网页切换显示器" : "允许网页切换显示器") {
+                                session.setCollaboration("displays", enabled: !canSwitch)
+                                publishDisplays()
+                            }
+                            .disabled(!canSwitch && captureTask != nil)
                         }
                         if session.collaborationFeatures.contains("files") {
                             let filesAllowed = session.collaborationGrants["files"] != nil
@@ -177,6 +187,8 @@ struct BrowserHostView: View {
     private func start() {
         session.onStop = {
             drafts.removeAll()
+            displays.removeAll()
+            captureGeneration = UUID()
             captureTask?.cancel()
             captureTask = nil
             injector = nil
@@ -185,6 +197,7 @@ struct BrowserHostView: View {
                 Task { await previous.stop() }
             }
         }
+        session.onSelectDisplay = selectDisplay
         session.onRelease = { injector?.releaseAll() }
         session.onInput = inject
         session.onClick = { x, y in
@@ -228,21 +241,83 @@ struct BrowserHostView: View {
         }
     }
 
-    private func startCapture() {
+    private struct BrowserDisplayOption: Encodable {
+        let id: String
+        let name: String
+    }
+
+    private struct BrowserDisplayOptions: Encodable {
+        let selected: String
+        let displays: [BrowserDisplayOption]
+    }
+
+    private func publishDisplays() {
+        guard session.collaborationGrants["displays"] != nil, let capture else { return }
+        let options = BrowserDisplayOptions(selected: String(capture.displayID), displays: displays)
+        if let encoded = try? JSONEncoder().encode(options) {
+            session.sendDisplayOptions(String(decoding: encoded, as: UTF8.self))
+        }
+    }
+
+    private func selectDisplay(_ id: String) {
+        guard captureTask == nil, let grant = session.collaborationGrants["displays"],
+              displays.contains(where: { $0.id == id }), let displayID = CGDirectDisplayID(id) else { return }
+        if displayID == capture?.displayID { publishDisplays(); return }
+        startCapture(displayID: displayID, displayGrant: grant)
+    }
+
+    private func startCapture() { startCapture(displayID: CGMainDisplayID()) }
+
+    private func startCapture(displayID: CGDirectDisplayID, displayGrant: String? = nil) {
         guard CGPreflightScreenCaptureAccess(), let pipe = session.writer else {
             session.stop("屏幕录制权限未生效，已结束网页会话")
             return
         }
+        if session.viewing { session.setControl(false) }
+        injector?.releaseAll()
+        injector = nil
         captureTask = Task {
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
                 try Task.checkCancellation()
-                guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
-                    throw DeskError.invalid("找不到主显示器")
+                if let displayGrant, session.collaborationGrants["displays"] != displayGrant {
+                    if let capture { injector = InputInjector(displayID: capture.displayID) }
+                    captureTask = nil
+                    return
+                }
+                let activeDisplays = content.displays.filter { CGDisplayIsActive($0.displayID) != 0 }
+                displays = activeDisplays.prefix(16).enumerated().map { index, display in
+                    .init(id: String(display.displayID),
+                          name: "显示器 \(index + 1) · \(display.width) × \(display.height)")
+                }
+                if displays.count < 2 && session.collaborationGrants["displays"] != nil {
+                    session.setCollaboration("displays", enabled: false)
+                }
+                guard var display = activeDisplays.first(where: { $0.displayID == displayID }) else {
+                    if capture != nil {
+                        if let capture { injector = InputInjector(displayID: capture.displayID) }
+                        captureTask = nil
+                        publishDisplays()
+                        return
+                    }
+                    throw DeskError.invalid("找不到共享显示器")
+                }
+                let generation = UUID()
+                captureGeneration = generation
+                if let previous = capture {
+                    capture = nil
+                    await previous.stop()
+                    try Task.checkCancellation()
+                    if let displayGrant, session.collaborationGrants["displays"] != displayGrant {
+                        guard let original = activeDisplays.first(where: { $0.displayID == previous.displayID }) else {
+                            throw DeskError.invalid("原共享显示器已断开")
+                        }
+                        display = original
+                    }
                 }
                 let stream = try BrowserHostCapture(content: content, display: display, pipe: pipe) { error in
                     Task { @MainActor in
-                        if session.writer === pipe { session.stop(error) }
+                        if session.writer === pipe, captureGeneration == generation { session.stop(error) }
                     }
                 }
                 capture = stream
@@ -252,6 +327,7 @@ struct BrowserHostView: View {
                 try Task.checkCancellation()
                 injector = InputInjector(displayID: stream.displayID)
                 captureTask = nil
+                publishDisplays()
             } catch is CancellationError {
                 return
             } catch {

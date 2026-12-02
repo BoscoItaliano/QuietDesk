@@ -95,6 +95,8 @@ function finish(session, message, sendEnd = false) {
     session.abort.abort();
     for (const feature of textFeatures) clearTextFeature(feature);
     resetFile(session);
+    $("display-choice").hidden = true;
+    $("displays").replaceChildren();
     $("files").hidden = true;
     $("files").open = false;
     if (session.account) {
@@ -383,7 +385,7 @@ function send(session, message) {
 }
 
 const textFeatures = ["chat", "clipboard"];
-const collaborationFeatures = [...textFeatures, "files"];
+const collaborationFeatures = [...textFeatures, "files", "displays"];
 
 function sendCollaboration(session, collaboration) {
     return send(session, {type: "collaboration", collaboration});
@@ -422,13 +424,29 @@ function receiveCollaboration(session, data) {
         if (feature === "files") {
             resetFile(session);
             $("files").open = false;
+        } else if (feature === "displays") {
+            $("display-choice").hidden = true;
+            $("displays").replaceChildren();
         } else {
             clearTextFeature(feature);
         }
         session.collaborationGrants.set(feature, grant || "");
-        $(feature).hidden = !grant;
+        if (feature !== "displays") $(feature).hidden = !grant;
     } else if (feature === "files" && grant && session.collaborationGrants.get(feature) === grant) {
         void receiveFile(session, message);
+    } else if (feature === "displays" && action === "options" && grant &&
+        session.collaborationGrants.get(feature) === grant) {
+        try {
+            const {displays, selected} = JSON.parse(text);
+            if (!Array.isArray(displays) || displays.length < 2 || displays.length > 16 ||
+                !displays.every(item => typeof item.name === "string" && /^\d{1,10}$/.test(item.id))) return;
+            $("displays").replaceChildren(...displays.map(display => new Option(display.name, display.id)));
+            session.sharedDisplay = selected;
+            $("displays").value = selected;
+            $("displays").disabled = false;
+            $("switch-display").disabled = true;
+            $("display-choice").hidden = false;
+        } catch {}
     } else if (action === "text" && grant && session.collaborationGrants.get(feature) === grant &&
         typeof text === "string" && utf8.encode(text).length <= textLimit(feature)) {
         if (feature === "chat") appendChat("Mac: ", text);
@@ -673,6 +691,20 @@ document.addEventListener("fullscreenchange", syncFullscreen);
 video.addEventListener("webkitbeginfullscreen", syncFullscreen);
 video.addEventListener("webkitendfullscreen", syncFullscreen);
 
+$("displays").onchange = event => {
+    $("switch-display").disabled = event.target.value === active?.sharedDisplay;
+};
+$("switch-display").onclick = event => {
+    const session = active;
+    const grant = session?.collaborationGrants.get("displays");
+    const select = $("displays");
+    if (!event.isTrusted || document.hidden || !grant || event.target.disabled) return;
+    leaveScreen();
+    if (sendCollaboration(session, {feature: "displays", action: "select", grant, text: select.value})) {
+        select.disabled = true;
+        event.target.disabled = true;
+    }
+};
 $("zoom").onchange = event => { video.dataset.zoom = event.target.value; };
 for (const event of ["loadeddata", "resize", "emptied"]) {
     video.addEventListener(event, () => { if (active && !active.ending) updateSession(active); });

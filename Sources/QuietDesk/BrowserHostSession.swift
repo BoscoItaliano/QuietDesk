@@ -243,6 +243,12 @@ final class BrowserHostSession: ObservableObject {
         return false
     }
 
+    func sendDisplayOptions(_ options: String) {
+        guard let grant = collaborationGrants["displays"] else { return }
+        sendCollaboration(.init(feature: "displays", action: "options", grant: grant, text: options))
+    }
+
+    var onSelectDisplay: ((String) -> Void)?
     var onClick: ((Double, Double) -> Void)?
     var onStop: (() -> Void)?
     var onInput: ((RemoteInput) -> Void)?
@@ -388,6 +394,7 @@ final class BrowserHostSession: ObservableObject {
         status = message
         let cleanup = onStop
         onStop = nil
+        onSelectDisplay = nil
         onClick = nil
         onInput = nil
         onRelease = nil
@@ -462,6 +469,10 @@ final class BrowserHostSession: ObservableObject {
             browserReceivesFiles = event.receiveFiles == true
         case "collaboration":
             guard let message = event.collaboration, collaborationGrants[message.feature] == message.grant else { return }
+            if message.feature == "displays" {
+                if let id = message.text { onSelectDisplay?(id) }
+                return
+            }
             if message.feature == "files" {
                 files.receive(message)
                 return
