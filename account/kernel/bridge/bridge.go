@@ -486,6 +486,18 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, err
 		}
 		return ok{true}, k.LineClose(params.LocalPort)
+	case "account.organization.list":
+		var params wire.OrganizationListRequest
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.ListOrganizationDirectory(ctx, params)
+	case "account.organization.route":
+		var params wire.OrganizationDeviceReference
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.OrganizationRoutes(ctx, params)
 	case "account.organization.policy.read":
 		var params wire.OrganizationPolicyRead
 		if err := read(request.Params, &params); err != nil {

@@ -34,7 +34,7 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, req wire.Organizat
 			}
 			page.Organization = &principal
 		}
-		rows, scan, err := listRows(ctx, tx, actor.AccountID, req, s.Clock.Now().Unix())
+		rows, scan, err := listRows(ctx, tx, actor.AccountID, actor.DeviceUUID, req, s.Clock.Now().Unix())
 		if err != nil {
 			return err
 		}
@@ -50,14 +50,36 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, req wire.Organizat
 			}
 			page.Entries = append(page.Entries, entry)
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if req.View == "team-devices" {
+			for i := range page.Entries {
+				entry := &page.Entries[i]
+				if !page.Organization.Role.Manages() {
+					entry.DesktopAccess = "denied"
+				} else if entry.DesktopAccess == "available" {
+					policy, err := sessionPolicy(ctx, tx, Resource{OrganizationID: req.OrganizationID, MachineID: entry.ID, GroupID: entry.GroupID})
+					if err != nil {
+						return err
+					}
+					if policy.DenyControl {
+						entry.DesktopAccess = "view"
+					}
+				}
+			}
+		}
+		return nil
 	})
 	return page, err
 }
 
 type scanEntry func(*sql.Rows, *wire.OrganizationListEntry) error
 
-func listRows(ctx context.Context, tx *sql.Tx, account string, req wire.OrganizationListRequest, now int64) (*sql.Rows, scanEntry, error) {
+func listRows(ctx context.Context, tx *sql.Tx, account, device string, req wire.OrganizationListRequest, now int64) (*sql.Rows, scanEntry, error) {
 	scope := req.OrganizationID
 	var query string
 	var scan scanEntry
@@ -82,6 +104,22 @@ func listRows(ctx context.Context, tx *sql.Tx, account string, req wire.Organiza
 		query = `SELECT id,name FROM organization_groups WHERE organization_id=? AND id>? ORDER BY id`
 		args = []any{scope, req.After}
 		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error { return r.Scan(&e.ID, &e.Name) }
+	case "team-devices":
+		query = `SELECT r.machine_id,d.name,r.custodian_id,COALESCE(r.group_id,''),
+			COALESCE(g.name,''),COALESCE(NULLIF(a.display_name,''),a.username),
+			CASE WHEN d.uuid=? THEN 'self'
+			WHEN m.state='bound' AND d.status='active' AND a.status='active'
+			AND EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?)
+			AND EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?)
+			THEN 'available' ELSE 'unsupported' END
+			FROM organization_machines r JOIN managed_machines m ON m.id=r.machine_id
+			JOIN devices d ON d.uuid=m.device_uuid JOIN accounts a ON a.id=r.custodian_id
+			LEFT JOIN organization_groups g ON g.organization_id=r.organization_id AND g.id=r.group_id
+			WHERE r.organization_id=? AND r.machine_id>? ORDER BY r.machine_id`
+		args = []any{device, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability, scope, req.After}
+		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error {
+			return r.Scan(&e.ID, &e.Name, &e.Custodian, &e.GroupID, &e.GroupName, &e.OwnerName, &e.DesktopAccess)
+		}
 	case "machines":
 		query = `SELECT r.machine_id,d.name,r.custodian_id,COALESCE(g.id,''),COALESCE(g.name,''),a.status='active'
 			FROM organization_machines r JOIN managed_machines m ON m.id=r.machine_id

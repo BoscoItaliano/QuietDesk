@@ -89,7 +89,7 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 		}
 	}
 	return &Services{
-		Organizations: &organizations.Service{DB: db, Clock: ring.Clock, Audit: log},
+		Organizations: &organizations.Service{DB: db, Clock: ring.Clock, Audit: log, Presence: presenceService},
 		Accounts: &accounts.Service{DB: db, Clock: ring.Clock, Cipher: ring.Cipher,
 			Passwords: auth.NewPasswords(), Proofs: proofs, Limits: limits, Mail: sender, Events: eventSink, Audit: log, Logger: logger,
 			BeforeDelete: func(ctx context.Context, tx *sql.Tx, account string) ([]string, error) {

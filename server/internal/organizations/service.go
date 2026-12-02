@@ -9,13 +9,15 @@ import (
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/clock"
+	"quietdesk/server/internal/presence"
 	"quietdesk/server/internal/store"
 )
 
 type Service struct {
-	DB    *sql.DB
-	Clock clock.Clock
-	Audit audit.Log
+	DB       *sql.DB
+	Clock    clock.Clock
+	Audit    audit.Log
+	Presence *presence.Service
 }
 
 // Principal resolves active membership and the current authorization revision in the caller's snapshot.
