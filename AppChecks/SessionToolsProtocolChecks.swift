@@ -68,8 +68,49 @@ struct SessionToolsProtocolChecks {
         precondition(second.authorize(.view, for: guest) != nil && !first.perform(current, requiring: .input) {})
         let expired = SessionPermissionGate(binding: guest, permissions: [.view], deadline: .now - .seconds(1))
         precondition(expired.authorize(.view, for: guest) == nil)
+        try checkChat()
         print("Swift isolated session tools passed")
     }
+    static func checkChat() throws {
+        let (hostCaps, viewerCaps) = try negotiate([.sessionPermissions, .textChat])
+        var host = SessionChat(sessionID: sessionID, capabilities: hostCaps)!
+        var viewer = SessionChat(sessionID: sessionID, capabilities: viewerCaps)!
+        let now = ContinuousClock.now
+        let viewerConsent = try viewer.setConsent(true)
+        let beforeConsent = try viewer.send("premature", now: now)
+        precondition(beforeConsent == nil)
+        let hostConsent = try host.setConsent(true)
+        _ = try host.receive(viewerConsent, now: now)
+        _ = try viewer.receive(hostConsent, now: now)
+        do {
+            _ = try viewer.send(String(repeating: "雪", count: 342), now: now)
+            preconditionFailure("oversized chat accepted")
+        } catch DeskError.invalid {}
+        let first = try viewer.send("SYNTHETIC 双向", now: now)!
+        let foreign = try golden("textChat", first)
+        let delivered = try host.receive(foreign, now: now)
+        precondition(delivered == .text("SYNTHETIC 双向"))
+        let throttled = try viewer.send("rate", now: now)
+        precondition(throttled == nil)
+        let late = try viewer.send("late", now: now + .seconds(1))!
+        let withdrawn = try host.setConsent(false)
+        _ = try viewer.receive(withdrawn, now: now)
+        _ = try host.setConsent(true)
+        let lateDelivery = try host.receive(late, now: now + .seconds(1))
+        precondition(lateDelivery == nil)
+        viewer.resetConsent()
+        host.resetConsent()
+        _ = try host.receive(viewer.setConsent(true), now: now)
+        _ = try viewer.receive(host.setConsent(true), now: now)
+        let duplicate = try host.receive(first, now: now + .seconds(2))
+        precondition(duplicate == nil)
+        let oversizedPacket = Message(.sessionChat, Data(repeating: 0x20, count: Wire.maximumControlBytes + 1))
+        do {
+            _ = try host.receive(oversizedPacket)
+            preconditionFailure("oversized wire frame accepted")
+        } catch DeskError.invalid {}
+    }
+
 }
 
 private enum MessageFrame {

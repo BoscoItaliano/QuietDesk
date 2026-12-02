@@ -97,3 +97,23 @@ required by a workflow, the admitting host may decline admission. The mirror
 is display and outbound policy information. The host gate remains authoritative.
 The shipping capability offers stay empty until the native handlers own these
 entry points. RWP-02, 19–22 and 28 can use the same contract on each platform.
+
+### Chat
+
+Kind 53 requires capabilities 1 and 2. Use one `SessionChat` on the serial
+owner of the authenticated control channel, bound to the snapshot session ID.
+Both peers send a consent event before exchanging text. A JSON packet carries
+`sessionID` and a positive, strictly increasing UInt64 `sequence` per sender.
+It has either Boolean `consent`, or `text` and `recipientConsent` (the sequence
+of the recipient's current positive consent). Text is 1–1024 UTF-8 bytes. The
+whole JSON payload is at most 4096 bytes; sender and receiver admit at most one
+text delivery every 100 ms. Display accepted text as plain text.
+
+The host gates text delivery and send with `chat`. Always process consent
+changes on a negotiated channel. On host permission removal reset consent,
+drop pending text and send a withdrawal. Revalidate the old ticket if delivery
+is deferred. For an authenticated resume of the same conversation, discard
+the old connection, retain both high-water counters and reset both consents.
+Exchange fresh consent and accept only text addressed to the new consent epoch.
+A new session starts with fresh counters and no consent. The core has no
+transcript, retry queue, or command execution.

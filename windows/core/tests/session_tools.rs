@@ -66,3 +66,33 @@ async fn permissions_isolate_subject_and_session_and_cancel_late_work() {
     let expired = SessionPermissionGate::new(guest.clone(), Permission::VIEW, Some(Instant::now() - Duration::from_secs(1)));
     assert!(expired.authorize(Permission::VIEW, &guest).is_none());
 }
+
+#[tokio::test]
+async fn chat_requires_current_bilateral_consent_and_deduplicates_on_resume() {
+    use quietdesk_core::session_chat::{SessionChat, SessionChatEvent};
+    let (host_caps, viewer_caps) = negotiate(&[SessionCapability::SessionPermissions, SessionCapability::TextChat]);
+    let id = "01020304-0506-4708-890a-0b0c0d0e0f10".parse().unwrap();
+    let mut host = SessionChat::new(id, &host_caps).unwrap();
+    let mut viewer = SessionChat::new(id, &viewer_caps).unwrap();
+    let now = Instant::now();
+    let viewer_consent = viewer.set_consent(true).unwrap();
+    assert!(viewer.send("premature", now).unwrap().is_none());
+    host.receive(&viewer_consent, now).unwrap();
+    viewer.receive(&host.set_consent(true).unwrap(), now).unwrap();
+    assert!(viewer.send(&"雪".repeat(342), now).is_err());
+    let first = viewer.send("SYNTHETIC 双向", now).unwrap().unwrap();
+    let foreign = golden("textChat", &first).await;
+    assert_eq!(host.receive(&foreign, now).unwrap(), Some(SessionChatEvent::Text("SYNTHETIC 双向".into())));
+    assert!(viewer.send("rate", now).unwrap().is_none());
+    let late = viewer.send("late", now + Duration::from_secs(1)).unwrap().unwrap();
+    viewer.receive(&host.set_consent(false).unwrap(), now).unwrap();
+    host.set_consent(true).unwrap();
+    assert_eq!(host.receive(&late, now + Duration::from_secs(1)).unwrap(), None);
+    viewer.reset_consent();
+    host.reset_consent();
+    host.receive(&viewer.set_consent(true).unwrap(), now).unwrap();
+    viewer.receive(&host.set_consent(true).unwrap(), now).unwrap();
+    assert_eq!(host.receive(&first, now + Duration::from_secs(2)).unwrap(), None);
+    let oversized = Message::new(first.kind, vec![b' '; quietdesk_core::wire::MAXIMUM_CONTROL_BYTES + 1]);
+    assert!(host.receive(&oversized, now).is_err());
+}

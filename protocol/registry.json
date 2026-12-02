@@ -648,6 +648,18 @@
       "requires": "sessionPermissions",
       "max_payload_bytes": 4096,
       "example": "fixtures/rwp-18/swift/sessionPermissions.bin"
+    },
+    {
+      "id": 53,
+      "swift": "sessionChat",
+      "rust": "SessionChat",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "textChat",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/textChat.bin"
     }
   ],
   "capabilities": [

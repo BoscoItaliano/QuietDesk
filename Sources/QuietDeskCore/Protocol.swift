@@ -67,6 +67,7 @@ public enum MessageKind: UInt8, Sendable {
     case fileData = 50
     case capabilityOffer = 51
     case sessionPermissions = 52
+    case sessionChat = 53
 }
 // END WIRE REGISTRY
 
