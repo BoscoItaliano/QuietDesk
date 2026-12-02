@@ -1,0 +1,173 @@
+package organizations
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/audit"
+	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/store"
+)
+
+func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.OrganizationGrantIssue) (wire.OrganizationGrant, error) {
+	var grant wire.OrganizationGrant
+	if !wire.ValidUUID(req.OrganizationID) || !wire.ValidUUID(req.MachineID) || req.Action != wire.OrganizationDesktopAction {
+		return grant, invalid()
+	}
+	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		if err := auth.RequireActive(ctx, tx, actor); err != nil {
+			return err
+		}
+		principal, err := Principal(ctx, tx, req.OrganizationID, actor.AccountID)
+		if err != nil {
+			return err
+		}
+		if !principal.Role.Manages() {
+			return denied()
+		}
+		target, err := Machine(ctx, tx, req.OrganizationID, req.MachineID)
+		if err != nil {
+			return err
+		}
+		if target.DeviceUUID == actor.DeviceUUID {
+			return denied()
+		}
+		grant.ID, err = auth.NewUUID()
+		if err != nil {
+			return err
+		}
+		grant.Token, err = auth.RandomToken()
+		if err != nil {
+			return err
+		}
+		grant.Audience = target.DeviceUUID
+		grant.ExpiresAt = s.Clock.Now().Unix() + wire.OrganizationGrantSeconds
+		digest, err := auth.TokenDigest(grant.Token)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO organization_grants
+			(id,token_hash,organization_id,machine_id,audience,subject_account,subject_device,action,revision,machine_version,expires_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?)`, grant.ID, digest, target.OrganizationID, target.MachineID, target.DeviceUUID,
+			actor.AccountID, actor.DeviceUUID, req.Action, target.Revision, target.MachineVersion, grant.ExpiresAt)
+		if err != nil {
+			return err
+		}
+		return s.grantAudit(ctx, tx, actor, "issued", grant.ID, target.OrganizationID, target.MachineID)
+	})
+	return grant, err
+}
+
+// CheckGrant atomically consumes a bearer token on first presentation. Subsequent
+// checks use the grant ID and require the same authenticated audience.
+func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.OrganizationGrantCheck) (wire.OrganizationGrantLease, error) {
+	var lease wire.OrganizationGrantLease
+	claim := req.Token != ""
+	if req.Action != wire.OrganizationDesktopAction ||
+		claim && (req.ID != "" || !wire.ValidUUID(req.SubjectAccount) || !wire.ValidDeviceUUID(req.SubjectDevice)) ||
+		!claim && (!wire.ValidUUID(req.ID) || req.SubjectAccount != "" || req.SubjectDevice != "") {
+		return lease, invalid()
+	}
+	query := `SELECT id,organization_id,machine_id,subject_account,subject_device,revision,machine_version,expires_at
+		FROM organization_grants WHERE audience=? AND action=? AND revoked_at IS NULL AND `
+	args := []any{actor.DeviceUUID, req.Action}
+	if claim {
+		digest, err := auth.TokenDigest(req.Token)
+		if err != nil {
+			return lease, invalid()
+		}
+		query += "token_hash=? AND subject_account=? AND subject_device=? AND claimed_at IS NULL"
+		args = append(args, digest, req.SubjectAccount, req.SubjectDevice)
+	} else {
+		query += "id=? AND claimed_at IS NOT NULL"
+		args = append(args, req.ID)
+	}
+	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		if err := auth.RequireActive(ctx, tx, actor); err != nil {
+			return err
+		}
+		var org, machine, account, device string
+		var revision, version int64
+		err := tx.QueryRowContext(ctx, query, args...).Scan(&lease.ID, &org, &machine, &account, &device,
+			&revision, &version, &lease.ExpiresAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return grantDenied()
+		}
+		if err != nil {
+			return err
+		}
+		target, err := Machine(ctx, tx, org, machine)
+		if err != nil {
+			return err
+		}
+		if target.DeviceUUID != actor.DeviceUUID || target.CustodianID != actor.AccountID ||
+			target.Revision != revision || target.MachineVersion != version {
+			return grantDenied()
+		}
+		if err := auth.RequireActive(ctx, tx, auth.Actor{AccountID: account, DeviceUUID: device}); err != nil {
+			// Return a grant denial rather than reporting a host account/device failure.
+			var failure auth.Failure
+			if errors.As(err, &failure) {
+				return grantDenied()
+			}
+			return err
+		}
+		now := s.Clock.Now()
+		lease.RemainingMillis = time.Unix(lease.ExpiresAt, 0).Sub(now).Milliseconds()
+		if lease.RemainingMillis <= 0 || lease.RemainingMillis > wire.OrganizationGrantSeconds*1000 {
+			return grantDenied()
+		}
+		if !claim {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE organization_grants SET claimed_at=? WHERE id=?", now.Unix(), lease.ID); err != nil {
+			return err
+		}
+		return s.grantAudit(ctx, tx, actor, "claimed", lease.ID, org, machine)
+	})
+	return lease, err
+}
+
+func (s *Service) RevokeGrant(ctx context.Context, actor auth.Actor, req wire.OrganizationGrantRevoke) (wire.EmptyRequest, error) {
+	var reply wire.EmptyRequest
+	if !wire.ValidUUID(req.OrganizationID) || !wire.ValidUUID(req.ID) {
+		return reply, invalid()
+	}
+	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		if err := auth.RequireActive(ctx, tx, actor); err != nil {
+			return err
+		}
+		principal, err := Principal(ctx, tx, req.OrganizationID, actor.AccountID)
+		if err != nil {
+			return err
+		}
+		if !principal.Role.Manages() {
+			return denied()
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE organization_grants SET revoked_at=?
+			WHERE id=? AND organization_id=? AND revoked_at IS NULL`, s.Clock.Now().Unix(), req.ID, req.OrganizationID)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil || count == 0 {
+			return err
+		}
+		return s.grantAudit(ctx, tx, actor, "revoked", req.ID, req.OrganizationID, "")
+	})
+	return reply, err
+}
+
+func grantDenied() error { return auth.Reject(wire.CodeDenied, "组织会话授权已失效") }
+
+func (s *Service) grantAudit(ctx context.Context, tx *sql.Tx, actor auth.Actor, operation, id, org, machine string) error {
+	detail := map[string]any{"organizationId": org}
+	if machine != "" {
+		detail["machineId"] = machine
+	}
+	return s.Audit.Write(ctx, tx, audit.Entry{ActorKind: "device", ActorID: actor.DeviceUUID,
+		AccountID: actor.AccountID, IP: actor.IP, Action: "organization.grant." + operation, Target: id, Detail: detail})
+}

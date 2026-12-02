@@ -208,7 +208,11 @@ public struct AccountExchangeDecision: Codable, Equatable, Sendable {
         public let sameAccount: Bool
     }
 
-    public let mode: AccountExchangeMode
+    public enum Mode: String, Codable, Sendable {
+        case account, code, organization
+    }
+
+    public let mode: Mode
     public let action: Action
     public let scope: ConnectionCredentialScope
     public let exp: Int64

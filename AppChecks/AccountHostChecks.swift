@@ -80,15 +80,15 @@ private final class HostCheckListener {
                     let first = try await AccountHostExchange.firstUnsecuredByte(on: connection)
                     guard first == AccountExchange.prefix.first else { return }
                     _ = try await AccountHostExchange(credentials: credentials).serve(on: connection, firstByte: first, bridge: self.bridge,
-                        permits: { self.access.permits($0.uuid, for: exchange) },
+                        authorize: { self.access.permits($0, for: exchange) },
                         confirm: { _ in
                             self.confirmationCount += 1
                             switch self.confirmation {
-                            case .allow: return true
-                            case .deny: return false
+                            case .allow: return .allow
+                            case .deny: return .deny
                             case .wait:
                                 try? await Task.sleep(for: .seconds(75))
-                                return false
+                                return .deny
                             }
                         })
                 } catch {
@@ -98,16 +98,12 @@ private final class HostCheckListener {
         }
         peer.onReady = { [weak self, weak peer] in
             guard let peer, let role = MediaSecureTransport.negotiatedRole(on: connection),
-                  let attribution = ConnectionApproval.authenticatedCredential(on: connection),
-                  credentials.attach(connection: id, credential: attribution.id, close: { [weak peer] reason in
-                      peer?.close(reason)
-                  }) != nil else { peer?.close("Fixture credential unavailable"); return }
+                  let identity = AccountHostChannelIdentity.authenticate(connection, peer: peer, connectionID: id,
+                                                                         credentials: credentials),
+                  identity.account != nil else { peer?.close("Fixture credential unavailable"); return }
             Task { @MainActor in _ = self?.authenticatedRoles.insert(role) }
         }
         peer.onClose = { [weak self] _ in
-            if let attribution = ConnectionApproval.authenticatedCredential(on: connection) {
-                credentials.detach(connection: id, credential: attribution.id)
-            }
             Task { @MainActor in _ = self?.retained.removeValue(forKey: id) }
         }
         peer.start()
@@ -175,7 +171,7 @@ struct AccountHostChecks {
             return AccountKernelProcess(executable: host ? wrapper : executable, stateDirectory: directory.appendingPathComponent(name),
                                         restartInterval: .milliseconds(100), testLoopback: origin.hasPrefix("http://")) {
                 AccountKernelStart(storageKey: key, device: .init(name: name, platform: "macos", model: "Synthetic",
-                    appVersion: "0.8.0", osVersion: "14", caps: host ? ["host", "viewer", "qdax1", "scope-full1"] : ["viewer", "qdax1"]),
+                    appVersion: "0.8.0", osVersion: "14", caps: host ? ["host", "viewer", "qdax1", "scope-full1", "org-grant1"] : ["viewer", "qdax1"]),
                     defaultServer: "", foreground: true)
             }
         }
@@ -184,19 +180,27 @@ struct AccountHostChecks {
         let outsider = try fixture("Second Account", host: false)
         do {
             let hostState = try await logIn(host, username: args[4], password: password, origin: origin)
-            let viewerState = try await logIn(viewer, username: args[4], password: password, origin: origin)
-            _ = try await logIn(outsider, username: args[5], password: otherPassword, origin: origin)
+            let outsiderState = try await logIn(outsider, username: args[5], password: otherPassword, origin: origin)
             let listener = try HostCheckListener(bridge: host)
             listener.access.apply(try await state(host))
             defer { listener.stop() }
             let port = try await listener.start()
             let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: port)
             try await host.setHost(AccountHostPublication(sharing: true, port: port.rawValue, udp: false, lan: []))
+            if ProcessInfo.processInfo.environment["QUIETDESK_ORGANIZATION_NATIVE"] == "1" {
+                try await checkOrganization(root: directory, listener: listener, endpoint: endpoint,
+                                            host: hostState, viewer: outsiderState, bridge: outsider)
+                await host.stop()
+                await viewer.stop()
+                await outsider.stop()
+                return
+            }
+            let viewerState = try await logIn(viewer, username: args[4], password: password, origin: origin)
             let legacy = try HostCheckChannel(PairingKey.generate(), endpoint: endpoint, role: .control)
             try await assertReject(legacy)
 
             func exchange(_ kernel: AccountKernelProcess = viewer) async throws -> AccountExchangeResult {
-                try await Self.exchange(with: kernel, target: hostState.device.uuid, endpoint: endpoint)
+                try await Self.exchange(with: kernel, target: .account(hostState.device.uuid), endpoint: endpoint)
             }
             let initial = try credential(from: await exchange())
             let channels = try MediaChannelRole.allCases.map { try HostCheckChannel(initial.pairingKey, endpoint: endpoint, role: $0) }
@@ -314,7 +318,7 @@ struct AccountHostChecks {
             params: HostCheckSettings(accountDirect: direct, confirmAccountDirect: confirm))
     }
 
-    private static func exchange(with bridge: AccountKernelProcess, target: UUID, endpoint: NWEndpoint) async throws -> AccountExchangeResult {
+    private static func exchange(with bridge: AccountKernelProcess, target: AccountExchangeTarget, endpoint: NWEndpoint) async throws -> AccountExchangeResult {
         let connection = NWConnection(to: endpoint, using: .tcp)
         defer { connection.cancel() }
         let _: Void = try await CallbackOperation.run { ready in
@@ -331,7 +335,84 @@ struct AccountHostChecks {
             queue.asyncAfter(deadline: .now() + 4) { ready(.failure(HostCheckFailure("Host fixture TCP did not connect"))) }
         }
         connection.stateUpdateHandler = nil
-        return try await AccountExchange.request(connection: connection, bridge: bridge, target: .account(target))
+        return try await AccountExchange.request(connection: connection, bridge: bridge, target: target)
+    }
+
+    @MainActor
+    private static func checkOrganization(root: URL, listener: HostCheckListener, endpoint: NWEndpoint,
+                                          host: AccountStateSnapshot, viewer: AccountStateSnapshot,
+                                          bridge: AccountKernelProcess) async throws {
+        struct Target: Decodable {
+            let organizationId: UUID
+            let machineId: UUID
+        }
+        func waitFile(_ name: String) async throws -> Data {
+            let path = root.appendingPathComponent(name)
+            let deadline = ContinuousClock.now + .seconds(15)
+            repeat {
+                if let data = try? Data(contentsOf: path) { return data }
+                try await Task.sleep(for: .milliseconds(20))
+            } while ContinuousClock.now < deadline
+            throw HostCheckFailure("Missing organization fixture signal \(name)")
+        }
+        func signal(_ name: String) throws {
+            try Data().write(to: root.appendingPathComponent(name), options: .atomic)
+        }
+        let devices = try [host, viewer].map { state in
+            guard let account = state.account else { throw HostCheckFailure("Missing synthetic account") }
+            return ["account": account.id.uuidString.lowercased(), "device": state.device.uuid.uuidString.lowercased()]
+        }
+        try JSONEncoder().encode(devices).write(to: root.appendingPathComponent("devices.json"), options: .atomic)
+        let target = try await JSONDecoder().decode(Target.self, from: waitFile("target.json"))
+        let exchangeTarget = AccountExchangeTarget.organization(id: target.organizationId, machine: target.machineId)
+        listener.confirmation = .allow
+        func connect() async throws -> (AccountSessionCredential, HostCheckChannel) {
+            let result = try await exchange(with: bridge, target: exchangeTarget, endpoint: endpoint)
+            guard case .approved(let grant, _) = result, grant.scope == .desktop, !grant.persistent else {
+                throw HostCheckFailure("Native organization credential unavailable")
+            }
+            let channel = try HostCheckChannel(grant.pairingKey, endpoint: endpoint, role: .control)
+            let opened = try await channel.open()
+            try requireHost(opened, "Organization credential did not open the native control channel")
+            return (grant, channel)
+        }
+        let (grant, control) = try await connect()
+        defer { control.close() }
+        let media = try HostCheckChannel(grant.pairingKey, endpoint: endpoint, role: .video)
+        defer { media.close() }
+        let mediaOpened = try await media.open()
+        try requireHost(mediaOpened, "Organization credential did not open the native media channel")
+        let readyDeadline = ContinuousClock.now + .seconds(2)
+        while !listener.authenticatedRoles.isSuperset(of: [.control, .video]) && ContinuousClock.now < readyDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try requireHost(listener.authenticatedRoles.isSuperset(of: [.control, .video]), "Native host did not attach both channels")
+        try signal("online")
+        let revocation = try await waitFile("revoked")
+        guard let timestamp = Int64(String(decoding: revocation, as: UTF8.self)) else {
+            throw HostCheckFailure("Invalid fixture timestamp")
+        }
+        try await closed([control, media], label: "Online revoke must close control and video")
+        let elapsed = Int64(Date().timeIntervalSince1970 * 1000) - timestamp
+        try requireHost((0...4_000).contains(elapsed), "Online revoke exceeded the test budget")
+        try await assertReject(try HostCheckChannel(grant.pairingKey, endpoint: endpoint, role: .control))
+        print("PASS organization grant: native control and video closed \(elapsed) ms after revocation commit")
+        try signal("closed-online")
+        _ = try await waitFile("short-lease")
+        let offlineStart = ContinuousClock.now
+        let (shortGrant, offlineControl) = try await connect()
+        defer { offlineControl.close() }
+        try signal("going-offline")
+        _ = try await waitFile("offline")
+        let downAt = ContinuousClock.now
+        try await Task.sleep(for: .seconds(3))
+        try requireHost(!offlineControl.isClosed, "Network outage closed the established session before lease expiry")
+        try await closed([offlineControl], label: "Offline lease expiry must close control",
+                         before: offlineStart + .seconds(10))
+        let offlineDuration = downAt.duration(to: ContinuousClock.now)
+        try requireHost(offlineDuration <= .seconds(8), "Offline close exceeded the fixture lease")
+        try await assertReject(try HostCheckChannel(shortGrant.pairingKey, endpoint: endpoint, role: .control))
+        print("PASS organization grant: disconnected control closed after \(offlineDuration) offline")
     }
 
     private static func credential(from result: AccountExchangeResult) throws -> AccountSessionCredential {

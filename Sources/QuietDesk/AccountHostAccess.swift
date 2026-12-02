@@ -35,7 +35,7 @@ final class AccountHostAccess {
 
     func permits(_ decision: AccountExchangeDecision, for exchange: Exchange) -> Bool {
         switch decision.mode {
-        case .account: permits(decision.peer.uuid, for: exchange)
+        case .account, .organization: permits(decision.peer.uuid, for: exchange)
         case .code: idAllowed && allowedAccount != nil && exchange.accountGeneration == generation && decision.session != nil
         }
     }
@@ -59,7 +59,10 @@ final class AccountHostAccess {
         guard let state, account != nil else {
             return Change(invalidatesEveryone: invalidatesEveryone, removedDevices: [])
         }
-        if priorDirect && !accountDirect { credentials.removeMode(.account, reason: "账号直连已停用") }
+        if priorDirect && !accountDirect {
+            credentials.removeMode(.account, reason: "账号直连已停用")
+            credentials.removeMode(.organization, reason: "账号直连已停用")
+        }
         if priorID && !idAllowed { credentials.removeMode(.code, reason: "ID 连接已停用") }
         if let ended = state.endedSessions { credentials.removeSessions(Set(ended), reason: "账号会话已结束") }
 
@@ -100,12 +103,20 @@ enum AccountHostChannelIdentity {
     }
 
     static func authenticate(_ connection: NWConnection, peer: Peer, connectionID: UUID,
-                             credentials: AccountCredentialTable) -> Self? {
+                             credentials: AccountCredentialTable,
+                             approved: ApprovedConnectionStore? = nil) -> Self? {
         guard let source = ConnectionApproval.authenticatedCredential(on: connection) else { return .manual }
-        let entry = credentials.attach(connection: connectionID, credential: source.id, close: { [weak peer] reason in
+        let entry = credentials.attach(connection: connectionID, credential: source.id,
+                                       role: MediaSecureTransport.negotiatedRole(on: connection), close: { [weak peer] reason in
             peer?.close(reason, retryable: false)
         })
-        guard let entry else { return source.scope == .desktop ? .trusted : nil }
+        guard let entry else {
+            guard source.scope == .desktop,
+                  let storedKey = try? approved?.credential(for: source.id),
+                  let key = ConnectionApproval.authenticatedKey(on: connection),
+                  storedKey.data == key.data else { return nil }
+            return .trusted
+        }
         peer.onTransportClosed = { credentials.detach(connection: connectionID, credential: source.id) }
         return .account(entry)
     }

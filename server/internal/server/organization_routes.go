@@ -9,4 +9,7 @@ import (
 func (s *Services) mountOrganizations(mux *http.ServeMux) {
 	mux.Handle("POST "+wire.APIPrefix+wire.OrganizationListPath, s.Guard.Device(deviceJSONHandler(s, s.Organizations.List)))
 	mux.Handle("POST "+wire.APIPrefix+wire.OrganizationWritePath, s.Guard.Device(deviceJSONHandler(s, s.Organizations.Write)))
+	mux.Handle("POST "+wire.APIPrefix+wire.OrganizationGrantIssuePath, s.Guard.Device(deviceJSONHandler(s, s.Organizations.IssueGrant)))
+	mux.Handle("POST "+wire.APIPrefix+wire.OrganizationGrantCheckPath, s.Guard.Device(deviceJSONHandler(s, s.Organizations.CheckGrant)))
+	mux.Handle("POST "+wire.APIPrefix+wire.OrganizationGrantRevokePath, s.Guard.Device(deviceJSONHandler(s, s.Organizations.RevokeGrant)))
 }

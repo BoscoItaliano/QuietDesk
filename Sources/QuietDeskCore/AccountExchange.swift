@@ -3,6 +3,7 @@ import Network
 
 public enum AccountExchangeTarget: Sendable {
     case account(UUID)
+    case organization(id: UUID, machine: UUID)
     case code(nid: Int, secret: String, session: String)
 }
 
@@ -70,6 +71,9 @@ public enum AccountExchange {
                 case .account(let id):
                     start = try await bridge.call("qdax.viewer.start", params: ViewerTarget(
                         mode: .account, uuid: id.uuidString.lowercased()))
+                case .organization(let id, let machine):
+                    start = try await bridge.call("qdax.viewer.organization", params: OrganizationTarget(
+                        organizationId: id.uuidString.lowercased(), machineId: machine.uuidString.lowercased()))
                 case .code(let nid, let secret, let session):
                     start = try await bridge.call("qdax.viewer.start", params: CodeTarget(
                         nid: nid, secret: secret, session: session))
@@ -258,6 +262,11 @@ public enum AccountExchange {
     private struct ViewerTarget: Encodable {
         let mode: AccountExchangeMode
         let uuid: String
+    }
+    private struct OrganizationTarget: Encodable {
+        let organizationId: String
+        let machineId: String
+        let action = "desktop"
     }
     private struct CodeTarget: Encodable {
         let mode = AccountExchangeMode.code
