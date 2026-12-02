@@ -16,13 +16,13 @@ use crate::media::window::{self, RoundTrips};
 use crate::media::{FeedbackKind, FragmentFeatures, MediaFrameHeader, MediaPath, MediaStreamId};
 use crate::media::{Gate, HostFrame, HostMedia, HostMediaEvent, MediaControl, MediaFeedback, MediaOperation};
 use crate::messages::{
-    ControlStatus, DesktopActionRequest, DesktopActionResult, DesktopWait, DeviceIdentity, HOST_ENDED_REASON, Hello, InputAction, InputFeedback, InputKind,
+    ControlStatus, DesktopActionRequest, DesktopActionResult, DesktopPowerOutcome, DesktopWait, DeviceIdentity, HOST_ENDED_REASON, Hello, InputAction, InputFeedback, InputKind,
     RemoteDesktopAction, RemoteInput, SessionEffectsRequest, SessionEffectsResult, SessionEffectsState, SessionPauseRequest, SessionPauseResult,
     SessionTermination, StreamSettings, StreamSettingsRequest, StreamSettingsResult, TerminationOperation, TypeTextRequest, TypeTextResult, VideoCodec,
     VideoStreamState, device_display_name,
 };
 use crate::peer::{PeerEvent, PeerHandle};
-use crate::session_permissions::{SessionPermission, SessionPermissionTicket};
+use crate::session_permissions::{SessionPermission, SessionPermissionSnapshot, SessionPermissionTicket};
 use crate::temporary_assistance::AssistScope;
 use crate::tls::AuxiliaryRole;
 use crate::video::EncodedFrame;
@@ -301,6 +301,21 @@ impl HostCursor {
 
 /// What a host needs from its machine. The session calls these from one task, never concurrently.
 pub trait HostPlatform {
+    fn permission_snapshot(&self) -> Option<SessionPermissionSnapshot> {
+        None
+    }
+
+
+
+
+
+
+
+
+
+
+
+
     fn supports_quality_presets(&self) -> bool {
         false
     }
@@ -415,6 +430,12 @@ pub trait HostPlatform {
     fn desktop_action(&mut self, _action: RemoteDesktopAction) -> Result<()> {
         Err(DeskError::platform("当前系统不支持远端桌面动作"))
     }
+    fn supports_power_action_outcomes(&self) -> bool {
+        false
+    }
+    fn submit_power_action(&mut self, _action: RemoteDesktopAction) -> impl Future<Output = DesktopPowerOutcome> + Send {
+        std::future::ready(DesktopPowerOutcome::Unconfirmed)
+    }
     fn open_clipboard(&mut self, _enabled: bool) -> Option<SessionClipboard> {
         None
     }
@@ -478,6 +499,7 @@ type PendingInputAction = Pin<Box<dyn Future<Output = Result<InputActionOutcome>
 struct HostSession<'a, P: HostPlatform> {
     assist: Option<&'a AssistScope>,
     capabilities: SessionCapabilities,
+    published_permission_revision: Option<u64>,
     peer: &'a PeerHandle,
     platform: &'a mut P,
     options: HostOptions,
@@ -614,6 +636,7 @@ async fn run_session<P: HostPlatform>(
     let mut session = HostSession {
         assist,
         capabilities: SessionCapabilities::host(false, &[]),
+        published_permission_revision: None,
         supports_audio: assist.is_none() && platform.supports_audio_capture(),
         audio: HostAudio::default(),
         auxiliary: Auxiliary::host(connections.auxiliary),
@@ -867,14 +890,21 @@ impl<P: HostPlatform> HostSession<'_, P> {
             host_platform: self.platform.host_platform().map(str::to_owned),
         }
         .announce_capabilities()?;
-        let implemented: &[SessionCapability] = if self.assist.is_some() {
-            &[SessionCapability::SessionPermissions]
-        } else if self.platform.supports_quality_presets() {
-            &[SessionCapability::QualityPreset]
+        let mut implemented = Vec::new();
+        if self.assist.is_some() {
+            implemented.push(SessionCapability::SessionPermissions);
         } else {
-            &[]
-        };
-        self.capabilities = SessionCapabilities::host(advertised, implemented);
+            if self.platform.permission_snapshot().is_some() {
+                implemented.push(SessionCapability::SessionPermissions);
+            }
+            if self.platform.supports_quality_presets() {
+                implemented.push(SessionCapability::QualityPreset);
+            }
+            if self.platform.supports_power_action_outcomes() {
+                implemented.push(SessionCapability::PowerActionOutcome);
+            }
+        }
+        self.capabilities = SessionCapabilities::host(advertised, &implemented);
         self.peer.send(&hello)?;
         Ok(initial)
     }
@@ -1415,7 +1445,19 @@ impl<P: HostPlatform> HostSession<'_, P> {
         DeskError::Network(HOST_ENDED_REASON.to_string())
     }
 
+    fn publish_permission_snapshot(&mut self) -> Result<()> {
+        if let Some(snapshot) = self.platform.permission_snapshot()
+            && self.published_permission_revision != Some(snapshot.revision)
+            && let Some(message) = snapshot.message(&self.capabilities)?
+        {
+            self.peer.send(&message)?;
+            self.published_permission_revision = Some(snapshot.revision);
+        }
+        Ok(())
+    }
+
     fn allow_control(&mut self, allowed: bool) -> Result<()> {
+        self.publish_permission_snapshot()?;
         if self.options.allow_control == allowed {
             return Ok(());
         }
@@ -1566,6 +1608,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 if let Some(scope) = self.assist {
                     let snapshot = scope.gate.snapshot().message(&self.capabilities)?.ok_or_else(|| DeskError::invalid("技术员端未协商临时协助权限"))?;
                     self.peer.send(&snapshot)?;
+                } else {
+                    self.publish_permission_snapshot()?;
                 }
             }
             MessageKind::DeviceIdentity if self.options.device_id.is_some() => {
@@ -1711,6 +1755,18 @@ impl<P: HostPlatform> HostSession<'_, P> {
             }
             MessageKind::DesktopActionRequest if self.platform.supports_desktop_actions() => {
                 let req: DesktopActionRequest = message.read_json()?;
+                if req.action.is_power_action() && self.platform.supports_power_action_outcomes() {
+                    let outcome = if !self.options.allow_control || self.paused || self.state.is_none() {
+                        DesktopPowerOutcome::Denied
+                    } else if !self.platform.supports_system_action(req.action) {
+                        DesktopPowerOutcome::Failed
+                    } else {
+                        self.release_input();
+                        self.platform.submit_power_action(req.action).await
+                    };
+                    let result = DesktopActionResult::for_power_action(&req, outcome, None, &self.capabilities);
+                    return self.peer.send(&Message::json(MessageKind::DesktopActionResult, &result)?);
+                }
                 let error = if !self.options.allow_control || self.paused || self.state.is_none() {
                     Some("当前未允许远端控制".into())
                 } else if req.action == RemoteDesktopAction::ShowDesktop && !self.platform.supports_show_desktop() {

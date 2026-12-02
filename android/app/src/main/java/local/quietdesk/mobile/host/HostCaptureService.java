@@ -157,6 +157,7 @@ public final class HostCaptureService extends Service {
     private volatile boolean allowControl = true;
     private volatile boolean awaitingLocalConsent;
     private boolean publishedControl;
+    private boolean publishedLockScreen;
     private volatile boolean audioEnabled = false;
     private int localPort = 5908;
     private boolean udp;
@@ -228,6 +229,14 @@ public final class HostCaptureService extends Service {
             svc.updateAllowControl(allowed);
         }
     }
+
+
+
+
+
+
+
+
 
     public static void disconnectCurrentViewer() {
         HostCaptureService svc = sActiveService;
@@ -455,7 +464,9 @@ public final class HostCaptureService extends Service {
             cfg.put("screenWidth", screenW);
             cfg.put("screenHeight", screenH);
             publishedControl = effectiveControl();
+            publishedLockScreen = QuietDeskAccessibilityService.canLockScreen();
             cfg.put("allowControl", publishedControl);
+            cfg.put("lockScreenAvailable", publishedLockScreen);
             cfg.put("audioEnabled", audioEnabled);
             cfg.put("clipboardEnabled", true);
             File clipRoot = new File(getFilesDir(), "host_clipboard");
@@ -861,11 +872,16 @@ public final class HostCaptureService extends Service {
                         }
                         break;
                     }
+                    case "powerAction": {
+                        String id = ev.getString("id");
+                        mainHandler.post(() -> executePowerAction(handle, id));
+                        break;
+                    }
                     case "injectGesture":
                     case "globalAction":
                     case "typeText":
                     case "keyAction": {
-                        QuietDeskAccessibilityService.dispatchHostControlEvent(ev);
+                        mainHandler.post(() -> dispatchControlEvent(handle, ev));
                         break;
                     }
                     case "fileOffer": {
@@ -900,9 +916,41 @@ public final class HostCaptureService extends Service {
 
     private void syncEffectiveControl() {
         boolean enabled = effectiveControl();
-        if (hostHandle == 0L || enabled == publishedControl) return;
+        boolean lock = QuietDeskAccessibilityService.canLockScreen();
+        if (hostHandle == 0L || (enabled == publishedControl && lock == publishedLockScreen)) return;
         publishedControl = enabled;
-        NativeBridge.hostCommand(hostHandle, "{\"cmd\":\"setAllowControl\",\"allowed\":" + enabled + "}");
+        publishedLockScreen = lock;
+        NativeBridge.hostCommand(hostHandle, "{\"cmd\":\"setAllowControl\",\"allowed\":" + enabled
+                + ",\"lockScreenAvailable\":" + lock + "}");
+    }
+
+    private void dispatchControlEvent(long handle, JSONObject event) {
+        if (hostHandle != handle) return;
+        try {
+            if (event.has("sessionID") && !"cancel".equals(event.optString("kind"))) {
+                JSONObject authorization = new JSONObject().put("cmd", "authorizeControlEvent")
+                        .put("sessionId", event.getString("sessionID")).put("revision", event.getLong("permissionRevision"));
+                if (!new JSONObject(NativeBridge.hostCommand(handle, authorization.toString())).optBoolean("ok")) return;
+            }
+            QuietDeskAccessibilityService.dispatchHostControlEvent(event);
+        } catch (JSONException ignored) {
+        }
+    }
+
+    private void executePowerAction(long handle, String id) {
+        if (hostHandle != handle) return;
+        String outcome = "denied";
+        try {
+            JSONObject claim = new JSONObject().put("cmd", "claimPowerAction").put("id", id);
+            if (new JSONObject(NativeBridge.hostCommand(handle, claim.toString())).optBoolean("ok")) {
+                outcome = QuietDeskAccessibilityService.submitRemoteLockScreen();
+            }
+            JSONObject completion = new JSONObject().put("cmd", "completePowerAction")
+                    .put("id", id).put("outcome", outcome);
+            NativeBridge.hostCommand(handle, completion.toString());
+        } catch (JSONException ignored) {
+            // The host waits for a bounded interval, then reports an unconfirmed result.
+        }
     }
 
     private int[] queryScreenMetrics() {
@@ -963,7 +1011,7 @@ public final class HostCaptureService extends Service {
         stopIntent.setAction(ACTION_STOP);
         PendingIntent stopPi = PendingIntent.getService(this, 2, stopIntent, piFlags);
 
-        return new Notification.Builder(this, CHANNEL_ID)
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.quietdesk_notification)
                 .setContentTitle("QuietDesk 正在共享此安卓屏幕")
                 .setContentText(subtitle)
@@ -972,8 +1020,8 @@ public final class HostCaptureService extends Service {
                 .addAction(
                         new Notification.Action.Builder(
                                         null, "立即停止共享", stopPi)
-                                .build())
-                .build();
+                                .build());
+        return builder.build();
     }
 
     private void ensureChannel() {

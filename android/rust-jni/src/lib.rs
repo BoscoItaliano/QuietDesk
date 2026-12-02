@@ -20,6 +20,7 @@ use jni_ffi::{
     JNIEnv, jboolean, jbyteArray, jclass, jfloatArray, jint, jlong, jstring, make_jbyte_array,
     make_jfloat_array, make_jstring, read_jbyte_array, read_jstring,
 };
+use quietdesk_core::session_permissions::{SessionPermission, SessionPermissionSnapshot};
 use quietdesk_core::account::parse_account_address;
 use quietdesk_core::audio::{AudioPlayout, INTERLEAVED_SAMPLES};
 use quietdesk_core::audio_session::{AudioPlayback, PlaybackEvent};
@@ -157,6 +158,7 @@ struct ViewerSharedState {
     ack_sender: Option<mpsc::UnboundedSender<DecodeReceipt>>,
     cursor_image: Option<Arc<CursorImage>>,
     cursor_image_seq: u64,
+    permissions: Option<SessionPermissionSnapshot>,
     clipboard_tx: Option<mpsc::Sender<ClipInput>>,
     local_clip_token: u64,
     staged_clipboard: Option<ClipPayload>,
@@ -165,6 +167,12 @@ struct ViewerSharedState {
     received_png: Option<Vec<u8>>,
     received_files_dir: Option<PathBuf>,
     relay_bridge: Option<Arc<RelayViewerBridge>>,
+}
+
+impl ViewerSharedState {
+    fn permits(&self, required: SessionPermission) -> bool {
+        self.permissions.is_none_or(|snapshot| snapshot.permissions().contains(required))
+    }
 }
 
 struct ViewerBridgeSession {
@@ -354,6 +362,47 @@ struct BridgeViewerPlatform {
 }
 
 impl ViewerPlatform for BridgeViewerPlatform {
+    fn supports_permission_snapshots(&self) -> bool {
+        true
+    }
+
+    fn permission_snapshot_changed(&mut self, snapshot: Option<SessionPermissionSnapshot>) {
+        let mut shared = self.shared.shared.lock().unwrap();
+        shared.permissions = snapshot;
+        if snapshot.is_none() {
+            shared.clipboard_tx = None;
+            shared.staged_clipboard = None;
+            shared.remote_manifest = None;
+            shared.pending_file_offer = None;
+            shared.received_png = None;
+        }
+        let permissions = snapshot.map(SessionPermissionSnapshot::permissions);
+        let event = json!({
+            "event": "sessionPermissions",
+            "sessionID": snapshot.map(|s| s.session_id),
+            "input": permissions.map(|p| p.contains(SessionPermission::INPUT)),
+            "power": permissions.map(|p| p.contains(SessionPermission::POWER)),
+            "filesToHost": permissions.map(|p| p.contains(SessionPermission::FILES_TO_HOST)),
+            "clipboardToHost": permissions.map(|p| p.contains(SessionPermission::CLIPBOARD_TO_HOST)),
+            "clipboardToViewer": permissions.map(|p| p.contains(SessionPermission::CLIPBOARD_TO_VIEWER)),
+        });
+        shared.events.push_back(event);
+    }
+
+
+
+
+
+
+
+
+
+
+
+    fn tracks_desktop_action_replies(&self) -> bool {
+        true
+    }
+
     fn supports_quality_presets(&self) -> bool {
         true
     }
@@ -668,6 +717,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
             }),
             ViewerEvent::DesktopAction(res) => json!({
                 "event": "desktopAction",
+                "powerOutcome": res.power_outcome(),
                 "error": res.error,
             }),
         };
@@ -733,6 +783,7 @@ fn handle_clipboard_native_action(
             let payload = {
                 let guard = shared.shared.lock().unwrap();
                 match (&guard.staged_clipboard, kind) {
+                    (_, _) if !guard.permits(SessionPermission::CLIPBOARD_TO_HOST) => None,
                     (Some(ClipPayload::Text(t)), ClipKind::Text) => {
                         Some(ClipPayload::Text(t.clone()))
                     }
@@ -762,6 +813,10 @@ fn handle_clipboard_native_action(
         }
         ClipAction::FileOffer(offer) => {
             let mut guard = shared.shared.lock().unwrap();
+            if !guard.permits(SessionPermission::FILES_TO_VIEWER) {
+                let _ = input_tx.try_send(ClipInput::Decision { revision: offer.revision, accept: false });
+                return;
+            }
             guard.pending_file_offer = Some(offer.revision);
             guard.events.push_back(json!({
                 "event": "fileOffer",
@@ -774,7 +829,16 @@ fn handle_clipboard_native_action(
         }
         ClipAction::Apply {
             revision, payload, ..
-        } => match payload {
+        } => {
+            let required = match &payload {
+                ClipPayload::Files(_) => SessionPermission::FILES_TO_VIEWER,
+                _ => SessionPermission::CLIPBOARD_TO_VIEWER,
+            };
+            if !shared.shared.lock().unwrap().permits(required) {
+                let _ = input_tx.try_send(ClipInput::Applied { revision, success: false });
+                return;
+            }
+            match payload {
             ClipPayload::Text(text) => {
                 let _ = input_tx.try_send(ClipInput::Applied {
                     revision,
@@ -820,7 +884,8 @@ fn handle_clipboard_native_action(
                     "paths": saved_paths,
                 }));
             }
-        },
+            }
+        }
         ClipAction::Status(status) => {
             shared.shared.lock().unwrap().events.push_back(json!({
                 "event": "clipboardStatus",
@@ -1840,6 +1905,7 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
         }
         BridgeCommand::PushClipboardText { text } => {
             let mut guard = session.shared.lock().unwrap();
+            if !guard.permits(SessionPermission::CLIPBOARD_TO_HOST) { return -3; }
             if let Some(tx) = guard.clipboard_tx.clone() {
                 guard.local_clip_token = guard.local_clip_token.wrapping_add(1);
                 let token = guard.local_clip_token;
@@ -1864,6 +1930,10 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
         BridgeCommand::PullRemoteClipboard => {
             let (tx_opt, manifest_opt) = {
                 let guard = session.shared.lock().unwrap();
+                if let Some((_, kind)) = guard.remote_manifest {
+                    let required = if kind == ClipKind::Files { SessionPermission::FILES_TO_VIEWER } else { SessionPermission::CLIPBOARD_TO_VIEWER };
+                    if !guard.permits(required) { return -3; }
+                }
                 (guard.clipboard_tx.clone(), guard.remote_manifest)
             };
             if let (Some(tx), Some((rev, _))) = (tx_opt, manifest_opt) {
@@ -1877,8 +1947,9 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
             }
         }
         BridgeCommand::SendFiles { paths } => {
-            let tx_opt = session.shared.lock().unwrap().clipboard_tx.clone();
-            let Some(tx) = tx_opt else { return -3 };
+            let guard = session.shared.lock().unwrap();
+            if !guard.permits(SessionPermission::FILES_TO_HOST) { return -3; }
+            let Some(tx) = &guard.clipboard_tx else { return -3 };
             let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
             if tx.try_send(ClipInput::DropFiles(path_bufs)).is_ok() {
                 0
@@ -1887,9 +1958,10 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
             }
         }
         BridgeCommand::RespondFileOffer { accept } => {
-            let (tx_opt, rev_opt) = {
+            let (tx_opt, rev_opt, accept) = {
                 let mut guard = session.shared.lock().unwrap();
-                (guard.clipboard_tx.clone(), guard.pending_file_offer.take())
+                let accept = accept && guard.permits(SessionPermission::FILES_TO_VIEWER);
+                (guard.clipboard_tx.clone(), guard.pending_file_offer.take(), accept)
             };
             let (Some(tx), Some(revision)) = (tx_opt, rev_opt) else {
                 return -3;
@@ -1932,6 +2004,9 @@ fn stage_viewer_clipboard_png_internal(handle: u64, png_bytes: Vec<u8>) -> i32 {
         return -1;
     };
     let mut guard = session.shared.lock().unwrap();
+    if !guard.permits(SessionPermission::CLIPBOARD_TO_HOST) {
+        return -3;
+    }
     let Some(tx) = guard.clipboard_tx.clone() else {
         return -3;
     };

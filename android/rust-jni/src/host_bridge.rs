@@ -28,7 +28,7 @@ use quietdesk_core::host::{
 use quietdesk_core::input::{InjectOp, MouseButton};
 use quietdesk_core::keymap::{MacModifierMapping, PcKey, pc};
 use quietdesk_core::messages::{
-    RemoteDesktopAction, StreamSettings, VideoStreamState, device_display_name,
+    DesktopPowerOutcome, RemoteDesktopAction, StreamSettings, VideoStreamState, device_display_name,
 };
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::pairing_approval::{Incoming, classify};
@@ -36,6 +36,10 @@ use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::relay::{
     self, RelayCandidateKind, RelayCredential, RelayEndpoint, RelayHostConfig,
     RelayHostRegistration, RelayHostStatus, RelayPeerAssistMode, RelayPeerPathState, RelayTrust,
+};
+use quietdesk_core::session_permissions::{
+    SessionPermission, SessionPermissionBinding, SessionPermissionGate, SessionPermissionSnapshot,
+    SessionPermissionTicket,
 };
 use quietdesk_core::tls;
 use quietdesk_core::video::H264FrameAssembler;
@@ -146,6 +150,7 @@ struct HostStartRequest {
     screen_height: u32,
     #[serde(default = "default_true")]
     allow_control: bool,
+    lock_screen_available: Option<bool>,
     #[serde(default)]
     audio_enabled: bool,
     #[serde(default = "default_true")]
@@ -175,7 +180,12 @@ enum HostBridgeCommand {
     #[serde(rename_all = "camelCase")]
     SetAllowControl {
         allowed: bool,
+        lock_screen_available: Option<bool>,
     },
+    ClaimPowerAction { id: Uuid },
+    #[serde(rename_all = "camelCase")]
+    AuthorizeControlEvent { session_id: Uuid, revision: u64 },
+    CompletePowerAction { id: Uuid, outcome: DesktopPowerOutcome },
     DisconnectViewer,
     DecideAccountViewer {
         id: Uuid,
@@ -270,11 +280,73 @@ impl EncoderReferenceChain {
     }
 }
 
+struct PendingPowerAction {
+    id: Uuid,
+    authorization: Authorization,
+    reply: oneshot::Sender<DesktopPowerOutcome>,
+    ticket: Option<SessionPermissionTicket>,
+    claimed: bool,
+}
+
+impl PendingPowerAction {
+    fn claim(&mut self, id: Uuid) -> bool {
+        if self.id != id || self.claimed || self.reply.is_closed() || !self.authorization.valid() {
+            return false;
+        }
+        self.claimed = true;
+        true
+    }
+}
+
+
+struct HostSessionPolicy {
+    binding: SessionPermissionBinding,
+    gate: SessionPermissionGate,
+    authorization: Authorization,
+    input: Option<SessionPermissionTicket>,
+}
+
+impl HostSessionPolicy {
+    fn new(device_id: Uuid, authorization: Authorization) -> Self {
+        let binding = SessionPermissionBinding {
+            session_id: Uuid::new_v4(),
+            actor_id: match &authorization {
+                Authorization::Manual(epoch) => format!("legacy:{epoch}"),
+                Authorization::Pairing(id, _) => id.to_string(),
+                Authorization::Account(grant) => grant.peer().to_string(),
+            },
+            target_id: device_id.to_string(),
+        };
+        let gate = SessionPermissionGate::new(binding.clone(), SessionPermission::default(), None);
+        Self { binding, gate, authorization, input: None }
+    }
+
+    fn update(&mut self, allow_control: bool, clipboard: bool, lock_screen: bool) {
+        let mut grants = SessionPermission::VIEW;
+        if clipboard {
+            grants = grants | SessionPermission::CLIPBOARD_TO_HOST | SessionPermission::CLIPBOARD_TO_VIEWER
+                | SessionPermission::FILES_TO_HOST | SessionPermission::FILES_TO_VIEWER;
+        }
+        if allow_control {
+            grants = grants | SessionPermission::INPUT;
+            if lock_screen {
+                grants = grants | SessionPermission::POWER;
+            }
+        }
+        self.gate.replace(grants);
+        self.input = self.gate.authorize(SessionPermission::INPUT, &self.binding);
+    }
+}
+
 struct HostSharedState {
     events: VecDeque<Value>,
     screen_width: u32,
     screen_height: u32,
     allow_control: bool,
+    lock_screen_available: Option<bool>,
+    power_action: Option<PendingPowerAction>,
+    viewer_active: bool,
+    policy: Option<HostSessionPolicy>,
     audio_enabled: bool,
     udp: bool,
     clipboard_enabled: bool,
@@ -293,6 +365,29 @@ struct HostSharedState {
 }
 
 impl HostSharedState {
+    fn end_viewer(&mut self) {
+        self.viewer_active = false;
+        self.power_action = None;
+        if let Some(policy) = self.policy.take() {
+            policy.gate.end();
+        }
+    }
+
+    fn refresh_permissions(&mut self) {
+        if let Some(policy) = self.policy.as_mut() {
+            policy.update(self.allow_control, self.clipboard_enabled, self.lock_screen_available == Some(true));
+        }
+    }
+
+    fn push_control_event(&mut self, mut event: Value) {
+        if let Some(policy) = &self.policy {
+            let snapshot = policy.gate.snapshot();
+            event["sessionID"] = json!(snapshot.session_id);
+            event["permissionRevision"] = json!(snapshot.revision);
+        }
+        self.push_event(event);
+    }
+
     fn push_event(&mut self, event: Value) {
         if self.events.len() >= MAX_HOST_EVENTS {
             self.events.pop_front();
@@ -600,6 +695,10 @@ fn start_host(runtime: &Runtime, req_json: &str, store: Option<Box<dyn trust::St
             screen_width: screen_w,
             screen_height: screen_h,
             allow_control: req.allow_control,
+            lock_screen_available: req.lock_screen_available,
+            power_action: None,
+            viewer_active: false,
+            policy: None,
             audio_enabled: req.audio_enabled,
             udp,
             clipboard_enabled: req.clipboard_enabled,
@@ -662,6 +761,7 @@ fn start_host(runtime: &Runtime, req_json: &str, store: Option<Box<dyn trust::St
     .to_string()
 }
 
+#[derive(Clone)]
 enum Authorization {
     Manual(u64),
     Pairing(Uuid, Arc<watch::Sender<bool>>),
@@ -675,6 +775,14 @@ impl Authorization {
             (Self::Pairing(a, _), Self::Pairing(b, _)) => a == b,
             (Self::Account(a), Self::Account(b)) => a.id == b.id,
             _ => false,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::Manual(_) => true,
+            Self::Pairing(_, signal) => !*signal.borrow(),
+            Self::Account(grant) => grant.valid(),
         }
     }
 
@@ -1030,9 +1138,17 @@ async fn serve_mobile_host(
             }
         };
 
+        {
+            let mut shared = instance.shared.lock().unwrap();
+            shared.viewer_active = true;
+            if shared.lock_screen_available.is_some() {
+                shared.policy = Some(HostSessionPolicy::new(device_id, authorization.clone()));
+                shared.refresh_permissions();
+            }
+        }
         let (peer, incoming) = peer::spawn(stream, PeerConfig::default());
         let (session_cmd_tx, session_cmd_rx) = mpsc::unbounded_channel();
-        let mut platform = AndroidHostPlatform::new(instance.clone(), storage_dir.clone());
+        let mut platform = AndroidHostPlatform::new(instance.clone(), storage_dir.clone(), authorization.clone());
         let evt_inst = instance.clone();
 
         let session_fut = host::run_with_relay_assist(
@@ -1097,18 +1213,21 @@ async fn serve_mobile_host(
                 reason = &mut session_fut => break reason,
                 _ = authorization.invalidated(), if !ending => {
                     ending = true;
+                    instance.shared.lock().unwrap().end_viewer();
                     let _ = session_cmd_tx.send(HostCommand::End);
                 }
                 _ = async {
                     if let Some(session) = trusted_session { session.invalidated().await; }
                 }, if !ending && trusted_session.is_some() => {
                     ending = true;
+                    instance.shared.lock().unwrap().end_viewer();
                     let _ = session_cmd_tx.send(HostCommand::End);
                 }
                 _ = stop_rx.changed(), if !stopping => {
                     if *stop_rx.borrow() {
                         stopping = true;
                         ending = true;
+                        instance.shared.lock().unwrap().end_viewer();
                         ingress.exchanges.abort_all();
                         let _ = session_cmd_tx.send(HostCommand::End);
                     }
@@ -1126,12 +1245,14 @@ async fn serve_mobile_host(
                         }
                         Some(ListenerControl::DisconnectViewer) => {
                             ending = true;
+                            instance.shared.lock().unwrap().end_viewer();
                             let _ = session_cmd_tx.send(HostCommand::End);
                         }
                         Some(ListenerControl::RotateKey(acceptor)) => {
                             ingress.rotate(acceptor);
                             if matches!(authorization, Authorization::Manual(_)) {
                                 ending = true;
+                                instance.shared.lock().unwrap().end_viewer();
                                 let _ = session_cmd_tx.send(HostCommand::End);
                             }
                         }
@@ -1162,6 +1283,7 @@ async fn serve_mobile_host(
 }
 
 struct AndroidHostPlatform {
+    authorization: Authorization,
     instance: Arc<MobileHostInstance>,
     storage_dir: Option<PathBuf>,
     pointer_x: f64,
@@ -1173,8 +1295,9 @@ struct AndroidHostPlatform {
 }
 
 impl AndroidHostPlatform {
-    fn new(instance: Arc<MobileHostInstance>, storage_dir: Option<PathBuf>) -> Self {
+    fn new(instance: Arc<MobileHostInstance>, storage_dir: Option<PathBuf>, authorization: Authorization) -> Self {
         Self {
+            authorization,
             instance,
             storage_dir,
             pointer_x: 0.5,
@@ -1532,6 +1655,21 @@ impl AndroidHostPlatform {
 }
 
 impl HostPlatform for AndroidHostPlatform {
+    fn permission_snapshot(&self) -> Option<SessionPermissionSnapshot> {
+        self.instance.shared.lock().unwrap().policy.as_ref().map(|policy| policy.gate.snapshot())
+    }
+
+
+
+
+
+
+
+
+
+
+
+
     fn supports_quality_presets(&self) -> bool {
         true
     }
@@ -1603,7 +1741,7 @@ impl HostPlatform for AndroidHostPlatform {
 
     fn inject(&mut self, operations: &[InjectOp]) -> bool {
         let mut guard = self.instance.shared.lock().unwrap();
-        if !guard.allow_control || guard.paused {
+        if !guard.viewer_active || !guard.allow_control || guard.paused {
             return false;
         }
         let sw = guard.screen_width.max(1) as f64;
@@ -1615,7 +1753,7 @@ impl HostPlatform for AndroidHostPlatform {
                     self.pointer_x = x.clamp(0.0, 1.0);
                     self.pointer_y = y.clamp(0.0, 1.0);
                     if self.left_down {
-                        guard.push_event(json!({
+                        guard.push_control_event(json!({
                             "event": "injectGesture",
                             "kind": "dragMove",
                             "x": self.pointer_x,
@@ -1627,7 +1765,7 @@ impl HostPlatform for AndroidHostPlatform {
                     self.pointer_x = (self.pointer_x + (dx as f64) / sw).clamp(0.0, 1.0);
                     self.pointer_y = (self.pointer_y + (dy as f64) / sh).clamp(0.0, 1.0);
                     if self.left_down {
-                        guard.push_event(json!({
+                        guard.push_control_event(json!({
                             "event": "injectGesture",
                             "kind": "dragMove",
                             "x": self.pointer_x,
@@ -1641,7 +1779,7 @@ impl HostPlatform for AndroidHostPlatform {
                     down: true,
                 } => {
                     self.left_down = true;
-                    guard.push_event(json!({
+                    guard.push_control_event(json!({
                         "event": "injectGesture",
                         "kind": "touchDown",
                         "x": self.pointer_x,
@@ -1666,7 +1804,7 @@ impl HostPlatform for AndroidHostPlatform {
                             self.last_tap_at = Some(now);
                             self.last_tap_pos = (self.pointer_x, self.pointer_y);
                         }
-                        guard.push_event(json!({
+                        guard.push_control_event(json!({
                             "event": "injectGesture",
                             "kind": "touchUp",
                             "x": self.pointer_x,
@@ -1679,7 +1817,7 @@ impl HostPlatform for AndroidHostPlatform {
                     button: MouseButton::Right,
                     down: true,
                 } => {
-                    guard.push_event(json!({
+                    guard.push_control_event(json!({
                         "event": "injectGesture",
                         "kind": "longPress",
                         "x": self.pointer_x,
@@ -1690,7 +1828,7 @@ impl HostPlatform for AndroidHostPlatform {
                     button: MouseButton::X1,
                     down: true,
                 } => {
-                    guard.push_event(json!({
+                    guard.push_control_event(json!({
                         "event": "globalAction",
                         "action": "back",
                     }));
@@ -1699,7 +1837,7 @@ impl HostPlatform for AndroidHostPlatform {
                     button: MouseButton::X2,
                     down: true,
                 } => {
-                    guard.push_event(json!({
+                    guard.push_control_event(json!({
                         "event": "globalAction",
                         "action": "home",
                     }));
@@ -1709,7 +1847,7 @@ impl HostPlatform for AndroidHostPlatform {
                     vertical,
                     horizontal,
                 } => {
-                    guard.push_event(json!({
+                    guard.push_control_event(json!({
                         "event": "injectGesture",
                         "kind": "scroll",
                         "x": self.pointer_x,
@@ -1731,13 +1869,13 @@ impl HostPlatform for AndroidHostPlatform {
                             code: 0x01,
                             extended: false,
                         } => {
-                            guard.push_event(json!({ "event": "globalAction", "action": "back" }));
+                            guard.push_control_event(json!({ "event": "globalAction", "action": "back" }));
                         }
                         PcKey::Scan {
                             code: 0x47,
                             extended: true,
                         } => {
-                            guard.push_event(json!({ "event": "globalAction", "action": "home" }));
+                            guard.push_control_event(json!({ "event": "globalAction", "action": "home" }));
                         }
                         PcKey::Scan {
                             code: 0x3D,
@@ -1774,7 +1912,7 @@ impl HostPlatform for AndroidHostPlatform {
                             code: 0x1C,
                             extended: _,
                         } => {
-                            guard.push_event(json!({ "event": "keyAction", "action": "enter" }));
+                            guard.push_control_event(json!({ "event": "keyAction", "action": "enter" }));
                         }
                         PcKey::Scan {
                             code: 0x0F,
@@ -1785,11 +1923,11 @@ impl HostPlatform for AndroidHostPlatform {
                             );
                         }
                         other if other == pc::LEFT_WINDOWS || other == pc::RIGHT_WINDOWS => {
-                            guard.push_event(json!({ "event": "globalAction", "action": "home" }));
+                            guard.push_control_event(json!({ "event": "globalAction", "action": "home" }));
                         }
                         other => {
                             if let Some(ch) = Self::map_pc_key_char(other, self.shift_down) {
-                                guard.push_event(json!({
+                                guard.push_control_event(json!({
                                     "event": "typeText",
                                     "text": ch.to_string(),
                                     "submitReturn": false,
@@ -1800,7 +1938,7 @@ impl HostPlatform for AndroidHostPlatform {
                 }
                 InjectOp::CancelGestures => {
                     self.left_down = false;
-                    guard.push_event(json!({
+                    guard.push_control_event(json!({
                         "event": "injectGesture",
                         "kind": "cancel",
                     }));
@@ -1821,11 +1959,11 @@ impl HostPlatform for AndroidHostPlatform {
 
     fn type_text(&mut self, text: &str, submit_return: bool) -> Result<usize> {
         let mut guard = self.instance.shared.lock().unwrap();
-        if !guard.allow_control || guard.paused {
+        if !guard.viewer_active || !guard.allow_control || guard.paused {
             return Err(DeskError::platform("当前未允许远端控制"));
         }
         let count = text.chars().count();
-        guard.push_event(json!({
+        guard.push_control_event(json!({
             "event": "typeText",
             "text": text,
             "submitReturn": submit_return,
@@ -1842,7 +1980,7 @@ impl HostPlatform for AndroidHostPlatform {
         if !guard.allow_control {
             return Err(DeskError::platform("当前未允许远端控制"));
         }
-        guard.push_event(json!({
+        guard.push_control_event(json!({
             "event": "globalAction",
             "action": "lockScreen",
         }));
@@ -1854,7 +1992,35 @@ impl HostPlatform for AndroidHostPlatform {
     }
 
     fn supports_system_action(&self, action: RemoteDesktopAction) -> bool {
-        action == RemoteDesktopAction::LockScreen
+        action == RemoteDesktopAction::LockScreen && self.instance.shared.lock().unwrap().lock_screen_available.unwrap_or(true)
+    }
+
+    fn supports_power_action_outcomes(&self) -> bool {
+        self.instance.shared.lock().unwrap().lock_screen_available.is_some()
+    }
+
+    async fn submit_power_action(&mut self, _: RemoteDesktopAction) -> DesktopPowerOutcome {
+        let id = Uuid::new_v4();
+        let (reply, waiting) = oneshot::channel();
+        {
+            let mut shared = self.instance.shared.lock().unwrap();
+            let ticket = shared.policy.as_ref().and_then(|policy| {
+                policy.gate.authorize(SessionPermission::INPUT | SessionPermission::POWER, &policy.binding)
+            });
+            if ticket.is_none() {
+                return DesktopPowerOutcome::Denied;
+            }
+            shared.power_action = Some(PendingPowerAction {
+                id,
+                authorization: self.authorization.clone(),
+                reply,
+                ticket,
+                claimed: false,
+            });
+            shared.push_event(json!({ "event": "powerAction", "id": id }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await.ok().and_then(|reply| reply.ok()).unwrap_or(DesktopPowerOutcome::Unconfirmed)
     }
 
     fn host_platform(&self) -> Option<&'static str> {
@@ -1863,7 +2029,7 @@ impl HostPlatform for AndroidHostPlatform {
 
     fn desktop_action(&mut self, action: RemoteDesktopAction) -> Result<()> {
         let mut guard = self.instance.shared.lock().unwrap();
-        if !guard.allow_control || guard.paused {
+        if !guard.viewer_active || !guard.allow_control || guard.paused {
             return Err(DeskError::platform("当前未允许远端控制"));
         }
         let mapped = match action {
@@ -1878,7 +2044,7 @@ impl HostPlatform for AndroidHostPlatform {
                 return Err(DeskError::platform("当前系统不支持显示远端桌面"));
             }
         };
-        guard.push_event(json!({
+        guard.push_control_event(json!({
             "event": "globalAction",
             "action": mapped,
         }));
@@ -1954,6 +2120,7 @@ impl HostPlatform for AndroidHostPlatform {
 
     fn stop(&mut self) {
         let mut guard = self.instance.shared.lock().unwrap();
+        guard.end_viewer();
         guard.frame_sink = None;
         guard.audio = None;
         guard.clipboard_tx = None;
@@ -2256,12 +2423,50 @@ pub fn host_command_json(handle: u64, cmd_json: &str) -> String {
                 Err(err) => json!({ "ok": false, "error": err.to_string() }).to_string(),
             }
         }
-        HostBridgeCommand::SetAllowControl { allowed } => {
-            inst.shared.lock().unwrap().allow_control = allowed;
+        HostBridgeCommand::SetAllowControl { allowed, lock_screen_available } => {
+            let mut shared = inst.shared.lock().unwrap();
+            shared.allow_control = allowed;
+            if lock_screen_available.is_some() {
+                shared.lock_screen_available = lock_screen_available;
+            }
+            if !allowed && let Some(action) = shared.power_action.take_if(|action| !action.claimed) {
+                let _ = action.reply.send(DesktopPowerOutcome::Denied);
+            }
+            shared.refresh_permissions();
             let _ = inst.control_tx.send(ListenerControl::AllowControl(allowed));
             json!({ "ok": true, "allowControl": allowed }).to_string()
         }
+        HostBridgeCommand::AuthorizeControlEvent { session_id, revision } => {
+            let shared = inst.shared.lock().unwrap();
+            let ok = !shared.paused && shared.policy.as_ref().is_some_and(|policy| {
+                let snapshot = policy.gate.snapshot();
+                snapshot.session_id == session_id && snapshot.revision == revision && policy.authorization.valid()
+                    && policy.input.as_ref().and_then(|ticket| policy.gate.perform(ticket, SessionPermission::INPUT, || ())).is_some()
+            });
+            json!({ "ok": ok }).to_string()
+        }
+        HostBridgeCommand::ClaimPowerAction { id } => {
+            let mut shared = inst.shared.lock().unwrap();
+            let allowed = shared.viewer_active && shared.allow_control
+                && shared.lock_screen_available == Some(true) && !shared.paused && !*inst.stop_tx.borrow();
+            let HostSharedState { policy, power_action, .. } = &mut *shared;
+            let ok = allowed && policy.as_ref().zip(power_action.as_mut()).is_some_and(|(policy, action)| {
+                if action.id != id { return false; }
+                let Some(ticket) = action.ticket.take() else { return false };
+                policy.gate.perform(&ticket, SessionPermission::INPUT | SessionPermission::POWER, || action.claim(id)).unwrap_or(false)
+            });
+            json!({ "ok": ok }).to_string()
+        }
+        HostBridgeCommand::CompletePowerAction { id, outcome } => {
+            let mut shared = inst.shared.lock().unwrap();
+            let action = shared.power_action.take_if(|action| action.id == id);
+            json!({ "ok": action.is_some_and(|action| {
+                let outcome = if action.claimed { outcome } else { DesktopPowerOutcome::Denied };
+                action.reply.send(outcome).is_ok()
+            }) }).to_string()
+        }
         HostBridgeCommand::DisconnectViewer => {
+            inst.shared.lock().unwrap().end_viewer();
             let _ = inst.control_tx.send(ListenerControl::DisconnectViewer);
             json!({ "ok": true }).to_string()
         }
@@ -2378,6 +2583,32 @@ pub fn stop_host(handle: u64) {
 mod tests {
     use super::*;
     use FrameSubmission::{Dropped, Queued};
+
+    #[test]
+    fn power_action_claim_observes_revocation_and_is_single_use() {
+        let id = Uuid::new_v4();
+        let (reply, _waiting) = oneshot::channel();
+        let (revoked, _) = watch::channel(false);
+        let revoked = Arc::new(revoked);
+        let mut action = PendingPowerAction {
+            id,
+            authorization: Authorization::Pairing(Uuid::new_v4(), revoked.clone()),
+            reply,
+            ticket: None,
+            claimed: false,
+        };
+
+        revoked.send_replace(true);
+        assert!(!action.claim(id));
+
+        let (reply, waiting) = oneshot::channel();
+        action.reply = reply;
+        action.authorization = Authorization::Manual(1);
+        assert!(action.claim(id));
+        assert!(!action.claim(id));
+        assert!(action.reply.send(DesktopPowerOutcome::Failed).is_ok());
+        assert_eq!(waiting.blocking_recv().unwrap(), DesktopPowerOutcome::Failed);
+    }
 
     #[test]
     fn backpressure_resumes_with_an_accepted_idr() {

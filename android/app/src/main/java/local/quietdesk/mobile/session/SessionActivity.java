@@ -249,6 +249,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean supportsSessionUnlock;
     private boolean remoteScreenLocked;
     private boolean supportsDesktopActions;
+    private JSONObject sessionPermissions;
     private boolean supportsShowDesktop;
     private boolean supportsLockScreenAction;
     private boolean supportsRestartSystem;
@@ -1518,7 +1519,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     public boolean canInjectControl() {
-        return connected && hostCanControl && !viewOnly;
+        return connected && hostCanControl && allows("input") && !viewOnly;
+    }
+
+    private boolean allows(String permission) {
+        return sessionPermissions == null || sessionPermissions.optBoolean(permission);
     }
 
     @Override
@@ -1683,7 +1688,18 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 }
                 String kind = ev.optString("event", "");
                 switch (kind) {
+                    case "sessionPermissions": {
+                        sessionPermissions = ev.isNull("sessionID") ? null : ev;
+                        if (!canInjectControl()) {
+                            touchController.cancelInteractions();
+                            clearAllStickyModifiers();
+                        }
+                        updateSessionChrome();
+                        refreshOperationsPage(true);
+                        break;
+                    }
                     case "connected": {
+                        sessionPermissions = null;
                         connected = true;
                         hostCanControl = ev.optBoolean("canControl", false);
                         supportsLiveSettings = ev.optBoolean("liveSettings", false);
@@ -1856,8 +1872,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     }
                     case "desktopAction": {
                         String err = ev.isNull("error") ? null : ev.optString("error", null);
-                        if (err != null && !err.isEmpty()) {
-                            showTransientMessage("操作失败：" + err, SessionPalette.LABEL, 5000);
+                        String outcome = ev.optString("powerOutcome", "");
+                        String message = switch (outcome) {
+                            case "submitted" -> "远端系统已接受操作请求";
+                            case "denied" -> "电源操作被拒绝";
+                            case "failed" -> "电源操作提交失败";
+                            case "unconfirmed" -> "电源操作结果未确认";
+                            default -> err == null ? null : "操作失败";
+                        };
+                        if (message != null) {
+                            showTransientMessage(err == null ? message : err, SessionPalette.LABEL, 5000);
                         }
                         break;
                     }
@@ -2168,7 +2192,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean display = supportsLiveSettings || !remoteDisplays.isEmpty();
         boolean security = supportsSessionEffects || (supportsSessionUnlock && hostCanControl) || control;
         boolean more = receivedFiles != null || supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions)) || touchController.getZoomScale() > 1.02f;
-        boolean system = control && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
+        boolean system = control && allows("power") && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
         if (control || display || security || more || system) addSection("操作");
         if (control) {
             LinearLayout card = SessionWidgets.card(this);
@@ -2395,7 +2419,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void buildMorePage() {
         LinearLayout card = SessionWidgets.card(this);
         if (receivedFiles != null && exportingFiles == null && !savingReceivedFiles) {
-            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "保存文件到所选目录",
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "保存已接收的文件",
                     receivedFiles.size() + " 项", true, this::chooseReceivedFilesDirectory));
         }
         if (supportsClipboardSync) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "剪贴板与文件", null, true, this::showClipboardAndFilesDialog));
@@ -2427,6 +2451,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (card.getChildCount() > 0) addBlock(card);
     }
 
+    private void addExportPath(String path) {
+        if (receivedFiles == null) receivedFiles = new ArrayList<>();
+        if (!receivedFiles.contains(path)) receivedFiles.add(path);
+    }
+
+
+
+
     private void buildSystemPage() {
         LinearLayout card = SessionWidgets.card(this);
         if (supportsLockScreenAction) SessionWidgets.addRow(card, SessionWidgets.row(this, R.drawable.qd_session_lock, "锁定桌面", null, false, () -> {
@@ -2455,6 +2487,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 }).show();
     }
 
+
+
     private void buildConnectionPage() {
         LinearLayout card = SessionWidgets.card(this);
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "设备", currentHostName(), false, null));
@@ -2475,9 +2509,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean sendDesktopAction(String action) {
         boolean supported = switch (action) {
             case "showDesktop" -> supportsShowDesktop;
-            case "lockScreen" -> supportsLockScreenAction;
-            case "restartSystem" -> supportsRestartSystem;
-            case "shutDownSystem" -> supportsShutDownSystem;
+            case "lockScreen" -> supportsLockScreenAction && allows("power");
+            case "restartSystem" -> supportsRestartSystem && allows("power");
+            case "shutDownSystem" -> supportsShutDownSystem && allows("power");
             default -> supportsDesktopActions;
         };
         if (supported && canInjectControl()) {
@@ -2606,11 +2640,6 @@ public final class SessionActivity extends Activity implements TouchInputControl
         intent.setType("*/*");
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         startActivityForResult(intent, REQ_PICK_SEND_FILES);
-    }
-
-    private void addExportPath(String path) {
-        if (receivedFiles == null) receivedFiles = new ArrayList<>();
-        if (!receivedFiles.contains(path)) receivedFiles.add(path);
     }
 
     private void chooseReceivedFilesDirectory() {
