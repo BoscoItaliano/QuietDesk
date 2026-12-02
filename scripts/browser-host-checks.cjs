@@ -106,7 +106,7 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
         });
         const signal = url(proxy.address().port);
         host = child("BrowserHostChecks",
-            [path.join(root, "QuietDeskTailnet"), path.join(scratch, "identity"), hostOrigin, String(upstream), signal, turn], env);
+            [path.join(root, "QuietDeskTailnet"), path.join(scratch, "identity"), hostOrigin, String(upstream), signal, turn, mode], env);
         const events = lines(host.stdout);
         host.stderr.pipe(process.stderr);
         const invite = (await waitFor(() => events.find(line => line.startsWith("pair ")))).slice(5);
@@ -138,15 +138,18 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
 
         host.stdin.write("view\n");
         await status("Viewing.");
-        await page.waitForFunction(() => document.querySelector("#video").videoWidth === 320);
-        const decoded = await page.evaluate(async () => {
+        const presented = await page.waitForFunction(() => {
             const video = document.querySelector("#video");
+            if (video.videoWidth !== 320 || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return false;
             const canvas = document.createElement("canvas");
             canvas.width = 320;
             canvas.height = 180;
             const context = canvas.getContext("2d");
             context.drawImage(video, 0, 0);
             const pixel = Array.from(context.getImageData(160, 90, 1, 1).data);
+            return pixel[0] > 220 && pixel[1] < 45 && pixel[2] < 45 ? pixel : false;
+        }, null, {polling: 100, timeout: 12000});
+        const decoded = await page.evaluate(async pixel => {
             const stats = await window.checkPeer.getStats();
             const transport = [...stats.values()].find(report => report.type === "transport" && report.selectedCandidatePairId);
             const pair = stats.get(transport.selectedCandidatePairId);
@@ -154,11 +157,10 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
                 pixel, local: stats.get(pair.localCandidateId).candidateType, remote: stats.get(pair.remoteCandidateId).candidateType,
                 srtp: transport.srtpCipher
             };
-        });
+        }, await presented.jsonValue());
         assert.equal(decoded.local, "relay");
         assert.equal(decoded.remote, "relay");
         assert.match(decoded.srtp, /AEAD_AES_128_GCM/);
-        assert(decoded.pixel[0] > 220 && decoded.pixel[1] < 45 && decoded.pixel[2] < 45);
 
         if (mode === "refresh") {
             await page.reload();

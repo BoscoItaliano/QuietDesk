@@ -45,6 +45,7 @@ struct BrowserHostView: View {
                                     session.stop("辅助功能权限未生效，已结束网页共享")
                                 }
                             }
+                            .disabled(captureTask != nil)
                         }
                         Button("结束网页会话", role: .destructive) { session.stop() }
                     }
@@ -139,11 +140,12 @@ struct BrowserHostView: View {
                     }
                 }
                 capture = stream
+                // ScreenCaptureKit may emit only an initial frame while the screen is static.
+                session.grantView()
                 try await stream.start()
                 try Task.checkCancellation()
                 injector = InputInjector(displayID: stream.displayID)
                 captureTask = nil
-                session.grantView()
             } catch is CancellationError {
                 return
             } catch {

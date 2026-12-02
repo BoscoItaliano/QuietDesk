@@ -148,7 +148,7 @@ final class BrowserHostSession: ObservableObject {
     func grantView() {
         guard connected, !viewing, let writer else { return }
         viewing = true
-        status = "正在共享屏幕"
+        status = "已批准观看"
         writer.command("view")
     }
 

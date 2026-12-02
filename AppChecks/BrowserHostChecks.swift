@@ -16,6 +16,7 @@ struct BrowserHostChecks {
             settings.pass = ProcessInfo.processInfo.environment["RWP59_TURN_PASSWORD"] ?? ""
         }
 
+        let singleFrame = args[7] == "session"
         let host = BrowserHostSession()
         host.onClick = { x, y in
             print("click \(x) \(y)")
@@ -68,7 +69,7 @@ struct BrowserHostChecks {
 
         var tick: Int64 = 0
         while !stopped {
-            if host.viewing {
+            if host.viewing && (!singleFrame || tick == 0) {
                 encoder.encode(pixel, at: CMTime(value: tick, timescale: 10))
                 tick += 1
             }
