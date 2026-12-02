@@ -93,7 +93,7 @@ struct ConnectionView: View {
     }
 
     private var accountDevices: [AccountPeerState]? {
-        guard let snapshot = account.snapshot, snapshot.phase == .loggedIn else { return nil }
+        guard let snapshot = account.snapshot, [.loggedIn, .suspended].contains(snapshot.phase) else { return nil }
         return snapshot.devices.filter { !$0.isSelf }
     }
 
@@ -101,8 +101,9 @@ struct ConnectionView: View {
         guard let accountDevices else { return model.connections }
         return model.connections.filter { record in
             !accountDevices.contains { peer in
-                record.address == "qd:\(peer.nid)" || peer.matchesSavedDeviceID(record.deviceID) ||
-                    (record.deviceID != nil && record.deviceID == models.services.nativeID(forAccountPeer: peer.uuid))
+                peer.matchesSavedDeviceID(record.deviceID) ||
+                    (peer.nativeDeviceID == nil && record.deviceID != nil &&
+                     record.deviceID == models.services.nativeID(forAccountPeer: peer.uuid))
             }
         }
     }
@@ -248,9 +249,15 @@ struct ConnectionView: View {
             openFileTransferDraft: { models.openFileTransfer($0) },
             fileTransferRecordRequest: $fileTransferRecordRequest,
             hasFileTransferCredential: models.canOpenFileTransferWithoutPrompt,
-            accountDevices: accountDevices,
-            openAccountDevice: { peer in _ = performAttempt { models.connectAccountDevice(peer) != nil } },
-            openAccountFileTransfer: models.openFileTransfer,
+            accountDirectory: accountDevices.map { devices in
+                AccountDeviceSection(
+                    devices: devices, book: account.addressBook, locked: locked || account.snapshot?.phase != .loggedIn,
+                    openAccountDevice: { peer in _ = performAttempt { models.connectAccountDevice(peer) != nil } },
+                    openFileTransfer: models.openFileTransfer, allPeers: account.snapshot?.devices ?? devices,
+                    wakeControls: account.snapshot?.phase == .loggedIn && account.snapshot?.server.features.wakeRelay == true
+                        ? .init(wake: account.wake, bridge: account.bridge) : nil
+                )
+            },
             openIDConnect: { idConnectEntry = IDConnectEntry(nid: nil) },
             idConnectUnavailable: account.snapshot?.phase == .loggedIn
                 ? (account.snapshot?.server.features.idConnect == true ? nil : "账号服务未开放 ID 连接") : "登录账号后可用",

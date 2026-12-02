@@ -244,9 +244,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     var openFileTransferDraft: ((ConnectionEntryDraft) -> Void)? = nil
     var fileTransferRecordRequest: Binding<UUID?> = .constant(nil)
     var hasFileTransferCredential: (ConnectionRecord) -> Bool = { _ in true }
-    var accountDevices: [AccountPeerState]? = nil
-    var openAccountDevice: (AccountPeerState) -> Void = { _ in }
-    var openAccountFileTransfer: (AccountPeerState) -> Void = { _ in }
+    var accountDirectory: AccountDeviceSection? = nil
     var openIDConnect: (() -> Void)? = nil
     var idConnectUnavailable: String? = nil
     var idConnectionForm: ((Binding<ConnectionEntryIDDraft>, Bool, @escaping () -> Void) -> AnyView)? = nil
@@ -355,13 +353,12 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     failureNotice(failure)
                 }
 
-                if selectedRecord == nil, let accountDevices {
-                    AccountDeviceSection(devices: accountDevices, locked: locked, openAccountDevice: openAccountDevice,
-                                         openFileTransfer: openAccountFileTransfer)
+                if selectedRecord == nil, let accountDirectory {
+                    accountDirectory
                 }
                 if let selectedRecord {
                     deviceDetail(selectedRecord)
-                } else if records.isEmpty && accountDevices == nil {
+                } else if records.isEmpty && accountDirectory == nil {
                     firstUse
                         .padding(.top, 36)
                 } else if !records.isEmpty {

@@ -168,6 +168,8 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         let expiresAt: Int64
     }
 
+    public let addressBook: AccountAddressBook
+    let wake = AccountWake()
     @Published public private(set) var snapshot: AccountStateSnapshot?
     @Published public private(set) var runtimeError: String?
     @Published public private(set) var isStarting = false
@@ -212,6 +214,7 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         self.stateDirectory = directory
         self.defaultServer = defaultServer
         self.defaults = defaults
+        self.addressBook = AccountAddressBook(defaults: defaults ?? UserDefaults(suiteName: directory.path) ?? .standard)
         self.device = device
         self.loadKey = loadKey
     }
@@ -317,8 +320,13 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         let update: AccountStateUpdate = try await call("account.state", params: AccountStateParameters(since: snapshot?.rev))
         try Task.checkCancellation()
         runtimeError = nil
-        guard case .changed(let next) = update, next.rev >= (snapshot?.rev ?? 0) else { return }
+        guard case .changed(let next) = update, next.rev >= (snapshot?.rev ?? 0) else {
+            addressBook.reconcile(snapshot, through: transport)
+            return
+        }
         executor.reconcile(next, previouslyRevoked: snapshot?.revocationCutoffs ?? [:])
+        addressBook.reconcile(next, through: transport)
+        wake.reconcile(next)
         snapshot = next
         defaults?.set(!next.server.url.isEmpty || next.account != nil, forKey: Self.resumeKey)
     }
@@ -327,12 +335,20 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         var params = ["url": url]
         if let fingerprint { params["fingerprint"] = fingerprint }
         let result: ServerProbe = try await call("account.server.set", params: params)
-        if !result.needsPin { try await refresh() }
+        if !result.needsPin {
+            if snapshot?.server.url != url {
+                addressBook.invalidate()
+                wake.invalidate()
+            }
+            try await refresh()
+        }
         return result
     }
 
     public func clearServer() async throws {
         try await checked("account.server.clear", params: Empty())
+        addressBook.invalidate()
+        wake.invalidate()
         try await refresh()
     }
 
@@ -412,6 +428,8 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
     public func logout() async throws {
         do {
             try await checked("account.logout", params: Empty())
+            addressBook.invalidate()
+            wake.invalidate()
         } catch {
             try? await refresh()
             throw error

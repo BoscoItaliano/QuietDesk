@@ -3,9 +3,19 @@ import SwiftUI
 
 struct AccountDeviceSection: View {
     let devices: [AccountPeerState]
+    @ObservedObject var book: AccountAddressBook
+    @State private var editor: AccountDeviceReference?
+    @State private var wakeDevice: AccountPeerState?
     let locked: Bool
     let openAccountDevice: (AccountPeerState) -> Void
     let openFileTransfer: (AccountPeerState) -> Void
+    var allPeers: [AccountPeerState] = []
+    var wakeControls: WakeControls?
+
+    struct WakeControls {
+        let wake: AccountWake
+        let bridge: any AccountKernelBridge
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -13,14 +23,21 @@ struct AccountDeviceSection: View {
             if devices.isEmpty {
                 Text("此账号下暂无其他设备").font(.system(size: 13)).foregroundStyle(DeskPalette.secondary)
             }
-            ForEach(devices) { peer in
+            AccountBookActions(book: book, peers: allPeers)
+            if wakeControls != nil, let local = allPeers.first(where: { $0.isSelf && $0.managedMachine != nil }) {
+                Button("本机站点设置") { wakeDevice = local }.buttonStyle(DeskButtonStyle(.quiet))
+            }
+            ForEach(book.ordered(devices)) { peer in
                 HStack(spacing: 12) {
                     Button { openAccountDevice(peer) } label: {
                         HStack(spacing: 12) {
                             Image(systemName: accountDeviceSymbol(peer.platform)).frame(width: 24)
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(peer.name).font(.system(size: 13, weight: .semibold))
+                                Text(book.title(peer)).font(.system(size: 13, weight: .semibold))
                                 Text(accountDeviceStatus(peer)).font(.system(size: 12)).foregroundStyle(DeskPalette.secondary)
+                                if let details = book.details(peer) {
+                                    Text(details).font(.footnote).foregroundStyle(DeskPalette.secondary)
+                                }
                             }
                             Spacer()
                             if peer.status == .connectable { Image(systemName: "chevron.right").foregroundStyle(DeskPalette.accent) }
@@ -28,16 +45,34 @@ struct AccountDeviceSection: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(locked || peer.status != .connectable)
                     Button("文件传输") { openFileTransfer(peer) }
                         .buttonStyle(DeskButtonStyle(.secondary))
                         .accessibilityLabel("与\(peer.name)传输文件")
+                        .disabled(locked || peer.status != .connectable)
+                    if wakeControls != nil {
+                        Button(peer.status == .offline ? "唤醒" : "站点") { wakeDevice = peer }
+                            .buttonStyle(DeskButtonStyle(.secondary))
+                            .accessibilityLabel("\(peer.name)的唤醒与站点")
+                    }
+                    if book.available { AccountBookDeviceMenu(peer: peer) { editor = $0 } }
                 }
                 .padding(11)
                 .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 8))
                 .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(DeskPalette.hairline) }
-                .disabled(locked || peer.status != .connectable)
             }
         }
+        .sheet(item: $editor) { ref in
+            NavigationStack { AccountBookEditor(book: book, ref: ref, title: "地址簿资料") }
+        }
+        .sheet(item: $wakeDevice) { peer in
+            if let wakeControls {
+                NavigationStack {
+                    AccountWakeView(wake: wakeControls.wake, peer: peer, peers: allPeers, bridge: wakeControls.bridge)
+                }
+            }
+        }
+        .onChange(of: book.generation) { _, _ in editor = nil }
     }
 
     private func accountDeviceSymbol(_ platform: String) -> String {

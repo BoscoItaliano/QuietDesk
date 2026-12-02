@@ -4,24 +4,46 @@ import SwiftUI
 
 struct MobileAccountDevicesSection: View {
     @ObservedObject var account: MobileAccountManager
+    @ObservedObject private var book: AccountAddressBook
     var onConnect: (AccountPeerState) -> Void
+    let query: String
+    @State private var editor: AccountDeviceReference?
+    @State private var wakeDevice: AccountPeerState?
+
+    init(account: MobileAccountManager, query: String = "", onConnect: @escaping (AccountPeerState) -> Void) {
+        self.account = account
+        self.book = account.addressBook
+        self.onConnect = onConnect
+        self.query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     @State private var fileDevice: AccountPeerState?
 
     var body: some View {
         if let state = account.snapshot, state.phase == .loggedIn || state.phase == .suspended {
-            let devices = state.devices.filter { !$0.isSelf }
+            let wakeEnabled = state.phase == .loggedIn && state.server.features.wakeRelay == true
+            let peers = state.devices.filter { !$0.isSelf }
+            let devices = book.ordered(peers.filter {
+                query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) ||
+                    book.title($0).localizedCaseInsensitiveContains(query) ||
+                    book.details($0)?.localizedCaseInsensitiveContains(query) == true
+            })
             VStack(alignment: .leading, spacing: 8) {
                 Text("我的设备")
                     .font(.headline)
                     .foregroundStyle(MobilePalette.ink)
                     .accessibilityAddTraits(.isHeader)
+                AccountBookActions(book: book, peers: state.devices)
+                if wakeEnabled, let local = state.devices.first(where: { $0.isSelf && $0.managedMachine != nil }) {
+                    Button("本机站点设置") { wakeDevice = local }
+                }
                 if !state.server.reachable {
                     Text("无法连接账号服务，已登录的设备仍可互连。")
                         .font(.footnote)
                         .foregroundStyle(MobilePalette.muted)
                 }
                 if devices.isEmpty {
-                    MobileEmptyState(title: "还没有其他设备", message: "在另一台设备登录同一账号后即可连接。",
+                    MobileEmptyState(title: query.isEmpty ? "还没有其他设备" : "没有匹配设备",
+                                     message: query.isEmpty ? "在另一台设备登录同一账号后即可连接。" : "试试设备名、备注或标签。",
                                      symbol: "desktopcomputer")
                 } else {
                     VStack(spacing: 0) {
@@ -29,7 +51,7 @@ struct MobileAccountDevicesSection: View {
                             let connectable = peer.status == .connectable && state.phase == .loggedIn
                             HStack(spacing: 0) {
                                 Button { onConnect(peer) } label: {
-                                    MobileAccountPeerRow(peer: peer, accessory: connectable ? "arrow.right" : nil)
+                                    MobileAccountPeerRow(peer: peer, title: book.title(peer), details: book.details(peer), accessory: connectable ? "arrow.right" : nil)
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(!connectable)
@@ -41,6 +63,14 @@ struct MobileAccountDevicesSection: View {
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("传输文件至\(peer.name)")
                                 }
+                                if wakeEnabled {
+                                    Button { wakeDevice = peer } label: {
+                                        Image(systemName: "power").frame(width: 44, height: 44)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("\(peer.name)的唤醒与站点")
+                                }
+                                if book.available { AccountBookDeviceMenu(peer: peer) { editor = $0 } }
                             }
                             if peer.id != devices.last?.id {
                                 Rectangle().fill(MobilePalette.line).frame(height: 1)
@@ -50,6 +80,15 @@ struct MobileAccountDevicesSection: View {
                     .mobileCard()
                 }
             }
+            .sheet(item: $wakeDevice) { peer in
+                NavigationStack {
+                    AccountWakeView(wake: account.wake, peer: peer, peers: state.devices, bridge: account)
+                }
+            }
+            .sheet(item: $editor) { ref in
+                NavigationStack { AccountBookEditor(book: book, ref: ref, title: "地址簿资料") }
+            }
+            .onChange(of: book.generation) { _, _ in editor = nil }
             .sheet(item: $fileDevice) { peer in MobileAccountFilesSheet(account: account, device: peer) }
         }
     }
@@ -57,10 +96,12 @@ struct MobileAccountDevicesSection: View {
 
 private struct MobileAccountPeerRow: View {
     let peer: AccountPeerState
+    let title: String
+    let details: String?
     let accessory: String?
 
     var body: some View {
-        MobileEntryRow(title: peer.name, subtitle: status, symbol: symbol,
+        MobileEntryRow(title: title, subtitle: [status, details].compactMap { $0 }.joined(separator: " · "), symbol: symbol,
                        available: peer.status == .connectable, accessory: accessory ?? "")
     }
 
@@ -379,7 +420,7 @@ struct MobileAccountSheet: View {
             card("设备管理") {
                 ForEach(state.devices) { peer in
                     HStack {
-                        MobileAccountPeerRow(peer: peer, accessory: nil)
+                        MobileAccountPeerRow(peer: peer, title: peer.name, details: nil, accessory: nil)
                         Menu {
                             Button("重命名") { editName = peer.name; editDevice = peer }
                             if !peer.isSelf {

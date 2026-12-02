@@ -1,6 +1,6 @@
 # Managed Mac lifecycle (RWP-14)
 
-Managed enrollment is optional. The machine service sends only RWP-04 `agent` heartbeats. The account owner can inspect the last server-observed state independently of the graphical session. The signed-in user's QuietDesk process owns capture, transport and input. The existing account and pairing policies still decide which connections may watch or control.
+Managed enrollment is optional. The machine service sends RWP-04 `agent` heartbeats and can relay a wake request when a local administrator has configured a LAN binding. The account owner can inspect the last server-observed state independently of the graphical session. The signed-in user's QuietDesk process owns capture, transport and input. The existing account and pairing policies still decide which connections may watch or control.
 
 ## Set up
 
@@ -17,6 +17,18 @@ Managed enrollment is optional. The machine service sends only RWP-04 `agent` he
 6. For recovery after graphical login, enable **Managed login recovery**, **Launch at login**, and **Automatically start local sharing** in the intended macOS user account. Each user controls their own opt-in. On a supported foreground session, capture preflight gates sharing and Accessibility gates remote control separately. A suspended share resumes once on permission recovery or return to the session. The operator can cancel pending recovery.
 
 The persistent machine credential lives in a root-only directory at `/Library/Application Support/QuietDesk Managed`. The UI uses only the public reservation and the owner's existing account bridge. The daemon exposes no IPC, sends no personal credentials and makes no request for macOS permissions. A separate account server requires separate provisioning.
+
+## Opt in to site wake relay
+
+In **Connect → My devices**, open the site's configuration for the target and proxy and assign both confirmed machines to the same site. On iOS, the same controls are under **Devices → Account devices**. Copy the full site UUID from the proxy's site settings. On a physically stationary Mac on the intended LAN, a local administrator enables forwarding on the verified local interface:
+
+```sh
+sudo /Applications/QuietDesk.app/Contents/Helpers/QuietDeskManagedMac wake-enable SITE_UUID BSD_INTERFACE
+```
+
+The managed helper checks the saved interface name, hardware address, and single IPv4 address with prefix before each poll. Re-run local provisioning after verifying a LAN or interface change. On the target's site screen, select the same-site proxy and register the target's wired MAC address. Wake requests show the server's acceptance, proxy receipt, and independent target confirmation. Select **Cancel waiting** to revoke outstanding work. A packet already sent can still reach the target.
+
+Use `wake-disable` with the same helper to stop local relay polling and remove the target's wake registration from its site screen. The original heartbeat configuration and manual LAN wake remain available. iOS can request wake and configure a site. Use a supported managed runtime for the proxy.
 
 ## Remove or roll back
 
