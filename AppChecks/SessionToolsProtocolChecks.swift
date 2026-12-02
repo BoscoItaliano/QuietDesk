@@ -36,6 +36,10 @@ struct SessionToolsProtocolChecks {
         let first = SessionPermissionGate(binding: owner, permissions: [.view, .input, .filesToViewer])
         let second = SessionPermissionGate(binding: guest, permissions: [.view])
         let stale = first.authorize(.input, for: owner)!
+        let replacement = SessionPermissionGate(binding: owner, permissions: [.view, .input])
+        precondition(!replacement.perform(stale, requiring: .input) {})
+        let wrongActor = SessionPermissionBinding(sessionID: owner.sessionID, actorID: "guest", targetID: owner.targetID)
+        precondition(first.authorize(.input, for: wrongActor) == nil)
         precondition(second.authorize(.view, for: owner) == nil)
         precondition(second.authorize(.input, for: guest) == nil)
         precondition(second.authorize(.view, for: guest) != nil)
@@ -72,6 +76,14 @@ struct SessionToolsProtocolChecks {
         precondition(!first.perform(current, requiring: .filesToViewer) {})
         first.end()
         precondition(second.authorize(.view, for: guest) != nil && !first.perform(current, requiring: .input) {})
+        second.replace([.view, .clipboardToHost, .filesToViewer])
+        let queuedChunk = second.authorize(.filesToViewer, for: guest)!
+        precondition(second.authorize(.filesToHost, for: guest) == nil)
+        precondition(second.authorize(.clipboardToViewer, for: guest) == nil)
+        second.replace([.view, .clipboardToHost])
+        precondition(!second.perform(queuedChunk, requiring: .filesToViewer) {})
+        let permittedText = second.authorize(.clipboardToHost, for: guest)!
+        precondition(second.perform(permittedText, requiring: .clipboardToHost) {})
         let expired = SessionPermissionGate(binding: guest, permissions: [.view], deadline: .now - .seconds(1))
         precondition(expired.authorize(.view, for: guest) == nil)
         try checkChat()

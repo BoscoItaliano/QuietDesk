@@ -77,7 +77,8 @@ authenticated actor/target. The host creates the session ID. Viewer identity
 and target binding come from authenticated admission and never from the peer's
 message body. Authorize at queue admission and call `perform` with the same
 ticket and required permission at the final bounded effect. A policy change
-invalidates previously issued tickets, including after regrant. Policy updates
+invalidates previously issued tickets, including after regrant. A replacement
+gate also starts with no valid tickets from its predecessor. Policy updates
 and effects share a lock. An already committed effect may finish. Queue
 handlers must return to the gate before each independent write, delivery, or
 input injection. Indefinite tasks must use the removed permissions returned by

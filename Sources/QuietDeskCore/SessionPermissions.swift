@@ -77,7 +77,7 @@ public enum SessionPermissionError: Error {
 }
 
 public struct SessionPermissionTicket: Sendable {
-    fileprivate let binding: SessionPermissionBinding
+    fileprivate let gateID: UUID
     fileprivate let revision: UInt64
     fileprivate let required: SessionPermission
 }
@@ -86,6 +86,7 @@ public struct SessionPermissionTicket: Sendable {
 /// The closure must not reenter this gate. Deferred work must return with its original ticket.
 public final class SessionPermissionGate: @unchecked Sendable {
     private let lock = NSLock()
+    private let gateID = UUID()
     public let binding: SessionPermissionBinding
     private let deadline: ContinuousClock.Instant?
     private var current: SessionPermissionSnapshot
@@ -121,7 +122,7 @@ public final class SessionPermissionGate: @unchecked Sendable {
     public func authorize(_ required: SessionPermission, for binding: SessionPermissionBinding) -> SessionPermissionTicket? {
         lock.withLock {
             guard active, binding == self.binding, !required.isEmpty, current.permissions.contains(required) else { return nil }
-            return SessionPermissionTicket(binding: binding, revision: current.revision, required: required)
+            return SessionPermissionTicket(gateID: gateID, revision: current.revision, required: required)
         }
     }
 
@@ -129,7 +130,7 @@ public final class SessionPermissionGate: @unchecked Sendable {
     @discardableResult
     public func perform(_ ticket: SessionPermissionTicket, requiring required: SessionPermission, _ effect: () throws -> Void) rethrows -> Bool {
         try lock.withLock {
-            guard active, ticket.binding == binding, ticket.revision == current.revision, ticket.required == required else { return false }
+            guard active, ticket.gateID == gateID, ticket.revision == current.revision, ticket.required == required else { return false }
             try effect()
             return true
         }

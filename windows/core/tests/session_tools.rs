@@ -44,6 +44,10 @@ async fn permissions_isolate_subject_and_session_and_cancel_late_work() {
     wrong_target.target_id = "other".into();
     assert!(first.authorize(Permission::VIEW, &wrong_target).is_none());
     let stale = first.authorize(Permission::INPUT, &owner).unwrap();
+    let replacement = SessionPermissionGate::new(owner.clone(), Permission::VIEW | Permission::INPUT, None);
+    assert!(replacement.perform(&stale, Permission::INPUT, || ()).is_none());
+    let wrong_actor = SessionPermissionBinding { actor_id: "guest".into(), ..owner.clone() };
+    assert!(first.authorize(Permission::INPUT, &wrong_actor).is_none());
     assert!(first.snapshot().message(&viewer).unwrap().is_none());
     let snapshot = golden("sessionPermissions", &first.snapshot().message(&host).unwrap().unwrap()).await;
     let mut mirror = SessionPermissionMirror::default();
@@ -65,6 +69,14 @@ async fn permissions_isolate_subject_and_session_and_cancel_late_work() {
     first.end();
     assert!(first.perform(&current, Permission::INPUT, || ()).is_none());
     assert!(second.authorize(Permission::VIEW, &guest).is_some());
+    second.replace(Permission::VIEW | Permission::CLIPBOARD_TO_HOST | Permission::FILES_TO_VIEWER);
+    let queued_chunk = second.authorize(Permission::FILES_TO_VIEWER, &guest).unwrap();
+    assert!(second.authorize(Permission::FILES_TO_HOST, &guest).is_none());
+    assert!(second.authorize(Permission::CLIPBOARD_TO_VIEWER, &guest).is_none());
+    second.replace(Permission::VIEW | Permission::CLIPBOARD_TO_HOST);
+    assert!(second.perform(&queued_chunk, Permission::FILES_TO_VIEWER, || ()).is_none());
+    let permitted_text = second.authorize(Permission::CLIPBOARD_TO_HOST, &guest).unwrap();
+    assert!(second.perform(&permitted_text, Permission::CLIPBOARD_TO_HOST, || ()).is_some());
     let expired = SessionPermissionGate::new(guest.clone(), Permission::VIEW, Some(Instant::now() - Duration::from_secs(1)));
     assert!(expired.authorize(Permission::VIEW, &guest).is_none());
 }

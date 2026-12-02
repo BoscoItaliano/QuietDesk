@@ -106,7 +106,7 @@ impl SessionPermissionMirror {
 }
 
 pub struct SessionPermissionTicket {
-    binding: SessionPermissionBinding,
+    gate_id: Uuid,
     revision: u64,
     required: SessionPermission,
 }
@@ -130,6 +130,7 @@ impl Policy {
 /// The effect closure commits one bounded operation under the same lock as policy updates.
 /// The closure must not reenter this gate. Deferred work must return with its original ticket.
 pub struct SessionPermissionGate {
+    gate_id: Uuid,
     binding: SessionPermissionBinding,
     deadline: Option<Instant>,
     policy: Mutex<Policy>,
@@ -138,7 +139,7 @@ pub struct SessionPermissionGate {
 impl SessionPermissionGate {
     pub fn new(binding: SessionPermissionBinding, permissions: SessionPermission, deadline: Option<Instant>) -> Self {
         let snapshot = SessionPermissionSnapshot { session_id: binding.session_id, revision: 1, grants: permissions.0 };
-        Self { binding, deadline, policy: Mutex::new(Policy { snapshot, ended: false }) }
+        Self { gate_id: Uuid::new_v4(), binding, deadline, policy: Mutex::new(Policy { snapshot, ended: false }) }
     }
 
     fn active(&self, policy: &Policy) -> bool {
@@ -170,12 +171,12 @@ impl SessionPermissionGate {
     pub fn authorize(&self, required: SessionPermission, binding: &SessionPermissionBinding) -> Option<SessionPermissionTicket> {
         let policy = self.policy.lock().unwrap();
         (self.active(&policy) && self.binding == *binding && !required.is_empty() && policy.snapshot.permissions().contains(required))
-            .then(|| SessionPermissionTicket { binding: binding.clone(), revision: policy.snapshot.revision, required })
+            .then(|| SessionPermissionTicket { gate_id: self.gate_id, revision: policy.snapshot.revision, required })
     }
 
     /// None means the effect was skipped. A returned Result retains the effect's own failure.
     pub fn perform<T>(&self, ticket: &SessionPermissionTicket, required: SessionPermission, effect: impl FnOnce() -> T) -> Option<T> {
         let policy = self.policy.lock().unwrap();
-        (self.active(&policy) && self.binding == ticket.binding && policy.snapshot.revision == ticket.revision && ticket.required == required).then(effect)
+        (self.active(&policy) && self.gate_id == ticket.gate_id && policy.snapshot.revision == ticket.revision && ticket.required == required).then(effect)
     }
 }
