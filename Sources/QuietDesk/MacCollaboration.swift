@@ -375,6 +375,9 @@ struct MacAnnotationControls: View {
             }
             if collaboration.drawable {
                 if host {
+                    Text("此面板位于正在共享的屏幕上时，观看者可能看到它的内容。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Canvas { context, size in
                         let bounds = CGRect(origin: .zero, size: size)
                         context.stroke(Path(annotationPath(collaboration.localLayer, in: bounds, flipped: true)),
