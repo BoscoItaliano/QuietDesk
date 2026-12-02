@@ -88,7 +88,7 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(dependencies)
         self.assertCountEqual(
             [job.strip() for job in dependencies.group(1).split(",")],
-            ["release-version", "relay-docker", "account-server", "windows-installer", "macos-checks", "ios-package", "android-package"],
+            ["release-version", "relay-docker", "account-server", "windows-installer", "macos-checks", "macos-package", "ios-package", "android-package"],
         )
         self.assertIn("github.ref == 'refs/heads/main'", release)
         self.assertIn("!cancelled()", release)
@@ -99,6 +99,7 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
             ("account-server", "server"),
             ("windows-installer", "windows"),
             ("macos-checks", "macos"),
+            ("macos-package", "macos"),
             ("ios-package", "ios"),
             ("android-package", "android"),
         ):
@@ -180,16 +181,33 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertIn(f"if: always()\n        run: rm -f {key_file}", preview)
 
     def test_code_signing_keychain_lifecycle_and_secret_scoping(self):
-        value = self.jobs["release"]
+        value = self.jobs["macos-package"]
+        self.assertRegex(value, r"(?m)^    needs: release-version$")
+        self.assertIn("ref: ${{ github.sha }}", value)
         self.assertLess(value.index("name: Preflight code signing"), value.index("name: Import code signing certificate"))
         self.assertLess(value.index("name: Import code signing certificate"), value.index("name: Build Universal application"))
         self.assertLess(value.index("name: Package DMG, ZIP and source"), value.index("name: Remove temporary code signing keychain"))
-        self.assertLess(value.index("name: Remove temporary code signing keychain"), value.index("name: Create draft release and upload packages"))
-        cleanup_section = value[value.index("name: Remove temporary code signing keychain"):value.index("name: Build Linux relay packages")]
+        cleanup_section = value[value.index("name: Remove temporary code signing keychain"):value.index("name: Upload macOS packages")]
         self.assertIn("if: always()", cleanup_section)
-        after_cleanup = value[value.index("name: Create draft release and upload packages"):]
-        self.assertNotIn("QUIETDESK_CODESIGN_P12_BASE64", after_cleanup)
-        self.assertNotIn("QUIETDESK_CODESIGN_P12_PASSWORD", after_cleanup)
+        self.assertNotIn("secrets.QUIETDESK_CODESIGN_", self.jobs["release"])
+        self.assertNotIn("secrets.QUIETDESK_UPDATE_SIGNING_KEY", value)
+
+    def test_macos_build_metadata_is_verified_before_creating_the_draft(self):
+        package = self.jobs["macos-package"]
+        release = self.jobs["release"]
+        self.assertIn("QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}", package)
+        self.assertIn("QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}", package)
+        self.assertIn("name: QuietDesk-macOS-Packages-${{ needs.release-version.outputs.version }}", package)
+        download = release[release.index("name: Download verified macOS packages"):release.index("name: Create draft release and upload packages")]
+        self.assertIn('gh run download "$GITHUB_RUN_ID"', download)
+        self.assertIn('--name "QuietDesk-macOS-Packages-$RELEASE_VERSION"', download)
+        self.assertLess(download.index("shasum -a 256 -c"), download.index("unzip -p"))
+        for key in ("CFBundleShortVersionString", "CFBundleVersion", "QuietDeskBuildRevision"):
+            self.assertIn(key, download)
+        self.assertIn('metadata="$RUNNER_TEMP/quietdesk-macos-metadata"', download)
+        signing = release[release.index("name: Sign update manifest"):release.index("name: Save packages")]
+        self.assertIn('sign --app "$RUNNER_TEMP/quietdesk-macos-metadata"', signing)
+        self.assertIn('verify --app "$RUNNER_TEMP/quietdesk-macos-metadata"', signing)
 
 
 class CICodeSigningScriptTests(unittest.TestCase):

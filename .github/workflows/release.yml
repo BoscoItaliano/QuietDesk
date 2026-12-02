@@ -318,8 +318,66 @@ jobs:
         run: go version
       - name: Run project checks
         run: ./scripts/run-all-checks.sh
+  macos-package:
+    needs: release-version
+    if: github.ref == 'refs/heads/main' && needs.release-version.outputs.macos == 'true'
+    runs-on: macos-26
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+        with:
+          xcode-version: latest-stable
+      - name: Set up Go for the embedded Tailscale node
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: tailnet/go.mod
+          cache-dependency-path: tailnet/go.sum
+      - name: Preflight code signing
+        env:
+          QUIETDESK_CODESIGN_P12_BASE64: ${{ secrets.QUIETDESK_CODESIGN_P12_BASE64 }}
+          QUIETDESK_CODESIGN_P12_PASSWORD: ${{ secrets.QUIETDESK_CODESIGN_P12_PASSWORD }}
+          QUIETDESK_SIGNING_LEAF_SHA1: ${{ secrets.QUIETDESK_SIGNING_LEAF_SHA1 }}
+        run: ./scripts/import-ci-cert.sh --preflight
+      - name: Import code signing certificate
+        env:
+          QUIETDESK_CODESIGN_P12_BASE64: ${{ secrets.QUIETDESK_CODESIGN_P12_BASE64 }}
+          QUIETDESK_CODESIGN_P12_PASSWORD: ${{ secrets.QUIETDESK_CODESIGN_P12_PASSWORD }}
+          QUIETDESK_SIGNING_IDENTITY: ${{ secrets.QUIETDESK_SIGNING_IDENTITY }}
+          QUIETDESK_SIGNING_LEAF_SHA1: ${{ secrets.QUIETDESK_SIGNING_LEAF_SHA1 }}
+        run: ./scripts/import-ci-cert.sh
+      - name: Build Universal application
+        env:
+          QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
+          QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}
+        run: |
+          ./build-app.sh
+          xcrun vtool -show-build dist/QuietDesk.app/Contents/MacOS/QuietDesk
+      - name: Package DMG, ZIP and source
+        run: python3 scripts/package-app.py
+      - name: Remove temporary code signing keychain
+        if: always()
+        run: ./scripts/cleanup-ci-cert.sh
+      - name: Upload macOS packages
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: QuietDesk-macOS-Packages-${{ needs.release-version.outputs.version }}
+          path: |
+            dist/QuietDesk-${{ needs.release-version.outputs.version }}-macOS-universal.dmg
+            dist/QuietDesk-${{ needs.release-version.outputs.version }}-macOS-universal.zip
+            dist/QuietDesk-${{ needs.release-version.outputs.version }}-Source.zip
+            dist/SHA256SUMS-${{ needs.release-version.outputs.version }}.txt
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
   release:
-    needs: [release-version, relay-docker, account-server, windows-installer, macos-checks, ios-package, android-package]
+    needs: [release-version, relay-docker, account-server, windows-installer, macos-checks, macos-package, ios-package, android-package]
     if: >-
       always() && !cancelled()
       && github.ref == 'refs/heads/main'
@@ -329,6 +387,7 @@ jobs:
       && (needs.account-server.result == 'success' || (needs.release-version.outputs.server != 'true' && needs.account-server.result == 'skipped'))
       && (needs.windows-installer.result == 'success' || (needs.release-version.outputs.windows != 'true' && needs.windows-installer.result == 'skipped'))
       && (needs.macos-checks.result == 'success' || (needs.release-version.outputs.macos != 'true' && needs.macos-checks.result == 'skipped'))
+      && (needs.macos-package.result == 'success' || (needs.release-version.outputs.macos != 'true' && needs.macos-package.result == 'skipped'))
       && (needs.ios-package.result == 'success' || (needs.release-version.outputs.ios != 'true' && needs.ios-package.result == 'skipped'))
       && (needs.android-package.result == 'success' || (needs.release-version.outputs.android != 'true' && needs.android-package.result == 'skipped'))
     runs-on: macos-26
@@ -353,7 +412,7 @@ jobs:
           xcrun --sdk macosx --show-sdk-version
           xcrun --sdk macosx --show-sdk-path
       - name: Set up Go for the embedded Tailscale node
-        if: needs.release-version.outputs.macos == 'true' || needs.release-version.outputs.relay == 'true' || needs.release-version.outputs.server == 'true'
+        if: needs.release-version.outputs.relay == 'true' || needs.release-version.outputs.server == 'true'
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: tailnet/go.mod
@@ -384,38 +443,9 @@ jobs:
             echo '::error::请设置匹配的 QUIETDESK_UPDATE_SIGNING_KEY 后重跑。'
             exit 1
           fi
-      - name: Preflight code signing
-        if: needs.release-version.outputs.macos == 'true'
-        env:
-          QUIETDESK_CODESIGN_P12_BASE64: ${{ secrets.QUIETDESK_CODESIGN_P12_BASE64 }}
-          QUIETDESK_CODESIGN_P12_PASSWORD: ${{ secrets.QUIETDESK_CODESIGN_P12_PASSWORD }}
-          QUIETDESK_SIGNING_LEAF_SHA1: ${{ secrets.QUIETDESK_SIGNING_LEAF_SHA1 }}
-        run: ./scripts/import-ci-cert.sh --preflight
       - name: Verify relay build toolchain
-        if: needs.release-version.outputs.macos == 'true' || needs.release-version.outputs.relay == 'true' || needs.release-version.outputs.server == 'true'
+        if: needs.release-version.outputs.relay == 'true' || needs.release-version.outputs.server == 'true'
         run: go version
-      - name: Import code signing certificate
-        if: needs.release-version.outputs.macos == 'true'
-        env:
-          QUIETDESK_CODESIGN_P12_BASE64: ${{ secrets.QUIETDESK_CODESIGN_P12_BASE64 }}
-          QUIETDESK_CODESIGN_P12_PASSWORD: ${{ secrets.QUIETDESK_CODESIGN_P12_PASSWORD }}
-          QUIETDESK_SIGNING_IDENTITY: ${{ secrets.QUIETDESK_SIGNING_IDENTITY }}
-          QUIETDESK_SIGNING_LEAF_SHA1: ${{ secrets.QUIETDESK_SIGNING_LEAF_SHA1 }}
-        run: ./scripts/import-ci-cert.sh
-      - name: Build Universal application
-        if: needs.release-version.outputs.macos == 'true'
-        env:
-          QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
-          QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}
-        run: |
-          ./build-app.sh
-          xcrun vtool -show-build dist/QuietDesk.app/Contents/MacOS/QuietDesk
-      - name: Package DMG, ZIP and source
-        if: needs.release-version.outputs.macos == 'true'
-        run: python3 scripts/package-app.py
-      - name: Remove temporary code signing keychain
-        if: always() && needs.release-version.outputs.macos == 'true'
-        run: ./scripts/cleanup-ci-cert.sh
       - name: Build Linux relay packages
         if: needs.release-version.outputs.relay == 'true'
         env:
@@ -430,6 +460,26 @@ jobs:
           ./scripts/build-server.sh
           python3 scripts/package-server.py outputs/server
           (cd outputs/server && shasum -a 256 -c "SHA256SUMS-$QUIETDESK_VERSION-Server.txt")
+      - name: Download verified macOS packages
+        if: needs.release-version.outputs.macos == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+          RELEASE_BUILD: ${{ needs.release-version.outputs.build }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "QuietDesk-macOS-Packages-$RELEASE_VERSION" --dir dist
+          (cd dist && shasum -a 256 -c "SHA256SUMS-$RELEASE_VERSION.txt")
+          # The update tool reads Info.plist from --app.
+          metadata="$RUNNER_TEMP/quietdesk-macos-metadata"
+          mkdir -p "$metadata/Contents"
+          plist="$metadata/Contents/Info.plist"
+          unzip -p "dist/QuietDesk-$RELEASE_VERSION-macOS-universal.zip" QuietDesk.app/Contents/Info.plist > "$plist"
+          if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" != "$RELEASE_VERSION" ||
+                "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" != "$RELEASE_BUILD" ||
+                "$(/usr/libexec/PlistBuddy -c 'Print :QuietDeskBuildRevision' "$plist")" != "$GITHUB_SHA" ]]; then
+            echo '::error::The macOS package version, build number or commit does not match this release.'
+            exit 1
+          fi
       - name: Download verified Windows packages
         if: needs.release-version.outputs.windows == 'true'
         env:
@@ -598,9 +648,9 @@ jobs:
           revision="$(git rev-parse HEAD)"
           tool="$(swift build --show-bin-path)/QuietDeskUpdateTool"
           if [[ "$BUILD_MACOS" == true ]]; then
-            "$tool" sign --app dist/QuietDesk.app --archive "dist/QuietDesk-$RELEASE_VERSION-macOS-universal.zip" \
+            "$tool" sign --app "$RUNNER_TEMP/quietdesk-macos-metadata" --archive "dist/QuietDesk-$RELEASE_VERSION-macOS-universal.zip" \
               --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/quietdesk-release-notes.txt" --out dist/QuietDesk-update.json
-            "$tool" verify --app dist/QuietDesk.app --archive "dist/QuietDesk-$RELEASE_VERSION-macOS-universal.zip" --manifest dist/QuietDesk-update.json
+            "$tool" verify --app "$RUNNER_TEMP/quietdesk-macos-metadata" --archive "dist/QuietDesk-$RELEASE_VERSION-macOS-universal.zip" --manifest dist/QuietDesk-update.json
           fi
           if [[ "$BUILD_WINDOWS" == true ]]; then
             "$tool" sign-windows --config Resources/update-feed.json --version "$RELEASE_VERSION" --build "$RELEASE_BUILD" --revision "$revision" \
