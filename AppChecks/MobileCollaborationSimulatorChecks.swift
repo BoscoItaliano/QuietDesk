@@ -1,0 +1,279 @@
+import AVFoundation
+import Network
+import QuietDeskCore
+import UIKit
+@testable import QuietDeskMobile
+
+@main
+@MainActor
+final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelegate {
+    var window: UIWindow?
+    private var hostPeer: Peer?
+    private var hostCapabilities = SessionCapabilities.host(local: [.sessionPermissions, .annotation, .penInput,
+                                                                    .touchInput, .talkToHost, .talkToViewer])
+    private let gate = SessionPermissionGate(binding: .init(actorID: "synthetic-ios", targetID: "synthetic-host"),
+                                             permissions: [.view, .annotate, .talkToHost, .talkToViewer])
+    private var hostReceiver: CollaborationReceiver?
+    private var hostEffects: [CollaborationEffect] = []
+    private let display = RemoteDisplayInfo(id: 1, name: "SYNTHETIC iOS loopback", width: 320, height: 240, isMain: true)
+
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        NSLog("RWP36 synthetic fixture starting")
+        Task {
+            let outcome: String
+            do {
+                try await run()
+                outcome = "PASS: synthetic Swift TLS loopback, iOS stage, canvas, annotation, contacts, voice mute"
+            } catch {
+                outcome = "FAIL: \(error)"
+            }
+            NSLog("%@", outcome)
+            try? Data(outcome.utf8).write(to: URL.documentsDirectory.appending(path: "rwp36-result.txt"), options: .atomic)
+        }
+        return true
+    }
+
+    private func run() async throws {
+        let key = try PairingKey(code: "123456")
+        let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: [.control])
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        listener.newConnectionHandler = { [weak self] connection in
+            Task { @MainActor in self?.accept(connection) }
+        }
+        listener.start(queue: DispatchQueue(label: "rwp36.synthetic.host"))
+        defer { listener.cancel(); hostPeer?.close() }
+        try await until("host listen") { listener.port != nil }
+        guard let port = listener.port?.rawValue else { throw Failure("port") }
+
+        let viewer = MobileViewerSession(enableHardwareAudioOutput: false)
+        let stage = MobileStageViewController(session: viewer)
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = stage
+        window.makeKeyAndVisible()
+        self.window = window
+        viewer.start(.init(displayTitle: display.name, host: "127.0.0.1", port: port,
+                           key: key, udpEnabled: false, autoReconnect: false))
+        defer { viewer.disconnect() }
+        try await until("connected") { viewer.phase == .connected && viewer.collaboration.revision != nil }
+        try require(viewer.collaboration.mode == .mouse && !viewer.collaboration.allows(.annotation),
+                    "legacy display state enabled surface")
+        try require(viewer.collaboration.outboundTalkRevision() != nil, "voice depends on canvas")
+        try require(!viewer.effectiveCanControl, "view-only grant injected input")
+        try await verifyVoiceRelease(revision: gate.snapshot.revision, viewer: viewer)
+
+        try announceCanvas(1)
+        try await until("canvas metadata") { viewer.declaredCollaborationCanvas == 1 }
+        try require(!viewer.collaboration.allows(.annotation), "opened before presentation")
+        try offerFrame(viewer, stream: nil)
+        try await Task.sleep(for: .milliseconds(100))
+        try require(!viewer.collaboration.allows(.annotation), "obsolete frame opened canvas")
+        try offerFrame(viewer, stream: stream(1))
+        try await until("matching frame displayed") { viewer.collaboration.allows(.annotation) }
+
+        for size in [CGSize(width: 300, height: 500), CGSize(width: 500, height: 300)] {
+            stage.view.frame.size = size
+            stage.view.setNeedsLayout()
+            stage.view.layoutIfNeeded()
+            let scale = min(size.width / 320, size.height / 240)
+            let location = CGPoint(x: size.width / 2 - 80 * scale, y: size.height / 2 + 60 * scale)
+            let point = stage.normalizedPoint(for: location)
+            try require(point?.0 == 0.25 && point?.1 == 0.75, "rotated geometry drift")
+        }
+        viewer.selectCollaborationMode(.annotation)
+        try require(!viewer.collaboration.allows(.pen), "view-only grant enabled pen")
+        let point = CollaborationPoint(id: 0, x: 2500, y: 7500)
+        try require(viewer.collaboration.mark([point]), "local annotation blocked")
+        try await until("host drew") { self.hostEffects.contains { if case .draw(let points) = $0 { return points == [point] }; return false } }
+
+        let allGrants: SessionPermission = [.view, .input, .annotate, .touch, .pen, .talkToHost, .talkToViewer]
+        _ = gate.replace(allGrants)
+        try hostPeer?.send(gate.snapshot.message(using: hostCapabilities)!)
+        try await until("native mode grant") { viewer.collaboration.allows(.pen) && viewer.collaboration.allows(.touch) }
+        viewer.selectCollaborationMode(.pen)
+        let pen = CollaborationPoint(id: 0, x: 2500, y: 7500, pressure: 8000, tiltX: -3000, tiltY: 2000)
+        viewer.collaboration.contacts(.pen, points: [pen])
+        try await until("host received precision pen") {
+            self.hostEffects.contains { if case .contacts(.pen, let points) = $0 { return points == [pen] }; return false }
+        }
+        viewer.selectCollaborationMode(.touch)
+        try await until("switch released pen") {
+            self.hostEffects.contains { if case .contacts(.pen, let points) = $0 { return points.isEmpty }; return false }
+        }
+        viewer.collaboration.contacts(.touch, points: [point, .init(id: 1, x: 5000, y: 3000)])
+        try await until("host received two contacts") {
+            self.hostEffects.contains { if case .contacts(.touch, let points) = $0 { return points.count == 2 }; return false }
+        }
+        viewer.setSceneBackgrounded(true)
+        try await until("host released contacts") {
+            self.hostEffects.contains { if case .contacts(.touch, let points) = $0 { return points.isEmpty }; return false }
+        }
+        viewer.setSceneBackgrounded(false)
+        try require(viewer.collaboration.mode == .mouse, "touch resumed after interruption")
+
+        try announceCanvas(2)
+        try await until("next canvas metadata") { viewer.declaredCollaborationCanvas == 2 }
+        try require(!viewer.collaboration.allows(.annotation) && viewer.collaboration.localInk.isEmpty,
+                    "old canvas still active")
+        try offerFrame(viewer, stream: stream(1))
+        try await Task.sleep(for: .milliseconds(100))
+        try require(!viewer.collaboration.allows(.annotation), "same-size late frame activated new canvas")
+        try offerFrame(viewer, stream: stream(2))
+        try await until("next canvas ready") { viewer.collaboration.canvas == 2 }
+        try sendDraw(sequence: 1, canvas: 1, point: point)
+        try sendDraw(sequence: 2, canvas: 2, point: point)
+        try await until("remote ink") { viewer.collaboration.remoteInk.count == 1 }
+        try require(viewer.collaboration.remoteInk == [[point]], "old drawing crossed canvases")
+        let retired = viewer.mailbox.activeConnectionToken
+        viewer.disconnect()
+        let lateFrame = try makeFrame()
+        try require(!viewer.mailbox.offer(lateFrame, stream: stream(2), connectionToken: retired),
+                    "old decoder published after disconnect")
+    }
+
+    private func accept(_ connection: NWConnection) {
+        let peer = Peer(connection: connection, handshakeTimeout: 5)
+        hostPeer = peer
+        peer.onReady = { [weak self, weak peer] in
+            Task { @MainActor in
+                guard let self else { return }
+                let hello = Hello(name: self.display.name, width: 320, height: 240, settings: .automaticDefault,
+                                  canControl: true, inputActions: false, clipboardSync: false, liveSettings: false,
+                                  controlStatusUpdates: false, displaySwitchingV1: true,
+                                  displays: [self.display], selectedDisplayID: 1, capabilityNegotiationV1: true)
+                peer?.send(try! Wire.json(.hello, hello))
+            }
+        }
+        peer.onMessage = { [weak self] message in
+            Task { @MainActor in try self?.receive(message) }
+        }
+        peer.start()
+    }
+
+    private func receive(_ message: Message) throws {
+        if message.kind == .capabilityOffer {
+            if let reply = try hostCapabilities.receive(message.payload) { hostPeer?.send(reply) }
+            if let snapshot = try gate.snapshot.message(using: hostCapabilities) { hostPeer?.send(snapshot) }
+            hostReceiver = CollaborationReceiver(access: .init(hostCapabilities))
+        } else if [.annotationUpdate, .penUpdate, .touchUpdate, .talkControl, .talkFrame].contains(message.kind) {
+            let permissions = gate.snapshot
+            let canvas = currentCanvas
+            let now = UInt64(CACurrentMediaTime() * 1_000)
+            hostEffects += hostReceiver?.configure(snapshot: permissions, local: permissions.permissions, canvas: canvas) ?? []
+            hostEffects += hostReceiver?.expire(now: now) ?? []
+            hostEffects += try hostReceiver?.receive(message, now: now) ?? []
+        }
+    }
+
+    private var currentCanvas: UInt32 = 0
+    private let streamSession = UUID()
+
+    private func stream(_ codecEpoch: UInt32) -> MediaStreamID {
+        .init(sessionID: streamSession, transportEpoch: 1, codecEpoch: codecEpoch)
+    }
+
+    private func announceCanvas(_ canvas: UInt32) throws {
+        currentCanvas = canvas
+        let state = VideoStreamState(settings: .automaticDefault, width: 320, height: 240, canvasGeneration: canvas,
+                                     canvasBinding: CursorStreamBinding(stream(canvas)))
+        try hostPeer?.send(DisplayControl.state(displays: [display], selectedDisplayID: 1, videoState: state).message())
+    }
+
+    private func offerFrame(_ viewer: MobileViewerSession, stream: MediaStreamID?) throws {
+        let pixel = try makeFrame()
+        try require(viewer.mailbox.offer(pixel, stream: stream), "synthetic sample creation")
+    }
+
+    private func makeFrame() throws -> CVPixelBuffer {
+        var pixel: CVPixelBuffer?
+        let result = CVPixelBufferCreate(nil, 320, 240, kCVPixelFormatType_32BGRA,
+                                        [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixel)
+        guard result == kCVReturnSuccess, let pixel else { throw Failure("synthetic pixel allocation") }
+        return pixel
+    }
+
+    private func sendDraw(sequence: UInt64, canvas: UInt32, point: CollaborationPoint) throws {
+        try hostPeer?.send(CollaborationPacket.surface(.annotation, .init(revision: gate.snapshot.revision,
+                            sequence: sequence, canvas: canvas, action: .points, points: [point])).message())
+    }
+
+    private func verifyVoiceRelease(revision: UInt64, viewer: MobileViewerSession) async throws {
+        var messages: [Message] = []
+        var captureStarts = 0
+        var captureStops = 0
+        var deliver: MobilePushToTalk.CapturedPacket?
+        let talk = MobilePushToTalk(enableHardwareOutput: false, recordPermission: { .granted }) { handler in
+            captureStarts += 1
+            deliver = handler
+            return { captureStops += 1 }
+        }
+        talk.connect(revision: { revision }, send: { message, reply in
+            messages.append(message)
+            reply?(true)
+        }, onAudioLoss: {})
+        defer { talk.disconnect() }
+        let rustFrame = try rustFixtureFrame()
+        guard case .talkFrame(_, let rustPacket) = try CollaborationPacket.decode(rustFrame) else {
+            throw Failure("missing Rust Opus fixture")
+        }
+        let syntheticSilence = rustPacket.opusPayload
+        talk.hold()
+        deliver?([syntheticSilence], CACurrentMediaTime(), {})
+        try await until("voice frame") { messages.contains { $0.kind == .talkFrame } }
+        talk.release()
+        deliver?([syntheticSilence], CACurrentMediaTime(), {})
+        try await Task.sleep(for: .milliseconds(75))
+        try require(!talk.transmitting && messages.map(\.kind) == [.talkControl, .talkFrame, .talkControl],
+                    "frame crossed release")
+        talk.hold()
+        let session = AVAudioSession.sharedInstance()
+        NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: session,
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue])
+        NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: session,
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue])
+        try require(!talk.transmitting && captureStarts == 2 && captureStops == 2, "interruption reactivated capture")
+        try await Task.sleep(for: .milliseconds(75))
+        talk.hold()
+        NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: session,
+            userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
+        try require(!talk.transmitting && captureStarts == 3 && captureStops == 3, "device loss left capture active")
+
+        viewer.toggleCollaborationListening()
+        try hostPeer?.send(CollaborationPacket.talkControl(.init(revision: revision, epoch: 1, action: .start)).message())
+        hostPeer?.send(rustFrame)
+        for sequence in 2...3 {
+            try await Task.sleep(for: .milliseconds(30))
+            try hostPeer?.send(CollaborationPacket.talkFrame(revision: revision, .init(epoch: 1, sequence: UInt64(sequence),
+                                                               opusPayload: syntheticSilence)).message())
+        }
+        try await until("decoded synthetic remote voice") { viewer.pushToTalk.decodedChunks > 0 }
+        try hostPeer?.send(CollaborationPacket.talkControl(.init(revision: revision, epoch: 1, action: .stop)).message())
+    }
+
+    private func rustFixtureFrame() throws -> Message {
+        guard let url = Bundle.main.url(forResource: "rust", withExtension: "json"),
+              let bytes = try JSONDecoder().decode([String: [UInt8]].self, from: Data(contentsOf: url))["frame"]
+        else { throw Failure("Rust fixture resource") }
+        var reader = ByteReader(Data(bytes))
+        let size: UInt32 = try reader.take()
+        return try Wire.decodeBody(reader.bytes(Int(size)))
+    }
+
+    private struct Failure: Error, CustomStringConvertible {
+        var description: String { message }
+        let message: String
+        init(_ message: String) { self.message = message }
+    }
+
+    private func require(_ condition: Bool, _ message: String) throws {
+        if !condition { throw Failure(message) }
+    }
+
+    private func until(_ description: String, _ condition: () -> Bool) async throws {
+        for _ in 0..<200 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw Failure("timed out: \(description)")
+    }
+}
