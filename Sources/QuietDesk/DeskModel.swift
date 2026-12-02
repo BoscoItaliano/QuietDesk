@@ -1216,6 +1216,7 @@ final class DeskModel: ObservableObject, Identifiable {
         syncHostInputGate(host)
         if !effective { host.suspendInput() }
         canControl = effective
+        refreshHostToolPermissions()
         status = hostControlSharingStatus(effectiveControl: effective, accessibilityGranted: accessibilityGranted)
         if host.controlStatusSubscribed, let peer = host.peer {
             do { peer.send(try Wire.json(.controlStatus, ControlStatus(canControl: effective))) }
@@ -2875,6 +2876,13 @@ final class DeskModel: ObservableObject, Identifiable {
                     history.reportCountingError(error.localizedDescription)
                 }
                 self.status = "正在准备连接画面…"
+                let toolBinding = SessionPermissionBinding(
+                    actorID: host.accountConnection?.peer.uuid.uuidString
+                        ?? host.authenticatedCredentialID?.uuidString ?? Self.fingerprint(key),
+                    targetID: self.trafficHistoryStore.localDeviceID?.uuidString ?? "local-mac")
+                let tools = MacHostSessionTools(binding: toolBinding)
+                host.tools = tools
+                tools.register(in: host.extensions) { [weak candidate] message in candidate?.send(message) }
                 host.extensions.registerLegacy(.controlStatus) { [weak self, weak candidate] message in
                     guard let self, let candidate else { return }
                     try self.receiveControlStatusSubscription(message, peer: candidate)
@@ -3067,6 +3075,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             showDesktopV1: true, lockScreenActionV1: true,
                             restartSystemV1: true, shutDownSystemV1: true,
                             hostPlatform: "macos").announceCapabilities()
+                        self.refreshHostToolPermissions()
                         host.extensions.beginHost(advertised: hello.advertised)
                         candidate.send(hello.message)
                         host.connectionID = UUID()
@@ -5100,6 +5109,12 @@ final class DeskModel: ObservableObject, Identifiable {
         let viewer = viewerSession
         viewer.usesRelayControl = viaRelay; viewer.transportHost = host; viewer.transportPort = port
         viewer.helloReceived = false
+        if activeRouteBenchmarkOverride == nil {
+            viewer.tools.register(in: viewer.extensions, send: { [weak candidate] message in candidate?.send(message) },
+                                  permissionsChanged: { [weak self] removed in
+                if removed.contains(.input) { self?.canvas.releaseControl() }
+            })
+        }
         viewer.extensions.registerLegacy(.controlStatus) { [weak self] message in
             try self?.receiveControlStatusUpdate(message)
         }
@@ -5839,6 +5854,23 @@ final class DeskModel: ObservableObject, Identifiable {
         UserDefaults.standard.set(lastDisconnect, forKey: "lastDisconnect")
     }
 
+    var hostSessionTools: MacHostSessionTools? { hostSession.tools }
+    var viewerSessionTools: ViewerSessionTools { viewerSession.tools }
+
+    private func refreshHostToolPermissions() {
+        guard let tools = hostSession.tools, connected else { return }
+        var grants: SessionPermission = [.view, .chat, .systemSummary]
+        if hostSession.canControl { grants.insert(.input) }
+        if clipboardEnabled {
+            grants.formUnion([.clipboardToHost, .clipboardToViewer])
+            if remoteClipboardEnabled, supportsClipboard {
+                grants.insert(.filesToHost)
+                if remoteFileApproval { grants.insert(.filesToViewer) }
+            }
+        }
+        tools.setPermissions(grants)
+    }
+
     private func receiveControlStatusSubscription(_ message: Message, peer: Peer) throws {
         guard message.payload.isEmpty else { throw DeskError.invalid("控制权限订阅消息无效") }
         refreshPermissions()
@@ -5848,7 +5880,12 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func handleHost(_ message: Message, peer: Peer) throws {
-        if try hostSession.extensions.receive(message, reply: { peer.send($0) }) { return }
+        if try hostSession.extensions.receive(message, reply: { peer.send($0) }) {
+            if message.kind == .capabilityOffer {
+                try hostSession.tools?.negotiated()
+            }
+            return
+        }
         switch message.kind {
         case .desktopActionRequest:
             applyHostDesktopAction(try Wire.readJSON(DesktopActionRequest.self, message.payload), peer: peer)
@@ -7992,6 +8029,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func updateClipboardSync() {
+        refreshHostToolPermissions()
         let enabled = activeRouteBenchmarkOverride == nil && connected && supportsClipboard && clipboardEnabled && remoteClipboardEnabled
         canvas.synchronizesClipboard = enabled
         if enabled, remotePhysicalFilePaste, remoteProvidesFileRootNames, let sync = clipboardSync, !sync.usesFinderFilePaste {

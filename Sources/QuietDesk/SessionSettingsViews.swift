@@ -757,7 +757,10 @@ struct SessionControlsView: View {
 
     var body: some View {
         SessionToolsView(presentation: presentation,
-            settings: ConnectionOptionsSections(model: model, compact: true),
+            settings: VStack(alignment: .leading, spacing: 8) {
+                ConnectionOptionsSections(model: model, compact: true)
+                MacViewerSessionToolsControls(tools: model.viewerSessionTools)
+            },
             keyboard: CapsLockDetails(model: model, compact: true),
             desktop: RemoteDesktopActionsView(unavailableReason: model.desktopActionUnavailableReason,
                 status: model.desktopActionStatus, privacyEnabled: model.sessionEffects.privacy,

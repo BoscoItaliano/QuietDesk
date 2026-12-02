@@ -47,6 +47,7 @@ final class HostInputGate: @unchecked Sendable {
 @MainActor
 final class HostSession {
     let extensions = AppleSessionExtensions()
+    var tools: MacHostSessionTools?
     let inputGate: HostInputGate
     private let key: PairingKey?
     var authenticatedCredentialID: UUID? { key?.approvedConnectionID }
@@ -236,6 +237,7 @@ final class HostSession {
 
 @MainActor
 final class ViewerSession {
+    let tools = ViewerSessionTools()
     let extensions = AppleSessionExtensions()
     struct HostUpdateWait {
         let version: String
