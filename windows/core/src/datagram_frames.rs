@@ -259,7 +259,7 @@ mod tests {
             let mut avcc = 8_400_u32.to_be_bytes().to_vec();
             avcc.push(nal);
             avcc.resize(8_404, 1);
-            let packet = VideoPacket::h264(id as u32, EncodedFrame { avcc, sps, pps });
+            let packet = VideoPacket::h264(id as u32, EncodedFrame { codec: crate::messages::VideoCodec::H264, vps: vec![], avcc, sps, pps });
             MediaFrame::new(stream, id, packet).unwrap()
         };
         let old = frame(1, 0x65, vec![0x67], vec![0x68]);
@@ -285,7 +285,7 @@ mod tests {
         let mut avcc = 8_400_u32.to_be_bytes().to_vec();
         avcc.push(0x65);
         avcc.resize(8_404, 1);
-        let packet = VideoPacket::h264(1, EncodedFrame { avcc, sps: vec![0x67], pps: vec![0x68] });
+        let packet = VideoPacket::h264(1, EncodedFrame { codec: crate::messages::VideoCodec::H264, vps: vec![], avcc, sps: vec![0x67], pps: vec![0x68] });
         let frame = MediaFrame::new(stream, 1, packet).unwrap();
         let header = frame.header;
         for marked in [true, false] {
@@ -338,7 +338,12 @@ mod tests {
         let mut avcc = (size as u32).to_be_bytes().to_vec();
         avcc.push(0x65);
         avcc.resize(4 + size, 1);
-        let f = MediaFrame::new(stream, 1, VideoPacket::h264(1, EncodedFrame { avcc, sps: vec![0x67], pps: vec![0x68] })).unwrap();
+        let f = MediaFrame::new(
+            stream,
+            1,
+            VideoPacket::h264(1, EncodedFrame { codec: crate::messages::VideoCodec::H264, vps: vec![], avcc, sps: vec![0x67], pps: vec![0x68] }),
+        )
+        .unwrap();
         let header = f.header;
         let original_bytes = f.packet.encoded_len() + 14 * (MAX_RECORD_BYTES + 1 - PAYLOAD);
         queue.insert(f, now, Duration::ZERO).unwrap();

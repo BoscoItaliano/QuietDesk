@@ -1274,7 +1274,8 @@ mod display_tests {
 
     #[test]
     fn replacing_a_decode_stream_releases_old_packets_and_keeps_the_last_picture_until_commit() {
-        let packet = |sequence, len| VideoPacket::h264(sequence, EncodedFrame { sps: vec![], pps: vec![], avcc: vec![0; len] });
+        let packet =
+            |sequence, len| VideoPacket::h264(sequence, EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![0; len] });
         let size = packet(1, 9).encoded_len();
         let queue = Arc::new(DecodeQueue::new(4 * size));
         let mut viewer =
@@ -1324,7 +1325,7 @@ mod display_tests {
             WindowsViewer { packets: queue.clone(), hevc_decodable: false, sink: Arc::new(Silent), display: None, media_display: None, relay: None };
         let displays = vec![RemoteDisplayInfo::new(8, "左", 1920, 1080, true), RemoteDisplayInfo::new(9, "右", 1920, 1080, false)];
         let selection = |id, revision| ViewerEvent::Displays { displays: displays.clone(), selected: Some(id), pending: None, error: None, revision };
-        let packet = |sequence| VideoPacket::h264(sequence, EncodedFrame { sps: vec![], pps: vec![], avcc: vec![] });
+        let packet = |sequence| VideoPacket::h264(sequence, EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![] });
         let first = MediaStreamId { session_id: Default::default(), transport_epoch: 1, codec_epoch: 1 };
         viewer.media_receiving(Some(first));
         viewer.event(selection(8, 0));

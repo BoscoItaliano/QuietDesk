@@ -30,7 +30,12 @@ pub struct VideoPacket {
 
 impl VideoPacket {
     pub fn h264(sequence: u32, frame: EncodedFrame) -> Self {
-        Self { sequence, codec: VideoCodec::H264, vps: Vec::new(), sps: frame.sps, pps: frame.pps, avcc: frame.avcc }
+        debug_assert_eq!(frame.codec, VideoCodec::H264);
+        Self::from_encoded(sequence, frame)
+    }
+
+    pub fn from_encoded(sequence: u32, frame: EncodedFrame) -> Self {
+        Self { sequence, codec: frame.codec, vps: frame.vps, sps: frame.sps, pps: frame.pps, avcc: frame.avcc }
     }
 
     pub fn is_key_frame(&self) -> bool {
@@ -158,6 +163,8 @@ pub fn annex_b_units(stream: &[u8]) -> Vec<&[u8]> {
 /// One encoder output ready for a `VideoPacket`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedFrame {
+    pub codec: VideoCodec,
+    pub vps: Vec<u8>,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
     pub avcc: Vec<u8>,
@@ -165,7 +172,7 @@ pub struct EncodedFrame {
 
 impl EncodedFrame {
     pub(crate) fn encoded_len(&self) -> usize {
-        H264_HEADER_BYTES + self.sps.len() + self.pps.len() + self.avcc.len()
+        H264_HEADER_BYTES + usize::from(self.codec == VideoCodec::Hevc) * 2 + self.vps.len() + self.sps.len() + self.pps.len() + self.avcc.len()
     }
 
     pub fn is_key_frame(&self) -> bool {
@@ -173,46 +180,79 @@ impl EncodedFrame {
     }
 }
 
-/// Turns the Annex B output of an H.264 encoder into frames, remembering the parameter sets so that
-/// every IDR frame carries them even when the encoder emitted them only once.
-#[derive(Default)]
-pub struct H264FrameAssembler {
+/// Converts encoder output to access units with parameter sets attached to opening pictures.
+pub struct FrameAssembler {
+    codec: VideoCodec,
+    vps: Vec<u8>,
     sps: Vec<u8>,
     pps: Vec<u8>,
 }
 
-impl H264FrameAssembler {
-    const SLICE: u8 = 1;
-    const IDR_SLICE: u8 = 5;
-    const SPS: u8 = 7;
-    const PPS: u8 = 8;
+impl Default for FrameAssembler {
+    fn default() -> Self {
+        Self::new(VideoCodec::H264)
+    }
+}
 
-    /// Parameter sets announced outside the stream, for example in the encoder's output type.
+impl FrameAssembler {
+    pub fn new(codec: VideoCodec) -> Self {
+        Self { codec, vps: Vec::new(), sps: Vec::new(), pps: Vec::new() }
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    fn kind(&self, unit: &[u8]) -> Option<u8> {
+        match self.codec {
+            VideoCodec::H264 => Some(unit[0] & 0x1f),
+            VideoCodec::Hevc => hevc_nal_type(unit),
+            VideoCodec::Unknown => None,
+        }
+    }
+
+    /// Parameter sets can also be announced by the transform's output type.
     pub fn set_parameter_sets(&mut self, annex_b: &[u8]) {
         for unit in annex_b_units(annex_b) {
-            self.remember(unit);
+            if let Some(kind) = self.kind(unit) {
+                self.remember(kind, unit);
+            }
         }
     }
 
-    fn remember(&mut self, unit: &[u8]) {
-        match unit[0] & 0x1F {
-            Self::SPS => self.sps = unit.to_vec(),
-            Self::PPS => self.pps = unit.to_vec(),
-            _ => {}
+    fn remember(&mut self, kind: u8, unit: &[u8]) {
+        let set = match (self.codec, kind) {
+            (VideoCodec::H264, 7) | (VideoCodec::Hevc, 33) => &mut self.sps,
+            (VideoCodec::H264, 8) | (VideoCodec::Hevc, 34) => &mut self.pps,
+            (VideoCodec::Hevc, 32) => &mut self.vps,
+            _ => return,
+        };
+        if unit.len() <= MAXIMUM_PARAMETER_SET_BYTES {
+            set.clear();
+            set.extend_from_slice(unit);
+        } else {
+            set.clear();
         }
     }
 
-    /// `Ok(None)` when the output held no picture, as with a lone parameter set.
+    /// An output containing only parameter sets produces no frame.
     pub fn assemble(&mut self, annex_b: &[u8]) -> Result<Option<EncodedFrame>> {
         let mut avcc = Vec::with_capacity(annex_b.len() + 16);
         let mut key = false;
         for unit in annex_b_units(annex_b) {
-            let kind = unit[0] & 0x1F;
-            self.remember(unit);
-            // Only picture data travels in the access unit; the decoder gets parameter sets separately,
-            // and delimiters or filler would only add bytes.
-            if (Self::SLICE..=Self::IDR_SLICE).contains(&kind) {
-                key |= kind == Self::IDR_SLICE;
+            let kind = self.kind(unit).ok_or_else(|| DeskError::platform("编码器输出的 NAL 头无效"))?;
+            self.remember(kind, unit);
+            let picture = match self.codec {
+                VideoCodec::H264 => (1..=5).contains(&kind),
+                VideoCodec::Hevc => kind <= 31,
+                VideoCodec::Unknown => false,
+            };
+            if picture {
+                key |= match self.codec {
+                    VideoCodec::H264 => kind == 5,
+                    VideoCodec::Hevc => (16..=21).contains(&kind),
+                    VideoCodec::Unknown => false,
+                };
                 avcc.extend_from_slice(&(unit.len() as u32).to_be_bytes());
                 avcc.extend_from_slice(unit);
             }
@@ -220,13 +260,11 @@ impl H264FrameAssembler {
         if avcc.is_empty() {
             return Ok(None);
         }
-        if !key {
-            return Ok(Some(EncodedFrame { sps: Vec::new(), pps: Vec::new(), avcc }));
-        }
-        if self.sps.is_empty() || self.pps.is_empty() {
+        if key && (self.sps.is_empty() || self.pps.is_empty() || (self.codec == VideoCodec::Hevc && self.vps.is_empty())) {
             return Err(DeskError::platform("编码器输出的关键帧缺少参数集"));
         }
-        Ok(Some(EncodedFrame { sps: self.sps.clone(), pps: self.pps.clone(), avcc }))
+        let parameter = |value: &Vec<u8>| if key { value.clone() } else { Vec::new() };
+        Ok(Some(EncodedFrame { codec: self.codec, vps: parameter(&self.vps), sps: parameter(&self.sps), pps: parameter(&self.pps), avcc }))
     }
 }
 
@@ -236,6 +274,28 @@ mod tests {
 
     fn avcc(units: &[&[u8]]) -> Vec<u8> {
         units.iter().flat_map(|unit| (unit.len() as u32).to_be_bytes().into_iter().chain(unit.iter().copied())).collect()
+    }
+
+    #[test]
+    fn hevc_assembler_retains_off_band_parameter_sets_and_excludes_non_picture_nals() {
+        let sample = include_bytes!("../../../android/app/src/main/res/raw/viewer_hevc_probe.hevc");
+        let mut assembler = FrameAssembler::new(VideoCodec::Hevc);
+        let first = assembler.assemble(sample).unwrap().unwrap();
+        assert!(first.is_key_frame());
+        assert_eq!(hevc_nal_type(&first.vps), Some(32));
+
+        let packet = VideoPacket::from_encoded(1, first.clone());
+        assert_eq!(VideoPacket::decode(&packet.encode().unwrap()).unwrap(), packet);
+        let mut idr = vec![0, 0, 0, 1];
+        let units = nal_units(&first.avcc).unwrap();
+        assert_eq!(units.len(), 1);
+        idr.extend_from_slice(units[0]);
+        let mut restarted = FrameAssembler::new(VideoCodec::Hevc);
+        restarted.set_parameter_sets(sample);
+        assert_eq!(restarted.assemble(&idr).unwrap(), Some(first));
+        let delta = restarted.assemble(&[0, 0, 1, 2, 1, 0x80]).unwrap().unwrap();
+        assert!(!delta.is_key_frame());
+        assert!(delta.vps.is_empty());
     }
 
     #[test]
@@ -289,7 +349,7 @@ mod tests {
 
     #[test]
     fn assembler_attaches_parameter_sets_to_every_key_frame() {
-        let mut assembler = H264FrameAssembler::default();
+        let mut assembler = FrameAssembler::default();
         let first = [0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3, 0, 0, 1, 0x65, 4];
         let frame = assembler.assemble(&first).unwrap().unwrap();
         assert_eq!((frame.sps.clone(), frame.pps.clone()), (vec![0x67, 1], vec![0x68, 2]));
@@ -308,8 +368,8 @@ mod tests {
 
     #[test]
     fn a_key_frame_without_known_parameter_sets_is_an_error() {
-        assert!(H264FrameAssembler::default().assemble(&[0, 0, 0, 1, 0x65, 1]).is_err());
-        let mut announced = H264FrameAssembler::default();
+        assert!(FrameAssembler::default().assemble(&[0, 0, 0, 1, 0x65, 1]).is_err());
+        let mut announced = FrameAssembler::default();
         announced.set_parameter_sets(&[0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2]);
         assert!(announced.assemble(&[0, 0, 0, 1, 0x65, 1]).unwrap().unwrap().is_key_frame());
     }

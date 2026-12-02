@@ -9,10 +9,10 @@ use quietdesk_core::host::{self, FrameSink, HostCommand, HostEvent, HostOptions,
 use quietdesk_core::input::InjectOp;
 use quietdesk_core::keymap::MacModifierMapping;
 use quietdesk_core::media::{DecodeReceipt, MediaControl, MediaFrame, MediaOperation, MediaStreamId, ViewerMedia, ViewerMediaEvent};
-use quietdesk_core::messages::{DeviceIdentity, Hello, InputAction, InputFeedback, InputKind, RemoteInput, StreamSettings, VideoStreamState};
+use quietdesk_core::messages::{DeviceIdentity, Hello, InputAction, InputFeedback, InputKind, RemoteInput, StreamSettings, VideoCodec, VideoStreamState};
 use quietdesk_core::peer::{self, PeerConfig, PeerEvent};
 use quietdesk_core::video::{EncodedFrame, VideoPacket};
-use quietdesk_core::viewer::{self, ViewerCommand, ViewerEnd, ViewerEvent, ViewerPlatform};
+use quietdesk_core::viewer::{self, ViewerCommand, ViewerEnd, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities};
 use quietdesk_core::wire::{Message, MessageKind};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,6 +33,7 @@ struct HostLog {
     displays: Vec<RemoteDisplayInfo>,
     selected: u32,
     refused_display: Option<u32>,
+    hevc_available: bool,
     switched: Vec<u32>,
     actions: Vec<(InputAction, tokio::sync::oneshot::Sender<Result<InputActionOutcome>>)>,
     supports_actions: bool,
@@ -44,6 +45,7 @@ struct HostLog {
 }
 
 struct Capture {
+    codec: VideoCodec,
     frames: FrameSink,
     key: bool,
     stale: bool,
@@ -116,7 +118,9 @@ impl HostPlatform for FakeHost {
         log.selected = id;
         log.switched.push(id);
         drop(log);
-        *self.sink.lock().unwrap() = Some(Capture { frames, key: true, stale: false, produced: 0 });
+        let mut sink = self.sink.lock().unwrap();
+        let codec = sink.as_ref().map_or(VideoCodec::H264, |capture| capture.codec);
+        *sink = Some(Capture { codec, frames, key: true, stale: false, produced: 0 });
         Ok(DisplaySwitch::Applied(VideoStreamState { settings, width: width.into(), height: height.into() }))
     }
 
@@ -130,10 +134,21 @@ impl HostPlatform for FakeHost {
             log.configured.push(settings);
             log.paused = false;
         }
-        *self.sink.lock().unwrap() = Some(Capture { frames, key: true, stale: false, produced: 0 });
+        *self.sink.lock().unwrap() = Some(Capture { codec: VideoCodec::H264, frames, key: true, stale: false, produced: 0 });
         let (source_width, source_height) = self.display_size()?;
         let (width, height) = settings.dimensions(source_width, source_height);
         Ok(VideoStreamState { settings, width: i64::from(width), height: i64::from(height) })
+    }
+
+    async fn probe_hevc(&mut self, _: StreamSettings) -> bool {
+        self.log.lock().unwrap().hevc_available
+    }
+
+    async fn configure_codec(&mut self, settings: StreamSettings, requested: VideoCodec, frames: FrameSink) -> Result<(VideoStreamState, VideoCodec)> {
+        let state = self.configure(settings, frames).await?;
+        let codec = if self.log.lock().unwrap().hevc_available { requested } else { VideoCodec::H264 };
+        self.sink.lock().unwrap().as_mut().unwrap().codec = codec;
+        Ok((state, codec))
     }
 
     async fn set_paused(&mut self, paused: bool) -> Result<()> {
@@ -195,12 +210,22 @@ async fn produce_frames(sink: Arc<Mutex<Option<Capture>>>, log: Arc<Mutex<HostLo
         if log.paused || (log.static_desktop && !capture.key) || !capture.frames.has_credit() {
             continue;
         }
+        if capture.codec == VideoCodec::Hevc && !log.hevc_available {
+            capture.codec = VideoCodec::H264;
+            capture.key = true;
+        }
         // The encoder may still return one dependent frame that was in flight when the request came in.
-        let frame = if capture.key && !capture.stale {
+        let key = capture.key && !capture.stale;
+        if key {
             capture.key = false;
-            key_frame()
-        } else {
-            EncodedFrame { sps: vec![], pps: vec![], avcc: vec![0, 0, 0, 2, 0x41, 4] }
+        }
+        let frame = match (capture.codec, key) {
+            (VideoCodec::Hevc, true) => {
+                EncodedFrame { codec: VideoCodec::Hevc, vps: vec![0x40, 1], sps: vec![0x42, 1], pps: vec![0x44, 1], avcc: vec![0, 0, 0, 2, 0x26, 1] }
+            }
+            (VideoCodec::Hevc, false) => EncodedFrame { codec: VideoCodec::Hevc, vps: vec![], sps: vec![], pps: vec![], avcc: vec![0, 0, 0, 2, 2, 1] },
+            (_, true) => key_frame(),
+            (_, false) => EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![0, 0, 0, 2, 0x41, 4] },
         };
         capture.stale = false;
         capture.frames.submit(frame);
@@ -209,11 +234,12 @@ async fn produce_frames(sink: Arc<Mutex<Option<Capture>>>, log: Arc<Mutex<HostLo
 }
 
 fn key_frame() -> EncodedFrame {
-    EncodedFrame { sps: vec![0x67, 1], pps: vec![0x68, 2], avcc: vec![0, 0, 0, 2, 0x65, 3] }
+    EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![0x67, 1], pps: vec![0x68, 2], avcc: vec![0, 0, 0, 2, 0x65, 3] }
 }
 
 #[derive(Default)]
 struct ViewerLog {
+    hevc_available: bool,
     supports_sound: bool,
     audio_output: Option<PlaybackWorker>,
     events: Vec<ViewerEvent>,
@@ -242,6 +268,13 @@ impl FakeViewer {
 }
 
 impl ViewerPlatform for FakeViewer {
+    fn video_capabilities(&self) -> ViewerVideoCapabilities {
+        let mut capabilities = ViewerVideoCapabilities::default();
+        if self.log.lock().unwrap().hevc_available {
+            capabilities.decoders.push(viewer::DecoderCapability { codec: VideoCodec::Hevc, maximum_frame_rate: 60, maximum_megabits: 100 });
+        }
+        capabilities
+    }
     fn supports_audio_playback(&self) -> bool {
         self.log.lock().unwrap().supports_sound
     }
@@ -342,11 +375,25 @@ where
     S: FnOnce(Arc<Fixture>) -> F,
     F: Future<Output = ()>,
 {
+    run_sessions_with_codecs(quality, refuse, (false, false), scenario).await
+}
+
+async fn run_sessions_with_codecs<S, F>(
+    quality: StreamSettings,
+    refuse: Option<StreamSettings>,
+    (host_hevc, viewer_hevc): (bool, bool),
+    scenario: S,
+) -> (DeskError, ViewerEnd, Fixture)
+where
+    S: FnOnce(Arc<Fixture>) -> F,
+    F: Future<Output = ()>,
+{
     let config = PeerConfig { heartbeat: Duration::from_millis(50), idle_timeout: Duration::from_secs(5) };
     let (host_stream, viewer_stream) = tokio::io::duplex(256 * 1024);
     let (host_peer, host_incoming) = peer::spawn(host_stream, config);
     let (viewer_peer, viewer_incoming) = peer::spawn(viewer_stream, config);
     let host_log = Arc::new(Mutex::new(HostLog {
+        hevc_available: host_hevc,
         clipboard: Some("来自被控端".to_string()),
         refuse,
         displays: vec![RemoteDisplayInfo::new(1, "横屏", 2560, 1440, true), RemoteDisplayInfo::new(2, "竖屏", 1080, 1920, false)],
@@ -356,7 +403,7 @@ where
     }));
     let sink = Arc::new(Mutex::new(None));
     let mut host_platform = FakeHost { log: host_log.clone(), sink: sink.clone() };
-    let viewer_log = Arc::new(Mutex::new(ViewerLog::default()));
+    let viewer_log = Arc::new(Mutex::new(ViewerLog { hevc_available: viewer_hevc, ..ViewerLog::default() }));
     let (acknowledgements, acknowledged) = mpsc::unbounded_channel();
     let mut viewer_platform = FakeViewer { log: viewer_log.clone(), acknowledgements: acknowledgements.clone(), identity: None };
     let (host_commands, host_command_queue) = mpsc::unbounded_channel();
@@ -394,6 +441,51 @@ fn host_options() -> HostOptions {
         limit: StreamSettings::new(2560, 60, 30),
         modifiers: MacModifierMapping::Standard,
         preferred_display: None,
+    }
+}
+
+#[tokio::test]
+async fn hevc_needs_both_roles_and_a_device_loss_reopens_in_h264() {
+    let quality = StreamSettings::new(1920, 60, 20);
+    // A second HEVC-capable connection after the failure must probe and select again.
+    for (host_hevc, viewer_hevc, lose_device) in [(true, false, false), (false, true, false), (true, true, true), (true, true, false)] {
+        let (_, viewer, _) = tokio::time::timeout(
+            Duration::from_secs(4),
+            run_sessions_with_codecs(quality, None, (host_hevc, viewer_hevc), |fixture| async move {
+                until("the opening picture commits", || !fixture.viewer_log.lock().unwrap().commits.is_empty()).await;
+                let first = {
+                    let log = fixture.viewer_log.lock().unwrap();
+                    let (first, index) = log.commits[0];
+                    let expected = if host_hevc && viewer_hevc { VideoCodec::Hevc } else { VideoCodec::H264 };
+                    assert_eq!(log.packets[index].codec, expected);
+                    first
+                };
+                if lose_device {
+                    fixture.viewer_commands.send(ViewerCommand::SelectDisplay(2)).unwrap();
+                    until("the new display commits an HEVC opening picture", || {
+                        let log = fixture.viewer_log.lock().unwrap();
+                        log.commits.iter().any(|(stream, index)| *stream != first && log.packets[*index].codec == VideoCodec::Hevc)
+                    })
+                    .await;
+                    fixture.host_log.lock().unwrap().hevc_available = false;
+                    until("the H.264 recovery picture commits", || {
+                        let log = fixture.viewer_log.lock().unwrap();
+                        log.commits.iter().any(|(stream, index)| *stream != first && log.packets[*index].codec == VideoCodec::H264)
+                    })
+                    .await;
+                    let manual = StreamSettings::new(1280, 30, 8);
+                    fixture.viewer_commands.send(ViewerCommand::Quality(manual)).unwrap();
+                    until("a lower manual ceiling applies after recovery", || {
+                        fixture.stream_events().iter().any(|(settings, _, error)| *settings == manual && error.is_none())
+                    })
+                    .await;
+                }
+                fixture.viewer_commands.send(ViewerCommand::Disconnect).unwrap();
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(viewer.local_stop, "{}", viewer.reason);
     }
 }
 

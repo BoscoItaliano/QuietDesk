@@ -4,7 +4,7 @@ use super::util::failed;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::messages::{StreamSettings, VideoCodec};
 use quietdesk_core::pixel::{Nv12Color, Plane};
-use quietdesk_core::video::{EncodedFrame, H264FrameAssembler, h264_sps_is_display_p3};
+use quietdesk_core::video::{EncodedFrame, FrameAssembler, h264_sps_is_display_p3};
 use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
 use windows::Win32::Media::MediaFoundation::*;
@@ -14,7 +14,7 @@ use windows::core::{GUID, HRESULT, Interface};
 
 #[path = "codec_hardware.rs"]
 mod hardware;
-pub(super) use hardware::H264HardwareEncoder;
+pub(super) use hardware::{HardwareEncoder, encoder_texture};
 
 /// Media Foundation for the current process, shut down when dropped.
 pub struct MediaFoundation;
@@ -114,11 +114,37 @@ fn set_encoder_bitrate(control: &ICodecAPI, megabits: i64) -> Result<()> {
     if status == S_OK { Ok(()) } else { Err(DeskError::platform(format!("编码器未接受动态码率：{status:?}"))) }
 }
 
-unsafe fn encoder_types(width: u32, height: u32, rate: u32, bits: u32) -> windows::core::Result<(IMFMediaType, IMFMediaType)> {
+fn compressed_subtype(codec: VideoCodec) -> &'static GUID {
+    match codec {
+        VideoCodec::Hevc => &MFVideoFormat_HEVC,
+        _ => &MFVideoFormat_H264,
+    }
+}
+
+fn encoder_profile(codec: VideoCodec) -> u32 {
+    match codec {
+        VideoCodec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
+        _ => eAVEncH264VProfile_High.0 as u32,
+    }
+}
+
+fn transform_name(activate: &IMFActivate) -> Option<String> {
     unsafe {
-        let output = video_type(&MFVideoFormat_H264)?;
+        let length = activate.GetStringLength(&MFT_FRIENDLY_NAME_Attribute).ok()?;
+        if length > 256 {
+            return None;
+        }
+        let mut buffer = vec![0; length as usize + 1];
+        activate.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buffer, None).ok()?;
+        Some(String::from_utf16_lossy(&buffer[..length as usize]))
+    }
+}
+
+unsafe fn encoder_types(width: u32, height: u32, rate: u32, bits: u32, codec: VideoCodec) -> windows::core::Result<(IMFMediaType, IMFMediaType)> {
+    unsafe {
+        let output = video_type(compressed_subtype(codec))?;
         output.SetUINT32(&MF_MT_AVG_BITRATE, bits)?;
-        output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        output.SetUINT32(&MF_MT_MPEG2_PROFILE, encoder_profile(codec))?;
         let input = video_type(&MFVideoFormat_NV12)?;
         for media_type in [&output, &input] {
             media_type.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
@@ -134,25 +160,34 @@ unsafe fn encoder_types(width: u32, height: u32, rate: u32, bits: u32) -> window
     }
 }
 
-unsafe fn assemble_output(transform: &IMFTransform, stream: u32, assembler: &mut H264FrameAssembler, output: IMFSample) -> Result<Option<EncodedFrame>> {
+unsafe fn load_parameter_sets(transform: &IMFTransform, stream: u32, assembler: &mut FrameAssembler) {
+    unsafe {
+        let (mut data, mut length) = (std::ptr::null_mut(), 0);
+        if let Ok(current) = transform.GetOutputCurrentType(stream)
+            && current.GetAllocatedBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut data, &mut length).is_ok()
+        {
+            if length != 0 {
+                assembler.set_parameter_sets(std::slice::from_raw_parts(data, length as usize));
+            }
+            CoTaskMemFree(Some(data.cast()));
+        }
+    }
+}
+
+unsafe fn assemble_output(transform: &IMFTransform, stream: u32, assembler: &mut FrameAssembler, output: IMFSample) -> Result<Option<EncodedFrame>> {
     unsafe {
         let buffer = output.ConvertToContiguousBuffer().map_err(failed("读取编码输出"))?;
         let (mut data, mut length) = (std::ptr::null_mut(), 0);
         buffer.Lock(&mut data, None, Some(&mut length)).map_err(failed("读取编码输出"))?;
         let bytes = if length == 0 { &[] } else { std::slice::from_raw_parts(data, length as usize) };
-        let assembled = assembler.assemble(bytes).or_else(|_| {
-            // Some encoders announce the parameter sets in the output type instead of the stream.
-            let (mut data, mut length) = (std::ptr::null_mut(), 0);
-            if let Ok(current) = transform.GetOutputCurrentType(stream)
-                && current.GetAllocatedBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut data, &mut length).is_ok()
-            {
-                if length != 0 {
-                    assembler.set_parameter_sets(std::slice::from_raw_parts(data, length as usize));
-                }
-                CoTaskMemFree(Some(data.cast()));
+        let assembled = match assembler.assemble(bytes) {
+            // Some AVC drivers publish their first SPS/PPS only after emitting the first frame.
+            Err(_) if assembler.codec() == VideoCodec::H264 => {
+                load_parameter_sets(transform, stream, assembler);
+                assembler.assemble(bytes)
             }
-            assembler.assemble(bytes)
-        });
+            result => result,
+        };
         let _ = buffer.Unlock();
         assembled
     }
@@ -173,7 +208,7 @@ fn drain_access_units<T>(
 pub struct H264Encoder {
     transform: IMFTransform,
     control: Option<ICodecAPI>,
-    assembler: H264FrameAssembler,
+    assembler: FrameAssembler,
     frame_duration: i64,
     frames: i64,
     key_frame_wanted: bool,
@@ -202,7 +237,7 @@ impl H264Encoder {
                 }
             }
             let configure = || -> windows::core::Result<()> {
-                let (input, output) = encoder_types(width, height, rate, bits)?;
+                let (input, output) = encoder_types(width, height, rate, bits, VideoCodec::H264)?;
                 // The encoder accepts an input type only once it knows what it will produce.
                 transform.SetOutputType(0, &output, 0)?;
                 transform.SetInputType(0, &input, 0)
@@ -213,7 +248,7 @@ impl H264Encoder {
             Ok(Self {
                 transform,
                 control,
-                assembler: H264FrameAssembler::default(),
+                assembler: FrameAssembler::default(),
                 frame_duration: 10_000_000 / i64::from(rate),
                 frames: 0,
                 key_frame_wanted: false,
@@ -292,7 +327,7 @@ mod tests {
         let first_prediction: &[u8] = &[0, 0, 1, 0x41, 4];
         let next_prediction: &[u8] = &[0, 0, 1, 0x41, 5];
         let mut samples = [metadata, idr, first_prediction, next_prediction].into_iter();
-        let mut assembler = H264FrameAssembler::default();
+        let mut assembler = FrameAssembler::default();
         let mut frames = Vec::new();
 
         drain_access_units(|| Ok(samples.next()), |sample| assembler.assemble(sample), &mut frames).unwrap();
@@ -427,7 +462,7 @@ impl VideoDecoder {
                 usable |= picture.sample_time == Some(time) && (picture.width, picture.height) == (128, 128);
             });
             if result.is_ok() && usable {
-                log::info!("Media Foundation HEVC Main decoder produced its opening NV12 picture");
+                log::info!("Media Foundation HEVC Main decoder {:?} produced its opening NV12 picture", transform_name(activate));
                 return true;
             }
             false

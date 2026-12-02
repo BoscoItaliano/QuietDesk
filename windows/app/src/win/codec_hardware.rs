@@ -1,4 +1,4 @@
-//! Asynchronous H.264 encoding on the adapter that owns the capture texture.
+//! Asynchronous video encoding on the adapter that owns the capture texture.
 
 use super::*;
 use std::collections::VecDeque;
@@ -6,7 +6,8 @@ use std::ffi::c_void;
 use std::ptr::{self, from_ref};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, E_POINTER};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Multithread, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{MEError as ERROR_EVENT, METransformHaveOutput as HAVE_OUTPUT, METransformNeedInput as NEED_INPUT};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -22,7 +23,7 @@ type EnumForAdapter = unsafe extern "system" fn(
     *mut u32,
 ) -> HRESULT;
 
-fn hardware_encoders(device: &ID3D11Device) -> windows::core::Result<Vec<IMFActivate>> {
+fn hardware_encoders(device: &ID3D11Device, codec: VideoCodec) -> windows::core::Result<Vec<IMFActivate>> {
     unsafe {
         // Earlier Windows 10 versions keep loading even when this optional export is absent.
         let library = GetModuleHandleW(w!("mfplat.dll"))?;
@@ -35,7 +36,7 @@ fn hardware_encoders(device: &ID3D11Device) -> windows::core::Result<Vec<IMFActi
         attributes.SetBlob(&MFT_ENUM_ADAPTER_LUID, std::slice::from_raw_parts(from_ref(&adapter).cast(), size_of_val(&adapter)))?;
 
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: *compressed_subtype(codec) };
         let mut encoders = ptr::null_mut();
         let mut count = 0;
         let flags = (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER).0 as u32;
@@ -45,6 +46,27 @@ fn hardware_encoders(device: &ID3D11Device) -> windows::core::Result<Vec<IMFActi
         CoTaskMemFree(Some(encoders.cast()));
         Ok(matches)
     }
+}
+
+pub(in crate::win) fn encoder_texture(device: &ID3D11Device, (width, height): (u32, u32), nv12: Option<&[u8]>) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_VIDEO_ENCODER.0 as u32,
+        ..Default::default()
+    };
+    let initial = nv12.map(|pixels| {
+        assert_eq!(pixels.len(), (width * height * 3 / 2) as usize);
+        D3D11_SUBRESOURCE_DATA { pSysMem: pixels.as_ptr().cast(), SysMemPitch: width, ..Default::default() }
+    });
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, initial.as_ref().map(std::ptr::from_ref), Some(&mut texture)) }.map_err(failed("创建硬件编码输入纹理"))?;
+    texture.ok_or_else(|| DeskError::platform("没有硬件编码输入纹理"))
 }
 
 struct SubmittedFrame {
@@ -67,9 +89,9 @@ impl Drop for EncoderTransform {
     }
 }
 
-pub struct H264HardwareEncoder {
+pub struct HardwareEncoder {
     driver: Option<EncoderTransform>,
-    assembler: H264FrameAssembler,
+    assembler: FrameAssembler,
     input_id: u32,
     output_id: u32,
     size: (u32, u32),
@@ -82,16 +104,26 @@ pub struct H264HardwareEncoder {
     encode_elapsed: Option<Duration>,
 }
 
-impl H264HardwareEncoder {
+impl HardwareEncoder {
     const MAX_IN_FLIGHT: usize = 2;
     const STALL_LIMIT: Duration = Duration::from_millis(500);
 
-    pub fn new(width: u32, height: u32, settings: StreamSettings, device: &ID3D11Device) -> Result<Self> {
-        let matches = hardware_encoders(device).map_err(failed("枚举同一显卡上的 H.264 编码器"))?;
-        let mut rejection = DeskError::platform("当前显卡没有可用的 H.264 硬件编码器");
+    pub fn new(width: u32, height: u32, settings: StreamSettings, device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
+        let matches = hardware_encoders(device, codec).map_err(failed("枚举同一显卡上的 H.264 编码器"))?;
+        let mut rejection = DeskError::platform("当前显卡没有可用的 硬件视频编码器");
         for activate in matches {
-            match Self::configure(&activate, device, width, height, settings) {
-                Ok(encoder) => return Ok(encoder),
+            match Self::configure(&activate, device, width, height, settings, codec) {
+                Ok(mut encoder) => {
+                    if codec == VideoCodec::Hevc
+                        && let Err(error) = encoder.probe(device)
+                    {
+                        log::debug!("HEVC hardware encoder failed its opening picture: {error}");
+                        rejection = error;
+                        continue;
+                    }
+                    log::info!("Media Foundation {codec:?} hardware encoder {:?} at {width}x{height}", transform_name(&activate));
+                    return Ok(encoder);
+                }
                 Err(error) => {
                     let _ = unsafe { activate.ShutdownObject() };
                     log::debug!("hardware encoder candidate declined: {error}");
@@ -102,7 +134,7 @@ impl H264HardwareEncoder {
         Err(rejection)
     }
 
-    fn configure(activate: &IMFActivate, device: &ID3D11Device, width: u32, height: u32, settings: StreamSettings) -> Result<Self> {
+    fn configure(activate: &IMFActivate, device: &ID3D11Device, width: u32, height: u32, settings: StreamSettings, codec: VideoCodec) -> Result<Self> {
         let (rate, bits) = encoder_rate(settings);
         let configure = || -> windows::core::Result<Self> {
             unsafe {
@@ -142,14 +174,18 @@ impl H264HardwareEncoder {
                         log::debug!("hardware encoder option {label} was not accepted: {status:?}");
                     }
                 }
-                let (input, output) = encoder_types(width, height, rate, bits)?;
+                let (input, output) = encoder_types(width, height, rate, bits, codec)?;
                 transform.SetOutputType(output_id, &output, 0)?;
                 transform.SetInputType(input_id, &input, 0)?;
                 transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
                 transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+                let mut assembler = FrameAssembler::new(codec);
+                if codec == VideoCodec::Hevc {
+                    load_parameter_sets(&transform, output_id, &mut assembler);
+                }
                 Ok(Self {
                     driver: Some(EncoderTransform { activate: activate.clone(), transform, events, control, _manager: manager }),
-                    assembler: H264FrameAssembler::default(),
+                    assembler,
                     input_id,
                     output_id,
                     size: (width, height),
@@ -163,14 +199,40 @@ impl H264HardwareEncoder {
                 })
             }
         };
-        configure().map_err(failed(&format!("配置 H.264 硬件编码器（{width}×{height}）")))
+        configure().map_err(failed(&format!("配置 硬件视频编码器（{width}×{height}）")))
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.assembler.codec()
+    }
+
+    fn probe(&mut self, device: &ID3D11Device) -> Result<()> {
+        let (width, height) = self.size;
+        let pixels = vec![128u8; (width * height * 3 / 2) as usize];
+        let texture = encoder_texture(device, self.size, Some(&pixels))?;
+        unsafe { device.GetImmediateContext().map_err(failed("读取 HEVC 探测设备"))?.Flush() };
+        let deadline = Instant::now() + Self::STALL_LIMIT;
+        let mut submitted = false;
+        let mut frames = Vec::new();
+        while Instant::now() < deadline {
+            self.poll(&mut frames)?;
+            if frames.iter().any(EncodedFrame::is_key_frame) {
+                self.request_key_frame();
+                return Ok(());
+            }
+            if !submitted && self.can_submit() {
+                submitted = self.submit(&texture)?;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(DeskError::platform("HEVC 编码器未能输出首帧"))
     }
 
     /// Releases the previous MFT before opening another. On failure the capture loop starts software encoding.
     pub fn restart(&mut self, settings: StreamSettings, device: &ID3D11Device) -> Result<()> {
         let (width, height) = self.size;
         self.driver = None;
-        *self = Self::new(width, height, settings, device)?;
+        *self = Self::new(width, height, settings, device, self.codec())?;
         Ok(())
     }
 
@@ -219,7 +281,7 @@ impl H264HardwareEncoder {
                 Ok(started_at)
             }
         };
-        let started_at = input().map_err(failed("提交 H.264 硬件编码输入"))?;
+        let started_at = input().map_err(failed("提交 硬件视频编码输入"))?;
         self.in_flight.push_back(SubmittedFrame { time: self.next_time, started_at, needs_idr: self.next_time == 0 || self.key_frame_wanted });
         self.next_time += self.duration;
         self.wanted_inputs -= 1;
@@ -239,23 +301,23 @@ impl H264HardwareEncoder {
             let event = match unsafe { self.driver().events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                 Ok(event) => event,
                 Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                Err(error) => return Err(failed("轮询 H.264 硬件编码器")(error)),
+                Err(error) => return Err(failed("轮询 硬件视频编码器")(error)),
             };
-            let event_type = unsafe { event.GetStatus().and_then(HRESULT::ok).and_then(|()| event.GetType()) }.map_err(failed("处理 H.264 硬件编码事件"))?;
+            let event_type = unsafe { event.GetStatus().and_then(HRESULT::ok).and_then(|()| event.GetType()) }.map_err(failed("处理 硬件视频编码事件"))?;
             match MF_EVENT_TYPE(event_type as i32) {
                 NEED_INPUT => self.wanted_inputs += 1,
                 HAVE_OUTPUT => frames.extend(self.picture()?),
-                ERROR_EVENT => return Err(failed("处理 H.264 硬件编码事件")(E_FAIL.into())),
+                ERROR_EVENT => return Err(failed("处理 硬件视频编码事件")(E_FAIL.into())),
                 _ => {}
             }
         }
         if let Some(frame) = self.in_flight.front() {
             if frame.started_at.elapsed() > Self::STALL_LIMIT {
-                return Err(DeskError::platform("H.264 硬件编码没有按时输出"));
+                return Err(DeskError::platform("硬件视频编码没有按时输出"));
             }
         } else if self.wanted_inputs == 0 {
             if self.waiting_for_input_since.get_or_insert_with(Instant::now).elapsed() > Self::STALL_LIMIT {
-                return Err(DeskError::platform("H.264 硬件编码没有请求输入"));
+                return Err(DeskError::platform("硬件视频编码没有请求输入"));
             }
         } else {
             self.waiting_for_input_since = None;
@@ -269,36 +331,45 @@ impl H264HardwareEncoder {
             Ok(Some(output)) => output,
             Ok(None) => return Ok(None),
             Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                self.refresh_output_type().map_err(failed("更新 H.264 硬件编码输出格式"))?;
+                self.refresh_output_type().map_err(failed("更新 硬件视频编码输出格式"))?;
                 return Ok(None);
             }
-            Err(error) => return Err(failed("读取 H.264 硬件编码输出")(error)),
+            Err(error) => return Err(failed("读取 硬件视频编码输出")(error)),
         };
         let ready_at = Instant::now();
         let time = match unsafe { output.GetSampleTime() } {
             Ok(time) => Some(time),
             Err(error) if error.code() == MF_E_NO_SAMPLE_TIMESTAMP => None,
-            Err(error) => return Err(failed("读取 H.264 硬件编码时间")(error)),
+            Err(error) => return Err(failed("读取 硬件视频编码时间")(error)),
         };
         let picture = unsafe { assemble_output(&driver.transform, self.output_id, &mut self.assembler, output) }?;
         let Some(picture) = picture else { return Ok(None) };
         let (input, needs_idr) = take_picture_input(&mut self.in_flight, time)?;
         if needs_idr && !picture.is_key_frame() {
-            return Err(DeskError::platform("H.264 硬件编码没有生成所需的关键帧"));
+            return Err(DeskError::platform("硬件视频编码没有生成所需的关键帧"));
         }
         self.encode_elapsed = Some(ready_at.duration_since(input.started_at));
         Ok(Some(picture))
     }
 
-    fn refresh_output_type(&self) -> windows::core::Result<()> {
+    fn refresh_output_type(&mut self) -> windows::core::Result<()> {
         unsafe {
-            let transform = &self.driver().transform;
+            let transform = self.driver().transform.clone();
             let size = pack(self.size.0, self.size.1);
+            let codec = self.codec();
             let mut index = 0;
             loop {
                 let output = transform.GetOutputAvailableType(self.output_id, index)?;
-                if output.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_H264) && output.GetUINT64(&MF_MT_FRAME_SIZE).ok() == Some(size) {
-                    return transform.SetOutputType(self.output_id, &output, 0);
+                if output.GetGUID(&MF_MT_SUBTYPE).ok() == Some(*compressed_subtype(codec))
+                    && output.GetUINT64(&MF_MT_FRAME_SIZE).ok() == Some(size)
+                    && (codec == VideoCodec::H264 || output.GetUINT32(&MF_MT_MPEG2_PROFILE).ok() == Some(encoder_profile(codec)))
+                {
+                    transform.SetOutputType(self.output_id, &output, 0)?;
+                    if codec == VideoCodec::Hevc {
+                        self.assembler = FrameAssembler::new(codec);
+                        load_parameter_sets(&transform, self.output_id, &mut self.assembler);
+                    }
+                    return Ok(());
                 }
                 index += 1;
             }
@@ -308,7 +379,7 @@ impl H264HardwareEncoder {
 
 fn take_picture_input(in_flight: &mut VecDeque<SubmittedFrame>, time: Option<i64>) -> Result<(SubmittedFrame, bool)> {
     // A matching timestamp identifies an input even when the hardware dropped an older frame.
-    let unmatched = || DeskError::platform("H.264 硬件编码输出没有对应的输入帧");
+    let unmatched = || DeskError::platform("硬件视频编码输出没有对应的输入帧");
     let index = match time {
         Some(time) => in_flight.iter().position(|input| input.time == time).ok_or_else(unmatched)?,
         None => 0,

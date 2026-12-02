@@ -894,10 +894,10 @@ impl HostMedia {
             None if self.hold => return Ok(HostFrame::Dropped),
             None => match self.active {
                 Some(route) => route,
-                None => return Ok(HostFrame::Legacy(VideoPacket::h264(sequence, frame))),
+                None => return Ok(HostFrame::Legacy(VideoPacket::from_encoded(sequence, frame))),
             },
         };
-        let frame = MediaFrame::new(route.stream, self.next_frame, VideoPacket::h264(sequence, frame))?;
+        let frame = MediaFrame::new(route.stream, self.next_frame, VideoPacket::from_encoded(sequence, frame))?;
         let header = frame.header;
         let output = if route.path == MediaPath::Udp { HostFrame::Datagram(frame) } else { HostFrame::Media(frame.message()?) };
         self.next_frame = self.next_frame.checked_add(1).ok_or_else(|| DeskError::Network("媒体帧序号已耗尽，需要重新连接".to_string()))?;
@@ -1597,11 +1597,11 @@ mod tests {
     }
 
     fn key_frame() -> EncodedFrame {
-        EncodedFrame { sps: vec![0x67, 0x42], pps: vec![0x68, 0xCE], avcc: vec![0, 0, 0, 2, 0x65, 0x88] }
+        EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![0x67, 0x42], pps: vec![0x68, 0xCE], avcc: vec![0, 0, 0, 2, 0x65, 0x88] }
     }
 
     fn dependent_frame() -> EncodedFrame {
-        EncodedFrame { sps: Vec::new(), pps: Vec::new(), avcc: vec![0, 0, 0, 2, 0x41, 0x9A] }
+        EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: Vec::new(), pps: Vec::new(), avcc: vec![0, 0, 0, 2, 0x41, 0x9A] }
     }
 
     #[test]
