@@ -2032,7 +2032,9 @@ public final class MediaSession: @unchecked Sendable {
                     handleActions(actions)
                 }
             }
-            if udpAvailable, transaction == nil || SessionClock.uptime - lastPongAt >= 1 { handleActions(policy.tick(now: now)) }
+            if udpAvailable, transaction == nil || uptime - lastPongAt >= 1 {
+                handleActions(policy.tick(now: now, allowTrialTimeout: transaction == nil && retryAt == 0))
+            }
             if transaction == nil, now >= retryAt {
                 if retryAt > 0 {
                     if retryPath == .udp, !udpVerified, udpPeer != nil {

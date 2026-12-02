@@ -287,6 +287,10 @@ public struct MediaPathPolicy: Sendable {
     }
 
     public mutating func tick(now: TimeInterval) -> [MediaPathAction] {
+        tick(now: now, allowTrialTimeout: true)
+    }
+
+    mutating func tick(now: TimeInterval, allowTrialTimeout: Bool) -> [MediaPathAction] {
         guard accept(now), phase != .legacyTCP, phase != .stopped, !paused else { return [] }
         if phase == .initialTCP { return beginProbe(initial: true, now: now) }
         if let probeDeadline, now >= probeDeadline, let probeID {
@@ -295,7 +299,8 @@ public struct MediaPathPolicy: Sendable {
         if targetPath == .udp, now >= livenessGraceUntil, let lastPongAt, now - lastPongAt >= 1 {
             return fallBack(now: now, reason: .noPong)
         }
-        if phase == .trialUDP, !trialHasFrame, let selectionStartedAt, now - selectionStartedAt >= 2 {
+        if allowTrialTimeout, now >= livenessGraceUntil,
+           phase == .trialUDP, !trialHasFrame, let selectionStartedAt, now - selectionStartedAt >= 2 {
             return udpMediaFailed(now: now, abandonAttempt: true)
         }
         if phase == .tcp || phase == .tcpTrial, let nextRecoveryAt, now >= nextRecoveryAt {

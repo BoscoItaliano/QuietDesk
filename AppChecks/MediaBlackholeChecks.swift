@@ -383,6 +383,7 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
     let reportFragments = BlackholeBox((settled: 0, lost: 0)), reportPongs = BlackholeBox(0)
     let reportPaths = BlackholeBox<[MediaSession.DiagnosticVideoPath]>([])
     let sequence = BlackholeBox<UInt32>(100), udpPreparations = BlackholeBox(0), tcpPreparations = BlackholeBox(0)
+    let udpReceiversReady = BlackholeBox(0)
     let videoConnections = BlackholeBox(0), committed = BlackholeBox<[MediaStreamID]>([])
     let teardown = BlackholeBox(false), decodedFrames = BlackholeBox(0)
     let tcpCommittedAt = BlackholeBox<TimeInterval?>(nil)
@@ -427,9 +428,13 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
                 media.onProduceRecoveryFrame = { [weak media] in media?.sendVideo(nextPacket(true)) }
                 media.onResumeFrames = { [weak media] in media?.sendVideo(nextPacket(false)) }
                 peer.onMessageHandled = { message, resume in
-                    if message.kind == .mediaControl, let value = try? MediaControl.read(message.payload), value.operation == .prepare {
-                        if value.path == "udp" { udpPreparations.update { $0 += 1 } }
-                        if value.path == "tcp" { tcpPreparations.update { $0 += 1 } }
+                    if message.kind == .mediaControl, let value = try? MediaControl.read(message.payload) {
+                        if value.operation == .prepare {
+                            if value.path == "udp" { udpPreparations.update { $0 += 1 } }
+                            if value.path == "tcp" { tcpPreparations.update { $0 += 1 } }
+                        } else if value.operation == .ready, value.path == "udp" {
+                            udpReceiversReady.update { $0 += 1 }
+                        }
                     }
                     _ = media.receive(message)
                     resume()
@@ -571,7 +576,7 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
     let paths = reportPaths.get(), trial = MediaSession.DiagnosticVideoPath.trialUDP(relayed: false)
     try requireBlackhole(paths.first == .preparing && paths.last == .committed(.tcp, relayedUDP: false),
                          "Report missed preparation or the final independent TCP path: \(paths)")
-    try requireBlackhole(paths.filter { $0 == trial }.count == udpPreparations.get()
+    try requireBlackhole(paths.filter { $0 == trial }.count == udpReceiversReady.get()
                          && zip(paths, paths.dropFirst()).allSatisfy { $0 != trial || $1 == .preparing },
                          "Failed UDP trials were omitted, committed, or lost their individual boundaries: \(paths)")
     try requireBlackhole(reportPongs.get() == 0, "Uncommitted UDP probe pongs reached the video RTT report")
