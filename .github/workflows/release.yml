@@ -102,6 +102,58 @@ jobs:
     uses: ./.github/workflows/server-image.yml
     with:
       version: ${{ needs.release-version.outputs.version }}
+  linux-packages:
+    needs: release-version
+    if: github.ref == 'refs/heads/main' && (needs.release-version.outputs.server == 'true' || needs.release-version.outputs.relay == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
+      GOCACHE: ${{ github.workspace }}/work/linux-package-go-cache
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Go for Linux packages
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: ${{ needs.release-version.outputs.relay == 'true' && 'tailnet/go.mod' || 'server/go.mod' }}
+          cache-dependency-path: server/go.sum
+      - name: Build Linux relay packages
+        if: needs.release-version.outputs.relay == 'true'
+        env:
+          QUIETDESK_RELAY_GO_CACHE: ${{ env.GOCACHE }}
+        run: ./scripts/build-relay.sh
+      - name: Upload Linux relay packages
+        if: needs.release-version.outputs.relay == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: QuietDesk-Relay-Packages-${{ needs.release-version.outputs.version }}
+          path: |
+            outputs/relay/QuietDesk-Relay-${{ needs.release-version.outputs.version }}-*.tar.gz
+            outputs/relay/SHA256SUMS.txt
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+      - name: Build Linux account service packages
+        if: needs.release-version.outputs.server == 'true'
+        env:
+          GOTOOLCHAIN: go1.25.0
+        run: |
+          ./scripts/build-server.sh
+          python3 scripts/package-server.py outputs/server
+      - name: Upload Linux account service packages
+        if: needs.release-version.outputs.server == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: QuietDesk-Server-${{ needs.release-version.outputs.version }}
+          path: |
+            outputs/server/QuietDesk-Server-${{ needs.release-version.outputs.version }}-*.tar.gz
+            outputs/server/SHA256SUMS-${{ needs.release-version.outputs.version }}-Server.txt
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
   windows-portable:
     needs: release-version
     if: github.ref == 'refs/heads/main' && needs.release-version.outputs.windows == 'true'
@@ -377,7 +429,7 @@ jobs:
           overwrite: true
           compression-level: 0
   release:
-    needs: [release-version, relay-docker, account-server, windows-installer, macos-checks, macos-package, ios-package, android-package]
+    needs: [release-version, relay-docker, account-server, linux-packages, windows-installer, macos-checks, macos-package, ios-package, android-package]
     if: >-
       always() && !cancelled()
       && github.ref == 'refs/heads/main'
@@ -385,12 +437,13 @@ jobs:
       && needs.release-version.outputs.any_release == 'true'
       && (needs.relay-docker.result == 'success' || (needs.release-version.outputs.relay != 'true' && needs.relay-docker.result == 'skipped'))
       && (needs.account-server.result == 'success' || (needs.release-version.outputs.server != 'true' && needs.account-server.result == 'skipped'))
+      && (needs.linux-packages.result == 'success' || (needs.release-version.outputs.relay != 'true' && needs.release-version.outputs.server != 'true' && needs.linux-packages.result == 'skipped'))
       && (needs.windows-installer.result == 'success' || (needs.release-version.outputs.windows != 'true' && needs.windows-installer.result == 'skipped'))
       && (needs.macos-checks.result == 'success' || (needs.release-version.outputs.macos != 'true' && needs.macos-checks.result == 'skipped'))
       && (needs.macos-package.result == 'success' || (needs.release-version.outputs.macos != 'true' && needs.macos-package.result == 'skipped'))
       && (needs.ios-package.result == 'success' || (needs.release-version.outputs.ios != 'true' && needs.ios-package.result == 'skipped'))
       && (needs.android-package.result == 'success' || (needs.release-version.outputs.android != 'true' && needs.android-package.result == 'skipped'))
-    runs-on: macos-26
+    runs-on: ${{ needs.release-version.outputs.any_client == 'true' && 'macos-26' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     permissions:
       contents: write
@@ -411,12 +464,6 @@ jobs:
           swift --version
           xcrun --sdk macosx --show-sdk-version
           xcrun --sdk macosx --show-sdk-path
-      - name: Set up Go for the embedded Tailscale node
-        if: needs.release-version.outputs.relay == 'true' || needs.release-version.outputs.server == 'true'
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: tailnet/go.mod
-          cache-dependency-path: tailnet/go.sum
       - name: Preflight update signing
         id: update-signing
         env:
@@ -443,23 +490,22 @@ jobs:
             echo '::error::请设置匹配的 QUIETDESK_UPDATE_SIGNING_KEY 后重跑。'
             exit 1
           fi
-      - name: Verify relay build toolchain
+      - name: Download verified Linux packages
         if: needs.release-version.outputs.relay == 'true' || needs.release-version.outputs.server == 'true'
-        run: go version
-      - name: Build Linux relay packages
-        if: needs.release-version.outputs.relay == 'true'
         env:
-          QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
-        run: ./scripts/build-relay.sh
-      - name: Build and verify Linux account service packages
-        if: needs.release-version.outputs.server == 'true'
-        env:
-          GOTOOLCHAIN: go1.25.0
-          QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+          BUILD_RELAY: ${{ needs.release-version.outputs.relay }}
+          BUILD_SERVER: ${{ needs.release-version.outputs.server }}
         run: |
-          ./scripts/build-server.sh
-          python3 scripts/package-server.py outputs/server
-          (cd outputs/server && shasum -a 256 -c "SHA256SUMS-$QUIETDESK_VERSION-Server.txt")
+          if [[ "$BUILD_RELAY" == true ]]; then
+            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "QuietDesk-Relay-Packages-$RELEASE_VERSION" --dir outputs/relay
+            (cd outputs/relay && shasum -a 256 -c SHA256SUMS.txt)
+          fi
+          if [[ "$BUILD_SERVER" == true ]]; then
+            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "QuietDesk-Server-$RELEASE_VERSION" --dir outputs/server
+            (cd outputs/server && shasum -a 256 -c "SHA256SUMS-$RELEASE_VERSION-Server.txt")
+          fi
       - name: Download verified macOS packages
         if: needs.release-version.outputs.macos == 'true'
         env:
@@ -710,15 +756,6 @@ jobs:
             outputs/android/SHA256SUMS-*.txt
             outputs/relay/*.tar.gz
             outputs/relay/SHA256SUMS.txt
-          if-no-files-found: error
-      - name: Save Linux account service packages
-        if: needs.release-version.outputs.server == 'true'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: QuietDesk-Server-${{ needs.release-version.outputs.version }}
-          path: |
-            outputs/server/QuietDesk-Server-*.tar.gz
-            outputs/server/SHA256SUMS-*-Server.txt
           if-no-files-found: error
       - name: Publish verified release
         if: steps.draft.outputs.skip != 'true'

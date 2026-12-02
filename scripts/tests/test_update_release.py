@@ -88,7 +88,8 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(dependencies)
         self.assertCountEqual(
             [job.strip() for job in dependencies.group(1).split(",")],
-            ["release-version", "relay-docker", "account-server", "windows-installer", "macos-checks", "macos-package", "ios-package", "android-package"],
+            ["release-version", "relay-docker", "account-server", "linux-packages", "windows-installer",
+             "macos-checks", "macos-package", "ios-package", "android-package"],
         )
         self.assertIn("github.ref == 'refs/heads/main'", release)
         self.assertIn("!cancelled()", release)
@@ -208,6 +209,25 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         signing = release[release.index("name: Sign update manifest"):release.index("name: Save packages")]
         self.assertIn('sign --app "$RUNNER_TEMP/quietdesk-macos-metadata"', signing)
         self.assertIn('verify --app "$RUNNER_TEMP/quietdesk-macos-metadata"', signing)
+
+    def test_linux_package_build_gates_selected_releases(self):
+        package = self.jobs["linux-packages"]
+        release = self.jobs["release"]
+        self.assertRegex(package, r"(?m)^    needs: release-version$")
+        self.assertIn("runs-on: ubuntu-24.04", package)
+        self.assertIn("needs.linux-packages.result == 'success'", release)
+        self.assertIn(
+            "needs.release-version.outputs.relay != 'true' && needs.release-version.outputs.server != 'true' && needs.linux-packages.result == 'skipped'",
+            release,
+        )
+        self.assertIn("outputs.any_client == 'true' && 'macos-26' || 'ubuntu-24.04'", release)
+        download = release[release.index("name: Download verified Linux packages"):release.index("name: Download verified macOS packages")]
+        version = "${{ needs.release-version.outputs.version }}"
+        for target, artifact in (("relay", "QuietDesk-Relay-Packages"), ("server", "QuietDesk-Server")):
+            with self.subTest(target=target):
+                self.assertIn(f"name: {artifact}-{version}", package)
+                self.assertIn(f'--name "{artifact}-$RELEASE_VERSION" --dir outputs/{target}', download)
+                self.assertIn(f"cd outputs/{target} && shasum -a 256 -c", download)
 
 
 class CICodeSigningScriptTests(unittest.TestCase):
