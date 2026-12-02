@@ -44,10 +44,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_SETPASSWORDCHAR, EM_SETSEL, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, NMHDR, TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG,
     TDCBF_CANCEL_BUTTON, TDCBF_NO_BUTTON, TDCBF_YES_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDF_NO_DEFAULT_RADIO_BUTTON, TDM_CLICK_BUTTON,
-    TDN_TIMER, TaskDialogIndirect,
+    TDN_BUTTON_CLICKED, TDN_CREATED, TDN_TIMER, TaskDialogIndirect,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, SetFocus, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, SetFocus, VK_RETURN, VK_SPACE};
+use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_HARDWARE, INPUT_MESSAGE_SOURCE};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, PCWSTR, w};
 
@@ -2491,6 +2493,8 @@ impl Main {
                     self.show_local_effects_approval(add, reply);
                 }
             }
+            HostNotice::ModeApproval { label, restoring, reply } => self.show_display_mode_approval(&label, restoring, reply),
+            HostNotice::ModeStatus(status) => self.update_session_status(status),
             HostNotice::Listening(listener) => {
                 let port = listener.local_addr().map_or(self.settings.port, |a| a.port());
                 self.tailnet.share(Some(listener));
@@ -2629,6 +2633,32 @@ impl Main {
         let _ = reply.send(result.is_ok() && button == IDYES.0);
     }
 
+    fn show_display_mode_approval(&self, label: &str, restoring: bool, reply: tokio::sync::oneshot::Sender<bool>) {
+        if reply.is_closed() || DesktopLease::acquire().initial_status().is_err() {
+            return;
+        }
+        let text = if restoring { wide(label) } else { wide(&format!("{label}。最多 30 分钟，会影响使用此显示器的所有会话。")) };
+        let consent = DisplayModeConsent { reply: &reply, hardware_button: Cell::new(false) };
+        let config = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: self.window,
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
+            dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+            pszWindowTitle: w!("QuietDesk · 本机显示模式"),
+            pszMainInstruction: if restoring { w!("恢复原显示模式？") } else { w!("临时更改正在共享的显示器？") },
+            pszContent: PCWSTR(text.as_ptr()),
+            nDefaultButton: IDNO.0,
+            pfCallback: Some(display_mode_approval_event),
+            lpCallbackData: std::ptr::from_ref(&consent) as isize,
+            ..Default::default()
+        };
+        let mut button = 0;
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
+        self.modal_prompt_open.store(false, Ordering::Release);
+        let _ = reply.send(result.is_ok() && button == IDYES.0);
+    }
+
     fn show_connection_approval(&self, request: ConnectionApproval) {
         if request.reply.is_closed() {
             return;
@@ -2712,6 +2742,9 @@ impl Main {
         let action = unsafe {
             let mut anchor = RECT::default();
             let _ = AppendMenuW(menu, MF_STRING, 1, w!("会话工具…"));
+            if participants.iter().any(|viewer| viewer.controls) {
+                let _ = AppendMenuW(menu, MF_STRING, 2, w!("临时匹配或恢复本机显示模式…"));
+            }
             for (index, viewer) in participants.iter().enumerate() {
                 let base = 10 + index * 2;
                 let role = if viewer.controls { "键鼠控制" } else { "仅观看" };
@@ -2733,6 +2766,11 @@ impl Main {
             let _ = DestroyMenu(menu);
             selected
         };
+        if action == 2
+            && let Some(sharing) = &self.sharing
+        {
+            let _ = sharing.send(HostCommand::MatchLocalDisplay);
+        }
         if let Some(index) = action.checked_sub(10)
             && let Some(viewer) = participants.get(index / 2)
             && let Some(sharing) = &self.sharing
@@ -3514,6 +3552,46 @@ unsafe extern "system" fn connection_approval_event(hwnd: HWND, notification: TA
         }
     }
     S_OK
+}
+
+struct DisplayModeConsent<'a> {
+    reply: &'a tokio::sync::oneshot::Sender<bool>,
+    hardware_button: Cell<bool>,
+}
+
+unsafe extern "system" fn display_mode_approval_event(hwnd: HWND, notification: TASKDIALOG_NOTIFICATIONS, button: WPARAM, _: LPARAM, data: isize) -> HRESULT {
+    let consent = unsafe { &*(data as *const DisplayModeConsent<'_>) };
+    if notification == TDN_CREATED {
+        let installed = unsafe { GetDlgItem(Some(hwnd), IDYES.0) }
+            .is_ok_and(|yes| unsafe { SetWindowSubclass(yes, Some(display_mode_button), 1, data as usize) }.as_bool());
+        if !installed {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), TDM_CLICK_BUTTON.0 as u32, WPARAM(IDNO.0 as usize), LPARAM(0));
+            }
+        }
+    } else if notification == TDN_BUTTON_CLICKED && button.0 as i32 == IDYES.0 {
+        if consent.reply.is_closed() || !consent.hardware_button.get() || unsafe { GetForegroundWindow() } != hwnd {
+            return S_FALSE;
+        }
+    } else if notification == TDN_TIMER && consent.reply.is_closed() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), TDM_CLICK_BUTTON.0 as u32, WPARAM(IDNO.0 as usize), LPARAM(0));
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn display_mode_button(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, data: usize) -> LRESULT {
+    if message == WM_LBUTTONUP || (message == WM_KEYUP && wparam.0 == usize::from(VK_SPACE.0)) {
+        let consent = unsafe { &*(data as *const DisplayModeConsent<'_>) };
+        let mut source = INPUT_MESSAGE_SOURCE::default();
+        let local = unsafe { GetCurrentInputMessageSource(&mut source) }.is_ok() && source.originId == IMO_HARDWARE;
+        consent.hardware_button.set(local);
+        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        consent.hardware_button.set(false);
+        return result;
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
 struct WindowState {

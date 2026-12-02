@@ -61,6 +61,12 @@ pub enum HostNotice {
     },
     Annotation(Uuid, Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>),
     DisplayError(String),
+    ModeStatus(String),
+    ModeApproval {
+        label: String,
+        restoring: bool,
+        reply: oneshot::Sender<bool>,
+    },
     Connected,
     Participants(Vec<Participant>),
     Session(HostEvent),
@@ -360,6 +366,7 @@ pub struct Participant {
 struct ActiveViewer {
     participant: Participant,
     commands: mpsc::UnboundedSender<HostCommand>,
+    display_mode: Arc<Mutex<Option<super::pipeline::DisplayModeControl>>>,
     auxiliary: AuxiliaryRouter,
     credential: Option<Uuid>,
     source: Option<SocketAddr>,
@@ -537,6 +544,9 @@ pub(super) async fn serve_host_with_account(
                     activity_guard = Some(guard);
                 }
                 approvals.abort_all();
+                super::display_mode_session::Fence::start_session();
+                let display_mode = Arc::new(Mutex::new(None));
+                let capture_mode = display_mode.clone();
                 let id = Uuid::new_v4();
                 let first = viewers.is_empty();
                 let current = options.lock().unwrap().clone();
@@ -612,6 +622,7 @@ pub(super) async fn serve_host_with_account(
                         let actor = credential.map_or_else(|| format!("pairing:{id}"), |id| id.to_string());
                         let target = current.device_id.map_or_else(|| "local-installation".into(), |id| id.to_string());
                         platform.bind_session_tools(actor, target);
+                        *capture_mode.lock().unwrap() = Some(platform.display_mode_control());
                         let annotations = report.clone();
                         platform.bind_annotation(move |update| annotations(HostNotice::Annotation(id, update)));
                         platform.suspend_input_while(input_suspended);
@@ -635,11 +646,13 @@ pub(super) async fn serve_host_with_account(
                             tokio::select! {
                                 reason = &mut session => break reason,
                                 _ = &mut revoked, if !revoking => {
+                                    super::display_mode_session::Fence::invalidate_approval();
                                     revoking = true;
                                     let _ = session_commands.send(HostCommand::End);
                                 }
                                 _ = checks.tick(), if !revoking => {
                                     if grant_ended() {
+                                        super::display_mode_session::Fence::invalidate_approval();
                                         revoking = true;
                                         let _ = session_commands.send(HostCommand::End);
                                     }
@@ -656,6 +669,7 @@ pub(super) async fn serve_host_with_account(
                             id_lock = id_session.lock_after_session();
                             id_session.set_result(if revoking || !available { "failed" } else { "ok" });
                         }
+                        *capture_mode.lock().unwrap() = None;
                         let mut detail = if revoking { ACCOUNT_GRANT_ENDED.into() } else { reason.to_string() };
                         if (id_lock || local_lock) && desktop.check().is_ok() {
                             match super::inject::desktop_action(RemoteDesktopAction::LockScreen) {
@@ -675,7 +689,7 @@ pub(super) async fn serve_host_with_account(
                 });
                 viewers.insert(id, ActiveViewer {
                     participant: Participant { id, name: description, controls: can_control, deny_control },
-                    commands: control, auxiliary, credential, source, via_sync, registration: route_registration, ready: false, ending: false, release_pending: false, task: task.id(),
+                    commands: control, display_mode, auxiliary, credential, source, via_sync, registration: route_registration, ready: false, ending: false, release_pending: false, task: task.id(),
                 });
                 if can_control {
                     input_owner = Some(id);
@@ -764,7 +778,24 @@ pub(super) async fn serve_host_with_account(
                         HostCommand::End
                     }
                 };
+                if matches!(command, HostCommand::Participant(..) | HostCommand::AllowControl(_) | HostCommand::SelectDisplay(_) | HostCommand::End) {
+                    super::display_mode_session::Fence::invalidate_approval();
+                }
                 match command {
+                    HostCommand::MatchLocalDisplay => {
+                        if let Some(viewer) = input_owner.and_then(|id| viewers.get(&id))
+                            && viewer.ready && !viewer.ending && viewer.participant.controls
+                            && let Some(control) = viewer.display_mode.lock().unwrap().as_ref()
+                            && let Some(consent) = acquire_local_consent(&input_suspended)
+                        {
+                            let approved_session = super::display_mode_session::Fence::current();
+                            control.request(super::display_mode_session::Request {
+                                approved_session, consent, notify: Arc::new(notify.clone()),
+                            });
+                        } else {
+                            notify(HostNotice::ModeStatus("当前没有可临时匹配的控制会话".into()));
+                        }
+                    }
                     HostCommand::Participant(id, ParticipantAction::Remove) => {
                         if let Some(viewer) = viewers.get_mut(&id) {
                             viewer.ending = true;

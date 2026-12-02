@@ -1,7 +1,9 @@
 use super::desktop_gate::DesktopState;
+use crate::display_modes::DisplayEvents;
 use quietdesk_core::messages::DesktopWait;
 use std::cell::Cell;
 use std::mem::{size_of, size_of_val};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -23,6 +25,12 @@ struct Monitor {
 
 static MONITOR: OnceLock<Monitor> = OnceLock::new();
 static STARTED: OnceLock<()> = OnceLock::new();
+static MODE_EVENTS: AtomicU64 = AtomicU64::new(0);
+static DEVICE_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn display_events() -> DisplayEvents {
+    DisplayEvents { mode: MODE_EVENTS.load(Ordering::Acquire), device: DEVICE_EVENTS.load(Ordering::Acquire) }
+}
 thread_local! {
     static LOGON: Cell<Option<i64>> = const { Cell::new(None) };
     static ENDING: Cell<bool> = const { Cell::new(false) };
@@ -222,6 +230,12 @@ unsafe extern "system" fn desktop_switch(_: HWINEVENTHOOK, _: u32, _: HWND, _: i
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if let Some(monitor) = MONITOR.get() {
         match message {
+            WM_DISPLAYCHANGE => {
+                MODE_EVENTS.fetch_add(1, Ordering::AcqRel);
+            }
+            WM_DEVICECHANGE => {
+                DEVICE_EVENTS.fetch_add(1, Ordering::AcqRel);
+            }
             WM_WTSSESSION_CHANGE if lparam.0 == monitor.session as isize && !ENDING.get() => {
                 match wparam.0 as u32 {
                     WTS_SESSION_LOCK => monitor.observe(Some(DesktopWait::Locked)),

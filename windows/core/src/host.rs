@@ -530,6 +530,8 @@ pub enum HostCommand {
     Clipboard(bool),
     SelectDisplay(Option<u32>),
     RefreshDisplays,
+    /// Local Windows sharing UI only. The worker owns confirmation and the mode transaction.
+    MatchLocalDisplay,
     Tool(Uuid, HostToolCommand),
     RefreshToolPolicy,
 }
@@ -964,7 +966,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                         let _ = released.send(());
                         policy
                     }
-                    Some(HostCommand::Participant(..)) => Ok(()),
+                    Some(HostCommand::Participant(..) | HostCommand::MatchLocalDisplay) => Ok(()),
                     Some(HostCommand::Clipboard(enabled)) => {
                         self.options.clipboard = enabled;
                         self.clipboard.as_ref().map_or(Ok(()), |copy| copy.preferences(enabled, !self.paused))

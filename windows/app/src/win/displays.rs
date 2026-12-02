@@ -2,7 +2,7 @@
 
 use super::util::from_wide;
 pub use crate::display_modes::DisplayMode;
-use crate::display_modes::matching_mode;
+use crate::display_modes::{LiveMode, TemporaryMode, matching_mode};
 use quietdesk_core::display::{MAX_DISPLAY_DIMENSION, MAX_DISPLAYS, MIN_DISPLAY_DIMENSION, RemoteDisplayBounds, RemoteDisplayInfo};
 use quietdesk_core::error::{DeskError, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
@@ -81,17 +81,13 @@ fn display_id(device_path: &str) -> u32 {
     device_path.bytes().fold(2_166_136_261u32, |hash, b| (hash ^ u32::from(b.to_ascii_uppercase())).wrapping_mul(16_777_619)).max(1)
 }
 
-fn monitor_device(source: &[u16; 32]) -> Option<DISPLAY_DEVICEW> {
-    for index in 0.. {
-        let mut device = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
-        if !unsafe { EnumDisplayDevicesW(PCWSTR(source.as_ptr()), index, &mut device, EDD_GET_DEVICE_INTERFACE_NAME) }.as_bool() {
-            break;
-        }
-        if device.StateFlags.contains(DISPLAY_DEVICE_ACTIVE) {
-            return Some(device);
-        }
-    }
-    None
+fn monitor_devices(source: &[u16; 32]) -> impl Iterator<Item = DISPLAY_DEVICEW> + '_ {
+    (0..)
+        .map_while(|index| {
+            let mut device = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+            unsafe { EnumDisplayDevicesW(PCWSTR(source.as_ptr()), index, &mut device, EDD_GET_DEVICE_INTERFACE_NAME) }.as_bool().then_some(device)
+        })
+        .filter(|device| device.StateFlags.contains(DISPLAY_DEVICE_ACTIVE))
 }
 
 fn enumerate_outputs() -> Result<Vec<Display>> {
@@ -111,7 +107,7 @@ fn enumerate_outputs() -> Result<Vec<Display>> {
         if width <= 0 || height <= 0 {
             continue;
         }
-        let device = monitor_device(&source.szDevice).unwrap_or_default();
+        let device = monitor_devices(&source.szDevice).next().unwrap_or_default();
         let device_name = from_wide(&source.szDevice);
         let interface = from_wide(&device.DeviceID);
         let label = from_wide(&device.DeviceString);
@@ -172,16 +168,7 @@ pub fn inspect_modes(edge: u32, fps: u32) -> Result<Vec<DisplayModeReport>> {
             let device = &display.device;
             let current = current_mode(device);
             let supported = current.as_ref().map_or_else(Vec::new, |current| {
-                let mut modes: Vec<_> = (0..)
-                    .map_while(|index| read_mode(device, ENUM_DISPLAY_SETTINGS_MODE(index)))
-                    .filter(|mode| {
-                        mode_mapping(Some(mode)) == mode_mapping(Some(current))
-                            && mode.dmBitsPerPel == current.dmBitsPerPel
-                            && (!mode.dmFields.contains(DM_DISPLAYFLAGS) || unsafe { mode.Anonymous2.dmDisplayFlags } & DM_INTERLACED.0 == 0)
-                            && unsafe { ChangeDisplaySettingsExW(PCWSTR(device.as_ptr()), Some(mode), None, CDS_TEST, None) } == DISP_CHANGE_SUCCESSFUL
-                    })
-                    .filter_map(|mode| describe_mode(&mode))
-                    .collect();
+                let mut modes: Vec<_> = eligible_modes(device, current).filter_map(|mode| describe_mode(&mode)).collect();
                 modes.sort_unstable();
                 modes.dedup();
                 modes
@@ -199,6 +186,143 @@ pub fn inspect_modes(edge: u32, fps: u32) -> Result<Vec<DisplayModeReport>> {
             }
         })
         .collect())
+}
+
+fn eligible_modes<'a>(device: &'a [u16; 32], current: &'a DEVMODEW) -> impl Iterator<Item = DEVMODEW> + 'a {
+    (0..).map_while(|index| read_mode(device, ENUM_DISPLAY_SETTINGS_MODE(index))).filter(|mode| {
+        mode_mapping(Some(mode)) == mode_mapping(Some(current))
+            && mode.dmBitsPerPel == current.dmBitsPerPel
+            && (!mode.dmFields.contains(DM_DISPLAYFLAGS) || unsafe { mode.Anonymous2.dmDisplayFlags } & DM_INTERLACED.0 == 0)
+            && set_mode(device, mode, CDS_TEST)
+    })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ModeState {
+    outputs: Vec<ModeOutput>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ModeOutput {
+    source: [u16; 32],
+    interface: String,
+    origin: (i32, i32),
+    primary: bool,
+    timing: DisplayMode,
+    mapping: (Option<DEVMODE_DISPLAY_ORIENTATION>, Option<DEVMODE_DISPLAY_FIXED_OUTPUT>),
+    bits: u32,
+    flags: Option<u32>,
+}
+
+pub(super) struct ModeProposal {
+    pub change: TemporaryMode<ModeState>,
+    source: [u16; 32],
+    interface: String,
+    before: DEVMODEW,
+    after: DEVMODEW,
+}
+
+impl ModeProposal {
+    pub fn for_capture(captured: &Display, edge: u32, fps: u32) -> Option<Self> {
+        let displays = outputs().ok()?;
+        let index = displays.iter().position(|output| output.same_surface(captured))?;
+        let original = mode_state(&displays)?;
+        let output = &original.outputs[index];
+        // A restore needs a concrete refresh and the exact mode returned by the driver.
+        output.timing.refresh_hz?;
+        let mut before = current_mode(&output.source)?;
+        if !before.dmFields.contains(DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY) {
+            return None;
+        }
+        before.dmDriverExtra = 0;
+        if !set_mode(&output.source, &before, CDS_TEST) || mode_output(captured, &before).as_ref() != Some(output) {
+            return None;
+        }
+        let modes: Vec<_> = eligible_modes(&output.source, &before)
+            .filter_map(|raw| {
+                let timing = describe_mode(&raw)?;
+                let flags = mode_flags(&raw).unwrap_or(0);
+                (flags == output.flags.unwrap_or(0)).then_some((timing, raw))
+            })
+            .collect();
+        let timings: Vec<_> = modes.iter().map(|(mode, _)| *mode).collect();
+        let matching = matching_mode(&timings, output.timing, edge, fps, displays.len() > 1)?;
+        if matching == output.timing {
+            return None;
+        }
+        let (_, candidate) = modes.into_iter().find(|(mode, _)| *mode == matching)?;
+        let mut after = before;
+        after.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        after.dmPelsWidth = candidate.dmPelsWidth;
+        after.dmPelsHeight = candidate.dmPelsHeight;
+        after.dmDisplayFrequency = candidate.dmDisplayFrequency;
+        if !set_mode(&output.source, &after, CDS_TEST) {
+            return None;
+        }
+        let mut target = original.clone();
+        target.outputs[index].timing = matching;
+        before.dmFields = after.dmFields;
+        Some(Self { source: output.source, interface: output.interface.clone(), before, after, change: TemporaryMode { original, target } })
+    }
+
+    pub fn is_for(&self, id: u32) -> bool {
+        display_id(&self.interface) == id
+    }
+
+    pub fn label(&self, restoring: bool) -> String {
+        let mode = |state: &ModeState| {
+            let format = state.outputs.iter().find(|output| output.source == self.source).unwrap().timing;
+            format!("{}×{} 像素，{} Hz", format.width, format.height, format.refresh_hz.unwrap())
+        };
+        let (original, target) = (&self.change.original, &self.change.target);
+        let (from, to) = if restoring { (target, original) } else { (original, target) };
+        format!("{} → {}", mode(from), mode(to))
+    }
+
+    pub fn read(&self) -> LiveMode<ModeState> {
+        let Ok(displays) = enumerate_outputs() else { return LiveMode::Unavailable };
+        if !displays.iter().any(|d| monitor_devices(&d.device).any(|monitor| from_wide(&monitor.DeviceID) == self.interface)) {
+            return LiveMode::Removed;
+        }
+        mode_state(&displays).map_or(LiveMode::Unavailable, LiveMode::Present)
+    }
+
+    pub fn write(&self, target: &ModeState) -> bool {
+        let mode = if *target == self.change.target { &self.after } else { &self.before };
+        set_mode(&self.source, mode, CDS_FULLSCREEN)
+    }
+}
+
+fn mode_state(displays: &[Display]) -> Option<ModeState> {
+    let outputs = displays.iter().map(|display| mode_output(display, &current_mode(&display.device)?)).collect::<Option<_>>()?;
+    Some(ModeState { outputs })
+}
+
+fn mode_output(display: &Display, mode: &DEVMODEW) -> Option<ModeOutput> {
+    let mut monitors = monitor_devices(&display.device);
+    let monitor = monitors.next()?;
+    let interface = from_wide(&monitor.DeviceID);
+    if interface.is_empty() || monitors.next().is_some() {
+        return None;
+    }
+    Some(ModeOutput {
+        source: display.device,
+        interface,
+        origin: (display.bounds.left, display.bounds.top),
+        primary: display.info.is_main,
+        timing: describe_mode(mode)?,
+        mapping: mode_mapping(Some(mode)),
+        bits: mode.dmBitsPerPel,
+        flags: mode_flags(mode),
+    })
+}
+
+fn mode_flags(mode: &DEVMODEW) -> Option<u32> {
+    mode.dmFields.contains(DM_DISPLAYFLAGS).then(|| unsafe { mode.Anonymous2.dmDisplayFlags })
+}
+
+fn set_mode(device: &[u16; 32], mode: &DEVMODEW, flags: CDS_TYPE) -> bool {
+    (unsafe { ChangeDisplaySettingsExW(PCWSTR(device.as_ptr()), Some(mode), None, flags, None) }) == DISP_CHANGE_SUCCESSFUL
 }
 
 fn describe_mode(mode: &DEVMODEW) -> Option<DisplayMode> {
