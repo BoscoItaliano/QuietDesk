@@ -295,6 +295,19 @@ class CICodeSigningScriptTests(unittest.TestCase):
         pin_res = subprocess.run(["bash", str(script), "--preflight"], env=wrong_pin_env, capture_output=True, text=True)
         self.assertNotEqual(pin_res.returncode, 0)
 
+    def test_developer_id_import_rejects_fixture_before_touching_keychain(self):
+        script = ROOT / "scripts/import-ci-cert.sh"
+        b64, _, _, sha1 = self.make_p12(password="fixture-password")
+        result = subprocess.run(["bash", str(script), "--developer-id"], env={
+            **os.environ,
+            "QUIETDESK_CODESIGN_P12_BASE64": b64,
+            "QUIETDESK_CODESIGN_P12_PASSWORD": "fixture-password",
+            "QUIETDESK_SIGNING_LEAF_SHA1": sha1,
+            "RUNNER_TEMP": str(self.root),
+        }, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CA-issued identity", result.stderr)
+
     def test_export_and_trust_scripts_enforce_repo_and_private_key_guards(self):
         export_script = ROOT / "scripts/export-ci-cert.sh"
         inside_repo = ROOT / "dist/forbidden-secrets"

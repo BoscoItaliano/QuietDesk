@@ -29,6 +29,11 @@
 #endif
 
 [Setup]
+#if Defined(ManagedServicePath) || Defined(CodeSigning)
+SignTool=managed
+SignedUninstaller=yes
+SignedUninstallerDir={#OutputDir}
+#endif
 #ifdef ManagedServicePath
 AppId={{DC14E38B-0AEA-4711-9F83-CBB691E6AB6D}
 DefaultDirName={commonpf}\QuietDesk Managed
@@ -38,9 +43,6 @@ PrivilegesRequired=admin
 MinVersion=10.0
 SetupMutex=Global\QuietDeskManagedSetup
 OutputBaseFilename=QuietDesk-{#MyAppVersion}-Windows-{#TargetArch}-Managed-Setup
-SignTool=managed
-SignedUninstaller=yes
-SignedUninstallerDir={#OutputDir}
 SetupLogging=yes
 #else
 AppId={{8D6E4E92-7C2F-4B5A-9E3A-1F6D8B4C2A10}

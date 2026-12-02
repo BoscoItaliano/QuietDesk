@@ -93,7 +93,7 @@ def write_checksums(output_dir: Path, version: str):
         p.name
         for p in output_dir.iterdir()
         if p.is_file()
-        and p.name.startswith(f"QuietDesk-{version}-Windows-")
+        and p.name.startswith((f"QuietDesk-{version}-Windows-", f"QuietDesk-Assist-{version}-Windows-"))
         and (p.name.endswith(".zip") or p.name.endswith("-Setup.exe"))
     )
     if not names:
@@ -108,10 +108,11 @@ def write_checksums(output_dir: Path, version: str):
     return checksum_path
 
 
-class ManagedSigning:
-    def __init__(self, signtool: Path, thumbprint: str, timestamp_url: str):
+class AuthenticodeSigning:
+    def __init__(self, signtool: Path, thumbprint: str, timestamp_url: str, *, release=False):
         self.signtool = signtool.resolve(strict=True)
         self.thumbprint = thumbprint.upper()
+        self.release = release
         if not re.fullmatch(r"[0-9A-F]{40}", self.thumbprint):
             raise ValueError("Specify the selected code-signing certificate's 40-digit store thumbprint")
         url = urlsplit(timestamp_url)
@@ -126,16 +127,24 @@ class ManagedSigning:
 
     def verify(self, path: Path):
         # PowerShell receives the path as data even when it contains shell metacharacters.
-        env = {**os.environ, "QUIETDESK_SIGNED_PE": str(path), "QUIETDESK_SIGNER": self.thumbprint}
+        env = {**os.environ, "QUIETDESK_SIGNED_PE": str(path), "QUIETDESK_SIGNER": self.thumbprint,
+               "QUIETDESK_RELEASE_SIGNATURE": "1" if self.release else "0"}
         subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
              "$s = Get-AuthenticodeSignature -LiteralPath $env:QUIETDESK_SIGNED_PE; "
              "if ($s.Status -ne 'Valid' -or $s.SignatureType -ne 'Authenticode' -or "
              "$s.SignerCertificate.Thumbprint -ne $env:QUIETDESK_SIGNER -or !$s.TimeStamperCertificate) { "
-             "throw ('Unexpected Authenticode signer, trust, or timestamp status: ' + $s.Status) }"],
+             "throw ('Unexpected Authenticode signer, trust, or timestamp status: ' + $s.Status) }; "
+             "if ($env:QUIETDESK_RELEASE_SIGNATURE -eq '1' -and "
+             "$s.SignerCertificate.Subject -eq $s.SignerCertificate.Issuer) { "
+             "throw 'Release signing requires a CA-issued publisher certificate' }"],
             env=env,
             check=True,
         )
+
+    def sign(self, path: Path):
+        subprocess.run([str(self.signtool), *self.sign_args, str(path)], check=True)
+        self.verify(path)
 
     def sign_component(self, path: Path, expected_version: str):
         env = {**os.environ, "QUIETDESK_COMPONENT_PE": str(path), "QUIETDESK_COMPONENT_VERSION": expected_version}
@@ -147,8 +156,19 @@ class ManagedSigning:
             env=env,
             check=True,
         )
-        subprocess.run([str(self.signtool), *self.sign_args, str(path)], check=True)
-        self.verify(path)
+        self.sign(path)
+
+
+def signed_zip(source, output, directory, payloads, notices, prepare):
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as signed:
+        if sorted(original.namelist()) != sorted((*payloads, *notices)):
+            raise ValueError(f"Unexpected or duplicate members in {source}")
+        for name in (*payloads, *notices):
+            path = directory / name
+            path.write_bytes(original.read(name))
+            if name in payloads:
+                prepare(path)
+            signed.write(path, name)
 
 
 def build_installers(
@@ -160,6 +180,8 @@ def build_installers(
     arches=("x64", "arm64"),
     iscc_path=None,
     managed_signing=None,
+    signing=None,
+    assist_dir=None,
 ):
     parse_version(version)
     build = build_number(build)
@@ -169,7 +191,7 @@ def build_installers(
     compiler = find_iscc(iscc_path)
     dist_dir.mkdir(parents=True, exist_ok=True)
     created = []
-    with tempfile.TemporaryDirectory(prefix="quietdesk-inno-") as temp_root:
+    with tempfile.TemporaryDirectory(prefix=".quietdesk-inno-", dir=dist_dir) as temp_root:
         staging_root = Path(temp_root)
         for arch in arches:
             if arch not in EXPECTED_EXE_MACHINE:
@@ -179,51 +201,73 @@ def build_installers(
                 raise FileNotFoundError(f"Missing portable archive required to build installer: {zip_path}")
             arch_dir = staging_root / arch
             arch_dir.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(zip_path, "r") as archive:
-                if archive.testzip() is not None:
-                    raise ValueError(f"Corrupt ZIP archive: {zip_path}")
-                if "QuietDesk.exe" not in archive.namelist():
-                    raise ValueError(f"QuietDesk.exe missing from {zip_path}")
-                exe_bytes = archive.read("QuietDesk.exe")
-                (arch_dir / "LICENSE").write_bytes(archive.read("LICENSE"))
             exe_path = arch_dir / "QuietDesk.exe"
-            exe_path.write_bytes(exe_bytes)
-            validate_app_executable(exe_path, arch)
-            managed_args = []
-            suffix = ""
+            expected_version = f"{version}.{build}"
+            if signing is None:
+                with zipfile.ZipFile(zip_path) as archive:
+                    if archive.testzip() is not None:
+                        raise ValueError(f"Corrupt ZIP archive: {zip_path}")
+                    exe_path.write_bytes(archive.read(exe_path.name))
+                    (arch_dir / "LICENSE").write_bytes(archive.read("LICENSE"))
+                validate_app_executable(exe_path, arch)
+            else:
+                def sign_app(path):
+                    validate_app_executable(path, arch)
+                    signing.sign_component(path, expected_version)
+
+                signed_zip(zip_path, staging_root / zip_path.name, arch_dir, (exe_path.name,),
+                           ("LICENSE", "THIRD-PARTY-OPUS.txt"), sign_app)
+
+            variants = []
+            if managed_signing is None or signing is not None:
+                variants.append(("", signing, []))
             if managed_signing is not None:
                 service_path = arch_dir / "QuietDeskManagedService.exe"
                 shutil.copyfile(dist_dir / "managed-input" / arch / service_path.name, service_path)
                 validate_app_executable(service_path, arch)
-                for component in (exe_path, service_path):
-                    managed_signing.sign_component(component, f"{version}.{build}")
-                managed_args = [f"/DManagedServicePath={service_path}", managed_signing.inno_argument()]
-                suffix = "-Managed"
-            out_stage = staging_root / f"out-{arch}"
-            out_stage.mkdir(parents=True, exist_ok=True)
-            cmd = [
-                str(compiler),
-                "/Q",
-                f"/DMyAppVersion={version}",
-                f"/DMyAppBuild={build}",
-                f"/DTargetArch={arch}",
-                f"/DBinaryPath={exe_path}",
-                f"/DOutputDir={out_stage}",
-                f"/DRepoRoot={root}",
-                *managed_args,
-                str(iss_path),
-            ]
-            subprocess.run(cmd, check=True)
-            installer_name = f"QuietDesk-{version}-Windows-{arch}{suffix}-Setup.exe"
-            built_installer = out_stage / installer_name
-            if not built_installer.is_file():
-                raise FileNotFoundError(f"ISCC did not produce expected output: {built_installer}")
-            validate_installer_executable(built_installer)
-            if managed_signing is not None:
-                managed_signing.verify(built_installer)
-            destination = dist_dir / installer_name
-            shutil.move(str(built_installer), str(destination))
-            created.append(destination)
+                if managed_signing is not signing:
+                    managed_signing.sign_component(exe_path, expected_version)
+                managed_signing.sign_component(service_path, expected_version)
+                variants.append(("-Managed", managed_signing, [f"/DManagedServicePath={service_path}"]))
+
+            if assist_dir is not None:
+                assist = f"QuietDesk-Assist-{version}-Windows-{arch}.zip"
+
+                def sign_assist(path):
+                    machine, subsystem, pe32_plus = inspect_pe(path)
+                    expected_subsystem = 2 if path.name == "QuietDeskAssist.exe" else 3
+                    if not pe32_plus or machine != EXPECTED_EXE_MACHINE[arch] or subsystem != expected_subsystem:
+                        raise ValueError(f"{path}: unexpected PE architecture or subsystem")
+                    signing.sign(path)
+
+                (arch_dir / "assist").mkdir()
+                signed_zip(
+                    assist_dir / assist, staging_root / assist, arch_dir / "assist",
+                    ("QuietDeskAssist.exe", "QuietDeskAssistKernel.exe"),
+                    ("LICENSE", "THIRD-PARTY-OPUS.txt", "THIRD-PARTY.md"), sign_assist,
+                )
+
+            for suffix, signer, variant_args in variants:
+                out_stage = staging_root / f"out-{arch}{suffix}"
+                out_stage.mkdir()
+                if signer is not None:
+                    variant_args += ["/DCodeSigning=yes", signer.inno_argument()]
+                subprocess.run([
+                    str(compiler), "/Q", f"/DMyAppVersion={version}", f"/DMyAppBuild={build}",
+                    f"/DTargetArch={arch}", f"/DBinaryPath={exe_path}", f"/DOutputDir={out_stage}",
+                    f"/DRepoRoot={root}", *variant_args, str(iss_path),
+                ], check=True)
+                installer_name = f"QuietDesk-{version}-Windows-{arch}{suffix}-Setup.exe"
+                built_installer = out_stage / installer_name
+                validate_installer_executable(built_installer)
+                if signer is not None:
+                    signer.verify(built_installer)
+                shutil.move(built_installer, staging_root / installer_name)
+                created.append(dist_dir / installer_name)
+
+        for artifact in staging_root.iterdir():
+            if artifact.is_file():
+                artifact.replace(dist_dir / artifact.name)
     checksum_file = write_checksums(dist_dir, version)
     return created, checksum_file
 
@@ -239,16 +283,32 @@ def main():
     signing.add_argument("--managed-signtool", type=Path)
     signing.add_argument("--managed-signer")
     signing.add_argument("--managed-timestamp-url")
+    signing = parser.add_argument_group("optional Authenticode for standard distributions")
+    signing.add_argument("--signtool", type=Path)
+    signing.add_argument("--signer")
+    signing.add_argument("--timestamp-url")
+    signing.add_argument("--with-managed", action="store_true")
+    signing.add_argument("--assist-dir", type=Path)
     args = parser.parse_args()
     signing_options = (args.managed_signtool, args.managed_signer, args.managed_timestamp_url)
     if any(signing_options) and not all(signing_options):
         parser.error("The three --managed-* signing options must be supplied together")
+
+    standard_options = (args.signtool, args.signer, args.timestamp_url)
+    if any(standard_options) and not all(standard_options):
+        parser.error("--signtool, --signer and --timestamp-url must be supplied together")
+    if (args.with_managed or args.assist_dir) and not all(standard_options):
+        parser.error("--with-managed and --assist-dir require standard Authenticode options")
+    if all(signing_options) and all(standard_options):
+        parser.error("Use --with-managed to sign standard and managed packages with the same certificate")
 
     resolved = current(ROOT)
     version = args.version or resolved["version"]
     build = int(args.build) if args.build is not None else resolved["build"]
     arches = ("x64", "arm64") if args.arch == "all" else (args.arch,)
     try:
+        standard = AuthenticodeSigning(*standard_options, release=True) if all(standard_options) else None
+        managed = AuthenticodeSigning(*signing_options) if all(signing_options) else None
         installers, checksum_file = build_installers(
             root=ROOT,
             dist_dir=args.dist_dir.resolve(),
@@ -256,11 +316,13 @@ def main():
             build=build,
             arches=arches,
             iscc_path=args.iscc,
-            managed_signing=ManagedSigning(*signing_options) if all(signing_options) else None,
+            managed_signing=standard if args.with_managed else managed,
+            signing=standard,
+            assist_dir=args.assist_dir,
         )
         for path in [*installers, checksum_file]:
             print(path)
-    except (ValueError, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
+    except (KeyError, ValueError, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Windows installer packaging failed: {error}\n")
 
 
