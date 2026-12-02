@@ -181,6 +181,14 @@ def main():
     helper_architectures = set(subprocess.check_output(["xcrun", "lipo", "-archs", str(helper)], text=True).split())
     if not os.access(helper, os.X_OK) or helper_architectures != architectures:
         raise ValueError("Embedded Tailscale node must run on every packaged architecture")
+    daemon = app / "Contents/Library/LaunchDaemons/local.quietdesk.managed-mac.plist"
+    daemon_config = plistlib.loads(daemon.read_bytes())
+    managed_helper = app / daemon_config["BundleProgram"]
+    if managed_helper != app / "Contents/Helpers/QuietDeskManagedMac":
+        raise ValueError("Managed Mac launchd service must resolve to the embedded helper")
+    managed_architectures = set(subprocess.check_output(["xcrun", "lipo", "-archs", str(managed_helper)], text=True).split())
+    if not os.access(managed_helper, os.X_OK) or managed_architectures != architectures:
+        raise ValueError("Managed Mac helper must run on every packaged architecture")
     icon = app / "Contents/Resources" / info["CFBundleIconFile"]
     if icon.read_bytes() != (ROOT / "Resources/QuietDesk.icns").read_bytes():
         raise ValueError("Application icon is missing or differs from its source")

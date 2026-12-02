@@ -1,0 +1,112 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"quietdesk/account/wire"
+)
+
+func TestEnrollmentProofAndHeartbeatUseOnlyMachineIdentity(t *testing.T) {
+	serverKey, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const personalDevice = "f3ad9393-b66b-49d9-8146-db541474e6e8"
+	var reservation wire.ManagedMachineOwnerRequest
+	requests := make(chan wire.ManagedMachineRuntimeRequest, 3)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case wire.APIPrefix + "/server/info":
+			json.NewEncoder(w).Encode(wire.ServerInfo{
+				ServerID: "3c05c947af634ccb8c5ea2dae7549756", Name: "Fixture", Version: "0.1.0",
+				Time: time.Now().Unix(), Registration: wire.RegistrationClosed, WebURL: "https://" + r.Host,
+				Features: wire.ServerFeatures{ManagedMachines: true},
+				CertKeys: []wire.SigningKey{{KID: "c1", Pub: wire.EncodeB64U(serverKey)}},
+				Policy:   wire.ServerPolicy{CertTTL: 86400, PresenceInterval: 30},
+			})
+		case wire.APIPrefix + wire.ManagedMachineRuntimePath:
+			body, _ := io.ReadAll(r.Body)
+			key, _ := reservation.PublicKey()
+			headers, err := wire.ReadRequestHeaders(r.Header)
+			if err != nil || headers.Device != reservation.ID ||
+				wire.VerifyRequest(r.Method, r.RequestURI, body, headers, key, time.Now()) != nil {
+				t.Error("runtime request failed verification with the exported public key")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			var request wire.ManagedMachineRuntimeRequest
+			if err := json.Unmarshal(body, &request); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			requests <- request
+			state := wire.MachineProved
+			if request.Role == wire.MachineAgent {
+				state = wire.MachineBound
+			}
+			json.NewEncoder(w).Encode(wire.ManagedMachineStatus{
+				ManagedMachinePresence: wire.ManagedMachinePresence{ID: reservation.ID, Version: request.Version},
+				State:                  state,
+			})
+		default:
+			t.Errorf("unexpected request to %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	cert := sha256.Sum256(server.Certificate().Raw)
+	dir := filepath.Join(t.TempDir(), "state")
+	var output bytes.Buffer
+	run := func(args ...string) {
+		t.Helper()
+		if err := execute(t.Context(), dir, args, &output); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("provision", server.URL, personalDevice, hex.EncodeToString(cert[:]))
+	var publicFields map[string]json.RawMessage
+	if err := json.Unmarshal(output.Bytes(), &publicFields); err != nil || len(publicFields) != 4 {
+		t.Fatal("reservation must export only action, UUIDs and public key", err)
+	}
+	if err := json.Unmarshal(output.Bytes(), &reservation); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Stat(filepath.Join(dir, "enrollment.json"))
+	if err != nil || file.Mode().Perm() != 0600 {
+		t.Fatal("credential must have owner-only file access", err)
+	}
+	run("heartbeat")
+	if len(requests) != 0 {
+		t.Fatal("heartbeat before proof")
+	}
+	run("prove", "1")
+	run("heartbeat")
+	if len(requests) != 2 {
+		t.Fatalf("expected signed proof and heartbeat, got %d reports", len(requests))
+	}
+	proof, beat := <-requests, <-requests
+	if proof != (wire.ManagedMachineRuntimeRequest{Version: 1}) ||
+		beat != (wire.ManagedMachineRuntimeRequest{Version: 1, Role: wire.MachineAgent}) {
+		t.Fatal("unexpected managed runtime roles")
+	}
+	run("remove")
+	run("remove")
+	if err := execute(t.Context(), dir, []string{"heartbeat"}, io.Discard); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("heartbeat after removal returned %v", err)
+	}
+}

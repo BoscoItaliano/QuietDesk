@@ -4,6 +4,8 @@
 
 **主责**　Apple agent。**前置**　[RWP-04](RWP-04.md)、[RWP-13](RWP-13.md)。
 
+[Managed Mac lifecycle, setup and acceptance matrix](../managed-mac-lifecycle.md)
+
 **仓库入口**　`Sources/QuietDesk/LaunchSettings.swift`、`Sources/QuietDesk/PermissionGuide.swift`、`build-app.sh`。路径相对于 QuietDesk 根目录，先检查现有调用方和目标平台的真实入口。
 
 ## 实施与交付
