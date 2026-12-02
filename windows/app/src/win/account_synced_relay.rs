@@ -539,6 +539,7 @@ mod tests {
         let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
         acceptor.set_private_key(&key).unwrap();
         acceptor.set_certificate(&cert.build()).unwrap();
+        acceptor.set_num_tickets(0).unwrap();
         let acceptor = acceptor.build();
 
         let target = Target::manual(&address, &"73".repeat(32), &"5a".repeat(32), &Uuid::new_v4().to_string()).unwrap();
