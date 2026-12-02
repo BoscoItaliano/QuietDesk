@@ -80,7 +80,8 @@ Architecture: any
 Description: QuietDesk native Linux client
 SHLIBS
     shlib_depends="$(cd "$stage" && dpkg-shlibdeps -O -e "$package/usr/bin/quietdesk")"
-    depends="$depends, zenity, ${shlib_depends#shlibs:Depends=}"
+    # SDL loads EGL and GLES at runtime for the Wayland renderer.
+    depends="$depends, zenity, libegl1, libgles2, ${shlib_depends#shlibs:Depends=}"
     description='Remote desktop viewer, account sign-in and authenticated LAN pairing.'
 fi
 
