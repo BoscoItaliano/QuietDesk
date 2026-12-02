@@ -1350,6 +1350,18 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
         },
         |connection, attempt| {
             let attempt = match (connection.stream.get_ref().peer_addr(), &connection.route, key.as_ref()) {
+                (_, super::tailnet::ViewerRoute::Direct, _) if quietdesk_core::outbound_proxy::required(quietdesk_core::outbound_proxy::Scope::Direct) => {
+                    attempt
+                }
+                (_, super::tailnet::ViewerRoute::Account(route), _) if route.proxied_direct() => attempt,
+                (Ok(addr), super::tailnet::ViewerRoute::SelfHostedRelay(_), Some(key))
+                    if quietdesk_core::outbound_proxy::required(quietdesk_core::outbound_proxy::Scope::Relay) =>
+                {
+                    attempt.with_auxiliary(addr, key.clone())
+                }
+                (Ok(addr), super::tailnet::ViewerRoute::Account(route), _) if route.proxied_relay() => {
+                    attempt.with_trusted_auxiliary(addr, route.credential.id, route.credential.key.clone())
+                }
                 (Ok(addr), super::tailnet::ViewerRoute::Account(route), _) => {
                     attempt.with_trusted_auxiliary(addr, route.credential.id, route.credential.key.clone()).with_datagrams(route.datagram_endpoint())
                 }
@@ -1394,7 +1406,12 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                     ViewerRoute::SelfHostedRelay(route) => {
                         sink.diagnostic_control_route(DiagnosticControlRoute::Relay);
                         sink.tailnet_route(None);
-                        sink.account_route(route.label.clone());
+                        let label = if quietdesk_core::outbound_proxy::required(quietdesk_core::outbound_proxy::Scope::Relay) {
+                            format!("{} · 出站代理 · 代理端 DNS", route.label)
+                        } else {
+                            route.label.clone()
+                        };
+                        sink.account_route(label);
                         let session =
                             viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, Some(route.bridge.clone()), display_window);
                         tokio::select! {
@@ -1408,6 +1425,9 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                     ViewerRoute::Direct => {
                         sink.diagnostic_control_route(DiagnosticControlRoute::Direct);
                         sink.tailnet_route(None);
+                        if quietdesk_core::outbound_proxy::required(quietdesk_core::outbound_proxy::Scope::Direct) {
+                            sink.account_route("设备直连 · 出站代理 · 代理端 DNS".into());
+                        }
                         viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, None, display_window).await
                     }
                     ViewerRoute::Tailnet(bridge, mut previous) => {

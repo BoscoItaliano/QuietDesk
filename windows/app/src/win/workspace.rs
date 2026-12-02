@@ -88,6 +88,7 @@ const INSPECTOR_WIDTH: i32 = 244;
 const FORM_RAIL_WIDTH: i32 = 158;
 const COLUMN_GAP: i32 = 13;
 
+pub(super) const OUTBOUND_PROXY: usize = 1369;
 pub(super) const NAV_NETWORK: usize = 1315;
 pub(super) const TAB_BACKGROUND: usize = 1316;
 pub(super) const TAB_PRIVACY: usize = 1317;
@@ -798,7 +799,7 @@ impl Workspace {
         )?;
         add(
             Area::Page(Tailscale),
-            &[(title, 0, "Tailscale", 0, 88, 0, 36), (subtitle, 0, "官方和自建网络可同时在线。QuietDesk 会自动识别对端归属。", 0, 129, 0, 23)],
+            &[(title, 0, "Tailscale", 0, 88, -108, 36), (Button, OUTBOUND_PROXY, "出站代理…", -105, 92, 105, 30), (subtitle, 0, "官方和自建网络可同时在线。QuietDesk 会自动识别对端归属。", 0, 129, 0, 23)],
         )?;
         add(
             Area::Left(Tailscale),

@@ -38,7 +38,7 @@ struct MobileRootView: View {
     }
 
     private enum Sheet: Hashable, Identifiable {
-        case editor, invite, scanner, help, relay, tailnet, portMapping, update, diagnostics
+        case editor, invite, scanner, help, relay, outboundProxy, tailnet, portMapping, update, diagnostics
         case account(MobileEnrollmentLink?)
         case accountLines
         case idConnection(AccountAddress?, recordID: UUID?)
@@ -528,6 +528,13 @@ struct MobileRootView: View {
                         )
                         Rectangle().fill(MobilePalette.line).frame(height: 1)
                         settingsRow(
+                            "出站代理",
+                            subtitle: "账号、中继与设备直连",
+                            symbol: "network.badge.shield.half.filled",
+                            item: .outboundProxy
+                        )
+                        Rectangle().fill(MobilePalette.line).frame(height: 1)
+                        settingsRow(
                             "TCP 端口映射",
                             subtitle: "管理本地到远端的映射",
                             symbol: "arrow.left.arrow.right.square",
@@ -629,6 +636,8 @@ struct MobileRootView: View {
             ConnectionHelpSheet()
         case .relay:
             MobileRelaySettingsSheet(relayStore: viewModel.relayStore, currentNodes: viewModel.relayNodes) { viewModel.reload() }
+        case .outboundProxy:
+            MobileOutboundProxySettings()
         case .tailnet:
             MobileTailnetSettingsSheet(tailnet: viewModel.tailnet) { peerAddress in
                 openEditor(ConnectionEditorDraft(name: peerAddress, address: peerAddress))

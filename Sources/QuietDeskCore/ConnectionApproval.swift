@@ -24,18 +24,28 @@ public enum ConnectionApproval {
     public static func request(
         endpoint: NWEndpoint,
         name: String,
+        outboundProxy: OutboundProxy? = nil,
         onComparison: @escaping @Sendable (String) -> Void
     ) async throws -> ApprovedConnectionCredential {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.connectionTimeout = 10
-        let connection = NWConnection(to: endpoint, using: NWParameters(tls: nil, tcp: tcp))
+        let parameters = NWParameters(tls: nil, tcp: tcp)
+        var dialEndpoint = endpoint
+        if let outboundProxy {
+            guard case .hostPort(let host, let port) = endpoint else { throw OutboundProxy.Failure.invalidTarget }
+            dialEndpoint = try outboundProxy.endpoint(for: "\(host)", port: port, using: parameters)
+        }
+        let connection = NWConnection(to: dialEndpoint, using: parameters)
         let wire = TCPByteStream(connection)
         let deadline = wire.cancelAfter(seconds: 85)
         defer { deadline.cancel(); connection.cancel() }
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            try await wire.start()
+            do { try await wire.start() }
+            catch let error as NWError where outboundProxy != nil {
+                throw OutboundProxy.Failure(transportError: error)
+            }
             try await wire.send(approvalPrefix)
             let exchange = try ApprovalExchange(role: .requester, name: name)
             let keys = try await exchange.negotiate(wire)

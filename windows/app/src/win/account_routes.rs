@@ -5,6 +5,7 @@ use quietdesk_core::account::{
 };
 use quietdesk_core::account_exchange::{request_account, request_code, request_team};
 use quietdesk_core::error::{DeskError, Result};
+use quietdesk_core::outbound_proxy::{self, Scope};
 use quietdesk_core::relay::{RelayPeerPathState, RelayViewerBridge};
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
 use quietdesk_core::viewer::{ViewerEnd, read_initial_hello};
@@ -56,7 +57,11 @@ impl Dial {
         if let Some(relay) = &self.relay {
             return relay.connect_tcp().await;
         }
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect(self.endpoint)).await.map_err(|_| DeskError::Network("连接超时".into()))??;
+        let tcp = if self.line.is_none() {
+            outbound_proxy::connect(Scope::Direct, &self.endpoint.ip().to_string(), self.endpoint.port(), timeout).await?
+        } else {
+            tokio::time::timeout(timeout, TcpStream::connect(self.endpoint)).await.map_err(|_| DeskError::Network("连接超时".into()))??
+        };
         tcp.set_nodelay(true)?;
         Ok(tcp)
     }
@@ -171,7 +176,11 @@ impl ViewerTarget {
             .map_err(|error| DeskError::Network(error.message))?;
         let TeamRoutePlan { target, routes } = serde_json::from_value(reply).map_err(|_| DeskError::invalid("团队线路计划无效"))?;
         let mut failure = no_route();
+        let mut attempted_proxy = false;
         for route in routes {
+            let proxied = requires_proxy(&route);
+            if attempted_proxy && !proxied { continue; }
+            attempted_proxy = proxied;
             let (dial, tcp) = match self.open(&route, None).await {
                 Ok(result) => result,
                 Err(error) => {
@@ -243,14 +252,14 @@ impl ViewerTarget {
         Ok(route)
     }
 
-    async fn connect_account(&self, target: AccountDevice, routes: Vec<AccountRoute>) -> Result<(SecureStream, Message, ViewerRoute)> {
+    async fn connect_account(&self, target: AccountDevice, mut routes: Vec<AccountRoute>) -> Result<(SecureStream, Message, ViewerRoute)> {
         let cutoff = self.peer_cutoff(target.uuid)?;
         self.secret.lock().unwrap().take();
-        let cached = self.cached.lock().unwrap().clone();
+        let cached = self.cached.lock().unwrap().clone().filter(|(route, credential, cached_cutoff)| {
+            cutoff <= *cached_cutoff && credential.exp > unix_time() && route.reconnect_position(&routes).is_some()
+        });
+        let require_proxy = cached.as_ref().is_some_and(|(route, _, _)| requires_proxy(route));
         if let Some((route, credential, cached_cutoff)) = cached
-            && cutoff <= cached_cutoff
-            && credential.exp > unix_time()
-            && route.reconnect_position(&routes).is_some()
             && let Ok(dial) = self.prepare(&route, None).await
             && let Ok((stream, hello)) = dial.trusted(&credential).await
         {
@@ -260,6 +269,7 @@ impl ViewerTarget {
             return Ok((stream, hello, self.connection(target, route, credential, dial, None, cached_cutoff)));
         }
         self.cached.lock().unwrap().take();
+        if require_proxy { routes.retain(requires_proxy); }
 
         let (route, credential, dial) = self.authorize_account(target.uuid, routes).await?;
         let (stream, hello) = dial.trusted(&credential).await?;
@@ -273,7 +283,11 @@ impl ViewerTarget {
     async fn authorize_account(&self, target: Uuid, routes: Vec<AccountRoute>) -> Result<(AccountRoute, AccountCredential, Dial)> {
         let mut failure = no_route();
         let mut old_host = !routes.is_empty();
+        let mut attempted_proxy = false;
         for route in routes {
+            let proxied = requires_proxy(&route);
+            if attempted_proxy && !proxied { continue; }
+            attempted_proxy = proxied;
             let (dial, tcp) = match self.open(&route, None).await {
                 Ok(result) => result,
                 Err(error) => {
@@ -318,7 +332,11 @@ impl ViewerTarget {
             return Err(self.secret_required("请输入被控端的验证码或固定密码。".into()));
         }
         let mut failure = no_route();
+        let mut attempted_proxy = false;
         for route in routes {
+            let proxied = requires_proxy(&route);
+            if attempted_proxy && !proxied { continue; }
+            attempted_proxy = proxied;
             let (dial, tcp) = match self.open(&route, Some(session.id())).await {
                 Ok(result) => result,
                 Err(error) => {
@@ -447,6 +465,14 @@ impl ViewerTarget {
     }
 }
 
+fn requires_proxy(route: &AccountRoute) -> bool {
+    match route {
+        AccountRoute::Lan { .. } => outbound_proxy::required(Scope::Direct),
+        AccountRoute::Relay(_) => outbound_proxy::required(Scope::Relay),
+        AccountRoute::Line { .. } => false,
+    }
+}
+
 fn no_route() -> DeskError {
     DeskError::Network("双方没有共同的可用线路".into())
 }
@@ -462,12 +488,14 @@ fn session_route(route: &AccountRoute) -> &'static str {
 impl ViewerRoute {
     pub fn label(&self) -> String {
         match &self.route {
+            AccountRoute::Lan { .. } if self.proxied_direct() => "局域网直连 · 出站代理 · 代理端 DNS".into(),
             AccountRoute::Lan { .. } => "局域网直连".into(),
             AccountRoute::Line { line, .. } => self
                 .account
                 .snapshot()
                 .and_then(|snapshot| snapshot.lines.iter().find(|item| item.id == *line).map(|item| item.name.clone()))
                 .unwrap_or_else(|| if line == "platform" || line.starts_with("pf_") { "公共网络".into() } else { "账号线路".into() }),
+            AccountRoute::Relay(_) if self.proxied_relay() => "平台中继 · 出站代理 · 代理端 DNS".into(),
             AccountRoute::Relay(_) => {
                 self.dial.path.as_ref().and_then(|path| *path.lock().unwrap()).map_or("平台中继", super::account_relay::path_label).into()
             }
@@ -505,6 +533,14 @@ impl ViewerRoute {
 
     pub fn datagram_endpoint(&self) -> SocketAddr {
         self.dial.endpoint
+    }
+
+    pub(super) fn proxied_relay(&self) -> bool {
+        matches!(self.route, AccountRoute::Relay(_)) && requires_proxy(&self.route)
+    }
+
+    pub(super) fn proxied_direct(&self) -> bool {
+        matches!(self.route, AccountRoute::Lan { .. }) && requires_proxy(&self.route)
     }
 
     pub(super) fn diagnostic_control_route(&self) -> super::app::DiagnosticControlRoute {

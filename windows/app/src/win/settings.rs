@@ -175,6 +175,8 @@ pub struct Settings {
     pub account_configured: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub synced_relay_enabled: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub outbound_proxies: std::collections::BTreeMap<String, String>,
     pub connections: Vec<Connection>,
 }
 
@@ -203,6 +205,7 @@ impl Default for Settings {
             account_storage_key: None,
             account_configured: false,
             synced_relay_enabled: false,
+            outbound_proxies: Default::default(),
             connections: Vec::new(),
         }
     }

@@ -40,6 +40,7 @@ pub use viewer_cursor::read_back_cursor;
 pub mod inject;
 mod lan_tools;
 pub mod pipeline;
+mod outbound_proxy;
 mod qr_dialog;
 mod relative_mouse;
 mod relay_dialog;

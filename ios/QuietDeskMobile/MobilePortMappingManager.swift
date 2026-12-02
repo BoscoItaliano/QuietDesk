@@ -244,7 +244,8 @@ public final class MobilePortMappingManager: ObservableObject {
                     target: target,
                     localPort: rule.localPort,
                     traffic: self.traffic,
-                    deviceID: localDeviceID
+                    deviceID: localDeviceID,
+                    outboundProxy: relayBridge == nil && tailnetBridge == nil ? try OutboundProxyRouting.proxy(.direct) : nil
                 )
                 self.install(ActiveEntry(viewer: viewer, relayBridge: relayBridge, tailnetBridge: tailnetBridge), for: id)
             } catch {
@@ -279,7 +280,8 @@ public final class MobilePortMappingManager: ObservableObject {
                     let viewer = try PortMappingViewer(host: route.endpoint.host, port: route.endpoint.port,
                                                        key: route.credential.pairingKey, target: target,
                                                        localPort: rule.localPort, traffic: self.traffic,
-                                                       deviceID: self.deviceStore.localIdentity.id)
+                                                       deviceID: self.deviceStore.localIdentity.id,
+                                                       outboundProxy: route.isDirect ? try OutboundProxyRouting.proxy(.direct) : nil)
                     self.install(ActiveEntry(viewer: viewer, accountRoute: route), for: id)
                 } catch {
                     route.close()

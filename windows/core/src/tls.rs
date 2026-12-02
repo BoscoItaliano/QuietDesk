@@ -116,6 +116,14 @@ pub async fn connect(host: &str, port: u16, key: &PairingKey) -> Result<SecureSt
     connect_to((host, port), key, None).await
 }
 
+pub async fn dial_device(host: &str, port: u16, key: &PairingKey, approved: Option<Uuid>) -> Result<SecureStream> {
+    let tcp = crate::outbound_proxy::connect(crate::outbound_proxy::Scope::Direct, host, port, HANDSHAKE_TIMEOUT).await?;
+    match approved {
+        Some(id) => connect_trusted_on(tcp, id, key).await,
+        None => connect_on(tcp, key).await,
+    }
+}
+
 /// Proves the existing pairing key on an established TCP transport.
 pub async fn connect_on(tcp: TcpStream, key: &PairingKey) -> Result<SecureStream> {
     let context = client_context(key, None, IDENTITY)?;
@@ -166,8 +174,12 @@ fn require_auxiliary_role(stream: SecureStream, role: AuxiliaryRole) -> Result<S
 /// as PSK and `"quietdesk-mapping-v1"` as PSK identity, matching `MediaSecureTransport.tlsParameters`
 /// (`roles: [.portMapping]`) in `Sources/QuietDeskCore/MediaSecureTransport.swift`.
 pub async fn connect_port_mapping(host: &str, port: u16, key: &PairingKey) -> Result<SecureStream> {
+    connect_port_mapping_on(dial_mapping(host, port).await?, key).await
+}
+
+pub(crate) async fn connect_port_mapping_on(tcp: TcpStream, key: &PairingKey) -> Result<SecureStream> {
     let context = mapping_context(key)?;
-    let stream = handshake(&context, dial_mapping(host, port).await?, false).await?;
+    let stream = handshake(&context, tcp, false).await?;
     require_mapping_role(stream)
 }
 

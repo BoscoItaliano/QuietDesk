@@ -23,6 +23,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use crate::outbound_proxy::{self, Scope};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket, lookup_host};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -695,9 +696,7 @@ fn relay_tls_context(endpoint: &RelayEndpoint, trust: &RelayTrust) -> Result<Ssl
 
 pub async fn connect_relay_tls(endpoint: &RelayEndpoint, trust: &RelayTrust) -> Result<SslStream<TcpStream>> {
     let context = relay_tls_context(endpoint, trust)?;
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((endpoint.host.as_str(), endpoint.port)))
-        .await
-        .map_err(|_| DeskError::Network("连接中继节点超时".into()))??;
+    let tcp = outbound_proxy::connect(Scope::Relay, &endpoint.host, endpoint.port, Duration::from_secs(10)).await?;
     tcp.set_nodelay(true)?;
 
     let mut ssl = Ssl::new(&context).map_err(|e| DeskError::platform(format!("Ssl::new: {e}")))?;
@@ -753,9 +752,7 @@ pub async fn probe_relay_certificate(endpoint: &RelayEndpoint) -> Result<RelayNo
     builder.set_verify(SslVerifyMode::NONE);
     let context = builder.build();
 
-    let tcp = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect((endpoint.host.as_str(), endpoint.port)))
-        .await
-        .map_err(|_| DeskError::Network("连接中继节点超时".into()))??;
+    let tcp = outbound_proxy::connect(Scope::Relay, &endpoint.host, endpoint.port, Duration::from_secs(8)).await?;
     tcp.set_nodelay(true)?;
 
     let mut ssl = Ssl::new(&context).map_err(|e| DeskError::platform(format!("Ssl::new: {e}")))?;
@@ -1643,7 +1640,7 @@ impl RelayViewerBridge {
         for _ in 0..4 {
             let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let port = tcp.local_addr()?.port();
-            if !config.udp_enabled {
+            if !config.udp_enabled || outbound_proxy::required(Scope::Relay) {
                 bound_pair = Some((tcp, None, port));
                 break;
             }
@@ -2346,7 +2343,7 @@ async fn run_host_registration_once(
                             });
                         }
                     }
-                    RelayOp::IncomingDatagram => {
+                    RelayOp::IncomingDatagram if !outbound_proxy::required(Scope::Relay) => {
                         if let (Some(id_vec), Some(key_vec), Some(_udp_port)) = (
                             msg.datagram_id.filter(|v| v.len() == 16),
                             msg.datagram_key.filter(|v| v.len() == 32),
