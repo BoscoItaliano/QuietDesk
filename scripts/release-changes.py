@@ -139,7 +139,6 @@ RELAY_ONLY_EXACT_FILES = frozenset({
 IGNORED_EXACT_FILES = frozenset({
     "scripts/browser-host-checks.cjs",
     "scripts/browser-account-checks.cjs",
-    "protocol/README.md",
     "README.md",
     "README.en.md",
     "AGENTS.md",
@@ -183,6 +182,12 @@ def classify_path(path: str) -> tuple[frozenset[str], str]:
     normalized = normalize_path(path)
     if not normalized:
         return frozenset(), "empty path"
+
+    if normalized.startswith("linux/") or normalized == "scripts/build-linux-client.sh":
+        return frozenset(), "Linux client packaged separately with build-linux-client.sh"
+
+    if normalized.startswith("protocol/") and normalized.endswith(".md"):
+        return frozenset(), "protocol documentation"
 
     # Shared across all 6 targets
     if normalized in ALL_TARGET_EXACT_FILES:
