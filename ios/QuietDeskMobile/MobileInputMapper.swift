@@ -1,6 +1,9 @@
 import Foundation
 import GameController
 import QuietDeskCore
+#if os(iOS)
+import UIKit
+#endif
 
 public enum MobileTouchMode: String, CaseIterable, Equatable, Sendable {
     /// Finger motion moves the pointer from its current position, including in letterboxed areas.
@@ -312,3 +315,23 @@ public enum MobileKeyMap {
         }
     }
 }
+
+#if os(iOS)
+extension CollaborationPoint {
+    static func mobileContact(id: UInt8, normalized: (Double, Double), pencil: UITouch?,
+                              in view: UIView) -> Self {
+        let x = UInt16((normalized.0 * 10_000).rounded())
+        let y = UInt16((normalized.1 * 10_000).rounded())
+        guard let pencil else { return .init(id: id, x: x, y: y) }
+        let pressure = pencil.maximumPossibleForce > 0 ? pencil.force / pencil.maximumPossibleForce : 0
+        let azimuth = pencil.azimuthAngle(in: view)
+        // UIKit azimuth points toward the cap in the view's right/down coordinate system.
+        let altitude = pencil.altitudeAngle
+        let tiltX = atan2(cos(altitude) * cos(azimuth), sin(altitude))
+        let tiltY = atan2(cos(altitude) * sin(azimuth), sin(altitude))
+        return .init(id: id, x: x, y: y, pressure: UInt16((min(1, max(0, pressure)) * 10_000).rounded()),
+                     tiltX: Int16((tiltX * 18_000 / .pi).rounded()),
+                     tiltY: Int16((tiltY * 18_000 / .pi).rounded()))
+    }
+}
+#endif

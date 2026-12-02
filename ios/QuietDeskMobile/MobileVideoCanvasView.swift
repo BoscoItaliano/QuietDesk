@@ -4,6 +4,7 @@ import CoreVideo
 import Foundation
 import QuietDeskCore
 #if os(iOS)
+import IOSurface
 import SwiftUI
 import UIKit
 #endif
@@ -16,16 +17,29 @@ public final class LatestMobileFrameMailbox: @unchecked Sendable {
     private var latestSample: CMSampleBuffer?
     private var latestDimensions: (width: Int, height: Int) = (0, 0)
     private var generation: UInt64 = 0
+    private var sampleStream: MediaStreamID?
+    private var connectionToken: UInt64 = 0
+
+    var activeConnectionToken: UInt64 { lock.withLock { connectionToken } }
+
+    func retireConnection() {
+        lock.withLock {
+            connectionToken &+= 1
+            latestSample = nil
+        }
+    }
 
     public init() {}
 
     @discardableResult
-    public func offer(_ pixelBuffer: CVPixelBuffer) -> Bool {
+    public func offer(_ pixelBuffer: CVPixelBuffer, stream: MediaStreamID? = nil,
+                      connectionToken: UInt64? = nil) -> Bool {
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
 
         return lock.withLock {
+            if let connectionToken, connectionToken != self.connectionToken { return false }
             let description: CMVideoFormatDescription
             if let cached = formatCache,
                cached.width == width, cached.height == height, cached.pixelFormat == pixelFormat {
@@ -71,17 +85,18 @@ public final class LatestMobileFrameMailbox: @unchecked Sendable {
                 )
             }
             latestSample = sample
+            sampleStream = stream
             latestDimensions = (width, height)
             generation &+= 1
             return true
         }
     }
 
-    public func takeLatest() -> (sample: CMSampleBuffer, width: Int, height: Int, generation: UInt64)? {
+    public func takeLatest() -> (sample: CMSampleBuffer, width: Int, height: Int, generation: UInt64, stream: MediaStreamID?)? {
         lock.withLock {
             guard let sample = latestSample else { return nil }
             latestSample = nil
-            return (sample, latestDimensions.width, latestDimensions.height, generation)
+            return (sample, latestDimensions.width, latestDimensions.height, generation, sampleStream)
         }
     }
 
@@ -98,6 +113,10 @@ final class MobileSampleBufferUIView: UIView {
     override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
 
     var sampleLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
+    var onDisplayedGeometry: ((Int, Int, MediaStreamID?) -> Void)?
+    private var submittedGeometry: (width: Int, height: Int, stream: MediaStreamID)?
+    private var awaitingDisplay: [CVPixelBuffer] = []
+    private var provedGeometry = false
     private var displayLink: CADisplayLink?
     private weak var mailbox: LatestMobileFrameMailbox?
 
@@ -124,6 +143,7 @@ final class MobileSampleBufferUIView: UIView {
     func detach() {
         displayLink?.invalidate()
         displayLink = nil
+        invalidateDisplayedGeometry()
         if #available(iOS 18.0, *) {
             sampleLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         } else {
@@ -132,23 +152,65 @@ final class MobileSampleBufferUIView: UIView {
     }
 
     @objc private func stepDisplayLink() {
+        confirmDisplayedGeometry()
         guard let mailbox, let item = mailbox.takeLatest() else { return }
         if #available(iOS 18.0, *) {
             let renderer = sampleLayer.sampleBufferRenderer
             if renderer.status == .failed {
+                invalidateDisplayedGeometry()
                 renderer.flush()
             }
             if renderer.isReadyForMoreMediaData {
                 renderer.enqueue(item.sample)
+                trackSubmission(item.sample, width: item.width, height: item.height, stream: item.stream)
             }
         } else {
             if sampleLayer.status == .failed {
+                invalidateDisplayedGeometry()
                 sampleLayer.flush()
             }
             if sampleLayer.isReadyForMoreMediaData {
                 sampleLayer.enqueue(item.sample)
+                trackSubmission(item.sample, width: item.width, height: item.height, stream: item.stream)
             }
         }
+    }
+
+    private func trackSubmission(_ sample: CMSampleBuffer, width: Int, height: Int, stream: MediaStreamID?) {
+        guard onDisplayedGeometry != nil else { return }
+        guard let stream else {
+            invalidateDisplayedGeometry()
+            return
+        }
+        if submittedGeometry?.stream != stream || submittedGeometry?.width != width || submittedGeometry?.height != height {
+            invalidateDisplayedGeometry()
+            submittedGeometry = (width, height, stream)
+        }
+        guard !provedGeometry, let pixel = CMSampleBufferGetImageBuffer(sample) else { return }
+        awaitingDisplay.append(pixel)
+        if awaitingDisplay.count > 4 { awaitingDisplay.removeFirst() }
+    }
+
+    private func invalidateDisplayedGeometry() {
+        if provedGeometry { onDisplayedGeometry?(0, 0, nil) }
+        submittedGeometry = nil
+        awaitingDisplay.removeAll()
+        provedGeometry = false
+    }
+
+    private func confirmDisplayedGeometry() {
+        guard #available(iOS 17.4, *), let geometry = submittedGeometry, !awaitingDisplay.isEmpty,
+              let displayed = sampleLayer.sampleBufferRenderer.displayedPixelBuffer() else { return }
+        let displayedSurface = surfaceID(displayed)
+        guard awaitingDisplay.contains(where: { $0 === displayed || (displayedSurface != nil && surfaceID($0) == displayedSurface) })
+        else { return }
+        awaitingDisplay.removeAll()
+        provedGeometry = true
+        onDisplayedGeometry?(geometry.width, geometry.height, geometry.stream)
+    }
+
+    private func surfaceID(_ pixel: CVPixelBuffer) -> IOSurfaceID? {
+        CVPixelBufferGetIOSurface(pixel).map { IOSurfaceGetID($0.takeUnretainedValue()) }
     }
 
     deinit {

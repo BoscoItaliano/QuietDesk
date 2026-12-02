@@ -12,6 +12,7 @@ struct MobileInteractiveStageRepresentable: UIViewControllerRepresentable {
     @ObservedObject var session: MobileViewerSession
     let mapping: MobileStageMapping
     let virtualMouseExpanded: Bool
+    var surfaceBlocked = false
     @Binding var keyboardPresented: Bool
     @Binding var zoomScale: CGFloat
     @Binding var landscape: Bool
@@ -40,7 +41,7 @@ struct MobileInteractiveStageRepresentable: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ vc: MobileStageViewController, context: Context) {
-        vc.syncSessionState(virtualMouseExpanded: virtualMouseExpanded)
+        vc.syncSessionState(virtualMouseExpanded: virtualMouseExpanded, surfaceBlocked: surfaceBlocked)
         vc.setKeyboardPresented(keyboardPresented)
         if zoomScale == 1.0 && vc.currentZoomScale > 1.01 {
             vc.resetZoom()
@@ -69,6 +70,12 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     var onKeyboardVisibilityChanged: ((Bool) -> Void)?
     var onOrientationChanged: ((Bool) -> Void)?
 
+    private lazy var collaborationSurface = MobileCollaborationSurface(
+        collaboration: session.collaboration,
+        map: { [weak self] point, clamp in self?.normalizedPoint(for: point, clamp: clamp) }
+    )
+    private let inkLayer = CAShapeLayer()
+    private var drawnInkVersion: UInt64?
     private let zoomContainer = UIView()
     private let videoView = MobileSampleBufferUIView()
     private let cursorImageView = UIImageView()
@@ -105,7 +112,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     }
 
     override var prefersPointerLocked: Bool {
-        pointerLocked && session.effectiveCanControl && session.supportsRelativeMouse
+        pointerLocked && session.collaboration.mode == .mouse && session.effectiveCanControl && session.supportsRelativeMouse
     }
 
     override func viewDidLoad() {
@@ -118,7 +125,23 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         view.addSubview(zoomContainer)
 
         videoView.attach(mailbox: session.mailbox)
+        if #available(iOS 17.4, *) {
+            videoView.onDisplayedGeometry = { [weak session] width, height, stream in
+                session?.presentedCollaborationFrame(width: width, height: height, stream: stream)
+            }
+        }
         zoomContainer.addSubview(videoView)
+        inkLayer.strokeColor = UIColor.systemYellow.cgColor
+        inkLayer.fillColor = nil
+        inkLayer.lineWidth = 3
+        inkLayer.lineCap = .round
+        inkLayer.lineJoin = .round
+        videoView.layer.addSublayer(inkLayer)
+
+        view.addSubview(collaborationSurface)
+        let pencil = UIPencilInteraction()
+        pencil.delegate = collaborationSurface
+        collaborationSurface.addInteraction(pencil)
 
         setupFallbackCursor()
         cursorImageView.contentMode = .scaleToFill
@@ -133,6 +156,10 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        if collaborationSurface.frame != view.bounds {
+            collaborationSurface.cancelContacts()
+            collaborationSurface.frame = view.bounds
+        }
         layoutVideoAspectFit()
         updateCursorOverlayPosition()
         reportOrientation()
@@ -146,6 +173,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        collaborationSurface.cancelContacts()
         finishTwoFingerGesture(cancelled: true)
         if oneFingerPanMode == .directTouch || longPressMode != nil {
             session.setMouseDown(false, button: 0)
@@ -163,7 +191,12 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         videoView.detach()
     }
 
-    func syncSessionState(virtualMouseExpanded: Bool) {
+    func syncSessionState(virtualMouseExpanded: Bool, surfaceBlocked: Bool) {
+        collaborationSurface.sync(blocked: surfaceBlocked)
+        let mouseMode = session.collaboration.mode == .mouse
+        for gesture in view.gestureRecognizers ?? [] where gesture.isEnabled != mouseMode {
+            gesture.isEnabled = mouseMode
+        }
         self.virtualMouseExpanded = virtualMouseExpanded
         if previousTouchMode != session.touchMode || (!session.effectiveCanControl && twoFingerRoute == .remoteScroll) {
             finishTwoFingerGesture(cancelled: true)
@@ -196,6 +229,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     func resetZoom() {
         currentZoomScale = 1.0
         panOffset = .zero
+        collaborationSurface.cancelContacts()
         applyZoomTransform(animated: true)
         onZoomChanged?(1.0)
     }
@@ -222,7 +256,28 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         zoomContainer.bounds = view.bounds
         zoomContainer.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
         videoView.frame = videoContentRect()
+        redrawInk()
         applyZoomTransform(animated: false)
+    }
+
+    private func redrawInk() {
+        let collaboration = session.collaboration
+        guard inkLayer.frame != videoView.bounds || drawnInkVersion != collaboration.inkVersion else { return }
+        inkLayer.frame = videoView.bounds
+        drawnInkVersion = collaboration.inkVersion
+        let path = UIBezierPath()
+        func location(_ point: CollaborationPoint) -> CGPoint {
+            CGPoint(x: CGFloat(point.x) * inkLayer.bounds.width / 10_000,
+                    y: CGFloat(point.y) * inkLayer.bounds.height / 10_000)
+        }
+        for batch in collaboration.remoteInk + collaboration.localInk {
+            guard let first = batch.first else { continue }
+            let start = location(first)
+            path.move(to: start)
+            if batch.count == 1 { path.addLine(to: CGPoint(x: start.x + 0.01, y: start.y)) }
+            for point in batch.dropFirst() { path.addLine(to: location(point)) }
+        }
+        inkLayer.path = path.cgPath
     }
 
     private func applyZoomTransform(animated: Bool) {
@@ -276,7 +331,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
 
     private func updateCursorOverlayPosition() {
         let showsDirectCursor = session.cursorEnabled && (virtualMouseExpanded || GCMouse.current != nil)
-        let shouldShow = session.effectiveCanControl && (session.touchMode == .trackpad || showsDirectCursor)
+        let shouldShow = session.collaboration.mode == .mouse && session.effectiveCanControl && (session.touchMode == .trackpad || showsDirectCursor)
         cursorImageView.isHidden = !shouldShow
         guard shouldShow else { return }
 
@@ -300,7 +355,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         }
     }
 
-    private func normalizedPoint(for locationInView: CGPoint, clamp: Bool = false) -> (Double, Double)? {
+    func normalizedPoint(for locationInView: CGPoint, clamp: Bool = false) -> (Double, Double)? {
         let localInContainer = zoomContainer.convert(locationInView, from: view)
         let rect = videoView.frame
         guard rect.width > 1, rect.height > 1 else { return nil }
@@ -324,6 +379,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
               orientation != .unknown else { return }
         let landscape = orientation.isLandscape
         guard landscape != previousLandscape else { return }
+        collaborationSurface.cancelContacts()
         previousLandscape = landscape
         onOrientationChanged?(landscape)
     }
@@ -672,7 +728,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         var primaryDown = false
         input.mouseMovedHandler = { [weak self] _, dx, dy in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.session.collaboration.mode == .mouse else { return }
                 // GCMouse Y-axis is positive upward; remote screen Y is positive downward.
                 self.session.sendRelativeMouseDelta(dx: Double(dx), dy: Double(-dy), dragging: primaryDown)
                 self.updateCursorOverlayPosition()
@@ -681,22 +737,26 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
             primaryDown = pressed
             Task { @MainActor [weak self] in
-                self?.session.setMouseDown(pressed, button: 0)
+                guard let self, self.session.collaboration.mode == .mouse else { return }
+                self.session.setMouseDown(pressed, button: 0)
             }
         }
         input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
             Task { @MainActor [weak self] in
-                self?.session.setMouseDown(pressed, button: 1)
+                guard let self, self.session.collaboration.mode == .mouse else { return }
+                self.session.setMouseDown(pressed, button: 1)
             }
         }
         input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
             Task { @MainActor [weak self] in
-                self?.session.setMouseDown(pressed, button: 2)
+                guard let self, self.session.collaboration.mode == .mouse else { return }
+                self.session.setMouseDown(pressed, button: 2)
             }
         }
         input.scroll.valueChangedHandler = { [weak self] _, scrollX, scrollY in
             Task { @MainActor [weak self] in
-                self?.session.sendScroll(deltaX: Double(scrollX * 18), deltaY: Double(scrollY * 18))
+                guard let self, self.session.collaboration.mode == .mouse else { return }
+                self.session.sendScroll(deltaX: Double(scrollX * 18), deltaY: Double(scrollY * 18))
             }
         }
     }

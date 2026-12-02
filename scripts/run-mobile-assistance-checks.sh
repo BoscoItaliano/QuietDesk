@@ -37,6 +37,7 @@ swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
         ios/QuietDeskMobile/MobileAudioPlayer.swift \
         ios/QuietDeskMobile/MobileClipboardCoordinator.swift \
         ios/QuietDeskMobile/MobileCoreSession.swift \
+        ios/QuietDeskMobile/MobileCollaboration.swift \
         ios/QuietDeskMobile/MobileCredentialStore.swift \
         ios/QuietDeskMobile/MobileInputMapper.swift \
         ios/QuietDeskMobile/MobilePortMappingManager.swift \

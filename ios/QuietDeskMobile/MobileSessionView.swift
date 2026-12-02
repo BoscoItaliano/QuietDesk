@@ -141,12 +141,13 @@ struct MobileSessionContainerView: View {
                     session: session,
                     mapping: mapping,
                     virtualMouseExpanded: virtualMouseExpanded && showVirtualMouse && !controlsHidden && keyboardMode == nil,
+                    surfaceBlocked: operationsVisible || scenePhase != .active || !connected,
                     keyboardPresented: $keyboardPresented,
                     zoomScale: $zoomScale,
                     landscape: $landscape
                 )
                 .allowsHitTesting(!operationsVisible)
-                if session.effectiveCanControl && !operationsVisible && !controlsHidden && keyboardMode == nil &&
+                if session.collaboration.mode == .mouse && session.effectiveCanControl && !operationsVisible && !controlsHidden && keyboardMode == nil &&
                     ((session.touchMode == .directTouch && showVirtualMouse) ||
                      (session.touchMode == .trackpad && showPointerButtons)) {
                     MobilePointerAids(session: session, mapping: mapping, landscape: landscape,
@@ -178,6 +179,11 @@ struct MobileSessionContainerView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .topTrailing) { stageStatus }
+            .overlay(alignment: .bottomLeading) {
+                if connected && !operationsVisible && !controlsHidden && keyboardMode == nil {
+                    collaborationControls
+                }
+            }
             .overlay(alignment: .topLeading) {
                 let state = session.sessionTools.recordingState
                 if state.canStop || state == .finalizing, let status = state.label {
@@ -202,6 +208,34 @@ struct MobileSessionContainerView: View {
             } else if shortcutsVisible && connected && !controlsHidden {
                 MobileKeyboardAccessoryBar(session: session) { passwordSheet = true }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var collaborationControls: some View {
+        let available = MobileCollaboration.Mode.allCases.filter { session.collaboration.allows($0) }
+        if available.count > 1 {
+            Menu {
+                Picker("输入模式", selection: Binding(get: { session.collaboration.mode },
+                                                    set: session.selectCollaborationMode)) {
+                    ForEach(available, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+                }
+                if session.collaboration.mode == .annotation {
+                    Button(session.collaboration.marksEnabled ? "暂停画笔" : "继续画笔") {
+                        session.collaboration.toggleMarker()
+                    }
+                    Button("清除我的标注", systemImage: "trash") { session.collaboration.clearInk() }
+                }
+            } label: {
+                Label(session.collaboration.mode == .annotation && !session.collaboration.marksEnabled
+                      ? "标注已暂停" : session.collaboration.mode.rawValue, systemImage: "hand.point.up.left")
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+            }
+            .accessibilityLabel("输入模式")
+            .accessibilityValue(session.collaboration.mode.rawValue)
+            .background(.regularMaterial, in: Capsule())
+            .padding(8)
         }
     }
 
