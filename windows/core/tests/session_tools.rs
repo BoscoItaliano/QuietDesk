@@ -150,7 +150,11 @@ async fn recording_denial_and_withdrawal_skip_the_writer() {
         panic!("expected pending request");
     };
     assert!(host.decide(expiring, true, now + Duration::from_secs(30)).unwrap().is_none());
-    assert!(viewer.expire(now + Duration::from_secs(30)));
+    let in_flight = host.decide(expiring, true, now + Duration::from_secs(29)).unwrap().unwrap();
+    assert_eq!(viewer.receive(&in_flight, now + Duration::from_secs(30)).unwrap(), None);
+    assert!(viewer.ticket().is_none());
+    let timeout_stop = viewer.expire(now + Duration::from_secs(30)).unwrap().unwrap();
+    assert_eq!(host.receive(&timeout_stop, now + Duration::from_secs(31)).unwrap(), Some(Event::Stopped));
 }
 
 #[tokio::test]

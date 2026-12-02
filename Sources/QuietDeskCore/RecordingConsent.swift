@@ -40,7 +40,6 @@ public struct RecordingConsent {
     }
 
     public mutating func request(remoteAudio: Bool = false, now: ContinuousClock.Instant = .now) throws -> Message? {
-        expire(now: now)
         guard role == .viewer, current == nil else { return nil }
         let packet = Packet(sessionID: sessionID, request: lastRequest + 1, remoteAudio: remoteAudio)
         let message = try Wire.json(.recordingRequest, packet)
@@ -50,8 +49,7 @@ public struct RecordingConsent {
     }
 
     public mutating func decide(_ ticket: RecordingTicket, allow: Bool, now: ContinuousClock.Instant = .now) throws -> Message? {
-        expire(now: now)
-        guard role == .host, let current, !current.approved, ticket == token(for: current) else { return nil }
+        guard role == .host, let current, !current.approved, now < current.deadline, ticket == token(for: current) else { return nil }
         let message = try Wire.json(.recordingDecision, Packet(sessionID: sessionID, request: current.number, allowed: allow))
         resolve(allow)
         return message
@@ -65,11 +63,10 @@ public struct RecordingConsent {
 
     public mutating func invalidate() { current = nil }
 
-    @discardableResult
-    public mutating func expire(now: ContinuousClock.Instant = .now) -> Bool {
-        guard let current, !current.approved, now >= current.deadline else { return false }
-        invalidate()
-        return true
+    /// Send the returned stop on the control connection when the pending timer fires.
+    public mutating func expire(now: ContinuousClock.Instant = .now) throws -> Message? {
+        guard let current, !current.approved, now >= current.deadline else { return nil }
+        return try stop()
     }
 
     public var ticket: RecordingTicket? {
@@ -87,7 +84,6 @@ public struct RecordingConsent {
     public mutating func receive(_ message: Message, now: ContinuousClock.Instant = .now) throws -> RecordingConsentEvent? {
         let packet = try Wire.readJSON(Packet.self, message.payload)
         guard packet.sessionID == sessionID else { throw DeskError.invalid("录制会话不匹配") }
-        expire(now: now)
         switch (message.kind, role, packet.remoteAudio, packet.allowed) {
         case (.recordingRequest, .host, let audio?, nil):
             guard packet.request > lastRequest else { return nil }
@@ -96,7 +92,7 @@ public struct RecordingConsent {
             begin(packet.request, remoteAudio: audio, now: now)
             return .requested(RecordingTicket(sessionID: sessionID, request: packet.request), remoteAudio: audio)
         case (.recordingDecision, .viewer, nil, let allowed?):
-            guard let current, current.number == packet.request, !current.approved else { return nil }
+            guard let current, current.number == packet.request, !current.approved, now < current.deadline else { return nil }
             resolve(allowed)
             return .decided(allowed)
         case (.recordingStop, _, nil, nil):

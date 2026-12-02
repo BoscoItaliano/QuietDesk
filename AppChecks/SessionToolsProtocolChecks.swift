@@ -166,7 +166,13 @@ struct SessionToolsProtocolChecks {
             preconditionFailure("expected pending request")
         }
         let expires = try host.decide(expiring, allow: true, now: now + .seconds(30))
-        precondition(expires == nil && viewer.expire(now: now + .seconds(30)))
+        precondition(expires == nil)
+        let inFlight = try host.decide(expiring, allow: true, now: now + .seconds(29))!
+        let lateApproval = try viewer.receive(inFlight, now: now + .seconds(30))
+        precondition(lateApproval == nil && viewer.ticket == nil)
+        let timeoutStop = try viewer.expire(now: now + .seconds(30))!
+        let hostResult = try host.receive(timeoutStop, now: now + .seconds(31))
+        precondition(hostResult == .stopped)
     }
 
     static func checkSummary() throws {

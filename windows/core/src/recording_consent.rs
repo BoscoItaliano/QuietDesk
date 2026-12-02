@@ -59,7 +59,6 @@ impl RecordingConsent {
     }
 
     pub fn request(&mut self, remote_audio: bool, now: Instant) -> Result<Option<Message>> {
-        self.expire(now);
         if self.role != RecordingRole::Viewer || self.current.is_some() {
             return Ok(None);
         }
@@ -71,9 +70,8 @@ impl RecordingConsent {
     }
 
     pub fn decide(&mut self, ticket: RecordingTicket, allow: bool, now: Instant) -> Result<Option<Message>> {
-        self.expire(now);
         let Some(current) = &self.current else { return Ok(None) };
-        if self.role != RecordingRole::Host || current.approved || ticket != self.token(current.number) {
+        if self.role != RecordingRole::Host || current.approved || now >= current.deadline || ticket != self.token(current.number) {
             return Ok(None);
         }
         let message = self.message(MessageKind::RecordingDecision, current.number, None, Some(allow))?;
@@ -89,12 +87,9 @@ impl RecordingConsent {
         self.current = None;
     }
 
-    pub fn expire(&mut self, now: Instant) -> bool {
-        let expired = self.current.as_ref().is_some_and(|current| !current.approved && now >= current.deadline);
-        if expired {
-            self.invalidate();
-        }
-        expired
+    /// Send the returned stop on the control connection when the pending timer fires.
+    pub fn expire(&mut self, now: Instant) -> Result<Option<Message>> {
+        if self.current.as_ref().is_some_and(|current| !current.approved && now >= current.deadline) { self.stop() } else { Ok(None) }
     }
 
     pub fn ticket(&self) -> Option<RecordingTicket> {
@@ -113,7 +108,6 @@ impl RecordingConsent {
         if packet.session_id != self.session_id {
             return Err(DeskError::invalid("录制会话不匹配"));
         }
-        self.expire(now);
         match (message.kind, self.role, packet.remote_audio, packet.allowed) {
             (MessageKind::RecordingRequest, RecordingRole::Host, Some(audio), None) => {
                 if packet.request <= self.last_request {
@@ -127,7 +121,7 @@ impl RecordingConsent {
                 Ok(Some(RecordingConsentEvent::Requested { ticket: self.token(packet.request), remote_audio: audio }))
             }
             (MessageKind::RecordingDecision, RecordingRole::Viewer, None, Some(allowed)) => {
-                if !self.current.as_ref().is_some_and(|current| current.number == packet.request && !current.approved) {
+                if !self.current.as_ref().is_some_and(|current| current.number == packet.request && !current.approved && now < current.deadline) {
                     return Ok(None);
                 }
                 self.resolve(allowed);

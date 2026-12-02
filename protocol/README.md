@@ -125,7 +125,9 @@ Capabilities 2 and 3 enable viewer-to-host request 54, host-to-viewer decision
 UInt64 `request` scoped to the connection. A request also carries Boolean
 `remoteAudio`, false by default at the local viewer. A decision carries
 Boolean `allowed`. Stop has no additional fields. There is one active consent
-exchange and a 30-second local pending deadline at each end. A host UI response
+exchange and a 30-second local pending deadline at each end. Schedule
+`expire` at that deadline and send the returned stop to clear the peer state,
+including when an approval was already in flight. A host UI response
 must use the ticket from that request. On the host, authorize view and
 recording at request time and recheck the original permission ticket before
 approval. Hold the recording indicator at both endpoints during the authorized
