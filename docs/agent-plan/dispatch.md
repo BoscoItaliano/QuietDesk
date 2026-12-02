@@ -88,7 +88,7 @@
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
 | [RWP-55　Linux 工程、打包与账号内核接入](cards/RWP-55.md) | Linux | RWP-01 | Linux 原生 CLI、账户桥与 amd64 deb 已合入；尝试联网需真实 Linux 验证 |
-| [RWP-56　Linux 原生主控](cards/RWP-56.md) | Linux | RWP-55 | 主控窗口与 Debian 构建入口已合入，完整桌面 ELF、包和 Wayland 正在复验 |
+| [RWP-56　Linux 原生主控](cards/RWP-56.md) | Linux | RWP-55 | Ubuntu ARM64 GNU ELF、桌面 deb 及 X11/Weston 的 TLS 首帧、控制撤销与会话结束已实测，amd64 桌面包和实机互通待验 |
 | [RWP-57　Linux X11 被控](cards/RWP-57.md) | Linux | RWP-55 | 待领取 |
 | [RWP-58　Wayland 被控与恢复边界](cards/RWP-58.md) | Linux | RWP-55 | 待领取 |
 | [RWP-59　浏览器端到端互通原型](cards/RWP-59.md) | Web | RWP-01 | 双浏览器原型已验；新版主机 WebRTC 配对方案已选定 |

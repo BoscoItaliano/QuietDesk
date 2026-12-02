@@ -11,7 +11,7 @@ sudo apt install build-essential cmake perl pkg-config python3 dpkg-dev libsdl2-
 ./scripts/build-linux-client.sh amd64
 ```
 
-Select `arm64` on an arm64 build host. The package depends on the distro's SDL2 and FFmpeg shared libraries and Zenity for SDL dialogs on Wayland. Build against the intended distribution's library ABI. Set `QUIETDESK_LINUX_CLI_ONLY=1` to build the RWP-55-style CLI package with the appropriate Rust Linux musl target and matching C toolchain.
+Select `arm64` on an arm64 build host. The package depends on the distro's SDL2 and FFmpeg shared libraries. It also declares the EGL and OpenGL ES loaders used by the Wayland renderer and Zenity for SDL dialogs on Wayland. Build against the intended distribution's library ABI. Set `QUIETDESK_LINUX_CLI_ONLY=1` to build the RWP-55-style CLI package with the appropriate Rust Linux musl target and matching C toolchain.
 
 The package and its SHA-256 checksum go into `outputs/linux-client/`. Use `SOURCE_DATE_EPOCH` to set a fixed package timestamp. The default is the source commit timestamp, or zero when building from an archive without Git metadata. Byte-for-byte comparison also depends on the compiler versions, dependency cache paths, and build directory. The package builder normalizes archive ownership and timestamps.
 
