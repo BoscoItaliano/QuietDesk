@@ -226,9 +226,11 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
             "deviceName": "Synthetic Android host", "deviceId": host.device.uuid.uuidString,
             "accountSharing": true, "pairingCode": "", "port": 0, "screenWidth": 320, "screenHeight": 240,
             "allowControl": false, "audioEnabled": false, "clipboardEnabled": false,
+            "storageDir": directory.appendingPathComponent("host-files").path,
         ])
         guard started["ok"] as? Bool == true, let handle = (started["handle"] as? NSNumber)?.uint64Value,
-              let port = (started["localPort"] as? NSNumber)?.uint16Value else {
+              let port = (started["localPort"] as? NSNumber)?.uint16Value,
+              let hostPort = NWEndpoint.Port(rawValue: port) else {
             throw MobileCheckFailure("Failed to start the synthetic Android ID host")
         }
         defer { android.hostStop(handle) }
@@ -295,13 +297,21 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
                             udpEnabled: false, autoReconnect: false, handshakeTimeout: 6))
         try await AccountIDConnection.begin(sid, role: .viewer, route: .relay, through: viewer)
         try await receiveAndroidHostVideo(session, android: android, handle: handle, frames: try framesForAndroidHost(packets))
+        // Offer the standalone roles with the issued key and ID so the host enforces the scope.
+        let standaloneOffer = try AccountSessionCredential(id: credential.id, key: credential.key, scope: .full,
+                                                           exp: credential.exp, persistent: credential.persistent)
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: hostPort)
+        for role in [MediaChannelRole.fileTransfer, .portMapping] {
+            try await rejectAndroidHostKey(standaloneOffer.pairingKey, endpoint: endpoint, role: role,
+                                           reason: "Android desktop credential authenticated the \(role) channel")
+        }
         session.disconnect()
         try await AccountIDConnection.end(sid, result: .ok, through: viewer)
         let changed: String = try await pollAndroidAccountHost("afterSession rotates the Android temporary code") {
             let state: AccountStateSnapshot = try await android.call("account.state", params: AccountStateParameters())
             return state.idConnect.flatMap { $0.code != before && !$0.code.isEmpty ? $0.code : nil }
         }
-        print("PASS Android host denied and approved verified ID requests, streamed desktop video to Swift, and rotated the code")
+        print("PASS Android host denied and approved verified ID requests, streamed desktop video, rejected standalone roles, and rotated the code")
 
         let lockout = try MobileAccountManager(dylibPath: tailnetLibrary, directory: directory.appendingPathComponent("lockout"),
                                                storageKey: PairingKey.generate().data)
