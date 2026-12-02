@@ -77,4 +77,20 @@ func runSessionClockChecks() {
         try check(pending.tick(now: 60).isEmpty, "A pending probe expired at resume")
         try check(!pending.tick(now: 61).isEmpty && pending.lastReason == .probeTimeout, "Probe lost its timeout")
     }
+    run("An overdue video trial waits for local scheduling and the pending retry") {
+        var policy = MediaPathPolicy(capable: true, now: 0)
+        _ = policy.tick(now: 0)
+        guard let probe = policy.probeID else { throw CheckFailure("No probe") }
+        _ = policy.probeSucceeded(id: probe, now: 0.1)
+        policy.allowLivenessRecovery(now: 2.1)
+        policy.receivedPong(epoch: policy.epoch, now: 2.2)
+        try check(policy.tick(now: 2.3).isEmpty, "A pre-stall deadline spent the video failure budget")
+        policy.receivedPong(epoch: policy.epoch, now: 3)
+        try check(policy.tick(now: 3.2, allowTrialTimeout: false).isEmpty && policy.udpMediaFailures == 0,
+                  "An overdue deadline spent the budget while the coordinator was retrying")
+        try check(policy.tick(now: 3.3) == [.reduceLoad(.network), .retryUDP],
+                  "An observable silent trial lost its timeout")
+        try check(policy.tick(now: 4.1, allowTrialTimeout: false) == [.selectPath(.tcp, epoch: 2, reason: .noPong)],
+                  "A pending media retry suppressed lost UDP liveness")
+    }
 }

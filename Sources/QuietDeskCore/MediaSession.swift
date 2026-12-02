@@ -1382,7 +1382,7 @@ public final class MediaSession: @unchecked Sendable {
         transaction = nil; clearDatagrams()
         refreshInteractiveDatagramAvailability()
         if side == .viewer {
-            retryAt = SessionClock.now + (retry ? 0.5 : 0)
+            retryAt = retry ? SessionClock.now + 0.5 : 0
             retryPath = retry ? pending.path : nil
             collectLoss(abandoning: true)
             // A failed UDP attempt settles its lost fragments only now; report them before any switch.
@@ -2032,7 +2032,9 @@ public final class MediaSession: @unchecked Sendable {
                     handleActions(actions)
                 }
             }
-            if udpAvailable, transaction == nil || SessionClock.uptime - lastPongAt >= 1 { handleActions(policy.tick(now: now)) }
+            if udpAvailable, transaction == nil || uptime - lastPongAt >= 1 {
+                handleActions(policy.tick(now: now, allowTrialTimeout: transaction == nil && retryAt == 0))
+            }
             if transaction == nil, now >= retryAt {
                 if retryAt > 0 {
                     if retryPath == .udp, !udpVerified, udpPeer != nil {
@@ -2124,6 +2126,7 @@ public final class MediaSession: @unchecked Sendable {
             case .selectPath(let path, _, let reason):
                 if path == .tcp, reason == .noPong { retireDatagramPath() }
                 if transaction != nil { abortTransaction(retry: false) }
+                else { retryAt = 0; retryPath = nil }
                 beginSwitch(path == .udp ? .udp : videoBound ? .tcp : .shared, cause: .policy(reason))
             case .reduceLoad(let bottleneck): reportReduction(bottleneck, localNetwork: localNetwork)
             case .retryUDP:
