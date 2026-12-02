@@ -467,6 +467,39 @@ final class RemoteCanvas: NSView {
         guard let point = penPoint(event) else { collaboration?.endPen(); return }
         collaboration?.updatePen(point)
     }
+    private let displayWindowCover = CALayer()
+    var onDisplayWindowReadyChanged: (() -> Void)?
+    private var confirmedDisplayWindowSelection = false
+    var requiresDisplayWindowBinding = false {
+        didSet {
+            confirmedDisplayWindowSelection = false
+            updateDisplayWindowCover()
+        }
+    }
+
+    var displayWindowReady: Bool {
+        guard requiresDisplayWindowBinding else { return true }
+        guard confirmedDisplayWindowSelection, let state = annotationDeclaration,
+              let stream = displayStream, state.canvasBinding?.stream == stream,
+              let geometry = provedAnnotationGeometry else { return false }
+        return geometry.stream == stream && geometry.width == state.width && geometry.height == state.height
+    }
+
+    func confirmDisplayWindowSelection() {
+        confirmedDisplayWindowSelection = true
+        updateDisplayWindowCover()
+    }
+
+    private func updateDisplayWindowCover() {
+        let ready = displayWindowReady
+        guard displayWindowCover.isHidden != ready else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayWindowCover.isHidden = ready
+        CATransaction.commit()
+        onDisplayWindowReadyChanged?()
+    }
+
     private var annotationDeclaration: VideoStreamState?
     private var annotationDisplayCandidates: [CVPixelBuffer] = []
     private var provedAnnotationGeometry: (stream: MediaStreamID, width: Int, height: Int)?
@@ -479,31 +512,38 @@ final class RemoteCanvas: NSView {
            new <= old { return }
         annotationDeclaration = state?.canvasBinding != nil ? state : nil
         collaboration?.setCanvas(0)
+        updateDisplayWindowCover()
         updateAnnotationReadiness()
         if waitingForAnnotationPresentation { ensureDisplayLink()?.isPaused = false }
     }
 
     private func updateAnnotationReadiness() {
-        guard #available(macOS 14.4, *), let collaboration, window?.isVisible == true,
+        guard window?.isVisible == true,
               let stream = displayStream,
               let frame = annotationDisplayCandidates.last else { return }
         let width = CVPixelBufferGetWidth(frame)
         let height = CVPixelBufferGetHeight(frame)
         if provedAnnotationGeometry?.stream != stream || provedAnnotationGeometry?.width != width
             || provedAnnotationGeometry?.height != height {
-            guard let displayed = videoLayer.sampleBufferRenderer.displayedPixelBuffer(),
-                  CVPixelBufferGetWidth(displayed) == width, CVPixelBufferGetHeight(displayed) == height else { return }
-            let surface = CVPixelBufferGetIOSurface(displayed).map { IOSurfaceGetID($0.takeUnretainedValue()) }
-            guard annotationDisplayCandidates.contains(where: { candidate in
-                candidate === displayed || surface.map { id in
-                    CVPixelBufferGetIOSurface(candidate).map { IOSurfaceGetID($0.takeUnretainedValue()) } == id
-                } == true
-            }) else { return }
+            if #available(macOS 14.4, *) {
+                guard let displayed = videoLayer.sampleBufferRenderer.displayedPixelBuffer(),
+                      CVPixelBufferGetWidth(displayed) == width, CVPixelBufferGetHeight(displayed) == height else { return }
+                let surface = CVPixelBufferGetIOSurface(displayed).map { IOSurfaceGetID($0.takeUnretainedValue()) }
+                guard annotationDisplayCandidates.contains(where: { candidate in
+                    candidate === displayed || surface.map { id in
+                        CVPixelBufferGetIOSurface(candidate).map { IOSurfaceGetID($0.takeUnretainedValue()) } == id
+                    } == true
+                }) else { return }
+            } else {
+                // macOS 14.0–14.3 lacks a presented-surface API; this frame was enqueued after the old stream was flushed.
+                guard requiresDisplayWindowBinding, displayedFrame === frame else { return }
+            }
             provedAnnotationGeometry = (stream, width, height)
         }
         guard let state = annotationDeclaration, state.canvasBinding?.stream == stream,
               state.width == width, state.height == height else { return }
-        collaboration.setCanvas(state.canvasGeneration ?? 0)
+        updateDisplayWindowCover()
+        if displayWindowReady, #available(macOS 14.4, *) { collaboration?.setCanvas(state.canvasGeneration ?? 0) }
     }
 
     private var waitingForAnnotationPresentation: Bool {
@@ -710,6 +750,10 @@ final class RemoteCanvas: NSView {
         layer?.backgroundColor = NSColor.black.cgColor
         videoLayer.videoGravity = .resizeAspect
         layer?.addSublayer(videoLayer)
+        displayWindowCover.backgroundColor = NSColor.black.cgColor
+        displayWindowCover.zPosition = 2
+        displayWindowCover.isHidden = true
+        layer?.addSublayer(displayWindowCover)
         for (shape, color) in [(remoteAnnotations, NSColor.systemOrange), (localAnnotations, NSColor.systemCyan)] {
             shape.strokeColor = color.cgColor
             shape.fillColor = nil
@@ -811,6 +855,7 @@ final class RemoteCanvas: NSView {
         CATransaction.setDisableActions(true)
         videoLayer.frame = scalingMode == .fitWindow ? bounds : pictureRect
         videoLayer.contentsScale = window?.backingScaleFactor ?? 1
+        displayWindowCover.frame = bounds
         dropHighlightLayer.frame = bounds.insetBy(dx: 4, dy: 4)
         CATransaction.commit()
     }
@@ -1156,6 +1201,8 @@ final class RemoteCanvas: NSView {
             self.annotationPrevious = nil
             self.annotationDisplayCandidates.removeAll()
             self.provedAnnotationGeometry = nil
+            if self.requiresDisplayWindowBinding { self.videoLayer.flushAndRemoveImage() }
+            self.updateDisplayWindowCover()
             self.collaboration?.setCanvas(0)
         }) { [weak self] inbox in
             guard let self, self.mediaReceiverID == token else { return }
@@ -1254,7 +1301,7 @@ final class RemoteCanvas: NSView {
         }
         videoLayer.enqueue(sample)
         displayedFrame = image
-        if collaboration?.surfaceAvailable == true, displayStream != nil {
+        if (requiresDisplayWindowBinding || collaboration?.surfaceAvailable == true), displayStream != nil {
             if let last = annotationDisplayCandidates.last,
                CVPixelBufferGetWidth(last) != CVPixelBufferGetWidth(image)
                 || CVPixelBufferGetHeight(last) != CVPixelBufferGetHeight(image) {
@@ -1297,6 +1344,8 @@ final class RemoteCanvas: NSView {
         mediaReceiverID = nil
         displayStream = nil
         annotationDeclaration = nil
+        confirmedDisplayWindowSelection = false
+        updateDisplayWindowCover()
         annotationDisplayCandidates.removeAll()
         provedAnnotationGeometry = nil
         annotationPrevious = nil

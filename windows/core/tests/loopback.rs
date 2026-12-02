@@ -3,7 +3,7 @@
 
 use quietdesk_core::audio::{AudioControl, AudioEncoder, AudioPacket, AudioState, INTERLEAVED_SAMPLES};
 use quietdesk_core::audio_session::{AudioCapture, AudioPlayback, CaptureEvent, CaptureWorker, PlaybackEvent, PlaybackWorker};
-use quietdesk_core::display::{DisplaySwitch, HostDisplays, RemoteDisplayInfo};
+use quietdesk_core::display::{DisplaySwitch, DisplayWindow, HostDisplays, RemoteDisplayInfo};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{self, FrameSink, HostCommand, HostEvent, HostOptions, HostPlatform, InputActionOutcome};
 use quietdesk_core::input::InjectOp;
@@ -67,6 +67,8 @@ struct FakeHost {
 }
 
 impl HostPlatform for FakeHost {
+    fn supports_display_windows(&self) -> bool { true }
+
     fn desktop_interrupted(&self) -> impl Future<Output = quietdesk_core::messages::DesktopWait> + Send + 'static {
         let receiver = self.log.lock().unwrap().desktop.clone();
         async move {
@@ -296,6 +298,7 @@ fn key_frame() -> EncodedFrame {
 
 #[derive(Default)]
 struct ViewerLog {
+    display_window: Option<DisplayWindow>,
     hevc_available: bool,
     supports_sound: bool,
     audio_output: Option<PlaybackWorker>,
@@ -325,6 +328,8 @@ impl FakeViewer {
 }
 
 impl ViewerPlatform for FakeViewer {
+    fn display_window(&self) -> Option<DisplayWindow> { self.log.lock().unwrap().display_window }
+
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
         let mut capabilities = ViewerVideoCapabilities::default();
         if self.log.lock().unwrap().hevc_available {
@@ -499,6 +504,102 @@ fn host_options() -> HostOptions {
         modifiers: MacModifierMapping::Standard,
         preferred_display: None,
     }
+}
+
+#[tokio::test]
+async fn rwp32_two_authenticated_display_windows_keep_separate_capture_and_hotplug_lifetimes() {
+    use quietdesk_core::{PairingKey, tls::{self, Acceptor}};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let key = PairingKey::generate().unwrap();
+    let acceptor = Acceptor::new(&key).unwrap();
+    let connect = || async {
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            acceptor.accept(tcp).await.unwrap()
+        };
+        let (host, client) = tokio::join!(server, tls::connect("127.0.0.1", port, &key));
+        (peer::spawn(host, PeerConfig::default()), peer::spawn(client.unwrap(), PeerConfig::default()))
+    };
+    let ((main_host, main_in), (main_view, main_messages)) = connect().await;
+    let ((side_host, side_in), (side_view, side_messages)) = connect().await;
+    let layout = || HostLog {
+        displays: vec![RemoteDisplayInfo::new(1, "Main", 2560, 1440, true), RemoteDisplayInfo::new(2, "Portrait", 1080, 1920, false)],
+        selected: 1,
+        canvas: Some(std::num::NonZeroU32::MIN),
+        ..HostLog::default()
+    };
+    let mut main = FakeHost { log: Arc::new(Mutex::new(layout())), sink: Arc::default() };
+    let mut side = FakeHost { log: Arc::new(Mutex::new(layout())), sink: Arc::default() };
+    let main_log = main.log.clone();
+    let side_log = side.log.clone();
+    let main_producer = tokio::spawn(produce_frames(main.sink.clone(), main_log.clone()));
+    let side_producer = tokio::spawn(produce_frames(side.sink.clone(), side_log.clone()));
+    let (_main_host_commands, main_host_queue) = mpsc::unbounded_channel();
+    let (side_host_commands, side_host_queue) = mpsc::unbounded_channel();
+    let (main_commands, main_queue) = mpsc::unbounded_channel();
+    let (side_commands, side_queue) = mpsc::unbounded_channel();
+    let (main_receipts, main_decoded) = mpsc::unbounded_channel();
+    let (side_receipts, side_decoded) = mpsc::unbounded_channel();
+    let mut main_viewer = FakeViewer { log: Arc::default(), acknowledgements: main_receipts, identity: None };
+    let mut side_viewer = FakeViewer { log: Arc::new(Mutex::new(ViewerLog { display_window: Some(DisplayWindow { id: 2, host: None }), ..Default::default() })), acknowledgements: side_receipts, identity: None };
+    let main_view_log = main_viewer.log.clone();
+    let side_view_log = side_viewer.log.clone();
+    let quality = StreamSettings::new(1920, 30, 8);
+    let scenario = async {
+        let bound = |log: &Arc<Mutex<ViewerLog>>, id| {
+            let log = log.lock().unwrap();
+            let (stream, _) = log.commits.last()?;
+            let selected = log.events.iter().rev().find_map(|event| match event {
+                ViewerEvent::Displays { selected, pending: None, .. } => *selected,
+                _ => None,
+            });
+            (selected == Some(id) && log.events.iter().any(|event| matches!(event,
+                ViewerEvent::Stream { stream: state, error: None } if state.canvas_generation.is_some() && state.canvas_binding == Some(*stream)
+            ))).then_some(*stream)
+        };
+        until("both windows have a separately bound frame", || bound(&main_view_log, 1).is_some() && bound(&side_view_log, 2).is_some()).await;
+        assert_ne!(bound(&main_view_log, 1), bound(&side_view_log, 2));
+        let packet_sizes = |log: &Arc<Mutex<ViewerLog>>| log.lock().unwrap().packets.iter().map(VideoPacket::encoded_len).sum::<usize>();
+        let before = packet_sizes(&main_view_log) + packet_sizes(&side_view_log);
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let bytes = packet_sizes(&main_view_log) + packet_sizes(&side_view_log) - before;
+        println!("synthetic total media payload {:.6} Mbit/s across both windows", bytes as f64 * 8.0 / started.elapsed().as_secs_f64() / 1_000_000.0);
+        assert!(bytes > 0);
+
+        assert!(main_log.lock().unwrap().switched.is_empty());
+        assert_eq!(side_log.lock().unwrap().switched, [2]);
+        let mut input = RemoteInput::new(InputKind::KeyDown);
+        input.key_code = 8;
+        main_commands.send(ViewerCommand::Input(input.clone())).unwrap();
+        side_commands.send(ViewerCommand::Input(input)).unwrap();
+        until("only the granted window can inject", || !main_log.lock().unwrap().injected.is_empty()).await;
+        assert!(side_log.lock().unwrap().injected.is_empty());
+
+        side_log.lock().unwrap().displays.retain(|display| display.id != 2);
+        side_host_commands.send(HostCommand::RefreshDisplays).unwrap();
+        until("unplug ends the pinned window", || side_log.lock().unwrap().stopped).await;
+        assert_eq!(side_log.lock().unwrap().switched, [2]);
+        let frames = main_view_log.lock().unwrap().packets.len();
+        until("main window continues after side window closes", || main_view_log.lock().unwrap().packets.len() > frames + 3).await;
+        assert_eq!(main_log.lock().unwrap().selected, 1);
+        main_commands.send(ViewerCommand::Disconnect).unwrap();
+    };
+    let (_, _, _, side_end, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            host::run(main_host, main_in, &mut main, host_options(), main_host_queue, |_| {}),
+            host::run(side_host, side_in, &mut side, host_options().additional_windows_viewer(), side_host_queue, |_| {}),
+            viewer::run(main_view, main_messages, &mut main_viewer, quality, main_queue, main_decoded),
+            viewer::run(side_view, side_messages, &mut side_viewer, quality, side_queue, side_decoded),
+            scenario,
+        )
+    }).await.unwrap();
+    assert!(side_end.host_ended);
+    main_producer.abort();
+    side_producer.abort();
 }
 
 #[tokio::test]
@@ -717,6 +818,7 @@ async fn a_session_negotiates_streams_controls_and_ends_as_the_macos_roles_do() 
                     restart_system: false,
                     shut_down_system: false,
                     host_platform: None,
+                    display_windows: true,
                 }
             );
             assert!(log.events.contains(&ViewerEvent::Control(true)), "the viewer subscribed to control changes");

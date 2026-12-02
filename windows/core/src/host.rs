@@ -474,6 +474,8 @@ pub trait HostPlatform {
     fn supports_system_action(&self, _action: RemoteDesktopAction) -> bool {
         false
     }
+    fn supports_display_windows(&self) -> bool { false }
+
     fn host_platform(&self) -> Option<&'static str> {
         None
     }
@@ -505,11 +507,12 @@ pub struct HostOptions {
 
 /// The ordinary Windows listener allocates one full budget and up to three viewing budgets.
 pub const WINDOWS_VIEWER_LIMIT: usize = 4;
+pub const ADDITIONAL_DISPLAY_BUDGET: StreamSettings = StreamSettings::new(1920, 30, 6);
 
 impl HostOptions {
     pub fn additional_windows_viewer(mut self) -> Self {
         self.allow_control = false;
-        self.limit = self.limit.limited_to(&StreamSettings::new(1920, 30, 6));
+        self.limit = self.limit.limited_to(&ADDITIONAL_DISPLAY_BUDGET);
         self
     }
 }
@@ -554,7 +557,7 @@ pub enum HostEvent {
 enum DisplayChange {
     Refresh,
     Local(Option<u32>),
-    Remote(Uuid, u32),
+    Remote(Uuid, u32, bool),
 }
 
 #[derive(Debug)]
@@ -586,6 +589,7 @@ struct HostSession<'a, P: HostPlatform> {
     displays: Option<HostDisplays>,
     display_subscribed: bool,
     remote_display: Option<u32>,
+    keeps_display: bool,
     translator: HostInputTranslator,
     input_actions: bool,
     relative_mouse: bool,
@@ -745,6 +749,7 @@ async fn run_session<P: HostPlatform>(
         displays: None,
         display_subscribed: false,
         remote_display: None,
+        keeps_display: false,
         translator,
         input_actions,
         relative_mouse,
@@ -1015,6 +1020,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             session_termination_v1: Some(true),
             initial_stream_negotiation_v1: Some(true),
             display_switching_v1: self.displays.as_ref().map(|_| true),
+            display_windows_v1: (self.displays.is_some() && self.platform.supports_display_windows() && self.assist.is_none()).then_some(true),
             displays: self.displays.as_ref().map(|layout| layout.displays.clone()),
             selected_display_id: self.displays.as_ref().map(|layout| layout.selected_display_id),
             type_text_v1: self.platform.supports_type_text().then_some(true),
@@ -1401,14 +1407,26 @@ impl<P: HostPlatform> HostSession<'_, P> {
         next.validate()?;
         let main = next.displays.iter().find(|screen| screen.is_main).map(|screen| screen.id).unwrap_or(next.selected_display_id);
         let available = |id: u32| next.displays.iter().any(|display| display.id == id);
+        if self.keeps_display && !matches!(change, DisplayChange::Remote(..)) {
+            if !available(previous_id) {
+                let _ = self.end();
+                return Err(DeskError::platform("当前分窗的显示器已断开"));
+            }
+            if matches!(change, DisplayChange::Local(_)) {
+                return Ok(());
+            }
+        }
         let target = match change {
+            DisplayChange::Refresh if self.keeps_display => previous_id,
             DisplayChange::Refresh if !available(previous_id) => self.options.preferred_display.filter(|id| available(*id)).unwrap_or(main),
             DisplayChange::Refresh if self.options.preferred_display.is_none() && self.remote_display.is_none() => main,
             DisplayChange::Refresh => next.selected_display_id,
             DisplayChange::Local(None) => main,
-            DisplayChange::Local(Some(id)) | DisplayChange::Remote(_, id) => id,
+            DisplayChange::Local(Some(id)) | DisplayChange::Remote(_, id, _) => id,
         };
-        let changed = target != previous_id || next.needs_restart || self.canvas_lost;
+        let changes_budget = matches!(change, DisplayChange::Remote(_, _, true))
+            && self.state.is_some_and(|state| state.settings != state.settings.limited_to(&ADDITIONAL_DISPLAY_BUDGET));
+        let changed = target != previous_id || next.needs_restart || self.canvas_lost || changes_budget;
         if matches!(change, DisplayChange::Refresh) && !changed && previous.displays == next.displays {
             return Ok(());
         }
@@ -1421,7 +1439,12 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let error = if !present {
             Some("所选显示器当前不可用".into())
         } else if held {
-            match self.replace_display(target, before.settings, events).await? {
+            let settings = if self.keeps_display || matches!(change, DisplayChange::Remote(_, _, true)) {
+                before.settings.limited_to(&ADDITIONAL_DISPLAY_BUDGET)
+            } else {
+                before.settings
+            };
+            match self.replace_display(target, settings, events).await? {
                 Some(reason) if matches!(change, DisplayChange::Refresh) => return Err(DeskError::platform(reason)),
                 other => other,
             }
@@ -1443,12 +1466,15 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 self.remote_display = None;
                 events(HostEvent::LocalDisplaySelected(preference));
             }
-            DisplayChange::Remote(_, _) if error.is_none() => self.remote_display = Some(selected),
+            DisplayChange::Remote(_, _, keep_display) if error.is_none() => {
+                self.remote_display = Some(selected);
+                self.keeps_display |= keep_display;
+            }
             DisplayChange::Refresh if self.remote_display != Some(selected) => self.remote_display = None,
             _ => {}
         }
         let notice = match change {
-            DisplayChange::Remote(id, _) => Some(DisplayControl::Result { id, selected, displays: next.displays.clone(), video_state: state, error }),
+            DisplayChange::Remote(id, _, _) => Some(DisplayControl::Result { id, selected, displays: next.displays.clone(), video_state: state, error }),
             _ if self.display_subscribed => Some(DisplayControl::State { displays: next.displays.clone(), selected, video_state: applied.then_some(state) }),
             _ => None,
         };
@@ -2165,9 +2191,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     self.display_subscribed = true;
                     self.publish_display_state(self.state.filter(|state| state.canvas_generation.is_some()))?;
                 }
-                DisplayControl::Select { id, display_id } => {
+                DisplayControl::Select { id, display_id, keep_display } => {
                     self.display_subscribed = true;
-                    self.change_display(DisplayChange::Remote(id, display_id), events).await?;
+                    self.change_display(DisplayChange::Remote(id, display_id, keep_display == Some(true) && self.platform.supports_display_windows()), events).await?;
                 }
                 _ => return Err(DeskError::invalid("显示器控制消息方向无效")),
             },
@@ -2353,7 +2379,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
             restarts_stream: adaptive.then_some(restarted),
         };
         let requested = match request.settings.validate_control_values() {
-            Ok(()) => request.settings.limited_to(&self.options.limit),
+            Ok(()) => {
+                let limit = if self.keeps_display { self.options.limit.limited_to(&ADDITIONAL_DISPLAY_BUDGET) } else { self.options.limit };
+                request.settings.limited_to(&limit)
+            }
             Err(error) => {
                 // Before the stream exists there is no state to report; the request is answered once it does.
                 let restarted = self.state.is_none() || display_restarted;

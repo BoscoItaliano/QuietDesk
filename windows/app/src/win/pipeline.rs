@@ -1141,6 +1141,8 @@ impl HostPlatform for WindowsHost {
         true
     }
 
+    fn supports_display_windows(&self) -> bool { true }
+
     fn host_platform(&self) -> Option<&'static str> {
         Some("windows")
     }

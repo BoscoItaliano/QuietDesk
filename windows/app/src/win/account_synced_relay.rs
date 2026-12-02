@@ -157,6 +157,7 @@ pub(super) async fn probe(slot: AccountSlot, reference: Reference) -> Result<Rel
     if selected.valid() { result } else { Err(unavailable()) }
 }
 
+#[derive(Clone)]
 pub(super) struct Target {
     config: RelayViewerConfig,
     selected: Option<Selection>,

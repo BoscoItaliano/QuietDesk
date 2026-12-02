@@ -11,6 +11,13 @@ pub const MAX_DISPLAYS: usize = 16;
 pub const MIN_DISPLAY_DIMENSION: u32 = 2;
 pub const MAX_DISPLAY_DIMENSION: u32 = 16_384;
 
+/// Target retained by one viewer window across reconnects.
+#[derive(Clone, Copy, Debug)]
+pub struct DisplayWindow {
+    pub id: u32,
+    pub host: Option<Uuid>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDisplayInfo {
@@ -79,6 +86,8 @@ pub enum DisplayControl {
         id: Uuid,
         #[serde(rename = "displayID")]
         display_id: u32,
+        #[serde(rename = "keepDisplay", skip_serializing_if = "Option::is_none")]
+        keep_display: Option<bool>,
     },
     State {
         displays: Vec<RemoteDisplayInfo>,
@@ -111,6 +120,8 @@ impl DisplayControl {
             id: Option<Uuid>,
             #[serde(rename = "displayID")]
             target: Option<u32>,
+            #[serde(rename = "keepDisplay")]
+            keep_display: Option<bool>,
             #[serde(rename = "selectedDisplayID")]
             selected: Option<u32>,
             displays: Option<Vec<RemoteDisplayInfo>>,
@@ -118,10 +129,13 @@ impl DisplayControl {
             video: Option<VideoStreamState>,
             error: Option<String>,
         }
-        let Fields { operation, id, target, selected, displays, video, error } = message.read_json()?;
+        let Fields { operation, id, target, selected, displays, video, error, keep_display } = message.read_json()?;
+        if keep_display.is_some() && operation != "select" {
+            return Err(DeskError::invalid("显示器分窗请求字段无效"));
+        }
         match (operation.as_str(), id, target, selected, displays, video, error) {
             ("subscribe", None, None, None, None, None, None) => Ok(Self::Subscribe),
-            ("select", Some(id), Some(display_id @ 1..), None, None, None, None) => Ok(Self::Select { id, display_id }),
+            ("select", Some(id), Some(display_id @ 1..), None, None, None, None) => Ok(Self::Select { id, display_id, keep_display }),
             ("state", None, None, Some(selected), Some(displays), video_state, None) => {
                 validate_list(&displays, Some(selected))?;
                 if let Some(state) = video_state {

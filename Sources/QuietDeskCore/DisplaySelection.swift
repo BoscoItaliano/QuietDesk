@@ -104,16 +104,19 @@ public struct DisplayControl: Codable, Equatable, Sendable {
     public let displayID: UInt32?
     public let selectedDisplayID: UInt32?
     public let displays: [RemoteDisplayInfo]?
+    /// A modern selection requests a presented-canvas binding. True also ends the session if its display disappears.
+    public let keepDisplay: Bool?
     public let videoState: VideoStreamState?
     public let error: String?
 
     private init(operation: Operation, id: UUID? = nil, displayID: UInt32? = nil, selectedDisplayID: UInt32? = nil,
-                 displays: [RemoteDisplayInfo]? = nil, videoState: VideoStreamState? = nil, error: String? = nil) {
+                 displays: [RemoteDisplayInfo]? = nil, keepDisplay: Bool? = nil, videoState: VideoStreamState? = nil, error: String? = nil) {
         self.operation = operation
         self.id = id
         self.displayID = displayID
         self.selectedDisplayID = selectedDisplayID
         self.displays = displays
+        self.keepDisplay = keepDisplay
         self.videoState = videoState
         self.error = error
     }
@@ -127,8 +130,8 @@ public struct DisplayControl: Codable, Equatable, Sendable {
         DisplayControl(operation: .state, selectedDisplayID: selectedDisplayID, displays: displays, videoState: videoState)
     }
 
-    public static func select(id: UUID = UUID(), displayID: UInt32) -> DisplayControl {
-        DisplayControl(operation: .select, id: id, displayID: displayID)
+    public static func select(id: UUID = UUID(), displayID: UInt32, keepDisplay: Bool? = nil) -> DisplayControl {
+        DisplayControl(operation: .select, id: id, displayID: displayID, keepDisplay: keepDisplay)
     }
 
     public static func result(id: UUID, selectedDisplayID: UInt32, displays: [RemoteDisplayInfo],
@@ -140,6 +143,9 @@ public struct DisplayControl: Codable, Equatable, Sendable {
     public func validate() throws {
         if let error, error.count > 512 {
             throw DeskError.invalid("显示器切换错误信息过长")
+        }
+        if keepDisplay != nil, operation != .select {
+            throw DeskError.invalid("显示器分窗请求字段无效")
         }
         switch operation {
         case .subscribe:

@@ -409,6 +409,23 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var remoteDisplays: [RemoteDisplayInfo] = []
     @Published private(set) var remoteSelectedDisplayID: UInt32 = 0
     @Published private(set) var displaySwitchWorking = false
+    @Published private(set) var supportsDisplayWindows = false
+    private(set) var displayWindowTarget: UInt32?
+    var displayWindowLaunch: SessionLaunch? {
+        guard let launch = lastSessionLaunch else { return nil }
+        if case .account(let account) = launch.destination, account.peer == nil, account.teamDevice == nil {
+            guard let recordID = account.recordID, let trusted = try? TrustedIDHost.load(record: recordID),
+                  trusted.owner == AccountInstallationBinding(snapshot: services.account.snapshot),
+                  trusted.peer.nid == account.nid else { return nil }
+        }
+        return launch
+    }
+    var displayWindowGroup = UUID()
+    var displayAvailableInWindow: ((UInt32) -> Bool)?
+    private var displayWindowConfirmed = false
+    private var displayWindowHostID: UUID?
+    var authenticatedDisplayHostID: UUID? { viewerSession.mappingHostDeviceID }
+    private(set) var pendingRemoteDisplayID: UInt32?
     @Published private(set) var displaySwitchStatus = ""
     @Published private(set) var supportsRemoteAudio = false
     @Published private(set) var remoteAudioEnabled = UserDefaults.standard.bool(forKey: "remoteAudioEnabled")
@@ -422,7 +439,9 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var hostAllowsRemoteControl = UserDefaults.standard.object(forKey: "hostAllowsRemoteControl") as? Bool ?? true
     @Published private(set) var viewerViewOnlyLock = UserDefaults.standard.bool(forKey: "viewerViewOnlyLock")
     private var viewerViewOnlyLockedForLaunch = false
-    var effectiveViewerCanControl: Bool { canControl && !viewerViewOnlyLock && viewerPermits(.input) }
+    var effectiveViewerCanControl: Bool {
+        canControl && !viewerViewOnlyLock && viewerPermits(.input) && !displaySwitchWorking && canvas.displayWindowReady
+    }
     var desktopActionUnavailableReason: String? {
         if !connected { return "连接后可选择远端桌面" }
         if !supportsDesktopActions { return "被控端需更新后才能使用桌面操作" }
@@ -1017,6 +1036,11 @@ final class DeskModel: ObservableObject, Identifiable {
         }
 
         canvas.scalingMode = canvasScalingMode
+        canvas.onDisplayWindowReadyChanged = { [weak self] in
+            guard let self else { return }
+            self.canvas.canControl = self.effectiveViewerCanControl
+            self.publishSessionPause()
+        }
         canvas.onVideoViewportChange = { [weak self] in self?.scheduleViewerVideoViewport() }
         canvas.capturesSystemShortcutsInWindow = systemShortcutsInWindow
         canvas.onUserActivity = { [weak self] in self?.recordSessionActivity() }
@@ -1616,9 +1640,10 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func chooseDisplay(_ id: CGDirectDisplayID) {
-        hostSession.preferredDisplayIDOverride = nil
         preferredDisplayID = id
         UserDefaults.standard.set(Int(id), forKey: "sharedDisplay")
+        guard !hostSession.keepsDisplay else { return }
+        hostSession.preferredDisplayIDOverride = nil
         displayID = id
         displayFallbackNotice = nil
         if mode == .host, hostingRequested, active, let peer, hostSession.streamer != nil,
@@ -1664,6 +1689,10 @@ final class DeskModel: ObservableObject, Identifiable {
                         }
                     }
                 }
+                return
+            }
+            if hostSession.keepsDisplay, !available.contains(where: { $0.id == capturedDisplay.id && $0.pixelWidth > 0 && $0.pixelHeight > 0 }) {
+                peer.close("当前分窗的显示器已断开", retryable: false)
                 return
             }
             guard let nextSelection = DisplaySelection.select(preferred: effectiveHostPreferredDisplayID,
@@ -3138,7 +3167,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         host.startupPhase = .sessionPreparation
                         self.refreshDisplays()
                         let (display, snapshot) = try self.selectShareableDisplay(content.displays)
-                        let preferredSettings = self.settings
+                        let preferredSettings = self.hostVideoBudget(self.settings)
                         let ownerChoseQuality = self.chosenSettings != nil
                         let settings = preferredSettings.legacyCompatible
                         let capture = ScreenStreamer.prepareCapture(display: display, settings: settings)
@@ -3305,7 +3334,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             hevcVideoV1: VideoEncoder.hardwareHEVCAvailable ? true : nil,
                             initialStreamNegotiationV1: true,
                             hevc444VideoV1: VideoEncoder.hardwareHEVC444Available ? true : nil,
-                            displaySwitchingV1: true,
+                            displaySwitchingV1: true, displayWindowsV1: true,
                             displays: initialDisplays.isEmpty ? nil : initialDisplays,
                             selectedDisplayID: initialDisplays.isEmpty ? nil : snapshot.id,
                             remoteAudioV1: true,
@@ -4344,7 +4373,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
-    func startLaunchedSession(_ launch: SessionLaunch, idSecret: String? = nil) {
+    func startLaunchedSession(_ launch: SessionLaunch, idSecret: String? = nil, displayWindow: UInt32? = nil, displayHostID: UUID? = nil) {
         guard mode == .viewer, !active, !working else { return }
         if case .account(let account) = launch.destination, !account.matches(services.account.snapshot) {
             connectionError = "请重新登录此设备所属的 QuietDesk 账号"
@@ -4352,6 +4381,10 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         stopLANScan()
         lastSessionLaunch = launch
+        displayWindowTarget = displayWindow
+        displayWindowHostID = displayHostID
+        displayWindowConfirmed = false
+        canvas.requiresDisplayWindowBinding = displayWindow != nil
         address = launch.address
         port = launch.port
         relayStrategy = launch.relayStrategy
@@ -6141,7 +6174,8 @@ final class DeskModel: ObservableObject, Identifiable {
     func setViewerAnnotationDrawing(_ enabled: Bool) { canvas.setAnnotationDrawing(enabled) }
 
     private func sendHostCollaborationCanvas(_ host: HostSession, to peer: Peer) {
-        guard host.collaboration.annotationAvailable, host.displayUpdatesSubscribed, let state = host.collaboration.declaration,
+        guard (host.publishesDisplayBinding || host.collaboration.annotationAvailable), host.displayUpdatesSubscribed,
+              let state = host.collaboration.declaration,
               let captured = host.capturedDisplay else { return }
         let displays = hostRemoteDisplays(selectedID: captured.id, fallbackSnapshot: captured)
         if !displays.isEmpty,
@@ -6224,7 +6258,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     if !displays.isEmpty {
                         hostSession.lastSentDisplays = displays
                         peer.send(try DisplayControl.state(displays: displays, selectedDisplayID: captured.id,
-                                                           videoState: hostSession.collaboration.annotationAvailable
+                                                           videoState: (hostSession.publishesDisplayBinding || hostSession.collaboration.annotationAvailable)
                                                                ? hostSession.collaboration.declaration : nil).message())
                     }
                 }
@@ -6233,7 +6267,9 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard let requestID = control.id, let targetID = control.displayID else {
                     throw DeskError.invalid("显示器切换请求字段无效")
                 }
-                scheduleHostDisplayHotUpdate(targetDisplayID: targetID, requestID: requestID, peer: peer)
+                if control.keepDisplay != nil { hostSession.publishesDisplayBinding = true }
+                scheduleHostDisplayHotUpdate(targetDisplayID: targetID, requestID: requestID, peer: peer,
+                                             keepDisplay: control.keepDisplay == true || hostSession.keepsDisplay)
             case .state, .result:
                 throw DeskError.invalid("显示器控制消息方向无效")
             }
@@ -6412,6 +6448,10 @@ final class DeskModel: ObservableObject, Identifiable {
             if viewerSession.usesRelayControl, !viewerSession.relayTargetVerified {
                 throw DeskError.invalid("中继目标标识不匹配或对端版本不支持，请检查设备标识并升级两端")
             }
+            if let displayWindowHostID, hello.deviceID != displayWindowHostID {
+                peer.close("分窗连接的主机身份已变化", retryable: false)
+                return
+            }
             if let expected = target?.expectedSavedHostID, let received = hello.deviceID, expected != received {
                 peer.close("目标设备与已保存的 Mac 身份不匹配", retryable: false)
                 return
@@ -6537,6 +6577,11 @@ final class DeskModel: ObservableObject, Identifiable {
             supportsShutDownSystem = supportsDesktopActions && hello.shutDownSystemV1 == true
             supportsRemoteTextTyping = hello.typeTextV1 == true
             supportsDisplaySwitching = hello.displaySwitchingV1 == true
+            supportsDisplayWindows = supportsDisplaySwitching && hello.displayWindowsV1 == true
+            if let displayWindowTarget, !supportsDisplayWindows || hello.displays?.contains(where: { $0.id == displayWindowTarget }) != true {
+                peer.close("对端无法共享所选分窗显示器", retryable: false)
+                return
+            }
             if supportsDisplaySwitching {
                 remoteDisplays = hello.displays ?? []
                 remoteSelectedDisplayID = hello.selectedDisplayID ?? remoteDisplays.first?.id ?? 0
@@ -6655,6 +6700,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                 }
             }
+            if let displayWindowTarget { requestRemoteDisplay(displayWindowTarget, keepDisplay: true) }
             if viewer.media == nil, let channel = dataChannel {
                 connectionDiagnostics?.setVideoPath(.committed(.shared, relayedUDP: false), on: channel)
             }
@@ -6832,6 +6878,10 @@ final class DeskModel: ObservableObject, Identifiable {
             let control = try DisplayControl.read(message.payload)
             switch control.operation {
             case .state:
+                if displayWindowConfirmed, control.selectedDisplayID != displayWindowTarget {
+                    peer.close("分窗显示器已变化", retryable: false)
+                    return
+                }
                 remoteDisplays = control.displays ?? []
                 if let selected = control.selectedDisplayID { remoteSelectedDisplayID = selected }
                 if let videoState = control.videoState {
@@ -6844,6 +6894,14 @@ final class DeskModel: ObservableObject, Identifiable {
                 viewerSession.displaySwitchTimeout = nil
                 viewerSession.displaySwitchRequestID = nil
                 displaySwitchWorking = false
+                pendingRemoteDisplayID = nil
+                if let displayWindowTarget {
+                    guard control.error == nil, control.selectedDisplayID == displayWindowTarget else {
+                        peer.close(control.error ?? "分窗显示器不匹配", retryable: false)
+                        return
+                    }
+                    displayWindowConfirmed = true
+                }
                 remoteDisplays = control.displays ?? remoteDisplays
                 if let selected = control.selectedDisplayID { remoteSelectedDisplayID = selected }
                 if control.error == nil, let videoState = control.videoState {
@@ -6854,6 +6912,9 @@ final class DeskModel: ObservableObject, Identifiable {
                 } else {
                     displaySwitchStatus = "已切换到\(currentRemoteDisplayLabel)"
                 }
+                canvas.confirmDisplayWindowSelection()
+                canvas.canControl = effectiveViewerCanControl
+                publishSessionPause()
             case .subscribe, .select:
                 throw DeskError.invalid("显示器控制消息方向无效")
             }
@@ -6926,15 +6987,24 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func selectRemoteDisplay(_ id: UInt32) {
-        guard connected, supportsDisplaySwitching, let peer else { return }
-        guard !displaySwitchWorking else { return }
-        guard remoteDisplays.contains(where: { $0.id == id }) else { return }
-        guard id != remoteSelectedDisplayID else { return }
-        let request = DisplayControl.select(displayID: id)
+        guard connected, supportsDisplaySwitching, displayWindowTarget == nil,
+              id != remoteSelectedDisplayID, displayAvailableInWindow?(id) != false,
+              remoteDisplays.contains(where: { $0.id == id }) else { return }
+        requestRemoteDisplay(id, keepDisplay: false)
+    }
+
+    private func requestRemoteDisplay(_ id: UInt32, keepDisplay: Bool) {
+        guard let peer, !displaySwitchWorking else { return }
+        canvas.releaseControl()
+        let request = DisplayControl.select(displayID: id, keepDisplay: supportsDisplayWindows ? keepDisplay : nil)
         guard let requestID = request.id, let message = try? request.message() else { return }
         viewerSession.displaySwitchTimeout?.cancel()
         viewerSession.displaySwitchRequestID = requestID
         displaySwitchWorking = true
+        pendingRemoteDisplayID = id
+        if supportsDisplayWindows { canvas.requiresDisplayWindowBinding = true }
+        canvas.canControl = false
+        publishSessionPause()
         let targetName = remoteDisplays.first(where: { $0.id == id })?.name ?? "显示器"
         displaySwitchStatus = "正在切换到「\(targetName)」…"
         peer.send(message)
@@ -6946,7 +7016,11 @@ final class DeskModel: ObservableObject, Identifiable {
             viewer.displaySwitchRequestID = nil
             viewer.displaySwitchTimeout = nil
             self.displaySwitchWorking = false
+            self.pendingRemoteDisplayID = nil
+            self.canvas.canControl = self.effectiveViewerCanControl
+            self.publishSessionPause()
             self.displaySwitchStatus = "切换显示器超时，请稍后重试"
+            if self.supportsDisplayWindows { peer.close(self.displaySwitchStatus, retryable: !keepDisplay) }
         }
     }
 
@@ -7993,9 +8067,36 @@ final class DeskModel: ObservableObject, Identifiable {
         host.syncInput(ready: connected && active, approvalBlocksInput: hostApprovalBlocksInput)
     }
 
-    private func applyHostVideoSettings(_ request: StreamSettingsRequest, peer: Peer) {
+    private func hostVideoBudget(_ settings: StreamSettings, keepingDisplay: Bool = false) -> StreamSettings {
+        guard hostParent != nil || hostSession.keepsDisplay || keepingDisplay else { return settings }
+        return StreamSettings(longestEdge: min(settings.longestEdge, 1920),
+                              framesPerSecond: min(settings.framesPerSecond, 30),
+                              megabits: min(settings.megabits, 6))
+    }
+
+    private func applyHostVideoSettings(_ incoming: StreamSettingsRequest, peer: Peer) {
         let host = hostSession
         guard let state = activeVideoState, let streamer = host.streamer else { return }
+        do { try incoming.validate() }
+        catch {
+            let result = StreamSettingsResult(id: incoming.id, state: state, error: error.localizedDescription)
+            if let message = try? Wire.json(.streamSettingsResult, result) { peer.send(message) }
+            return
+        }
+        let request: StreamSettingsRequest
+        let bounded = hostVideoBudget(incoming.settings)
+        if bounded == incoming.settings {
+            request = incoming
+        } else {
+            var limited = StreamSettingsRequest(id: incoming.id, settings: bounded, codec: incoming.codec,
+                chromaSubsampling: incoming.chromaSubsampling, cursorRequestID: incoming.cursorRequestID,
+                independentCursor: incoming.independentCursor, inPlaceBitrateV1: incoming.inPlaceBitrateV1,
+                viewport: incoming.viewport)
+            if let capabilities = hostSession.extensions.capabilities {
+                limited.setPresetID(incoming.negotiatedPresetID(using: capabilities), using: capabilities)
+            }
+            request = limited
+        }
         if host.settingsRequestID == request.id { return }
         // Only a viewer that named a codec can decode HEVC, and only it hears which codec is running.
         let codec: VideoCodec = request.codec == .hevc && VideoEncoder.hardwareHEVCAvailable ? .hevc : .h264
@@ -8010,11 +8111,6 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         if host.settingsRequestID != nil {
             if let result = try? Wire.json(.streamSettingsResult, reply(state, "正在处理上一项画质调整", false)) { peer.send(result) }
-            return
-        }
-        do { try request.validate() }
-        catch {
-            if let result = try? Wire.json(.streamSettingsResult, reply(state, error.localizedDescription, false)) { peer.send(result) }
             return
         }
         let preset = host.extensions.capabilities.flatMap { request.negotiatedPresetID(using: $0) }
@@ -8109,7 +8205,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
-    private func scheduleHostDisplayHotUpdate(targetDisplayID: UInt32?, requestID: UUID?, peer: Peer) {
+    private func scheduleHostDisplayHotUpdate(targetDisplayID: UInt32?, requestID: UUID?, peer: Peer, keepDisplay: Bool = false) {
         let host = hostSession
         guard let streamer = host.streamer, let currentState = activeVideoState else { return }
         if let requestID, host.displaySwitchRequestID == requestID { return }
@@ -8119,9 +8215,10 @@ final class DeskModel: ObservableObject, Identifiable {
                 let displays = hostRemoteDisplays(selectedID: currentID, fallbackSnapshot: host.capturedDisplay)
                 if !displays.isEmpty,
                    let message = try? DisplayControl.result(id: requestID, selectedDisplayID: currentID,
-                                                            displays: displays, videoState: currentState,
+                                                            displays: displays, videoState: host.collaboration.declaration ?? currentState,
                                                             error: "正在切换显示器，请稍后重试").message() {
                     peer.send(message)
+                    sendHostCollaborationCanvas(host, to: peer)
                 }
             } else {
                 host.pendingAutomaticDisplayRefresh = true
@@ -8129,15 +8226,17 @@ final class DeskModel: ObservableObject, Identifiable {
             return
         }
         if let requestID, let targetDisplayID,
+           hostVideoBudget(currentState.settings, keepingDisplay: keepDisplay) == currentState.settings,
            let captured = host.capturedDisplay, captured.id == targetDisplayID,
            !DisplaySelection.requiresRestart(captured: captured, available: screens.map { displaySnapshot($0.id) }) {
             host.preferredDisplayIDOverride = targetDisplayID
+            host.keepsDisplay = keepDisplay
             updateDisplayFallbackNotice()
             let displays = hostRemoteDisplays(selectedID: targetDisplayID, fallbackSnapshot: captured)
             if !displays.isEmpty {
                 host.lastSentDisplays = displays
                 if let message = try? DisplayControl.result(id: requestID, selectedDisplayID: targetDisplayID,
-                                                            displays: displays, videoState: currentState, error: nil).message() {
+                                                            displays: displays, videoState: host.collaboration.declaration ?? currentState, error: nil).message() {
                     peer.send(message)
                 }
             }
@@ -8158,6 +8257,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 if self.generation == token, self.peer === peer, self.hostSession === host {
                     host.displaySwitchRequestID = nil
                     host.displayTask = nil
+                    self.syncHostInputGate(host)
                     self.displaySwitchWorking = false
                     if host.pendingAutomaticDisplayRefresh {
                         host.pendingAutomaticDisplayRefresh = false
@@ -8197,7 +8297,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 guard let content else { throw DeskError.invalid("系统未返回可共享的屏幕信息") }
                 let resolved: (display: SCDisplay, snapshot: DisplaySnapshot)
-                if requestID != nil, let targetDisplayID {
+                if requestID != nil || host.keepsDisplay, let targetDisplayID {
                     guard CGDisplayIsActive(targetDisplayID) != 0,
                           let targetDisplay = content.displays.first(where: { $0.displayID == targetDisplayID }) else {
                         throw DeskError.invalid("所选显示器当前不可用")
@@ -8210,7 +8310,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 } else {
                     resolved = try self.selectShareableDisplay(content.displays, preferredOverride: targetDisplayID)
                 }
-                let streamSettings = self.activeVideoState?.settings ?? self.settings.legacyCompatible
+                let streamSettings = self.hostVideoBudget(self.activeVideoState?.settings ?? self.settings.legacyCompatible,
+                                                          keepingDisplay: keepDisplay)
                 let plan = ScreenStreamer.prepareCapture(display: resolved.display, settings: streamSettings,
                                                          viewport: host.videoViewport,
                                                          excludingWindows: excludedWindows)
@@ -8222,6 +8323,7 @@ final class DeskModel: ObservableObject, Identifiable {
                       host.streamer === streamer, !Task.isCancelled else { return }
                 if requestID != nil {
                     host.preferredDisplayIDOverride = resolved.snapshot.id
+                    host.keepsDisplay = keepDisplay
                 }
                 host.capturedDisplay = resolved.snapshot
                 self.displayID = resolved.snapshot.id
@@ -8264,13 +8366,17 @@ final class DeskModel: ObservableObject, Identifiable {
                                                                 displays: displays, videoState: actual,
                                                                 error: error.localizedDescription).message() {
                         peer.send(message)
+                        self.sendHostCollaborationCanvas(host, to: peer)
                     }
                 } else if requestID == nil {
                     DiagnosticLog.shared.record(.displayChanged, role: .host, state: .failed)
-                    self.recoverHostDisplayFailure("共享显示器已变化，正在重新准备共享")
+                    if host.keepsDisplay { peer.close("分窗显示器已断开或无法继续共享", retryable: false) }
+                    else { self.recoverHostDisplayFailure("共享显示器已变化，正在重新准备共享") }
                 }
             }
         }
+        syncHostInputGate(host)
+        host.suspendInput()
     }
 
     private func suspendMediaForConfiguration(_ media: MediaSession?) async {
@@ -8330,7 +8436,7 @@ final class DeskModel: ObservableObject, Identifiable {
     /// Copies the remote frame shown here as PNG. It comes from the received video, so the host's curtain is not in it.
     func copyRemoteFrame() {
         guard mode == .viewer, connected else { return }
-        guard let frame = canvas.displayedFrame else { clipboardStatus = "还没有可截取的远端画面"; return }
+        guard canvas.displayWindowReady, let frame = canvas.displayedFrame else { clipboardStatus = "还没有可截取的远端画面"; return }
         let snapshot = RemoteFrameSnapshot(frame: frame)
         snapshotQueue.async {
             let png = snapshot.pngData()
@@ -8996,6 +9102,10 @@ final class DeskModel: ObservableObject, Identifiable {
         supportsDisplaySwitching = false
         remoteDisplays = []
         remoteSelectedDisplayID = 0
+        supportsDisplayWindows = false
+        canvas.requiresDisplayWindowBinding = displayWindowTarget != nil
+        displayWindowConfirmed = false
+        pendingRemoteDisplayID = nil
         displaySwitchWorking = false
         displaySwitchStatus = ""
         supportsRemoteAudio = false

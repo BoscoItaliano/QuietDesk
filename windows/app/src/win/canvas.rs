@@ -14,7 +14,7 @@ use chrome::*;
 use quietdesk_core::collaboration::{Point as Mark, Surface as RemoteSurface, SurfaceAction, SurfaceUpdate};
 use quietdesk_core::session_permissions::SessionPermission;
 use quietdesk_core::cursor::CursorPresentationState;
-use quietdesk_core::display::RemoteDisplayInfo;
+use quietdesk_core::display::{DisplayWindow, RemoteDisplayInfo};
 use quietdesk_core::input::{CapsLockPress, DoubleClick, PcKeyEvent, ViewerInputTranslator};
 use quietdesk_core::media::MediaStreamId;
 use quietdesk_core::messages::{DeviceIdentity, InputKind, RemoteDesktopAction, RemoteInput};
@@ -58,6 +58,7 @@ const WM_SESSION_ENDED: u32 = WM_APP + 3;
 /// The owner can now take authenticated host details from its viewer window.
 pub const WM_CANVAS_CONNECTED: u32 = WM_APP + 20;
 pub const WM_CANVAS_CLOSED: u32 = WM_APP + 21;
+pub const WM_CANVAS_OPEN_DISPLAY: u32 = WM_APP + 29;
 pub const WM_CAPS_PREFERENCE: u32 = WM_APP + 22;
 pub const WM_ID_SECRET_REQUIRED: u32 = WM_APP + 24;
 const WM_ID_SECRET_PROMPT: u32 = WM_APP + 34;
@@ -233,7 +234,16 @@ impl DrawStats {
     }
 }
 
+type DisplayGroup = Rc<std::cell::RefCell<std::collections::BTreeMap<isize, (Option<u32>, Option<u32>)>>>;
+
 struct Canvas {
+    launch: Arc<ViewerTarget>,
+    launch_key: Option<PairingKey>,
+    display_window: Option<DisplayWindow>,
+    display_group: DisplayGroup,
+    display_windows: bool,
+    display_host: Option<uuid::Uuid>,
+    needs_display_binding: bool,
     diagnostic: Arc<super::diagnostic_export::Recording>,
     host_details: Weak<Cell<Option<ConnectedHost>>>,
     window: HWND,
@@ -254,6 +264,7 @@ struct Canvas {
     drawn_stream: Option<MediaStreamId>,
     presented_stream: Option<MediaStreamId>,
     annotation_canvas: Option<(u32, MediaStreamId)>,
+    bound_canvas_size: Option<(usize, usize)>,
     annotation_points: Vec<Mark>,
     marking: bool,
     marker_down: bool,
@@ -338,8 +349,41 @@ pub(super) fn open(
     key: Option<PairingKey>,
     settings: &Settings,
     local_identity: Option<DeviceIdentity>,
-    mut auto_reconnect: watch::Receiver<bool>,
+    auto_reconnect: watch::Receiver<bool>,
 ) -> windows::core::Result<ViewerWindow> {
+    open_window(runtime, owner, target, key, settings, local_identity, auto_reconnect, None, DisplayGroup::default())
+}
+
+// The workspace has already checked that the source belongs to its viewer window list.
+pub(super) unsafe fn open_display_window(
+    source: HWND, id: u32, settings: &Settings, auto_reconnect: watch::Receiver<bool>,
+) -> windows::core::Result<Option<ViewerWindow>> {
+    let Some(source) = (unsafe { (GetWindowLongPtrW(source, GWLP_USERDATA) as *const Canvas).as_ref() }) else { return Ok(None) };
+    if !source.connected || source.closing || !source.display_windows || source.displays.pending
+        || !source.current_generation() || !source.displays.ids.contains(&id) || !source.can_open_display(id)
+    {
+        return Ok(None);
+    }
+    let display = DisplayWindow { id, host: source.display_host };
+    let (runtime, owner, target, key, identity, group) = (
+        source.runtime.clone(), source.owner, source.launch.for_display_window(),
+        source.launch_key.clone(), source.mailbox.local_identity.clone(), source.display_group.clone(),
+    );
+    open_window(&runtime, owner, target, key, settings, identity, auto_reconnect, Some(display), group).map(Some)
+}
+
+fn open_window(
+    runtime: &tokio::runtime::Handle,
+    owner: HWND,
+    target: ViewerTarget,
+    key: Option<PairingKey>,
+    settings: &Settings,
+    local_identity: Option<DeviceIdentity>,
+    mut auto_reconnect: watch::Receiver<bool>,
+    display_window: Option<DisplayWindow>,
+    display_group: DisplayGroup,
+) -> windows::core::Result<ViewerWindow> {
+    let target = Arc::new(target);
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let definition = WNDCLASSEXW {
@@ -399,11 +443,20 @@ pub(super) fn open(
         });
         let double_click = DoubleClick { interval: Duration::from_millis(u64::from(GetDoubleClickTime())), distance: GetSystemMetrics(SM_CXDOUBLECLK) / 2 };
         let quality = settings.viewer_quality();
+        let quality = if display_window.is_some() { quality.limited_to(&quietdesk_core::host::ADDITIONAL_DISPLAY_BUDGET) } else { quality };
         let preferences = commands.clone();
         let is_team = target.is_team();
         let enabled = !is_team && *auto_reconnect.borrow_and_update();
         let host_details = Rc::new(Cell::new(None));
+        display_group.borrow_mut().insert(window.0 as isize, (display_window.map(|display| display.id), None));
         let canvas = Box::new(Canvas {
+            launch: target.clone(),
+            launch_key: key.clone(),
+            display_window,
+            display_group,
+            display_windows: false,
+            display_host: None,
+            needs_display_binding: display_window.is_some(),
             diagnostic,
             host_details: Rc::downgrade(&host_details),
             window,
@@ -424,6 +477,7 @@ pub(super) fn open(
             drawn_stream: None,
             presented_stream: None,
             annotation_canvas: None,
+            bound_canvas_size: None,
             annotation_points: Vec::new(),
             marking: false,
             marker_down: false,
@@ -488,7 +542,7 @@ pub(super) fn open(
         SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(canvas) as isize);
         let _ = ShowWindow(window, SW_SHOW);
         runtime.spawn(async move {
-            let session = super::app::run_prepared_viewer(target, key, quality, enabled, queue, frame, mailbox.clone());
+            let session = super::app::run_prepared_viewer(target, key, quality, enabled, queue, frame, mailbox.clone(), display_window);
             tokio::pin!(session);
             let end = loop {
                 tokio::select! {
@@ -553,7 +607,7 @@ impl DisplayMenu {
         Ok(Self { popup, ids: Vec::new(), selected: None, pending: false })
     }
 
-    unsafe fn update(&mut self, displays: &[RemoteDisplayInfo], selected: Option<DisplayGeometry>, pending: bool) -> windows::core::Result<()> {
+    unsafe fn update(&mut self, displays: &[RemoteDisplayInfo], selected: Option<DisplayGeometry>, pending: bool, opens_windows: bool, pinned: bool) -> windows::core::Result<()> {
         self.selected = selected;
         self.pending = pending;
         self.ids.clear();
@@ -561,10 +615,19 @@ impl DisplayMenu {
             let popup = Popup::new()?;
             let mut ids = Vec::with_capacity(displays.len());
             for display in displays {
-                let flags = if Some(display.id) == selected.map(|s| s.id) { MF_STRING | MF_CHECKED } else { MF_STRING };
+                let mut flags = MF_STRING;
+                if Some(display.id) == selected.map(|s| s.id) { flags |= MF_CHECKED; }
+                if pinned { flags |= MF_GRAYED; }
                 let label = wide(&display_label(display).replace('&', "&&"));
                 AppendMenuW(popup.0, flags, MENU_DISPLAY + ids.len(), PCWSTR(label.as_ptr()))?;
                 ids.push(display.id);
+            }
+            if opens_windows && displays.len() > 1 {
+                AppendMenuW(popup.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+                for (index, display) in displays.iter().enumerate().filter(|(_, display)| Some(display.id) != selected.map(|s| s.id)) {
+                    let label = wide(&format!("在新窗口打开 {}", display_label(display).replace('&', "&&")));
+                    AppendMenuW(popup.0, MF_STRING, MENU_DISPLAY_WINDOW + index, PCWSTR(label.as_ptr()))?;
+                }
             }
             self.popup = Rc::new(popup);
             self.ids = ids;
@@ -921,8 +984,13 @@ impl Canvas {
         self.generation == self.mailbox.generation.load(Ordering::Acquire)
     }
 
-    fn set_device_title(&self) {
-        let title = wide(&format!("QuietDesk · {}", self.name.replace(char::is_control, " ")));
+    fn set_device_title(&self, display: Option<&str>) {
+        let mut title = format!("QuietDesk · {}", self.name.replace(char::is_control, " "));
+        if let Some(display) = display {
+            title.push_str(" · ");
+            title.push_str(&display.replace(char::is_control, " "));
+        }
+        let title = wide(&title);
         let _ = unsafe { SetWindowTextW(self.window, PCWSTR(title.as_ptr())) };
     }
 
@@ -973,6 +1041,25 @@ impl Canvas {
         self.picture_in(self.viewport()?)
     }
 
+    fn display_in_another_window(&self, id: u32) -> bool {
+        self.display_group.borrow().iter().any(|(&window, &(selected, pending))|
+            window != self.window.0 as isize && (selected == Some(id) || pending == Some(id)))
+    }
+
+    fn can_open_display(&self, id: u32) -> bool {
+        self.displays.selected.is_some_and(|selected| selected.id != id) && !self.display_in_another_window(id)
+    }
+
+    fn matches_uploaded_display(&self) -> bool {
+        if !self.needs_display_binding {
+            return self.displays.shows(self.uploaded_display);
+        }
+        !self.displays.pending
+            && self.displays.selected.is_some_and(|display| self.display_window.is_none_or(|expected| display.id == expected.id))
+            && self.annotation_canvas.is_some_and(|(_, stream)| Some(stream) == self.drawn_stream)
+            && self.bitmap.as_ref().is_some_and(|(_, width, height)| self.bound_canvas_size == Some((*width, *height)))
+    }
+
     fn picture_in(&self, viewport: RECT) -> Option<(f32, f32, f32, f32)> {
         let (width, height) = self.bitmap.as_ref().map(|(_, width, height)| (*width as f32, *height as f32))?;
         let (client_width, client_height) = ((viewport.right - viewport.left) as f32, (viewport.bottom - viewport.top) as f32);
@@ -1003,7 +1090,11 @@ impl Canvas {
             && !self.paused
             && self.pending_pause.is_none()
             && self.fresh_after.is_none()
-            && self.displays.shows(self.presented_display)
+            && if self.needs_display_binding {
+                self.matches_uploaded_display() && self.presented_stream == self.drawn_stream
+            } else {
+                self.displays.shows(self.presented_display)
+            }
     }
 
     fn independent(&self) -> bool {
@@ -1144,7 +1235,7 @@ impl Canvas {
             if self.full_screen.is_none() {
                 self.chrome.paint_bands(&target, &chrome_brush, client, viewport);
             }
-            let picture = self.picture_in(viewport);
+            let picture = self.matches_uploaded_display().then(|| self.picture_in(viewport)).flatten();
             if picture.is_none() && self.full_screen.is_none() {
                 self.chrome.paint_placeholder(&target, &chrome_brush, viewport);
             }
@@ -1167,7 +1258,7 @@ impl Canvas {
                 RetryPanel::paint(&target, &chrome_brush, viewport, &self.chrome);
             }
             let fresh = painted && self.fresh_after.zip(self.uploaded_serial).is_some_and(|(old, serial)| serial > old);
-            if !self.connected || !self.displays.shows(self.uploaded_display) || (self.fresh_after.is_some() && !fresh) {
+            if !self.connected || !self.matches_uploaded_display() || (self.fresh_after.is_some() && !fresh) {
                 self.shown_cursor = None;
             } else if self.latest_cursor.committed_stream() == self.drawn_stream {
                 self.shown_cursor = Some(self.latest_cursor.clone());
@@ -1340,11 +1431,13 @@ impl Canvas {
             self.tools = None;
             self.chrome.reset_metrics();
             self.update_input_menu();
-            let _ = self.displays.update(&[], None, false);
+            let _ = self.displays.update(&[], None, false, false, false);
+            self.needs_display_binding = self.display_window.is_some();
             self.chrome.enable_button(TOOL_DISPLAY, false);
             self.can_control = false;
             self.extension_tools = Default::default();
             self.annotation_canvas = None;
+            self.bound_canvas_size = None;
             self.annotation_points.clear();
             self.marking = false;
             self.voice_held = false;
@@ -1443,6 +1536,7 @@ impl Canvas {
                 lock_screen_action,
                 restart_system,
                 shut_down_system,
+                display_windows,
                 ..
             } => {
                 if self.retry.take().is_some() {
@@ -1455,6 +1549,9 @@ impl Canvas {
                 self.name = name;
                 self.connected = true;
                 self.can_control = can_control;
+                self.display_windows = display_windows;
+                self.display_host = device_id;
+                self.needs_display_binding = self.display_window.is_some();
                 self.session_tools = tools::Tools::default();
                 self.session_tools.typing = type_text;
                 self.session_tools.desktop = tools::DESKTOP.map(|(_, action, _)| match action {
@@ -1481,7 +1578,7 @@ impl Canvas {
                 self.chrome.set_stream(stream);
                 self.update_input_menu();
                 self.reconcile_pause();
-                self.set_device_title();
+                self.set_device_title(None);
                 self.set_status(if can_control { "点击画面开始操作" } else { "被控端未开放控制" });
                 if let Some(details) = self.host_details.upgrade() {
                     details.set(Some(ConnectedHost {
@@ -1499,6 +1596,7 @@ impl Canvas {
             }
             ViewerEvent::Stream { stream, error } => {
                 let next = stream.canvas_generation.zip(stream.canvas_binding).map(|(generation, stream)| (generation.get(), stream));
+                self.bound_canvas_size = next.map(|_| (stream.width as usize, stream.height as usize));
                 if self.annotation_canvas != next {
                     self.release_contacts();
                     self.annotation_canvas = next;
@@ -1518,15 +1616,17 @@ impl Canvas {
                 if self.displays.selected != next || pending.is_some() {
                     self.release();
                 }
-                if let Err(cause) = self.displays.update(&displays, next, pending.is_some()) {
+                if let Err(cause) = self.displays.update(&displays, next, pending.is_some(), self.display_windows, self.display_window.is_some()) {
                     log::warn!("could not update the display menu: {cause}");
                 }
+                self.display_group.borrow_mut().insert(self.window.0 as isize, (self.display_window.map(|display| display.id).or(selected), pending));
                 self.chrome.enable_button(TOOL_DISPLAY, !self.displays.ids.is_empty() && !self.displays.pending);
                 if let Some(error) = error {
                     self.set_status(&format!("显示器切换失败：{error}"));
                 } else if pending.is_some() {
                     self.set_status("正在切换显示器…");
                 } else if let Some(display) = displays.iter().find(|display| Some(display.id) == selected) {
+                    self.set_device_title(Some(&display.name));
                     self.set_status(&format!("正在查看 {}", display_label(display)));
                 }
                 self.draw();
@@ -1801,6 +1901,17 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 if id == TOOL_MORE {
                     (*canvas).update_input_menu();
                     (*canvas).refresh_tools();
+                }
+                if id == TOOL_DISPLAY {
+                    let canvas = &*canvas;
+                    for (index, &display) in canvas.displays.ids.iter().enumerate() {
+                        let selectable = canvas.display_window.is_none() && !canvas.display_in_another_window(display);
+                        let flags = |enabled| MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED };
+                        let _ = EnableMenuItem(popup.0, (MENU_DISPLAY + index) as u32, flags(selectable));
+                        if canvas.display_windows && canvas.displays.selected.is_some_and(|selected| selected.id != display) {
+                            let _ = EnableMenuItem(popup.0, (MENU_DISPLAY_WINDOW + index) as u32, flags(canvas.can_open_display(display)));
+                        }
+                    }
                 }
                 // Tracking a popup pumps window messages, including a possible session end or display-list change.
                 let command = popup.track(window, HWND(lparam.0 as _));
@@ -2216,12 +2327,22 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     let _ = canvas.commands.send(ViewerControl::RetryNow);
                 }
                 CANCEL_RETRY | MENU_DISCONNECT => canvas.disconnect(),
-                id if id >= MENU_DISPLAY && canvas.connected && canvas.current_generation() && !canvas.closing && !canvas.displays.pending => {
+                id if (MENU_DISPLAY_WINDOW..MENU_DISPLAY_WINDOW + quietdesk_core::display::MAX_DISPLAYS).contains(&id) => {
+                    if let Some(&target) = canvas.displays.ids.get(id - MENU_DISPLAY_WINDOW) {
+                        let _ = PostMessageW(Some(canvas.owner), WM_CANVAS_OPEN_DISPLAY,
+                                             WPARAM(window.0 as usize), LPARAM(target as isize));
+                    }
+                }
+                id if (MENU_DISPLAY..MENU_DISPLAY + quietdesk_core::display::MAX_DISPLAYS).contains(&id)
+                    && canvas.display_window.is_none() && canvas.connected && canvas.current_generation() && !canvas.closing && !canvas.displays.pending => {
                     if let Some(&target) = canvas.displays.ids.get(id - MENU_DISPLAY)
                         && Some(target) != canvas.displays.selected.map(|display| display.id)
+                        && !canvas.display_in_another_window(target)
                     {
                         canvas.release();
                         canvas.displays.pending = true;
+                        canvas.needs_display_binding = canvas.display_windows;
+                        canvas.display_group.borrow_mut().insert(window.0 as isize, (canvas.displays.selected.map(|d| d.id), Some(target)));
                         canvas.chrome.enable_button(TOOL_DISPLAY, false);
                         canvas.send(ViewerCommand::SelectDisplay(target));
                     }
@@ -2254,6 +2375,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 canvas.release();
                 SetWindowLongPtrW(window, GWLP_USERDATA, 0);
                 SendMessageW(canvas.owner, WM_CANVAS_CLOSED, Some(WPARAM(window.0 as usize)), None);
+                canvas.display_group.borrow_mut().remove(&(window.0 as isize));
                 drop(Box::from_raw(std::ptr::from_mut(canvas)));
                 return DefWindowProcW(window, message, wparam, lparam);
             }

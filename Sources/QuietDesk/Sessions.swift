@@ -107,6 +107,8 @@ final class HostSession {
     var capturedDisplay: DisplaySnapshot?
     var displayUpdatesSubscribed = false
     var preferredDisplayIDOverride: UInt32?
+    var keepsDisplay = false
+    var publishesDisplayBinding = false
     var displayTask: Task<Void, Never>?
     var displaySwitchRequestID: UUID?
     var pendingAutomaticDisplayRefresh = false
@@ -168,7 +170,7 @@ final class HostSession {
             guard !snapshot.closed else { return }
             let ready = ready && peer != nil
             snapshot.sessionReady = ready
-            snapshot.canInject = ready && canControl && !paused && pauseTask == nil && !approvalBlocksInput
+            snapshot.canInject = ready && canControl && !paused && pauseTask == nil && displayTask == nil && !approvalBlocksInput
             snapshot.desktopActionRunning = desktopActionTask != nil
             snapshot.permissions = tools?.gate
             snapshot.injector = injector

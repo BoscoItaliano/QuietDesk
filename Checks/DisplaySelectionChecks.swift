@@ -145,8 +145,10 @@ func runDisplaySelectionChecks() {
         let reqID = UUID()
         let selectMsg = try DisplayControl.select(id: reqID, displayID: 2).message()
         let decodedSelect = try DisplayControl.read(selectMsg.payload)
-        try check(decodedSelect.operation == .select && decodedSelect.id == reqID && decodedSelect.displayID == 2,
-                  "Display select request lost id or displayID")
+        try check(decodedSelect.operation == .select && decodedSelect.id == reqID && decodedSelect.displayID == 2
+                  && decodedSelect.keepDisplay == nil, "Legacy display select changed fields")
+        let pinned = try DisplayControl.select(id: reqID, displayID: 2, keepDisplay: true).message()
+        try check(try DisplayControl.read(pinned.payload).keepDisplay == true, "A display-window selection lost its pin")
 
         let resultMsg = try DisplayControl.result(id: reqID, selectedDisplayID: 2, displays: [builtIn, studio],
                                                   videoState: videoState).message()
@@ -159,7 +161,7 @@ func runDisplaySelectionChecks() {
     run("Hello multi-display fields remain backward-compatible and synchronize VideoTuningSession dimensions") {
         let legacyHello = Hello(name: "Mac", width: 1920, height: 1080, settings: StreamSettings(), canControl: true)
         try legacyHello.validate()
-        try check(legacyHello.displaySwitchingV1 == nil && legacyHello.displays == nil && legacyHello.selectedDisplayID == nil,
+        try check(legacyHello.displaySwitchingV1 == nil && legacyHello.displayWindowsV1 == nil && legacyHello.displays == nil && legacyHello.selectedDisplayID == nil,
                   "Legacy Hello synthesized multi-display fields")
 
         let displays = [
@@ -167,12 +169,12 @@ func runDisplaySelectionChecks() {
             RemoteDisplayInfo(id: 20, name: "External 4K", width: 3840, height: 2160, isMain: false)
         ]
         let modernHello = Hello(name: "Mac", width: 1920, height: 1246, settings: StreamSettings(), canControl: true,
-                                displaySwitchingV1: true, displays: displays, selectedDisplayID: 10)
+                                displaySwitchingV1: true, displayWindowsV1: true, displays: displays, selectedDisplayID: 10)
         try modernHello.validate()
         let wire = try Wire.json(.hello, modernHello)
         let decoded = try Wire.readJSON(Hello.self, wire.payload)
         try decoded.validate()
-        try check(decoded.displaySwitchingV1 == true && decoded.displays == displays && decoded.selectedDisplayID == 10,
+        try check(decoded.displaySwitchingV1 == true && decoded.displayWindowsV1 == true && decoded.displays == displays && decoded.selectedDisplayID == 10,
                   "Hello multi-display capability or display list was lost")
 
         var tuning = try VideoTuningSession(

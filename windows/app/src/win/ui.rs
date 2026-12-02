@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::account_host::ApprovalChoice;
 use super::app::{ConnectionApproval, HostActivity, HostNotice, Participant, computer_name, network_runtime, serve_host_with_account, start_logging};
 use super::approved_connections::ApprovedConnections;
-use super::canvas::{self, WM_CANVAS_CLOSED, WM_CANVAS_CONNECTED, WM_CAPS_PREFERENCE, WM_ID_SECRET_REQUIRED};
+use super::canvas::{self, WM_CANVAS_CLOSED, WM_CANVAS_CONNECTED, WM_CANVAS_OPEN_DISPLAY, WM_CAPS_PREFERENCE, WM_ID_SECRET_REQUIRED};
 use super::clipboard;
 use super::desktop_session::DesktopLease;
 use super::settings::{
@@ -3195,7 +3195,7 @@ impl Main {
         }
     }
 
-    fn dispatch_event(&mut self, message: u32, wparam: WPARAM) {
+    fn dispatch_event(&mut self, message: u32, wparam: WPARAM, lparam: LPARAM) {
         match message {
             WM_COMMAND => self.command(wparam.0 & 0xFFFF, ((wparam.0 >> 16) & 0xFFFF) as u32),
             WM_HOST_NOTICE => {
@@ -3245,6 +3245,24 @@ impl Main {
                 {
                     self.show_id_connection(Some(*nid));
                     let _ = unsafe { SetForegroundWindow(self.window) };
+                }
+            }
+            WM_CANVAS_OPEN_DISPLAY => {
+                if let Some((source, _)) = self.viewers.iter().find(|(viewer, _)| viewer.window.0 as usize == wparam.0)
+                    && let Ok(id) = u32::try_from(lparam.0)
+                {
+                    match unsafe { canvas::open_display_window(source.window, id, &self.settings, self.auto_reconnect.subscribe()) } {
+                        Ok(Some(window)) => {
+                            self.viewers.push((window, None));
+                            self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
+                            self.refresh_update_controls();
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let message = wide(&format!("无法打开显示器窗口：{error}"));
+                            unsafe { MessageBoxW(Some(self.window), PCWSTR(message.as_ptr()), w!("显示器"), MB_OK | MB_ICONWARNING) };
+                        }
+                    }
                 }
             }
             WM_CANVAS_CLOSED => {
@@ -3461,7 +3479,7 @@ unsafe extern "system" fn connection_approval_event(hwnd: HWND, notification: TA
 struct WindowState {
     workspace: Rc<Workspace>,
     main: RefCell<Main>,
-    pending: RefCell<VecDeque<(u32, WPARAM)>>,
+    pending: RefCell<VecDeque<(u32, WPARAM, LPARAM)>>,
 }
 
 unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -3545,6 +3563,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             | WM_TIMER
             | WM_DISPLAYCHANGE
             | WM_CANVAS_CONNECTED
+            | WM_CANVAS_OPEN_DISPLAY
             | WM_CANVAS_CLOSED
             | WM_CAPS_PREFERENCE
             | WM_ID_SECRET_REQUIRED => {}
@@ -3553,13 +3572,13 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         let Ok(mut main) = state.main.try_borrow_mut() else {
             // Native modal prompts pump posted session and update notifications.
             if !matches!(message, WM_COMMAND | WM_TIMER) {
-                state.pending.borrow_mut().push_back((message, wparam));
+                state.pending.borrow_mut().push_back((message, wparam, lparam));
             }
             return LRESULT(0);
         };
-        let mut next = Some((message, wparam));
-        while let Some((message, wparam)) = next {
-            main.dispatch_event(message, wparam);
+        let mut next = Some((message, wparam, lparam));
+        while let Some((message, wparam, lparam)) = next {
+            main.dispatch_event(message, wparam, lparam);
             next = state.pending.borrow_mut().pop_front();
         }
 
