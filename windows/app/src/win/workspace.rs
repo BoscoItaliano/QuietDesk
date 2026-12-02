@@ -1057,8 +1057,7 @@ impl Workspace {
     }
 
     pub(super) fn show_account_lines_controls(&self, public_mode: bool, paging: bool) {
-        let changed = self.account_lines_public_mode.replace(public_mode) != public_mode
-            || self.account_lines_paging.replace(paging) != paging;
+        let changed = self.account_lines_public_mode.replace(public_mode) != public_mode || self.account_lines_paging.replace(paging) != paging;
         if changed && self.page.get() == Page::AccountLines {
             self.layout();
         }

@@ -2,7 +2,9 @@
 
 use super::account::{Account, AccountSlot, DeviceStatus, IdConnect, Membership, Phase, ShareState, Snapshot, unix_time};
 use super::account_id_ui::{self, ApprovalAction, ListChange, ListMode, ListName, Lists, Principal, REPORT_REASONS, RosterGroup, RosterKey};
-use super::account_lines::{self, Browser, Field, LINE_NEXT, LINE_PAGE_STATUS, LINE_PREV, LINE_PUBLIC_MODE, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
+use super::account_lines::{
+    self, Browser, Field, LINE_NEXT, LINE_PAGE_STATUS, LINE_PREV, LINE_PUBLIC_MODE, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility,
+};
 use super::account_synced_relay::{self, Reference as RelayReference};
 use super::account_ui::*;
 use quietdesk_core::account::{DeviceId, SessionId, account_address, parse_account_address};
@@ -770,9 +772,7 @@ impl Main {
             }
             self.account_ui.public_mode_options = mode_options;
         }
-        if !self.account_ui.public_mode_options.is_empty()
-            && self.message(LINE_PUBLIC_MODE, CB_GETCURSEL, 0, 0) != mode_selected as isize
-        {
+        if !self.account_ui.public_mode_options.is_empty() && self.message(LINE_PUBLIC_MODE, CB_GETCURSEL, 0, 0) != mode_selected as isize {
             self.message(LINE_PUBLIC_MODE, CB_SETCURSEL, mode_selected, 0);
         }
         let page_count = state.lines.len().div_ceil(LINE_ROWS).max(1);
@@ -809,11 +809,8 @@ impl Main {
             let _ = EnableWindow(self.item(LINE_PREV), self.account_ui.line_page > 0);
             let _ = EnableWindow(self.item(LINE_NEXT), self.account_ui.line_page + 1 < page_count);
         }
-        let paging_status = if paging {
-            format!("第 {}/{page_count} 页 · 共 {} 条线路", self.account_ui.line_page + 1, state.lines.len())
-        } else {
-            String::new()
-        };
+        let paging_status =
+            if paging { format!("第 {}/{page_count} 页 · 共 {} 条线路", self.account_ui.line_page + 1, state.lines.len()) } else { String::new() };
         let message = helper_error.unwrap_or_else(|| {
             if !self.account_ui.message.is_empty() {
                 &self.account_ui.message
@@ -3066,8 +3063,8 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN
             | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | ABOUT | DETAIL_READY
             | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES
-            | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK
-            | ID_VISIT_REPORT => {
+            | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE
+            | ID_VISIT_BLOCK | ID_VISIT_REPORT => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             id if account_lines::command(id).is_some() => {

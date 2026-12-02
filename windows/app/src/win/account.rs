@@ -116,7 +116,6 @@ pub(super) struct ServerState {
 pub(super) struct Features {
     pub platform_relay: bool,
     pub id_connect: bool,
-    pub public_node_selection: bool,
     pub reports: bool,
     pub mail_configured: Option<bool>,
 }
@@ -223,9 +222,6 @@ pub(super) struct PublicNetwork {
     pub fixed_node_id: String,
     #[serde(rename = "override")]
     pub overridden: bool,
-    pub server_mode: String,
-    #[serde(rename = "serverFixedNodeID")]
-    pub server_fixed_node_id: String,
     pub allow_client_override: bool,
 }
 

@@ -102,16 +102,14 @@ pub(super) fn public_mode_options(snapshot: &Snapshot) -> (Vec<PublicModeOption>
     }
     let locked_suffix = if policy.allow_client_override { "" } else { "（管理员锁定）" };
     let mut options = Vec::with_capacity(nodes.len() + 2);
-    options.push(PublicModeOption {
-        label: format!("公共节点：自动（双端择优）{locked_suffix}"),
-        mode: "auto".into(),
-        fixed_node_id: String::new(),
-    });
+    options
+        .push(PublicModeOption { label: format!("公共节点：自动（双端择优）{locked_suffix}"), mode: "auto".into(), fixed_node_id: String::new() });
     let mut selected = 0usize;
-    for node in &nodes {
+    for node in nodes {
         let mut label = format!("公共节点：固定 · {}", node.name);
         if node.latency_ms > 0 {
-            label.push_str(&format!(" ({} ms)", node.latency_ms));
+            use std::fmt::Write as _;
+            let _ = write!(label, " ({} ms)", node.latency_ms);
         } else if node.state == "unavailable" {
             label.push_str(" (不可用)");
         }
