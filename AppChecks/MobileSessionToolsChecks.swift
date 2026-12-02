@@ -13,13 +13,13 @@ struct MobileSessionToolsChecks {
 
     @MainActor
     static func main() async throws {
-        let tools = MobileSessionTools()
+        let tools = ViewerSessionTools()
         let viewer = AppleSessionExtensions()
         var outbound: [Message] = []
         tools.register(in: viewer, send: { outbound.append($0) }, permissionsChanged: { _ in })
 
         let legacy = AppleSessionExtensions()
-        MobileSessionTools().register(in: legacy, send: { _ in }, permissionsChanged: { _ in })
+        ViewerSessionTools().register(in: legacy, send: { _ in }, permissionsChanged: { _ in })
         try check(legacy.beginViewer(hostAdvertised: false) == nil, "Legacy hosts must never receive an offer")
         let supported: Set<SessionCapability> = [.sessionPermissions, .textChat, .systemSummary, .recordingConsent]
         var host = SessionCapabilities.host(local: supported)
@@ -99,7 +99,7 @@ struct MobileSessionToolsChecks {
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: scratch) }
         let recordingDirectory = scratch.appendingPathComponent("movies")
-        let tools = MobileSessionTools(recordingDirectory: recordingDirectory)
+        let tools = ViewerSessionTools(recordingDirectory: recordingDirectory)
         let viewer = AppleSessionExtensions()
         var outbound: [Message] = []
         tools.register(in: viewer, send: { outbound.append($0) }, permissionsChanged: { _ in })

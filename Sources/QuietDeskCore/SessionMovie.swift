@@ -1,9 +1,8 @@
 import AVFoundation
 import Foundation
-import QuietDeskCore
 
 @MainActor
-final class MobileSessionMovie {
+final class SessionMovie {
     private static let mediaTimescale: CMTimeScale = 60_000
     let url: URL
     private let writingURL: URL

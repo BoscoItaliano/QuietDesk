@@ -228,7 +228,7 @@ public final class MobileViewerSession: ObservableObject {
     private var attemptGeneration: UInt64 = 0
     private var controlPeer: Peer?
     private var extensions: AppleSessionExtensions?
-    let sessionTools = MobileSessionTools()
+    let sessionTools = ViewerSessionTools()
     private var toolsObservation: AnyCancellable?
     private var queuedQualityPresetID: String?
     private var mediaSession: MediaSession?
