@@ -188,15 +188,37 @@ enum HostBridgeCommand {
         allowed: bool,
         lock_screen_available: Option<bool>,
     },
-    ClaimPowerAction { id: Uuid },
-    SetSummaryPermission { id: Uuid, allowed: bool },
-    ChatConsent { id: Uuid, allowed: bool },
-    DecideRecording { token: Uuid, allowed: bool },
-    StopRecording { token: Uuid },
-    SendChat { id: Uuid, text: String },
+    ClaimPowerAction {
+        id: Uuid,
+    },
+    SetSummaryPermission {
+        id: Uuid,
+        allowed: bool,
+    },
+    ChatConsent {
+        id: Uuid,
+        allowed: bool,
+    },
+    DecideRecording {
+        token: Uuid,
+        allowed: bool,
+    },
+    StopRecording {
+        token: Uuid,
+    },
+    SendChat {
+        id: Uuid,
+        text: String,
+    },
     #[serde(rename_all = "camelCase")]
-    AuthorizeControlEvent { session_id: Uuid, revision: u64 },
-    CompletePowerAction { id: Uuid, outcome: DesktopPowerOutcome },
+    AuthorizeControlEvent {
+        session_id: Uuid,
+        revision: u64,
+    },
+    CompletePowerAction {
+        id: Uuid,
+        outcome: DesktopPowerOutcome,
+    },
     DisconnectViewer,
     DecideAccountViewer {
         id: Uuid,
@@ -418,7 +440,11 @@ impl HostSharedState {
 
     fn refresh_permissions(&mut self) {
         if let Some(policy) = self.policy.as_mut() {
-            policy.update(self.allow_control, self.clipboard_enabled, self.lock_screen_available == Some(true));
+            policy.update(
+                self.allow_control,
+                self.clipboard_enabled,
+                self.lock_screen_available == Some(true),
+            );
         }
     }
 
@@ -1294,7 +1320,8 @@ async fn serve_mobile_host(
         }
         let (peer, incoming) = peer::spawn(stream, PeerConfig::default());
         let (session_cmd_tx, session_cmd_rx) = mpsc::unbounded_channel();
-        let mut platform = AndroidHostPlatform::new(instance.clone(), storage_dir.clone(), authorization.clone());
+        let mut platform =
+            AndroidHostPlatform::new(instance.clone(), storage_dir.clone(), authorization.clone());
         let evt_inst = instance.clone();
 
         let session_fut = host::run_with_relay_assist(
@@ -1447,7 +1474,11 @@ struct AndroidHostPlatform {
 }
 
 impl AndroidHostPlatform {
-    fn new(instance: Arc<MobileHostInstance>, storage_dir: Option<PathBuf>, authorization: Authorization) -> Self {
+    fn new(
+        instance: Arc<MobileHostInstance>,
+        storage_dir: Option<PathBuf>,
+        authorization: Authorization,
+    ) -> Self {
         Self {
             authorization,
             instance,
@@ -2047,13 +2078,17 @@ impl HostPlatform for AndroidHostPlatform {
                             code: 0x01,
                             extended: false,
                         } => {
-                            guard.push_control_event(json!({ "event": "globalAction", "action": "back" }));
+                            guard.push_control_event(
+                                json!({ "event": "globalAction", "action": "back" }),
+                            );
                         }
                         PcKey::Scan {
                             code: 0x47,
                             extended: true,
                         } => {
-                            guard.push_control_event(json!({ "event": "globalAction", "action": "home" }));
+                            guard.push_control_event(
+                                json!({ "event": "globalAction", "action": "home" }),
+                            );
                         }
                         PcKey::Scan {
                             code: 0x3D,
@@ -2090,7 +2125,9 @@ impl HostPlatform for AndroidHostPlatform {
                             code: 0x1C,
                             extended: _,
                         } => {
-                            guard.push_control_event(json!({ "event": "keyAction", "action": "enter" }));
+                            guard.push_control_event(
+                                json!({ "event": "keyAction", "action": "enter" }),
+                            );
                         }
                         PcKey::Scan {
                             code: 0x0F,
@@ -2101,7 +2138,9 @@ impl HostPlatform for AndroidHostPlatform {
                             );
                         }
                         other if other == pc::LEFT_WINDOWS || other == pc::RIGHT_WINDOWS => {
-                            guard.push_control_event(json!({ "event": "globalAction", "action": "home" }));
+                            guard.push_control_event(
+                                json!({ "event": "globalAction", "action": "home" }),
+                            );
                         }
                         other => {
                             if let Some(ch) = Self::map_pc_key_char(other, self.shift_down) {
@@ -2170,7 +2209,14 @@ impl HostPlatform for AndroidHostPlatform {
     }
 
     fn supports_system_action(&self, action: RemoteDesktopAction) -> bool {
-        action == RemoteDesktopAction::LockScreen && self.instance.shared.lock().unwrap().lock_screen_available.unwrap_or(true)
+        action == RemoteDesktopAction::LockScreen
+            && self
+                .instance
+                .shared
+                .lock()
+                .unwrap()
+                .lock_screen_available
+                .unwrap_or(true)
     }
 
     fn reports_async_power_outcomes(&self) -> bool {
@@ -2182,8 +2228,14 @@ impl HostPlatform for AndroidHostPlatform {
             .is_some()
     }
 
-    async fn submit_power_action(&mut self, _: RemoteDesktopAction, ticket: Option<SessionPermissionTicket>) -> DesktopPowerOutcome {
-        let Some(ticket) = ticket else { return DesktopPowerOutcome::Denied };
+    async fn submit_power_action(
+        &mut self,
+        _: RemoteDesktopAction,
+        ticket: Option<SessionPermissionTicket>,
+    ) -> DesktopPowerOutcome {
+        let Some(ticket) = ticket else {
+            return DesktopPowerOutcome::Denied;
+        };
         let id = Uuid::new_v4();
         let (reply, waiting) = oneshot::channel();
         {
@@ -2198,7 +2250,10 @@ impl HostPlatform for AndroidHostPlatform {
             shared.push_event(json!({ "event": "powerAction", "id": id }));
         }
         tokio::time::timeout(Duration::from_secs(2), waiting)
-            .await.ok().and_then(|reply| reply.ok()).unwrap_or(DesktopPowerOutcome::Unconfirmed)
+            .await
+            .ok()
+            .and_then(|reply| reply.ok())
+            .unwrap_or(DesktopPowerOutcome::Unconfirmed)
     }
 
     fn host_platform(&self) -> Option<&'static str> {
@@ -2813,7 +2868,10 @@ mod tests {
         assert!(action.claim());
         assert!(!action.claim());
         assert!(action.reply.send(DesktopPowerOutcome::Failed).is_ok());
-        assert_eq!(waiting.blocking_recv().unwrap(), DesktopPowerOutcome::Failed);
+        assert_eq!(
+            waiting.blocking_recv().unwrap(),
+            DesktopPowerOutcome::Failed
+        );
     }
 
     #[test]

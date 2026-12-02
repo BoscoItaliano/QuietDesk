@@ -920,11 +920,7 @@ impl DesktopActionResult {
     }
 
     pub(crate) fn local_power_result(id: Uuid, outcome: DesktopPowerOutcome, error: Option<String>) -> Self {
-        Self {
-            id,
-            error: error.or_else(|| outcome.fallback_error().map(str::to_owned)),
-            power_outcome: Some(outcome),
-        }
+        Self { id, error: error.or_else(|| outcome.fallback_error().map(str::to_owned)), power_outcome: Some(outcome) }
     }
 
     pub fn for_power_action(request: &DesktopActionRequest, outcome: DesktopPowerOutcome, error: Option<String>, capabilities: &SessionCapabilities) -> Self {

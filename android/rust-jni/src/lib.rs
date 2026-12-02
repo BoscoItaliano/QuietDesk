@@ -180,7 +180,8 @@ struct ViewerSharedState {
 
 impl ViewerSharedState {
     fn permits(&self, required: SessionPermission) -> bool {
-        self.permissions.is_none_or(|snapshot| snapshot.permissions().contains(required))
+        self.permissions
+            .is_none_or(|snapshot| snapshot.permissions().contains(required))
     }
 }
 
@@ -270,8 +271,12 @@ enum BridgeCommand {
     SystemSummary,
     StartRecording,
     StopRecording,
-    ChatConsent { allowed: bool },
-    SendChat { text: String },
+    ChatConsent {
+        allowed: bool,
+    },
+    SendChat {
+        text: String,
+    },
     Disconnect,
     Idle {
         idle: bool,
@@ -441,7 +446,12 @@ impl BridgeViewerPlatform {
     }
 
     fn chat_local_consent(&mut self, allowed: bool) {
-        self.shared.shared.lock().unwrap().events.push_back(json!({ "event": "chatLocal", "allowed": allowed }));
+        self.shared
+            .shared
+            .lock()
+            .unwrap()
+            .events
+            .push_back(json!({ "event": "chatLocal", "allowed": allowed }));
     }
 
     fn chat_sent(&mut self, text: &str) {
@@ -490,7 +500,9 @@ impl BridgeViewerPlatform {
             SessionToolEvent::LocalChatConsent(allowed) => self.chat_local_consent(allowed),
             SessionToolEvent::ChatSent(text) => self.chat_sent(&text),
             SessionToolEvent::Summary(outcome) => self.system_summary_result(Some(outcome)),
-            SessionToolEvent::SummaryTimedOut => self.system_summary_result(Some(Err(SessionSummaryFailure::Unavailable))),
+            SessionToolEvent::SummaryTimedOut => {
+                self.system_summary_result(Some(Err(SessionSummaryFailure::Unavailable)))
+            }
             SessionToolEvent::Recording(status) => self.recording_state(status),
             SessionToolEvent::Status(_) => {}
         }
@@ -951,7 +963,10 @@ fn handle_clipboard_native_action(
         ClipAction::FileOffer(offer) => {
             let mut guard = shared.shared.lock().unwrap();
             if !guard.permits(SessionPermission::FILES_TO_VIEWER) {
-                let _ = input_tx.try_send(ClipInput::Decision { revision: offer.revision, accept: false });
+                let _ = input_tx.try_send(ClipInput::Decision {
+                    revision: offer.revision,
+                    accept: false,
+                });
                 return;
             }
             guard.pending_file_offer = Some(offer.revision);
@@ -972,7 +987,10 @@ fn handle_clipboard_native_action(
                 _ => SessionPermission::CLIPBOARD_TO_VIEWER,
             };
             if !shared.shared.lock().unwrap().permits(required) {
-                let _ = input_tx.try_send(ClipInput::Applied { revision, success: false });
+                let _ = input_tx.try_send(ClipInput::Applied {
+                    revision,
+                    success: false,
+                });
                 return;
             }
             match payload {
@@ -2061,7 +2079,9 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
         }
         BridgeCommand::PushClipboardText { text } => {
             let mut guard = session.shared.lock().unwrap();
-            if !guard.permits(SessionPermission::CLIPBOARD_TO_HOST) { return -3; }
+            if !guard.permits(SessionPermission::CLIPBOARD_TO_HOST) {
+                return -3;
+            }
             if let Some(tx) = guard.clipboard_tx.clone() {
                 guard.local_clip_token = guard.local_clip_token.wrapping_add(1);
                 let token = guard.local_clip_token;
@@ -2087,8 +2107,14 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
             let (tx_opt, manifest_opt) = {
                 let guard = session.shared.lock().unwrap();
                 if let Some((_, kind)) = guard.remote_manifest {
-                    let required = if kind == ClipKind::Files { SessionPermission::FILES_TO_VIEWER } else { SessionPermission::CLIPBOARD_TO_VIEWER };
-                    if !guard.permits(required) { return -3; }
+                    let required = if kind == ClipKind::Files {
+                        SessionPermission::FILES_TO_VIEWER
+                    } else {
+                        SessionPermission::CLIPBOARD_TO_VIEWER
+                    };
+                    if !guard.permits(required) {
+                        return -3;
+                    }
                 }
                 (guard.clipboard_tx.clone(), guard.remote_manifest)
             };
@@ -2121,7 +2147,11 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
             let (tx_opt, rev_opt, accept) = {
                 let mut guard = session.shared.lock().unwrap();
                 let accept = accept && guard.permits(SessionPermission::FILES_TO_VIEWER);
-                (guard.clipboard_tx.clone(), guard.pending_file_offer.take(), accept)
+                (
+                    guard.clipboard_tx.clone(),
+                    guard.pending_file_offer.take(),
+                    accept,
+                )
             };
             let (Some(tx), Some(revision)) = (tx_opt, rev_opt) else {
                 return -3;

@@ -80,7 +80,8 @@ impl Segment {
         size: (i64, i64),
         now: Instant,
     ) -> Result<Self> {
-        let local_file_error = |error| DeskError::platform(format!("无法创建本机录制文件：{error}"));
+        let local_file_error =
+            |error| DeskError::platform(format!("无法创建本机录制文件：{error}"));
         std::fs::create_dir_all(directory).map_err(local_file_error)?;
         let path = directory.join(format!("QuietDesk-{}.part", Uuid::new_v4()));
         let file = OpenOptions::new()
