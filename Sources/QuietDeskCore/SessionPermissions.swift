@@ -14,6 +14,11 @@ public struct SessionPermission: OptionSet, Sendable {
     public static let chat = Self(rawValue: 1 << 7)
     public static let systemSummary = Self(rawValue: 1 << 8)
     public static let power = Self(rawValue: 1 << 9)
+    public static let annotate = Self(rawValue: 1 << 10)
+    public static let pen = Self(rawValue: 1 << 11)
+    public static let touch = Self(rawValue: 1 << 12)
+    public static let talkToHost = Self(rawValue: 1 << 13)
+    public static let talkToViewer = Self(rawValue: 1 << 14)
 }
 
 /// Values come from authenticated admission and are kept off the wire.
@@ -78,7 +83,7 @@ public enum SessionPermissionError: Error {
 
 public struct SessionPermissionTicket: Equatable, Sendable {
     fileprivate let gateID: UUID
-    fileprivate let revision: UInt64
+    public let revision: UInt64
     fileprivate let required: SessionPermission
 }
 

@@ -14,6 +14,7 @@ pub mod audio_session;
 mod auxiliary;
 pub mod capabilities;
 pub mod clipboard;
+pub mod collaboration;
 pub mod clipboard_session;
 pub mod cursor;
 pub mod cursor_pixels;

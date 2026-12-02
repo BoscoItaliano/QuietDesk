@@ -12,6 +12,11 @@ pub enum SessionCapability {
     SystemSummary = 4,
     QualityPreset = 5,
     PowerActionOutcome = 6,
+    Annotation = 7,
+    PenInput = 8,
+    TouchInput = 9,
+    TalkToHost = 10,
+    TalkToViewer = 11,
 }
 
 const MAXIMUM_CAPABILITY_OFFER_BYTES: usize = 128;

@@ -69,6 +69,11 @@ pub enum MessageKind {
     RecordingStop = 56,
     SessionSystemSummaryRequest = 57,
     SessionSystemSummaryResult = 58,
+    AnnotationUpdate = 59,
+    PenUpdate = 60,
+    TouchUpdate = 61,
+    TalkControl = 62,
+    TalkFrame = 63,
 }
 
 impl MessageKind {
@@ -131,6 +136,11 @@ impl MessageKind {
             56 => Some(Self::RecordingStop),
             57 => Some(Self::SessionSystemSummaryRequest),
             58 => Some(Self::SessionSystemSummaryResult),
+            59 => Some(Self::AnnotationUpdate),
+            60 => Some(Self::PenUpdate),
+            61 => Some(Self::TouchUpdate),
+            62 => Some(Self::TalkControl),
+            63 => Some(Self::TalkFrame),
             _ => None,
         }
     }
