@@ -16,12 +16,12 @@ use super::app::{ConnectionApproval, HostActivity, HostNotice, computer_name, ne
 use super::approved_connections::ApprovedConnections;
 use super::canvas::{self, WM_CANVAS_CLOSED, WM_CANVAS_CONNECTED, WM_CAPS_PREFERENCE, WM_ID_SECRET_REQUIRED};
 use super::clipboard;
+use super::desktop_session::DesktopLease;
 use super::settings::{
     Connection, QUALITY_LIMITS, SavedIdTrust, Settings, TailnetSource, VIEWER_QUALITIES, local_device_id, parse_tailnet_address, protect, unprotect,
 };
 use super::tailnet::{Panel as TailnetPanel, ViewerTarget};
 use super::util::{display_label, from_wide, wide};
-use super::desktop_session::DesktopLease;
 use super::workspace::*;
 use super::{device_table, displays, qr_dialog, relay_dialog};
 use quietdesk_core::display::RemoteDisplayInfo;
@@ -1463,9 +1463,11 @@ impl Main {
         if peer.is_none() && secret.is_none() && trusted.is_none() {
             return self.show_id_connection(Some(nid));
         }
-        if let Some((viewer, _)) = self.viewers.iter().find(|(_, history)| {
-            history.as_ref().and_then(|history| history.account.as_ref()).is_some_and(|(member, id, _)| member == &scope && *id == nid)
-        }) && secret.is_none()
+        if let Some((viewer, _)) = self
+            .viewers
+            .iter()
+            .find(|(_, history)| history.as_ref().and_then(|history| history.account.as_ref()).is_some_and(|(member, id, _)| member == &scope && *id == nid))
+            && secret.is_none()
         {
             unsafe {
                 let _ = ShowWindow(viewer.window, SW_RESTORE);
@@ -2433,7 +2435,15 @@ impl Main {
                 match result {
                     Ok(Some((target, key))) => {
                         let target = ViewerTarget::relayed(target);
-                        match canvas::open(&self.runtime, self.window, target, Some(key), &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
+                        match canvas::open(
+                            &self.runtime,
+                            self.window,
+                            target,
+                            Some(key),
+                            &self.settings,
+                            self.local_identity.clone(),
+                            self.auto_reconnect.subscribe(),
+                        ) {
                             Ok(window) => self.viewers.push((window, None)),
                             Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
                         }
@@ -3281,18 +3291,17 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             DEVICE_TABLE => {
                 SendMessageW(window, WM_COMMAND, Some(WPARAM(DEVICE_TABLE)), Some(LPARAM(0)));
             }
-            MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE
-            | NEW_CONNECTION | NEW_CONNECTION_PAGE | NAV_DEVICES | NAV_SHARING | NAV_NETWORK | NAV_SETTINGS | NAV_ACCOUNT | TAB_SHARING | TAB_HOST_QUALITY
-            | TAB_BACKGROUND | TAB_KEYBOARD | TAB_DEFAULTS | TAB_PRIVACY | TAB_UPDATES | TAB_TAILSCALE | TAILSCALE_LOGIN | TAILSCALE_DISABLE
-            | TAILSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_SAVE | HEADSCALE_LOGIN | HEADSCALE_DISABLE | HEADSCALE_LOGOUT | HEADSCALE_COPY
-            | CONTINUE_CONNECTION | CONNECT | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE
-            | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE
-            | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN
-            | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT
-            | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET
-            | TAB_ACCOUNT_LINES | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD
-            | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT
-            | MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => {
+            MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE | NEW_CONNECTION | NEW_CONNECTION_PAGE | NAV_DEVICES | NAV_SHARING | NAV_NETWORK | NAV_SETTINGS
+            | NAV_ACCOUNT | TAB_SHARING | TAB_HOST_QUALITY | TAB_BACKGROUND | TAB_KEYBOARD | TAB_DEFAULTS | TAB_PRIVACY | TAB_UPDATES | TAB_TAILSCALE
+            | TAILSCALE_LOGIN | TAILSCALE_DISABLE | TAILSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_SAVE | HEADSCALE_LOGIN | HEADSCALE_DISABLE
+            | HEADSCALE_LOGOUT | HEADSCALE_COPY | CONTINUE_CONNECTION | CONNECT | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES
+            | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT
+            | DETAIL_MENU | DIRECT_MODE | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE
+            | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE
+            | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY
+            | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO
+            | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT | MACHINE_DISABLE | MACHINE_RESERVE
+            | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             id if account_lines::command(id).is_some() => {

@@ -6,8 +6,8 @@
 //! `AudioPlaybackCapture`, and `AccessibilityService`, as well as macOS `MobileInteropChecks`.
 
 mod account;
-mod platform_relay;
 mod pairings;
+mod platform_relay;
 mod trust;
 
 use crate::account_session::RouteKind;
@@ -183,8 +183,13 @@ enum HostBridgeCommand {
         #[serde(default)]
         trust: bool,
     },
-    DecidePairing { id: Uuid, allow: bool },
-    RevokePairing { id: Uuid },
+    DecidePairing {
+        id: Uuid,
+        allow: bool,
+    },
+    RevokePairing {
+        id: Uuid,
+    },
     RevokeAccountTrust {
         id: Uuid,
     },
@@ -753,7 +758,9 @@ impl Ingress {
         let pending = match kind {
             Incoming::Exchange => {
                 if self.exchanges.len() < 4
-                    && self.admission.allow(source.ip(), tokio::time::Instant::now())
+                    && self
+                        .admission
+                        .allow(source.ip(), tokio::time::Instant::now())
                 {
                     let route = instance.account_route(source);
                     self.exchanges
@@ -773,7 +780,8 @@ impl Ingress {
                         {
                             Authentication::Stored(id, true, false)
                         }
-                        None if allow_pairing || (account_route.is_some() && instance.accounts.has_store()) =>
+                        None if allow_pairing
+                            || (account_route.is_some() && instance.accounts.has_store()) =>
                         {
                             Authentication::Stored(id, allow_pairing, account_route.is_some())
                         }
@@ -788,11 +796,18 @@ impl Ingress {
                 Authentication::Ready(acceptor, Authorization::Manual(self.manual_epoch))
             }
             Incoming::Approval => {
-                if active.is_none() && self.pairing.is_empty()
+                if active.is_none()
+                    && self.pairing.is_empty()
                     && self.allows_pairing(instance, source, instance.account_route(source))
-                    && self.admission.allow(source.ip(), tokio::time::Instant::now())
+                    && self
+                        .admission
+                        .allow(source.ip(), tokio::time::Instant::now())
                 {
-                    self.pairing.spawn(pairings::serve(instance.clone(), stream, self.device_name.clone()));
+                    self.pairing.spawn(pairings::serve(
+                        instance.clone(),
+                        stream,
+                        self.device_name.clone(),
+                    ));
                 }
                 return;
             }
@@ -821,7 +836,9 @@ impl Ingress {
                             {
                                 return Some((acceptor, Authorization::Pairing(id, signal)));
                             }
-                            let grant = account_route.then(|| instance.accounts.lookup_trusted(id)).flatten()?;
+                            let grant = account_route
+                                .then(|| instance.accounts.lookup_trusted(id))
+                                .flatten()?;
                             Some((grant.acceptor.clone(), Authorization::Account(grant)))
                         })
                         .await
@@ -848,7 +865,8 @@ impl Ingress {
         account_route: Option<RouteKind>,
     ) -> bool {
         // Both relay adapters enter through loopback. Only the embedded line is used for pairing.
-        self.manual.is_some() && instance.pairings.available()
+        self.manual.is_some()
+            && instance.pairings.available()
             && (!peer.ip().is_loopback() || account_route == Some(RouteKind::Line))
     }
 
