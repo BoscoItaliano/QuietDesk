@@ -67,9 +67,14 @@ func ValidDeviceName(s string) bool {
 	return length >= 1 && length <= 64 && !strings.ContainsFunc(s, unicode.IsControl)
 }
 
+const PlatformLinux = "linux"
+
+// LinuxDevicesQuery opts in to Linux records on account directory and event responses.
+const LinuxDevicesQuery = "linuxDevices"
+
 func ValidPlatform(s string) bool {
 	switch s {
-	case "macos", "windows", "ios", "android":
+	case "macos", "windows", "ios", "android", PlatformLinux:
 		return true
 	default:
 		return false

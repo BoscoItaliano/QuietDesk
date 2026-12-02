@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "probe", "app", "../android/rust-jni"]
+members = ["core", "probe", "app", "../android/rust-jni", "../linux/client"]
 default-members = ["core", "probe", "app"]
 
 [workspace.package]

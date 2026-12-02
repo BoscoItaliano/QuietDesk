@@ -231,7 +231,7 @@ func (k *Kernel) pollEvents(active session) error {
 	current := *k.state.Cursor
 	k.mu.Unlock()
 	start := k.clock.Now()
-	path := "/events?cursor=" + strconv.FormatInt(current, 10) + "&wait=25"
+	path := "/events?cursor=" + strconv.FormatInt(current, 10) + "&wait=25&" + wire.LinuxDevicesQuery + "=1"
 	var response wire.EventsResponse
 	_, err := active.client.request(active.ctx, http.MethodGet, path, nil, &active.identity, &response)
 	if err != nil {
@@ -355,7 +355,7 @@ func (k *Kernel) pollEvents(active session) error {
 
 func (k *Kernel) fetchDirectory(active session) (wire.DirectoryResponse, error) {
 	var directory wire.DirectoryResponse
-	_, err := active.client.request(active.ctx, http.MethodGet, "/devices", nil, &active.identity, &directory)
+	_, err := active.client.request(active.ctx, http.MethodGet, "/devices?"+wire.LinuxDevicesQuery+"=1", nil, &active.identity, &directory)
 	if err != nil {
 		return directory, err
 	}

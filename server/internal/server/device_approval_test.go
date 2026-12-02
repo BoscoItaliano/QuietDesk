@@ -32,6 +32,7 @@ func TestNewDeviceApprovalEnforcesOwnershipAndEnrollment(t *testing.T) {
 	first, other, candidate := f.device(), f.device(), f.device()
 	f.logIn(first, owner.Username) // There is no existing valid device to approve this first login.
 	f.logIn(other, outsider.Username)
+	candidate.Device.Platform = wire.PlatformLinux
 	request := requestApproval(t, candidate, owner.Username)
 
 	var storedHash []byte
@@ -57,7 +58,10 @@ func TestNewDeviceApprovalEnforcesOwnershipAndEnrollment(t *testing.T) {
 	if outsiderList := signed[wire.DeviceApprovalsResponse](t, other, http.MethodGet, "/enroll/approvals", nil, http.StatusOK); len(outsiderList.Approvals) != 0 {
 		t.Fatal("different account saw pending devices")
 	}
-	list := signed[wire.DeviceApprovalsResponse](t, first, http.MethodGet, "/enroll/approvals", nil, http.StatusOK)
+	if legacy := signed[wire.DeviceApprovalsResponse](t, first, http.MethodGet, "/enroll/approvals", nil, http.StatusOK); len(legacy.Approvals) != 0 {
+		t.Fatal("legacy client received a pending Linux approval")
+	}
+	list := signed[wire.DeviceApprovalsResponse](t, first, http.MethodGet, "/enroll/approvals?"+wire.LinuxDevicesQuery+"=1", nil, http.StatusOK)
 	if len(list.Approvals) != 1 || list.Approvals[0].ExpiresAt-list.Approvals[0].CreatedAt != 900 || !list.Approvals[0].Valid() {
 		t.Fatal("wrong scoped pending approval metadata")
 	}

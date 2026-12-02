@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"quietdesk/account/wire"
@@ -315,6 +316,11 @@ func (s *Services) listDeviceApprovals(w http.ResponseWriter, r *http.Request) {
 	}
 	actor, _ := auth.DeviceActor(r.Context())
 	result, err := s.DeviceApprovals(r.Context(), actor.AccountID)
+	if r.URL.Query().Get(wire.LinuxDevicesQuery) != "1" {
+		result.Approvals = slices.DeleteFunc(result.Approvals, func(approval wire.DeviceApprovalSummary) bool {
+			return approval.Platform == wire.PlatformLinux
+		})
+	}
 	s.reply(w, http.StatusOK, result, err)
 }
 
