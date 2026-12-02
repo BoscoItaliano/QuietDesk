@@ -968,6 +968,7 @@ impl WindowsHost {
         Self::start_capture(preferred, desktop, capture_lost, None, None)
     }
 
+    #[cfg(feature = "portable-assistance")]
     pub(super) fn start_assistance(scope: Arc<AssistScope>, desktop: DesktopLease) -> Self {
         Self::start_capture(None, desktop, || false, Some(scope), None)
     }
