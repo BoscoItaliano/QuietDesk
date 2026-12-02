@@ -191,6 +191,8 @@ Keep the existing timeout and avoid automatic retries of power actions.
 
 ### Handler integration
 
+On Apple platforms each connection owns an `AppleSessionExtensions` instance. Its read-only `capabilities` supplies the live negotiation to typed tool handlers, including the viewer permission mirror. Fetch it at the handler boundary. Ending the connection clears it.
+
 | Work package | Integration boundary |
 | --- | --- |
 | RWP-02 and RWP-19 | Register a host gate and viewer mirror in each Apple session. Use the gate for legacy and extended operations at their existing dispatch points. Serialize recorder commits, render consent on both sides, and report actual disk and system outcomes. |

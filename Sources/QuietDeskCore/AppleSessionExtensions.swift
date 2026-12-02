@@ -21,7 +21,8 @@ public final class AppleSessionExtensions {
     }
 
     private var handlers: [MessageKind: Handler] = [:]
-    private var capabilities: SessionCapabilities?
+    /// Read by typed tool handlers on this connection after the offer exchange.
+    public private(set) var capabilities: SessionCapabilities?
     private var ended = false
 
     public init() {}

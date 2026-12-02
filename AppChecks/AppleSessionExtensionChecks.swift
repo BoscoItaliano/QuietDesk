@@ -97,6 +97,40 @@ struct AppleSessionExtensionChecks {
         try deliver(legacy)
         try check(legacyCalls == 1, "Legacy control status depended on the new negotiation")
         try check(!legacy.receive(Message(.clipboard, Data()), reply: { _ in }), "Legacy clipboard lost fallback")
-        print("Apple session extensions passed: agreement, two connections, live withdrawal, teardown, reconnect, legacy")
+        try checkPermissionSnapshotDispatch()
+        print("Apple session extensions passed: agreement, two connections, live withdrawal, teardown, reconnect, legacy, permission snapshots")
+    }
+
+    @MainActor
+    private static func checkPermissionSnapshotDispatch() throws {
+        let host = AppleSessionExtensions()
+        let viewer = AppleSessionExtensions()
+        let consent = AppleSessionExtensions.Consent(hostAllows: true, viewerAllows: true)
+        let gate = SessionPermissionGate(binding: .init(actorID: "fixture-viewer", targetID: "fixture-host"),
+                                         permissions: [.view, .input])
+        var mirror = SessionPermissionMirror()
+        host.register(.sessionPermissions, requiring: .sessionPermissions, consent: { consent }) { _ in }
+        viewer.register(.sessionPermissions, requiring: .sessionPermissions, consent: { consent }) { [weak viewer] message in
+            guard let negotiated = viewer?.capabilities else { throw Failure(message: "Missing viewer agreement") }
+            try mirror.receive(message, using: negotiated)
+        }
+        host.beginHost(advertised: true)
+        guard let offer = viewer.beginViewer(hostAdvertised: true) else { throw Failure(message: "Missing offer") }
+        var reply: Message?
+        try check(host.receive(offer) { reply = $0 }, "Offer was not dispatched")
+        guard let reply else { throw Failure(message: "Missing host agreement") }
+        try check(viewer.receive(reply) { _ in }, "Reply was not dispatched")
+        guard let negotiated = host.capabilities else { throw Failure(message: "Missing host agreement") }
+        func publishPermissions() throws {
+            guard let update = try gate.snapshot.message(using: negotiated) else { throw Failure(message: "Missing snapshot") }
+            try check(viewer.receive(update) { _ in }, "Snapshot was not dispatched")
+        }
+        try publishPermissions()
+        try check(mirror.snapshot?.permissions == [.view, .input], "Initial permissions did not reach the viewer")
+        gate.replace(.view)
+        try publishPermissions()
+        try check(mirror.snapshot?.permissions == .view, "Viewer missed input withdrawal")
+        viewer.end()
+        try check(viewer.capabilities == nil, "Teardown retained the last agreement")
     }
 }
