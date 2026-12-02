@@ -28,8 +28,10 @@ pub struct RemoteDisplayBounds {
 
 impl RemoteDisplayBounds {
     fn is_valid(self) -> bool {
-        (-262_144..=262_144).contains(&self.x) && (-262_144..=262_144).contains(&self.y)
-            && (1..=32_768).contains(&self.width) && (1..=32_768).contains(&self.height)
+        (-262_144..=262_144).contains(&self.x)
+            && (-262_144..=262_144).contains(&self.y)
+            && (1..=32_768).contains(&self.width)
+            && (1..=32_768).contains(&self.height)
     }
 }
 

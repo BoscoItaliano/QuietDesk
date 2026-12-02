@@ -1625,10 +1625,14 @@ impl Main {
         if !still_current() {
             return;
         }
-        if index == rows.len() && let Some((organization_id, name)) = organization.as_ref() {
-            if self.confirm_account_action(&format!("将本机加入「{name}」？团队管理员可在本机共享桌面时请求连接，连接仍需本机批准。")) && still_current() {
+        if index == rows.len()
+            && let Some((organization_id, name)) = organization.as_ref()
+        {
+            if self.confirm_account_action(&format!("将本机加入「{name}」？团队管理员可在本机共享桌面时请求连接，连接仍需本机批准。")) && still_current()
+            {
                 self.account_ui.begin(
-                    account, "account.organization.registerDevice",
+                    account,
+                    "account.organization.registerDevice",
                     json!({"organizationId":organization_id, "directoryEpoch":epoch}),
                     Action::TeamRegister(owner, epoch),
                 );

@@ -1221,7 +1221,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             && (restarted
                 || previous.id != selected
                 || state.zip(self.stream).is_some_and(|(next, old)| (next.width, next.height) != (old.width, old.height))
-                || displays.iter().any(|screen| screen.id == selected && (screen.width, screen.height, screen.bounds) != (previous.width, previous.height, previous.bounds)))
+                || displays
+                    .iter()
+                    .any(|screen| screen.id == selected && (screen.width, screen.height, screen.bounds) != (previous.width, previous.height, previous.bounds)))
         {
             self.display_revision += 1;
             self.cancel_input_replies(false)?;

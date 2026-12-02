@@ -2293,13 +2293,13 @@ async fn next_assist_message(incoming: &mut mpsc::Receiver<PeerEvent>, kind: Mes
 
 #[tokio::test]
 async fn organization_tls_lease_blocks_upgrades_and_closes_bound_channels() {
+    use quietdesk_core::PairingKey;
     use quietdesk_core::account::{AccountBridge, AccountBridgeError, ExchangeDecision};
     use quietdesk_core::host::HostConnections;
     use quietdesk_core::messages::ControlStatus;
     use quietdesk_core::organization_session::OrganizationGrant;
     use quietdesk_core::pairing_approval::{Incoming, classify};
     use quietdesk_core::tls::{self, Acceptor, AuxiliaryRole, ChannelRole, CredentialScope};
-    use quietdesk_core::PairingKey;
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::AsyncWriteExt;
@@ -2334,7 +2334,8 @@ async fn organization_tls_lease_blocks_upgrades_and_closes_bound_channels() {
         "organizationGrantId":grant_id, "policy":{"denyControl":true,"requireWatermark":false},
         "peer":{"uuid":Uuid::new_v4(),"nid":123456789,"name":"Synthetic viewer","platform":"android",
             "account":"fixture","sameAccount":false}
-    })).unwrap();
+    }))
+    .unwrap();
     let (ended, mut ends) = mpsc::unbounded_channel();
     let bridge = Arc::new(Bridge { revoked: AtomicBool::new(false), ended });
     let grant = OrganizationGrant::new(&decision, bridge.clone(), Instant::now() + Duration::from_secs(12)).unwrap();
@@ -2354,8 +2355,7 @@ async fn organization_tls_lease_blocks_upgrades_and_closes_bound_channels() {
 
     let (file_host, file_client) = tokio::join!(accept(), tls::connect_trusted_files("127.0.0.1", address.port(), id, &key));
     assert!(file_host.is_err() && file_client.is_err());
-    let (map_host, map_client) = tokio::join!(accept(),
-        tls::connect_trusted_port_mapping("127.0.0.1", address.port(), id, &key, CredentialScope::Full));
+    let (map_host, map_client) = tokio::join!(accept(), tls::connect_trusted_port_mapping("127.0.0.1", address.port(), id, &key, CredentialScope::Full));
     assert!(map_host.is_err() && map_client.is_err());
 
     let (commands, queue) = mpsc::unbounded_channel();
@@ -2364,8 +2364,17 @@ async fn organization_tls_lease_blocks_upgrades_and_closes_bound_channels() {
     let mut platform = FakeHost { log: Arc::default(), sink: Arc::default() };
     let log = platform.log.clone();
     let host_task = async {
-        let run = host::run_with_auxiliary(host.clone(), incoming, &mut platform, host_options(), queue, |event| { let _ = events.send(event); },
-            HostConnections { auxiliary: Some(accepted), deny_control: grant.deny_control(), ..Default::default() });
+        let run = host::run_with_auxiliary(
+            host.clone(),
+            incoming,
+            &mut platform,
+            host_options(),
+            queue,
+            |event| {
+                let _ = events.send(event);
+            },
+            HostConnections { auxiliary: Some(accepted), deny_control: grant.deny_control(), ..Default::default() },
+        );
         let revoke = async {
             grant.invalidated().await;
             commands.send(HostCommand::End).unwrap();
@@ -2378,7 +2387,9 @@ async fn organization_tls_lease_blocks_upgrades_and_closes_bound_channels() {
         async fn next(replies: &mut mpsc::Receiver<PeerEvent>, kind: MessageKind) -> Message {
             loop {
                 let message = next_message(replies).await;
-                if message.kind == kind { return message; }
+                if message.kind == kind {
+                    return message;
+                }
             }
         }
         let hello: Hello = next(&mut replies, MessageKind::Hello).await.read_json().unwrap();
@@ -2407,10 +2418,14 @@ async fn organization_tls_lease_blocks_upgrades_and_closes_bound_channels() {
             let (negotiated, host) = host.unwrap();
             assert_eq!(negotiated, ChannelRole::Media(role));
             let mut viewer = viewer.unwrap();
-            let bind = Message::json(MessageKind::MediaControl, &json!({
-                "operation":"bind", "sessionID":media.session_id,
-                "token":openssl::base64::encode_block(media.token.as_ref().unwrap()), "role":role.as_str()
-            })).unwrap();
+            let bind = Message::json(
+                MessageKind::MediaControl,
+                &json!({
+                    "operation":"bind", "sessionID":media.session_id,
+                    "token":openssl::base64::encode_block(media.token.as_ref().unwrap()), "role":role.as_str()
+                }),
+            )
+            .unwrap();
             viewer.write_all(&bind.framed().unwrap()).await.unwrap();
             auxiliary.send((role, host)).await.unwrap();
             let (peer, mut incoming) = peer::spawn(viewer, PeerConfig::default());
@@ -2429,7 +2444,11 @@ async fn organization_tls_lease_blocks_upgrades_and_closes_bound_channels() {
         assert_eq!(ends.recv().await, Some(grant_id));
         assert!(!grant.valid());
     };
-    timeout(Duration::from_secs(8), async { tokio::join!(host_task, viewer_task); }).await.unwrap();
+    timeout(Duration::from_secs(8), async {
+        tokio::join!(host_task, viewer_task);
+    })
+    .await
+    .unwrap();
 
     let deadline = Instant::now() + Duration::from_millis(20);
     let offline = OrganizationGrant::new(&decision, bridge, deadline).unwrap();

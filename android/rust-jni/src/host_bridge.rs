@@ -930,7 +930,9 @@ enum Authorization {
 }
 
 impl Authorization {
-    fn organization(&self) -> Option<&Arc<quietdesk_core::organization_session::OrganizationGrant>> {
+    fn organization(
+        &self,
+    ) -> Option<&Arc<quietdesk_core::organization_session::OrganizationGrant>> {
         match self {
             Self::Account(grant) => grant.organization.as_ref(),
             _ => None,
@@ -938,7 +940,8 @@ impl Authorization {
     }
 
     fn deny_control(&self) -> bool {
-        self.organization().is_some_and(|grant| grant.deny_control())
+        self.organization()
+            .is_some_and(|grant| grant.deny_control())
     }
 
     fn matches(&self, other: &Self) -> bool {
@@ -1265,7 +1268,9 @@ async fn serve_mobile_host(
         };
 
         let organization_session = if let Some(organization) = authorization.organization() {
-            let Some(session) = organization.begin() else { continue };
+            let Some(session) = organization.begin() else {
+                continue;
+            };
             Some(session)
         } else {
             None

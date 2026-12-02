@@ -117,9 +117,7 @@ pub(super) fn outputs() -> Result<Vec<Display>> {
             (height as u32).clamp(MIN_DISPLAY_DIMENSION, MAX_DISPLAY_DIMENSION),
             source.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
         );
-        if (-262_144..=262_144).contains(&bounds.left) && (-262_144..=262_144).contains(&bounds.top)
-            && width <= 32_768 && height <= 32_768
-        {
+        if (-262_144..=262_144).contains(&bounds.left) && (-262_144..=262_144).contains(&bounds.top) && width <= 32_768 && height <= 32_768 {
             info.bounds = Some(RemoteDisplayBounds { x: bounds.left, y: bounds.top, width, height });
         }
         let mode = current_mode(&source.szDevice);

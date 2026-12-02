@@ -553,7 +553,8 @@ pub(super) async fn serve(
                     (ExchangeMode::Organization, CredentialScope::Desktop, None)
                         if decision.action == DecisionAction::Confirm =>
                     {
-                        organization = OrganizationGrant::new(&decision, bridge.kernel.clone(), expiry);
+                        organization =
+                            OrganizationGrant::new(&decision, bridge.kernel.clone(), expiry);
                         if organization.is_none() {
                             return Ok(None);
                         }
