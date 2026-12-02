@@ -2,6 +2,18 @@ import Foundation
 import QuietDeskCore
 
 func runDisplaySelectionChecks() {
+    run("Session display mode classifies an interrupted Quartz change from a temporary record") {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let record = InterruptedDisplayMode(original: ["original"], target: ["applied"])
+        try JSONEncoder().encode(record).write(to: url, options: .atomic)
+        let reopened = try JSONDecoder().decode(InterruptedDisplayMode<[String]>.self, from: Data(contentsOf: url))
+        try check(reopened.status { ["original"] } == .original, "Quartz reversion was missed")
+        try check(reopened.status { ["applied"] } == .targetStillActive, "An unreverted mode was treated as restored")
+        try check(reopened.status { ["replacement"] } == .changed, "A changed display was treated as owned")
+        try check(reopened.status { nil } == .unavailable, "A read failure was treated as restoration")
+    }
+
     let main = DisplaySnapshot(id: 1, pixelWidth: 2560, pixelHeight: 1600,
                                bounds: CGRect(x: 0, y: 0, width: 1280, height: 800))
     let external = DisplaySnapshot(id: 2, pixelWidth: 3840, pixelHeight: 2160,

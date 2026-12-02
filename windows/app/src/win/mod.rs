@@ -25,6 +25,7 @@ mod desktop_session;
 mod device_directory;
 mod device_table;
 mod diagnostic_export;
+mod display_mode_session;
 pub mod displays;
 mod file_viewer;
 mod gesture_host;

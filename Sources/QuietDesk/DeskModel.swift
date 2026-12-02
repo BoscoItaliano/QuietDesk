@@ -787,6 +787,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     private lazy var sessionDisplayMode = MacSessionDisplayMode()
     private var sessionDisplayModeExpiry: Task<Void, Never>?
+    private var sessionDisplayRevision = 0
     @Published private(set) var sessionDisplayModeNotice: String?
 
     func canMatchSessionDisplay(_ id: UUID) -> Bool {
@@ -810,7 +811,9 @@ final class DeskModel: ObservableObject, Identifiable {
     func matchSessionDisplay(_ id: UUID) {
         guard hasLocalDisplayConfirmation(), canMatchSessionDisplay(id),
               let model = inboundSessions.first(where: { $0.hostSession.connectionID == id }),
-              let state = model.activeVideoState, let display = model.hostSession.capturedDisplay?.id else { return }
+              let state = model.activeVideoState, let captured = model.hostSession.capturedDisplay,
+              let streamer = model.hostSession.streamer else { return }
+        let display = captured.id
         if sessionDisplayMode.owner == id {
             restoreSessionDisplay(id)
             return
@@ -833,10 +836,12 @@ final class DeskModel: ObservableObject, Identifiable {
         confirmation.informativeText = "将正在共享的显示器设为 \(proposal.label)，最多 30 分钟。此操作也会影响正在观看同一显示器的其他会话。"
         confirmation.addButton(withTitle: "应用")
         confirmation.addButton(withTitle: "取消")
+        let revision = sessionDisplayRevision
         let requestedAt = ProcessInfo.processInfo.systemUptime
         guard confirmation.runModal() == .alertFirstButtonReturn, hasLocalDisplayConfirmation(since: requestedAt),
               canMatchSessionDisplay(id), model.activeVideoState == state,
-              model.hostSession.capturedDisplay?.id == display else { return }
+              model.hostSession.streamer === streamer, model.hostSession.capturedDisplay == captured,
+              sessionDisplayRevision == revision else { return }
         let result = sessionDisplayMode.apply(proposal, owner: id, now: SessionClock.now)
         sessionDisplayModeNotice = result == .applied ? "已临时应用 \(proposal.label)" : "显示模式未能匹配，请检查本机显示设置"
         if let deadline = sessionDisplayMode.deadline, sessionDisplayMode.owner == id {
@@ -871,6 +876,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func observeSessionDisplayMode() {
+        sessionDisplayRevision += 1
         guard sessionDisplayMode.owner != nil else { return }
         sessionDisplayMode.observe()
         if sessionDisplayMode.owner == nil {
@@ -3220,6 +3226,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 guard root.inboundControl.join(id) else { candidate.close("已达到三路连接上限"); return }
                 admission.authenticated(id)
+                root.sessionDisplayRevision += 1
                 let owner = root.peer == nil ? root : DeskModel(mode: .host, services: root.services, hostParent: root)
                 host.connectionID = id
                 let approvedName = key.approvedConnectionID.flatMap { credentialID in
@@ -8924,6 +8931,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard !initialLaunchHandled else { return }
         initialLaunchHandled = true
         guard mode == .host else { return }
+        sessionDisplayModeNotice = sessionDisplayMode.recoverInterruptedChange()
         managedMac.observe { [weak self] in self?.managedMacDesktopChanged() }
         if autoStartSharing { restoreAutomaticSharing() }
     }

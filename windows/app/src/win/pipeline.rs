@@ -6,6 +6,7 @@ use super::capture::{Pointer, ScreenCapture};
 mod capture_clock;
 use super::codec::{H264Encoder, HardwareEncoder, MediaFoundation, encoder_texture};
 use super::desktop_session::DesktopLease;
+use super::display_mode_session;
 use super::displays::{self, Display};
 use super::gesture_host::GestureHost;
 use super::gpu_video::GpuScaler;
@@ -35,6 +36,7 @@ use windows::core::Interface;
 
 enum Command {
     Stop,
+    MatchLocalDisplay(display_mode_session::Request),
     Privacy(bool, Option<oneshot::Sender<Result<()>>>),
     Size(Sender<Result<(u32, u32)>>),
     InitialSize(oneshot::Sender<Result<(u32, u32)>>),
@@ -464,6 +466,9 @@ fn run(
     let mut subscription: Option<CaptureSubscription> = None;
     let mut privacy: Option<Overlay> = None;
     let mut hardware_allowed = true;
+    let mut mode = display_mode_session::Session::default();
+    let mut capture_revision = 0u64;
+    let mut next_mode_poll = Instant::now();
     let open = |capture: &mut Option<ScreenCapture>, selected: &mut Option<u32>, cursor: Option<&CursorWorker>, paused: bool| -> Result<(usize, usize)> {
         if capture.is_none() {
             let outputs = displays::outputs()?;
@@ -499,6 +504,10 @@ fn run(
                 video_wait = Some(video_wait.map_or(poll, |wait| wait.min(poll)));
             }
         }
+        if let Some(poll) = mode.poll_delay() {
+            let remaining = next_mode_poll.saturating_duration_since(now).min(poll);
+            video_wait = Some(video_wait.map_or(remaining, |wait| wait.min(remaining)));
+        }
         privacy_state.set_available(active.is_some() && capture.as_ref().is_some_and(ScreenCapture::is_plain_gdi));
         let command = match video_wait {
             Some(wait) => commands.recv_timeout(wait),
@@ -506,10 +515,24 @@ fn run(
         };
         if desktop.check().is_err() {
             *input_display.lock().unwrap() = None;
+            drop(capture.take());
+            mode.release(false);
             return;
         }
         match command {
+            Ok(Command::MatchLocalDisplay(request)) => {
+                mode.toggle(request, capture_revision, || {
+                    let screen = capture.as_ref().filter(|_| assist.is_none() && !paused && privacy.is_none())?;
+                    let active = stream.as_ref()?;
+                    displays::ModeProposal::for_capture(
+                        &screen.display,
+                        active.picture.size.0.max(active.picture.size.1),
+                        active.settings.frames_per_second as u32,
+                    )
+                });
+            }
             Ok(Command::Privacy(enable, reply)) => {
+                capture_revision += 1;
                 if !enable {
                     privacy = None;
                 }
@@ -551,6 +574,7 @@ fn run(
                 let _ = reply.send(snapshot);
             }
             Ok(Command::SwitchDisplay(id, settings, sink, reply)) => {
+                capture_revision += 1;
                 let result = (|| {
                     let outputs = displays::outputs()?;
                     let opened: Result<_> = (|| {
@@ -605,6 +629,7 @@ fn run(
                 let _ = reply.send(available);
             }
             Ok(Command::Configure(settings, codec, sink, reply)) => {
+                capture_revision += 1;
                 stream = None;
                 let opened = match &media {
                     Ok(_) => open(&mut capture, &mut selected, sampler.as_ref(), paused).and_then(|_| {
@@ -628,6 +653,7 @@ fn run(
                 let _ = reply.send(result);
             }
             Ok(Command::Pause(pause, reply)) => {
+                capture_revision += 1;
                 if pause {
                     privacy = None;
                 }
@@ -653,6 +679,7 @@ fn run(
                 let _ = reply.send(result);
             }
             Ok(Command::Cursor(output, reply)) => {
+                capture_revision += 1;
                 let result = (|| {
                     let screen = capture.as_mut().ok_or_else(stopped)?;
                     let target = if paused { CursorTarget::Paused } else { CursorTarget::Active(screen.display.bounds) };
@@ -673,8 +700,23 @@ fn run(
                 })();
                 let _ = reply.send(result);
             }
-            Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                *input_display.lock().unwrap() = None;
+                drop(privacy.take());
+                drop(capture.take());
+                mode.release(desktop.check().is_ok());
+                return;
+            }
             Err(RecvTimeoutError::Timeout) => {}
+        }
+        if mode.poll_delay().is_some_and(|poll| {
+            if Instant::now() < next_mode_poll {
+                return false;
+            }
+            next_mode_poll = Instant::now() + poll;
+            true
+        }) {
+            mode.tick(capture_revision, capture.is_some() && stream.is_some() && !paused && privacy.is_none(), selected);
         }
         let (Some(active), Some(screen), false) = (&mut stream, &mut capture, paused) else {
             if let Some(active) = &mut stream {
@@ -685,6 +727,7 @@ fn run(
         if !screen.display.still_on_surface() {
             privacy = None;
             capture = None;
+            capture_revision += 1;
             subscription = None;
             *input_display.lock().unwrap() = None;
             if let Some(sampler) = &sampler {
@@ -800,6 +843,7 @@ fn run(
                 log::warn!("screen capture was interrupted: {error}");
                 privacy = None;
                 capture = None;
+                capture_revision += 1;
                 subscription = None;
                 *input_display.lock().unwrap() = None;
                 if let Some(sampler) = &sampler {
@@ -876,6 +920,15 @@ fn run(
 /// What a host session needs from this PC. Dropping it ends the capture thread.
 type EffectsDialog = Box<dyn Fn(SessionEffectsState, super::app::MappingConsent, oneshot::Sender<bool>) + Send + Sync>;
 
+#[derive(Clone)]
+pub(super) struct DisplayModeControl(Sender<Command>);
+
+impl DisplayModeControl {
+    pub fn request(&self, request: display_mode_session::Request) {
+        let _ = self.0.send(Command::MatchLocalDisplay(request));
+    }
+}
+
 pub struct WindowsHost {
     commands: Sender<Command>,
     buttons: inject::MouseButtons,
@@ -892,6 +945,10 @@ pub struct WindowsHost {
 }
 
 impl WindowsHost {
+    pub(super) fn display_mode_control(&self) -> DisplayModeControl {
+        DisplayModeControl(self.commands.clone())
+    }
+
     pub fn bind_annotation(
         &mut self,
         update: impl Fn(Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>) + Send + Sync + 'static,
