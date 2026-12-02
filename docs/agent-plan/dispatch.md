@@ -9,10 +9,10 @@
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
 | [RWP-01　能力注册与双核心协商](cards/RWP-01.md) | 协议 | 可直接开始 | 已验收双核心与新旧互通，物理网络组合待验 |
-| [RWP-02　Swift 应用会话扩展入口](cards/RWP-02.md) | Apple | RWP-01 | 待领取 |
+| [RWP-02　Swift 应用会话扩展入口](cards/RWP-02.md) | Apple | RWP-01 | 开发中 |
 | [RWP-03　实机台账与用户主动导出诊断](cards/RWP-03.md) | 质量 | 可直接开始 | 四端已接入，移动模拟器已验，物理机基线待验 |
-| [RWP-04　用户设备与受管主机身份关联](cards/RWP-04.md) | 服务端 | 可直接开始 | 待领取 |
-| [RWP-05　可选的 Windows 受管安装与服务生命周期](cards/RWP-05.md) | Windows | RWP-03 | 待领取 |
+| [RWP-04　用户设备与受管主机身份关联](cards/RWP-04.md) | 服务端 | 可直接开始 | 开发中 |
+| [RWP-05　可选的 Windows 受管安装与服务生命周期](cards/RWP-05.md) | Windows | RWP-03 | 开发中 |
 | [RWP-06　锁屏、登录及重启后的会话恢复](cards/RWP-06.md) | Windows | RWP-01、RWP-05 | 待领取 |
 | [RWP-07　机器身份、可见性和撤销](cards/RWP-07.md) | Windows | RWP-04、RWP-06 | 待领取 |
 | [RWP-08　服务更新、回滚和卸载](cards/RWP-08.md) | Windows | RWP-07 | 待领取 |
@@ -30,7 +30,7 @@
 
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
-| [RWP-18　会话权限、聊天、录制告知和预设协议](cards/RWP-18.md) | 协议 | RWP-01 | 待领取 |
+| [RWP-18　会话权限、聊天、录制告知和预设协议](cards/RWP-18.md) | 协议 | RWP-01 | 开发中 |
 | [RWP-19　macOS 会话工具与本地录制](cards/RWP-19.md) | Apple | RWP-02、RWP-18 | 待领取 |
 | [RWP-20　Windows 会话工具与本地录制](cards/RWP-20.md) | Windows | RWP-12、RWP-18 | 待领取 |
 | [RWP-21　iOS/iPadOS 会话工具](cards/RWP-21.md) | 移动 | RWP-02、RWP-18 | 待领取 |
