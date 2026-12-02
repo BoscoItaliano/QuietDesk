@@ -124,12 +124,27 @@ struct AccountDeskHostChecks {
             try await wait("The actual DeskModel file service never accepted the authenticated session") {
                 model.activeIncomingFileTransfers == 1 && !closed.closed
             }
+            let viewerState: AccountStateSnapshot = try await viewer.call("account.state", params: AccountStateParameters())
             if ProcessInfo.processInfo.environment["QUIETDESK_ACCOUNT_INTEROP"] == "1" {
-                try await checkFileBytes(file, root: fixtureRoot)
+                guard let device = viewerState.devices.first(where: { $0.uuid == snapshot.device.uuid }) else {
+                    throw DeskHostCheckError("The account directory lost the synthetic host")
+                }
+                let viewerAccount = AccountModel(bridge: viewer, remembersConfiguration: false, snapshot: viewerState)
+                let viewerServices = DeskServices(account: viewerAccount)
+                let viewerModel = DeskModel(mode: .viewer, services: viewerServices)
+                let target = try viewerModel.fileTransferTarget(for: device)
+                let files = FileTransferWindowSession(target: target, deviceID: viewerState.device.uuid,
+                    traffic: viewerServices.fileTransferTraffic, localScope: .directoryOnly(fixtureRoot), initialLocalPath: fixtureRoot.path)
+                files.open()
+                defer { files.shutdown() }
+                try await wait("The selected account device did not open its standalone file browser") { files.remote.listing != nil }
+                guard let client = files.connectedClient, !viewerModel.connected else {
+                    throw DeskHostCheckError("No standalone account file client was available")
+                }
+                try await checkFileBytes(client, root: fixtureRoot)
                 try await checkMappedTCP(port: port.rawValue, credential: credential, manager: services.portMappings)
             }
 
-            let viewerState: AccountStateSnapshot = try await viewer.call("account.state", params: AccountStateParameters())
             let deadline = ContinuousClock.now + .seconds(10)
             let _: DeskHostAck = try await host.call("account.devices.remove",
                 params: ["uuid": viewerState.device.uuid.uuidString.lowercased()])

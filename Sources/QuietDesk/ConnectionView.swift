@@ -250,6 +250,7 @@ struct ConnectionView: View {
             hasFileTransferCredential: models.canOpenFileTransferWithoutPrompt,
             accountDevices: accountDevices,
             openAccountDevice: { peer in _ = performAttempt { models.connectAccountDevice(peer) != nil } },
+            openAccountFileTransfer: models.openFileTransfer,
             openIDConnect: { idConnectEntry = IDConnectEntry(nid: nil) },
             idConnectUnavailable: account.snapshot?.phase == .loggedIn
                 ? (account.snapshot?.server.features.idConnect == true ? nil : "账号服务未开放 ID 连接") : "登录账号后可用",

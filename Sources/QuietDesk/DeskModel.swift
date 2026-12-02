@@ -3641,9 +3641,13 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func accountFileTarget(_ destination: AccountLaunchTarget, cached: AccountRouteRunner.Cache? = nil) -> FileTransferTarget {
         let identities = Set([destination.peer?.uuid.uuidString, destination.recordID?.uuidString].compactMap { $0 })
+        let cache = cached ?? services.allModels.compactMap(\.accountAttempt).first {
+            $0.destination.peer?.uuid == destination.peer?.uuid && $0.destination.matches(services.account.snapshot)
+                && $0.cache?.credential.scope == .full
+        }?.cache
         return FileTransferTarget(identities: identities, title: destination.name) { [weak self] in
             guard let self else { throw DeskError.invalid("连接配置不可用") }
-            return [self.accountToolCandidate(destination, cached: cached)]
+            return [self.accountToolCandidate(destination, cached: cache)]
         }
     }
 
@@ -3717,11 +3721,14 @@ final class DeskModel: ObservableObject, Identifiable {
         return key.approvedConnectionID == nil || key.scope == .full
     }
 
+    func fileTransferTarget(for peer: AccountPeerState) throws -> FileTransferTarget {
+        accountFileTarget(try accountDestination(for: peer))
+    }
+
     func fileTransferTarget(for record: ConnectionRecord, enteredKey: PairingKey? = nil) throws -> FileTransferTarget {
         if let account = try AccountAddress.parsed(record.address) {
             let destination = try accountDestination(account, recordID: record.id, savesRecord: false)
-            let cached = services.allModels.compactMap(\.accountAttempt).first { $0.destination.peer?.uuid == destination.peer?.uuid }?.cache
-            return accountFileTarget(destination, cached: cached)
+            return accountFileTarget(destination)
         }
         guard let group = portMappingMachineGroups().first(where: { $0.contains(recordID: record.id) }) else {
             throw DeskError.invalid("找不到此设备的连接记录")
@@ -4018,13 +4025,17 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    private func accountDestination(for peer: AccountPeerState) throws -> AccountLaunchTarget {
+        let address = try AccountAddress(nid: peer.nid)
+        let record = connections.first { $0.deviceID == peer.uuid || $0.address == address.canonicalAddress }
+        let destination = try accountDestination(address, recordID: record?.id, savesRecord: false)
+        guard destination.peer?.uuid == peer.uuid else { throw DeskError.invalid("所选设备已从账号中移除") }
+        return destination
+    }
+
     func prepareAccountLaunch(_ peer: AccountPeerState) -> SessionLaunch? {
         do {
-            let address = try AccountAddress.parsed("qd:\(peer.nid)")
-            guard let address else { return nil }
-            let record = connections.first { $0.deviceID == peer.uuid || $0.address == address.canonicalAddress }
-            let account = try accountDestination(address, recordID: record?.id, savesRecord: false)
-            return accountLaunch(account)
+            return accountLaunch(try accountDestination(for: peer))
         } catch {
             connectionError = error.localizedDescription
             return nil

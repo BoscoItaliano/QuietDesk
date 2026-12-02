@@ -246,6 +246,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     var hasFileTransferCredential: (ConnectionRecord) -> Bool = { _ in true }
     var accountDevices: [AccountPeerState]? = nil
     var openAccountDevice: (AccountPeerState) -> Void = { _ in }
+    var openAccountFileTransfer: (AccountPeerState) -> Void = { _ in }
     var openIDConnect: (() -> Void)? = nil
     var idConnectUnavailable: String? = nil
     var idConnectionForm: ((Binding<ConnectionEntryIDDraft>, Bool, @escaping () -> Void) -> AnyView)? = nil
@@ -355,7 +356,8 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 }
 
                 if selectedRecord == nil, let accountDevices {
-                    AccountDeviceSection(devices: accountDevices, locked: locked, openAccountDevice: openAccountDevice)
+                    AccountDeviceSection(devices: accountDevices, locked: locked, openAccountDevice: openAccountDevice,
+                                         openFileTransfer: openAccountFileTransfer)
                 }
                 if let selectedRecord {
                     deviceDetail(selectedRecord)

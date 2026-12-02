@@ -461,6 +461,11 @@ final class DeskModels: ObservableObject {
         catch { fileTransferError = error.localizedDescription }
     }
 
+    func openFileTransfer(_ peer: AccountPeerState) {
+        do { showFileTransfer(try viewer.fileTransferTarget(for: peer)) }
+        catch { fileTransferError = error.localizedDescription }
+    }
+
     func openFileTransfer(for model: DeskModel) {
         model.releaseControlForLocalUI()
         defer { model.resumeControlAfterLocalUI() }

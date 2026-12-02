@@ -16,6 +16,7 @@ struct AccountView: View {
     }
 
     @ObservedObject var model: AccountModel
+    let openFileTransfer: (AccountPeerState) -> Void
     @State private var method: LoginMethod
     @State private var isEditingServer = false
     @State private var serverURL = ""
@@ -29,8 +30,9 @@ struct AccountView: View {
     @State private var deviceToRemove: AccountPeerState?
     @State private var newName = ""
 
-    init(model: AccountModel, initialMethod: LoginMethod = .password) {
+    init(model: AccountModel, initialMethod: LoginMethod = .password, openFileTransfer: @escaping (AccountPeerState) -> Void) {
         self.model = model
+        self.openFileTransfer = openFileTransfer
         _method = State(initialValue: initialMethod)
     }
 
@@ -260,6 +262,12 @@ struct AccountView: View {
                         Text(peerDescription(device)).font(.system(size: 12)).foregroundStyle(DeskPalette.secondary)
                     }
                     Spacer()
+                    if !device.isSelf {
+                        Button("文件传输") { openFileTransfer(device) }
+                            .buttonStyle(DeskButtonStyle(.secondary))
+                            .disabled(device.status != .connectable)
+                            .accessibilityLabel("与\(device.name)传输文件")
+                    }
                     Button("改名") { newName = device.name; deviceToRename = device }
                         .buttonStyle(DeskButtonStyle(.secondary))
                     if !device.isSelf {

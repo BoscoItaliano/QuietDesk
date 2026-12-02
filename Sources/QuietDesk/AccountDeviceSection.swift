@@ -5,6 +5,7 @@ struct AccountDeviceSection: View {
     let devices: [AccountPeerState]
     let locked: Bool
     let openAccountDevice: (AccountPeerState) -> Void
+    let openFileTransfer: (AccountPeerState) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -13,23 +14,27 @@ struct AccountDeviceSection: View {
                 Text("此账号下暂无其他设备").font(.system(size: 13)).foregroundStyle(DeskPalette.secondary)
             }
             ForEach(devices) { peer in
-                Button { openAccountDevice(peer) } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: accountDeviceSymbol(peer.platform)).frame(width: 24)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(peer.name).font(.system(size: 13, weight: .semibold))
-                            Text(accountDeviceStatus(peer)).font(.system(size: 12)).foregroundStyle(DeskPalette.secondary)
+                HStack(spacing: 12) {
+                    Button { openAccountDevice(peer) } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: accountDeviceSymbol(peer.platform)).frame(width: 24)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(peer.name).font(.system(size: 13, weight: .semibold))
+                                Text(accountDeviceStatus(peer)).font(.system(size: 12)).foregroundStyle(DeskPalette.secondary)
+                            }
+                            Spacer()
+                            if peer.status == .connectable { Image(systemName: "chevron.right").foregroundStyle(DeskPalette.accent) }
                         }
-                        Spacer()
-                        if peer.status == .connectable { Image(systemName: "chevron.right").foregroundStyle(DeskPalette.accent) }
+                        .contentShape(Rectangle())
                     }
-                    .padding(11)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(DeskPalette.hairline) }
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    Button("文件传输") { openFileTransfer(peer) }
+                        .buttonStyle(DeskButtonStyle(.secondary))
+                        .accessibilityLabel("与\(peer.name)传输文件")
                 }
-                .buttonStyle(.plain)
+                .padding(11)
+                .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 8))
+                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(DeskPalette.hairline) }
                 .disabled(locked || peer.status != .connectable)
             }
         }
