@@ -21,6 +21,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
@@ -115,6 +116,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
     private static final String IME_SENTINEL = "\u200B";
     private static final int REQ_PICK_SEND_FILES = 401;
+    private static final int REQ_PICK_SAVE_FILES = 402;
+    private ArrayList<String> receivedFiles;
+    private ArrayList<String> exportingFiles;
+    private boolean savingReceivedFiles;
     private enum BitratePreset {
         SMOOTH("流畅", 4, "android.smooth"),
         HD("高清", 8, "android.hd"),
@@ -329,6 +334,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            receivedFiles = savedInstanceState.getStringArrayList("receivedFiles");
+            exportingFiles = savedInstanceState.getStringArrayList("exportingFiles");
+        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         store = new DeviceRecordStore(this);
@@ -1581,6 +1590,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putStringArrayList("receivedFiles", receivedFiles);
+        state.putStringArrayList("exportingFiles", exportingFiles);
+    }
+
+    @Override
     protected void onStop() {
         started = false;
         if (touchController != null) {
@@ -1878,10 +1894,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     case "filesReceived": {
                         boolean ok = ev.optBoolean("success", false);
                         JSONArray paths = ev.optJSONArray("paths");
-                        int count = paths != null ? paths.length() : 0;
-                        Toast.makeText(
-                                this,
-                                ok ? ("已接收并保存 " + count + " 个文件") : "接收文件保存时部分失败",
+                        if (paths != null && paths.length() > 0) {
+                            for (int path = 0; path < paths.length(); path++) {
+                                addExportPath(paths.getString(path));
+                            }
+                            refreshOperationsPage(true);
+                        }
+                        Toast.makeText(this, ok ? "文件已接收，可在「更多」中选择保存位置" : "部分文件接收失败",
                                 Toast.LENGTH_LONG).show();
                         break;
                     }
@@ -2148,7 +2167,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean control = canInjectControl();
         boolean display = supportsLiveSettings || !remoteDisplays.isEmpty();
         boolean security = supportsSessionEffects || (supportsSessionUnlock && hostCanControl) || control;
-        boolean more = supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions)) || touchController.getZoomScale() > 1.02f;
+        boolean more = receivedFiles != null || supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions)) || touchController.getZoomScale() > 1.02f;
         boolean system = control && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
         if (control || display || security || more || system) addSection("操作");
         if (control) {
@@ -2375,6 +2394,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void buildMorePage() {
         LinearLayout card = SessionWidgets.card(this);
+        if (receivedFiles != null && exportingFiles == null && !savingReceivedFiles) {
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "保存文件到所选目录",
+                    receivedFiles.size() + " 项", true, this::chooseReceivedFilesDirectory));
+        }
         if (supportsClipboardSync) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "剪贴板与文件", null, true, this::showClipboardAndFilesDialog));
         if (supportsInputActions && canInjectControl()) SessionWidgets.addRow(card,
                 SessionWidgets.row(this, 0, "切换远端输入源", null, false,
@@ -2585,9 +2608,57 @@ public final class SessionActivity extends Activity implements TouchInputControl
         startActivityForResult(intent, REQ_PICK_SEND_FILES);
     }
 
+    private void addExportPath(String path) {
+        if (receivedFiles == null) receivedFiles = new ArrayList<>();
+        if (!receivedFiles.contains(path)) receivedFiles.add(path);
+    }
+
+    private void chooseReceivedFilesDirectory() {
+        exportingFiles = new ArrayList<>(receivedFiles);
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_SAVE_FILES);
+        } catch (android.content.ActivityNotFoundException error) {
+            exportingFiles = null;
+            Toast.makeText(this, "系统文件选择器不可用", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void saveReceivedFiles(Uri directory) {
+        ArrayList<String> batch = exportingFiles;
+        exportingFiles = null;
+        if (batch == null || directory == null || !DocumentsContract.isTreeUri(directory)) {
+            refreshOperationsPage(true);
+            return;
+        }
+        savingReceivedFiles = true;
+        refreshOperationsPage(true);
+        new Thread(() -> {
+            ArrayList<String> remaining = ReceivedFileExport.save(getContentResolver(), directory, batch);
+            runOnUiThread(() -> {
+                savingReceivedFiles = false;
+                if (receivedFiles != null) {
+                    batch.removeAll(remaining);
+                    receivedFiles.removeAll(batch);
+                    if (receivedFiles.isEmpty()) receivedFiles = null;
+                }
+                if (!isDestroyed()) {
+                    refreshOperationsPage(true);
+                    int saved = batch.size();
+                    String message = remaining.isEmpty() ? "已保存 " + saved + " 项"
+                            : "已保存 " + saved + " 项，另有 " + remaining.size() + " 项未完成，可重新选择保存位置";
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "quietdesk-file-export").start();
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_SAVE_FILES) {
+            saveReceivedFiles(resultCode == RESULT_OK && data != null ? data.getData() : null);
+            return;
+        }
         if (requestCode != REQ_PICK_SEND_FILES || resultCode != Activity.RESULT_OK || data == null || sessionHandle == 0) {
             return;
         }
@@ -2684,7 +2755,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         new AlertDialog.Builder(this)
                 .setTitle("接收远端文件确认")
                 .setMessage(sb.toString().trim())
-                .setPositiveButton("接收保存", (d, w) -> {
+                .setPositiveButton("接收", (d, w) -> {
                     responded[0] = true;
                     sendCommandJson("{\"op\":\"respondFileOffer\",\"accept\":true}");
                 })

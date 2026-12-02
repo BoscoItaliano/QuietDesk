@@ -799,9 +799,10 @@ fn handle_clipboard_native_action(
             ClipPayload::Files(paths) => {
                 let mut saved_paths = Vec::new();
                 let mut ok = true;
+                let batch_dir = received_dir.join(Uuid::new_v4().to_string());
                 for src in &paths {
                     if let Some(name) = src.file_name() {
-                        let dst = received_dir.join(name);
+                        let dst = batch_dir.join(name);
                         if copy_path_recursive(src, &dst).is_ok() {
                             saved_paths.push(dst.to_string_lossy().into_owned());
                         } else {
