@@ -233,8 +233,14 @@ def build_installers(
                     managed_signing.sign_component(exe_path, expected_version)
                 managed_signing.sign_component(service_path, expected_version)
                 managed_signing.sign(worker_path)
-                variants.append(("-Managed", managed_signing,
-                                 [f"/DManagedServicePath={service_path}", f"/DManagedMachinePath={worker_path}"]))
+                variants.append(("-Managed", managed_signing, [
+                    f"/DManagedServicePath={service_path}",
+                    f"/DManagedMachinePath={worker_path}",
+                    f"/DManagedPublisher={managed_signing.thumbprint}",
+                    f"/DManagedAppHash={hashlib.sha256(exe_path.read_bytes()).hexdigest()}",
+                    f"/DManagedServiceHash={hashlib.sha256(service_path.read_bytes()).hexdigest()}",
+                    f"/DManagedMachineHash={hashlib.sha256(worker_path.read_bytes()).hexdigest()}",
+                ]))
 
             if assist_dir is not None:
                 assist = f"QuietDesk-Assist-{version}-Windows-{arch}.zip"

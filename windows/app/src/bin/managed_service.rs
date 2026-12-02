@@ -4,6 +4,11 @@
 fn main() {
     if let Err(error) = platform::run() {
         eprintln!("QuietDesk managed service: {error}");
+        if matches!(std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str), Some("--setup-apply" | "--setup-recover"))
+            && let Some(directory) = std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent)
+        {
+            let _ = std::fs::write(directory.join("managed-setup-error.txt"), error.to_string());
+        }
         std::process::exit(1);
     }
 }
@@ -14,7 +19,12 @@ fn main() {
 }
 
 #[cfg(windows)]
+#[path = "managed_setup/mod.rs"]
+mod setup;
+
+#[cfg(windows)]
 mod platform {
+    use crate::setup;
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::io::Read;
@@ -63,7 +73,23 @@ mod platform {
         match (arguments.next().as_deref().and_then(OsStr::to_str), arguments.next()) {
             (None, None) => service_dispatcher::start(SERVICE_NAME, service_entry)?,
             (Some("--install"), None) => install(&std::env::current_exe()?)?,
-            (Some("--uninstall"), None) => uninstall(&std::env::current_exe()?)?,
+            (Some("--setup-recover"), None) => {
+                let directory = install_directory()?;
+                let _lock = setup::lock(&directory)?;
+                setup::recover(&directory)?;
+            }
+            (Some("--setup-apply"), None) => {
+                let directory = install_directory()?;
+                let _lock = setup::lock(&directory)?;
+                setup::apply(&directory, &std::env::current_exe()?)?;
+            }
+            (Some("--uninstall"), None) => {
+                let executable = installed_service_path(&std::env::current_exe()?)?;
+                let directory = executable.parent().ok_or("Missing managed installation directory")?;
+                let _lock = setup::lock(directory)?;
+                setup::cleanup_for_uninstall(directory)?;
+                uninstall(&executable)?;
+            }
             _ => return Err("Unknown managed service operation".into()),
         }
         Ok(())
@@ -148,14 +174,18 @@ mod platform {
         Ok(())
     }
 
-    fn installed_service_path(executable: &Path) -> Result<PathBuf> {
+    pub(super) fn install_directory() -> Result<PathBuf> {
         let program_files = unsafe {
             let path = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)?;
             let directory = PathBuf::from(OsString::from_wide(path.as_wide()));
             CoTaskMemFree(Some(path.0.cast()));
             directory
         };
-        let directory = program_files.join("QuietDesk Managed");
+        Ok(program_files.join("QuietDesk Managed"))
+    }
+
+    fn installed_service_path(executable: &Path) -> Result<PathBuf> {
+        let directory = install_directory()?;
         let installed = directory.join("QuietDeskManagedService.exe");
         for path in [&directory, &installed] {
             if fs::symlink_metadata(path)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
@@ -168,7 +198,7 @@ mod platform {
         Ok(installed)
     }
 
-    fn install(executable: &Path) -> Result<()> {
+    pub(super) fn install(executable: &Path) -> Result<()> {
         let executable = installed_service_path(executable)?;
         let worker = executable.with_file_name(WORKER);
         let metadata = fs::symlink_metadata(&worker)?;
@@ -254,7 +284,7 @@ mod platform {
         change_start_type(service, ServiceStartType::AutoStart)
     }
 
-    fn uninstall(executable: &Path) -> Result<()> {
+    pub(super) fn uninstall(executable: &Path) -> Result<()> {
         let installed = installed_service_path(executable)?;
         let executable = installed.as_path();
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
@@ -268,6 +298,12 @@ mod platform {
             }
             Err(error) => return Err(error.into()),
         };
+        verify_registration(&service, executable)?;
+        remove_registration(&service)?;
+        remove_machine_state(executable)
+    }
+
+    pub(super) fn verify_registration(service: &Service, executable: &Path) -> Result<()> {
         let config = service.query_config()?;
         let mut quoted_path = OsString::from("\"");
         quoted_path.push(executable);
@@ -278,8 +314,7 @@ mod platform {
         {
             return Err("The service name is registered to another component".into());
         }
-        remove_registration(&service)?;
-        remove_machine_state(executable)
+        Ok(())
     }
 
     fn remove_registration(service: &Service) -> Result<()> {
@@ -289,7 +324,7 @@ mod platform {
         Ok(())
     }
 
-    fn change_start_type(service: &Service, start: ServiceStartType) -> Result<()> {
+    pub(super) fn change_start_type(service: &Service, start: ServiceStartType) -> Result<()> {
         unsafe {
             ChangeServiceConfigW(
                 SC_HANDLE(service.raw_handle()),
@@ -308,7 +343,7 @@ mod platform {
         Ok(())
     }
 
-    fn wait_for_state(service: &Service, desired: ServiceState) -> Result<()> {
+    pub(super) fn wait_for_state(service: &Service, desired: ServiceState) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let current = service.query_status()?.current_state;

@@ -23,6 +23,9 @@
 #ifdef ManagedServicePath
   #define AppExe "QuietDesk-Managed.exe"
   #define AppTitle "QuietDesk 受管版"
+  #if Ver < 0x06050000
+    #error Managed setup requires Inno Setup 6.5 or later
+  #endif
 #else
   #define AppExe "QuietDesk.exe"
   #define AppTitle "QuietDesk"
@@ -44,6 +47,7 @@ MinVersion=10.0
 SetupMutex=Global\QuietDeskManagedSetup
 OutputBaseFilename=QuietDesk-{#MyAppVersion}-Windows-{#TargetArch}-Managed-Setup
 SetupLogging=yes
+UninstallLogging=yes
 #else
 AppId={{8D6E4E92-7C2F-4B5A-9E3A-1F6D8B4C2A10}
 DefaultDirName={autopf}\QuietDesk
@@ -133,7 +137,11 @@ FinishedHeadingLabel=[name] 安装向导已完成
 FinishedLabelNoIcons=安装程序已在你的电脑上完成 [name] 的安装。
 FinishedLabel=安装程序已在你的电脑上完成 [name] 的安装。可通过开始菜单或已选快捷方式启动应用。
 ClickFinish=点击“完成”退出安装程序。
+#ifdef ManagedServicePath
+ConfirmUninstall=确定要卸载 %1 吗？卸载会移除本机受管服务和本机登记。各 Windows 账户的连接记录、配对和设置会保留，普通版可继续使用。
+#else
 ConfirmUninstall=确定要卸载 %1 吗？（已保存的连接记录与本机配对设置会保留在用户目录中，不会被删除。）
+#endif
 UninstalledAll=%1 已成功从你的电脑移除。
 
 #ifndef ManagedServicePath
@@ -145,15 +153,20 @@ Name: "autostart"; Description: "登录 Windows 后自动启动 QuietDesk(&A)"; 
 
 [Files]
 #ifdef ManagedServicePath
-Source: "{#ManagedServicePath}"; DestDir: "{app}"; DestName: "QuietDeskManagedService.exe"; Flags: ignoreversion
-Source: "{#ManagedMachinePath}"; DestDir: "{app}"; DestName: "QuietDeskMachine.exe"; Flags: ignoreversion
-#endif
+Source: "{#ManagedServicePath}"; Flags: dontcopy solidbreak
+Source: "{#ManagedMachinePath}"; Flags: dontcopy
+Source: "{#BinaryPath}"; Flags: dontcopy
+#else
 Source: "{#BinaryPath}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
+#endif
 Source: "{#ExtractFileDir(BinaryPath)}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\windows\licenses\THIRD-PARTY-OPUS.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppTitle}"; Filename: "{app}\{#AppExe}"
+#ifdef ManagedServicePath
+Name: "{autoprograms}\QuietDesk 受管版更新"; Filename: "https://github.com/nXiaoK/QuietDesk/releases"
+#endif
 #ifndef ManagedServicePath
 Name: "{autodesktop}\QuietDesk"; Filename: "{app}\QuietDesk.exe"; Tasks: desktopicon
 
@@ -167,42 +180,132 @@ Type: files; Name: "{app}\.QuietDesk-update-backup-*.exe"
 Filename: "{app}\QuietDesk.exe"; Description: "立即启动 QuietDesk"; Flags: nowait postinstall skipifsilent
 
 #else
+[UninstallDelete]
+Type: files; Name: "{app}\QuietDesk-Managed.exe"
+Type: files; Name: "{app}\QuietDeskMachine.exe"
+Type: files; Name: "{app}\QuietDeskManagedService.exe"
+Type: files; Name: "{app}\.managed-update\*"
+Type: dirifempty; Name: "{app}\.managed-update"
+Type: dirifempty; Name: "{app}"
+
 [Code]
 const
   ManagedServiceKey = 'SYSTEM\CurrentControlSet\Services\QuietDeskManaged';
-  ManagedInstallFailed = '无法配置或启动受管服务。请检查 Windows 服务和安装日志，再从“已安装的应用”卸载受管版后重试。';
+  ManagedUninstallKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{DC14E38B-0AEA-4711-9F83-CBB691E6AB6D}_is1';
+  ManagedServiceExe = 'QuietDeskManagedService.exe';
+  ManagedWorkerExe = 'QuietDeskMachine.exe';
+  PackageAppExe = 'QuietDesk.exe';
+  ManagedInstallFailed = '受管安装未完成。请查看安装日志，关闭所有 Windows 会话中的受管版桌面程序，再运行同一签名安装包恢复或重试。';
 
 var
   ServiceInstallFailed: Boolean;
+  PreviousDisplayVersion: String;
+#if Ver >= 0x07000000
+  LifecycleMutex: THandle;
+#else
+  LifecycleMutex: LongWord;
+#endif
 
 function GetFileAttributesW(FileName: String): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+#if Ver >= 0x07000000
+function CreateMutexW(Attributes: NativeUInt; InitialOwner: Boolean; Name: String): THandle;
+#else
+function CreateMutexW(Attributes: LongWord; InitialOwner: Boolean; Name: String): LongWord;
+#endif
+  external 'CreateMutexW@kernel32.dll stdcall';
+
+#if Ver >= 0x07000000
+function WaitForSingleObject(Handle: THandle; Timeout: Cardinal): Cardinal;
+#else
+function WaitForSingleObject(Handle: LongWord; Timeout: Cardinal): Cardinal;
+#endif
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+
+#if Ver >= 0x07000000
+function CloseHandle(Handle: THandle): Boolean;
+#else
+function CloseHandle(Handle: LongWord): Boolean;
+#endif
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function AcquireLifecycleMutex: Boolean;
 var
-  Target, ProgramFiles: String;
-  Attributes: Cardinal;
+  WaitResult: Cardinal;
 begin
-  Result := '';
-  ProgramFiles := ExpandConstant('{commonpf}');
-  Target := AddBackslash(ProgramFiles) + 'QuietDesk Managed';
-  Attributes := GetFileAttributesW(ProgramFiles);
-  if (CompareText(ExpandConstant('{app}'), Target) <> 0) or
-     (Attributes = $FFFFFFFF) or ((Attributes and $400) <> 0) then
-  begin
-    Result := '受管版必须安装到系统 Program Files 下的 QuietDesk Managed 文件夹。';
+  Result := True;
+  if LifecycleMutex <> 0 then
     Exit;
+  Result := False;
+  LifecycleMutex := CreateMutexW(0, False, 'Global\QuietDeskManagedLifecycle');
+  if LifecycleMutex = 0 then
+    Exit;
+  WaitResult := WaitForSingleObject(LifecycleMutex, 0);
+  Result := (WaitResult = 0) or (WaitResult = $80);
+  if not Result then
+  begin
+    CloseHandle(LifecycleMutex);
+    LifecycleMutex := 0;
   end;
-  Attributes := GetFileAttributesW(Target);
-  if (Attributes <> $FFFFFFFF) or (DLLGetLastError <> 2) or RegKeyExists(HKLM, ManagedServiceKey) then
-    Result := '发现已有受管安装、安装目录或同名服务。请让管理员卸载现有受管版或检查冲突，再重新运行安装。普通版和便携版可继续使用。';
 end;
 
-function RunServiceSetup(const Operation: String): Boolean;
+function SetEnvironmentVariableW(Name, Value: String): Boolean;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+function PlainPath(const Path: String; AllowMissing: Boolean): Boolean;
+var
+  Attributes: Cardinal;
+  Error: Integer;
+begin
+  Attributes := GetFileAttributesW(Path);
+  Error := DLLGetLastError;
+  if Attributes = $FFFFFFFF then
+    Result := AllowMissing and ((Error = 2) or (Error = 3))
+  else
+    Result := (Attributes and $400) = 0;
+end;
+
+function ManagedPathIsSafe: Boolean;
+var
+  ProgramFiles, Target: String;
+begin
+  ProgramFiles := ExpandConstant('{commonpf}');
+  Target := ExpandConstant('{app}');
+  Result := (CompareText(Target, AddBackslash(ProgramFiles) + 'QuietDesk Managed') = 0) and
+    PlainPath(ProgramFiles, False) and PlainPath(Target, True) and
+    PlainPath(AddBackslash(Target) + '{#AppExe}', True) and
+    PlainPath(AddBackslash(Target) + ManagedServiceExe, True) and
+    PlainPath(AddBackslash(Target) + ManagedWorkerExe, True) and
+    PlainPath(AddBackslash(Target) + '.managed-update', True);
+end;
+
+function VerifyPublisher(const FileName: String): Boolean;
 var
   ExitCode: Integer;
+  Command, PowerShell: String;
 begin
-  if not Exec(ExpandConstant('{app}\QuietDeskManagedService.exe'), Operation, ExpandConstant('{app}'),
+  Result := False;
+  if not SetEnvironmentVariableW('QUIETDESK_VERIFY_INSTALLER_FILE', FileName) then
+    Exit;
+  PowerShell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  Command := '-NoLogo -NoProfile -NonInteractive -Command "' +
+    '$ErrorActionPreference = ''Stop''; ' +
+    '$env:PSModulePath = $PSHOME + ''\Modules''; ' +
+    '$s = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $env:QUIETDESK_VERIFY_INSTALLER_FILE; ' +
+    'if ($s.Status -ne ''Valid'' -or $s.SignatureType -ne ''Authenticode'' -or ' +
+    '$s.SignerCertificate.Thumbprint -ne ''{#ManagedPublisher}'' -or !$s.TimeStamperCertificate) { exit 1 }"';
+  if Exec(PowerShell, Command, ExtractFileDir(PowerShell), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    Result := ExitCode = 0;
+  Log('Managed publisher verification ' + ExtractFileName(FileName) + ': ' + IntToStr(ExitCode));
+end;
+
+function RunServiceSetup(const Directory, Operation: String): Boolean;
+var
+  ExitCode: Integer;
+  Detail: AnsiString;
+begin
+  if not Exec(AddBackslash(Directory) + ManagedServiceExe, Operation, Directory,
               SW_HIDE, ewWaitUntilTerminated, ExitCode) then
   begin
     Log('Could not execute service setup ' + Operation + ': ' + SysErrorMessage(ExitCode));
@@ -211,12 +314,107 @@ begin
   end;
   Log('Service setup ' + Operation + ' exited with code ' + IntToStr(ExitCode));
   Result := ExitCode = 0;
+  if not Result and (Directory = ExpandConstant('{tmp}')) and
+     LoadStringFromFile(AddBackslash(Directory) + 'managed-setup-error.txt', Detail) then
+    Log(String(Detail));
+end;
+
+function VerifyUpgrade(const Target: String): Boolean;
+var
+  DesktopVersion, ServiceVersion, NewVersion, DesktopProduct, NewProduct: Int64;
+  Major, Minor, Revision, OldBuild, NewBuild: Word;
+begin
+  Result := False;
+  if not (VerifyPublisher(Target + '{#AppExe}') and
+          VerifyPublisher(Target + ManagedServiceExe) and
+          VerifyPublisher(Target + ManagedWorkerExe)) then
+    Exit;
+  if not (GetPackedVersion(Target + '{#AppExe}', DesktopVersion) and
+          GetPackedVersion(Target + ManagedServiceExe, ServiceVersion) and
+          GetPackedVersion(ExpandConstant('{tmp}\') + '{#AppExe}', NewVersion)) then
+    Exit;
+  UnpackVersionComponents(DesktopVersion, Major, Minor, Revision, OldBuild);
+  DesktopProduct := PackVersionComponents(Major, Minor, Revision, 0);
+  UnpackVersionComponents(NewVersion, Major, Minor, Revision, NewBuild);
+  NewProduct := PackVersionComponents(Major, Minor, Revision, 0);
+  Result := SamePackedVersion(DesktopVersion, ServiceVersion) and
+    (SamePackedVersion(NewVersion, DesktopVersion) or
+     ((ComparePackedVersion(NewProduct, DesktopProduct) > 0) and (NewBuild > OldBuild)));
+  if not Result then
+    Log('Rejected downgrade or inconsistent managed version/build.');
+end;
+
+procedure RegisterExtraCloseApplicationsResources;
+begin
+#if Ver >= 0x07000000
+  RegisterExtraCloseApplicationsResource(ExpandConstant('{app}\{#AppExe}'));
+#else
+  RegisterExtraCloseApplicationsResource(Is64BitInstallMode, ExpandConstant('{app}\{#AppExe}'));
+#endif
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Target, Staging: String;
+begin
+  Result := '另一个受管安装或卸载正在进行，请稍后重试。';
+  if not AcquireLifecycleMutex then
+    Exit;
+  Result := '受管版必须安装到系统 Program Files 下的 QuietDesk Managed 文件夹。';
+  if not ManagedPathIsSafe then
+    Exit;
+  Result := '无法验证受管安装包的发布者或文件完整性。请重新下载官方签名安装包。';
+  if not VerifyPublisher(ExpandConstant('{srcexe}')) then
+    Exit;
+
+  Staging := ExpandConstant('{tmp}\');
+  if not FileExists(Staging + '{#AppExe}') then
+  begin
+    ExtractTemporaryFile(PackageAppExe);
+    if not RenameFile(Staging + PackageAppExe, Staging + '{#AppExe}') then
+      Exit;
+  end;
+  if not FileExists(Staging + ManagedServiceExe) then
+    ExtractTemporaryFile(ManagedServiceExe);
+  if not FileExists(Staging + ManagedWorkerExe) then
+    ExtractTemporaryFile(ManagedWorkerExe);
+  if (CompareText(GetSHA256OfFile(Staging + '{#AppExe}'), '{#ManagedAppHash}') <> 0) or
+     (CompareText(GetSHA256OfFile(Staging + ManagedServiceExe), '{#ManagedServiceHash}') <> 0) or
+     (CompareText(GetSHA256OfFile(Staging + ManagedWorkerExe), '{#ManagedMachineHash}') <> 0) then
+    Exit;
+
+  Target := ExpandConstant('{app}\');
+  Result := '发现已有安装目录或同名服务，但无法确认它属于 QuietDesk 受管版。请联系管理员检查。';
+  if (DirExists(ExpandConstant('{app}')) or RegKeyExists(HKLM, ManagedServiceKey)) and
+     not RegKeyExists(HKLM64, ManagedUninstallKey) then
+    Exit;
+  Result := ManagedInstallFailed;
+  if not RunServiceSetup(ExpandConstant('{tmp}'), '--setup-recover') then
+    Exit;
+  Result := '无法验证现有受管版的发布者或版本。安装程序只接受匹配发布者的同构建修复或较新版本。';
+  if RegKeyExists(HKLM, ManagedServiceKey) then
+  begin
+    if not VerifyUpgrade(Target) then
+      Exit;
+    RegQueryStringValue(HKLM64, ManagedUninstallKey, 'DisplayVersion', PreviousDisplayVersion);
+  end
+  else if FileExists(Target + '{#AppExe}') or FileExists(Target + ManagedServiceExe) or
+          FileExists(Target + ManagedWorkerExe) or DirExists(Target + 'MachineState') then
+  begin
+    Result := '发现没有匹配服务注册的受管文件。请从“已安装的应用”卸载旧版或让管理员检查。';
+    Exit;
+  end;
+  Result := '';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
-    ServiceInstallFailed := not RunServiceSetup('--install');
+  begin
+    ServiceInstallFailed := not RunServiceSetup(ExpandConstant('{tmp}'), '--setup-apply');
+    if ServiceInstallFailed and (PreviousDisplayVersion <> '') then
+      RegWriteStringValue(HKLM64, ManagedUninstallKey, 'DisplayVersion', PreviousDisplayVersion);
+  end;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -238,7 +436,14 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
-    if not RunServiceSetup('--uninstall') then
+  begin
+    if not AcquireLifecycleMutex then
+      RaiseException('另一个受管安装或卸载正在进行，请稍后重试。');
+    if not ManagedPathIsSafe or FileExists(ExpandConstant('{app}\.managed-update\pending.json')) then
+      RaiseException('安装状态需要恢复。请先运行签名的受管版安装包，再重试卸载。');
+    if (FileExists(ExpandConstant('{app}\' + ManagedServiceExe)) or RegKeyExists(HKLM, ManagedServiceKey)) and
+       not RunServiceSetup(ExpandConstant('{app}'), '--uninstall') then
       RaiseException('无法停止或移除受管服务。安装文件已保留，请让管理员处理服务冲突后重试卸载。');
+  end;
 end;
 #endif
