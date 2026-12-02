@@ -202,3 +202,40 @@ fn collaboration_interop() {
         println!("Rust accepted Swift frames and passed collaboration lifecycle checks");
     }
 }
+
+#[test]
+fn video_canvas_state_preserves_legacy_json_and_binds_exact_media_epochs() {
+    use quietdesk_core::media::MediaStreamId;
+    use quietdesk_core::messages::VideoStreamState;
+    use serde_json::{Value, json};
+
+    let legacy = json!({ "settings": {"longestEdge": 1920, "framesPerSecond": 30, "megabits": 8}, "width": 1920, "height": 1080 });
+    let legacy_state: VideoStreamState = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(legacy_state).unwrap(), legacy);
+    let mut bound = legacy;
+    bound["canvasGeneration"] = json!(42);
+    bound["canvasBinding"] = json!({"sessionID": "168B7134-4B82-4F10-A3B8-5066A2CD9667", "transportEpoch": 2, "codecEpoch": 3});
+    let state: VideoStreamState = serde_json::from_value(bound.clone()).unwrap();
+    state.validate().unwrap();
+    assert_eq!(state.canvas_generation.unwrap().get(), 42);
+    assert_eq!(
+        state.canvas_binding.unwrap(),
+        MediaStreamId { session_id: "168b7134-4b82-4f10-a3b8-5066a2cd9667".parse().unwrap(), transport_epoch: 2, codec_epoch: 3 }
+    );
+    assert_eq!(serde_json::from_value::<VideoStreamState>(serde_json::to_value(state).unwrap()).unwrap(), state);
+    if let Some(directory) = std::env::var_os("RWP33_FIXTURES").map(PathBuf::from) {
+        if std::env::var_os("RWP33_EMIT").is_some() {
+            std::fs::write(directory.join("rust-canvas.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        } else {
+            let foreign = std::fs::read(directory.join("swift-canvas.json")).unwrap();
+            let foreign: VideoStreamState = serde_json::from_slice(&foreign).unwrap();
+            foreign.validate().unwrap();
+            assert_eq!(foreign.canvas_generation, state.canvas_generation);
+            assert_eq!(foreign.canvas_binding, state.canvas_binding);
+        }
+    }
+    bound["canvasGeneration"] = json!(0);
+    assert!(serde_json::from_value::<VideoStreamState>(bound.clone()).is_err());
+    bound["canvasGeneration"] = Value::Null;
+    assert!(serde_json::from_value::<VideoStreamState>(bound).unwrap().validate().is_err());
+}

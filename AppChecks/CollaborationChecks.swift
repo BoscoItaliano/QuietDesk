@@ -9,7 +9,7 @@ enum CollaborationChecks {
 
     static func main() throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
-        try checkCanvasState()
+        try checkCanvasState(exchangingAt: CommandLine.arguments.contains("--emit") ? root : nil)
         let samples = try fixtures()
         if CommandLine.arguments.contains("--emit") {
             let encoder = JSONEncoder()
@@ -22,7 +22,7 @@ enum CollaborationChecks {
         print("Swift accepted Rust frames and passed collaboration lifecycle checks")
     }
 
-    static func checkCanvasState() throws {
+    static func checkCanvasState(exchangingAt directory: URL?) throws {
         struct LegacyVideoState: Codable, Equatable {
             let settings: StreamSettings
             let width: Int
@@ -36,7 +36,8 @@ enum CollaborationChecks {
         try fromLegacy.validate()
         precondition(fromLegacy.canvasGeneration == nil && fromLegacy.canvasBinding == nil)
 
-        let binding = CursorStreamBinding(.init(sessionID: UUID(), transportEpoch: 2, codecEpoch: 3))
+        let sessionID = UUID(uuidString: "168B7134-4B82-4F10-A3B8-5066A2CD9667")!
+        let binding = CursorStreamBinding(.init(sessionID: sessionID, transportEpoch: 2, codecEpoch: 3))
         let current = VideoStreamState(settings: legacy.settings, width: legacy.width, height: legacy.height,
                                        canvasGeneration: 42, canvasBinding: binding)
         let newPayload = try encoder.encode(current)
@@ -44,6 +45,15 @@ enum CollaborationChecks {
         let readByCurrent = try decoder.decode(VideoStreamState.self, from: newPayload)
         precondition(readByLegacy == legacy && readByCurrent == current)
         try readByCurrent.validate()
+        if let directory {
+            let rustPayload = try Data(contentsOf: directory.appendingPathComponent("rust-canvas.json"))
+            let foreign = try decoder.decode(VideoStreamState.self, from: rustPayload)
+            try foreign.validate()
+            precondition(foreign.canvasGeneration == current.canvasGeneration && foreign.canvasBinding == binding)
+            let foreignLegacy = try decoder.decode(LegacyVideoState.self, from: rustPayload)
+            precondition(foreignLegacy.width == 1920)
+            try newPayload.write(to: directory.appendingPathComponent("swift-canvas.json"))
+        }
         let generationOnly = VideoStreamState(settings: legacy.settings, width: legacy.width, height: legacy.height,
                                               canvasGeneration: 42)
         let generationOnlyPayload = try encoder.encode(generationOnly)

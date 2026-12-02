@@ -2327,6 +2327,38 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_auxiliary_keyframe_cannot_open_a_replacement_canvas_or_connection() {
+        let mut pair = Pair::new();
+        pair.viewer.enable_auxiliary();
+        pair.host_receives(ViewerMedia::request());
+        pair.bind_video();
+        let ready = pair.host.prepared().unwrap();
+        pair.viewer_receives(ready);
+        assert_eq!(pair.encode(1, key_frame()), "media");
+        pair.decode(1);
+        let original = pair.committed[0];
+        let delayed = MediaFrame::new(original, 2, VideoPacket::h264(2, key_frame())).unwrap().message().unwrap();
+
+        let (_, controls) = pair.host.interrupted();
+        pair.viewer_receives(controls.into_iter().next().unwrap());
+        let ready = pair.host.prepared().unwrap();
+        pair.viewer_receives(ready);
+        assert!(pair.viewer.frame_on(MediaPath::Tcp, &delayed.payload, pair.now).unwrap().is_empty());
+        assert_eq!(pair.encode(3, key_frame()), "media");
+        pair.decode(3);
+        assert_ne!(pair.committed[1], original);
+
+        let mut reconnected = Pair::new();
+        reconnected.viewer.enable_auxiliary();
+        reconnected.host_receives(ViewerMedia::request());
+        reconnected.bind_video();
+        let ready = reconnected.host.prepared().unwrap();
+        reconnected.viewer_receives(ready);
+        assert_ne!(reconnected.prepared[0].session_id, original.session_id);
+        assert!(reconnected.viewer.frame_on(MediaPath::Tcp, &delayed.payload, reconnected.now).unwrap().is_empty());
+    }
+
+    #[test]
     fn shared_frame_feedback_and_deadlines_only_settle_outstanding_frames() {
         let mut pair = Pair::new();
         pair.open();

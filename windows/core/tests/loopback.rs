@@ -49,6 +49,8 @@ struct HostLog {
     effect_approval: Option<mpsc::UnboundedSender<(SessionEffectsState, oneshot::Sender<bool>)>>,
     effects: SessionEffectsState,
     privacy_probe_passes: bool,
+    canvas: Option<std::num::NonZeroU32>,
+    desktop: Option<tokio::sync::watch::Receiver<Option<quietdesk_core::messages::DesktopWait>>>,
 }
 
 struct Capture {
@@ -65,6 +67,21 @@ struct FakeHost {
 }
 
 impl HostPlatform for FakeHost {
+    fn desktop_interrupted(&self) -> impl Future<Output = quietdesk_core::messages::DesktopWait> + Send + 'static {
+        let receiver = self.log.lock().unwrap().desktop.clone();
+        async move {
+            match receiver {
+                Some(mut state) => state.wait_for(Option::is_some).await.unwrap().unwrap(),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    fn canvas_available(&self) -> bool {
+        let log = self.log.lock().unwrap();
+        log.canvas.is_none() || log.displays.iter().any(|display| display.id == log.selected)
+    }
+
     fn offers_session_effects(&self) -> bool {
         self.log.lock().unwrap().effect_approval.is_some()
     }
@@ -154,11 +171,13 @@ impl HostPlatform for FakeHost {
         let (width, height) = settings.dimensions(screen.width, screen.height);
         log.selected = id;
         log.switched.push(id);
+        log.canvas = log.canvas.map(|generation| generation.checked_add(1).unwrap());
+        let canvas_generation = log.canvas;
         drop(log);
         let mut sink = self.sink.lock().unwrap();
         let codec = sink.as_ref().map_or(VideoCodec::H264, |capture| capture.codec);
         *sink = Some(Capture { codec, frames, key: true, stale: false, produced: 0 });
-        Ok(DisplaySwitch::Applied(VideoStreamState { settings, width: width.into(), height: height.into() }))
+        Ok(DisplaySwitch::Applied(VideoStreamState { canvas_generation, canvas_binding: None, settings, width: width.into(), height: height.into() }))
     }
 
     async fn configure(&mut self, settings: StreamSettings, frames: FrameSink) -> Result<VideoStreamState> {
@@ -174,7 +193,8 @@ impl HostPlatform for FakeHost {
         *self.sink.lock().unwrap() = Some(Capture { codec: VideoCodec::H264, frames, key: true, stale: false, produced: 0 });
         let (source_width, source_height) = self.display_size()?;
         let (width, height) = settings.dimensions(source_width, source_height);
-        Ok(VideoStreamState { settings, width: i64::from(width), height: i64::from(height) })
+        let canvas_generation = self.log.lock().unwrap().canvas;
+        Ok(VideoStreamState { canvas_generation, canvas_binding: None, settings, width: i64::from(width), height: i64::from(height) })
     }
 
     async fn probe_hevc(&mut self, _: StreamSettings) -> bool {
@@ -482,6 +502,127 @@ fn host_options() -> HostOptions {
 }
 
 #[tokio::test]
+async fn rwp31_tcp_viewers_isolate_backpressure_release_input_and_replace_the_display_epoch() {
+    use quietdesk_core::messages::DesktopWait;
+    use tokio::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pair = || async {
+        let (client, server) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+        (server.unwrap().0, client.unwrap())
+    };
+    let (slow_host, slow_client) = pair().await;
+    let (fast_host, fast_client) = pair().await;
+    let (slow_host, slow_in) = peer::spawn(slow_host, PeerConfig::default());
+    let (fast_host, fast_in) = peer::spawn(fast_host, PeerConfig::default());
+    let (slow_peer, mut slow_messages) = peer::spawn(slow_client, PeerConfig::default());
+    let (fast_peer, fast_messages) = peer::spawn(fast_client, PeerConfig::default());
+    let (desktop, desktop_state) = tokio::sync::watch::channel(None);
+    let log = || HostLog {
+        displays: vec![RemoteDisplayInfo::new(1, "First", 1920, 1080, true), RemoteDisplayInfo::new(2, "Second", 1920, 1080, false)],
+        selected: 1,
+        supports_actions: true,
+        canvas: Some(std::num::NonZeroU32::MIN),
+        desktop: Some(desktop_state.clone()),
+        ..Default::default()
+    };
+    let mut slow = FakeHost { log: Arc::new(Mutex::new(log())), sink: Arc::default() };
+    let mut fast = FakeHost { log: Arc::new(Mutex::new(log())), sink: Arc::default() };
+    let (slow_commands, slow_queue) = mpsc::unbounded_channel();
+    let (fast_commands, fast_queue) = mpsc::unbounded_channel();
+    let (fast_controls, fast_control_queue) = mpsc::unbounded_channel();
+    let (receipts, receipt_queue) = mpsc::unbounded_channel();
+    let mut viewer = FakeViewer { log: Arc::default(), acknowledgements: receipts, identity: None };
+    let view = viewer.log.clone();
+    let fast_log = fast.log.clone();
+    let slow_log = slow.log.clone();
+    let slow_sink = slow.sink.clone();
+    let producers = [tokio::spawn(produce_frames(slow.sink.clone(), slow_log.clone())), tokio::spawn(produce_frames(fast.sink.clone(), fast_log.clone()))];
+    let settings = StreamSettings::new(1920, 30, 8);
+    let fast_options = HostOptions { allow_control: false, ..host_options() };
+    let injected_key = quietdesk_core::keymap::PcKey::Scan { code: 0x2E, extended: false };
+    let down = InjectOp::Key { key: injected_key, down: true };
+    let up = InjectOp::Key { key: injected_key, down: false };
+    let key = |peer: &peer::PeerHandle| {
+        let mut input = RemoteInput::new(InputKind::KeyDown);
+        input.key_code = 8;
+        input.independent_caps_lock = Some(true);
+        peer.send(&Message::json(MessageKind::Input, &input).unwrap()).unwrap();
+    };
+    let scenario = async {
+        let hello: Hello = next_message(&mut slow_messages).await.read_json().unwrap();
+        assert!(hello.can_control);
+        let first = next_message(&mut slow_messages).await;
+        assert_eq!(first.kind, MessageKind::Video);
+        assert!(VideoPacket::decode(&first.payload).unwrap().is_key_frame());
+        until("the old viewer fills its frame credits", || slow_sink.lock().unwrap().as_ref().is_some_and(|capture| !capture.frames.has_credit())).await;
+        let slow_count = slow_sink.lock().unwrap().as_ref().unwrap().produced;
+        until("independent viewer keeps decoding", || view.lock().unwrap().packets.len() > 10).await;
+        assert_eq!(slow_sink.lock().unwrap().as_ref().unwrap().produced, slow_count);
+        let before = {
+            let view = view.lock().unwrap();
+            let (stream, index) = view.commits[0];
+            assert!(view.packets[index].is_key_frame());
+            assert!(view.events.iter().any(|event| matches!(
+                event, ViewerEvent::Stream { stream: state, error: None }
+                    if state.canvas_generation.is_some_and(|generation| generation.get() == 1) && state.canvas_binding == Some(stream)
+            )));
+            stream
+        };
+
+        key(&slow_peer);
+        until("owner has a held key", || slow_log.lock().unwrap().injected == [down.clone()]).await;
+        let (released, confirmation) = oneshot::channel();
+        slow_commands.send(HostCommand::RelinquishInput(released)).unwrap();
+        confirmation.await.unwrap();
+        assert_eq!(slow_log.lock().unwrap().injected, [down.clone(), up.clone()]);
+        fast_commands.send(HostCommand::AllowControl(true)).unwrap();
+        until("other viewer receives control", || view.lock().unwrap().events.contains(&ViewerEvent::Control(true))).await;
+        key(&fast_peer);
+        until("second viewer holds a key after handoff", || fast_log.lock().unwrap().injected == [down.clone()]).await;
+        slow_peer.abort();
+        until("old viewer disconnects", || slow_log.lock().unwrap().stopped).await;
+        let received = view.lock().unwrap().packets.len();
+        until("remaining viewer keeps decoding after disconnect", || view.lock().unwrap().packets.len() > received + 5).await;
+
+        fast_log.lock().unwrap().displays.retain(|display| display.id == 2);
+        key(&fast_peer);
+        until("detached canvas releases the old key before topology refresh", || fast_log.lock().unwrap().injected == [down.clone(), up.clone()]).await;
+        fast_commands.send(HostCommand::RefreshDisplays).unwrap();
+        until("a new same-size canvas commits", || view.lock().unwrap().commits.len() > 1).await;
+        {
+            let view = view.lock().unwrap();
+            let (after, index) = view.commits[1];
+            assert_ne!(after, before);
+            assert!(view.packets[index].is_key_frame());
+            assert!(view.events.iter().any(|event| matches!(
+                event, ViewerEvent::Stream { stream: state, error: None }
+                    if state.canvas_generation.is_some_and(|generation| generation.get() == 2) && state.canvas_binding == Some(after)
+            )));
+        }
+        key(&fast_peer);
+        until("the new canvas accepts input", || fast_log.lock().unwrap().injected.last() == Some(&down)).await;
+        desktop.send_replace(Some(DesktopWait::SessionChanged));
+    };
+    let (_, ended, _, ()) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(
+            host::run(slow_host, slow_in, &mut slow, host_options(), slow_queue, |_| {}),
+            host::run(fast_host, fast_in, &mut fast, fast_options, fast_queue, |_| {}),
+            viewer::run(fast_peer.clone(), fast_messages, &mut viewer, settings, fast_control_queue, receipt_queue),
+            scenario,
+        )
+    })
+    .await
+    .unwrap();
+    drop(fast_controls);
+    assert!(ended.to_string().contains(DesktopWait::SessionChanged.message()));
+    assert_eq!(fast_log.lock().unwrap().injected, [down.clone(), up.clone(), down, up]);
+    assert!(fast.sink.lock().unwrap().is_none());
+    for producer in producers {
+        producer.abort();
+    }
+}
+
+#[tokio::test]
 async fn hevc_needs_both_roles_and_a_device_loss_reopens_in_h264() {
     let quality = StreamSettings::new(1920, 60, 20);
     // A second HEVC-capable connection after the failure must probe and select again.
@@ -547,7 +688,8 @@ async fn a_session_negotiates_streams_controls_and_ends_as_the_macos_roles_do() 
         assert_eq!(fixture.stream_events(), [(quality, (1920, 1080), None)]);
         {
             let log = fixture.viewer_log.lock().unwrap();
-            let hello_stream = VideoStreamState { settings: StreamSettings::new(1920, 30, 8), width: 1920, height: 1080 };
+            let hello_stream =
+                VideoStreamState { canvas_generation: None, canvas_binding: None, settings: StreamSettings::new(1920, 30, 8), width: 1920, height: 1080 };
             assert_eq!(
                 log.events[0],
                 ViewerEvent::Connected {

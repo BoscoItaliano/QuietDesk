@@ -562,7 +562,7 @@ mod tests {
 
         async fn configure(&mut self, settings: StreamSettings, sink: FrameSink) -> Result<VideoStreamState> {
             self.sink = Some(sink);
-            Ok(VideoStreamState { width: 640, height: 360, settings })
+            Ok(VideoStreamState { canvas_generation: None, canvas_binding: None, width: 640, height: 360, settings })
         }
 
         async fn request_key_frame(&mut self) -> Result<()> {
@@ -753,7 +753,13 @@ mod recording_tests {
                 false,
                 || RecordingSample::Video {
                     time: Instant::now(),
-                    format: VideoStreamState { settings: StreamSettings::new(1280, 30, 3), width: 640, height: 360 },
+                    format: VideoStreamState {
+                        canvas_generation: None,
+                        canvas_binding: None,
+                        settings: StreamSettings::new(1280, 30, 3),
+                        width: 640,
+                        height: 360,
+                    },
                     packet: VideoPacket { sequence: 1, codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![] },
                     opening: true,
                 },

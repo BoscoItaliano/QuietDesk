@@ -1,6 +1,6 @@
 //! The host's capture thread converts screen images to NV12 and encodes them within the viewer's frame credits.
 
-use super::capture::ScreenCapture;
+use super::capture::{Pointer, ScreenCapture};
 
 #[path = "capture_clock.rs"]
 mod capture_clock;
@@ -9,7 +9,7 @@ use super::desktop_session::DesktopLease;
 use super::displays::{self, Display};
 use super::gesture_host::GestureHost;
 use super::gpu_video::GpuScaler;
-use super::host_cursor::{CursorTarget, CursorWorker};
+use super::host_cursor::{CursorTarget, CursorWorker, EmbeddedPointer};
 use super::local_privacy::{self, Overlay, PrivacyState};
 use super::util::{Com, failed};
 use super::video_stats::VideoStats;
@@ -24,8 +24,9 @@ use quietdesk_core::pixel::{Nv12Converter, draw_pointer};
 use quietdesk_core::session_permissions::SessionPermission;
 use quietdesk_core::temporary_assistance::AssistScope;
 use quietdesk_core::video::EncodedFrame;
+use std::num::NonZeroU32;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -36,6 +37,7 @@ enum Command {
     Stop,
     Privacy(bool, Option<oneshot::Sender<Result<()>>>),
     Size(Sender<Result<(u32, u32)>>),
+    InitialSize(oneshot::Sender<Result<(u32, u32)>>),
     Displays(oneshot::Sender<Result<HostDisplays>>),
     SwitchDisplay(u32, StreamSettings, FrameSink, oneshot::Sender<Result<DisplaySwitch>>),
     ProbeHevc(StreamSettings, oneshot::Sender<bool>),
@@ -100,13 +102,21 @@ impl PictureConversion {
                 }
             }
         }
-        let (width, height) = (screen.width(), screen.height());
-        let patch = screen.pointer().and_then(|pointer| draw_pointer(&mut screen.frame, width * 4, (width, height), &pointer.shape, pointer.x, pointer.y));
-        self.cpu.convert(&screen.frame, width * 4, &mut self.nv12);
-        if let Some(patch) = patch {
-            patch.restore(&mut screen.frame, width * 4);
-        }
+        let size = (screen.width(), screen.height());
+        let pointer = screen.pointer();
+        self.convert_pixels(&mut screen.frame, size, pointer.as_ref());
         Ok(())
+    }
+
+    fn convert_pixels(&mut self, pixels: &mut [u8], size: (usize, usize), pointer: Option<&Pointer>) {
+        self.gpu_picture = false;
+        let stride = size.0 * 4;
+        let patch =
+            pointer.and_then(|pointer| draw_pointer(pixels, stride, size, &pointer.shape, pointer.x - pointer.hotspot.0, pointer.y - pointer.hotspot.1));
+        self.cpu.convert(pixels, stride, &mut self.nv12);
+        if let Some(patch) = patch {
+            patch.restore(pixels, stride);
+        }
     }
 }
 
@@ -336,7 +346,100 @@ fn build_stream(
     let picture = PictureConversion::new(source, (width, height), settings.frames_per_second as u32);
     let cadence = CaptureCadence::new(Instant::now(), settings.frames_per_second as u32);
     let stream = Stream { stats: None, picture, encoder, settings, sink, cadence, fresh: true, refused_key_frames: 0, fed: 0, flush: 0 };
-    (stream, VideoStreamState { settings, width: i64::from(width), height: i64::from(height) })
+    (stream, VideoStreamState { canvas_generation: None, canvas_binding: None, settings, width: i64::from(width), height: i64::from(height) })
+}
+
+#[derive(Clone, Default)]
+pub(super) struct SharedCaptures(Arc<Mutex<Vec<Weak<CaptureSurface>>>>);
+
+struct CaptureSurface {
+    display: Display,
+    desktop: DesktopLease,
+    latest: Mutex<CaptureLatest>,
+}
+
+#[derive(Default)]
+struct CaptureLatest {
+    picture: Option<Arc<Vec<u8>>>,
+    producer: Option<(std::thread::ThreadId, Instant, Duration)>,
+}
+
+impl SharedCaptures {
+    fn attach(&self, display: &Display, desktop: &DesktopLease) -> Arc<CaptureSurface> {
+        let mut surfaces = self.0.lock().unwrap();
+        surfaces.retain(|surface| surface.strong_count() != 0);
+        if let Some(surface) =
+            surfaces.iter().filter_map(Weak::upgrade).find(|surface| surface.desktop.same_generation(desktop) && surface.display.same_surface(display))
+        {
+            return surface;
+        }
+        let surface = Arc::new(CaptureSurface { display: display.clone(), desktop: desktop.clone(), latest: Mutex::default() });
+        surfaces.push(Arc::downgrade(&surface));
+        surface
+    }
+}
+
+struct CaptureSubscription {
+    surface: Arc<CaptureSurface>,
+    seen: Option<Weak<Vec<u8>>>,
+    cursor: EmbeddedPointer,
+    pixels: Vec<u8>,
+}
+
+impl CaptureSubscription {
+    fn sample(&mut self, screen: &mut ScreenCapture, waited: &mut Duration, interval: Duration) -> Result<(Option<Arc<Vec<u8>>>, bool)> {
+        // An exclusive viewer keeps the native GPU path. When multiple encoders are active,
+        // viewers copy the current raw picture and perform conversion outside the capture lock.
+        if Arc::strong_count(&self.surface) == 1 {
+            *self.surface.latest.lock().unwrap() = CaptureLatest::default();
+            let shared = self.seen.take().is_some();
+            return if shared { screen.refresh_local_picture(waited) } else { screen.grab_timed(0, waited) }.map(|changed| (None, changed));
+        }
+        screen.disable_gpu_capture()?;
+        let mut latest = self.surface.latest.lock().unwrap();
+        let now = Instant::now();
+        let producer = std::thread::current().id();
+        if latest.producer.is_none_or(|(owner, expiry, previous_interval)| owner == producer || now >= expiry || interval < previous_interval) {
+            let handover = latest.producer.is_none_or(|(owner, _, _)| owner != producer);
+            let sampled = screen.grab_shared_picture(handover, waited);
+            let changed = match sampled {
+                Ok(changed) => changed,
+                Err(error) => {
+                    *latest = CaptureLatest::default();
+                    return Err(error);
+                }
+            };
+            latest.producer = Some((producer, Instant::now() + (interval * 2).min(Duration::from_millis(100)), interval));
+            if screen.has_frame() && (changed || handover || latest.picture.is_none()) {
+                latest.picture = Some(Arc::new(screen.frame.clone()));
+            }
+        }
+        let picture = latest.picture.clone();
+        let identity = picture.as_ref().map(Arc::downgrade);
+        let changed = identity.as_ref().is_some_and(|next| self.seen.as_ref().is_none_or(|seen| !Weak::ptr_eq(seen, next)));
+        self.seen = identity;
+        Ok((picture, changed))
+    }
+}
+
+#[derive(Default)]
+struct CanvasGeneration {
+    current: Option<(Display, i64, i64, NonZeroU32)>,
+}
+
+impl CanvasGeneration {
+    fn update(&mut self, display: &Display, state: &mut VideoStreamState, replaced: bool) -> Result<()> {
+        let generation = match &self.current {
+            None => NonZeroU32::MIN,
+            Some((surface, width, height, generation)) if !replaced && surface.same_surface(display) && (*width, *height) == (state.width, state.height) => {
+                *generation
+            }
+            Some((_, _, _, generation)) => generation.checked_add(1).ok_or_else(|| DeskError::platform("屏幕画布代次已耗尽，请重新连接"))?,
+        };
+        self.current = Some((display.clone(), state.width, state.height, generation));
+        state.canvas_generation = Some(generation);
+        Ok(())
+    }
 }
 
 fn run(
@@ -347,6 +450,7 @@ fn run(
     assist: Option<Arc<AssistScope>>,
     desktop: DesktopLease,
     privacy_state: Arc<PrivacyState>,
+    shared_captures: Option<SharedCaptures>,
 ) {
     let _com = Com::enter();
     let media = MediaFoundation::start();
@@ -356,6 +460,8 @@ fn run(
     let mut sampler: Option<CursorWorker> = None;
     let mut paused = false;
     let mut selected = None;
+    let mut generation = CanvasGeneration::default();
+    let mut subscription: Option<CaptureSubscription> = None;
     let mut privacy: Option<Overlay> = None;
     let mut hardware_allowed = true;
     let open = |capture: &mut Option<ScreenCapture>, selected: &mut Option<u32>, cursor: Option<&CursorWorker>, paused: bool| -> Result<(usize, usize)> {
@@ -424,6 +530,9 @@ fn run(
             Ok(Command::Size(reply)) => {
                 let _ = reply.send(open(&mut capture, &mut selected, sampler.as_ref(), paused).map(|(width, height)| (width as u32, height as u32)));
             }
+            Ok(Command::InitialSize(reply)) => {
+                let _ = reply.send(open(&mut capture, &mut selected, sampler.as_ref(), paused).map(|(width, height)| (width as u32, height as u32)));
+            }
             Ok(Command::Displays(reply)) => {
                 let snapshot = displays::outputs().map(|outputs| {
                     let target = displays::preferred(&outputs, selected.or(preferred));
@@ -460,7 +569,8 @@ fn run(
                         Ok((replacement, new_stream, display.clone()))
                     })();
                     match opened {
-                        Ok((replacement, (new_stream, state), display)) => {
+                        Ok((replacement, (new_stream, mut state), display)) => {
+                            generation.update(&display, &mut state, replacement.is_some())?;
                             if let Some(sampler) = &sampler {
                                 let target = if paused { CursorTarget::Unavailable } else { CursorTarget::Active(display.bounds) };
                                 sampler.set_target(target)?;
@@ -499,7 +609,11 @@ fn run(
                 let opened = match &media {
                     Ok(_) => open(&mut capture, &mut selected, sampler.as_ref(), paused).and_then(|_| {
                         let screen = capture.as_ref().expect("capture was opened above");
-                        open_stream(screen, settings, codec, sink, hardware_allowed)
+                        let (stream, mut state) = open_stream(screen, settings, codec, sink, hardware_allowed)?;
+                        if assist.is_none() {
+                            generation.update(&screen.display, &mut state, false)?;
+                        }
+                        Ok((stream, state))
                     }),
                     Err(error) => Err(DeskError::platform(error.to_string())),
                 };
@@ -568,6 +682,29 @@ fn run(
             }
             continue;
         };
+        if !screen.display.still_on_surface() {
+            privacy = None;
+            capture = None;
+            subscription = None;
+            *input_display.lock().unwrap() = None;
+            if let Some(sampler) = &sampler {
+                let _ = sampler.set_target(CursorTarget::Unavailable);
+            }
+            if !capture_lost() {
+                stream = None;
+            }
+            continue;
+        }
+        if let Some(shared) = &shared_captures
+            && subscription.as_ref().is_none_or(|sub| !sub.surface.display.same_surface(&screen.display))
+        {
+            subscription = Some(CaptureSubscription {
+                surface: shared.attach(&screen.display, &desktop),
+                seen: None,
+                cursor: EmbeddedPointer::default(),
+                pixels: Vec::new(),
+            });
+        }
         let now = Instant::now();
         active.stats.get_or_insert_with(|| VideoStats::new(now, screen.backend())).report_if_due(now, screen.backend());
         if let Encoder::Hardware(hardware) = &mut active.encoder {
@@ -608,21 +745,52 @@ fn run(
         }
         let hardware = matches!(active.encoder, Encoder::Hardware(_));
         let stats = active.stats.as_mut().expect("statistics were started above");
-        let (converted, changed) = match active.picture.prepare(screen).and_then(|()| {
+        let (converted, changed) = match (if subscription.as_ref().is_none_or(|sub| Arc::strong_count(&sub.surface) == 1) {
+            active.picture.prepare(screen)
+        } else {
+            active.picture.gpu = None;
+            Ok(())
+        })
+        .and_then(|()| {
             let start = Instant::now();
             let mut waited = Duration::ZERO;
             let captured = match &assist {
-                Some(scope) => scope.perform(SessionPermission::VIEW, || screen.grab_timed(0, &mut waited)).ok_or_else(stopped)?,
-                None => screen.grab_timed(0, &mut waited),
+                Some(scope) => scope.perform(SessionPermission::VIEW, || screen.grab_timed(0, &mut waited)).ok_or_else(stopped)?.map(|changed| (None, changed)),
+                None => match &mut subscription {
+                    Some(sub) => sub.sample(screen, &mut waited, Duration::from_secs_f64(1.0 / active.settings.frames_per_second as f64)),
+                    None => screen.grab_timed(0, &mut waited).map(|changed| (None, changed)),
+                },
             };
-            stats.captured(screen.backend(), start.elapsed(), waited, matches!(captured, Ok(true)));
+            stats.captured(screen.backend(), start.elapsed(), waited, matches!(captured, Ok((_, true))));
             stats.desktop_updates(screen.accumulated_frames());
-            let changed = captured?;
-            if !screen.has_frame() || !(changed || active.fresh) {
-                return Ok((false, false));
-            }
+            let (shared, mut changed) = captured?;
             let start = Instant::now();
-            active.picture.convert(screen, hardware)?;
+            if let Some(picture) = shared {
+                let sub = subscription.as_mut().expect("shared picture requires a subscription");
+                let size = (screen.width(), screen.height());
+                let pointer = if sampler.is_none() {
+                    let (pointer, moved) = sub.cursor.sample(screen.display.bounds);
+                    changed |= moved;
+                    pointer
+                } else {
+                    None
+                };
+                if !changed && !active.fresh {
+                    return Ok((false, false));
+                }
+                if let Some(pointer) = pointer {
+                    sub.pixels.clone_from(&picture);
+                    active.picture.convert_pixels(&mut sub.pixels, size, Some(pointer));
+                } else {
+                    active.picture.gpu_picture = false;
+                    active.picture.cpu.convert(&picture, size.0 * 4, &mut active.picture.nv12);
+                }
+            } else {
+                if !screen.has_frame() || !(changed || active.fresh) {
+                    return Ok((false, false));
+                }
+                active.picture.convert(screen, hardware)?;
+            }
             stats.convert.record(start.elapsed());
             Ok((true, changed))
         }) {
@@ -632,6 +800,7 @@ fn run(
                 log::warn!("screen capture was interrupted: {error}");
                 privacy = None;
                 capture = None;
+                subscription = None;
                 *input_display.lock().unwrap() = None;
                 if let Some(sampler) = &sampler {
                     let _ = sampler.set_target(CursorTarget::Unavailable);
@@ -644,9 +813,6 @@ fn run(
             }
         };
         // Desktop duplication can time out before delivering the very first surface.
-        if !screen.has_frame() {
-            continue;
-        }
         if !converted && active.flush == 0 {
             continue;
         }
@@ -725,7 +891,7 @@ pub struct WindowsHost {
 
 impl WindowsHost {
     fn input_bounds(&self) -> Option<windows::Win32::Foundation::RECT> {
-        self.input_display.lock().unwrap().as_ref().filter(|d| d.still_at_bounds()).map(|d| d.bounds)
+        self.input_display.lock().unwrap().as_ref().filter(|d| d.still_on_surface()).map(|d| d.bounds)
     }
 
     pub fn start(preferred: Option<u32>) -> Self {
@@ -733,11 +899,20 @@ impl WindowsHost {
     }
 
     pub(super) fn start_notifying(preferred: Option<u32>, desktop: DesktopLease, capture_lost: impl Fn() -> bool + Send + 'static) -> Self {
-        Self::start_capture(preferred, desktop, capture_lost, None)
+        Self::start_capture(preferred, desktop, capture_lost, None, None)
     }
 
     pub(super) fn start_assistance(scope: Arc<AssistScope>, desktop: DesktopLease) -> Self {
-        Self::start_capture(None, desktop, || false, Some(scope))
+        Self::start_capture(None, desktop, || false, Some(scope), None)
+    }
+
+    pub(super) fn start_shared(
+        preferred: Option<u32>,
+        desktop: DesktopLease,
+        shared: SharedCaptures,
+        capture_lost: impl Fn() -> bool + Send + 'static,
+    ) -> Self {
+        Self::start_capture(preferred, desktop, capture_lost, None, Some(shared))
     }
 
     fn start_capture(
@@ -745,16 +920,17 @@ impl WindowsHost {
         desktop: DesktopLease,
         capture_lost: impl Fn() -> bool + Send + 'static,
         assist: Option<Arc<AssistScope>>,
+        shared: Option<SharedCaptures>,
     ) -> Self {
         let (commands, queue) = channel();
         let input_display = Arc::new(Mutex::new(None));
-        let shared = input_display.clone();
+        let capture_display = input_display.clone();
         let capture_desktop = desktop.clone();
         let privacy = Arc::new(PrivacyState::default());
         let capture_privacy = privacy.clone();
         std::thread::Builder::new()
             .name("capture".to_string())
-            .spawn(move || run(queue, shared, preferred, capture_lost, assist, capture_desktop, capture_privacy))
+            .spawn(move || run(queue, capture_display, preferred, capture_lost, assist, capture_desktop, capture_privacy, shared))
             .expect("the capture thread starts");
         Self {
             commands,
@@ -805,6 +981,14 @@ async fn display_topology(commands: &Sender<Command>) -> Result<HostDisplays> {
 impl HostPlatform for WindowsHost {
     fn desktop_status(&self) -> std::result::Result<(), DesktopWait> {
         self.desktop.check()
+    }
+
+    fn uses_stream_canvas(&self) -> bool {
+        true
+    }
+
+    fn canvas_available(&self) -> bool {
+        self.input_bounds().is_some()
     }
 
     fn desktop_interrupted(&self) -> impl std::future::Future<Output = DesktopWait> + Send + 'static {
@@ -964,7 +1148,7 @@ impl HostPlatform for WindowsHost {
         let suspended = self.input_suspended.clone();
         let desktop = self.desktop.clone();
         inject::input_action(action, move || {
-            desktop.check().is_ok() && !*suspended.lock().unwrap() && display.lock().unwrap().as_ref().is_some_and(Display::still_at_bounds)
+            desktop.check().is_ok() && !*suspended.lock().unwrap() && display.lock().unwrap().as_ref().is_some_and(Display::still_on_surface)
         })
     }
 
@@ -992,6 +1176,12 @@ impl HostPlatform for WindowsHost {
         let (reply, answer) = channel();
         self.commands.send(Command::Size(reply)).map_err(|_| stopped())?;
         answer.recv_timeout(Duration::from_secs(10)).map_err(|_| stopped())?
+    }
+
+    async fn initial_display_size(&mut self) -> Result<(u32, u32)> {
+        let (reply, answer) = oneshot::channel();
+        self.commands.send(Command::InitialSize(reply)).map_err(|_| stopped())?;
+        tokio::time::timeout(Duration::from_secs(10), answer).await.map_err(|_| stopped())?.map_err(|_| stopped())?
     }
 
     async fn configure(&mut self, settings: StreamSettings, frames: FrameSink) -> Result<VideoStreamState> {

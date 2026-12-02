@@ -100,6 +100,55 @@ impl Drop for CursorIcon {
     }
 }
 
+// In a shared capture the pixel source is cursorless. Legacy viewers composite the
+// same observed desktop cursor locally in their encoder worker.
+#[derive(Default)]
+pub(super) struct EmbeddedPointer {
+    handle: Option<HCURSOR>,
+    pointer: Option<super::capture::Pointer>,
+}
+
+impl EmbeddedPointer {
+    pub(super) fn sample(&mut self, bounds: RECT) -> (Option<&super::capture::Pointer>, bool) {
+        use quietdesk_core::pixel::{PointerKind, PointerShape};
+        if let Ok(info) = cursor_info()
+            && info.flags == CURSOR_SHOWING
+            && location(info.ptScreenPos, bounds).0
+        {
+            let x = info.ptScreenPos.x - bounds.left;
+            let y = info.ptScreenPos.y - bounds.top;
+            if self.handle == Some(info.hCursor)
+                && let Some(pointer) = &mut self.pointer
+            {
+                let changed = (pointer.x, pointer.y) != (x, y);
+                pointer.x = x;
+                pointer.y = y;
+                return (self.pointer.as_ref(), changed);
+            }
+            self.handle = Some(info.hCursor);
+            self.pointer = CursorIcon::raster(info.hCursor, (96, 96))
+                .and_then(|image| {
+                    let mut pixels = image.rgba()?;
+                    for pixel in pixels.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                    let width = usize::from(image.pixel_width);
+                    let height = usize::from(image.pixel_height);
+                    Ok(super::capture::Pointer {
+                        x,
+                        y,
+                        hotspot: (image.hot_spot_x as i32, image.hot_spot_y as i32),
+                        shape: PointerShape { kind: PointerKind::Color, width, height, pitch: width * 4, data: pixels },
+                    })
+                })
+                .ok();
+            return (self.pointer.as_ref(), true);
+        }
+        self.handle = None;
+        (None, self.pointer.take().is_some())
+    }
+}
+
 struct CachedShape {
     handle: HCURSOR,
     dpi: (u32, u32),

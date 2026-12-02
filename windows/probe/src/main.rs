@@ -183,7 +183,13 @@ impl HostPlatform for ReplayHost {
         replay.sink = Some(frames);
         replay.next = 0;
         let (width, height) = settings.dimensions(size.0, size.1);
-        Ok(DisplaySwitch::Applied(VideoStreamState { settings, width: i64::from(width), height: i64::from(height) }))
+        Ok(DisplaySwitch::Applied(VideoStreamState {
+            canvas_generation: None,
+            canvas_binding: None,
+            settings,
+            width: i64::from(width),
+            height: i64::from(height),
+        }))
     }
 
     async fn configure(&mut self, settings: StreamSettings, frames: FrameSink) -> Result<VideoStreamState> {
@@ -193,7 +199,7 @@ impl HostPlatform for ReplayHost {
         }
         let size = self.display_size()?;
         let (width, height) = settings.dimensions(size.0, size.1);
-        let stream = VideoStreamState { settings, width: i64::from(width), height: i64::from(height) };
+        let stream = VideoStreamState { canvas_generation: None, canvas_binding: None, settings, width: i64::from(width), height: i64::from(height) };
         let mut replay = self.replay.lock().unwrap();
         replay.sink = Some(frames);
         replay.next = 0;

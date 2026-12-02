@@ -52,7 +52,7 @@ impl HostPlatform for HostModel {
 
     async fn configure(&mut self, settings: StreamSettings, sink: FrameSink) -> Result<VideoStreamState> {
         self.capture.send(sink).unwrap();
-        Ok(VideoStreamState { settings, width: 640, height: 360 })
+        Ok(VideoStreamState { canvas_generation: None, canvas_binding: None, settings, width: 640, height: 360 })
     }
 
     async fn request_key_frame(&mut self) -> Result<()> {

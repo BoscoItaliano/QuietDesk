@@ -15,6 +15,7 @@ pub(super) struct Display {
     monitor: isize,
     device: [u16; 32],
     refresh_hz: Option<i64>,
+    mapping: (Option<DEVMODE_DISPLAY_ORIENTATION>, Option<DEVMODE_DISPLAY_FIXED_OUTPUT>),
 }
 
 impl Display {
@@ -27,7 +28,12 @@ impl Display {
             && self.bounds == other.bounds
             && self.device == other.device
             && self.monitor == other.monitor
+            && self.mapping == other.mapping
             && self.refresh_hz.zip(other.refresh_hz).is_none_or(|(before, after)| before == after)
+    }
+
+    pub(super) fn still_on_surface(&self) -> bool {
+        self.still_at_bounds() && mode_mapping(current_mode(&self.device).as_ref()) == self.mapping
     }
 
     pub(super) fn still_at_bounds(&self) -> bool {
@@ -43,19 +49,24 @@ fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
 
 pub(super) fn refresh_rate(window: HWND) -> Option<i64> {
     let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
-    current_refresh_rate(&monitor_info(monitor)?.szDevice)
+    mode_refresh(current_mode(&monitor_info(monitor)?.szDevice).as_ref())
 }
 
-fn current_refresh_rate(device: &[u16; 32]) -> Option<i64> {
+fn current_mode(device: &[u16; 32]) -> Option<DEVMODEW> {
     let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
-    if unsafe { EnumDisplaySettingsW(PCWSTR(device.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool()
-        && mode.dmFields.contains(DM_DISPLAYFREQUENCY)
-        && mode.dmDisplayFrequency > 1
-    {
-        Some(i64::from(mode.dmDisplayFrequency))
-    } else {
-        None
-    }
+    unsafe { EnumDisplaySettingsW(PCWSTR(device.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool().then_some(mode)
+}
+
+fn mode_refresh(mode: Option<&DEVMODEW>) -> Option<i64> {
+    mode.filter(|mode| mode.dmFields.contains(DM_DISPLAYFREQUENCY) && mode.dmDisplayFrequency > 1).map(|mode| i64::from(mode.dmDisplayFrequency))
+}
+
+fn mode_mapping(mode: Option<&DEVMODEW>) -> (Option<DEVMODE_DISPLAY_ORIENTATION>, Option<DEVMODE_DISPLAY_FIXED_OUTPUT>) {
+    let Some(mode) = mode else { return (None, None) };
+    (
+        mode.dmFields.contains(DM_DISPLAYORIENTATION).then(|| unsafe { mode.Anonymous1.Anonymous2.dmDisplayOrientation }),
+        mode.dmFields.contains(DM_DISPLAYFIXEDOUTPUT).then(|| unsafe { mode.Anonymous1.Anonymous2.dmDisplayFixedOutput }),
+    )
 }
 
 // FNV-1a provides the same wire ID across launches, including after the desktop origin moves.
@@ -106,7 +117,15 @@ pub(super) fn outputs() -> Result<Vec<Display>> {
             (height as u32).clamp(MIN_DISPLAY_DIMENSION, MAX_DISPLAY_DIMENSION),
             source.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
         );
-        displays.push(Display { info, bounds, monitor: monitor.0 as isize, device: source.szDevice, refresh_hz: current_refresh_rate(&source.szDevice) });
+        let mode = current_mode(&source.szDevice);
+        displays.push(Display {
+            info,
+            bounds,
+            monitor: monitor.0 as isize,
+            device: source.szDevice,
+            refresh_hz: mode_refresh(mode.as_ref()),
+            mapping: mode_mapping(mode.as_ref()),
+        });
     }
     displays.sort_by_key(|d| (!d.info.is_main, d.info.id));
     if displays.is_empty() {
@@ -149,6 +168,7 @@ mod tests {
             monitor: 1,
             device: [0; 32],
             refresh_hz: Some(60),
+            mapping: (None, None),
         }
     }
 

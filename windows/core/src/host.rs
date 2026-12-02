@@ -3,6 +3,7 @@
 
 use crate::audio_session::{AudioCapture, HostAudio};
 use crate::auxiliary::{Accepted, Auxiliary, AuxiliaryEvent};
+pub use crate::auxiliary::{AuxiliaryRouter, BoundAuxiliary, RoutedAuxiliary};
 use crate::capabilities::{SessionCapabilities, SessionCapability};
 use crate::clipboard_session::SessionClipboard;
 use crate::cursor::{CursorControl, CursorImage, CursorOperation, CursorPosition, CursorReason, CursorShape};
@@ -311,6 +312,16 @@ pub trait HostPlatform {
         std::future::pending()
     }
 
+    /// This platform binds a capture geometry to media epochs.
+    fn uses_stream_canvas(&self) -> bool {
+        false
+    }
+
+    /// Whether the current capture still maps to the announced surface.
+    fn canvas_available(&self) -> bool {
+        true
+    }
+
     fn session_capabilities(&self) -> &[SessionCapability] {
         &[]
     }
@@ -341,6 +352,9 @@ pub trait HostPlatform {
     }
     /// Pixel size of the display that will be shared.
     fn display_size(&mut self) -> Result<(u32, u32)>;
+    fn initial_display_size(&mut self) -> impl Future<Output = Result<(u32, u32)>> + Send {
+        std::future::ready(self.display_size())
+    }
     /// Current topology and the actual source (or the available replacement after removal).
     fn displays(&mut self) -> impl Future<Output = Result<Option<HostDisplays>>> + Send {
         std::future::ready(Ok(None))
@@ -478,16 +492,37 @@ pub struct HostOptions {
     pub preferred_display: Option<u32>,
 }
 
+/// The ordinary Windows listener allocates one full budget and up to three viewing budgets.
+pub const WINDOWS_VIEWER_LIMIT: usize = 4;
+
+impl HostOptions {
+    pub fn additional_windows_viewer(mut self) -> Self {
+        self.allow_control = false;
+        self.limit = self.limit.limited_to(&StreamSettings::new(1920, 30, 6));
+        self
+    }
+}
+
 #[derive(Debug)]
 pub enum HostCommand {
     /// The user ended the session; a subscribed viewer is told so and does not reconnect by itself.
     End,
     AllowControl(bool),
+    /// Local handoff barrier. A successful receipt follows cancellation and input release.
+    RelinquishInput(oneshot::Sender<()>),
+    Participant(uuid::Uuid, ParticipantAction),
     Clipboard(bool),
     SelectDisplay(Option<u32>),
     RefreshDisplays,
     Tool(Uuid, HostToolCommand),
     RefreshToolPolicy,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ParticipantAction {
+    GrantInput,
+    ViewOnly,
+    Remove,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -500,6 +535,7 @@ pub enum HostEvent {
     LocalDisplaySelected(Option<u32>),
     ClipboardStatus(String),
     AssistanceControl(bool),
+    ControlPermission(bool),
     Effects(SessionEffectsState),
     Tool(SessionToolEvent),
 }
@@ -550,6 +586,9 @@ struct HostSession<'a, P: HostPlatform> {
     video_codec: VideoCodec,
     /// `None` until the stream has started.
     state: Option<VideoStreamState>,
+    canvas_lost: bool,
+    canvas_transition: bool,
+    stopped: bool,
     frames: Option<mpsc::UnboundedReceiver<CapturedFrame>>,
     window: Arc<Mutex<FrameWindow>>,
     media: HostMedia,
@@ -574,6 +613,7 @@ struct HostSession<'a, P: HostPlatform> {
 #[derive(Default)]
 pub struct HostConnections {
     pub auxiliary: Option<Accepted>,
+    pub routed_auxiliary: Option<RoutedAuxiliary>,
     pub datagram: Option<std::net::SocketAddr>,
     pub datagram_observer: Option<crate::datagram_transport::HostSocketObserver>,
 }
@@ -673,7 +713,10 @@ async fn run_session<P: HostPlatform>(
         capabilities: SessionCapabilities::host(false, &[]),
         supports_audio: assist.is_none() && platform.supports_audio_capture(),
         audio: HostAudio::default(),
-        auxiliary: Auxiliary::host(connections.auxiliary),
+        auxiliary: match connections.routed_auxiliary {
+            Some(route) => Auxiliary::routed_host(route),
+            None => Auxiliary::host(connections.auxiliary),
+        },
         datagrams: DatagramPath::new(connections.datagram),
         udp_frames: None,
         udp_loss: LossHistory::default(),
@@ -696,6 +739,9 @@ async fn run_session<P: HostPlatform>(
         hevc_offered: false,
         video_codec: VideoCodec::H264,
         state: None,
+        canvas_lost: false,
+        canvas_transition: false,
+        stopped: false,
         frames: None,
         window: Arc::new(Mutex::new(FrameWindow::new(Gate::Open))),
         media: HostMedia::default(),
@@ -736,6 +782,7 @@ async fn run_session<P: HostPlatform>(
             let _ = session.platform.lock_screen();
         }
         session.platform.stop();
+        session.stopped = true;
         peer.close();
     }
     reason
@@ -746,10 +793,12 @@ impl<P: HostPlatform> Drop for HostSession<'_, P> {
         if let Some(tools) = &self.tools {
             tools.end();
         }
-        self.platform.clear_session_effects();
         if let Some(scope) = self.assist {
             scope.gate.end();
+        }
+        if !self.stopped {
             self.peer.abort();
+            self.platform.clear_session_effects();
             self.release_input();
             self.platform.stop();
         }
@@ -833,7 +882,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     if let Err(reason) = self.platform.desktop_status() {
                         return DeskError::Network(reason.message().into());
                     }
-                    if self.udp_frames.as_mut().is_some_and(|frames| !frames.pump(&self.datagrams, Instant::now())) {
+                    if !self.check_canvas() {
+                        self.retire_datagram_frames();
+                        Ok(())
+                    } else if self.udp_frames.as_mut().is_some_and(|frames| !frames.pump(&self.datagrams, Instant::now())) {
                         self.interrupt_datagram_stream()
                     } else { Ok(()) }
                 }
@@ -857,19 +909,13 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 },
                 command = commands.recv() => match command {
                     Some(HostCommand::End) | None => Err(self.end()),
-                    Some(HostCommand::AllowControl(allowed)) => {
-                        let pending = if allowed { None } else { self.pending_effects.take() };
-                        self.allow_control(allowed).and_then(|()| {
-                            if let Some((request, _, _, _)) = pending {
-                                self.reply_effects(Some(request.id), Some("本机已撤销控制权限".into()), events)?;
-                            }
-                            if let Some(scope) = self.assist {
-                                events(HostEvent::AssistanceControl(scope.gate.snapshot().permissions().contains(SessionPermission::INPUT)));
-                            }
-                            self.update_tool_policy(events)?;
-                            self.publish_effects_change(events)
-                        })
-                    },
+                    Some(HostCommand::AllowControl(allowed)) => self.change_input_permission(allowed, events),
+                    Some(HostCommand::RelinquishInput(released)) => {
+                        let policy = self.change_input_permission(false, events);
+                        let _ = released.send(());
+                        policy
+                    }
+                    Some(HostCommand::Participant(..)) => Ok(()),
                     Some(HostCommand::Clipboard(enabled)) => {
                         self.options.clipboard = enabled;
                         self.clipboard.as_ref().map_or(Ok(()), |copy| copy.preferences(enabled, !self.paused))
@@ -892,7 +938,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
         if self.input_actions {
             self.peer.order_input_echoes(MessageKind::Ping);
         }
-        let (pixel_width, pixel_height) = self.platform.display_size()?;
+        let (pixel_width, pixel_height) = self.platform.initial_display_size().await?;
         self.displays = self.platform.displays().await?;
         if let Some(layout) = &self.displays {
             layout.validate()?;
@@ -968,7 +1014,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     async fn start_codec(&mut self, settings: StreamSettings, codec: VideoCodec, events: &impl Fn(HostEvent)) -> Result<VideoStreamState> {
-        if self.state.take().is_some() {
+        let previous = self.state.take();
+        if previous.is_some() {
             self.interrupt_media()?;
         }
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -979,14 +1026,25 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let result = self.platform.configure_codec(settings, codec, FrameSink { frames: sender, window: self.window.clone() }).await;
         self.audio.configuration_finished(self.peer)?;
         let (state, codec) = result?;
+        if state.canvas_generation.is_some() && previous.and_then(|state| state.canvas_generation) != state.canvas_generation {
+            if previous.is_some() {
+                self.release_input();
+                self.canvas_transition = self.media.has_stream();
+            }
+            if self.display_subscribed && self.media.preparing().is_none() {
+                self.publish_display_state(Some(state))?;
+            }
+        }
         self.video_codec = codec;
         if self.paused {
             self.platform.set_paused(true).await?;
         }
         self.frames = Some(receiver);
         self.state = Some(state);
+        self.canvas_lost = false;
         self.sync_gate();
         self.finish_preparation()?;
+        let state = self.state.expect("capture state was installed before media preparation");
         events(HostEvent::Streaming(state));
         Ok(state)
     }
@@ -995,6 +1053,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let Some(captured) = frame else {
             return Err(DeskError::platform("屏幕采集已停止"));
         };
+        if !self.check_canvas() {
+            return Ok(());
+        }
         if self.paused || captured.generation != self.window.lock().unwrap().generation {
             return Ok(());
         }
@@ -1070,7 +1131,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     fn capture_gate(&self) -> Gate {
-        if self.paused { Gate::Closed } else { self.media.gate() }
+        if self.paused || self.canvas_lost { Gate::Closed } else { self.media.gate() }
     }
 
     fn report_statistics(&mut self) -> Result<()> {
@@ -1219,8 +1280,17 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     fn finish_preparation(&mut self) -> Result<()> {
-        if let Some(stream) = self.media.preparing().filter(|_| self.cursor.epoch > 0) {
-            self.peer.send(&CursorControl::binding(self.cursor.id, self.cursor.epoch, self.cursor.samples.is_some(), stream).message()?)?;
+        if let Some(stream) = self.media.preparing() {
+            if let Some(mut state) = self.state.filter(|state| state.canvas_generation.is_some()) {
+                state.canvas_binding = Some(stream);
+                self.state = Some(state);
+                if self.display_subscribed {
+                    self.publish_display_state(Some(state))?;
+                }
+            }
+            if self.cursor.epoch > 0 {
+                self.peer.send(&CursorControl::binding(self.cursor.id, self.cursor.epoch, self.cursor.samples.is_some(), stream).message()?)?;
+            }
         }
         if let Some(ready) = self.media.prepared() {
             self.send_control(ready)?;
@@ -1263,10 +1333,20 @@ impl<P: HostPlatform> HostSession<'_, P> {
 
     fn hold_for_configuration(&mut self) -> Result<()> {
         let (settled, controls) = self.media.interrupted();
+        if let Some(state) = &mut self.state {
+            state.canvas_binding = None;
+        }
         self.window.lock().unwrap().set_gate(Gate::Closed);
         self.settle(settled);
         for control in controls.into_iter().filter(|control| control.operation == MediaOperation::Abort) {
             self.send_control(control)?;
+        }
+        Ok(())
+    }
+
+    fn publish_display_state(&self, video_state: Option<VideoStreamState>) -> Result<()> {
+        if let Some(layout) = &self.displays {
+            self.peer.send(&DisplayControl::State { displays: layout.displays.clone(), selected: layout.selected_display_id, video_state }.message()?)?;
         }
         Ok(())
     }
@@ -1285,7 +1365,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             DisplayChange::Local(None) => main,
             DisplayChange::Local(Some(id)) | DisplayChange::Remote(_, id) => id,
         };
-        let changed = target != previous_id || next.needs_restart;
+        let changed = target != previous_id || next.needs_restart || self.canvas_lost;
         if matches!(change, DisplayChange::Refresh) && !changed && previous.displays == next.displays {
             return Ok(());
         }
@@ -1332,7 +1412,11 @@ impl<P: HostPlatform> HostSession<'_, P> {
         self.displays = Some(next);
         if let Some(notice) = notice {
             self.peer.send(&notice.message()?)?;
-        } else if applied && (matches!(change, DisplayChange::Local(_)) || (before.width, before.height) != (state.width, state.height)) {
+        } else if applied
+            && (matches!(change, DisplayChange::Local(_))
+                || (before.width, before.height) != (state.width, state.height)
+                || before.canvas_generation != state.canvas_generation)
+        {
             return Err(DeskError::Network("共享显示器已变化，请重新连接以更新画面尺寸".into()));
         }
         if held {
@@ -1362,6 +1446,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 self.frames = Some(receiver);
                 self.unacknowledged.clear();
                 self.state = Some(state);
+                self.canvas_lost = false;
+                self.canvas_transition = state.canvas_generation.is_some() && self.media.has_stream();
                 self.cursor.previous = None;
                 events(HostEvent::Streaming(state));
                 Ok(None)
@@ -1390,12 +1476,17 @@ impl<P: HostPlatform> HostSession<'_, P> {
         }
     }
 
-    async fn receive_control(&mut self, control: MediaControl) -> Result<()> {
+    async fn receive_control(&mut self, mut control: MediaControl) -> Result<()> {
         if let (Some(path), Some(epoch)) = (&control.path, control.transport_epoch) {
             log::info!("viewer media {:?} on {path} (epoch {epoch})", control.operation);
         }
         if control.operation == MediaOperation::Request {
             self.fragment_features.get_or_insert_with(|| FragmentFeatures::from_peer(&control));
+            if self.assist.is_none() && self.platform.uses_stream_canvas() {
+                // Legacy input datagrams carry no media epoch. Keep input ordered with the
+                // viewer's commit on the control stream while allowing datagram video.
+                control.datagram_interactive = None;
+            }
         }
         let fast_opening = self.media.fast_opening().filter(|header| {
             control.operation == MediaOperation::Committed
@@ -1423,6 +1514,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
             && let Some(frames) = &mut self.udp_frames
         {
             frames.feedback(&MediaFeedback::new(FeedbackKind::Decoded, header)?, Instant::now(), self.datagrams.rtt());
+        }
+        if self.media.gate() == Gate::Open {
+            self.canvas_transition = false;
         }
         self.sync_gate();
         Ok(())
@@ -1476,6 +1570,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
         self.platform.clear_session_effects();
         self.release_input();
         self.platform.stop();
+        self.stopped = true;
         if let Some(scope) = self.assist {
             scope.gate.end();
         }
@@ -1495,9 +1590,26 @@ impl<P: HostPlatform> HostSession<'_, P> {
         if self.termination_subscribed
             && let Ok(message) = Message::json(MessageKind::SessionTermination, &SessionTermination { operation: TerminationOperation::Ended, desktop: None })
         {
-            let _ = self.peer.send(&message);
+            let _ = self.peer.retire_with_notice(&message);
         }
         DeskError::Network(HOST_ENDED_REASON.to_string())
+    }
+
+    fn change_input_permission(&mut self, allowed: bool, events: &impl Fn(HostEvent)) -> Result<()> {
+        let pending = if allowed { None } else { self.pending_effects.take() };
+        let policy = self.allow_control(allowed);
+        if self.assist.is_none() {
+            events(HostEvent::ControlPermission(self.options.allow_control));
+        }
+        policy?;
+        if let Some((request, _, _, _)) = pending {
+            self.reply_effects(Some(request.id), Some("本机已撤销控制权限".into()), events)?;
+        }
+        if let Some(scope) = self.assist {
+            events(HostEvent::AssistanceControl(scope.gate.snapshot().permissions().contains(SessionPermission::INPUT)));
+        }
+        self.update_tool_policy(events)?;
+        self.publish_effects_change(events)
     }
 
     fn allow_control(&mut self, allowed: bool) -> Result<()> {
@@ -1600,6 +1712,15 @@ impl<P: HostPlatform> HostSession<'_, P> {
         Ok(())
     }
 
+    fn check_canvas(&mut self) -> bool {
+        if !self.canvas_lost && !self.platform.canvas_available() {
+            self.canvas_lost = true;
+            self.window.lock().unwrap().set_gate(Gate::Closed);
+            self.release_input();
+        }
+        !self.canvas_lost
+    }
+
     fn release_input(&mut self) {
         self.input_action = None;
         self.queued_input.clear();
@@ -1625,8 +1746,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
         if !self.options.allow_control
             || self.paused
             || self.state.is_none()
+            || self.canvas_transition
             || (input.relative_mouse == Some(true) && !self.relative_mouse)
             || (input.kind.is_gesture() && !self.trackpad_gestures)
+            || !self.check_canvas()
         {
             return Ok(());
         }
@@ -1856,10 +1979,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             MessageKind::DisplayControl if self.displays.is_some() => match DisplayControl::read(&message)? {
                 DisplayControl::Subscribe => {
                     self.display_subscribed = true;
-                    let layout = self.displays.as_ref().unwrap();
-                    self.peer.send(
-                        &DisplayControl::State { displays: layout.displays.clone(), selected: layout.selected_display_id, video_state: None }.message()?,
-                    )?;
+                    self.publish_display_state(self.state.filter(|state| state.canvas_generation.is_some()))?;
                 }
                 DisplayControl::Select { id, display_id } => {
                     self.display_subscribed = true;
@@ -1943,7 +2063,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 req.validate()?;
                 let reply = if req.cancel {
                     TypeTextResult { id: req.id, typed_count: 0, cancelled: true, error: None }
-                } else if !self.options.allow_control || self.paused || self.state.is_none() {
+                } else if !self.options.allow_control || self.paused || self.state.is_none() || self.canvas_transition || !self.check_canvas() {
                     TypeTextResult { id: req.id, typed_count: 0, cancelled: false, error: Some("当前未允许远端控制或会话已暂停".into()) }
                 } else {
                     match self.platform.type_text(&req.text, req.submit_return) {
@@ -2281,7 +2401,7 @@ mod tests {
             }
             async fn configure(&mut self, settings: StreamSettings, sink: FrameSink) -> Result<VideoStreamState> {
                 self.sink = Some(sink);
-                Ok(VideoStreamState { width: 640, height: 360, settings })
+                Ok(VideoStreamState { canvas_generation: None, canvas_binding: None, width: 640, height: 360, settings })
             }
             async fn request_key_frame(&mut self) -> Result<()> {
                 Ok(())
@@ -2390,7 +2510,7 @@ mod tests {
             }
             async fn configure(&mut self, settings: StreamSettings, sink: FrameSink) -> Result<VideoStreamState> {
                 self.sink = Some(sink);
-                Ok(VideoStreamState { width: 640, height: 360, settings })
+                Ok(VideoStreamState { canvas_generation: None, canvas_binding: None, width: 640, height: 360, settings })
             }
             async fn request_key_frame(&mut self) -> Result<()> {
                 Ok(())

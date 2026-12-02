@@ -21,6 +21,7 @@ pub struct Pointer {
     pub shape: PointerShape,
     pub x: i32,
     pub y: i32,
+    pub hotspot: (i32, i32),
 }
 
 struct Duplication {
@@ -437,6 +438,14 @@ impl ScreenCapture {
         self.grab_source(wait_milliseconds, false, self.independent, waited)
     }
 
+    pub(super) fn refresh_local_picture(&mut self, waited: &mut Duration) -> Result<bool> {
+        self.grab_source(0, true, self.independent, waited)
+    }
+
+    pub(super) fn grab_shared_picture(&mut self, refresh: bool, waited: &mut Duration) -> Result<bool> {
+        self.grab_source(0, refresh, true, waited)
+    }
+
     fn grab_source(&mut self, wait_milliseconds: u32, refresh_surface: bool, independent: bool, waited: &mut Duration) -> Result<bool> {
         let row_bytes = self.width() * 4;
         self.accumulated_frames = 0;
@@ -544,7 +553,7 @@ impl ScreenCapture {
         }
         // Desktop duplication reports where the shape's top-left corner is, not where its hot spot is.
         let position = source.position?;
-        Some(Pointer { shape: source.shape.clone()?, x: position.x, y: position.y })
+        Some(Pointer { shape: source.shape.clone()?, x: position.x, y: position.y, hotspot: (0, 0) })
     }
 }
 

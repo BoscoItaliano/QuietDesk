@@ -4,6 +4,7 @@
 use crate::capabilities::{SessionCapabilities, SessionCapability};
 use crate::display::{self, RemoteDisplayInfo};
 use crate::error::{DeskError, Result};
+use crate::media::MediaStreamId;
 use crate::session_permissions::SessionPermission;
 use crate::wire;
 use serde::{Deserialize, Serialize};
@@ -258,6 +259,10 @@ pub struct ControlStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoStreamState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_generation: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_binding: Option<MediaStreamId>,
     pub settings: StreamSettings,
     pub width: i64,
     pub height: i64,
@@ -266,6 +271,12 @@ pub struct VideoStreamState {
 impl VideoStreamState {
     pub fn validate(&self) -> Result<()> {
         self.settings.validate_control_values()?;
+        if self
+            .canvas_binding
+            .is_some_and(|binding| self.canvas_generation.is_none() || binding.transport_epoch == 0 || binding.codec_epoch == 0 || binding.session_id.is_nil())
+        {
+            return Err(DeskError::invalid("画布的媒体流绑定无效"));
+        }
         let even = |value: i64| (2..=8192).contains(&value) && value % 2 == 0;
         if even(self.width) && even(self.height) && self.width * self.height <= StreamSettings::MAXIMUM_PIXELS as i64 {
             Ok(())
