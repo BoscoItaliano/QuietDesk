@@ -283,25 +283,32 @@ public final class Peer {
     }
 
     public func send(_ message: Message, completion: ((Bool) -> Void)? = nil) {
+        send(message, committing: { $0() }, completion: completion)
+    }
+
+    func send(_ message: Message, committing: @escaping (@escaping () -> Void) -> Void,
+              completion: ((Bool) -> Void)? = nil) {
         let queuedAt = diagnostics?.start()
         let kind = message.kind
         queue.async { [self] in
-            guard ready, !closed else { completion?(false); return }
-            let identifier = diagnosticIdentifier(for: message)
-            do {
-                let data = try message.framed()
-                guard pendingBytes + data.count <= Wire.maximumMessageBytes * 2 else {
-                    finish("网络发送队列已满")
+            committing { [self] in
+                guard ready, !closed else { completion?(false); return }
+                let identifier = diagnosticIdentifier(for: message)
+                do {
+                    let data = try message.framed()
+                    guard pendingBytes + data.count <= Wire.maximumMessageBytes * 2 else {
+                        finish("网络发送队列已满")
+                        completion?(false)
+                        return
+                    }
+                    pendingBytes += data.count
+                    diagnostics?.recordValue(.pendingSendBytes, pendingBytes, kind: kind, identifier: identifier)
+                    outgoing.append(OutgoingMessage(data: data, kind: kind, identifier: identifier, queuedAt: queuedAt, completion: completion))
+                    submitOutgoing()
+                } catch {
+                    finish(error.localizedDescription)
                     completion?(false)
-                    return
                 }
-                pendingBytes += data.count
-                diagnostics?.recordValue(.pendingSendBytes, pendingBytes, kind: kind, identifier: identifier)
-                outgoing.append(OutgoingMessage(data: data, kind: kind, identifier: identifier, queuedAt: queuedAt, completion: completion))
-                submitOutgoing()
-            } catch {
-                finish(error.localizedDescription)
-                completion?(false)
             }
         }
     }

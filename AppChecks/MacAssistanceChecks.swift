@@ -1,0 +1,165 @@
+import CoreVideo
+import Foundation
+import Network
+import QuietDeskCore
+
+@MainActor
+@main
+enum MacAssistanceChecks {
+    static func main() async throws {
+        if CommandLine.arguments[1] == "viewer" {
+            try await viewer()
+        } else {
+            try await guest()
+        }
+    }
+
+    private static func guest() async throws {
+        let args = CommandLine.arguments
+        let fixture = try JSONDecoder().decode([String: [UInt8]].self, from: Data(contentsOf: URL(fileURLWithPath: args[4])))
+        let frame = try VideoPacket.decode(Data(fixture["legacyFirstFrame"]!.dropFirst(5)))
+        var screen = false
+        var pressed = false
+        var exit = false
+        var captured = false
+        let hello = Hello(name: "Synthetic Mac guest", width: 32, height: 32, settings: StreamSettings(),
+                          canControl: false, capabilityNegotiationV1: true)
+        let session = GuestSession(executable: URL(fileURLWithPath: args[3]), screenPermission: { screen },
+            inputPermission: { true }, prepareDesktop: {
+                GuestSession.Desktop(hello: hello, start: { send, _ in
+                    captured = true
+                    emit("capture")
+                    send(frame)
+                }, stop: { emit("stopped") }, input: { input in
+                    try input.validate()
+                    if input.kind == .keyDown {
+                        pressed = true
+                        emit("input-\(input.keyCode)")
+                    }
+                }, release: {
+                    if pressed { emit("released"); pressed = false }
+                }, acknowledge: { _ in emit("barrier") })
+            }, onExit: { exit = true; emit("exit") })
+        session.start(server: args[2], code: args.count > 5 ? args[5] : nil)
+        var postedCode = false
+        var postedTechnician = false
+        let observe = Task {
+            while !Task.isCancelled {
+                if let code = session.invitationCode, !postedCode { emit(code); postedCode = true }
+                if let tech = session.technician, !postedTechnician { emit(tech); postedTechnician = true }
+                if !session.running && !exit && session.status != "协助已结束" {
+                    emit(session.status)
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        defer { observe.cancel() }
+        for await command in lines() {
+            switch command {
+            case "blocked":
+                session.decide(view: true)
+                try require(session.confirming && !session.screenAllowed)
+                emit("blocked")
+            case "view":
+                screen = true
+                session.decide(view: true)
+            case "deny": session.decide(view: false)
+            case "toggle": session.toggleControl()
+            case "end": session.finish("协助已结束", exit: true)
+            default: throw DeskError.invalid("Unexpected fixture command")
+            }
+            if command == "end" { break }
+        }
+        while session.running || !exit && (captured || session.status == "协助已结束") {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        if !exit { try await Task.sleep(for: .milliseconds(100)) }
+    }
+
+    private static func viewer() async throws {
+        let commands = lines()
+        var iterator = commands.makeAsyncIterator()
+        let route = try JSONDecoder().decode(TemporaryAssistance.Route.self, from: Data((await iterator.next())!.utf8))
+        let (relay, key) = try route.viewerTransport()
+        // The technician can obtain handoff before the guest has registered its local listener.
+        let port: UInt16 = try await CallbackOperation.run { finish in
+            relay.onReady = { finish(.success($0)) }
+            relay.onClose = { finish(.failure($0)) }
+            relay.start()
+        }
+        defer { relay.stop() }
+        let peer = Peer(connection: NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!,
+                                                  using: SecureTransport.parameters(key: key)))
+        let receiver = ViewerFixture(session: route.session)
+        peer.onMessage = { message in
+            do { try receiver.receive(message, peer: peer) }
+            catch { peer.close("fixture receive failed: \(error.localizedDescription)") }
+        }
+        peer.onClose = { _ in emit("disconnected") }
+        peer.start()
+        while let command = await iterator.next() {
+            if command == "stop" { break }
+            if command == "barrier" {
+                var payload = Data()
+                payload.put(UInt32(1))
+                peer.send(Message(.acknowledgement, payload))
+            } else {
+                var input = RemoteInput(kind: .keyDown)
+                input.keyCode = UInt16(command)!
+                peer.send(try Wire.json(.input, input))
+            }
+        }
+        peer.close()
+    }
+
+    private static func require(_ condition: Bool) throws {
+        if !condition { throw DeskError.invalid("Fixture assertion failed") }
+    }
+
+    private static func lines() -> AsyncStream<String> {
+        AsyncStream { continuation in
+            DispatchQueue.global().async {
+                while let line = readLine() { continuation.yield(line) }
+                continuation.finish()
+            }
+        }
+    }
+
+    fileprivate nonisolated static func emit(_ value: String) {
+        FileHandle.standardOutput.write(Data((value + "\n").utf8))
+    }
+}
+
+private final class ViewerFixture {
+    var admission: TemporaryAssistance.ViewerAdmission
+    let decoder = VideoDecoder()
+
+    init(session: UUID) { admission = .init(session: session) }
+
+    func receive(_ message: Message, peer: Peer) throws {
+        switch message.kind {
+        case .hello:
+            let (_, offer) = try admission.acceptHello(message)
+            peer.send(offer)
+        case .capabilityOffer:
+            try admission.acceptCapabilities(message)
+        case .sessionPermissions:
+            try admission.acceptPermissions(message)
+            switch admission.permissions {
+            case .view: MacAssistanceChecks.emit("view")
+            case [.view, .input]: MacAssistanceChecks.emit("control")
+            default: throw DeskError.invalid("Unexpected permission")
+            }
+        case .video:
+            guard admission.permissions.contains(.view) else { throw DeskError.invalid("Video before consent") }
+            let packet = try VideoPacket.decode(message.payload)
+            decoder.decode(packet) { result in
+                if case .success(let pixels) = result, CVPixelBufferGetWidth(pixels) == 32 {
+                    MacAssistanceChecks.emit("first-frame")
+                } else { peer.close("Invalid synthetic frame") }
+            }
+        default: break
+        }
+    }
+}
