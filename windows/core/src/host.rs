@@ -568,6 +568,7 @@ type PendingInputAction = Pin<Box<dyn Future<Output = Result<InputActionOutcome>
 
 struct HostSession<'a, P: HostPlatform> {
     assist: Option<&'a AssistScope>,
+    deny_control: bool,
     tools: Option<HostTools>,
     published_tool_revision: Option<u64>,
     capabilities: SessionCapabilities,
@@ -629,6 +630,7 @@ struct HostSession<'a, P: HostPlatform> {
 #[derive(Default)]
 pub struct HostConnections {
     pub auxiliary: Option<Accepted>,
+    pub deny_control: bool,
     pub routed_auxiliary: Option<RoutedAuxiliary>,
     pub datagram: Option<std::net::SocketAddr>,
     pub datagram_observer: Option<crate::datagram_transport::HostSocketObserver>,
@@ -710,6 +712,8 @@ async fn run_session<P: HostPlatform>(
     peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
     assist: Option<&AssistScope>,
 ) -> DeskError {
+    let mut options = options;
+    options.allow_control &= !connections.deny_control;
     let translator = HostInputTranslator::new(options.modifiers);
     let input_actions = assist.is_none() && platform.supports_input_actions();
     let relative_mouse = assist.is_none() && platform.supports_relative_mouse();
@@ -717,6 +721,7 @@ async fn run_session<P: HostPlatform>(
     let clipboard = if assist.is_none() { platform.open_clipboard(options.clipboard) } else { None };
     let mut session = HostSession {
         assist,
+        deny_control: connections.deny_control,
         tools: if assist.is_none() {
             platform
                 .shared_session_policy()
@@ -1642,6 +1647,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     fn change_input_permission(&mut self, allowed: bool, events: &impl Fn(HostEvent)) -> Result<()> {
+        let allowed = allowed && !self.deny_control;
         let pending = if allowed { None } else { self.pending_effects.take() };
         let policy = self.allow_control(allowed);
         if self.assist.is_none() {

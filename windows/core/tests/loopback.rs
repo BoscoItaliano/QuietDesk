@@ -2171,3 +2171,149 @@ async fn next_assist_message(incoming: &mut mpsc::Receiver<PeerEvent>, kind: Mes
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn organization_tls_lease_blocks_upgrades_and_closes_bound_channels() {
+    use quietdesk_core::account::{AccountBridge, AccountBridgeError, ExchangeDecision};
+    use quietdesk_core::host::HostConnections;
+    use quietdesk_core::messages::ControlStatus;
+    use quietdesk_core::organization_session::OrganizationGrant;
+    use quietdesk_core::pairing_approval::{Incoming, classify};
+    use quietdesk_core::tls::{self, Acceptor, AuxiliaryRole, ChannelRole, CredentialScope};
+    use quietdesk_core::PairingKey;
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::time::{Instant, timeout};
+    use uuid::Uuid;
+
+    struct Bridge {
+        revoked: AtomicBool,
+        ended: mpsc::UnboundedSender<Uuid>,
+    }
+    impl AccountBridge for Bridge {
+        fn request(&self, operation: &str, params: Value) -> std::result::Result<Value, AccountBridgeError> {
+            match operation {
+                "qdax.host.organizationActive" => Ok(json!({"ok": !self.revoked.load(Ordering::Acquire)})),
+                "qdax.host.organizationEnded" => {
+                    self.ended.send(serde_json::from_value(params["id"].clone()).unwrap()).unwrap();
+                    Ok(json!({}))
+                }
+                _ => panic!("unexpected kernel operation: {operation}"),
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let key = PairingKey::generate().unwrap();
+    let id = Uuid::new_v4();
+    let grant_id = Uuid::new_v4();
+    let decision: ExchangeDecision = serde_json::from_value(json!({
+        "mode":"organization", "action":"confirm", "scope":"desktop", "exp":1,
+        "organizationGrantId":grant_id, "policy":{"denyControl":true,"requireWatermark":false},
+        "peer":{"uuid":Uuid::new_v4(),"nid":123456789,"name":"Synthetic viewer","platform":"android",
+            "account":"fixture","sameAccount":false}
+    })).unwrap();
+    let (ended, mut ends) = mpsc::unbounded_channel();
+    let bridge = Arc::new(Bridge { revoked: AtomicBool::new(false), ended });
+    let grant = OrganizationGrant::new(&decision, bridge.clone(), Instant::now() + Duration::from_secs(12)).unwrap();
+    grant.watch(id);
+    let acceptor = Acceptor::new_trusted_scoped(id, &key, CredentialScope::Desktop).unwrap();
+    let accept = || async {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        assert!(matches!(classify(&mut tcp).await.unwrap(), Incoming::Trusted(received) if received == id));
+        acceptor.accept_channel(tcp).await
+    };
+    let (host, viewer) = tokio::join!(accept(), tls::connect_trusted("127.0.0.1", address.port(), id, &key));
+    let (ChannelRole::Control, host) = host.unwrap() else { panic!("control not negotiated") };
+    let session = grant.begin().unwrap();
+    assert!(grant.begin().is_none(), "an organization PSK can fund only one control session");
+    let (host, incoming) = peer::spawn(host, PeerConfig::default());
+    let (viewer, mut replies) = peer::spawn(viewer.unwrap(), PeerConfig::default());
+
+    let (file_host, file_client) = tokio::join!(accept(), tls::connect_trusted_files("127.0.0.1", address.port(), id, &key));
+    assert!(file_host.is_err() && file_client.is_err());
+    let (map_host, map_client) = tokio::join!(accept(),
+        tls::connect_trusted_port_mapping("127.0.0.1", address.port(), id, &key, CredentialScope::Full));
+    assert!(map_host.is_err() && map_client.is_err());
+
+    let (commands, queue) = mpsc::unbounded_channel();
+    let (auxiliary, accepted) = mpsc::channel(4);
+    let (events, mut observed) = mpsc::unbounded_channel();
+    let mut platform = FakeHost { log: Arc::default(), sink: Arc::default() };
+    let log = platform.log.clone();
+    let host_task = async {
+        let run = host::run_with_auxiliary(host.clone(), incoming, &mut platform, host_options(), queue, |event| { let _ = events.send(event); },
+            HostConnections { auxiliary: Some(accepted), deny_control: grant.deny_control(), ..Default::default() });
+        let revoke = async {
+            grant.invalidated().await;
+            commands.send(HostCommand::End).unwrap();
+        };
+        tokio::join!(run, revoke);
+        host.finished().await;
+        drop(session);
+    };
+    let viewer_task = async {
+        async fn next(replies: &mut mpsc::Receiver<PeerEvent>, kind: MessageKind) -> Message {
+            loop {
+                let message = next_message(replies).await;
+                if message.kind == kind { return message; }
+            }
+        }
+        let hello: Hello = next(&mut replies, MessageKind::Hello).await.read_json().unwrap();
+        assert!(!hello.can_control);
+        viewer.send(&Message::empty(MessageKind::ControlStatus)).unwrap();
+        assert!(!next(&mut replies, MessageKind::ControlStatus).await.read_json::<ControlStatus>().unwrap().can_control);
+        commands.send(HostCommand::AllowControl(true)).unwrap();
+        loop {
+            if let HostEvent::ControlPermission(allowed) = observed.recv().await.unwrap() {
+                assert!(!allowed);
+                break;
+            }
+        }
+        let request = StreamSettingsRequest::new(host_options().preferred);
+        viewer.send(&Message::json(MessageKind::StreamSettingsRequest, &request).unwrap()).unwrap();
+        next(&mut replies, MessageKind::StreamSettingsResult).await;
+        let mut key_input = RemoteInput::new(InputKind::KeyDown);
+        key_input.key_code = 8;
+        viewer.send(&Message::json(MessageKind::Input, &key_input).unwrap()).unwrap();
+        viewer.send(&quietdesk_core::media::ViewerMedia::request().message().unwrap()).unwrap();
+        let media = MediaControl::read(&next(&mut replies, MessageKind::MediaControl).await).unwrap();
+        assert_eq!(media.operation, MediaOperation::Offer);
+        let mut channels = Vec::new();
+        for role in [AuxiliaryRole::Video, AuxiliaryRole::Bulk] {
+            let (host, viewer) = tokio::join!(accept(), tls::connect_trusted_auxiliary(address, id, &key, role));
+            let (negotiated, host) = host.unwrap();
+            assert_eq!(negotiated, ChannelRole::Media(role));
+            let mut viewer = viewer.unwrap();
+            let bind = Message::json(MessageKind::MediaControl, &json!({
+                "operation":"bind", "sessionID":media.session_id,
+                "token":openssl::base64::encode_block(media.token.as_ref().unwrap()), "role":role.as_str()
+            })).unwrap();
+            viewer.write_all(&bind.framed().unwrap()).await.unwrap();
+            auxiliary.send((role, host)).await.unwrap();
+            let (peer, mut incoming) = peer::spawn(viewer, PeerConfig::default());
+            let bound = MediaControl::read(&next(&mut incoming, MessageKind::MediaControl).await).unwrap();
+            assert_eq!(bound.operation, MediaOperation::Bound);
+            channels.push((peer, incoming));
+        }
+        assert!(log.lock().unwrap().injected.is_empty());
+        bridge.revoked.store(true, Ordering::Release);
+        let revoked_at = Instant::now();
+        viewer.finished().await;
+        for (peer, _incoming) in channels {
+            peer.finished().await;
+        }
+        assert!(revoked_at.elapsed() < Duration::from_millis(2600));
+        assert_eq!(ends.recv().await, Some(grant_id));
+        assert!(!grant.valid());
+    };
+    timeout(Duration::from_secs(8), async { tokio::join!(host_task, viewer_task); }).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let offline = OrganizationGrant::new(&decision, bridge, deadline).unwrap();
+    offline.invalidated().await;
+    assert!(!offline.valid() && offline.begin().is_none());
+}
