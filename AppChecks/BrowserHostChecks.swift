@@ -65,7 +65,7 @@ struct BrowserHostChecks {
         }
         let injector = InputInjector(bounds: CGRect(x: 0, y: 0, width: 321, height: 181), isTrusted: { true },
             postEvent: { event in
-                print("event \(event.type.rawValue) \(event.getIntegerValueField(.keyboardEventKeycode)) \(event.location.x) \(event.location.y)")
+                print("event \(event.type.rawValue) \(event.getIntegerValueField(.keyboardEventKeycode)) \(event.location.x) \(event.location.y) \(event.getIntegerValueField(.mouseEventClickState))")
                 fflush(stdout)
             }, capsLockState: { false }, pointerLocation: { nil })
         host.onInput = { input in

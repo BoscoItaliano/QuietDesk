@@ -159,9 +159,11 @@ async function verify(engine, options, name) {
         }));
         await waitFor(() => first.events.some(line => line.startsWith("event 6 ")));
         await page.mouse.up();
+        await page.mouse.dblclick(box.x + box.width / 3, box.y + box.height / 3);
+        await waitFor(() => first.events.some(line => line.startsWith("event 1 ") && line.split(" ")[5] === "2"));
         await page.mouse.wheel(0, 100);
         await waitFor(() => first.events.some(line => line.startsWith("event 22 ")));
-        console.log(name, "zoomed pointer, drag and wheel received");
+        console.log(name, "zoomed pointer, double-click, drag and wheel received");
         await page.keyboard.down("a");
         await waitFor(() => first.events.some(line => line.startsWith("event 10 0 ")));
         await page.evaluate(() => { window.testBackgrounded = false; });

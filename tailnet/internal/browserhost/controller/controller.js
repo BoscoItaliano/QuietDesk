@@ -492,7 +492,8 @@ function mouseButton(event, down) {
     session.motion = 0;
     if (down) session.buttons.add(button);
     else session.buttons.delete(button);
-    sendInput(session, {kind: down ? "down" : "up", button, ...location});
+    const clicks = Math.max(1, Math.min(3, event.detail));
+    sendInput(session, {kind: down ? "down" : "up", button, clicks, ...location});
 }
 video.onpointerdown = event => {
     if (!event.isTrusted || !active?.grant || event.pointerType !== "mouse") return;
