@@ -19,6 +19,7 @@ public final class PortMappingViewer: @unchecked Sendable {
     public var mayTryAlternateRoute: Bool { statusLock.withLock { alternateAllowed } }
     public var hasAuthenticatedRoute: Bool { statusLock.withLock { authenticatedRoute } }
     public var hasMappingResponse: Bool { statusLock.withLock { mappingResponseReceived } }
+    private let usesProxy: Bool
     private var started = false
     private var stopped = false
     private var lease: Peer?
@@ -37,12 +38,14 @@ public final class PortMappingViewer: @unchecked Sendable {
     private var openingFlow: UUID?
 
     public init(host: String, port: UInt16, key: PairingKey, target: PortMappingTarget,
-                localPort: UInt16, traffic: PortMappingTraffic, deviceID: UUID? = nil) throws {
+                localPort: UInt16, traffic: PortMappingTraffic, deviceID: UUID? = nil, outboundProxy: OutboundProxy? = nil) throws {
         guard !host.isEmpty, let port = NWEndpoint.Port(rawValue: port), port != .any else {
             throw DeskError.invalid("被控端地址或服务端口无效")
         }
-        endpoint = .hostPort(host: NWEndpoint.Host(host), port: port)
         params = try MediaSecureTransport.tlsParameters(key: key, roles: [.portMapping])
+        endpoint = try outboundProxy?.endpoint(for: host, port: port, using: params)
+            ?? .hostPort(host: NWEndpoint.Host(host), port: port)
+        usesProxy = outboundProxy != nil
         self.target = target; requestedPort = localPort; self.traffic = traffic; self.deviceID = deviceID
     }
 
@@ -92,7 +95,7 @@ public final class PortMappingViewer: @unchecked Sendable {
 
     private func newPeer(open: PortMappingControl, onAuthenticated: (() -> Void)? = nil) -> Peer {
         let connection = NWConnection(to: endpoint, using: params)
-        let peer = Peer(connection: connection, qos: .utility)
+        let peer = Peer(connection: connection, qos: .utility, usesProxy: usesProxy)
         peer.onReady = { [weak peer] in
             guard let peer else { return }
             onAuthenticated?()

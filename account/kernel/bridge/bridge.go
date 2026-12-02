@@ -47,10 +47,11 @@ func New(options kernel.Options) *Bridge {
 }
 
 type StartParams struct {
-	StorageKey    string                `json:"storageKey"`
-	Device        kernel.DeviceMetadata `json:"device"`
-	DefaultServer string                `json:"defaultServer"`
-	Foreground    *bool                 `json:"foreground"`
+	StorageKey    string                      `json:"storageKey"`
+	Device        kernel.DeviceMetadata       `json:"device"`
+	DefaultServer string                      `json:"defaultServer"`
+	Foreground    *bool                       `json:"foreground"`
+	OutboundProxy *kernel.OutboundProxyConfig `json:"outboundProxy,omitempty"`
 }
 
 type StartResult struct {
@@ -74,6 +75,9 @@ func (b *Bridge) Start(params StartParams) (StartResult, error) {
 		return StartResult{}, kernel.ErrInvalid
 	}
 	opts := b.options
+	if params.OutboundProxy != nil {
+		opts.OutboundProxy = params.OutboundProxy
+	}
 	opts.StorageKey, opts.Device = key, params.Device
 	opts.DefaultServer, opts.Foreground = params.DefaultServer, *params.Foreground
 	instance, err := kernel.Open(opts)

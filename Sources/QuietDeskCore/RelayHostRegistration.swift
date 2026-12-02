@@ -107,7 +107,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
         datagramBindings = RelayHostDatagramBindings(queue: queue)
         self.endpoint = endpoint; self.credential = credential; self.deviceID = deviceID
         self.ownerKey = ownerKey; self.localPort = localPort; authorities = certificateAuthorities
-        self.trustedCertificate = trustedCertificate; self.leafPin = leafPin; self.peerAssist = peerAssist
+        self.trustedCertificate = trustedCertificate; self.leafPin = leafPin; self.peerAssist = OutboundProxyRouting.required(.relay) ? .off : peerAssist
         self.peerInterfaceCandidates = peerInterfaceCandidates
     }
 
@@ -154,6 +154,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
 
     public func setPeerAssistMode(_ mode: RelayPeerAssistMode) {
         queue.async { [self] in
+            guard !OutboundProxyRouting.required(.relay) else { return }
             peerAssist = mode
             routes.values.forEach { $0.pipe.setMode(mode) }
             reregisterIfIdle()
@@ -345,7 +346,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
         closeRoutes()
         guard !stopped else { return }
         onStatus?(.failed(error))
-        let mayRetry = (error as? RelayServiceError)?.retryable ?? (error as? RelayTransportError)?.retryable ?? false
+        let mayRetry = (error as? RelayServiceError)?.retryable ?? (error as? RelayTransportError)?.retryable ?? (error as? OutboundProxy.Failure)?.retryable ?? false
         guard mayRetry else { return }
         let delay = retry.next(), token = generation
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in

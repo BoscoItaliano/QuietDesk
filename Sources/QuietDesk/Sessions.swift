@@ -289,6 +289,7 @@ final class ViewerSession {
     var mappingHostDeviceID: UUID?
     var relayBridge: RelayViewerBridge?
     var mediaRelayBridge: RelayViewerBridge?
+    var directProxy: OutboundProxy?
     var usesRelayControl = false
     var closeTailnetBridge: (() -> Void)?
     var tailnetBridge: EmbeddedTailnet.Bridge?

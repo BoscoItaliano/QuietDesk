@@ -91,7 +91,7 @@ struct AccountRouteRunner {
     let bridge: any AccountKernelBridge
 
     func connect(_ target: AccountLaunchTarget, cached: Cache?, secret: String? = nil, trusted: TrustedIDHost? = nil,
-                 peerAssist: RelayPeerAssistMode = .off,
+                 peerAssist: RelayPeerAssistMode = .off, requireProxy: Bool = false,
                  onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> Resolved {
         if target.peer == nil && (secret?.isEmpty ?? true) && trusted == nil {
             throw AccountKernelError(code: "id_code_required", message: "请输入对方的验证码或固定密码。")
@@ -136,6 +136,7 @@ struct AccountRouteRunner {
         var candidates = preferred.makeIterator()
         var nextStage = plan.nextStage
         var attempted = 0
+        var requiresProxy = requireProxy
         while true {
             try Task.checkCancellation()
             guard let route = candidates.next() else {
@@ -149,6 +150,9 @@ struct AccountRouteRunner {
                 candidates = fallback.routes.makeIterator()
                 continue
             }
+            let proxied = Self.requiresProxy(route)
+            if requiresProxy, !proxied { continue }
+            requiresProxy = proxied
             attempted += 1
             if let relay = route.relay, let expected = plan.target.uuid ?? trusted?.peer.uuid, relay.deviceID != expected {
                 lastFailure = invalidRoute
@@ -170,7 +174,7 @@ struct AccountRouteRunner {
                                     reusedCredential: true, session: session)
                 }
                 let socket = try await readyConnection(host: lease.host, port: lease.port,
-                    timeout: route.kind == .lan ? .milliseconds(1500) : .seconds(5))
+                    direct: route.kind == .lan, timeout: route.kind == .lan && !proxied ? .milliseconds(1500) : .seconds(5))
                 let outcome = try await AccountExchange.request(connection: socket, bridge: bridge, target: exchangeTarget,
                     onAwaitingHostResult: plan.mode == .code ? onAwaitingHostResult : nil)
                 switch outcome {
@@ -209,7 +213,8 @@ struct AccountRouteRunner {
         if closedAfterPrefix > 0, closedAfterPrefix == attempted {
             throw AccountKernelError(code: "unsupported", message: "对端版本不支持账号直连，请升级对端或改用配对码连接。")
         }
-        throw AccountKernelError(code: "no_route", message: lastFailure?.localizedDescription ?? "没有可达线路")
+        throw AccountKernelError(code: "no_route", message: lastFailure?.localizedDescription
+            ?? (requiresProxy ? "没有可用的必经代理线路" : "没有可达线路"))
     }
 
     func open(_ route: AccountRoutePlan.Route, session: String? = nil,
@@ -246,6 +251,14 @@ struct AccountRouteRunner {
         return path?.path
     }
 
+    static func requiresProxy(_ route: AccountRoutePlan.Route) -> Bool {
+        switch route.kind {
+        case .lan: return OutboundProxyRouting.required(.direct)
+        case .relay: return OutboundProxyRouting.required(.relay)
+        case .line: return false
+        }
+    }
+
     static func label(_ route: AccountRoutePlan.Route, path: String? = nil, lines: [AccountLineState] = []) -> String {
         if route.kind == .lan { return "局域网直连" }
         if route.kind == .relay { return "平台中继" }
@@ -275,8 +288,13 @@ struct AccountRouteRunner {
         AccountKernelError(code: "no_route", message: "账号服务返回的线路不可用")
     }
 
-    private func readyConnection(host: String, port: UInt16, timeout: Duration) async throws -> NWConnection {
-        let socket = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+    private func readyConnection(host: String, port: UInt16, direct: Bool, timeout: Duration) async throws -> NWConnection {
+        let parameters = NWParameters.tcp
+        let proxy = direct ? try OutboundProxyRouting.proxy(.direct) : nil
+        let port = NWEndpoint.Port(rawValue: port)!
+        let endpoint = try proxy?.endpoint(for: host, port: port, using: parameters)
+            ?? .hostPort(host: NWEndpoint.Host(host), port: port)
+        let socket = NWConnection(to: endpoint, using: parameters)
         do {
             let _: Void = try await withTaskCancellationHandler {
                 try await CallbackOperation.run { finish in
@@ -299,6 +317,11 @@ struct AccountRouteRunner {
             return socket
         } catch {
             socket.cancel()
+            try Task.checkCancellation()
+            if proxy != nil {
+                if let transport = error as? NWError { throw OutboundProxy.Failure(transportError: transport) }
+                throw OutboundProxy.Failure.connection
+            }
             throw error
         }
     }

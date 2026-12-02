@@ -40,6 +40,7 @@ type Options struct {
 	Clock             Clock
 	Random            io.Reader
 	Transport         *http.Transport
+	OutboundProxy     *OutboundProxyConfig
 	AllowLoopbackHTTP bool
 	Nodes             NodeController
 	LocalPrefixes     func() []netip.Prefix

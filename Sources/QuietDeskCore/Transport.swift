@@ -84,8 +84,9 @@ public final class Peer {
     private let pendingBytesLock = NSLock()
     private var trackedPendingBytes = 0
     private let localNetworkStatus = LocalNetworkStatus()
-    var localNetworkClassification: Bool? { localNetworkStatus.read(connection.currentPath) }
+    var localNetworkClassification: Bool? { usesProxy ? false : localNetworkStatus.read(connection.currentPath) }
     private let connection: NWConnection
+    private let usesProxy: Bool
     private var closed = false
     private var started = false
     private var isMapping = false
@@ -136,9 +137,10 @@ public final class Peer {
         }
     }
 
-    public init(connection: NWConnection, idleTimeout: TimeInterval = 30, handshakeTimeout: TimeInterval = 15, heartbeatInterval: TimeInterval = 5, diagnostics: PerformanceDiagnostics? = nil, transportDiagnosticsSupported: Bool = true, qos: DispatchQoS = .userInteractive) {
+    public init(connection: NWConnection, idleTimeout: TimeInterval = 30, handshakeTimeout: TimeInterval = 15, heartbeatInterval: TimeInterval = 5, diagnostics: PerformanceDiagnostics? = nil, transportDiagnosticsSupported: Bool = true, qos: DispatchQoS = .userInteractive, usesProxy: Bool = false) {
         queue = DispatchQueue(label: "quietdesk.peer", qos: qos)
         self.connection = connection
+        self.usesProxy = usesProxy
         self.idleTimeout = idleTimeout
         self.handshakeTimeout = handshakeTimeout
         self.heartbeatInterval = heartbeatInterval
@@ -174,7 +176,11 @@ public final class Peer {
                 // Keep sending heartbeats while the consumer handles its frame.
                 let waitingForConsumer = (self.isMapping || self.isFileTransfer) && self.waitingForMessage
                 if !waitingForConsumer, !self.livenessGrace.isActive(at: now), now - self.lastReceived > timeout {
-                    self.closeAllowsAlternateRoute = !self.ready
+                    self.closeAllowsAlternateRoute = !self.ready && !self.usesProxy
+                    if self.usesProxy, !self.ready {
+                        self.finish(OutboundProxy.Failure.connection.localizedDescription, retryable: true)
+                        return
+                    }
                     self.finish(self.ready ? "连接超过 \(Int(self.idleTimeout)) 秒无数据" : "建立连接超时，请检查地址或远端状态")
                 } else if self.ready {
                     self.sendHeartbeat()
@@ -205,7 +211,10 @@ public final class Peer {
                         let failure = SecureTransport.tlsFailure(code: code, description: error.localizedDescription, afterReady: self.ready)
                         self.finish(failure.reason, retryable: failure.retryable)
                     }
-                    else {
+                    else if self.usesProxy, !self.ready {
+                        let failure = OutboundProxy.Failure(transportError: error)
+                        self.finish(failure.localizedDescription, retryable: failure.retryable)
+                    } else {
                         self.closeAllowsAlternateRoute = true
                         self.finish(SecureTransport.connectionFailureReason(error) ?? "连接失败：\(error.localizedDescription)",
                                     retryable: error != .posix(.ECONNREFUSED))
@@ -214,7 +223,7 @@ public final class Peer {
                     if case .tls = error { self.sawTLSFailure = true }
                     if case .tls(let code) = error, SecureTransport.pairingFailureCodes.contains(code) {
                         self.finish("TLS 配对验证失败：\(error.localizedDescription)", retryable: false)
-                    } else if let reason = SecureTransport.connectionFailureReason(error) {
+                    } else if !self.usesProxy, let reason = SecureTransport.connectionFailureReason(error) {
                         self.closeAllowsAlternateRoute = true
                         self.finish(reason, retryable: error != .posix(.ECONNREFUSED))
                     }

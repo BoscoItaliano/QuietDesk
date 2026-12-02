@@ -208,6 +208,8 @@ public final class RelayCertificateProbe: @unchecked Sendable {
     private var connection: NWConnection?
     private var completion: ((Result<RelayNodeCertificate, Error>) -> Void)?
     private var started = false
+    private var setupFailure: Error?
+    private var usesProxy = false
 
     public init(endpoint: RelayEndpoint, completion: @escaping (Result<RelayNodeCertificate, Error>) -> Void) {
         self.completion = completion
@@ -230,16 +232,28 @@ public final class RelayCertificateProbe: @unchecked Sendable {
             complete(false)
             self.finish(result)
         }, queue)
-        connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: NWEndpoint.Port(rawValue: endpoint.port)!,
-                                  using: NWParameters(tls: tls, tcp: tcp))
+        let parameters = NWParameters(tls: tls, tcp: tcp)
+        do {
+            let port = NWEndpoint.Port(rawValue: endpoint.port)!
+            let proxy = try OutboundProxyRouting.proxy(.relay)
+            let upstream = try proxy?.endpoint(for: endpoint.host, port: port, using: parameters)
+                ?? .hostPort(host: NWEndpoint.Host(endpoint.host), port: port)
+            usesProxy = proxy != nil
+            connection = NWConnection(to: upstream, using: parameters)
+        } catch { setupFailure = error }
     }
 
     public func start() {
         queue.async { [self] in
             guard !started, completion != nil else { return }; started = true
+            if let setupFailure { finish(.failure(setupFailure)); return }
             connection?.stateUpdateHandler = { [weak self] state in
                 switch state {
-                case .failed, .waiting: self?.finish(.failure(RelayTransportError.network))
+                case .failed(let error), .waiting(let error):
+                    guard let self else { return }
+                    if self.usesProxy, RelayTLSChannel.failure(for: error) == .network {
+                        self.finish(.failure(OutboundProxy.Failure(transportError: error)))
+                    } else { self.finish(.failure(RelayTLSChannel.failure(for: error))) }
                 case .cancelled: self?.finish(.failure(RelayTransportError.cancelled))
                 default: break
                 }
