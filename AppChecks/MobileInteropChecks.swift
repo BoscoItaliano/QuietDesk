@@ -962,7 +962,7 @@ private final class LocalHTTPFixtureServer: @unchecked Sendable {
 }
 
 /// Simple POSIX loopback TCP echo server supporting clean half-close (`SHUT_WR` -> EOF).
-private final class LocalTCPEchoServer: @unchecked Sendable {
+final class LocalTCPEchoServer: @unchecked Sendable {
     let port: UInt16
     private let listenFD: Int32
     private let stopped = SharedBox(false)
@@ -1028,7 +1028,7 @@ private final class LocalTCPEchoServer: @unchecked Sendable {
     }
 }
 
-private func tcpEchoRoundTrip(port: UInt16, payload: Data) throws -> Data {
+func tcpEchoRoundTrip(port: UInt16, payload: Data) throws -> Data {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else { throw MobileCheckFailure("client socket() failed") }
     defer { close(fd) }

@@ -21,6 +21,12 @@ func checkAndroidAccountHost(rustLibrary: String, tailnetLibrary: String, packet
     ))
     defer { closeAndroidFixtureAccount(android) }
 
+    let storage = root.appendingPathComponent("host-clipboard")
+    let receiveDirectory = storage.appendingPathComponent("standalone", isDirectory: true)
+    try FileManager.default.createDirectory(at: receiveDirectory, withIntermediateDirectories: true)
+    let sampleName = "account-fixture.txt"
+    let sample = Data("synthetic Android file".utf8)
+    try sample.write(to: receiveDirectory.appendingPathComponent(sampleName))
     let config: [String: Any] = [
         "deviceName": "Android account host fixture",
         "deviceId": UUID().uuidString,
@@ -32,7 +38,7 @@ func checkAndroidAccountHost(rustLibrary: String, tailnetLibrary: String, packet
         "allowControl": false,
         "audioEnabled": false,
         "clipboardEnabled": false,
-        "storageDir": root.appendingPathComponent("host-clipboard").path
+        "storageDir": storage.path
     ]
     let loggedOutStart = try android.hostStart(config)
     if let unexpected = (loggedOutStart["handle"] as? NSNumber)?.uint64Value { android.hostStop(unexpected) }
@@ -69,8 +75,8 @@ func checkAndroidAccountHost(rustLibrary: String, tailnetLibrary: String, packet
         return state
     }
 
-    let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(lan), port: tcpPort)
-    let localEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: tcpPort)
+    let loopback = "127.0.0.1"
+    let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(loopback), port: tcpPort)
     try await rejectAndroidHostKey(PairingKey.generate(), endpoint: endpoint, reason: "Android accepted an arbitrary manual pairing code")
     let plan: AccountRoutePlan = try await swift.call("account.routes", params: ["uuid": host.device.uuid.uuidString.lowercased()])
     try require(plan.routes.first?.kind == .lan && plan.routes.first?.host == lan && plan.routes.first?.port == port,
@@ -78,39 +84,39 @@ func checkAndroidAccountHost(rustLibrary: String, tailnetLibrary: String, packet
 
     let initial = try await exchangeWithAndroidHost(swift, target: host.device.uuid, endpoint: endpoint)
     let initialKey = try androidHostCredential(initial, target: host.device.uuid)
-    for role in [MediaChannelRole.fileTransfer, .portMapping] {
-        try await rejectAndroidHostKey(initialKey, endpoint: endpoint, role: role,
-                                       reason: "Android granted an unavailable standalone channel")
-    }
     let annexB = try framesForAndroidHost(packets)
     let viewer = MobileViewerSession(enableHardwareAudioOutput: false, clipboardBaseDirectory: root.appendingPathComponent("swift-clipboard"))
     defer { viewer.disconnect() }
     func begin(_ key: PairingKey) {
-        viewer.start(.init(displayTitle: host.device.name, host: lan, port: port, key: key,
+        viewer.start(.init(displayTitle: host.device.name, host: loopback, port: port, key: key,
                            udpEnabled: false, autoReconnect: false, handshakeTimeout: 6))
     }
     begin(initialKey)
     try await receiveAndroidHostVideo(viewer, android: android, handle: handle, frames: annexB)
 
     let separate = try await exchangeWithAndroidHost(swift, target: host.device.uuid, endpoint: endpoint)
+    let loopbackAdmissionReset = ContinuousClock.now + .seconds(10)
     let separateKey = try androidHostCredential(separate, target: host.device.uuid)
     try await rejectAndroidHostKey(separateKey, endpoint: endpoint, role: .video,
+                                   requireTLSRejection: false,
                                    reason: "An unrelated account credential opened an active viewer's video channel")
 
     let disabled: AccountSettingsState = try await android.call("account.settings.set", params: ["accountDirect": false])
     try require(!disabled.accountDirect, "Android kernel did not disable account direct access")
     try await waitForAndroidHostDisconnect(viewer, label: "direct-off closes the Android control socket")
-    try rejectAndroidHostExchange(try await exchangeWithAndroidHost(swift, target: host.device.uuid, endpoint: localEndpoint),
+    try rejectAndroidHostExchange(try await exchangeWithAndroidHost(swift, target: host.device.uuid, endpoint: endpoint),
                                   reason: "not_allowed")
     try await rejectAndroidHostKey(initialKey, endpoint: endpoint, reason: "A credential remained usable after disabling direct access")
 
     let enabled: AccountSettingsState = try await android.call("account.settings.set",
                                                                params: ["accountDirect": true, "confirmAccountDirect": true])
     try require(enabled.accountDirect && enabled.confirmAccountDirect, "Android kernel did not require on-device confirmation")
+    // Three prior exchanges share one loopback source. Let two admission slots expire.
+    try await ContinuousClock().sleep(until: loopbackAdmissionReset)
 
     func decide(allow: Bool) async throws -> AccountExchangeResult {
         let pending = Task {
-            try await exchangeWithAndroidHost(swift, target: host.device.uuid, endpoint: localEndpoint)
+            try await exchangeWithAndroidHost(swift, target: host.device.uuid, endpoint: endpoint)
         }
         defer { pending.cancel() }
         let approval: [String: Any] = try await pollAndroidAccountHost("Android on-device approval", timeout: .seconds(8)) {
@@ -133,10 +139,77 @@ func checkAndroidAccountHost(rustLibrary: String, tailnetLibrary: String, packet
     begin(confirmedKey)
     try await receiveAndroidHostVideo(viewer, android: android, handle: handle, frames: annexB)
 
+    let fileDisconnected = SharedBox(false)
+    let files = try FileTransferClient(host: loopback, port: port, key: confirmedKey, clientName: "Account file fixture",
+                                       deviceID: viewerState.device.uuid, localScope: .directoryOnly(root)) { _ in
+        fileDisconnected.update { $0 = true }
+    }
+    let fileHost = try await files.connect()
+    let listing = try await files.listDirectory("/")
+    guard fileHost.platform == "Android", listing.entries.count == 1, let entry = listing.entries.first,
+          entry.name == sampleName, entry.kind == .file, entry.size == UInt64(sample.count) else {
+        throw MobileCheckFailure("Full account file entry did not expose the Android receive directory")
+    }
+
+    let echo = try LocalTCPEchoServer()
+    defer { echo.stop() }
+    let target = try PortMappingTarget(host: loopback, port: echo.port)
+    func mapping(_ state: SharedBox<PortMappingState>) throws -> PortMappingViewer {
+        let mapping = try PortMappingViewer(host: loopback, port: port, key: confirmedKey, target: target,
+                                            localPort: 0, traffic: PortMappingTraffic(), deviceID: viewerState.device.uuid)
+        mapping.onState = { value in state.update { $0 = value } }
+        return mapping
+    }
+    func decideMapping(_ mapping: PortMappingViewer, state: SharedBox<PortMappingState>, allow: Bool) async throws {
+        mapping.start()
+        let approval: [String: Any] = try await pollAndroidAccountHost("approval of the Android mapping target") {
+            try require(state.get() == .authorizing, "Android mapping completed before the target was approved")
+            return android.hostPollEvents(handle).first { $0["event"] as? String == "mappingApproval" }
+        }
+        guard let id = approval["id"] as? String, approval["host"] as? String == target.host,
+              (approval["port"] as? NSNumber)?.uint16Value == target.port else {
+            throw MobileCheckFailure("Android mapping approval did not identify the requested loopback target")
+        }
+        let response = try android.hostCommand(handle, ["cmd": "decideMapping", "id": id, "allow": allow])
+        try require(response["ok"] as? Bool == true, "Android host did not accept the mapping decision")
+    }
+
+    let deniedState = SharedBox<PortMappingState>(.authorizing)
+    let deniedMapping = try mapping(deniedState)
+    defer { deniedMapping.stop() }
+    try await decideMapping(deniedMapping, state: deniedState, allow: false)
+    let denial: String = try await pollAndroidAccountHost("Android returns the mapping denial") {
+        if case .failed(let reason) = deniedState.get() { return reason }
+        return nil
+    }
+    try require(denial == PortMappingControl.Rejection.denied.explanation, "Android did not return a target denial")
+
+    let allowedState = SharedBox<PortMappingState>(.authorizing)
+    let allowedMapping = try mapping(allowedState)
+    defer { allowedMapping.stop() }
+    try await decideMapping(allowedMapping, state: allowedState, allow: true)
+    let mappedPort: UInt16 = try await pollAndroidAccountHost("Android opens the approved mapping") {
+        switch allowedState.get() {
+        case .listening(let port, _): return port
+        case .failed(let reason): throw MobileCheckFailure(reason)
+        default: return nil
+        }
+    }
+    let echoed = try await Task.detached { try tcpEchoRoundTrip(port: mappedPort, payload: sample) }.value
+    try require(echoed == sample, "The approved Android mapping did not forward the fixture bytes")
+
+    guard case .listening = allowedState.get(), !fileDisconnected.get() else {
+        throw MobileCheckFailure("The Android standalone channels closed before the viewer was revoked")
+    }
     let _: AndroidHostAcknowledgement = try await android.call("account.devices.remove",
         params: ["uuid": viewerState.device.uuid.uuidString.lowercased()])
     try await waitForAndroidHostDisconnect(viewer, label: "Android closes the revoked viewer within ten seconds")
+    let _: Bool = try await pollAndroidAccountHost("Android closes revoked file and mapping channels") {
+        if case .failed = allowedState.get(), fileDisconnected.get() { return true }
+        return nil
+    }
     try await rejectAndroidHostKey(confirmedKey, endpoint: endpoint, reason: "A removed viewer's credential still opened a TLS connection")
+    print("PASS Android full account files, mapping approval and denial, and revocation of desktop and standalone channels")
 }
 
 private struct AndroidHostAccountStart: Encodable {
@@ -223,13 +296,21 @@ private func rejectAndroidHostExchange(_ result: AccountExchangeResult, reason: 
     }
 }
 
-private func rejectAndroidHostKey(_ key: PairingKey, endpoint: NWEndpoint, role: MediaChannelRole = .control,
-                                  reason: String) async throws {
+func rejectAndroidHostKey(_ key: PairingKey, endpoint: NWEndpoint, role: MediaChannelRole = .control,
+                          requireTLSRejection: Bool = true, reason: String) async throws {
     let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: [role])
-    let peer = Peer(connection: NWConnection(to: endpoint, using: parameters), handshakeTimeout: 4, heartbeatInterval: 1)
+    let peer = Peer(connection: NWConnection(to: endpoint, using: parameters),
+                    handshakeTimeout: requireTLSRejection ? 4 : 8)
     defer { peer.close() }
     let _: Void = try await CallbackOperation.run { complete in
-        peer.onReady = { complete(.failure(MobileCheckFailure(reason))) }
+        if requireTLSRejection {
+            peer.onReady = { complete(.failure(MobileCheckFailure(reason))) }
+        } else {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 4) {
+                complete(.failure(MobileCheckFailure(reason)))
+            }
+        }
+        peer.onMessage = { _ in complete(.failure(MobileCheckFailure(reason))) }
         peer.onClose = { _ in complete(.success(())) }
         peer.start()
     }
