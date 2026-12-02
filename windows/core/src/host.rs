@@ -23,6 +23,7 @@ use crate::messages::{
 };
 use crate::peer::{PeerEvent, PeerHandle};
 use crate::session_permissions::{SessionPermission, SessionPermissionSnapshot, SessionPermissionTicket};
+use crate::session_system_summary::{SessionSummaryFailure, SessionSystemSummaryRequest};
 use crate::temporary_assistance::AssistScope;
 use crate::tls::AuxiliaryRole;
 use crate::video::EncodedFrame;
@@ -322,7 +323,13 @@ pub trait HostPlatform {
         Ok(())
     }
 
+    fn supports_system_summary(&self) -> bool {
+        false
+    }
 
+    fn send_system_summary(&mut self, request: SessionSystemSummaryRequest, peer: &PeerHandle) -> Result<()> {
+        peer.send(&request.reply(Err(SessionSummaryFailure::Unavailable))?)
+    }
 
     fn session_capabilities(&mut self, _capabilities: &SessionCapabilities) {}
 
@@ -481,6 +488,7 @@ pub enum HostCommand {
     End,
     AllowControl(bool),
     Clipboard(bool),
+    RefreshPermissions,
     Chat(Uuid, ChatCommand),
     SelectDisplay(Option<u32>),
     RefreshDisplays,
@@ -829,6 +837,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                         self.options.clipboard = enabled;
                         self.clipboard.as_ref().map_or(Ok(()), |copy| copy.preferences(enabled, !self.paused))
                     }
+                    Some(HostCommand::RefreshPermissions) => self.publish_permission_snapshot(),
                     Some(HostCommand::Chat(id, command)) => {
                         self.platform.chat_command(id, command, self.peer).and_then(|()| self.publish_permission_snapshot())
                     }
@@ -918,6 +927,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 implemented.push(SessionCapability::SessionPermissions);
                 if self.platform.supports_chat() {
                     implemented.push(SessionCapability::TextChat);
+                }
+                if self.platform.supports_system_summary() {
+                    implemented.push(SessionCapability::SystemSummary);
                 }
             }
             if self.platform.supports_quality_presets() {
@@ -1638,6 +1650,11 @@ impl<P: HostPlatform> HostSession<'_, P> {
             }
             MessageKind::SessionChat if self.capabilities.supports(SessionCapability::TextChat) => {
                 self.platform.receive_chat(&message, self.peer)?;
+            }
+            MessageKind::SessionSystemSummaryRequest if self.platform.supports_system_summary() => {
+                let snapshot = self.platform.permission_snapshot().ok_or_else(|| DeskError::invalid("系统摘要权限已结束"))?;
+                let request = SessionSystemSummaryRequest::receive(&message, snapshot.session_id, &self.capabilities)?;
+                self.platform.send_system_summary(request, self.peer)?;
             }
             MessageKind::DeviceIdentity if self.options.device_id.is_some() => {
                 let mut identity: DeviceIdentity = message.read_json()?;

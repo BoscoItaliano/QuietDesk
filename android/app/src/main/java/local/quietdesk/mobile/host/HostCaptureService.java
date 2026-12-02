@@ -116,6 +116,7 @@ public final class HostCaptureService extends Service {
     }
 
     public record AccountVisitor(String accountID, long deviceID, String session) {}
+    public record SummaryPermission(String id, boolean allowed) {}
     public record PairingApproval(String id, String name, String code) {}
     public record MappingApproval(String id, String address) {}
 
@@ -169,6 +170,7 @@ public final class HostCaptureService extends Service {
     private final Runnable refreshTailnet = this::refreshTailnetPublication;
     private String relaySummary = "未配置";
     private boolean viewerConnected = false;
+    private volatile SummaryPermission summaryPermission;
     private final SessionChatPanel chat = new SessionChatPanel();
     private String chatSessionId;
     private String viewerName = "";
@@ -233,7 +235,21 @@ public final class HostCaptureService extends Service {
         }
     }
 
+    public static SummaryPermission currentSummaryPermission() {
+        HostCaptureService svc = sActiveService;
+        return svc == null ? null : svc.summaryPermission;
+    }
 
+    public static void setSummaryPermission(SummaryPermission permission, boolean allowed) {
+        HostCaptureService svc = sActiveService;
+        if (svc == null || svc.hostHandle == 0L) return;
+        try {
+            JSONObject command = new JSONObject().put("cmd", "setSummaryPermission")
+                    .put("id", permission.id()).put("allowed", allowed);
+            NativeBridge.hostCommand(svc.hostHandle, command.toString());
+        } catch (JSONException ignored) {
+        }
+    }
 
 
 
@@ -491,6 +507,7 @@ public final class HostCaptureService extends Service {
             publishedLockScreen = QuietDeskAccessibilityService.canLockScreen();
             cfg.put("allowControl", publishedControl);
             cfg.put("lockScreenAvailable", publishedLockScreen);
+            cfg.put("androidVersion", "Android " + Build.VERSION.RELEASE);
             cfg.put("audioEnabled", audioEnabled);
             cfg.put("clipboardEnabled", true);
             File clipRoot = new File(getFilesDir(), "host_clipboard");
@@ -784,6 +801,12 @@ public final class HostCaptureService extends Service {
                         mainHandler.post(() -> { if (hostHandle == handle) chat.receive(ev); });
                         break;
                     }
+                    case "summaryPermission": {
+                        summaryPermission = ev.optBoolean("supported")
+                                ? new SummaryPermission(ev.getString("id"), ev.getBoolean("allowed")) : null;
+                        dirty = true;
+                        break;
+                    }
                     case "viewerDisconnected": {
                         mainHandler.post(() -> {
                             chatSessionId = null;
@@ -791,6 +814,7 @@ public final class HostCaptureService extends Service {
                             updateForegroundBanner();
                             publishSnapshot();
                         });
+                        summaryPermission = null;
                         if (idViewer.getAndSet(false)) mainHandler.post(this::lockAfterIDSession);
                         viewerConnected = false;
                         viewerName = "";

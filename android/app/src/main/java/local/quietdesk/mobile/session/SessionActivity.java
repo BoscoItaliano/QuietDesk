@@ -250,8 +250,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean remoteScreenLocked;
     private boolean supportsDesktopActions;
     private JSONObject sessionPermissions;
+    private boolean supportsSystemSummary;
     private boolean supportsChat;
     private final SessionChatPanel chat = new SessionChatPanel();
+    private AlertDialog systemSummaryDialog;
     private boolean supportsShowDesktop;
     private boolean supportsLockScreenAction;
     private boolean supportsRestartSystem;
@@ -1607,6 +1609,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     protected void onStop() {
         started = false;
         chat.close();
+        closeSystemSummary();
         if (touchController != null) {
             touchController.cancelInteractions();
             touchController.releasePointerCaptureIfHeld();
@@ -1692,6 +1695,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 String kind = ev.optString("event", "");
                 switch (kind) {
                     case "sessionCapabilities": {
+                        supportsSystemSummary = ev.optBoolean("systemSummary");
                         supportsChat = ev.optBoolean("chat");
                         break;
                     }
@@ -1699,9 +1703,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         chat.receive(ev);
                         break;
                     }
+                    case "systemSummary": {
+                        showSystemSummary(ev);
+                        break;
+                    }
                     case "sessionPermissions": {
                         sessionPermissions = ev.isNull("sessionID") ? null : ev;
                         chat.permission(sessionPermissions != null && allows("chat"));
+                        if (sessionPermissions == null || !allows("systemSummary")) closeSystemSummary();
                         if (!canInjectControl()) {
                             touchController.cancelInteractions();
                             clearAllStickyModifiers();
@@ -1712,8 +1721,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     }
                     case "connected": {
                         sessionPermissions = null;
+                        supportsSystemSummary = false;
                         supportsChat = false;
                         chat.reset();
+                        closeSystemSummary();
                         connected = true;
                         hostCanControl = ev.optBoolean("canControl", false);
                         supportsLiveSettings = ev.optBoolean("liveSettings", false);
@@ -2512,11 +2523,40 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 }).show();
     }
 
+    private void closeSystemSummary() {
+        if (systemSummaryDialog != null) systemSummaryDialog.dismiss();
+        systemSummaryDialog = null;
+    }
 
+    private void showSystemSummary(JSONObject event) {
+        closeSystemSummary();
+        if (!started || sessionPermissions == null || !allows("systemSummary")) return;
+        JSONObject summary = event.optJSONObject("summary");
+        String message;
+        if (summary == null) {
+            if (event.isNull("failure")) return;
+            message = "denied".equals(event.optString("failure")) ? "对方未允许查看系统摘要" : "未能获取系统摘要";
+        } else {
+            List<String> detail = new ArrayList<>();
+            if (!summary.isNull("osVersion")) detail.add("系统版本  " + summary.optString("osVersion"));
+            if (!summary.isNull("architecture")) detail.add("处理器架构  " + summary.optString("architecture"));
+            if (!summary.isNull("hardwareModel")) detail.add("型号  " + summary.optString("hardwareModel"));
+            if (!summary.isNull("logicalProcessors")) detail.add("逻辑处理器  " + summary.optInt("logicalProcessors"));
+            if (!summary.isNull("memoryMib")) detail.add("内存  " + summary.optInt("memoryMib") + " MiB");
+            message = String.join("\n", detail);
+        }
+        systemSummaryDialog = new AlertDialog.Builder(this).setTitle("远端系统摘要")
+                .setMessage(message).setPositiveButton("关闭", null).show();
+    }
 
     private void buildConnectionPage() {
         LinearLayout card = SessionWidgets.card(this);
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "设备", currentHostName(), false, null));
+        if (supportsSystemSummary && sessionPermissions != null) {
+            boolean allowed = allows("systemSummary");
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "远端系统摘要", allowed ? null : "等待对方许可",
+                    allowed, allowed ? () -> sendCommandJson("{\"op\":\"systemSummary\"}") : null));
+        }
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "状态", "已连接", false, null));
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "本机型号", Build.MODEL + " · Android " + Build.VERSION.RELEASE, false, null));
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "实际线路", liveRouteLabel(), false, null));

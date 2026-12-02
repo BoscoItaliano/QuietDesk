@@ -37,7 +37,8 @@ use quietdesk_core::relay::{
     self, RelayCandidateKind, RelayCredential, RelayEndpoint, RelayHostConfig,
     RelayHostRegistration, RelayHostStatus, RelayPeerAssistMode, RelayPeerPathState, RelayTrust,
 };
-use quietdesk_core::capabilities::SessionCapabilities;
+use quietdesk_core::capabilities::{SessionCapabilities, SessionCapability};
+use quietdesk_core::session_system_summary::{SessionSummaryFailure, SessionSystemSummary, SessionSystemSummaryRequest};
 use quietdesk_core::session_chat::{SessionChat, SessionChatEvent};
 use quietdesk_core::wire::Message;
 use quietdesk_core::session_permissions::{
@@ -154,6 +155,7 @@ struct HostStartRequest {
     #[serde(default = "default_true")]
     allow_control: bool,
     lock_screen_available: Option<bool>,
+    android_version: Option<String>,
     #[serde(default)]
     audio_enabled: bool,
     #[serde(default = "default_true")]
@@ -186,6 +188,7 @@ enum HostBridgeCommand {
         lock_screen_available: Option<bool>,
     },
     ClaimPowerAction { id: Uuid },
+    SetSummaryPermission { id: Uuid, allowed: bool },
     ChatConsent { id: Uuid, allowed: bool },
     SendChat { id: Uuid, text: String },
     #[serde(rename_all = "camelCase")]
@@ -234,6 +237,7 @@ enum HostBridgeCommand {
 
 enum ListenerControl {
     AllowControl(bool),
+    PermissionsChanged,
     Chat(Uuid, ChatCommand),
     DisconnectViewer,
     RotateKey(tls::Acceptor),
@@ -310,6 +314,8 @@ struct HostSessionPolicy {
     gate: SessionPermissionGate,
     authorization: Authorization,
     input: Option<SessionPermissionTicket>,
+    summary_supported: bool,
+    summary_allowed: bool,
     chat: Option<SessionChat>,
     chat_allowed: bool,
 }
@@ -326,7 +332,7 @@ impl HostSessionPolicy {
             target_id: device_id.to_string(),
         };
         let gate = SessionPermissionGate::new(binding.clone(), SessionPermission::default(), None);
-        Self { binding, gate, authorization, input: None, chat: None, chat_allowed: false }
+        Self { binding, gate, authorization, input: None, summary_supported: false, summary_allowed: false, chat: None, chat_allowed: false }
     }
 
     fn update(&mut self, allow_control: bool, clipboard: bool, lock_screen: bool) {
@@ -340,6 +346,9 @@ impl HostSessionPolicy {
             if lock_screen {
                 grants = grants | SessionPermission::POWER;
             }
+        }
+        if self.summary_allowed {
+            grants = grants | SessionPermission::SYSTEM_SUMMARY;
         }
         if self.chat_allowed {
             grants = grants | SessionPermission::CHAT;
@@ -355,6 +364,7 @@ struct HostSharedState {
     screen_height: u32,
     allow_control: bool,
     lock_screen_available: Option<bool>,
+    android_version: Option<String>,
     power_action: Option<PendingPowerAction>,
     viewer_active: bool,
     policy: Option<HostSessionPolicy>,
@@ -707,6 +717,7 @@ fn start_host(runtime: &Runtime, req_json: &str, store: Option<Box<dyn trust::St
             screen_height: screen_h,
             allow_control: req.allow_control,
             lock_screen_available: req.lock_screen_available,
+            android_version: req.android_version,
             power_action: None,
             viewer_active: false,
             policy: None,
@@ -1066,7 +1077,7 @@ async fn serve_mobile_host(
                         Some(ListenerControl::AllowControl(allowed)) => {
                             instance.shared.lock().unwrap().allow_control = allowed;
                         }
-                        Some(ListenerControl::DisconnectViewer | ListenerControl::Chat(..)) => {}
+                        Some(ListenerControl::DisconnectViewer | ListenerControl::PermissionsChanged | ListenerControl::Chat(..)) => {}
                         Some(ListenerControl::RotateKey(acceptor)) => ingress.rotate(acceptor),
                         Some(ListenerControl::Stop) | None => return,
                     }
@@ -1253,6 +1264,9 @@ async fn serve_mobile_host(
                         Some(ListenerControl::AllowControl(allowed)) => {
                             instance.shared.lock().unwrap().allow_control = allowed;
                             let _ = session_cmd_tx.send(HostCommand::AllowControl(allowed));
+                        }
+                        Some(ListenerControl::PermissionsChanged) => {
+                            let _ = session_cmd_tx.send(HostCommand::RefreshPermissions);
                         }
                         Some(ListenerControl::Chat(id, command)) => {
                             let _ = session_cmd_tx.send(HostCommand::Chat(id, command));
@@ -1673,15 +1687,22 @@ impl HostPlatform for AndroidHostPlatform {
         self.instance.shared.lock().unwrap().policy.as_ref().map(|policy| policy.gate.snapshot())
     }
 
+    fn supports_system_summary(&self) -> bool {
+        self.instance.shared.lock().unwrap().android_version.is_some()
+    }
 
     fn session_capabilities(&mut self, capabilities: &SessionCapabilities) {
+        let supported = capabilities.supports(SessionCapability::SessionPermissions)
+            && capabilities.supports(SessionCapability::SystemSummary);
         let mut shared = self.instance.shared.lock().unwrap();
         if let Some(policy) = &mut shared.policy {
+            policy.summary_supported = supported;
             let id = policy.binding.session_id;
             policy.chat = SessionChat::new(id, capabilities);
             let chat = policy.chat.is_some();
             shared.refresh_permissions();
             shared.push_event(json!({ "event": "chatAvailable", "id": id, "supported": chat }));
+            shared.push_event(json!({ "event": "summaryPermission", "id": id, "supported": supported, "allowed": false }));
         }
     }
 
@@ -1743,6 +1764,22 @@ impl HostPlatform for AndroidHostPlatform {
         Ok(())
     }
 
+    fn send_system_summary(&mut self, request: SessionSystemSummaryRequest, peer: &peer::PeerHandle) -> Result<()> {
+        let shared = self.instance.shared.lock().unwrap();
+        if let Some(policy) = shared.policy.as_ref().filter(|policy| policy.authorization.valid())
+            && let Some(ticket) = policy.gate.authorize(SessionPermission::SYSTEM_SUMMARY, &policy.binding)
+        {
+            let summary = SessionSystemSummary {
+                os_version: shared.android_version.clone(),
+                architecture: Some(std::env::consts::ARCH.into()),
+                ..SessionSystemSummary::default()
+            };
+            if let Some(result) = policy.gate.perform(&ticket, SessionPermission::SYSTEM_SUMMARY, || peer.send(&request.reply(Ok(summary))?)) {
+                return result;
+            }
+        }
+        peer.send(&request.reply(Err(SessionSummaryFailure::Denied))?)
+    }
 
     fn supports_quality_presets(&self) -> bool {
         true
@@ -2515,6 +2552,19 @@ pub fn host_command_json(handle: u64, cmd_json: &str) -> String {
         }
         HostBridgeCommand::SendChat { id, text } => {
             json!({ "ok": inst.control_tx.send(ListenerControl::Chat(id, ChatCommand::Send(text))).is_ok() }).to_string()
+        }
+        HostBridgeCommand::SetSummaryPermission { id, allowed } => {
+            let mut shared = inst.shared.lock().unwrap();
+            let ok = if let Some(policy) = shared.policy.as_mut().filter(|p| p.binding.session_id == id && p.summary_supported) {
+                policy.summary_allowed = allowed;
+                shared.refresh_permissions();
+                shared.push_event(json!({ "event": "summaryPermission", "id": id, "supported": true, "allowed": allowed }));
+                let _ = inst.control_tx.send(ListenerControl::PermissionsChanged);
+                true
+            } else {
+                false
+            };
+            json!({ "ok": ok }).to_string()
         }
         HostBridgeCommand::AuthorizeControlEvent { session_id, revision } => {
             let shared = inst.shared.lock().unwrap();

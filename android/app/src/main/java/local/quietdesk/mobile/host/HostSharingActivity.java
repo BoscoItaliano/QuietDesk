@@ -83,6 +83,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private TextView sharingTitle;
     private TextView viewerBanner;
     private Button disconnectViewerBtn;
+    private Button summaryPermissionBtn;
     private Button sessionChatBtn;
     private Button toggleShareBtn;
 
@@ -260,7 +261,14 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         LinearLayout.LayoutParams disconnectParams = new LinearLayout.LayoutParams(0, -2, 1f);
         disconnectParams.setMarginStart(dp(8));
         actions.addView(disconnectViewerBtn, disconnectParams);
+        summaryPermissionBtn = button("允许查看系统摘要", false);
+        summaryPermissionBtn.setVisibility(View.GONE);
+        summaryPermissionBtn.setOnClickListener(v -> {
+            HostCaptureService.SummaryPermission permission = HostCaptureService.currentSummaryPermission();
+            if (permission != null) HostCaptureService.setSummaryPermission(permission, !permission.allowed());
+        });
         sharingCard.addView(actions, spaced(12));
+        sharingCard.addView(summaryPermissionBtn, spaced(8));
         sessionChatBtn = button("会话聊天", false);
         sessionChatBtn.setVisibility(View.GONE);
         sessionChatBtn.setOnClickListener(v -> HostCaptureService.showSessionChat(this));
@@ -1117,6 +1125,11 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         boolean hasViewer = snap.sharing && snap.viewerConnected;
         disconnectViewerBtn.setVisibility(hasViewer ? View.VISIBLE : View.GONE);
         sessionChatBtn.setVisibility(hasViewer && HostCaptureService.hasSessionChat() ? View.VISIBLE : View.GONE);
+        HostCaptureService.SummaryPermission summary = HostCaptureService.currentSummaryPermission();
+        summaryPermissionBtn.setVisibility(hasViewer && summary != null ? View.VISIBLE : View.GONE);
+        if (summary != null) {
+            summaryPermissionBtn.setText(summary.allowed() ? "撤销系统摘要许可" : "允许查看系统摘要");
+        }
         if (hasViewer) {
             String name = snap.viewerName == null ? "" : snap.viewerName.trim();
             sharingTitle.setText(name.isEmpty() ? "远端已连接" : name + " 已连接");

@@ -28,6 +28,7 @@ use crate::video::VideoPacket;
 use crate::host::ChatCommand;
 use crate::session_chat::{SessionChat, SessionChatEvent};
 use crate::session_permissions::{SessionPermission, SessionPermissionMirror, SessionPermissionSnapshot};
+use crate::session_system_summary::{SessionSummaryFailure, SessionSummaryOutcome, SessionSystemSummaryQuery};
 use crate::wire::{self, Message, MessageKind};
 use quality::{AdaptiveQuality, Selection};
 pub use quality::{DecoderCapability, ViewerVideoCapabilities};
@@ -109,6 +110,7 @@ pub enum ViewerCommand {
     SessionEffects(SessionEffectsState),
     UnlockSession(String),
     DesktopAction(RemoteDesktopAction),
+    SystemSummary,
     Chat(ChatCommand),
     Disconnect,
 }
@@ -223,7 +225,11 @@ pub trait ViewerPlatform {
     fn chat_event(&mut self, _event: SessionChatEvent) {}
     fn chat_local_consent(&mut self, _allowed: bool) {}
     fn chat_sent(&mut self, _text: &str) {}
+    fn supports_system_summary(&self) -> bool {
+        false
+    }
     fn session_capabilities(&mut self, _capabilities: &SessionCapabilities) {}
+    fn system_summary_result(&mut self, _summary: Option<SessionSummaryOutcome>) {}
     fn tracks_desktop_action_replies(&self) -> bool {
         self.tracks_tool_replies()
     }
@@ -281,6 +287,7 @@ struct SettingsRequest {
 struct ViewerSession<'a, P: ViewerPlatform> {
     capabilities: SessionCapabilities,
     permissions: SessionPermissionMirror,
+    summary: Option<SessionSystemSummaryQuery>,
     chat: Option<SessionChat>,
     peer: &'a PeerHandle,
     platform: &'a mut P,
@@ -347,6 +354,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     let mut session = ViewerSession {
         capabilities: SessionCapabilities::viewer(false, &[]),
         permissions: SessionPermissionMirror::default(),
+        summary: None,
         chat: None,
         peer: &peer,
         video_capabilities: platform.video_capabilities(),
@@ -397,6 +405,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let display_by = session.display_request.map(|(_, _, deadline)| deadline);
         let input_by = session.input_reply_deadline;
         let typing_by = session.pending_type_text.filter(|_| session.tracks_tool_replies).map(|(_, deadline)| deadline);
+        let summary_by = session.summary.as_ref().and_then(SessionSystemSummaryQuery::deadline).map(Instant::from_std);
         let desktop_by = session.pending_desktop_action.as_ref().map(|(_, deadline)| *deadline);
         let fragment_by = session.udp_receiver.as_ref().map(|receiver| receiver.poll_at);
         let bulk = session.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
@@ -457,6 +466,12 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
                 }));
                 Ok(())
             }
+            _ = tokio::time::sleep_until(summary_by.unwrap_or(hello_by)), if summary_by.is_some() => {
+                if session.summary.as_mut().is_some_and(|query| query.expire(Instant::now().into_std())) {
+                    session.platform.system_summary_result(Some(Err(SessionSummaryFailure::Unavailable)));
+                }
+                Ok(())
+            }
             _ = tokio::time::sleep_until(desktop_by.unwrap_or(hello_by)), if desktop_by.is_some() => {
                 session.expire_desktop_action();
                 Ok(())
@@ -514,6 +529,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     self.platform.chat_local_consent(false);
                     self.platform.chat_event(SessionChatEvent::PeerConsent(false));
                 }
+                if self.summary.is_none() {
+                    self.summary = SessionSystemSummaryQuery::new(snapshot.session_id, &self.capabilities);
+                }
+                if removed.contains(SessionPermission::SYSTEM_SUMMARY) && let Some(query) = &mut self.summary {
+                    query.cancel();
+                    self.platform.system_summary_result(None);
+                }
                 if removed.contains(SessionPermission::INPUT) {
                     self.cancel_input_replies(true)?;
                 }
@@ -529,6 +551,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     && (allowed || matches!(event, SessionChatEvent::PeerConsent(_)))
                 {
                     self.platform.chat_event(event);
+                }
+            }
+            MessageKind::SessionSystemSummaryResult => {
+                let query = self.summary.as_mut().ok_or_else(|| DeskError::invalid("当前未协商系统摘要"))?;
+                if let Some(outcome) = query.receive(&message, Instant::now().into_std())? {
+                    self.platform.system_summary_result(Some(outcome));
                 }
             }
             MessageKind::Video => {
@@ -748,6 +776,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             tool_capabilities.push(SessionCapability::SessionPermissions);
             if self.platform.supports_chat() {
                 tool_capabilities.push(SessionCapability::TextChat);
+            }
+            if self.platform.supports_system_summary() {
+                tool_capabilities.push(SessionCapability::SystemSummary);
             }
         }
         self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), &tool_capabilities);
@@ -1387,6 +1418,16 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     }
                     ChatCommand::Send(_) => Ok(()),
                 }
+            }
+            ViewerCommand::SystemSummary => {
+                if !self.permits(SessionPermission::SYSTEM_SUMMARY) {
+                    self.platform.system_summary_result(Some(Err(SessionSummaryFailure::Denied)));
+                } else if let Some(query) = &mut self.summary
+                    && let Some(request) = query.request(Uuid::new_v4(), Instant::now().into_std())?
+                {
+                    self.peer.send(&request)?;
+                }
+                Ok(())
             }
             ViewerCommand::Disconnect => Ok(()),
         }

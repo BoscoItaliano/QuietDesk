@@ -21,6 +21,7 @@ use jni_ffi::{
     make_jfloat_array, make_jstring, read_jbyte_array, read_jstring,
 };
 use quietdesk_core::capabilities::{SessionCapabilities, SessionCapability};
+use quietdesk_core::session_system_summary::SessionSummaryOutcome;
 use quietdesk_core::host::ChatCommand;
 use quietdesk_core::session_chat::SessionChatEvent;
 use quietdesk_core::session_permissions::{SessionPermission, SessionPermissionSnapshot};
@@ -261,6 +262,7 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum BridgeCommand {
+    SystemSummary,
     ChatConsent { allowed: bool },
     SendChat { text: String },
     Disconnect,
@@ -387,6 +389,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
             "sessionID": snapshot.map(|s| s.session_id),
             "input": permissions.map(|p| p.contains(SessionPermission::INPUT)),
             "power": permissions.map(|p| p.contains(SessionPermission::POWER)),
+            "systemSummary": permissions.map(|p| p.contains(SessionPermission::SYSTEM_SUMMARY)),
             "chat": permissions.map(|p| p.contains(SessionPermission::CHAT)),
             "filesToHost": permissions.map(|p| p.contains(SessionPermission::FILES_TO_HOST)),
             "clipboardToHost": permissions.map(|p| p.contains(SessionPermission::CLIPBOARD_TO_HOST)),
@@ -418,14 +421,31 @@ impl ViewerPlatform for BridgeViewerPlatform {
         self.shared.shared.lock().unwrap().events.push_back(json!({ "event": "chatText", "text": text, "local": true }));
     }
 
+    fn supports_system_summary(&self) -> bool {
+        true
+    }
 
     fn session_capabilities(&mut self, capabilities: &SessionCapabilities) {
         self.shared.shared.lock().unwrap().events.push_back(json!({
             "event": "sessionCapabilities",
             "chat": capabilities.supports(SessionCapability::TextChat),
+            "systemSummary": capabilities.supports(SessionCapability::SessionPermissions)
+                && capabilities.supports(SessionCapability::SystemSummary),
         }));
     }
 
+    fn system_summary_result(&mut self, outcome: Option<SessionSummaryOutcome>) {
+        let (summary, failure) = match outcome {
+            Some(Ok(summary)) => (Some(summary), None),
+            Some(Err(failure)) => (None, Some(failure)),
+            None => (None, None),
+        };
+        self.shared.shared.lock().unwrap().events.push_back(json!({
+            "event": "systemSummary",
+            "summary": summary,
+            "failure": failure,
+        }));
+    }
 
     fn tracks_desktop_action_replies(&self) -> bool {
         true
@@ -1806,6 +1826,7 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
     match parsed {
         BridgeCommand::ChatConsent { allowed } => send_one(ViewerCommand::Chat(ChatCommand::Consent(allowed)).into()),
         BridgeCommand::SendChat { text } => send_one(ViewerCommand::Chat(ChatCommand::Send(text)).into()),
+        BridgeCommand::SystemSummary => send_one(ViewerCommand::SystemSummary.into()),
         BridgeCommand::Disconnect => send_one(ViewerCommand::Disconnect.into()),
         BridgeCommand::Idle { idle } => send_one(ViewerControl::Idle(idle)),
         BridgeCommand::RetryNow => send_one(ViewerControl::RetryNow),
