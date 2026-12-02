@@ -365,6 +365,17 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
                 if (await page.evaluate(() => document.fullscreenEnabled)) {
                     await page.click("#fullscreen");
                     await page.waitForFunction(() => document.fullscreenElement?.id === "viewport");
+                    const locations = await page.locator("#video").evaluate(video => {
+                        const rect = video.getBoundingClientRect();
+                        const scale = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
+                        const hasBars = rect.width - video.videoWidth * scale > 4 || rect.height - video.videoHeight * scale > 4;
+                        return {
+                            center: point({clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2}),
+                            bar: hasBars ? point({clientX: rect.left + 1, clientY: rect.top + 1}) : null
+                        };
+                    });
+                    assert(Math.abs(locations.center.x - 0.5) < 0.01 && Math.abs(locations.center.y - 0.5) < 0.01);
+                    assert.equal(locations.bar, null);
                     await page.click("#fullscreen");
                     await page.waitForFunction(() => !document.fullscreenElement);
                     console.log("Full screen entered and exited through the session button");

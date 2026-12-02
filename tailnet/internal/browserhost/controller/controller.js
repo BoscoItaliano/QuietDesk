@@ -768,8 +768,11 @@ video.oncontextmenu = event => { if (active?.grant) event.preventDefault(); };
 function point(event, clamp = false) {
     const rect = video.getBoundingClientRect();
     if (!rect.width || !rect.height || !frameReady()) return null;
-    const x = (event.clientX - rect.left) / rect.width;
-    const y = (event.clientY - rect.top) / rect.height;
+    const scale = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
+    const width = video.videoWidth * scale;
+    const height = video.videoHeight * scale;
+    const x = (event.clientX - rect.left - (rect.width - width) / 2) / width;
+    const y = (event.clientY - rect.top - (rect.height - height) / 2) / height;
     if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
     return {x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y))};
 }
@@ -836,12 +839,19 @@ video.addEventListener("compositionstart", releaseInput);
 function inputSession(event) {
     if (event.isTrusted && active?.grant && !document.hidden && document.activeElement === video) return active;
 }
+const browserShortcuts = new Set(["KeyL", "KeyN", "KeyR", "KeyT", "KeyW"]);
+
 function keyEvent(event) {
     const session = inputSession(event);
     if (!session) return;
     if (event.code === "Escape") {
         if (!document.fullscreenElement) event.preventDefault();
         $("view-only").focus();
+        return;
+    }
+    if (event.code === "F5" || event.code === "F11" ||
+        ((event.metaKey || event.ctrlKey) && browserShortcuts.has(event.code))) {
+        leaveScreen();
         return;
     }
     if (event.isComposing || event.keyCode === 229 || !Object.hasOwn(keyCodes, event.code)) return;
