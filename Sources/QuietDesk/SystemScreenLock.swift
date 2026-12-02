@@ -33,8 +33,12 @@ final class SystemScreenLock: SessionScreenLocking {
     }
 
     func confirmLocked() async -> String? {
+        await confirmLocked(allowFallback: { true })
+    }
+
+    func confirmLocked(allowFallback: () -> Bool) async -> String? {
         if await waitForLock(seconds: 1.5) { return nil }
-        if !postedShortcut, postLockShortcut(), await waitForLock(seconds: 1.5) { return nil }
+        if !postedShortcut, allowFallback(), postLockShortcut(), await waitForLock(seconds: 1.5) { return nil }
         return "已请求自动锁屏，但系统未进入锁屏状态"
     }
 
@@ -51,7 +55,10 @@ final class SystemScreenLock: SessionScreenLocking {
 
     private func waitForLock(seconds: Double) async -> Bool {
         let deadline = ContinuousClock.now + .milliseconds(Int(seconds * 1000))
-        while ContinuousClock.now < deadline, !Self.isLocked { try? await Task.sleep(for: .milliseconds(100)) }
+        while ContinuousClock.now < deadline, !Self.isLocked {
+            do { try await Task.sleep(for: .milliseconds(100)) }
+            catch { break }
+        }
         return Self.isLocked
     }
 

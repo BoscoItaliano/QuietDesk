@@ -2892,6 +2892,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 tools.register(in: host.extensions) { [weak candidate] message in candidate?.send(message) }
                 host.extensions.registerOutbound(.qualityPreset)
+                host.extensions.registerOutbound(.powerActionOutcome)
                 host.extensions.registerLegacy(.controlStatus) { [weak self, weak candidate] message in
                     guard let self, let candidate else { return }
                     try self.receiveControlStatusSubscription(message, peer: candidate)
@@ -5124,6 +5125,7 @@ final class DeskModel: ObservableObject, Identifiable {
         viewer.usesRelayControl = viaRelay; viewer.transportHost = host; viewer.transportPort = port
         viewer.helloReceived = false
         if activeRouteBenchmarkOverride == nil {
+            viewer.extensions.registerOutbound(.powerActionOutcome)
             viewer.tools.register(in: viewer.extensions, send: { [weak candidate] message in candidate?.send(message) },
                                   permissionsChanged: { [weak self] removed in
                 if removed.contains(.input) { self?.canvas.releaseControl() }
@@ -5897,7 +5899,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func refreshHostToolPermissions() {
         guard let tools = hostSession.tools, connected else { return }
         var grants: SessionPermission = [.view, .chat, .systemSummary, .recording]
-        if hostSession.canControl { grants.insert(.input) }
+        if hostSession.canControl { grants.formUnion([.input, .power]) }
         if clipboardEnabled {
             grants.formUnion([.clipboardToHost, .clipboardToViewer])
             if remoteClipboardEnabled, supportsClipboard {
@@ -6048,8 +6050,18 @@ final class DeskModel: ObservableObject, Identifiable {
             viewerSession.desktopActionTimeout = nil
             viewerSession.desktopActionRequest = nil
             desktopActionWorking = false
-            desktopActionStatus = result.error ?? "已向远端发送“\(request.action.title)”快捷键；请点按远端画面继续。"
-            if let error = result.error { showDesktopActionNotice(error) }
+            if request.action.isPowerAction {
+                let outcome = viewerSession.extensions.capabilities.flatMap {
+                    result.negotiatedPowerOutcome(for: request, using: $0)
+                }
+                desktopActionStatus = result.error ?? (outcome == .submitted
+                    ? "被控端已提交“\(request.action.title)”"
+                    : "已收到“\(request.action.title)”回执，系统状态未确认")
+                showDesktopActionNotice(desktopActionStatus)
+            } else {
+                desktopActionStatus = result.error ?? "已向远端发送“\(request.action.title)”快捷键；请点按远端画面继续。"
+                if let error = result.error { showDesktopActionNotice(error) }
+            }
             publishSessionPause()
         case .typeTextResult:
             guard supportsRemoteTextTyping else { throw DeskError.invalid("模拟键入功能未协商") }
@@ -6918,7 +6930,8 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func sendDesktopAction(_ action: RemoteDesktopAction) {
         guard mode == .viewer, desktopActionUnavailableReason == nil, let peer,
-              supportsDesktopAction(action) else { return }
+              supportsDesktopAction(action),
+              viewerSession.tools.snapshot?.permissions.contains(action.requiredSessionPermissions) != false else { return }
         canvas.releaseControl()
         let viewer = viewerSession
         let request = DesktopActionRequest(action: action)
@@ -6966,15 +6979,25 @@ final class DeskModel: ObservableObject, Identifiable {
             if let reply = try? Wire.json(.desktopActionResult, result) { peer.send(reply) }
             return
         }
+        let power = request.action.isPowerAction
+        let required = request.action.requiredSessionPermissions
+        let gate = host.tools?.gate
+        let powerTicket = power ? gate.flatMap { $0.authorize(required, for: $0.binding) } : nil
+        func powerResult(_ submission: PowerSubmission) -> DesktopActionResult {
+            DesktopActionResult(for: request, powerOutcome: submission.outcome, error: submission.error,
+                                using: host.extensions.capabilities ?? .host(advertised: false))
+        }
         let rejection: String?
         if !canControl || host.injector == nil { rejection = "被控端尚不能接收控制输入" }
+        else if power && powerTicket == nil { rejection = "本机未授予电源操作权限" }
         else if hostApprovalBlocksInput { rejection = hostApprovalBlockReason }
         else if host.paused || host.pauseTask != nil { rejection = "远端画面暂停或恢复中，请稍候" }
         else if host.unlockTask != nil { rejection = "远端正在解锁，请稍候" }
         else if host.desktopActionTask != nil { rejection = "正在发送上一次桌面操作，请稍候" }
         else { rejection = nil }
         if let rejection {
-            if let reply = try? Wire.json(.desktopActionResult, DesktopActionResult(id: request.id, error: rejection)) { peer.send(reply) }
+            let result = power ? powerResult((.denied, rejection)) : DesktopActionResult(id: request.id, error: rejection)
+            if let reply = try? Wire.json(.desktopActionResult, result) { peer.send(reply) }
             return
         }
         host.injector?.releaseAll()
@@ -6982,16 +7005,24 @@ final class DeskModel: ObservableObject, Identifiable {
         host.desktopActions = executor
         host.desktopActionTask = Task { [weak self, weak peer, weak host] in
             guard let self, let peer, let host, self.peer === peer, self.hostSession === host else { return }
-            let error: String?
-            if !self.canControl || host.paused || host.pauseTask != nil || host.unlockTask != nil || Task.isCancelled {
-                error = "会话状态已变化，桌面操作已取消"
+            let result: DesktopActionResult
+            @MainActor func sessionReady() -> Bool {
+                self.peer === peer && self.hostSession === host && !self.hostApprovalBlocksInput
+                    && !host.paused && host.pauseTask == nil && host.unlockTask == nil && !Task.isCancelled
+            }
+            if let gate, let powerTicket {
+                let submission = await executor.performPower(request.action) {
+                    sessionReady() && gate.perform(powerTicket, requiring: required) {}
+                }
+                result = powerResult(submission)
             } else {
-                error = await executor.perform(request.action)
+                let error = sessionReady() && self.canControl
+                    ? await executor.perform(request.action) : "会话状态已变化，桌面操作已取消"
+                result = DesktopActionResult(id: request.id, error: error)
             }
             guard self.peer === peer, self.hostSession === host else { return }
             host.desktopActionTask = nil
             self.syncHostInputGate(host)
-            let result = DesktopActionResult(id: request.id, error: error)
             host.lastDesktopActionResult = result
             if let reply = try? Wire.json(.desktopActionResult, result) { peer.send(reply) }
         }

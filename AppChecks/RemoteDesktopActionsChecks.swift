@@ -63,24 +63,37 @@ private struct RemoteDesktopActionsChecks {
 
         await run("System lock is idempotent and posts no shortcut") {
             var locked = false, locks = 0, events = 0
-            let executor = RemoteDesktopActionExecutor(isLocked: { locked }, postEvent: { _ in events += 1 },
-                performLockScreen: { locks += 1; return nil }, performSystemPower: { _ in nil })
-            let first = await executor.perform(.lockScreen)
+            let executor = RemoteDesktopActionExecutor(isLocked: { locked }, isTrusted: { true }, postEvent: { _ in events += 1 }, performLockScreen: { _ in locks += 1; return (.submitted, nil) },
+                performSystemPower: { _ in (.submitted, nil) })
+            let first = await executor.performPower(.lockScreen, authorized: { true }).error
             locked = true
-            let second = await executor.perform(.lockScreen)
+            let second = await executor.performPower(.lockScreen, authorized: { true }).error
             try require(first == nil && second == nil && locks == 1 && events == 0 && !executor.isExecuting,
                         "Lock did not use its injected operation exactly once")
         }
 
         await run("System power requests propagate errors and reject a locked session") {
             var locked = false, actions: [SystemPowerAction] = []
-            let executor = RemoteDesktopActionExecutor(isLocked: { locked }, performLockScreen: { nil },
-                performSystemPower: { action in actions.append(action); return "power error" })
-            let restart = await executor.perform(.restartSystem)
-            let shutdown = await executor.perform(.shutDownSystem)
+            let executor = RemoteDesktopActionExecutor(isLocked: { locked }, isTrusted: { true },
+                performLockScreen: { _ in (.submitted, nil) },
+                performSystemPower: { action in actions.append(action); return (.failed, "power error") })
+            let binding = SessionPermissionBinding(actorID: "fixture-viewer", targetID: "fixture-host")
+            let grants: SessionPermission = [.input, .power]
+            let gate = SessionPermissionGate(binding: binding, permissions: grants)
+            guard let ticket = gate.authorize(grants, for: binding) else {
+                throw DesktopActionCheckFailure("Expected a power ticket")
+            }
+            gate.replace([.input])
+            gate.replace(grants)
+            let revoked = await executor.performPower(.restartSystem) {
+                gate.perform(ticket, requiring: grants) {}
+            }
+            try require(revoked.outcome == .denied && actions.isEmpty, "A stale power ticket reached the system")
+            let restart = await executor.performPower(.restartSystem, authorized: { true }).error
+            let shutdown = await executor.performPower(.shutDownSystem, authorized: { true }).error
             locked = true
-            let blockedRestart = await executor.perform(.restartSystem)
-            let blockedShutdown = await executor.perform(.shutDownSystem)
+            let blockedRestart = await executor.performPower(.restartSystem, authorized: { true }).error
+            let blockedShutdown = await executor.performPower(.shutDownSystem, authorized: { true }).error
             try require(restart == "power error" && shutdown == "power error" && actions == [.restart, .shutDown]
                         && blockedRestart == "远端已锁屏，请先解锁后再重启" && blockedShutdown == "远端已锁屏，请先解锁后再关机",
                         "System power action routing or lock gate failed")
@@ -90,13 +103,13 @@ private struct RemoteDesktopActionsChecks {
             var status: OSStatus = noErr, prompts: [AEEventID] = [], sent: [AEEventID] = []
             let sender = SystemPowerEventSender(permission: { _ in status }, requestConsent: { prompts.append($0) },
                                                 send: { sent.append($0); return noErr })
-            try require(sender.perform(.restart) == nil && sent == [AEEventID(kAERestart)] && prompts.isEmpty,
+            try require(sender.perform(.restart).outcome == .submitted && sent == [AEEventID(kAERestart)] && prompts.isEmpty,
                         "Permitted restart did not send its event")
             status = OSStatus(errAEEventWouldRequireUserConsent)
-            try require(sender.perform(.shutDown) != nil && prompts == [AEEventID(kAEShutDown)] && sent.count == 1,
+            try require(sender.perform(.shutDown).outcome == .denied && prompts == [AEEventID(kAEShutDown)] && sent.count == 1,
                         "Consent request sent an event or failed to request consent")
             status = OSStatus(errAEEventNotPermitted)
-            try require(sender.perform(.restart) != nil && prompts.count == 1 && sent.count == 1,
+            try require(sender.perform(.restart).outcome == .denied && prompts.count == 1 && sent.count == 1,
                         "Denied permission requested consent or sent an event")
         }
 

@@ -3,6 +3,8 @@ import Carbon
 import CoreServices
 import QuietDeskCore
 
+typealias PowerSubmission = (outcome: DesktopPowerOutcome, error: String?)
+
 enum SystemPowerAction {
     case restart, shutDown
 
@@ -26,19 +28,20 @@ struct SystemPowerEventSender {
     var requestConsent: (AEEventID) -> Void
     var send: (AEEventID) -> OSStatus
 
-    func perform(_ action: SystemPowerAction) -> String? {
+    func perform(_ action: SystemPowerAction) -> PowerSubmission {
         let status = permission(action.eventID)
         switch status {
         case noErr:
             let result = send(action.eventID)
-            return result == noErr ? nil : "被控端无法执行\(action.label)（系统错误 \(result)）"
+            return result == noErr ? (.submitted, nil)
+                : (.failed, "被控端无法执行\(action.label)（系统错误 \(result)）")
         case OSStatus(errAEEventWouldRequireUserConsent):
             requestConsent(action.eventID)
-            return "被控 Mac 需要先授权：请在被控 Mac 弹出的对话框中允许 QuietDesk 控制“loginwindow”，然后重新操作"
+            return (.denied, "被控 Mac 需要先授权：请在被控 Mac 弹出的对话框中允许 QuietDesk 控制“loginwindow”，然后重新操作")
         case OSStatus(errAEEventNotPermitted):
-            return "被控 Mac 未允许 QuietDesk 发送系统事件；请在被控 Mac 的“系统设置 → 隐私与安全性 → 自动化”中允许 QuietDesk 控制 loginwindow 后重试"
+            return (.denied, "被控 Mac 未允许 QuietDesk 发送系统事件；请在被控 Mac 的“系统设置 → 隐私与安全性 → 自动化”中允许 QuietDesk 控制 loginwindow 后重试")
         default:
-            return "被控端无法执行\(action.label)（系统错误 \(status)）"
+            return (.failed, "被控端无法执行\(action.label)（系统错误 \(status)）")
         }
     }
 
@@ -102,8 +105,8 @@ final class RemoteDesktopActionExecutor {
     private let makeKeyEvent: (CGKeyCode, Bool) -> CGEvent?
     private let currentFlags: () -> CGEventFlags
     private let waitForKeyRelease: () async throws -> Void
-    private let performLockScreen: () async -> String?
-    private let performSystemPower: (SystemPowerAction) async -> String?
+    private let performLockScreen: @MainActor (() -> Bool) async -> PowerSubmission
+    private let performSystemPower: (SystemPowerAction) -> PowerSubmission
     private var generation = UUID()
     private var pendingReleases: [CGEvent] = []
 
@@ -118,13 +121,16 @@ final class RemoteDesktopActionExecutor {
          waitForKeyRelease: @escaping () async throws -> Void = {
              try await Task.sleep(for: .milliseconds(30))
          },
-         performLockScreen: @escaping () async -> String? = {
+         performLockScreen: @escaping @MainActor (() -> Bool) async -> PowerSubmission = { mayRetry in
              let locker = SystemScreenLock()
-             if let failure = locker.lock() { return failure }
-             return await locker.confirmLocked()
+             if let failure = locker.lock() { return (.failed, failure) }
+             if let failure = await locker.confirmLocked(allowFallback: mayRetry) {
+                 return (.unconfirmed, failure)
+             }
+             return (.submitted, nil)
          },
-         performSystemPower: @escaping (SystemPowerAction) async -> String? = { action in
-             await Task.detached { SystemPowerEventSender.live.perform(action) }.value
+         performSystemPower: @escaping (SystemPowerAction) -> PowerSubmission = { action in
+             SystemPowerEventSender.live.perform(action)
          }) {
         self.isLocked = isLocked
         self.isTrusted = isTrusted
@@ -137,30 +143,31 @@ final class RemoteDesktopActionExecutor {
         self.performSystemPower = performSystemPower
     }
 
-    // The caller releases ordinary remote input and suspends it for this operation.
-    // Success only means the default system shortcut was sent, not that a Space changed.
+    func performPower(_ action: RemoteDesktopAction, authorized: () -> Bool) async -> PowerSubmission {
+        guard !isExecuting else { return (.denied, "正在发送上一次桌面操作，请稍候") }
+        func permitsSubmission() -> Bool { !Task.isCancelled && isTrusted() && authorized() }
+        guard permitsSubmission() else { return (.denied, "会话状态或权限已变化，电源操作已取消") }
+        isExecuting = true
+        defer { isExecuting = false }
+        switch action {
+        case .lockScreen:
+            if isLocked() { return (.submitted, nil) }
+            return await performLockScreen(permitsSubmission)
+        case .restartSystem:
+            if isLocked() { return (.denied, "远端已锁屏，请先解锁后再重启") }
+            return performSystemPower(.restart)
+        case .shutDownSystem:
+            if isLocked() { return (.denied, "远端已锁屏，请先解锁后再关机") }
+            return performSystemPower(.shutDown)
+        default:
+            return (.failed, "操作不属于电源控制")
+        }
+    }
+
+    // The caller releases and suspends ordinary remote input while posting a shortcut.
     func perform(_ action: RemoteDesktopAction) async -> String? {
         guard !isExecuting else { return "正在发送上一次桌面操作，请稍候" }
         guard !Task.isCancelled else { return "桌面操作已取消" }
-        switch action {
-        case .lockScreen:
-            if isLocked() { return nil }
-            isExecuting = true
-            defer { isExecuting = false }
-            return await performLockScreen()
-        case .restartSystem:
-            if isLocked() { return "远端已锁屏，请先解锁后再重启" }
-            isExecuting = true
-            defer { isExecuting = false }
-            return await performSystemPower(.restart)
-        case .shutDownSystem:
-            if isLocked() { return "远端已锁屏，请先解锁后再关机" }
-            isExecuting = true
-            defer { isExecuting = false }
-            return await performSystemPower(.shutDown)
-        case .previousSpace, .nextSpace, .missionControl, .showDesktop:
-            break
-        }
         if let error = unavailableReason { return error }
         let key: CGKeyCode
         let usesControl = action != .showDesktop
