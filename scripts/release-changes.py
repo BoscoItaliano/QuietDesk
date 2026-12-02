@@ -77,6 +77,7 @@ WINDOWS_ANDROID_EXACT_FILES = frozenset({
 })
 
 MACOS_EXACT_FILES = frozenset({
+    "scripts/build-mac-assist.sh",
     "build-app.sh",
     "scripts/package-app.py",
     "scripts/configure-update-feed.py",
@@ -134,6 +135,7 @@ RELAY_ONLY_EXACT_FILES = frozenset({
 })
 
 IGNORED_EXACT_FILES = frozenset({
+    "scripts/browser-host-checks.cjs",
     "protocol/README.md",
     "README.md",
     "README.en.md",
@@ -214,6 +216,7 @@ def classify_path(path: str) -> tuple[frozenset[str], str]:
     # Platform-specific: macOS
     if (
         normalized.startswith("Sources/QuietDesk/")
+        or normalized.startswith("Sources/QuietDeskAssist/")
         or normalized.startswith("Resources/")
         or normalized in MACOS_EXACT_FILES
     ):
