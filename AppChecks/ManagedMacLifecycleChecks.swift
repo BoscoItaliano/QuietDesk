@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 @main
 struct ManagedMacLifecycleChecks {
@@ -6,6 +7,9 @@ struct ManagedMacLifecycleChecks {
 
     @MainActor
     static func main() throws {
+        var requirement: SecRequirement?
+        let parseResult = SecRequirementCreateWithString(ManagedMacLifecycle.developerIDRequirement as CFString, [], &requirement)
+        precondition(parseResult == errSecSuccess && requirement != nil, "macOS must parse the Developer ID requirement")
         var registration = 0
         var removal = 0
         let install = { registration += 1 }
