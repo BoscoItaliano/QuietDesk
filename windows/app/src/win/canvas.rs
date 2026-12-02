@@ -38,6 +38,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::HRAWINPUT;
+use windows::Win32::UI::Input::Pointer::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetFocus, GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, ReleaseCapture, SetCapture,
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F10, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
@@ -64,6 +65,7 @@ const MOVE_TIMER: usize = 1;
 const RETRY_TIMER: usize = 2;
 const IDLE_TIMER: usize = 3;
 const TOUCHPAD_TIMER: usize = 4;
+const CONTACT_TIMER: usize = 5;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 
@@ -257,6 +259,9 @@ struct Canvas {
     marker_down: bool,
     annotation_sequence: u64,
     annotation_time: Option<Instant>,
+    contact_paced: [Option<Instant>; 2],
+    pen: Vec<(u32, Mark)>,
+    touches: Vec<(u32, Mark)>,
     latest_cursor: Arc<CursorPresentationState>,
     shown_cursor: Option<Arc<CursorPresentationState>>,
     cursor: ViewerCursor,
@@ -420,6 +425,9 @@ pub(super) fn open(
             marker_down: false,
             annotation_sequence: 0,
             annotation_time: None,
+            contact_paced: [None; 2],
+            pen: Vec::new(),
+            touches: Vec::new(),
             latest_cursor: Arc::default(),
             shown_cursor: None,
             cursor: ViewerCursor::default(),
@@ -659,18 +667,129 @@ fn retry_title(status: &RetryStatus, now: Instant) -> String {
 }
 
 impl Canvas {
-    fn annotation_target(&self) -> Option<(u32, MediaStreamId)> {
+    fn surface_target(&self) -> Option<(u32, MediaStreamId)> {
         let (generation, stream) = self.annotation_canvas?;
         (self.connected && self.current_generation() && !self.closing && !self.paused
             && !self.displays.pending && self.fresh_after.is_none()
             && self.presented_stream == Some(stream)
-            && self.presented_display == self.uploaded_display
-            && self.extension_tools.allowed(SessionPermission::ANNOTATE))
+            && self.presented_display == self.uploaded_display)
             .then_some((generation, stream))
     }
 
+    fn annotation_target(&self) -> Option<(u32, MediaStreamId)> {
+        self.surface_target().filter(|_| self.extension_tools.allowed(SessionPermission::ANNOTATE))
+    }
+
+    fn submit_surface(&mut self, surface: RemoteSurface, action: SurfaceAction, points: Vec<Mark>) {
+        let Some((canvas, stream)) = self.surface_target() else { return };
+        let Some(snapshot) = self.extension_tools.snapshot else { return };
+        self.annotation_sequence += 1;
+        self.send(ViewerCommand::Surface(surface, SurfaceUpdate {
+            revision: snapshot.revision, sequence: self.annotation_sequence, canvas, action, points,
+        }, stream));
+    }
+
+    fn release_contacts(&mut self) {
+        self.pen.clear();
+        self.touches.clear();
+        let _ = unsafe { KillTimer(Some(self.window), CONTACT_TIMER) };
+    }
+
+    fn precise_enabled(&self, surface: RemoteSurface) -> bool {
+        let required = match surface {
+            RemoteSurface::Pen => SessionPermission::PEN,
+            RemoteSurface::Touch => SessionPermission::TOUCH,
+            RemoteSurface::Annotation => return false,
+        };
+        !self.marking && self.relative_mouse.is_none() && self.can_control && self.surface_target().is_some()
+            && self.extension_tools.allowed(SessionPermission::INPUT | required)
+    }
+
+    fn contact_heartbeat(&mut self) {
+        for surface in [RemoteSurface::Pen, RemoteSurface::Touch] {
+            let contacts = if surface == RemoteSurface::Pen { &self.pen } else { &self.touches };
+            if self.precise_enabled(surface) && !contacts.is_empty() {
+                let points = contacts.iter().map(|(_, point)| point.clone()).collect();
+                self.submit_surface(surface, SurfaceAction::Update, points);
+            }
+        }
+    }
+
+    fn pointer(&mut self, message: u32, id: u32) -> bool {
+        let mut kind = POINTER_INPUT_TYPE::default();
+        if unsafe { GetPointerType(id, &mut kind) }.is_err() {
+            return false;
+        }
+        let (surface, limit) = match kind {
+            PT_PEN => (RemoteSurface::Pen, 1),
+            PT_TOUCH => (RemoteSurface::Touch, 10),
+            _ => return false,
+        };
+        if !self.precise_enabled(surface) {
+            return false;
+        }
+        let mut info = POINTER_INFO::default();
+        if unsafe { GetPointerInfo(id, &mut info) }.is_err() {
+            return true;
+        }
+        let mut client = info.ptPixelLocation;
+        let converted = unsafe { ScreenToClient(self.window, &mut client).as_bool() };
+        let position = converted.then(|| self.fraction(client.x, client.y)).flatten();
+        let up = message == WM_POINTERUP || info.pointerFlags.0 & POINTER_FLAG_CANCELED.0 != 0;
+        if message == WM_POINTERDOWN && !up && position.is_some_and(Self::inside_picture) {
+            unsafe { let _ = SetFocus(Some(self.window)); }
+        }
+        let contacts = if surface == RemoteSurface::Pen { &mut self.pen } else { &mut self.touches };
+        let existing = contacts.iter().position(|(key, _)| *key == id);
+        let was_empty = contacts.is_empty();
+        if up {
+            let Some(index) = existing else { return true };
+            contacts.remove(index);
+        } else {
+            let Some((x, y)) = position else { return true };
+            if existing.is_none() && (message != WM_POINTERDOWN || !Self::inside_picture((x, y)) || contacts.len() >= limit) {
+                return true;
+            }
+            let mut point = Mark {
+                id: existing.map_or_else(|| (0..limit as u8).find(|slot| contacts.iter().all(|(_, point)| point.id != *slot)).unwrap(), |index| contacts[index].1.id),
+                x: (x.clamp(0.0, 1.0) * 10_000.0).round() as u16,
+                y: (y.clamp(0.0, 1.0) * 10_000.0).round() as u16,
+                pressure: None, tilt_x: None, tilt_y: None,
+            };
+            if surface == RemoteSurface::Pen {
+                let mut pen = POINTER_PEN_INFO::default();
+                if unsafe { GetPointerPenInfo(id, &mut pen) }.is_err() || pen.penMask & PEN_MASK_PRESSURE == 0 {
+                    return true;
+                }
+                point.pressure = Some(((pen.pressure.min(1024) * 10_000 + 512) / 1024) as u16);
+                point.tilt_x = Some(if pen.penMask & PEN_MASK_TILT_X != 0 { pen.tiltX.clamp(-90, 90) as i16 * 100 } else { 0 });
+                point.tilt_y = Some(if pen.penMask & PEN_MASK_TILT_Y != 0 { pen.tiltY.clamp(-90, 90) as i16 * 100 } else { 0 });
+            }
+            if let Some(index) = existing {
+                contacts[index].1 = point;
+            } else {
+                contacts.push((id, point));
+            }
+        }
+        let action = if contacts.is_empty() { SurfaceAction::End } else if was_empty { SurfaceAction::Begin } else { SurfaceAction::Update };
+        let points = contacts.iter().map(|(_, point)| point.clone()).collect();
+        let index = usize::from(surface == RemoteSurface::Touch);
+        if action != SurfaceAction::Update || self.contact_paced[index].is_none_or(|last| last.elapsed() >= MOVE_INTERVAL) {
+            self.contact_paced[index] = Some(Instant::now());
+            self.submit_surface(surface, action, points);
+        }
+        unsafe {
+            if self.pen.is_empty() && self.touches.is_empty() {
+                let _ = KillTimer(Some(self.window), CONTACT_TIMER);
+            } else {
+                SetTimer(Some(self.window), CONTACT_TIMER, 60, None);
+            }
+        }
+        true
+    }
+
     fn mark(&mut self, action: SurfaceAction, position: Option<(i32, i32)>) {
-        let Some((canvas, stream)) = self.annotation_target() else { return };
+        if self.annotation_target().is_none() { return; }
         let points = if let Some((x, y)) = position {
             let Some((x, y)) = self.fraction(x, y).filter(|position| Self::inside_picture(*position)) else { return };
             if self.annotation_time.is_some_and(|last| last.elapsed() < Duration::from_millis(20)) {
@@ -684,11 +803,7 @@ impl Canvas {
         } else {
             Vec::new()
         };
-        self.annotation_sequence += 1;
-        self.send(ViewerCommand::Surface(RemoteSurface::Annotation, SurfaceUpdate {
-            revision: self.extension_tools.snapshot.unwrap().revision,
-            sequence: self.annotation_sequence, canvas, action, points,
-        }, stream));
+        self.submit_surface(RemoteSurface::Annotation, action, points);
     }
 
     fn send(&self, mut command: ViewerCommand) {
@@ -1069,6 +1184,7 @@ impl Canvas {
     /// Stops forwarding keys and tells the host to let go of everything.
     unsafe fn release(&mut self) {
         self.marker_down = false;
+        self.release_contacts();
         self.caps_press.reset();
         if let Some(pad) = &mut self.touchpad {
             pad.reset();
@@ -1350,6 +1466,7 @@ impl Canvas {
             ViewerEvent::Stream { stream, error } => {
                 let next = stream.canvas_generation.zip(stream.canvas_binding).map(|(generation, stream)| (generation.get(), stream));
                 if self.annotation_canvas != next {
+                    self.release_contacts();
                     self.annotation_canvas = next;
                     self.annotation_points.clear();
                     self.marker_down = false;
@@ -1414,6 +1531,11 @@ impl Canvas {
                     self.annotation_points.clear();
                     self.marking = false;
                     self.marker_down = false;
+                }
+                if (!self.pen.is_empty() && !self.precise_enabled(RemoteSurface::Pen))
+                    || (!self.touches.is_empty() && !self.precise_enabled(RemoteSurface::Touch))
+                {
+                    unsafe { self.release() };
                 }
                 self.chrome.set_recording_indicator(self.extension_tools.recording_indicator(true));
                 unsafe {
@@ -1738,7 +1860,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 let _ = DestroyWindow(window);
             }
             WM_SIZE => {
-                if canvas.relative_mouse.is_some() || canvas.touchpad.as_ref().is_some_and(Touchpad::active) || canvas.touch_gestures.active() {
+                if !canvas.pen.is_empty() || !canvas.touches.is_empty() || canvas.relative_mouse.is_some() || canvas.touchpad.as_ref().is_some_and(Touchpad::active) || canvas.touch_gestures.active() {
                     canvas.release();
                 }
                 canvas.update_attention(GetForegroundWindow() == window, IsWindowVisible(window).as_bool(), wparam.0 as u32 == SIZE_MINIMIZED);
@@ -1767,7 +1889,10 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 canvas.release();
                 canvas.draw();
             }
-            WM_CAPTURECHANGED if !canvas.translator.pressed_buttons().is_empty() => {
+            WM_POINTERCAPTURECHANGED if canvas.pen.iter().chain(&canvas.touches).any(|(id, _)| *id == u32::from(wparam.0 as u16)) => {
+                canvas.release();
+            }
+            WM_CAPTURECHANGED if canvas.marker_down || !canvas.translator.pressed_buttons().is_empty() => {
                 canvas.release();
                 canvas.draw();
             }
@@ -1850,7 +1975,15 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 }
                 return DefWindowProcW(window, message, wparam, lparam);
             }
-            WM_MOVE | WM_ENTERSIZEMOVE | WM_ENTERMENULOOP | WM_CANCELMODE if canvas.relative_mouse.is_some() => {
+            WM_POINTERDOWN | WM_POINTERUP | WM_POINTERUPDATE => {
+                if canvas.pointer(message, u32::from(wparam.0 as u16)) {
+                    return LRESULT(0);
+                }
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
+            WM_TIMER if wparam.0 == CONTACT_TIMER => canvas.contact_heartbeat(),
+            WM_MOVE | WM_ENTERSIZEMOVE | WM_ENTERMENULOOP | WM_CANCELMODE
+                if canvas.relative_mouse.is_some() || !canvas.pen.is_empty() || !canvas.touches.is_empty() => {
                 canvas.release();
                 return DefWindowProcW(window, message, wparam, lparam);
             }

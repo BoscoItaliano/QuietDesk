@@ -39,7 +39,7 @@ impl SessionPermission {
         self.0 == 0
     }
 
-    fn removing(self, other: Self) -> Self {
+    pub(crate) fn removing(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
 }

@@ -26,12 +26,13 @@ struct HostModel {
     android: Option<SharedPolicy>,
     capture: mpsc::UnboundedSender<FrameSink>,
     marks: Option<mpsc::UnboundedSender<Vec<Point>>>,
+    contacts: Option<mpsc::UnboundedSender<(Surface, Vec<Point>)>>,
 }
 
 impl HostPlatform for HostModel {
     fn session_capabilities(&self) -> &[SessionCapability] {
         if self.marks.is_some() {
-            &[SessionCapability::SessionPermissions, SessionCapability::Annotation]
+            &[SessionCapability::SessionPermissions, SessionCapability::Annotation, SessionCapability::PenInput, SessionCapability::TouchInput]
         } else {
             INTERACTIVE_CAPABILITIES
         }
@@ -43,6 +44,12 @@ impl HostPlatform for HostModel {
             selected_display_id: 1,
             needs_restart: false,
         }))
+    }
+
+    fn contacts(&mut self, surface: Surface, points: &[Point]) {
+        if let Some(contacts) = &self.contacts {
+            let _ = contacts.send((surface, points.to_vec()));
+        }
     }
 
     fn annotation(&mut self, points: Option<&[Point]>) {
@@ -115,7 +122,7 @@ struct ViewerModel {
 impl ViewerPlatform for ViewerModel {
     fn session_capabilities(&self) -> &[SessionCapability] {
         if self.canvas.is_some() {
-            &[SessionCapability::SessionPermissions, SessionCapability::Annotation]
+            &[SessionCapability::SessionPermissions, SessionCapability::Annotation, SessionCapability::PenInput, SessionCapability::TouchInput]
         } else {
             INTERACTIVE_CAPABILITIES
         }
@@ -179,7 +186,7 @@ async fn exchange(android_host: bool) {
         let gate = Arc::new(SessionPermissionGate::new(binding.clone(), Permission::VIEW | Permission::RECORDING, None));
         (binding, gate)
     });
-    let mut host = HostModel { android: android.clone(), capture, marks: None };
+    let mut host = HostModel { android: android.clone(), capture, marks: None, contacts: None };
     let mut viewer = ViewerModel { tools: viewer_tools, canvas: None, pictures, decoded, windows_writer_opens: 0, android_muxer_samples: 0 };
     let quality = StreamSettings::new(1280, 30, 4);
     let options = HostOptions {
@@ -328,13 +335,14 @@ async fn view_only_annotation_requires_a_committed_canvas_and_explicit_grant() {
     let (decoded, decode_rx) = mpsc::unbounded_channel();
     let (pictures, mut frames) = mpsc::unbounded_channel();
     let (marks, mut received_marks) = mpsc::unbounded_channel();
+    let (contacts, mut received_contacts) = mpsc::unbounded_channel();
 
     let quality = StreamSettings::new(1280, 30, 4);
     let options = HostOptions {
         name: "synthetic annotation host".into(), device_id: None, allow_control: false, clipboard: false,
         preferred: quality, limit: quality, modifiers: Default::default(), preferred_display: None,
     };
-    let mut host = HostModel { android: None, capture, marks: Some(marks) };
+    let mut host = HostModel { android: None, capture, marks: Some(marks), contacts: Some(contacts) };
     let mut viewer = ViewerModel { tools: viewer_tools, canvas: Some(canvas), pictures, decoded, windows_writer_opens: 0, android_muxer_samples: 0 };
     let steps = async {
         let SessionToolEvent::Permissions { snapshot, annotation: true, .. } =
@@ -390,6 +398,30 @@ async fn view_only_annotation_requires_a_committed_canvas_and_explicit_grant() {
         wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { snapshot, .. } if !snapshot.permissions().contains(Permission::ANNOTATE))).await;
         raw_viewer.send(&Packet::Surface(Surface::Annotation, update(3, generation)).message().unwrap()).unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(60), received_marks.recv()).await.is_err());
+
+        host_tx.send(HostCommand::AllowControl(true)).unwrap();
+        host_tx.send(HostCommand::Tool(snapshot.session_id, HostToolCommand::AllowPen(true))).unwrap();
+        host_tx.send(HostCommand::Tool(snapshot.session_id, HostToolCommand::AllowTouch(true))).unwrap();
+        let SessionToolEvent::Permissions { snapshot, .. } = wait_tool(&mut viewer_events, |event| {
+            matches!(event, SessionToolEvent::Permissions { snapshot, .. } if snapshot.permissions().contains(Permission::INPUT | Permission::PEN | Permission::TOUCH))
+        }).await else { unreachable!() };
+        while received_contacts.try_recv().is_ok() {}
+        let pen = Point { id: 0, x: 4100, y: 3900, pressure: Some(6812), tilt_x: Some(-2110), tilt_y: Some(707) };
+        let touch = vec![
+            Point { id: 1, x: 3200, y: 3000, pressure: None, tilt_x: None, tilt_y: None },
+            Point { id: 3, x: 5400, y: 5500, pressure: None, tilt_x: None, tilt_y: None },
+        ];
+        let update = |sequence, points| SurfaceUpdate { revision: snapshot.revision, sequence, canvas: generation, action: SurfaceAction::Begin, points };
+        viewer_tx.send(ViewerCommand::Surface(Surface::Pen, update(1, vec![pen.clone()]), stream)).unwrap();
+        viewer_tx.send(ViewerCommand::Surface(Surface::Touch, update(1, touch.clone()), stream)).unwrap();
+        assert_eq!(received_contacts.recv().await.unwrap(), (Surface::Pen, vec![pen.clone()]));
+        assert_eq!(received_contacts.recv().await.unwrap(), (Surface::Touch, touch));
+        host_tx.send(HostCommand::AllowControl(false)).unwrap();
+        assert_eq!(received_contacts.recv().await.unwrap(), (Surface::Pen, vec![]));
+        assert_eq!(received_contacts.recv().await.unwrap(), (Surface::Touch, vec![]));
+        wait_tool(&mut viewer_events, |event| matches!(event, SessionToolEvent::Permissions { snapshot, .. } if !snapshot.permissions().contains(Permission::INPUT) && !snapshot.permissions().contains(Permission::PEN) && !snapshot.permissions().contains(Permission::TOUCH))).await;
+        raw_viewer.send(&Packet::Surface(Surface::Pen, update(2, vec![pen])).message().unwrap()).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(60), received_contacts.recv()).await.is_err());
         viewer_tx.send(ViewerCommand::Disconnect).unwrap();
         host_tx.send(HostCommand::End).unwrap();
     };

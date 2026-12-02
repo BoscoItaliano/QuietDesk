@@ -306,6 +306,7 @@ impl HostCursor {
 /// What a host needs from its machine. The session calls these from one task, never concurrently.
 pub trait HostPlatform {
     fn annotation(&mut self, _points: Option<&[crate::collaboration::Point]>) {}
+    fn contacts(&mut self, _surface: crate::collaboration::Surface, _points: &[crate::collaboration::Point]) {}
 
     fn desktop_status(&self) -> std::result::Result<(), DesktopWait> {
         Ok(())
@@ -854,7 +855,13 @@ impl<P: HostPlatform> HostSession<'_, P> {
             let udp_by = self.udp_frames.as_ref().map(DatagramFrames::deadline);
             let bulk = self.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
             let admitted = self.assist.is_none() || self.capabilities.supports(SessionCapability::SessionPermissions);
+            let contact_by = self.collaboration.as_ref().and_then(crate::collaboration::Receiver::next_expiry)
+                .map(|time| self.collaboration_started + Duration::from_millis(time));
             let outcome = tokio::select! {
+                _ = tokio::time::sleep_until(contact_by.unwrap_or(start_by)), if contact_by.is_some() => {
+                    self.refresh_collaboration();
+                    Ok(())
+                }
                 _ = tokio::time::sleep_until(tool_by.unwrap_or(start_by)), if tool_by.is_some() => self.stop_recording(true, events),
                 _ = tokio::time::sleep_until(negotiate_by), if !admitted => Err(DeskError::invalid("技术员端未协商临时协助权限")),
 
@@ -1294,8 +1301,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
     fn finish_preparation(&mut self) -> Result<()> {
         if let Some(stream) = self.media.preparing() {
             if let Some(mut state) = self.state.filter(|state| state.canvas_generation.is_some()) {
-                if self.capabilities.supports(SessionCapability::Annotation) {
+                if [SessionCapability::Annotation, SessionCapability::PenInput, SessionCapability::TouchInput].into_iter().any(|cap| self.capabilities.supports(cap)) {
                     self.platform.annotation(None);
+                    self.release_contacts();
                     self.binding_generation = self.binding_generation.checked_add(1)
                         .ok_or_else(|| DeskError::platform("屏幕画布代次已耗尽，请重新连接"))?;
                     state.canvas_generation = std::num::NonZeroU32::new(self.binding_generation);
@@ -1562,6 +1570,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     fn interrupt_media(&mut self) -> Result<()> {
+        self.release_contacts();
         self.platform.annotation(None);
         self.delivery = DeliverySamples::default();
         let update = self.media.interrupted();
@@ -1655,6 +1664,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     fn publish_tool_policy(&mut self, events: &impl Fn(HostEvent)) -> Result<()> {
+        self.refresh_collaboration();
         if let Some(tools) = &self.tools {
             let snapshot = tools.snapshot();
             if self.published_tool_revision != Some(snapshot.revision)
@@ -1681,15 +1691,14 @@ impl<P: HostPlatform> HostSession<'_, P> {
             return Ok(());
         }
         match command {
-            HostToolCommand::AllowAnnotation(allow) => {
-                if self.capabilities.supports(SessionCapability::Annotation) {
-                    tools.allow_annotation(allow);
-                    if !allow {
-                        if let Some(receiver) = &mut self.collaboration {
-                            receiver.configure(None, SessionPermission::default(), 0);
-                        }
-                        self.platform.annotation(None);
-                    }
+            HostToolCommand::AllowAnnotation(allow) | HostToolCommand::AllowPen(allow) | HostToolCommand::AllowTouch(allow) => {
+                let (capability, permission) = match command {
+                    HostToolCommand::AllowAnnotation(_) => (SessionCapability::Annotation, SessionPermission::ANNOTATE),
+                    HostToolCommand::AllowPen(_) => (SessionCapability::PenInput, SessionPermission::PEN),
+                    _ => (SessionCapability::TouchInput, SessionPermission::TOUCH),
+                };
+                if self.capabilities.supports(capability) && (!allow || permission == SessionPermission::ANNOTATE || self.options.allow_control) {
+                    tools.allow_collaboration(permission, allow);
                     self.publish_tool_policy(events)?;
                 }
                 Ok(())
@@ -1755,7 +1764,18 @@ impl<P: HostPlatform> HostSession<'_, P> {
         !self.canvas_lost
     }
 
+    fn release_contacts(&mut self) {
+        if let Some(receiver) = &mut self.collaboration {
+            for effect in receiver.release_contacts() {
+                if let crate::collaboration::Effect::Contacts(surface, points) = effect {
+                    self.platform.contacts(surface, &points);
+                }
+            }
+        }
+    }
+
     fn release_input(&mut self) {
+        self.release_contacts();
         self.input_action = None;
         self.queued_input.clear();
         let mut released = self.translator.release_all();
@@ -1940,22 +1960,35 @@ impl<P: HostPlatform> HostSession<'_, P> {
         self.reply_effects(Some(request.id), error, events)
     }
 
-    fn receive_annotation(&mut self, message: &Message) -> Result<()> {
+    fn refresh_collaboration(&mut self) {
         use crate::collaboration::Effect;
-        let Some(tools) = &self.tools else { return Ok(()) };
+        let Some(tools) = &self.tools else { return };
         let canvas = self.state.and_then(|state| {
             let binding = state.canvas_binding?;
             (!self.paused && Some(binding) == self.media.committed_canvas() && self.platform.canvas_available())
                 .then_some(state.canvas_generation?.get())
         }).unwrap_or(0);
-        let Some(receiver) = &mut self.collaboration else { return Ok(()) };
+        let Some(receiver) = &mut self.collaboration else { return };
         let snapshot = tools.snapshot();
-        for effect in receiver.configure(Some(snapshot), snapshot.permissions(), canvas) {
-            if effect == Effect::Clear {
-                self.platform.annotation(None);
+        let local = if self.options.allow_control { snapshot.permissions() } else {
+            snapshot.permissions().removing(SessionPermission::INPUT)
+        };
+        let mut effects = receiver.configure(Some(snapshot), local, canvas);
+        effects.extend(receiver.expire(self.collaboration_started.elapsed().as_millis() as u64));
+        for effect in effects {
+            match effect {
+                Effect::Clear => self.platform.annotation(None),
+                Effect::Contacts(surface, points) => self.platform.contacts(surface, &points),
+                _ => {}
             }
         }
-        let required = SessionPermission::VIEW | SessionPermission::ANNOTATE;
+    }
+
+    fn receive_surface(&mut self, message: &Message) -> Result<()> {
+        use crate::collaboration::{Access, Effect};
+        self.refresh_collaboration();
+        let Some((tools, receiver)) = self.tools.as_ref().zip(self.collaboration.as_mut()) else { return Ok(()) };
+        let Some(required) = Access::new(&self.capabilities).required_permission(message.kind, false) else { return Ok(()) };
         let Some(ticket) = tools.authorize(required) else { return Ok(()) };
         let now = self.collaboration_started.elapsed().as_millis() as u64;
         tools.commit(&ticket, required, || {
@@ -1963,6 +1996,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 match effect {
                     Effect::Draw(points) => self.platform.annotation(Some(&points)),
                     Effect::Clear => self.platform.annotation(None),
+                    Effect::Contacts(surface, points) => {
+                        self.platform.contacts(surface, &points);
+                        continue;
+                    }
                     _ => continue,
                 }
                 self.peer.send(message)?;
@@ -1988,7 +2025,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 if let Some(reply) = self.capabilities.receive(&message.payload)? {
                     self.peer.send(&reply)?;
                 }
-                if self.capabilities.supports(SessionCapability::Annotation) {
+                if [SessionCapability::Annotation, SessionCapability::PenInput, SessionCapability::TouchInput].into_iter().any(|cap| self.capabilities.supports(cap)) {
                     self.collaboration = Some(crate::collaboration::Receiver::new(crate::collaboration::Access::new(&self.capabilities)));
                 }
                 if let Some(scope) = self.assist {
@@ -2000,7 +2037,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     self.publish_tool_policy(events)?;
                 }
             }
-            MessageKind::AnnotationUpdate => self.receive_annotation(&message)?,
+            MessageKind::AnnotationUpdate | MessageKind::TouchUpdate | MessageKind::PenUpdate => self.receive_surface(&message)?,
             MessageKind::SessionChat => {
                 if let Some(tools) = &mut self.tools
                     && let Some(event) = tools.receive_chat(&message)?

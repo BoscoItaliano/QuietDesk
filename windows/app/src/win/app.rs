@@ -1030,7 +1030,7 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
     fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
         if self.sink.session_tools() {
             use quietdesk_core::capabilities::SessionCapability::*;
-            &[SessionPermissions, TextChat, SystemSummary, QualityPreset, RecordingConsent, Annotation]
+            &[SessionPermissions, TextChat, SystemSummary, QualityPreset, RecordingConsent, Annotation, PenInput, TouchInput]
         } else {
             &[quietdesk_core::capabilities::SessionCapability::QualityPreset]
         }

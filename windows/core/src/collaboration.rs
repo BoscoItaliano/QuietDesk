@@ -284,6 +284,14 @@ impl Receiver {
         effects
     }
 
+    pub fn next_expiry(&self) -> Option<u64> {
+        self.surfaces.iter().filter_map(|surface| surface.contact_deadline).chain(self.talk_deadline).min()
+    }
+
+    pub fn release_contacts(&mut self) -> impl Iterator<Item = Effect> {
+        [self.release(Surface::Pen), self.release(Surface::Touch)].into_iter().flatten()
+    }
+
     /// Supply elapsed milliseconds from a local monotonic clock, including during silence.
     pub fn expire(&mut self, now: u64) -> Vec<Effect> {
         let mut effects = Vec::new();
@@ -364,7 +372,7 @@ impl Receiver {
                 } else {
                     state.contact_deadline.is_some_and(|deadline| now < deadline)
                 };
-                if !valid_phase || !spaced(state.last_update, now, 8) {
+                if !valid_phase || (update.action == SurfaceAction::Update && !spaced(state.last_update, now, 8)) {
                     return Vec::new();
                 }
                 state.last_update = Some(now);
