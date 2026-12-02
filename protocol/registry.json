@@ -229,7 +229,10 @@
       ],
       "requires": "liveSettings",
       "max_payload_bytes": 4096,
-      "example": "../Checks/LiveSettingsChecks.swift"
+      "example": "../Checks/LiveSettingsChecks.swift",
+      "optional_fields": {
+        "presetID": "qualityPreset"
+      }
     },
     {
       "id": 19,
@@ -452,7 +455,10 @@
       ],
       "requires": "desktopActionsV1",
       "max_payload_bytes": 4096,
-      "example": "../Checks/DesktopActionsChecks.swift"
+      "example": "../Checks/DesktopActionsChecks.swift",
+      "optional_fields": {
+        "powerOutcome": "powerActionOutcome"
+      }
     },
     {
       "id": 37,
@@ -636,6 +642,90 @@
       "requires": "capabilityNegotiationV1; viewer offers first",
       "max_payload_bytes": 128,
       "example": "fixtures/rwp-01/swift.json#offer"
+    },
+    {
+      "id": 52,
+      "swift": "sessionPermissions",
+      "rust": "SessionPermissions",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/sessionPermissions.bin"
+    },
+    {
+      "id": 53,
+      "swift": "sessionChat",
+      "rust": "SessionChat",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "textChat + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/textChat.bin"
+    },
+    {
+      "id": 54,
+      "swift": "recordingRequest",
+      "rust": "RecordingRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "recordingConsent + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/recordingConsent.bin"
+    },
+    {
+      "id": 55,
+      "swift": "recordingDecision",
+      "rust": "RecordingDecision",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "recordingConsent + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/recordingDecision.bin"
+    },
+    {
+      "id": 56,
+      "swift": "recordingStop",
+      "rust": "RecordingStop",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "recordingConsent + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/recordingStop.bin"
+    },
+    {
+      "id": 57,
+      "swift": "sessionSystemSummaryRequest",
+      "rust": "SessionSystemSummaryRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "systemSummary + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/systemSummary.bin"
+    },
+    {
+      "id": 58,
+      "swift": "sessionSystemSummaryResult",
+      "rust": "SessionSystemSummaryResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "systemSummary + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/systemSummaryResult.bin"
     }
   ],
   "capabilities": [
@@ -646,6 +736,46 @@
       "direction": "both",
       "requires": "mutual capability plus current host and viewer chat consent",
       "example": "fixtures/rwp-01/vectors.json"
+    },
+    {
+      "id": 2,
+      "swift": "sessionPermissions",
+      "rust": "SessionPermissions",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/sessionPermissions.bin"
+    },
+    {
+      "id": 3,
+      "swift": "recordingConsent",
+      "rust": "RecordingConsent",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/recordingConsent.bin"
+    },
+    {
+      "id": 4,
+      "swift": "systemSummary",
+      "rust": "SystemSummary",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/systemSummary.bin"
+    },
+    {
+      "id": 5,
+      "swift": "qualityPreset",
+      "rust": "QualityPreset",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/qualityPreset.bin"
+    },
+    {
+      "id": 6,
+      "swift": "powerActionOutcome",
+      "rust": "PowerActionOutcome",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/powerActionOutcome.bin"
     }
   ],
   "fixtures": "fixtures/rwp-01",

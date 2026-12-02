@@ -3,6 +3,11 @@ import Foundation
 // BEGIN WIRE REGISTRY
 public enum SessionCapability: UInt16, CaseIterable, Sendable {
     case textChat = 1
+    case sessionPermissions = 2
+    case recordingConsent = 3
+    case systemSummary = 4
+    case qualityPreset = 5
+    case powerActionOutcome = 6
 }
 
 private let maximumCapabilityOfferBytes = 128
@@ -40,6 +45,9 @@ public struct SessionCapabilities: Sendable {
     public static func viewer(hostAdvertised: Bool, local: Set<SessionCapability> = []) -> Self {
         Self(role: hostAdvertised ? .viewer : .unavailable, local: local)
     }
+
+    var isHost: Bool { role == .host }
+    var isViewer: Bool { role == .viewer }
 
     public var negotiated: Set<SessionCapability> { agreement ?? [] }
 

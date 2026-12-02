@@ -62,6 +62,13 @@ pub enum MessageKind {
     FileControl = 49,
     FileData = 50,
     CapabilityOffer = 51,
+    SessionPermissions = 52,
+    SessionChat = 53,
+    RecordingRequest = 54,
+    RecordingDecision = 55,
+    RecordingStop = 56,
+    SessionSystemSummaryRequest = 57,
+    SessionSystemSummaryResult = 58,
 }
 
 impl MessageKind {
@@ -117,6 +124,13 @@ impl MessageKind {
             49 => Some(Self::FileControl),
             50 => Some(Self::FileData),
             51 => Some(Self::CapabilityOffer),
+            52 => Some(Self::SessionPermissions),
+            53 => Some(Self::SessionChat),
+            54 => Some(Self::RecordingRequest),
+            55 => Some(Self::RecordingDecision),
+            56 => Some(Self::RecordingStop),
+            57 => Some(Self::SessionSystemSummaryRequest),
+            58 => Some(Self::SessionSystemSummaryResult),
             _ => None,
         }
     }

@@ -31,15 +31,12 @@ to the current authenticated control connection and are discarded with that
 connection. Capture, initial stream settings, and first-frame credits proceed
 without waiting for negotiation.
 
-Capability 1, `textChat`, is the RWP-01 demonstration contract. Each side
-computes the intersection of its implemented capabilities and the received offer.
-Shipping endpoints currently send an empty offer. The wire fixtures opt in to
-text chat to exercise its agreement and consent rules until a chat handler ships.
-At use time, `permits` also requires current, separate viewer and host consent.
-A host withdrawal therefore takes effect with the next check without changing
-the intersection. Existing control, clipboard, and standalone file admission
-keep their own gates. RWP-18 owns the chat payload, consent events, and use of
-that gate by the eventual chat handler.
+Each side computes the intersection of its implemented capabilities and the
+received offer. Capability 1, `textChat`, retains its RWP-01 identifier and
+consent vectors. Shipping endpoints currently send an empty offer. The
+fixtures opt in to the relevant capabilities to exercise the full contracts
+below. Production control, clipboard and standalone file admission continue
+to use their existing gates until the platform handlers integrate this policy.
 
 ### Updating and checking
 
@@ -62,3 +59,147 @@ including through an opaque TCP forwarder.
 Run `scripts/run-windows-interop-checks.sh --capabilities-only`. To check a
 specific old Rust build, set `QUIETDESK_BASELINE_PROBE` to its absolute
 executable path. The script runs it as both viewer and host.
+
+### Session permission snapshots (RWP-18)
+
+Capability 2 allows kind 52 on the authenticated desktop control channel from
+host to viewer. After capability agreement, the host sends its current snapshot
+and subsequent revisions. The JSON object contains `sessionID` (UUID),
+`revision` (positive UInt64, strictly increasing within the session), and
+`grants` (UInt32). Bits 0–9 are view, input, clipboard to host, clipboard to
+viewer, files to host, files to viewer, recording, chat, system summary, and
+power. Unknown bits convey no permission to an implementation without the
+corresponding operation. A viewer drops old revisions and refuses a different
+session ID on the same connection. Reconnect creates a fresh mirror.
+
+Use one `SessionPermissionGate` at the host per admitted session and locally
+authenticated actor/target. The host creates the session ID. Viewer identity
+and target binding come from authenticated admission and never from the peer's
+message body. Authorize at queue admission and call `perform` with the same
+ticket and required permission at the final bounded effect. A policy change
+invalidates previously issued tickets, including after regrant. A replacement
+gate also starts with no valid tickets from its predecessor. Policy updates
+and effects share a lock. An already committed effect may finish. Queue
+handlers must return to the gate before each independent write, delivery, or
+input injection. Indefinite tasks must use the removed permissions returned by
+`replace`/`end` to cancel subscriptions or transfers and release pressed keys.
+Schedule `end` and the same cleanup at the local grant deadline. The monotonic
+deadline also denies further effects if that callback is delayed.
+
+Map platform and legacy inputs to the same gate, including data sent through an
+auxiliary channel and pending callbacks. Long-lived pairings may seed the gate
+from current legacy settings, including existing OS and clipboard policies.
+Temporary assistance (RWP-28) supplies explicit grants, a short local deadline,
+and a new binding per admission. If the peer cannot represent the restrictions
+required by a workflow, the admitting host may decline admission. The mirror
+is display and outbound policy information. The host gate remains authoritative.
+The shipping capability offers stay empty until the native handlers own these
+entry points. RWP-02, 19–22 and 28 can use the same contract on each platform.
+
+### Chat
+
+Kind 53 requires capabilities 1 and 2. Use one `SessionChat` on the serial
+owner of the authenticated control channel, bound to the snapshot session ID.
+Both peers send a consent event before exchanging text. A JSON packet carries
+`sessionID` and a positive, strictly increasing UInt64 `sequence` per sender.
+It has either Boolean `consent`, or `text` and `recipientConsent` (the sequence
+of the recipient's current positive consent). Text is 1–1024 UTF-8 bytes. The
+whole JSON payload is at most 4096 bytes; sender and receiver admit at most one
+text delivery every 100 ms. Display accepted text as plain text.
+
+The host gates text delivery and send with `chat`. Always process consent
+changes on a negotiated channel. On host permission removal reset consent,
+drop pending text and send a withdrawal. Revalidate the old ticket if delivery
+is deferred. For an authenticated resume of the same conversation, discard
+the old connection, retain both high-water counters and reset both consents.
+Exchange fresh consent and accept only text addressed to the new consent epoch.
+A new session starts with fresh counters and no consent. The core has no
+transcript, retry queue, or command execution.
+
+### Recording consent
+
+Capabilities 2 and 3 enable viewer-to-host request 54, host-to-viewer decision
+55, and bilateral stop 56. Each carries `sessionID` and a positive monotonic
+UInt64 `request` scoped to the connection. A request also carries Boolean
+`remoteAudio`, false by default at the local viewer. A decision carries
+Boolean `allowed`. Stop has no additional fields. There is one active consent
+exchange and a 30-second local pending deadline at each end. Schedule
+`expire` at that deadline and send the returned stop to clear the peer state,
+including when an approval was already in flight. A host UI response
+must use the ticket from that request. On the host, authorize view and
+recording at request time and recheck the original permission ticket before
+approval. Hold the recording indicator at both endpoints during the authorized
+period, and show actual file and track state from the local recorder.
+
+The viewer request follows an explicit local recording action. The viewer may
+open/write the recording only using an approved `RecordingTicket`; queued
+sample writes carry that exact ticket. Stop, permission withdrawal, disconnect
+and lifecycle teardown invalidate it before finalizing any already written
+segments. Apply a revoked snapshot and any stop on the same serial owner used
+for sample commits. A previous approval cannot authorise a new recording.
+The default omits remote audio and local microphone consent is a separate
+platform concern. Use a fresh state machine and request on reconnect. The
+consent result conveys permission, and the recorder reports disk/format
+outcomes independently.
+
+### System summary
+
+Capabilities 2 and 4 enable viewer-to-host request 57 and host-to-viewer result
+58. On the authenticated control connection, a request carries the snapshot
+`sessionID` and a fresh UUID `id`. The reply echoes both and carries exactly
+one of `summary` or `failure` (`denied`, `unavailable`). A partial summary may
+include OS version, architecture, hardware model, logical processor count and
+memory in MiB. Omit unknown fields, and use `unavailable` if no fields are
+available. Each string is a single display label of at most 128 UTF-8 bytes.
+Keep names, identifiers, network information and other inventory off this
+contract. The existing Hello platform field continues to describe the host
+platform.
+
+Use `SessionSystemSummaryQuery` with one outstanding viewer request and a
+10-second local deadline. Discard stale replies, clear the summary on
+permission removal or disconnect, and use fresh request IDs. The host
+validates the request against the bound connection, authorizes
+`systemSummary` before local collection and rechecks the same ticket before
+replying with data. Cache local OS facts or rate-limit collection per session.
+Only an explicit tool request should collect and disclose the summary.
+
+### Quality preset attribution
+
+Capability 5 allows optional `presetID` on existing stream settings request
+18, subject to the existing live settings support. The tag is 1–64 ASCII
+letters, digits, period, hyphen or underscore. Apple handlers may use the
+existing `SessionQualityPreset` raw value. The host validates and applies the
+ordinary explicit `settings` with its existing limits. An unknown or invalid
+tag has no effect on those values. The existing result 19 is authoritative
+for what actually applied. Keep saved custom values in local settings and
+omit the tag when sending a custom selection or talking to a legacy peer.
+
+### Power action results
+
+Capability 6 allows optional `powerOutcome` on desktop action result 36.
+Use the existing request 35, request ID, Hello action flags and confirmation
+flow. The host checks input and power grants at the action's final local
+submission boundary. Viewing alone provides neither authorization. Preserve
+the ordinary result ID and error string for older viewers.
+
+For lock, restart and shutdown, the outcome can be `submitted`, `denied`,
+`failed` or `unconfirmed`. Submitted means the local system accepted the
+request for execution. It conveys no observation about the final machine
+state. A lost reply, disconnect or unfamiliar outcome remains unconfirmed. An
+explicit system error is preserved even if the result also says submitted.
+Keep the existing timeout and avoid automatic retries of power actions.
+
+### Handler integration
+
+| Work package | Integration boundary |
+| --- | --- |
+| RWP-02 and RWP-19 | Register a host gate and viewer mirror in each Apple session. Use the gate for legacy and extended operations at their existing dispatch points. Serialize recorder commits, render consent on both sides, and report actual disk and system outcomes. |
+| RWP-20 | Bind the Rust control and auxiliary handlers to the same host gate. Dispatch the per-session tool state alongside the Windows recorder and platform actions. |
+| RWP-21 and RWP-22 | Read the viewer mirror and current tool state through the Swift session or Rust JNI. Clear pending requests, consent and subscriptions on lifecycle teardown. Publish capability IDs only for implemented paths. |
+| RWP-28 | Create a separate binding and local expiry for each approved guest. Seed only the grants explicitly approved for that session. For files to the guest, obtain the host user's selection and limit each local ticket to that approved transfer in the handler. |
+
+Run `scripts/run-session-tools-protocol-checks.sh` for the isolated handlers
+and [RWP-18 framed samples](fixtures/rwp-18/). Both cores emit and consume the
+other core's frames. The checks use synthetic policy, text, recorder callbacks
+and OS facts. Run the RWP-01 loopback check for first-frame and baseline
+connection compatibility.

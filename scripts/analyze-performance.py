@@ -76,6 +76,13 @@ MESSAGE_KINDS = {
     49: "fileControl",
     50: "fileData",
     51: "capabilityOffer",
+    52: "sessionPermissions",
+    53: "sessionChat",
+    54: "recordingRequest",
+    55: "recordingDecision",
+    56: "recordingStop",
+    57: "sessionSystemSummaryRequest",
+    58: "sessionSystemSummaryResult",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((
