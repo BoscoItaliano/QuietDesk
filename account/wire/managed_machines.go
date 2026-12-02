@@ -97,13 +97,15 @@ func (r ManagedMachineOwnerRequest) PublicKey() (ed25519.PublicKey, error) {
 }
 
 type ManagedMachineRuntimeRequest struct {
-	Version int64              `json:"version"`
-	Role    ManagedMachineRole `json:"role,omitempty"`
+	Version   int64              `json:"version"`
+	Role      ManagedMachineRole `json:"role,omitempty"`
+	WakeProof string             `json:"wakeProof,omitempty"`
 }
 
 type ManagedMachineStatus struct {
 	ManagedMachinePresence
-	State      ManagedMachineState `json:"state"`
-	DeviceUUID string              `json:"deviceUUID,omitempty"`
-	ExpiresAt  int64               `json:"expiresAt,omitempty"`
+	State         ManagedMachineState `json:"state"`
+	DeviceUUID    string              `json:"deviceUUID,omitempty"`
+	ExpiresAt     int64               `json:"expiresAt,omitempty"`
+	WakeChallenge string              `json:"wakeChallenge,omitempty"`
 }

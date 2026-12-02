@@ -216,23 +216,29 @@ func (s *Service) MachineKey(ctx context.Context, id string) (ed25519.PublicKey,
 	return key, err
 }
 
+func activeMachine(ctx context.Context, tx *sql.Tx, id string, key ed25519.PublicKey, version int64) (machineRecord, error) {
+	m, err := readMachine(ctx, tx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return m, machineRevoked()
+	}
+	if err != nil {
+		return m, err
+	}
+	if !bytes.Equal(m.key, key) || m.Version != version || m.State == wire.MachineRevoked || m.State == wire.MachineDetached {
+		return m, machineRevoked()
+	}
+	return m, auth.RequireActive(ctx, tx, auth.Actor{AccountID: m.account, DeviceUUID: m.DeviceUUID})
+}
+
 func (s *Service) ReportMachine(ctx context.Context, id string, key ed25519.PublicKey, req wire.ManagedMachineRuntimeRequest) (wire.ManagedMachineStatus, error) {
-	if req.Version <= 0 || req.Role != "" && req.Role != wire.MachineOffline && !req.Role.Live() {
+	if req.Version <= 0 || req.Role != "" && req.Role != wire.MachineOffline && !req.Role.Live() ||
+		req.WakeProof != "" && (!req.Role.Live() || !wire.ValidDeviceUUID(req.WakeProof)) {
 		return wire.ManagedMachineStatus{}, badRegistration()
 	}
 	var reply wire.ManagedMachineStatus
 	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
-		m, err := readMachine(ctx, tx, id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return machineRevoked()
-		}
+		m, err := activeMachine(ctx, tx, id, key, req.Version)
 		if err != nil {
-			return err
-		}
-		if !bytes.Equal(m.key, key) || m.Version != req.Version || m.State == wire.MachineRevoked || m.State == wire.MachineDetached {
-			return machineRevoked()
-		}
-		if err := auth.RequireActive(ctx, tx, auth.Actor{AccountID: m.account, DeviceUUID: m.DeviceUUID}); err != nil {
 			return err
 		}
 		now := s.Clock.Now().Unix()
@@ -257,6 +263,12 @@ func (s *Service) ReportMachine(ctx context.Context, id string, key ed25519.Publ
 			m.OnlineUntil = 0
 		}
 		reply = m.status(now)
+		if req.Role.Live() {
+			reply.WakeChallenge, err = wakeHeartbeat(ctx, tx, m, req.WakeProof, now)
+			if err != nil {
+				return err
+			}
+		}
 		if req.Role == "" {
 			return nil
 		}

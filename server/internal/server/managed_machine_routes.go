@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/ed25519"
 	"net/http"
 
 	"quietdesk/account/wire"
@@ -27,6 +28,13 @@ func (s *Services) manageMachine(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Services) reportMachine(w http.ResponseWriter, r *http.Request) {
+	var request wire.ManagedMachineRuntimeRequest
+	s.withMachine(w, r, &request, func(id string, key ed25519.PublicKey) (any, error) {
+		return s.Devices.ReportMachine(r.Context(), id, key, request)
+	})
+}
+
+func (s *Services) withMachine(w http.ResponseWriter, r *http.Request, request any, handle func(string, ed25519.PublicKey) (any, error)) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := r.Context()
 	headers, err := wire.ReadRequestHeaders(r.Header)
@@ -35,8 +43,7 @@ func (s *Services) reportMachine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, err := httpx.ReadBody(r)
-	var request wire.ManagedMachineRuntimeRequest
-	if err != nil || httpx.DecodeJSON(body, &request) != nil {
+	if err != nil || httpx.DecodeJSON(body, request) != nil {
 		s.reply(w, 0, nil, badRequest())
 		return
 	}
@@ -48,6 +55,6 @@ func (s *Services) reportMachine(w http.ResponseWriter, r *http.Request) {
 		s.reply(w, 0, nil, err)
 		return
 	}
-	reply, err := s.Devices.ReportMachine(ctx, headers.Device, key, request)
+	reply, err := handle(headers.Device, key)
 	s.reply(w, http.StatusOK, reply, err)
 }

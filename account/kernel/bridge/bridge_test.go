@@ -156,3 +156,25 @@ func TestAssistBridgeRejectsDisposedGuestHandle(t *testing.T) {
 		t.Fatal("stale work was allowed to use the new guest token")
 	}
 }
+
+func TestWakeBridgeMachineCredentialAndOwnerScope(t *testing.T) {
+	b, _ := startFixture(t)
+	created := exchange(t, b, 3, "machine.new", "{}")
+	if created.Error != nil {
+		t.Fatalf("generate machine credential: %s", created.Error.Code)
+	}
+	credential, err := json.Marshal(created.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reservation := exchange(t, b, 4, "machine.reservation", fmt.Sprintf(
+		`{"deviceUUID":"12345678-1234-4234-8234-123456789abc","credential":%s}`, credential))
+	result, _ := reservation.Result.(map[string]any)
+	if reservation.Error != nil || result["action"] != "reserve" || result["id"] != created.Result.(map[string]any)["uuid"] ||
+		result["signPub"] == "" || result["seed"] != nil {
+		t.Fatal("reservation omitted its public identity or exposed the private seed")
+	}
+	if response := exchange(t, b, 5, "wake.owner", `{"action":"list"}`); response.Error == nil || response.Error.Code != "not_logged_in" {
+		t.Fatal("wake owner bridge did not enforce the signed-in account")
+	}
+}
