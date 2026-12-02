@@ -40,6 +40,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 	services.mountAuth(mux)
 	services.mountDirectory(mux)
 	services.mountManagedMachines(mux)
+	services.mountWake(mux)
 	services.mountReports(mux)
 	services.mountLines(mux)
 	services.mountSessions(mux)
@@ -71,6 +72,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		features.PublicDERPUsage = true
 		features.DeviceRecordID = true
 		features.ManagedMachines = true
+		features.WakeRelay = true
 		features.RelayConfigs = true
 		features.Reports = true
 		features.PersonalLines = settings.PersonalLines

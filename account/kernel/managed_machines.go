@@ -49,29 +49,53 @@ func (k *Kernel) ManageMachine(ctx context.Context, req wire.ManagedMachineOwner
 // ReportMachine uses the configured server and the caller's machine credential. A
 // dedicated kernel can report before a desktop user signs in.
 func (k *Kernel) ReportMachine(caller context.Context, credential MachineIdentity, req wire.ManagedMachineRuntimeRequest) (wire.ManagedMachineStatus, error) {
+	var reply wire.ManagedMachineStatus
+	ctx, cancel, client, err := k.machineContext(caller, credential)
+	if err != nil {
+		return reply, err
+	}
+	defer cancel()
+	id := identity(credential)
+	report := func() error {
+		reply = wire.ManagedMachineStatus{}
+		if _, err := client.request(ctx, http.MethodPost, wire.ManagedMachineRuntimePath, req, &id, &reply); err != nil {
+			return err
+		}
+		if !reply.Valid() || !reply.State.Valid() || reply.ID != credential.UUID || reply.Version != req.Version || reply.DeviceUUID != "" {
+			return ErrInternal
+		}
+		return nil
+	}
+	if err := report(); err != nil {
+		return reply, err
+	}
+	if req.Role.Live() && reply.WakeChallenge != "" {
+		if !wire.ValidDeviceUUID(reply.WakeChallenge) {
+			return reply, ErrInternal
+		}
+		req.WakeProof = reply.WakeChallenge
+		if err := report(); err != nil {
+			return reply, err
+		}
+	}
+	return reply, nil
+}
+
+func (k *Kernel) machineContext(caller context.Context, credential MachineIdentity) (context.Context, func(), *apiClient, error) {
 	if !credential.valid() {
-		return wire.ManagedMachineStatus{}, ErrInvalid
+		return nil, nil, nil, ErrInvalid
 	}
 	k.mu.Lock()
 	client, work, closed := k.client, k.work, k.closed
 	k.mu.Unlock()
 	if closed {
-		return wire.ManagedMachineStatus{}, ErrInternal
+		return nil, nil, nil, ErrInternal
 	}
 	if client == nil {
-		return wire.ManagedMachineStatus{}, ErrNoServer
+		return nil, nil, nil, ErrNoServer
 	}
 	ctx, cancel := bindContext(work, caller)
-	defer cancel()
-	id := identity(credential)
-	var reply wire.ManagedMachineStatus
-	if _, err := client.request(ctx, http.MethodPost, wire.ManagedMachineRuntimePath, req, &id, &reply); err != nil {
-		return wire.ManagedMachineStatus{}, err
-	}
-	if !reply.Valid() || !reply.State.Valid() || reply.ID != id.UUID || reply.Version != req.Version || reply.DeviceUUID != "" {
-		return wire.ManagedMachineStatus{}, ErrInternal
-	}
-	return reply, nil
+	return ctx, cancel, client, nil
 }
 
 func machinePresenceAt(p *wire.ManagedMachinePresence, now int64) *wire.ManagedMachinePresence {
