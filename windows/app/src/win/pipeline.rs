@@ -18,7 +18,7 @@ use quietdesk_core::display::{DisplaySwitch, HostDisplays};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{FrameSink, FrameSubmission, HostCursorSample, HostPlatform, InputActionOutcome};
 use quietdesk_core::input::InjectOp;
-use quietdesk_core::messages::{DesktopWait, InputAction, RemoteDesktopAction, StreamSettings, VideoCodec, VideoStreamState};
+use quietdesk_core::messages::{DesktopWait, InputAction, RemoteDesktopAction, SessionEffectsState, StreamSettings, VideoCodec, VideoStreamState};
 use quietdesk_core::pixel::{Nv12Converter, draw_pointer};
 use quietdesk_core::session_permissions::SessionPermission;
 use quietdesk_core::temporary_assistance::AssistScope;
@@ -666,6 +666,8 @@ fn run(
 }
 
 /// What a host session needs from this PC. Dropping it ends the capture thread.
+type EffectsDialog = Box<dyn Fn(SessionEffectsState, super::app::MappingConsent, oneshot::Sender<bool>) + Send + Sync>;
+
 pub struct WindowsHost {
     commands: Sender<Command>,
     buttons: inject::MouseButtons,
@@ -674,6 +676,8 @@ pub struct WindowsHost {
     input_suspended: Arc<Mutex<bool>>,
     desktop: DesktopLease,
     session_tool_identity: Option<(String, String)>,
+    effects_dialog: Option<EffectsDialog>,
+    local_mute: Option<super::local_mute::Lease>,
 }
 
 impl WindowsHost {
@@ -715,11 +719,20 @@ impl WindowsHost {
             input_suspended: Arc::default(),
             desktop,
             session_tool_identity: None,
+            effects_dialog: None,
+            local_mute: None,
         }
     }
 
     pub(super) fn bind_session_tools(&mut self, actor: String, target: String) {
         self.session_tool_identity = Some((actor, target));
+    }
+
+    pub(super) fn bind_effects_dialog(
+        &mut self,
+        dialog: impl Fn(SessionEffectsState, super::app::MappingConsent, oneshot::Sender<bool>) + Send + Sync + 'static,
+    ) {
+        self.effects_dialog = Some(Box::new(dialog));
     }
 
     pub(super) fn suspend_input_while(&mut self, suspended: Arc<Mutex<bool>>) {
@@ -744,6 +757,45 @@ impl HostPlatform for WindowsHost {
 
     fn desktop_interrupted(&self) -> impl std::future::Future<Output = DesktopWait> + Send + 'static {
         self.desktop.clone().interrupted()
+    }
+
+    fn offers_session_effects(&self) -> bool {
+        self.effects_dialog.is_some()
+    }
+
+    fn session_effects(&self) -> SessionEffectsState {
+        SessionEffectsState { muted: self.local_mute.as_ref().is_some_and(super::local_mute::Lease::active), ..Default::default() }
+    }
+
+    fn request_effect_consent(&self, add: SessionEffectsState) -> Result<oneshot::Receiver<bool>> {
+        if add.privacy {
+            return Err(DeskError::platform("本机隐私屏不可用：当前捕获路径未经验证"));
+        }
+        let dialog = self.effects_dialog.as_ref().ok_or_else(|| DeskError::platform("当前会话无本机确认窗口"))?;
+        let consent = super::app::acquire_local_consent(&self.input_suspended).ok_or_else(|| DeskError::platform("本机正在确认另一项请求"))?;
+        let (reply, decision) = oneshot::channel();
+        dialog(add, consent, reply);
+        Ok(decision)
+    }
+
+    async fn set_session_effects(&mut self, state: SessionEffectsState) -> Result<()> {
+        if !state.muted {
+            self.local_mute = None;
+        } else if !self.session_effects().muted {
+            self.local_mute = None;
+            self.desktop.check().map_err(|reason| DeskError::platform(reason.message()))?;
+            let (lease, ready) = super::local_mute::Lease::start()?;
+            tokio::time::timeout(Duration::from_secs(3), ready)
+                .await
+                .map_err(|_| DeskError::platform("验证本机静音超时"))?
+                .map_err(|_| DeskError::platform("本机静音保护已停止"))??;
+            self.local_mute = Some(lease);
+        }
+        Ok(())
+    }
+
+    fn clear_session_effects(&mut self) {
+        self.local_mute = None;
     }
 
     fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
@@ -821,7 +873,7 @@ impl HostPlatform for WindowsHost {
     fn desktop_action(&mut self, action: RemoteDesktopAction) -> Result<()> {
         self.desktop.check().map_err(|reason| DeskError::platform(reason.message()))?;
         if *self.input_suspended.lock().unwrap() {
-            return Err(DeskError::invalid("本机正在确认端口映射"));
+            return Err(DeskError::invalid("本机正在确认现场操作"));
         }
         inject::desktop_action(action)
     }
@@ -833,7 +885,7 @@ impl HostPlatform for WindowsHost {
     fn type_text(&mut self, text: &str, submit_return: bool) -> Result<usize> {
         self.desktop.check().map_err(|reason| DeskError::platform(reason.message()))?;
         if *self.input_suspended.lock().unwrap() {
-            return Err(DeskError::invalid("本机正在确认端口映射"));
+            return Err(DeskError::invalid("本机正在确认现场操作"));
         }
         inject::type_text(text, submit_return)
     }
