@@ -1,6 +1,6 @@
 # macOS browser pairing and control
 
-QuietDesk’s **本机共享 → 浏览器接入** creates an opt-in, five-minute browser session. The Mac owner creates an invitation and approves viewing for the paired tab. The owner can approve one left click or explicitly grant a viewer’s request for continuous keyboard and mouse control for that session. QuietDesk shares the main display using ScreenCaptureKit and VideoToolbox H.264. It excludes its own windows and ends the browser session when the owner leaves the sharing view, starts a native session, or switches away from the macOS login session.
+QuietDesk’s **本机共享 → 浏览器接入** creates an opt-in, five-minute browser session. The Mac owner creates an invitation and approves viewing for the paired tab. The owner can approve one left click or explicitly grant a viewer’s request for continuous keyboard and mouse control for that session. QuietDesk starts on the main display using ScreenCaptureKit and VideoToolbox H.264. It excludes its own windows and ends the browser session when the owner leaves the sharing view, starts a native session, or switches away from the macOS login session.
 
 ## Controller and account access
 
@@ -18,9 +18,19 @@ On one Mac, start the shipped helper with `--browser-controller 9876`, enter `ht
 
 ## During a session
 
-The controller shows the verified target after pairing and shows when the first H.264 frame has decoded. Audio is unavailable with the current Mac browser host. Use **Screen zoom** to fit the shared display or enlarge it to 150% or 200%. Pointer positions remain relative to the displayed image at each zoom level.
+The controller shows the verified target after pairing and shows when the first H.264 frame has decoded. Use **Screen zoom** to fit the shared display or enlarge it to 150% or 200%. Pointer positions remain relative to the displayed image at each zoom level. **Enter full screen** appears when the browser supports full screen for the shared display.
 
-After the Mac approves viewing, focus the shared screen once the Mac has also approved **Request keyboard and mouse**. The controller sends normal physical key presses, mouse clicks and drag, and wheel scroll. The host’s active keyboard layout interprets physical keys. Browser composition text is excluded. Escape or Tab leaves screen focus, and focus loss or a tab switch releases held keys and buttons. The Mac can revoke keyboard and mouse control. The viewer can switch to viewing only or end the session at any time. A new grant requires another explicit approval. A Mac with the earlier web implementation can still approve a single click.
+After the Mac approves viewing, focus the shared screen once the Mac has also approved **Request keyboard and mouse**. The controller sends normal physical key presses, mouse clicks and drag, and wheel scroll. The host’s active keyboard layout interprets physical keys. Browser composition text stays local. F5, F11 and Command or Ctrl with L, N, R, T or W stay with the browser. Escape or Tab leaves screen focus, and focus loss or a tab switch releases held keys and buttons. The Mac can revoke keyboard and mouse control. The viewer can switch to viewing only or end the session at any time. A new grant requires another explicit approval. A Mac with the earlier web implementation can still approve a single click.
+
+### In-session collaboration
+
+The Mac can allow or revoke chat, clipboard text, file transfer, display selection and system sound individually as the endpoints negotiate support. The browser receives these controls after the Mac approves viewing. A new session requires new approvals. The Mac checks the current approval before applying messages delivered by the helper.
+
+- **Chat** keeps the latest 20 messages in the current session. Each message is limited to 1 KiB of UTF-8 text.
+- **Clipboard text** is limited to 4 KiB. **Read clipboard into draft** and **Copy received text** invoke the local clipboard only on a click. Reading leaves an editable draft that the user can inspect before sending. Paste into the draft or select received text to copy manually if browser clipboard access is unavailable or denied.
+- **File transfer** offers one file at a time, with independent source and save selection. The receiver approves the save location before transfer. Each chunk is at most 12 KiB and the receiver acknowledges it after writing. The receiver commits the destination after all bytes arrive. Canceling an unfinished transfer discards temporary data. The browser interrupts unfinished transfers when the tab is hidden or when it receives a screen orientation change. Files may be at most 1 GiB and transfers must finish within the session lifetime. Sending from a browser uses its file input. Saving to the browser requires its streaming save picker. [Chrome File System Access API](https://developer.chrome.com/docs/capabilities/web-apis/file-system-access)
+- **Shared display** offers the capturable displays when more than one is available. Selecting another display releases held inputs and requires new keyboard and mouse approval.
+- **System sound** uses the negotiated Opus track and ScreenCaptureKit audio when the Mac explicitly starts system sound sharing. The browser requires **Play shared sound**. Muting or hiding the tab stops local playback. The Mac can revoke permission at any time.
 
 ## Identity and lifecycle
 
@@ -75,3 +85,10 @@ The following results apply to macOS 26.5.2 (25F84) on Apple silicon, with a loo
 | Playwright Firefox 151.0 | This build advertised no WebRTC H.264. It is outside the tested viewing and control range. |
 
 The account checks cover held-key release from the shared screen and the document visibility handler. Browser automation kept the controller tab active during attempts to switch away, so the visibility case uses a simulated background event in a real browser. OS input method composition, actual foreground tab switching, physical input and screen capture permissions, production identity, and cross-network sessions still need physical-device or deployment verification.
+
+
+## RWP-62 isolated verification
+
+The loopback fixture uses the production controller, helper, and Swift session with generated H.264 frames, a recording input sink, and temporary files. The Chrome fixture injects clipboard denial and the WebKit fixture removes the clipboard API. The tests use the manual text path in both cases and replay an expired grant to verify revocation. Browser saves use the actual streaming write API inside isolated browser storage, with the destination picker replaced by a fixture. Display options are synthetic, and the audio fixture encodes silence. The Chromium mobile viewport/orientation case uses device emulation. The background case dispatches a visibility change if the headless browser leaves the original tab visible.
+
+Physical coverage still includes the native save panels, real system clipboard denial, system and Safari fullscreen, physical external-display switching, ScreenCaptureKit audio and its macOS permission state, and tab/background and rotation behavior on mobile hardware. The RWP-61 controller can still pair for screen viewing and the existing input approvals. To revert the RWP-62 changes, revert its feature commits in reverse order and rebuild the controller and native helper with the app.
