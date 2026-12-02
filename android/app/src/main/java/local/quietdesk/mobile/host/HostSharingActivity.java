@@ -388,14 +388,17 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         });
         content.addView(allow, spaced(8));
         Button settings = button("前往无障碍设置", true);
-        settings.setOnClickListener(v -> openAccessibilitySettings());
         content.addView(settings, spaced(8));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             Button guide = button("受限设置指引", false);
             guide.setOnClickListener(v -> showRestrictedSettingsGuide());
             content.addView(guide, spaced(8));
         }
-        showDetails("远端控制", content);
+        AlertDialog dialog = showDetails("远端控制", content);
+        settings.setOnClickListener(v -> {
+            dialog.dismiss();
+            openAccessibilitySettings();
+        });
     }
 
     private void openAccessibilitySettings() {
