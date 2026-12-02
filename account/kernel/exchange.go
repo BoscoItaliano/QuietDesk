@@ -60,14 +60,15 @@ type ExchangePeer struct {
 }
 
 type ExchangeDecision struct {
-	Policy      *wire.OrganizationSessionPolicy `json:"policy,omitempty"`
-	Mode        string                          `json:"mode"`
-	Action      string                          `json:"action"`
-	Scope       wire.CredentialScope            `json:"scope"`
-	ExpiresAt   int64                           `json:"exp"`
-	ExpiresInMS int64                           `json:"expiresInMs,omitempty"`
-	Session     string                          `json:"session,omitempty"`
-	Peer        ExchangePeer                    `json:"peer"`
+	OrganizationGrantID string                          `json:"organizationGrantId,omitempty"`
+	Policy              *wire.OrganizationSessionPolicy `json:"policy,omitempty"`
+	Mode                string                          `json:"mode"`
+	Action              string                          `json:"action"`
+	Scope               wire.CredentialScope            `json:"scope"`
+	ExpiresAt           int64                           `json:"exp"`
+	ExpiresInMS         int64                           `json:"expiresInMs,omitempty"`
+	Session             string                          `json:"session,omitempty"`
+	Peer                ExchangePeer                    `json:"peer"`
 }
 
 type ExchangeRejection struct {

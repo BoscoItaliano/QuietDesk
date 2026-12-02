@@ -73,3 +73,53 @@ func TestOrganizationsMigrationFromVersion21(t *testing.T) {
 		t.Fatalf("backup schema=%d (%v)", version, err)
 	}
 }
+
+func TestOrganizationAuditMigrationFromVersion24(t *testing.T) {
+	const previous = 24
+	root := t.TempDir()
+	path := filepath.Join(root, DatabaseName)
+	old, err := openDatabase(path, "rwc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	files, err := fs.Glob(migrations, "migrations/*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range files[:previous] {
+		ddl, err := migrations.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := old.Exec(string(ddl)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if _, err := old.Exec(`INSERT INTO meta VALUES('schema_version','24');
+		INSERT INTO audit (at,actor_kind,actor_id,action,target,ip,detail_json,account_id)
+		VALUES(1,'device','device','organization.grant.claimed','grant','','{"organizationId":"tenant","machineId":"machine"}','account'),
+		      (1,'device','device','session.report','device','','{"organizationId":"tenant","reason":"synthetic"}','account');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(t.Context(), root, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var resource, correlation, outcome string
+	err = db.QueryRow(`SELECT organization_resource,correlation_id,outcome FROM audit WHERE organization_id='tenant'`).
+		Scan(&resource, &correlation, &outcome)
+	if err != nil || resource != "machine" || correlation != "grant" || outcome != "ok" {
+		t.Fatalf("legacy organization audit was not retained: %q %q %q (%v)", resource, correlation, outcome, err)
+	}
+	var personal int
+	err = db.QueryRow(`SELECT count(*) FROM audit
+		WHERE action='session.report' AND organization_id IS NULL AND json_extract(detail_json,'$.reason')='synthetic'`).Scan(&personal)
+	if err != nil || personal != 1 {
+		t.Fatalf("legacy personal audit changed: %d (%v)", personal, err)
+	}
+}

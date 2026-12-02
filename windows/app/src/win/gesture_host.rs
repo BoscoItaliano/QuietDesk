@@ -24,13 +24,17 @@ struct TouchDevice {
 
 impl TouchDevice {
     fn open() -> Option<Self> {
+        Self::open_type(PT_TOUCH, 2)
+    }
+
+    fn open_type(kind: POINTER_INPUT_TYPE, count: u32) -> Option<Self> {
         // Windows 10 before 1809 can still load the app and negotiate ordinary mouse input.
         unsafe {
             let user = GetModuleHandleW(w!("user32.dll")).ok()?;
             let create: Create = std::mem::transmute(GetProcAddress(user, s!("CreateSyntheticPointerDevice"))?);
             let inject: Inject = std::mem::transmute(GetProcAddress(user, s!("InjectSyntheticPointerInput"))?);
             let destroy: Destroy = std::mem::transmute(GetProcAddress(user, s!("DestroySyntheticPointerDevice"))?);
-            let handle = create(PT_TOUCH, 2, POINTER_FEEDBACK_NONE);
+            let handle = create(kind, count, POINTER_FEEDBACK_NONE);
             if handle.is_invalid() {
                 return None;
             }
@@ -47,6 +51,10 @@ impl TouchDevice {
                 Anonymous: POINTER_TYPE_INFO_0 { touchInfo: POINTER_TOUCH_INFO { pointerInfo: pointer, ..Default::default() } },
             }
         });
+        self.send(&contacts)
+    }
+
+    fn send(&self, contacts: &[POINTER_TYPE_INFO]) -> bool {
         let send = || unsafe { (self.inject)(HSYNTHETICPOINTERDEVICE(self.handle as _), contacts.as_ptr(), contacts.len() as u32).as_bool() };
         if send() {
             return true;
@@ -473,5 +481,139 @@ mod tests {
         assert!(host.gesture(TrackpadGesture::Magnify(0.0), Some(ScrollPhase::Cancelled), 0.5, 0.5, false, Some(SCREEN)));
         assert_eq!(recorder.frames.len(), 1);
         assert!(host.check_at().is_none());
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FineInput {
+    pen: Option<Stroke>,
+    touch: Option<Stroke>,
+    check: Option<Instant>,
+    blocked: [bool; 2],
+}
+
+struct Stroke {
+    device: TouchDevice,
+    bounds: RECT,
+    foreground: isize,
+    origin: POINT,
+    kind: POINTER_INPUT_TYPE,
+    points: Vec<quietdesk_core::collaboration::Point>,
+}
+
+impl Stroke {
+    fn on_target(&self, display: Option<RECT>) -> bool {
+        display == Some(self.bounds) && self.origin == origin()
+            && unsafe { GetForegroundWindow().0 as isize == self.foreground }
+    }
+
+    fn position(&self, point: &quietdesk_core::collaboration::Point) -> POINT {
+        display_point(self.bounds, f64::from(point.x) / 10_000.0, f64::from(point.y) / 10_000.0)
+    }
+
+    fn contact(&self, point: &quietdesk_core::collaboration::Point, flags: POINTER_FLAGS) -> POINTER_TYPE_INFO {
+        let screen = self.position(point);
+        let pointer = POINTER_INFO {
+            pointerType: self.kind,
+            pointerId: u32::from(point.id) + 1,
+            pointerFlags: flags,
+            ptPixelLocation: POINT { x: screen.x - self.origin.x, y: screen.y - self.origin.y },
+            ..Default::default()
+        };
+        let details = if self.kind == PT_PEN {
+            POINTER_TYPE_INFO_0 { penInfo: POINTER_PEN_INFO {
+                pointerInfo: pointer,
+                penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+                pressure: (u32::from(point.pressure.unwrap()) * 1024 + 5000) / 10_000,
+                tiltX: i32::from(point.tilt_x.unwrap()) / 100,
+                tiltY: i32::from(point.tilt_y.unwrap()) / 100,
+                ..Default::default()
+            } }
+        } else {
+            POINTER_TYPE_INFO_0 { touchInfo: POINTER_TOUCH_INFO { pointerInfo: pointer, ..Default::default() } }
+        };
+        POINTER_TYPE_INFO { r#type: self.kind, Anonymous: details }
+    }
+
+    fn frame(&mut self, points: &[quietdesk_core::collaboration::Point]) -> bool {
+        let active = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+        let frame: Vec<_> = self.points.iter().filter(|old| !points.iter().any(|new| new.id == old.id))
+            .map(|old| self.contact(old, POINTER_FLAG_UP))
+            .chain(points.iter().map(|point| {
+                let action = if self.points.iter().any(|old| old.id == point.id) { POINTER_FLAG_UPDATE } else { POINTER_FLAG_DOWN };
+                self.contact(point, active | action)
+            })).collect();
+        if !frame.is_empty() && !self.device.send(&frame) {
+            return false;
+        }
+        self.points = points.to_vec();
+        true
+    }
+}
+
+impl Drop for Stroke {
+    fn drop(&mut self) {
+        self.frame(&[]);
+    }
+}
+
+impl FineInput {
+    pub fn apply(&mut self, surface: quietdesk_core::collaboration::Surface, points: &[quietdesk_core::collaboration::Point], display: Option<RECT>) {
+        use quietdesk_core::collaboration::Surface;
+        let (slot, kind, count, blocked) = match surface {
+            Surface::Pen => (&mut self.pen, PT_PEN, 1, &mut self.blocked[0]),
+            Surface::Touch => (&mut self.touch, PT_TOUCH, 10, &mut self.blocked[1]),
+            Surface::Annotation => return,
+        };
+        if points.is_empty() {
+            slot.take();
+            *blocked = false;
+            return;
+        }
+        if *blocked || display.is_none() || slot.as_ref().is_some_and(|stroke| !stroke.on_target(display)) {
+            slot.take();
+            *blocked = true;
+            return;
+        }
+        let starting = slot.is_none();
+        if starting {
+            let Some(device) = TouchDevice::open_type(kind, count) else { *blocked = true; return };
+            let foreground = unsafe { GetForegroundWindow() };
+            if foreground.is_invalid() {
+                *blocked = true;
+                return;
+            }
+            *slot = Some(Stroke { device, bounds: display.unwrap(), foreground: foreground.0 as isize, origin: origin(), kind, points: Vec::new() });
+        }
+        let stroke = slot.as_mut().unwrap();
+        // A new contact must land on the foreground window. Existing contacts retain Windows pointer capture.
+        let valid = points.iter().filter(|new| !stroke.points.iter().any(|old| new.id == old.id)).all(|point| unsafe {
+            GetAncestor(WindowFromPoint(stroke.position(point)), GA_ROOT).0 as isize == stroke.foreground
+        });
+        if !valid || !stroke.frame(points) {
+            slot.take();
+            *blocked = true;
+        }
+        if self.pen.is_some() || self.touch.is_some() {
+            self.check = Some(Instant::now() + Duration::from_millis(35));
+        }
+    }
+
+    pub fn check_at(&self) -> Option<Instant> {
+        self.check
+    }
+
+    pub fn check(&mut self, display: Option<RECT>) {
+        for (slot, blocked) in [&mut self.pen, &mut self.touch].into_iter().zip(&mut self.blocked) {
+            if slot.as_ref().is_some_and(|stroke| !stroke.on_target(display)) {
+                slot.take();
+                *blocked = true;
+            }
+        }
+        self.check = (self.pen.is_some() || self.touch.is_some()).then(|| Instant::now() + Duration::from_millis(35));
+    }
+
+    pub fn clear(&mut self) {
+        self.check(None);
     }
 }

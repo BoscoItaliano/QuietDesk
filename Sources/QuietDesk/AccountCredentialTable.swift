@@ -14,6 +14,7 @@ final class AccountCredentialTable: @unchecked Sendable {
     private struct Stored {
         let entry: Entry
         let expiry: Task<Void, Never>
+        let reportEnd: (@Sendable () -> Void)?
         var authorization: Task<Void, Never>?
         var controlConnection: UUID?
         var connections: [UUID: @Sendable (String) -> Void] = [:]
@@ -22,6 +23,7 @@ final class AccountCredentialTable: @unchecked Sendable {
             expiry.cancel()
             authorization?.cancel()
             for close in connections.values { close(reason) }
+            if controlConnection != nil { reportEnd?() }
         }
     }
 
@@ -33,7 +35,8 @@ final class AccountCredentialTable: @unchecked Sendable {
     deinit { removeAll(reason: "账号共享已停止") }
 
     func register(_ decision: AccountExchangeDecision, startedAt: ContinuousClock.Instant,
-                  existing credential: AccountSessionCredential? = nil) throws -> Entry? {
+                  existing credential: AccountSessionCredential? = nil,
+                  reportEnd: (@Sendable () -> Void)? = nil) throws -> Entry? {
         guard let lifetime = decision.expiresInMs, (1...Self.maximumLifetimeMS).contains(lifetime) else {
             throw DeskError.invalid("账号内核未返回有效的会话凭据期限")
         }
@@ -51,7 +54,7 @@ final class AccountCredentialTable: @unchecked Sendable {
                 catch { return }
                 self?.remove(id, reason: entry.mode == .organization ? "组织会话租约已到期，请联网后重新连接" : "账号会话凭据已到期")
             }
-            storage[id] = Stored(entry: entry, expiry: expiry)
+            storage[id] = Stored(entry: entry, expiry: expiry, reportEnd: reportEnd)
             return entry
         }
     }

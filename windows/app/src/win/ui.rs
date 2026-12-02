@@ -108,6 +108,8 @@ struct Main {
     local_identity: Option<DeviceIdentity>,
     viewer_name: Option<String>,
     extension_tools: super::session_tools::ToolView,
+    talk_pressed: Option<uuid::Uuid>,
+    annotations: std::collections::BTreeMap<uuid::Uuid, super::annotation::Overlay>,
     participants: Vec<Participant>,
     session_status: String,
     host_effects: quietdesk_core::messages::SessionEffectsState,
@@ -2298,6 +2300,28 @@ impl Main {
         self.set_text(SHARING_SUMMARY, "正在准备共享");
     }
 
+    fn talk_key(&mut self, down: bool, repeated: bool) -> bool {
+        use quietdesk_core::{session_permissions::SessionPermission, session_tools::HostToolCommand};
+        if down {
+            let Some(snapshot) = self.extension_tools.snapshot.filter(|snapshot| snapshot.permissions().contains(SessionPermission::TALK_TO_VIEWER)) else {
+                return false;
+            };
+            if !repeated && self.talk_pressed.is_none() && let Some(sharing) = &self.sharing {
+                if sharing.send(HostCommand::Tool(snapshot.session_id, HostToolCommand::TalkPressed(true))).is_ok() {
+                    self.talk_pressed = Some(snapshot.session_id);
+                }
+            }
+            true
+        } else if let Some(id) = self.talk_pressed.take() {
+            if let Some(sharing) = &self.sharing {
+                let _ = sharing.send(HostCommand::Tool(id, HostToolCommand::TalkPressed(false)));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     fn host_notice(&mut self, notice: HostNotice) {
         if self.sharing.is_none() {
             return;
@@ -2375,6 +2399,23 @@ impl Main {
                 self.viewer_name = Some(device.name);
                 self.show_session_status();
             }
+            HostNotice::Annotation(id, Some((bounds, points))) => {
+                if self.annotations.get(&id).is_some_and(|overlay| overlay.bounds() != bounds) {
+                    self.annotations.remove(&id);
+                }
+                if !self.annotations.contains_key(&id) {
+                    match super::annotation::Overlay::open(bounds) {
+                        Ok(overlay) => { self.annotations.insert(id, overlay); }
+                        Err(error) => self.update_session_status(format!("本机无法显示标注：{error}")),
+                    }
+                }
+                if let Some(overlay) = self.annotations.get_mut(&id) {
+                    overlay.add(points);
+                }
+            }
+            HostNotice::Annotation(id, None) => {
+                self.annotations.remove(&id);
+            }
             HostNotice::DisplayError(reason) => self.set_text(HOST_STATUS, &format!("无法读取显示器：{reason}")),
             HostNotice::Session(HostEvent::Streaming(stream)) => {
                 self.update_session_status(format!("正在共享 · {} × {} · {}", stream.width, stream.height, stream.settings.summary()));
@@ -2405,6 +2446,7 @@ impl Main {
             HostNotice::Session(HostEvent::Paused(true)) => self.update_session_status("控制端已暂停画面，连接保持".into()),
             HostNotice::Session(_) => {}
             HostNotice::Ended(reason) => {
+                self.talk_pressed = None;
                 self.host_effects = Default::default();
                 if self.end_lock.as_ref().is_some_and(|choice| !choice.is_armed()) {
                     self.message(HOST_LOCK_NEXT, BM_SETCHECK, 0, 0);
@@ -3324,6 +3366,11 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             return DefWindowProcW(window, message, wparam, lparam);
         };
         let workspace = &state.workspace;
+        if (message == WM_ACTIVATE && wparam.0 as u16 == WA_INACTIVE as u16) || message == WM_ENTERMENULOOP || message == WM_CANCELMODE {
+            if let Ok(mut main) = state.main.try_borrow_mut() {
+                main.talk_key(false, false);
+            }
+        }
         match message {
             WM_PAINT => {
                 workspace.paint();
@@ -3482,6 +3529,8 @@ unsafe fn run_window() -> windows::core::Result<()> {
             local_identity: local_device_id().map(|id| DeviceIdentity { id, name: device_display_name(&computer_name()) }),
             viewer_name: None,
             extension_tools: Default::default(),
+            annotations: Default::default(),
+            talk_pressed: None,
             participants: Vec::new(),
             session_status: String::new(),
             host_effects: Default::default(),
@@ -3534,6 +3583,13 @@ unsafe fn run_window() -> windows::core::Result<()> {
         }
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if matches!(message.message, WM_KEYDOWN | WM_KEYUP)
+                && message.wParam.0 == usize::from(windows::Win32::UI::Input::KeyboardAndMouse::VK_F8.0)
+                && GetAncestor(message.hwnd, GA_ROOT) == window
+                && state.main.borrow_mut().talk_key(message.message == WM_KEYDOWN, message.lParam.0 & (1 << 30) != 0)
+            {
+                continue;
+            }
             if workspace_enter(window, &message) || IsDialogMessageW(window, &message).as_bool() || canvas::dialog_message(&message) {
                 continue;
             }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/audit"
@@ -139,6 +140,8 @@ func (s *Service) WritePolicy(ctx context.Context, actor auth.Actor, req wire.Or
 		}
 		return s.Audit.Write(ctx, tx, audit.Entry{ActorKind: "device", ActorID: actor.DeviceUUID,
 			AccountID: actor.AccountID, IP: actor.IP, Action: "organization.policy.write", Target: req.TargetID,
+			OrganizationID: req.OrganizationID, Outcome: "ok", OrganizationResource: req.TargetID,
+			CorrelationID: req.OrganizationID + ":" + strconv.FormatInt(reply.Revision, 10),
 			Detail: map[string]any{"organizationId": req.OrganizationID, "scope": req.Scope, "version": reply.Revision,
 				"restoredVersion": req.RestoreVersion}})
 	})

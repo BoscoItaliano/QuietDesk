@@ -113,6 +113,9 @@ pub enum ViewerCommand {
     DesktopAction(RemoteDesktopAction),
     Tool(SessionToolCommand),
     Collaboration(CollaborationCommand),
+    TalkPressed(bool),
+    ListenToVoice(bool),
+    Surface(crate::collaboration::Surface, crate::collaboration::SurfaceUpdate, MediaStreamId),
     Disconnect,
 }
 
@@ -198,6 +201,7 @@ pub enum ViewerEvent {
     SessionUnlock(SessionUnlockResult),
     DesktopAction(DesktopActionResult),
     Tool(SessionToolEvent),
+    Annotation { stream: MediaStreamId, generation: u32, points: Option<Vec<crate::collaboration::Point>> },
 }
 
 /// Why a session ended.
@@ -232,6 +236,9 @@ pub trait ViewerPlatform {
     fn collaboration_negotiated(&mut self, _capabilities: &SessionCapabilities) {}
     fn collaboration_canvas(&mut self, _canvas: Option<VideoStreamState>) {}
     fn collaboration_effects(&mut self, _effects: Vec<Effect>) {}
+    fn start_voice_capture(&mut self, _epoch: std::num::NonZeroU32) -> Result<crate::audio_session::AudioCapture> {
+        Err(DeskError::platform("本机麦克风不可用"))
+    }
 
     fn session_capabilities(&self) -> &[SessionCapability] {
         &[]
@@ -313,6 +320,10 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     newest_canvas: Option<std::num::NonZeroU32>,
     last_canvas_binding: Option<(std::num::NonZeroU32, MediaStreamId)>,
     presented: Option<(MediaStreamId, i64, i64)>,
+    collaboration: Option<crate::collaboration::Receiver>,
+    voice: crate::collaboration::Voice,
+    listen_to_voice: bool,
+    collaboration_started: Instant,
     peer: &'a PeerHandle,
     platform: &'a mut P,
     hello: Option<Hello>,
@@ -391,6 +402,10 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         newest_canvas: None,
         last_canvas_binding: None,
         presented: None,
+        collaboration: None,
+        voice: Default::default(),
+        listen_to_voice: false,
+        collaboration_started: Instant::now(),
         peer: &peer,
         video_capabilities: platform.video_capabilities(),
         tracks_tool_replies: platform.tracks_tool_replies(),
@@ -433,7 +448,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     };
     let hello_by = Instant::now() + HELLO_TIMEOUT;
     let end = loop {
-        let collaboration_by = session.mobile_collaboration.as_ref().and_then(CollaborationReceiver::deadline)
+        let collaboration_by = session.mobile_collaboration.as_ref().and_then(CollaborationReceiver::next_expiry)
             .map(|ms| session.mobile_collaboration_started + Duration::from_millis(ms));
         let settings_by = session.pending_settings.as_ref().map(|request| request.sent + SETTINGS_REPLY_TIMEOUT);
         let media_by = session.media.as_ref().and_then(ViewerMedia::deadline);
@@ -446,11 +461,18 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let tool_by = session.tools.deadline().map(Instant::from_std);
         let fragment_by = session.udp_receiver.as_ref().map(|receiver| receiver.poll_at);
         let bulk = session.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
+        let voice_by = session.collaboration.as_ref().and_then(crate::collaboration::Receiver::next_expiry)
+            .map(|time| session.collaboration_started + Duration::from_millis(time));
         let outcome = tokio::select! {
             _ = tokio::time::sleep_until(collaboration_by.unwrap_or(hello_by)), if collaboration_by.is_some() => {
                 session.sync_collaboration();
                 Ok(())
             }
+            _ = tokio::time::sleep_until(voice_by.unwrap_or(hello_by)), if voice_by.is_some() => {
+                session.refresh_collaboration();
+                Ok(())
+            }
+            voice = session.voice.next() => session.voice_capture_event(voice),
             _ = tokio::time::sleep_until(tool_by.unwrap_or(hello_by)), if tool_by.is_some() => {
                 if let Some(event) = session.tools.expire_summary() {
                     session.platform.event(ViewerEvent::Tool(event));
@@ -553,6 +575,8 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     if let Some(receiver) = &mut session.mobile_collaboration {
         session.platform.collaboration_effects(receiver.configure(None, SessionPermission::default(), 0));
     }
+    let _ = session.voice.release(session.tools.snapshot().map(|snapshot| snapshot.revision), &peer);
+    session.voice.stop_playback();
     while !session.pending_desktop_actions.is_empty() {
         session.expire_desktop_action();
     }
@@ -580,6 +604,88 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
 }
 
 impl<P: ViewerPlatform> ViewerSession<'_, P> {
+    fn collaboration_canvas(&self) -> Option<(u32, MediaStreamId)> {
+        let state = self.stream?;
+        let stream = state.canvas_binding?;
+        let (current, _) = self.media.as_ref()?.quality_route()?;
+        (!self.paused && self.display_request.is_none() && current == stream).then_some((state.canvas_generation?.get(), stream))
+    }
+
+    fn hold_voice(&mut self, held: bool) -> Result<()> {
+        let Some(snapshot) = self.tools.snapshot() else { return Ok(()) };
+        if !held {
+            if self.voice.held() {
+                self.platform.event(ViewerEvent::Tool(SessionToolEvent::Status("麦克风已关闭".into())));
+            }
+            return self.voice.release(Some(snapshot.revision), self.peer);
+        }
+        if self.capabilities.supports(SessionCapability::TalkToHost)
+            && snapshot.permissions().contains(SessionPermission::VIEW | SessionPermission::TALK_TO_HOST)
+            && let Err(error) = self.voice.hold(|epoch| self.platform.start_voice_capture(epoch))
+        {
+            self.platform.event(ViewerEvent::Tool(SessionToolEvent::Status(error.to_string())));
+        }
+        Ok(())
+    }
+
+    fn voice_capture_event(&mut self, event: crate::audio_session::CaptureEvent) -> Result<()> {
+        let Some(snapshot) = self.tools.snapshot() else { return self.voice.release(None, self.peer) };
+        if !snapshot.permissions().contains(SessionPermission::VIEW | SessionPermission::TALK_TO_HOST) {
+            return self.voice.release(Some(snapshot.revision), self.peer);
+        }
+        let ready = matches!(event, crate::audio_session::CaptureEvent::Ready);
+        match self.voice.deliver(event, snapshot.revision, self.peer) {
+            Ok(()) if ready => self.platform.event(ViewerEvent::Tool(SessionToolEvent::Status("麦克风已开启 · 松开 F8 关闭".into()))),
+            Err(error) => {
+                self.voice.release(Some(snapshot.revision), self.peer)?;
+                self.platform.event(ViewerEvent::Tool(SessionToolEvent::Status(error.to_string())));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn refresh_collaboration(&mut self) {
+        use crate::collaboration::Effect;
+        let canvas = self.collaboration_canvas().map_or(0, |(canvas, _)| canvas);
+        let Some(receiver) = &mut self.collaboration else { return };
+        let snapshot = self.tools.snapshot();
+        let grants = snapshot.map(|snapshot| snapshot.permissions()).unwrap_or_default();
+        let local = if self.listen_to_voice { grants } else { grants.removing(SessionPermission::TALK_TO_VIEWER) };
+        let mut effects = receiver.configure(snapshot, local, canvas);
+        effects.extend(receiver.expire(self.collaboration_started.elapsed().as_millis() as u64));
+        if effects.contains(&Effect::StopTalk) {
+            self.voice.stop_playback();
+        }
+        if !grants.contains(SessionPermission::VIEW | SessionPermission::TALK_TO_HOST) {
+            let _ = self.voice.release(snapshot.map(|snapshot| snapshot.revision), self.peer);
+        }
+    }
+
+    fn receive_collaboration(&mut self, message: &Message) -> Result<()> {
+        use crate::collaboration::Effect;
+        self.refresh_collaboration();
+        let canvas = self.collaboration_canvas();
+        let Some(receiver) = &mut self.collaboration else { return Ok(()) };
+        for effect in receiver.receive(message, self.collaboration_started.elapsed().as_millis() as u64)? {
+            let points = match effect {
+                Effect::Draw(points) => Some(points),
+                Effect::Clear => None,
+                voice => {
+                    if let Err(error) = self.voice.play(voice, |epoch| self.platform.start_audio_playback(epoch, false)) {
+                        self.voice.stop_playback();
+                        self.platform.event(ViewerEvent::Tool(SessionToolEvent::Status(error.to_string())));
+                    }
+                    continue;
+                }
+            };
+            if let Some((generation, stream)) = canvas {
+                self.platform.event(ViewerEvent::Annotation { stream, generation, points });
+            }
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, message: Message) -> Result<()> {
         let Some(hello) = &self.hello else {
             return self.connected(initial_hello(&message)?);
@@ -594,6 +700,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                         || access.required_permission(MessageKind::TalkControl, false).is_some())
                 {
                     self.mobile_collaboration = Some(CollaborationReceiver::new(access));
+                } else if !self.platform.manages_collaboration() && crate::collaboration::negotiated(&self.capabilities) {
+                    self.collaboration = Some(CollaborationReceiver::new(access));
                 }
             }
             MessageKind::AnnotationUpdate | MessageKind::PenUpdate | MessageKind::TouchUpdate
@@ -616,6 +724,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                         if self.talk.as_ref().is_some_and(|(revision, _, _)| self.tools.snapshot().is_none_or(|snapshot| snapshot.revision != *revision)) {
                             self.stop_talk()?;
                         }
+                        self.refresh_collaboration();
                         let notice = self.tools.cancel_on_policy(self.peer);
                         self.report_recording(notice)?;
                         if allowed_input && !grants.contains(SessionPermission::INPUT) {
@@ -628,6 +737,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     }
                 }
             }
+            MessageKind::AnnotationUpdate | MessageKind::TalkControl | MessageKind::TalkFrame => self.receive_collaboration(&message)?,
             MessageKind::RecordingDecision | MessageKind::RecordingStop => {
                 let notice = self.tools.receive_recording(&message, self.peer, |track| self.platform.open_recording(track));
                 self.report_recording(notice)?;
@@ -1550,6 +1660,22 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     self.pending_desktop_actions.push_back((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
                 }
                 self.peer.send(&Message::json(MessageKind::DesktopActionRequest, &req)?)
+            }
+            ViewerCommand::TalkPressed(held) => self.hold_voice(held),
+            ViewerCommand::ListenToVoice(enabled) => {
+                self.listen_to_voice = enabled;
+                self.refresh_collaboration();
+                Ok(())
+            }
+            ViewerCommand::Surface(surface, update, stream) => {
+                use crate::collaboration::{Access, Packet};
+                if self.collaboration_canvas() == Some((update.canvas, stream))
+                    && let Some(required) = Access::new(&self.capabilities).required_permission(surface.kind(), true)
+                    && self.tools.snapshot().is_some_and(|snapshot| snapshot.revision == update.revision && snapshot.permissions().contains(required))
+                {
+                    self.peer.send(&Packet::Surface(surface, update).message()?)?;
+                }
+                Ok(())
             }
             ViewerCommand::Tool(SessionToolCommand::StartRecording { path, remote_audio }) => {
                 if self.paused || self.pending_pause.is_some() || remote_audio && !self.audio.playing() {

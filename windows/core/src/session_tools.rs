@@ -24,7 +24,7 @@ pub const INTERACTIVE_CAPABILITIES: &[SessionCapability] = &[
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionToolEvent {
-    Permissions { snapshot: SessionPermissionSnapshot, chat: bool, summary: bool, recording: bool },
+    Permissions { snapshot: SessionPermissionSnapshot, chat: bool, summary: bool, recording: bool, annotation: bool, pen: bool, touch: bool, talk_to_host: bool, talk_to_viewer: bool },
     Chat(SessionChatEvent),
     LocalChatConsent(bool),
     ChatSent(String),
@@ -50,6 +50,12 @@ pub enum HostToolCommand {
     ChatConsent(bool),
     ChatText(String),
     AllowSummary(bool),
+    AllowAnnotation(bool),
+    AllowPen(bool),
+    AllowTouch(bool),
+    AllowTalkToHost(bool),
+    AllowTalkToViewer(bool),
+    TalkPressed(bool),
     AllowRecording(bool),
     DecideRecording(RecordingTicket, bool),
     StopRecordingTicket(RecordingTicket),
@@ -121,13 +127,24 @@ impl HostTools {
             chat: self.chat.is_some(),
             summary: caps.supports(SessionCapability::SystemSummary),
             recording: self.recording.is_some(),
+            annotation: caps.supports(SessionCapability::Annotation),
+            pen: caps.supports(SessionCapability::PenInput),
+            touch: caps.supports(SessionCapability::TouchInput),
+            talk_to_host: caps.supports(SessionCapability::TalkToHost),
+            talk_to_viewer: caps.supports(SessionCapability::TalkToViewer),
         }
     }
 
     pub fn update(&mut self, input: bool, clipboard: bool) {
         if !self.shared_policy {
-            self.gate.replace_grants(CONTROL_GRANT | CLIPBOARD_GRANT, control_grants(input, clipboard));
+            let managed = CONTROL_GRANT | CLIPBOARD_GRANT;
+            let contacts = SessionPermission::PEN | SessionPermission::TOUCH;
+            self.gate.replace_grants(if input { managed } else { managed | contacts }, control_grants(input, clipboard));
         }
+    }
+
+    pub fn allow_collaboration(&mut self, permission: SessionPermission, allowed: bool) {
+        self.gate.set_grant(permission, allowed);
     }
 
     pub fn allow_summary(&mut self, allowed: bool) {
@@ -303,7 +320,7 @@ impl ViewerTools {
                 {
                     summary.cancel();
                 }
-                Some(SessionToolEvent::Permissions { snapshot, chat: self.chat.is_some(), summary: self.summary.is_some(), recording: self.consent.is_some() })
+                Some(SessionToolEvent::Permissions { snapshot, chat: self.chat.is_some(), summary: self.summary.is_some(), recording: self.consent.is_some(), annotation: caps.supports(SessionCapability::Annotation), pen: caps.supports(SessionCapability::PenInput), touch: caps.supports(SessionCapability::TouchInput), talk_to_host: caps.supports(SessionCapability::TalkToHost), talk_to_viewer: caps.supports(SessionCapability::TalkToViewer) })
             }
             MessageKind::SessionChat => {
                 let allowed = self.allowed(SessionPermission::CHAT);

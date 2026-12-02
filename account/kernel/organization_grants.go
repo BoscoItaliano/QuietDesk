@@ -104,7 +104,7 @@ func (k *Kernel) hostOrganizationProofLocked(ctx context.Context, id string, s *
 	s.phase, s.peer, s.decisionExpiry = hostWaitDecision, peer, exp
 	s.organizationGrant = organizationHostGrant{id: lease.ID, policy: lease.Policy, peer: peer, generation: k.generation, deadline: deadline}
 	return ExchangeStep{Decision: &ExchangeDecision{
-		Mode: "organization", Policy: lease.Policy, Action: "confirm", Scope: wire.ScopeDesktop, ExpiresAt: exp, ExpiresInMS: ms,
+		OrganizationGrantID: lease.ID, Mode: "organization", Policy: lease.Policy, Action: "confirm", Scope: wire.ScopeDesktop, ExpiresAt: exp, ExpiresInMS: ms,
 		Peer: ExchangePeer{ExchangeTarget: targetFromCert(peer), AccountID: peer.AccountID, SameAccount: peer.AccountID == k.state.Account.ID},
 	}}, nil
 }
@@ -213,4 +213,17 @@ func (k *Kernel) WriteOrganizationPolicy(ctx context.Context, req wire.Organizat
 	}
 	err = k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationPolicyWritePath, req, &reply)
 	return reply, err
+}
+
+func (k *Kernel) ReportOrganizationEnd(ctx context.Context, req wire.OrganizationGrantEnd) error {
+	if !wire.ValidUUID(req.ID) {
+		return ErrInvalid
+	}
+	active, err := k.activeSession()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, organizationCheckTimeout)
+	defer cancel()
+	return k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationGrantEndPath, req, &wire.EmptyRequest{})
 }

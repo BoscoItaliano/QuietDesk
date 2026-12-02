@@ -18,6 +18,7 @@ type organizationView struct {
 	InviteCode string
 	Back       string
 	NextURL    string
+	Activity   *activityView
 }
 
 func organizationURL(id, view, after, machine string) string {
