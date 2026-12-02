@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import QuietDeskCore
 
@@ -83,6 +84,9 @@ struct MacViewerSessionToolsControls: View {
                 SessionChatControls(localConsent: tools.localChatConsent, peerConsent: tools.peerChatConsent,
                                     transcript: tools.transcript, consent: tools.setChatConsent, send: tools.sendChat)
             }
+            if tools.hasRecording {
+                MacRecordingControls(tools: tools)
+            }
             if tools.hasSummary, tools.allows(.systemSummary) {
                 Button(tools.summaryPending ? "正在获取系统摘要…" : "获取远端系统摘要") {
                     do { try tools.requestSummary(); summaryError = nil }
@@ -117,6 +121,76 @@ struct MacViewerSessionToolsControls: View {
                           summary.logicalProcessors.map { "\($0) 个逻辑处理器" },
                           summary.memoryMiB.map { "\($0) MiB 内存" }]
             return labels.compactMap { $0 }.joined(separator: "\n")
+        }
+    }
+}
+
+
+struct MacRecordingControls: View {
+    @ObservedObject var tools: ViewerSessionTools
+    @State private var failure: String?
+    @State private var choosingFolder = false
+
+    var body: some View {
+        DisclosureGroup("本地录制") {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("保存视频画面。包含视频内已有的光标，不包含独立光标、远端声音或麦克风。")
+                    .foregroundStyle(DeskPalette.secondary)
+                if let status = tools.recordingState.label { Text(status) }
+                if let failure { Text(failure) }
+                if tools.recordingState.canStop {
+                    Button("停止录制", role: .destructive) { tools.stopRecording() }
+                } else {
+                    Button("选择保存文件夹并请求录制…", action: chooseFolder)
+                        .disabled(!tools.mayRequestRecording || choosingFolder)
+                }
+                if !tools.recordingURLs.isEmpty {
+                    Button("在访达中显示已保存的录制（\(tools.recordingURLs.count)）") {
+                        NSWorkspace.shared.activateFileViewerSelecting(tools.recordingURLs)
+                    }
+                }
+            }
+            .padding(.vertical, 6)
+        }
+    }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "选择会话录制保存文件夹"
+        panel.prompt = "选择文件夹"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        choosingFolder = true
+        panel.begin { result in
+            choosingFolder = false
+            guard result == .OK, let directory = panel.url else { return }
+            do { try tools.requestRecording(directory: directory); failure = nil }
+            catch { failure = error.localizedDescription }
+        }
+    }
+}
+
+struct MacRecordingStatus: View {
+    @ObservedObject var tools: ViewerSessionTools
+    var previousSession = false
+
+    var body: some View {
+        if let status = tools.recordingState.label {
+            HStack(spacing: 8) {
+                Label(status, systemImage: "record.circle")
+                if tools.recordingState.canStop {
+                    Button("停止") { tools.stopRecording() }
+                        .accessibilityLabel("停止会话录制")
+                } else if previousSession && !tools.recordingURLs.isEmpty {
+                    Button("显示文件") {
+                        NSWorkspace.shared.activateFileViewerSelecting(tools.recordingURLs)
+                    }
+                }
+            }
+            .font(.callout)
+            .padding(8)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
         }
     }
 }

@@ -48,6 +48,7 @@ final class HostInputGate: @unchecked Sendable {
 final class HostSession {
     let extensions = AppleSessionExtensions()
     var tools: MacHostSessionTools?
+    var recordingNoticePanel: RecordingNoticePanel?
     let inputGate: HostInputGate
     private let key: PairingKey?
     var authenticatedCredentialID: UUID? { key?.approvedConnectionID }

@@ -558,9 +558,13 @@ final class DeskModel: ObservableObject, Identifiable {
         let reply: CheckedContinuation<AccountHostApproval, Never>
     }
     @Published private var pendingAccountApproval: PendingAccountApproval?
-    private var hostApprovalBlocksInput: Bool { pendingAccountApproval != nil || portMappings.hostApprovalPending }
+    private var hostApprovalBlocksInput: Bool {
+        if case .requested = hostSession.tools?.recordingNotice { return true }
+        return pendingAccountApproval != nil || portMappings.hostApprovalPending
+    }
     private var hostApprovalBlockReason: String {
-        pendingAccountApproval != nil ? "本机正在确认账号连接" : "本机正在确认端口映射"
+        if case .requested = hostSession.tools?.recordingNotice { return "本机正在确认录制请求" }
+        return pendingAccountApproval != nil ? "本机正在确认账号连接" : "本机正在确认端口映射"
     }
     private var mappingServer: PortMappingHost?
     private let fileTransferIngress = FileTransferHostIngress()
@@ -2882,6 +2886,10 @@ final class DeskModel: ObservableObject, Identifiable {
                     targetID: self.trafficHistoryStore.localDeviceID?.uuidString ?? "local-mac")
                 let tools = MacHostSessionTools(binding: toolBinding)
                 host.tools = tools
+                tools.onRecordingNotice = { [weak self, weak host] notice in
+                    guard let self, let host else { return }
+                    self.updateHostRecordingNotice(notice, host: host)
+                }
                 tools.register(in: host.extensions) { [weak candidate] message in candidate?.send(message) }
                 host.extensions.registerLegacy(.controlStatus) { [weak self, weak candidate] message in
                     guard let self, let candidate else { return }
@@ -4341,12 +4349,17 @@ final class DeskModel: ObservableObject, Identifiable {
         channel.configureReliableData { [weak media] in media?.sendReliableData($0) }
         renderer.reportDecodeTime { [weak media] milliseconds in media?.recordComputeTiming(decodeMilliseconds: milliseconds) }
         let export = connectionDiagnostics?.anonymousExport
-        media.onVideo = { [weak renderer] frame, completion in
+        media.onVideo = { [weak renderer, weak viewer] frame, completion in
+            let receivedAt = SessionClock.uptime
             guard let renderer else { completion(false); return }
             channel.mediaFrameReceived(frame.header)
             renderer.receive(frame) { succeeded in
-                if succeeded, channel.recordFrame(), frame.header.isIDR {
-                    export?.update { $0.codec = frame.packet.codec }
+                if succeeded, channel.recordFrame() {
+                    if frame.header.isIDR { export?.update { $0.codec = frame.packet.codec } }
+                    DispatchQueue.main.async { [weak viewer] in
+                        viewer?.tools.record(frame.packet, stream: frame.header.stream,
+                                             frameID: frame.header.frameID, receivedAt: receivedAt)
+                    }
                 }
                 completion(succeeded)
             }
@@ -5856,10 +5869,32 @@ final class DeskModel: ObservableObject, Identifiable {
 
     var hostSessionTools: MacHostSessionTools? { hostSession.tools }
     var viewerSessionTools: ViewerSessionTools { viewerSession.tools }
+    @Published private(set) var previousRecordingTools: ViewerSessionTools?
+
+    private func updateHostRecordingNotice(_ notice: MacHostSessionTools.RecordingNotice?, host: HostSession) {
+        syncHostInputGate(host)
+        guard let notice else {
+            host.recordingNoticePanel?.dismiss()
+            host.recordingNoticePanel = nil
+            return
+        }
+        if case .requested = notice {
+            guard !ScreenLockState.isLockedOnConsole, host.peer != nil else {
+                host.tools?.stopRecording()
+                return
+            }
+            host.suspendInput()
+        }
+        let panel = host.recordingNoticePanel ?? RecordingNoticePanel()
+        host.recordingNoticePanel = panel
+        panel.show(notice, decide: { [weak tools = host.tools] ticket, allow in
+            try? tools?.decideRecording(ticket, allow: allow)
+        }, stop: { [weak tools = host.tools] in tools?.stopRecording() })
+    }
 
     private func refreshHostToolPermissions() {
         guard let tools = hostSession.tools, connected else { return }
-        var grants: SessionPermission = [.view, .chat, .systemSummary]
+        var grants: SessionPermission = [.view, .chat, .systemSummary, .recording]
         if hostSession.canControl { grants.insert(.input) }
         if clipboardEnabled {
             grants.formUnion([.clipboardToHost, .clipboardToViewer])
@@ -6106,7 +6141,16 @@ final class DeskModel: ObservableObject, Identifiable {
                     supportsUpdateRestart: viewerSession.hostUpdateRestartNegotiated ? true : nil).message())
             }
             if viewerSession.usesRelayControl { relayFallbackAttempted = false; relayFallbackCooldown.reset() }
-            dataChannel?.configureVideo(canvas.makeVideoReceiver(diagnostics: performanceDiagnostics))
+            let videoReceiver = canvas.makeVideoReceiver(diagnostics: performanceDiagnostics)
+            dataChannel?.configureVideo { [weak viewer = viewerSession] packet, acknowledge in
+                let receivedAt = SessionClock.uptime
+                videoReceiver(packet) {
+                    acknowledge()
+                    DispatchQueue.main.async { [weak viewer] in
+                        viewer?.tools.record(packet, receivedAt: receivedAt)
+                    }
+                }
+            }
             viewerSession.mappingRecordID = currentRecordID ?? target?.recordID
             viewerSession.mappingHostDeviceID = hello.deviceID
             connected = true
@@ -8504,6 +8548,7 @@ final class DeskModel: ObservableObject, Identifiable {
         if mode == .viewer, target != nil, sessionInputSuspended { freshFrameRequiredOnReconnect = true }
         let oldViewer = viewerSession
         oldViewer.extensions.end()
+        if oldViewer.tools.recordingState.label != nil { previousRecordingTools = oldViewer.tools }
         oldViewer.helloDeadline.cancel()
         oldViewer.media?.stop()
         oldViewer.mediaReceiver?.stop()

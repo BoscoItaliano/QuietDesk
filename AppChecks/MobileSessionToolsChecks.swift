@@ -103,41 +103,37 @@ struct MobileSessionToolsChecks {
         let viewer = AppleSessionExtensions()
         var outbound: [Message] = []
         tools.register(in: viewer, send: { outbound.append($0) }, permissionsChanged: { _ in })
-        var host = SessionCapabilities.host(local: [.sessionPermissions, .recordingConsent])
-        guard let offer = viewer.beginViewer(hostAdvertised: true), let reply = try host.receive(offer.payload) else {
+        let hostExtensions = AppleSessionExtensions()
+        let host = MacHostSessionTools(binding: .init(actorID: "viewer", targetID: "host"))
+        var replies: [Message] = []
+        host.register(in: hostExtensions) { replies.append($0) }
+        host.setPermissions([.view, .recording])
+        hostExtensions.beginHost(advertised: true)
+        guard let offer = viewer.beginViewer(hostAdvertised: true) else {
             throw Failure(detail: "No recording offer")
         }
-        func deliver(_ message: Message) throws {
-            _ = try viewer.receive(message, reply: { _ in })
+        _ = try hostExtensions.receive(offer, reply: { replies.append($0) })
+        try host.negotiated()
+        func deliverReplies() throws {
+            while !replies.isEmpty { _ = try viewer.receive(replies.removeFirst(), reply: { _ in }) }
         }
-        try deliver(reply)
-        let binding = SessionPermissionBinding(actorID: "viewer", targetID: "host")
-        let gate = SessionPermissionGate(binding: binding, permissions: [.view, .recording])
-        func snapshot() throws {
-            guard let snapshot = try gate.snapshot.message(using: host) else {
-                throw Failure(detail: "Missing snapshot")
-            }
-            try deliver(snapshot)
+        func deliverRequests() throws {
+            while !outbound.isEmpty { _ = try hostExtensions.receive(outbound.removeFirst(), reply: { _ in }) }
         }
-        try snapshot()
-        guard var consent = RecordingConsent(sessionID: binding.sessionID, role: .host, capabilities: host) else {
-            throw Failure(detail: "No host recording")
-        }
+        try deliverReplies()
+        defer { hostExtensions.end() }
         let packets = try await makeRecordingFrames()
         func startRequest() throws -> RecordingTicket {
             try tools.requestRecording()
-            guard !outbound.isEmpty,
-                  case .requested(let ticket, let audio) = try consent.receive(outbound.removeFirst()) else {
-                throw Failure(detail: "Missing recording request")
+            try deliverRequests()
+            guard case .requested(let ticket) = host.recordingNotice else {
+                throw Failure(detail: "Host did not receive a video recording request")
             }
-            try check(!audio, "Video recording must not request audio")
             return ticket
         }
         func decide(_ allow: Bool, ticket: RecordingTicket) throws {
-            guard let decision = try consent.decide(ticket, allow: allow) else {
-                throw Failure(detail: "Host did not produce a decision")
-            }
-            try deliver(decision)
+            try host.decideRecording(ticket, allow: allow)
+            try deliverReplies()
         }
 
         let refused = try startRequest()
@@ -148,6 +144,8 @@ struct MobileSessionToolsChecks {
         try check(!FileManager.default.fileExists(atPath: recordingDirectory.path), "Refused consent wrote a file")
 
         let approved = try startRequest()
+        try host.decideRecording(refused, allow: true)
+        try check(host.recordingNotice == .requested(approved) && replies.isEmpty, "Stale approval touched a new request")
         let oldFrameTime = SessionClock.uptime
         try await Task.sleep(for: .milliseconds(5))
         try decide(true, ticket: approved)
@@ -159,16 +157,46 @@ struct MobileSessionToolsChecks {
             try await Task.sleep(for: .milliseconds(12))
         }
         try check(tools.recordingState == .recording(.h264), "Valid video encoded no samples")
-        gate.replace([.view])
-        try snapshot()
+        // The next encoded format closes the old movie before any new-format samples are written.
+        let changed = try await makeRecordingFrames(width: 480, height: 320)
+        tools.record(changed[0], receivedAt: SessionClock.uptime)
+        let formatDeadline = ContinuousClock.now + .seconds(5)
+        while tools.recordingState == .recording(.h264), ContinuousClock.now < formatDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try check(tools.recordingState == .awaitingFrame && tools.recordingURLs.count == 1,
+                  "Resolution change did not close the first movie")
+        let changedBase = SessionClock.uptime
+        for (index, packet) in changed.enumerated() {
+            tools.record(packet, receivedAt: changedBase + Double(index) / 30)
+            try await Task.sleep(for: .milliseconds(12))
+        }
+        host.setPermissions([.view])
+        try deliverReplies()
         try check(!tools.recordingState.canStop && !tools.mayRequestRecording, "Permission withdrawal left writes active")
-        try check(try consent.receive(outbound.removeFirst()) == .stopped, "Host did not receive a stop on revoke")
+        try deliverRequests()
+        try check(host.recordingNotice == nil, "Host retained notice after revoke")
         tools.record(packets[0], receivedAt: base + 1)
         let deadline = ContinuousClock.now + .seconds(5)
         while tools.recordingState == .finalizing, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(30))
         }
-        try check(tools.recordingURLs.count == 1, "Finalize did not produce exactly one movie")
+        try check(tools.recordingURLs.count == 2, "Finalize did not save both segments")
+        let changedAsset = AVURLAsset(url: tools.recordingURLs[1])
+        guard let changedTrack = try await changedAsset.loadTracks(withMediaType: .video).first else {
+            throw Failure(detail: "Changed segment has no video track")
+        }
+        let actualSize = try await changedTrack.load(.naturalSize)
+        try check(actualSize == CGSize(width: 480, height: 320),
+                  "Second movie has the wrong resolution")
+        let changedReader = try AVAssetReader(asset: changedAsset)
+        let changedOutput = AVAssetReaderTrackOutput(track: changedTrack, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        changedReader.add(changedOutput)
+        try check(changedReader.startReading() && changedOutput.copyNextSampleBuffer() != nil,
+                  "Changed segment could not decode from its first frame")
+        changedReader.cancelReading()
         let movie = tools.recordingURLs[0]
         let asset = AVURLAsset(url: movie)
         let tracks = try await asset.loadTracks(withMediaType: .video)
@@ -193,8 +221,8 @@ struct MobileSessionToolsChecks {
 
         try FileManager.default.removeItem(at: recordingDirectory)
         try Data("blocks directory creation".utf8).write(to: recordingDirectory)
-        gate.replace([.view, .recording])
-        try snapshot()
+        host.setPermissions([.view, .recording])
+        try deliverReplies()
         let blocked = try startRequest()
         try decide(true, ticket: blocked)
         tools.record(packets[0], receivedAt: SessionClock.uptime)
@@ -202,15 +230,16 @@ struct MobileSessionToolsChecks {
             throw Failure(detail: "Storage failure did not stop the recording")
         }
         try check(reason.contains("写入失败"), "Storage failure was reported as an ordinary stop")
-        try check(try consent.receive(outbound.removeFirst()) == .stopped, "Storage failure did not clear host consent")
+        try deliverRequests()
+        try check(host.recordingNotice == nil, "Storage failure did not clear host consent")
         viewer.end()
-        print("Mobile recording: refused, waiting, stale sample, revoke, decoded \(count) H.264 frames, no audio, storage failure")
+        print("Mobile recording: refused, waiting, stale sample, revoke, decoded \(count) H.264 frames, no audio, resolution segments, storage failure")
     }
 
-    private static func makeRecordingFrames() async throws -> [VideoPacket] {
+    private static func makeRecordingFrames(width: Int = 320, height: Int = 240) async throws -> [VideoPacket] {
         let count = 8
         let settings = StreamSettings(longestEdge: 1280, framesPerSecond: 30, megabits: 4)
-        let encoder = try VideoEncoder(width: 320, height: 240, settings: settings, codec: .h264)
+        let encoder = try VideoEncoder(width: width, height: height, settings: settings, codec: .h264)
         defer { encoder.stop() }
         return try await withCheckedThrowingContinuation { continuation in
             let collector = RecordingFrameCollector(remaining: count, continuation: continuation)
@@ -221,14 +250,14 @@ struct MobileSessionToolsChecks {
             do {
                 for index in 0..<count {
                     var storage: CVPixelBuffer?
-                    let status = CVPixelBufferCreate(nil, 320, 240, kCVPixelFormatType_32BGRA,
+                    let status = CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA,
                                                     [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &storage)
                     guard status == kCVReturnSuccess, let pixelBuffer = storage else {
                         throw Failure(detail: "Fixture pixel buffer allocation failed")
                     }
                     CVPixelBufferLockBaseAddress(pixelBuffer, [])
                     if let bytes = CVPixelBufferGetBaseAddress(pixelBuffer) {
-                        memset(bytes, Int32(index * 23), CVPixelBufferGetBytesPerRow(pixelBuffer) * 240)
+                        memset(bytes, Int32(index * 23), CVPixelBufferGetBytesPerRow(pixelBuffer) * height)
                     }
                     CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
                     try encoder.encode(pixelBuffer, time: CMTime(value: Int64(index), timescale: 30),

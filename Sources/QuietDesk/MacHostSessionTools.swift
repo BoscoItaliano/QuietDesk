@@ -8,6 +8,18 @@ final class MacHostSessionTools: ObservableObject {
     @Published private(set) var peerChatConsent = false
     @Published private(set) var transcript: [ViewerSessionTools.ChatLine] = []
 
+    enum RecordingNotice: Equatable {
+        case requested(RecordingTicket)
+        case authorized
+    }
+
+    private(set) var recordingNotice: RecordingNotice?
+    var onRecordingNotice: ((RecordingNotice?) -> Void)?
+    private var recording: RecordingConsent?
+    private var recordingPermission: SessionPermissionTicket?
+    private var recordingTimeout: Task<Void, Never>?
+    private static let recordingGrants: SessionPermission = [.view, .recording]
+
     let gate: SessionPermissionGate
     private weak var extensions: AppleSessionExtensions?
     private var send: ((Message) -> Void)?
@@ -42,12 +54,18 @@ final class MacHostSessionTools: ObservableObject {
                             consent: Self.negotiatedConsent) { [weak self] message in
             try self?.replyToSummary(message)
         }
+        for kind in [MessageKind.recordingRequest, .recordingStop] {
+            extensions.register(kind, requiring: .recordingConsent, consent: Self.negotiatedConsent) { [weak self] message in
+                try self?.receiveRecording(message)
+            }
+        }
     }
 
     func negotiated() throws {
         guard let capabilities = extensions?.capabilities else { return }
         chat = SessionChat(sessionID: gate.binding.sessionID, capabilities: capabilities)
         hasChat = chat != nil
+        recording = RecordingConsent(sessionID: gate.binding.sessionID, role: .host, capabilities: capabilities)
         try sendSnapshot()
     }
 
@@ -56,6 +74,7 @@ final class MacHostSessionTools: ObservableObject {
         let removed = gate.replace(permissions)
         guard gate.snapshot.revision != previous else { return }
         if removed.contains(.chat) { withdrawChat() }
+        if !removed.intersection(Self.recordingGrants).isEmpty { stopRecording() }
         try? sendSnapshot()
     }
 
@@ -112,6 +131,68 @@ final class MacHostSessionTools: ObservableObject {
         }
     }
 
+    func decideRecording(_ ticket: RecordingTicket, allow: Bool) throws {
+        guard recordingNotice == .requested(ticket) else { return }
+        var decision: Message?
+        if allow, let permission = recordingPermission {
+            try gate.perform(permission, requiring: Self.recordingGrants) {
+                decision = try recording?.decide(ticket, allow: true)
+                if let decision { send?(decision) }
+            }
+        }
+        if decision != nil {
+            recordingTimeout?.cancel()
+            recordingTimeout = nil
+            presentRecording(.authorized)
+        } else {
+            if let reply = try recording?.decide(ticket, allow: false) { send?(reply) }
+            stopRecording()
+        }
+    }
+
+    func stopRecording() {
+        if let stop = try? recording?.stop() { send?(stop) }
+        clearRecordingNotice()
+    }
+
+    private func receiveRecording(_ message: Message) throws {
+        switch try recording?.receive(message) {
+        case .requested(let ticket, let remoteAudio):
+            guard !remoteAudio, let grant = gate.authorize(Self.recordingGrants, for: gate.binding) else {
+                if let reply = try recording?.decide(ticket, allow: false) { send?(reply) }
+                return
+            }
+            recordingPermission = grant
+            presentRecording(.requested(ticket))
+            guard recordingNotice == .requested(ticket) else { return }
+            recordingTimeout = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                guard let self, let stop = try? self.recording?.expire() else { return }
+                self.send?(stop)
+                self.clearRecordingNotice()
+            }
+        case .stopped:
+            clearRecordingNotice()
+        case .decided, nil:
+            break
+        }
+    }
+
+    private func presentRecording(_ notice: RecordingNotice) {
+        recordingNotice = notice
+        onRecordingNotice?(notice)
+    }
+
+    private func clearRecordingNotice() {
+        recordingPermission = nil
+        recordingTimeout?.cancel()
+        recordingTimeout = nil
+        if recordingNotice != nil {
+            recordingNotice = nil
+            onRecordingNotice?(nil)
+        }
+    }
+
     private func sendSnapshot() throws {
         guard let capabilities = extensions?.capabilities,
               let packet = try gate.snapshot.message(using: capabilities) else { return }
@@ -121,6 +202,9 @@ final class MacHostSessionTools: ObservableObject {
     private func end() {
         gate.end()
         send = nil
+        stopRecording()
+        recording = nil
+        onRecordingNotice = nil
         withdrawChat()
         chat = nil
         hasChat = false
