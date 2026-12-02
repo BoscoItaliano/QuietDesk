@@ -139,14 +139,14 @@ docker run --rm -v quietdesk-account_headscale-data:/backup:ro alpine:3.23 \
 docker compose start headscale quietdesk-server
 ```
 
-恢复时，在目标项目中准备同名、空的数据卷并保持服务停止。以账号容器的 UID 65532 解开账号卷归档，以可写 Headscale 卷的临时 Linux 容器解开 Headscale 归档。保留归档中的文件模式，确认主密钥仍为 `0600`，然后用原公开地址及证书运行部署脚本。启动前确认目标项目名称和归档日期。
+恢复时，在目标项目中准备同名、空的数据卷并保持服务停止。以账号容器的 UID 65532 将账号卷归档解到独立的私有暂存目录，保留原文件模式及数据库同名的 WAL、SHM 或回滚日志。在暂存目录上运行当前版本的 `quietdesk-server backup --data-dir <暂存目录> --master-key-file <归档对应的密钥> --out <私有快照路径>`，生成一致的单文件快照。账号目标卷只从归档复制所需的密钥、TLS 文件和其他非数据库文件，确认主密钥仍为 `0600`。将单文件快照交给下文的 `restore` 命令写入账号目标卷。Headscale 归档仍通过可写入其目标卷的临时容器还原。确认项目名称、归档日期及账号恢复成功后，再按下文步骤启动服务。
 
 升级支持两种方式：
 
 1. **Web 管理后台一键软升级（推荐）**：超级管理员进入「管理后台 → 系统升级」，点击「检查 GitHub 新镜像」对比本地运行容器与 `ghcr.io` 最新发布的镜像摘要。当存在新版本镜像时，点击「立即软升级」即可由本地 `quietdesk-updater` 侧车按固定 `sha256` 摘要拉取镜像、平滑替换容器并记录 `admin.system.upgrade` 审计日志。切换期间保留原容器快照与数据卷，若新容器未通过 `/healthz` 数据库与签名密钥健康检查，守护进程会自动销毁异常容器并回滚至原容器；升级完成后管理员登录态无缝保持。
 2. **命令行脚本升级**：预构建部署执行 `./server/deploy/deploy.sh --pull /path/to/fullchain.pem /path/to/privkey.pem`，源码部署在新版本源码目录运行原部署命令。
 
-账号数据库迁移由程序在打开数据目录时执行，迁移前会在同一目录保留带时间戳的 SQLite 备份。涉及跨数据库结构的旧版本回退时，应从对应升级前备份恢复两个卷。
+账号数据库迁移由程序在打开数据目录时执行，迁移前会在同一目录保留带时间戳的 SQLite 备份。涉及跨数据库结构的旧版本回退时，使用带有恢复时令牌失效功能的当前版本 `restore` 命令安装对应的升级前账号快照，再启动兼容该架构版本的旧服务。Headscale 数据是否需要回退取决于对应版本及部署状态。
 
 ### 在线数据库备份和停机恢复
 
@@ -157,7 +157,9 @@ quietdesk-server backup --out /path/to/account-backup.db
 quietdesk-server restore --in /path/to/account-backup.db
 ```
 
-服务可在备份期间运行。恢复前，停止使用目标数据目录的账号服务，准备该备份对应的主密钥，再运行恢复。成功后重新启动。命令处理账号 SQLite 数据库。完整恢复还需要分别保存并还原主密钥、账号 TLS 文件、Headscale 数据和可选中继数据。
+服务可在备份期间运行。恢复前，停止使用目标数据目录的账号服务并准备该备份对应的主密钥。恢复命令在临时副本中校验快照并撤销其中的组织管理令牌（`audit:read` 和 `audit:export`），随后替换目标数据库。原始备份字节、快照中的账号、业务数据和历史审计均保留。普通服务重启仍沿用既有令牌有效期和撤销状态。恢复中断或出错后保持服务停止，可从同一备份重试，无需逐个撤销令牌或清理上次中断的临时副本。
+
+恢复成功后先在隔离环境启动。对照恢复点之后的记录重新处理账号及组织权限、成员、组、设备分配与策略的实际变更。单项策略回退按原流程从历史配置发布新版本。核实权限后，由仍有相应权限的组织所有者或管理员登录「组织 → 审计与管理令牌」，按所需范围和有效期重新签发并安全替换调用端凭据。验证旧令牌被拒绝及新令牌可用后，再开放入口。完整恢复还需要分别保存并还原主密钥、账号 TLS 文件、Headscale 数据和可选中继数据。
 
 在 Compose 中可向账号数据卷写入快照。将快照另外保存到受保护的位置。恢复示例假定已将备份放回账号数据卷。
 
@@ -165,8 +167,9 @@ quietdesk-server restore --in /path/to/account-backup.db
 docker compose exec -T quietdesk-server quietdesk-server backup --out /var/lib/quietdesk-server/account-backup.db
 docker compose stop quietdesk-server
 docker compose run --rm --no-deps quietdesk-server restore --in /var/lib/quietdesk-server/account-backup.db
-docker compose start quietdesk-server
 ```
+
+恢复成功后，保持外部入口关闭，再运行 `docker compose up -d quietdesk-server`，进入隔离核验与凭据替换流程。
 
 ### 更换数据库主密钥
 
@@ -199,7 +202,7 @@ quietdesk-server keys rewrap --new-master-key-file /path/to/new-master.key
 ### 备份演练
 
 1. 在运行中的服务创建账号数据库快照并登记时间及版本。分开保存对应主密钥，另备份账号 TLS 文件、Headscale 数据和所用中继卷。
-2. 在不同 Compose 项目名、数据卷和监听地址的隔离环境恢复。先核对文件权限，用快照对应的主密钥校验，启动后比对 serverID 与有效签名公钥，再用专用测试账号核对登录、目录和已有登记。
+2. 在不同 Compose 项目名、数据卷和监听地址的隔离环境恢复。先核对文件权限，用快照对应的主密钥校验，启动后比对 serverID 与有效签名公钥，再用专用测试账号核对登录、目录和已有登记。验证快照中的组织管理令牌均被拒绝，重新签发的令牌仅能访问对应组织和范围。
 3. 演练错钥恢复失败和停机换钥。用新主密钥启动成功后重新备份，并在记录里注明每份快照配对的密钥版本。记录恢复耗时、数据截止点及需要单独重建的 Headscale 或中继状态。[备份和恢复命令](#在线数据库备份和停机恢复) · [更换主密钥](#更换数据库主密钥)
 
 ## 滥用处置

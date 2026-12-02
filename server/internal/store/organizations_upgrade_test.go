@@ -1,6 +1,8 @@
 package store
 
 import (
+	"context"
+	"database/sql"
 	"io/fs"
 	"path/filepath"
 	"testing"
@@ -74,7 +76,7 @@ func TestOrganizationsMigrationFromVersion21(t *testing.T) {
 	}
 }
 
-func TestOrganizationAuditMigrationFromVersion24(t *testing.T) {
+func TestOrganizationAuditMigrationAfterRestoreFromVersion24(t *testing.T) {
 	const previous = 24
 	root := t.TempDir()
 	path := filepath.Join(root, DatabaseName)
@@ -105,7 +107,20 @@ func TestOrganizationAuditMigrationFromVersion24(t *testing.T) {
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := Open(t.Context(), root, false)
+	restored := t.TempDir()
+	if err := Restore(t.Context(), restored, path, func(context.Context, *sql.DB) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := openDatabase(filepath.Join(restored, DatabaseName), "ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := currentVersion(t.Context(), stage, len(files))
+	stage.Close()
+	if err != nil || version != previous {
+		t.Fatalf("restored schema = %d, want %d: %v", version, previous, err)
+	}
+	db, err := Open(t.Context(), restored, false)
 	if err != nil {
 		t.Fatal(err)
 	}
