@@ -85,6 +85,8 @@ impl StreamSettings {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hello {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability_negotiation_v1: Option<bool>,
     pub version: i64,
     pub name: String,
     #[serde(rename = "deviceID", default, with = "uuid::serde::hyphenated::option", skip_serializing_if = "Option::is_none")]
@@ -197,6 +199,16 @@ impl DeviceIdentity {
 }
 
 impl Hello {
+    pub fn announce_capabilities(mut self) -> Result<(wire::Message, bool)> {
+        self.capability_negotiation_v1 = Some(true);
+        let extended = wire::Message::json(wire::MessageKind::Hello, &self)?;
+        if extended.payload.len() <= wire::MAXIMUM_CONTROL_BYTES {
+            return Ok((extended, true));
+        }
+        self.capability_negotiation_v1 = None;
+        Ok((wire::Message::json(wire::MessageKind::Hello, &self)?, false))
+    }
+
     pub fn validate(&self) -> Result<()> {
         let size = (2..=8192).contains(&self.width) && (2..=8192).contains(&self.height) && self.width * self.height <= 36_000_000;
         if self.version != wire::VERSION || !size || !(1..=60).contains(&self.settings.frames_per_second) || !(1..=30).contains(&self.settings.megabits) {
@@ -842,6 +854,7 @@ mod tests {
     #[test]
     fn hello_omits_unset_capabilities_and_reads_unknown_fields() {
         let hello = Hello {
+            capability_negotiation_v1: None,
             version: 1,
             name: "PC".into(),
             device_id: None,

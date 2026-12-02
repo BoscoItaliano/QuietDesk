@@ -5,6 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+python3 scripts/check-wire-registry.py
+
 arch_mode="${1:-all}"
 if [[ "$arch_mode" != "all" && "$arch_mode" != "arm64" && "$arch_mode" != "x86_64" ]]; then
     echo "用法: ./scripts/build-android.sh [all|arm64|x86_64]" >&2

@@ -6,6 +6,7 @@ mod quality;
 use crate::audio::{self, AudioPacket};
 use crate::audio_session::{AudioPlayback, ViewerAudio};
 use crate::auxiliary::{Auxiliary, AuxiliaryEvent};
+use crate::capabilities::SessionCapabilities;
 use crate::clipboard_session::SessionClipboard;
 use crate::cursor::{CursorControl, CursorOperation, CursorPosition, CursorPresentationState, CursorShape};
 use crate::datagram_path::{DatagramPath, PathEvent};
@@ -247,6 +248,7 @@ struct SettingsRequest {
 }
 
 struct ViewerSession<'a, P: ViewerPlatform> {
+    capabilities: SessionCapabilities,
     peer: &'a PeerHandle,
     platform: &'a mut P,
     hello: Option<Hello>,
@@ -302,6 +304,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
 ) -> ViewerEnd {
     let Attempt { quality, mut commands, progress, auxiliary, datagram } = attempt;
     let mut session = ViewerSession {
+        capabilities: SessionCapabilities::viewer(false),
         peer: &peer,
         platform,
         hello: None,
@@ -427,6 +430,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             return self.connected(initial_hello(&message)?);
         };
         match message.kind {
+            MessageKind::CapabilityOffer => {
+                self.capabilities.receive(&message.payload)?;
+            }
             MessageKind::Video => {
                 let packet = VideoPacket::decode(&message.payload)?;
                 if let Some(media) = &mut self.media {
@@ -595,6 +601,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn connected(&mut self, mut hello: Hello) -> Result<()> {
+        self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true));
+        if let Some(offer) = self.capabilities.initial_offer() {
+            self.peer.send(&offer)?;
+        }
         let stream = VideoStreamState { settings: hello.settings, width: hello.width, height: hello.height };
         self.stream = Some(stream);
         let live_settings = hello.live_settings == Some(true);

@@ -675,6 +675,43 @@ async fn a_forwarded_modifier_cannot_combine_with_the_platform_shortcut() {
 }
 
 #[tokio::test]
+async fn an_unknown_capability_cannot_enable_control_or_file_transfer() {
+    use quietdesk_core::messages::ControlStatus;
+
+    let (left, right) = tokio::io::duplex(8192);
+    let (host, incoming) = peer::spawn(left, PeerConfig::default());
+    let (viewer, mut messages) = peer::spawn(right, PeerConfig::default());
+    let log = Arc::new(Mutex::new(HostLog::default()));
+    let mut platform = FakeHost { log: log.clone(), sink: Arc::default() };
+    let (_commands, queue) = mpsc::unbounded_channel();
+    let mut options = host_options();
+    options.allow_control = false;
+    let exchange = async {
+        let hello: Hello = next_message(&mut messages).await.read_json().unwrap();
+        assert_eq!(hello.capability_negotiation_v1, Some(true));
+        assert!(!hello.can_control);
+        viewer.send(&Message::new(MessageKind::CapabilityOffer, vec![0xff, 0xfe])).unwrap();
+        assert_eq!(next_message(&mut messages).await.kind, MessageKind::CapabilityOffer);
+
+        viewer.send(&Message::json(MessageKind::Input, &RemoteInput::new(InputKind::Down)).unwrap()).unwrap();
+        viewer.send(&Message::empty(MessageKind::ControlStatus)).unwrap();
+        let status = next_message(&mut messages).await;
+        assert_eq!(status.kind, MessageKind::ControlStatus);
+        assert!(!status.read_json::<ControlStatus>().unwrap().can_control);
+        assert!(log.lock().unwrap().injected.is_empty());
+
+        // A valid standalone file hello is still inadmissible on desktop control.
+        let file_hello = serde_json::json!({"hello":{"clientVersion":1,"clientName":"fixture","deviceID":null}});
+        viewer.send(&Message::json(MessageKind::FileControl, &file_hello).unwrap()).unwrap();
+    };
+    let (reason, ()) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(host::run(host, incoming, &mut platform, options, queue, |_| {}), exchange) })
+            .await
+            .unwrap();
+    assert!(matches!(reason, DeskError::Invalid(ref message) if message.contains("不支持")));
+}
+
+#[tokio::test]
 async fn unsupported_system_action_returns_error_and_keeps_session_open() {
     use quietdesk_core::messages::DesktopActionResult;
     let (left, right) = tokio::io::duplex(8192);

@@ -3,6 +3,7 @@
 
 use crate::audio_session::{AudioCapture, HostAudio};
 use crate::auxiliary::{Accepted, Auxiliary, AuxiliaryEvent};
+use crate::capabilities::SessionCapabilities;
 use crate::clipboard_session::SessionClipboard;
 use crate::cursor::{CursorControl, CursorImage, CursorOperation, CursorPosition, CursorReason, CursorShape};
 use crate::datagram_frames::{DatagramFrames, LossHistory};
@@ -443,6 +444,7 @@ pub enum InputActionOutcome {
 type PendingInputAction = Pin<Box<dyn Future<Output = Result<InputActionOutcome>> + Send>>;
 
 struct HostSession<'a, P: HostPlatform> {
+    capabilities: SessionCapabilities,
     peer: &'a PeerHandle,
     platform: &'a mut P,
     options: HostOptions,
@@ -549,6 +551,7 @@ pub async fn run_with_relay_assist<P: HostPlatform>(
     let trackpad_gestures = platform.supports_trackpad_gestures();
     let clipboard = platform.open_clipboard(options.clipboard);
     let mut session = HostSession {
+        capabilities: SessionCapabilities::host(false),
         supports_audio: platform.supports_audio_capture(),
         audio: HostAudio::default(),
         auxiliary: Auxiliary::host(connections.auxiliary),
@@ -696,57 +699,58 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let preferred = self.options.preferred.limited_to(&self.options.limit);
         let initial = preferred.legacy_compatible();
         let (width, height) = initial.dimensions(pixel_width, pixel_height);
-        self.peer.send(&Message::json(
-            MessageKind::Hello,
-            &Hello {
-                version: wire::VERSION,
-                name: device_display_name(&self.options.name),
-                device_id: self.options.device_id,
-                device_identity_exchange: self.options.device_id.map(|_| true),
-                width: i64::from(width),
-                height: i64::from(height),
-                settings: initial,
-                can_control: self.options.allow_control,
-                input_actions: self.input_actions.then_some(true),
-                clipboard_sync: self.clipboard.is_some().then_some(true),
-                remote_audio_v1: self.supports_audio.then_some(true),
-                physical_file_paste_v1: self.clipboard.is_some().then_some(true),
-                relative_mouse_v1: self.relative_mouse.then_some(true),
-                trackpad_gestures_v1: self.trackpad_gestures.then_some(true),
-                live_settings: Some(true),
-                control_status_updates: Some(true),
-                extended_video_settings: Some(true),
-                preferred_settings: Some(preferred.extended_compatible()),
-                high_refresh_video_settings: Some(true),
-                preferred_high_refresh_settings: Some(preferred.high_refresh_compatible()),
-                adaptive_video_v1: self.platform.supports_adaptive_video().then_some(true),
-                session_pause: Some(true),
-                media_transport_v1: Some(true),
-                independent_cursor_v1: self.platform.supports_independent_cursor().then_some(true),
-                initial_cursor_negotiation_v1: None,
-                session_termination_v1: Some(true),
-                initial_stream_negotiation_v1: Some(true),
-                display_switching_v1: self.displays.as_ref().map(|_| true),
-                displays: self.displays.as_ref().map(|layout| layout.displays.clone()),
-                selected_display_id: self.displays.as_ref().map(|layout| layout.selected_display_id),
-                type_text_v1: self.platform.supports_type_text().then_some(true),
-                session_effects: self.platform.supports_session_lock().then_some(true),
-                session_lock_v1: self.platform.supports_session_lock().then_some(true),
-                display_dimming_v1: None,
-                built_in_display_dimmable: None,
-                session_unlock_v1: None,
-                screen_locked: None,
-                desktop_actions_v1: self.platform.supports_desktop_actions().then_some(true),
-                show_desktop_v1: (self.platform.supports_desktop_actions() && self.platform.supports_show_desktop()).then_some(true),
-                lock_screen_action_v1: (self.platform.supports_desktop_actions() && self.platform.supports_system_action(RemoteDesktopAction::LockScreen))
-                    .then_some(true),
-                restart_system_v1: (self.platform.supports_desktop_actions() && self.platform.supports_system_action(RemoteDesktopAction::RestartSystem))
-                    .then_some(true),
-                shut_down_system_v1: (self.platform.supports_desktop_actions() && self.platform.supports_system_action(RemoteDesktopAction::ShutDownSystem))
-                    .then_some(true),
-                host_platform: self.platform.host_platform().map(str::to_owned),
-            },
-        )?)?;
+        let (hello, advertised) = Hello {
+            capability_negotiation_v1: None,
+            version: wire::VERSION,
+            name: device_display_name(&self.options.name),
+            device_id: self.options.device_id,
+            device_identity_exchange: self.options.device_id.map(|_| true),
+            width: i64::from(width),
+            height: i64::from(height),
+            settings: initial,
+            can_control: self.options.allow_control,
+            input_actions: self.input_actions.then_some(true),
+            clipboard_sync: self.clipboard.is_some().then_some(true),
+            remote_audio_v1: self.supports_audio.then_some(true),
+            physical_file_paste_v1: self.clipboard.is_some().then_some(true),
+            relative_mouse_v1: self.relative_mouse.then_some(true),
+            trackpad_gestures_v1: self.trackpad_gestures.then_some(true),
+            live_settings: Some(true),
+            control_status_updates: Some(true),
+            extended_video_settings: Some(true),
+            preferred_settings: Some(preferred.extended_compatible()),
+            high_refresh_video_settings: Some(true),
+            preferred_high_refresh_settings: Some(preferred.high_refresh_compatible()),
+            adaptive_video_v1: self.platform.supports_adaptive_video().then_some(true),
+            session_pause: Some(true),
+            media_transport_v1: Some(true),
+            independent_cursor_v1: self.platform.supports_independent_cursor().then_some(true),
+            initial_cursor_negotiation_v1: None,
+            session_termination_v1: Some(true),
+            initial_stream_negotiation_v1: Some(true),
+            display_switching_v1: self.displays.as_ref().map(|_| true),
+            displays: self.displays.as_ref().map(|layout| layout.displays.clone()),
+            selected_display_id: self.displays.as_ref().map(|layout| layout.selected_display_id),
+            type_text_v1: self.platform.supports_type_text().then_some(true),
+            session_effects: self.platform.supports_session_lock().then_some(true),
+            session_lock_v1: self.platform.supports_session_lock().then_some(true),
+            display_dimming_v1: None,
+            built_in_display_dimmable: None,
+            session_unlock_v1: None,
+            screen_locked: None,
+            desktop_actions_v1: self.platform.supports_desktop_actions().then_some(true),
+            show_desktop_v1: (self.platform.supports_desktop_actions() && self.platform.supports_show_desktop()).then_some(true),
+            lock_screen_action_v1: (self.platform.supports_desktop_actions() && self.platform.supports_system_action(RemoteDesktopAction::LockScreen))
+                .then_some(true),
+            restart_system_v1: (self.platform.supports_desktop_actions() && self.platform.supports_system_action(RemoteDesktopAction::RestartSystem))
+                .then_some(true),
+            shut_down_system_v1: (self.platform.supports_desktop_actions() && self.platform.supports_system_action(RemoteDesktopAction::ShutDownSystem))
+                .then_some(true),
+            host_platform: self.platform.host_platform().map(str::to_owned),
+        }
+        .announce_capabilities()?;
+        self.capabilities = SessionCapabilities::host(advertised);
+        self.peer.send(&hello)?;
         Ok(initial)
     }
 
@@ -1354,6 +1358,11 @@ impl<P: HostPlatform> HostSession<'_, P> {
 
     async fn receive(&mut self, message: Message, events: &impl Fn(HostEvent)) -> Result<()> {
         match message.kind {
+            MessageKind::CapabilityOffer => {
+                if let Some(reply) = self.capabilities.receive(&message.payload)? {
+                    self.peer.send(&reply)?;
+                }
+            }
             MessageKind::DeviceIdentity if self.options.device_id.is_some() => {
                 let mut identity: DeviceIdentity = message.read_json()?;
                 if self.viewer_identity.as_ref().is_some_and(|known| known.id != identity.id) {

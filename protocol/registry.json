@@ -1,0 +1,747 @@
+{
+  "version": 1,
+  "messages": [
+    {
+      "id": 1,
+      "swift": "hello",
+      "rust": "Hello",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "authenticated control",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-01/swift.json#legacyHello"
+    },
+    {
+      "id": 2,
+      "swift": "video",
+      "rust": "Video",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "legacy video",
+      "max_payload_bytes": 16777215,
+      "example": "fixtures/rwp-01/swift.json#legacyFirstFrame"
+    },
+    {
+      "id": 3,
+      "swift": "acknowledgement",
+      "rust": "Acknowledgement",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "legacy video",
+      "max_payload_bytes": 4,
+      "example": "fixtures/rwp-01/swift.json#legacyAcknowledgement"
+    },
+    {
+      "id": 4,
+      "swift": "input",
+      "rust": "Input",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "local input permission",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/tests/loopback.rs"
+    },
+    {
+      "id": 5,
+      "swift": "ping",
+      "rust": "Ping",
+      "direction": "both",
+      "channels": [
+        "control",
+        "media",
+        "bulk",
+        "mapping",
+        "files"
+      ],
+      "requires": "authenticated connection",
+      "max_payload_bytes": 8,
+      "example": "../windows/core/src/wire.rs"
+    },
+    {
+      "id": 6,
+      "swift": "pong",
+      "rust": "Pong",
+      "direction": "both",
+      "channels": [
+        "control",
+        "media",
+        "bulk",
+        "mapping",
+        "files"
+      ],
+      "requires": "authenticated connection",
+      "max_payload_bytes": 8,
+      "example": "../windows/core/src/wire.rs"
+    },
+    {
+      "id": 7,
+      "swift": "clipboard",
+      "rust": "Clipboard",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "clipboardSync and local clipboard policy",
+      "max_payload_bytes": 1048576,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 8,
+      "swift": "requestClipboard",
+      "rust": "RequestClipboard",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "clipboardSync and local clipboard policy",
+      "max_payload_bytes": 0,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 9,
+      "swift": "releaseInput",
+      "rust": "ReleaseInput",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "authenticated control",
+      "max_payload_bytes": 0,
+      "example": "../windows/core/tests/loopback.rs"
+    },
+    {
+      "id": 10,
+      "swift": "inputStatus",
+      "rust": "InputStatus",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "inputActions",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/tests/loopback.rs"
+    },
+    {
+      "id": 11,
+      "swift": "clipboardSettings",
+      "rust": "ClipboardSettings",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "clipboardSync",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 12,
+      "swift": "clipboardBegin",
+      "rust": "ClipboardBegin",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "clipboardSync and local clipboard policy",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 13,
+      "swift": "clipboardEntry",
+      "rust": "ClipboardEntry",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "clipboard transfer",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 14,
+      "swift": "clipboardChunk",
+      "rust": "ClipboardChunk",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "clipboard transfer",
+      "max_payload_bytes": 262176,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 15,
+      "swift": "clipboardEnd",
+      "rust": "ClipboardEnd",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "clipboard transfer",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 16,
+      "swift": "clipboardReceipt",
+      "rust": "ClipboardReceipt",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "clipboard transfer",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 17,
+      "swift": "clipboardCancel",
+      "rust": "ClipboardCancel",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "clipboard transfer",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 18,
+      "swift": "streamSettingsRequest",
+      "rust": "StreamSettingsRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "liveSettings",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/LiveSettingsChecks.swift"
+    },
+    {
+      "id": 19,
+      "swift": "streamSettingsResult",
+      "rust": "StreamSettingsResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "liveSettings",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/LiveSettingsChecks.swift"
+    },
+    {
+      "id": 20,
+      "swift": "controlStatus",
+      "rust": "ControlStatus",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "controlStatusUpdates",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/tests/loopback.rs"
+    },
+    {
+      "id": 21,
+      "swift": "deviceIdentity",
+      "rust": "DeviceIdentity",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "deviceIdentityExchange",
+      "max_payload_bytes": 4096,
+      "example": "../AppChecks/WindowsInteropChecks.swift"
+    },
+    {
+      "id": 22,
+      "swift": "sessionEffectsRequest",
+      "rust": "SessionEffectsRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionEffects",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/SessionEffectsChecks.swift"
+    },
+    {
+      "id": 23,
+      "swift": "sessionEffectsResult",
+      "rust": "SessionEffectsResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionEffects",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/SessionEffectsChecks.swift"
+    },
+    {
+      "id": 24,
+      "swift": "sessionPauseRequest",
+      "rust": "SessionPauseRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionPause and local permission",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/SessionIdleChecks.swift"
+    },
+    {
+      "id": 25,
+      "swift": "sessionPauseResult",
+      "rust": "SessionPauseResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionPause",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/SessionIdleChecks.swift"
+    },
+    {
+      "id": 26,
+      "swift": "mediaControl",
+      "rust": "MediaControl",
+      "direction": "both",
+      "channels": [
+        "control",
+        "media",
+        "bulk"
+      ],
+      "requires": "mediaTransportV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/MediaSessionProtocolChecks.swift"
+    },
+    {
+      "id": 27,
+      "swift": "mediaFrame",
+      "rust": "MediaFrame",
+      "direction": "host",
+      "channels": [
+        "control",
+        "media"
+      ],
+      "requires": "negotiated media stream",
+      "max_payload_bytes": 16777215,
+      "example": "../Checks/MediaSessionProtocolChecks.swift",
+      "datagram_equivalent": "Separate DTLS record kind"
+    },
+    {
+      "id": 28,
+      "swift": "mediaFeedback",
+      "rust": "MediaFeedback",
+      "direction": "viewer",
+      "channels": [
+        "control",
+        "media"
+      ],
+      "requires": "negotiated media stream",
+      "max_payload_bytes": 1100,
+      "example": "../Checks/MediaSessionProtocolChecks.swift",
+      "datagram_equivalent": "Separate DTLS record kind"
+    },
+    {
+      "id": 29,
+      "swift": "cursorControl",
+      "rust": "CursorControl",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "independentCursorV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/CursorProtocolChecks.swift"
+    },
+    {
+      "id": 30,
+      "swift": "cursorShape",
+      "rust": "CursorShape",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "independentCursorV1",
+      "max_payload_bytes": 262224,
+      "example": "../Checks/CursorProtocolChecks.swift"
+    },
+    {
+      "id": 31,
+      "swift": "cursorPosition",
+      "rust": "CursorPosition",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "independentCursorV1",
+      "max_payload_bytes": 49,
+      "example": "../Checks/CursorProtocolChecks.swift",
+      "datagram_equivalent": "Separate DTLS record kind"
+    },
+    {
+      "id": 32,
+      "swift": "sessionUnlockRequest",
+      "rust": "SessionUnlockRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionUnlockV1 and local permission",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/SessionUnlockChecks.swift"
+    },
+    {
+      "id": 33,
+      "swift": "sessionUnlockResult",
+      "rust": "SessionUnlockResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionUnlockV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/SessionUnlockChecks.swift"
+    },
+    {
+      "id": 34,
+      "swift": "sessionTermination",
+      "rust": "SessionTermination",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionTerminationV1 and viewer subscription",
+      "max_payload_bytes": 4096,
+      "example": "../AppChecks/SessionTerminationChecks.swift"
+    },
+    {
+      "id": 35,
+      "swift": "desktopActionRequest",
+      "rust": "DesktopActionRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "desktopActionsV1 and local permission",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/DesktopActionsChecks.swift"
+    },
+    {
+      "id": 36,
+      "swift": "desktopActionResult",
+      "rust": "DesktopActionResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "desktopActionsV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/DesktopActionsChecks.swift"
+    },
+    {
+      "id": 37,
+      "swift": "displayControl",
+      "rust": "DisplayControl",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "displaySwitchingV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/DisplaySelectionChecks.swift"
+    },
+    {
+      "id": 38,
+      "swift": "audioControl",
+      "rust": "AudioControl",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "remoteAudioV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/RemoteAudioChecks.swift"
+    },
+    {
+      "id": 39,
+      "swift": "audioFrame",
+      "rust": "AudioFrame",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "remoteAudioV1 and active subscription",
+      "max_payload_bytes": 1100,
+      "example": "../Checks/RemoteAudioChecks.swift",
+      "datagram_equivalent": "Separate DTLS record kind"
+    },
+    {
+      "id": 40,
+      "swift": "qualityProbeControl",
+      "rust": "QualityProbeControl",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "qualityProbeV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/RouteQualityBenchmarkChecks.swift"
+    },
+    {
+      "id": 41,
+      "swift": "clipboardManifest",
+      "rust": "ClipboardManifest",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "onDemandClipboard on both peers",
+      "max_payload_bytes": 2097152,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 42,
+      "swift": "clipboardPull",
+      "rust": "ClipboardPull",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "onDemandClipboard on both peers",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 43,
+      "swift": "mappingControl",
+      "rust": "MappingControl",
+      "direction": "both",
+      "channels": [
+        "mapping"
+      ],
+      "requires": "mapping ALPN and local permission",
+      "max_payload_bytes": 4096,
+      "example": "../Sources/QuietDeskCore/PortMapping.swift"
+    },
+    {
+      "id": 44,
+      "swift": "mappingData",
+      "rust": "MappingData",
+      "direction": "both",
+      "channels": [
+        "mapping"
+      ],
+      "requires": "accepted mapping stream",
+      "max_payload_bytes": 16384,
+      "example": "../Sources/QuietDeskCore/PortMapping.swift"
+    },
+    {
+      "id": 45,
+      "swift": "mappingEOF",
+      "rust": "MappingEof",
+      "direction": "both",
+      "channels": [
+        "mapping"
+      ],
+      "requires": "accepted mapping stream",
+      "max_payload_bytes": 0,
+      "example": "../Sources/QuietDeskCore/PortMapping.swift"
+    },
+    {
+      "id": 46,
+      "swift": "typeTextRequest",
+      "rust": "TypeTextRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "typeTextV1 and local input permission",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/tests/loopback.rs"
+    },
+    {
+      "id": 47,
+      "swift": "typeTextResult",
+      "rust": "TypeTextResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "typeTextV1",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/tests/loopback.rs"
+    },
+    {
+      "id": 48,
+      "swift": "hostUpdateRestart",
+      "rust": null,
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "supportsUpdateRestart subscription",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/UpdateManifestChecks.swift"
+    },
+    {
+      "id": 49,
+      "swift": "fileControl",
+      "rust": "FileControl",
+      "direction": "both",
+      "channels": [
+        "files"
+      ],
+      "requires": "file ALPN and local permission",
+      "max_payload_bytes": 393216,
+      "example": "../Sources/QuietDeskCore/FileTransferProtocol.swift"
+    },
+    {
+      "id": 50,
+      "swift": "fileData",
+      "rust": "FileData",
+      "direction": "both",
+      "channels": [
+        "files"
+      ],
+      "requires": "accepted file transfer",
+      "max_payload_bytes": 262168,
+      "example": "../Sources/QuietDeskCore/FileTransferProtocol.swift"
+    },
+    {
+      "id": 51,
+      "swift": "capabilityOffer",
+      "rust": "CapabilityOffer",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "capabilityNegotiationV1; viewer offers first",
+      "max_payload_bytes": 128,
+      "example": "fixtures/rwp-01/swift.json#offer"
+    }
+  ],
+  "capabilities": [
+    {
+      "id": 1,
+      "swift": "textChat",
+      "rust": "TextChat",
+      "direction": "both",
+      "requires": "mutual capability plus current host and viewer chat consent",
+      "example": "fixtures/rwp-01/vectors.json"
+    }
+  ],
+  "fixtures": "fixtures/rwp-01",
+  "hello_optional_fields": {
+    "source": "Sources/QuietDeskCore/Protocol.swift and windows/core/src/messages.rs",
+    "encoding": "JSON object with unknown fields ignored",
+    "swift": [
+      "inputActions",
+      "clipboardSync",
+      "physicalFilePasteV1",
+      "liveSettings",
+      "controlStatusUpdates",
+      "extendedVideoSettings",
+      "preferredSettings",
+      "deviceID",
+      "deviceIdentityExchange",
+      "highRefreshVideoSettings",
+      "preferredHighRefreshSettings",
+      "sessionEffects",
+      "sessionPause",
+      "mediaTransportV1",
+      "independentCursorV1",
+      "relayTransportV1",
+      "relayDeviceID",
+      "sessionLockV1",
+      "adaptiveVideoV1",
+      "sessionUnlockV1",
+      "screenLocked",
+      "higherFrameRateVideoV1",
+      "preferredHigherFrameRateSettings",
+      "displayDimmingV1",
+      "builtInDisplayDimmable",
+      "sessionTerminationV1",
+      "desktopActionsV1",
+      "showDesktopV1",
+      "lockScreenActionV1",
+      "restartSystemV1",
+      "shutDownSystemV1",
+      "hostPlatform",
+      "hevcVideoV1",
+      "initialStreamNegotiationV1",
+      "hevc444VideoV1",
+      "displaySwitchingV1",
+      "displays",
+      "selectedDisplayID",
+      "remoteAudioV1",
+      "relativeMouseV1",
+      "trackpadGesturesV1",
+      "initialCursorNegotiationV1",
+      "qualityProbeV1",
+      "typeTextV1",
+      "automaticDefaultQualityV1",
+      "videoViewportV1",
+      "hostUpdateRestartV1",
+      "capabilityNegotiationV1",
+      "relayNodeDigests"
+    ],
+    "rust": [
+      "capabilityNegotiationV1",
+      "deviceID",
+      "deviceIdentityExchange",
+      "inputActions",
+      "clipboardSync",
+      "remoteAudioV1",
+      "physicalFilePasteV1",
+      "relativeMouseV1",
+      "trackpadGesturesV1",
+      "liveSettings",
+      "controlStatusUpdates",
+      "extendedVideoSettings",
+      "preferredSettings",
+      "highRefreshVideoSettings",
+      "preferredHighRefreshSettings",
+      "adaptiveVideoV1",
+      "sessionPause",
+      "mediaTransportV1",
+      "independentCursorV1",
+      "sessionTerminationV1",
+      "initialStreamNegotiationV1",
+      "initialCursorNegotiationV1",
+      "displaySwitchingV1",
+      "displays",
+      "selectedDisplayID",
+      "typeTextV1",
+      "sessionEffects",
+      "sessionLockV1",
+      "displayDimmingV1",
+      "builtInDisplayDimmable",
+      "sessionUnlockV1",
+      "screenLocked",
+      "desktopActionsV1",
+      "showDesktopV1",
+      "lockScreenActionV1",
+      "restartSystemV1",
+      "shutDownSystemV1",
+      "hostPlatform"
+    ]
+  }
+}

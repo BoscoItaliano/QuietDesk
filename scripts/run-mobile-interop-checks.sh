@@ -4,6 +4,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+python3 scripts/check-wire-registry.py
 account_only=0
 if [[ "${1:-}" == "--account-only" ]]; then account_only=1; fi
 if [[ "${1:-}" != "--run-only" ]]; then

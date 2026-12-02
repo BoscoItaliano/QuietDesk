@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+python3 scripts/check-wire-registry.py
+
 arch_selection=""
 build_only=false
 for arg in "$@"; do

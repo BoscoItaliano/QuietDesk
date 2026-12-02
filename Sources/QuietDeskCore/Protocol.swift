@@ -13,39 +13,61 @@ public enum DeskError: LocalizedError {
     }
 }
 
+// BEGIN WIRE REGISTRY
 public enum MessageKind: UInt8, Sendable {
-    case hello = 1, video, acknowledgement, input, ping, pong, clipboard, requestClipboard, releaseInput, inputStatus
-    case clipboardSettings, clipboardBegin, clipboardEntry, clipboardChunk, clipboardEnd, clipboardReceipt, clipboardCancel
-    case streamSettingsRequest, streamSettingsResult
-    case controlStatus
-    case deviceIdentity
-    case sessionEffectsRequest, sessionEffectsResult
-    case sessionPauseRequest, sessionPauseResult
-    case mediaControl = 26, mediaFrame, mediaFeedback
-    case cursorControl = 29, cursorShape, cursorPosition
-    // Sent only after the host's hello advertised sessionUnlockV1.
-    case sessionUnlockRequest = 32, sessionUnlockResult
-    // Sent only after sessionTerminationV1 is advertised and the viewer subscribes.
+    case hello = 1
+    case video = 2
+    case acknowledgement = 3
+    case input = 4
+    case ping = 5
+    case pong = 6
+    case clipboard = 7
+    case requestClipboard = 8
+    case releaseInput = 9
+    case inputStatus = 10
+    case clipboardSettings = 11
+    case clipboardBegin = 12
+    case clipboardEntry = 13
+    case clipboardChunk = 14
+    case clipboardEnd = 15
+    case clipboardReceipt = 16
+    case clipboardCancel = 17
+    case streamSettingsRequest = 18
+    case streamSettingsResult = 19
+    case controlStatus = 20
+    case deviceIdentity = 21
+    case sessionEffectsRequest = 22
+    case sessionEffectsResult = 23
+    case sessionPauseRequest = 24
+    case sessionPauseResult = 25
+    case mediaControl = 26
+    case mediaFrame = 27
+    case mediaFeedback = 28
+    case cursorControl = 29
+    case cursorShape = 30
+    case cursorPosition = 31
+    case sessionUnlockRequest = 32
+    case sessionUnlockResult = 33
     case sessionTermination = 34
-    // Sent only after the host advertises desktopActionsV1.
-    case desktopActionRequest = 35, desktopActionResult
-    // Sent only after the host advertises displaySwitchingV1 and the viewer subscribes or selects a display.
+    case desktopActionRequest = 35
+    case desktopActionResult = 36
     case displayControl = 37
-    // Sent only after the host advertises remoteAudioV1 and the viewer requests remote audio.
-    case audioControl = 38, audioFrame = 39
-    // Sent only after the host advertises qualityProbeV1 during a bounded manual route quality benchmark.
+    case audioControl = 38
+    case audioFrame = 39
     case qualityProbeControl = 40
-    // Sent only after both peers advertise ClipboardPreference.onDemandClipboard == true.
-    case clipboardManifest = 41, clipboardPull = 42
-    // Exchanged only on connections that negotiated the dedicated mapping ALPN.
-    case mappingControl = 43, mappingData, mappingEOF
-    // Sent only after the host advertises typeTextV1.
-    case typeTextRequest = 46, typeTextResult = 47
-    // Sent only to viewers that subscribe with supportsUpdateRestart.
+    case clipboardManifest = 41
+    case clipboardPull = 42
+    case mappingControl = 43
+    case mappingData = 44
+    case mappingEOF = 45
+    case typeTextRequest = 46
+    case typeTextResult = 47
     case hostUpdateRestart = 48
-    // Exchanged only on the standalone file transfer ALPN.
-    case fileControl = 49, fileData = 50
+    case fileControl = 49
+    case fileData = 50
+    case capabilityOffer = 51
 }
+// END WIRE REGISTRY
 
 public struct Message: Sendable {
     public let kind: MessageKind
@@ -71,6 +93,7 @@ public enum Wire {
     public static let version = 1
     public static let maximumMessageBytes = 16 * 1024 * 1024
     public static let maximumClipboardBytes = 1 * 1024 * 1024
+    public static let maximumControlBytes = 4096
 
     public static func decodeBody(_ body: Data) throws -> Message {
         guard body.count <= maximumMessageBytes else { throw DeskError.invalid("消息过大") }
@@ -85,7 +108,7 @@ public enum Wire {
     }
 
     public static func readJSON<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
-        guard data.count <= 4096 else { throw DeskError.invalid("控制消息过大") }
+        guard data.count <= maximumControlBytes else { throw DeskError.invalid("控制消息过大") }
         return try JSONDecoder().decode(type, from: data)
     }
 }
@@ -277,8 +300,10 @@ public struct Hello: Codable, Sendable {
     // The host accepts a dynamic StreamSettingsRequest.viewport in backing pixels.
     public let videoViewportV1: Bool?
     public let hostUpdateRestartV1: Bool?
+    public private(set) var capabilityNegotiationV1: Bool?
     public let relayNodeDigests: [String]?
-    public init(name: String, width: Int, height: Int, settings: StreamSettings, canControl: Bool, inputActions: Bool? = true, clipboardSync: Bool? = true, liveSettings: Bool? = true, controlStatusUpdates: Bool? = true, extendedVideoSettings: Bool? = true, preferredSettings: StreamSettings? = nil, deviceID: UUID? = nil, deviceIdentityExchange: Bool? = nil, highRefreshVideoSettings: Bool? = nil, preferredHighRefreshSettings: StreamSettings? = nil, sessionEffects: Bool? = nil, sessionPause: Bool? = nil, mediaTransportV1: Bool? = nil, independentCursorV1: Bool? = nil, relayTransportV1: Bool? = nil, relayDeviceID: UUID? = nil, sessionLockV1: Bool? = nil, adaptiveVideoV1: Bool? = nil, sessionUnlockV1: Bool? = nil, screenLocked: Bool? = nil, higherFrameRateVideoV1: Bool? = nil, preferredHigherFrameRateSettings: StreamSettings? = nil, displayDimmingV1: Bool? = nil, builtInDisplayDimmable: Bool? = nil, sessionTerminationV1: Bool? = nil, desktopActionsV1: Bool? = nil, hevcVideoV1: Bool? = nil, initialStreamNegotiationV1: Bool? = nil, hevc444VideoV1: Bool? = nil, displaySwitchingV1: Bool? = nil, displays: [RemoteDisplayInfo]? = nil, selectedDisplayID: UInt32? = nil, remoteAudioV1: Bool? = nil, relativeMouseV1: Bool? = nil, trackpadGesturesV1: Bool? = nil, initialCursorNegotiationV1: Bool? = nil, qualityProbeV1: Bool? = nil, typeTextV1: Bool? = nil, physicalFilePasteV1: Bool? = nil, automaticDefaultQualityV1: Bool? = nil, videoViewportV1: Bool? = nil, hostUpdateRestartV1: Bool? = nil, relayNodeDigests: [String]? = nil, showDesktopV1: Bool? = nil, lockScreenActionV1: Bool? = nil, restartSystemV1: Bool? = nil, shutDownSystemV1: Bool? = nil, hostPlatform: String? = nil) {
+    public init(name: String, width: Int, height: Int, settings: StreamSettings, canControl: Bool, inputActions: Bool? = true, clipboardSync: Bool? = true, liveSettings: Bool? = true, controlStatusUpdates: Bool? = true, extendedVideoSettings: Bool? = true, preferredSettings: StreamSettings? = nil, deviceID: UUID? = nil, deviceIdentityExchange: Bool? = nil, highRefreshVideoSettings: Bool? = nil, preferredHighRefreshSettings: StreamSettings? = nil, sessionEffects: Bool? = nil, sessionPause: Bool? = nil, mediaTransportV1: Bool? = nil, independentCursorV1: Bool? = nil, relayTransportV1: Bool? = nil, relayDeviceID: UUID? = nil, sessionLockV1: Bool? = nil, adaptiveVideoV1: Bool? = nil, sessionUnlockV1: Bool? = nil, screenLocked: Bool? = nil, higherFrameRateVideoV1: Bool? = nil, preferredHigherFrameRateSettings: StreamSettings? = nil, displayDimmingV1: Bool? = nil, builtInDisplayDimmable: Bool? = nil, sessionTerminationV1: Bool? = nil, desktopActionsV1: Bool? = nil, hevcVideoV1: Bool? = nil, initialStreamNegotiationV1: Bool? = nil, hevc444VideoV1: Bool? = nil, displaySwitchingV1: Bool? = nil, displays: [RemoteDisplayInfo]? = nil, selectedDisplayID: UInt32? = nil, remoteAudioV1: Bool? = nil, relativeMouseV1: Bool? = nil, trackpadGesturesV1: Bool? = nil, initialCursorNegotiationV1: Bool? = nil, qualityProbeV1: Bool? = nil, typeTextV1: Bool? = nil, physicalFilePasteV1: Bool? = nil, automaticDefaultQualityV1: Bool? = nil, videoViewportV1: Bool? = nil, hostUpdateRestartV1: Bool? = nil, relayNodeDigests: [String]? = nil, showDesktopV1: Bool? = nil, lockScreenActionV1: Bool? = nil, restartSystemV1: Bool? = nil, shutDownSystemV1: Bool? = nil, hostPlatform: String? = nil, capabilityNegotiationV1: Bool? = nil) {
+        self.capabilityNegotiationV1 = capabilityNegotiationV1
         self.name = name
         self.width = width
         self.height = height
@@ -332,6 +357,17 @@ public struct Hello: Codable, Sendable {
         self.videoViewportV1 = videoViewportV1
         self.hostUpdateRestartV1 = hostUpdateRestartV1
         self.relayNodeDigests = relayNodeDigests
+    }
+
+    public func announceCapabilities() throws -> (message: Message, advertised: Bool) {
+        var hello = self
+        hello.capabilityNegotiationV1 = true
+        let extended = try Wire.json(.hello, hello)
+        if extended.payload.count <= Wire.maximumControlBytes {
+            return (extended, true)
+        }
+        hello.capabilityNegotiationV1 = nil
+        return (try Wire.json(.hello, hello), false)
     }
 
     public func validate() throws {
