@@ -1,0 +1,159 @@
+# 工作包派工表
+
+[先读总方案](README.md) · [验收约定](acceptance.md) · [竞品追踪表](coverage.md)
+
+编号保持既有 01–69 的主题。此表记录本方案重新梳理的技术前置，按前置领取。字母用于查找领域；后面的领域可以提前开工。相同源码入口同时有人修改时依总方案约定预约写入窗口。初始栏“待领取”是本方案的派工状态；仓库中有相关基础的项目要先查差额。
+
+## A　接入、无人值守与画质
+
+| 任务卡 | 负责方向 | 技术前置 | 初始状态 |
+| --- | --- | --- | --- |
+| [RWP-01　能力注册与双核心协商](cards/RWP-01.md) | 协议 | 可直接开始 | 待领取 |
+| [RWP-02　Swift 应用会话扩展入口](cards/RWP-02.md) | Apple | RWP-01 | 待领取 |
+| [RWP-03　实机台账与用户主动导出诊断](cards/RWP-03.md) | 质量 | 可直接开始 | 待领取 |
+| [RWP-04　用户设备与受管主机身份关联](cards/RWP-04.md) | 服务端 | 可直接开始 | 待领取 |
+| [RWP-05　可选的 Windows 受管安装与服务生命周期](cards/RWP-05.md) | Windows | RWP-03 | 待领取 |
+| [RWP-06　锁屏、登录及重启后的会话恢复](cards/RWP-06.md) | Windows | RWP-01、RWP-05 | 待领取 |
+| [RWP-07　机器身份、可见性和撤销](cards/RWP-07.md) | Windows | RWP-04、RWP-06 | 待领取 |
+| [RWP-08　服务更新、回滚和卸载](cards/RWP-08.md) | Windows | RWP-07 | 待领取 |
+| [RWP-09　隐私屏、静音、结束锁屏和本地控制](cards/RWP-09.md) | Windows | RWP-01、RWP-05 | 待领取 |
+| [RWP-10　Rust 主控画质协商](cards/RWP-10.md) | 协议 | RWP-01 | 待领取 |
+| [RWP-11　Windows HEVC 与高刷新率](cards/RWP-11.md) | 媒体 | RWP-10 | 待领取 |
+| [RWP-12　Windows 主控工具与线路入口补差](cards/RWP-12.md) | Windows | RWP-01 | 待领取 |
+| [RWP-13　macOS 被控连接生命周期拆分](cards/RWP-13.md) | Apple | RWP-02 | 待领取 |
+| [RWP-14　macOS 重启后可达性与登录态交接](cards/RWP-14.md) | Apple | RWP-04、RWP-13 | 待领取 |
+| [RWP-15　Android 传统配对、组网发布与画质补差](cards/RWP-15.md) | 移动 | RWP-10 | 待领取 |
+| [RWP-16　Authenticode、macOS 公证与交付身份](cards/RWP-16.md) | 发行 | RWP-03 | 待领取 |
+| [RWP-17　桌面可接入性与发行验收](cards/RWP-17.md) | 质量 | RWP-05、RWP-06、RWP-07、RWP-08、RWP-09、RWP-11、RWP-12、RWP-14、RWP-15、RWP-16 | 待领取 |
+
+## B　日常协助与设备目录
+
+| 任务卡 | 负责方向 | 技术前置 | 初始状态 |
+| --- | --- | --- | --- |
+| [RWP-18　会话权限、聊天、录制告知和预设协议](cards/RWP-18.md) | 协议 | RWP-01 | 待领取 |
+| [RWP-19　macOS 会话工具与本地录制](cards/RWP-19.md) | Apple | RWP-02、RWP-18 | 待领取 |
+| [RWP-20　Windows 会话工具与本地录制](cards/RWP-20.md) | Windows | RWP-12、RWP-18 | 待领取 |
+| [RWP-21　iOS/iPadOS 会话工具](cards/RWP-21.md) | 移动 | RWP-02、RWP-18 | 待领取 |
+| [RWP-22　Android 会话工具](cards/RWP-22.md) | 移动 | RWP-15、RWP-18 | 待领取 |
+| [RWP-23　跨网唤醒请求、同网代理与回执](cards/RWP-23.md) | 服务端 | RWP-04 | 待领取 |
+| [RWP-24　个人地址簿同步与冲突](cards/RWP-24.md) | 服务端 | RWP-04 | 待领取 |
+| [RWP-25　Apple 设备列表、同步与唤醒](cards/RWP-25.md) | Apple | RWP-23、RWP-24 | 待领取 |
+| [RWP-26　Windows 与 Android 设备列表](cards/RWP-26.md) | 移动 | RWP-23、RWP-24 | 待领取 |
+| [RWP-27　一次性临时协助邀请](cards/RWP-27.md) | 服务端 | 可直接开始 | 待领取 |
+| [RWP-28　临时协助精简包与主控入口](cards/RWP-28.md) | 桌面 | RWP-27、RWP-18 | 待领取 |
+| [RWP-29　日常协助里程碑联调](cards/RWP-29.md) | 质量 | RWP-19、RWP-20、RWP-21、RWP-22、RWP-25、RWP-26、RWP-28 | 待领取 |
+
+## C　多人、多屏与会话工具
+
+| 任务卡 | 负责方向 | 技术前置 | 初始状态 |
+| --- | --- | --- | --- |
+| [RWP-30　macOS 多会话与控制权](cards/RWP-30.md) | Apple | RWP-13、RWP-18 | 待领取 |
+| [RWP-31　Windows 多会话调度](cards/RWP-31.md) | Windows | RWP-18、RWP-07 | 待领取 |
+| [RWP-32　同一主机多屏同时分窗](cards/RWP-32.md) | 桌面 | RWP-30、RWP-31 | 待领取 |
+| [RWP-33　标注、反向语音与精细输入契约](cards/RWP-33.md) | 协议 | RWP-18 | 待领取 |
+| [RWP-34　Mac 标注、通话与数位笔](cards/RWP-34.md) | Apple | RWP-02、RWP-30、RWP-33 | 待领取 |
+| [RWP-35　Win32 标注、通话、压感与触摸](cards/RWP-35.md) | Windows | RWP-31、RWP-33 | 待领取 |
+| [RWP-36　iPad Pencil、移动标注与对讲](cards/RWP-36.md) | 移动 | RWP-02、RWP-33 | 待领取 |
+| [RWP-37　Android 标注、手写笔、触控与语音](cards/RWP-37.md) | 移动 | RWP-15、RWP-33 | 待领取 |
+| [RWP-38　授权的交互式终端](cards/RWP-38.md) | 桌面 | RWP-18 | 待领取 |
+| [RWP-39　HTTP CONNECT、SOCKS5 与线路诊断](cards/RWP-39.md) | 网络 | RWP-03 | 待领取 |
+| [RWP-40　看远端摄像头与 PDF 打印](cards/RWP-40.md) | 桌面 | RWP-18、RWP-33 | 待领取 |
+| [RWP-41　协作与会话工具联调](cards/RWP-41.md) | 质量 | RWP-32、RWP-34、RWP-35、RWP-36、RWP-37、RWP-38、RWP-39、RWP-40 | 待领取 |
+
+## D　显示、编解码与游戏
+
+| 任务卡 | 负责方向 | 技术前置 | 初始状态 |
+| --- | --- | --- | --- |
+| [RWP-42　远端显示模式匹配与无头可行性](cards/RWP-42.md) | 媒体 | RWP-01、RWP-03 | 待领取 |
+| [RWP-43　虚拟显示器与扩展屏](cards/RWP-43.md) | 媒体 | RWP-42、RWP-16 | 待领取 |
+| [RWP-44　AV1 分平台编解码](cards/RWP-44.md) | 媒体 | RWP-10、RWP-03 | 待领取 |
+| [RWP-45　10-bit HDR 与跨平台色彩](cards/RWP-45.md) | 媒体 | RWP-10、RWP-03 | 待领取 |
+| [RWP-46　手柄映射、多人和反馈](cards/RWP-46.md) | 外设 | RWP-33、RWP-16 | 待领取 |
+
+## E　组织与受管设备
+
+| 任务卡 | 负责方向 | 技术前置 | 初始状态 |
+| --- | --- | --- | --- |
+| [RWP-47　组织、成员、角色和设备分组](cards/RWP-47.md) | 服务端 | RWP-04 | 待领取 |
+| [RWP-48　按主体、资源与动作授权](cards/RWP-48.md) | 服务端 | RWP-47 | 待领取 |
+| [RWP-49　四端团队目录与共享地址簿](cards/RWP-49.md) | 桌面 | RWP-24、RWP-48 | 待领取 |
+| [RWP-50　版本化策略、权限配置档与水印](cards/RWP-50.md) | 服务端 | RWP-18、RWP-48 | 待领取 |
+| [RWP-51　审计导出、通知和管理 API](cards/RWP-51.md) | 服务端 | RWP-48、RWP-50 | 待领取 |
+| [RWP-52　企业 OIDC 登录](cards/RWP-52.md) | 服务端 | RWP-47 | 待领取 |
+| [RWP-53　批量部署与设备入组](cards/RWP-53.md) | 发行 | RWP-16、RWP-47、RWP-50 | 待领取 |
+| [RWP-54　企业租户与部署验收](cards/RWP-54.md) | 质量 | RWP-47、RWP-48、RWP-49、RWP-50、RWP-51、RWP-52、RWP-53 | 待领取 |
+
+## F　Linux、网页与 iOS 共享
+
+| 任务卡 | 负责方向 | 技术前置 | 初始状态 |
+| --- | --- | --- | --- |
+| [RWP-55　Linux 工程、打包与账号内核接入](cards/RWP-55.md) | Linux | RWP-01 | 待领取 |
+| [RWP-56　Linux 原生主控](cards/RWP-56.md) | Linux | RWP-55 | 待领取 |
+| [RWP-57　Linux X11 被控](cards/RWP-57.md) | Linux | RWP-55 | 待领取 |
+| [RWP-58　Wayland 被控与恢复边界](cards/RWP-58.md) | Linux | RWP-55 | 待领取 |
+| [RWP-59　浏览器端到端互通原型](cards/RWP-59.md) | Web | RWP-01 | 待领取 |
+| [RWP-60　中继浏览器入口和短期网页设备](cards/RWP-60.md) | Web | RWP-59、RWP-04 | 待领取 |
+| [RWP-61　网页主控首个闭环](cards/RWP-61.md) | Web | RWP-60 | 待领取 |
+| [RWP-62　网页端文件、剪贴板与协作](cards/RWP-62.md) | Web | RWP-61、RWP-18 | 待领取 |
+| [RWP-63　iPhone/iPad 发起仅观看共享](cards/RWP-63.md) | 移动 | RWP-01、RWP-03 | 待领取 |
+| [RWP-64　新平台互通与可用性表](cards/RWP-64.md) | 质量 | RWP-56、RWP-57、RWP-58、RWP-62、RWP-63 | 待领取 |
+
+## G　工程、国际化与基础验收
+
+| 任务卡 | 负责方向 | 技术前置 | 初始状态 |
+| --- | --- | --- | --- |
+| [RWP-65　分拆 DeskModel 与观察范围](cards/RWP-65.md) | Apple | RWP-02、RWP-03 | 待领取 |
+| [RWP-66　Swift 严格并发与采集生命周期](cards/RWP-66.md) | Apple | RWP-65 | 待领取 |
+| [RWP-67　macOS、iOS 国际化与无障碍](cards/RWP-67.md) | Apple | RWP-02 | 待领取 |
+| [RWP-68　Windows、Android、Web 国际化](cards/RWP-68.md) | 桌面 | RWP-18、RWP-62 | 待领取 |
+| [RWP-69　基础路线完整性与发布候选验收](cards/RWP-69.md) | 质量 | RWP-17、RWP-29、RWP-41、RWP-43、RWP-44、RWP-45、RWP-46、RWP-54、RWP-64、RWP-66、RWP-67、RWP-68 | 待领取 |
+
+## H　服务台、企业协作与外设
+
+| 任务卡 | 负责方向 | 技术前置 | 初始状态 |
+| --- | --- | --- | --- |
+| [RWP-70　服务台、工单与技术员转派](cards/RWP-70.md) | 服务端 | RWP-18、RWP-27、RWP-47 | 待领取 |
+| [RWP-71　角色互换、演示与多人指针](cards/RWP-71.md) | 桌面 | RWP-30、RWP-31、RWP-33 | 待领取 |
+| [RWP-72　限定应用/窗口的远程协助](cards/RWP-72.md) | 桌面 | RWP-18、RWP-28 | 待领取 |
+| [RWP-73　跨设备屏幕墙与只读监看](cards/RWP-73.md) | 桌面 | RWP-18、RWP-48 | 待领取 |
+| [RWP-74　手机现场摄像协助与 AR 标注](cards/RWP-74.md) | 移动 | RWP-33、RWP-40 | 待领取 |
+| [RWP-75　本地麦克风和摄像头映射到远端应用](cards/RWP-75.md) | 外设 | RWP-33、RWP-16 | 待领取 |
+| [RWP-76　系统级远程打印与打印队列](cards/RWP-76.md) | 外设 | RWP-40、RWP-16 | 待领取 |
+| [RWP-77　USB、智能卡、扫描仪与串口重定向](cards/RWP-77.md) | 外设 | RWP-16、RWP-18 | 待领取 |
+| [RWP-78　六轴鼠标、移动游戏键位和输入法](cards/RWP-78.md) | 外设 | RWP-33、RWP-46 | 待领取 |
+| [RWP-79　独立文件中心、目录映射和批量分发](cards/RWP-79.md) | 桌面 | RWP-18 | 待领取 |
+
+## I　协议互通、企业 IT 与网络
+
+| 任务卡 | 负责方向 | 技术前置 | 初始状态 |
+| --- | --- | --- | --- |
+| [RWP-80　RDP、VNC、SSH 与远程应用入口](cards/RWP-80.md) | 桌面 | RWP-18、RWP-39 | 待领取 |
+| [RWP-81　SAML、LDAP 与 SCIM 生命周期](cards/RWP-81.md) | 服务端 | RWP-52 | 待领取 |
+| [RWP-82　条件访问、MSP 客户隔离与限时审批](cards/RWP-82.md) | 服务端 | RWP-48、RWP-50 | 待领取 |
+| [RWP-83　Webhook、SIEM 与工单连接器](cards/RWP-83.md) | 服务端 | RWP-51、RWP-70 | 待领取 |
+| [RWP-84　设备资产、健康监测与告警](cards/RWP-84.md) | 服务端 | RWP-47、RWP-51 | 待领取 |
+| [RWP-85　受管补丁与软件分发](cards/RWP-85.md) | 发行 | RWP-53、RWP-84 | 待领取 |
+| [RWP-86　终端备份、按文件恢复与安全产品集成](cards/RWP-86.md) | 服务端 | RWP-51、RWP-84 | 待领取 |
+| [RWP-87　组织录制归档、审阅与可选 AI 摘要](cards/RWP-87.md) | 服务端 | RWP-18、RWP-51 | 待领取 |
+| [RWP-88　品牌化协助与嵌入式 SDK](cards/RWP-88.md) | 发行 | RWP-27、RWP-53 | 待领取 |
+| [RWP-89　多区域中继与弱网运行指标](cards/RWP-89.md) | 网络 | RWP-03、RWP-39 | 待领取 |
+
+## J　专业体验、生态与总验收
+
+| 任务卡 | 负责方向 | 技术前置 | 初始状态 |
+| --- | --- | --- | --- |
+| [RWP-90　专业画质、环绕声与性能档位](cards/RWP-90.md) | 媒体 | RWP-03、RWP-11、RWP-45 | 待领取 |
+| [RWP-91　开机盒、智能插座与硬件 KVM 集成](cards/RWP-91.md) | 外设 | RWP-23、RWP-48 | 待领取 |
+| [RWP-92　鸿蒙、ChromeOS、电视与其他终端](cards/RWP-92.md) | 移动 | RWP-59 | 待领取 |
+| [RWP-93　企业私有部署、高可用与运营容量](cards/RWP-93.md) | 服务端 | RWP-48、RWP-53 | 待领取 |
+| [RWP-94　截图、会后留言、设备预设与工作台](cards/RWP-94.md) | 桌面 | RWP-18、RWP-27 | 待领取 |
+| [RWP-95　手机被协助与商用受管设备能力](cards/RWP-95.md) | 移动 | RWP-28、RWP-48、RWP-63 | 待领取 |
+| [RWP-96　排班预约、并发席位与使用报表](cards/RWP-96.md) | 服务端 | RWP-48、RWP-51、RWP-70 | 待领取 |
+| [RWP-97　一对多演示、音视频会议与投屏](cards/RWP-97.md) | 桌面 | RWP-18、RWP-33、RWP-71 | 待领取 |
+| [RWP-98　强验证、受管设备访问与数据外发规则](cards/RWP-98.md) | 服务端 | RWP-50、RWP-51 | 待领取 |
+| [RWP-99　开放 API、产品 SDK 与用户授权的助手](cards/RWP-99.md) | 服务端 | RWP-51、RWP-88 | 待领取 |
+| [RWP-100　扩展路线总验收与竞品复查](cards/RWP-100.md) | 质量 | RWP-69、RWP-70、RWP-71、RWP-72、RWP-73、RWP-74、RWP-75、RWP-76、RWP-77、RWP-78、RWP-79、RWP-80、RWP-81、RWP-82、RWP-83、RWP-84、RWP-85、RWP-86、RWP-87、RWP-88、RWP-89、RWP-90、RWP-91、RWP-92、RWP-93、RWP-94、RWP-95、RWP-96、RWP-97、RWP-98、RWP-99 | 待领取 |
+
+## 领取登记
+
+每次登记工作包、负责人、基线 SHA、分支、正在写入的公共文件、证据目录和下一位联调人。由一个集成人维护共享派工表；各 agent 在本卡回执中报告提交，避免同时编辑总表。状态依次为待领取、开发中、待互通、待实机、已验收；缺少硬件或外部条件写受阻、具体原因与可独立验收的部分。
