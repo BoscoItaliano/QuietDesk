@@ -93,12 +93,12 @@
 <input type="password" name="password" autocomplete="new-password" placeholder="输入新登录密码" required></label>
 <div class="form-actions"><button name="action" value="reset">重置并登出设备</button></div></form></section>
 <section class="panel danger-panel">
-<div class="panel-head"><div><h2>账号状态</h2><p class="panel-sub">停用账号后可随时重新恢复；删除操作不可逆并将清理关联设备</p></div></div>
+<div class="panel-head"><div><h2>账号状态</h2><p class="panel-sub">停用账号后可随时重新恢复；删除账号会清理关联设备、成员资格和该账号仍拥有的组织。删除前可由所有者移交组织。</p></div></div>
 <form method="post" class="form-actions">
 <input type="hidden" name="csrf" value="{{.CSRF}}">{{if eq $d.Item.Status "disabled"}}
 <button name="action" value="enable">启用账号</button>{{else}}
 <button class="secondary" name="action" value="disable">停用账号</button>{{end}}
-<button class="danger" name="action" value="delete" data-confirm="删除账号及其设备？">删除账号</button></form></section></div>{{end}}
+<button class="danger" name="action" value="delete" data-confirm="删除账号、关联设备及其拥有的组织？">删除账号</button></form></section></div>{{end}}
 {{define "networks"}}{{$d:=.Data}}
 {{if $d.Instances}}<section class="panel">
 <div class="panel-head">

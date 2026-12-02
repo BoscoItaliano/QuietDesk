@@ -1,0 +1,114 @@
+package web
+
+import (
+	"net/http"
+	"net/url"
+
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/auth"
+)
+
+const organizationHome = "/me/organizations"
+
+type organizationView struct {
+	wire.OrganizationPage
+	View       string
+	Actor      string
+	MoveTarget string
+	InviteCode string
+	Back       string
+	NextURL    string
+}
+
+func organizationURL(id, view, after, machine string) string {
+	if id == "" && after == "" {
+		return organizationHome
+	}
+	query := url.Values{}
+	if view != "" {
+		query.Set("view", view)
+	}
+	if after != "" {
+		query.Set("after", after)
+	}
+	if machine != "" {
+		query.Set("machine", machine)
+	}
+	path := organizationHome
+	if id != "" {
+		path += "/" + id
+	}
+	return path + "?" + query.Encode()
+}
+
+func (w *Web) organizationPage(response http.ResponseWriter, request *http.Request, session *Session) {
+	ctx := request.Context()
+	query := request.URL.Query()
+	org := request.PathValue("organization")
+	view := query.Get("view")
+	if org == "" {
+		view = "organizations"
+	} else if view == "" {
+		view = "machines"
+	}
+	actor := auth.Actor{AccountID: session.Account.ID, IP: w.ClientIP(request)}
+	data := organizationView{View: view, Actor: actor.AccountID, Back: organizationURL(org, view, "", "")}
+	if request.Method == http.MethodPost {
+		req := wire.OrganizationWriteRequest{OrganizationID: org, MutationID: collected(request, "mutation"),
+			Action: collected(request, "action"), TargetID: collected(request, "target"), Name: collected(request, "name"),
+			GroupID: collected(request, "group"), Role: wire.OrganizationRole(collected(request, "role")),
+			InviteCode: collected(request, "code")}
+		reply, err := w.Organizations.Write(ctx, actor, req)
+		if err != nil {
+			status, problem := displayError(err)
+			if status == http.StatusNotFound {
+				data.Back = organizationHome
+			}
+			w.render(response, request, status, Page{Title: "组织管理", View: "organizations", Session: session, Data: data, Problem: problem})
+			return
+		}
+		switch req.Action {
+		case "issue-invite":
+			data.InviteCode = req.InviteCode
+			w.render(response, request, http.StatusOK, Page{Title: "组织邀请码", View: "organizations", Session: session, Data: data})
+			return
+		case "accept", "create":
+			data.Back = organizationURL(reply.ID, "machines", "", "")
+		case "leave":
+			data.Back = organizationHome
+		case "move-machine":
+			data.Back = organizationURL(org, "machines", "", "")
+		}
+		redirect, err := url.Parse(data.Back)
+		if err != nil {
+			w.fail(response, request, session, err)
+			return
+		}
+		values := redirect.Query()
+		values.Set("saved", "1")
+		redirect.RawQuery = values.Encode()
+		http.Redirect(response, request, redirect.String(), http.StatusSeeOther)
+		return
+	}
+	page, err := w.Organizations.List(ctx, actor, wire.OrganizationListRequest{OrganizationID: org, View: view, After: query.Get("after")})
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	data.OrganizationPage = page
+	machine := query.Get("machine")
+	if view == "groups" && page.Organization.Role.Manages() && wire.ValidDeviceUUID(machine) {
+		data.MoveTarget = machine
+	}
+	if page.Next != "" {
+		data.NextURL = organizationURL(org, view, page.Next, data.MoveTarget)
+	}
+	title, message := "我的组织", ""
+	if page.Organization != nil {
+		title = page.Organization.Name
+	}
+	if query.Get("saved") == "1" {
+		message = "操作已保存"
+	}
+	w.render(response, request, http.StatusOK, Page{Title: title, View: "organizations", Session: session, Data: data, Message: message})
+}
