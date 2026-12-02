@@ -89,8 +89,15 @@ pub(super) struct DirectoryDevice {
     #[serde(rename = "lastSeen")]
     pub last_seen: i64,
     pub status: DeviceStatus,
+    #[serde(default, rename = "managedMachine")]
+    pub managed_machine: Option<ManagedMachine>,
     #[serde(default, rename = "nativeDeviceID")]
     pub native_device_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct ManagedMachine {
+    pub id: Uuid,
 }
 
 impl DirectoryDevice {
@@ -118,6 +125,7 @@ pub(super) struct Features {
     pub id_connect: bool,
     pub reports: bool,
     pub managed_machines: bool,
+    pub address_book: bool,
     pub mail_configured: Option<bool>,
 }
 
@@ -252,6 +260,8 @@ impl Default for Preferences {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct Snapshot {
     pub rev: u64,
+    #[serde(default, rename = "directoryEpoch")]
+    pub directory_epoch: u64,
     pub phase: Phase,
     pub server: ServerState,
     pub login: LoginState,
@@ -500,6 +510,18 @@ impl Account {
         if self.0.foreground.swap(foreground, Ordering::Relaxed) != foreground {
             self.0.poll_notify();
         }
+    }
+
+    pub(super) fn read_directory_cache(&self, name: &str) -> Reply {
+        let scope = name.strip_prefix("directory-").and_then(|name| name.strip_suffix(".json")).and_then(|name| name.split_once('-'));
+        let Some((server, account)) = scope else {
+            return Err(failure("storage", "地址簿缓存文件名无效"));
+        };
+        if server.len() != 32 || !server.bytes().all(|byte| byte.is_ascii_hexdigit()) || account.parse::<Uuid>().is_err() {
+            return Err(failure("storage", "地址簿缓存文件名无效"));
+        }
+        let data = std::fs::read(self.0.root.join("Account").join(name)).map_err(|_| failure("storage", "无法读取本机地址簿缓存"))?;
+        serde_json::from_slice(&data).map_err(|_| failure("storage", "无法读取本机地址簿缓存"))
     }
 
     pub fn wake(&self) {

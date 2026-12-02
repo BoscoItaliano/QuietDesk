@@ -290,7 +290,7 @@ func (k *Kernel) refreshLocked() {
 	} else {
 		now = k.clock.Now()
 	}
-	next := Snapshot{Rev: k.view.Rev, Phase: k.phase, Server: server, Login: k.login,
+	next := Snapshot{Rev: k.view.Rev, DirectoryEpoch: k.generation, Phase: k.phase, Server: server, Login: k.login,
 		Device: DeviceSnapshot{UUID: s.Identity.UUID, Name: k.metadata.Name}, Settings: s.Settings,
 		Devices: []PeerSnapshot{}, Lines: []LineSnapshot{}, Revoked: []string{}, Notices: slices.Clone(s.Notices)}
 	if next.Notices == nil {

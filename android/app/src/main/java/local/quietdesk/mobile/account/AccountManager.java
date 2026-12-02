@@ -175,7 +175,19 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
         if (response.optLong("id", -1) != id) throw new IllegalStateException("账号响应编号无效");
         JSONObject error = response.optJSONObject("error");
         if (error != null) throw new IllegalStateException(error.optString("message", "账号操作失败"));
-        return response.getJSONObject("result");
+        JSONObject result = response.getJSONObject("result");
+        if (operation.startsWith("directory.book.") && result.has("cacheFile")) {
+            String name = result.getString("cacheFile");
+            if (!name.matches("directory-[0-9a-f]{32}-[0-9a-f-]{36}\\.json")) throw new IllegalStateException("地址簿缓存文件名无效");
+            File cache = new File(new File(app.getFilesDir(), "account"), name);
+            try {
+                JSONObject saved = new JSONObject(new String(java.nio.file.Files.readAllBytes(cache.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+                for (String field : new String[]{"cursor", "entries", "drafts"}) result.put(field, saved.get(field));
+            } catch (Exception errorReadingCache) {
+                throw new IllegalStateException("无法读取本机地址簿缓存");
+            }
+        }
+        return result;
     }
 
     private void pollState() {

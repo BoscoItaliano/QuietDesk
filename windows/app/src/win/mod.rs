@@ -21,6 +21,7 @@ pub mod clipboard_storage;
 pub mod codec;
 mod desktop_gate;
 mod desktop_session;
+mod device_directory;
 mod device_table;
 mod diagnostic_export;
 pub mod displays;

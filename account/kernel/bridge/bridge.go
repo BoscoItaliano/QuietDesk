@@ -34,6 +34,8 @@ type Bridge struct {
 	closed       bool
 	assistGuest  *kernel.AssistGuest
 	assistHandle uint64
+	directoryMu  sync.Mutex
+	directory    localDirectory
 }
 
 func New(options kernel.Options) *Bridge {
@@ -136,6 +138,10 @@ func (b *Bridge) Dispatch(ctx context.Context, request Request) Response {
 	b.mu.Unlock()
 	if current == nil {
 		return reply(request.ID, nil, kernel.Error{Code: "not_started", Message: "账号内核尚未启动"})
+	}
+	if strings.HasPrefix(request.Op, "directory.book.") {
+		result, err := b.deviceDirectory(ctx, current, request)
+		return reply(request.ID, result, err)
 	}
 	if strings.HasPrefix(request.Op, "assist.") {
 		result, err := b.dispatchAssist(ctx, current, request)

@@ -26,13 +26,13 @@ func TestAddressBookBridgeSyncConflictAndLogout(t *testing.T) {
 	options := func() kernel.Options {
 		return kernel.Options{StateDir: filepath.Join(t.TempDir(), "account"), DefaultServer: f.url, AllowLoopbackHTTP: true, Clock: quickPoll{}}
 	}
-	open := func(opts kernel.Options) *bridge.Bridge {
+	open := func(opts kernel.Options, platform string) *bridge.Bridge {
 		t.Helper()
 		b := bridge.New(opts)
 		t.Cleanup(b.Close)
 		start := bridge.StartParams{
 			StorageKey:    base64.StdEncoding.EncodeToString(make([]byte, 32)),
-			Device:        kernel.DeviceMetadata{Name: "Shared display name", Platform: "macos", AppVersion: "0.8.0"},
+			Device:        kernel.DeviceMetadata{Name: "Shared display name", Platform: platform, AppVersion: "0.8.0"},
 			DefaultServer: f.url, Foreground: new(bool),
 		}
 		if _, err := b.Start(start); err != nil {
@@ -102,9 +102,12 @@ func TestAddressBookBridgeSyncConflictAndLogout(t *testing.T) {
 		}
 		return dialer.DialContext(ctx, network, address)
 	}}
-	a, b, c := open(options()), open(offlineOpts), open(options())
+	a, b, c := open(options(), "macos"), open(offlineOpts, "android"), open(options(), "ios")
+	windows, iphone := open(options(), "windows"), open(options(), "ios")
 	state := login(a, home)
-	login(b, home)
+	mobileState := login(b, home)
+	windowsState := login(windows, home)
+	login(iphone, home)
 	otherState := login(c, other)
 	if !state.Server.Features.AddressBook || state.Device.Name != otherState.Device.Name {
 		t.Fatal("fixture did not advertise the address book or generate same-name devices")
@@ -199,6 +202,84 @@ func TestAddressBookBridgeSyncConflictAndLogout(t *testing.T) {
 		restored.Deleted || restored.Value.Name != "Recovered" {
 		t.Fatalf("full rebuild after restore = %+v", full)
 	}
+	// The Windows/Android directory adapter shares the same wire book as Apple.
+	type clientBook struct {
+		Token   string                           `json:"token"`
+		Entries map[string]wire.AddressBookEntry `json:"entries"`
+		Drafts  map[string]struct {
+			Conflict *wire.AddressBookEntry `json:"conflict"`
+		} `json:"drafts"`
+		Issue string `json:"issue"`
+	}
+	var book clientBook
+	sync := func() {
+		t.Helper()
+		book = clientBook{}
+		call(b, "directory.book.sync", map[string]any{"epoch": mobileState.DirectoryEpoch}, "", &book)
+		if book.Issue != "" {
+			t.Fatal(book.Issue)
+		}
+	}
+	key := "personal:" + personal.ID
+	sync()
+	if !reflect.DeepEqual(book.Entries[key], result) || book.Entries["group:"+group.ID].Value.Name != "Recovered" {
+		t.Fatalf("native directory did not load Apple's metadata: %+v", book)
+	}
+	edit := func(entry wire.AddressBookEntry, value *wire.AddressBookFields, resolution string) {
+		t.Helper()
+		call(b, "directory.book.edit", map[string]any{"epoch": mobileState.DirectoryEpoch, "token": book.Token,
+			"ref": personal, "baseVersion": entry.Version, "base": entry.Value, "value": value, "resolve": resolution}, "", nil)
+	}
+	offlineNetwork.Store(true)
+	nativeValue := result.Value
+	nativeValue.Alias = "Android rename"
+	edit(result, &nativeValue, "")
+	appleValue := result.Value
+	appleValue.Tags = []string{"new Apple tag"}
+	appleEdit := mustApply(a, makeRequest(personal, result.Version, &appleValue))
+	offlineNetwork.Store(false)
+	sync()
+	if received := book.Drafts[key].Conflict; received == nil || !reflect.DeepEqual(*received, appleEdit) {
+		t.Fatalf("native directory omitted Apple's conflicting write: %+v", book)
+	}
+	edit(appleEdit, nil, "merge")
+	sync()
+	if got := book.Entries[key]; got.Value.Alias != nativeValue.Alias || !reflect.DeepEqual(got.Value.Tags, appleValue.Tags) {
+		t.Fatalf("native merge = %+v", got)
+	}
+	var windowsBook clientBook
+	call(windows, "directory.book.sync", map[string]any{"epoch": windowsState.DirectoryEpoch}, "", &windowsBook)
+	windowsEntry := windowsBook.Entries[key]
+	if windowsEntry.Value.Alias != nativeValue.Alias {
+		t.Fatalf("Windows did not read the Android edit: %+v", windowsBook)
+	}
+	windowsValue := windowsEntry.Value
+	windowsValue.Alias = "Windows rename"
+	call(windows, "directory.book.edit", map[string]any{"epoch": windowsState.DirectoryEpoch, "token": windowsBook.Token,
+		"ref": personal, "baseVersion": windowsEntry.Version, "base": windowsEntry.Value, "value": windowsValue}, "", nil)
+	call(windows, "directory.book.sync", map[string]any{"epoch": windowsState.DirectoryEpoch}, "", nil)
+	iphonePage := pull(iphone, homeScope, windowsEntry.Version)
+	if len(iphonePage.Entries) != 1 || iphonePage.Entries[0].Value.Alias != windowsValue.Alias {
+		t.Fatalf("iOS did not read the Windows alias: %+v", iphonePage)
+	}
+	mustApply(iphone, makeRequest(personal, iphonePage.Cursor, nil))
+	sync()
+	if !book.Entries[key].Deleted {
+		t.Fatalf("Android did not observe iOS clearing the alias: %+v", book)
+	}
+	if page := pull(a, homeScope, restored.Version); len(page.Entries) != 1 || !page.Entries[0].Deleted {
+		t.Fatalf("macOS did not receive the iOS deletion: %+v", page)
+	}
+	head := book.Entries[key].Version
+	previousToken, previousEpoch := book.Token, mobileState.DirectoryEpoch
+	call(b, "account.logout", struct{}{}, "", nil)
+	mobileState = login(b, home)
+	call(b, "directory.book.edit", map[string]any{"epoch": previousEpoch, "token": previousToken,
+		"ref": personal, "baseVersion": head, "value": nativeValue}, "not_logged_in", nil)
+	sync()
+	if book.Token == previousToken || !book.Entries[key].Deleted {
+		t.Fatalf("same-account relogin did not retire previous view identity: %+v", book)
+	}
 	otherReq := makeRequest(wire.DeviceReference{Kind: "personal", ID: otherState.Device.UUID}, 0, &wire.AddressBookFields{Alias: "Other"})
 	otherReq.Scope, otherReq.MutationID = otherScope, create.MutationID
 	otherEntry := mustApply(c, otherReq)
@@ -210,7 +291,7 @@ func TestAddressBookBridgeSyncConflictAndLogout(t *testing.T) {
 	if page := pull(a, otherScope, 0); len(page.Entries) != 1 || !reflect.DeepEqual(page.Entries[0], otherEntry) {
 		t.Fatalf("account switch leaked another book: %+v", page)
 	}
-	if page := pull(b, homeScope, restored.Version); len(page.Entries) != 0 || page.Cursor != restored.Version {
+	if page := pull(b, homeScope, head); len(page.Entries) != 0 || page.Cursor != head {
 		t.Fatalf("logout and retry should leave home unchanged: %+v", page)
 	}
 }
