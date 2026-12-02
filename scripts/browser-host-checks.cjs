@@ -160,6 +160,16 @@ async function checkFiles(page, host, events) {
 
     if (events.includes("files-browser-save true")) {
         host.stdin.write("offer-file\n");
+        await page.locator("#file-save").waitFor({state: "visible"});
+        await page.evaluate(() => {
+            const {grant, id} = window.fixtureFileOffer;
+            window.fixtureChannel.send(JSON.stringify({
+                type: "collaboration", collaboration: {feature: "files", action: "ack", grant, id, offset: 0}
+            }));
+        });
+        await page.waitForFunction(() => document.querySelector("#file-status").textContent === "The Mac canceled the transfer.");
+        assert.equal(await page.evaluate(() => window.fixtureFileChunks), 0);
+        host.stdin.write("offer-file\n");
         await page.locator("#file-save").click();
         await page.waitForFunction(() => document.querySelector("#file-status").textContent === "Saved fixture-offer.bin");
         const saved = await page.evaluate(async () => {
@@ -265,6 +275,19 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
                 constructor(config) {
                     super(config);
                     window.checkPeer = this;
+                }
+                createDataChannel(...args) {
+                    const channel = super.createDataChannel(...args);
+                    window.fixtureChannel = channel;
+                    window.fixtureFileChunks = 0;
+                    channel.addEventListener("message", ({data}) => {
+                        if (typeof data !== "string" || !data.startsWith("collaboration:")) return;
+                        const message = JSON.parse(data.slice("collaboration:".length));
+                        if (message.feature !== "files") return;
+                        if (message.action === "offer") window.fixtureFileOffer = message;
+                        if (message.action === "chunk") window.fixtureFileChunks++;
+                    });
+                    return channel;
                 }
             };
         });

@@ -13,6 +13,7 @@ final class BrowserHostFiles: ObservableObject {
         let size: Int64
         let sending: Bool
         var offset: Int64 = 0
+        var accepted = false
         var handle: FileHandle?
         var temporaryDirectory: URL?
         var destination: URL?
@@ -138,9 +139,10 @@ final class BrowserHostFiles: ObservableObject {
             switch message.action {
             case "cancel":
                 reset("对方取消了文件传输")
-            case "accept" where transfer.sending && transfer.offset == 0:
+            case "accept" where transfer.sending && !transfer.accepted:
+                transfer.accepted = true
                 try sendNext(transfer)
-            case "ack" where transfer.sending && message.offset == transfer.offset:
+            case "ack" where transfer.sending && transfer.accepted && message.offset == transfer.offset:
                 try sendNext(transfer)
             case "chunk" where !transfer.sending && message.offset == transfer.offset:
                 guard let handle = transfer.handle, let data = message.bytes,
