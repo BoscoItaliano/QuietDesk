@@ -228,6 +228,8 @@ public final class MobileViewerSession: ObservableObject {
     private var attemptGeneration: UInt64 = 0
     private var controlPeer: Peer?
     private var extensions: AppleSessionExtensions?
+    let sessionTools = MobileSessionTools()
+    private var toolsObservation: AnyCancellable?
     private var mediaSession: MediaSession?
     private var decoder = VideoDecoder()
     private var tuning: VideoTuningSession?
@@ -268,6 +270,7 @@ public final class MobileViewerSession: ObservableObject {
         self.relayStore = relayStore
         self.audioPlayer = MobileAudioPlayer(enableHardwareOutput: enableHardwareAudioOutput)
         self.clipboardBaseDirectory = clipboardBaseDirectory
+        toolsObservation = sessionTools.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
     }
 
     public var decodedAudioChunks: Int {
@@ -275,7 +278,14 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public var effectiveCanControl: Bool {
-        phase == .connected && canControl && !viewOnly && !isPaused && !isBackgrounded
+        phase == .connected && canControl && permitsSessionOperation(.input) && !viewOnly && !isPaused && !isBackgrounded
+    }
+
+    func permitsSessionOperation(_ permission: SessionPermission) -> Bool {
+        if extensions?.capabilities?.negotiated.contains(.sessionPermissions) == true {
+            return sessionTools.allows(permission)
+        }
+        return true
     }
 
     var usesWindowsKeyboard: Bool { hostPlatform == "windows" }
@@ -688,25 +698,29 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func pushClipboardText(_ text: String) {
+        guard permitsSessionOperation(.clipboardToHost) else { return }
         clipboardCoordinator?.pushText(text)
     }
 
     public func pushClipboardPNG(_ pngData: Data) {
+        guard permitsSessionOperation(.clipboardToHost) else { return }
         clipboardCoordinator?.pushPNG(pngData)
     }
 
     public func pullRemoteClipboard() {
+        guard permitsSessionOperation(.clipboardToViewer) else { return }
         clipboardCoordinator?.pullRemoteClipboard()
     }
 
     public func sendFiles(_ urls: [URL]) {
+        guard permitsSessionOperation(.filesToHost) else { return }
         clipboardCoordinator?.sendFiles(urls)
     }
 
     public func respondToFileOffer(accept: Bool) {
         guard let offer = pendingFileOffer else { return }
         pendingFileOffer = nil
-        clipboardCoordinator?.respondToFileOffer(id: offer.id, accept: accept)
+        clipboardCoordinator?.respondToFileOffer(id: offer.id, accept: accept && permitsSessionOperation(.filesToViewer))
     }
 
     private func activeModifierFlags() -> UInt64 {
@@ -1117,6 +1131,11 @@ public final class MobileViewerSession: ObservableObject {
                 let status = try Wire.readJSON(ControlStatus.self, message.payload)
                 self?.canControl = status.canControl
             }
+            sessionTools.register(in: extensions, send: { [weak peer] in peer?.send($0) }) { [weak self] removed in
+                guard let self else { return }
+                if removed.contains(.input) { self.releaseAllInputs() }
+                if removed.contains(.filesToViewer) { self.respondToFileOffer(accept: false) }
+            }
             self.extensions = extensions
 
             peer.onRoundTripMilliseconds = { [weak self] ms in
@@ -1225,7 +1244,10 @@ public final class MobileViewerSession: ObservableObject {
         if mediaSession?.receive(message) == true { return }
         if clipboardCoordinator?.receive(message) == true { return }
         do {
-            if try extensions?.receive(message, reply: { peer.send($0) }) == true { return }
+            if try extensions?.receive(message, reply: { peer.send($0) }) == true {
+                if message.kind == .capabilityOffer { objectWillChange.send() }
+                return
+            }
             switch message.kind {
             case .hello:
                 guard connectedAtUptime == nil else { throw DeskError.invalid("重复的会话信息") }
@@ -1348,7 +1370,11 @@ public final class MobileViewerSession: ObservableObject {
                     clip.onFileOffer = { [weak self] offer in
                         Task { @MainActor [weak self] in
                             guard let self, self.attemptGeneration == generation else { return }
-                            self.pendingFileOffer = offer
+                            if let offer, !self.permitsSessionOperation(.filesToViewer) {
+                                self.clipboardCoordinator?.respondToFileOffer(id: offer.id, accept: false)
+                            } else {
+                                self.pendingFileOffer = offer
+                            }
                         }
                     }
                     clip.onFilesSaved = { [weak self] urls in

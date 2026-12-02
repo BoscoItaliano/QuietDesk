@@ -65,6 +65,7 @@ if [[ "${1:-}" != "--run-only" ]]; then
         ios/QuietDeskMobile/MobileTailnetManager.swift \
         ios/QuietDeskMobile/MobileUpdateManager.swift \
         ios/QuietDeskMobile/MobileVideoCanvasView.swift \
+        ios/QuietDeskMobile/MobileSessionTools.swift \
         ios/QuietDeskMobile/MobileViewerSession.swift \
         AppChecks/MobileInteropChecks.swift \
         AppChecks/RelaySyncLiveFixture.swift \

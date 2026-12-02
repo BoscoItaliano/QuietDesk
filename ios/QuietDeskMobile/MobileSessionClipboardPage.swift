@@ -22,7 +22,7 @@ struct MobileSessionClipboardPage: View {
                     guard !outgoingText.isEmpty else { return }
                     session.pushClipboardText(outgoingText)
                     outgoingText = ""
-                }.disabled(outgoingText.isEmpty)
+                }.disabled(outgoingText.isEmpty || !session.permitsSessionOperation(.clipboardToHost))
                 SessionDivider()
                 SessionRow(title: "发送本机剪贴板") {
                     if let image = UIPasteboard.general.image, let png = image.pngData() {
@@ -30,12 +30,12 @@ struct MobileSessionClipboardPage: View {
                     } else if let text = UIPasteboard.general.string, !text.isEmpty {
                         session.pushClipboardText(text)
                     }
-                }
+                }.disabled(!session.permitsSessionOperation(.clipboardToHost))
                 SessionDivider()
                 SessionRow(title: "拉取远端剪贴板",
                            value: session.remoteClipboardManifest.map { $0.kind == .png ? "远端已复制图片" : "远端已复制文字" }) {
                     session.pullRemoteClipboard()
-                }
+                }.disabled(!session.permitsSessionOperation(.clipboardToViewer))
                 if let text = session.lastReceivedClipboardText {
                     SessionDivider()
                     Text(text).font(.caption).lineLimit(4).padding()
@@ -55,6 +55,7 @@ struct MobileSessionClipboardPage: View {
                 }
                 .buttonStyle(.plain)
             }
+            .disabled(!session.permitsSessionOperation(.filesToHost))
             if let status = session.clipboardStatusMessage {
                 Text(status).font(.caption).foregroundStyle(MobilePalette.Session.secondary)
             }

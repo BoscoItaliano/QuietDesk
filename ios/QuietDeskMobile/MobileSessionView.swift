@@ -144,7 +144,8 @@ struct MobileSessionContainerView: View {
                     zoomScale: $zoomScale,
                     landscape: $landscape
                 )
-                if session.effectiveCanControl && !controlsHidden && keyboardMode == nil &&
+                .allowsHitTesting(!operationsVisible)
+                if session.effectiveCanControl && !operationsVisible && !controlsHidden && keyboardMode == nil &&
                     ((session.touchMode == .directTouch && showVirtualMouse) ||
                      (session.touchMode == .trackpad && showPointerButtons)) {
                     MobilePointerAids(session: session, mapping: mapping, landscape: landscape,
@@ -337,6 +338,7 @@ struct MobileSessionContainerView: View {
     private var operationButton: some View {
         toolbarButton("操作", symbol: "switch.2", selected: operationsVisible) {
             setKeyboardMode(nil)
+            if !operationsVisible { session.releaseAllInputs() }
             withAnimation(.easeInOut(duration: 0.15)) { operationsVisible.toggle() }
         }
     }
