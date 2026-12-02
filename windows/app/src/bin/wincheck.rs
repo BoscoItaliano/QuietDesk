@@ -86,6 +86,21 @@ fn main() {
                 .unwrap_or_else(|error| fail("Windows relay ID connection", error));
             println!("PASS Windows platform relay registration, desktop scope, DPAPI trust reconnect, revocation and code prompt");
         }
+        Some("display-modes") => {
+            let read_dimension = |name, fallback| {
+                option(name)
+                    .map_or(fallback, |value| value.parse::<u32>().ok().filter(|value| *value > 0).unwrap_or_else(|| fail(name, "expected a positive integer")))
+            };
+            let edge = read_dimension("--edge", 1920);
+            let fps = read_dimension("--fps", 30);
+            let reports = quietdesk_windows::win::displays::inspect_modes(edge, fps).unwrap_or_else(|error| fail("display modes", error));
+            if reports.is_empty() {
+                println!("NO_ACTIVE_OUTPUT");
+            }
+            for report in reports {
+                println!("{report:?}");
+            }
+        }
         Some("displays") => {
             use quietdesk_core::host::HostPlatform;
             use quietdesk_windows::win::{displays, pipeline::WindowsHost};
@@ -310,7 +325,7 @@ fn main() {
         }
         _ => {
             println!(
-                "usage: quietdesk-wincheck capture | displays | cursor | codec | host --code C [--port P] [--seconds S] | viewer --code C [--host H] [--port P] [--seconds S] [--require-media] [--require-cursor] [--require-reconnect] [--require-display]"
+                "usage: quietdesk-wincheck capture | displays | display-modes [--edge N] [--fps N] | cursor | codec | host --code C [--port P] [--seconds S] | viewer --code C [--host H] [--port P] [--seconds S] [--require-media] [--require-cursor] [--require-reconnect] [--require-display]"
             )
         }
     }

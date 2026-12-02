@@ -5,9 +5,10 @@ public struct DisplaySnapshot: Equatable, Sendable {
     public let pixelWidth: Int
     public let pixelHeight: Int
     public let bounds: CGRect
+    public let modeID: Int32?
 
-    public init(id: UInt32, pixelWidth: Int, pixelHeight: Int, bounds: CGRect) {
-        self.id = id; self.pixelWidth = pixelWidth; self.pixelHeight = pixelHeight; self.bounds = bounds
+    public init(id: UInt32, pixelWidth: Int, pixelHeight: Int, bounds: CGRect, modeID: Int32? = nil) {
+        self.id = id; self.pixelWidth = pixelWidth; self.pixelHeight = pixelHeight; self.bounds = bounds; self.modeID = modeID
     }
 
     public static func capturePixelDimensions(contentSize: CGSize, pointPixelScale: CGFloat,

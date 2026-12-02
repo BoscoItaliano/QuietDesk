@@ -671,7 +671,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let width = rotated ? mode?.pixelHeight : mode?.pixelWidth
         let height = rotated ? mode?.pixelWidth : mode?.pixelHeight
         return DisplaySnapshot(id: id, pixelWidth: width ?? CGDisplayPixelsWide(id),
-                               pixelHeight: height ?? CGDisplayPixelsHigh(id), bounds: CGDisplayBounds(id))
+                               pixelHeight: height ?? CGDisplayPixelsHigh(id), bounds: CGDisplayBounds(id), modeID: mode?.ioDisplayModeID)
     }
 
     static func displayColorSpace(_ id: CGDirectDisplayID) -> VideoColorSpace {

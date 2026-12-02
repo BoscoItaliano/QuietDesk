@@ -1,10 +1,13 @@
 //! Active, independently addressable Windows desktop outputs.
 
 use super::util::from_wide;
+pub use crate::display_modes::DisplayMode;
+use crate::display_modes::matching_mode;
 use quietdesk_core::display::{MAX_DISPLAY_DIMENSION, MAX_DISPLAYS, MIN_DISPLAY_DIMENSION, RemoteDisplayBounds, RemoteDisplayInfo};
 use quietdesk_core::error::{DeskError, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{EDD_GET_DEVICE_INTERFACE_NAME, MONITORINFOF_PRIMARY};
 use windows::core::{BOOL, PCWSTR};
 
@@ -53,8 +56,12 @@ pub(super) fn refresh_rate(window: HWND) -> Option<i64> {
 }
 
 fn current_mode(device: &[u16; 32]) -> Option<DEVMODEW> {
+    read_mode(device, ENUM_CURRENT_SETTINGS)
+}
+
+fn read_mode(device: &[u16; 32], index: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW> {
     let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
-    unsafe { EnumDisplaySettingsW(PCWSTR(device.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool().then_some(mode)
+    unsafe { EnumDisplaySettingsW(PCWSTR(device.as_ptr()), index, &mut mode) }.as_bool().then_some(mode)
 }
 
 fn mode_refresh(mode: Option<&DEVMODEW>) -> Option<i64> {
@@ -87,7 +94,7 @@ fn monitor_device(source: &[u16; 32]) -> Option<DISPLAY_DEVICEW> {
     None
 }
 
-pub(super) fn outputs() -> Result<Vec<Display>> {
+fn enumerate_outputs() -> Result<Vec<Display>> {
     unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, context: LPARAM) -> BOOL {
         let monitors = unsafe { &mut *(context.0 as *mut Vec<HMONITOR>) };
         monitors.push(monitor);
@@ -131,14 +138,75 @@ pub(super) fn outputs() -> Result<Vec<Display>> {
         });
     }
     displays.sort_by_key(|d| (!d.info.is_main, d.info.id));
-    if displays.is_empty() {
-        return Err(DeskError::platform("没有找到活动显示器"));
-    }
     let mut ids = std::collections::BTreeSet::new();
     if displays.iter().any(|d| !ids.insert(d.info.id)) {
         return Err(DeskError::platform("显示器设备标识冲突"));
     }
     Ok(displays)
+}
+
+pub(super) fn outputs() -> Result<Vec<Display>> {
+    let displays = enumerate_outputs()?;
+    if displays.is_empty() {
+        return Err(DeskError::platform("没有找到活动显示器"));
+    }
+    Ok(displays)
+}
+
+#[derive(Debug)]
+pub struct DisplayModeReport {
+    pub display_id: u32,
+    pub effective_dpi: Option<(u32, u32)>,
+    pub current: Option<DisplayMode>,
+    pub supported: Vec<DisplayMode>,
+    pub matching: Option<DisplayMode>,
+}
+
+/// An empty successful inventory means GDI found no active output. GDI topology enumeration errors propagate.
+pub fn inspect_modes(edge: u32, fps: u32) -> Result<Vec<DisplayModeReport>> {
+    let outputs = enumerate_outputs()?;
+    let fixed_layout = outputs.len() > 1;
+    Ok(outputs
+        .into_iter()
+        .map(|display| {
+            let device = &display.device;
+            let current = current_mode(device);
+            let supported = current.as_ref().map_or_else(Vec::new, |current| {
+                let mut modes: Vec<_> = (0..)
+                    .map_while(|index| read_mode(device, ENUM_DISPLAY_SETTINGS_MODE(index)))
+                    .filter(|mode| {
+                        mode_mapping(Some(mode)) == mode_mapping(Some(current))
+                            && mode.dmBitsPerPel == current.dmBitsPerPel
+                            && (!mode.dmFields.contains(DM_DISPLAYFLAGS) || unsafe { mode.Anonymous2.dmDisplayFlags } & DM_INTERLACED.0 == 0)
+                            && unsafe { ChangeDisplaySettingsExW(PCWSTR(device.as_ptr()), Some(mode), None, CDS_TEST, None) } == DISP_CHANGE_SUCCESSFUL
+                    })
+                    .filter_map(|mode| describe_mode(&mode))
+                    .collect();
+                modes.sort_unstable();
+                modes.dedup();
+                modes
+            });
+            let current = current.as_ref().and_then(describe_mode);
+            let (mut x, mut y) = (0, 0);
+            let effective_dpi =
+                unsafe { GetDpiForMonitor(display.monitor(), MDT_EFFECTIVE_DPI, &mut x, &mut y) }.ok().filter(|_| x != 0 && y != 0).map(|_| (x, y));
+            DisplayModeReport {
+                display_id: display.info.id,
+                effective_dpi,
+                current,
+                matching: current.and_then(|mode| matching_mode(&supported, mode, edge, fps, fixed_layout)),
+                supported,
+            }
+        })
+        .collect())
+}
+
+fn describe_mode(mode: &DEVMODEW) -> Option<DisplayMode> {
+    (mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0).then(|| DisplayMode {
+        width: mode.dmPelsWidth,
+        height: mode.dmPelsHeight,
+        refresh_hz: mode_refresh(Some(mode)).and_then(|hz| u32::try_from(hz).ok()),
+    })
 }
 
 pub fn available(selected: Option<u32>) -> Result<Vec<RemoteDisplayInfo>> {
