@@ -207,3 +207,9 @@ and [RWP-18 framed samples](fixtures/rwp-18/). Both cores emit and consume the
 other core's frames. The checks use synthetic policy, text, recorder callbacks
 and OS facts. Run the RWP-01 loopback check for first-frame and baseline
 connection compatibility.
+
+### Collaboration (RWP-33)
+
+[Collaboration v1](Collaboration.md) defines annotation, independent microphone
+directions, pen and touch. The Swift and Rust fixtures exercise the registered
+messages without enabling these lanes in production endpoint offers.

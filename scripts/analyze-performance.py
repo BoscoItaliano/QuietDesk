@@ -83,6 +83,11 @@ MESSAGE_KINDS = {
     56: "recordingStop",
     57: "sessionSystemSummaryRequest",
     58: "sessionSystemSummaryResult",
+    59: "annotationUpdate",
+    60: "penUpdate",
+    61: "touchUpdate",
+    62: "talkControl",
+    63: "talkFrame",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

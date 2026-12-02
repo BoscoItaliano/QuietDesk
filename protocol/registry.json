@@ -726,6 +726,66 @@
       "requires": "systemSummary + sessionPermissions",
       "max_payload_bytes": 4096,
       "example": "fixtures/rwp-18/swift/systemSummaryResult.bin"
+    },
+    {
+      "id": 59,
+      "swift": "annotationUpdate",
+      "rust": "AnnotationUpdate",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "annotation + sessionPermissions + current local consent",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 60,
+      "swift": "penUpdate",
+      "rust": "PenUpdate",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "penInput + sessionPermissions + current local consent",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 61,
+      "swift": "touchUpdate",
+      "rust": "TouchUpdate",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "touchInput + sessionPermissions + current local consent",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 62,
+      "swift": "talkControl",
+      "rust": "TalkControl",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "(talkToHost or talkToViewer by direction) + sessionPermissions + current local consent",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 63,
+      "swift": "talkFrame",
+      "rust": "TalkFrame",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "(talkToHost or talkToViewer by direction) + sessionPermissions + current local consent",
+      "max_payload_bytes": 1108,
+      "example": "fixtures/rwp-33/swift.json"
     }
   ],
   "capabilities": [
@@ -776,6 +836,46 @@
       "direction": "both",
       "requires": "mutual capability; see README.md for current permission and role requirements",
       "example": "fixtures/rwp-18/swift/powerActionOutcome.bin"
+    },
+    {
+      "id": 7,
+      "swift": "annotation",
+      "rust": "Annotation",
+      "direction": "both",
+      "requires": "sessionPermissions",
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 8,
+      "swift": "penInput",
+      "rust": "PenInput",
+      "direction": "viewer",
+      "requires": "sessionPermissions",
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 9,
+      "swift": "touchInput",
+      "rust": "TouchInput",
+      "direction": "viewer",
+      "requires": "sessionPermissions",
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 10,
+      "swift": "talkToHost",
+      "rust": "TalkToHost",
+      "direction": "viewer",
+      "requires": "sessionPermissions",
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 11,
+      "swift": "talkToViewer",
+      "rust": "TalkToViewer",
+      "direction": "host",
+      "requires": "sessionPermissions",
+      "example": "fixtures/rwp-33/swift.json"
     }
   ],
   "fixtures": "fixtures/rwp-01",

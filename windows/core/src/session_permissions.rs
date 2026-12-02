@@ -21,6 +21,11 @@ impl SessionPermission {
     pub const CHAT: Self = Self(1 << 7);
     pub const SYSTEM_SUMMARY: Self = Self(1 << 8);
     pub const POWER: Self = Self(1 << 9);
+    pub const ANNOTATE: Self = Self(1 << 10);
+    pub const PEN: Self = Self(1 << 11);
+    pub const TOUCH: Self = Self(1 << 12);
+    pub const TALK_TO_HOST: Self = Self(1 << 13);
+    pub const TALK_TO_VIEWER: Self = Self(1 << 14);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -114,6 +119,12 @@ pub struct SessionPermissionTicket {
     gate_id: Uuid,
     revision: u64,
     required: SessionPermission,
+}
+
+impl SessionPermissionTicket {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 struct Policy {

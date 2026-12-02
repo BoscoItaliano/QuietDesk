@@ -73,6 +73,11 @@ public enum MessageKind: UInt8, Sendable {
     case recordingStop = 56
     case sessionSystemSummaryRequest = 57
     case sessionSystemSummaryResult = 58
+    case annotationUpdate = 59
+    case penUpdate = 60
+    case touchUpdate = 61
+    case talkControl = 62
+    case talkFrame = 63
 }
 // END WIRE REGISTRY
 

@@ -8,6 +8,11 @@ public enum SessionCapability: UInt16, CaseIterable, Sendable {
     case systemSummary = 4
     case qualityPreset = 5
     case powerActionOutcome = 6
+    case annotation = 7
+    case penInput = 8
+    case touchInput = 9
+    case talkToHost = 10
+    case talkToViewer = 11
 }
 
 private let maximumCapabilityOfferBytes = 128
