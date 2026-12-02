@@ -1094,9 +1094,11 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         match command {
             ViewerCommand::Quality(settings) => {
                 settings.validate_control_values()?;
-                if self.adaptive.is_some() {
+                if self.hello.is_some() {
                     let selection = self.selection(settings)?;
-                    self.adaptive.as_mut().unwrap().choose(selection.settings.megabits, Instant::now());
+                    if let Some(adaptive) = &mut self.adaptive {
+                        adaptive.choose(selection.settings.megabits, Instant::now());
+                    }
                 }
                 self.desired = settings;
                 self.request_settings()
