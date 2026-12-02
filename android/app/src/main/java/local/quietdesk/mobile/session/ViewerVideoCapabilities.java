@@ -25,7 +25,9 @@ final class ViewerVideoCapabilities {
     private ViewerVideoCapabilities() {}
 
     static JSONArray detectDecoders(Context context) {
-        JSONArray decoders = new JSONArray().put(detectAvc());
+        JSONArray decoders = new JSONArray();
+        JSONObject avc = detectAvc();
+        if (avc != null) decoders.put(avc);
         JSONObject hevc = detectHevc(context);
         if (hevc != null) decoders.put(hevc);
         return decoders;
@@ -37,9 +39,9 @@ final class ViewerVideoCapabilities {
             decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
             return limits(decoder, MediaFormat.MIMETYPE_VIDEO_AVC, "h264");
         } catch (IOException | RuntimeException failure) {
-            // An unavailable platform report keeps the established AVC path.
             Log.i(TAG, "Viewer decoder capability unavailable for h264", failure);
-            return limits("h264", MAX_RENDER_FRAME_RATE, MAX_STREAM_MEGABITS);
+            // Retain legacy request limits only if the AVC decoder itself could be created.
+            return decoder == null ? null : limits("h264", MAX_RENDER_FRAME_RATE, MAX_STREAM_MEGABITS);
         } finally {
             if (decoder != null) VideoSurfaceDecoder.safeRelease(decoder);
         }

@@ -17,7 +17,7 @@ receives a request. Both renderer paths currently consume 8-bit 4:2:0. The
 Android decoder check decodes the bundled 128×128 Main-profile sample to a
 private Surface before offering HEVC. It uses the normal decoder configuration
 and waits for the opening picture without a second access unit or an end marker. Its rate limits come from MediaCodec,
-with the existing 60 fps application ceiling. The Windows canvas reads the
+with the existing 60 fps application ceiling. An unavailable AVC decoder is omitted. A created AVC decoder with unavailable metadata retains the legacy request limits. The Windows canvas reads the
 current mode of the window's monitor. The Android Activity reads its current
 display mode before starting the JNI session.
 
