@@ -1,0 +1,119 @@
+import CoreGraphics
+import Foundation
+import Network
+import QuietDeskCore
+@testable import QuietDesk
+
+private struct CheckFailure: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+private final class EventLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [CGEventType] = []
+    func post(_ event: CGEvent) { lock.withLock { events.append(event.type) } }
+    func snapshot() -> [CGEventType] { lock.withLock { events } }
+}
+
+@main
+private struct HostSessionLifecycleChecks {
+    @MainActor
+    static func main() async throws {
+        try require(Bundle.main.bundleIdentifier == "local.quietdesk.checks.host-session", "Isolated check bundle is missing")
+        try checkInputAndIdentity()
+        try await checkRapidStopAndRetry()
+    }
+
+    private static func require(_ condition: Bool, _ message: String) throws {
+        if !condition { throw CheckFailure(message) }
+    }
+
+    @MainActor
+    private static func makeSession(key: PairingKey) -> HostSession {
+        let connection = NWConnection(host: "127.0.0.1", port: 5908, using: .tcp)
+        return HostSession(peer: Peer(connection: connection), key: key)
+    }
+
+    @MainActor
+    private static func checkInputAndIdentity() throws {
+        let key = try PairingKey.generate()
+        let credentialKey = try AccountSessionCredential(id: UUID(), key: key.data, scope: .desktop,
+                                                         exp: 0, persistent: true).pairingKey
+        let host = makeSession(key: credentialKey)
+        let pending = HostInputGate()
+        let events = EventLog()
+        host.injector = InputInjector(concurrentBounds: CGRect(x: 0, y: 0, width: 100, height: 100),
+                                      isTrusted: { true }, postEvent: { events.post($0) },
+                                      capsLockState: { false }, pointerLocation: { nil })
+        let down = HostImmediateInputQueue.Item(input: RemoteInput(kind: .keyDown), fromDatagram: false)
+        host.updateControl(accessibilityGranted: false, locallyAllowed: true)
+        host.syncInput(ready: true, approvalBlocksInput: false)
+        _ = try host.inputGate.receiveImmediate(down)
+        try require(events.snapshot().isEmpty, "Local consent alone enabled input")
+
+        let wrongKey = try PairingKey.generate()
+        try require(host.acceptsAuxiliary(key: credentialKey) && !host.acceptsAuxiliary(key: key)
+                    && !host.acceptsAuxiliary(key: wrongKey) && host.authenticatedCredentialID == credentialKey.approvedConnectionID,
+                    "Auxiliary session accepted a different authenticated key")
+        host.controlStatusSubscribed = true
+        host.updateControl(accessibilityGranted: true, locallyAllowed: true)
+        host.syncInput(ready: true, approvalBlocksInput: false)
+        _ = try pending.receiveImmediate(down)
+        try require(events.snapshot().isEmpty, "A candidate reached the current controller's injector")
+        _ = try host.inputGate.receiveImmediate(down)
+
+        host.updateControl(accessibilityGranted: false, locallyAllowed: true)
+        host.syncInput(ready: true, approvalBlocksInput: false)
+        host.suspendInput()
+        _ = try host.inputGate.receiveImmediate(down)
+        try require(events.snapshot() == [.keyDown, .keyUp] && host.controlStatusSubscribed,
+                    "Permission withdrawal failed to release input or retain the subscription")
+        host.end(lockAfterSession: false)
+        host.syncInput(ready: true, approvalBlocksInput: false)
+        try require(host.inputGate.snapshot().closed && !host.acceptsAuxiliary(key: credentialKey),
+                    "A late callback reopened a closed session")
+        print("PASS candidate isolation, authenticated auxiliary binding, permission withdrawal and input release")
+    }
+
+    @MainActor
+    private static func checkRapidStopAndRetry() async throws {
+        let key = try PairingKey.generate()
+        var oldCleanup: Task<Void, Never>?
+        for _ in 0..<2 {
+            let old = makeSession(key: key)
+            let streamer = ScreenStreamer()
+            old.streamer = streamer
+            old.prepareCapture(after: nil, and: oldCleanup) { session in
+                _ = await session.awaitInitialSettings(grace: .seconds(30))
+            }
+            if oldCleanup == nil {
+                let deadline = ContinuousClock.now + .seconds(2)
+                while !old.isAwaitingInitialSettings, ContinuousClock.now < deadline { await Task.yield() }
+                try require(old.isAwaitingInitialSettings, "Capture startup never reached the wait")
+            }
+            old.end(lockAfterSession: false)
+            let cleanup = old.captureCleanup
+            old.end(lockAfterSession: false)
+            old.resolveInitialSettings(nil)
+            try require(cleanup != nil && old.peer == nil && old.inputGate.snapshot().closed,
+                        "Stopping startup did not detach capture cleanup and close input")
+            oldCleanup = cleanup
+        }
+
+        let completed = makeSession(key: key)
+        completed.prepareCapture(after: nil, and: oldCleanup) { _ in }
+        await completed.captureTask?.value
+        try require(completed.captureTask == nil, "A finished capture attempt retained its startup task")
+        completed.end(lockAfterSession: false)
+
+        let next = makeSession(key: key)
+        var reachedStartup = false
+        next.prepareCapture(after: nil, and: oldCleanup) { _ in reachedStartup = true }
+        await next.captureTask?.value
+        try require(reachedStartup && next.acceptsAuxiliary(key: key) && !next.controlStatusSubscribed,
+                    "A retry inherited the previous attempt's state")
+        next.end(lockAfterSession: false)
+        print("PASS rapid capture stop, startup task cleanup and retry")
+    }
+}

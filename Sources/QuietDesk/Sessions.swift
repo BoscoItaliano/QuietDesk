@@ -23,16 +23,23 @@ final class HostInputGate: @unchecked Sendable {
         lock.withLock { state }
     }
 
-    func close() {
-        lock.withLock {
-            state.closed = true
-            state.sessionReady = false
-            state.canInject = false
-            state.desktopActionRunning = false
-            state.injector = nil
-            state.unlocker = nil
-            state.textTyper = nil
+    func receiveImmediate(_ item: HostImmediateInputQueue.Item) throws -> InputFeedback? {
+        try lock.withLock {
+            let input = item.input
+            guard state.sessionReady, !state.desktopActionRunning else { return nil }
+            if (state.unlocker?.typing == true || state.textTyper?.typing == true),
+               [.keyDown, .keyUp, .flags].contains(input.kind) { return nil }
+            if input.kind == .scroll {
+                DiagnosticLog.shared.count(.scrollReceived)
+                if !state.canInject { DiagnosticLog.shared.count(.scrollSuppressed) }
+            }
+            guard state.canInject else { return nil }
+            return try state.injector?.receiveImmediateOnInputQueue(input, validated: true, fromDatagram: item.fromDatagram)
         }
+    }
+
+    func close() {
+        lock.withLock { state = Snapshot(closed: true) }
     }
 }
 
@@ -40,7 +47,20 @@ final class HostInputGate: @unchecked Sendable {
 @MainActor
 final class HostSession {
     let extensions = AppleSessionExtensions()
-    let inputGate = HostInputGate()
+    let inputGate: HostInputGate
+    private let key: PairingKey?
+    var authenticatedCredentialID: UUID? { key?.approvedConnectionID }
+    private(set) var peer: Peer?
+    private(set) var canControl = false
+    var controlStatusSubscribed = false
+    private(set) var captureCleanup: Task<Void, Never>?
+
+    init(peer: Peer? = nil, key: PairingKey? = nil,
+         inputGate: HostInputGate = HostInputGate()) {
+        self.peer = peer
+        self.key = key
+        self.inputGate = inputGate
+    }
     let startupDeadline = ConnectionStartupDeadline()
     var startupPhase = DiagnosticLog.StartupPhase.sessionPreparation
     var terminationSubscribed = false
@@ -48,7 +68,6 @@ final class HostSession {
     var updateCheckReady = false
     var qualityProbeActive = false
     var viewerSupportsUpdateRestart = false
-    var restartingForUpdate = false
     var usesRelayControl = false
     var media: MediaSession?
     var mediaPrepared = false
@@ -67,7 +86,7 @@ final class HostSession {
     var audioSender: HostAudioSender?
     var streamer: ScreenStreamer?
     var injector: InputInjector?
-    var captureTask: Task<Void, Never>?
+    private(set) var captureTask: Task<Void, Never>?
     var capturedDisplay: DisplaySnapshot?
     var displayUpdatesSubscribed = false
     var preferredDisplayIDOverride: UInt32?
@@ -96,6 +115,96 @@ final class HostSession {
     var typeTextTask: Task<Void, Never>?
     private var initialSettingsContinuation: CheckedContinuation<StreamSettingsRequest?, Never>?
     private var initialSettingsTimeout: Task<Void, Never>?
+
+    @discardableResult
+    func updateControl(accessibilityGranted: Bool, locallyAllowed: Bool) -> Bool {
+        let allowed = accessibilityGranted && locallyAllowed
+        guard allowed != canControl else { return false }
+        canControl = allowed
+        return true
+    }
+
+    nonisolated func acceptsAuxiliary(key: PairingKey) -> Bool {
+        !inputGate.snapshot().closed && self.key?.data == key.data
+            && self.key?.approvedConnectionID == key.approvedConnectionID
+    }
+
+    func prepareCapture(after effectsCleanup: Task<Void, Never>?, and captureCleanup: Task<Void, Never>?,
+                        perform: @escaping @MainActor (HostSession) async -> Void) {
+        captureTask = Task { [weak self] in
+            await effectsCleanup?.value
+            await captureCleanup?.value
+            guard let self else { return }
+            defer { self.startupDeadline.cancel(); self.captureTask = nil }
+            guard !self.inputGate.snapshot().closed else { return }
+            await perform(self)
+        }
+    }
+
+    func syncInput(ready: Bool, approvalBlocksInput: Bool) {
+        inputGate.update { snapshot in
+            guard !snapshot.closed else { return }
+            let ready = ready && peer != nil
+            snapshot.sessionReady = ready
+            snapshot.canInject = ready && canControl && !paused && pauseTask == nil && !approvalBlocksInput
+            snapshot.desktopActionRunning = desktopActionTask != nil
+            snapshot.injector = injector
+            snapshot.unlocker = unlocker
+            snapshot.textTyper = textTyper
+        }
+    }
+
+    func switchInputSource(_ input: RemoteInput) async throws -> InputFeedback? {
+        let state = inputGate.snapshot()
+        guard state.canInject, !state.desktopActionRunning,
+              let feedback = try await state.injector?.receive(input, validated: true),
+              inputGate.snapshot().canInject else { return nil }
+        return feedback
+    }
+
+    func suspendInput() {
+        desktopActionTask?.cancel()
+        desktopActions?.cancel()
+        unlockTask?.cancel()
+        typeTextTask?.cancel()
+        injector?.releaseAll()
+    }
+
+    func end(lockAfterSession: Bool) {
+        guard peer != nil else { return }
+        peer = nil
+        inputGate.close()
+        canControl = false
+        suspendInput()
+        extensions.end()
+        startupDeadline.cancel()
+        media?.stop()
+        cursorTask?.cancel()
+        cursorSampler?.stop()
+        pauseTask?.cancel()
+        effectsTask?.cancel()
+        settingsTask?.cancel()
+        captureTask?.cancel()
+        cancelInitialSettingsWait()
+        displayTask?.cancel()
+        audioTask?.cancel()
+        audioSender?.stop()
+
+        if let lock = effects?.endSession(lockRequested: lockAfterSession) {
+            Task {
+                let failure = await lock.value
+                DiagnosticLog.shared.record(.screenLock, role: .host, state: failure == nil ? .succeeded : .failed)
+            }
+        }
+        if let streamer {
+            DiagnosticLog.shared.record(.captureStopped, role: .host)
+            let startup = captureTask
+            captureCleanup = Task {
+                await streamer.stop()
+                await startup?.value
+            }
+        }
+    }
 
     var isAwaitingInitialSettings: Bool {
         initialSettingsContinuation != nil
