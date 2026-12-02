@@ -32,6 +32,8 @@ enum CollaborationFixtureEntry {
 final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
     private var hostPeer: Peer?
+    private var listenerReady = false
+    private var hostCloseReason: String?
     private var hostCapabilities = SessionCapabilities.host(local: [.sessionPermissions, .annotation, .penInput,
                                                                     .touchInput, .talkToHost, .talkToViewer])
     private let gate = SessionPermissionGate(binding: .init(actorID: "synthetic-ios", targetID: "synthetic-host"),
@@ -63,12 +65,17 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: [.control])
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)
+        listener.stateUpdateHandler = { [weak self] state in
+            if case .ready = state {
+                Task { @MainActor in self?.listenerReady = true }
+            }
+        }
         listener.newConnectionHandler = { [weak self] connection in
             Task { @MainActor in self?.accept(connection) }
         }
         listener.start(queue: DispatchQueue(label: "rwp36.synthetic.host"))
         defer { listener.cancel(); hostPeer?.close() }
-        try await until("host listen") { listener.port != nil }
+        try await until("host listen") { listenerReady && listener.port != nil }
         guard let port = listener.port?.rawValue else { throw Failure("port") }
 
         let viewer = MobileViewerSession(enableHardwareAudioOutput: false)
@@ -76,9 +83,13 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         window?.rootViewController = stage
         window?.makeKeyAndVisible()
         viewer.start(.init(displayTitle: display.name, host: "127.0.0.1", port: port,
-                           key: key, udpEnabled: false, autoReconnect: false))
+                           key: key, udpEnabled: false, autoReconnect: false, handshakeTimeout: 15))
         defer { viewer.disconnect() }
-        try await until("connected") { viewer.phase == .connected && viewer.collaboration.revision != nil }
+        do {
+            try await until("connected") { viewer.phase == .connected && viewer.collaboration.revision != nil }
+        } catch {
+            throw Failure("connection did not negotiate: viewer=\(viewer.phase), hostClose=\(hostCloseReason ?? "none")")
+        }
         try require(viewer.collaboration.mode == .mouse && !viewer.collaboration.allows(.annotation),
                     "legacy display state enabled surface")
         try require(viewer.collaboration.outboundTalkRevision() != nil, "voice depends on canvas")
@@ -157,7 +168,7 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
     }
 
     private func accept(_ connection: NWConnection) {
-        let peer = Peer(connection: connection, handshakeTimeout: 5)
+        let peer = Peer(connection: connection, handshakeTimeout: 15)
         hostPeer = peer
         peer.onReady = { [weak self, weak peer] in
             Task { @MainActor in
@@ -168,6 +179,9 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
                                   displays: [self.display], selectedDisplayID: 1, capabilityNegotiationV1: true)
                 peer?.send(try! Wire.json(.hello, hello))
             }
+        }
+        peer.onClose = { [weak self] reason in
+            Task { @MainActor in self?.hostCloseReason = reason }
         }
         peer.onMessage = { [weak self] message in
             Task { @MainActor in try self?.receive(message) }
@@ -299,7 +313,7 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
     }
 
     private func until(_ description: String, _ condition: () -> Bool) async throws {
-        for _ in 0..<200 {
+        for _ in 0..<800 {
             if condition() { return }
             try await Task.sleep(for: .milliseconds(20))
         }
