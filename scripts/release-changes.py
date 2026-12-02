@@ -153,6 +153,7 @@ IGNORED_EXACT_FILES = frozenset({
 })
 
 IGNORED_PREFIXES = (
+    "prototypes/browser-control/",
     "protocol/fixtures/",
     "docs/",
     ".devin/",

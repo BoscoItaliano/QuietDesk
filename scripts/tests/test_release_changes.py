@@ -157,6 +157,7 @@ class PathClassificationTests(unittest.TestCase):
         ignored = [
             "README.md",
             "README.en.md",
+            "prototypes/browser-control/controller.js",
             "protocol/README.md",
             "protocol/fixtures/rwp-01/swift.json",
             "AGENTS.md",
