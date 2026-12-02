@@ -378,15 +378,21 @@ struct AccountHostChecks {
         }
         let (grant, control) = try await connect()
         defer { control.close() }
+        func waitForRoles(_ roles: Set<MediaChannelRole>) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !listener.authenticatedRoles.isSuperset(of: roles) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try requireHost(listener.authenticatedRoles.isSuperset(of: roles), "Native host did not attach required channels: \(roles)")
+        }
+        // The client can finish its TLS handshake before the host registers the control channel.
+        // A product viewer receives its session handshake before it opens the video channel.
+        try await waitForRoles([.control])
         let media = try HostCheckChannel(grant.pairingKey, endpoint: endpoint, role: .video)
         defer { media.close() }
         let mediaOpened = try await media.open()
         try requireHost(mediaOpened, "Organization credential did not open the native media channel")
-        let readyDeadline = ContinuousClock.now + .seconds(2)
-        while !listener.authenticatedRoles.isSuperset(of: [.control, .video]) && ContinuousClock.now < readyDeadline {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        try requireHost(listener.authenticatedRoles.isSuperset(of: [.control, .video]), "Native host did not attach both channels")
+        try await waitForRoles([.control, .video])
         try signal("online")
         let revocation = try await waitFile("revoked")
         guard let timestamp = Int64(String(decoding: revocation, as: UTF8.self)) else {
