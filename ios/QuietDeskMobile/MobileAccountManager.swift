@@ -158,6 +158,7 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         let device: Device
         let defaultServer: String
         let foreground: Bool
+        let outboundProxy: OutboundProxy?
     }
 
     private struct OK: Decodable { let ok: Bool }
@@ -245,9 +246,11 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         isStarting = true
         runtimeError = nil
         let initialForeground = foreground
+        let usesAppConfiguration = defaults != nil
         let task = Task.detached(priority: .userInitiated) { [transport, loadKey, stateDirectory, defaultServer, device] in
             let config = Startup(storageKey: try loadKey(), stateDir: stateDirectory.path, device: device,
-                                 defaultServer: defaultServer, foreground: initialForeground)
+                                 defaultServer: defaultServer, foreground: initialForeground,
+                                 outboundProxy: usesAppConfiguration ? try OutboundProxyRouting.proxy(.account) : nil)
             try await transport.start(JSONEncoder().encode(config))
         }
         startTask = task

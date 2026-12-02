@@ -217,6 +217,7 @@ public final class MobileViewerSession: ObservableObject {
     private var pendingAudioRequestID: UUID?
     private var pendingDisplayRequestID: UUID?
     private var relayBridge: RelayViewerBridge?
+    private var directProxy: OutboundProxy?
     private var activeDialHost: String = ""
     private var activeDialPort: UInt16 = 0
     private var forceRelayNextAttempt = false
@@ -969,7 +970,7 @@ public final class MobileViewerSession: ObservableObject {
 
         if shouldDialViaRelay, let relay = target.relay, let accessKey = target.relayAccessKey {
             usingRelayTransport = true
-            mediaPathLabel = "正在通过中继接通…"
+            mediaPathLabel = OutboundProxyRouting.required(.relay) ? "正在通过中继代理接通…" : "正在通过中继接通…"
             do {
                 let current: RelayConfiguredCredentials
                 if let id = target.accountRelayID {
@@ -1084,6 +1085,7 @@ public final class MobileViewerSession: ObservableObject {
         beginPeerConnection(
             host: trimmedHost,
             port: target.port,
+            direct: true,
             handshakeTimeout: directTimeout,
             target: target,
             generation: generation
@@ -1160,6 +1162,7 @@ public final class MobileViewerSession: ObservableObject {
                 }
                 let timeout = route.reusedCredential ? min(3.5, target.handshakeTimeout) : target.handshakeTimeout
                 self.beginPeerConnection(host: route.endpoint.host, port: route.endpoint.port,
+                                         direct: route.isDirect,
                                          handshakeTimeout: timeout, target: target, generation: generation)
             } catch {
                 guard let self, self.attemptGeneration == generation, !Task.isCancelled else { return }
@@ -1247,6 +1250,7 @@ public final class MobileViewerSession: ObservableObject {
     private func beginPeerConnection(
         host: String,
         port: UInt16,
+        direct: Bool = false,
         handshakeTimeout: TimeInterval,
         target: Target,
         generation: UInt64
@@ -1255,6 +1259,7 @@ public final class MobileViewerSession: ObservableObject {
             guard !host.isEmpty, let nwPort = NWEndpoint.Port(rawValue: port) else {
                 throw DeskError.invalid("目标端口无效")
             }
+            directProxy = direct ? try OutboundProxyRouting.proxy(.direct) : nil
             activeDialHost = host
             activeDialPort = port
             guard let key = sessionPairingKey else {
@@ -1262,8 +1267,10 @@ public final class MobileViewerSession: ObservableObject {
                 return
             }
             let tlsParams = try MediaSecureTransport.tlsParameters(key: key, roles: [.control])
-            let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: tlsParams)
-            let peer = Peer(connection: connection, handshakeTimeout: handshakeTimeout)
+            let endpoint = try directProxy?.endpoint(for: host, port: nwPort, using: tlsParams)
+                ?? .hostPort(host: NWEndpoint.Host(host), port: nwPort)
+            let connection = NWConnection(to: endpoint, using: tlsParams)
+            let peer = Peer(connection: connection, handshakeTimeout: handshakeTimeout, usesProxy: directProxy != nil)
             self.controlPeer = peer
             let extensions = AppleSessionExtensions()
             extensions.registerLegacy(.controlStatus) { [weak self] message in
@@ -1351,7 +1358,8 @@ public final class MobileViewerSession: ObservableObject {
             do {
                 let credential = try await ConnectionApproval.request(
                     endpoint: endpoint,
-                    name: store.localIdentity.name
+                    name: store.localIdentity.name,
+                    outboundProxy: self?.directProxy
                 ) { [weak self] code in
                     Task { @MainActor [weak self] in
                         guard let self, self.attemptGeneration == generation, self.requestingConnectionApproval else { return }
@@ -1614,7 +1622,8 @@ public final class MobileViewerSession: ObservableObject {
                         settings: initialDesired,
                         udpEnabled: (target.udpEnabled && activeAccountRoute?.udpEnabled != false),
                         relayRouting: viaRelay,
-                        relayedDatagram: viaRelay && (target.udpEnabled && activeAccountRoute?.udpEnabled != false)
+                        relayedDatagram: viaRelay && (target.udpEnabled && activeAccountRoute?.udpEnabled != false),
+                        outboundProxy: self.directProxy
                     )
                     let activeDecoder = self.decoder
                     let frameMailbox = self.mailbox
@@ -1643,7 +1652,7 @@ public final class MobileViewerSession: ObservableObject {
                             if self.usingRelayTransport {
                                 self.refreshRelayPathLabel(baseMediaState: state)
                             } else {
-                                self.mediaPathLabel = state
+                                self.mediaPathLabel = self.directProxy == nil ? state : "出站代理 · 代理端 DNS · " + state
                             }
                         }
                     }
@@ -1701,7 +1710,7 @@ public final class MobileViewerSession: ObservableObject {
                     self.clipboardCoordinator?.bindMediaSession(media)
                     media.start()
                 } else {
-                    mediaPathLabel = "TLS 控制通道兼容流"
+                    mediaPathLabel = directProxy == nil ? "TLS 控制通道兼容流" : "出站代理 · 代理端 DNS · TLS 控制通道"
                 }
 
                 if isBackgrounded && hostSupportsPause {
@@ -1965,6 +1974,9 @@ public final class MobileViewerSession: ObservableObject {
             && !usingRelayTransport
             && target?.relay?.strategy == .automatic
             && target?.relayAccessKey != nil
+            && (directProxy == nil || OutboundProxyRouting.required(.relay))
+        let retainMandatoryRelay = usingRelayTransport && target?.relay?.strategy == .automatic
+            && OutboundProxyRouting.required(.relay) && !OutboundProxyRouting.required(.direct)
         let idRoute = activeAccountRoute?.offer != nil
         let reusedAccountCredential = !idRoute && activeAccountRoute?.reusedCredential == true
         teardownActiveTransport(result: hostEndedExplicitly ? "ok" : "failed", reason: reason)
@@ -2001,7 +2013,7 @@ public final class MobileViewerSession: ObservableObject {
             dialAttempt(attemptNumber: max(1, backoff.attempt))
             return
         }
-        forceRelayNextAttempt = false
+        forceRelayNextAttempt = retainMandatoryRelay
         scheduleReconnect(reason: reason, hadEstablishedSession: hadEstablishedSession, peerRetryable: peerRetryable)
     }
 

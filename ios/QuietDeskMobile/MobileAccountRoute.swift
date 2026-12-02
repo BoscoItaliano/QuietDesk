@@ -15,6 +15,7 @@ public final class MobileAccountRoute: @unchecked Sendable {
     public let reusedCredential: Bool
     let relayBridge: RelayViewerBridge?
     let udpEnabled: Bool?
+    let isDirect: Bool
     let offer: MobileIDOffer?
     let membership: MobileAccountMembership
     private let lineID: String?
@@ -36,6 +37,7 @@ public final class MobileAccountRoute: @unchecked Sendable {
         self.reusedCredential = reusedCredential
         self.relayBridge = relayBridge
         udpEnabled = candidate.udp
+        isDirect = candidate.kind == .lan
         self.offer = offer
         self.membership = membership
         self.alternate = alternate
@@ -230,10 +232,12 @@ final class MobileAccountRouteExecutor {
 
     private func select(from routes: ArraySlice<AccountRoutePlan.Route>, name: String, authentication: Authentication,
                         membership: MobileAccountMembership, offer: MobileIDOffer?,
-                        onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> MobileAccountRoute {
+                        onAwaitingHostResult: (@Sendable () async -> Void)? = nil,
+                        requireProxy: Bool = false) async throws -> MobileAccountRoute {
         guard let bridge else { throw CancellationError() }
         var failure: (any Error)?
         var stages: [AccountExchangeFailure] = []
+        var requiresProxy = requireProxy
         for index in routes.indices {
             try Task.checkCancellation()
             guard MobileAccountMembership(bridge.snapshot) == membership else { throw CancellationError() }
@@ -248,6 +252,14 @@ final class MobileAccountRouteExecutor {
                 default: break
                 }
             }
+
+            let proxied = switch candidate.kind {
+            case .lan: OutboundProxyRouting.required(.direct)
+            case .relay: OutboundProxyRouting.required(.relay)
+            case .line: false
+            }
+            if requiresProxy && !proxied { continue }
+            requiresProxy = proxied
 
             let endpoint: MobileAccountRoute.Endpoint
             let lease: @Sendable () -> Void
@@ -292,12 +304,14 @@ final class MobileAccountRouteExecutor {
             do {
                 try Task.checkCancellation()
                 guard MobileAccountMembership(bridge.snapshot) == membership else { throw CancellationError() }
-                let title: String
+                var title: String
                 switch candidate.kind {
                 case .lan: title = "局域网直连"
                 case .line: title = bridge.snapshot?.lines.first(where: { $0.id == candidate.line })?.name ?? "账号线路"
                 case .relay: title = "平台中继线路"
                 }
+
+                if proxied { title += " · 出站代理 · 代理端 DNS" }
 
                 func selected(_ target: AccountDeviceIdentity, _ credential: AccountSessionCredential, reused: Bool,
                               alternate: (@MainActor () async throws -> MobileAccountRoute)? = nil) -> MobileAccountRoute {
@@ -332,7 +346,7 @@ final class MobileAccountRouteExecutor {
                         next = { [self] in
                             do {
                                 return try await select(from: remaining, name: name, authentication: authentication,
-                                                        membership: membership, offer: offer)
+                                                        membership: membership, offer: offer, requireProxy: proxied)
                             } catch {
                                 offer?.finish(.failed)
                                 throw error
@@ -344,7 +358,7 @@ final class MobileAccountRouteExecutor {
 
                 let connection: NWConnection
                 do {
-                    connection = try await readyConnection(endpoint)
+                    connection = try await readyConnection(endpoint, direct: candidate.kind == .lan)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -403,15 +417,21 @@ final class MobileAccountRouteExecutor {
         throw DeskError.invalid("无法连接「\(name)」：\(failure?.localizedDescription ?? "没有可用线路")")
     }
 
-    private func readyConnection(_ endpoint: MobileAccountRoute.Endpoint) async throws -> NWConnection {
+    private func readyConnection(_ endpoint: MobileAccountRoute.Endpoint, direct: Bool) async throws -> NWConnection {
         guard let port = NWEndpoint.Port(rawValue: endpoint.port) else { throw DeskError.invalid("端口无效") }
-        let dial = NWConnection(host: NWEndpoint.Host(endpoint.host), port: port, using: .tcp)
+        let proxy = direct ? try OutboundProxyRouting.proxy(.direct) : nil
+        let parameters = NWParameters.tcp
+        let destination = try proxy?.endpoint(for: endpoint.host, port: port, using: parameters)
+            ?? .hostPort(host: NWEndpoint.Host(endpoint.host), port: port)
+        let dial = NWConnection(to: destination, using: parameters)
         do {
             let _: Void = try await CallbackOperation.run { finish in
                 dial.stateUpdateHandler = { state in
                     switch state {
                     case .ready: finish(.success(()))
-                    case .failed(let error): finish(.failure(error))
+                    case .failed(let error):
+                        if proxy != nil { finish(.failure(OutboundProxy.Failure(transportError: error))) }
+                        else { finish(.failure(error)) }
                     case .cancelled: finish(.failure(DeskError.invalid("连接已关闭")))
                     default: break
                     }

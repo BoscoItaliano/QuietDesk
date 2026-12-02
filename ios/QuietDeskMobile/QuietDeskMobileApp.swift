@@ -8,6 +8,8 @@ import UIKit
 struct QuietDeskMobileApp: App {
     @StateObject private var viewModel = MobileHomeViewModel()
 
+    init() { OutboundProxySettings.install() }
+
     var body: some Scene {
         WindowGroup {
             MobileRootView(viewModel: viewModel)
