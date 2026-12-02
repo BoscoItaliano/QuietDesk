@@ -9,6 +9,7 @@ mod account_bridge;
 mod account_files;
 mod account_session;
 mod account_viewer;
+mod assistance;
 mod host_bridge;
 pub mod jni_ffi;
 #[cfg(any(target_os = "android", test))]
@@ -148,6 +149,7 @@ impl VideoQueue {
     }
 }
 
+#[derive(Default)]
 struct ViewerSharedState {
     events: VecDeque<Value>,
     video: VideoQueue,
@@ -166,6 +168,7 @@ struct ViewerSharedState {
 }
 
 struct ViewerBridgeSession {
+    assist_stop: Option<tokio::sync::watch::Sender<bool>>,
     command_tx: mpsc::UnboundedSender<reliability::ViewerControl>,
     shared: Mutex<ViewerSharedState>,
 }
@@ -181,6 +184,7 @@ struct StartViewerConfig {
     code: String,
     approved_id: Option<Uuid>,
     account_secret: Option<String>,
+    assistance: Option<assistance::Invitation>,
     account_approved: Option<account_viewer::SavedCredential>,
     #[serde(default = "default_edge")]
     longest_edge: i64,
@@ -1339,6 +1343,9 @@ fn start_viewer_internal(config_json: &str) -> u64 {
     let Ok(cfg) = serde_json::from_str::<StartViewerConfig>(config_json) else {
         return 0;
     };
+    if let Some(invitation) = cfg.assistance {
+        return assistance::start(invitation);
+    }
     let Ok(account_target) = parse_account_address(&cfg.host) else {
         return 0;
     };
@@ -1369,22 +1376,8 @@ fn start_viewer_internal(config_json: &str) -> u64 {
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let bridge = Arc::new(ViewerBridgeSession {
         command_tx,
-        shared: Mutex::new(ViewerSharedState {
-            events: VecDeque::new(),
-            video: VideoQueue::default(),
-            audio_pcm: VecDeque::new(),
-            ack_sender: None,
-            cursor_image: None,
-            cursor_image_seq: 0,
-            clipboard_tx: None,
-            local_clip_token: 0,
-            staged_clipboard: None,
-            remote_manifest: None,
-            pending_file_offer: None,
-            received_png: None,
-            received_files_dir: None,
-            relay_bridge: None,
-        }),
+        assist_stop: None,
+        shared: Mutex::default(),
     });
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     VIEWERS.lock().unwrap().insert(handle, bridge.clone());
@@ -2018,7 +2011,11 @@ fn complete_viewer_tag(handle: u64, tag: u64, success: bool) -> bool {
 
 fn stop_viewer_internal(handle: u64) {
     if let Some(session) = VIEWERS.lock().unwrap().remove(&handle) {
-        let _ = session.command_tx.send(ViewerCommand::Disconnect.into());
+        if let Some(stop) = &session.assist_stop {
+            stop.send_replace(true);
+        } else {
+            let _ = session.command_tx.send(ViewerCommand::Disconnect.into());
+        }
     }
 }
 

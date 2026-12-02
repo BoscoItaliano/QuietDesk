@@ -108,6 +108,8 @@ struct AccountServer {
 struct AccountFeatures {
     #[serde(default)]
     platform_relay: bool,
+    #[serde(default)]
+    temporary_assist: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -207,6 +209,10 @@ impl AccountState {
 
     pub fn ended(&self, id: &SessionId) -> bool {
         self.ended_sessions.contains(id)
+    }
+
+    pub fn temporary_assist(&self) -> bool {
+        self.server.features.temporary_assist
     }
 
     pub fn platform_relay(&self) -> bool {

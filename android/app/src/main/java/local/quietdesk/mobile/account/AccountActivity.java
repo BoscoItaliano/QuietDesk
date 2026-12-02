@@ -91,7 +91,8 @@ public final class AccountActivity extends Activity {
                 error.optString("code") + "|" + login.optString("message") + "|" + login.optString("webURL") + "|" + server.optString("url") + "|" +
                 mailUnavailable(server) + "|" + failure.isEmpty();
         if (phase.equals("loggedIn") || phase.equals("suspended")) {
-            key += "|" + state.optJSONArray("devices") + "|" + state.optJSONArray("notices") + "|" + state.optJSONObject("account");
+            key += "|" + state.optJSONArray("devices") + "|" + state.optJSONArray("notices") + "|" +
+                    state.optJSONObject("account") + "|" + supportsTemporaryAssistance(server);
         }
         if (!key.equals(renderKey)) {
             renderKey = key;
@@ -216,11 +217,19 @@ public final class AccountActivity extends Activity {
                 Boolean.FALSE.equals(object(server, "features").opt("mailConfigured"));
     }
 
+    private static boolean supportsTemporaryAssistance(JSONObject server) {
+        return object(server, "features").optBoolean("temporaryAssist");
+    }
+
     private void renderSignedIn(boolean suspended) {
         JSONObject owner = object(snapshot, "account");
         title(owner.optString("displayName", "已登录账号"));
         add(ui.text(owner.optString("username"), 14, ui.muted, false), 6);
         if (!suspended) {
+            if (supportsTemporaryAssistance(object(snapshot, "server"))) {
+                button("临时协助", false, () -> startActivity(new Intent(this,
+                        local.quietdesk.mobile.session.AssistanceActivity.class)));
+            }
             button("添加其他设备", true, this::showEnrollmentQr);
             button("确认其他设备的设备码", false, () -> textDialog("确认另一台设备", "设备码", "", this::lookupCode));
             button("网页管理", false, this::openWebManagement);

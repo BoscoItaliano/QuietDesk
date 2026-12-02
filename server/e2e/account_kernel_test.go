@@ -80,17 +80,17 @@ func runServer(t *testing.T) fixture {
 	return runAccountFixture(t, nil)
 }
 
-func pinnedAccountFixture(t *testing.T) (fixture, string) {
+func pinnedAccountFixture(t *testing.T, wrap ...func(http.Handler) http.Handler) (fixture, string) {
 	t.Helper()
 	source := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	certificate := source.TLS.Certificates[0]
 	source.Close()
-	f := runAccountFixture(t, &certificate)
+	f := runAccountFixture(t, &certificate, wrap...)
 	fingerprint := sha256.Sum256(certificate.Certificate[0])
 	return f, hex.EncodeToString(fingerprint[:])
 }
 
-func runAccountFixture(t *testing.T, certificate *tls.Certificate) fixture {
+func runAccountFixture(t *testing.T, certificate *tls.Certificate, wrap ...func(http.Handler) http.Handler) fixture {
 	t.Helper()
 	database, err := store.Open(t.Context(), t.TempDir(), true)
 	if err != nil {
@@ -132,6 +132,9 @@ func runAccountFixture(t *testing.T, certificate *tls.Certificate) fixture {
 		CertSHA256: fingerprint,
 		Lifecycle:  lifecycle, Mount: func(_ *http.ServeMux, svc *server.Services) { f.service = svc }}
 	test.Config.Handler = httpx.Handler(server.Routes(database, ring, options, logger), httpx.ProxyPolicy{}, logger)
+	for _, middleware := range wrap {
+		test.Config.Handler = middleware(test.Config.Handler)
+	}
 	if certificate == nil {
 		test.Start()
 	} else {

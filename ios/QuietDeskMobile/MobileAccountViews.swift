@@ -95,6 +95,7 @@ struct MobileAccountSheet: View {
     @State private var pinReview: PinReview?
     @State private var actionError: String?
     @State private var busy = false
+    @State private var showAssistance = false
     @State private var logoutConfirmation = false
     @State private var editDevice: AccountPeerState?
     @State private var editName = ""
@@ -156,6 +157,9 @@ struct MobileAccountSheet: View {
                 totp = ""
                 pendingLink = nil
             }
+        }
+        .fullScreenCover(isPresented: $showAssistance) {
+            MobileAssistanceView(account: account)
         }
         .sheet(isPresented: $showScanner) {
             MobileQRScannerSheet(accountOnly: true, onDetected: { found in
@@ -362,6 +366,15 @@ struct MobileAccountSheet: View {
                 }
                 Button("网页管理") { run { openURL(try await account.webLink()) } }
                     .buttonStyle(MobileActionStyle()).disabled(busy || state.phase == .suspended)
+            }
+            if state.phase == .loggedIn, state.server.features.temporaryAssist == true {
+                Button { showAssistance = true } label: {
+                    MobileEntryRow(title: "临时协助", subtitle: nil, symbol: "person.crop.rectangle",
+                                   available: true, accessory: "chevron.right")
+                }
+                .buttonStyle(.plain)
+                .mobileCard()
+                .accessibilityIdentifier("temporaryAssistance")
             }
             card("设备管理") {
                 ForEach(state.devices) { peer in
