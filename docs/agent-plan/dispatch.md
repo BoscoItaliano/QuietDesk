@@ -14,7 +14,7 @@
 | [RWP-04　用户设备与受管主机身份关联](cards/RWP-04.md) | 服务端 | 可直接开始 | 服务端与 Go 内核已验收 |
 | [RWP-05　可选的 Windows 受管安装与服务生命周期](cards/RWP-05.md) | Windows | RWP-03 | 受管包与权限边界已验，原生 Windows 生命周期待验 |
 | [RWP-06　锁屏、登录及重启后的会话恢复](cards/RWP-06.md) | Windows | RWP-01、RWP-05 | 源端状态隔离已合并；Windows VM 状态机已验，真实 UAC/用户切换待验 |
-| [RWP-07　机器身份、可见性和撤销](cards/RWP-07.md) | Windows | RWP-04、RWP-06 | 开发中 |
+| [RWP-07　机器身份、可见性和撤销](cards/RWP-07.md) | Windows | RWP-04、RWP-06 | 机器登记、撤销和租约已合入；SCM/SID/DPAPI 重启等本机行为待验 |
 | [RWP-08　服务更新、回滚和卸载](cards/RWP-08.md) | Windows | RWP-07 | 待领取 |
 | [RWP-09　隐私屏、静音、结束锁屏和本地控制](cards/RWP-09.md) | Windows | RWP-01、RWP-05 | 待领取 |
 | [RWP-10　Rust 主控画质协商](cards/RWP-10.md) | 协议 | RWP-01 | 画质协商已验；物理高刷待验 |
@@ -31,10 +31,10 @@
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
 | [RWP-18　会话权限、聊天、录制告知和预设协议](cards/RWP-18.md) | 协议 | RWP-01 | 双核心权限与工具契约已验收 |
-| [RWP-19　macOS 会话工具与本地录制](cards/RWP-19.md) | Apple | RWP-02、RWP-18 | 开发中 |
+| [RWP-19　macOS 会话工具与本地录制](cards/RWP-19.md) | Apple | RWP-02、RWP-18 | Mac 会话工具、iOS↔Mac 回环与本地录制已合入；真实权限/电源操作待验 |
 | [RWP-20　Windows 会话工具与本地录制](cards/RWP-20.md) | Windows | RWP-12、RWP-18 | 开发中 |
 | [RWP-21　iOS/iPadOS 会话工具](cards/RWP-21.md) | 移动 | RWP-02、RWP-18 | iOS/iPadOS 模拟器已验，导出目标与物理机等场景待验 |
-| [RWP-22　Android 会话工具](cards/RWP-22.md) | 移动 | RWP-15、RWP-18 | 待领取 |
+| [RWP-22　Android 会话工具](cards/RWP-22.md) | 移动 | RWP-15、RWP-18 | 开发中 |
 | [RWP-23　跨网唤醒请求、同网代理与回执](cards/RWP-23.md) | 服务端 | RWP-04 | 服务端与隔离网络代发已验，真实网卡唤醒待验 |
 | [RWP-24　个人地址簿同步与冲突](cards/RWP-24.md) | 服务端 | RWP-04 | 服务端、内核与冲突处理已验收 |
 | [RWP-25　Apple 设备列表、同步与唤醒](cards/RWP-25.md) | Apple | RWP-23、RWP-24 | 待领取 |
@@ -180,6 +180,8 @@
 - **06 / 12 / 14 / 15 / 16** 分别包含 `0bc7050`、`c02f8c4`、`71d625b`、`01c1df7`、`bc7c695`。Windows 专属离线 VM 验证了合成桌面状态机和普通主控工具，未验证真实 UAC、重启、标准用户授权及 120 Hz。Mac 后台心跳与实际可见/可控分开。Android 两台模拟器验证传统配对与撤销，独立 Go 节点验证 Tailnet 发布。正式签名/公证均为自愿配置；macOS 受管 helper 在 `22dfbae` 纳入嵌套身份和时间戳检查。
 - **28 移动主控** 的 Apple 与 Android 提交为 `139e324`、`afcd2c1`。移动协调器回环覆盖租约、拒绝、撤回、退出和后台，Android 另有独立模拟器 UI 验证。Mac 求助端引入的发送重载曾导致普通文件通道超时；`180be45` 将受授权保护的发送独立命名，原有文件传输两个回归与 Mac 临时协助联调均通过。[移动接入](cards/RWP-28-mobile.md)
 - **60 账号路径** 的 `83d044d`、`d1cfd07`、`c648569`、`7e9ef0d` 于 `7d1378e` 合入。真实账号服务、出站原生主机和可信浏览器控制器已用 Chrome 完成 H.264 首帧；Chrome/WebKit 的独立配对路径也已验证。网页可显式保留或忘记指纹，每次新会话仍需新邀请及当次许可；设备换账号或停用会撤销已发网页路由。
+
+- **07 / 19** 已分别在 `63d9a7d`、`1fc24ae` 合入。Windows 机器运行时在临时数据库和签名回环中复验登记、撤销和停用；尚缺原生重启后服务与 DPAPI 试验。Mac 与 Apple 移动主控共用权限和录制模型，已测旧主机、聊天双向同意、摘要、录制拒绝/撤销与分段。实体 Mac 的屏幕和电源动作仍待验。
 
 ## 领取登记
 
