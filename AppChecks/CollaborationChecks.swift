@@ -34,15 +34,22 @@ enum CollaborationChecks {
         let oldPayload = try encoder.encode(legacy)
         let fromLegacy = try decoder.decode(VideoStreamState.self, from: oldPayload)
         try fromLegacy.validate()
-        precondition(fromLegacy.canvasGeneration == nil)
+        precondition(fromLegacy.canvasGeneration == nil && fromLegacy.canvasBinding == nil)
 
+        let binding = CursorStreamBinding(.init(sessionID: UUID(), transportEpoch: 2, codecEpoch: 3))
         let current = VideoStreamState(settings: legacy.settings, width: legacy.width, height: legacy.height,
-                                       canvasGeneration: 42)
+                                       canvasGeneration: 42, canvasBinding: binding)
         let newPayload = try encoder.encode(current)
         let readByLegacy = try decoder.decode(LegacyVideoState.self, from: newPayload)
         let readByCurrent = try decoder.decode(VideoStreamState.self, from: newPayload)
         precondition(readByLegacy == legacy && readByCurrent == current)
         try readByCurrent.validate()
+        let generationOnly = VideoStreamState(settings: legacy.settings, width: legacy.width, height: legacy.height,
+                                              canvasGeneration: 42)
+        let generationOnlyPayload = try encoder.encode(generationOnly)
+        let readGenerationOnly = try decoder.decode(VideoStreamState.self, from: generationOnlyPayload)
+        precondition(readGenerationOnly.canvasGeneration == 42 && readGenerationOnly.canvasBinding == nil)
+        try readGenerationOnly.validate()
 
         let invalid = VideoStreamState(settings: legacy.settings, width: legacy.width, height: legacy.height,
                                        canvasGeneration: 0)
