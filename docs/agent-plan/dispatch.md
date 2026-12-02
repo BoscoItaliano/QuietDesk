@@ -65,8 +65,8 @@
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
 | [RWP-42　远端显示模式匹配与无头可行性](cards/RWP-42.md) | 媒体 | RWP-01、RWP-03 | Mac 启动核对和 Windows 现场批准的临时模式已合入，强制退出、真实驱动及热插拔待验 |
-| [RWP-43　虚拟显示器与扩展屏](cards/RWP-43.md) | 媒体 | RWP-42、RWP-16 | 待领取 |
-| [RWP-44　AV1 分平台编解码](cards/RWP-44.md) | 媒体 | RWP-10、RWP-03 | 待领取 |
+| [RWP-43　虚拟显示器与扩展屏](cards/RWP-43.md) | 媒体 | RWP-42、RWP-16 | 开发中，核验可分发的虚拟显示接口与会话租约 |
+| [RWP-44　AV1 分平台编解码](cards/RWP-44.md) | 媒体 | RWP-10、RWP-03 | 开发中，AV1 编解码探测、首帧协商及回退 |
 | [RWP-45　10-bit HDR 与跨平台色彩](cards/RWP-45.md) | 媒体 | RWP-10、RWP-03 | 待领取 |
 | [RWP-46　手柄映射、多人和反馈](cards/RWP-46.md) | 外设 | RWP-33、RWP-16 | 待领取 |
 
@@ -88,7 +88,7 @@
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
 | [RWP-55　Linux 工程、打包与账号内核接入](cards/RWP-55.md) | Linux | RWP-01 | Linux 原生 CLI、账户桥与 amd64 deb 已合入；尝试联网需真实 Linux 验证 |
-| [RWP-56　Linux 原生主控](cards/RWP-56.md) | Linux | RWP-55 | 主控窗口及 Debian 构建入口已合入，H.264 和旧主机回环通过，完整 ELF、Debian 安装包与 Wayland 待验 |
+| [RWP-56　Linux 原生主控](cards/RWP-56.md) | Linux | RWP-55 | 主控窗口与 Debian 构建入口已合入，完整桌面 ELF、包和 Wayland 正在复验 |
 | [RWP-57　Linux X11 被控](cards/RWP-57.md) | Linux | RWP-55 | 待领取 |
 | [RWP-58　Wayland 被控与恢复边界](cards/RWP-58.md) | Linux | RWP-55 | 待领取 |
 | [RWP-59　浏览器端到端互通原型](cards/RWP-59.md) | Web | RWP-01 | 双浏览器原型已验；新版主机 WebRTC 配对方案已选定 |
