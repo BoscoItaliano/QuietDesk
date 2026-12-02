@@ -54,6 +54,10 @@ func rewrapOperationsSecrets(ctx context.Context, tx *sql.Tx, current, next *sec
 		func(id, _ string) []byte { return secret.AbuseReportAAD(id) }); err != nil {
 		return err
 	}
-	return secret.RewrapColumn(ctx, tx, current, next, "relay_nodes", "usage_key_ciphertext", "id", "''",
-		func(id, _ string) []byte { return secret.RelayUsageKeyAAD(id) })
+	if err := secret.RewrapColumn(ctx, tx, current, next, "relay_nodes", "usage_key_ciphertext", "id", "''",
+		func(id, _ string) []byte { return secret.RelayUsageKeyAAD(id) }); err != nil {
+		return err
+	}
+	return secret.RewrapColumn(ctx, tx, current, next, "assist_sessions", "handoff", "invite", "''",
+		func(invite, _ string) []byte { return secret.AssistHandoffAAD(invite) })
 }

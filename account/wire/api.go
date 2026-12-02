@@ -33,6 +33,7 @@ type ServerFeatures struct {
 	PlatformNetwork     bool  `json:"platformNetwork"`
 	PlatformRelay       bool  `json:"platformRelay"`
 	IDConnect           bool  `json:"idConnect"`
+	TemporaryAssist     bool  `json:"temporaryAssist,omitempty"`
 	PersonalLines       bool  `json:"personalLines"`
 	PublicNodeSelection bool  `json:"publicNodeSelection,omitempty"`
 	PublicDERPUsage     bool  `json:"publicDERPUsage,omitempty"`

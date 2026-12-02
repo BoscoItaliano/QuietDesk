@@ -123,3 +123,35 @@ func TestBridgeRejectsMalformedParametersAndReportsScope(t *testing.T) {
 		}
 	}
 }
+
+func TestAssistBridgeRejectsDisposedGuestHandle(t *testing.T) {
+	b := New(kernel.Options{StateDir: filepath.Join(t.TempDir(), "account"), AllowLoopbackHTTP: true})
+	t.Cleanup(b.Close)
+	active := true
+	if _, err := b.Start(StartParams{
+		StorageKey: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xd7}, 32)), Foreground: &active,
+		Device: kernel.DeviceMetadata{Name: "Synthetic assistance", Platform: "macos"}, DefaultServer: "http://127.0.0.1:9191",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	open := func(id uint64) uint64 {
+		t.Helper()
+		r := exchange(t, b, id, "assist.guest.open", "{}")
+		if r.Error != nil {
+			t.Fatalf("could not open guest handle: %v", r.Error)
+		}
+		return uint64(r.Result.(map[string]any)["handle"].(float64))
+	}
+	first := open(1)
+	if r := exchange(t, b, 2, "assist.guest.close", fmt.Sprintf("{\"handle\":%d}", first)); r.Error != nil {
+		t.Fatal("guest handle did not close")
+	}
+	second := open(3)
+	if first == second {
+		t.Fatal("a new guest lifetime reused the disposed handle")
+	}
+	r := exchange(t, b, 4, "assist.guest.request", fmt.Sprintf("{\"handle\":%d,\"request\":{\"action\":\"claim\"}}", first))
+	if r.Error == nil || r.Error.Code != "not_found" {
+		t.Fatal("stale work was allowed to use the new guest token")
+	}
+}

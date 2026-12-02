@@ -28,10 +28,12 @@ type Response struct {
 }
 
 type Bridge struct {
-	mu      sync.Mutex
-	options kernel.Options
-	current *kernel.Kernel
-	closed  bool
+	mu           sync.Mutex
+	options      kernel.Options
+	current      *kernel.Kernel
+	closed       bool
+	assistGuest  *kernel.AssistGuest
+	assistHandle uint64
 }
 
 func New(options kernel.Options) *Bridge {
@@ -79,10 +81,13 @@ func (b *Bridge) Start(params StartParams) (StartResult, error) {
 
 func (b *Bridge) Close() {
 	b.mu.Lock()
-	current := b.current
+	current, guest := b.current, b.assistGuest
 	b.closed = true
-	b.current = nil
+	b.current, b.assistGuest = nil, nil
 	b.mu.Unlock()
+	if guest != nil {
+		guest.Close()
+	}
 	if current != nil {
 		current.Close()
 	}
@@ -131,6 +136,10 @@ func (b *Bridge) Dispatch(ctx context.Context, request Request) Response {
 	b.mu.Unlock()
 	if current == nil {
 		return reply(request.ID, nil, kernel.Error{Code: "not_started", Message: "账号内核尚未启动"})
+	}
+	if strings.HasPrefix(request.Op, "assist.") {
+		result, err := b.dispatchAssist(ctx, current, request)
+		return reply(request.ID, result, err)
 	}
 	result, err := dispatch(ctx, current, request)
 	return reply(request.ID, result, err)

@@ -63,7 +63,7 @@ func TestPhaseFourOperationsUpgradePreservesExistingState(t *testing.T) {
 	var drain, verified bool
 	if err := upgraded.QueryRow(`SELECT
 		(SELECT value FROM meta WHERE key='schema_version'),
-		(SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('reports','relay_usage_issues','device_approvals','hs_migrations')),
+		(SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('reports','relay_usage_issues','device_approvals','hs_migrations','assist_invites','assist_sessions')),
 		d.nid,n.ip,hex(h.api_key),h.drain,n.verified
 		FROM devices d JOIN device_nodes n ON n.device_uuid=d.uuid
 		JOIN account_hs a ON a.account_id=d.account_id AND a.instance_id=n.hs_instance_id
@@ -71,7 +71,7 @@ func TestPhaseFourOperationsUpgradePreservesExistingState(t *testing.T) {
 		Scan(&version, &newTables, &nid, &address, &ciphertext, &drain, &verified); err != nil {
 		t.Fatal(err)
 	}
-	if version != len(files) || newTables != 4 || nid != 100000001 || address != "100.64.0.17" || ciphertext != "CAFE" || drain || !verified {
+	if version != len(files) || newTables != 6 || nid != 100000001 || address != "100.64.0.17" || ciphertext != "CAFE" || drain || !verified {
 		t.Fatal("upgrade did not preserve the original assigned device and credential")
 	}
 	matches, err := filepath.Glob(filename + ".backup-*")
