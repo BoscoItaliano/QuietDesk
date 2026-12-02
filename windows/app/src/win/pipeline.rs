@@ -665,6 +665,7 @@ pub struct WindowsHost {
     gestures: GestureHost,
     input_display: Arc<Mutex<Option<Display>>>,
     input_suspended: Arc<Mutex<bool>>,
+    session_tool_identity: Option<(String, String)>,
 }
 
 impl WindowsHost {
@@ -692,7 +693,18 @@ impl WindowsHost {
             .name("capture".to_string())
             .spawn(move || run(queue, shared, preferred, capture_lost, assist))
             .expect("the capture thread starts");
-        Self { commands, buttons: inject::MouseButtons::default(), gestures: GestureHost::new(), input_display, input_suspended: Arc::default() }
+        Self {
+            commands,
+            buttons: inject::MouseButtons::default(),
+            gestures: GestureHost::new(),
+            input_display,
+            input_suspended: Arc::default(),
+            session_tool_identity: None,
+        }
+    }
+
+    pub(super) fn bind_session_tools(&mut self, actor: String, target: String) {
+        self.session_tool_identity = Some((actor, target));
     }
 
     pub(super) fn suspend_input_while(&mut self, suspended: Arc<Mutex<bool>>) {
@@ -712,7 +724,26 @@ async fn display_topology(commands: &Sender<Command>) -> Result<HostDisplays> {
 
 impl HostPlatform for WindowsHost {
     fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
-        &[quietdesk_core::capabilities::SessionCapability::QualityPreset]
+        use quietdesk_core::capabilities::SessionCapability;
+        if self.session_tool_identity.is_some() {
+            &[
+                SessionCapability::SessionPermissions,
+                SessionCapability::TextChat,
+                SessionCapability::SystemSummary,
+                SessionCapability::QualityPreset,
+                SessionCapability::PowerActionOutcome,
+            ]
+        } else {
+            &[SessionCapability::QualityPreset]
+        }
+    }
+
+    fn session_tool_binding(&self) -> Option<(String, String)> {
+        self.session_tool_identity.clone()
+    }
+
+    fn system_summary(&mut self) -> quietdesk_core::session_system_summary::SessionSummaryOutcome {
+        super::session_tools::system_summary()
     }
     fn supports_audio_capture(&self) -> bool {
         true

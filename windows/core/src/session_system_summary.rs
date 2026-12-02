@@ -111,6 +111,10 @@ impl SessionSystemSummaryQuery {
         Ok(Some(message))
     }
 
+    pub fn deadline(&self) -> Option<Instant> {
+        self.pending.map(|(_, deadline)| deadline)
+    }
+
     pub fn cancel(&mut self) {
         self.pending = None;
     }

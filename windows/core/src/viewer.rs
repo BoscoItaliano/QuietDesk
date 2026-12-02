@@ -23,6 +23,7 @@ use crate::messages::{
 };
 use crate::peer::{PeerEvent, PeerHandle, input_echo};
 use crate::reliability::{Attempt, AttemptProgress};
+use crate::session_tools::{SessionToolCommand, SessionToolEvent, ViewerTools};
 use crate::tls::AuxiliaryRole;
 use crate::video::VideoPacket;
 use crate::wire::{self, Message, MessageKind};
@@ -106,6 +107,7 @@ pub enum ViewerCommand {
     SessionEffects(SessionEffectsState),
     UnlockSession(String),
     DesktopAction(RemoteDesktopAction),
+    Tool(SessionToolCommand),
     Disconnect,
 }
 
@@ -175,6 +177,7 @@ pub enum ViewerEvent {
     },
     SessionUnlock(SessionUnlockResult),
     DesktopAction(DesktopActionResult),
+    Tool(SessionToolEvent),
 }
 
 /// Why a session ended.
@@ -262,6 +265,7 @@ struct SettingsRequest {
 
 struct ViewerSession<'a, P: ViewerPlatform> {
     capabilities: SessionCapabilities,
+    tools: ViewerTools,
     peer: &'a PeerHandle,
     platform: &'a mut P,
     hello: Option<Hello>,
@@ -325,6 +329,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     let Attempt { quality, mut commands, progress, auxiliary, datagram } = attempt;
     let mut session = ViewerSession {
         capabilities: SessionCapabilities::viewer(false, &[]),
+        tools: ViewerTools::default(),
         peer: &peer,
         video_capabilities: platform.video_capabilities(),
         tracks_tool_replies: platform.tracks_tool_replies(),
@@ -374,9 +379,16 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let input_by = session.input_reply_deadline;
         let typing_by = session.pending_type_text.filter(|_| session.tracks_tool_replies).map(|(_, deadline)| deadline);
         let desktop_by = session.pending_desktop_action.as_ref().map(|(_, deadline)| *deadline);
+        let tool_by = session.tools.deadline().map(Instant::from_std);
         let fragment_by = session.udp_receiver.as_ref().map(|receiver| receiver.poll_at);
         let bulk = session.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
         let outcome = tokio::select! {
+            _ = tokio::time::sleep_until(tool_by.unwrap_or(hello_by)), if tool_by.is_some() => {
+                if let Some(event) = session.tools.expire_summary() {
+                    session.platform.event(ViewerEvent::Tool(event));
+                }
+                Ok(())
+            }
             event = incoming.recv() => match event {
                 Some(PeerEvent::Message(message)) => session.receive(message),
                 Some(PeerEvent::RoundTrip(milliseconds)) => {
@@ -463,6 +475,9 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             break end;
         }
     };
+    if session.capabilities.supports(SessionCapability::SessionPermissions) && !session.platform.session_capabilities().is_empty() {
+        session.platform.event(ViewerEvent::Tool(SessionToolEvent::Closed));
+    }
     let _ = progress.end.set(std::time::Instant::now());
     peer.close();
     end
@@ -476,6 +491,11 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         match message.kind {
             MessageKind::CapabilityOffer => {
                 self.capabilities.receive(&message.payload)?;
+            }
+            MessageKind::SessionPermissions | MessageKind::SessionChat | MessageKind::SessionSystemSummaryResult => {
+                if let Some(event) = self.tools.receive(message, &self.capabilities, self.peer)? {
+                    self.platform.event(ViewerEvent::Tool(event));
+                }
             }
             MessageKind::Video => {
                 let packet = VideoPacket::decode(&message.payload)?;
@@ -1270,7 +1290,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     return Ok(());
                 }
                 let req = DesktopActionRequest { id: Uuid::new_v4(), action };
-                let available = hello.can_control && action.supported_by(hello);
+                let permitted = !self.capabilities.supports(SessionCapability::SessionPermissions) || self.tools.allowed(action.required_session_permissions());
+                let available = hello.can_control && action.supported_by(hello) && permitted;
                 if !self.tracks_tool_replies && !available {
                     return Ok(());
                 }
@@ -1282,6 +1303,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     self.pending_desktop_action = Some((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
                 }
                 self.peer.send(&Message::json(MessageKind::DesktopActionRequest, &req)?)
+            }
+            ViewerCommand::Tool(command) => {
+                if let Some(event) = self.tools.command(command, self.peer)? {
+                    self.platform.event(ViewerEvent::Tool(event));
+                }
+                Ok(())
             }
             ViewerCommand::Disconnect => Ok(()),
         }

@@ -94,6 +94,9 @@ impl Mailbox {
 }
 
 impl ViewerSink for Mailbox {
+    fn session_tools(&self) -> bool {
+        true
+    }
     fn display_refresh_hz(&self) -> Option<i64> {
         super::displays::refresh_rate(HWND(self.window as _))
     }
@@ -258,6 +261,7 @@ struct Canvas {
     tailnet_route: Option<TailnetRoute>,
     tools: Option<ViewerToolsRoute>,
     can_control: bool,
+    extension_tools: super::session_tools::ToolView,
     session_tools: tools::Tools,
     supports_pause: bool,
     supports_clipboard: bool,
@@ -413,6 +417,7 @@ pub(super) fn open(
             tailnet_route: None,
             tools: None,
             can_control: false,
+            extension_tools: Default::default(),
             session_tools: tools::Tools::default(),
             supports_pause: false,
             supports_clipboard: false,
@@ -1130,6 +1135,7 @@ impl Canvas {
             let _ = self.displays.update(&[], None, false);
             self.chrome.enable_button(TOOL_DISPLAY, false);
             self.can_control = false;
+            self.extension_tools = Default::default();
             self.release();
             self.paused = false;
             self.pending_pause = None;
@@ -1328,6 +1334,11 @@ impl Canvas {
                 }
                 unsafe { self.draw() };
             }
+            ViewerEvent::Tool(event) => {
+                if let Some(status) = self.extension_tools.apply(event) {
+                    self.set_status(&status);
+                }
+            }
             ViewerEvent::Cursor(state) => {
                 self.latest_cursor = state;
                 unsafe { self.draw() };
@@ -1467,6 +1478,28 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         }
         if message == WM_COMMAND {
             let id = wparam.0 & 0xFFFF;
+            if id == MENU_EXTENSIONS {
+                let (view, mailbox, generation) = {
+                    let current = &mut *canvas;
+                    if !current.connected || current.closing || !current.current_generation() {
+                        return LRESULT(0);
+                    }
+                    current.release();
+                    (current.extension_tools.clone(), current.mailbox.clone(), current.generation)
+                };
+                if let Some(command) = view.viewer_command(window) {
+                    let current = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Canvas;
+                    if current == canvas
+                        && (*current).generation == generation
+                        && Arc::ptr_eq(&mailbox, &(*current).mailbox)
+                        && (*current).current_generation()
+                        && !(*current).closing
+                    {
+                        (*current).send(ViewerCommand::Tool(command));
+                    }
+                }
+                return LRESULT(0);
+            }
             if tools::command(window, canvas, id) {
                 return LRESULT(0);
             }

@@ -106,6 +106,7 @@ struct Main {
     id_code_visible: bool,
     local_identity: Option<DeviceIdentity>,
     viewer_name: Option<String>,
+    extension_tools: super::session_tools::ToolView,
     session_status: String,
     displays: Vec<RemoteDisplayInfo>,
     active_display: Option<u32>,
@@ -1315,9 +1316,11 @@ impl Main {
         if peer.is_none() && secret.is_none() && trusted.is_none() {
             return self.show_id_connection(Some(nid));
         }
-        if let Some((viewer, _)) = self.viewers.iter().find(|(_, history)| {
-            history.as_ref().and_then(|history| history.account.as_ref()).is_some_and(|(member, id, _)| member == &scope && *id == nid)
-        }) && secret.is_none()
+        if let Some((viewer, _)) = self
+            .viewers
+            .iter()
+            .find(|(_, history)| history.as_ref().and_then(|history| history.account.as_ref()).is_some_and(|(member, id, _)| member == &scope && *id == nid))
+            && secret.is_none()
         {
             unsafe {
                 let _ = ShowWindow(viewer.window, SW_RESTORE);
@@ -2081,6 +2084,7 @@ impl Main {
             }
             HostNotice::Connected => {
                 self.viewer_name = None;
+                self.extension_tools = Default::default();
                 self.update_session_status("控制端已连接，正在准备画面…".into());
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
@@ -2104,11 +2108,17 @@ impl Main {
                 self.save();
                 self.refresh_displays();
             }
+            HostNotice::Session(HostEvent::Tool(event)) => {
+                if let Some(status) = self.extension_tools.apply(event) {
+                    self.update_session_status(status);
+                }
+            }
             HostNotice::Session(HostEvent::ClipboardStatus(status)) => self.update_session_status(status),
             HostNotice::Session(HostEvent::Paused(true)) => self.update_session_status("控制端已暂停画面，连接保持".into()),
             HostNotice::Session(_) => {}
             HostNotice::Ended(reason) => {
                 self.viewer_name = None;
+                self.extension_tools = Default::default();
                 self.active_display = None;
                 self.refresh_displays();
                 self.set_text(HOST_STATUS, &format!("等待重新连接 · {reason}"));
@@ -2285,7 +2295,15 @@ impl Main {
                 match result {
                     Ok(Some((target, key))) => {
                         let target = ViewerTarget::relayed(target);
-                        match canvas::open(&self.runtime, self.window, target, Some(key), &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
+                        match canvas::open(
+                            &self.runtime,
+                            self.window,
+                            target,
+                            Some(key),
+                            &self.settings,
+                            self.local_identity.clone(),
+                            self.auto_reconnect.subscribe(),
+                        ) {
                             Ok(window) => self.viewers.push((window, None)),
                             Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
                         }
@@ -2500,6 +2518,16 @@ impl Main {
             }
             (HOST_QR_CODE, BN_CLICKED) => self.show_qr_code(),
             (AUTHORIZED_DEVICES, BN_CLICKED) => self.show_authorized_devices(),
+            (HOST_SESSION_TOOLS, BN_CLICKED) => {
+                let view = self.extension_tools.clone();
+                let sharing = self.sharing.clone();
+                self.modal_prompt_open.store(true, Ordering::Release);
+                let command = view.host_command(self.window);
+                self.modal_prompt_open.store(false, Ordering::Release);
+                if let (Some(snapshot), Some(sharing), Some(command)) = (view.snapshot, sharing, command) {
+                    let _ = sharing.send(HostCommand::Tool(snapshot.session_id, command));
+                }
+            }
             (COPY_CODE, BN_CLICKED) => {
                 if let Some(code) = self.settings.host_code.as_deref().and_then(unprotect)
                     && let Err(error) = clipboard::set_text(&code)
@@ -3043,6 +3071,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             workspace: workspace.clone(),
             local_identity: local_device_id().map(|id| DeviceIdentity { id, name: device_display_name(&computer_name()) }),
             viewer_name: None,
+            extension_tools: Default::default(),
             session_status: String::new(),
             auto_reconnect: watch::Sender::new(settings.auto_reconnect),
             settings,
@@ -3122,17 +3151,16 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             DEVICE_TABLE => {
                 SendMessageW(window, WM_COMMAND, Some(WPARAM(DEVICE_TABLE)), Some(LPARAM(0)));
             }
-            MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE
-            | NEW_CONNECTION | NEW_CONNECTION_PAGE | NAV_DEVICES | NAV_SHARING | NAV_NETWORK | NAV_SETTINGS | NAV_ACCOUNT | TAB_SHARING | TAB_HOST_QUALITY
-            | TAB_BACKGROUND | TAB_KEYBOARD | TAB_DEFAULTS | TAB_PRIVACY | TAB_UPDATES | TAB_TAILSCALE | TAILSCALE_LOGIN | TAILSCALE_DISABLE
-            | TAILSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_SAVE | HEADSCALE_LOGIN | HEADSCALE_DISABLE | HEADSCALE_LOGOUT | HEADSCALE_COPY
-            | CONTINUE_CONNECTION | CONNECT | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE
-            | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE
-            | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN
-            | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT
-            | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET
-            | TAB_ACCOUNT_LINES | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD
-            | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT => {
+            MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE | NEW_CONNECTION | NEW_CONNECTION_PAGE | NAV_DEVICES | NAV_SHARING | NAV_NETWORK | NAV_SETTINGS
+            | NAV_ACCOUNT | TAB_SHARING | TAB_HOST_QUALITY | TAB_BACKGROUND | TAB_KEYBOARD | TAB_DEFAULTS | TAB_PRIVACY | TAB_UPDATES | TAB_TAILSCALE
+            | TAILSCALE_LOGIN | TAILSCALE_DISABLE | TAILSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_SAVE | HEADSCALE_LOGIN | HEADSCALE_DISABLE
+            | HEADSCALE_LOGOUT | HEADSCALE_COPY | CONTINUE_CONNECTION | CONNECT | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES
+            | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT
+            | DETAIL_MENU | DIRECT_MODE | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE
+            | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE
+            | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | HOST_SESSION_TOOLS
+            | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS
+            | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             id if account_lines::command(id).is_some() => {

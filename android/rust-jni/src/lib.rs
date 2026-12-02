@@ -661,6 +661,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 "outcome": res.outcome,
                 "error": res.error,
             }),
+            ViewerEvent::Tool(_) => return,
             ViewerEvent::DesktopAction(res) => json!({
                 "event": "desktopAction",
                 "error": res.error,

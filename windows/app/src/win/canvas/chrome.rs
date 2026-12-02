@@ -29,6 +29,7 @@ pub(super) const TOOL_MORE: usize = 113;
 const TOOL_SETTINGS: usize = 114;
 pub(super) const MENU_RELEASE: usize = 115;
 pub(super) const MENU_PORT_MAPPING: usize = 116;
+pub(super) const MENU_EXTENSIONS: usize = 117;
 pub(super) const MENU_QUALITY: usize = 200;
 pub(super) const MENU_PRESET: usize = 210;
 pub(super) const MENU_DISPLAY: usize = 300;
@@ -164,6 +165,7 @@ impl Chrome {
                 (MENU_RELEASE, w!("释放控制\tCtrl+Alt+Esc")),
                 (MENU_RELATIVE_MOUSE, w!("相对鼠标")),
                 (MENU_PORT_MAPPING, w!("TCP 端口映射…")),
+                (MENU_EXTENSIONS, w!("会话工具…")),
                 (0, PCWSTR::null()),
                 (super::tools::TYPE_TEXT, w!("模拟键入…")),
                 (super::tools::CANCEL_TYPING, w!("取消模拟键入")),
@@ -315,6 +317,7 @@ impl Chrome {
             self.enable_button(TOOL_QUALITY, connected);
             self.enable_button(TOOL_CLIPBOARD, connected);
             self.more.set_item(MENU_RELEASE, connected, false);
+            self.more.set_item(MENU_EXTENSIONS, connected, false);
         }
     }
 

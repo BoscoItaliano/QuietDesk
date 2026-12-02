@@ -599,6 +599,7 @@ impl ViewerPlatform for ReportingViewer {
             ViewerEvent::TypeTextResult(res) => json!({"event":"typeTextResult","typedCount":res.typed_count,"cancelled":res.cancelled,"error":res.error}),
             ViewerEvent::SessionEffects { state, error } => json!({"event":"sessionEffects","state":state,"error":error}),
             ViewerEvent::SessionUnlock(res) => json!({"event":"sessionUnlock","outcome":res.outcome,"error":res.error}),
+            ViewerEvent::Tool(_) => return,
             ViewerEvent::DesktopAction(res) => json!({"event":"desktopAction","error":res.error}),
         });
     }
