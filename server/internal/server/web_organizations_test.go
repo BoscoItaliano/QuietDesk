@@ -30,7 +30,7 @@ func organizationForm(t *testing.T, page, action string) url.Values {
 
 func TestOrganizationWebManagement(t *testing.T) {
 	f := newFixture(t, false)
-	_, native := organizationFixtureAccount(t, f, "web-org-owner", "user")
+	ownerAccount, native := organizationFixtureAccount(t, f, "web-org-owner", "user")
 	organizationFixtureAccount(t, f, "web-org-member", "user")
 	organizationFixtureAccount(t, f, "web-org-admin", "admin")
 	machine := organizationBind(t, f, native)
@@ -75,6 +75,26 @@ func TestOrganizationWebManagement(t *testing.T) {
 		t.Fatal("machine group missing from organization inventory")
 	}
 
+	deployment := org + "?view=deployment"
+	issue := organizationForm(t, owner.get(deployment, http.StatusOK).body, "issue-deployment-invite")
+	issue.Set("group", move.Get("group"))
+	issue.Set("target", ownerAccount.ID)
+	issue.Set("uses", "2")
+	issue.Set("minutes", "30")
+	deploymentCode := issue.Get("code")
+	issued := owner.post(deployment, issue, http.StatusOK)
+	if !strings.Contains(issued.body, deploymentCode) || issued.header.Get("Cache-Control") != "no-store" {
+		t.Fatal("deployment invitation did not render privately")
+	}
+	history := owner.get(deployment, http.StatusOK).body
+	if strings.Contains(history, deploymentCode) || !strings.Contains(history, "Support desks") {
+		t.Fatal("deployment invitation history lacks its target or disclosed the code")
+	}
+	owner.post(deployment, organizationForm(t, history, "revoke-deployment-invite"), http.StatusSeeOther)
+	if history = owner.get(deployment, http.StatusOK).body; !strings.Contains(history, "已撤销") {
+		t.Fatal("deployment history did not update after revocation")
+	}
+
 	invitePage := owner.get(invites, http.StatusOK).body
 	invite := organizationForm(t, invitePage, "issue-invite")
 	code := invite.Get("code")
@@ -90,6 +110,7 @@ func TestOrganizationWebManagement(t *testing.T) {
 	member.post(home, accept, http.StatusSeeOther)
 	member.get(machines, http.StatusOK)
 	member.get(invites, http.StatusForbidden)
+	member.get(deployment, http.StatusForbidden)
 	memberPage := member.get(people, http.StatusOK).body
 	if strings.Contains(memberPage, `value="transfer"`) || !strings.Contains(memberPage, `value="leave"`) {
 		t.Fatal("wrong member actions appeared")
@@ -107,7 +128,7 @@ func TestOrganizationWebManagement(t *testing.T) {
 	if got := organizationList(t, native, "", "organizations", ""); len(got.Entries) != 0 {
 		t.Fatal("web affiliation differed from the signed API")
 	}
-	f.assertLogSafe(code)
+	f.assertLogSafe(code, deploymentCode)
 }
 
 func TestOrganizationWebAccountDeletion(t *testing.T) {

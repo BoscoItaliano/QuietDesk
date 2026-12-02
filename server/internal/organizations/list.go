@@ -29,7 +29,7 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, req wire.Organizat
 			if err != nil {
 				return err
 			}
-			if req.View == "invites" && !principal.Role.Manages() {
+			if (req.View == "invites" || req.View == "deployment") && !principal.Role.Manages() {
 				return denied()
 			}
 			page.Organization = &principal
@@ -98,6 +98,17 @@ func listRows(ctx context.Context, tx *sql.Tx, account string, req wire.Organiza
 			AND NOT EXISTS(SELECT 1 FROM organization_machines r WHERE r.machine_id=m.id) ORDER BY m.id`
 		args = []any{account, req.After}
 		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error { return r.Scan(&e.ID, &e.Name) }
+	case "deployment":
+		query = `SELECT i.id,i.expires_at,CASE WHEN i.revoked_at IS NOT NULL THEN 'revoked'
+			WHEN i.expires_at<=? THEN 'expired' WHEN i.remaining=0 THEN 'used' ELSE 'open' END,
+			i.remaining,g.name,a.username
+			FROM organization_deployment_invites i JOIN organization_groups g ON g.organization_id=i.organization_id AND g.id=i.group_id
+			JOIN accounts a ON a.id=i.custodian_id
+			WHERE i.organization_id=? AND i.id>? ORDER BY i.id`
+		args = []any{now, scope, req.After}
+		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error {
+			return r.Scan(&e.ID, &e.ExpiresAt, &e.Status, &e.Remaining, &e.GroupName, &e.Name)
+		}
 	case "invites":
 		query = `SELECT id,expires_at,CASE WHEN consumed_at IS NOT NULL THEN 'used'
 			WHEN revoked_at IS NOT NULL THEN 'revoked' WHEN expires_at<=? THEN 'expired' ELSE 'open' END

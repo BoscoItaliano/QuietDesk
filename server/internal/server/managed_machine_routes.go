@@ -11,6 +11,7 @@ import (
 
 func (s *Services) mountManagedMachines(mux *http.ServeMux) {
 	mux.Handle("POST "+wire.APIPrefix+wire.ManagedMachineOwnerPath, s.Guard.Device(http.HandlerFunc(s.manageMachine)))
+	mux.Handle("POST "+wire.APIPrefix+wire.ManagedMachineEnrollmentPath, s.publicIngress(http.HandlerFunc(s.enrollMachine)))
 	mux.Handle("POST "+wire.APIPrefix+wire.ManagedMachineRuntimePath, s.publicIngress(http.HandlerFunc(s.reportMachine)))
 }
 
@@ -57,4 +58,11 @@ func (s *Services) withMachine(w http.ResponseWriter, r *http.Request, request a
 	}
 	reply, err := handle(headers.Device, key)
 	s.reply(w, http.StatusOK, reply, err)
+}
+
+func (s *Services) enrollMachine(w http.ResponseWriter, r *http.Request) {
+	var request wire.MachineEnrollmentRequest
+	s.withMachine(w, r, &request, func(id string, key ed25519.PublicKey) (any, error) {
+		return s.Organizations.EnrollMachine(r.Context(), id, key, request)
+	})
 }

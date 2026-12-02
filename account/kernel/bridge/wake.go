@@ -24,6 +24,16 @@ func dispatchMachine(ctx context.Context, k *kernel.Kernel, request Request) (an
 		}
 		defer clear(params.Credential.Seed)
 		return params.Credential.Reservation(params.DeviceUUID)
+	case "machine.enroll":
+		params := struct {
+			Credential kernel.MachineIdentity        `json:"credential"`
+			Request    wire.MachineEnrollmentRequest `json:"request"`
+		}{}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		defer clear(params.Credential.Seed)
+		return k.EnrollMachine(ctx, params.Credential, params.Request)
 	case "machine.report":
 		params := struct {
 			Credential kernel.MachineIdentity            `json:"credential"`

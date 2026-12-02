@@ -36,13 +36,19 @@ func run(base string, args []string) error {
 	r := managed.Runtime{Private: filepath.Join(base, "Private"), Control: filepath.Join(base, "Control"),
 		Public: filepath.Join(base, "Public"), Seal: protect, Open: unprotect, WakeBinding: kernel.WindowsWakeBinding}
 	if len(args) == 0 {
-		return errors.New("specify provision, prove, status, disable, wake-enable, or wake-disable")
+		return errors.New("specify provision, prove, status, deployment-status, disable, wake-enable, or wake-disable")
 	}
 	switch args[0] {
 	case "--init":
 		return initialize(&r, base)
 	case "--run":
 		return serve(&r)
+	case "deployment-status":
+		var result managed.DeploymentResult
+		if err := managed.Read(filepath.Join(r.Private, managed.DeploymentResultFile), &result); err != nil {
+			return errors.New("no local deployment result available")
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
 	case "status":
 		var result managed.Status
 		if err := managed.Read(filepath.Join(r.Public, "status.json"), &result); err != nil {

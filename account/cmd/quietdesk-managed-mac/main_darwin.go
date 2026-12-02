@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"quietdesk/account/kernel"
+	"quietdesk/account/managed"
 	"quietdesk/account/wire"
 )
 
@@ -90,6 +91,13 @@ func execute(ctx context.Context, dir string, args []string, output io.Writer) e
 	}
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
+	if args[0] == "deployment-status" && len(args) == 1 {
+		var result managed.DeploymentResult
+		if err := managed.Read(filepath.Join(dir, managed.DeploymentResultFile), &result); err != nil {
+			return errors.New("no local deployment result available")
+		}
+		return json.NewEncoder(output).Encode(result)
+	}
 	path := filepath.Join(dir, "enrollment.json")
 	if args[0] == "provision" {
 		return provision(ctx, path, args, output)
@@ -154,6 +162,14 @@ func execute(ctx context.Context, dir string, args []string, output io.Writer) e
 		return err
 	}
 	defer k.Close()
+	if request.Role == wire.MachineAgent {
+		if err := managed.ProcessDeployment(dir, dir, state.Identity.UUID, state.Version,
+			func(req wire.MachineEnrollmentRequest) (wire.MachineEnrollmentReceipt, error) {
+				return k.EnrollMachine(ctx, state.Identity, req)
+			}); err != nil {
+			return err
+		}
+	}
 	status, err := k.ReportMachine(ctx, state.Identity, request)
 	if err != nil {
 		return kernel.PublicError(err)

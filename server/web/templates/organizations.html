@@ -11,8 +11,17 @@
 {{template "organization-activity" .}}
 {{else if $d.InviteCode}}
 <section class="panel">
+  {{if $d.DeploymentInviteID}}
+  <h2>设备入组邀请</h2>
+  <p>请将凭据通过管理平台的受保护通道下发。</p>
+  <label>邀请 ID<input readonly value="{{$d.DeploymentInviteID}}"></label>
+  <label>组织 ID<input readonly value="{{$d.DeploymentOrganization}}"></label>
+  <label>设备组 ID<input readonly value="{{$d.DeploymentGroup}}"></label>
+  <label>入组凭据<input readonly value="{{$d.InviteCode}}" spellcheck="false" autocomplete="off"></label>
+  {{else}}
   <p>将邀请码私下发给要邀请的成员。邀请码在 24 小时内有效，可供一个账号使用。</p>
   <label>组织邀请码<input type="text" readonly value="{{$d.InviteCode}}" spellcheck="false"></label>
+  {{end}}
   <div class="form-actions"><a class="btn-secondary" href="{{$d.Back}}">返回邀请列表</a></div>
 </section>
 {{else if $d.Organization}}
@@ -24,6 +33,7 @@
     <a href="{{organizationURL $org.ID "groups" "" ""}}"{{if eq $d.View "groups"}} aria-current="page"{{end}}>设备组</a>
     <a href="{{organizationURL $org.ID "members" "" ""}}"{{if eq $d.View "members"}} aria-current="page"{{end}}>成员</a>
     {{if $org.Role.Manages}}<a href="{{organizationURL $org.ID "invites" "" ""}}"{{if eq $d.View "invites"}} aria-current="page"{{end}}>邀请</a>{{end}}
+    {{if $org.Role.Manages}}<a href="{{organizationURL $org.ID "deployment" "" ""}}"{{if eq $d.View "deployment"}} aria-current="page"{{end}}>设备入组</a>{{end}}
     {{if $org.Role.Manages}}<a href="/me/organizations/{{$org.ID}}/activity">审计与管理令牌</a>{{end}}
   </nav>
   <p>{{organizationRole $org.Role}}</p>
@@ -86,6 +96,7 @@
     </form>
     {{else}}
     <div class="action-row">
+      <code>{{.ID}}</code>
       <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
         <input type="hidden" name="target" value="{{.ID}}">
         <label>组名称<input name="name" value="{{.Name}}" maxlength="80" required></label>
@@ -107,6 +118,7 @@
     <td>{{.Name}}{{if eq .ID $d.Actor}}（你）{{end}}{{if not .Active}} <span class="muted">未启用</span>{{end}}</td>
     <td>{{organizationRole .Role}}</td>
     {{if $org.Role.Manages}}<td>
+      <code>{{.ID}}</code>
       {{if and (ne .ID $d.Actor) (ne .Role "owner")}}
       <div class="action-row">
         {{if eq $org.Role "owner"}}
@@ -143,6 +155,29 @@
     <div class="form-actions"><button name="action" value="rename">保存名称</button></div>
   </form>
 </section>{{end}}
+{{else if eq $d.View "deployment"}}
+<section class="panel">
+  <h2>设备入组邀请</h2>
+  <form method="post" class="fields">{{template "organization-fields" $.CSRF}}
+    <input type="hidden" name="code" value="{{organizationToken}}">
+    <label>目标设备组 ID<input name="group" required minlength="36" maxlength="36"></label>
+    <label>设备持有成员 ID<input name="target" required minlength="36" maxlength="36"></label>
+    <label>可登记设备数<input name="uses" type="number" min="1" max="1000" value="1" required></label>
+    <label>有效分钟数<input name="minutes" type="number" min="1" max="1440" value="30" required></label>
+    <div class="form-actions"><button name="action" value="issue-deployment-invite">生成设备入组邀请</button></div>
+  </form>
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">邀请 ID</th><th scope="col">设备组</th><th scope="col">持有账号</th><th scope="col">剩余次数</th><th scope="col">截止及状态</th><th scope="col">操作</th></tr></thead>
+    <tbody>{{range $d.Entries}}<tr>
+      <td><code>{{.ID}}</code></td><td>{{.GroupName}}</td><td>{{.Name}}</td><td>{{.Remaining}}</td>
+      <td>{{formatTime .ExpiresAt}} · {{if eq .Status "open"}}可用{{else if eq .Status "used"}}已用完{{else if eq .Status "revoked"}}已撤销{{else}}已过期{{end}}</td>
+      <td>{{if eq .Status "open"}}<form method="post" class="inline">{{template "organization-fields" $.CSRF}}
+        <input type="hidden" name="target" value="{{.ID}}">
+        <button class="danger btn-sm" name="action" value="revoke-deployment-invite" data-confirm="撤销此设备入组邀请？">撤销</button>
+      </form>{{end}}</td>
+    </tr>{{else}}<tr><td colspan="6" class="empty-cell">暂无设备入组邀请</td></tr>{{end}}</tbody>
+  </table></div>
+</section>
 {{else if eq $d.View "invites"}}
 <section class="panel">
   <div class="panel-head"><h2>组织邀请</h2>

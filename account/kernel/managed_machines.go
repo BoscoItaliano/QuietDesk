@@ -105,3 +105,22 @@ func machinePresenceAt(p *wire.ManagedMachinePresence, now int64) *wire.ManagedM
 	value := p.At(now)
 	return &value
 }
+
+func (k *Kernel) EnrollMachine(caller context.Context, credential MachineIdentity, req wire.MachineEnrollmentRequest) (wire.MachineEnrollmentReceipt, error) {
+	var reply wire.MachineEnrollmentReceipt
+	ctx, cancel, client, err := k.machineContext(caller, credential)
+	if err != nil {
+		return reply, err
+	}
+	defer cancel()
+	id := identity(credential)
+	if _, err := client.request(ctx, http.MethodPost, wire.ManagedMachineEnrollmentPath, req, &id, &reply); err != nil {
+		return reply, err
+	}
+	if reply.MachineID != id.UUID || reply.MachineVersion != req.MachineVersion ||
+		reply.InviteID != req.InviteID || reply.OrganizationID != req.OrganizationID || reply.GroupID != req.GroupID ||
+		reply.EnrolledAt <= 0 {
+		return reply, ErrInternal
+	}
+	return reply, nil
+}

@@ -39,6 +39,7 @@ type OrganizationListEntry struct {
 	GroupID   string           `json:"groupId,omitempty"`
 	GroupName string           `json:"groupName,omitempty"`
 	Custodian string           `json:"custodianId,omitempty"`
+	Remaining int64            `json:"remaining,omitempty"`
 	ExpiresAt int64            `json:"expiresAt,omitempty"`
 	Status    string           `json:"status,omitempty"`
 }
@@ -50,14 +51,16 @@ type OrganizationPage struct {
 }
 
 type OrganizationWriteRequest struct {
-	MutationID     string           `json:"mutationId"`
-	OrganizationID string           `json:"organizationId,omitempty"`
-	Action         string           `json:"action"`
-	TargetID       string           `json:"targetId,omitempty"`
-	GroupID        string           `json:"groupId,omitempty"`
-	Name           string           `json:"name,omitempty"`
-	Role           OrganizationRole `json:"role,omitempty"`
-	InviteCode     string           `json:"inviteCode,omitempty"`
+	MutationID      string           `json:"mutationId"`
+	OrganizationID  string           `json:"organizationId,omitempty"`
+	Action          string           `json:"action"`
+	TargetID        string           `json:"targetId,omitempty"`
+	GroupID         string           `json:"groupId,omitempty"`
+	Name            string           `json:"name,omitempty"`
+	Role            OrganizationRole `json:"role,omitempty"`
+	MaxUses         int64            `json:"maxUses,omitempty"`
+	LifetimeMinutes int64            `json:"lifetimeMinutes,omitempty"`
+	InviteCode      string           `json:"inviteCode,omitempty"`
 }
 
 type OrganizationWriteReply struct {
