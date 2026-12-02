@@ -193,6 +193,7 @@ Type: dirifempty; Name: "{app}"
 const
   ManagedServiceKey = 'SYSTEM\CurrentControlSet\Services\QuietDeskManaged';
   ManagedUninstallKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{DC14E38B-0AEA-4711-9F83-CBB691E6AB6D}_is1';
+  ManagedSetupKey = 'SOFTWARE\QuietDesk\ManagedSetup';
   ManagedServiceExe = 'QuietDeskManagedService.exe';
   ManagedWorkerExe = 'QuietDeskMachine.exe';
   PackageAppExe = 'QuietDesk.exe';
@@ -200,6 +201,7 @@ const
 
 var
   ServiceInstallFailed: Boolean;
+  FirstInstallMarked: Boolean;
   PreviousDisplayVersion: String;
 #if Ver >= 0x07000000
   LifecycleMutex: THandle;
@@ -354,6 +356,31 @@ begin
 #endif
 end;
 
+function KnownInstallTarget(const Target: String): Boolean;
+var
+  PendingPublisher: String;
+begin
+  Result := RegKeyExists(HKLM64, ManagedUninstallKey);
+  if Result or RegKeyExists(HKLM, ManagedServiceKey) then
+    Exit;
+  Result := not DirExists(Target);
+  if Result then
+    Exit;
+  { Before uninstall registration, Setup can create its directory and ancillary files.
+    The service helper only publishes its own files after registration. }
+  Result := RegQueryStringValue(HKLM64, ManagedSetupKey, 'FirstInstallPublisher', PendingPublisher) and
+    (CompareText(PendingPublisher, '{#ManagedPublisher}') = 0) and
+    not FileExists(Target + '{#AppExe}') and not FileExists(Target + ManagedServiceExe) and
+    not FileExists(Target + ManagedWorkerExe) and not DirExists(Target + 'MachineState') and
+    not DirExists(Target + '.managed-update');
+end;
+
+procedure ClearFirstInstallMarker;
+begin
+  RegDeleteValue(HKLM64, ManagedSetupKey, 'FirstInstallPublisher');
+  RegDeleteKeyIfEmpty(HKLM64, ManagedSetupKey);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Target, Staging: String;
@@ -386,8 +413,7 @@ begin
 
   Target := ExpandConstant('{app}\');
   Result := '发现已有安装目录或同名服务，但无法确认它属于 QuietDesk 受管版。请联系管理员检查。';
-  if (DirExists(ExpandConstant('{app}')) or RegKeyExists(HKLM, ManagedServiceKey)) and
-     not RegKeyExists(HKLM64, ManagedUninstallKey) then
+  if not KnownInstallTarget(Target) then
     Exit;
   Result := ManagedInstallFailed;
   if not RunServiceSetup(ExpandConstant('{tmp}'), '--setup-recover') then
@@ -405,7 +431,20 @@ begin
     Result := '发现没有匹配服务注册的受管文件。请从“已安装的应用”卸载旧版或让管理员检查。';
     Exit;
   end;
+  if not RegKeyExists(HKLM64, ManagedUninstallKey) then
+  begin
+    Result := '无法登记受管版首次安装的恢复状态。';
+    if not RegWriteStringValue(HKLM64, ManagedSetupKey, 'FirstInstallPublisher', '{#ManagedPublisher}') then
+      Exit;
+    FirstInstallMarked := True;
+  end;
   Result := '';
+end;
+
+procedure DeinitializeSetup;
+begin
+  if FirstInstallMarked and not DirExists(ExpandConstant('{app}')) then
+    ClearFirstInstallMarker;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -415,6 +454,8 @@ begin
     ServiceInstallFailed := not RunServiceSetup(ExpandConstant('{tmp}'), '--setup-apply');
     if ServiceInstallFailed and (PreviousDisplayVersion <> '') then
       RegWriteStringValue(HKLM64, ManagedUninstallKey, 'DisplayVersion', PreviousDisplayVersion);
+    if RegKeyExists(HKLM64, ManagedUninstallKey) then
+      ClearFirstInstallMarker;
   end;
 end;
 
@@ -446,5 +487,7 @@ begin
        not RunServiceSetup(ExpandConstant('{app}'), '--uninstall') then
       RaiseException('无法停止或移除受管服务。安装文件已保留，请让管理员处理服务冲突后重试卸载。');
   end;
+  if CurUninstallStep = usPostUninstall then
+    ClearFirstInstallMarker;
 end;
 #endif
