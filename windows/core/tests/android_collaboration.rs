@@ -116,7 +116,7 @@ impl Host {
     }
 }
 
-async fn exchange<F, Fut>(scenario: F)
+async fn exchange<F, Fut>(host_capabilities: &[SessionCapability], scenario: F)
 where
     F: FnOnce(Host, mpsc::UnboundedSender<ViewerCommand>, mpsc::UnboundedReceiver<Notice>) -> Fut,
     Fut: Future<Output = ()>,
@@ -144,7 +144,7 @@ where
                 peer,
                 incoming,
                 settings,
-                capabilities: SessionCapabilities::host(true, CAPS),
+                capabilities: SessionCapabilities::host(true, host_capabilities),
                 gate: SessionPermissionGate::new(
                     SessionPermissionBinding { session_id: Uuid::new_v4(), actor_id: "synthetic Android viewer".into(), target_id: "synthetic host".into() },
                     SessionPermission::default(),
@@ -185,7 +185,7 @@ async fn confirm_revision(events: &mut mpsc::UnboundedReceiver<Notice>) -> u64 {
 
 #[tokio::test]
 async fn annotation_and_touch_require_the_matching_presented_canvas_and_separate_grants() {
-    exchange(|mut host, input, mut events| async move {
+    exchange(CAPS, |mut host, input, mut events| async move {
         use SessionPermission as Grant;
         let stream = MediaStreamId { session_id: Uuid::new_v4(), transport_epoch: 1, codec_epoch: 1 };
         let next = MediaStreamId { codec_epoch: 2, ..stream };
@@ -247,7 +247,7 @@ async fn annotation_and_touch_require_the_matching_presented_canvas_and_separate
 
 #[tokio::test]
 async fn both_voice_directions_work_without_canvas_and_revocation_clears_capture() {
-    exchange(|mut host, input, mut events| async move {
+    exchange(CAPS, |mut host, input, mut events| async move {
         use SessionPermission as Grant;
         host.grants(Grant::VIEW | Grant::TALK_TO_HOST | Grant::TALK_TO_VIEWER);
         let revision = confirm_revision(&mut events).await;
@@ -293,6 +293,30 @@ async fn both_voice_directions_work_without_canvas_and_revocation_clears_capture
             Packet::TalkControl(TalkControl { epoch: 2, action: TalkAction::Stop, .. })
         ));
         assert!(!live.load(std::sync::atomic::Ordering::Acquire));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_touch_only_peer_cannot_rebind_a_new_canvas_to_the_presented_stream() {
+    use SessionCapability as Cap;
+    exchange(&[Cap::SessionPermissions, Cap::TouchInput], |mut host, input, mut events| async move {
+        use SessionPermission as Grant;
+        let stream = MediaStreamId { session_id: Uuid::new_v4(), transport_epoch: 1, codec_epoch: 1 };
+        let next = MediaStreamId { codec_epoch: 2, ..stream };
+        host.grants(Grant::VIEW | Grant::INPUT | Grant::TOUCH);
+        let revision = confirm_revision(&mut events).await;
+        host.declare(1, stream);
+        assert!(matches!(events.recv().await, Some(Notice::PresentedState)));
+        send(&input, CollaborationCommand::Presented(Some((stream, 1280, 720))));
+        host.declare(2, stream);
+        host.declare(2, next);
+        assert!(matches!(events.recv().await, Some(Notice::PresentedState)));
+        assert!(tokio::time::timeout(Duration::from_millis(100), events.recv()).await.is_err());
+        send(&input, CollaborationCommand::Presented(Some((next, 1280, 720))));
+        send(&input, CollaborationCommand::Surface { surface: Surface::Touch, canvas: 2, revision, action: SurfaceAction::Begin, points: vec![point()] });
+        let Packet::Surface(_, update) = Packet::decode(&host.next(MessageKind::TouchUpdate).await).unwrap() else { unreachable!() };
+        assert_eq!((update.sequence, update.canvas), (1, 2));
     })
     .await;
 }

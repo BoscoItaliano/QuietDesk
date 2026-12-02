@@ -694,14 +694,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             MessageKind::CapabilityOffer => {
                 self.capabilities.receive(&message.payload)?;
                 self.platform.collaboration_negotiated(&self.capabilities);
-                let access = Access::new(&self.capabilities);
-                if self.platform.manages_collaboration()
-                    && (access.required_permission(MessageKind::AnnotationUpdate, false).is_some()
-                        || access.required_permission(MessageKind::TalkControl, false).is_some())
-                {
-                    self.mobile_collaboration = Some(CollaborationReceiver::new(access));
-                } else if !self.platform.manages_collaboration() && crate::collaboration::negotiated(&self.capabilities) {
-                    self.collaboration = Some(CollaborationReceiver::new(access));
+                if crate::collaboration::negotiated(&self.capabilities) {
+                    let receiver = CollaborationReceiver::new(Access::new(&self.capabilities));
+                    if self.platform.manages_collaboration() {
+                        self.mobile_collaboration = Some(receiver);
+                    } else {
+                        self.collaboration = Some(receiver);
+                    }
                 }
             }
             MessageKind::AnnotationUpdate | MessageKind::PenUpdate | MessageKind::TouchUpdate
