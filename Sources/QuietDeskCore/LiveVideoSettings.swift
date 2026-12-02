@@ -22,12 +22,15 @@ public struct VideoStreamState: Codable, Equatable, Sendable {
     public let settings: StreamSettings
     public let width: Int
     public let height: Int
-    public init(settings: StreamSettings, width: Int, height: Int) {
+    public let canvasGeneration: UInt32?
+
+    public init(settings: StreamSettings, width: Int, height: Int, canvasGeneration: UInt32? = nil) {
         self.settings = settings; self.width = width; self.height = height
+        self.canvasGeneration = canvasGeneration
     }
     public func validate() throws {
         try settings.validateControlValues()
-        guard (2...8192).contains(width), (2...8192).contains(height), width % 2 == 0, height % 2 == 0,
+        guard canvasGeneration != 0, (2...8192).contains(width), (2...8192).contains(height), width % 2 == 0, height % 2 == 0,
               width * height <= 36_000_000 else { throw DeskError.invalid("画质回复的分辨率无效") }
     }
 }
