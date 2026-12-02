@@ -7,8 +7,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY = ROOT / "protocol/registry.json"
-START = "// BEGIN WIRE REGISTRY"
-END = "// END WIRE REGISTRY"
 
 
 def numbered(items, maximum):
@@ -42,7 +40,9 @@ def bindings(registry):
         raise ValueError("capability registry no longer fits in an offer")
     rust_messages = [item for item in messages if item["rust"] is not None]
     rust_dispatch = "".join(f'            {item["id"]} => Some(Self::{item["rust"]}),\n' for item in rust_messages)
+    python_kinds = "".join(f'    {item["id"]}: "{item["swift"]}",\n' for item in messages)
     return {
+        "scripts/analyze-performance.py": "MESSAGE_KINDS = {\n" + python_kinds + "}",
         "Sources/QuietDeskCore/Protocol.swift": swift_enum("MessageKind", "UInt8, Sendable", messages),
         "windows/core/src/wire.rs": rust_enum("MessageKind", "u8", "Clone, Copy, Debug, PartialEq, Eq, Hash", rust_messages)
         + "\n\nimpl MessageKind {\n    pub fn from_number(number: u8) -> Option<Self> {\n        match number {\n"
@@ -61,7 +61,9 @@ def main():
     for relative, contents in bindings(json.loads(REGISTRY.read_text())).items():
         path = ROOT / relative
         old = path.read_text()
-        new, count = re.subn(f"{START}.*?{END}", f"{START}\n{contents}\n{END}", old, flags=re.S)
+        prefix = "#" if path.suffix == ".py" else "//"
+        start, end = f"{prefix} BEGIN WIRE REGISTRY", f"{prefix} END WIRE REGISTRY"
+        new, count = re.subn(f"{start}.*?{end}", f"{start}\n{contents}\n{end}", old, flags=re.S)
         if count != 1:
             parser.exit(1, f"Missing or repeated registry markers in {relative}\n")
         if args.write:
