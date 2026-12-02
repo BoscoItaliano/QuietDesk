@@ -158,7 +158,7 @@ jobs:
     needs: release-version
     if: github.ref == 'refs/heads/main' && needs.release-version.outputs.windows == 'true'
     runs-on: macos-26
-    timeout-minutes: 35
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -173,12 +173,31 @@ jobs:
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: tailnet/go.mod
-          cache-dependency-path: tailnet/go.sum
+          cache-dependency-path: |
+            tailnet/go.sum
+            scripts/windows-toolchain.sh
       - name: Install pinned Rust toolchain
         run: |
           channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt
           rustup target add --toolchain "$channel" x86_64-pc-windows-gnullvm aarch64-pc-windows-gnullvm
+      - name: Cache Windows cross-compiler and ARM64 OpenSSL
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            work/toolchains/llvm-mingw-*-ucrt-macos-universal
+            work/toolchains/cmake-*-macos-universal
+            work/windows-build/openssl-mingwarm64-*
+          key: >-
+            windows-native-v1-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('scripts/windows-toolchain.sh', 'scripts/windows-cmake.sh', 'scripts/windows-openssl-arm64.sh', 'windows/Cargo.lock') }}
+      - name: Cache Rust dependencies for Windows
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: windows -> ../work/windows-build/target
+          cache-bin: false
+          env-vars: ImageOS ImageVersion DEVELOPER_DIR
+          key: ${{ hashFiles('scripts/windows-toolchain.sh', 'scripts/windows-cmake.sh', 'scripts/windows-openssl-arm64.sh') }}
       - name: Run Windows Rust and macOS interop checks
         run: |
           source scripts/windows-toolchain.sh
@@ -200,6 +219,8 @@ jobs:
             outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-x64.zip
             outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-arm64.zip
           if-no-files-found: error
+          overwrite: true
+          compression-level: 0
   windows-installer:
     needs: [release-version, windows-portable]
     if: github.ref == 'refs/heads/main' && needs.release-version.outputs.windows == 'true'
