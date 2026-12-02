@@ -3132,6 +3132,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
             case "directSrflx", "directPrflx" -> relayDiagnosticPath("打洞直连 · P2P");
             case "checking" -> relayDiagnosticPath("中继 · 正在探测直连");
             case "relayFaster", "relay", "unreachable" -> relayDiagnosticPath("自建中继");
+            case "relayProxy" -> relayDiagnosticPath("自建中继 · 出站代理 · 代理端 DNS");
+            case "directProxy" -> {
+                diagnosticReport.route(DiagnosticReport.Route.direct);
+                yield "设备直连 · 出站代理 · 代理端 DNS";
+            }
             case "direct" -> {
                 diagnosticReport.route(DiagnosticReport.Route.direct);
                 yield "";

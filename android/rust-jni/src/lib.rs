@@ -771,6 +771,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 restart_system,
                 shut_down_system,
                 host_platform,
+                display_windows: _,
             } => json!({
                 "event": "connected",
                 "name": name,
@@ -1523,9 +1524,12 @@ async fn connect_for_approval(
     let (addr, port) = bridge.as_ref().map_or((host.as_str(), port), |bridge| {
         ("127.0.0.1", bridge.0.local_port)
     });
-    let stream = tokio::time::timeout(timeout, TcpStream::connect((addr, port)))
-        .await
-        .map_err(|_| quietdesk_core::DeskError::Network("连接被控端的授权入口超时".into()))??;
+    let stream = if bridge.is_some() {
+        tokio::time::timeout(timeout, TcpStream::connect((addr, port))).await
+            .map_err(|_| quietdesk_core::DeskError::Network("连接被控端的授权入口超时".into()))??
+    } else {
+        outbound_proxy::connect(ProxyScope::Direct, addr, port, timeout).await?
+    };
     Ok((stream, bridge))
 }
 
@@ -1544,10 +1548,14 @@ async fn request_viewer_approval(
     if strategy == RelayConnectionStrategy::Automatic
         && !cfg.host.trim().is_empty()
         && cfg.port > 0
-        && let Ok((stream, _bridge)) =
-            connect_for_approval(cfg.host, cfg.port, Duration::from_millis(3500)).await
     {
-        return pairing_approval::request_on(stream, &name, on_comparison).await;
+        let mandatory = quietdesk_core::tailnet::embedded_host(&cfg.host).is_none()
+            && outbound_proxy::required(ProxyScope::Direct);
+        match connect_for_approval(cfg.host, cfg.port, Duration::from_millis(3500)).await {
+            Ok((stream, _bridge)) => return pairing_approval::request_on(stream, &name, on_comparison).await,
+            Err(error) if mandatory && !outbound_proxy::required(ProxyScope::Relay) => return Err(error),
+            Err(_) => {}
+        }
     }
     let relay = relay.expect("relay route was parsed");
     let bridge = RelayViewerBridge::start(RelayViewerConfig {
@@ -1697,6 +1705,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
         let dial_events_ref = session_ref.clone();
         let run_key = legacy.as_ref().map(|(key, _, _)| key.clone());
         let account_grant = Arc::new(account_viewer::ReconnectGrant::default());
+        let manual_requires_proxy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let run_ref = session_ref.clone();
         let run_identity = identity.clone();
         let run_storage = storage_dir.clone();
@@ -1733,6 +1742,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                 let legacy = legacy.clone();
                 let ev_ref = dial_events_ref.clone();
                 let account_grant = account_grant.clone();
+                let manual_requires_proxy = manual_requires_proxy.clone();
                 let account_secret = account_secret.clone();
                 let account_approved = account_approved.clone();
                 async move {
@@ -1789,8 +1799,13 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                                 }
                             }
                         } else {
-                            let mut stream = connect_viewer_tls(&target_host, target_port, &dial_key, approved_id).await?;
+                            let mut stream = tls::dial_device(&target_host, target_port, &dial_key, approved_id).await?;
                             let hello = read_initial_hello(&mut stream).await?;
+                            if outbound_proxy::required(ProxyScope::Direct) {
+                                ev_sink.shared.lock().unwrap().events.push_back(json!({
+                                    "event": "relayPath", "state": "directProxy", "viaRelay": false,
+                                }));
+                            }
                             Ok((stream, Some(hello), None))
                         }
                     };
@@ -1800,28 +1815,30 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                             dial_direct_or_tailnet(host, port, key, ev_ref).await?;
                         return Ok((stream, hello, None, tn_opt, None));
                     }
+                    let mandatory_direct = quietdesk_core::tailnet::embedded_host(&host).is_none()
+                        && outbound_proxy::required(ProxyScope::Direct);
                     if strategy == RelayConnectionStrategy::Automatic
                         && !host.trim().is_empty()
                         && port > 0
-                        && let Ok(Ok((stream, hello, tn_opt))) = tokio::time::timeout(
-                            std::time::Duration::from_millis(3500),
-                            dial_direct_or_tailnet(
-                                host.clone(),
-                                port,
-                                key.clone(),
-                                ev_ref.clone(),
-                            ),
-                        )
-                        .await
+                        && (mandatory_direct || !manual_requires_proxy.load(Ordering::Relaxed))
                     {
-                        if tn_opt.is_none() {
-                            ev_ref.shared.lock().unwrap().events.push_back(json!({
-                                "event": "relayPath",
-                                "state": "direct",
-                                "viaRelay": false,
-                            }));
+                        match tokio::time::timeout(Duration::from_millis(3500),
+                            dial_direct_or_tailnet(host.clone(), port, key.clone(), ev_ref.clone())
+                        ).await {
+                            Ok(Ok((stream, hello, tn_opt))) => {
+                                if tn_opt.is_none() && !mandatory_direct {
+                                    ev_ref.shared.lock().unwrap().events.push_back(json!({
+                                        "event": "relayPath", "state": "direct", "viaRelay": false,
+                                    }));
+                                }
+                                return Ok((stream, hello, None, tn_opt, None));
+                            }
+                            Ok(Err(error)) if mandatory_direct && !outbound_proxy::required(ProxyScope::Relay) => return Err(error),
+                            Err(_) if mandatory_direct && !outbound_proxy::required(ProxyScope::Relay) => {
+                                return Err(quietdesk_core::DeskError::Network("设备直连代理线路接通超时".into()));
+                            }
+                            _ => {}
                         }
-                        return Ok((stream, hello, None, tn_opt, None));
                     }
 
                     let dial = relay_opt.expect("relay config present");
@@ -1847,16 +1864,25 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         })
                         .await?,
                     );
-                    ev_ref.shared.lock().unwrap().events.push_back(json!({
-                        "event": "relayPath",
-                        "state": "relay",
-                        "viaRelay": true,
-                        "endpoint": ep_label,
-                    }));
+                    let mandatory_relay = outbound_proxy::required(ProxyScope::Relay);
+                    if mandatory_relay { manual_requires_proxy.store(true, Ordering::Relaxed); }
 
-                    match connect_viewer_tls("127.0.0.1", rb.local_port(), &key, approved_id).await {
+                    let secure = async {
+                        let tcp = rb.connect_tcp().await?;
+                        match approved_id {
+                            Some(id) => tls::connect_trusted_on(tcp, id, &key).await,
+                            None => tls::connect_on(tcp, &key).await,
+                        }
+                    }.await;
+                    match secure {
                         Ok(mut stream) => {
                             let hello = read_initial_hello(&mut stream).await?;
+                            ev_ref.shared.lock().unwrap().events.push_back(json!({
+                                "event": "relayPath",
+                                "state": if mandatory_relay { "relayProxy" } else { "relay" },
+                                "viaRelay": true,
+                                "endpoint": ep_label,
+                            }));
                             Ok((stream, Some(hello), Some(rb), None, None))
                         }
                         Err(err) => {
@@ -1876,8 +1902,12 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                 }
             },
             move |(stream, hello, relay_bridge, tailnet_bridge, account_route), attempt| {
+                let proxied_direct = account_route.as_ref().map_or_else(
+                    || relay_bridge.is_none() && tailnet_bridge.is_none() && outbound_proxy::required(ProxyScope::Direct),
+                    |route| route.proxied_direct(),
+                );
                 let attempt = match stream.get_ref().peer_addr() {
-                    Ok(addr) => {
+                    Ok(addr) if !proxied_direct => {
                         let attempt = if let Some(route) = &account_route {
                             attempt.with_trusted_auxiliary(addr, route.credential.id, route.credential.key.clone())
                         } else if let Some(key) = run_key.as_ref().filter(|_| approved_id.is_none()) {
@@ -1885,13 +1915,15 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         } else {
                             attempt
                         };
-                        if account_route.as_ref().map_or(allow_udp, |route| route.allow_udp) {
+                        if account_route.as_ref().map_or(allow_udp, |route| route.allow_udp)
+                            && (relay_bridge.is_none() || !outbound_proxy::required(ProxyScope::Relay))
+                        {
                             attempt.with_datagrams(addr)
                         } else {
                             attempt
                         }
                     }
-                    Err(_) => attempt,
+                    _ => attempt,
                 };
                 let platform_ref = run_ref.clone();
                 let identity = run_identity.clone();
@@ -2700,7 +2732,27 @@ pub unsafe extern "C" fn qd_mobile_string_free(ptr: *mut c_char) {
     }
 }
 
+use quietdesk_core::outbound_proxy::{self, Scope as ProxyScope};
+
 // MARK: - Android JNI Symbols (`local.quietdesk.mobile.core.NativeBridge`)
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_configureOutboundProxy(
+    env: *mut JNIEnv, _class: jclass, profiles: jstring,
+) {
+    let raw = unsafe { read_jstring(env, profiles) }.unwrap_or_default();
+    let scopes: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|_| json!({"account": null, "relay": null, "direct": null}));
+    outbound_proxy::configure(&scopes);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_validateOutboundProxy(
+    env: *mut JNIEnv, _class: jclass, profile: jstring,
+) -> jni_ffi::jboolean {
+    let raw = unsafe { read_jstring(env, profile) }.unwrap_or_default();
+    serde_json::from_str(&raw).is_ok_and(|value| outbound_proxy::Profile::parse(value).is_ok()).into()
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_parseInvitation(

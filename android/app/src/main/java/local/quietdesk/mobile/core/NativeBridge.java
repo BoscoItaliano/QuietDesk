@@ -18,6 +18,9 @@ public final class NativeBridge {
 
     private NativeBridge() {}
 
+    public static native void configureOutboundProxy(String profiles);
+    public static native boolean validateOutboundProxy(String profile);
+
     public static native String parseInvitation(String text);
 
     public static native String normalizePairingCode(String code);

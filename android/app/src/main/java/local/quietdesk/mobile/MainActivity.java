@@ -416,6 +416,8 @@ public final class MainActivity extends Activity {
                     peer -> showConnectionEditor(null, peer, peer, 5908, "", false, "", "", "direct", "", ""))));
         addRow(network, detailRow(Icon.SERVER, "自建中继节点", "节点、证书与连接策略",
                 ui.muted, Icon.CHEVRON, v -> showRelayNodesManagerDialog()));
+        addRow(network, detailRow(Icon.NETWORK, "出站代理", "账号、中继与设备直连",
+                ui.muted, Icon.CHEVRON, v -> local.quietdesk.mobile.storage.OutboundProxySettings.show(this)));
         addRow(network, detailRow(Icon.MAPPING, "TCP 端口映射", "管理本地到远端的 TCP 映射",
                 ui.muted, Icon.CHEVRON, v -> NetworkTunnelDialogs.showPortMappingDialog(this, store)));
         addSpaced(content, network, 8);

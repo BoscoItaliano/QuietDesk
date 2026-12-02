@@ -9,6 +9,7 @@ use quietdesk_core::account::{
 use quietdesk_core::account_exchange;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::pairing::PairingKey;
+use quietdesk_core::outbound_proxy::{self, Scope};
 use quietdesk_core::relay::{
     RelayCredential, RelayEndpoint, RelayPeerAssistMode, RelayTrust, RelayViewerBridge,
     RelayViewerConfig,
@@ -65,6 +66,10 @@ pub struct AuthorizedRoute {
 }
 
 impl AuthorizedRoute {
+    pub fn proxied_direct(&self) -> bool {
+        self.audit_route == "lan" && outbound_proxy::required(Scope::Direct)
+    }
+
     pub async fn invalidated(&self) {
         if let Some(session) = &self.id_session {
             session.invalidated().await;
@@ -107,7 +112,7 @@ pub struct FileRoute(AuthorizedRoute);
 
 impl FileRoute {
     pub async fn connect(&self) -> Result<SecureStream> {
-        let tcp = dial_route(self.0.endpoint, self.0.relay.as_deref()).await?;
+        let tcp = dial_route(self.0.endpoint, self.0.relay.as_deref(), self.0.audit_route == "lan").await?;
         tls::connect_trusted_files_on(tcp, self.0.credential.id, &self.0.credential.key).await
     }
 
@@ -149,9 +154,12 @@ struct RouteSocket {
     allow_udp: bool,
 }
 
-async fn dial_route(endpoint: SocketAddr, relay: Option<&RelayViewerBridge>) -> Result<TcpStream> {
+async fn dial_route(endpoint: SocketAddr, relay: Option<&RelayViewerBridge>, direct: bool) -> Result<TcpStream> {
     if let Some(relay) = relay {
         return relay.connect_tcp().await;
+    }
+    if direct {
+        return outbound_proxy::connect(Scope::Direct, &endpoint.ip().to_string(), endpoint.port(), Duration::from_millis(1500)).await;
     }
     tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(endpoint))
         .await
@@ -161,7 +169,7 @@ async fn dial_route(endpoint: SocketAddr, relay: Option<&RelayViewerBridge>) -> 
 
 impl RouteSocket {
     async fn dial(&self) -> Result<TcpStream> {
-        dial_route(self.endpoint, self.relay.as_deref()).await
+        dial_route(self.endpoint, self.relay.as_deref(), self.audit_route == "lan").await
     }
 
     async fn control(&self, credential: &AccountCredential) -> Result<(SecureStream, Message)> {
@@ -169,6 +177,14 @@ impl RouteSocket {
             tls::connect_trusted_on(self.dial().await?, credential.id, &credential.key).await?;
         let hello = read_initial_hello(&mut stream).await?;
         Ok((stream, hello))
+    }
+}
+
+fn requires_proxy(route: &AccountRoute) -> bool {
+    match route {
+        AccountRoute::Lan { .. } => outbound_proxy::required(Scope::Direct),
+        AccountRoute::Relay(_) => outbound_proxy::required(Scope::Relay),
+        AccountRoute::Line { .. } => false,
     }
 }
 
@@ -185,11 +201,11 @@ async fn open(
             }
             Ok(RouteSocket {
                 endpoint: SocketAddr::new(*host, *port),
-                label: "局域网直连".into(),
+                label: if requires_proxy(route) { "局域网直连 · 出站代理 · 代理端 DNS" } else { "局域网直连" }.into(),
                 audit_route: "lan".into(),
                 lease: None,
                 relay: None,
-                allow_udp,
+                allow_udp: allow_udp && !requires_proxy(route),
             })
         }
         AccountRoute::Line { line, ip, port } => {
@@ -245,11 +261,11 @@ async fn open(
             let relay = open_relay(kernel, route, params, allow_udp).await?;
             Ok(RouteSocket {
                 endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, relay.local_port())),
-                label: "平台中继".into(),
+                label: if outbound_proxy::required(Scope::Relay) { "平台中继 · 出站代理 · 代理端 DNS" } else { "平台中继" }.into(),
                 audit_route: "relay".into(),
                 lease: None,
                 relay: Some(Arc::new(relay)),
-                allow_udp: allow_udp && route.udp != Some(false),
+                allow_udp: allow_udp && route.udp != Some(false) && !outbound_proxy::required(Scope::Relay),
             })
         }
     }
@@ -437,7 +453,11 @@ pub async fn viewer_team(
     .map_err(|_| DeskError::platform("无法读取团队线路"))??;
 
     let mut failure = DeskError::Network("双方没有共同的可用线路".into());
+    let mut attempted_proxy = false;
     for route in plan.routes {
+        let proxied = requires_proxy(&route);
+        if attempted_proxy && !proxied { continue; }
+        attempted_proxy = proxied;
         let socket = open(&kernel, &route, None, allow_udp).await?;
         let tcp = match socket.dial().await {
             Ok(tcp) => tcp,
@@ -543,7 +563,11 @@ async fn authorize(
     let mut last_network_error = None;
     let mut closed_after_prefix = 0;
     let total = routes.len();
+    let mut attempted_proxy = false;
     for route in routes {
+        let proxied = requires_proxy(&route);
+        if attempted_proxy && !proxied { continue; }
+        attempted_proxy = proxied;
         let socket = match open(
             &kernel,
             &route,

@@ -466,7 +466,13 @@ pub fn execute(input: &str) -> String {
         if instance.is_some() {
             return error_response(id, "invalid", "账号内核已经启动");
         }
-        return match Kernel::start(&request["params"]) {
+        let mut params = request["params"].clone();
+        match quietdesk_core::outbound_proxy::account_startup() {
+            Ok(Some(proxy)) => params["outboundProxy"] = json!(proxy),
+            Ok(None) => {}
+            Err(error) => return error_response(id, "proxy_configuration", error),
+        }
+        return match Kernel::start(&params) {
             Ok(kernel) => {
                 *instance = Some(Arc::new(kernel));
                 json!({ "id": id, "result": { "ok": true } }).to_string()

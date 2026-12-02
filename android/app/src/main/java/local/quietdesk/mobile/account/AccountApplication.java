@@ -1,10 +1,12 @@
 package local.quietdesk.mobile.account;
 
 import android.app.Application;
+import local.quietdesk.mobile.storage.OutboundProxySettings;
 
 public final class AccountApplication extends Application {
     @Override public void onCreate() {
         super.onCreate();
+        OutboundProxySettings.install(this);
         AccountManager.get(this);
     }
 

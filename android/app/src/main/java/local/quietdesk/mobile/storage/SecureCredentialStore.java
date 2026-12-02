@@ -38,6 +38,7 @@ public final class SecureCredentialStore {
     private static final String KEY_ALIAS = "quietdesk_pairing_aes_v1";
     private static final String HOST_TRUST_ALIAS = "quietdesk_host_trust_aes_v1";
     private static final String HOST_TRUST_PREFIX = "host_trust_";
+    private static final String PROXY_ALIAS = "quietdesk_proxy_aes_v1";
     private static final String ACCOUNT_ALIAS = "quietdesk_account_aes_v1";
     private static final String ACCOUNT_KEY = "account_storage_key_v1";
     private static final String PREFS_NAME = "quietdesk_encrypted_secrets";
@@ -48,6 +49,22 @@ public final class SecureCredentialStore {
 
     public SecureCredentialStore(Context context) {
         this.prefs = context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public boolean hasOutboundProxy(String scope) {
+        return prefs.contains("proxy_" + scope);
+    }
+
+    String loadOutboundProxy(String scope) {
+        return decrypt(prefs.getString("proxy_" + scope, null), PROXY_ALIAS);
+    }
+
+    void saveOutboundProxy(String scope, String profile) throws Exception {
+        String entry = "proxy_" + scope;
+        SharedPreferences.Editor editor = prefs.edit();
+        if (profile == null) editor.remove(entry);
+        else editor.putString(entry, encrypt(profile, PROXY_ALIAS));
+        if (!editor.commit()) throw new IllegalStateException("无法保存安全代理配置");
     }
 
     public void savePairingCode(String recordId, String rawCode) throws Exception {
