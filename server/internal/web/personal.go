@@ -225,6 +225,10 @@ type enrollmentPage struct {
 }
 
 func (w *Web) enrollment(response http.ResponseWriter, request *http.Request, session *Session) {
+	if session.EnterpriseOrg != "" {
+		w.fail(response, request, session, localLoginRequired)
+		return
+	}
 	ctx := request.Context()
 	page := Page{Title: "添加设备", View: "enroll", Session: session}
 	var data enrollmentPage
@@ -283,6 +287,7 @@ type securityPage struct {
 	QR                                      template.URL
 	Recovery                                []string
 	Required, DeviceApproval, NewDeviceMail bool
+	EnterpriseLinks                         bool
 	Sessions                                []webSessionItem
 }
 
@@ -367,8 +372,10 @@ func (w *Web) mySecurity(response http.ResponseWriter, request *http.Request, se
 		}
 	}
 	if !session.SetupOnly {
-		err = w.DB.QueryRowContext(ctx, `SELECT device_approval_required,new_device_mail FROM accounts WHERE id=?`, account.ID).
-			Scan(&state.DeviceApproval, &state.NewDeviceMail)
+		err = w.DB.QueryRowContext(ctx, `SELECT device_approval_required,new_device_mail,
+			EXISTS(SELECT 1 FROM oidc_links WHERE account_id=accounts.id) FROM accounts WHERE id=?`, account.ID).
+			Scan(&state.DeviceApproval, &state.NewDeviceMail, &state.EnterpriseLinks)
+		state.EnterpriseLinks = state.EnterpriseLinks || (account.Role == "user" && len(w.OIDC.List()) > 0)
 		if err == nil {
 			state.Sessions, err = w.securitySessions(ctx, session)
 		}

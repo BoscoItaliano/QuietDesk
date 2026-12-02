@@ -70,7 +70,7 @@ func (b *browserFixture) send(method, path string, values url.Values, status int
 	}
 	view := webResponse{response.StatusCode, string(data), response.Header}
 	if view.status != status {
-		t.Fatalf("%s status = %d, expected %d, body contains render error: %v", path, view.status, status, strings.Contains(view.body, "暂时无法加载页面"))
+		t.Fatalf("%s status = %d, expected %d, body contains render error: %v", r.URL.Path, view.status, status, strings.Contains(view.body, "暂时无法加载页面"))
 	}
 	return view
 }

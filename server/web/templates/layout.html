@@ -50,7 +50,7 @@
       </div>
       {{if .Message}}<p class="notice" role="status">{{.Message}}</p>{{end}}
       {{if .Problem}}<p class="problem" role="alert">{{.Problem}}</p>{{end}}
-      {{if eq .View "auth"}}{{template "auth" .}}{{else if eq .View "link"}}
+      {{if eq .View "oidc-forward"}}{{template "oidc-forward" .}}{{else if eq .View "oidc-confirm"}}{{template "oidc-confirm" .}}{{else if eq .View "oidc-settings"}}{{template "oidc-settings" .}}{{else if eq .View "auth"}}{{template "auth" .}}{{else if eq .View "link"}}
       <form method="post" action="{{.Data}}" class="panel fields auth-card" data-auto-submit>
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <button>进入个人中心</button>
@@ -109,7 +109,7 @@
           <a href="/me/devices"{{if navActive $.Path "/me/devices"}} class="is-active" aria-current="page"{{end}}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="8" rx="1.5"/><path d="M5.2 13.5h5.6M8 10.5v3"/></svg><span>我的设备</span></a>
           <a href="/me/organizations"{{if navActive $.Path "/me/organizations"}} class="is-active" aria-current="page"{{end}}>组织</a>
           <a href="/me/browser"{{if navActive $.Path "/me/browser"}} class="is-active" aria-current="page"{{end}}>浏览器接入</a>
-          <a href="/me/enroll"{{if navActive $.Path "/me/enroll"}} class="is-active" aria-current="page"{{end}}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg><span>添加设备</span></a>
+          {{if not .Session.EnterpriseOrg}}<a href="/me/enroll"{{if navActive $.Path "/me/enroll"}} class="is-active" aria-current="page"{{end}}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg><span>添加设备</span></a>{{end}}
           <a href="/me/security"{{if navActive $.Path "/me/security"}} class="is-active" aria-current="page"{{end}}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7" width="9.6" height="6.8" rx="1.5"/><path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/></svg><span>账号安全</span></a>
           <a href="/me/sessions"{{if navActive $.Path "/me/sessions"}} class="is-active" aria-current="page"{{end}}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4"/></svg><span>连接记录</span></a>
           <a href="/me/lines"{{if navActive $.Path "/me/lines"}} class="is-active" aria-current="page"{{end}}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="3.5" r="1.8"/><circle cx="3.5" cy="12.5" r="1.8"/><circle cx="12.5" cy="12.5" r="1.8"/><path d="M8 5.3v3.2m0 0-3.2 2.5M8 8.5l3.2 2.5"/></svg><span>个人线路</span></a>
@@ -160,7 +160,7 @@
       </div>
       {{if .Message}}<p class="notice" role="status">{{.Message}}</p>{{end}}
       {{if .Problem}}<p class="problem" role="alert">{{.Problem}}</p>{{end}}
-      {{if eq .View "auth"}}{{template "auth" .}}{{else if eq .View "link"}}
+      {{if eq .View "oidc-forward"}}{{template "oidc-forward" .}}{{else if eq .View "oidc-confirm"}}{{template "oidc-confirm" .}}{{else if eq .View "oidc-settings"}}{{template "oidc-settings" .}}{{else if eq .View "auth"}}{{template "auth" .}}{{else if eq .View "link"}}
       <form method="post" action="{{.Data}}" class="panel fields" data-auto-submit>
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <button>进入个人中心</button>

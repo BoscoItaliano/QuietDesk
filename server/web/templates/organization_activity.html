@@ -24,12 +24,12 @@
 <section class="panel">
   <h2>我的管理令牌</h2>
   {{if $d.Secret}}<label>立即复制令牌，此页仅显示一次<input type="text" readonly value="{{$d.Secret}}" spellcheck="false"></label>{{end}}
-  <form method="post" action="{{$d.Path}}">
+  {{if not .Session.EnterpriseOrg}}<form method="post" action="{{$d.Path}}">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <label>权限<select name="scope"><option value="audit:read">查询审计</option><option value="audit:export">下载 CSV</option></select></label>
     <label>有效小时数<input type="number" name="hours" min="1" max="24" value="1" required></label>
     <button name="action" value="issue">签发令牌</button>
-  </form>
+  </form>{{end}}
   {{range $d.Tokens}}
   <form method="post" action="{{$d.Path}}" class="action-row">
     <input type="hidden" name="csrf" value="{{$.CSRF}}">

@@ -22,11 +22,13 @@ type LoginAttempt struct {
 }
 
 type LoginGrant struct {
-	account Account
-	totp    string
-	ip      string
-	key     ratelimit.Key
-	limit   config.Bucket
+	enterpriseOrg string
+	enterpriseMFA bool
+	account       Account
+	totp          string
+	ip            string
+	key           ratelimit.Key
+	limit         config.Bucket
 }
 
 func (g LoginGrant) Account() wire.AccountSummary { return g.account.AccountSummary }
@@ -71,12 +73,8 @@ func (s *Service) beginLogin(ctx context.Context, attempt LoginAttempt, verify f
 		keyName = account.Username
 	}
 	key := ratelimit.Key{Scope: "login-account", Value: keyName}
-	failed, delay := s.Limits.FailureState(key)
-	if delay > 0 {
-		return LoginGrant{}, auth.Limited(delay)
-	}
-	if failed && (attempt.POW == nil || !s.Proofs.Consume(wire.POWLogin, *attempt.POW)) {
-		return LoginGrant{}, s.Proofs.Required(wire.POWLogin, settings.POWDifficulty(wire.POWLogin))
+	if err := s.checkLoginBackoff(key, attempt.POW, settings); err != nil {
+		return LoginGrant{}, err
 	}
 	grant := LoginGrant{account: account, totp: attempt.TOTP, ip: attempt.IP, key: key, limit: settings.Limits.LoginFailures}
 	known := account.ID != "" && (name == account.Username || account.EmailVerified)
@@ -109,6 +107,48 @@ func loginStatus(account Account) error {
 	}
 }
 
+func (s *Service) checkLoginBackoff(key ratelimit.Key, proof *wire.POWSolution, settings config.Settings) error {
+	failed, delay := s.Limits.FailureState(key)
+	if delay > 0 {
+		return auth.Limited(delay)
+	}
+	if failed && (proof == nil || !s.Proofs.Consume(wire.POWLogin, *proof)) {
+		return s.Proofs.Required(wire.POWLogin, settings.POWDifficulty(wire.POWLogin))
+	}
+	return nil
+}
+
+func (s *Service) LimitOIDCStart(ctx context.Context, ip string) error {
+	settings, err := config.Read(ctx, s.DB)
+	if err != nil {
+		return err
+	}
+	if delay := s.Limits.Allow(ratelimit.Key{Scope: "oidc-start-ip", Value: ip}, settings.Limits.LoginIP); delay > 0 {
+		return auth.Limited(delay)
+	}
+	return nil
+}
+
+// BeginEnterpriseLogin applies the local login limits after a verified identity is resolved.
+func (s *Service) BeginEnterpriseLogin(ctx context.Context, id, org string, mfa bool, attempt LoginAttempt) (LoginGrant, error) {
+	settings, err := config.Read(ctx, s.DB)
+	if err != nil {
+		return LoginGrant{}, err
+	}
+	if delay := s.Limits.Allow(ratelimit.Key{Scope: "login-ip", Value: attempt.IP}, settings.Limits.LoginIP); delay > 0 {
+		return LoginGrant{}, auth.Limited(delay)
+	}
+	account, err := getAccount(ctx, s.DB, id)
+	if err != nil {
+		return LoginGrant{}, err
+	}
+	key := ratelimit.Key{Scope: "login-account", Value: account.Username}
+	if err := s.checkLoginBackoff(key, attempt.POW, settings); err != nil {
+		return LoginGrant{}, err
+	}
+	return LoginGrant{account: account, totp: attempt.TOTP, ip: attempt.IP, key: key, limit: settings.Limits.LoginFailures, enterpriseOrg: org, enterpriseMFA: mfa}, nil
+}
+
 // CompleteLogin consumes a second factor and records success in the caller's transaction.
 func (s *Service) CompleteLogin(ctx context.Context, tx *sql.Tx, grant LoginGrant) (wire.AccountSummary, error) {
 	account, err := getAccount(ctx, tx, grant.account.ID)
@@ -124,7 +164,10 @@ func (s *Service) CompleteLogin(ctx context.Context, tx *sql.Tx, grant LoginGran
 	if err := loginStatus(account); err != nil {
 		return wire.AccountSummary{}, err
 	}
-	if account.totp {
+	if grant.enterpriseOrg != "" && !grant.enterpriseMFA && !account.totp {
+		return wire.AccountSummary{}, auth.Reject(wire.CodeNotAllowed, "请先用本地密码登录并开启两步验证")
+	}
+	if account.totp && !grant.enterpriseMFA {
 		if grant.totp == "" {
 			return wire.AccountSummary{}, auth.Reject(wire.CodeTOTPRequired, "请输入动态验证码或恢复码")
 		}
@@ -136,8 +179,13 @@ func (s *Service) CompleteLogin(ctx context.Context, tx *sql.Tx, grant LoginGran
 	if err != nil {
 		return wire.AccountSummary{}, err
 	}
-	err = s.Audit.Write(ctx, tx, audit.Entry{ActorKind: "account", ActorID: account.ID, Action: "auth.login",
-		Target: account.ID, IP: grant.ip})
+	entry := audit.Entry{ActorKind: "account", ActorID: account.ID, Action: "auth.login",
+		Target: account.ID, IP: grant.ip}
+	if grant.enterpriseOrg != "" {
+		entry.Action = "auth.oidc.login"
+		entry.OrganizationID, entry.Outcome = grant.enterpriseOrg, "ok"
+	}
+	err = s.Audit.Write(ctx, tx, entry)
 	if err != nil {
 		return wire.AccountSummary{}, err
 	}
@@ -156,8 +204,12 @@ func (s *Service) LoginFailed(ctx context.Context, grant LoginGrant, err error) 
 	default:
 		return err
 	}
-	if auditErr := s.Audit.Write(ctx, s.DB, audit.Entry{ActorKind: "account", ActorID: grant.account.ID,
-		Action: "auth.failure", IP: grant.ip, Detail: map[string]any{"code": failure.Response.Error.Code}}); auditErr != nil {
+	entry := audit.Entry{ActorKind: "account", ActorID: grant.account.ID,
+		Action: "auth.failure", IP: grant.ip, Detail: map[string]any{"code": failure.Response.Error.Code}}
+	if grant.enterpriseOrg != "" {
+		entry.OrganizationID, entry.Outcome = grant.enterpriseOrg, "denied"
+	}
+	if auditErr := s.Audit.Write(ctx, s.DB, entry); auditErr != nil {
 		return auditErr
 	}
 	return err

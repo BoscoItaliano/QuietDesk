@@ -24,6 +24,7 @@ import (
 	"quietdesk/server/internal/events"
 	"quietdesk/server/internal/lines"
 	"quietdesk/server/internal/mail"
+	"quietdesk/server/internal/oidclogin"
 	"quietdesk/server/internal/organizations"
 	"quietdesk/server/internal/presence"
 	"quietdesk/server/internal/relay"
@@ -39,6 +40,7 @@ const (
 )
 
 type Dependencies struct {
+	OIDC                 *oidclogin.Registry
 	Organizations        *organizations.Service
 	DB                   *sql.DB
 	Clock                clock.Clock
@@ -70,10 +72,11 @@ type Web struct {
 }
 
 type Session struct {
-	Account   wire.AccountSummary
-	CSRF      string
-	digest    []byte
-	SetupOnly bool
+	Account       wire.AccountSummary
+	CSRF          string
+	digest        []byte
+	SetupOnly     bool
+	EnterpriseOrg string
 }
 
 type Page struct {
@@ -228,6 +231,15 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.public(mux, "POST /setup", w.setup)
 	w.public(mux, "GET /login", w.login)
 	w.public(mux, "POST /login", w.login)
+	w.public(mux, "POST /oidc/start", w.oidcStart)
+	w.public(mux, "GET "+oidclogin.CallbackPath+"/{provider}", w.oidcCallback)
+	w.public(mux, "GET /oidc/confirm", w.oidcConfirm)
+	w.public(mux, "POST /oidc/confirm", w.oidcConfirm)
+	w.protect(mux, "GET /me/oidc", "user", w.oidcSettings)
+	w.protect(mux, "POST /me/oidc/start", "user", w.oidcStart)
+	w.protect(mux, "GET /me/oidc/confirm", "user", w.oidcConfirm)
+	w.protect(mux, "POST /me/oidc/confirm", "user", w.oidcConfirm)
+	w.protect(mux, "POST /me/oidc/unlink", "user", w.oidcUnlink)
 	w.public(mux, "GET /register", w.register)
 	w.public(mux, "POST /register", w.register)
 	w.public(mux, "GET /verify", w.verify)
