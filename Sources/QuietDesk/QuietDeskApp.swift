@@ -1703,7 +1703,8 @@ private struct DeskWorkspaceSidebar: View {
     }
 
     private var sharingStatus: String {
-        if host.connected { return "正在被控制" }
+        if host.hasInboundController { return "正在被控制" }
+        if host.hasIncomingControlConnection { return "正在共享画面" }
         if host.working { return "正在准备共享" }
         if host.active { return "本机共享已开启" }
         if host.fileTransferHosting { return "独立文件传输已开" }
@@ -2090,7 +2091,8 @@ private struct TrayView: View {
     @State private var exportingLogs = false
 
     private var hostHeadline: String {
-        if host.connected { return "本机共享 · 正在被控制" }
+        if host.hasInboundController { return "本机共享 · 正在被控制" }
+        if host.hasIncomingControlConnection { return "本机共享 · 正在共享画面" }
         if host.working { return "本机共享 · 正在启动" }
         if host.active { return "本机共享 · 运行中" }
         return "本机共享 · 已停止"

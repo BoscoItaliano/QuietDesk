@@ -146,6 +146,14 @@ public final class Peer {
         self.transportDiagnosticsSupported = transportDiagnosticsSupported
     }
 
+    /// Install handlers on the peer queue before acknowledging the message being dispatched.
+    public func configureDuringDelivery(_ update: @escaping () -> Void) {
+        queue.async { [weak self] in
+            guard let self, self.waitingForMessage, !self.closed else { return }
+            update()
+        }
+    }
+
     public func start() {
         queue.async { [self] in
             guard !started, !closed else { return }

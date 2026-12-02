@@ -20,14 +20,14 @@ final class RecordingNoticePanel: NSObject, NSWindowDelegate {
         panel.delegate = self
     }
 
-    func show(_ notice: MacHostSessionTools.RecordingNotice, decide: @escaping (RecordingTicket, Bool) -> Void,
+    func show(_ notice: MacHostSessionTools.RecordingNotice, sessionName: String, decide: @escaping (RecordingTicket, Bool) -> Void,
               stop: @escaping () -> Void) {
         let wasVisible = panel.isVisible
         switch notice {
         case .requested(let ticket):
             presentedAt = SessionClock.uptime
             onClose = { decide(ticket, false) }
-            install(title: "允许录制本次共享画面？", detail: "控制端将把共享画面保存在其设备上。此次请求只录制视频。你可以随时停止授权。") {
+            install(title: "允许录制本次共享画面？", detail: "\(sessionName) 将把共享画面保存在其设备上。此次请求只录制视频。你可以随时停止授权。") {
                 Button("拒绝") { decide(ticket, false) }.keyboardShortcut(.cancelAction)
                 Button("允许录制") { [weak self] in
                     guard self?.isLocalConfirmation == true else { return }
@@ -38,7 +38,7 @@ final class RecordingNoticePanel: NSObject, NSWindowDelegate {
             panel.makeKeyAndOrderFront(nil)
         case .authorized:
             onClose = stop
-            install(title: "已允许录制本次共享画面", detail: "控制端可在其设备上保存共享视频。") {
+            install(title: "已允许录制本次共享画面", detail: "\(sessionName) 可在其设备上保存共享视频。") {
                 Button("撤回录制许可", role: .destructive, action: stop)
             }
             if !wasVisible { panel.orderFrontRegardless() }

@@ -5,18 +5,6 @@ import QuietDeskCore
 func runMultiSessionPolicyChecks() {
     run("Multi-session policy allows simultaneous incoming host and outgoing viewer sessions (A -> B -> D)") {
         try check(
-            MultiSessionPolicy.allowsIncomingHostConnection(existingHostPeerActive: false, outgoingViewerSessionCount: 0),
-            "Idle host should accept incoming controller"
-        )
-        try check(
-            MultiSessionPolicy.allowsIncomingHostConnection(existingHostPeerActive: false, outgoingViewerSessionCount: 2),
-            "Host controlling B -> D and B -> E must still accept incoming controller A -> B"
-        )
-        try check(
-            !MultiSessionPolicy.allowsIncomingHostConnection(existingHostPeerActive: true, outgoingViewerSessionCount: 0),
-            "Host with an active incoming controller must reject a second simultaneous incoming controller"
-        )
-        try check(
             MultiSessionPolicy.allowsOutgoingViewerConnection(hasIncomingHostConnection: true, activeBenchmarkRunning: false),
             "Mac currently controlled by A must still allow outgoing connections B -> D"
         )
@@ -24,6 +12,23 @@ func runMultiSessionPolicyChecks() {
             !MultiSessionPolicy.allowsOutgoingViewerConnection(hasIncomingHostConnection: false, activeBenchmarkRunning: true),
             "Active route benchmark run still guards concurrent launch from benchmark runner"
         )
+    }
+
+    run("Inbound sessions reserve a single holder and require explicit handoff after disconnect") {
+        let first = UUID(), second = UUID(), attached = UUID(), excess = UUID()
+        var inbound = InboundControlPolicy()
+        try check(inbound.join(first) && inbound.holder == first, "The first connection retains legacy control")
+        try check(inbound.join(second) && inbound.join(attached) && !inbound.join(excess),
+                  "Only three desktop connections may join the host")
+        try check(!inbound.grant(second) && inbound.holder == first, "Only the current holder may control")
+        inbound.revoke()
+        try check(inbound.grant(second), "The second viewer becomes eligible after revoke")
+        inbound.leave(second)
+        try check(inbound.holder == nil && inbound.requiresExplicitGrant && inbound.count == 2,
+                  "Disconnecting the holder cannot implicitly promote another connected viewer")
+        inbound.leave(first)
+        inbound.leave(attached)
+        try check(inbound.join(excess) && inbound.holder == excess, "A fresh sharing session restores legacy defaults")
     }
 
     run("Multi-session target identity deduplicates same Mac while allowing distinct Macs (A -> B and A -> C)") {

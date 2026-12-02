@@ -80,6 +80,7 @@ final class HostSession {
     var startupPhase = DiagnosticLog.StartupPhase.sessionPreparation
     var terminationSubscribed = false
     var connectionID: UUID?
+    var inboundLabel = "控制端"
     var updateCheckReady = false
     var qualityProbeActive = false
     var viewerSupportsUpdateRestart = false
@@ -175,16 +176,28 @@ final class HostSession {
         }
     }
 
+    private var sourceSwitchTask: Task<InputFeedback?, Error>?
+    var pendingInputCleanup: [Task<Void, Never>] {
+        var tasks = [desktopActionTask, unlockTask, typeTextTask].compactMap { $0 }
+        if let sourceSwitchTask {
+            tasks.append(Task { _ = await sourceSwitchTask.result })
+        }
+        return tasks
+    }
+
     func switchInputSource(_ input: RemoteInput, permission: SessionPermissionTicket?) async throws -> InputFeedback? {
         let state = inputGate.snapshot()
         guard state.canInject, !state.desktopActionRunning, let gate = state.permissions, let permission,
-              gate.perform(permission, requiring: .input, {}),
-              let feedback = try await state.injector?.receive(input, validated: true),
-              inputGate.snapshot().canInject else { return nil }
-        return feedback
+              gate.perform(permission, requiring: .input, {}), let injector = state.injector else { return nil }
+        let task = Task { try await injector.receive(input, validated: true) }
+        sourceSwitchTask = task
+        defer { sourceSwitchTask = nil }
+        let feedback = try await task.value
+        return inputGate.snapshot().canInject ? feedback : nil
     }
 
     func suspendInput() {
+        sourceSwitchTask?.cancel()
         desktopActionTask?.cancel()
         desktopActions?.cancel()
         unlockTask?.cancel()

@@ -187,7 +187,9 @@ struct SharingView: View {
     // MARK: - 本机共享
 
     private var sharingStatusText: String {
-        if model.connected { return model.canControl ? "控制连接" : "仅观看连接" }
+        let sessions = model.inboundSessionRows
+        if sessions.count > 1 { return "共享中 · \(sessions.count) 路连接" }
+        if let session = sessions.first { return session.controlling ? "控制连接" : "仅观看连接" }
         if model.working { return "正在准备" }
         return locked ? "共享已开启" : "共享未开启"
     }
@@ -242,8 +244,22 @@ struct SharingView: View {
                                 .help("结束当前控制连接，共享保持开启；旧版控制端可能自动重连")
                         }
                     }
-                    if let tools = model.hostSessionTools {
-                        MacHostSessionToolsControls(tools: tools)
+                    ForEach(model.inboundSessionRows) { session in
+                        DisclosureGroup(session.name) {
+                            HStack {
+                                Text(session.status)
+                                Spacer()
+                                if session.selected {
+                                    Button("撤销控制") { model.selectInboundController(nil) }
+                                } else if session.canSelect {
+                                    Button("授予控制") { model.selectInboundController(session.id) }
+                                }
+                                Button("断开", role: .destructive) { model.disconnectInboundSession(session.id) }
+                            }
+                            if let tools = model.inboundTools(session.id) {
+                                MacHostSessionToolsControls(tools: tools)
+                            }
+                        }
                     }
                     if model.connected, let state = model.activeVideoState {
                         Divider()
