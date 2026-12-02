@@ -23,6 +23,7 @@ use crate::messages::{
 };
 use crate::peer::{PeerEvent, PeerHandle};
 use crate::session_permissions::{SessionPermission, SessionPermissionTicket};
+use crate::session_recording::RecordingStatus;
 use crate::session_system_summary::{SessionSummaryFailure, SessionSummaryOutcome};
 use crate::session_tools::{HostToolCommand, HostTools, SessionToolEvent};
 use crate::temporary_assistance::AssistScope;
@@ -713,11 +714,13 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 self.sync_gate();
             }
             let media_deadline = self.media.deadline().into_iter().chain(self.media.recovery().map(|_| self.recover_after)).min();
+            let tool_by = self.tools.as_ref().and_then(HostTools::deadline).map(Instant::from_std);
             let gesture_check = self.platform.gesture_check_at();
             let udp_by = self.udp_frames.as_ref().map(DatagramFrames::deadline);
             let bulk = self.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
             let admitted = self.assist.is_none() || self.capabilities.supports(SessionCapability::SessionPermissions);
             let outcome = tokio::select! {
+                _ = tokio::time::sleep_until(tool_by.unwrap_or(start_by)), if tool_by.is_some() => self.stop_recording(true, events),
                 _ = tokio::time::sleep_until(negotiate_by), if !admitted => Err(DeskError::invalid("技术员端未协商临时协助权限")),
 
                 event = incoming.recv() => match event {
@@ -764,14 +767,14 @@ impl<P: HostPlatform> HostSession<'_, P> {
                         if let Some(scope) = self.assist {
                             events(HostEvent::AssistanceControl(scope.gate.snapshot().permissions().contains(SessionPermission::INPUT)));
                         }
-                        self.update_tool_policy(None, events)
+                        self.update_tool_policy(events)
                     }),
                     Some(HostCommand::Clipboard(enabled)) => {
                         self.options.clipboard = enabled;
                         self.clipboard.as_ref().map_or(Ok(()), |copy| copy.preferences(enabled, !self.paused))
-                            .and_then(|()| self.update_tool_policy(None, events))
+                            .and_then(|()| self.update_tool_policy(events))
                     }
-                    Some(HostCommand::Tool(id, command)) => self.tool_command(id, command, events),
+                    Some(HostCommand::Tool(id, command)) => self.tool_command(id, command, events).await,
                     Some(HostCommand::RefreshDisplays) => self.change_display(DisplayChange::Refresh, events).await,
                     Some(HostCommand::SelectDisplay(id)) => self.change_display(DisplayChange::Local(id), events).await,
                 },
@@ -1399,10 +1402,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
         Ok(())
     }
 
-    fn update_tool_policy(&mut self, summary: Option<bool>, events: &impl Fn(HostEvent)) -> Result<()> {
+    fn update_tool_policy(&mut self, events: &impl Fn(HostEvent)) -> Result<()> {
         if let Some(tools) = &mut self.tools {
             let revision = tools.snapshot().revision;
-            tools.update(self.options.allow_control, self.options.clipboard, summary);
+            tools.update(self.options.allow_control, self.options.clipboard);
             if revision != tools.snapshot().revision {
                 self.publish_tool_policy(events)?;
             }
@@ -1410,13 +1413,38 @@ impl<P: HostPlatform> HostSession<'_, P> {
         Ok(())
     }
 
-    fn tool_command(&mut self, id: Uuid, command: HostToolCommand, events: &impl Fn(HostEvent)) -> Result<()> {
+    async fn tool_command(&mut self, id: Uuid, command: HostToolCommand, events: &impl Fn(HostEvent)) -> Result<()> {
         let Some(tools) = &mut self.tools else { return Ok(()) };
         if tools.snapshot().session_id != id {
             return Ok(());
         }
         match command {
-            HostToolCommand::AllowSummary(allow) => self.update_tool_policy(Some(allow), events),
+            HostToolCommand::AllowSummary(allow) => {
+                tools.allow_summary(allow);
+                self.update_tool_policy(events)
+            }
+            HostToolCommand::AllowRecording(allow) => {
+                tools.allow_recording(allow);
+                self.update_tool_policy(events)?;
+                if !allow {
+                    self.stop_recording(false, events)?;
+                }
+                Ok(())
+            }
+            HostToolCommand::DecideRecording(ticket, allow) => {
+                if let Some(status) = tools.decide_recording(ticket, allow, self.peer)? {
+                    let approved = status == RecordingStatus::Approved;
+                    events(HostEvent::Tool(SessionToolEvent::Recording(status)));
+                    if approved {
+                        let requested = tokio::time::timeout(Duration::from_secs(2), self.platform.request_key_frame()).await;
+                        if !matches!(requested, Ok(Ok(()))) {
+                            self.stop_recording(false, events)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            HostToolCommand::StopRecording => self.stop_recording(false, events),
             command => {
                 if let Some(event) = tools.command_chat(command, self.peer)? {
                     events(HostEvent::Tool(event));
@@ -1424,6 +1452,15 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 Ok(())
             }
         }
+    }
+
+    fn stop_recording(&mut self, expired: bool, events: &impl Fn(HostEvent)) -> Result<()> {
+        if let Some(tools) = &mut self.tools
+            && let Some(status) = tools.stop_recording(self.peer, expired)?
+        {
+            events(HostEvent::Tool(SessionToolEvent::Recording(status)));
+        }
+        Ok(())
     }
 
     fn release_input(&mut self) {
@@ -1570,6 +1607,13 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     events(HostEvent::Tool(event));
                 }
             }
+            MessageKind::RecordingRequest | MessageKind::RecordingStop => {
+                if let Some(tools) = &mut self.tools
+                    && let Some(status) = tools.recording_message(&message, self.paused || self.state.is_none(), self.peer)?
+                {
+                    events(HostEvent::Tool(SessionToolEvent::Recording(status)));
+                }
+            }
             MessageKind::SessionSystemSummaryRequest => {
                 if let Some(tools) = &mut self.tools {
                     tools.summary(&message, &self.capabilities, || self.platform.system_summary(), self.peer)?;
@@ -1628,6 +1672,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
             }
             MessageKind::SessionPauseRequest => {
                 let request: SessionPauseRequest = message.read_json()?;
+                if request.paused {
+                    self.stop_recording(false, events)?;
+                }
                 self.release_input();
                 if self.paused && !request.paused {
                     self.interrupt_media()?;

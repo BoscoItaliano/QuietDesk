@@ -33,10 +33,11 @@ without waiting for negotiation.
 
 Each side computes the intersection of its implemented capabilities and the
 received offer. Capability 1, `textChat`, retains its RWP-01 identifier and
-consent vectors. Shipping endpoints currently send an empty offer. The
-fixtures opt in to the relevant capabilities to exercise the full contracts
-below. Production control, clipboard and standalone file admission continue
-to use their existing gates until the platform handlers integrate this policy.
+consent vectors. Normal Windows sharing and the interactive Win32 viewer offer
+the extensions implemented by their session tools. Each temporary assistance
+endpoint keeps the capability set of its separate admission path. The fixtures
+exercise the full contracts below. Existing keyboard, clipboard, and standalone
+file paths keep their platform-specific admission and cancellation behavior.
 
 ### Updating and checking
 
@@ -93,8 +94,9 @@ Temporary assistance (RWP-28) supplies explicit grants, a short local deadline,
 and a new binding per admission. If the peer cannot represent the restrictions
 required by a workflow, the admitting host may decline admission. The mirror
 is display and outbound policy information. The host gate remains authoritative.
-The shipping capability offers stay empty until the native handlers own these
-entry points. RWP-02, 19–22 and 28 can use the same contract on each platform.
+An endpoint should offer a capability when its native handlers own the
+corresponding entry points. RWP-02, 19–22 and 28 use the same contract across
+platforms.
 
 ### Chat
 
@@ -196,7 +198,7 @@ On Apple platforms each connection owns an `AppleSessionExtensions` instance. It
 | Work package | Integration boundary |
 | --- | --- |
 | RWP-02 and RWP-19 | Register a host gate and viewer mirror in each Apple session. Use the gate for legacy and extended operations at their existing dispatch points. Serialize recorder commits, render consent on both sides, and report actual disk and system outcomes. |
-| RWP-20 | Bind the Rust control and auxiliary handlers to the same host gate. Dispatch the per-session tool state alongside the Windows recorder and platform actions. |
+| RWP-20 | The Win32 tool panel publishes ordinary-session permissions, exchanges chat consent, requests summary facts, and confirms or withdraws recording. Power submission uses the ordinary session gate and its existing action result. Existing input and clipboard changes still use their platform handlers. Run `scripts/run-windows-recording-checks.sh` for independent decode of synthetic H.264, HEVC, and optional Opus recordings. |
 | RWP-21 and RWP-22 | Read the viewer mirror and current tool state through the Swift session or Rust JNI. Clear pending requests, consent and subscriptions on lifecycle teardown. Publish capability IDs only for implemented paths. |
 | RWP-28 | Create a separate binding and local expiry for each approved guest. Seed only the grants explicitly approved for that session. For files to the guest, obtain the host user's selection and limit each local ticket to that approved transfer in the handler. |
 

@@ -840,6 +840,10 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
         true
     }
 
+    fn open_recording(&mut self, track: quietdesk_core::session_recording::RecordingTrack) -> Result<quietdesk_core::session_recording::RecordingWriter> {
+        crate::recording::open(track)
+    }
+
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
         let mut caps = ViewerVideoCapabilities { display_refresh_hz: self.sink.display_refresh_hz(), ..ViewerVideoCapabilities::default() };
         if self.hevc_decodable {

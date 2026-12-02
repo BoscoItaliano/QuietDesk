@@ -1,5 +1,8 @@
 //! QuietDesk for Windows: capture, codecs, input and windows around `quietdesk-core`.
-#![cfg(windows)]
+#[cfg(any(windows, test))]
+mod recording;
 
+#[cfg(windows)]
 pub mod managed;
+#[cfg(windows)]
 pub mod win;

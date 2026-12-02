@@ -732,6 +732,7 @@ impl HostPlatform for WindowsHost {
                 SessionCapability::SystemSummary,
                 SessionCapability::QualityPreset,
                 SessionCapability::PowerActionOutcome,
+                SessionCapability::RecordingConsent,
             ]
         } else {
             &[SessionCapability::QualityPreset]

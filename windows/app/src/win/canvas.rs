@@ -1338,6 +1338,11 @@ impl Canvas {
                 if let Some(status) = self.extension_tools.apply(event) {
                     self.set_status(&status);
                 }
+                self.chrome.set_recording_indicator(self.extension_tools.recording_indicator(true));
+                unsafe {
+                    self.layout_chrome();
+                    self.draw();
+                }
             }
             ViewerEvent::Cursor(state) => {
                 self.latest_cursor = state;
@@ -1479,15 +1484,15 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         if message == WM_COMMAND {
             let id = wparam.0 & 0xFFFF;
             if id == MENU_EXTENSIONS {
-                let (view, mailbox, generation) = {
+                let (view, mailbox, generation, audio_playing) = {
                     let current = &mut *canvas;
                     if !current.connected || current.closing || !current.current_generation() {
                         return LRESULT(0);
                     }
                     current.release();
-                    (current.extension_tools.clone(), current.mailbox.clone(), current.generation)
+                    (current.extension_tools.clone(), current.mailbox.clone(), current.generation, current.audio_playing)
                 };
-                if let Some(command) = view.viewer_command(window) {
+                if let Some(command) = view.viewer_command(window, audio_playing) {
                     let current = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Canvas;
                     if current == canvas
                         && (*current).generation == generation

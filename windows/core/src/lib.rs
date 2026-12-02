@@ -41,6 +41,7 @@ pub mod relay;
 pub mod reliability;
 pub mod session_chat;
 pub mod session_permissions;
+pub mod session_recording;
 pub mod session_system_summary;
 pub mod session_tools;
 pub mod standalone_host;

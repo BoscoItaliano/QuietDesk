@@ -22,6 +22,10 @@ impl SessionPermission {
     pub const SYSTEM_SUMMARY: Self = Self(1 << 8);
     pub const POWER: Self = Self(1 << 9);
 
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
@@ -39,7 +43,7 @@ impl BitOr for SessionPermission {
     type Output = Self;
 
     fn bitor(self, rhs: Self) -> Self {
-        Self(self.0 | rhs.0)
+        self.union(rhs)
     }
 }
 

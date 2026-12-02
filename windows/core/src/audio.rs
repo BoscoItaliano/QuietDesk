@@ -181,6 +181,12 @@ impl AudioPacket {
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
+    pub fn channels(&self) -> u8 {
+        self.channels
+    }
+    pub fn has_session_duration(&self) -> bool {
+        opus::packet::get_nb_samples(&self.payload, SAMPLE_RATE).is_ok_and(|count| count == FRAMES_PER_PACKET)
+    }
     pub fn opus_payload(&self) -> &[u8] {
         &self.payload
     }

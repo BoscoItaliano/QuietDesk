@@ -141,6 +141,7 @@ pub(super) struct Chrome {
     metrics: HWND,
     mode: Mode,
     notice: String,
+    recording: Option<&'static str>,
     resolution: String,
     latency: Option<String>,
     tailnet_route: Option<String>,
@@ -198,6 +199,7 @@ impl Chrome {
                 metrics: control(w!("STATIC"), w!(""), 0, STATUS_STYLE | STATUS_ALIGN_RIGHT)?,
                 mode: Mode::Connecting,
                 notice: String::new(),
+                recording: None,
                 resolution: String::new(),
                 latency: None,
                 tailnet_route: None,
@@ -233,6 +235,8 @@ impl Chrome {
     pub(super) fn viewport(&self, mut client: RECT, full_screen: bool) -> RECT {
         if !full_screen {
             client.top = self.theme.scale(TOOLBAR_HEIGHT).min(client.bottom);
+        }
+        if !full_screen || self.recording.is_some() {
             client.bottom = (client.bottom - self.theme.scale(STATUS_HEIGHT)).max(client.top);
         }
         client
@@ -257,7 +261,8 @@ impl Chrome {
             }
             let footer_y = self.viewport(client, full_screen).bottom + px(1);
             let metrics_width = (client.right / 2).min(px(440));
-            let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(28), flags);
+            let status_flags = if self.recording.is_some() { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW } else { flags };
+            let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(28), status_flags);
             let _ = SetWindowPos(self.metrics, None, client.right - metrics_width, footer_y, (metrics_width - inset).max(0), px(28), flags);
         }
     }
@@ -367,6 +372,11 @@ impl Chrome {
         Some(self.theme.control_colors(hdc, Surface::Inset, tone))
     }
 
+    pub(super) fn set_recording_indicator(&mut self, recording: Option<&'static str>) {
+        self.recording = recording;
+        self.update_status_text();
+    }
+
     pub(super) fn set_notice(&mut self, notice: &str) {
         self.notice = notice.replace(char::is_control, " ");
         self.update_status_text();
@@ -405,6 +415,7 @@ impl Chrome {
     }
 
     pub(super) fn reset_metrics(&mut self) {
+        self.set_recording_indicator(None);
         self.resolution.clear();
         self.latency = None;
         self.tailnet_route = None;
@@ -412,7 +423,7 @@ impl Chrome {
     }
 
     fn update_status_text(&self) {
-        let headline = self.mode.label();
+        let headline = self.recording.unwrap_or_else(|| self.mode.label());
         let detail = if self.notice.is_empty() || self.notice == headline { String::new() } else { format!("   ·   {}", self.notice) };
         let text = wide(&format!("●  {headline}{detail}"));
         let _ = unsafe { SetWindowTextW(self.status, PCWSTR(text.as_ptr())) };

@@ -1,16 +1,12 @@
-use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::windows::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use quietdesk_core::messages::{VideoCodec, VideoStreamState};
 use serde::Serialize;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-use windows::Win32::UI::Shell::{FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
 use windows::Win32::UI::WindowsAndMessaging::{IDOK, MB_ICONINFORMATION, MB_OK, MB_OKCANCEL, MessageBoxW};
 use windows::core::{PCWSTR, w};
 
@@ -152,7 +148,7 @@ pub(super) fn preview(owner: HWND) {
     if unsafe { MessageBoxW(Some(owner), PCWSTR(preview.as_ptr()), w!("匿名诊断报告"), MB_OKCANCEL | MB_ICONINFORMATION) } != IDOK {
         return;
     }
-    match destination(owner) {
+    match super::util::save_destination(owner, w!("保存匿名诊断报告"), w!("QuietDesk-Diagnostics.json"), w!("json")) {
         Ok(path) => match save_new(&path, report.as_bytes()) {
             Ok(()) => message(owner, "报告已保存。可在文件资源管理器中打开所选位置并删除该报告。"),
             Err(_) => message(owner, "报告未保存。请选择新文件名并检查位置的写入权限和可用空间。"),
@@ -164,21 +160,6 @@ pub(super) fn preview(owner: HWND) {
 
 fn report_json(observation: &Observation) -> serde_json::Result<String> {
     serde_json::to_string_pretty(&Export { schema_version: 1, platform: "windows", environment: "unknown", gpu_utilization: "unknown", observation })
-}
-
-fn destination(owner: HWND) -> windows::core::Result<PathBuf> {
-    unsafe {
-        let picker: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
-        picker.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT)?;
-        picker.SetTitle(w!("保存匿名诊断报告"))?;
-        picker.SetFileName(w!("QuietDesk-Diagnostics.json"))?;
-        picker.SetDefaultExtension(w!("json"))?;
-        picker.Show(Some(owner))?;
-        let value = picker.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let path = PathBuf::from(OsString::from_wide(value.as_wide()));
-        CoTaskMemFree(Some(value.0.cast()));
-        Ok(path)
-    }
 }
 
 fn save_new(path: &Path, bytes: &[u8]) -> Result<(), String> {

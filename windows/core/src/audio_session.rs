@@ -289,20 +289,28 @@ impl ViewerAudio {
         }
     }
 
-    pub fn frame(&mut self, message: &Message, paused: bool, peer: &PeerHandle, platform: &mut impl ViewerPlatform) -> Result<()> {
-        if paused || self.output.is_none() {
-            return Ok(());
-        }
-        self.play(AudioPacket::read(&message.payload)?, paused, peer, platform)
+    pub fn receives(&self) -> bool {
+        self.output.is_some()
     }
 
-    pub fn play(&mut self, packet: AudioPacket, paused: bool, peer: &PeerHandle, platform: &mut impl ViewerPlatform) -> Result<()> {
-        if !paused
-            && self.epoch == Some(packet.epoch())
+    pub fn playing(&self) -> bool {
+        self.playing
+    }
+
+    pub fn play(
+        &mut self,
+        packet: AudioPacket,
+        peer: &PeerHandle,
+        platform: &mut impl ViewerPlatform,
+        sample: impl FnOnce(&AudioPacket) -> Result<()>,
+    ) -> Result<()> {
+        if self.epoch == Some(packet.epoch())
             && let Some(output) = &self.output
-            && let Err(error) = output.play(packet)
         {
-            return self.failed(error, peer, platform);
+            sample(&packet)?;
+            if let Err(error) = output.play(packet) {
+                return self.failed(error, peer, platform);
+            }
         }
         Ok(())
     }

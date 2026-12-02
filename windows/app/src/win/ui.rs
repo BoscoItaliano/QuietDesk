@@ -1986,6 +1986,8 @@ impl Main {
             self.active_display = None;
             self.refresh_displays();
             self.set_text(SHARE, "开始共享");
+            self.extension_tools = Default::default();
+            self.update_host_tool_indicator();
             self.set_text(HOST_STATUS, "未共享");
             self.refresh_sharing_summary();
             self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
@@ -2085,6 +2087,7 @@ impl Main {
             HostNotice::Connected => {
                 self.viewer_name = None;
                 self.extension_tools = Default::default();
+                self.update_host_tool_indicator();
                 self.update_session_status("控制端已连接，正在准备画面…".into());
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
@@ -2112,6 +2115,7 @@ impl Main {
                 if let Some(status) = self.extension_tools.apply(event) {
                     self.update_session_status(status);
                 }
+                self.update_host_tool_indicator();
             }
             HostNotice::Session(HostEvent::ClipboardStatus(status)) => self.update_session_status(status),
             HostNotice::Session(HostEvent::Paused(true)) => self.update_session_status("控制端已暂停画面，连接保持".into()),
@@ -2119,6 +2123,7 @@ impl Main {
             HostNotice::Ended(reason) => {
                 self.viewer_name = None;
                 self.extension_tools = Default::default();
+                self.update_host_tool_indicator();
                 self.active_display = None;
                 self.refresh_displays();
                 self.set_text(HOST_STATUS, &format!("等待重新连接 · {reason}"));
@@ -2204,6 +2209,21 @@ impl Main {
         {
             self.alert(&error.to_string());
         }
+    }
+
+    fn update_host_tool_indicator(&self) {
+        use quietdesk_core::session_recording::RecordingStatus;
+        let button = match self.extension_tools.recording_status {
+            Some(RecordingStatus::Requested { .. }) => "录制申请…",
+            Some(RecordingStatus::Approved) => "录制已授权",
+            _ => "会话工具",
+        };
+        self.set_text(HOST_SESSION_TOOLS, button);
+        let title = match self.extension_tools.recording_indicator(false) {
+            Some(indicator) => format!("QuietDesk {} · {indicator}", env!("QUIETDESK_VERSION")),
+            None => format!("QuietDesk {}", env!("QUIETDESK_VERSION")),
+        };
+        let _ = unsafe { SetWindowTextW(self.window, PCWSTR(wide(&title).as_ptr())) };
     }
 
     fn update_session_status(&mut self, text: String) {
