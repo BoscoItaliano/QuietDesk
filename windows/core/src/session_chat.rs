@@ -19,7 +19,7 @@ struct Packet {
     text: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionChatEvent {
     PeerConsent(bool),
     Text(String),
@@ -100,6 +100,9 @@ impl SessionChat {
                 Self::check_text(&text)?;
                 self.received = packet.sequence;
                 let deliver = self.local_consent == Some(recipient_consent) && self.peer_consent.is_some() && Self::ready(self.last_received, now);
+                if deliver {
+                    self.last_received = Some(now);
+                }
                 Ok(deliver.then_some(SessionChatEvent::Text(text)))
             }
             _ => Err(DeskError::invalid("聊天消息字段无效")),

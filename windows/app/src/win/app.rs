@@ -435,7 +435,7 @@ pub(super) async fn serve_host_with_account(
     let remember = |options: &Mutex<HostOptions>, command: &HostCommand| match command {
         HostCommand::AllowControl(allowed) => options.lock().unwrap().allow_control = *allowed,
         HostCommand::Clipboard(enabled) => options.lock().unwrap().clipboard = *enabled,
-        HostCommand::End | HostCommand::SelectDisplay(_) | HostCommand::RefreshDisplays => {}
+        HostCommand::End | HostCommand::SelectDisplay(_) | HostCommand::RefreshDisplays | HostCommand::Tool(..) => {}
     };
     loop {
         let mut waiting = JoinSet::new();
@@ -569,6 +569,9 @@ pub(super) async fn serve_host_with_account(
         let current = options.lock().unwrap().clone();
         let rescan = session_commands.clone();
         let mut platform = WindowsHost::start_notifying(current.preferred_display, desktop.clone(), move || rescan.send(HostCommand::RefreshDisplays).is_ok());
+        let actor = active_credential.map_or_else(|| format!("pairing:{}", uuid::Uuid::new_v4()), |id| id.to_string());
+        let target = current.device_id.map_or_else(|| "local-installation".into(), |id| id.to_string());
+        platform.bind_session_tools(actor, target);
         platform.suspend_input_while(input_suspended.clone());
         let report = notify.clone();
         let saved = options.clone();
@@ -729,6 +732,9 @@ pub(super) fn open_clipboard(role: Role, enabled: bool) -> Option<SessionClipboa
 
 /// Where a viewer session reports to. Called from the network and decode threads.
 pub trait ViewerSink: Send + Sync + 'static {
+    fn session_tools(&self) -> bool {
+        false
+    }
     fn display_refresh_hz(&self) -> Option<i64> {
         None
     }
@@ -851,8 +857,19 @@ impl<S: ViewerSink> Drop for WindowsViewer<S> {
 }
 
 impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
+    fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
+        if self.sink.session_tools() {
+            quietdesk_core::session_tools::INTERACTIVE_CAPABILITIES
+        } else {
+            &[quietdesk_core::capabilities::SessionCapability::QualityPreset]
+        }
+    }
     fn tracks_tool_replies(&self) -> bool {
         true
+    }
+
+    fn open_recording(&mut self, track: quietdesk_core::session_recording::RecordingTrack) -> Result<quietdesk_core::session_recording::RecordingWriter> {
+        crate::recording::open(track)
     }
 
     fn video_capabilities(&self) -> ViewerVideoCapabilities {

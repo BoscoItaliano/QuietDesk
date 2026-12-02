@@ -1,4 +1,4 @@
-use super::super::settings::VIEWER_QUALITIES;
+use super::super::settings::{SESSION_QUALITY_PRESETS, VIEWER_QUALITIES};
 use super::super::util::wide;
 use super::super::workspace_style::{ButtonKind, FontRole, Surface, TextTone, Theme};
 use quietdesk_core::messages::VideoStreamState;
@@ -29,7 +29,9 @@ pub(super) const TOOL_MORE: usize = 113;
 const TOOL_SETTINGS: usize = 114;
 pub(super) const MENU_RELEASE: usize = 115;
 pub(super) const MENU_PORT_MAPPING: usize = 116;
+pub(super) const MENU_EXTENSIONS: usize = 117;
 pub(super) const MENU_QUALITY: usize = 200;
+pub(super) const MENU_PRESET: usize = 210;
 pub(super) const MENU_DISPLAY: usize = 300;
 
 const TOOLBAR_HEIGHT: i32 = 48;
@@ -139,6 +141,7 @@ pub(super) struct Chrome {
     metrics: HWND,
     mode: Mode,
     notice: String,
+    recording: Option<&'static str>,
     resolution: String,
     latency: Option<String>,
     tailnet_route: Option<String>,
@@ -155,11 +158,15 @@ impl Chrome {
             for (index, (label, _)) in VIEWER_QUALITIES.iter().enumerate() {
                 AppendMenuW(quality.0, MF_STRING, MENU_QUALITY + index, PCWSTR(wide(label).as_ptr()))?;
             }
+            for (index, (label, _, _)) in SESSION_QUALITY_PRESETS.iter().enumerate() {
+                AppendMenuW(quality.0, MF_STRING, MENU_PRESET + index, PCWSTR(wide(label).as_ptr()))?;
+            }
             let clipboard = Popup::items(&[(MENU_SEND_CLIPBOARD, w!("发送本机剪贴板文字")), (MENU_REQUEST_CLIPBOARD, w!("获取远端剪贴板文字"))])?;
             let more = Popup::items(&[
                 (MENU_RELEASE, w!("释放控制\tCtrl+Alt+Esc")),
                 (MENU_RELATIVE_MOUSE, w!("相对鼠标")),
                 (MENU_PORT_MAPPING, w!("TCP 端口映射…")),
+                (MENU_EXTENSIONS, w!("会话工具…")),
                 (0, PCWSTR::null()),
                 (super::tools::TYPE_TEXT, w!("模拟键入…")),
                 (super::tools::CANCEL_TYPING, w!("取消模拟键入")),
@@ -192,6 +199,7 @@ impl Chrome {
                 metrics: control(w!("STATIC"), w!(""), 0, STATUS_STYLE | STATUS_ALIGN_RIGHT)?,
                 mode: Mode::Connecting,
                 notice: String::new(),
+                recording: None,
                 resolution: String::new(),
                 latency: None,
                 tailnet_route: None,
@@ -227,6 +235,8 @@ impl Chrome {
     pub(super) fn viewport(&self, mut client: RECT, full_screen: bool) -> RECT {
         if !full_screen {
             client.top = self.theme.scale(TOOLBAR_HEIGHT).min(client.bottom);
+        }
+        if !full_screen || self.recording.is_some() {
             client.bottom = (client.bottom - self.theme.scale(STATUS_HEIGHT)).max(client.top);
         }
         client
@@ -251,7 +261,8 @@ impl Chrome {
             }
             let footer_y = self.viewport(client, full_screen).bottom + px(1);
             let metrics_width = (client.right / 2).min(px(440));
-            let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(28), flags);
+            let status_flags = if self.recording.is_some() { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW } else { flags };
+            let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(28), status_flags);
             let _ = SetWindowPos(self.metrics, None, client.right - metrics_width, footer_y, (metrics_width - inset).max(0), px(28), flags);
         }
     }
@@ -311,6 +322,7 @@ impl Chrome {
             self.enable_button(TOOL_QUALITY, connected);
             self.enable_button(TOOL_CLIPBOARD, connected);
             self.more.set_item(MENU_RELEASE, connected, false);
+            self.more.set_item(MENU_EXTENSIONS, connected, false);
         }
     }
 
@@ -360,6 +372,11 @@ impl Chrome {
         Some(self.theme.control_colors(hdc, Surface::Inset, tone))
     }
 
+    pub(super) fn set_recording_indicator(&mut self, recording: Option<&'static str>) {
+        self.recording = recording;
+        self.update_status_text();
+    }
+
     pub(super) fn set_notice(&mut self, notice: &str) {
         self.notice = notice.replace(char::is_control, " ");
         self.update_status_text();
@@ -378,6 +395,9 @@ impl Chrome {
         for (index, (_, settings)) in VIEWER_QUALITIES.iter().enumerate() {
             unsafe { self.quality.set_item(MENU_QUALITY + index, true, stream.settings == *settings) };
         }
+        for (index, (_, settings, _)) in SESSION_QUALITY_PRESETS.iter().enumerate() {
+            unsafe { self.quality.set_item(MENU_PRESET + index, true, stream.settings == *settings) };
+        }
         self.update_metrics_text();
     }
 
@@ -395,6 +415,7 @@ impl Chrome {
     }
 
     pub(super) fn reset_metrics(&mut self) {
+        self.set_recording_indicator(None);
         self.resolution.clear();
         self.latency = None;
         self.tailnet_route = None;
@@ -402,7 +423,7 @@ impl Chrome {
     }
 
     fn update_status_text(&self) {
-        let headline = self.mode.label();
+        let headline = self.recording.unwrap_or_else(|| self.mode.label());
         let detail = if self.notice.is_empty() || self.notice == headline { String::new() } else { format!("   ·   {}", self.notice) };
         let text = wide(&format!("●  {headline}{detail}"));
         let _ = unsafe { SetWindowTextW(self.status, PCWSTR(text.as_ptr())) };

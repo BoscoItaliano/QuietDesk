@@ -89,6 +89,10 @@ impl RecordingConsent {
         self.current = None;
     }
 
+    pub fn deadline(&self) -> Option<Instant> {
+        self.current.as_ref().filter(|current| !current.approved).map(|current| current.deadline)
+    }
+
     /// Send the returned stop on the control connection when the pending timer fires.
     pub fn expire(&mut self, now: Instant) -> Result<Option<Message>> {
         if self.current.as_ref().is_some_and(|current| !current.approved && now >= current.deadline) { self.stop() } else { Ok(None) }

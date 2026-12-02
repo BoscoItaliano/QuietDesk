@@ -151,6 +151,7 @@ Source: "{#ManagedMachinePath}"; DestDir: "{app}"; DestName: "QuietDeskMachine.e
 Source: "{#BinaryPath}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 Source: "{#ExtractFileDir(BinaryPath)}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\windows\licenses\THIRD-PARTY-OPUS.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RepoRoot}\windows\licenses\THIRD-PARTY-MP4.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppTitle}"; Filename: "{app}\{#AppExe}"

@@ -4,7 +4,7 @@ use super::account_routes::ViewerToolsRoute;
 use super::app::{DisplayGeometry, Frame, ViewerSink, ViewerTarget};
 use super::clipboard;
 use super::relative_mouse::RelativeMouse;
-use super::settings::{Settings, TailnetSource, VIEWER_QUALITIES};
+use super::settings::{SESSION_QUALITY_PRESETS, Settings, TailnetSource, VIEWER_QUALITIES};
 use super::tailnet::TailnetRoute;
 use super::util::{display_label, wide};
 use super::viewer_cursor::ViewerCursor;
@@ -94,6 +94,9 @@ impl Mailbox {
 }
 
 impl ViewerSink for Mailbox {
+    fn session_tools(&self) -> bool {
+        true
+    }
     fn display_refresh_hz(&self) -> Option<i64> {
         super::displays::refresh_rate(HWND(self.window as _))
     }
@@ -258,6 +261,7 @@ struct Canvas {
     tailnet_route: Option<TailnetRoute>,
     tools: Option<ViewerToolsRoute>,
     can_control: bool,
+    extension_tools: super::session_tools::ToolView,
     session_tools: tools::Tools,
     supports_pause: bool,
     supports_clipboard: bool,
@@ -413,6 +417,7 @@ pub(super) fn open(
             tailnet_route: None,
             tools: None,
             can_control: false,
+            extension_tools: Default::default(),
             session_tools: tools::Tools::default(),
             supports_pause: false,
             supports_clipboard: false,
@@ -1130,6 +1135,7 @@ impl Canvas {
             let _ = self.displays.update(&[], None, false);
             self.chrome.enable_button(TOOL_DISPLAY, false);
             self.can_control = false;
+            self.extension_tools = Default::default();
             self.release();
             self.paused = false;
             self.pending_pause = None;
@@ -1328,6 +1334,16 @@ impl Canvas {
                 }
                 unsafe { self.draw() };
             }
+            ViewerEvent::Tool(event) => {
+                if let Some(status) = self.extension_tools.apply(event) {
+                    self.set_status(&status);
+                }
+                self.chrome.set_recording_indicator(self.extension_tools.recording_indicator(true));
+                unsafe {
+                    self.layout_chrome();
+                    self.draw();
+                }
+            }
             ViewerEvent::Cursor(state) => {
                 self.latest_cursor = state;
                 unsafe { self.draw() };
@@ -1467,6 +1483,28 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         }
         if message == WM_COMMAND {
             let id = wparam.0 & 0xFFFF;
+            if id == MENU_EXTENSIONS {
+                let (view, mailbox, generation, audio_playing) = {
+                    let current = &mut *canvas;
+                    if !current.connected || current.closing || !current.current_generation() {
+                        return LRESULT(0);
+                    }
+                    current.release();
+                    (current.extension_tools.clone(), current.mailbox.clone(), current.generation, current.audio_playing)
+                };
+                if let Some(command) = view.viewer_command(window, audio_playing) {
+                    let current = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Canvas;
+                    if current == canvas
+                        && (*current).generation == generation
+                        && Arc::ptr_eq(&mailbox, &(*current).mailbox)
+                        && (*current).current_generation()
+                        && !(*current).closing
+                    {
+                        (*current).send(ViewerCommand::Tool(command));
+                    }
+                }
+                return LRESULT(0);
+            }
             if tools::command(window, canvas, id) {
                 return LRESULT(0);
             }
@@ -1868,8 +1906,17 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                         canvas.send(ViewerCommand::SelectDisplay(target));
                     }
                 }
+                id if canvas.connected && !canvas.closing && (MENU_PRESET..MENU_PRESET + SESSION_QUALITY_PRESETS.len()).contains(&id) => {
+                    let (_, settings, preset) = SESSION_QUALITY_PRESETS[id - MENU_PRESET];
+                    canvas.send(ViewerCommand::QualityPreset(settings, preset));
+                }
                 id if canvas.connected && !canvas.closing && (MENU_QUALITY..MENU_QUALITY + VIEWER_QUALITIES.len()).contains(&id) => {
-                    canvas.send(ViewerCommand::Quality(VIEWER_QUALITIES[id - MENU_QUALITY].1))
+                    let index = id - MENU_QUALITY;
+                    let settings = VIEWER_QUALITIES[index].1;
+                    canvas.send(match index {
+                        0 => ViewerCommand::QualityPreset(settings, "dataSaver"),
+                        _ => ViewerCommand::Quality(settings),
+                    });
                 }
                 _ => {}
             },

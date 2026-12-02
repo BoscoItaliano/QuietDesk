@@ -107,6 +107,7 @@ struct Main {
     id_code_visible: bool,
     local_identity: Option<DeviceIdentity>,
     viewer_name: Option<String>,
+    extension_tools: super::session_tools::ToolView,
     session_status: String,
     displays: Vec<RemoteDisplayInfo>,
     active_display: Option<u32>,
@@ -2133,6 +2134,8 @@ impl Main {
             self.active_display = None;
             self.refresh_displays();
             self.set_text(SHARE, "开始共享");
+            self.extension_tools = Default::default();
+            self.update_host_tool_indicator();
             self.set_text(HOST_STATUS, "未共享");
             self.refresh_sharing_summary();
             self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
@@ -2231,6 +2234,8 @@ impl Main {
             }
             HostNotice::Connected => {
                 self.viewer_name = None;
+                self.extension_tools = Default::default();
+                self.update_host_tool_indicator();
                 self.update_session_status("控制端已连接，正在准备画面…".into());
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
@@ -2254,11 +2259,19 @@ impl Main {
                 self.save();
                 self.refresh_displays();
             }
+            HostNotice::Session(HostEvent::Tool(event)) => {
+                if let Some(status) = self.extension_tools.apply(event) {
+                    self.update_session_status(status);
+                }
+                self.update_host_tool_indicator();
+            }
             HostNotice::Session(HostEvent::ClipboardStatus(status)) => self.update_session_status(status),
             HostNotice::Session(HostEvent::Paused(true)) => self.update_session_status("控制端已暂停画面，连接保持".into()),
             HostNotice::Session(_) => {}
             HostNotice::Ended(reason) => {
                 self.viewer_name = None;
+                self.extension_tools = Default::default();
+                self.update_host_tool_indicator();
                 self.active_display = None;
                 self.refresh_displays();
                 self.set_text(HOST_STATUS, &format!("等待重新连接 · {reason}"));
@@ -2344,6 +2357,21 @@ impl Main {
         {
             self.alert(&error.to_string());
         }
+    }
+
+    fn update_host_tool_indicator(&self) {
+        use quietdesk_core::session_recording::RecordingStatus;
+        let button = match self.extension_tools.recording_status {
+            Some(RecordingStatus::Requested { .. }) => "录制申请…",
+            Some(RecordingStatus::Approved) => "录制已授权",
+            _ => "会话工具",
+        };
+        self.set_text(HOST_SESSION_TOOLS, button);
+        let title = match self.extension_tools.recording_indicator(false) {
+            Some(indicator) => format!("QuietDesk {} · {indicator}", env!("QUIETDESK_VERSION")),
+            None => format!("QuietDesk {}", env!("QUIETDESK_VERSION")),
+        };
+        let _ = unsafe { SetWindowTextW(self.window, PCWSTR(wide(&title).as_ptr())) };
     }
 
     fn update_session_status(&mut self, text: String) {
@@ -2661,6 +2689,16 @@ impl Main {
             }
             (HOST_QR_CODE, BN_CLICKED) => self.show_qr_code(),
             (AUTHORIZED_DEVICES, BN_CLICKED) => self.show_authorized_devices(),
+            (HOST_SESSION_TOOLS, BN_CLICKED) => {
+                let view = self.extension_tools.clone();
+                let sharing = self.sharing.clone();
+                self.modal_prompt_open.store(true, Ordering::Release);
+                let command = view.host_command(self.window);
+                self.modal_prompt_open.store(false, Ordering::Release);
+                if let (Some(snapshot), Some(sharing), Some(command)) = (view.snapshot, sharing, command) {
+                    let _ = sharing.send(HostCommand::Tool(snapshot.session_id, command));
+                }
+            }
             (COPY_CODE, BN_CLICKED) => {
                 if let Some(code) = self.settings.host_code.as_deref().and_then(unprotect)
                     && let Err(error) = clipboard::set_text(&code)
@@ -3208,6 +3246,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             workspace: workspace.clone(),
             local_identity: local_device_id().map(|id| DeviceIdentity { id, name: device_display_name(&computer_name()) }),
             viewer_name: None,
+            extension_tools: Default::default(),
             session_status: String::new(),
             auto_reconnect: watch::Sender::new(settings.auto_reconnect),
             settings,
@@ -3300,8 +3339,8 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE
             | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY
             | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO
-            | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT | MACHINE_DISABLE | MACHINE_RESERVE
-            | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => {
+            | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT | HOST_SESSION_TOOLS | MACHINE_DISABLE
+            | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             id if account_lines::command(id).is_some() => {

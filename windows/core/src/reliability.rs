@@ -141,7 +141,7 @@ impl Supervisor {
             }
             Some(ViewerControl::Session { command: ViewerCommand::Disconnect, .. }) | None => Action::Stop(ViewerEnd::stopped("已断开连接")),
             Some(ViewerControl::Session { command, sent }) => {
-                let forward = if let ViewerCommand::Quality(settings) = &command {
+                let forward = if let ViewerCommand::Quality(settings) | ViewerCommand::QualityPreset(settings, _) = &command {
                     self.quality = *settings;
                     true
                 } else {

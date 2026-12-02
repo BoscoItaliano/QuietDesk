@@ -23,7 +23,7 @@ impl HostPlatform for FixtureHost {
         let fixture: Value = serde_json::from_str(include_str!("../../../protocol/fixtures/rwp-01/swift.json")).unwrap();
         let bytes: Vec<u8> = serde_json::from_value(fixture["legacyFirstFrame"].clone()).unwrap();
         let packet = VideoPacket::decode(&bytes[5..])?;
-        frames.submit(EncodedFrame { sps: packet.sps, pps: packet.pps, avcc: packet.avcc });
+        frames.submit(EncodedFrame { codec: packet.codec, vps: packet.vps, sps: packet.sps, pps: packet.pps, avcc: packet.avcc });
         self.0 = Some(frames);
         Ok(VideoStreamState { width: 32, height: 32, settings })
     }

@@ -1,6 +1,8 @@
 use quietdesk_core::DeskError;
 use quietdesk_core::display::RemoteDisplayInfo;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::core::PCWSTR;
 
 /// A NUL-terminated UTF-16 copy for Win32 calls.
 pub fn wide(text: &str) -> Vec<u16> {
@@ -36,5 +38,23 @@ impl Com {
 impl Drop for Com {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
+    }
+}
+
+pub(super) fn save_destination(owner: HWND, title: PCWSTR, filename: PCWSTR, extension: PCWSTR) -> windows::core::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::UI::Shell::{FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
+    unsafe {
+        let picker: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+        picker.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT)?;
+        picker.SetTitle(title)?;
+        picker.SetFileName(filename)?;
+        picker.SetDefaultExtension(extension)?;
+        picker.Show(Some(owner))?;
+        let value = picker.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(value.as_wide()));
+        CoTaskMemFree(Some(value.0.cast()));
+        Ok(path)
     }
 }

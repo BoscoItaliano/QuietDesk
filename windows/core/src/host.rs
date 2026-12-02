@@ -16,13 +16,16 @@ use crate::media::window::{self, RoundTrips};
 use crate::media::{FeedbackKind, FragmentFeatures, MediaFrameHeader, MediaPath, MediaStreamId};
 use crate::media::{Gate, HostFrame, HostMedia, HostMediaEvent, MediaControl, MediaFeedback, MediaOperation};
 use crate::messages::{
-    ControlStatus, DesktopActionRequest, DesktopActionResult, DesktopWait, DeviceIdentity, HOST_ENDED_REASON, Hello, InputAction, InputFeedback, InputKind,
-    RemoteDesktopAction, RemoteInput, SessionEffectsRequest, SessionEffectsResult, SessionEffectsState, SessionPauseRequest, SessionPauseResult,
-    SessionTermination, StreamSettings, StreamSettingsRequest, StreamSettingsResult, TerminationOperation, TypeTextRequest, TypeTextResult, VideoCodec,
-    VideoStreamState, device_display_name,
+    ControlStatus, DesktopActionRequest, DesktopActionResult, DesktopPowerOutcome, DesktopWait, DeviceIdentity, HOST_ENDED_REASON, Hello, InputAction,
+    InputFeedback, InputKind, RemoteDesktopAction, RemoteInput, SessionEffectsRequest, SessionEffectsResult, SessionEffectsState, SessionPauseRequest,
+    SessionPauseResult, SessionTermination, StreamSettings, StreamSettingsRequest, StreamSettingsResult, TerminationOperation, TypeTextRequest, TypeTextResult,
+    VideoCodec, VideoStreamState, device_display_name,
 };
 use crate::peer::{PeerEvent, PeerHandle};
 use crate::session_permissions::{SessionPermission, SessionPermissionTicket};
+use crate::session_recording::RecordingStatus;
+use crate::session_system_summary::{SessionSummaryFailure, SessionSummaryOutcome};
+use crate::session_tools::{HostToolCommand, HostTools, SessionToolEvent};
 use crate::temporary_assistance::AssistScope;
 use crate::tls::AuxiliaryRole;
 use crate::video::EncodedFrame;
@@ -308,6 +311,15 @@ pub trait HostPlatform {
         std::future::pending()
     }
 
+    fn session_capabilities(&self) -> &[SessionCapability] {
+        &[]
+    }
+    fn session_tool_binding(&self) -> Option<(String, String)> {
+        None
+    }
+    fn system_summary(&mut self) -> SessionSummaryOutcome {
+        Err(SessionSummaryFailure::Unavailable)
+    }
     /// Pixel size of the display that will be shared.
     fn display_size(&mut self) -> Result<(u32, u32)>;
     /// Current topology and the actual source (or the available replacement after removal).
@@ -442,6 +454,7 @@ pub enum HostCommand {
     Clipboard(bool),
     SelectDisplay(Option<u32>),
     RefreshDisplays,
+    Tool(Uuid, HostToolCommand),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -454,6 +467,7 @@ pub enum HostEvent {
     LocalDisplaySelected(Option<u32>),
     ClipboardStatus(String),
     AssistanceControl(bool),
+    Tool(SessionToolEvent),
 }
 
 enum DisplayChange {
@@ -473,6 +487,7 @@ type PendingInputAction = Pin<Box<dyn Future<Output = Result<InputActionOutcome>
 
 struct HostSession<'a, P: HostPlatform> {
     assist: Option<&'a AssistScope>,
+    tools: Option<HostTools>,
     capabilities: SessionCapabilities,
     peer: &'a PeerHandle,
     platform: &'a mut P,
@@ -609,6 +624,11 @@ async fn run_session<P: HostPlatform>(
     let clipboard = if assist.is_none() { platform.open_clipboard(options.clipboard) } else { None };
     let mut session = HostSession {
         assist,
+        tools: if assist.is_none() {
+            platform.session_tool_binding().map(|(actor, target)| HostTools::new(actor, target, options.allow_control, options.clipboard))
+        } else {
+            None
+        },
         capabilities: SessionCapabilities::host(false, &[]),
         supports_audio: assist.is_none() && platform.supports_audio_capture(),
         audio: HostAudio::default(),
@@ -721,11 +741,13 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 self.sync_gate();
             }
             let media_deadline = self.media.deadline().into_iter().chain(self.media.recovery().map(|_| self.recover_after)).min();
+            let tool_by = self.tools.as_ref().and_then(HostTools::deadline).map(Instant::from_std);
             let gesture_check = self.platform.gesture_check_at();
             let udp_by = self.udp_frames.as_ref().map(DatagramFrames::deadline);
             let bulk = self.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
             let admitted = self.assist.is_none() || self.capabilities.supports(SessionCapability::SessionPermissions);
             let outcome = tokio::select! {
+                _ = tokio::time::sleep_until(tool_by.unwrap_or(start_by)), if tool_by.is_some() => self.stop_recording(true, events),
                 _ = tokio::time::sleep_until(negotiate_by), if !admitted => Err(DeskError::invalid("技术员端未协商临时协助权限")),
 
                 event = incoming.recv() => match event {
@@ -776,15 +798,18 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 },
                 command = commands.recv() => match command {
                     Some(HostCommand::End) | None => Err(self.end()),
-                    Some(HostCommand::AllowControl(allowed)) => self.allow_control(allowed).map(|()| {
+                    Some(HostCommand::AllowControl(allowed)) => self.allow_control(allowed).and_then(|()| {
                         if let Some(scope) = self.assist {
                             events(HostEvent::AssistanceControl(scope.gate.snapshot().permissions().contains(SessionPermission::INPUT)));
                         }
+                        self.update_tool_policy(events)
                     }),
                     Some(HostCommand::Clipboard(enabled)) => {
                         self.options.clipboard = enabled;
                         self.clipboard.as_ref().map_or(Ok(()), |copy| copy.preferences(enabled, !self.paused))
+                            .and_then(|()| self.update_tool_policy(events))
                     }
+                    Some(HostCommand::Tool(id, command)) => self.tool_command(id, command, events).await,
                     Some(HostCommand::RefreshDisplays) => self.change_display(DisplayChange::Refresh, events).await,
                     Some(HostCommand::SelectDisplay(id)) => self.change_display(DisplayChange::Local(id), events).await,
                 },
@@ -863,7 +888,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
             host_platform: self.platform.host_platform().map(str::to_owned),
         }
         .announce_capabilities()?;
-        self.capabilities = SessionCapabilities::host(advertised, if self.assist.is_some() { &[SessionCapability::SessionPermissions] } else { &[] });
+        self.capabilities = SessionCapabilities::host(
+            advertised,
+            if self.assist.is_some() { &[SessionCapability::SessionPermissions] } else { self.platform.session_capabilities() },
+        );
         self.peer.send(&hello)?;
         Ok(initial)
     }
@@ -1424,6 +1452,77 @@ impl<P: HostPlatform> HostSession<'_, P> {
         Ok(())
     }
 
+    fn publish_tool_policy(&self, events: &impl Fn(HostEvent)) -> Result<()> {
+        if let Some(tools) = &self.tools
+            && let Some(snapshot) = tools.snapshot().message(&self.capabilities)?
+        {
+            self.peer.send(&snapshot)?;
+            events(HostEvent::Tool(tools.event(&self.capabilities)));
+        }
+        Ok(())
+    }
+
+    fn update_tool_policy(&mut self, events: &impl Fn(HostEvent)) -> Result<()> {
+        if let Some(tools) = &mut self.tools {
+            let revision = tools.snapshot().revision;
+            tools.update(self.options.allow_control, self.options.clipboard);
+            if revision != tools.snapshot().revision {
+                self.publish_tool_policy(events)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn tool_command(&mut self, id: Uuid, command: HostToolCommand, events: &impl Fn(HostEvent)) -> Result<()> {
+        let Some(tools) = &mut self.tools else { return Ok(()) };
+        if tools.snapshot().session_id != id {
+            return Ok(());
+        }
+        match command {
+            HostToolCommand::AllowSummary(allow) => {
+                tools.allow_summary(allow);
+                self.update_tool_policy(events)
+            }
+            HostToolCommand::AllowRecording(allow) => {
+                tools.allow_recording(allow);
+                self.update_tool_policy(events)?;
+                if !allow {
+                    self.stop_recording(false, events)?;
+                }
+                Ok(())
+            }
+            HostToolCommand::DecideRecording(ticket, allow) => {
+                if let Some(status) = tools.decide_recording(ticket, allow, self.peer)? {
+                    let approved = status == RecordingStatus::Approved;
+                    events(HostEvent::Tool(SessionToolEvent::Recording(status)));
+                    if approved {
+                        let requested = tokio::time::timeout(Duration::from_secs(2), self.platform.request_key_frame()).await;
+                        if !matches!(requested, Ok(Ok(()))) {
+                            self.stop_recording(false, events)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            HostToolCommand::StopRecording => self.stop_recording(false, events),
+            command => {
+                if let Some(event) = tools.command_chat(command, self.peer)? {
+                    events(HostEvent::Tool(event));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn stop_recording(&mut self, expired: bool, events: &impl Fn(HostEvent)) -> Result<()> {
+        if let Some(tools) = &mut self.tools
+            && let Some(status) = tools.stop_recording(self.peer, expired)?
+        {
+            events(HostEvent::Tool(SessionToolEvent::Recording(status)));
+        }
+        Ok(())
+    }
+
     fn release_input(&mut self) {
         self.input_action = None;
         self.queued_input.clear();
@@ -1556,6 +1655,29 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     let snapshot = scope.gate.snapshot().message(&self.capabilities)?.ok_or_else(|| DeskError::invalid("技术员端未协商临时协助权限"))?;
                     self.peer.send(&snapshot)?;
                 }
+                if let Some(tools) = &mut self.tools {
+                    tools.negotiated(&self.capabilities);
+                    self.publish_tool_policy(events)?;
+                }
+            }
+            MessageKind::SessionChat => {
+                if let Some(tools) = &mut self.tools
+                    && let Some(event) = tools.receive_chat(&message)?
+                {
+                    events(HostEvent::Tool(event));
+                }
+            }
+            MessageKind::RecordingRequest | MessageKind::RecordingStop => {
+                if let Some(tools) = &mut self.tools
+                    && let Some(status) = tools.recording_message(&message, self.paused || self.state.is_none(), self.peer)?
+                {
+                    events(HostEvent::Tool(SessionToolEvent::Recording(status)));
+                }
+            }
+            MessageKind::SessionSystemSummaryRequest => {
+                if let Some(tools) = &mut self.tools {
+                    tools.summary(&message, &self.capabilities, || self.platform.system_summary(), self.peer)?;
+                }
             }
             MessageKind::DeviceIdentity if self.options.device_id.is_some() => {
                 let mut identity: DeviceIdentity = message.read_json()?;
@@ -1610,6 +1732,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
             }
             MessageKind::SessionPauseRequest => {
                 let request: SessionPauseRequest = message.read_json()?;
+                if request.paused {
+                    self.stop_recording(false, events)?;
+                }
                 self.release_input();
                 if self.paused && !request.paused {
                     self.interrupt_media()?;
@@ -1700,22 +1825,37 @@ impl<P: HostPlatform> HostSession<'_, P> {
             }
             MessageKind::DesktopActionRequest if self.platform.supports_desktop_actions() => {
                 let req: DesktopActionRequest = message.read_json()?;
-                let error = if !self.options.allow_control || self.paused || self.state.is_none() {
-                    Some("当前未允许远端控制".into())
-                } else if req.action == RemoteDesktopAction::ShowDesktop && !self.platform.supports_show_desktop() {
-                    Some("当前系统不支持显示远端桌面".into())
-                } else if matches!(req.action, RemoteDesktopAction::LockScreen | RemoteDesktopAction::RestartSystem | RemoteDesktopAction::ShutDownSystem)
-                    && !self.platform.supports_system_action(req.action)
-                {
-                    Some("当前系统不支持该远端操作".into())
+                let action = req.action;
+                let (outcome, error) = if self.paused || self.state.is_none() || (self.tools.is_none() && !self.options.allow_control) {
+                    (DesktopPowerOutcome::Denied, Some("当前未允许远端控制".into()))
+                } else if action == RemoteDesktopAction::ShowDesktop && !self.platform.supports_show_desktop() {
+                    (DesktopPowerOutcome::Failed, Some("当前系统不支持显示远端桌面".into()))
+                } else if action.is_power_action() && !self.platform.supports_system_action(action) {
+                    (DesktopPowerOutcome::Failed, Some("当前系统不支持该远端操作".into()))
                 } else {
-                    self.release_input();
-                    self.platform.desktop_action(req.action).err().map(|e| {
-                        let s: String = e.to_string().chars().filter(|c| !c.is_control()).take(240).collect();
-                        if s.is_empty() { "无法执行远端动作".into() } else { s }
-                    })
+                    let result = if let Some(tools) = &self.tools {
+                        let required = action.required_session_permissions();
+                        if let Some(ticket) = tools.authorize(required) {
+                            self.release_input();
+                            self.tools.as_ref().unwrap().commit(&ticket, required, || self.platform.desktop_action(action))
+                        } else {
+                            None
+                        }
+                    } else {
+                        self.release_input();
+                        Some(self.platform.desktop_action(action))
+                    };
+                    match result {
+                        Some(Ok(())) => (DesktopPowerOutcome::Submitted, None),
+                        Some(Err(error)) => {
+                            let detail: String = error.to_string().chars().filter(|c| !c.is_control()).take(240).collect();
+                            (DesktopPowerOutcome::Failed, Some(if detail.is_empty() { "无法执行远端动作".into() } else { detail }))
+                        }
+                        None => (DesktopPowerOutcome::Denied, Some("当前未允许远端控制".into())),
+                    }
                 };
-                self.peer.send(&Message::json(MessageKind::DesktopActionResult, &DesktopActionResult::new(req.id, error))?)?;
+                let result = DesktopActionResult::for_power_action(&req, outcome, error, &self.capabilities);
+                self.peer.send(&Message::json(MessageKind::DesktopActionResult, &result)?)?;
             }
             kind if SessionClipboard::accepts(kind) => {
                 self.clipboard.as_ref().ok_or_else(|| DeskError::invalid("尚未协商自动剪贴板"))?.receive(message)?;

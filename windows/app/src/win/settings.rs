@@ -35,6 +35,12 @@ pub const VIEWER_QUALITIES: [(&str, StreamSettings); 4] = [
     ("高清（2560 / 60 fps / 20 Mbps）", StreamSettings::new(2560, 60, 20)),
 ];
 
+pub const SESSION_QUALITY_PRESETS: [(&str, StreamSettings, &str); 3] = [
+    ("清晰办公（2560 / 30 fps / 12 Mbps）", StreamSettings::new(2560, 30, 12), "clearOffice"),
+    ("高刷流畅（1920 / 120 fps / 30 Mbps）", StreamSettings::new(1920, 120, 30), "highRefresh"),
+    ("原画（原始分辨率 / 60 fps / 80 Mbps）", StreamSettings::new(StreamSettings::NATIVE_LONGEST_EDGE, 60, 80), "original"),
+];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {

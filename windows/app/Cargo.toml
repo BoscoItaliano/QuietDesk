@@ -38,6 +38,7 @@ flexi_logger.workspace = true
 log.workspace = true
 openssl.workspace = true
 png = "0.18.1"
+muxide = { version = "=0.5.0", default-features = false }
 windows-service = "0.8.1"
 windows-core = "0.62.2"
 serde.workspace = true
@@ -98,3 +99,7 @@ windows = { version = "0.62.2", features = [
 [build-dependencies]
 embed-resource = "3.0.12"
 serde_json.workspace = true
+
+[dev-dependencies]
+quietdesk-core.workspace = true
+muxide = { version = "=0.5.0", default-features = false }
