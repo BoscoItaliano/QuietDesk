@@ -2076,7 +2076,7 @@ mod tests {
         let (reason, ()) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(session, scenario) }).await.unwrap();
         assert_eq!(reason.to_string(), DesktopWait::Locked.message());
         assert!(injected.try_recv().is_err());
-        let frame = EncodedFrame { sps: vec![], pps: vec![], avcc: vec![0, 0, 0, 2, 0x41, 1] };
+        let frame = EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![0, 0, 0, 2, 0x41, 1] };
         assert_eq!(desktop.sink.unwrap().try_submit(frame), FrameSubmission::Closed);
     }
 
