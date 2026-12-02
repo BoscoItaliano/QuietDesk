@@ -49,22 +49,22 @@
 | --- | --- | --- | --- |
 | [RWP-30　macOS 多会话与控制权](cards/RWP-30.md) | Apple | RWP-13、RWP-18 | Mac 三路观看与本机控制交接已合入；合成采集、水印隔离与单会话失效已验 |
 | [RWP-31　Windows 多会话调度](cards/RWP-31.md) | Windows | RWP-18、RWP-07 | Windows 四路观看、单一控制权与共享采集已合入，物理 GPU/桌面切换待验 |
-| [RWP-32　同一主机多屏同时分窗](cards/RWP-32.md) | 桌面 | RWP-30、RWP-31 | 独立显示器窗口已合入，缩略图及拼接入口开发中，混合 DPI 实机待验 |
+| [RWP-32　同一主机多屏同时分窗](cards/RWP-32.md) | 桌面 | RWP-30、RWP-31 | 双端分窗、缩略图及拼接已合入，合成混合 DPI 与水印保留通过；Win 原生 UI 待验 |
 | [RWP-33　标注、反向语音与精细输入契约](cards/RWP-33.md) | 协议 | RWP-18 | 双核心协议、双向样本和撤权已合入；平台交互按 34–37 接入 |
 | [RWP-34　Mac 标注、通话与数位笔](cards/RWP-34.md) | Apple | RWP-02、RWP-30、RWP-33 | Mac 标注、独立对讲和笔发送已合入，真实麦克风和压感应用待验 |
 | [RWP-35　Win32 标注、通话、压感与触摸](cards/RWP-35.md) | Windows | RWP-31、RWP-33 | Windows 标注、笔/触控和按住通话已合入，真机输入与音频待验 |
 | [RWP-36　iPad Pencil、移动标注与对讲](cards/RWP-36.md) | 移动 | RWP-02、RWP-33 | iOS 标注、细分输入、双向语音已合入，模拟进程回环已验；真实 UIKit 呈现及配件待验 |
 | [RWP-37　Android 标注、手写笔、触控与语音](cards/RWP-37.md) | 移动 | RWP-15、RWP-33 | Android 画布、笔触、标注及独立音轨已合入，隔离 AVD 已验，真机待验 |
 | [RWP-38　授权的交互式终端](cards/RWP-38.md) | 桌面 | RWP-18 | 待领取 |
-| [RWP-39　HTTP CONNECT、SOCKS5 与线路诊断](cards/RWP-39.md) | 网络 | RWP-03 | Mac 三种出站路径的代理配置已合入，Windows/iOS/Android 接入中 |
-| [RWP-40　看远端摄像头与 PDF 打印](cards/RWP-40.md) | 桌面 | RWP-18、RWP-33 | 待领取 |
+| [RWP-39　HTTP CONNECT、SOCKS5 与线路诊断](cards/RWP-39.md) | 网络 | RWP-03 | 四端三类出站代理配置已合入，认证与必经代理隔离测试通过；真机凭据和切网待验 |
+| [RWP-40　看远端摄像头与 PDF 打印](cards/RWP-40.md) | 桌面 | RWP-18、RWP-33 | 开发中，现场摄像头共享与 PDF 打印面板 |
 | [RWP-41　协作与会话工具联调](cards/RWP-41.md) | 质量 | RWP-32、RWP-34、RWP-35、RWP-36、RWP-37、RWP-38、RWP-39、RWP-40 | 待领取 |
 
 ## D　显示、编解码与游戏
 
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
-| [RWP-42　远端显示模式匹配与无头可行性](cards/RWP-42.md) | 媒体 | RWP-01、RWP-03 | 待领取 |
+| [RWP-42　远端显示模式匹配与无头可行性](cards/RWP-42.md) | 媒体 | RWP-01、RWP-03 | Mac 临时模式及 Windows 枚举已合入，Windows 写入和异常恢复补齐中 |
 | [RWP-43　虚拟显示器与扩展屏](cards/RWP-43.md) | 媒体 | RWP-42、RWP-16 | 待领取 |
 | [RWP-44　AV1 分平台编解码](cards/RWP-44.md) | 媒体 | RWP-10、RWP-03 | 待领取 |
 | [RWP-45　10-bit HDR 与跨平台色彩](cards/RWP-45.md) | 媒体 | RWP-10、RWP-03 | 待领取 |
@@ -75,20 +75,20 @@
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
 | [RWP-47　组织、成员、角色和设备分组](cards/RWP-47.md) | 服务端 | RWP-04 | 已合入，迁移、两组织隔离、移交、删号与并发通过专项 |
-| [RWP-48　按主体、资源与动作授权](cards/RWP-48.md) | 服务端 | RWP-47 | 服务端、Go 内核和 Mac 主机已合入；团队入口及其他原生适配待接入 |
-| [RWP-49　四端团队目录与共享地址簿](cards/RWP-49.md) | 桌面 | RWP-24、RWP-48 | 四端团队目录已合入，共同 LAN 的 Mac 被控可用；Windows/Android 被控补齐中 |
-| [RWP-50　版本化策略、权限配置档与水印](cards/RWP-50.md) | 服务端 | RWP-18、RWP-48 | 组织、组、设备策略合并及 Mac 编码水印已合入；其他被控适配中 |
+| [RWP-48　按主体、资源与动作授权](cards/RWP-48.md) | 服务端 | RWP-47 | 服务端、Mac、Windows 及 Android 团队桌面授权已合入，物理端到端待验 |
+| [RWP-49　四端团队目录与共享地址簿](cards/RWP-49.md) | 桌面 | RWP-24、RWP-48 | 四端团队目录与 LAN 选路已合入，Windows/Android 可作受限被控，所需水印无法执行会拒绝连接 |
+| [RWP-50　版本化策略、权限配置档与水印](cards/RWP-50.md) | 服务端 | RWP-18、RWP-48 | 策略来源、版本与 Mac 编码水印已合入，Windows/Android 强制水印环境拒绝准入 |
 | [RWP-51　审计导出、通知和管理 API](cards/RWP-51.md) | 服务端 | RWP-48、RWP-50 | 组织审计、撤权中止导出、通知和管理令牌已合入，真实 SMTP 待验 |
 | [RWP-52　企业 OIDC 登录](cards/RWP-52.md) | 服务端 | RWP-47 | 企业网页登录及本地 MFA/应急路径已合入；仅单组织普通账号可用，生产 IdP 待验 |
 | [RWP-53　批量部署与设备入组](cards/RWP-53.md) | 发行 | RWP-16、RWP-47、RWP-50 | 签名包与短期入组已合入，迁移 027；真实 MDM/PowerShell 和可信签名待验 |
-| [RWP-54　企业租户与部署验收](cards/RWP-54.md) | 质量 | RWP-47、RWP-48、RWP-49、RWP-50、RWP-51、RWP-52、RWP-53 | 待领取 |
+| [RWP-54　企业租户与部署验收](cards/RWP-54.md) | 质量 | RWP-47、RWP-48、RWP-49、RWP-50、RWP-51、RWP-52、RWP-53 | 隔离企业验收矩阵已合入，恢复快照时旧组织管理令牌的封存修复中 |
 
 ## F　Linux、网页与 iOS 共享
 
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
-| [RWP-55　Linux 工程、打包与账号内核接入](cards/RWP-55.md) | Linux | RWP-01 | 开发中，Linux 客户端、包和账户桥 |
-| [RWP-56　Linux 原生主控](cards/RWP-56.md) | Linux | RWP-55 | 待领取 |
+| [RWP-55　Linux 工程、打包与账号内核接入](cards/RWP-55.md) | Linux | RWP-01 | Linux 原生 CLI、账户桥与 amd64 deb 已合入；尝试联网需真实 Linux 验证 |
+| [RWP-56　Linux 原生主控](cards/RWP-56.md) | Linux | RWP-55 | 开发中，Linux 主控窗口、解码及桌面交互 |
 | [RWP-57　Linux X11 被控](cards/RWP-57.md) | Linux | RWP-55 | 待领取 |
 | [RWP-58　Wayland 被控与恢复边界](cards/RWP-58.md) | Linux | RWP-55 | 待领取 |
 | [RWP-59　浏览器端到端互通原型](cards/RWP-59.md) | Web | RWP-01 | 双浏览器原型已验；新版主机 WebRTC 配对方案已选定 |
@@ -203,6 +203,10 @@
 - **30 / 31 / 32** 的桌面多观看者与分窗源端分别包含 `2bf00a6`、`d512545`、`0f4d28a`。Mac 共用同一采集源，组织只看者不能被现场提升，只有要求水印的观看者在解码像素中看到水印。该组织凭据过期时，普通观看者继续收帧。双平台的实际显示器组合另行验收。
 - **34–37** 已包含 `205119a`、`eb64a01`、`8b229cb`、`2fc8296`。Mac 与 Rust 通过 PSK TLS 互通标注和 Opus；Windows 与 Android 使用同一接触点和语音契约。iOS 画布操作仅在能验证实际帧绑定的系统上启用。Mac 被控的精细笔注入和物理配件验收仍有缺口。
 - **49–53** 的团队目录、主机策略、审计、企业登录和设备入组分别包含 `8cc32bd`、`d5cf07b`、`6300db2`、`5187f03`、`abe580a`。团队目录复用现有数据表，部署入组实际使用迁移 **027**。Mac 主机逐会话编码水印。企业网页登录目前限只属于一个组织的普通账号。[策略](../account/14-organization-session-policy.md) · [审计](../account/15-organization-audit.md) · [企业登录](enterprise-oidc.md) · [设备入组](../../server/deploy/enterprise/README.md)
+
+- **32 / 39 / 42** 后续切片包括 `d6140af` 的双端缩略图与只看拼接、`a4fb123` 的四端出站代理以及 `ce1a043` 的显示模式枚举和 Mac 临时模式。Web 代理服从浏览器/系统设置。缩略图取自各会话已呈现的真实画面；缺帧时显示未取得画面。[显示模式](rwp42-display-modes.md) · [出站代理](rwp-39-outbound-proxy.md)
+- **48–54** 在 `dc94c1c` 加入 Windows/Android 以团队授权作为普通桌面被控端。遇必须在编码前烧录水印的策略，两者拒绝准入。部署入组为 027。RWP-54 的隔离矩阵与 026↔027 演练已合入，企业上线仍需处理恢复历史快照中的旧审计令牌并执行现场验证。[企业验收矩阵](rwp54-enterprise-acceptance.md)
+- **55** 的 `7ff867d` 交付可重复打包的 Debian amd64 原生 CLI 与账户桥。ELF 启动打印版本，隔离 dpkg 检查安装/升级/卸载。Linux 实际账户与 LAN 网络、桌面和其他发行版待验。[Linux 构建与操作](../../linux/README.md)
 
 ## 领取登记
 
