@@ -96,6 +96,7 @@ pub(super) const ID_CHOICES: [IdChoices; 4] = [
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Update,
+    Machine(Membership),
     IdSetting,
     IdLists { owner: Membership, updated: bool },
     IdReport(Membership),
@@ -173,7 +174,7 @@ impl Ui {
             .name("quietdesk-account-command".into())
             .spawn(move || {
                 let owner = match &action {
-                    Action::IdLists { owner, .. } | Action::IdReport(owner) => Some(owner),
+                    Action::IdLists { owner, .. } | Action::IdReport(owner) | Action::Machine(owner) => Some(owner),
                     _ => None,
                 };
                 let response = if owner.is_some() && account.snapshot().and_then(|state| state.membership()).as_ref() != owner {

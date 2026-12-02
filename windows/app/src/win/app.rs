@@ -218,10 +218,22 @@ fn start_account_exchange(
     tcp: TcpStream,
     account: super::account_host::Host,
     store: Option<ApprovedConnections>,
+    desktop: Option<DesktopLease>,
     notify: impl Fn(HostNotice) + Send + Sync + 'static,
 ) {
     if exchanges.len() < 4 {
-        exchanges.spawn(async move { account.exchange(tcp, store, |request| notify(HostNotice::AccountApproval(request))).await });
+        exchanges.spawn(async move {
+            let interrupted = desktop.clone();
+            tokio::select! {
+                result = account.exchange(tcp, store, desktop, |request| notify(HostNotice::AccountApproval(request))) => result,
+                reason = async {
+                    match interrupted {
+                        Some(lease) => lease.interrupted().await,
+                        None => std::future::pending().await,
+                    }
+                } => Err(DeskError::invalid(reason.message())),
+            }
+        });
     }
 }
 
@@ -404,6 +416,7 @@ pub(super) async fn serve_host_with_account(
     };
     let approved = ApprovedConnections::for_account().ok();
     let account = super::account_host::Host::new(account);
+    let managed = crate::managed::is_managed_app();
     let host_name = options.lock().unwrap().name.clone();
     let file_host = super::clipboard_session::storage_root()
         .and_then(|path| {
@@ -473,8 +486,8 @@ pub(super) async fn serve_host_with_account(
                             approvals.spawn(settle_approval(*pending, address, store, desktop, notify.clone()));
                         }
                     }
-                    Some(Ok(Ok((HostOpening::AccountExchange(tcp), _, _)))) => {
-                        start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), notify.clone());
+                    Some(Ok(Ok((HostOpening::AccountExchange(tcp), _, desktop)))) => {
+                        start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), managed.then_some(desktop), notify.clone());
                     }
                     Some(Ok(Ok((HostOpening::Standalone(role, id, stream), false, _)))) => {
                         serve_standalone(&mut standalone, role, id, stream, account.clone(), input_suspended.clone(), notify.clone());
@@ -612,7 +625,7 @@ pub(super) async fn serve_host_with_account(
                         }
                     }
                     Some(Ok(Ok((ActiveOpening::AccountExchange(tcp), _)))) => {
-                        start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), notify.clone());
+                        start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), managed.then(|| desktop.clone()), notify.clone());
                     }
                     Some(Ok(Ok((ActiveOpening::Standalone(role, id, stream), false)))) => {
                         serve_standalone(&mut standalone, role, id, stream, account.clone(), input_suspended.clone(), notify.clone());

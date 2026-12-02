@@ -48,13 +48,14 @@ def inspect_pe(path: Path):
     return machine, subsystem, magic == 0x20B
 
 
-def validate_app_executable(path: Path, arch: str):
+def validate_app_executable(path: Path, arch: str, *, expected_subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI):
     machine, subsystem, pe32_plus = inspect_pe(path)
     expected = EXPECTED_EXE_MACHINE[arch]
     if not pe32_plus or machine != expected:
         raise ValueError(f"{path}: expected PE32+ machine 0x{expected:04x} for {arch}, got 0x{machine:04x}")
-    if subsystem != IMAGE_SUBSYSTEM_WINDOWS_GUI:
-        raise ValueError(f"{path}: expected Windows GUI subsystem (2), got {subsystem}")
+    if subsystem != expected_subsystem:
+        name = "GUI" if expected_subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI else "console"
+        raise ValueError(f"{path}: expected Windows {name} subsystem ({expected_subsystem}), got {subsystem}")
 
 
 def validate_installer_executable(path: Path):
@@ -225,10 +226,15 @@ def build_installers(
                 service_path = arch_dir / "QuietDeskManagedService.exe"
                 shutil.copyfile(dist_dir / "managed-input" / arch / service_path.name, service_path)
                 validate_app_executable(service_path, arch)
+                worker_path = arch_dir / "QuietDeskMachine.exe"
+                shutil.copyfile(dist_dir / "managed-input" / arch / worker_path.name, worker_path)
+                validate_app_executable(worker_path, arch, expected_subsystem=3)
                 if managed_signing is not signing:
                     managed_signing.sign_component(exe_path, expected_version)
                 managed_signing.sign_component(service_path, expected_version)
-                variants.append(("-Managed", managed_signing, [f"/DManagedServicePath={service_path}"]))
+                managed_signing.sign(worker_path)
+                variants.append(("-Managed", managed_signing,
+                                 [f"/DManagedServicePath={service_path}", f"/DManagedMachinePath={worker_path}"]))
 
             if assist_dir is not None:
                 assist = f"QuietDesk-Assist-{version}-Windows-{arch}.zip"

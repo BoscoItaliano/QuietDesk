@@ -17,9 +17,12 @@ fn main() {
 mod platform {
     use std::ffi::{OsStr, OsString};
     use std::fs;
+    use std::io::Read;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::MetadataExt;
+    use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -34,6 +37,7 @@ mod platform {
         ChangeServiceConfig2W, ChangeServiceConfigW, ENUM_SERVICE_TYPE, SC_HANDLE, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_ERROR, SERVICE_NO_CHANGE,
         SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_START_TYPE, SetServiceObjectSecurity,
     };
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
     use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     use windows::core::{PCWSTR, PWSTR, w};
     use windows_service::define_windows_service;
@@ -47,6 +51,7 @@ mod platform {
         service_manager::{ServiceManager, ServiceManagerAccess},
     };
 
+    const WORKER: &str = "QuietDeskMachine.exe";
     const ACCOUNT: &str = r"NT AUTHORITY\LocalService";
     const DISPLAY_NAME: &str = "QuietDesk Managed Service";
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -70,7 +75,7 @@ mod platform {
         }
     }
 
-    fn run_service() -> windows_service::Result<()> {
+    fn run_service() -> Result<()> {
         let (stop, stopped) = mpsc::sync_channel(1);
         let status = service_control_handler::register(SERVICE_NAME, move |control| match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
@@ -89,11 +94,58 @@ mod platform {
             wait_hint: Duration::ZERO,
             process_id: None,
         };
+        let worker = std::env::current_exe()?.with_file_name(WORKER);
+        let mut child =
+            Command::new(worker).arg("--run").creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut stdout = child.stdout.take().expect("worker readiness pipe");
+        let (ready, startup) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut byte = [0];
+            let _ = ready.send(stdout.read_exact(&mut byte).map(|()| byte[0]));
+        });
+        let mut child = match startup.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(1)) => Some(child),
+            Ok(Ok(2)) => {
+                child.wait()?;
+                None
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("machine identity worker could not open protected storage".into());
+            }
+        };
         status.set_service_status(state.clone())?;
-        let _ = stopped.recv();
-        state.current_state = ServiceState::Stopped;
+        loop {
+            if stopped.recv_timeout(Duration::from_millis(500)).is_ok() {
+                break;
+            }
+            if let Some(worker) = &mut child
+                && worker.try_wait()?.is_some()
+            {
+                return Err("machine identity worker stopped unexpectedly".into());
+            }
+        }
+        state.current_state = ServiceState::StopPending;
         state.controls_accepted = ServiceControlAccept::empty();
-        status.set_service_status(state)
+        state.wait_hint = Duration::from_secs(5);
+        status.set_service_status(state.clone())?;
+        if let Some(mut worker) = child {
+            drop(worker.stdin.take());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while worker.try_wait()?.is_none() {
+                if Instant::now() >= deadline {
+                    worker.kill()?;
+                    worker.wait()?;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        state.current_state = ServiceState::Stopped;
+        state.wait_hint = Duration::ZERO;
+        status.set_service_status(state)?;
+        Ok(())
     }
 
     fn installed_service_path(executable: &Path) -> Result<PathBuf> {
@@ -118,6 +170,16 @@ mod platform {
 
     fn install(executable: &Path) -> Result<()> {
         let executable = installed_service_path(executable)?;
+        let worker = executable.with_file_name(WORKER);
+        let metadata = fs::symlink_metadata(&worker)?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err("Install the machine worker from the managed setup package".into());
+        }
+        match fs::symlink_metadata(executable.with_file_name("MachineState")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err("Machine identity files already exist; remove the previous managed installation first".into()),
+        }
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
         let service = manager.create_service(
             &ServiceInfo {
@@ -126,7 +188,7 @@ mod platform {
                 service_type: ServiceType::OWN_PROCESS,
                 start_type: ServiceStartType::OnDemand,
                 error_control: ServiceErrorControl::Normal,
-                executable_path: executable,
+                executable_path: executable.clone(),
                 launch_arguments: vec![],
                 dependencies: vec![],
                 account_name: Some(ACCOUNT.into()),
@@ -139,12 +201,27 @@ mod platform {
                 | ServiceAccess::QUERY_STATUS
                 | ServiceAccess::DELETE,
         )?;
-        if let Err(error) = configure_and_start(&service) {
+        if let Err(error) = initialize_worker(&worker).and_then(|()| configure_and_start(&service)) {
             // A failed cleanup leaves the package registered for a later uninstall attempt.
             remove_registration(&service)?;
+            remove_machine_state(&executable)?;
             return Err(error);
         }
         Ok(())
+    }
+
+    fn initialize_worker(worker: &Path) -> Result<()> {
+        if !Command::new(worker).arg("--init").creation_flags(CREATE_NO_WINDOW.0).status()?.success() {
+            return Err("could not protect machine identity storage".into());
+        }
+        Ok(())
+    }
+
+    fn remove_machine_state(executable: &Path) -> Result<()> {
+        match fs::remove_dir_all(executable.with_file_name("MachineState")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
     }
 
     fn configure_and_start(service: &Service) -> Result<()> {
@@ -161,7 +238,8 @@ mod platform {
             let _ = LocalFree(Some(HLOCAL(descriptor.0)));
             result?;
         }
-        service.set_description("Reports the lifecycle of the QuietDesk machine installation to local interactive users.")?;
+        service.set_config_service_sid_info(windows_service::service::ServiceSidType::Unrestricted)?;
+        service.set_description("Reports the separately enrolled QuietDesk machine identity.")?;
         service.update_failure_actions(ServiceFailureActions {
             reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(3600)),
             reboot_msg: None,
@@ -177,13 +255,17 @@ mod platform {
     }
 
     fn uninstall(executable: &Path) -> Result<()> {
+        let installed = installed_service_path(executable)?;
+        let executable = installed.as_path();
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
         let service = match manager.open_service(
             SERVICE_NAME,
             ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG | ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE,
         ) {
             Ok(service) => service,
-            Err(windows_service::Error::Winapi(error)) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST.0 as i32) => return Ok(()),
+            Err(windows_service::Error::Winapi(error)) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST.0 as i32) => {
+                return remove_machine_state(executable);
+            }
             Err(error) => return Err(error.into()),
         };
         let config = service.query_config()?;
@@ -196,7 +278,8 @@ mod platform {
         {
             return Err("The service name is registered to another component".into());
         }
-        remove_registration(&service)
+        remove_registration(&service)?;
+        remove_machine_state(executable)
     }
 
     fn remove_registration(service: &Service) -> Result<()> {

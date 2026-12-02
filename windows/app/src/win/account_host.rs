@@ -1,6 +1,7 @@
 use super::account::{Account, AccountSlot, Membership, Snapshot};
 use super::account_id_ui::PendingVisitor;
 use super::approved_connections::{ApprovedConnections, IdOrigin};
+use super::desktop_session::DesktopLease;
 use super::id_session::IdSession;
 use quietdesk_core::PairingKey;
 use quietdesk_core::account::{AccountBridge, AccountBridgeError, AccountCredential, DecisionAction, ExchangeMode, SessionId};
@@ -56,6 +57,7 @@ struct Grant {
     cutoff: i64,
     epoch: u64,
     deadline: Instant,
+    desktop: Option<DesktopLease>,
     origin: GrantOrigin,
 }
 
@@ -106,11 +108,11 @@ impl Host {
     }
 
     pub fn lookup(&self, id: Uuid) -> Option<(PairingKey, GrantOrigin, bool, CredentialScope)> {
-        let mut grants = self.grants.lock().unwrap();
-        grants.retain(valid);
+        let grants = self.grants.lock().unwrap();
         grants
             .iter()
             .find(|grant| grant.credential.id == id)
+            .filter(|grant| valid(grant))
             .map(|grant| (grant.credential.key.clone(), grant.origin.clone(), grant.credential.persistent, grant.credential.scope))
     }
 
@@ -165,7 +167,10 @@ impl Host {
         true
     }
 
-    pub async fn exchange(&self, tcp: TcpStream, store: Option<ApprovedConnections>, notify: impl Fn(Approval)) -> Result<()> {
+    pub async fn exchange(&self, tcp: TcpStream, store: Option<ApprovedConnections>, desktop: Option<DesktopLease>, notify: impl Fn(Approval)) -> Result<()> {
+        if let Some(lease) = &desktop {
+            lease.check().map_err(|wait| DeskError::invalid(wait.message()))?;
+        }
         if !self.admit(tcp.peer_addr()?.ip()) {
             return Err(DeskError::invalid("账号连接请求过于频繁"));
         }
@@ -237,6 +242,7 @@ impl Host {
                 cutoff: state.revocation_cutoff(peer),
                 epoch,
                 deadline,
+                desktop,
                 origin,
             };
             let mut grants = self.grants.lock().unwrap();
@@ -265,6 +271,7 @@ impl Host {
 
 fn valid(grant: &Grant) -> bool {
     grant.deadline > Instant::now()
+        && grant.desktop.as_ref().is_none_or(|desktop| desktop.check().is_ok())
         && grant.account.snapshot().is_some_and(|state| {
             if state.membership().as_ref() != Some(&grant.membership) {
                 return false;
