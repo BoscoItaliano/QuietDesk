@@ -173,3 +173,17 @@ ordinary explicit `settings` with its existing limits. An unknown or invalid
 tag has no effect on those values. The existing result 19 is authoritative
 for what actually applied. Keep saved custom values in local settings and
 omit the tag when sending a custom selection or talking to a legacy peer.
+
+### Power action results
+
+Capability 6 allows optional `powerOutcome` on desktop action result 36.
+Use the existing request 35, request ID, Hello action flags and confirmation
+flow. The host checks input and power grants at the action's final local
+submission boundary. Viewing alone provides neither authorization. Preserve
+the ordinary result ID and error string for older viewers.
+
+For lock, restart and shutdown, the outcome can be `submitted`, `denied`,
+`failed` or `unconfirmed`. Submitted means the local system accepted the
+request for execution. It conveys no observation about the final machine
+state. A lost reply, disconnect or unfamiliar outcome remains unconfirmed.
+Keep the existing timeout and avoid automatic retries of power actions.

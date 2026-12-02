@@ -2,6 +2,7 @@
 //! side does not know is ignored there, and a field missing here keeps the older behaviour.
 
 use crate::capabilities::{SessionCapabilities, SessionCapability};
+use crate::session_permissions::SessionPermission;
 use crate::display::{self, RemoteDisplayInfo};
 use crate::error::{DeskError, Result};
 use crate::wire;
@@ -801,6 +802,18 @@ pub enum RemoteDesktopAction {
 }
 
 impl RemoteDesktopAction {
+    pub fn is_power_action(self) -> bool {
+        matches!(self, Self::LockScreen | Self::RestartSystem | Self::ShutDownSystem)
+    }
+
+    pub fn required_session_permissions(self) -> SessionPermission {
+        if self.is_power_action() {
+            SessionPermission::INPUT | SessionPermission::POWER
+        } else {
+            SessionPermission::INPUT
+        }
+    }
+
     pub fn supported_by(self, hello: &Hello) -> bool {
         if hello.desktop_actions_v1 != Some(true) {
             return false;
@@ -823,6 +836,27 @@ pub struct DesktopActionRequest {
     pub action: RemoteDesktopAction,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopPowerOutcome {
+    Submitted,
+    Denied,
+    Failed,
+    #[serde(other)]
+    Unconfirmed,
+}
+
+impl DesktopPowerOutcome {
+    fn fallback_error(self) -> Option<&'static str> {
+        match self {
+            Self::Submitted => None,
+            Self::Denied => Some("被控端拒绝电源操作"),
+            Self::Failed => Some("电源操作提交失败"),
+            Self::Unconfirmed => Some("电源操作提交结果未确认"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopActionResult {
@@ -830,6 +864,39 @@ pub struct DesktopActionResult {
     pub id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    power_outcome: Option<DesktopPowerOutcome>,
+}
+
+impl DesktopActionResult {
+    pub fn new(id: Uuid, error: Option<String>) -> Self {
+        Self { id, error, power_outcome: None }
+    }
+
+    pub fn for_power_action(
+        request: &DesktopActionRequest,
+        outcome: DesktopPowerOutcome,
+        error: Option<String>,
+        capabilities: &SessionCapabilities,
+    ) -> Self {
+        Self {
+            id: request.id,
+            error: outcome.fallback_error().map(|fallback| error.unwrap_or_else(|| fallback.into())),
+            power_outcome: (request.action.is_power_action() && capabilities.negotiated().any(|cap| cap == SessionCapability::PowerActionOutcome))
+                .then_some(outcome),
+        }
+    }
+
+    pub fn negotiated_power_outcome(&self, request: &DesktopActionRequest, capabilities: &SessionCapabilities) -> Option<DesktopPowerOutcome> {
+        if self.id != request.id || !request.action.is_power_action()
+            || !capabilities.negotiated().any(|cap| cap == SessionCapability::PowerActionOutcome) {
+            return None;
+        }
+        match self.power_outcome {
+            Some(DesktopPowerOutcome::Submitted) if self.error.is_some() => Some(DesktopPowerOutcome::Unconfirmed),
+            outcome => outcome,
+        }
+    }
 }
 
 #[cfg(test)]

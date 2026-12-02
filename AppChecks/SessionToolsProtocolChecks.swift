@@ -72,6 +72,7 @@ struct SessionToolsProtocolChecks {
         try checkRecording()
         try checkSummary()
         try checkQualityPreset()
+        try checkPowerOutcome()
         print("Swift isolated session tools passed")
     }
     static func checkChat() throws {
@@ -207,6 +208,24 @@ struct SessionToolsProtocolChecks {
         try decoded.validate()
         precondition(decoded.negotiatedPresetID(using: host) == "clearOffice" && decoded.negotiatedPresetID(using: legacy) == nil)
         precondition(decoded.settings == custom)
+    }
+
+    static func checkPowerOutcome() throws {
+        let (host, viewer) = try negotiate([.powerActionOutcome])
+        let legacy = SessionCapabilities.host(advertised: false)
+        let request = DesktopActionRequest(id: sessionID, action: .restartSystem)
+        let binding = SessionPermissionBinding(sessionID: sessionID, actorID: "guest", targetID: "host")
+        let gate = SessionPermissionGate(binding: binding, permissions: [.view, .power])
+        precondition(gate.authorize(request.action.requiredSessionPermissions, for: binding) == nil)
+        let denial = DesktopActionResult(for: request, powerOutcome: .denied, error: "SYNTHETIC denied", using: host)
+        let foreign = try golden("powerActionOutcome", Wire.json(.desktopActionResult, denial))
+        let result = try Wire.readJSON(DesktopActionResult.self, foreign.payload)
+        precondition(result.negotiatedPowerOutcome(for: request, using: viewer) == .denied)
+        precondition(result.negotiatedPowerOutcome(for: DesktopActionRequest(action: .restartSystem), using: viewer) == nil)
+        let uncertain = DesktopActionResult(for: request, powerOutcome: .unconfirmed, using: legacy)
+        let legacyMessage = try Wire.json(.desktopActionResult, uncertain)
+        let fields = try JSONSerialization.jsonObject(with: legacyMessage.payload) as! [String: Any]
+        precondition(fields["powerOutcome"] == nil && uncertain.error != nil)
     }
 
 }

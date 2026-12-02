@@ -1521,7 +1521,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                         if s.is_empty() { "无法执行远端动作".into() } else { s }
                     })
                 };
-                self.peer.send(&Message::json(MessageKind::DesktopActionResult, &DesktopActionResult { id: req.id, error })?)?;
+                self.peer.send(&Message::json(MessageKind::DesktopActionResult, &DesktopActionResult::new(req.id, error))?)?;
             }
             kind if SessionClipboard::accepts(kind) => {
                 self.clipboard.as_ref().ok_or_else(|| DeskError::invalid("尚未协商自动剪贴板"))?.receive(message)?;

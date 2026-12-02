@@ -762,6 +762,14 @@
       "direction": "both",
       "requires": "mutual capability; see README.md for current permission and role requirements",
       "example": "fixtures/rwp-18/swift/qualityPreset.bin"
+    },
+    {
+      "id": 6,
+      "swift": "powerActionOutcome",
+      "rust": "PowerActionOutcome",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/powerActionOutcome.bin"
     }
   ],
   "fixtures": "fixtures/rwp-01",

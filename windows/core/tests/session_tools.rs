@@ -196,3 +196,25 @@ async fn settings_preserve_custom_values_with_an_optional_preset_tag() {
     assert_eq!(decoded.negotiated_preset_id(&legacy), None);
     assert_eq!(decoded.settings, custom);
 }
+
+#[tokio::test]
+async fn power_outcome_reuses_the_action_and_preserves_legacy_failures() {
+    use quietdesk_core::messages::{DesktopActionRequest, DesktopActionResult, DesktopPowerOutcome, RemoteDesktopAction};
+    use quietdesk_core::wire::MessageKind;
+    let (host, viewer) = negotiate(&[SessionCapability::PowerActionOutcome]);
+    let legacy = SessionCapabilities::host(false, &[]);
+    let request = DesktopActionRequest { id: "01020304-0506-4708-890a-0b0c0d0e0f10".parse().unwrap(), action: RemoteDesktopAction::RestartSystem };
+    let binding = SessionPermissionBinding { session_id: request.id, actor_id: "guest".into(), target_id: "host".into() };
+    let gate = SessionPermissionGate::new(binding.clone(), Permission::VIEW | Permission::POWER, None);
+    assert!(gate.authorize(request.action.required_session_permissions(), &binding).is_none());
+    let denial = DesktopActionResult::for_power_action(&request, DesktopPowerOutcome::Denied, Some("SYNTHETIC denied".into()), &host);
+    let foreign = golden("powerActionOutcome", &Message::json(MessageKind::DesktopActionResult, &denial).unwrap()).await;
+    let result: DesktopActionResult = foreign.read_json().unwrap();
+    assert_eq!(result.negotiated_power_outcome(&request, &viewer), Some(DesktopPowerOutcome::Denied));
+    let other = DesktopActionRequest { id: Uuid::new_v4(), ..request.clone() };
+    assert_eq!(result.negotiated_power_outcome(&other, &viewer), None);
+    let uncertain = DesktopActionResult::for_power_action(&request, DesktopPowerOutcome::Unconfirmed, None, &legacy);
+    let legacy_message = Message::json(MessageKind::DesktopActionResult, &uncertain).unwrap();
+    assert!(legacy_message.read_json::<serde_json::Value>().unwrap().get("powerOutcome").is_none());
+    assert!(uncertain.error.is_some());
+}
