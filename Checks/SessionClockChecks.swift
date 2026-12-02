@@ -49,42 +49,49 @@ func runSessionClockChecks() {
         try check(!grace.observe(now: 0, interval: 0.1, allowance: 1), "Accepted backwards time")
         try check(grace.observe(now: 120, interval: 0.1, allowance: 1), "A later local suspension was ignored")
     }
-    run("Local scheduling recovery clears interrupted-playback pressure without inventing delivery") {
-        var policy = MediaPathPolicy(capable: true, now: 0)
-        _ = policy.tick(now: 0)
-        _ = policy.probeSucceeded(id: policy.probeID!, now: 0.1)
-        _ = policy.mediaBecameUsable(epoch: policy.epoch, path: .udp, now: 0.2)
-        _ = policy.mediaInterrupted(epoch: policy.epoch, now: 1)
-        _ = policy.mediaInterrupted(epoch: policy.epoch, now: 2)
-        policy.allowLivenessRecovery(now: 3)
-        try check(policy.mediaInterrupted(epoch: policy.epoch, now: 4).isEmpty && policy.targetPath == .udp,
-                  "Local scheduling recovery retained pre-stall interruption pressure")
-    }
-    run("Media liveness recovery does not invent a pong or permanently preserve a dead route") {
-        var policy = MediaPathPolicy(capable: true, now: 0)
-        _ = policy.tick(now: 0)
+    run("Recurring queue stalls leave time for a real pong and let a silent route expire") {
+        var clock = MediaSchedulingClock(uptime: 10)
+        var policy = MediaPathPolicy(capable: true, now: clock.now)
+        _ = policy.tick(now: clock.now)
         guard let probe = policy.probeID else { throw CheckFailure("No probe") }
-        _ = policy.probeSucceeded(id: probe, now: 0.1)
-        _ = policy.mediaBecameUsable(epoch: policy.epoch, path: .udp, now: 0.2)
-        policy.allowLivenessRecovery(now: 60)
-        try check(policy.tick(now: 60).isEmpty, "Local stall immediately killed UDP")
-        try check(policy.tick(now: 60.9).isEmpty, "Grace ended before a fresh pong could arrive")
-        try check(!policy.tick(now: 61).isEmpty && policy.lastReason == .noPong, "Dead UDP survived grace")
+        _ = policy.probeSucceeded(id: probe, now: clock.now)
+        _ = policy.mediaBecameUsable(epoch: policy.epoch, path: .udp, now: clock.now)
+        let challenge = Data([1])
+        var challenges = MediaDatagramChallenges()
+        challenges.sent(challenge, at: clock.now)
 
-        var pending = MediaPathPolicy(capable: true, now: 0)
-        _ = pending.tick(now: 0)
-        pending.allowLivenessRecovery(now: 60)
-        try check(pending.tick(now: 60).isEmpty, "A pending probe expired at resume")
-        try check(!pending.tick(now: 61).isEmpty && pending.lastReason == .probeTimeout, "Probe lost its timeout")
+        _ = clock.observe(uptime: 60)
+        try check(policy.tick(now: clock.now).isEmpty, "Local scheduling gap immediately killed UDP")
+        guard let pong = challenges.answer(challenge, at: clock.now) else { throw CheckFailure("An outstanding nonce was lost at resume") }
+        try check(pong.sentAt < clock.lastGapAt, "A pre-gap challenge supplied a fresh RTT")
+        policy.receivedPong(epoch: policy.epoch, now: clock.now)
+        for tick in 0..<11 {
+            _ = clock.observe(uptime: 60.1 + Double(tick) * 0.4)
+            try check(policy.tick(now: clock.now).isEmpty, "Repeated stalls overran the pong budget")
+            _ = clock.observe(uptime: 60.17 + Double(tick) * 0.4)
+            if tick < 10 { try check(policy.tick(now: clock.now).isEmpty, "The route lost its remaining response window") }
+        }
+        _ = clock.observe(uptime: 64.33)
+        try check(!policy.tick(now: clock.now).isEmpty && policy.lastReason == .noPong, "Recurring stalls refreshed silent UDP indefinitely")
     }
-    run("An overdue video trial waits for local scheduling and the pending retry") {
+    run("A pending initial probe keeps its remaining observation time after a stall") {
+        var clock = MediaSchedulingClock(uptime: 10)
+        var policy = MediaPathPolicy(capable: true, now: clock.now)
+        _ = policy.tick(now: clock.now)
+        _ = clock.observe(uptime: 60)
+        try check(policy.tick(now: clock.now).isEmpty, "A stalled queue expired the initial probe")
+        for tick in 1...15 {
+            _ = clock.observe(uptime: 60 + Double(tick) / 10)
+            let actions = policy.tick(now: clock.now)
+            if tick < 15 { try check(actions.isEmpty, "Initial probe lost its remaining response window") }
+            else { try check(!actions.isEmpty && policy.lastReason == .probeTimeout, "Silent initial probe lost its timeout") }
+        }
+    }
+    run("An overdue video trial waits for a pending retry while liveness remains independent") {
         var policy = MediaPathPolicy(capable: true, now: 0)
         _ = policy.tick(now: 0)
         guard let probe = policy.probeID else { throw CheckFailure("No probe") }
         _ = policy.probeSucceeded(id: probe, now: 0.1)
-        policy.allowLivenessRecovery(now: 2.1)
-        policy.receivedPong(epoch: policy.epoch, now: 2.2)
-        try check(policy.tick(now: 2.3).isEmpty, "A pre-stall deadline spent the video failure budget")
         policy.receivedPong(epoch: policy.epoch, now: 3)
         try check(policy.tick(now: 3.2, allowTrialTimeout: false).isEmpty && policy.udpMediaFailures == 0,
                   "An overdue deadline spent the budget while the coordinator was retrying")

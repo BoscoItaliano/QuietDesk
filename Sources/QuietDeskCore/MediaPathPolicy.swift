@@ -261,7 +261,6 @@ public struct MediaPathPolicy: Sendable {
     private var probeDeadline: TimeInterval?
     private var selectionStartedAt: TimeInterval?
     private var lastPongAt: TimeInterval?
-    private var livenessGraceUntil: TimeInterval = 0
     private var udpSelectedAt: TimeInterval?
     private var trialDuration: TimeInterval = 0
     private var trialHasFrame = false
@@ -272,6 +271,8 @@ public struct MediaPathPolicy: Sendable {
     // a successful commit have their own bounded budget, so intermittent IDRs cannot hide broken playback.
     public static let udpMediaFailureLimit = 3
     public static let udpRetryDelay: TimeInterval = 1
+    private static let udpTrialFrameTimeout: TimeInterval = 2
+    static let udpRecoveryBudget = Double(udpMediaFailureLimit) * (udpTrialFrameTimeout + udpRetryDelay)
     public private(set) var udpMediaFailures = 0
     // A usable IDR does not prove that the following reference chain survives. Keep a separate,
     // bounded window of actual playback delivery failures across successful same-path recoveries.
@@ -296,11 +297,10 @@ public struct MediaPathPolicy: Sendable {
         if let probeDeadline, now >= probeDeadline, let probeID {
             return probeFailed(id: probeID, now: now, reason: .probeTimeout)
         }
-        if targetPath == .udp, now >= livenessGraceUntil, let lastPongAt, now - lastPongAt >= 1 {
+        if targetPath == .udp, let lastPongAt, now - lastPongAt >= 1 {
             return fallBack(now: now, reason: .noPong)
         }
-        if allowTrialTimeout, now >= livenessGraceUntil,
-           phase == .trialUDP, !trialHasFrame, let selectionStartedAt, now - selectionStartedAt >= 2 {
+        if allowTrialTimeout, phase == .trialUDP, !trialHasFrame, let selectionStartedAt, now - selectionStartedAt >= Self.udpTrialFrameTimeout {
             return udpMediaFailed(now: now, abandonAttempt: true)
         }
         if phase == .tcp || phase == .tcpTrial, let nextRecoveryAt, now >= nextRecoveryAt {
@@ -347,20 +347,17 @@ public struct MediaPathPolicy: Sendable {
         udpInterruptions.removeAll()
     }
 
-    // Only the local scheduling observer grants this grace, never a remote packet's timestamp.
-    mutating func allowLivenessRecovery(now: TimeInterval) {
-        guard accept(now), !paused, phase != .stopped else { return }
-        livenessGraceUntil = now + 1
-        udpInterruptions.removeAll()
-        if let probeDeadline { self.probeDeadline = max(probeDeadline, livenessGraceUntil) }
-    }
-
     // The coordinator calls this only after an actual media attempt fails. A capture
     // preparation rejection is not evidence that the network path cannot carry media.
     public mutating func mediaFailed(epoch: UInt32, now: TimeInterval) -> [MediaPathAction] {
         guard accept(now), !paused, self.epoch == epoch, targetPath == .udp,
               phase == .trialUDP || phase == .udp else { return [] }
         return udpMediaFailed(now: now, abandonAttempt: false)
+    }
+
+    mutating func mediaRecoveryTimedOut(now: TimeInterval) -> [MediaPathAction] {
+        guard accept(now), !paused else { return [] }
+        return fallBack(now: now, reason: .mediaTimeout)
     }
 
     // Called once when delivery of the committed UDP reference chain fails, not for configuration,

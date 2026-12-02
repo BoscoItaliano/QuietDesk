@@ -125,6 +125,8 @@ public final class MediaSession: @unchecked Sendable {
     // fragments before the new receiver's trial or preparation event is published.
     public var onDiagnosticVideoPath: ((DiagnosticVideoPath) -> Void)?
     public var onDiagnosticUDPRoundTrip: ((Double) -> Void)?
+    @_spi(MediaChecks) public var onAuthenticatedUDPPong: ((TimeInterval) -> Void)?
+    @_spi(MediaChecks) public var onMediaSchedulingGap: ((TimeInterval) -> Void)?
     public var onDiagnosticUDPLoss: ((_ settled: Int, _ lost: Int) -> Void)?
 
     public static func peerAssistSecret(datagramKey: Data, sessionID: UUID) -> Data {
@@ -263,7 +265,10 @@ public final class MediaSession: @unchecked Sendable {
     private var lastPingAt: TimeInterval = 0
     private var lastPongAt: TimeInterval = 0
     private var livenessResumedAt: TimeInterval = 0
-    private var livenessGrace = LocalSchedulingGrace()
+    private var schedulingClock = MediaSchedulingClock()
+    private var mediaTime: TimeInterval { schedulingClock.now }
+    private var udpRecoveryStartedAt: TimeInterval?
+    private var pendingReliableSwitch: MediaSwitchCause?
     private var roundTrip: TimeInterval = 0.01
     // Send time of the newest answered challenge.
     private var lastAnsweredChallengeAt: TimeInterval = 0
@@ -352,14 +357,14 @@ public final class MediaSession: @unchecked Sendable {
         self.port = port; self.settings = settings; self.udpEnabled = udpEnabled
         relayRoutingEnabled = relayRouting
         initialDatagramRelayed = relayedDatagram
-        policy = MediaPathPolicy(capable: udpEnabled, now: SessionClock.now, initialProbeTimeout: relayedDatagram ? 5 : 1.5)
+        policy = MediaPathPolicy(capable: udpEnabled, now: SessionClock.uptime, initialProbeTimeout: relayedDatagram ? 5 : 1.5)
     }
 
     public func start() {
         queue.async { [weak self] in
             guard let self, !self.started, !self.stopped else { return }
             self.started = true
-            self.livenessGrace = LocalSchedulingGrace()
+            self.schedulingClock = MediaSchedulingClock()
             let monitor = NWPathMonitor()
             monitor.pathUpdateHandler = { [weak self] path in
                 guard let self, !self.stopped else { return }
@@ -512,7 +517,7 @@ public final class MediaSession: @unchecked Sendable {
             guard let self, !self.stopped else { return }
             let changed = self.settings != value
             self.settings = value
-            if restartsStream { self.policy.mediaConfigurationChanged(now: SessionClock.now) }
+            if restartsStream { self.policy.mediaConfigurationChanged(now: self.mediaTime) }
             self.videoPeer?.setVideoPacing(VideoSendPacing(megabits: value.megabits))
             if self.side == .viewer { self.receiver?.updateLimits(self.bufferLimits) }
             else { self.refreshHostFrameWindow() }
@@ -561,11 +566,14 @@ public final class MediaSession: @unchecked Sendable {
             self.challenges.clear()
             self.refreshInteractiveDatagramAvailability()
             self.reliableDeliveryFailures = 0; self.reliableFailureNotified = false
-            if !value { self.livenessResumedAt = SessionClock.uptime }
+            if !value { self.livenessResumedAt = self.mediaTime }
             else { self.udpJitter.reset() }
-            self.handleActions(self.policy.setPaused(value, now: SessionClock.now))
+            self.handleActions(self.policy.setPaused(value, now: self.mediaTime))
             self.clearDatagrams()
-            if value { self.abortTransaction(retry: false) }
+            if value {
+                self.udpRecoveryStartedAt = nil
+                self.abortTransaction(retry: false)
+            }
             else if self.active != nil {
                 if self.active?.path == .udp, !self.udpVerified, self.udpAvailable { self.startUDP() }
                 self.requestRecovery()
@@ -609,6 +617,7 @@ public final class MediaSession: @unchecked Sendable {
             guard let self, !self.stopped else { completion(); return }
             guard self.negotiated else { completion(); return }
             self.configurationSuspended = true
+            self.udpRecoveryStartedAt = nil
             self.refreshInteractiveDatagramAvailability()
             self.recoveryHold = true
             self.udpJitter.reset()
@@ -618,7 +627,7 @@ public final class MediaSession: @unchecked Sendable {
                 self.handleSendEvents(cache.replaceStream(cache.stream))
             }
             self.cache = nil
-            self.handleActions(self.policy.setPaused(true, now: SessionClock.now))
+            self.handleActions(self.policy.setPaused(true, now: self.mediaTime))
             if self.side == .host, !self.paused, let prepare = self.onPrepareRecovery {
                 let lock = NSLock()
                 var completed = false
@@ -641,8 +650,8 @@ public final class MediaSession: @unchecked Sendable {
             guard self.negotiated else { return }
             self.configurationSuspended = false
             self.refreshInteractiveDatagramAvailability()
-            self.livenessResumedAt = SessionClock.uptime
-            self.handleActions(self.policy.setPaused(self.paused, now: SessionClock.now))
+            self.livenessResumedAt = self.mediaTime
+            self.handleActions(self.policy.setPaused(self.paused, now: self.mediaTime))
             if !self.paused {
                 self.requestedRecoveryAt = 0
                 self.requestRecovery()
@@ -758,7 +767,7 @@ public final class MediaSession: @unchecked Sendable {
             refreshInteractiveDatagramAvailability()
             fallbackAt = SessionClock.now + 1.5
             openAuxiliary(.video); openAuxiliary(.bulk)
-            if udpAvailable { handleActions(policy.tick(now: SessionClock.now)) }
+            if udpAvailable { handleActions(policy.tick(now: mediaTime)) }
             return
         }
         guard negotiated, value.sessionID == sessionID else { return }
@@ -813,26 +822,20 @@ public final class MediaSession: @unchecked Sendable {
             }
             transportEpoch = transport; codecEpoch = codec
             recoveryHold = true
-            var pending = Transaction(id: id, stream: stream, path: path, started: SessionClock.now)
+            var pending = Transaction(id: id, stream: stream, path: path, started: deliveryTime(for: path))
             pending.diagnostic = diagnostics?.start()
             // The viewer coordinates switches and already holds this stream's receiver when it asks for the
             // short exchange. This side's own view of the active path can lag an aborted commit, so it is not consulted.
             pending.fast = fastRecoveryNegotiated && value.fast == true
             pending.awaitingUDPVerification = canAwaitUDP
             if pending.fast, path == .udp, !canAwaitUDP {
-                pending.awaitingLiveness = true; pending.livenessFrom = SessionClock.uptime
-                challenges.clear(); lastAnsweredChallengeAt = 0
+                pending.awaitingLiveness = true; pending.livenessFrom = mediaTime
                 sendPing()
             }
             transaction = pending
             refreshInteractiveDatagramAvailability()
             if canAwaitUDP {
                 sendPing()
-                queue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                    guard let self, !self.stopped, self.transaction?.id == id,
-                          self.transaction?.awaitingUDPVerification == true else { return }
-                    self.abortTransaction(retry: true)
-                }
                 return
             }
             startHostPreparation(id: id, stream: stream)
@@ -886,7 +889,8 @@ public final class MediaSession: @unchecked Sendable {
             onState?(stateLabel(path)); onResumeFrames?()
         case .abort:
             guard transaction?.id == id, transaction?.stream == stream else { return }
-            abortTransaction(retry: true, notify: false, mediaFailure: hasDeliveryFailureEvidence && value.mediaFailure == true)
+            let udp = transaction?.path == .udp
+            abortTransaction(retry: true, notify: false, mediaFailure: value.mediaFailure == true && (udp || hasDeliveryFailureEvidence))
         default: throw DeskError.invalid("控制通道不接受媒体绑定消息")
         }
     }
@@ -894,7 +898,8 @@ public final class MediaSession: @unchecked Sendable {
     // Viewer: the reassembler of a transaction's stream, in place before its keyframe can arrive.
     private func prepareViewerReceiver(stream: MediaStreamID, path: Path) throws {
         collectLoss(abandoning: true)
-        receiver = try MediaFrameReassembler(stream: stream, limits: bufferLimits)
+        receiver = try MediaFrameReassembler(stream: stream, limits: bufferLimits,
+                                              clock: deliveryClock(for: path))
         if path == .udp { receiver?.onSettledFragments = onDiagnosticUDPLoss }
         onDiagnosticVideoPath?(path == .udp ? .trialUDP(relayed: udpRelayed) : .preparing)
         decoding.removeAll(); reassembledLocally.removeAll()
@@ -911,9 +916,10 @@ public final class MediaSession: @unchecked Sendable {
         diagnostics?.record(.mediaSwitch, since: pending.diagnostic, kind: .mediaFrame, identifier: 1)
         recordTransport(path)
         onCommitStream?(stream, packet)
-        _ = policy.mediaBecameUsable(epoch: policy.epoch, path: path == .udp ? .udp : .tcp, now: SessionClock.now)
+        _ = policy.mediaBecameUsable(epoch: policy.epoch, path: path == .udp ? .udp : .tcp, now: mediaTime)
         sendTransaction(.committed, pending)
         transaction = nil
+        if path == .udp { udpRecoveryStartedAt = nil }
         reliableDeliveryFailures = 0
         reliableFailureNotified = false
         onDiagnosticVideoPath?(.committed(path, relayedUDP: path == .udp && udpRelayed))
@@ -1048,6 +1054,12 @@ public final class MediaSession: @unchecked Sendable {
                     guard MediaSecureTransport.negotiatedRole(on: connection) == role else { peer.close("媒体 ALPN 未协商"); return }
                     do { peer.send(try MediaControl(.bind, sessionID: sessionID, token: token, role: role).message()) }
                     catch { peer.close("媒体绑定参数无效") }
+                    if role == .video {
+                        self.queue.asyncAfter(deadline: .now() + 5) { [weak self, weak peer] in
+                            guard let self, let peer, self.videoPeer === peer, !self.videoBound else { return }
+                            peer.close("媒体通道绑定超时")
+                        }
+                    }
                 }
             }
             peer.start()
@@ -1159,7 +1171,7 @@ public final class MediaSession: @unchecked Sendable {
                 self.abortTransaction(retry: true)
             }
             if self.side == .viewer, let probe = self.policy.probeID {
-                self.handleActions(self.policy.probeFailed(id: probe, now: SessionClock.now))
+                self.handleActions(self.policy.probeFailed(id: probe, now: self.mediaTime))
             }
         }
         if start { peer.start() }
@@ -1178,7 +1190,7 @@ public final class MediaSession: @unchecked Sendable {
             udpRelayed = alternateEndpoint != nil || initialDatagramRelayed
             installDatagram(peer)
         } catch {
-            if let probe = policy.probeID { handleActions(policy.probeFailed(id: probe, now: SessionClock.now)) }
+            if let probe = policy.probeID { handleActions(policy.probeFailed(id: probe, now: mediaTime)) }
         }
     }
 
@@ -1187,7 +1199,7 @@ public final class MediaSession: @unchecked Sendable {
         let now = SessionClock.uptime
         lastPingAt = now
         var payload = Data([1]); payload.append(nonce); payload.append(Data(count: 1024 - payload.count))
-        if sendDatagram(payload) { challenges.sent(nonce, at: now) }
+        if sendDatagram(payload) { challenges.sent(nonce, at: mediaTime) }
     }
 
     private func receiveDatagram(_ data: Data) {
@@ -1200,26 +1212,29 @@ public final class MediaSession: @unchecked Sendable {
                 receivedChallenge = true
                 var response = data; response[response.startIndex] = 2
                 sendDatagram(response)
-                if !paused, !udpVerified, lastPongAt > 0, SessionClock.uptime - lastPongAt < 1 {
+                if !paused, !udpVerified, lastPongAt > 0, mediaTime - lastPongAt < 1 {
                     verifiedUDP(receivedPong: false)
                 }
             case 2:
                 guard !paused, data.count == 1024 else { return }
-                let now = SessionClock.uptime
+                let now = mediaTime
                 guard let sample = challenges.answer(data.dropFirst().prefix(16), at: now) else { return }
                 let measured = sample.roundTrip
                 lastAnsweredChallengeAt = max(lastAnsweredChallengeAt, sample.sentAt)
                 lastPongAt = now
-                roundTrip = max(0.001, measured)
-                hasMeasuredRoundTrip = true
-                udpJitter.observeRoundTrip(measured)
-                if side == .viewer { receiver?.updateLimits(bufferLimits) }
-                else { refreshHostFrameWindow() }
-                recordDuration(.mediaRoundTrip, seconds: measured)
-                if let onDiagnosticUDPRoundTrip, let active, active.path == .udp, receiver?.stream == active.stream,
-                   transaction == nil, udpVerified, !paused, !configurationSuspended {
-                    onDiagnosticUDPRoundTrip(measured * 1_000)
+                if sample.sentAt >= schedulingClock.lastGapAt {
+                    roundTrip = max(0.001, measured)
+                    hasMeasuredRoundTrip = true
+                    udpJitter.observeRoundTrip(measured)
+                    if side == .viewer { receiver?.updateLimits(bufferLimits) }
+                    else { refreshHostFrameWindow() }
+                    recordDuration(.mediaRoundTrip, seconds: measured)
+                    if let onDiagnosticUDPRoundTrip, let active, active.path == .udp, receiver?.stream == active.stream,
+                       transaction == nil, udpVerified, !paused, !configurationSuspended {
+                        onDiagnosticUDPRoundTrip(measured * 1_000)
+                    }
                 }
+                onAuthenticatedUDPPong?(SessionClock.now)
                 if receivedChallenge { verifiedUDP() }
                 if transaction?.awaitingLiveness == true { produceFastKeyFrame() }
             case 3, Self.repairedFragmentKind:
@@ -1307,8 +1322,8 @@ public final class MediaSession: @unchecked Sendable {
             startHostPreparation(id: pending.id, stream: pending.stream)
         }
         if side == .viewer {
-            if receivedPong { policy.receivedPong(epoch: policy.epoch, now: SessionClock.now) }
-            if let probe = policy.probeID { handleActions(policy.probeSucceeded(id: probe, now: SessionClock.now)) }
+            if receivedPong { policy.receivedPong(epoch: policy.epoch, now: mediaTime) }
+            if let probe = policy.probeID { handleActions(policy.probeSucceeded(id: probe, now: mediaTime)) }
         }
     }
 
@@ -1340,6 +1355,17 @@ public final class MediaSession: @unchecked Sendable {
         }
     }
 
+    private func beginReliableSwitch(cause: MediaSwitchCause) {
+        // A bound video connection can carry its first IDR independently of the control queue.
+        // While its binding is pending, retain the fallback request through retries and close callbacks.
+        if videoPeer != nil, !videoBound {
+            pendingReliableSwitch = cause
+            return
+        }
+        pendingReliableSwitch = nil
+        beginSwitch(videoBound ? .tcp : .shared, cause: cause)
+    }
+
     private func beginSwitch(_ path: Path, cause: MediaSwitchCause) {
         guard side == .viewer, !stopped, !paused, !configurationSuspended, negotiated,
               transaction == nil, let sessionID else { return }
@@ -1348,9 +1374,11 @@ public final class MediaSession: @unchecked Sendable {
             return
         }
         guard path != .udp || udpVerified, path != .tcp || videoBound else { return }
+        if path == .udp, udpRecoveryStartedAt == nil { udpRecoveryStartedAt = mediaTime }
+        retryAt = 0; retryPath = nil
         transportEpoch += 1; codecEpoch += 1
         var pending = Transaction(id: UUID(), stream: MediaStreamID(sessionID: sessionID,
-            transportEpoch: transportEpoch, codecEpoch: codecEpoch), path: path, started: SessionClock.now)
+            transportEpoch: transportEpoch, codecEpoch: codecEpoch), path: path, started: deliveryTime(for: path))
         pending.localNetwork = localNetworkClassification(path) ?? false
         pending.diagnostic = diagnostics?.start()
         transaction = pending
@@ -1394,9 +1422,18 @@ public final class MediaSession: @unchecked Sendable {
             if mediaFailure, pending.path != .udp { reliableDeliveryFailed() }
             if mediaFailure, pending.path == .udp {
                 retryAt = 0; retryPath = nil
-                handleActions(policy.mediaFailed(epoch: policy.epoch, now: SessionClock.now), localNetwork: pending.localNetwork)
+                handleActions(policy.mediaFailed(epoch: policy.epoch, now: mediaTime), localNetwork: pending.localNetwork)
             }
         }
+    }
+
+    private func deliveryTime(for path: Path) -> TimeInterval {
+        path == .udp ? mediaTime : SessionClock.now
+    }
+
+    private func deliveryClock(for path: Path) -> () -> TimeInterval {
+        if path == .udp { return { [unowned self] in self.mediaTime } }
+        return { SessionClock.now }
     }
 
     private var expectedStream: MediaStreamID? { transaction?.stream ?? active?.stream }
@@ -1516,6 +1553,7 @@ public final class MediaSession: @unchecked Sendable {
 
     private func sendFrame(_ packet: VideoPacket) {
         guard side == .host, !stopped else { return }
+        observeLocalScheduling()
         guard !paused, !configurationSuspended else { onAcknowledged?(packet.sequence); return }
         if recoveryHold, transaction == nil { onAcknowledged?(packet.sequence); requestRecovery(); return }
         guard negotiated, let target = transaction.map({ ($0.stream, $0.path) }) ?? active.map({ ($0.stream, $0.path) }) else {
@@ -1529,7 +1567,10 @@ public final class MediaSession: @unchecked Sendable {
             let isIDR = try MediaFrame.containsIDR(packet.avcc, codec: packet.codec)
             if transaction != nil, !isIDR { abortTransaction(retry: true); onAcknowledged?(packet.sequence); return }
             if !isIDR { noteVideoSendBacklog() }
-            if cache?.stream != target.0 { cache = try MediaRetransmissionCache(stream: target.0, limits: bufferLimits); nextFrameID = 1 }
+            if cache?.stream != target.0 {
+                cache = try MediaRetransmissionCache(stream: target.0, limits: bufferLimits, clock: deliveryClock(for: target.1))
+                nextFrameID = 1
+            }
             let header = MediaFrameHeader(stream: target.0, frameID: nextFrameID, isIDR: isIDR)
             let frame = try MediaFrame(header: header, packet: packet)
             let bytes = frame.packetBytes.count
@@ -1545,7 +1586,7 @@ public final class MediaSession: @unchecked Sendable {
             let queued = target.1 == .udp ? Double(pendingDatagramBytes) / bytesPerSecond : 0
             let budget = target.1 != .udp ? 5
                 : isIDR ? max(1, queued + paced + roundTrip * 2 + 0.2) : max(0.25, queued + paced + roundTrip * 3 + 0.08)
-            let fragments = try cache!.insert(frame, deadline: SessionClock.now + min(5, budget))
+            let fragments = try cache!.insert(frame, deadline: deliveryTime(for: target.1) + min(5, budget))
             sentHeaders.insert(header)
             if deliveryPath != target.1 { deliveryPath = target.1; deliveryEstimator.reset(); deliverySentAt.removeAll() }
             if !isIDR, deliverySentAt.count < 16 {
@@ -1632,7 +1673,8 @@ public final class MediaSession: @unchecked Sendable {
                 if feedback.kind == .expired { diagnostics?.recordValue(.mediaExpired, 1, kind: .mediaFrame, identifier: feedback.header.frameID) }
                 if !decoderFailure || feedback.kind != .expired { sendFeedback(feedback) }
             case .recoveryRequired(let header):
-                let deliveryFailed = hasDeliveryFailureEvidence && !decoderFailure && !reassembledLocally.contains(header)
+                let udp = (transaction?.path ?? active?.path) == .udp
+                let deliveryFailed = (udp || hasDeliveryFailureEvidence) && !decoderFailure && !reassembledLocally.contains(header)
                 reassembledLocally.remove(header)
                 if transaction?.stream == header.stream { abortTransaction(retry: true, mediaFailure: deliveryFailed) }
                 else { requestRecovery(mediaFailure: deliveryFailed) }
@@ -1641,10 +1683,17 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     private func handleSendEvents(_ events: [MediaSendEvent]) {
+        var sentBeforeExpiry: Set<MediaFrameHeader> = []
         for event in events {
             switch event {
             case .terminal(let header, let sequence, let reason):
-                if reason == .expired { recoveryHold = true }
+                if reason == .expired {
+                    recoveryHold = true
+                    if originalSubmittedCounts[header, default: 0] > 0,
+                       !pendingDatagrams[datagramOffset...].contains(where: { $0.header == header && !$0.repair }) {
+                        sentBeforeExpiry.insert(header)
+                    }
+                }
                 discardQueued(header)
                 originalSubmittedCounts.removeValue(forKey: header)
                 sentHeaders.remove(header)
@@ -1654,10 +1703,13 @@ public final class MediaSession: @unchecked Sendable {
             case .retransmit(let fragments):
                 enqueue(fragments, repair: true)
             case .recoveryRequired(let header):
-                if transaction?.stream == header.stream {
-                    abortTransaction(retry: true, mediaFailure: hasDeliveryFailureEvidence && transaction?.frameSubmitted == true && !reassembledAtPeer.contains(header))
-                }
-                else { requestRecovery(mediaFailure: hasDeliveryFailureEvidence && !reassembledAtPeer.contains(header)) }
+                let pending = transaction.flatMap { $0.stream == header.stream ? $0 : nil }
+                let path = pending?.path ?? active?.path
+                let submitted = path == .udp ? sentBeforeExpiry.contains(header)
+                    : hasDeliveryFailureEvidence && (pending?.frameSubmitted ?? true)
+                let deliveryFailed = submitted && !reassembledAtPeer.contains(header)
+                if pending != nil { abortTransaction(retry: true, mediaFailure: deliveryFailed) }
+                else { requestRecovery(mediaFailure: deliveryFailed) }
                 reassembledAtPeer.removeAll()
             }
         }
@@ -1720,22 +1772,22 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     private func requestRecovery(mediaFailure: Bool = false) {
-        guard negotiated, !stopped, !paused, !configurationSuspended, transaction == nil,
+        guard negotiated, !stopped, !paused, !configurationSuspended, transaction == nil, pendingReliableSwitch == nil,
               SessionClock.now - requestedRecoveryAt >= 0.25 else { return }
         requestedRecoveryAt = SessionClock.now
         diagnostics?.recordValue(.mediaRecovery, 1, kind: .mediaFrame)
         if side == .viewer {
             if mediaFailure, let active, active.path == .udp, interruptedStream != active.stream {
                 interruptedStream = active.stream
-                let actions = policy.mediaInterrupted(epoch: policy.epoch, now: SessionClock.now)
+                let actions = policy.mediaInterrupted(epoch: policy.epoch, now: mediaTime)
                 if !actions.isEmpty { handleActions(actions); return }
             }
-            if active?.path == .udp, udpAvailable, !udpVerified, udpPeer != nil {
-                retryAt = SessionClock.now + 0.3; retryPath = .udp
-                return
-            }
-            let path: Path = active?.path == .udp && udpVerified ? .udp : videoBound ? .tcp : .shared
-            beginSwitch(path, cause: .recovery)
+            if active?.path == .udp, policy.targetPath == .udp {
+                if udpVerified { beginSwitch(.udp, cause: .recovery) }
+                else if udpAvailable, udpPeer != nil {
+                    retryAt = SessionClock.now + 0.3; retryPath = .udp
+                } else { beginReliableSwitch(cause: .recovery) }
+            } else { beginReliableSwitch(cause: .recovery) }
         } else if let active {
             sendControl(MediaControl(.recover, sessionID: active.stream.sessionID,
                 transportEpoch: active.stream.transportEpoch, codecEpoch: active.stream.codecEpoch,
@@ -1949,6 +2001,7 @@ public final class MediaSession: @unchecked Sendable {
             guard let self, !self.stopped else { return }
             self.pollScheduled = false
             guard self.side == .viewer, !self.paused, !self.configurationSuspended else { return }
+            self.observeLocalScheduling()
             self.handleReceiveEvents(self.receiver?.poll() ?? [])
             self.scheduleReceiverPoll()
         }
@@ -1989,26 +2042,25 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     private func observeLocalScheduling() {
-        if livenessGrace.observe(now: SessionClock.uptime, interval: 0.01, allowance: 1), negotiated, !paused, !configurationSuspended {
-            // A queued packet may run before the timer after a stall. Neither can prove delivery failure
-            // from an old deadline, or accept a pre-stall nonce as a fresh RTT sample.
-            challenges.clear()
+        if let gap = schedulingClock.observe(uptime: SessionClock.uptime) {
             udpJitter.reset()
-            sendPing()
-            policy.allowLivenessRecovery(now: SessionClock.now)
+            onMediaSchedulingGap?(gap)
         }
     }
 
-    private var hasDeliveryFailureEvidence: Bool { !livenessGrace.isActive(at: SessionClock.uptime) }
+    private var hasDeliveryFailureEvidence: Bool { !schedulingClock.hasRecentGap }
 
     private func tick() {
         guard !stopped else { return }
         observeLocalScheduling()
         let uptime = SessionClock.uptime
         let now = SessionClock.now
-        if let pending = transaction, now - pending.started > 8 {
+        if let pending = transaction, pending.awaitingUDPVerification, mediaTime - pending.started >= 0.35 {
+            abortTransaction(retry: true)
+        } else if let pending = transaction, (pending.path != .udp || side == .host),
+                  deliveryTime(for: pending.path) - pending.started > 8 {
             let header = MediaFrameHeader(stream: pending.stream, frameID: 1, isIDR: true)
-            abortTransaction(retry: true, mediaFailure: hasDeliveryFailureEvidence && pending.frameSubmitted && pending.stage == .producing && !reassembledAtPeer.contains(header))
+            abortTransaction(retry: true, mediaFailure: pending.path != .udp && hasDeliveryFailureEvidence && pending.frameSubmitted && pending.stage == .producing && !reassembledAtPeer.contains(header))
         }
         if side == .host { checkVideoSendBacklog(now: now) }
         guard negotiated, !paused, !configurationSuspended else { return }
@@ -2016,15 +2068,14 @@ public final class MediaSession: @unchecked Sendable {
         if side == .viewer, let pending = transaction, pending.fast, pending.path == .udp, !pending.hostReady,
            pending.stage == .ready, receiver?.pendingFrameCount == 0, pending.requestSends < Self.maximumFastRequests,
            uptime - pending.requestSentAt >= Self.fastRequestInterval { sendFastRequest() }
-        if side == .host, udpVerified, !livenessGrace.isActive(at: uptime),
-           uptime - max(lastPongAt, livenessResumedAt) >= 1 {
+        if side == .host, udpVerified, mediaTime - max(lastPongAt, livenessResumedAt) >= 1 {
             udpVerified = false
             refreshInteractiveDatagramAvailability()
             udpPeer?.close("媒体路径保活超时")
         }
         if side == .viewer {
-            if alternateProbePending, transaction == nil, policy.probeID == nil {
-                let actions = policy.probeAlternateRoute(now: now)
+            if alternateProbePending, pendingReliableSwitch == nil, transaction == nil, policy.probeID == nil {
+                let actions = policy.probeAlternateRoute(now: mediaTime)
                 if !actions.isEmpty {
                     alternateProbePending = false; alternateRetryDeferred = retryAt > 0
                     retryAt = 0; retryPath = nil
@@ -2032,20 +2083,26 @@ public final class MediaSession: @unchecked Sendable {
                     handleActions(actions)
                 }
             }
-            if udpAvailable, transaction == nil || uptime - lastPongAt >= 1 {
-                handleActions(policy.tick(now: now, allowTrialTimeout: transaction == nil && retryAt == 0))
+            if udpAvailable, pendingReliableSwitch == nil {
+                handleActions(policy.tick(now: mediaTime, allowTrialTimeout: false))
+                if let started = udpRecoveryStartedAt, mediaTime - started >= MediaPathPolicy.udpRecoveryBudget {
+                    handleActions(policy.mediaRecoveryTimedOut(now: mediaTime))
+                }
             }
             if transaction == nil, now >= retryAt {
-                if retryAt > 0 {
+                if let cause = pendingReliableSwitch {
+                    beginReliableSwitch(cause: cause)
+                } else if retryAt > 0 {
                     if retryPath == .udp, !udpVerified, udpPeer != nil {
                         retryAt = now + 0.1
                         return
                     }
-                    retryAt = 0
-                    let retry = retryPath; retryPath = nil
-                    beginSwitch(retry == .udp && udpVerified ? .udp : videoBound ? .tcp : .shared, cause: .retry)
+                    let retry = retryPath
+                    retryAt = 0; retryPath = nil
+                    if retry == .udp, udpVerified { beginSwitch(.udp, cause: .retry) }
+                    else { beginReliableSwitch(cause: .retry) }
                 } else if active == nil, (videoBound && !udpAvailable || now >= fallbackAt), policy.probeID == nil {
-                    beginSwitch(videoBound ? .tcp : .shared, cause: .initial)
+                    beginReliableSwitch(cause: .initial)
                 }
             }
             handleReceiveEvents(receiver?.poll() ?? [])
@@ -2058,7 +2115,7 @@ public final class MediaSession: @unchecked Sendable {
                 // UDP RTT, or the initial 10 ms estimate, as evidence that the current video path is healthy.
                 var measuredRoundTrip = controlRoundTrip.flatMap { $0.at >= sampleStartedAt ? $0.milliseconds : nil }
                 let isActiveUDP = (transaction?.path ?? active?.path) == .udp && udpVerified
-                if isActiveUDP, lastPongAt > 0, SessionClock.uptime - lastPongAt < 1 {
+                if isActiveUDP, lastPongAt > 0, mediaTime - lastPongAt < 1 {
                     measuredRoundTrip = max(measuredRoundTrip ?? 0, roundTrip * 1_000)
                 }
                 let windowJitter = udpJitter.takeWindowMilliseconds()
@@ -2073,7 +2130,7 @@ public final class MediaSession: @unchecked Sendable {
                     deliveryMilliseconds: sampleDeliveryMilliseconds,
                     receivedMegabits: Double(sampleBytes) * 8 / duration / 1_000_000,
                     isLocalNetwork: localNetwork, roundTripMilliseconds: measuredRoundTrip, mappedTransfer: sampleMappedTransfer)
-                let actions = policy.observe(sample, epoch: policy.epoch, now: now)
+                let actions = policy.observe(sample, epoch: policy.epoch, now: mediaTime)
                 if localNetwork || (!sampleDirectReduction && !actions.contains(where: { if case .reduceLoad = $0 { return true }; return false })) { onSample?(sample) }
                 // A UDP trial that has not committed yet is when loss explains a fallback, so follow
                 // the path currently receiving video rather than only the committed one.
@@ -2127,7 +2184,11 @@ public final class MediaSession: @unchecked Sendable {
                 if path == .tcp, reason == .noPong { retireDatagramPath() }
                 if transaction != nil { abortTransaction(retry: false) }
                 else { retryAt = 0; retryPath = nil }
-                beginSwitch(path == .udp ? .udp : videoBound ? .tcp : .shared, cause: .policy(reason))
+                if path == .udp { beginSwitch(.udp, cause: .policy(reason)) }
+                else {
+                    udpRecoveryStartedAt = nil
+                    beginReliableSwitch(cause: .policy(reason))
+                }
             case .reduceLoad(let bottleneck): reportReduction(bottleneck, localNetwork: localNetwork)
             case .retryUDP:
                 // The lower quality requested with this failure reaches the host before the fresh keyframe.

@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import Network
-import QuietDeskCore
+@_spi(MediaChecks) import QuietDeskCore
 
 private struct BlackholeCheckFailure: Error, CustomStringConvertible {
     let description: String
@@ -353,6 +353,25 @@ private final class LoopbackMediaBlackhole {
     }
 }
 
+private let blackholeFillerBytes = 512 * 1_024
+
+// Two synthetic 32×32 H.264 pictures. The IDR carries a filler NAL to exercise fragmentation.
+private func decodableBlackholePacket(sequence: UInt32, idr: Bool) -> VideoPacket {
+    let picture: [UInt8] = idr ? [101, 136, 132, 58, 38, 40, 0, 9, 2, 201, 215, 94] : [65, 154, 32, 18, 162, 192]
+    var avcc = Data()
+    avcc.put(UInt32(picture.count))
+    avcc.append(contentsOf: picture)
+    if idr {
+        avcc.put(UInt32(blackholeFillerBytes))
+        avcc.append(12)
+        avcc.append(Data(repeating: 255, count: blackholeFillerBytes - 2))
+        avcc.append(128)
+    }
+    return VideoPacket(sequence: sequence,
+                       sps: idr ? Data([103, 66, 192, 10, 218, 37, 176, 17, 0, 0, 3, 0, 1, 0, 0, 3, 0, 4, 143, 18, 38, 160]) : Data(),
+                       pps: idr ? Data([104, 206, 15, 200]) : Data(), avcc: avcc)
+}
+
 private func blackholePacket(sequence: UInt32, idr: Bool, interruptedStream: Bool = false, wholeFrameLoss: Bool = false) -> VideoPacket {
     var avcc = Data()
     // Make every P-frame fragment full-sized when testing sender-only failure evidence.
@@ -366,7 +385,9 @@ private func blackholePacket(sequence: UInt32, idr: Bool, interruptedStream: Boo
 }
 
 private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeInterval = 0, interruptedStream: Bool = false,
-                                    wholeFrameLoss: Bool = false, loseProbesOnRetry: Bool = false) throws {
+                                    wholeFrameLoss: Bool = false, loseProbesOnRetry: Bool = false,
+                                    schedulingStalls: Bool = false, rejectUDPPreparation: Bool = false,
+                                    videoBindDelay: TimeInterval = 0) throws {
     let key = try PairingKey.generate()
     let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
     let diagnostics = PerformanceDiagnostics(enabled: true)
@@ -386,6 +407,13 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
     let udpReceiversReady = BlackholeBox(0)
     let videoConnections = BlackholeBox(0), committed = BlackholeBox<[MediaStreamID]>([])
     let teardown = BlackholeBox(false), decodedFrames = BlackholeBox(0)
+    let firstUDPPrepare = DispatchSemaphore(value: 0)
+    let decoder = VideoDecoder()
+    defer { decoder.stop() }
+    let firstDecodedAt = BlackholeBox<TimeInterval?>(nil)
+    let authenticatedPongs = BlackholeBox<[TimeInterval]>([])
+    let schedulingGaps = BlackholeBox<[TimeInterval]>([])
+    let lastInjectedStall = BlackholeBox<TimeInterval?>(nil)
     let tcpCommittedAt = BlackholeBox<TimeInterval?>(nil)
     let requireNewControlPong = BlackholeBox(false)
     let deliveryHints = BlackholeBox(0)
@@ -403,9 +431,14 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
         guard !teardown.get() else { return }
         errors.update { if $0.count < 16 { $0.append(message) } }
     }
+    func packet(_ sequence: UInt32, idr: Bool) -> VideoPacket {
+        if !interruptedStream { return decodableBlackholePacket(sequence: sequence, idr: idr) }
+        return blackholePacket(sequence: sequence, idr: idr, interruptedStream: true, wholeFrameLoss: wholeFrameLoss)
+    }
+
     func nextPacket(_ idr: Bool) -> VideoPacket {
         sequence.update { $0 += 1 }
-        return blackholePacket(sequence: sequence.get(), idr: idr, interruptedStream: interruptedStream, wholeFrameLoss: wholeFrameLoss)
+        return packet(sequence.get(), idr: idr)
     }
 
     listener.newConnectionHandler = { connection in
@@ -417,6 +450,7 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
             guard let peer else { return }
             if let role = MediaSecureTransport.negotiatedRole(on: connection), role != .control {
                 if role == .video { videoConnections.update { $0 += 1 } }
+                if role == .video, videoBindDelay > 0 { Thread.sleep(forTimeInterval: videoBindDelay) }
                 hostSession.get()?.acceptAuxiliary(peer, role: role)
                 return
             }
@@ -424,13 +458,19 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
                 guard let port = listener.port else { throw BlackholeCheckFailure(description: "Host port disappeared") }
                 let media = try MediaSession.host(control: peer, key: key, port: port.rawValue, settings: settings, relayRouting: wholeFrameLoss)
                 hostSession.update { $0 = media }
-                media.onPrepareRecovery = { $0(true) }
+                media.onPrepareRecovery = { complete in
+                    if !rejectUDPPreparation || tcpPreparations.get() > 0 { complete(true) }
+                    else if udpPreparations.get() < 3 { complete(false) }
+                }
                 media.onProduceRecoveryFrame = { [weak media] in media?.sendVideo(nextPacket(true)) }
                 media.onResumeFrames = { [weak media] in media?.sendVideo(nextPacket(false)) }
                 peer.onMessageHandled = { message, resume in
                     if message.kind == .mediaControl, let value = try? MediaControl.read(message.payload) {
                         if value.operation == .prepare {
-                            if value.path == "udp" { udpPreparations.update { $0 += 1 } }
+                            if value.path == "udp" {
+                                udpPreparations.update { $0 += 1 }
+                                firstUDPPrepare.signal()
+                            }
                             if value.path == "tcp" { tcpPreparations.update { $0 += 1 } }
                         } else if value.operation == .ready, value.path == "udp" {
                             udpReceiversReady.update { $0 += 1 }
@@ -489,26 +529,56 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
                 }
                 reportFragments.update { $0.settled += settled; $0.lost += lost }
             }
+            media.onMediaSchedulingGap = { gap in schedulingGaps.update { $0.append(gap) } }
+            media.onAuthenticatedUDPPong = { at in
+                authenticatedPongs.update { $0.append(at) }
+                if schedulingStalls, udpPreparations.get() > 0, tcpPreparations.get() == 0,
+                   at - (lastInjectedStall.get() ?? 0) >= 0.55 {
+                    lastInjectedStall.update { $0 = at }
+                    Thread.sleep(forTimeInterval: 0.28)
+                }
+            }
             media.onDiagnosticUDPRoundTrip = { _ in reportPongs.update { $0 += 1 } }
             media.onVideo = { frame, complete in
-                let expected = blackholePacket(sequence: frame.packet.sequence, idr: frame.header.isIDR, interruptedStream: interruptedStream, wholeFrameLoss: wholeFrameLoss)
+                let expected = packet(frame.packet.sequence, idr: frame.header.isIDR)
                 guard frame.packet.sps == expected.sps, frame.packet.pps == expected.pps, frame.packet.avcc == expected.avcc else {
                     recordError("Reassembled media changed bytes")
                     complete(false)
                     return
                 }
-                decodedFrames.update { $0 += 1 }
-                complete(true)
-                if !frame.header.isIDR { predictedFrame.signal() }
+                func finish(_ success: Bool) {
+                    if success {
+                        decodedFrames.update { $0 += 1 }
+                        if !interruptedStream { firstDecodedAt.update { $0 = $0 ?? SessionClock.now } }
+                    } else { recordError("VideoToolbox rejected the recovery frame") }
+                    complete(success)
+                    if success, !frame.header.isIDR { predictedFrame.signal() }
+                }
+                if interruptedStream { finish(true) }
+                else {
+                    // The transport comparison above includes the filler. Give VideoToolbox only the picture NAL.
+                    let video = frame.packet
+                    let pictureBytes = frame.header.isIDR ? video.avcc.dropLast(4 + blackholeFillerBytes) : video.avcc
+                    let picture = VideoPacket(sequence: video.sequence, sps: video.sps, pps: video.pps, avcc: pictureBytes)
+                    decoder.decode(picture) { result in
+                        if case .failure(let error) = result {
+                            recordError("Decoder: \(error)")
+                            finish(false)
+                        } else { finish(true) }
+                    }
+                }
             }
-            media.onCommitStream = { stream, packet in
-                if packet.avcc != blackholePacket(sequence: packet.sequence, idr: true, interruptedStream: interruptedStream, wholeFrameLoss: wholeFrameLoss).avcc {
+            media.onCommitStream = { stream, committedPacket in
+                if committedPacket.avcc != packet(committedPacket.sequence, idr: true).avcc {
                     recordError("Committed IDR payload changed from the fixture")
                 }
                 committed.update { $0.append(stream) }
             }
             media.onState = { state in
-                states.update { if $0.count < 32 { $0.append(state) } }
+                states.update {
+                    if $0.count == 32 { $0.removeFirst() }
+                    $0.append(state)
+                }
                 print("BLACKHOLE STATE", state)
                 if state == "TCP 视频" {
                     tcpCommittedAt.update { $0 = $0 ?? SessionClock.now }
@@ -525,10 +595,23 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
         } catch { recordError("Viewer setup: \(error)") }
     }
     client.start()
-    try waitBlackhole(proxy.firstDrop, "No encrypted UDP traffic reached the filter; states \(states.get()), errors \(errors.get())")
-    // Discard pre-filter samples so the next window describes traffic after the block became effective.
+    if rejectUDPPreparation {
+        try waitBlackhole(firstUDPPrepare, "UDP preparation was never attempted")
+    } else {
+        try waitBlackhole(proxy.firstDrop, "No encrypted UDP traffic reached the filter; states \(states.get()), errors \(errors.get())")
+    }
     _ = diagnostics.drain()
     let droppedAt = proxy.snapshot().firstDropAt ?? SessionClock.now
+    defer {
+        let until = tcpCommittedAt.get() ?? SessionClock.now
+        let pongs = authenticatedPongs.get()
+        let origin = pongs.last(where: { $0 < droppedAt }) ?? droppedAt
+        let arrivals = [origin] + pongs.filter { $0 >= droppedAt && $0 <= until } + [until]
+        let largestGap = zip(arrivals.dropFirst(), arrivals).map(-).max() ?? 0
+        let stalls = schedulingGaps.get()
+        let firstDecode = firstDecodedAt.get().map { String(format: "%.3fs", $0 - droppedAt) } ?? "none"
+        print("BLACKHOLE TIMING authenticatedPongsDuringFailure=\(arrivals.count - 2) maxPongGap=\(String(format: "%.3fs", largestGap)) schedulingGaps=\(stalls.count) maxSchedulingGap=\(String(format: "%.3fs", stalls.max() ?? 0)) firstDecode=\(firstDecode) switches=\(switches.get())")
+    }
     // UDP gets udpMediaFailureLimit attempts at decreasing quality before a blackholed media path moves to TCP.
     try waitBlackhole(committedTCP, "Live UDP probes with blackholed media never committed independent TCP; states \(states.get()), errors \(errors.get())", seconds: 15)
     try waitBlackhole(predictedFrame, "TCP committed an IDR but did not resume its P-frame chain", seconds: 3)
@@ -580,7 +663,11 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
                          && zip(paths, paths.dropFirst()).allSatisfy { $0 != trial || $1 == .preparing },
                          "Failed UDP trials were omitted, committed, or lost their individual boundaries: \(paths)")
     try requireBlackhole(reportPongs.get() == 0, "Uncommitted UDP probe pongs reached the video RTT report")
-    if blockAllUDP {
+    if rejectUDPPreparation {
+        try requireBlackhole(udpPreparations.get() >= 3 && tcpPreparations.get() == 1
+                             && reductions == 0 && attempts.last?.cause == .policy(.mediaTimeout),
+                             "Unconfirmed preparations spent the delivery budget or failed to reach independent TCP")
+    } else if blockAllUDP {
         try requireBlackhole(stats.blockedClientDatagrams > 0, "Default UDP mode never attempted a real datagram")
         try requireBlackhole(udpPreparations.get() == 0 && tcpPreparations.get() == 1,
                              "A fully blocked UDP path prepared video or failed to choose one independent TCP stream")
@@ -614,6 +701,10 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
                          "Fallback did not commit exactly one independent TCP stream")
     try requireBlackhole(!states.get().contains("UDP 视频") && !states.get().contains("TCP 兼容模式"),
                          "Fixture selected an unexpected path")
+    if schedulingStalls {
+        try requireBlackhole(schedulingGaps.get().count >= 2 && authenticatedPongs.get().count >= 3,
+                             "Injected scheduling stalls or authenticated pongs did not reach the media queue")
+    }
     try requireBlackhole(decodedFrames.get() >= 2 && errors.get().isEmpty,
                          "Control or media failed during the blackhole: \(errors.get())")
 }
@@ -658,6 +749,29 @@ private struct MediaBlackholeChecks {
             }
         }
         checkRetryLoss()
+        for probeDelay in [0.0, 0.3] {
+            do {
+                try exerciseMediaBlackhole(probeDelay: probeDelay, schedulingStalls: true)
+                print("PASS Media blackhole survives recurring local stalls, probe delay \(probeDelay)s")
+            } catch {
+                failures += 1
+                print("FAIL Blackhole under recurring local stalls, probe delay \(probeDelay)s: \(error)")
+            }
+        }
+        do {
+            try exerciseMediaBlackhole(rejectUDPPreparation: true)
+            print("PASS Unconfirmed UDP preparations reach independent TCP without classifying a delivery loss")
+        } catch {
+            failures += 1
+            print("FAIL Repeated unconfirmed UDP preparations: \(error)")
+        }
+        do {
+            try exerciseMediaBlackhole(blockAllUDP: true, videoBindDelay: 2.2)
+            print("PASS A fallback selected before video binding waits for independent TCP")
+        } catch {
+            failures += 1
+            print("FAIL Fallback with video binding pending: \(error)")
+        }
         if failures > 0 { exit(1) }
     }
 }
