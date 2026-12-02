@@ -223,6 +223,12 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return empty(request, k.CancelLogin)
 	case "account.logout":
 		return empty(request, func() error { return k.Logout(ctx) })
+	case "account.machines.manage":
+		var params wire.ManagedMachineOwnerRequest
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.ManageMachine(ctx, params)
 	case "account.devices.rename":
 		var params struct {
 			UUID string `json:"uuid"`

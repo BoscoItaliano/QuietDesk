@@ -6,6 +6,8 @@ The account service advertises `features.managedMachines` in `GET /api/v1/server
 
 Use an account kernel with an active device session for owner operations. The machine runtime can use a separate kernel pointed at the same server, including before desktop sign-in. Keep the runtime's machine UUID, Ed25519 seed, and version together in platform-protected storage. Use a separate credential per server and per machine installation. Hand the owner only the reservation request, which contains the public key. Keep account passwords and personal installation credentials out of the machine runtime.
 
+Native owner UIs can dispatch `account.machines.manage` through the existing account bridge. Pass the owner request as `params`; the result is a managed machine status. The machine runtime signs separately using its protected machine identity.
+
 The Go end-to-end fixture in `server/e2e/managed_machines_test.go` runs the following sequence through signed HTTP against an isolated SQLite account service.
 
 ```go

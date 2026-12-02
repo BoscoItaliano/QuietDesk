@@ -105,6 +105,7 @@ func TestBridgeRejectsMalformedParametersAndReportsScope(t *testing.T) {
 		{"account.login.link", `{"link":"bad"}`, "invalid"},
 		{"account.login.cancel", `null`, "invalid"},
 		{"account.logout", `null`, "invalid"},
+		{"account.machines.manage", `{"action":"inspect","id":"9272ef7c-4137-4d49-9439-8dabe8e3bdfa"}`, "not_logged_in"},
 		{"account.devices.rename", `{"uuid":"bad","name":"test"}`, "invalid"},
 		{"account.devices.remove", `{"uuid":"bad"}`, "invalid"},
 		{"account.enroll.createLink", `{}`, "not_logged_in"},
