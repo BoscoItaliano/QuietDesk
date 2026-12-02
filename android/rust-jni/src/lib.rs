@@ -10,6 +10,7 @@ mod account_files;
 mod account_session;
 mod account_viewer;
 mod assistance;
+mod collaboration_bridge;
 mod host_bridge;
 pub mod jni_ffi;
 #[cfg(any(target_os = "android", test))]
@@ -34,6 +35,7 @@ use quietdesk_core::clipboard_session::SessionClipboard;
 use quietdesk_core::cursor::CursorImage;
 use quietdesk_core::invitation::ConnectionInvitation;
 use quietdesk_core::keymap::{self, mac};
+use quietdesk_core::collaboration::{Effect, Point, Surface, SurfaceAction};
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId, window};
 use quietdesk_core::messages::{
     DeviceIdentity, InputAction, InputKind, RemoteDesktopAction, RemoteInput, SessionEffectsState,
@@ -59,7 +61,7 @@ use quietdesk_core::session_tools::{
 use quietdesk_core::tls;
 use quietdesk_core::video::VideoPacket;
 use quietdesk_core::viewer::{
-    ViewerCommand, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities, read_initial_hello,
+    CollaborationCommand, ViewerCommand, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities, read_initial_hello,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -164,6 +166,7 @@ struct ViewerSharedState {
     events: VecDeque<Value>,
     video: VideoQueue,
     audio_pcm: VecDeque<Vec<f32>>,
+    voice: collaboration_bridge::Voice,
     ack_sender: Option<mpsc::UnboundedSender<DecodeReceipt>>,
     cursor_image: Option<Arc<CursorImage>>,
     cursor_image_seq: u64,
@@ -186,6 +189,7 @@ impl ViewerSharedState {
 }
 
 struct ViewerBridgeSession {
+    voice_slot: Arc<tokio::sync::Semaphore>,
     assist_stop: Option<tokio::sync::watch::Sender<bool>>,
     command_tx: mpsc::UnboundedSender<reliability::ViewerControl>,
     shared: Mutex<ViewerSharedState>,
@@ -218,6 +222,10 @@ struct StartViewerConfig {
     device_id: Option<String>,
     device_name: Option<String>,
     storage_dir: Option<String>,
+    #[serde(default)]
+    collaboration: bool,
+    #[serde(default)]
+    collaboration_mic: bool,
     relay_endpoint: Option<String>,
     relay_access_key: Option<String>,
     relay_device_id: Option<String>,
@@ -268,6 +276,10 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum BridgeCommand {
+    CanvasPresented { stream: Option<MediaStreamId>, width: Option<i64>, height: Option<i64> },
+    AnnotationConsent { enabled: bool },
+    CollaborationListen { enabled: bool },
+    CollaborationSurface { lane: u8, canvas: u32, revision: u64, action: SurfaceAction, points: Vec<Point> },
     SystemSummary,
     StartRecording,
     StopRecording,
@@ -373,6 +385,8 @@ enum BridgeCommand {
 }
 
 struct BridgeViewerPlatform {
+    collaboration: bool,
+    capabilities: Vec<SessionCapability>,
     shared: Arc<ViewerBridgeSession>,
     video_capabilities: ViewerVideoCapabilities,
     identity: Option<DeviceIdentity>,
@@ -399,6 +413,13 @@ impl BridgeViewerPlatform {
         let event = json!({
             "event": "sessionPermissions",
             "sessionID": snapshot.map(|s| s.session_id),
+            "revision": snapshot.map(|s| s.revision),
+            "view": permissions.map(|p| p.contains(SessionPermission::VIEW)),
+            "talkToHost": permissions.map(|p| p.contains(SessionPermission::TALK_TO_HOST)),
+            "talkToViewer": permissions.map(|p| p.contains(SessionPermission::TALK_TO_VIEWER)),
+            "annotate": permissions.map(|p| p.contains(SessionPermission::ANNOTATE)),
+            "pen": permissions.map(|p| p.contains(SessionPermission::PEN)),
+            "touch": permissions.map(|p| p.contains(SessionPermission::TOUCH)),
             "input": permissions.map(|p| p.contains(SessionPermission::INPUT)),
             "power": permissions.map(|p| p.contains(SessionPermission::POWER)),
             "systemSummary": permissions.map(|p| p.contains(SessionPermission::SYSTEM_SUMMARY)),
@@ -483,6 +504,7 @@ impl BridgeViewerPlatform {
                 chat,
                 recording,
                 summary,
+                ..
             } => {
                 self.shared.shared.lock().unwrap().events.push_back(json!({
                     "event": "sessionCapabilities", "chat": chat, "recording": recording, "systemSummary": summary,
@@ -510,8 +532,52 @@ impl BridgeViewerPlatform {
 }
 
 impl ViewerPlatform for BridgeViewerPlatform {
+    fn manages_collaboration(&self) -> bool {
+        self.collaboration
+    }
+
+    fn collaboration_negotiated(&mut self, capabilities: &quietdesk_core::capabilities::SessionCapabilities) {
+        if self.collaboration {
+            use SessionCapability::*;
+            let enabled = |feature| capabilities.supports(SessionPermissions) && capabilities.supports(feature);
+            self.shared.shared.lock().unwrap().events.push_back(json!({
+                "event": "collaborationCapabilities",
+                "annotation": enabled(Annotation), "pen": enabled(PenInput), "touch": enabled(TouchInput),
+                "talkToHost": enabled(TalkToHost), "talkToViewer": enabled(TalkToViewer),
+            }));
+        }
+    }
+
+    fn collaboration_canvas(&mut self, canvas: Option<quietdesk_core::messages::VideoStreamState>) {
+        if self.collaboration {
+            self.shared.shared.lock().unwrap().events.push_back(json!({
+                "event": "collaborationCanvas", "state": canvas,
+            }));
+        }
+    }
+
+    fn collaboration_effects(&mut self, effects: Vec<Effect>) {
+        if effects.is_empty() {
+            return;
+        }
+        let mut shared = self.shared.shared.lock().unwrap();
+        for effect in effects {
+            let event = match effect {
+                Effect::Draw(points) => json!({ "event": "collaborationDraw", "points": points }),
+                Effect::Clear => json!({ "event": "collaborationClear" }),
+                voice => match shared.voice.apply(voice) { Some(event) => event, None => continue },
+            };
+            if shared.events.len() >= 512 {
+                shared.events.pop_front();
+            }
+            shared.events.push_back(event);
+        }
+    }
+
     fn session_capabilities(&self) -> &[SessionCapability] {
-        if cfg!(target_os = "android") && self.storage_dir.is_some() {
+        if self.collaboration {
+            &self.capabilities
+        } else if cfg!(target_os = "android") && self.storage_dir.is_some() {
             INTERACTIVE_CAPABILITIES
         } else {
             &[
@@ -1600,7 +1666,10 @@ fn start_viewer_internal(config_json: &str) -> u64 {
 
     let storage_dir = cfg.storage_dir.as_deref().map(PathBuf::from);
     let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let collaboration = cfg!(target_os = "android") && cfg.collaboration && cfg.storage_dir.is_some();
+    let collaboration_mic = cfg.collaboration_mic;
     let bridge = Arc::new(ViewerBridgeSession {
+        voice_slot: collaboration_bridge::sample_slot(),
         command_tx,
         assist_stop: None,
         shared: Mutex::default(),
@@ -1826,6 +1895,13 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         guard.relay_bridge = relay_bridge.clone();
                     }
                     let mut platform = BridgeViewerPlatform {
+                        collaboration,
+                        capabilities: INTERACTIVE_CAPABILITIES.iter().copied().chain([
+                            SessionCapability::Annotation,
+                            SessionCapability::PenInput,
+                            SessionCapability::TouchInput,
+                            SessionCapability::TalkToViewer,
+                        ]).chain(collaboration_mic.then_some(SessionCapability::TalkToHost)).collect(),
                         #[cfg(target_os = "android")]
                         recorder: recording::VideoRecorder::default(),
                         #[cfg(target_os = "android")]
@@ -1935,6 +2011,24 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
         }
     };
     match parsed {
+        BridgeCommand::CanvasPresented { stream, width, height } => send_one(
+            ViewerCommand::Collaboration(CollaborationCommand::Presented(stream.zip(width).zip(height).map(|((stream, width), height)| (stream, width, height)))).into()
+        ),
+        BridgeCommand::CollaborationListen { enabled } => send_one(
+            ViewerCommand::Collaboration(CollaborationCommand::Listen(enabled)).into()
+        ),
+        BridgeCommand::AnnotationConsent { enabled } => send_one(
+            ViewerCommand::Collaboration(CollaborationCommand::AnnotationConsent(enabled)).into()
+        ),
+        BridgeCommand::CollaborationSurface { lane, canvas, revision, action, points } => {
+            let surface = match lane {
+                0 => Surface::Annotation,
+                1 => Surface::Pen,
+                2 => Surface::Touch,
+                _ => return -2,
+            };
+            send_one(ViewerCommand::Collaboration(CollaborationCommand::Surface { surface, canvas, revision, action, points }).into())
+        }
         BridgeCommand::ChatConsent { allowed } => {
             send_one(ViewerCommand::Tool(SessionToolCommand::ChatConsent(allowed)).into())
         }
@@ -2710,7 +2804,7 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_view
     unsafe { make_jstring(env, &events) }
 }
 
-/// Android-private prefix: a unique 64-bit codec presentation tag, codec ID, and flags (keyframe / new stream).
+/// Android-private prefix: presentation tag, codec and flags, then the negotiated stream identity.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_viewerPopVideoFrame(
     env: *mut JNIEnv,
@@ -2721,10 +2815,17 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_view
         return std::ptr::null_mut();
     };
     let flags = frame.meta.is_keyframe | (u32::from(frame.first_in_stream) << 1);
-    let mut packet = Vec::with_capacity(16 + frame.annex_b.len());
+    let mut packet = Vec::with_capacity(40 + frame.annex_b.len());
     packet.extend_from_slice(&tag.to_be_bytes());
     packet.extend_from_slice(&frame.meta.codec.to_be_bytes());
     packet.extend_from_slice(&flags.to_be_bytes());
+    if let DecodeReceipt::Media(stream, _) = frame.receipt {
+        packet.extend_from_slice(stream.session_id.as_bytes());
+        packet.extend_from_slice(&stream.transport_epoch.to_be_bytes());
+        packet.extend_from_slice(&stream.codec_epoch.to_be_bytes());
+    } else {
+        packet.extend_from_slice(&[0; 24]);
+    }
     packet.extend_from_slice(&frame.annex_b);
     unsafe { make_jbyte_array(env, &packet) }
 }

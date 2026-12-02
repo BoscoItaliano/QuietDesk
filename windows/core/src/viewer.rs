@@ -6,6 +6,7 @@ mod quality;
 use crate::audio::{self, AudioPacket};
 use crate::audio_session::{AudioPlayback, ViewerAudio};
 use crate::auxiliary::{Auxiliary, AuxiliaryEvent};
+use crate::collaboration::{Access, Effect, Packet, Point, Receiver as CollaborationReceiver, Surface, SurfaceAction, SurfaceUpdate, TalkAction, TalkControl};
 use crate::capabilities::{SessionCapabilities, SessionCapability};
 use crate::clipboard_session::SessionClipboard;
 use crate::cursor::{CursorControl, CursorOperation, CursorPosition, CursorPresentationState, CursorShape};
@@ -111,7 +112,23 @@ pub enum ViewerCommand {
     UnlockSession(String),
     DesktopAction(RemoteDesktopAction),
     Tool(SessionToolCommand),
+    Collaboration(CollaborationCommand),
     Disconnect,
+}
+
+#[derive(Debug)]
+pub enum CollaborationCommand {
+    Presented(Option<(MediaStreamId, i64, i64)>),
+    AnnotationConsent(bool),
+    Listen(bool),
+    TalkStart { revision: u64, epoch: u32, live: std::sync::Arc<std::sync::atomic::AtomicBool> },
+    TalkStop(u32),
+    TalkSample {
+        packet: crate::audio::AudioPacket,
+        captured: std::time::Instant,
+        _slot: tokio::sync::OwnedSemaphorePermit,
+    },
+    Surface { surface: Surface, canvas: u32, revision: u64, action: SurfaceAction, points: Vec<Point> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -211,6 +228,11 @@ impl From<DeskError> for ViewerEnd {
 }
 
 pub trait ViewerPlatform {
+    fn manages_collaboration(&self) -> bool { false }
+    fn collaboration_negotiated(&mut self, _capabilities: &SessionCapabilities) {}
+    fn collaboration_canvas(&mut self, _canvas: Option<VideoStreamState>) {}
+    fn collaboration_effects(&mut self, _effects: Vec<Effect>) {}
+
     fn session_capabilities(&self) -> &[SessionCapability] {
         &[]
     }
@@ -278,6 +300,19 @@ struct SettingsRequest {
 struct ViewerSession<'a, P: ViewerPlatform> {
     capabilities: SessionCapabilities,
     tools: ViewerTools,
+    mobile_collaboration: Option<CollaborationReceiver>,
+    mobile_collaboration_started: Instant,
+    annotation_consent: bool,
+    listen_consent: bool,
+    annotation_withdrawn: u64,
+    listen_withdrawn: u64,
+    talk: Option<(u64, u32, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    talk_epoch: u32,
+    surface_sequences: [u64; 3],
+    canvas: Option<VideoStreamState>,
+    newest_canvas: Option<std::num::NonZeroU32>,
+    last_canvas_binding: Option<(std::num::NonZeroU32, MediaStreamId)>,
+    presented: Option<(MediaStreamId, i64, i64)>,
     peer: &'a PeerHandle,
     platform: &'a mut P,
     hello: Option<Hello>,
@@ -343,6 +378,19 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     let mut session = ViewerSession {
         capabilities: SessionCapabilities::viewer(false, &[]),
         tools: ViewerTools::default(),
+        mobile_collaboration: None,
+        mobile_collaboration_started: Instant::now(),
+        annotation_consent: false,
+        listen_consent: false,
+        annotation_withdrawn: 0,
+        listen_withdrawn: 0,
+        talk: None,
+        talk_epoch: 0,
+        surface_sequences: [0; 3],
+        canvas: None,
+        newest_canvas: None,
+        last_canvas_binding: None,
+        presented: None,
         peer: &peer,
         video_capabilities: platform.video_capabilities(),
         tracks_tool_replies: platform.tracks_tool_replies(),
@@ -385,6 +433,8 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     };
     let hello_by = Instant::now() + HELLO_TIMEOUT;
     let end = loop {
+        let collaboration_by = session.mobile_collaboration.as_ref().and_then(CollaborationReceiver::deadline)
+            .map(|ms| session.mobile_collaboration_started + Duration::from_millis(ms));
         let settings_by = session.pending_settings.as_ref().map(|request| request.sent + SETTINGS_REPLY_TIMEOUT);
         let media_by = session.media.as_ref().and_then(ViewerMedia::deadline);
         let quality_by = session.adaptive.as_ref().and_then(AdaptiveQuality::deadline);
@@ -397,6 +447,10 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let fragment_by = session.udp_receiver.as_ref().map(|receiver| receiver.poll_at);
         let bulk = session.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
         let outcome = tokio::select! {
+            _ = tokio::time::sleep_until(collaboration_by.unwrap_or(hello_by)), if collaboration_by.is_some() => {
+                session.sync_collaboration();
+                Ok(())
+            }
             _ = tokio::time::sleep_until(tool_by.unwrap_or(hello_by)), if tool_by.is_some() => {
                 if let Some(event) = session.tools.expire_summary() {
                     session.platform.event(ViewerEvent::Tool(event));
@@ -457,6 +511,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             }
             _ = tokio::time::sleep_until(display_by.unwrap_or(hello_by)), if display_by.is_some() => {
                 session.display_request = None;
+                session.sync_collaboration();
                 session.display_event(Some("切换显示器超时，请稍后重试".into()));
                 Ok(())
             }
@@ -494,6 +549,10 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             break end;
         }
     };
+    let _ = session.stop_talk();
+    if let Some(receiver) = &mut session.mobile_collaboration {
+        session.platform.collaboration_effects(receiver.configure(None, SessionPermission::default(), 0));
+    }
     while !session.pending_desktop_actions.is_empty() {
         session.expire_desktop_action();
     }
@@ -528,6 +587,21 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         match message.kind {
             MessageKind::CapabilityOffer => {
                 self.capabilities.receive(&message.payload)?;
+                self.platform.collaboration_negotiated(&self.capabilities);
+                let access = Access::new(&self.capabilities);
+                if self.platform.manages_collaboration()
+                    && (access.required_permission(MessageKind::AnnotationUpdate, false).is_some()
+                        || access.required_permission(MessageKind::TalkControl, false).is_some())
+                {
+                    self.mobile_collaboration = Some(CollaborationReceiver::new(access));
+                }
+            }
+            MessageKind::AnnotationUpdate | MessageKind::PenUpdate | MessageKind::TouchUpdate
+                | MessageKind::TalkControl | MessageKind::TalkFrame if self.mobile_collaboration.is_some() => {
+                self.sync_collaboration();
+                let now = self.collaboration_now();
+                let effects = self.mobile_collaboration.as_mut().unwrap().receive(&message, now)?;
+                self.platform.collaboration_effects(effects);
             }
             MessageKind::SessionPermissions | MessageKind::SessionChat | MessageKind::SessionSystemSummaryResult => {
                 let allowed_input = self.tools.allowed(SessionPermission::INPUT);
@@ -538,6 +612,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     };
                     self.platform.event(ViewerEvent::Tool(event));
                     if let Some(grants) = permissions {
+                        self.sync_collaboration();
+                        if self.talk.as_ref().is_some_and(|(revision, _, _)| self.tools.snapshot().is_none_or(|snapshot| snapshot.revision != *revision)) {
+                            self.stop_talk()?;
+                        }
                         let notice = self.tools.cancel_on_policy(self.peer);
                         self.report_recording(notice)?;
                         if allowed_input && !grants.contains(SessionPermission::INPUT) {
@@ -647,6 +725,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     }
                 }
                 self.stream = Some(result.state);
+                self.sync_collaboration();
                 if result.error.is_some() && self.pending_cursor.is_some_and(|(id, _)| Some(id) == request.cursor_request_id) {
                     // The host declined the initial settings without confirming the cursor mode.
                     self.pending_cursor = None;
@@ -693,6 +772,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 if self.pending_pause == Some(result.id) {
                     self.pending_pause = None;
                     self.paused = result.paused;
+                    self.sync_collaboration();
                     if self.paused {
                         let notice = self.tools.stop_recording(self.peer);
                         self.report_recording(notice)?;
@@ -942,6 +1022,22 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             _ => return Err(DeskError::invalid("显示器控制消息方向无效")),
         };
+        if self.mobile_collaboration.is_some()
+            && let Some(state) = state
+            && let Some(generation) = state.canvas_generation
+        {
+            if self.newest_canvas.is_some_and(|previous| generation < previous)
+                || self.last_canvas_binding.is_some_and(|(previous, binding)| {
+                    generation != previous && state.canvas_binding == Some(binding)
+                })
+            {
+                return Ok(());
+            }
+            self.newest_canvas = Some(generation);
+            if let Some(binding) = state.canvas_binding {
+                self.last_canvas_binding = Some((generation, binding));
+            }
+        }
         if let Some(previous) = self.displays.iter().find(|screen| Some(screen.id) == self.selected_display)
             && error.is_none()
             && (restarted
@@ -952,6 +1048,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             self.display_revision += 1;
             self.cancel_input_replies(false)?;
         }
+        if error.is_none() && (state.is_some() || self.selected_display != Some(selected)) {
+            self.canvas = state;
+            self.platform.collaboration_canvas(state);
+        }
         if let Some(stream) = state {
             if stream.settings.frames_per_second > 60 {
                 return Err(DeskError::invalid("显示器画质超出已协商的范围"));
@@ -961,6 +1061,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         }
         self.displays = displays;
         self.selected_display = Some(selected);
+        self.sync_collaboration();
         self.display_event(error);
         Ok(())
     }
@@ -1329,6 +1430,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.cancel_input_replies(true)?;
                 self.peer.send(&DisplayControl::Select { id: request, display_id: id }.message()?)?;
                 self.display_request = Some((request, id, Instant::now() + Duration::from_secs(15)));
+                self.sync_collaboration();
                 self.display_event(None);
                 Ok(())
             }
@@ -1468,6 +1570,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 let notice = self.tools.stop_recording(self.peer);
                 self.report_recording(notice)
             }
+            ViewerCommand::Collaboration(command) => self.collaboration_command(command),
             ViewerCommand::Tool(command) => {
                 if let Some(event) = self.tools.command(command, self.peer)? {
                     self.platform.event(ViewerEvent::Tool(event));
@@ -1476,6 +1579,123 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::Disconnect => Ok(()),
         }
+    }
+
+    fn collaboration_now(&self) -> u64 {
+        self.mobile_collaboration_started.elapsed().as_millis() as u64
+    }
+
+    fn visible_canvas(&self) -> Option<u32> {
+        let declaration = self.canvas?;
+        let identity = declaration.canvas_binding?;
+        (self.presented == Some((identity, declaration.width, declaration.height))
+            && self.stream.is_some_and(|stream| (stream.width, stream.height) == (declaration.width, declaration.height))
+            && self.display_request.is_none() && !self.paused && self.pending_pause.is_none())
+            .then(|| declaration.canvas_generation.map(|generation| generation.get())).flatten()
+    }
+
+    fn sync_collaboration(&mut self) {
+        let now = self.collaboration_now();
+        let canvas = self.visible_canvas().unwrap_or(0);
+        if let Some(receiver) = &mut self.mobile_collaboration {
+            let snapshot = self.tools.snapshot();
+            let revision = snapshot.map_or(0, |snapshot| snapshot.revision);
+            let mut local = SessionPermission::VIEW;
+            if self.annotation_consent && revision > self.annotation_withdrawn {
+                local = local | SessionPermission::ANNOTATE;
+            }
+            if self.listen_consent && revision > self.listen_withdrawn {
+                local = local | SessionPermission::TALK_TO_VIEWER;
+            }
+            let mut effects = receiver.configure(snapshot, local, canvas);
+            effects.extend(receiver.expire(now));
+            self.platform.collaboration_effects(effects);
+        }
+    }
+
+    fn collaboration_command(&mut self, command: CollaborationCommand) -> Result<()> {
+        match command {
+            CollaborationCommand::Presented(frame) => {
+                self.presented = frame;
+                self.sync_collaboration();
+                Ok(())
+            }
+            CollaborationCommand::AnnotationConsent(enabled) => {
+                if self.annotation_consent && !enabled && let Some(snapshot) = self.tools.snapshot() {
+                    self.annotation_withdrawn = snapshot.revision;
+                }
+                self.annotation_consent = enabled;
+                self.sync_collaboration();
+                Ok(())
+            }
+            CollaborationCommand::Listen(enabled) => {
+                if self.listen_consent && !enabled && let Some(snapshot) = self.tools.snapshot() {
+                    self.listen_withdrawn = snapshot.revision;
+                }
+                self.listen_consent = enabled;
+                self.sync_collaboration();
+                Ok(())
+            }
+            CollaborationCommand::TalkStart { revision, epoch, live } => {
+                let required = Access::new(&self.capabilities).required_permission(MessageKind::TalkControl, true);
+                if epoch <= self.talk_epoch || !live.load(std::sync::atomic::Ordering::Acquire)
+                    || !required.zip(self.tools.snapshot()).is_some_and(|(grant, snapshot)| snapshot.revision == revision && snapshot.permissions().contains(grant))
+                {
+                    live.store(false, std::sync::atomic::Ordering::Release);
+                    return Ok(());
+                }
+                self.stop_talk()?;
+                self.talk_epoch = epoch;
+                self.peer.send(&Packet::TalkControl(TalkControl { revision, epoch, action: TalkAction::Start }).message()?)?;
+                self.talk = Some((revision, epoch, live));
+                Ok(())
+            }
+            CollaborationCommand::TalkStop(epoch) => {
+                if self.talk.as_ref().is_some_and(|(_, active, _)| *active == epoch) {
+                    self.stop_talk()?;
+                }
+                Ok(())
+            }
+            CollaborationCommand::TalkSample { packet, captured, .. } => {
+                if let Some((revision, epoch, live)) = &self.talk
+                    && *epoch == packet.epoch().get()
+                    && live.load(std::sync::atomic::Ordering::Acquire)
+                    && captured.elapsed() < Duration::from_millis(60)
+                    && self.peer.queued_send_bytes() <= 8 * 1024
+                {
+                    self.peer.send(&Packet::TalkFrame { revision: *revision, packet }.message()?)?;
+                }
+                Ok(())
+            }
+            CollaborationCommand::Surface { surface, canvas, revision, action, points } => {
+                let Some(required) = Access::new(&self.capabilities).required_permission(surface.kind(), true) else { return Ok(()) };
+                let Some(snapshot) = self.tools.snapshot().filter(|snapshot| snapshot.permissions().contains(required)) else { return Ok(()) };
+                let revision_matches = snapshot.revision == revision
+                    || (action == SurfaceAction::End && revision > 0 && revision < snapshot.revision);
+                if !revision_matches || self.visible_canvas() != Some(canvas)
+                    || (surface == Surface::Annotation && !self.annotation_consent && action != SurfaceAction::Clear)
+                    || (required.contains(SessionPermission::INPUT) && !self.hello.as_ref().unwrap().can_control)
+                {
+                    return Ok(());
+                }
+                let sequence = &mut self.surface_sequences[surface as usize];
+                let Some(next) = sequence.checked_add(1) else { return Ok(()) };
+                let packet = Packet::Surface(surface, SurfaceUpdate { revision, sequence: next, canvas, action, points });
+                if let Ok(message) = packet.message() {
+                    *sequence = next;
+                    self.peer.send(&message)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn stop_talk(&mut self) -> Result<()> {
+        if let Some((revision, epoch, live)) = self.talk.take() {
+            live.store(false, std::sync::atomic::Ordering::Release);
+            self.peer.send(&Packet::TalkControl(TalkControl { revision, epoch, action: TalkAction::Stop }).message()?)?;
+        }
+        Ok(())
     }
 
     fn cancel_input_replies(&mut self, release: bool) -> Result<()> {

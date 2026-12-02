@@ -38,6 +38,10 @@ public final class NativeBridge {
 
     public static native String viewerPollEvents(long handle, int maxEvents);
 
+    public static native long viewerStartTalk(long handle, long revision);
+    public static native void viewerStopTalk(long handle, long epoch);
+    public static native boolean viewerSendTalkPcm(long handle, long epoch, byte[] pcm);
+    public static native float[] viewerPopTalkPcm(long handle, long epoch);
     public static native byte[] viewerPopVideoFrame(long handle);
 
     public static native boolean viewerFinishVideoFrame(long handle, long tag, boolean decoded);

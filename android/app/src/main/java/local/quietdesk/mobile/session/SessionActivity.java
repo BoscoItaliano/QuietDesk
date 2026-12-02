@@ -172,8 +172,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean comparisonConfirmed;
     private SecureCredentialStore.ApprovedConnection pendingApprovedConnection;
     private VideoSurfaceDecoder decoder;
-    private AudioTrackPlayer audioPlayer;
+    private SessionAudio sessionAudio;
+    private TextView talkButton;
+    private static final int TALK_MIC_REQUEST = 370;
+    private JSONObject collaborationCapabilities;
     private TouchInputController touchController;
+    private CollaborationSurface collaboration;
 
     private FrameLayout stageLayout;
     private FrameLayout zoomContainer;
@@ -310,7 +314,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         polling = false;
         stopApproval();
         unregisterNetworkHandoffMonitor();
-        stopAudioPlayer();
+        if (sessionAudio != null) sessionAudio.suspend();
         stopDecoder();
         if (sessionHandle != 0) {
             NativeBridge.viewerStop(sessionHandle);
@@ -399,11 +403,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
             @Override
             public boolean onTouchEvent(MotionEvent event) {
-                return touchController != null && touchController.onTouchEvent(event);
+                return (collaboration != null && collaboration.touch(event))
+                        || (touchController != null && touchController.onTouchEvent(event));
             }
 
             @Override
             public boolean onGenericMotionEvent(MotionEvent event) {
+                if (collaboration != null) collaboration.penLeft(event);
                 return (touchController != null && touchController.onGenericMotionEvent(event))
                         || super.onGenericMotionEvent(event);
             }
@@ -428,6 +434,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
         touchController = new TouchInputController(this, stageLayout, zoomContainer, cursorView, this);
 
+        collaboration = new CollaborationSurface(this, touchController, this::canInjectControl, this::sendCommandJson);
+        zoomContainer.addView(collaboration, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
@@ -446,6 +456,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         setupHiddenImeField();
         buildCenterOverlay();
         buildMouseControls();
+        buildVoiceControl();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -579,6 +590,60 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 .show();
     }
 
+    private void buildVoiceControl() {
+        talkButton = SessionWidgets.text(this, "按住说话", 14, SessionPalette.LABEL, true);
+        talkButton.setGravity(Gravity.CENTER);
+        talkButton.setPadding(dp(14), 0, dp(14), 0);
+        talkButton.setBackground(SessionWidgets.shape(this, SessionPalette.LAUNCHER, 20));
+        talkButton.setFocusable(true);
+        talkButton.setVisibility(View.GONE);
+        talkButton.setOnTouchListener((view, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> beginTalk();
+                case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> sessionAudio.stopTalking();
+                case MotionEvent.ACTION_MOVE -> {
+                    if (event.getX() < 0 || event.getX() > view.getWidth()
+                            || event.getY() < 0 || event.getY() > view.getHeight()) sessionAudio.stopTalking();
+                }
+            }
+            return true;
+        });
+        talkButton.setOnFocusChangeListener((view, focused) -> { if (!focused) sessionAudio.stopTalking(); });
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, dp(48), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        params.bottomMargin = dp(12);
+        stageLayout.addView(talkButton, params);
+        sessionAudio = new SessionAudio(this, () -> sessionHandle, this::sendCommandJson, talking -> {
+            talkButton.setText(talking ? "正在说话 · 松开停止" : "按住说话");
+            talkButton.setSelected(talking);
+        }, () -> {
+            remoteAudioEnabled = false;
+            refreshOperationsPage(true);
+        });
+    }
+
+    private boolean voiceAllowed(String lane) {
+        return connected && collaborationCapabilities != null && collaborationCapabilities.optBoolean(lane)
+                && sessionPermissions != null && allows("view") && allows(lane);
+    }
+
+    private void refreshVoicePermissions() {
+        boolean permitted = started && voiceAllowed("talkToHost");
+        if (!permitted) sessionAudio.stopTalking();
+        talkButton.setVisibility(permitted ? View.VISIBLE : View.GONE);
+        if (sessionAudio.isListening() && !voiceAllowed("talkToViewer")) sessionAudio.setListening(false);
+    }
+
+    private void beginTalk() {
+        if (!started || !hasWindowFocus() || !voiceAllowed("talkToHost")) return;
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {android.Manifest.permission.RECORD_AUDIO}, TALK_MIC_REQUEST);
+            return;
+        }
+        if (!sessionAudio.startTalking(sessionPermissions.optLong("revision"))) {
+            Toast.makeText(this, "无法开始说话，请检查麦克风和音频焦点", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void buildBottomToolbar(LinearLayout parent) {
         bottomToolbar = new LinearLayout(this);
         bottomToolbar.setOrientation(LinearLayout.VERTICAL);
@@ -643,6 +708,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
         if (sessionRow != null) {
+            collaboration.cancelGesture();
+            sessionAudio.stopTalking();
             touchController.cancelInteractions();
             virtualMouse.cancel();
             virtualMouse.setTranslationX(0);
@@ -1004,6 +1071,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void toggleViewOnly() {
         touchController.cancelInteractions();
+        collaboration.cancelGesture();
         viewOnly = !viewOnly;
         if (viewOnly) {
             sendCommandJson("{\"op\":\"releaseInput\"}");
@@ -1245,6 +1313,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         centerOverlay.setVisibility(View.GONE);
                     }
                 }));
+        decoder.setPresentationListener((owner, frame) -> {
+            if (decoder == owner) collaboration.presented(frame);
+        });
         decoder.start();
     }
 
@@ -1303,6 +1374,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
             if (display != null) videoCapabilities.put("displayRefreshHz", Math.round(display.getRefreshRate()));
             cfg.put("videoCapabilities", videoCapabilities);
             cfg.put("storageDir", clipStorage.getAbsolutePath());
+            cfg.put("collaboration", true);
+            cfg.put("collaborationMic", getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_MICROPHONE));
 
             sessionHandle = NativeBridge.viewerStart(cfg.toString());
             if (sessionHandle == 0) {
@@ -1325,6 +1398,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         int keyCode = event.getKeyCode();
+        if (talkButton != null && talkButton.hasFocus() && (keyCode == KeyEvent.KEYCODE_ENTER
+                || keyCode == KeyEvent.KEYCODE_SPACE || keyCode == KeyEvent.KEYCODE_DPAD_CENTER)) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) beginTalk();
+            if (event.getAction() == KeyEvent.ACTION_UP) sessionAudio.stopTalking();
+            return true;
+        }
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP
                 || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
                 || keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) {
@@ -1608,6 +1687,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     protected void onStart() {
         super.onStart();
         started = true;
+        refreshVoicePermissions();
         startWhenVisible();
         if (sessionHandle != 0) {
             sendCommandJson("{\"op\":\"idle\",\"idle\":false}");
@@ -1623,8 +1703,29 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (!focused && collaboration != null) {
+            collaboration.cancelGesture();
+            sessionAudio.stopTalking();
+            touchController.cancelInteractions();
+            touchController.releasePointerCaptureIfHeld();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        collaboration.cancelGesture();
+        sessionAudio.suspend();
+        remoteAudioEnabled = false;
+        super.onPause();
+    }
+
+    @Override
     protected void onStop() {
+        collaboration.cancelGesture();
         started = false;
+        refreshVoicePermissions();
         if (sessionHandle != 0) sendCommandJson("{\"op\":\"stopRecording\"}");
         chat.close();
         closeSystemSummary();
@@ -1651,7 +1752,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         uiHandler.removeCallbacksAndMessages(null);
         stopApproval();
         unregisterNetworkHandoffMonitor();
-        stopAudioPlayer();
+        if (sessionAudio != null) sessionAudio.suspend();
         stopDecoder();
         if (sessionHandle != 0) {
             NativeBridge.viewerStop(sessionHandle);
@@ -1730,8 +1831,23 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         showSystemSummary(ev);
                         break;
                     }
+                    case "collaborationCapabilities":
+                        collaborationCapabilities = ev;
+                        collaboration.capabilities(ev);
+                        refreshVoicePermissions();
+                        refreshOperationsPage(true);
+                        break;
+                    case "collaborationVoice":
+                        sessionAudio.voiceEpoch(ev.optLong("epoch"));
+                        break;
+                    case "collaborationCanvas": collaboration.declare(ev.optJSONObject("state")); break;
+                    case "collaborationDraw": collaboration.drawPeer(ev.optJSONArray("points")); break;
+                    case "collaborationClear": collaboration.clearPeer(); break;
                     case "sessionPermissions": {
                         sessionPermissions = ev.isNull("sessionID") ? null : ev;
+                        collaboration.permissions(sessionPermissions);
+                        sessionAudio.stopTalking();
+                        refreshVoicePermissions();
                         chat.permission(sessionPermissions != null && allows("chat"));
                         if (sessionPermissions == null || !allows("systemSummary")) closeSystemSummary();
                         if (!canInjectControl()) {
@@ -1743,7 +1859,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         break;
                     }
                     case "connected": {
+                        collaborationCapabilities = null;
                         sessionPermissions = null;
+                        refreshVoicePermissions();
                         supportsSystemSummary = false;
                         supportsChat = false;
                         supportsRecording = false;
@@ -1795,6 +1913,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         break;
                     }
                     case "control": {
+                        if (!ev.optBoolean("canControl")) collaboration.cancelGesture();
                         if (hostCanControl && !ev.optBoolean("canControl", false)) {
                             touchController.cancelInteractions();
                         }
@@ -1855,6 +1974,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         break;
                     }
                     case "displays": {
+                        collaboration.pendingDisplay(!ev.isNull("pending"));
                         remoteDisplays.clear();
                         JSONArray arr = ev.optJSONArray("displays");
                         if (arr != null) {
@@ -1881,12 +2001,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         break;
                     }
                     case "audio": {
-                        remoteAudioEnabled = ev.optBoolean("enabled", false);
-                        if (remoteAudioEnabled) {
-                            startAudioPlayer();
-                        } else {
-                            stopAudioPlayer();
-                        }
+                        boolean enabled = ev.optBoolean("enabled");
+                        sessionAudio.systemReply(enabled, ev.optBoolean("pending"));
+                        remoteAudioEnabled = enabled && sessionAudio.wantsSystem();
                         String err = ev.isNull("error") ? null : ev.optString("error", null);
                         if (err != null && !err.isEmpty()) {
                             Toast.makeText(this, "音频提示：" + err, Toast.LENGTH_SHORT).show();
@@ -2056,30 +2173,22 @@ public final class SessionActivity extends Activity implements TouchInputControl
     // MARK: - M-WP4 Audio, Displays, Quality, Effects, Unlock & Clipboard/Files
 
     private void toggleRemoteAudio() {
-        if (!supportsRemoteAudio || sessionHandle == 0) {
-            return;
-        }
-        try {
-            JSONObject cmd = new JSONObject();
-            cmd.put("op", "remoteAudio");
-            cmd.put("enabled", !remoteAudioEnabled);
-            NativeBridge.viewerCommand(sessionHandle, cmd.toString());
-        } catch (Exception ignored) {
+        if (supportsRemoteAudio && sessionHandle != 0) {
+            if (!sessionAudio.setSystem(!sessionAudio.wantsSystem())) showAudioFocusUnavailable();
+            if (!sessionAudio.wantsSystem()) remoteAudioEnabled = false;
+            refreshOperationsPage(true);
         }
     }
 
-    private void startAudioPlayer() {
-        if (audioPlayer == null && sessionHandle != 0) {
-            audioPlayer = new AudioTrackPlayer(this, sessionHandle);
-            audioPlayer.start();
+    private void togglePeerVoice() {
+        if (voiceAllowed("talkToViewer")) {
+            if (!sessionAudio.setListening(!sessionAudio.isListening())) showAudioFocusUnavailable();
+            refreshOperationsPage(true);
         }
     }
 
-    private void stopAudioPlayer() {
-        if (audioPlayer != null) {
-            audioPlayer.stop();
-            audioPlayer = null;
-        }
+    private void showAudioFocusUnavailable() {
+        Toast.makeText(this, "当前无法取得音频焦点", Toast.LENGTH_SHORT).show();
     }
 
     private void buildOperationsPanel() {
@@ -2229,7 +2338,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
         LinearLayout tiles = new LinearLayout(this);
         addTile(tiles, "退出远控", R.drawable.qd_session_exit, false, this::requestDisconnect);
         addTile(tiles, "旋转屏幕", R.drawable.qd_session_rotate, false, this::rotateSession);
-        if (supportsRemoteAudio) addTile(tiles, "声音", R.drawable.qd_session_audio, remoteAudioEnabled, this::toggleRemoteAudio);
+        if (collaboration.canDraw()) {
+            addTile(tiles, "标注", R.drawable.qd_session_tools, collaboration.isDrawing(), () -> {
+                boolean enabled = !collaboration.isDrawing();
+                collaboration.setDrawing(enabled);
+                if (enabled) closeOperations(); else refreshOperationsPage(true);
+            });
+            if (collaboration.isDrawing()) addTile(tiles, "清除标注", R.drawable.qd_session_tools, false, collaboration::clearInk);
+        }
+        if (supportsRemoteAudio) addTile(tiles, "系统声音", R.drawable.qd_session_audio, sessionAudio.wantsSystem(), this::toggleRemoteAudio);
+        if (voiceAllowed("talkToViewer")) addTile(tiles, "接收语音", R.drawable.qd_session_audio, sessionAudio.isListening(), this::togglePeerVoice);
         if (hostCanControl) addTile(tiles, "仅观看", R.drawable.qd_session_eye, viewOnly, this::toggleViewOnly);
         addTile(tiles, "全屏", R.drawable.qd_session_fullscreen, false, () -> setToolsExpanded(false));
         tileScroll.addView(tiles);
@@ -2251,6 +2369,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 if (mode != touchController.getTouchMode()) {
                     virtualMouse.cancel();
                     expandedVirtualMouse = false;
+                    collaboration.cancelGesture();
                     touchController.setTouchMode(mode);
                     updateSessionChrome();
                     refreshOperationsPage(true);
@@ -2424,6 +2543,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void selectDisplay(long id) {
+        collaboration.pendingDisplay(true);
         try {
             JSONObject cmd = new JSONObject();
             cmd.put("op", "selectDisplay");
@@ -3013,10 +3133,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void clearDisconnectedSessionUi() {
+        collaboration.reset();
+        collaborationCapabilities = null;
         touchController.cancelInteractions();
         virtualMouse.cancel();
         closeOperations();
         connected = false;
+        refreshVoicePermissions();
         pictureReady = false;
         mediaCommitted = false;
         remoteAudioEnabled = false;
@@ -3026,20 +3149,21 @@ public final class SessionActivity extends Activity implements TouchInputControl
         hideSoftKeyboard();
         touchController.releasePointerCaptureIfHeld();
         cursorView.setCursorVisible(false);
-        stopAudioPlayer();
+        if (sessionAudio != null) sessionAudio.suspend();
         updateSessionChrome();
     }
 
     private void applyAspectFitLayout() {
         int containerW = stageLayout.getWidth();
         int containerH = stageLayout.getHeight();
+        collaboration.geometry(videoWidth, videoHeight);
         if (containerW <= 0 || containerH <= 0 || videoWidth <= 0 || videoHeight <= 0) {
             return;
         }
         double scale = Math.min((double) containerW / videoWidth, (double) containerH / videoHeight);
         int targetW = Math.max(2, (int) Math.round(videoWidth * scale));
         int targetH = Math.max(2, (int) Math.round(videoHeight * scale));
-        for (View v : new View[] {surfaceView, cursorView}) {
+        for (View v : new View[] {surfaceView, cursorView, collaboration}) {
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) v.getLayoutParams();
             if (lp.width != targetW || lp.height != targetH) {
                 lp.width = targetW;
@@ -3070,6 +3194,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void stopDecoder() {
+        if (collaboration != null) collaboration.presented(null);
         if (decoder != null) {
             decoder.stop();
             decoder = null;

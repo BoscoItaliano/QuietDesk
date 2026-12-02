@@ -273,6 +273,10 @@ pub(crate) struct ViewerTools {
 }
 
 impl ViewerTools {
+    pub fn snapshot(&self) -> Option<SessionPermissionSnapshot> {
+        self.mirror.snapshot()
+    }
+
     pub fn allowed(&self, permission: SessionPermission) -> bool {
         self.mirror.snapshot().is_some_and(|snapshot| snapshot.permissions().contains(permission))
     }

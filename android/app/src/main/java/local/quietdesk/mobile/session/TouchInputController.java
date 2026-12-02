@@ -521,7 +521,7 @@ public final class TouchInputController {
         zoomContainer.setTranslationY(panOffsetY);
     }
 
-    private double[] viewToNormalized(float viewX, float viewY) {
+    double[] viewToNormalized(float viewX, float viewY) {
         float cx = stageView.getWidth() * 0.5f;
         float cy = stageView.getHeight() * 0.5f;
         float unzoomedX = (viewX - panOffsetX - cx) / zoomScale + cx;
