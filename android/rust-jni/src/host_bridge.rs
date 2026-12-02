@@ -389,7 +389,7 @@ impl HostSessionPolicy {
         if clipboard {
             grants = grants | CLIPBOARD;
         }
-        if allow_control {
+        if allow_control && !self.authorization.deny_control() {
             grants = grants | SessionPermission::INPUT;
             if lock_screen {
                 grants = grants | SessionPermission::POWER;
@@ -930,6 +930,17 @@ enum Authorization {
 }
 
 impl Authorization {
+    fn organization(&self) -> Option<&Arc<quietdesk_core::organization_session::OrganizationGrant>> {
+        match self {
+            Self::Account(grant) => grant.organization.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn deny_control(&self) -> bool {
+        self.organization().is_some_and(|grant| grant.deny_control())
+    }
+
     fn matches(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Manual(a), Self::Manual(b)) => a == b,
@@ -1253,6 +1264,13 @@ async fn serve_mobile_host(
             _ => None,
         };
 
+        let organization_session = if let Some(organization) = authorization.organization() {
+            let Some(session) = organization.begin() else { continue };
+            Some(session)
+        } else {
+            None
+        };
+
         let (allow_control, clipboard_enabled) = {
             let guard = instance.shared.lock().unwrap();
             (guard.allow_control, guard.clipboard_enabled)
@@ -1273,6 +1291,7 @@ async fn serve_mobile_host(
         let observed_udp = instance.clone();
         let connections = HostConnections {
             auxiliary: Some(aux_rx),
+            deny_control: authorization.deny_control(),
             routed_auxiliary: None,
             datagram: local_addr,
             datagram_observer: Some(Arc::new(move |active, _| {
@@ -1450,6 +1469,7 @@ async fn serve_mobile_host(
         };
         ingress.reset_transports();
         peer.finished().await;
+        drop(organization_session);
         if let Some(session) = &mut id_session {
             session.finish("ok");
         }

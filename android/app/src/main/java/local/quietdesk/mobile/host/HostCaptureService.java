@@ -123,7 +123,7 @@ public final class HostCaptureService extends Service {
     public record MappingApproval(String id, String address) {}
 
     public record AccountApproval(String id, String deviceName, long deviceId, String mode, String accountName,
-                                  AccountVisitor visitor, boolean canTrust) {}
+                                  AccountVisitor visitor, boolean canTrust, boolean viewOnly) {}
 
     private static AccountVisitor visitor(JSONObject event) {
         JSONObject data = event.optJSONObject("visitor");
@@ -898,7 +898,7 @@ public final class HostCaptureService extends Service {
                         AccountApproval request = "accountApproval".equals(type)
                                 ? new AccountApproval(id, ev.getString("deviceName"), ev.getLong("deviceId"),
                                         ev.optString("mode", "account"), ev.optString("account"),
-                                        visitor(ev), ev.optBoolean("canTrust")) : null;
+                                        visitor(ev), ev.optBoolean("canTrust"), ev.optBoolean("viewOnly")) : null;
                         if (request != null) {
                             awaitingLocalConsent = true;
                             QuietDeskAccessibilityService.cancelActiveGesture();

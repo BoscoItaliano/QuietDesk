@@ -947,9 +947,12 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         approvalId = next.id();
         String deviceId = groupedID(next.deviceId());
         boolean code = "code".equals(next.mode());
+        boolean organization = "organization".equals(next.mode());
+        String access = next.viewOnly() ? "仅观看桌面" : "连接桌面";
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
-                .setTitle(code ? "验证设备 ID 连接" : "同账号设备请求连接")
-                .setMessage(code ? "「" + next.deviceName() + "」（账号 " + next.accountName() + "，设备 ID "
+                .setTitle(organization ? "团队设备请求连接" : code ? "验证设备 ID 连接" : "同账号设备请求连接")
+                .setMessage(organization ? "团队设备「" + next.deviceName() + "」（" + deviceId + "）请求"
+                        + access + "，此批准仅本次有效。" : code ? "「" + next.deviceName() + "」（账号 " + next.accountName() + "，设备 ID "
                         + deviceId + "）请求远程此设备。验证码已核对正确。"
                         : "「" + next.deviceName() + "」（" + deviceId + "）请求连接此设备。它与此设备登录了同一账号。")
                 .setPositiveButton(next.canTrust() ? "仅本次允许" : (code ? "同意" : "允许"),
