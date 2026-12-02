@@ -62,8 +62,10 @@ def package(app_source, output, version, build, revision, leaf, credentials):
         raise ValueError("Unexpected macOS application name")
     name = "QuietDeskAssist" if assist else "QuietDesk"
     identifier = "local.quietdesk.assist" if assist else "local.quietdesk.app"
-    helper_name = "QuietDeskAssistKernel" if assist else "QuietDeskTailnet"
-    helper_id = "local.quietdesk.assist.kernel" if assist else "local.quietdesk.tailnet"
+    helper_identities = ({"QuietDeskAssistKernel": "local.quietdesk.assist.kernel"} if assist else {
+        "QuietDeskTailnet": "local.quietdesk.tailnet",
+        "QuietDeskManagedMac": "local.quietdesk.managed-mac",
+    })
     filename = f"{name}-{version}-macOS-universal-notarized"
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".notarize-", dir=output) as temporary:
@@ -85,16 +87,17 @@ def package(app_source, output, version, build, revision, leaf, credentials):
             info["QuietDeskUpdatePublicKeys"] = []
             plist.write_bytes(plistlib.dumps(info))
 
-        helper = app / "Contents/Helpers" / helper_name
+        helpers = {app / "Contents/Helpers" / binary: code_id for binary, code_id in helper_identities.items()}
         architectures = ("arm64", "x86_64")
-        for binary in (app / "Contents/MacOS" / name, helper):
+        for binary in (app / "Contents/MacOS" / name, *helpers):
             if set(run("xcrun", "lipo", "-archs", binary, capture=True).split()) != set(architectures):
                 raise ValueError(f"{binary.name} must be Universal")
         sign = ("codesign", "--force", "--timestamp", "--sign", leaf)
-        run(*sign, "--options", "runtime", "--identifier", helper_id, helper)
+        for helper, code_id in helpers.items():
+            run(*sign, "--options", "runtime", "--identifier", code_id, helper)
+            verify_signature(helper, code_id, leaf, architectures)
         entitlements = () if assist else ("--entitlements", ROOT / "scripts/macos-release-entitlements.plist")
         run(*sign, "--options", "runtime", *entitlements, app)
-        verify_signature(helper, helper_id, leaf, architectures)
         verify_signature(app, identifier, leaf, architectures, bundle=True)
 
         def zip_app(path):

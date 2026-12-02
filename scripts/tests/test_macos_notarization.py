@@ -76,6 +76,34 @@ class NotarizedPackagingTests(unittest.TestCase):
             with zipfile.ZipFile(archive_path) as archive:
                 self.assertEqual(archive.read("fixture-ticket"), b"True")
 
+    def test_main_app_signs_and_verifies_both_nested_helpers_before_submission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = root / "QuietDesk.app"
+            contents = app / "Contents"
+            contents.mkdir(parents=True)
+            rev = "a" * 40
+            (contents / "Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleIdentifier": "local.quietdesk.app", "CFBundleExecutable": "QuietDesk",
+                "CFBundleShortVersionString": "0.8.0", "CFBundleVersion": "31", "QuietDeskBuildRevision": rev,
+            }))
+            signed = []
+            def fake_run(*command, capture=False):
+                if command[:2] == ("ditto", "-c"):
+                    raise StopIteration
+                if command[0] == "ditto":
+                    shutil.copytree(command[-2], command[-1])
+                elif command[:3] == ("xcrun", "lipo", "-archs"):
+                    return "arm64 x86_64"
+                elif command[0] == "codesign":
+                    signed.append(command[-1].name)
+                return ""
+            with patch.object(module, "run", side_effect=fake_run), patch.object(module, "verify_signature") as verified:
+                with self.assertRaises(StopIteration):
+                    module.package(app, root / "out", "0.8.0", 31, rev, "B" * 40, ())
+            self.assertEqual(signed, ["QuietDeskTailnet", "QuietDeskManagedMac", "QuietDesk.app"])
+            self.assertEqual([call.args[0].name for call in verified.call_args_list], signed)
+
     def test_timestamp_is_required_on_each_slice(self):
         def fake_run(*command, capture=False):
             if command[:2] == ("codesign", "--display"):
