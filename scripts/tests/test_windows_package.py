@@ -50,7 +50,7 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
         stub_hex = synthetic_pe(stub_machine, subsystem=2, pe32_plus=False).hex()
         script.write_text(
             "#!/usr/bin/env python3\n"
-            "import pathlib, sys\n"
+            "import hashlib, pathlib, sys\n"
             "defines = {}\n"
             "for arg in sys.argv[1:]:\n"
             "    if arg.startswith('/D') and '=' in arg:\n"
@@ -59,8 +59,9 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
             "assert pathlib.Path(defines['BinaryPath']).is_file()\n"
             "suffix = '-Managed' if 'ManagedServicePath' in defines else ''\n"
             "if suffix:\n"
-            "    assert pathlib.Path(defines['ManagedServicePath']).is_file()\n"
-            "    assert pathlib.Path(defines['ManagedMachinePath']).is_file()\n"
+            "    assert defines['ManagedPublisher'] == 'A' * 40\n"
+            "    for path, digest in [('BinaryPath', 'ManagedAppHash'), ('ManagedServicePath', 'ManagedServiceHash'), ('ManagedMachinePath', 'ManagedMachineHash')]:\n"
+            "        assert hashlib.sha256(pathlib.Path(defines[path]).read_bytes()).hexdigest() == defines[digest]\n"
             "    assert any(arg.startswith('/Smanaged=') for arg in sys.argv[1:])\n"
             "out = pathlib.Path(defines['OutputDir']) / f\"QuietDesk-{defines['MyAppVersion']}-Windows-{defines['TargetArch']}{suffix}-Setup.exe\"\n"
             f"out.write_bytes(bytes.fromhex('{stub_hex}'))\n",
@@ -125,7 +126,7 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
             },
         )
 
-    def test_managed_build_signs_all_payloads_and_keeps_portable_archive(self):
+    def test_managed_build_signs_and_pins_all_payloads_and_keeps_portable_archive(self):
         dist = self.work / "dist"
         for arch, machine in module.EXPECTED_EXE_MACHINE.items():
             portable = self.make_portable_zip(dist, "0.8.0", arch, synthetic_pe(machine))
@@ -134,8 +135,14 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
             service.write_bytes(synthetic_pe(machine))
             service.with_name("QuietDeskMachine.exe").write_bytes(synthetic_pe(machine, subsystem=3))
         portable_before = portable.read_bytes()
-        signing = Mock()
+        signing = Mock(thumbprint="A" * 40)
         signing.inno_argument.return_value = "/Smanaged=fixture $f"
+
+        def simulate_authenticode(path, *_):
+            path.write_bytes(path.read_bytes() + b"synthetic Authenticode")
+
+        signing.sign_component.side_effect = simulate_authenticode
+        signing.sign.side_effect = simulate_authenticode
 
         installers, checksums = module.build_installers(
             dist_dir=dist, version="0.8.0", build=31, iscc_path=self.make_fake_iscc(), managed_signing=signing,
@@ -157,7 +164,7 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
         service = dist / "managed-input" / "arm64" / "QuietDeskManagedService.exe"
         service.parent.mkdir(parents=True)
         service.write_bytes(synthetic_pe(0x8664))
-        signing = Mock()
+        signing = Mock(thumbprint="A" * 40)
         with self.assertRaisesRegex(ValueError, "0xaa64"):
             module.build_installers(
                 dist_dir=dist, version="0.8.0", build=31, arches=("arm64",),
@@ -172,7 +179,7 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
         service.parent.mkdir(parents=True)
         service.write_bytes(synthetic_pe(0x8664))
         service.with_name("QuietDeskMachine.exe").write_bytes(synthetic_pe(0x8664, subsystem=3))
-        signing = Mock()
+        signing = Mock(thumbprint="A" * 40)
         signing.inno_argument.return_value = "/Smanaged=fixture $f"
         signing.verify.side_effect = ValueError("unexpected signer")
 
