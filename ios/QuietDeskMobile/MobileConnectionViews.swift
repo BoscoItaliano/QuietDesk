@@ -2,6 +2,7 @@
 import QuietDeskCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct MobileRootView: View {
     private enum Tab: String, CaseIterable {
@@ -36,7 +37,7 @@ struct MobileRootView: View {
     }
 
     private enum Sheet: Hashable, Identifiable {
-        case editor, invite, scanner, help, relay, tailnet, portMapping, update
+        case editor, invite, scanner, help, relay, tailnet, portMapping, update, diagnostics
         case account(MobileEnrollmentLink?)
         case accountLines
         case idConnection(AccountAddress?, recordID: UUID?)
@@ -534,6 +535,8 @@ struct MobileRootView: View {
                         settingsRow("账号", symbol: "person.crop.circle", item: .account(nil))
                         Rectangle().fill(MobilePalette.line).frame(height: 1)
                         settingsRow("检查更新", symbol: "arrow.up.circle", item: .update)
+                        Rectangle().fill(MobilePalette.line).frame(height: 1)
+                        settingsRow("匿名诊断报告", symbol: "doc.text.magnifyingglass", item: .diagnostics)
                     }
                     .mobileCard()
                 }
@@ -625,6 +628,8 @@ struct MobileRootView: View {
             }
         case .portMapping:
             MobilePortMappingSheet(manager: viewModel.portMappings, savedRecords: viewModel.savedRecords, account: account)
+        case .diagnostics:
+            MobileDiagnosticExportSheet()
         case .update:
             MobileUpdateSheet(updater: viewModel.updater)
         case .account(let link):
@@ -1152,4 +1157,63 @@ private struct ConnectionHelpSheet: View {
         .presentationDetents([.medium, .large])
     }
 }
+private struct MobileDiagnosticExportSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var document: ReportDocument?
+    @State private var exporting = false
+    @State private var notice: String?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("最近一次主控连接。未采集的字段留空，GPU 使用率为未知。要删除已保存的报告，请在「文件」中长按该报告并选取「删除」。")
+                    if let document {
+                        Text(String(decoding: document.data, as: UTF8.self))
+                            .font(.system(.footnote, design: .monospaced))
+                    }
+                    if let notice { Text(notice) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+            .navigationTitle("匿名诊断报告")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存…") { exporting = true }
+                        .disabled(document == nil)
+                }
+            }
+        }
+        .task {
+            guard document == nil else { return }
+            do {
+                let report = DiagnosticExportRecorder.snapshot(platform: .iOS, environment: MobileViewerSession.diagnosticEnvironment)
+                document = ReportDocument(data: try report.json())
+            } catch { notice = "无法生成诊断报告。" }
+        }
+        .fileExporter(isPresented: $exporting, document: document, contentType: .json, defaultFilename: "QuietDesk-Diagnostics.json") { result in
+            switch result {
+            case .success: notice = "报告已保存。"
+            case .failure: notice = "报告未保存，请检查位置与可用空间。"
+            }
+        }
+    }
+
+    private struct ReportDocument: FileDocument {
+        static let readableContentTypes: [UTType] = [.json]
+        let data: Data
+        init(data: Data) { self.data = data }
+        init(configuration: ReadConfiguration) throws {
+            guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
+            self.data = data
+        }
+        func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+            FileWrapper(regularFileWithContents: data)
+        }
+    }
+}
+
 #endif

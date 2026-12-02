@@ -59,6 +59,7 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import local.quietdesk.mobile.DiagnosticReport;
 import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.account.AccountAddress;
@@ -206,6 +207,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private long appliedLongestEdge = 1920;
     private long appliedFps = 60;
     private long appliedMbps = 12;
+    private DiagnosticReport diagnosticReport;
     private double latestRttMs = -1;
     private boolean connected;
     private boolean hostCanControl;
@@ -328,6 +330,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             return;
         }
 
+        diagnosticReport = DiagnosticReport.begin();
         activeSessionCount++;
         buildUi();
         enterImmersiveFullscreen();
@@ -399,6 +402,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                             () -> runOnUiThread(() -> {
                                 if (connected) {
                                     pictureReady = true;
+                                    if (decoder != null) diagnosticReport.frame(videoWidth, videoHeight, decoder.currentCodec());
                                     centerOverlay.setVisibility(View.GONE);
                                 }
                             }));
@@ -1105,6 +1109,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         try {
             approvalHandle = NativeBridge.approvalStart(viewerConfig().toString());
             if (approvalHandle == 0) {
+                diagnosticReport.end(true);
                 showOverlay("无法发起授权", "请检查被控端地址或中继连接设置。", null, null, "返回");
                 return;
             }
@@ -1114,8 +1119,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
             showOverlay("等待对方同意连接", "正在向被控设备发起授权请求。", null, null, "取消连接");
             uiHandler.post(approvalPollTask);
         } catch (IllegalArgumentException e) {
+            diagnosticReport.end(true);
             showOverlay("中继节点不可用", e.getMessage(), null, null, "返回");
         } catch (JSONException e) {
+            diagnosticReport.end(true);
             showOverlay("无法发起授权", "连接设置无效。", null, null, "返回");
         }
     }
@@ -1144,11 +1151,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 default:
                     String reason = status.optString("reason", "被控端未完成确认。");
                     stopApproval();
+                    diagnosticReport.end(true);
                     showOverlay("连接未获授权", reason, "重新申请", this::startApproval, "返回");
                     return false;
             }
         } catch (JSONException e) {
             stopApproval();
+            diagnosticReport.end(true);
             showOverlay("连接未获授权", "无法读取被控端的授权状态。", "重新申请", this::startApproval, "返回");
             return false;
         }
@@ -1218,6 +1227,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
             sessionHandle = NativeBridge.viewerStart(cfg.toString());
             if (sessionHandle == 0) {
+                diagnosticReport.end(true);
                 showOverlay("无法启动会话", accountViewer ? "无法初始化账号连接" : "连接配置或中继密钥无效，请检查地址与配对码", null, null, "返回");
                 return;
             }
@@ -1225,6 +1235,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             polling = true;
             uiHandler.post(pollTask);
         } catch (Exception e) {
+            diagnosticReport.end(true);
             showOverlay("启动异常", e.getMessage(), null, null, "返回");
         }
     }
@@ -1550,6 +1561,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             activeSessionCount--;
         }
         lastSessionEndedElapsedMs = android.os.SystemClock.elapsedRealtime();
+        if (diagnosticReport != null) diagnosticReport.end(false);
         super.onDestroy();
     }
 
@@ -1608,6 +1620,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         supportsTypeText = ev.optBoolean("typeText", false);
                         supportsInputActions = ev.optBoolean("inputActions", false);
                         supportsRemoteAudio = ev.optBoolean("remoteAudio", false);
+                        diagnosticReport.connected(hostCanControl, supportsLiveSettings, supportsRemoteAudio);
                         supportsClipboardSync = ev.optBoolean("clipboardSync", false);
                         supportsSessionEffects = ev.optBoolean("sessionEffects", false);
                         supportsSessionLock = ev.optBoolean("sessionLock", false);
@@ -1847,10 +1860,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     }
                     case "rtt": {
                         latestRttMs = ev.optDouble("milliseconds", -1);
+                        diagnosticReport.roundTrip(latestRttMs);
                         updatePanelStatus();
                         break;
                     }
                     case "reconnecting": {
+                        diagnosticReport.reconnecting();
                         clearDisconnectedSessionUi();
                         int attempt = ev.optInt("attempt", 1);
                         int secs = Math.max(1, (int) Math.ceil(ev.optDouble("delaySeconds", 1.0)));
@@ -1867,12 +1882,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         break;
                     }
                     case "retryDeferred": {
+                        diagnosticReport.reconnecting();
                         clearDisconnectedSessionUi();
                         showOverlay("等待重新连接", ev.optString("reason", ""),
                                 "立即重连", () -> sendCommandJson("{\"op\":\"retryNow\"}"), "返回");
                         break;
                     }
                     case "ended": {
+                        diagnosticReport.end(!ev.optBoolean("localStop") && !ev.optBoolean("hostEnded"));
                         clearDisconnectedSessionUi();
                         boolean canRetry = ev.optBoolean("retryable", false)
                                 && !ev.optBoolean("localStop", false) && !ev.optBoolean("hostEnded", false);
@@ -2632,6 +2649,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void updateRelayPath(String state, boolean viaTailnet) {
         if (viaTailnet) {
+            diagnosticReport.route(DiagnosticReport.Route.tailnet);
             String name = state.startsWith("headscale") ? "Headscale" : "Tailscale";
             String mode = state.substring(Math.min(name.length(), state.length()));
             if (mode.equals("Direct")) {
@@ -2644,13 +2662,21 @@ public final class SessionActivity extends Activity implements TouchInputControl
             return;
         }
         relayPathStatus = switch (state) {
-            case "directHost" -> "打洞直连 · 局域网";
-            case "directSrflx", "directPrflx" -> "打洞直连 · P2P";
-            case "checking" -> "中继 · 正在探测直连";
-            case "relayFaster", "relay", "unreachable" -> "自建中继";
-            case "direct" -> "";
+            case "directHost" -> relayDiagnosticPath("打洞直连 · 局域网");
+            case "directSrflx", "directPrflx" -> relayDiagnosticPath("打洞直连 · P2P");
+            case "checking" -> relayDiagnosticPath("中继 · 正在探测直连");
+            case "relayFaster", "relay", "unreachable" -> relayDiagnosticPath("自建中继");
+            case "direct" -> {
+                diagnosticReport.route(DiagnosticReport.Route.direct);
+                yield "";
+            }
             default -> relayPathStatus;
         };
+    }
+
+    private String relayDiagnosticPath(String label) {
+        diagnosticReport.route(DiagnosticReport.Route.relay);
+        return label;
     }
 
     private String liveRouteLabel() {

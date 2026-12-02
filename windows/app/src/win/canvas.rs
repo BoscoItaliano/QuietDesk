@@ -74,6 +74,7 @@ enum Notice {
 }
 
 struct Mailbox {
+    diagnostic: Arc<super::diagnostic_export::Recording>,
     local_identity: Option<DeviceIdentity>,
     window: isize,
     events: Mutex<VecDeque<Notice>>,
@@ -101,6 +102,10 @@ impl ViewerSink for Mailbox {
     }
     fn local_identity(&self) -> Option<&DeviceIdentity> {
         self.local_identity.as_ref()
+    }
+
+    fn diagnostic_control_route(&self, route: super::app::DiagnosticControlRoute) {
+        self.diagnostic.control_route(route);
     }
 
     fn event(&self, event: ViewerEvent) {
@@ -197,6 +202,7 @@ pub(super) struct ViewerWindow {
 }
 
 struct Canvas {
+    diagnostic: Arc<super::diagnostic_export::Recording>,
     host_details: Weak<Cell<Option<ConnectedHost>>>,
     window: HWND,
     owner: HWND,
@@ -207,6 +213,8 @@ struct Canvas {
     target: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
     bitmap: Option<(ID2D1Bitmap, usize, usize)>,
     uploaded_serial: Option<u64>,
+    presented_serial: Option<u64>,
+    uploaded_codec: Option<quietdesk_core::messages::VideoCodec>,
     uploaded_display: Option<DisplayGeometry>,
     presented_display: Option<DisplayGeometry>,
     displays: DisplayMenu,
@@ -328,7 +336,9 @@ pub(super) fn open(
         };
         let (commands, queue) = unbounded_channel();
         let frame = Arc::new(Mutex::new(Frame::default()));
+        let diagnostic = Arc::new(super::diagnostic_export::Recording::begin());
         let mailbox = Arc::new(Mailbox {
+            diagnostic: diagnostic.clone(),
             local_identity,
             window: window.0 as isize,
             events: Mutex::new(VecDeque::new()),
@@ -345,6 +355,7 @@ pub(super) fn open(
         let enabled = *auto_reconnect.borrow_and_update();
         let host_details = Rc::new(Cell::new(None));
         let canvas = Box::new(Canvas {
+            diagnostic,
             host_details: Rc::downgrade(&host_details),
             window,
             owner,
@@ -355,6 +366,8 @@ pub(super) fn open(
             target: None,
             bitmap: None,
             uploaded_serial: None,
+            presented_serial: None,
+            uploaded_codec: None,
             uploaded_display: None,
             presented_display: None,
             displays,
@@ -890,6 +903,7 @@ impl Canvas {
                     };
                     if copied {
                         self.uploaded_serial = Some(frame.serial);
+                        self.uploaded_codec = frame.codec;
                         self.uploaded_display = frame.display;
                         self.drawn_stream = frame.stream;
                     }
@@ -937,6 +951,10 @@ impl Canvas {
                 self.target = None;
                 self.bitmap = None;
             } else if painted {
+                if let Some((_, width, height)) = self.bitmap.as_ref().filter(|_| self.presented_serial != self.uploaded_serial) {
+                    self.presented_serial = self.uploaded_serial;
+                    self.diagnostic.frame(*width, *height, self.uploaded_codec);
+                }
                 let changed_display = self.presented_display != self.uploaded_display;
                 self.presented_display = self.uploaded_display;
                 if self.connected && fresh {
@@ -1057,6 +1075,7 @@ impl Canvas {
     }
 
     unsafe fn retry_event(&mut self, status: RetryStatus, serial: u64) {
+        self.diagnostic.reconnecting();
         unsafe {
             self.connected = false;
             self.supports_input_actions = false;
@@ -1157,6 +1176,7 @@ impl Canvas {
                 can_control,
                 stream,
                 session_pause,
+                live_settings,
                 input_actions,
                 relative_mouse,
                 trackpad_gestures,
@@ -1170,6 +1190,7 @@ impl Canvas {
                         self.retry_panel.visible(false);
                     }
                 }
+                self.diagnostic.connected(stream, can_control, live_settings, remote_audio);
                 self.name = name;
                 self.connected = true;
                 self.can_control = can_control;
@@ -1207,6 +1228,7 @@ impl Canvas {
                 }
             }
             ViewerEvent::Stream { stream, error } => {
+                self.diagnostic.stream(stream);
                 self.chrome.set_stream(stream);
                 match error {
                     Some(error) => self.set_status(&format!("画质调整失败：{error}")),
@@ -1271,7 +1293,10 @@ impl Canvas {
                     self.set_status("未能确认远端键盘状态，请点击远端输入位置后重试");
                 }
             }
-            ViewerEvent::RoundTrip(milliseconds) => self.chrome.set_latency(milliseconds),
+            ViewerEvent::RoundTrip(milliseconds) => {
+                self.diagnostic.round_trip(milliseconds);
+                self.chrome.set_latency(milliseconds);
+            }
             ViewerEvent::MediaCommitted(_) => {}
             ViewerEvent::Audio { enabled, pending, error } => {
                 self.audio_playing = enabled;
@@ -1500,6 +1525,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             }
             WM_SESSION_ENDED => {
                 let Some(end) = canvas.mailbox.ended.lock().unwrap().take() else { return LRESULT(0) };
+                canvas.diagnostic.ended(!end.local_stop && !end.host_ended);
                 canvas.connected = false;
                 canvas.release();
                 if !canvas.closing && !end.local_stop {
@@ -1798,6 +1824,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 let _ = DestroyWindow(window);
             }
             WM_NCDESTROY => {
+                canvas.diagnostic.ended(false);
                 canvas.disconnect();
                 canvas.release();
                 SetWindowLongPtrW(window, GWLP_USERDATA, 0);

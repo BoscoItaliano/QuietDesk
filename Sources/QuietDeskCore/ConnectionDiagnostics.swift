@@ -592,9 +592,10 @@ public final class ConnectionDiagnosticRecorder {
         }
     }
 
-    public func recordRoundTrip(milliseconds: Double, at time: TimeInterval) {
-        guard milliseconds.isFinite, milliseconds >= 0 else { return }
+    @discardableResult public func recordRoundTrip(milliseconds: Double, at time: TimeInterval) -> Bool {
+        guard milliseconds.isFinite, milliseconds >= 0 else { return false }
         record(elapsed: time - origin) { $0.roundTrip.add(milliseconds) }
+        return true
     }
 
     public func recordUDPRoundTrip(milliseconds: Double, at time: TimeInterval) {

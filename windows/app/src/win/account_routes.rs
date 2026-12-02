@@ -411,6 +411,15 @@ impl ViewerRoute {
         self.dial.endpoint
     }
 
+    pub(super) fn diagnostic_control_route(&self) -> super::app::DiagnosticControlRoute {
+        use super::app::DiagnosticControlRoute;
+        match &self.route {
+            AccountRoute::Lan { .. } => DiagnosticControlRoute::Direct,
+            AccountRoute::Line { .. } => DiagnosticControlRoute::Tailnet,
+            AccountRoute::Relay(_) => DiagnosticControlRoute::Relay,
+        }
+    }
+
     pub fn relay(&self) -> Option<Arc<RelayViewerBridge>> {
         self.dial.relay.clone()
     }

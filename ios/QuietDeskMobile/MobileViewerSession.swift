@@ -77,7 +77,32 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
-    @Published public private(set) var phase: Phase = .idle
+    #if targetEnvironment(simulator)
+    static let diagnosticEnvironment = DiagnosticExport.Environment.simulator
+    #else
+    static let diagnosticEnvironment = DiagnosticExport.Environment.unknown
+    #endif
+    private var diagnosticExport: DiagnosticExportRecorder?
+    @Published public private(set) var phase: Phase = .idle {
+        didSet {
+            switch phase {
+            case .idle, .connected:
+                break
+            case .connecting:
+                diagnosticExport?.update { $0.state = .connecting }
+            case .reconnecting:
+                diagnosticExport?.update { $0.state = .reconnecting; $0.failure = $0.connectedMilliseconds == nil ? .connectionFailed : .interrupted }
+            case .ended:
+                diagnosticExport?.update {
+                    $0.state = .ended
+                    if $0.failure == nil && !diagnosticEndingLocally && !hostEndedExplicitly {
+                        $0.failure = $0.connectedMilliseconds == nil ? .connectionFailed : .interrupted
+                    }
+                }
+            }
+        }
+    }
+    private var diagnosticEndingLocally = false
     @Published public private(set) var requestingConnectionApproval = false
     @Published public private(set) var comparisonCode: String?
     @Published public private(set) var comparisonConfirmed = false
@@ -254,6 +279,16 @@ public final class MobileViewerSession: ObservableObject {
 
     var usesWindowsKeyboard: Bool { hostPlatform == "windows" }
 
+    private func recordDiagnosticFrame(_ codec: VideoCodec) {
+        decodedFrameCount += 1
+        if decodedFrameCount == 1 { diagnosticExport?.firstFrame() }
+        diagnosticExport?.update {
+            $0.width = videoWidth
+            $0.height = videoHeight
+            $0.codec = codec
+        }
+    }
+
     public func start(_ target: Target) { start(target, idAddress: nil, secret: nil) }
 
     public func startID(_ target: Target, address: AccountAddress, secret: String? = nil) {
@@ -262,6 +297,8 @@ public final class MobileViewerSession: ObservableObject {
 
     private func start(_ target: Target, idAddress: AccountAddress?, secret: String?) {
         stopInternal(reason: nil, resetTarget: true)
+        diagnosticEndingLocally = false
+        diagnosticExport = .begin(platform: .iOS, environment: Self.diagnosticEnvironment)
         self.idAddress = idAddress
         idMembership = idAddress == nil ? nil : MobileAccountMembership(account?.snapshot)
         idSecret = secret
@@ -288,6 +325,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func disconnect() {
+        diagnosticEndingLocally = true
         stopInternal(reason: "已断开连接", resetTarget: true)
     }
 
@@ -1078,6 +1116,7 @@ public final class MobileViewerSession: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.attemptGeneration == generation else { return }
                     self.roundTripMilliseconds = ms
+                    self.diagnosticExport?.update { $0.roundTripMilliseconds = ms }
                 }
             }
 
@@ -1232,6 +1271,10 @@ public final class MobileViewerSession: ObservableObject {
                 lastDesktopActionError = nil
                 hostPlatform = hello.hostPlatform
                 supportsClipboardSync = hello.clipboardSync == true
+                diagnosticExport?.connected(hello: hello)
+                diagnosticExport?.update {
+                    $0.controlRoute = activeAccountRoute?.diagnosticControlRoute ?? (activeTailnetBridge != nil ? .tailnet : usingRelayTransport ? .relay : .direct)
+                }
                 phase = .connected
                 portMappingTraffic?.setDesktopActive(true)
                 updateIdleTimer()
@@ -1429,7 +1472,7 @@ public final class MobileViewerSession: ObservableObject {
                                     guard let self, self.attemptGeneration == generation else { return }
                                     self.videoWidth = w
                                     self.videoHeight = h
-                                    self.decodedFrameCount += 1
+                                    self.recordDiagnosticFrame(frame.packet.codec)
                                 }
                             case .failure:
                                 ack(false)
@@ -1620,7 +1663,7 @@ public final class MobileViewerSession: ObservableObject {
                             guard let self, self.attemptGeneration == generation else { return }
                             self.videoWidth = w
                             self.videoHeight = h
-                            self.decodedFrameCount += 1
+                            self.recordDiagnosticFrame(packet.codec)
                         }
                     }
                 }

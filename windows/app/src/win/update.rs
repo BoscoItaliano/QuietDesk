@@ -211,7 +211,7 @@ fn read_bounded_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, Str
     serde_json::from_slice(&bytes).map_err(|e| format!("更新状态文件解析失败：{e}"))
 }
 
-fn move_file_atomic(source: &Path, destination: &Path, replace_existing: bool) -> Result<(), String> {
+pub(super) fn move_file_atomic(source: &Path, destination: &Path, replace_existing: bool) -> Result<(), String> {
     let src = wide_path(source);
     let dst = wide_path(destination);
     let mut flags = MOVEFILE_WRITE_THROUGH;

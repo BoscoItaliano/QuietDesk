@@ -61,6 +61,7 @@ import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
     public static final String EXTRA_PAGE = "local.quietdesk.mobile.PAGE";
+    private final DiagnosticReport.Export diagnosticExport = new DiagnosticReport.Export();
     private static final int REQ_QR_SCAN = 2001;
     private static final String CONNECT = "connect";
     private static final String DEVICES = "devices";
@@ -98,6 +99,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        diagnosticExport.restore(savedInstanceState);
         if (savedInstanceState != null) {
             page = pageFrom(savedInstanceState.getString(EXTRA_PAGE));
             showNearby = savedInstanceState.getBoolean("nearby");
@@ -125,6 +127,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
+        diagnosticExport.saveState(out);
         out.putString(EXTRA_PAGE, page);
         out.putBoolean("nearby", showNearby);
         out.putString("search", searchQuery);
@@ -403,6 +406,8 @@ public final class MainActivity extends Activity {
                 v -> startActivity(new Intent(this, AccountActivity.class))));
         addRow(app, detailRow(Icon.UPDATE, "检查更新", null,
                 ui.muted, Icon.CHEVRON, v -> AndroidUpdater.showUpdateDialog(this)));
+        addRow(app, detailRow(Icon.MONITOR, "匿名诊断报告", null, ui.muted, Icon.CHEVRON,
+                v -> diagnosticExport.preview(this)));
         addSpaced(content, app, 8);
     }
 
@@ -414,7 +419,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_QR_SCAN) return;
+        if (diagnosticExport.result(this, requestCode, resultCode, data) || requestCode != REQ_QR_SCAN) return;
         if (resultCode == QrScannerActivity.RESULT_MANUAL_ENTRY) {
             openManualEditor();
         } else if (resultCode == RESULT_OK && data != null) {

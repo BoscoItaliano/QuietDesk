@@ -9,6 +9,7 @@ pub use super::account_synced_relay::verify_relay_sync;
 use super::approved_connections::ApprovedConnections;
 use super::codec::{H264Decoder, MediaFoundation, Picture};
 use super::pipeline::WindowsHost;
+pub use super::diagnostic_export::ControlRoute as DiagnosticControlRoute;
 pub use super::tailnet::{TailnetRoute, ViewerTarget};
 use super::util::Com;
 use quietdesk_core::clipboard::{Exchange, Role};
@@ -645,6 +646,7 @@ pub(super) async fn serve_host_with_account(
 #[derive(Default)]
 pub struct Frame {
     pub stream: Option<MediaStreamId>,
+    pub codec: Option<quietdesk_core::messages::VideoCodec>,
     pub display: Option<DisplayGeometry>,
     pub width: usize,
     pub height: usize,
@@ -710,6 +712,7 @@ pub trait ViewerSink: Send + Sync + 'static {
     }
     fn event(&self, event: ViewerEvent);
     fn tailnet_route(&self, _: Option<TailnetRoute>) {}
+    fn diagnostic_control_route(&self, _: DiagnosticControlRoute) {}
     fn account_route(&self, _: String) {}
     fn account_tools(&self, _: Option<super::account_routes::ViewerToolsRoute>) {}
     fn account_identity(&self, _: quietdesk_core::account::AccountDevice, _: Option<quietdesk_core::account::AccountCredential>) {}
@@ -916,6 +919,7 @@ fn decode<S: ViewerSink>(packets: &DecodeQueue, acknowledgements: mpsc::Unbounde
                     {
                         let mut visible = frame.lock().unwrap();
                         visible.stream = None;
+                        visible.codec = Some(packet.codec);
                         visible.display = display;
                         visible.update(picture);
                         visible.serial += 1;
@@ -951,6 +955,7 @@ fn decode<S: ViewerSink>(packets: &DecodeQueue, acknowledgements: mpsc::Unbounde
                     let Some(position) = pending.iter().position(|(tag, _)| *tag == time) else { return };
                     let (_, completed) = pending.remove(position).expect("a picture with this sample time is pending");
                     output.stream = Some(stream);
+                    output.codec = Some(packet.codec);
                     output.display = display;
                     output.update(picture);
                     if first {
@@ -1039,6 +1044,7 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                         sink.account_route(label.clone());
                         sink.account_identity(route.device.clone(), route.credential.persistent.then(|| route.credential.clone()));
                         sink.account_tools(route.tools());
+                        sink.diagnostic_control_route(route.diagnostic_control_route());
                         let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), route.relay());
                         let valid = async {
                             while route.valid() {
@@ -1065,6 +1071,7 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                         end
                     }
                     ViewerRoute::SyncedRelay(route) => {
+                        sink.diagnostic_control_route(DiagnosticControlRoute::Relay);
                         sink.tailnet_route(None);
                         sink.account_route(route.label());
                         let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, Some(route.bridge.clone()));
@@ -1077,10 +1084,12 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                         }
                     }
                     ViewerRoute::Direct => {
+                        sink.diagnostic_control_route(DiagnosticControlRoute::Direct);
                         sink.tailnet_route(None);
                         viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, None).await
                     }
                     ViewerRoute::Tailnet(bridge, mut previous) => {
+                        sink.diagnostic_control_route(DiagnosticControlRoute::Tailnet);
                         sink.tailnet_route(Some(bridge.route(previous.clone())));
                         let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), None);
                         let updates = async {

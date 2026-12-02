@@ -66,6 +66,11 @@ public final class MobileAccountRoute: @unchecked Sendable {
         return first
     }
 
+    var diagnosticControlRoute: DiagnosticRoute.Control {
+        if relayBridge != nil { return .relay }
+        return lineID == nil ? .direct : .tailnet
+    }
+
     public var auditRoute: String {
         if relayBridge != nil { return "relay" }
         return lineID.map { "line:\($0)" } ?? "lan"

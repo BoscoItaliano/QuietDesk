@@ -13,6 +13,7 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
 
     private let lock = NSLock()
     private let clock: () -> TimeInterval
+    let anonymousExport: DiagnosticExportRecorder?
     private let recorder: ConnectionDiagnosticRecorder
     private var channel: SessionDataChannel?
     private var previous = (traffic: SessionDataChannel.ChannelTraffic(), legacyBytes: 0, frames: 0, settled: 0, lost: 0)
@@ -28,8 +29,9 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
     private var peerPath = RelayPeerPathState.relay
     private var paused = false
 
-    init(startedAt: Date = Date(), clock: @escaping () -> TimeInterval = { SessionClock.now }) {
+    init(startedAt: Date = Date(), anonymousExport: DiagnosticExportRecorder? = nil, clock: @escaping () -> TimeInterval = { SessionClock.now }) {
         self.clock = clock
+        self.anonymousExport = anonymousExport
         sampledAt = clock()
         recorder = ConnectionDiagnosticRecorder(startedAt: startedAt, now: sampledAt,
             route: DiagnosticRoute(control: .unavailable, media: .negotiating))
@@ -110,7 +112,11 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
     }
 
     func recordControlRTT(_ milliseconds: Double) {
-        lock.withLock { recorder.recordRoundTrip(milliseconds: milliseconds, at: clock()) }
+        lock.withLock {
+            if recorder.recordRoundTrip(milliseconds: milliseconds, at: clock()) {
+                anonymousExport?.update { $0.roundTripMilliseconds = milliseconds }
+            }
+        }
     }
 
     func recordVideoRTT(_ milliseconds: Double, on source: SessionDataChannel) {
@@ -209,6 +215,7 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
         let now = clock()
         sample(at: now)
         recorder.changeRoute(route, at: now)
+        anonymousExport?.route(route)
     }
 
     private func updateVideoRoute() {

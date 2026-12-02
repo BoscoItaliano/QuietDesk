@@ -18,6 +18,7 @@ pub mod clipboard_session;
 pub mod clipboard_storage;
 pub mod codec;
 mod device_table;
+mod diagnostic_export;
 pub mod displays;
 mod file_viewer;
 mod gesture_host;

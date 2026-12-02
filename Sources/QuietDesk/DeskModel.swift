@@ -605,6 +605,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var performanceTimer: DispatchSourceTimer?
     private var performanceConnectionID = 0
     private var performanceRole: DiagnosticLog.Role?
+    private var performanceExport: DiagnosticExportRecorder?
     private var permissionTimer: Timer?
     private var permissionGuide: PermissionGuide?
     var updatePromptBlocked: Bool {
@@ -998,8 +999,11 @@ final class DeskModel: ObservableObject, Identifiable {
         diagnostics.setEnabled(performanceDiagnosticsEnabled)
         let timer = DispatchSource.makeTimerSource(queue: performanceQueue)
         timer.schedule(deadline: .now() + 5, repeating: 5)
+        let export = connectionDiagnostics?.anonymousExport
+        performanceExport = export
         timer.setEventHandler {
             for summary in diagnostics.drain() {
+                export?.record(summary)
                 DiagnosticLog.shared.recordPerformance(summary, role: role, connectionID: connectionID)
             }
         }
@@ -1010,9 +1014,11 @@ final class DeskModel: ObservableObject, Identifiable {
     func flushPerformanceDiagnostics() {
         guard let performanceDiagnostics, let performanceRole else { return }
         let connectionID = performanceConnectionID
+        let export = performanceExport
         // Finish any timer drain and enqueue its rows before the log export can start.
         performanceQueue.sync {
             for summary in performanceDiagnostics.drain() {
+                export?.record(summary)
                 DiagnosticLog.shared.recordPerformance(summary, role: performanceRole, connectionID: connectionID)
             }
         }
@@ -4107,7 +4113,7 @@ final class DeskModel: ObservableObject, Identifiable {
         savedTarget = false
         retryBackoff.reset()
         generation = UUID()
-        connectionDiagnostics = ViewerConnectionDiagnostics()
+        connectionDiagnostics = ViewerConnectionDiagnostics(anonymousExport: .begin(platform: .macOS))
         beginMetrics()
         switch launch.destination {
         case .legacy(let target):
@@ -4225,7 +4231,11 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func makeDataChannel(for peer: Peer) -> SessionDataChannel {
         let viewer = viewerSession
-        let firstFrameClock: (() -> TimeInterval)? = activeRouteBenchmarkOverride == nil ? nil : { SessionClock.now }
+        let report = connectionDiagnostics?.anonymousExport
+        let firstFrameClock: (() -> TimeInterval)? = (report == nil && activeRouteBenchmarkOverride == nil) ? nil : {
+            report?.firstFrame()
+            return SessionClock.now
+        }
         return SessionDataChannel(send: { [weak peer] in peer?.send($0) },
                                   firstFrameClock: firstFrameClock) { [weak self, weak peer, weak viewer] token in
             DispatchQueue.main.async {
@@ -4310,11 +4320,14 @@ final class DeskModel: ObservableObject, Identifiable {
         channel.configureMedia { [weak media] in media?.receive($0) ?? false }
         channel.configureReliableData { [weak media] in media?.sendReliableData($0) }
         renderer.reportDecodeTime { [weak media] milliseconds in media?.recordComputeTiming(decodeMilliseconds: milliseconds) }
+        let export = connectionDiagnostics?.anonymousExport
         media.onVideo = { [weak renderer] frame, completion in
             guard let renderer else { completion(false); return }
             channel.mediaFrameReceived(frame.header)
             renderer.receive(frame) { succeeded in
-                if succeeded { channel.recordFrame() }
+                if succeeded, channel.recordFrame(), frame.header.isIDR {
+                    export?.update { $0.codec = frame.packet.codec }
+                }
                 completion(succeeded)
             }
         }
@@ -5162,6 +5175,11 @@ final class DeskModel: ObservableObject, Identifiable {
             let mayTryAlternate = candidate?.closeAllowsAlternateRoute == true
             DispatchQueue.main.async {
                 guard let self, let candidate, self.peer === candidate else { return }
+                self.connectionDiagnostics?.anonymousExport?.update {
+                    if $0.failure == nil {
+                        $0.failure = $0.connectedMilliseconds == nil ? .connectionFailed : .interrupted
+                    }
+                }
                 let reason = if let relayError, let endpoint = target.relay?.endpoint {
                     self.relayConnectionFailure(relayError, endpoint: endpoint)
                 } else { originalReason }
@@ -5265,6 +5283,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let delay = update.flatMap { HostUpdateRestartNotice.reconnectDelay(startedAt: $0.startedAt, now: now) } ?? ordinaryDelay
         let wait = ReconnectWait(attempt: retryBackoff.attempt, delay: delay, reason: update?.status ?? reason, now: now)
         reconnectWait = wait
+        connectionDiagnostics?.anonymousExport?.update { $0.state = .reconnecting }
         connectionDiagnostics?.waiting(.reconnecting)
         DiagnosticLog.shared.record(.reconnectScheduled, role: .viewer, state: .requested,
             values: [.retryAttempt: retryBackoff.attempt])
@@ -5337,6 +5356,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func deferReconnectForIdle(_ reason: String) {
+        connectionDiagnostics?.anonymousExport?.update { $0.state = .reconnecting }
         connectionDiagnostics?.waiting(.paused)
         reconnectTask?.cancel()
         reconnectWait = nil
@@ -6026,6 +6046,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 deferReconnectForIdle("连接恢复前已达到空闲时限")
                 return
             }
+            connectionDiagnostics?.anonymousExport?.connected(hello: hello)
             viewerSession.helloReceived = true
             remotePhysicalFilePaste = hello.clipboardSync == true && hello.physicalFilePasteV1 == true
             viewerSession.helloDeadline.cancel()
@@ -6373,6 +6394,11 @@ final class DeskModel: ObservableObject, Identifiable {
             activeVideoState = result.state
             canvas.setPointerFrameRate(result.state.settings.framesPerSecond)
             activeVideoCodec = tuning.appliedCodec
+            connectionDiagnostics?.anonymousExport?.update {
+                $0.width = result.state.width
+                $0.height = result.state.height
+                $0.codec = tuning.appliedCodec
+            }
             activeVideoChroma = tuning.appliedChroma
             // An adaptive host that updated the running encoder in place keeps the current media stream.
             let inPlace = supportsAdaptiveVideo && (result.restartsStream.map { !$0 }
@@ -8420,6 +8446,7 @@ final class DeskModel: ObservableObject, Identifiable {
         performanceDiagnostics?.setEnabled(false)
         performanceDiagnostics = nil
         performanceRole = nil
+        performanceExport = nil
         if let firstFrameAt = dataChannel?.invalidate(), activeRouteBenchmarkOverride?.firstFrameAt == nil {
             activeRouteBenchmarkOverride?.firstFrameAt = firstFrameAt
         }
@@ -8646,6 +8673,10 @@ final class DeskModel: ObservableObject, Identifiable {
         clearHostUpdateWait()
         let report: ConnectionDiagnosticReport?
         if let diagnostics = connectionDiagnostics {
+            diagnostics.anonymousExport?.update {
+                $0.state = .ended
+                if reason != nil && $0.connectedMilliseconds == nil && $0.failure == nil { $0.failure = .connectionFailed }
+            }
             let name: String
             if !remoteName.isEmpty { name = remoteName }
             else if let target, !target.address.isEmpty { name = target.trafficEndpoint.label }

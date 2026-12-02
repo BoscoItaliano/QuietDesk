@@ -2146,6 +2146,7 @@ private struct TrayView: View {
             .disabled(exportingLogs)
 
         Menu("后台与诊断偏好") {
+            Button("匿名诊断报告…") { previewAnonymousDiagnostics() }
             Toggle("共享时接通电源阻止空闲睡眠", isOn: $host.preventHostSleepOnExternalPower)
             if updates.enabled {
                 Toggle("自动检查更新", isOn: Binding(get: { updates.autoCheckPreference == true },
@@ -2160,6 +2161,40 @@ private struct TrayView: View {
 
         Divider()
         Button("退出 QuietDesk") { NSApp.terminate(nil) }
+    }
+
+    private func previewAnonymousDiagnostics() {
+        NSApp.activate(ignoringOtherApps: true)
+        let prompt = NSAlert()
+        prompt.messageText = "匿名诊断报告"
+        prompt.informativeText = "最近一次主控连接。未采集的字段留空，GPU 使用率为未知。已保存文件可在访达中移到废纸篓。"
+        do {
+            let data = try DiagnosticExportRecorder.snapshot(platform: .macOS).json()
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: 260))
+            let preview = NSTextView(frame: scroll.bounds)
+            preview.isEditable = false
+            preview.isSelectable = false
+            preview.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+            preview.string = String(decoding: data, as: UTF8.self)
+            scroll.documentView = preview
+            scroll.hasVerticalScroller = true
+            prompt.accessoryView = scroll
+            prompt.addButton(withTitle: "选择保存位置…")
+            prompt.addButton(withTitle: "取消")
+            guard prompt.runModal() == .alertFirstButtonReturn else { return }
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.json]
+            panel.nameFieldStringValue = "QuietDesk-Diagnostics.json"
+            guard panel.runModal() == .OK, let destination = panel.url else { return }
+            try data.write(to: destination, options: .atomic)
+            NSWorkspace.shared.activateFileViewerSelecting([destination])
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "匿名诊断报告未保存"
+            alert.informativeText = "请选择有写入权限且空间充足的位置后重试。"
+            alert.addButton(withTitle: "关闭")
+            alert.runModal()
+        }
     }
 
     private func exportLogs() {
