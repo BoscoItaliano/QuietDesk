@@ -26,6 +26,13 @@ final class MacCollaboration: ObservableObject {
     @Published var listenConsent = false {
         didSet { if listenConsent != oldValue { voiceConsentChanged() } }
     }
+    @Published private(set) var penAvailable = false
+    @Published var penConsent = false {
+        didSet { if !penConsent { endPen() } }
+    }
+    @Published private(set) var tabletDetected = false
+    var surfaceAvailable: Bool { annotationAvailable || penAvailable }
+
     let voice: MacPushToTalk
 
     init(voice: MacPushToTalk? = nil) { self.voice = voice ?? MacPushToTalk() }
@@ -61,8 +68,65 @@ final class MacCollaboration: ObservableObject {
     private(set) var declaration: VideoStreamState?
     private var generation: UInt32 = 0
     private var lastHostStream: MediaStreamID?
+    private var penGrant: SessionPermission?
+    private var penSequence: UInt64 = 0
+    private var activePen: (revision: UInt64, point: CollaborationPoint)?
+    private var penTimer: Timer?
+    private var lastPenUpdate: TimeInterval?
 
-    func register(in extensions: AppleSessionExtensions, send: @escaping (Message, ((Bool) -> Void)?) -> Void) {
+    var canSendPen: Bool {
+        penConsent && canvas != 0 && penRevision != nil
+    }
+
+    private var penRevision: UInt64? {
+        guard let snapshot, let penGrant, snapshot.permissions.contains(penGrant) else { return nil }
+        return snapshot.revision
+    }
+
+    func setTabletDetected(_ detected: Bool) {
+        if tabletDetected != detected { tabletDetected = detected }
+    }
+
+    func beginPen(_ point: CollaborationPoint) -> Bool {
+        guard canSendPen, activePen == nil, let revision = penRevision,
+              lastPenUpdate.map({ SessionClock.uptime - $0 >= 0.010 }) ?? true,
+              sendPen(.begin, [point], revision: revision) else { return false }
+        activePen = (revision, point)
+        let timer = Timer(timeInterval: 0.030, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let pen = self.activePen else { return }
+                _ = self.sendPen(.update, [pen.point], revision: pen.revision)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        penTimer = timer
+        return true
+    }
+
+    func updatePen(_ point: CollaborationPoint) {
+        activePen?.point = point
+    }
+
+    func endPen() {
+        penTimer?.invalidate()
+        penTimer = nil
+        guard let pen = activePen else { return }
+        activePen = nil
+        _ = sendPen(.end, [], revision: pen.revision)
+    }
+
+    private func sendPen(_ action: CollaborationUpdate.Action, _ points: [CollaborationPoint],
+                         revision: UInt64) -> Bool {
+        guard penSequence < .max else { return false }
+        penSequence += 1
+        let update = CollaborationUpdate(revision: revision, sequence: penSequence, canvas: canvas, action: action, points: points)
+        guard let message = try? CollaborationPacket.surface(.pen, update).message(), let send else { return false }
+        if action != .end { lastPenUpdate = SessionClock.uptime }
+        send(message)
+        return true
+    }
+
+    func register(in extensions: AppleSessionExtensions, viewer: Bool = false, send: @escaping (Message, ((Bool) -> Void)?) -> Void) {
         self.extensions = extensions
         self.send = { send($0, nil) }
         transportSend = send
@@ -75,6 +139,7 @@ final class MacCollaboration: ObservableObject {
         extensions.registerLegacy(.talkFrame) { [weak self] in try self?.receive($0) }
 
         if #available(macOS 14.4, *) {
+            if viewer { extensions.registerOutbound(.penInput) }
             extensions.register(.annotationUpdate, requiring: .annotation, consent: {
                 .init(hostAllows: true, viewerAllows: true)
             }) { [weak self] in
@@ -90,6 +155,8 @@ final class MacCollaboration: ObservableObject {
         self.access = access
         receiver = CollaborationReceiver(access: access)
         annotationAvailable = access.requiredPermission(for: .annotationUpdate, sending: true) != nil
+        penGrant = access.requiredPermission(for: .penUpdate, sending: true)
+        penAvailable = penGrant != nil
         talkSendGrant = access.requiredPermission(for: .talkControl, sending: true)
         talkReceiveGrant = access.requiredPermission(for: .talkControl, sending: false)
         canOfferTalkSend = talkSendGrant != nil
@@ -112,6 +179,7 @@ final class MacCollaboration: ObservableObject {
 
     func updateSnapshot(_ snapshot: SessionPermissionSnapshot?) {
         self.snapshot = snapshot
+        if let pen = activePen, penRevision != pen.revision { endPen() }
         configure()
     }
 
@@ -134,6 +202,7 @@ final class MacCollaboration: ObservableObject {
 
     func setCanvas(_ canvas: UInt32) {
         guard canvas != self.canvas else { return }
+        endPen()
         self.canvas = canvas
         clearLocal()
         configure()
@@ -223,6 +292,8 @@ final class MacCollaboration: ObservableObject {
         canOfferTalkSend = false
         canOfferTalkReceive = false
         annotationAvailable = false
+        penAvailable = false
+        tabletDetected = false
     }
 }
 
@@ -294,4 +365,18 @@ func normalizedAnnotationPoint(_ location: CGPoint, in rect: CGRect, flipped: Bo
     let y = (location.y - rect.minY) / rect.height
     return .init(id: 0, x: UInt16((x * 10000).rounded()),
                  y: UInt16(((flipped ? y : 1 - y) * 10000).rounded()))
+}
+
+struct MacPenControls: View {
+    @ObservedObject var collaboration: MacCollaboration
+
+    var body: some View {
+        if collaboration.penAvailable {
+            Toggle("转发数位笔", isOn: $collaboration.penConsent)
+            if collaboration.penConsent {
+                Text(collaboration.tabletDetected ? "已检测到数位笔" : "等待数位笔进入感应范围")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
 }

@@ -5355,7 +5355,7 @@ final class DeskModel: ObservableObject, Identifiable {
         viewer.helloReceived = false
         if activeRouteBenchmarkOverride == nil {
             viewer.extensions.registerOutbound(.powerActionOutcome)
-            viewer.collaboration.register(in: viewer.extensions) { [weak candidate] message, completion in
+            viewer.collaboration.register(in: viewer.extensions, viewer: true) { [weak candidate] message, completion in
                 guard let candidate else { completion?(false); return }
                 candidate.send(message, completion: completion)
             }

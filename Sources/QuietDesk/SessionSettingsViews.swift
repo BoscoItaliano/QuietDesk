@@ -762,6 +762,7 @@ struct SessionControlsView: View {
                 MacViewerSessionToolsControls(tools: model.viewerSessionTools)
                 MacAnnotationControls(collaboration: model.viewerCollaboration,
                                       drawingChanged: model.setViewerAnnotationDrawing)
+                MacPenControls(collaboration: model.viewerCollaboration)
                 MacTalkControls(collaboration: model.viewerCollaboration)
             },
             keyboard: CapsLockDetails(model: model, compact: true),

@@ -40,6 +40,25 @@ struct MacCollaborationChecks {
         try second.toViewer()
         precondition(second.host.remoteLayer.isEmpty && second.viewer.localLayer.isEmpty)
         precondition(!second.viewer.drawable)
+        let penPair = try Participants(syntheticPenHost: true)
+        let pen = CollaborationPoint(id: 0, x: 1234, y: 5678, pressure: 6500, tiltX: -850, tiltY: 1200)
+        penPair.viewer.penConsent = true
+        precondition(!penPair.viewer.beginPen(pen))
+        penPair.hostPenGrant = [.input, .pen]
+        penPair.updatePermissions()
+        try penPair.toViewer()
+        precondition(penPair.viewer.beginPen(pen))
+        try penPair.toHost()
+        precondition(penPair.penSnapshots == [[pen]])
+        try await Task.sleep(for: .milliseconds(45))
+        try penPair.toHost()
+        precondition(penPair.penSnapshots.count >= 2)
+        penPair.viewer.endPen()
+        try penPair.toHost()
+        precondition(penPair.penSnapshots.last == [])
+        penPair.hostExtensions.end()
+        penPair.viewerExtensions.end()
+
         let voicePair = try Participants()
         voicePair.host.speakConsent = true
         voicePair.host.listenConsent = true
@@ -63,7 +82,7 @@ struct MacCollaborationChecks {
         first.hostExtensions.end()
         first.viewerExtensions.end()
         precondition(!first.host.drawable && !first.viewer.drawable)
-        print("Mac collaboration passed: independent viewers and directions, view-only drawing, clear, rebind, revoke, teardown, and bidirectional decoded push-to-talk with release and focus loss")
+        print("Mac collaboration passed: independent viewers and directions, view-only drawing, clear, rebind, revoke, teardown, synthetic pen snapshots, and bidirectional decoded push-to-talk with release and focus loss")
     }
 
     @MainActor
@@ -124,8 +143,15 @@ struct MacCollaborationChecks {
         let stream = UUID()
         var hostMessages: [Message] = []
         var viewerMessages: [Message] = []
+        var hostPenGrant: SessionPermission = []
+        var penSnapshots: [[CollaborationPoint]] = []
 
-        init() throws {
+        func updatePermissions() {
+            let grants: SessionPermission = host.annotationConsent ? [.view, .annotate] : [.view]
+            tools.setPermissions(grants.union(host.hostVoiceGrants).union(hostPenGrant))
+        }
+
+        init(syntheticPenHost: Bool = false) throws {
             host = MacCollaboration(voice: makeVoice(hostSink))
             viewer = MacCollaboration(voice: makeVoice(viewerSink))
             tools.register(in: hostExtensions) { [unowned self] in viewerMessages.append($0) }
@@ -134,14 +160,20 @@ struct MacCollaborationChecks {
                 viewerMessages.append(message)
                 done?(true)
             }
-            host.consentChanged = { [unowned self] in
-                let grants: SessionPermission = host.annotationConsent ? [.view, .annotate] : [.view]
-                tools.setPermissions(grants.union(host.hostVoiceGrants))
+            if syntheticPenHost {
+                hostExtensions.register(.penUpdate, requiring: .penInput, consent: {
+                    .init(hostAllows: true, viewerAllows: true)
+                }) { [unowned self] message in
+                    if case .surface(.pen, let update) = try CollaborationPacket.decode(message) {
+                        penSnapshots.append(update.points)
+                    }
+                }
             }
+            host.consentChanged = { [unowned self] in updatePermissions() }
             mirror.register(in: viewerExtensions, send: { _ in }) { [unowned self] _ in
                 viewer.updateSnapshot(mirror.snapshot)
             }
-            viewer.register(in: viewerExtensions) { [unowned self] message, done in
+            viewer.register(in: viewerExtensions, viewer: true) { [unowned self] message, done in
                 hostMessages.append(message)
                 done?(true)
             }

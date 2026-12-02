@@ -426,6 +426,40 @@ final class RemoteCanvas: NSView {
     var annotationDrawing = false { didSet { annotationPrevious = nil } }
     private var annotationPrevious: CollaborationPoint?
     private var annotationGesture = false
+    private var penDevices: Set<Int> = []
+    private var pressedPen: Int?
+
+    override func tabletProximity(with event: NSEvent) {
+        if event.isEnteringProximity, event.pointingDeviceType == .pen {
+            penDevices.insert(event.deviceID)
+        } else {
+            penDevices.remove(event.deviceID)
+            if pressedPen == event.deviceID { collaboration?.endPen() }
+        }
+        collaboration?.setTabletDetected(!penDevices.isEmpty)
+    }
+
+    override func tabletPoint(with event: NSEvent) {
+        guard pressedPen == event.deviceID else { return }
+        updatePenPoint(event)
+    }
+
+    private func penPoint(_ event: NSEvent) -> CollaborationPoint? {
+        let tilt = event.tilt
+        let pressure = event.pressure
+        guard tilt.x.isFinite, tilt.y.isFinite, pressure.isFinite,
+              let point = normalizedAnnotationPoint(convert(event.locationInWindow, from: nil),
+                                                    in: pictureRect, flipped: isFlipped) else { return nil }
+        return .init(id: 0, x: point.x, y: point.y,
+                     pressure: UInt16((min(1, max(0, pressure)) * 10000).rounded()),
+                     tiltX: Int16((min(1, max(-1, tilt.x)) * 9000).rounded()),
+                     tiltY: Int16((min(1, max(-1, tilt.y)) * 9000).rounded()))
+    }
+
+    private func updatePenPoint(_ event: NSEvent) {
+        guard let point = penPoint(event) else { collaboration?.endPen(); return }
+        collaboration?.updatePen(point)
+    }
     private var annotationDeclaration: VideoStreamState?
     private var annotationDisplayCandidates: [CVPixelBuffer] = []
     private var provedAnnotationGeometry: (stream: MediaStreamID, width: Int, height: Int)?
@@ -547,6 +581,7 @@ final class RemoteCanvas: NSView {
     var pointerInputSuspended = false {
         didSet {
             if pointerInputSuspended {
+                collaboration?.endPen()
                 disengageRelativeMouseCapture()
                 cancelPointerMoves()
                 activeScroll = nil
@@ -622,6 +657,7 @@ final class RemoteCanvas: NSView {
     var canControl = false {
         didSet {
             if !canControl {
+                collaboration?.endPen()
                 disengageRelativeMouseCapture()
                 cancelPointerMoves()
                 activeScroll = nil
@@ -1211,7 +1247,7 @@ final class RemoteCanvas: NSView {
         }
         videoLayer.enqueue(sample)
         displayedFrame = image
-        if collaboration?.annotationAvailable == true, displayStream != nil {
+        if collaboration?.surfaceAvailable == true, displayStream != nil {
             if let last = annotationDisplayCandidates.last,
                CVPixelBufferGetWidth(last) != CVPixelBufferGetWidth(image)
                 || CVPixelBufferGetHeight(last) != CVPixelBufferGetHeight(image) {
@@ -1258,6 +1294,8 @@ final class RemoteCanvas: NSView {
         provedAnnotationGeometry = nil
         annotationDrawing = false
         annotationGesture = false
+        penDevices.removeAll()
+        pressedPen = nil
         collaboration?.setCanvas(0)
         collaboration = nil
         updateAnnotationLayers()
@@ -1275,6 +1313,7 @@ final class RemoteCanvas: NSView {
     }
 
     func releaseControl() {
+        collaboration?.endPen()
         disengageRelativeMouseCapture()
         cancelPointerMoves()
         activeScroll = nil
@@ -1301,6 +1340,7 @@ final class RemoteCanvas: NSView {
         return true
     }
     override func resignFirstResponder() -> Bool {
+        collaboration?.endPen()
         disengageRelativeMouseCapture()
         cancelPointerMoves()
         activeScroll = nil
@@ -1614,6 +1654,7 @@ final class RemoteCanvas: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        pressedPen = nil
         if annotationDrawing, collaboration?.drawable == true {
             annotationGesture = true
             annotationPrevious = nil
@@ -1623,10 +1664,22 @@ final class RemoteCanvas: NSView {
         guard canControl, isRelativeMouseCaptured || pictureRect.contains(convert(event.locationInWindow, from: nil)) else { return }
         let wasFocused = window?.firstResponder === self
         if !wasFocused { window?.makeFirstResponder(self) }
+        if !pointerInputSuspended, !isRelativeMouseCaptured, window?.isKeyWindow == true,
+           event.subtype == .tabletPoint, penDevices.contains(event.deviceID), let point = penPoint(event),
+           collaboration?.beginPen(point) == true {
+            cancelPointerMoves()
+            pressedPen = event.deviceID
+            return
+        }
         pointer(event, .down)
         if !wasFocused { reconcileRelativeMouseCapture() }
     }
     override func mouseUp(with event: NSEvent) {
+        if pressedPen != nil {
+            collaboration?.endPen()
+            pressedPen = nil
+            return
+        }
         if annotationGesture {
             annotationGesture = false
             annotationPrevious = nil
@@ -1649,6 +1702,10 @@ final class RemoteCanvas: NSView {
     }
     override func otherMouseUp(with event: NSEvent) { pointer(event, .up) }
     override func mouseDragged(with event: NSEvent) {
+        if let pressedPen {
+            if event.subtype == .tabletPoint, event.deviceID == pressedPen { updatePenPoint(event) }
+            return
+        }
         if annotationGesture { annotationPointer(event) }
         else { pointer(event, .drag) }
     }
