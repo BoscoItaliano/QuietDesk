@@ -680,7 +680,7 @@ final class DeskModel: ObservableObject, Identifiable {
         pendingAccountApproval != nil || pendingConnectionApproval != nil || portMappings.hostApprovalPending
             || inboundSessions.contains {
                 if case .requested = $0.hostSession.tools?.recordingNotice { return true }
-                return $0.inboundFileApproval
+                return $0.inboundFileApproval || $0.hostSession.camera.selecting
             }
     }
 
@@ -785,6 +785,21 @@ final class DeskModel: ObservableObject, Identifiable {
     func inboundTools(_ id: UUID) -> MacHostSessionTools? {
         inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.tools
     }
+    func inboundCamera(_ id: UUID) -> MacSessionCamera? {
+        inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.camera
+    }
+
+    func chooseInboundCamera(_ id: UUID) {
+        guard hasLocalDisplayConfirmation(), let camera = inboundCamera(id),
+              !inboundSessions.contains(where: {
+                  let other = $0.hostSession.camera
+                  return other !== camera && (other.active || other.selecting)
+              }) else { return }
+        camera.chooseDevice(sessionName: inboundSessionRows.first(where: { $0.id == id })?.name ?? "控制端") {
+            [weak self] since in self?.hasLocalDisplayConfirmation(since: since) == true
+        }
+    }
+
     private lazy var sessionDisplayMode = MacSessionDisplayMode()
     private var sessionDisplayModeExpiry: Task<Void, Never>?
     @Published private(set) var sessionDisplayModeNotice: String?
@@ -3268,6 +3283,13 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.updateHostRecordingNotice(notice, host: host)
                 }
                 tools.register(in: host.extensions) { [weak candidate] message in candidate?.send(message) }
+                if host.organizationPolicy == nil && host.accountConnection?.organization != true && identity.permitsStandalone {
+                    host.camera.selectionChanged = { [weak self = owner] in self?.refreshHostApprovalInputGate() }
+                    host.camera.register(in: host.extensions, allowed: { [weak self = owner, weak host] in
+                        self?.connected == true && host?.paused == false
+                            && host?.tools?.gate.snapshot.permissions.contains(.view) == true
+                    }) { [weak candidate] message in candidate?.send(message) }
+                }
                 host.collaboration.register(in: host.extensions) { [weak candidate] message, completion in
                     guard let candidate else { completion?(false); return }
                     candidate.send(message, completion: completion)
@@ -5557,6 +5579,9 @@ final class DeskModel: ObservableObject, Identifiable {
         viewer.usesRelayControl = viaRelay; viewer.transportHost = host; viewer.transportPort = port
         viewer.helloReceived = false
         if activeRouteBenchmarkOverride == nil {
+            viewer.camera.register(in: viewer.extensions, allowed: { [weak viewer] in
+                viewer?.tools.allows(.view) == true
+            }) { [weak candidate] message in candidate?.send(message) }
             viewer.extensions.registerOutbound(.powerActionOutcome)
             viewer.collaboration.register(in: viewer.extensions, viewer: true) { [weak candidate] message, completion in
                 guard let candidate else { completion?(false); return }
@@ -5567,6 +5592,7 @@ final class DeskModel: ObservableObject, Identifiable {
             viewer.tools.register(in: viewer.extensions, send: { [weak candidate] message in candidate?.send(message) },
                                   permissionsChanged: { [weak self] removed in
                 guard let self else { return }
+                if removed.contains(.view) { self.viewerSession.camera.stop() }
                 self.viewerSession.collaboration.updateSnapshot(self.viewerSession.tools.snapshot)
                 if removed.contains(.input) || !self.effectiveViewerCanControl { self.canvas.releaseControl() }
                 self.canvas.canControl = self.effectiveViewerCanControl
@@ -6339,6 +6365,8 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    var viewerCamera: MacSessionCamera { viewerSession.camera }
+
     var viewerSessionTools: ViewerSessionTools { viewerSession.tools }
 
     func viewerPermits(_ permission: SessionPermission) -> Bool {
@@ -6378,6 +6406,7 @@ final class DeskModel: ObservableObject, Identifiable {
         if hostSession.collaboration.annotationConsent { grants.insert(.annotate) }
         grants.formUnion(hostSession.collaboration.hostVoiceGrants)
         tools.setPermissions(grants)
+        hostSession.camera.accessChanged()
     }
 
     private func receiveControlStatusSubscription(_ message: Message, peer: Peer) throws {

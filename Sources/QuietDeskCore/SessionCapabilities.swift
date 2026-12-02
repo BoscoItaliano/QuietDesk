@@ -13,6 +13,7 @@ public enum SessionCapability: UInt16, CaseIterable, Sendable {
     case touchInput = 9
     case talkToHost = 10
     case talkToViewer = 11
+    case localCamera = 12
 }
 
 private let maximumCapabilityOfferBytes = 128

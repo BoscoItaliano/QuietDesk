@@ -60,6 +60,7 @@ final class HostInputGate: @unchecked Sendable {
 final class HostSession {
     let extensions = AppleSessionExtensions()
     let collaboration = MacCollaboration()
+    let camera = MacSessionCamera(source: AVSessionCameraSource())
     var tools: MacHostSessionTools?
     var recordingNoticePanel: RecordingNoticePanel?
     var appliedPreset: SessionQualityPreset?
@@ -275,6 +276,7 @@ final class HostSession {
 @MainActor
 final class ViewerSession {
     let tools = ViewerSessionTools()
+    let camera = MacSessionCamera()
     var pendingPreset: (preset: SessionQualityPreset, settings: StreamSettings)?
     let extensions = AppleSessionExtensions()
     let collaboration = MacCollaboration()

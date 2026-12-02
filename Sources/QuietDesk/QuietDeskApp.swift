@@ -1097,8 +1097,11 @@ struct DeskView: View {
             .padding(.top, immersive ? (fullScreenToolbar.revealed ? fullScreenToolbarBottom + 12 : 44) : 16).allowsHitTesting(false)
         }
         .overlay(alignment: .bottomLeading) {
-            MacRecordingStatus(tools: model.viewerSessionTools)
-                .padding(12)
+            VStack(alignment: .leading, spacing: 8) {
+                MacViewerCameraStatus(camera: model.viewerCamera)
+                MacRecordingStatus(tools: model.viewerSessionTools)
+            }
+            .padding(12)
         }
         .overlay(alignment: .top) {
             if immersive && fullScreenToolbar.revealed {

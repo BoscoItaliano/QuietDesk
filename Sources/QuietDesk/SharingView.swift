@@ -261,6 +261,9 @@ struct SharingView: View {
                                 }
                                 Button("断开", role: .destructive) { model.disconnectInboundSession(session.id) }
                             }
+                            if let camera = model.inboundCamera(session.id) {
+                                MacHostCameraControls(camera: camera) { model.chooseInboundCamera(session.id) }
+                            }
                             if let tools = model.inboundTools(session.id) {
                                 MacHostSessionToolsControls(tools: tools)
                                 if let collaboration = model.inboundCollaboration(session.id) {

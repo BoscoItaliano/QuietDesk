@@ -786,6 +786,26 @@
       "requires": "(talkToHost or talkToViewer by direction) + sessionPermissions + current local consent",
       "max_payload_bytes": 1108,
       "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 64,
+      "swift": "cameraControl",
+      "rust": null,
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "localCamera + sessionPermissions + current local camera lease",
+      "max_payload_bytes": 256,
+      "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 65,
+      "swift": "cameraJPEG",
+      "rust": null,
+      "direction": "host",
+      "channels": ["control"],
+      "requires": "localCamera + sessionPermissions + current local camera lease",
+      "max_payload_bytes": 98320,
+      "example": "SessionPeripherals.md"
     }
   ],
   "capabilities": [
@@ -876,6 +896,14 @@
       "direction": "host",
       "requires": "sessionPermissions",
       "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 12,
+      "swift": "localCamera",
+      "rust": "LocalCamera",
+      "direction": "host",
+      "requires": "sessionPermissions",
+      "example": "SessionPeripherals.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",
