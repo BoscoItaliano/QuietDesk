@@ -4,7 +4,7 @@ use crate::account_bridge::{self, Kernel, account_error};
 use crate::account_session::{self, IDSession, RouteKind};
 use quietdesk_core::account::{
     AccountBridge, AccountCredential, AccountRelayRoute, AccountRoute, DeviceId, ExchangeRejection,
-    ExchangeResult, RoutePlan, SessionId,
+    ExchangeResult, RoutePlan, SessionId, TeamDeviceReference, TeamRoutePlan,
 };
 use quietdesk_core::account_exchange;
 use quietdesk_core::error::{DeskError, Result};
@@ -60,6 +60,7 @@ pub struct AuthorizedRoute {
     pub saved: Option<Value>,
     audit_route: String,
     id_session: Option<IDSession>,
+    team_epoch: Option<u64>,
     _lease: Option<LineLease>,
 }
 
@@ -67,12 +68,22 @@ impl AuthorizedRoute {
     pub async fn invalidated(&self) {
         if let Some(session) = &self.id_session {
             session.invalidated().await;
+        } else if let Some(epoch) = self.team_epoch {
+            let mut states = self.kernel.states();
+            let seconds = self.credential.exp.saturating_sub(now()).max(0) as u64;
+            tokio::select! {
+                _ = states.wait_for(|state| state.owner() != Some(self.owner) || state.directory_epoch != epoch) => {}
+                _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+            }
         } else {
             self.kernel.wait_removed(self.owner.0, self.peer).await;
         }
     }
 
     pub fn report(&mut self, started_at: i64, result: &'static str) {
+        if self.team_epoch.is_some() {
+            return;
+        }
         if let Some(session) = &mut self.id_session {
             session.finish(result);
             return;
@@ -402,6 +413,94 @@ pub async fn viewer(
     Ok((stream, hello, route))
 }
 
+pub async fn viewer_team(
+    team: TeamDeviceReference,
+    allow_udp: bool,
+    waiting: impl Fn(),
+) -> Result<(SecureStream, Message, AuthorizedRoute)> {
+    let (kernel, owner, plan) = tokio::task::spawn_blocking(move || {
+        let kernel = account_bridge::active()?;
+        kernel.refresh_state()?;
+        let owner = kernel
+            .states()
+            .borrow()
+            .owner()
+            .ok_or_else(|| DeskError::invalid("尚未登录账号"))?;
+        let value = kernel
+            .request("account.organization.route", json!(team))
+            .map_err(account_error)?;
+        let plan: TeamRoutePlan =
+            serde_json::from_value(value).map_err(|_| DeskError::invalid("团队线路计划无效"))?;
+        Ok::<_, DeskError>((kernel, owner, plan))
+    })
+    .await
+    .map_err(|_| DeskError::platform("无法读取团队线路"))??;
+
+    let mut failure = DeskError::Network("双方没有共同的可用线路".into());
+    for route in plan.routes {
+        let socket = open(&kernel, &route, None, allow_udp).await?;
+        let tcp = match socket.dial().await {
+            Ok(tcp) => tcp,
+            Err(error) => {
+                failure = error;
+                continue;
+            }
+        };
+        waiting();
+        let credential =
+            match account_exchange::request_team(tcp, kernel.clone(), team, plan.target.uuid).await
+            {
+                Ok(ExchangeResult::Approved { credential, host })
+                    if host.uuid == plan.target.uuid
+                        && host.nid == plan.target.nid
+                        && credential.scope == CredentialScope::Desktop
+                        && !credential.persistent
+                        && credential.exp > now() =>
+                {
+                    credential
+                }
+                Ok(ExchangeResult::Approved { .. }) => {
+                    return Err(DeskError::invalid("团队会话凭据无效"));
+                }
+                Ok(ExchangeResult::Rejected(rejection)) => {
+                    return Err(DeskError::invalid(rejection.message));
+                }
+                Err(error) if error.retry_next_route() => {
+                    failure = DeskError::Network(error.to_string());
+                    continue;
+                }
+                Err(error) => return Err(DeskError::invalid(error.to_string())),
+            };
+        let (stream, hello) = socket.control(&credential).await?;
+        let state = kernel.states();
+        if state.borrow().owner() != Some(owner)
+            || state.borrow().directory_epoch != team.directory_epoch
+        {
+            return Err(DeskError::invalid("团队会话登录已失效"));
+        }
+        return Ok((
+            stream,
+            hello,
+            AuthorizedRoute {
+                kernel,
+                owner,
+                peer: plan.target.uuid,
+                endpoint: socket.endpoint,
+                credential,
+                label: socket.label,
+                relay: socket.relay,
+                allow_udp: socket.allow_udp,
+                saved: None,
+                audit_route: socket.audit_route,
+                id_session: None,
+                team_epoch: Some(team.directory_epoch),
+                _lease: socket.lease,
+            },
+        ));
+    }
+    Err(failure)
+}
+
 pub async fn mapping(nid: DeviceId) -> Result<AuthorizedRoute> {
     authorize(Destination::Mapping(nid), None, None, None, false, || {})
         .await
@@ -558,6 +657,7 @@ async fn authorize(
                 saved,
                 audit_route: socket.audit_route,
                 id_session,
+                team_epoch: None,
                 _lease: socket.lease,
             },
             connected,

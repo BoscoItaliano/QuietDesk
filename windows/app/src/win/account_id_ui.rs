@@ -262,6 +262,10 @@ unsafe extern "system" fn approval_event(hwnd: HWND, notification: TASKDIALOG_NO
 }
 
 pub(super) fn pick_option(parent: HWND, title: PCWSTR, prompt: PCWSTR, options: &[&str]) -> Option<usize> {
+    pick_option_while(parent, title, prompt, options, None)
+}
+
+pub(super) fn pick_option_while(parent: HWND, title: PCWSTR, prompt: PCWSTR, options: &[&str], current: Option<&dyn Fn() -> bool>) -> Option<usize> {
     let labels: Vec<_> = options.iter().map(|label| wide(label)).collect();
     let choices: Vec<_> =
         labels.iter().enumerate().map(|(index, label)| TASKDIALOG_BUTTON { nButtonID: 1000 + index as i32, pszButtonText: PCWSTR(label.as_ptr()) }).collect();
@@ -269,7 +273,9 @@ pub(super) fn pick_option(parent: HWND, title: PCWSTR, prompt: PCWSTR, options: 
     let config = TASKDIALOGCONFIG {
         cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
         hwndParent: parent,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_NO_DEFAULT_RADIO_BUTTON,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_NO_DEFAULT_RADIO_BUTTON | if current.is_some() { TDF_CALLBACK_TIMER } else { Default::default() },
+        pfCallback: current.map(|_| picker_timer as _),
+        lpCallbackData: std::ptr::from_ref(&current) as isize,
         dwCommonButtons: TDCBF_CANCEL_BUTTON,
         pszWindowTitle: title,
         pszMainInstruction: prompt,
@@ -282,7 +288,21 @@ pub(super) fn pick_option(parent: HWND, title: PCWSTR, prompt: PCWSTR, options: 
     };
     let (mut button, mut selection) = (0, 0);
     let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), Some(&mut selection), None) };
-    if result.is_ok() && button == IDYES.0 && selection >= 1000 { Some((selection - 1000) as usize).filter(|index| *index < options.len()) } else { None }
+    if result.is_ok() && button == IDYES.0 && selection >= 1000 && current.is_none_or(|current| current()) {
+        Some((selection - 1000) as usize).filter(|index| *index < options.len())
+    } else {
+        None
+    }
+}
+
+unsafe extern "system" fn picker_timer(dialog: HWND, notification: TASKDIALOG_NOTIFICATIONS, _: WPARAM, _: LPARAM, data: isize) -> HRESULT {
+    if notification == TDN_TIMER {
+        let current = unsafe { &*(data as *const Option<&dyn Fn() -> bool>) };
+        if current.is_some_and(|current| !current()) {
+            let _ = unsafe { PostMessageW(Some(dialog), TDM_CLICK_BUTTON.0 as u32, WPARAM(IDCANCEL.0 as usize), LPARAM(0)) };
+        }
+    }
+    S_OK
 }
 
 pub(super) const REPORT_REASONS: [(&str, &str); 4] = [("spam", "垃圾信息"), ("harassment", "骚扰"), ("fraud", "诈骗"), ("other", "其他")];

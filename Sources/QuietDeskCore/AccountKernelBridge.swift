@@ -60,7 +60,7 @@ private final class AccountRequestIDs: @unchecked Sendable {
 }
 
 public enum AccountExchangeMode: String, Codable, Sendable {
-    case account, code
+    case account, code, organization
 }
 
 public struct AccountDeviceIdentity: Codable, Equatable, Sendable {

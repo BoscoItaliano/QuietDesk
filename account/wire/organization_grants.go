@@ -12,9 +12,11 @@ const (
 )
 
 type OrganizationGrantIssue struct {
-	OrganizationID string `json:"organizationId"`
-	MachineID      string `json:"machineId"`
-	Action         string `json:"action"`
+	DirectoryEpoch   *uint64 `json:"directoryEpoch,omitempty"`
+	OrganizationID   string  `json:"organizationId"`
+	MachineID        string  `json:"machineId"`
+	Action           string  `json:"action"`
+	ExpectedAudience string  `json:"expectedAudience,omitempty"`
 }
 
 type OrganizationGrant struct {

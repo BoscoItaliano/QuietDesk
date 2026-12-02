@@ -211,7 +211,7 @@ struct MobileRootView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 19) {
                 MobilePageTitle(title: "连接设备")
-                MobileAccountDevicesSection(account: account) { viewModel.connectAccount($0) }
+                MobileAccountDevicesSection(account: account, onTeamConnect: viewModel.connectTeamDevice) { viewModel.connectAccount($0) }
                 Button { show(.idConnection(nil, recordID: nil)) } label: {
                     MobileEntryRow(title: "通过设备 ID 连接",
                                    subtitle: account.snapshot?.phase == .loggedIn ? nil : "请先登录账号",
@@ -390,7 +390,7 @@ struct MobileRootView: View {
                 case .nearby: nearbyDeviceRows
                 case .account:
                     if AccountDirectoryMembership(account.snapshot) != nil {
-                        MobileAccountDevicesSection(account: account, query: viewModel.searchText) { viewModel.connectAccount($0) }
+                        MobileAccountDevicesSection(account: account, query: viewModel.searchText, onTeamConnect: viewModel.connectTeamDevice) { viewModel.connectAccount($0) }
                     } else {
                         MobileEmptyState(title: "账号设备", message: "登录账号后可查看和同步设备。", symbol: "person.crop.circle")
                     }

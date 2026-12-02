@@ -11,14 +11,16 @@ struct AccountLaunchTarget: Sendable {
     let recordID: UUID?
     let savesRecord: Bool
     var discoversByID = false
+    var teamDevice: AccountTeamDevice?
 
-    var address: String { "qd:\(nid)" }
-    var name: String { peer?.name ?? (try? AccountAddress(nid: nid).displayName) ?? address }
+    var address: String { teamDevice?.reference ?? "qd:\(nid)" }
+    var name: String { teamDevice?.name ?? peer?.name ?? (try? AccountAddress(nid: nid).displayName) ?? address }
     var identity: RemoteSessionTargetIdentity {
         .init(recordID: peer?.uuid ?? recordID, address: address)
     }
 
     func matches(_ snapshot: AccountStateSnapshot?) -> Bool {
+        if let teamDevice { return teamDevice.scope == AccountTeamScope(snapshot) }
         guard let snapshot else { return false }
         return snapshot.phase == .loggedIn && snapshot.account?.id == accountID
             && snapshot.device.uuid == installationID && snapshot.server.url == serverURL
@@ -93,11 +95,14 @@ struct AccountRouteRunner {
     func connect(_ target: AccountLaunchTarget, cached: Cache?, secret: String? = nil, trusted: TrustedIDHost? = nil,
                  peerAssist: RelayPeerAssistMode = .off,
                  onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> Resolved {
-        if target.peer == nil && (secret?.isEmpty ?? true) && trusted == nil {
+        if target.teamDevice == nil && target.peer == nil && (secret?.isEmpty ?? true) && trusted == nil {
             throw AccountKernelError(code: "id_code_required", message: "请输入对方的验证码或固定密码。")
         }
         let plan: AccountRoutePlan
-        if let peer = target.peer, !target.discoversByID {
+        if let device = target.teamDevice {
+            plan = try await device.routes(through: bridge)
+            guard plan.mode == .organization else { throw invalidRoute }
+        } else if let peer = target.peer, !target.discoversByID {
             plan = try await AccountIDConnection.routes(for: peer.uuid, through: bridge, stage: .preferred)
         }
         else { plan = try await AccountIDConnection.routes(for: AccountAddress(nid: target.nid), through: bridge, staged: true) }
@@ -111,6 +116,9 @@ struct AccountRouteRunner {
             }
         }
         switch plan.mode {
+        case .organization:
+            guard let team = target.teamDevice, session == nil, let uuid = plan.target.uuid else { throw invalidRoute }
+            exchangeTarget = team.exchangeTarget(audience: uuid)
         case .account:
             guard session == nil, let id = plan.target.uuid, target.peer == nil || id == target.peer?.uuid else {
                 throw invalidRoute
@@ -172,11 +180,13 @@ struct AccountRouteRunner {
                 let socket = try await readyConnection(host: lease.host, port: lease.port,
                     timeout: route.kind == .lan ? .milliseconds(1500) : .seconds(5))
                 let outcome = try await AccountExchange.request(connection: socket, bridge: bridge, target: exchangeTarget,
-                    onAwaitingHostResult: plan.mode == .code ? onAwaitingHostResult : nil)
+                    onAwaitingHostResult: plan.mode == .account ? nil : onAwaitingHostResult)
                 switch outcome {
                 case .approved(let credential, let host):
                     let expectedScope: ConnectionCredentialScope = plan.mode == .account ? .full : .desktop
-                    guard credential.scope == expectedScope, host.nid == target.nid,
+                    let expectedNID = plan.mode == .organization ? plan.target.nid : target.nid
+                    guard credential.scope == expectedScope, host.nid == expectedNID,
+                          plan.mode != .organization || !credential.persistent,
                           plan.target.uuid.map({ $0 == host.uuid }) ?? true,
                           route.relay.map({ $0.deviceID == host.uuid }) ?? true else {
                         throw AccountKernelError(code: "handshake", message: "对方返回的账号凭据不适用于此设备")
@@ -191,6 +201,10 @@ struct AccountRouteRunner {
                             : rejection.message ?? "对方拒绝了账号连接")
                 }
             } catch let failure as AccountExchangeFailure {
+                if plan.mode == .organization, !failure.sentPrefix, failure.underlyingError is AccountKernelError {
+                    lease.close()
+                    throw failure.underlyingError
+                }
                 let relayFailure = lease.relay?.setupFailure
                 lease.close()
                 if !failure.allowsAlternateRoute { throw failure }
@@ -206,7 +220,7 @@ struct AccountRouteRunner {
             }
         }
         try Task.checkCancellation()
-        if closedAfterPrefix > 0, closedAfterPrefix == attempted {
+        if plan.mode != .organization, closedAfterPrefix > 0, closedAfterPrefix == attempted {
             throw AccountKernelError(code: "unsupported", message: "对端版本不支持账号直连，请升级对端或改用配对码连接。")
         }
         throw AccountKernelError(code: "no_route", message: lastFailure?.localizedDescription ?? "没有可达线路")

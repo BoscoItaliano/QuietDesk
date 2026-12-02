@@ -441,7 +441,8 @@ impl Workspace {
         add(
             Area::AccountDevices,
             &[
-                (section, 0, "我的设备", 0, 126, -111, 22),
+                (section, 0, "我的设备 · 个人空间", 0, 126, -111, 22),
+                (Button, ACCOUNT_TEAM, "团队设备", -101, 116, 101, 30),
                 (List, ACCOUNT_MINE, "", 0, 152, -111, 103),
                 (Button, ACCOUNT_CONNECT, "连接账号设备", -101, 152, 101, 30),
                 (Button, ACCOUNT_BOOK_EDIT, "设备操作", -101, 187, 101, 30),

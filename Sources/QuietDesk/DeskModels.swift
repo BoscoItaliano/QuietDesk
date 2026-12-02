@@ -270,6 +270,11 @@ final class DeskModels: ObservableObject {
         return activateOrSpawnViewerSession(with: launch)
     }
 
+    func connectTeamDevice(_ device: AccountTeamDevice) -> DeskModel? {
+        guard let launch = viewer.prepareTeamLaunch(device) else { return nil }
+        return activateOrSpawnViewerSession(with: launch)
+    }
+
     @discardableResult
     func connectByID(_ address: AccountAddress, secret: String?, save: Bool, startViewOnly: Bool = false) -> DeskModel? {
         guard let launch = viewer.prepareIDLaunch(address, save: save) else { return nil }

@@ -14,7 +14,8 @@ import (
 
 func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.OrganizationGrantIssue) (wire.OrganizationGrant, error) {
 	var grant wire.OrganizationGrant
-	if !wire.ValidUUID(req.OrganizationID) || !wire.ValidUUID(req.MachineID) || req.Action != wire.OrganizationDesktopAction {
+	if !wire.ValidUUID(req.OrganizationID) || !wire.ValidUUID(req.MachineID) || req.Action != wire.OrganizationDesktopAction ||
+		req.ExpectedAudience != "" && !wire.ValidDeviceUUID(req.ExpectedAudience) {
 		return grant, invalid()
 	}
 	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
@@ -32,20 +33,23 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		if err != nil {
 			return err
 		}
-		if target.DeviceUUID == actor.DeviceUUID {
+		if target.DeviceUUID == actor.DeviceUUID || req.ExpectedAudience != "" && req.ExpectedAudience != target.DeviceUUID {
 			return denied()
 		}
 		policy, err := sessionPolicy(ctx, tx, target)
 		if err != nil {
 			return err
 		}
-		if policy.DenyControl || policy.RequireWatermark {
-			var supportsPolicy bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM devices, json_each(devices.caps_json)
-				WHERE devices.uuid=? AND json_each.value=?)`, target.DeviceUUID, wire.OrganizationPolicyCapability).Scan(&supportsPolicy); err != nil {
+		if req.ExpectedAudience != "" || policy.DenyControl || policy.RequireWatermark {
+			var supportsGrant, supportsPolicy bool
+			if err := tx.QueryRowContext(ctx, `SELECT
+				EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?),
+				EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?)
+				FROM devices WHERE uuid=?`, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability, target.DeviceUUID).
+				Scan(&supportsGrant, &supportsPolicy); err != nil {
 				return err
 			}
-			if !supportsPolicy {
+			if !supportsPolicy || (req.ExpectedAudience != "" && !supportsGrant) {
 				return policyUnsupported()
 			}
 		}

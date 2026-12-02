@@ -270,6 +270,7 @@ public struct AccountNoticeState: Codable, Equatable, Identifiable, Sendable {
 
 public struct AccountStateSnapshot: Codable, Equatable, Sendable {
     public let rev: UInt64
+    public let directoryEpoch: UInt64?
     public let phase: AccountPhase
     public let server: AccountServerState
     public let login: AccountLoginState
@@ -292,8 +293,9 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
                 publicNetwork: AccountPublicNetworkState? = nil, devices: [AccountPeerState] = [],
                 settings: AccountSettingsState = .init(), revoked: [UUID] = [], notices: [AccountNoticeState] = [],
                 revokedAt: [String: Int64]? = nil, idConnect: AccountIDConnectState? = nil,
-                endedSessions: [String]? = nil, relayConfigs: [AccountRelayConfig]? = nil) {
+                endedSessions: [String]? = nil, relayConfigs: [AccountRelayConfig]? = nil, directoryEpoch: UInt64? = nil) {
         self.rev = rev
+        self.directoryEpoch = directoryEpoch
         self.phase = phase
         self.server = server
         self.login = login

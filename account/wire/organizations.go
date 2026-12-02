@@ -2,6 +2,7 @@ package wire
 
 const (
 	OrganizationListPath  = "/organizations/list"
+	OrganizationRoutePath = "/organizations/route"
 	OrganizationWritePath = "/organizations/write"
 )
 
@@ -26,12 +27,29 @@ type Organization struct {
 }
 
 type OrganizationListRequest struct {
-	OrganizationID string `json:"organizationId,omitempty"`
-	View           string `json:"view"`
-	After          string `json:"after,omitempty"`
+	DirectoryEpoch *uint64 `json:"directoryEpoch,omitempty"`
+	OrganizationID string  `json:"organizationId,omitempty"`
+	View           string  `json:"view"`
+	After          string  `json:"after,omitempty"`
+}
+
+type OrganizationDeviceReference struct {
+	DirectoryEpoch *uint64 `json:"directoryEpoch,omitempty"`
+	OrganizationID string  `json:"organizationId"`
+	MachineID      string  `json:"machineId"`
+}
+
+type OrganizationRoute struct {
+	Device   DeviceSummary `json:"device"`
+	Platform string        `json:"platform"`
+	Port     uint16        `json:"port"`
+	LAN      []string      `json:"lan"`
 }
 
 type OrganizationListEntry struct {
+	OwnerName     string `json:"ownerName,omitempty"`
+	DesktopAccess string `json:"desktopAccess,omitempty"`
+
 	ID        string           `json:"id"`
 	Name      string           `json:"name,omitempty"`
 	Role      OrganizationRole `json:"role,omitempty"`

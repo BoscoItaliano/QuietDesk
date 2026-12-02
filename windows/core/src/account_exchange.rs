@@ -2,13 +2,14 @@
 
 use crate::account::{
     AccountBridge, AccountBridgeError, AccountCredential, AccountDevice, DecisionAction, DeviceId, ExchangeDecision, ExchangeRejection, ExchangeResult,
-    SessionId,
+    SessionId, TeamDeviceReference,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
@@ -136,7 +137,7 @@ pub async fn request_account<S: AsyncRead + AsyncWrite + Unpin>(
     bridge: &dyn AccountBridge,
     uuid: Uuid,
 ) -> Result<ExchangeResult, ViewerExchangeError> {
-    request_viewer(stream, bridge, json!({"mode": "account", "uuid": uuid})).await
+    request_viewer(stream, bridge, "qdax.viewer.start", json!({"mode": "account", "uuid": uuid})).await
 }
 
 /// Owns the already connected stream for one device ID exchange.
@@ -147,16 +148,65 @@ pub async fn request_code<S: AsyncRead + AsyncWrite + Unpin>(
     secret: &str,
     session: &SessionId,
 ) -> Result<ExchangeResult, ViewerExchangeError> {
-    request_viewer(stream, bridge, json!({"mode": "code", "nid": nid, "secret": secret, "session": session})).await
+    request_viewer(stream, bridge, "qdax.viewer.start", json!({"mode": "code", "nid": nid, "secret": secret, "session": session})).await
+}
+
+struct StartedTeam {
+    bridge: Arc<dyn AccountBridge>,
+    start: Option<ViewerStart>,
+}
+
+impl Drop for StartedTeam {
+    fn drop(&mut self) {
+        if let Some(start) = self.start.take() {
+            let _ = self.bridge.request("qdax.cancel", json!({"session": start.session}));
+        }
+    }
+}
+
+pub async fn request_team<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    bridge: Arc<dyn AccountBridge>,
+    target: TeamDeviceReference,
+    audience: Uuid,
+) -> Result<ExchangeResult, ViewerExchangeError> {
+    let mut pending = tokio::task::spawn_blocking(move || {
+        let start = request(
+            bridge.as_ref(),
+            "qdax.viewer.organization",
+            json!({
+                "organizationId": target.organization_id,
+                "machineId": target.machine_id,
+                "directoryEpoch": target.directory_epoch,
+                "expectedAudience": audience,
+                "action": "desktop"
+            }),
+        )?;
+        Ok::<_, ExchangeError>(StartedTeam { bridge, start: Some(start) })
+    })
+    .await
+    .map_err(|_| ViewerExchangeError::Start(ExchangeError::InvalidReply))?
+    .map_err(ViewerExchangeError::Start)?;
+    let start = pending.start.take().expect("team grant has not started an exchange");
+    request_started(stream, pending.bridge.as_ref(), start).await
 }
 
 async fn request_viewer<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
+    stream: S,
     bridge: &dyn AccountBridge,
+    operation: &str,
     params: Value,
 ) -> Result<ExchangeResult, ViewerExchangeError> {
+    let start = request(bridge, operation, params).map_err(ViewerExchangeError::Start)?;
+    request_started(stream, bridge, start).await
+}
+
+async fn request_started<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    bridge: &dyn AccountBridge,
+    start: ViewerStart,
+) -> Result<ExchangeResult, ViewerExchangeError> {
     use ViewerExchangeError::*;
-    let start: ViewerStart = request(bridge, "qdax.viewer.start", params).map_err(Start)?;
     let mut session = Session::new(bridge, start.session);
     let frame = decode_frame(&start.send).map_err(Start)?;
     timeout(FRAME_TIMEOUT, stream.write_all(&PREFIX))
@@ -329,6 +379,55 @@ mod tests {
         assert!(!no_prefix.closed_after_prefix());
         let deadline = ViewerExchangeError::BeforeHostReply { prefix_sent: true, source: ExchangeError::Timeout };
         assert!(!deadline.closed_after_prefix());
+    }
+
+    #[tokio::test]
+    async fn canceling_team_grant_start_closes_transport_and_cancels_late_exchange() {
+        use std::sync::{Mutex, mpsc};
+        use tokio::sync::oneshot;
+
+        struct DelayedTeam {
+            starting: Mutex<Option<oneshot::Sender<Value>>>,
+            release: Mutex<mpsc::Receiver<()>>,
+            canceled: Mutex<Option<oneshot::Sender<Value>>>,
+        }
+        impl AccountBridge for DelayedTeam {
+            fn request(&self, op: &str, params: Value) -> Result<Value, AccountBridgeError> {
+                match op {
+                    "qdax.viewer.organization" => {
+                        self.starting.lock().unwrap().take().unwrap().send(params).unwrap();
+                        self.release.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+                        Ok(json!({"session":"pending-team","send":"dGVzdA=="}))
+                    }
+                    "qdax.cancel" => {
+                        self.canceled.lock().unwrap().take().unwrap().send(params).unwrap();
+                        Ok(json!({}))
+                    }
+                    _ => panic!("unexpected team operation {op}"),
+                }
+            }
+        }
+
+        let (starting, started) = oneshot::channel();
+        let (canceled, ended) = oneshot::channel();
+        let (resume, release) = mpsc::channel();
+        let bridge = Arc::new(DelayedTeam { starting: Mutex::new(Some(starting)), release: Mutex::new(release), canceled: Mutex::new(Some(canceled)) });
+        let reference = TeamDeviceReference { organization_id: Uuid::new_v4(), machine_id: Uuid::new_v4(), directory_epoch: 0 };
+        let audience = Uuid::new_v4();
+        let (viewer, mut host) = tokio::io::duplex(64);
+        let task = tokio::spawn(request_team(viewer, bridge, reference, audience));
+        assert_eq!(
+            timeout(Duration::from_secs(2), started).await.unwrap().unwrap(),
+            json!({
+                "organizationId":reference.organization_id, "machineId":reference.machine_id, "directoryEpoch":0,
+                "expectedAudience":audience, "action":"desktop"
+            })
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(host.read(&mut [0]).await.unwrap(), 0);
+        resume.send(()).unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), ended).await.unwrap().unwrap(), json!({"session":"pending-team"}));
     }
 
     #[tokio::test]

@@ -23,10 +23,11 @@ func (k *Kernel) ViewerStartOrganization(ctx context.Context, req wire.Organizat
 	if !wire.ValidUUID(req.OrganizationID) || !wire.ValidUUID(req.MachineID) || req.Action != wire.OrganizationDesktopAction {
 		return ExchangeStart{}, ErrInvalid
 	}
-	active, err := k.activeSession()
+	active, err := k.activeTeamSession(req.DirectoryEpoch)
 	if err != nil {
 		return ExchangeStart{}, err
 	}
+	req.DirectoryEpoch = nil
 	var grant wire.OrganizationGrant
 	if err := k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationGrantIssuePath, req, &grant); err != nil {
 		return ExchangeStart{}, err
@@ -37,7 +38,7 @@ func (k *Kernel) ViewerStartOrganization(ctx context.Context, req wire.Organizat
 	if err != nil || !k.sessionCurrentLocked(active) || ctx.Err() != nil {
 		return ExchangeStart{}, ErrNotLogged
 	}
-	if !wire.ValidDeviceUUID(grant.Audience) || len(grant.Token) != 43 || grant.Audience == k.state.Identity.UUID ||
+	if !wire.ValidDeviceUUID(grant.Audience) || len(grant.Token) != 43 || grant.Audience == k.state.Identity.UUID || req.ExpectedAudience != "" && req.ExpectedAudience != grant.Audience ||
 		grant.ExpiresAt <= now.Unix() || grant.ExpiresAt > now.Unix()+wire.OrganizationGrantSeconds {
 		return ExchangeStart{}, ErrInternal
 	}
