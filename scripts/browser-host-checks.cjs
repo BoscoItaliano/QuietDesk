@@ -58,8 +58,13 @@ async function checkCollaboration(page, host, events) {
     await page.click("#chat-send");
     await waitFor(() => events.includes("text chat Fixture browser chat"));
     await page.locator("#clipboard summary").click();
-    await page.click("#clipboard-read");
-    await page.waitForFunction(() => document.querySelector("#clipboard-status").textContent.includes("was denied"));
+    const clipboardApi = await page.locator("#clipboard-read").isVisible();
+    if (clipboardApi) {
+        await page.click("#clipboard-read");
+        await page.waitForFunction(() => document.querySelector("#clipboard-status").textContent.includes("was denied"));
+    } else {
+        assert.match(await page.locator("#clipboard-status").textContent(), /manually/);
+    }
     await page.fill("#clipboard-draft", "Fixture manual text");
     await page.click("#clipboard-send");
     await waitFor(() => events.includes("text clipboard Fixture manual text"));
@@ -67,7 +72,13 @@ async function checkCollaboration(page, host, events) {
     await page.locator("#clipboard").waitFor({state: "hidden"});
     await page.locator("#chat").waitFor({state: "hidden"});
     assert.equal(await page.inputValue("#clipboard-draft"), "");
-    console.log("Chat and clipboard approval, denied clipboard read, manual send and revocation passed");
+    await page.evaluate(() => {
+        window.fixtureClipboardMessage.collaboration.text = "Fixture stale clipboard text";
+        window.fixtureChannel.send(JSON.stringify(window.fixtureClipboardMessage));
+    });
+    await delay(200);
+    assert(!events.includes("text clipboard Fixture stale clipboard text"));
+    console.log(`Chat and clipboard approval, ${clipboardApi ? "denied clipboard read" : "missing clipboard API"}, manual send and revocation passed`);
 }
 
 async function checkDisplays(page, host, events) {
@@ -252,15 +263,17 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
     const context = await browser.newContext();
     const page = await context.newPage();
     try {
-        await page.addInitScript(() => {
+        await page.addInitScript(useClipboard => {
             Object.defineProperty(navigator, "clipboard", {
-                value: {readText: () => Promise.reject(new DOMException("Fixture denial", "NotAllowedError"))}
+                value: useClipboard ? {readText: () => Promise.reject(new DOMException("Fixture denial", "NotAllowedError"))} : undefined
             });
             const send = RTCDataChannel.prototype.send;
             RTCDataChannel.prototype.send = function (data) {
-                if (window.holdFileChunk && typeof data === "string") {
-                    const message = JSON.parse(data).collaboration;
-                    if (message?.feature === "files" && message.action === "chunk" && message.offset > 0) return;
+                if (typeof data === "string") {
+                    const payload = JSON.parse(data);
+                    const message = payload.collaboration;
+                    if (message?.feature === "clipboard" && message.action === "text") window.fixtureClipboardMessage = payload;
+                    if (window.holdFileChunk && message?.feature === "files" && message.action === "chunk" && message.offset > 0) return;
                 }
                 return send.call(this, data);
             };
@@ -290,7 +303,7 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
                     return channel;
                 }
             };
-        });
+        }, browser.browserType().name() === "chromium");
         const signal = url(proxy.address().port);
         const helper = mode === "legacy-host" ? env.RWP62_LEGACY_HELPER : path.join(root, "QuietDeskTailnet");
         host = child("BrowserHostChecks",
