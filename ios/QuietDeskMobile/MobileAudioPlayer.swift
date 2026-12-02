@@ -19,6 +19,9 @@ public final class MobileAudioPlayer: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var pcmFormat: AVAudioFormat?
+    #if os(iOS)
+    private var holdsAudioSession = false
+    #endif
     private var observers: [NSObjectProtocol] = []
 
     public init(enableHardwareOutput: Bool = true) {
@@ -44,7 +47,10 @@ public final class MobileAudioPlayer: @unchecked Sendable {
             inFlightBuffers = 0
 
             if enableHardwareOutput {
-                try configureAudioSessionAndEngineLocked()
+                do { try configureAudioSessionAndEngineLocked() } catch {
+                    stopLocked()
+                    throw error
+                }
             }
             running = true
         }
@@ -90,10 +96,8 @@ public final class MobileAudioPlayer: @unchecked Sendable {
     private func configureAudioSessionAndEngineLocked() throws {
         #if os(iOS)
         let audioSession = AVAudioSession.sharedInstance()
-        try audioSession.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        try? audioSession.setPreferredSampleRate(Double(RemoteAudioControl.sampleRate))
-        try? audioSession.setPreferredIOBufferDuration(0.01)
-        try audioSession.setActive(true)
+        try MobileSharedAudioSession.beginPlayback()
+        holdsAudioSession = true
 
         let routeObs = NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
@@ -195,9 +199,71 @@ public final class MobileAudioPlayer: @unchecked Sendable {
         decoder = nil
         inFlightBuffers = 0
         #if os(iOS)
-        if enableHardwareOutput {
-            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        if holdsAudioSession {
+            holdsAudioSession = false
+            MobileSharedAudioSession.endPlayback()
         }
         #endif
     }
 }
+
+#if os(iOS)
+// AVAudioSession is process-wide. The system-audio and voice players keep separate engines.
+enum MobileSharedAudioSession {
+    private static let lock = NSLock()
+    private static var playbackCount = 0
+    private static var capturing = false
+
+    static func beginPlayback() throws {
+        try lock.withLock {
+            if playbackCount == 0 && !capturing { try activatePlayback() }
+            playbackCount += 1
+        }
+    }
+
+    static func endPlayback() {
+        lock.withLock {
+            playbackCount -= 1
+            if playbackCount == 0 && !capturing { deactivate() }
+        }
+    }
+
+    static func beginCapture() throws {
+        try lock.withLock {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers])
+                try? session.setPreferredIOBufferDuration(0.01)
+                try session.setActive(true)
+                capturing = true
+            } catch {
+                restorePlayback()
+                throw error
+            }
+        }
+    }
+
+    static func endCapture() {
+        lock.withLock {
+            capturing = false
+            restorePlayback()
+        }
+    }
+
+    private static func restorePlayback() {
+        if playbackCount > 0 { try? activatePlayback() } else { deactivate() }
+    }
+
+    private static func activatePlayback() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setPreferredSampleRate(Double(RemoteAudioControl.sampleRate))
+        try? session.setPreferredIOBufferDuration(0.01)
+        try session.setActive(true)
+    }
+
+    private static func deactivate() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+}
+#endif

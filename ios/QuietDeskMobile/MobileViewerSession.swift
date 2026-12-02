@@ -230,6 +230,10 @@ public final class MobileViewerSession: ObservableObject {
     private var controlPeer: Peer?
     private var extensions: AppleSessionExtensions?
     let collaboration = MobileCollaboration()
+    #if os(iOS)
+    let pushToTalk: MobilePushToTalk
+    private var talkObservation: AnyCancellable?
+    #endif
     private var collaborationObservation: AnyCancellable?
     private var collaborationGeometry: VideoStreamState?
     private var presentedFrame: (width: Int, height: Int, stream: MediaStreamID)?
@@ -279,8 +283,18 @@ public final class MobileViewerSession: ObservableObject {
         self.account = account
         self.relayStore = relayStore
         self.audioPlayer = MobileAudioPlayer(enableHardwareOutput: enableHardwareAudioOutput)
+        #if os(iOS)
+        pushToTalk = MobilePushToTalk(enableHardwareOutput: enableHardwareAudioOutput)
+        #endif
         self.clipboardBaseDirectory = clipboardBaseDirectory
         collaborationObservation = collaboration.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        #if os(iOS)
+        talkObservation = pushToTalk.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        collaboration.onAudioEffect = { [weak self] effect in
+            guard let self else { return }
+            self.pushToTalk.receive(effect) { [weak self] in self?.collaboration.expire() }
+        }
+        #endif
         toolsObservation = sessionTools.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
     }
 
@@ -817,9 +831,15 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
-    private func refreshCollaboration() {
+    private func refreshCollaboration(allowListening: Bool = true) {
         var local: SessionPermission = [.view, .annotate]
         if effectiveCanControl { local.formUnion([.input, .pen, .touch]) }
+        #if os(iOS)
+        if phase == .connected && !isBackgrounded {
+            local.insert(.talkToHost)
+            if pushToTalk.listening && allowListening { local.insert(.talkToViewer) }
+        }
+        #endif
         var canvas: UInt32 = 0
         if pendingDisplayRequestID == nil, let geometry = collaborationGeometry, let frame = presentedFrame,
            frame.stream == geometry.canvasBinding?.stream, frame.width == geometry.width,
@@ -827,8 +847,17 @@ public final class MobileViewerSession: ObservableObject {
             canvas = geometry.canvasGeneration ?? 0
         }
         collaboration.configure(snapshot: sessionTools.snapshot, available: local, canvas: canvas)
+        #if os(iOS)
+        pushToTalk.synchronize()
+        #endif
     }
 
+    #if os(iOS)
+    func toggleCollaborationListening() {
+        pushToTalk.listening.toggle()
+        refreshCollaboration()
+    }
+    #endif
 
     func presentedCollaborationFrame(width: Int, height: Int, stream: MediaStreamID?) {
         if let stream {
@@ -1240,6 +1269,11 @@ public final class MobileViewerSession: ObservableObject {
                     .init(hostAllows: true, viewerAllows: true)
                 }) { [weak self] message in try self?.collaboration.receive(message) }
             }
+            for kind in [MessageKind.talkControl, .talkFrame] {
+                extensions.register(kind, requiring: .talkToViewer, consent: {
+                    .init(hostAllows: true, viewerAllows: true)
+                }) { [weak self] message in try self?.collaboration.receive(message) }
+            }
             #endif
             self.extensions = extensions
 
@@ -1352,6 +1386,18 @@ public final class MobileViewerSession: ObservableObject {
             if try extensions?.receive(message, reply: { peer.send($0) }) == true {
                 if message.kind == .capabilityOffer, let capabilities = extensions?.capabilities {
                     collaboration.connect(capabilities) { [weak peer] in peer?.send($0) }
+                    #if os(iOS)
+                    if !capabilities.negotiated.isDisjoint(with: [.talkToHost, .talkToViewer]) {
+                        pushToTalk.connect(revision: { [weak self] in self?.collaboration.outboundTalkRevision() },
+                                           send: { [weak peer] message, completion in
+                                               guard let peer else { completion?(false); return }
+                                               peer.send(message, completion: completion)
+                                           }, onAudioLoss: { [weak self] in
+                                               self?.refreshCollaboration(allowListening: false)
+                                               self?.refreshCollaboration()
+                                           })
+                    }
+                    #endif
                     refreshCollaboration()
                 }
                 return
@@ -1377,6 +1423,7 @@ public final class MobileViewerSession: ObservableObject {
                     outboundTools.formUnion(MobileCollaboration.outboundSurfaceCapabilities)
                     if UIDevice.current.userInterfaceIdiom != .pad { outboundTools.remove(.penInput) }
                 }
+                outboundTools.insert(.talkToHost)
                 #endif
                 if let offer = extensions?.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true,
                                                         outbound: outboundTools) { peer.send(offer) }
@@ -2032,6 +2079,9 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func teardownActiveTransport(result: String = "ok", reason: String = "") {
+        #if os(iOS)
+        pushToTalk.disconnect()
+        #endif
         collaboration.disconnect()
         updateCollaborationGeometry(nil)
         presentedFrame = nil

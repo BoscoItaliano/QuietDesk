@@ -53,6 +53,8 @@
 	<array>
 		<string>audio</string>
 	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>仅在远程会话中按住说话时使用麦克风。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描你自己的另一台设备离线生成的连接二维码。</string>
 	<key>NSLocalNetworkUsageDescription</key>

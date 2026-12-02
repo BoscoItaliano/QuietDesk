@@ -28,6 +28,8 @@ final class MobileCollaboration: ObservableObject {
 
     var revision: UInt64? { snapshot?.revision }
 
+    var onAudioEffect: ((CollaborationEffect) -> Void)?
+
     private var access: CollaborationAccess?
     private var receiver: CollaborationReceiver?
     private var snapshot: SessionPermissionSnapshot?
@@ -72,6 +74,14 @@ final class MobileCollaboration: ObservableObject {
         }
     }
 
+    func supportsReceivingTalk() -> Bool {
+        access?.requiredPermission(for: .talkControl, sending: false) != nil
+    }
+
+    func outboundTalkRevision() -> UInt64? {
+        permits(.talkControl) ? revision : nil
+    }
+
     private func permits(_ kind: MessageKind) -> Bool {
         guard let permission = access?.requiredPermission(for: kind, sending: true) else { return false }
         return local.contains(permission) && snapshot?.permissions.contains(permission) == true
@@ -91,8 +101,12 @@ final class MobileCollaboration: ObservableObject {
 
     func receive(_ message: Message) throws {
         let now = UInt64(CACurrentMediaTime() * 1_000)
-        apply(receiver?.expire(now: now) ?? [])
+        expire(now: now)
         apply(try receiver?.receive(message, now: now) ?? [])
+    }
+
+    func expire(now: UInt64 = UInt64(CACurrentMediaTime() * 1_000)) {
+        apply(receiver?.expire(now: now) ?? [])
     }
 
     private func apply(_ effects: [CollaborationEffect]) {
@@ -100,7 +114,8 @@ final class MobileCollaboration: ObservableObject {
             switch effect {
             case .draw(let points): remoteInk.append(points)
             case .clear: remoteInk.removeAll()
-            default: break
+            case .startTalk, .play, .stopTalk: onAudioEffect?(effect)
+            case .contacts: break
             }
         }
     }
