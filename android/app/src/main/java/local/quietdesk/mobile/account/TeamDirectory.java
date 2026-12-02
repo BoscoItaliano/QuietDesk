@@ -97,12 +97,16 @@ public final class TeamDirectory {
     }
 
     private void choose(long request, String organization, String title, long revision, List<JSONObject> entries) {
-        if (entries.isEmpty()) {
+        JSONObject server = account.state().optJSONObject("server");
+        JSONObject features = server == null ? null : server.optJSONObject("features");
+        boolean canRegister = organization != null && features != null && features.optBoolean("managedMachines")
+                && entries.stream().noneMatch(row -> "self".equals(row.optString("desktopAccess")));
+        if (entries.isEmpty() && !canRegister) {
             showMessage(organization == null ? "当前账号尚未加入团队" : "此团队暂无设备");
             return;
         }
         dismissDialog();
-        String[] labels = new String[entries.size()];
+        String[] labels = new String[entries.size() + (canRegister ? 1 : 0)];
         for (int i = 0; i < entries.size(); i++) {
             JSONObject row = entries.get(i);
             String name = row.optString("name", "未命名");
@@ -122,13 +126,21 @@ public final class TeamDirectory {
                         load(next, row.optString("id"), labels[index], "", 0, new ArrayList<>());
                     }).setNegativeButton("取消", (d, ignored) -> close()).setOnCancelListener(d -> close()).show();
         } else {
+            if (canRegister) labels[entries.size()] = "将本机加入此团队";
             int[] selection = {-1};
             dialog = new AlertDialog.Builder(activity).setTitle(title)
                     .setSingleChoiceItems(labels, -1, (d, index) -> {
                         selection[0] = index;
-                        ((AlertDialog) d).getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(canConnect(entries.get(index)));
+                        boolean register = canRegister && index == entries.size();
+                        android.widget.Button action = ((AlertDialog) d).getButton(AlertDialog.BUTTON_POSITIVE);
+                        action.setText(register ? "加入" : "连接");
+                        action.setEnabled(register || canConnect(entries.get(index)));
                     }).setPositiveButton("连接", (d, ignored) -> {
                         if (!current(request) || selection[0] < 0) return;
+                        if (canRegister && selection[0] == entries.size()) {
+                            confirmRegistration(request, organization, title);
+                            return;
+                        }
                         JSONObject row = entries.get(selection[0]);
                         if (!canConnect(row)) return;
                         SessionActivity.launchTeam(activity, organization, row.optString("id"), row.optString("name", "未命名"), owner, epoch);
@@ -138,6 +150,30 @@ public final class TeamDirectory {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
             watch(request, organization, revision, dialog);
         }
+    }
+
+    private void confirmRegistration(long request, String organization, String title) {
+        dismissDialog();
+        dialog = new AlertDialog.Builder(activity).setTitle("将本机加入团队")
+                .setMessage("将本机加入「" + title + "」？团队管理员可在本机共享桌面时请求连接，连接仍需本机批准。")
+                .setNegativeButton("取消", (d, ignored) -> show())
+                .setPositiveButton("加入", (d, ignored) -> {
+                    if (!current(request)) return;
+                    JSONObject params = new JSONObject();
+                    try {
+                        params.put("organizationId", organization).put("directoryEpoch", epoch);
+                    } catch (JSONException error) {
+                        showMessage("无法登记本机");
+                        return;
+                    }
+                    showLoading();
+                    account.call("account.organization.registerDevice", params, (reply, error) -> {
+                        if (!current(request)) return;
+                        showMessage(reply != null && !reply.optString("id").isEmpty()
+                                ? "本机已加入团队目录。共享桌面时，团队连接仍需本机批准。"
+                                : error.isEmpty() ? "无法登记本机" : error);
+                    });
+                }).show();
     }
 
     private static long revision(JSONObject page) {

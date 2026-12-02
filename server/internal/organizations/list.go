@@ -59,15 +59,22 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, req wire.Organizat
 		if req.View == "team-devices" {
 			for i := range page.Entries {
 				entry := &page.Entries[i]
+				if entry.DesktopAccess == "self" {
+					continue
+				}
 				if !page.Organization.Role.Manages() {
 					entry.DesktopAccess = "denied"
-				} else if entry.DesktopAccess == "available" {
+				} else if entry.DesktopAccess == "available" || entry.DesktopAccess == "view-only-capable" {
 					policy, err := sessionPolicy(ctx, tx, Resource{OrganizationID: req.OrganizationID, MachineID: entry.ID, GroupID: entry.GroupID})
 					if err != nil {
 						return err
 					}
-					if policy.DenyControl {
+					if !policy.SupportedBy(entry.DesktopAccess == "available", entry.DesktopAccess == "view-only-capable") {
+						entry.DesktopAccess = "unsupported"
+					} else if policy.DenyControl {
 						entry.DesktopAccess = "view"
+					} else {
+						entry.DesktopAccess = "available"
 					}
 				}
 			}
@@ -110,13 +117,16 @@ func listRows(ctx context.Context, tx *sql.Tx, account, device string, req wire.
 			CASE WHEN d.uuid=? THEN 'self'
 			WHEN m.state='bound' AND d.status='active' AND a.status='active'
 			AND EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?)
-			AND EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?)
-			THEN 'available' ELSE 'unsupported' END
+			THEN CASE
+				WHEN EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?) THEN 'available'
+				WHEN EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?) THEN 'view-only-capable'
+				ELSE 'unsupported' END
+			ELSE 'unsupported' END
 			FROM organization_machines r JOIN managed_machines m ON m.id=r.machine_id
 			JOIN devices d ON d.uuid=m.device_uuid JOIN accounts a ON a.id=r.custodian_id
 			LEFT JOIN organization_groups g ON g.organization_id=r.organization_id AND g.id=r.group_id
 			WHERE r.organization_id=? AND r.machine_id>? ORDER BY r.machine_id`
-		args = []any{device, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability, scope, req.After}
+		args = []any{device, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability, wire.OrganizationViewOnlyCapability, scope, req.After}
 		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error {
 			return r.Scan(&e.ID, &e.Name, &e.Custodian, &e.GroupID, &e.GroupName, &e.OwnerName, &e.DesktopAccess)
 		}

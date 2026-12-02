@@ -103,6 +103,7 @@ pub(super) enum Action {
     Update,
     Team { owner: Membership, epoch: u64, organization: Option<(Uuid, String)> },
     Machine(Membership),
+    TeamRegister(Membership, u64),
     Wake(super::site_wake::Target, &'static str),
     IdSetting,
     IdLists { owner: Membership, updated: bool },
@@ -181,7 +182,7 @@ impl Ui {
             .name("quietdesk-account-command".into())
             .spawn(move || {
                 let owner = match &action {
-                    Action::IdLists { owner, .. } | Action::IdReport(owner) | Action::Machine(owner) | Action::Team { owner, .. } => Some(owner),
+                    Action::IdLists { owner, .. } | Action::IdReport(owner) | Action::Machine(owner) | Action::TeamRegister(owner, _) | Action::Team { owner, .. } => Some(owner),
                     _ => None,
                 };
                 let stale_wake = matches!(&action, Action::Wake(target, _) if !target.current(&account));

@@ -1,9 +1,10 @@
 package wire
 
 const (
-	OrganizationPolicyReadPath   = "/organizations/policy/read"
-	OrganizationPolicyWritePath  = "/organizations/policy/write"
-	OrganizationPolicyCapability = "org-policy1"
+	OrganizationPolicyReadPath     = "/organizations/policy/read"
+	OrganizationPolicyWritePath    = "/organizations/policy/write"
+	OrganizationPolicyCapability   = "org-policy1"
+	OrganizationViewOnlyCapability = "org-view-only1"
 )
 
 // OrganizationPermissionProfile contains additive restrictions. False inherits
@@ -46,4 +47,8 @@ type OrganizationPolicyWrite struct {
 
 type OrganizationPolicyWritten struct {
 	Revision int64 `json:"revision"`
+}
+
+func (p OrganizationPermissionProfile) SupportedBy(full, viewOnly bool) bool {
+	return full || !p.RequireWatermark && viewOnly
 }

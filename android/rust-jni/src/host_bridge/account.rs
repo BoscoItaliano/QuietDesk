@@ -7,6 +7,7 @@ use quietdesk_core::account::{
     ExchangeMode, SessionId,
 };
 use quietdesk_core::account_exchange::{self, ExchangeError};
+use quietdesk_core::organization_session::OrganizationGrant;
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::tls::{Acceptor, CredentialScope};
 use serde_json::{Value, json};
@@ -227,6 +228,7 @@ pub(super) struct Grant {
     permission: Permission,
     expiry: Option<Instant>,
     revoked: Option<Arc<watch::Sender<bool>>>,
+    pub(super) organization: Option<Arc<OrganizationGrant>>,
 }
 
 impl Grant {
@@ -247,6 +249,7 @@ impl Grant {
             permission,
             expiry,
             revoked: None,
+            organization: None,
         })
     }
 
@@ -260,6 +263,7 @@ impl Grant {
                 .revoked
                 .as_ref()
                 .is_none_or(|revoked| !*revoked.borrow())
+            && self.organization.as_ref().is_none_or(|grant| grant.valid())
             && self.permission.valid_in(&self.permission.states.borrow())
     }
 
@@ -337,6 +341,13 @@ impl Grant {
             } => {},
             _ = self.permission.invalidated() => {},
             _ = async {
+                if let Some(grant) = &self.organization {
+                    grant.invalidated().await;
+                } else {
+                    std::future::pending().await
+                }
+            } => {},
+            _ = async {
                 match &self.revoked {
                     Some(signal) => { let _ = signal.subscribe().wait_for(|revoked| *revoked).await; }
                     None => std::future::pending().await,
@@ -406,6 +417,7 @@ async fn confirm(
         "deviceName": decision.peer.device.name,
         "mode": decision.mode,
         "canTrust": can_trust,
+        "viewOnly": decision.policy.as_ref().is_some_and(|policy| policy.deny_control),
         "account": decision.peer.account,
     });
     if let (
@@ -466,6 +478,9 @@ impl Registration {
     }
 
     fn complete(mut self) {
+        if let Some(grant) = &self.grant.organization {
+            grant.watch(self.grant.id);
+        }
         self.registered = false;
         self.persisted = false;
         self.authoritative = false;
@@ -529,9 +544,19 @@ pub(super) async fn serve(
             };
             let _ = bridge.kernel.refresh_state();
             let peer = decision.peer.device.uuid;
+            let mut organization = None;
             let (permission, binding) =
                 match (decision.mode, decision.scope, decision.session.clone()) {
                     (ExchangeMode::Account, CredentialScope::Full, None) => {
+                        (Permission::new(bridge.kernel.states(), peer), None)
+                    }
+                    (ExchangeMode::Organization, CredentialScope::Desktop, None)
+                        if decision.action == DecisionAction::Confirm =>
+                    {
+                        organization = OrganizationGrant::new(&decision, bridge.kernel.clone(), expiry);
+                        if organization.is_none() {
+                            return Ok(None);
+                        }
                         (Permission::new(bridge.kernel.states(), peer), None)
                     }
                     (ExchangeMode::Code, CredentialScope::Desktop, Some(session)) => {
@@ -586,7 +611,9 @@ pub(super) async fn serve(
             } else {
                 None
             };
-            let mut grant = Grant::new(&credential, peer_name, permission, Some(expiry))?;
+            let expiry = organization.is_none().then_some(expiry);
+            let mut grant = Grant::new(&credential, peer_name, permission, expiry)?;
+            grant.organization = organization;
             if persistent {
                 grant.revoked = Some(instance.accounts.changes.lock().unwrap().watch(grant.id));
             }
@@ -687,6 +714,7 @@ mod tests {
             permission,
             expiry: Some(Instant::now()),
             revoked: None,
+            organization: None,
         };
         assert!(!expired.valid());
         expired.invalidated().await;

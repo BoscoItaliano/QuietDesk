@@ -86,6 +86,7 @@ pub struct AccountBridgeError {
 pub enum ExchangeMode {
     Account,
     Code,
+    Organization,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -281,7 +282,18 @@ pub struct ExchangeDecision {
     pub expires_in_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionId>,
+    #[serde(default, rename = "organizationGrantId", skip_serializing_if = "Option::is_none")]
+    pub organization_grant_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<OrganizationPolicy>,
     pub peer: ExchangePeer,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizationPolicy {
+    pub deny_control: bool,
+    pub require_watermark: bool,
 }
 
 #[cfg(test)]

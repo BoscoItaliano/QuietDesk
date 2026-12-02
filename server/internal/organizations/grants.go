@@ -41,15 +41,16 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 			return err
 		}
 		if req.ExpectedAudience != "" || policy.DenyControl || policy.RequireWatermark {
-			var supportsGrant, supportsPolicy bool
+			var supportsGrant, supportsPolicy, supportsViewOnly bool
 			if err := tx.QueryRowContext(ctx, `SELECT
 				EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?),
+				EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?),
 				EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?)
-				FROM devices WHERE uuid=?`, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability, target.DeviceUUID).
-				Scan(&supportsGrant, &supportsPolicy); err != nil {
+				FROM devices WHERE uuid=?`, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability, wire.OrganizationViewOnlyCapability, target.DeviceUUID).
+				Scan(&supportsGrant, &supportsPolicy, &supportsViewOnly); err != nil {
 				return err
 			}
-			if !supportsPolicy || (req.ExpectedAudience != "" && !supportsGrant) {
+			if !policy.SupportedBy(supportsPolicy, supportsViewOnly) || (req.ExpectedAudience != "" && !supportsGrant) {
 				return policyUnsupported()
 			}
 		}
@@ -142,7 +143,7 @@ func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		if err != nil {
 			return err
 		}
-		if req.PolicyCapability == wire.OrganizationPolicyCapability {
+		if policy.SupportedBy(req.PolicyCapability == wire.OrganizationPolicyCapability, req.PolicyCapability == wire.OrganizationViewOnlyCapability) {
 			lease.Policy = &policy
 		} else if policy.DenyControl || policy.RequireWatermark {
 			return policyUnsupported()

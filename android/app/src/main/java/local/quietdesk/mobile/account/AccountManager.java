@@ -118,7 +118,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
                 if (name.codePointCount(0, name.length()) > 64) name = name.substring(0, name.offsetByCodePoints(0, 64));
                 JSONObject metadata = new JSONObject().put("name", name).put("model", name).put("platform", "android")
                         .put("appVersion", info.versionName).put("osVersion", Build.VERSION.RELEASE)
-                        .put("caps", new JSONArray().put("host").put("viewer").put("qdax1").put("scope-full1").put("public-nodes1"));
+                        .put("caps", new JSONArray().put("host").put("viewer").put("qdax1").put("scope-full1").put("org-grant1").put("org-view-only1").put("public-nodes1"));
                 String nativeID = DeviceRecordStore.storedViewerDeviceId(app);
                 if (nativeID.matches("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")) {
                     metadata.put("nativeDeviceID", nativeID);
