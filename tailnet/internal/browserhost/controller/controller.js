@@ -8,6 +8,7 @@ const digest = async bytes => Array.from(new Uint8Array(await crypto.subtle.dige
     byte => byte.toString(16).padStart(2, "0")).join("");
 const trustPrefix = "quietdesk.host.";
 const video = $("video");
+const audio = $("audio");
 const accountPath = "/api/v1/browser/signal";
 let active;
 let pairing = false;
@@ -106,6 +107,9 @@ function finish(session, message, sendEnd = false) {
         try { session.channel.send('{"type":"end"}'); } catch {}
     }
     session.peer.close();
+    stopAudio();
+    audio.srcObject = null;
+    $("listen").hidden = true;
     if (document.fullscreenElement === $("viewport")) void document.exitFullscreen().catch(() => {});
     if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen?.();
     clearTimeout(session.expiry);
@@ -253,8 +257,16 @@ async function pair() {
             if (["failed", "disconnected"].includes(peer.connectionState)) finish(session, "WebRTC connection ended.");
         };
         peer.addTransceiver("video", {direction: "recvonly"});
+        if (invite.audio === true && window.RTCRtpReceiver?.getCapabilities?.("audio")?.codecs?.some(codec => codec.mimeType.toLowerCase() === "audio/opus")) {
+            peer.addTransceiver("audio", {direction: "recvonly"});
+        }
         peer.ontrack = ({track}) => {
             if (active !== session) return;
+            if (track.kind === "audio") {
+                audio.srcObject = new MediaStream([track]);
+                updateSession(session);
+                return;
+            }
             video.srcObject = new MediaStream([track]);
             void video.play().catch(() => {});
         };
@@ -360,7 +372,11 @@ function updateSession(session) {
     const mediaStatus = frameReady() ? "H.264 ready" : session.decodeDelayed
         ? "No decoded frame. Check browser H.264 support and the host connection."
         : session.viewing ? "Waiting for a decoded H.264 frame" : "Waiting for host approval";
-    const media = "Video · " + mediaStatus + " | Audio · unavailable";
+    const canListen = !!session.collaborationGrants.get("audio") && !!audio.srcObject;
+    $("listen").hidden = !canListen;
+    const audioStatus = canListen ? (audio.paused ? "ready to play" : "playing")
+        : session.collaborationGrants.has("audio") ? "waiting for host approval" : "unavailable";
+    const media = "Video · " + mediaStatus + " | Audio · " + audioStatus;
     if ($("media").textContent !== media) $("media").textContent = media;
     $("request-control").hidden = !session.supportsControl || !!session.request;
     $("request-control").disabled = !session.viewing || !frameReady();
@@ -385,7 +401,7 @@ function send(session, message) {
 }
 
 const textFeatures = ["chat", "clipboard"];
-const collaborationFeatures = [...textFeatures, "files", "displays"];
+const collaborationFeatures = [...textFeatures, "files", "displays", "audio"];
 
 function sendCollaboration(session, collaboration) {
     return send(session, {type: "collaboration", collaboration});
@@ -420,10 +436,13 @@ function receiveCollaboration(session, data) {
     const {feature, action, grant, text} = message;
     if (action === "available" && !session.collaborationGrants.has(feature)) {
         session.collaborationGrants.set(feature, "");
+        if (feature === "audio") updateSession(session);
     } else if (action === "permission" && session.collaborationGrants.has(feature)) {
         if (feature === "files") {
             resetFile(session);
             $("files").open = false;
+        } else if (feature === "audio") {
+            stopAudio();
         } else if (feature === "displays") {
             $("display-choice").hidden = true;
             $("displays").replaceChildren();
@@ -431,7 +450,8 @@ function receiveCollaboration(session, data) {
             clearTextFeature(feature);
         }
         session.collaborationGrants.set(feature, grant || "");
-        if (feature !== "displays") $(feature).hidden = !grant;
+        if (feature === "audio") updateSession(session);
+        else if (feature !== "displays") $(feature).hidden = !grant;
     } else if (feature === "files" && grant && session.collaborationGrants.get(feature) === grant) {
         void receiveFile(session, message);
     } else if (feature === "displays" && action === "options" && grant &&
@@ -672,6 +692,39 @@ $("view-only").onclick = () => {
     $("status").textContent = "Switching to viewing only…";
     updateSession(session);
 };
+function stopAudio() {
+    audio.muted = true;
+    audio.pause();
+    $("listen").textContent = "Play shared sound";
+}
+$("listen").onclick = async event => {
+    const session = active;
+    const grant = session?.collaborationGrants.get("audio");
+    if (!event.isTrusted || document.hidden || !grant || !audio.srcObject) return;
+    if (!audio.paused) stopAudio();
+    else {
+        audio.muted = false;
+        try {
+            await audio.play();
+            if (active === session && session.collaborationGrants.get("audio") === grant && !document.hidden && !audio.paused) {
+                $("listen").textContent = "Mute shared sound";
+            }
+        } catch {
+            if (active === session && session.collaborationGrants.get("audio") === grant) {
+                stopAudio();
+                $("status").textContent = "The browser did not allow sound playback.";
+            }
+        }
+    }
+    if (active === session) updateSession(session);
+};
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden && active) {
+        stopAudio();
+        updateSession(active);
+    }
+});
+
 $("fullscreen").onclick = async event => {
     if (!event.isTrusted || $("fullscreen").disabled || document.hidden) return;
     leaveScreen();

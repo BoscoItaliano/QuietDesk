@@ -21,6 +21,7 @@ struct BrowserHostInvitation: Codable {
     let fingerprint: String
     let ticket: String
     let expires: Int64
+    let audio: Bool?
 
     var code: String {
         guard let data = try? JSONEncoder().encode(self) else { return "" }
@@ -109,6 +110,7 @@ final class BrowserHostPipe: @unchecked Sendable {
 
     private let input: FileHandle
     private let queue = DispatchQueue(label: "quietdesk.browser-host.pipe")
+    private let audioSlots = DispatchSemaphore(value: 4)
     private let frameSlot = DispatchSemaphore(value: 1)
     private let commandSlots = DispatchSemaphore(value: 8)
 
@@ -128,6 +130,14 @@ final class BrowserHostPipe: @unchecked Sendable {
             write(Command(type: type, grant: grant, request: request, collaboration: collaboration))
         }
         return true
+    }
+
+    func audio(_ data: Data, grant: String) {
+        guard audioSlots.wait(timeout: .now()) == .success else { return }
+        queue.async { [self] in
+            defer { audioSlots.signal() }
+            write(Command(type: "audio", frame: data, grant: grant))
+        }
     }
 
     func frame(_ data: Data) {
@@ -214,9 +224,9 @@ final class BrowserHostSession: ObservableObject {
     @Published private(set) var chatTranscript: [String] = []
     @Published private(set) var receivedText: [String: String] = [:]
 
-    func setCollaboration(_ feature: String, enabled: Bool) {
+    func setCollaboration(_ feature: String, enabled: Bool, grant explicitGrant: String? = nil) {
         guard viewing, collaborationFeatures.contains(feature) else { return }
-        let grant = enabled ? UUID().uuidString : ""
+        let grant = enabled ? (explicitGrant ?? UUID().uuidString) : ""
         collaborationGrants[feature] = enabled ? grant : nil
         receivedText[feature] = nil
         if feature == "files" { files.reset() }

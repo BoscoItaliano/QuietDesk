@@ -14,7 +14,7 @@ const scratch = fs.mkdtempSync(path.join(root, "run-"));
 const children = new Set();
 
 function child(name, args, env) {
-    const process = spawn(path.join(root, name), args, {env});
+    const process = spawn(path.isAbsolute(name) ? name : path.join(root, name), args, {env});
     children.add(process);
     process.once("exit", () => children.delete(process));
     return process;
@@ -173,6 +173,27 @@ async function checkFiles(page, host, events) {
     console.log("File offer, receiver selection, chunk cancellation, retry and byte verification passed.");
 }
 
+async function checkAudio(page, host) {
+    const packets = () => page.evaluate(async () => {
+        const stats = await window.checkPeer.getStats();
+        return [...stats.values()].find(report => report.type === "inbound-rtp" && report.kind === "audio")?.packetsReceived || 0;
+    });
+    await page.locator("#listen").waitFor({state: "hidden"});
+    assert.equal(await packets(), 0);
+    host.stdin.write("approve-audio\n");
+    await page.locator("#listen").click();
+    await page.waitForFunction(() => document.querySelector("#listen").textContent === "Mute shared sound");
+    await waitFor(async () => await packets() > 0);
+    host.stdin.write("revoke-audio\n");
+    await page.locator("#listen").waitFor({state: "hidden"});
+    assert.equal(await page.locator("#audio").evaluate(audio => audio.paused && audio.muted), true);
+    await delay(500);
+    const stopped = await packets();
+    await delay(600);
+    assert.equal(await packets(), stopped);
+    console.log("Opus negotiation, opt-in playback and revoked RTP verified with silence.");
+}
+
 async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
     const upstream = await freePort();
     let body, signed, pair, host, requestPath;
@@ -248,8 +269,9 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
             };
         });
         const signal = url(proxy.address().port);
+        const helper = mode === "legacy-host" ? env.RWP62_LEGACY_HELPER : path.join(root, "QuietDeskTailnet");
         host = child("BrowserHostChecks",
-            [path.join(root, "QuietDeskTailnet"), path.join(scratch, "identity"), hostOrigin, String(upstream), signal, turn, mode], env);
+            [helper, path.join(scratch, "identity"), hostOrigin, String(upstream), signal, turn, mode], env);
         const events = lines(host.stdout);
         host.stderr.pipe(process.stderr);
         const invite = (await waitFor(() => events.find(line => line.startsWith("pair ")))).slice(5);
@@ -309,15 +331,21 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
             await page.reload();
             await waitFor(() => events.includes("stopped"), 16000);
         } else {
-            await checkCollaboration(page, host, events);
-            await checkFiles(page, host, events);
-            if (page.context().browser().browserType().name() === "chromium") await checkDisplays(page, host, events);
-            if (await page.evaluate(() => document.fullscreenEnabled)) {
-                await page.click("#fullscreen");
-                await page.waitForFunction(() => document.fullscreenElement?.id === "viewport");
-                await page.click("#fullscreen");
-                await page.waitForFunction(() => !document.fullscreenElement);
-                console.log("Full screen entered and exited through the session button");
+            if (!mode.startsWith("legacy-")) {
+                await checkCollaboration(page, host, events);
+                await checkFiles(page, host, events);
+                if (browser.browserType().name() === "chromium") {
+                    await checkDisplays(page, host, events);
+                    await page.waitForFunction(() => document.querySelector("#media").textContent.includes("Audio · waiting for host approval"));
+                }
+                if (!(await page.locator("#media").textContent()).includes("Audio · unavailable")) await checkAudio(page, host);
+                if (await page.evaluate(() => document.fullscreenEnabled)) {
+                    await page.click("#fullscreen");
+                    await page.waitForFunction(() => document.fullscreenElement?.id === "viewport");
+                    await page.click("#fullscreen");
+                    await page.waitForFunction(() => !document.fullscreenElement);
+                    console.log("Full screen entered and exited through the session button");
+                }
             }
             const click = () => page.locator("#video").click({position: {x: 100, y: 100}});
             await click();
@@ -381,6 +409,13 @@ if (require.main === module) (async () => {
                 await check(browser, origin, env, turn, "tamper", first.pin);
                 fs.unlinkSync(path.join(scratch, "identity", "host-identity"));
                 await check(browser, origin, env, turn, "wrong-pin", first.pin);
+                if (name === "Chrome" && env.RWP62_LEGACY_HELPER) {
+                    await check(browser, origin, env, turn, "legacy-host");
+                    const legacyOrigin = url(await freePort());
+                    child(env.RWP62_LEGACY_HELPER, ["--browser-controller", new URL(legacyOrigin).port], env);
+                    await waitFor(() => fetch(legacyOrigin).catch(() => false));
+                    await check(browser, legacyOrigin, env, turn, "legacy-controller");
+                }
                 console.log(name, browser.version(), "passed");
             } finally {
                 await browser.close();

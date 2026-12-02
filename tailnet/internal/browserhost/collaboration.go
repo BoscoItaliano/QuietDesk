@@ -48,6 +48,12 @@ func (s *session) receiveCollaboration(msg collaboration) {
 			}
 		}
 		s.browserReceivesFiles = msg.ReceiveFiles && slices.Contains(agreed, "files")
+		audio := slices.Contains(msg.Features, "audio") && s.audio != nil && s.audio.bound.Load()
+		if audio {
+			s.features["audio"] = ""
+			agreed = append(agreed, "audio")
+			s.sendCollaboration(collaboration{Action: "available", Feature: "audio"})
+		}
 		s.emit(event{Type: "collaboration-ready", Features: agreed, ReceiveFiles: s.browserReceivesFiles})
 		return
 	}
@@ -82,6 +88,9 @@ func collaborationTextLimit(feature string) int {
 }
 
 func validCollaborationPayload(msg collaboration, fromBrowser bool) bool {
+	if msg.Feature == "audio" {
+		return false
+	}
 	if msg.Feature == "displays" {
 		if fromBrowser {
 			_, err := strconv.ParseUint(msg.Text, 10, 32)

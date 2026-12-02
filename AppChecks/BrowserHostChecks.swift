@@ -125,6 +125,7 @@ struct BrowserHostChecks {
         }
         let receivePath = stateDirectory.appendingPathComponent("fixture-received.bin")
         let sendPath = stateDirectory.appendingPathComponent("fixture-offer.bin")
+        var fixtureAudioGrant: String?
         let workers = Task {
             for await command in commands {
                 switch command {
@@ -164,6 +165,14 @@ struct BrowserHostChecks {
                     let bytes = (try? Data(contentsOf: receivePath)) ?? Data()
                     print("file-contents \(FileManager.default.fileExists(atPath: receivePath.path)) \(bytes.count) \(bytes.allSatisfy { $0 == 0x52 })")
                     fflush(stdout)
+                case "approve-audio":
+                    if host.collaborationFeatures.contains("audio") {
+                        let grant = UUID().uuidString
+                        fixtureAudioGrant = grant
+                        host.setCollaboration("audio", enabled: true, grant: grant)
+                    }
+                case "revoke-audio":
+                    host.setCollaboration("audio", enabled: false)
                 case "revoke-text":
                     host.setCollaboration("clipboard", enabled: false)
                     host.setCollaboration("chat", enabled: false)
@@ -175,6 +184,8 @@ struct BrowserHostChecks {
         }
         defer { workers.cancel() }
 
+        let audioEncoder = try? OpusAudioEncoder()
+        let silence = Array(repeating: Float(0), count: RemoteAudioControl.framesPerPacket * RemoteAudioControl.channels * 5)
         var tick: Int64 = 0
         var lastControlRequest: String?
         let fileStatus = host.files.$status.sink { status in
@@ -197,6 +208,9 @@ struct BrowserHostChecks {
             if host.viewing && (!singleFrame || tick == 0) {
                 encoder.encode(pixel, at: CMTime(value: tick, timescale: 10))
                 tick += 1
+            }
+            if let grant = fixtureAudioGrant, let packets = try audioEncoder?.encode(interleavedStereoSamples: silence) {
+                for packet in packets { pipe.audio(packet, grant: grant) }
             }
             try await Task.sleep(for: .milliseconds(100))
         }

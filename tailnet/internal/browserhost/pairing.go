@@ -36,6 +36,7 @@ type config struct {
 }
 
 type invitation struct {
+	Audio       bool   `json:"audio,omitempty"`
 	Target      string `json:"target,omitempty"`
 	Version     string `json:"version"`
 	Origin      string `json:"origin"`

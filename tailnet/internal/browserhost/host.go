@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/dtls/v3"
@@ -25,6 +26,27 @@ import (
 
 const offerPath = "/offer/"
 const maxSDP = 64 << 10
+
+var opus = webrtc.RTPCodecCapability{
+	MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2,
+	SDPFmtpLine: "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1",
+}
+
+type browserAudioTrack struct {
+	*webrtc.TrackLocalStaticSample
+	bound atomic.Bool
+}
+
+func (track *browserAudioTrack) Bind(context webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
+	codec, err := track.TrackLocalStaticSample.Bind(context)
+	track.bound.Store(err == nil)
+	return codec, err
+}
+
+func (track *browserAudioTrack) Unbind(context webrtc.TrackLocalContext) error {
+	track.bound.Store(false)
+	return track.TrackLocalStaticSample.Unbind(context)
+}
 
 var h264 = webrtc.RTPCodecCapability{
 	MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
@@ -57,6 +79,7 @@ type command struct {
 }
 
 type session struct {
+	audio                *browserAudioTrack
 	browserReceivesFiles bool
 	features             map[string]string
 	mu                   sync.Mutex
@@ -111,6 +134,7 @@ func Run(dir string) error {
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	invite := invitation{
+		Audio:  true,
 		Target: cfg.Target, Version: version, Origin: cfg.Origin, Signal: cfg.Signal, Route: rand.Text(),
 		Fingerprint: digest(public), Ticket: rand.Text(), Expires: deadline.Unix(),
 	}
@@ -247,7 +271,7 @@ func (s *session) negotiate(ctx context.Context, peer *webrtc.PeerConnection, id
 	if claimed {
 		return reply, http.StatusGone
 	}
-	answer, err := answerSDP(ctx, peer, request.SDP)
+	answer, err := s.answerSDP(ctx, peer, request.SDP)
 	if err != nil {
 		s.stop()
 		return reply, http.StatusBadRequest
@@ -260,9 +284,27 @@ func (s *session) negotiate(ctx context.Context, peer *webrtc.PeerConnection, id
 	return reply, http.StatusOK
 }
 
-func answerSDP(ctx context.Context, peer *webrtc.PeerConnection, offer string) (string, error) {
+func (s *session) answerSDP(ctx context.Context, peer *webrtc.PeerConnection, offer string) (string, error) {
 	if err := peer.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}); err != nil {
 		return "", err
+	}
+	for _, transceiver := range peer.GetTransceivers() {
+		if transceiver.Kind() == webrtc.RTPCodecTypeAudio && transceiver.Direction() == webrtc.RTPTransceiverDirectionSendonly {
+			track, err := webrtc.NewTrackLocalStaticSample(opus, "system-audio", "quietdesk-audio")
+			if err != nil {
+				return "", err
+			}
+			audio := &browserAudioTrack{TrackLocalStaticSample: track}
+			sender, err := peer.AddTrack(audio)
+			if err != nil {
+				return "", err
+			}
+			s.mu.Lock()
+			s.audio = audio
+			s.mu.Unlock()
+			go drainRTCP(sender)
+			break
+		}
 	}
 	answer, err := peer.CreateAnswer(nil)
 	if err != nil {
@@ -299,6 +341,9 @@ func (s *session) setup(cfg config, deadline time.Time) (*webrtc.PeerConnection,
 	if err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: h264, PayloadType: 102}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, err
 	}
+	if err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: opus, PayloadType: 111}, webrtc.RTPCodecTypeAudio); err != nil {
+		return nil, err
+	}
 	var settings webrtc.SettingEngine
 	settings.SetDTLSCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
 	settings.SetSRTPProtectionProfiles(dtls.SRTP_AEAD_AES_128_GCM)
@@ -321,13 +366,7 @@ func (s *session) setup(cfg config, deadline time.Time) (*webrtc.PeerConnection,
 		_ = peer.Close()
 		return nil, err
 	}
-	go func() {
-		for {
-			if _, _, err := sender.ReadRTCP(); err != nil {
-				return
-			}
-		}
-	}()
+	go drainRTCP(sender)
 	peer.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		if state == webrtc.PeerConnectionStateDisconnected || state == webrtc.PeerConnectionStateFailed {
 			s.stop()
@@ -335,6 +374,14 @@ func (s *session) setup(cfg config, deadline time.Time) (*webrtc.PeerConnection,
 	})
 	peer.OnDataChannel(s.attach)
 	return peer, nil
+}
+
+func drainRTCP(sender *webrtc.RTPSender) {
+	for {
+		if _, _, err := sender.ReadRTCP(); err != nil {
+			return
+		}
+	}
 }
 
 func (s *session) attach(ch *webrtc.DataChannel) {
@@ -462,6 +509,11 @@ func (s *session) local(msg command) {
 			}
 		} else {
 			s.clearControl()
+		}
+	case "audio":
+		if s.viewing && s.audio != nil && s.audio.bound.Load() && msg.Grant != "" &&
+			msg.Grant == s.features["audio"] && len(msg.Frame) > 0 && len(msg.Frame) <= 1275 {
+			_ = s.audio.WriteSample(media.Sample{Data: msg.Frame, Duration: 20 * time.Millisecond})
 		}
 	case "frame":
 		if s.viewing && len(msg.Frame) > 0 {
