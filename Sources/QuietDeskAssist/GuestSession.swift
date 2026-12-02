@@ -1,0 +1,271 @@
+import Foundation
+import QuietDeskCore
+
+@MainActor
+final class GuestSession: ObservableObject {
+    struct Desktop {
+        let hello: Hello
+        let start: (@escaping (VideoPacket) -> Void, @escaping (String) -> Void) async throws -> Void
+        let stop: () -> Void
+        let input: (RemoteInput) throws -> Void
+        let release: () -> Void
+        let acknowledge: (UInt32) -> Void
+    }
+
+    @Published private(set) var running = false
+    @Published private(set) var exiting = false
+    @Published private(set) var status = "请输入技术员提供的账号服务器地址。"
+    @Published private(set) var invitationCode: String?
+    @Published private(set) var technician: String?
+    @Published private(set) var confirming = false
+    @Published private(set) var sharing = false
+    @Published private(set) var controlling = false
+    @Published private(set) var screenAllowed = false
+    @Published private(set) var inputAllowed = false
+
+    private let executable: URL
+    private let screenPermission: () -> Bool
+    private let inputPermission: () -> Bool
+    private let prepareDesktop: () async throws -> Desktop
+    private let onExit: () -> Void
+    private let clock = ContinuousClock()
+    private var helper: GuestHelper?
+    private var worker: Task<Void, Never>?
+    private var expiryTimer: Task<Void, Never>?
+    private var captureTask: Task<Void, Never>?
+    private var lease: ContinuousClock.Instant?
+    private var desktop: Desktop?
+    private var host: TemporaryAssistanceHost?
+    private var admitted = false
+    private var pendingDecision: String?
+    private var approvedLocally = false
+    private var didShare = false
+
+    init(executable: URL, screenPermission: @escaping () -> Bool, inputPermission: @escaping () -> Bool,
+         prepareDesktop: @escaping () async throws -> Desktop, onExit: @escaping () -> Void) {
+        self.executable = executable
+        self.screenPermission = screenPermission
+        self.inputPermission = inputPermission
+        self.prepareDesktop = prepareDesktop
+        self.onExit = onExit
+    }
+
+    func start(server: String, code: String?) {
+        guard !running, !exiting else { return }
+        do {
+            let helper = try GuestHelper(executable: executable)
+            self.helper = helper
+            running = true
+            status = "正在连接账号服务器…"
+            worker = Task {
+                do { try await run(helper, server: server, code: code) }
+                catch is CancellationError {}
+                catch { if !Task.isCancelled { finish(error.localizedDescription) } }
+            }
+        } catch { status = "无法启动临时协助辅助程序" }
+    }
+
+    func decide(view: Bool) {
+        guard confirming else { return }
+        refreshPermissions()
+        guard !view || screenAllowed else { return }
+        pendingDecision = view ? "view" : "deny"
+        approvedLocally = view
+        confirming = false
+        status = "正在提交选择…"
+    }
+
+    func refreshPermissions() {
+        screenAllowed = screenPermission()
+        inputAllowed = inputPermission()
+        if controlling && !inputAllowed { setControl(false) }
+        if host != nil && !screenAllowed { finish("屏幕录制权限已撤回") }
+    }
+
+    func toggleControl() {
+        guard sharing else { return }
+        refreshPermissions()
+        if sharing && inputAllowed { setControl(!controlling) }
+    }
+
+    func finish(_ message: String, exit: Bool = false) {
+        host?.stop()
+        host = nil
+        captureTask?.cancel()
+        captureTask = nil
+        desktop?.stop()
+        desktop = nil
+        expiryTimer?.cancel()
+        expiryTimer = nil
+        lease = nil
+        worker?.cancel()
+        worker = nil
+        helper?.close()
+        helper = nil
+        running = false
+        sharing = false
+        controlling = false
+        confirming = false
+        admitted = false
+        pendingDecision = nil
+        approvedLocally = false
+        invitationCode = nil
+        technician = nil
+        status = message
+        if (exit || didShare) && !exiting {
+            exiting = true
+            Task { [onExit] in
+                try? await Task.sleep(for: exit ? .milliseconds(250) : .seconds(2))
+                onExit()
+            }
+        }
+    }
+
+    private func run(_ helper: GuestHelper, server: String, code: String?) async throws {
+        let _: Bool = try await helper.request(GuestHelper.Open(server: server))
+        try Task.checkCancellation()
+        let initial: TemporaryAssistance.Request
+        if let code {
+            initial = .init("claim", code: code)
+        } else {
+            initial = try await helper.request(GuestHelper.New())
+        }
+        var latest: TemporaryAssistance.Status
+        do {
+            latest = try await request(initial, helper: helper)
+        } catch let error as GuestHelper.Failure where error.code == "network" {
+            latest = try await request(initial, helper: helper)
+        }
+        invitationCode = latest.state == "waiting" ? initial.code : nil
+        var reported = false
+        var delay: Duration = .zero
+        var approvalError: String?
+        while !Task.isCancelled {
+            refreshPermissions()
+            try Task.checkCancellation()
+            switch latest.state {
+            case "waiting":
+                status = "等待技术员领取邀请"
+            case "confirmation":
+                invitationCode = nil
+                technician = latest.technician
+                confirming = pendingDecision == nil
+                if confirming { status = approvalError ?? "请核对技术员身份，再决定是否共享主屏幕。" }
+            case "approved", "connected":
+                guard approvedLocally else { throw DeskError.invalid("仍需在本机同意观看") }
+                confirming = false
+                if host == nil {
+                    let sent = clock.now
+                    let reply = try await request(.init("handoff", invite: latest.invite), helper: helper)
+                    guard let route = reply.handoff else { finish(reply.endingMessage); return }
+                    try renew(reply, sent: sent)
+                    try await openHost(route)
+                    status = "正在建立加密连接…"
+                }
+            default:
+                finish(latest.endingMessage)
+                return
+            }
+
+            try await clock.sleep(for: delay)
+            let sent = clock.now
+            let next: TemporaryAssistance.Request
+            if let decision = pendingDecision {
+                pendingDecision = nil
+                next = .init("decide", invite: latest.invite, decision: decision)
+            } else if admitted && !reported {
+                next = .init("connected", invite: latest.invite)
+            } else {
+                next = .init("status", invite: latest.invite)
+            }
+
+            do {
+                latest = try await request(next, helper: helper)
+                if next.action == "decide" { approvalError = nil }
+                delay = latest.pollInterval
+                if latest.state == "connected" { reported = true }
+                if lease != nil, latest.state == "approved" || latest.state == "connected" {
+                    try renew(latest, sent: sent)
+                }
+            } catch let error as GuestHelper.Failure where error.code == "network" && lease != nil {
+                delay = .seconds(1)
+            } catch let error as GuestHelper.Failure where next.action == "decide" && next.decision == "view" {
+                try Task.checkCancellation()
+                // A relay provisioning failure leaves confirmation open on the service.
+                approvalError = error.localizedDescription
+                status = error.localizedDescription
+                let retry = max(1, error.retryAfter ?? 2)
+                try await clock.sleep(for: .seconds(retry))
+                latest = try await request(.init("status", invite: latest.invite), helper: helper)
+            }
+        }
+    }
+
+    private func request(_ request: TemporaryAssistance.Request, helper: GuestHelper) async throws -> TemporaryAssistance.Status {
+        try Task.checkCancellation()
+        do {
+            let response: TemporaryAssistance.Status = try await helper.request(request)
+            try Task.checkCancellation()
+            return response
+        } catch let error as GuestHelper.Failure where error.code == "not_found" {
+            throw DeskError.invalid("协助码已失效或已被领取，请获取新码")
+        }
+    }
+
+    private func renew(_ status: TemporaryAssistance.Status, sent: ContinuousClock.Instant) throws {
+        let proposed = try status.deadline(since: sent)
+        let now = clock.now
+        guard now < proposed, lease.map({ now < $0 }) ?? true, host?.renew(until: proposed) ?? true else {
+            throw DeskError.invalid("临时协助授权已过期")
+        }
+        let deadline = max(lease ?? proposed, proposed)
+        lease = deadline
+        expiryTimer?.cancel()
+        expiryTimer = Task { [weak self, clock] in
+            do { try await clock.sleep(until: deadline) } catch { return }
+            self?.finish("协助授权已过期，连接已关闭")
+        }
+    }
+
+    private func openHost(_ route: TemporaryAssistance.Route) async throws {
+        let desktop = try await prepareDesktop()
+        try Task.checkCancellation()
+        guard screenPermission(), let lease, clock.now < lease else {
+            throw DeskError.invalid("录屏权限或协助授权已失效")
+        }
+        self.desktop = desktop
+        let host = try TemporaryAssistanceHost(route: route, hello: desktop.hello, deadline: lease)
+        self.host = host
+        host.onInput = desktop.input
+        host.onRelease = desktop.release
+        host.onAcknowledgement = desktop.acknowledge
+        host.onEnd = { [weak self] reason in self?.finish(reason) }
+        host.onAdmitted = { [weak self, weak host] in
+            guard let self, let host else { return }
+            self.admitted = true
+            self.didShare = true
+            let send = host.frameSender()
+            self.captureTask = Task {
+                do {
+                    try await desktop.start(send) { [weak self, weak host] message in
+                        DispatchQueue.main.async {
+                            if let self, let host, self.host === host { self.finish(message) }
+                        }
+                    }
+                    try Task.checkCancellation()
+                    self.sharing = true
+                    self.status = "正在共享主屏幕"
+                } catch is CancellationError {}
+                catch { if !Task.isCancelled { self.finish(error.localizedDescription) } }
+            }
+        }
+        host.start()
+    }
+
+    private func setControl(_ enabled: Bool) {
+        do {
+            try host?.setControl(enabled)
+            controlling = enabled
+        } catch { finish(error.localizedDescription) }
+    }
+}

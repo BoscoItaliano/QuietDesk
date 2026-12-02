@@ -8,10 +8,13 @@ public enum TemporaryAssistance {
         public let invite: String?
         public let code: String?
 
-        public init(_ action: String, invite: String? = nil, code: String? = nil) {
+        public let decision: String?
+
+        public init(_ action: String, invite: String? = nil, code: String? = nil, decision: String? = nil) {
             self.action = action
             self.invite = invite
             self.code = code
+            self.decision = decision
         }
     }
 
@@ -19,6 +22,7 @@ public enum TemporaryAssistance {
         public let invite: String
         public let state: String
         public let reason: String?
+        public let technician: String?
         public let pollAfter: Int?
         public let lease: Int?
         public let handoff: Route?
@@ -54,9 +58,22 @@ public enum TemporaryAssistance {
             let ticket: String
         }
 
+        public func hostTransport(port: UInt16) throws -> RelayHostRegistration {
+            guard relay.deviceID == session else { throw DeskError.invalid("临时协助目标不匹配") }
+            let ticket = relay.ticket
+            let owner = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+            return try RelayHostRegistration(endpoint: RelayEndpoint(address: relay.endpoint),
+                credential: .ticket { ticket }, deviceID: session, ownerKey: owner, localPort: port,
+                leafPin: RelayLeafPin(sha256: relay.certSHA256))
+        }
+
+        public func transportKey() throws -> PairingKey {
+            try TemporaryAssistance.transportKey(session: session, password: password)
+        }
+
         public func viewerTransport() throws -> (RelayViewerBridge, PairingKey) {
             guard relay.deviceID == session else { throw DeskError.invalid("临时协助目标不匹配") }
-            let key = try TemporaryAssistance.transportKey(session: session, password: password)
+            let key = try transportKey()
             let ticket = relay.ticket
             let forwarder = try RelayViewerBridge(endpoint: RelayEndpoint(address: relay.endpoint),
                 credential: .ticket { ticket }, deviceID: session, udpEnabled: false,

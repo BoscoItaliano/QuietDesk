@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -98,4 +99,13 @@ func (g *AssistGuest) Close() {
 	g.mu.Lock()
 	g.token = ""
 	g.mu.Unlock()
+}
+
+// AssistRetryAfter returns the service's throttling interval for portable frontends.
+func AssistRetryAfter(err error) int {
+	var service *serviceError
+	if errors.As(err, &service) {
+		return service.reply.Error.RetryAfter
+	}
+	return 0
 }

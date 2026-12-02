@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"quietdesk/account/kernel"
@@ -19,11 +21,17 @@ type request struct {
 }
 
 type response struct {
-	Result any           `json:"result,omitempty"`
-	Error  *kernel.Error `json:"error,omitempty"`
+	Result any      `json:"result,omitempty"`
+	Error  *failure `json:"error,omitempty"`
+}
+
+type failure struct {
+	kernel.Error
+	RetryAfter int `json:"retryAfter,omitempty"`
 }
 
 func main() {
+	signal.Ignore(syscall.SIGPIPE)
 	serve(os.Stdin, os.Stdout, false)
 }
 
@@ -67,8 +75,7 @@ func serve(stdin io.Reader, stdout io.Writer, allowLoopback bool) {
 		}
 		cancel()
 		if err != nil {
-			failure := kernel.PublicError(err)
-			reply = response{Error: &failure}
+			reply = response{Error: &failure{Error: kernel.PublicError(err), RetryAfter: kernel.AssistRetryAfter(err)}}
 		}
 		if output.Encode(reply) != nil {
 			break

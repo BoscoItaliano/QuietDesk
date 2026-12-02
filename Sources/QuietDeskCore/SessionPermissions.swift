@@ -88,7 +88,7 @@ public final class SessionPermissionGate: @unchecked Sendable {
     private let lock = NSLock()
     private let gateID = UUID()
     public let binding: SessionPermissionBinding
-    private let deadline: ContinuousClock.Instant?
+    private var deadline: ContinuousClock.Instant?
     private var current: SessionPermissionSnapshot
     private var ended = false
 
@@ -103,6 +103,14 @@ public final class SessionPermissionGate: @unchecked Sendable {
         lock.withLock {
             active ? current : SessionPermissionSnapshot(sessionID: binding.sessionID,
                                                           revision: current.revision + (current.permissions.isEmpty ? 0 : 1), permissions: [])
+        }
+    }
+
+    public func renew(until proposed: ContinuousClock.Instant) -> Bool {
+        lock.withLock {
+            guard active, let deadline, ContinuousClock.now < proposed else { return false }
+            self.deadline = max(deadline, proposed)
+            return true
         }
     }
 
@@ -133,6 +141,13 @@ public final class SessionPermissionGate: @unchecked Sendable {
             guard active, ticket.gateID == gateID, ticket.revision == current.revision, ticket.required == required else { return false }
             try effect()
             return true
+        }
+    }
+
+    // For a synchronous commit with no independently admitted permission-bearing work.
+    func performIfGranted(_ permission: SessionPermission, _ effect: () -> Void) {
+        lock.withLock {
+            if active, current.permissions.contains(permission) { effect() }
         }
     }
 
