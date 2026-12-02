@@ -551,7 +551,7 @@ pub async fn run_with_relay_assist<P: HostPlatform>(
     let trackpad_gestures = platform.supports_trackpad_gestures();
     let clipboard = platform.open_clipboard(options.clipboard);
     let mut session = HostSession {
-        capabilities: SessionCapabilities::host(false),
+        capabilities: SessionCapabilities::host(false, &[]),
         supports_audio: platform.supports_audio_capture(),
         audio: HostAudio::default(),
         auxiliary: Auxiliary::host(connections.auxiliary),
@@ -749,7 +749,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             host_platform: self.platform.host_platform().map(str::to_owned),
         }
         .announce_capabilities()?;
-        self.capabilities = SessionCapabilities::host(advertised);
+        self.capabilities = SessionCapabilities::host(advertised, &[]);
         self.peer.send(&hello)?;
         Ok(initial)
     }

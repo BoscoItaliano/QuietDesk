@@ -39,7 +39,7 @@ final class HostInputGate: @unchecked Sendable {
 // These resources belong to one connection. Reconnect intent and UI state live in DeskModel.
 @MainActor
 final class HostSession {
-    var capabilities = SessionCapabilities.viewer(hostAdvertised: false)
+    var capabilities = SessionCapabilities.host(advertised: false)
     let inputGate = HostInputGate()
     let startupDeadline = ConnectionStartupDeadline()
     var startupPhase = DiagnosticLog.StartupPhase.sessionPreparation

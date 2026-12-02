@@ -526,6 +526,7 @@ private final class MacViewer: @unchecked Sendable {
         var closed: (reason: String, retryable: Bool)?
         var hello: Hello?
         var capabilities = SessionCapabilities.viewer(hostAdvertised: false)
+        var receivedCapabilityOffer = false
         var media: MediaSession?
         var commits: [MediaStreamID] = []
         var commitPaths: [String] = []
@@ -615,11 +616,14 @@ private final class MacViewer: @unchecked Sendable {
         }
         switch message.kind {
         case .capabilityOffer:
-            _ = try state.update { try $0.capabilities.receive(message.payload) }
+            try state.update { state in
+                _ = try state.capabilities.receive(message.payload)
+                state.receivedCapabilityOffer = true
+            }
         case .hello:
             let hello = try Wire.readJSON(Hello.self, message.payload)
             try hello.validate()
-            let negotiation = SessionCapabilities.viewer(hostAdvertised: negotiateCapabilities && hello.capabilityNegotiationV1 == true)
+            let negotiation = SessionCapabilities.viewer(hostAdvertised: negotiateCapabilities && hello.capabilityNegotiationV1 == true, local: [.textChat])
             state.update { $0.capabilities = negotiation }
             if let offer = negotiation.initialOffer() { peer.send(offer) }
             if let clipboard {
@@ -1462,7 +1466,7 @@ private final class MacHost: @unchecked Sendable {
                     initialCursorNegotiationV1: self.cursorImage != nil && self.initialCursorNegotiation ? true : nil, qualityProbeV1: true, typeTextV1: true,
                     physicalFilePasteV1: self.clipboard?.physical == true ? true : nil)
                 let announcement = try self.advertiseCapabilities ? hello.announceCapabilities() : (Wire.json(.hello, hello), false)
-                self.state.update { $0.capabilities = .host(advertised: announcement.1) }
+                self.state.update { $0.capabilities = .host(advertised: announcement.1, local: [.textChat]) }
                 peer.send(try self.prepareHello(announcement.0))
                 // The application waits this long for the viewer's first settings before it starts capture.
                 DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in self?.state.update { $0.streaming = true } }
@@ -2350,7 +2354,7 @@ private struct WindowsInteropChecks {
         let key = try PairingKey.generate()
         let quality = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
 
-        func rustHost(_ path: String, viewerSupports: Bool, expectChat: Bool, proxy: Bool = false, rejectDuplicate: Bool = false) throws {
+        func rustHost(_ path: String, viewerSupports: Bool, expectOffer: Bool, proxy: Bool = false, rejectDuplicate: Bool = false) throws {
             let probe = try Probe(path, ["host", "--code", key.code, "--recording", recording,
                                         "--size", "\(size.width)x\(size.height)", "--no-udp"])
             defer { probe.stop() }
@@ -2376,7 +2380,8 @@ private struct WindowsInteropChecks {
             try until("Swift decodes first H.264 keyframe and receives negotiation when available") {
                 let state = viewer.state.get()
                 return state.decoded.first?.sequence == 1 && state.decoded.first?.key == true
-                    && state.capabilities.negotiated.contains(.textChat) == expectChat
+                    && state.receivedCapabilityOffer == expectOffer
+                    && state.capabilities.negotiated.isEmpty
             }
             try require(viewer.state.get().failures.isEmpty, "Swift viewer rejected a host message")
             if rejectDuplicate {
@@ -2386,10 +2391,10 @@ private struct WindowsInteropChecks {
                             "A duplicate offer did not end the established control session")
             }
             let route = proxy ? "opaque TCP proxy" : "direct TCP"
-            print("PASS Rust host → Swift viewer over \(route). Text chat capability: \(expectChat)")
+            print("PASS Rust host → Swift viewer over \(route). Capability offer: \(expectOffer)")
         }
 
-        func swiftHost(_ path: String, hostSupports: Bool, expectChat: Bool) throws {
+        func swiftHost(_ path: String, hostSupports: Bool, expectOffer: Bool) throws {
             let host = try MacHost(key: key, packets: packets, size: size, advertiseMedia: false, cursorImage: nil,
                                    inputActions: false, deviceID: nil, advertiseAudio: false, advertiseCapabilities: hostSupports)
             defer { host.stop() }
@@ -2399,21 +2404,22 @@ private struct WindowsInteropChecks {
             try until("Rust returns first-frame credit and offers capabilities when available") {
                 let state = host.state.get()
                 return state.received.contains(.acknowledgement)
-                    && state.capabilities.negotiated.contains(.textChat) == expectChat
+                    && state.received.contains(.capabilityOffer) == expectOffer
+                    && state.capabilities.negotiated.isEmpty
             }
-            try require(host.state.get().received.contains(.capabilityOffer) == expectChat
+            try require(host.state.get().received.contains(.capabilityOffer) == expectOffer
                         && host.state.get().failures.isEmpty, "Swift host received an unexpected offer or rejected a message")
-            print("PASS Swift host → Rust viewer. Text chat capability: \(expectChat)")
+            print("PASS Swift host → Rust viewer. Capability offer: \(expectOffer)")
         }
 
-        try rustHost(probePath, viewerSupports: true, expectChat: true, proxy: true, rejectDuplicate: true)
-        try swiftHost(probePath, hostSupports: true, expectChat: true)
-        try rustHost(probePath, viewerSupports: false, expectChat: false)
-        try swiftHost(probePath, hostSupports: false, expectChat: false)
+        try rustHost(probePath, viewerSupports: true, expectOffer: true, proxy: true, rejectDuplicate: true)
+        try swiftHost(probePath, hostSupports: true, expectOffer: true)
+        try rustHost(probePath, viewerSupports: false, expectOffer: false)
+        try swiftHost(probePath, hostSupports: false, expectOffer: false)
         if let baselineProbe {
             print("Checking old Rust probe as host and viewer")
-            try rustHost(baselineProbe, viewerSupports: true, expectChat: false)
-            try swiftHost(baselineProbe, hostSupports: true, expectChat: false)
+            try rustHost(baselineProbe, viewerSupports: true, expectOffer: false)
+            try swiftHost(baselineProbe, hostSupports: true, expectOffer: false)
         }
     }
 

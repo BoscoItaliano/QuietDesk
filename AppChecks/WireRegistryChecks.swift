@@ -39,7 +39,7 @@ struct WireSamples: Codable, Equatable {
                         unknownFieldHello: Array(Message(.hello, futurePayload).framed()),
                         legacyFirstFrame: Array(Message(.video, firstFrame.encode()).framed()),
                         legacyAcknowledgement: Array(Message(.acknowledgement, acknowledgement).framed()),
-                        offer: Array(SessionCapabilities.viewer(hostAdvertised: true).initialOffer()!.framed()))
+                        offer: Array(SessionCapabilities.viewer(hostAdvertised: true, local: [.textChat]).initialOffer()!.framed()))
     }
 
     static func read(_ file: URL) throws -> Self {
@@ -91,7 +91,7 @@ struct CapabilityVector: Decodable {
     }
 
     func check() throws {
-        var session = SessionCapabilities.viewer(hostAdvertised: enabled)
+        var session = SessionCapabilities.viewer(hostAdvertised: enabled, local: [.textChat])
         var actual: CapabilityNegotiationError?
         do {
             for payload in offers { try session.receive(Data(payload)) }

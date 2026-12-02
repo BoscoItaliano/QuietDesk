@@ -33,11 +33,11 @@ public struct SessionCapabilities: Sendable {
         self.local = local
     }
 
-    public static func host(advertised: Bool = true, local: Set<SessionCapability> = Set(SessionCapability.allCases)) -> Self {
+    public static func host(advertised: Bool = true, local: Set<SessionCapability> = []) -> Self {
         Self(role: advertised ? .host : .unavailable, local: local)
     }
 
-    public static func viewer(hostAdvertised: Bool, local: Set<SessionCapability> = Set(SessionCapability.allCases)) -> Self {
+    public static func viewer(hostAdvertised: Bool, local: Set<SessionCapability> = []) -> Self {
         Self(role: hostAdvertised ? .viewer : .unavailable, local: local)
     }
 

@@ -304,7 +304,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
 ) -> ViewerEnd {
     let Attempt { quality, mut commands, progress, auxiliary, datagram } = attempt;
     let mut session = ViewerSession {
-        capabilities: SessionCapabilities::viewer(false),
+        capabilities: SessionCapabilities::viewer(false, &[]),
         peer: &peer,
         platform,
         hello: None,
@@ -601,7 +601,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn connected(&mut self, mut hello: Hello) -> Result<()> {
-        self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true));
+        self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), &[]);
         if let Some(offer) = self.capabilities.initial_offer() {
             self.peer.send(&offer)?;
         }

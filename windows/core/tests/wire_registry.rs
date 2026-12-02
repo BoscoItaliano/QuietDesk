@@ -57,7 +57,7 @@ async fn swift_and_rust_exchange_frozen_legacy_bytes() {
         unknown_field_hello: Message::json(MessageKind::Hello, &future).unwrap().framed().unwrap(),
         legacy_first_frame: Message::new(MessageKind::Video, frame.encode().unwrap()).framed().unwrap(),
         legacy_acknowledgement: Message::new(MessageKind::Acknowledgement, frame.sequence.to_be_bytes().to_vec()).framed().unwrap(),
-        offer: SessionCapabilities::viewer(true).initial_offer().unwrap().framed().unwrap(),
+        offer: SessionCapabilities::viewer(true, &[SessionCapability::TextChat]).initial_offer().unwrap().framed().unwrap(),
     };
     if std::env::var_os("QUIETDESK_WRITE_RWP01_RUST_FIXTURES").is_some() {
         std::fs::write(fixtures().join("rust.json"), format!("{}\n", serde_json::to_string(&rust).unwrap())).unwrap();
@@ -103,7 +103,7 @@ struct Authorization {
 fn negotiated_capability_and_current_consent_are_independent() {
     let vectors: Vec<CapabilityVector> = serde_json::from_slice(&std::fs::read(fixtures().join("vectors.json")).unwrap()).unwrap();
     for vector in vectors {
-        let mut session = SessionCapabilities::viewer(vector.enabled);
+        let mut session = SessionCapabilities::viewer(vector.enabled, &[SessionCapability::TextChat]);
         let error = vector.offers.iter().try_for_each(|offer| session.receive(offer).map(|_| ())).err().map(|error| match error {
             CapabilityNegotiationError::Unexpected => "unexpected",
             CapabilityNegotiationError::Duplicate => "duplicate",

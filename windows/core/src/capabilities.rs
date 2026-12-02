@@ -9,10 +9,6 @@ pub enum SessionCapability {
     TextChat = 1,
 }
 
-impl SessionCapability {
-    const ALL: &[Self] = &[Self::TextChat];
-}
-
 const MAXIMUM_CAPABILITY_OFFER_BYTES: usize = 128;
 // END WIRE REGISTRY
 
@@ -48,16 +44,16 @@ pub struct SessionCapabilities {
 }
 
 impl SessionCapabilities {
-    fn new(role: Role) -> Self {
-        Self { role, local: SessionCapability::ALL.iter().copied().collect(), agreement: None }
+    fn new(role: Role, local: &[SessionCapability]) -> Self {
+        Self { role, local: local.iter().copied().collect(), agreement: None }
     }
 
-    pub fn host(advertised: bool) -> Self {
-        Self::new(if advertised { Role::Host } else { Role::Unavailable })
+    pub fn host(advertised: bool, local: &[SessionCapability]) -> Self {
+        Self::new(if advertised { Role::Host } else { Role::Unavailable }, local)
     }
 
-    pub fn viewer(host_advertised: bool) -> Self {
-        Self::new(if host_advertised { Role::Viewer } else { Role::Unavailable })
+    pub fn viewer(host_advertised: bool, local: &[SessionCapability]) -> Self {
+        Self::new(if host_advertised { Role::Viewer } else { Role::Unavailable }, local)
     }
 
     pub fn negotiated(&self) -> impl Iterator<Item = SessionCapability> + '_ {

@@ -42,7 +42,6 @@ def bindings(registry):
         raise ValueError("capability registry no longer fits in an offer")
     rust_messages = [item for item in messages if item["rust"] is not None]
     rust_dispatch = "".join(f'            {item["id"]} => Some(Self::{item["rust"]}),\n' for item in rust_messages)
-    rust_capabilities = ", ".join(f'Self::{item["rust"]}' for item in capabilities)
     return {
         "Sources/QuietDeskCore/Protocol.swift": swift_enum("MessageKind", "UInt8, Sendable", messages),
         "windows/core/src/wire.rs": rust_enum("MessageKind", "u8", "Clone, Copy, Debug, PartialEq, Eq, Hash", rust_messages)
@@ -51,7 +50,6 @@ def bindings(registry):
         "Sources/QuietDeskCore/SessionCapabilities.swift": swift_enum("SessionCapability", "UInt16, CaseIterable, Sendable", capabilities)
         + f"\n\nprivate let maximumCapabilityOfferBytes = {offer_limit}",
         "windows/core/src/capabilities.rs": rust_enum("SessionCapability", "u16", "Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd", capabilities)
-        + f"\n\nimpl SessionCapability {{\n    const ALL: &[Self] = &[{rust_capabilities}];\n}}"
         + f"\n\nconst MAXIMUM_CAPABILITY_OFFER_BYTES: usize = {offer_limit};",
     }
 

@@ -32,7 +32,9 @@ connection. Capture, initial stream settings, and first-frame credits proceed
 without waiting for negotiation.
 
 Capability 1, `textChat`, is the RWP-01 demonstration contract. Each side
-computes the intersection of its local capabilities and the received offer.
+computes the intersection of its implemented capabilities and the received offer.
+Shipping endpoints currently send an empty offer. The wire fixtures opt in to
+text chat to exercise its agreement and consent rules until a chat handler ships.
 At use time, `permits` also requires current, separate viewer and host consent.
 A host withdrawal therefore takes effect with the next check without changing
 the intersection. Existing control, clipboard, and standalone file admission
