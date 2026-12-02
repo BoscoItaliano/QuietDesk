@@ -305,6 +305,7 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
             };
         }, browser.browserType().name() === "chromium");
         const signal = url(proxy.address().port);
+        fs.rmSync(path.join(scratch, "identity", "fixture-received.bin"), {force: true});
         const helper = mode === "legacy-host" ? env.RWP62_LEGACY_HELPER : path.join(root, "QuietDeskTailnet");
         host = child("BrowserHostChecks",
             [helper, path.join(scratch, "identity"), hostOrigin, String(upstream), signal, turn, mode], env);
