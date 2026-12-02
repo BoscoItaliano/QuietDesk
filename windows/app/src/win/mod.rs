@@ -30,6 +30,8 @@ mod gesture_host;
 mod gpu_video;
 mod host_cursor;
 mod id_session;
+pub mod local_mute;
+mod local_privacy;
 mod video_stats;
 mod viewer_cursor;
 mod viewer_gestures;

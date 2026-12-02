@@ -19,7 +19,7 @@ use quietdesk_core::clipboard_session::SessionClipboard;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{self, HostCommand, HostConnections, HostEvent, HostOptions};
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId, window};
-use quietdesk_core::messages::{DesktopWait, DeviceIdentity, RemoteDesktopAction, StreamSettings, VideoCodec};
+use quietdesk_core::messages::{DesktopWait, DeviceIdentity, RemoteDesktopAction, SessionEffectsState, StreamSettings, VideoCodec};
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::pairing_approval::{self, APPROVAL_TIMEOUT, HostPending, Incoming};
 use quietdesk_core::peer::{self, PeerConfig};
@@ -50,6 +50,11 @@ pub enum HostNotice {
     AccountApproval(super::account_host::Approval),
     MappingApproval {
         target: quietdesk_core::port_mapping::PortMappingTarget,
+        consent: MappingConsent,
+        reply: oneshot::Sender<bool>,
+    },
+    EffectsApproval {
+        add: SessionEffectsState,
         consent: MappingConsent,
         reply: oneshot::Sender<bool>,
     },
@@ -194,15 +199,21 @@ fn serve_standalone(
         move || matches!(account.lookup(id), Some((_, _, _, CredentialScope::Full))),
         move |target| {
             let (reply, decision) = oneshot::channel();
-            let mut pending = input_suspended.lock().unwrap();
-            if !*pending {
-                *pending = true;
-                drop(pending);
-                notify(HostNotice::MappingApproval { target, consent: MappingConsent(input_suspended), reply });
+            if let Some(consent) = acquire_local_consent(&input_suspended) {
+                notify(HostNotice::MappingApproval { target, consent, reply });
             }
             decision
         },
     );
+}
+
+pub(super) fn acquire_local_consent(input_suspended: &Arc<Mutex<bool>>) -> Option<MappingConsent> {
+    let mut busy = input_suspended.lock().unwrap();
+    if *busy {
+        return None;
+    }
+    *busy = true;
+    Some(MappingConsent(input_suspended.clone()))
 }
 
 #[derive(Debug)]
@@ -583,6 +594,8 @@ pub(super) async fn serve_host_with_account(
         let target = current.device_id.map_or_else(|| "local-installation".into(), |id| id.to_string());
         platform.bind_session_tools(actor, target);
         platform.suspend_input_while(input_suspended.clone());
+        let effects_notice = notify.clone();
+        platform.bind_effects_dialog(move |add, consent, reply| effects_notice(HostNotice::EffectsApproval { add, consent, reply }));
         let report = notify.clone();
         let saved = options.clone();
         let relay_assist = registration.clone().map(|relay| Arc::new(move |secret| relay.enable_peer_assist(secret)) as Arc<dyn Fn([u8; 32]) + Send + Sync>);

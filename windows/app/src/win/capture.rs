@@ -75,7 +75,7 @@ impl Gdi {
         Ok(Self { screen, surface })
     }
 
-    fn grab(&mut self, display: &Display, independent: bool, first: bool, frame: &mut [u8]) -> Result<bool> {
+    fn copy_desktop(&mut self, display: &Display) -> Result<()> {
         let bounds = display.bounds;
         unsafe {
             BitBlt(
@@ -94,8 +94,13 @@ impl Gdi {
         if !display.still_at_bounds() {
             return Err(DeskError::platform("共享显示器的位置或尺寸已改变"));
         }
+        Ok(())
+    }
+
+    fn grab(&mut self, display: &Display, independent: bool, first: bool, frame: &mut [u8]) -> Result<bool> {
+        self.copy_desktop(display)?;
         if !independent {
-            CursorIcon::draw_embedded(self.surface.dc, bounds);
+            CursorIcon::draw_embedded(self.surface.dc, display.bounds);
         }
         let captured = self.surface.pixels()?;
         if !first && captured == frame {
@@ -355,6 +360,22 @@ impl ScreenCapture {
 
     pub(super) fn accumulated_frames(&self) -> u32 {
         self.accumulated_frames
+    }
+
+    pub(super) fn is_plain_gdi(&self) -> bool {
+        matches!(self.source, Source::Gdi(_))
+    }
+
+    pub(super) fn privacy_probe(&mut self, points: [(i32, i32); 2]) -> Result<[[u8; 3]; 2]> {
+        let width = self.width();
+        let Source::Gdi(source) = &mut self.source else { return Err(super::local_privacy::unavailable()) };
+        // Use the exact GDI source and flags of the outgoing stream, with no synthetic cursor painted on the sample.
+        source.copy_desktop(&self.display)?;
+        let pixels = source.surface.pixels()?;
+        Ok(points.map(|(x, y)| {
+            let offset = ((y - self.display.bounds.top) as usize * width + (x - self.display.bounds.left) as usize) * 4;
+            [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
+        }))
     }
 
     pub(super) fn backend(&self) -> &'static str {

@@ -109,6 +109,7 @@ struct Main {
     viewer_name: Option<String>,
     extension_tools: super::session_tools::ToolView,
     session_status: String,
+    host_effects: quietdesk_core::messages::SessionEffectsState,
     displays: Vec<RemoteDisplayInfo>,
     active_display: Option<u32>,
     host_activity: Arc<HostActivity>,
@@ -1965,6 +1966,10 @@ impl Main {
         let active = self.sharing.is_some();
         let text = if !active {
             "共享未开启"
+        } else if self.host_effects.privacy {
+            "正在共享 · 本机隐私屏已开启"
+        } else if self.host_effects.muted {
+            "正在共享 · 默认播放设备已静音"
         } else if self.host_activity.connected() {
             "正在被控制"
         } else {
@@ -2223,6 +2228,7 @@ impl Main {
     fn toggle_sharing(&mut self) {
         self.viewer_name = None;
         if self.sharing.take().is_some() {
+            self.host_effects = Default::default();
             self.tailnet.share(None);
             self.account_share = ShareState::default();
             self.account.share(self.account_share.clone());
@@ -2323,6 +2329,11 @@ impl Main {
                     let _ = reply.send(result.is_ok() && button == IDYES.0);
                 }
             }
+            HostNotice::EffectsApproval { add, consent: _consent, reply } => {
+                if !reply.is_closed() {
+                    self.show_local_effects_approval(add, reply);
+                }
+            }
             HostNotice::Listening(listener) => {
                 let port = listener.local_addr().map_or(self.settings.port, |a| a.port());
                 self.tailnet.share(Some(listener));
@@ -2369,6 +2380,11 @@ impl Main {
                     self.update_session_status(format!("显示器切换失败：{error}"));
                 }
             }
+            HostNotice::Session(HostEvent::Effects(effects)) => {
+                self.host_effects = effects;
+                self.refresh_sharing_summary();
+                self.show_session_status();
+            }
             HostNotice::Session(HostEvent::LocalDisplaySelected(preference)) => {
                 self.settings.shared_display = preference;
                 self.save();
@@ -2384,6 +2400,7 @@ impl Main {
             HostNotice::Session(HostEvent::Paused(true)) => self.update_session_status("控制端已暂停画面，连接保持".into()),
             HostNotice::Session(_) => {}
             HostNotice::Ended(reason) => {
+                self.host_effects = Default::default();
                 if self.end_lock.as_ref().is_some_and(|choice| !choice.is_armed()) {
                     self.message(HOST_LOCK_NEXT, BM_SETCHECK, 0, 0);
                     let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), false) };
@@ -2400,6 +2417,35 @@ impl Main {
             }
         }
         self.refresh_sharing_summary();
+    }
+
+    fn show_local_effects_approval(&self, add: quietdesk_core::messages::SessionEffectsState, reply: tokio::sync::oneshot::Sender<bool>) {
+        let (question, description) = match (add.muted, add.privacy) {
+            (true, true) => (
+                w!("允许本次共享开启静音和本机隐私屏？"),
+                w!("请先播放持续声音以验证独立回传。本机隐私屏会显示共享状态和退出按钮。可取消控制或停止共享来撤销效果。"),
+            ),
+            (_, true) => (w!("允许本次共享开启本机隐私屏？"), w!("QuietDesk 会自测控制端是否仍能看到画面。本机隐私屏会标明正在共享，并提供退出按钮。")),
+            _ => (w!("允许本次共享静音默认播放设备？"), w!("请先播放持续声音以验证独立回传。可取消控制或停止共享来撤销静音。")),
+        };
+        let config = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: self.window,
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
+            dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+            pszWindowTitle: w!("QuietDesk · 正在共享"),
+            pszMainInstruction: question,
+            pszContent: description,
+            nDefaultButton: IDNO.0,
+            pfCallback: Some(connection_approval_event),
+            lpCallbackData: std::ptr::from_ref(&reply) as isize,
+            ..Default::default()
+        };
+        let mut button = 0;
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
+        self.modal_prompt_open.store(false, Ordering::Release);
+        let _ = reply.send(result.is_ok() && button == IDYES.0);
     }
 
     fn show_connection_approval(&self, request: ConnectionApproval) {
@@ -3385,6 +3431,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             viewer_name: None,
             extension_tools: Default::default(),
             session_status: String::new(),
+            host_effects: Default::default(),
             auto_reconnect: watch::Sender::new(settings.auto_reconnect),
             settings,
             displays: Vec::new(),

@@ -3,6 +3,9 @@
 
 #[cfg(windows)]
 fn main() {
+    if quietdesk_windows::win::local_mute::run_guard_if_requested() {
+        return;
+    }
     if !quietdesk_windows::managed::is_managed_app() && quietdesk_windows::win::update::run_special_mode_if_requested() {
         return;
     }

@@ -36,7 +36,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
@@ -420,6 +420,19 @@ pub trait HostPlatform {
     fn type_text(&mut self, _text: &str, _submit_return: bool) -> Result<usize> {
         Err(DeskError::platform("当前系统不支持直接输入文字"))
     }
+    fn offers_session_effects(&self) -> bool {
+        self.supports_session_lock()
+    }
+    fn session_effects(&self) -> SessionEffectsState {
+        SessionEffectsState::default()
+    }
+    fn request_effect_consent(&self, _add: SessionEffectsState) -> Result<oneshot::Receiver<bool>> {
+        Err(DeskError::platform("当前会话无法取得本机效果许可"))
+    }
+    fn set_session_effects(&mut self, _state: SessionEffectsState, _approved: SessionEffectsState) -> impl Future<Output = Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+    fn clear_session_effects(&mut self) {}
     fn supports_session_lock(&self) -> bool {
         false
     }
@@ -487,6 +500,7 @@ pub enum HostEvent {
     LocalDisplaySelected(Option<u32>),
     ClipboardStatus(String),
     AssistanceControl(bool),
+    Effects(SessionEffectsState),
     Tool(SessionToolEvent),
 }
 
@@ -552,6 +566,8 @@ struct HostSession<'a, P: HostPlatform> {
     control_subscribed: bool,
     termination_subscribed: bool,
     lock_on_disconnect: bool,
+    last_effects: SessionEffectsState,
+    pending_effects: Option<(SessionEffectsRequest, SessionEffectsState, oneshot::Receiver<bool>, Instant)>,
     peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
 }
 
@@ -696,6 +712,8 @@ async fn run_session<P: HostPlatform>(
         control_subscribed: false,
         termination_subscribed: false,
         lock_on_disconnect: false,
+        last_effects: SessionEffectsState::default(),
+        pending_effects: None,
         peer_assist_observer,
     };
     session.datagrams.host_observer = connections.datagram_observer;
@@ -713,6 +731,7 @@ async fn run_session<P: HostPlatform>(
     };
     if assist.is_none() {
         session.release_input();
+        session.platform.clear_session_effects();
         if session.lock_on_disconnect && session.platform.supports_session_lock() && session.platform.desktop_status().is_ok() {
             let _ = session.platform.lock_screen();
         }
@@ -727,6 +746,7 @@ impl<P: HostPlatform> Drop for HostSession<'_, P> {
         if let Some(tools) = &self.tools {
             tools.end();
         }
+        self.platform.clear_session_effects();
         if let Some(scope) = self.assist {
             scope.gate.end();
             self.peer.abort();
@@ -793,7 +813,18 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     None => Err(DeskError::Network("连接已关闭".to_string())),
                 },
                 _ = tokio::time::sleep_until(start_by), if admitted && self.state.is_none() => self.start(initial, events).await.map(drop),
-                _ = statistics.tick() => self.report_statistics(),
+                _ = statistics.tick() => self.report_statistics().and_then(|()| self.publish_effects_change(events)),
+                accepted = async {
+                    let (_, _, decision, deadline) = self.pending_effects.as_mut().expect("pending effect consent");
+                    matches!(tokio::time::timeout_at(*deadline, decision).await, Ok(Ok(true)))
+                }, if self.pending_effects.is_some() => {
+                    let (request, approved, _, _) = self.pending_effects.take().expect("pending effect consent");
+                    if accepted {
+                        self.apply_effects(request, approved, events).await
+                    } else {
+                        self.reply_effects(Some(request.id), Some("本机未批准会话效果".into()), events)
+                    }
+                },
                 _ = tokio::time::sleep_until(media_deadline.unwrap_or(start_by)), if !self.paused && media_deadline.is_some() => self.tick_media(),
                 _ = tokio::time::sleep_until(gesture_check.unwrap_or(start_by)), if gesture_check.is_some() => { self.platform.check_gestures(); Ok(()) }
                 audio = self.audio.next() => self.audio.deliver(audio, self.paused, self.peer, self.media.datagram_audio.then_some(&self.datagrams)),
@@ -826,12 +857,19 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 },
                 command = commands.recv() => match command {
                     Some(HostCommand::End) | None => Err(self.end()),
-                    Some(HostCommand::AllowControl(allowed)) => self.allow_control(allowed).and_then(|()| {
-                        if let Some(scope) = self.assist {
-                            events(HostEvent::AssistanceControl(scope.gate.snapshot().permissions().contains(SessionPermission::INPUT)));
-                        }
-                        self.update_tool_policy(events)
-                    }),
+                    Some(HostCommand::AllowControl(allowed)) => {
+                        let pending = if allowed { None } else { self.pending_effects.take() };
+                        self.allow_control(allowed).and_then(|()| {
+                            if let Some((request, _, _, _)) = pending {
+                                self.reply_effects(Some(request.id), Some("本机已撤销控制权限".into()), events)?;
+                            }
+                            if let Some(scope) = self.assist {
+                                events(HostEvent::AssistanceControl(scope.gate.snapshot().permissions().contains(SessionPermission::INPUT)));
+                            }
+                            self.update_tool_policy(events)?;
+                            self.publish_effects_change(events)
+                        })
+                    },
                     Some(HostCommand::Clipboard(enabled)) => {
                         self.options.clipboard = enabled;
                         self.clipboard.as_ref().map_or(Ok(()), |copy| copy.preferences(enabled, !self.paused))
@@ -900,7 +938,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             displays: self.displays.as_ref().map(|layout| layout.displays.clone()),
             selected_display_id: self.displays.as_ref().map(|layout| layout.selected_display_id),
             type_text_v1: self.platform.supports_type_text().then_some(true),
-            session_effects: self.platform.supports_session_lock().then_some(true),
+            session_effects: self.platform.offers_session_effects().then_some(true),
             session_lock_v1: self.platform.supports_session_lock().then_some(true),
             display_dimming_v1: None,
             built_in_display_dimmable: None,
@@ -1435,6 +1473,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
         self.auxiliary.close(AuxiliaryRole::Video);
         self.auxiliary.close(AuxiliaryRole::Bulk);
         self.audio.pause(true);
+        self.platform.clear_session_effects();
         self.release_input();
         self.platform.stop();
         if let Some(scope) = self.assist {
@@ -1473,6 +1512,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
         }
         self.options.allow_control = allowed;
         if !allowed {
+            self.platform.clear_session_effects();
             self.release_input();
         }
         if self.control_subscribed {
@@ -1674,6 +1714,75 @@ impl<P: HostPlatform> HostSession<'_, P> {
         Ok(())
     }
 
+    fn effects_state(&self) -> SessionEffectsState {
+        SessionEffectsState { lock_on_disconnect: self.lock_on_disconnect, ..self.platform.session_effects() }
+    }
+
+    fn reply_effects(&mut self, id: Option<Uuid>, error: Option<String>, events: &impl Fn(HostEvent)) -> Result<()> {
+        let state = self.effects_state();
+        if state != self.last_effects {
+            self.last_effects = state;
+            events(HostEvent::Effects(state));
+        }
+        self.peer.send(&Message::json(MessageKind::SessionEffectsResult, &SessionEffectsResult { id, state, error })?)
+    }
+
+    fn publish_effects_change(&mut self, events: &impl Fn(HostEvent)) -> Result<()> {
+        let state = self.effects_state();
+        if state != self.last_effects {
+            let revoked = (self.last_effects.privacy && !state.privacy) || (self.last_effects.muted && !state.muted);
+            self.reply_effects(None, revoked.then(|| "本机已撤销会话效果，或设备路径已变化".into()), events)?;
+        }
+        Ok(())
+    }
+
+    fn permits_effects(&self) -> bool {
+        self.options.allow_control && !self.paused && self.state.is_some()
+    }
+
+    async fn request_effects(&mut self, request: SessionEffectsRequest, events: &impl Fn(HostEvent)) -> Result<()> {
+        if !self.platform.offers_session_effects() {
+            return self.reply_effects(Some(request.id), Some("此会话未提供远端隐私屏、系统静音、屏幕调暗或结束锁屏".into()), events);
+        }
+        if !self.permits_effects() {
+            return self.reply_effects(Some(request.id), Some("当前未允许远端修改会话特效".into()), events);
+        }
+        let current = self.effects_state();
+        let requested = request.state;
+        if let Some((previous, _, _, _)) = self.pending_effects.take() {
+            self.reply_effects(Some(previous.id), Some("上一条会话效果申请已取消".into()), events)?;
+        }
+        let add = SessionEffectsState { muted: requested.muted && !current.muted, privacy: requested.privacy && !current.privacy, ..Default::default() };
+        if add.muted || add.privacy {
+            let retained = SessionEffectsState { muted: requested.muted && current.muted, privacy: requested.privacy && current.privacy, ..Default::default() };
+            if let Err(error) = self.platform.set_session_effects(retained, SessionEffectsState::default()).await {
+                return self.reply_effects(Some(request.id), Some(error.to_string()), events);
+            }
+            self.release_input();
+            return match self.platform.request_effect_consent(add) {
+                Ok(decision) => {
+                    self.pending_effects = Some((request, add, decision, Instant::now() + Duration::from_secs(45)));
+                    self.publish_effects_change(events)
+                }
+                Err(error) => self.reply_effects(Some(request.id), Some(error.to_string()), events),
+            };
+        }
+        self.apply_effects(request, SessionEffectsState::default(), events).await
+    }
+
+    async fn apply_effects(&mut self, request: SessionEffectsRequest, approved: SessionEffectsState, events: &impl Fn(HostEvent)) -> Result<()> {
+        if !self.permits_effects() {
+            return self.reply_effects(Some(request.id), Some("当前未允许远端修改会话特效".into()), events);
+        }
+        if self.platform.supports_session_lock() {
+            self.lock_on_disconnect = request.state.lock_on_disconnect;
+        }
+        let result = self.platform.set_session_effects(request.state, approved).await;
+        let actual = self.effects_state();
+        let error = result.err().map(|error| error.to_string()).or_else(|| (request.state != actual).then(|| "当前系统或会话不支持所请求的效果".into()));
+        self.reply_effects(Some(request.id), error, events)
+    }
+
     async fn receive(&mut self, message: Message, events: &impl Fn(HostEvent)) -> Result<()> {
         if self.assist.is_some() {
             let admitted = self.capabilities.supports(SessionCapability::SessionPermissions);
@@ -1774,6 +1883,11 @@ impl<P: HostPlatform> HostSession<'_, P> {
             MessageKind::SessionPauseRequest => {
                 let request: SessionPauseRequest = message.read_json()?;
                 if request.paused {
+                    if let Some((pending, _, _, _)) = self.pending_effects.take() {
+                        self.reply_effects(Some(pending.id), Some("共享已暂停".into()), events)?;
+                    }
+                    self.platform.clear_session_effects();
+                    self.publish_effects_change(events)?;
                     self.stop_recording(false, events)?;
                 }
                 self.release_input();
@@ -1850,21 +1964,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 self.peer.send(&Message::json(MessageKind::TypeTextResult, &reply)?)?;
             }
             MessageKind::SessionEffectsRequest => {
-                let req: SessionEffectsRequest = message.read_json()?;
-                let error = if !self.platform.supports_session_lock() {
-                    Some("此会话未提供远端隐私屏、系统静音、屏幕调暗或结束锁屏".into())
-                } else if !self.options.allow_control || self.paused || self.state.is_none() {
-                    Some("当前未允许远端修改会话特效".into())
-                } else {
-                    self.lock_on_disconnect = req.state.lock_on_disconnect;
-                    (req.state.privacy || req.state.muted || req.state.dim_built_in_display).then(|| "此会话仅支持结束锁屏".into())
-                };
-                let reply = SessionEffectsResult {
-                    id: Some(req.id),
-                    state: SessionEffectsState { lock_on_disconnect: self.lock_on_disconnect, ..Default::default() },
-                    error,
-                };
-                self.peer.send(&Message::json(MessageKind::SessionEffectsResult, &reply)?)?;
+                let request: SessionEffectsRequest = message.read_json()?;
+                self.request_effects(request, events).await?;
             }
             MessageKind::DesktopActionRequest if self.platform.supports_desktop_actions() => {
                 let req: DesktopActionRequest = message.read_json()?;

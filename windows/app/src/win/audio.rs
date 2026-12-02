@@ -68,7 +68,7 @@ impl Drop for Event {
     }
 }
 
-struct Stream<T> {
+pub(super) struct Stream<T> {
     service: T,
     client: IAudioClient,
     event: Event,
@@ -110,12 +110,53 @@ impl<T> Drop for Stream<T> {
     }
 }
 
-fn device_id(device: &IMMDevice) -> WinResult<Vec<u16>> {
+pub(super) fn device_id(device: &IMMDevice) -> WinResult<Vec<u16>> {
     unsafe {
         let id = device.GetId()?;
         let owned = id.as_wide().to_owned();
         CoTaskMemFree(Some(id.as_ptr().cast()));
         Ok(owned)
+    }
+}
+
+/// Probe the same PCM format and endpoint loopback used by the outgoing audio stream.
+pub(super) fn open_mute_probe(device: &IMMDevice) -> WinResult<Stream<IAudioCaptureClient>> {
+    let stream = Stream::open(device, AUDCLNT_STREAMFLAGS_LOOPBACK, 0)?;
+    unsafe { stream.client.Start()? };
+    Ok(stream)
+}
+
+impl Stream<IAudioCaptureClient> {
+    pub(super) fn has_live_signal(&self, stopped: impl Fn() -> bool) -> WinResult<bool> {
+        let start = Instant::now();
+        let mut signal_frames = 0;
+        // Each phase drains the buffer first so pre-mute packets cannot qualify the muted path.
+        while start.elapsed() < Duration::from_millis(500) && !stopped() {
+            unsafe {
+                if self.service.GetNextPacketSize()? == 0 {
+                    if WaitForSingleObject(self.event.0, 20) == WAIT_FAILED {
+                        return Err(WinError::from_thread());
+                    }
+                    continue;
+                }
+                let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+                self.service.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                if start.elapsed() >= Duration::from_millis(120)
+                    && !data.is_null()
+                    && flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 | AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0) as u32 == 0
+                    && std::slice::from_raw_parts(data.cast::<f32>(), frames as usize * CHANNELS)
+                        .iter()
+                        .any(|sample| sample.is_finite() && sample.abs() > 0.002)
+                {
+                    signal_frames += frames;
+                }
+                self.service.ReleaseBuffer(frames)?;
+                if signal_frames >= SAMPLE_RATE / 10 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 }
 
