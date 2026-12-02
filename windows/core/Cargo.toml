@@ -1,7 +1,7 @@
 [package]
 name = "quietdesk-core"
 version = "0.1.0"
-description = "QuietDesk wire protocol, pairing transport and session logic shared by the Windows client and its checks"
+description = "QuietDesk wire protocol, pairing transport and session logic shared by native clients and interoperability checks"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
