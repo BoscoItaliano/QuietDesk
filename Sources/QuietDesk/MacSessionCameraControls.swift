@@ -70,3 +70,16 @@ struct MacCameraAvailability: View {
             ? "等待被控端现场开启" : "当前会话不可用"))
     }
 }
+
+struct MacCameraHostIndicator: View {
+    @ObservedObject var camera: MacSessionCamera
+    let sessionName: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(camera.status ?? "摄像头共享", systemImage: "video.fill").font(.headline)
+            Text(sessionName)
+            Button("立即停止", role: .destructive) { camera.stop() }
+        }
+    }
+}

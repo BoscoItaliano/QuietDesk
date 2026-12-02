@@ -40,7 +40,7 @@ final class MacSessionCamera: ObservableObject {
     var selectionChanged: (() -> Void)?
 
     func chooseDevice(sessionName: String, localApproval: @escaping (TimeInterval) -> Bool) {
-        guard available, pickerID == nil else { return }
+        guard available, !locked(), pickerID == nil else { return }
         let selection = UUID()
         pickerID = selection
         selectionChanged?()
@@ -120,11 +120,7 @@ final class MacSessionCamera: ObservableObject {
             let panel = SessionPeripheralPanel()
             self.panel = panel
             panel.show("QuietDesk · 正在使用摄像头", close: { [weak self] in self?.stop() }) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("摄像头已开启共享", systemImage: "video.fill").font(.headline)
-                    Text(sessionName)
-                    Button("立即停止", role: .destructive) { [weak self] in self?.stop() }
-                }
+                MacCameraHostIndicator(camera: self, sessionName: sessionName)
             }
         }
         sendControl(.started, lease)
@@ -206,7 +202,7 @@ final class MacSessionCamera: ObservableObject {
               !jpeg.isEmpty, jpeg.count <= Self.maximumJPEGBytes else { return }
         ready = false
         lastFrame = .now
-        status = "正在共享摄像头"
+        if status != "正在共享摄像头" { status = "正在共享摄像头" }
         var bytes = withUnsafeBytes(of: lease.uuid) { Data($0) }
         bytes.append(jpeg)
         send(Message(.cameraJPEG, bytes))
@@ -222,7 +218,7 @@ final class MacSessionCamera: ObservableObject {
               let height = properties[kCGImagePropertyPixelHeight] as? Int, (1...640).contains(height),
               let frame = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return }
         image = NSImage(cgImage: frame, size: .zero)
-        status = "远端摄像头"
+        if status != "远端摄像头" { status = "远端摄像头" }
         lastFrame = .now
         sendControl(.ready, id)
     }

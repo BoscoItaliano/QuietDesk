@@ -790,7 +790,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func chooseInboundCamera(_ id: UUID) {
-        guard hasLocalDisplayConfirmation(), let camera = inboundCamera(id),
+        guard hasLocalDisplayConfirmation(), !hostApprovalBlocksInput, let camera = inboundCamera(id),
               !inboundSessions.contains(where: {
                   let other = $0.hostSession.camera
                   return other !== camera && (other.active || other.selecting)
@@ -3286,7 +3286,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 if host.organizationPolicy == nil && host.accountConnection?.organization != true && identity.permitsStandalone {
                     host.camera.selectionChanged = { [weak self = owner] in self?.refreshHostApprovalInputGate() }
                     host.camera.register(in: host.extensions, allowed: { [weak self = owner, weak host] in
-                        self?.connected == true && host?.paused == false
+                        self?.connected == true && self?.sessionEffects.privacy == false
+                            && self?.sessionEffects.dimBuiltInDisplay == false && host?.paused == false
                             && host?.tools?.gate.snapshot.permissions.contains(.view) == true
                     }) { [weak candidate] message in candidate?.send(message) }
                 }
@@ -7831,6 +7832,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 DiagnosticLog.shared.record(.displayDim, role: .host, state: state.dimBuiltInDisplay ? .enabled : .disabled)
             }
             self.sessionEffects = state
+            host.camera.accessChanged()
             self.sessionEffectsStatus = message ?? "被控端设置已生效"
             if let result = try? Wire.json(.sessionEffectsResult, SessionEffectsResult(state: state, error: message)) { peer.send(result) }
             if !state.privacy, host.effectsTask == nil, let streamer = host.streamer {
@@ -7902,6 +7904,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 await display?.value
                 await audio?.value
                 try Task.checkCancellation()
+                if request.state.privacy || request.state.dimBuiltInDisplay { host.camera.stop() }
                 _ = try await effects.apply(request.state) { try await streamer.setExcludedWindows($0) }
             } catch { failure = error.localizedDescription }
             guard self.generation == token, self.peer === peer, self.hostSession === host, host.effects === effects, !Task.isCancelled else { return }
@@ -7917,6 +7920,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 DiagnosticLog.shared.record(.displayDim, role: .host, state: effects.state.dimBuiltInDisplay ? .enabled : .disabled)
             }
             self.sessionEffects = effects.state
+            host.camera.accessChanged()
             failure = failure ?? effects.cursorNotice
             self.sessionEffectsStatus = failure ?? "被控端设置已生效"
             if let reply = try? Wire.json(.sessionEffectsResult, SessionEffectsResult(id: request.id, state: effects.state, error: failure)) { peer.send(reply) }
@@ -8234,6 +8238,7 @@ final class DeskModel: ObservableObject, Identifiable {
             if let reply = try? Wire.json(.sessionPauseResult, SessionPauseResult(id: request.id, paused: host.paused, error: failure)) {
                 peer.send(reply)
             }
+            host.camera.accessChanged()
             host.media?.setPaused(host.paused)
             host.audioSender?.setPaused(host.paused)
             if host.paused { host.cursorSampler?.stop() }
