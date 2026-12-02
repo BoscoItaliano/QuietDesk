@@ -423,7 +423,14 @@ final class RemoteCanvas: NSView {
     private var mediaReceiverID: UUID?
     private var displayStream: MediaStreamID?
     weak var collaboration: MacCollaboration?
-    var annotationDrawing = false { didSet { annotationPrevious = nil } }
+    private var annotationDrawing: Bool { collaboration?.drawingEnabled == true }
+
+    func setAnnotationDrawing(_ enabled: Bool) {
+        if enabled { releaseControl() }
+        annotationPrevious = nil
+        collaboration?.drawingEnabled = enabled
+        reconcileRelativeMouseCapture()
+    }
     private var annotationPrevious: CollaborationPoint?
     private var annotationGesture = false
     private var penDevices: Set<Int> = []
@@ -477,8 +484,8 @@ final class RemoteCanvas: NSView {
     }
 
     private func updateAnnotationReadiness() {
-        guard #available(macOS 14.4, *), let collaboration, let window, window.isVisible,
-              window.occlusionState.contains(.visible), let stream = displayStream,
+        guard #available(macOS 14.4, *), let collaboration, window?.isVisible == true,
+              let stream = displayStream,
               let frame = annotationDisplayCandidates.last else { return }
         let width = CVPixelBufferGetWidth(frame)
         let height = CVPixelBufferGetHeight(frame)
@@ -501,7 +508,7 @@ final class RemoteCanvas: NSView {
 
     private var waitingForAnnotationPresentation: Bool {
         guard let state = annotationDeclaration, state.canvasBinding?.stream == displayStream,
-              let window, window.isVisible, window.occlusionState.contains(.visible) else { return false }
+              window?.isVisible == true, !annotationDisplayCandidates.isEmpty else { return false }
         return provedAnnotationGeometry?.stream != displayStream
             || provedAnnotationGeometry?.width != state.width || provedAnnotationGeometry?.height != state.height
     }
@@ -1156,7 +1163,7 @@ final class RemoteCanvas: NSView {
                 self.decoder.stop()
                 self.mailbox.stopDiagnostics()
                 self.cancelDisplayReadiness()
-                self.videoLayer.flushAndRemoveImage()
+                self.videoLayer.flush()
                 self.displayedFrame = nil
                 self.formatCache.reset()
                 self.mailbox = inbox
@@ -1292,7 +1299,7 @@ final class RemoteCanvas: NSView {
         annotationDeclaration = nil
         annotationDisplayCandidates.removeAll()
         provedAnnotationGeometry = nil
-        annotationDrawing = false
+        annotationPrevious = nil
         annotationGesture = false
         penDevices.removeAll()
         pressedPen = nil
@@ -1357,6 +1364,7 @@ final class RemoteCanvas: NSView {
         let rect = pictureRect
         return relativeMouseEnabled
             && supportsRelativeMouse
+            && !annotationDrawing
             && canControl
             && !pointerInputSuspended
             && window != nil
@@ -1508,7 +1516,7 @@ final class RemoteCanvas: NSView {
     private var pictureRect: CGRect { pictureRect(for: bounds) }
 
     private func pointer(_ event: NSEvent, _ kind: RemoteInput.Kind) {
-        guard canControl, !pointerInputSuspended else { return }
+        guard canControl, !pointerInputSuspended, !annotationDrawing else { return }
         if kind == .move {
             flushDragPacerOnly()
         } else if kind == .drag {
@@ -1600,7 +1608,7 @@ final class RemoteCanvas: NSView {
     }
 
     private func trackpadGesture(_ event: NSEvent, _ kind: RemoteInput.Kind) {
-        guard forwardsTrackpadGestures, canControl, !pointerInputSuspended else { return }
+        guard forwardsTrackpadGestures, canControl, !pointerInputSuspended, !annotationDrawing else { return }
         flushPointerMoves()
         let point = convert(event.locationInWindow, from: nil)
         let rect = pictureRect
@@ -1655,7 +1663,7 @@ final class RemoteCanvas: NSView {
 
     override func mouseDown(with event: NSEvent) {
         pressedPen = nil
-        if annotationDrawing, collaboration?.drawable == true {
+        if annotationDrawing {
             annotationGesture = true
             annotationPrevious = nil
             annotationPointer(event)

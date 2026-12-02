@@ -6,12 +6,16 @@ import SwiftUI
 final class MacCollaboration: ObservableObject {
     @Published private(set) var annotationAvailable = false
     @Published private(set) var drawable = false
+    @Published var drawingEnabled = false
     @Published private(set) var localLayer: [[CollaborationPoint]] = []
     @Published private(set) var remoteLayer: [[CollaborationPoint]] = []
     @Published var annotationConsent = false {
         didSet {
             guard annotationConsent != oldValue else { return }
-            if !annotationConsent { clear() }
+            if !annotationConsent {
+                clear()
+                annotationWithdrawn = annotationWithdrawn || snapshot?.permissions.contains(.annotate) == true
+            }
             consentChanged?()
             configure()
         }
@@ -21,10 +25,18 @@ final class MacCollaboration: ObservableObject {
     @Published private(set) var canOfferTalkReceive = false
     @Published private(set) var canSpeak = false
     @Published var speakConsent = false {
-        didSet { if speakConsent != oldValue { voiceConsentChanged() } }
+        didSet {
+            guard speakConsent != oldValue else { return }
+            if !speakConsent { speechWithdrawn = speechWithdrawn || currentlyGranted(talkSendGrant) }
+            voiceConsentChanged()
+        }
     }
     @Published var listenConsent = false {
-        didSet { if listenConsent != oldValue { voiceConsentChanged() } }
+        didSet {
+            guard listenConsent != oldValue else { return }
+            if !listenConsent { listeningWithdrawn = listeningWithdrawn || currentlyGranted(talkReceiveGrant) }
+            voiceConsentChanged()
+        }
     }
     @Published private(set) var penAvailable = false
     @Published var penConsent = false {
@@ -41,6 +53,13 @@ final class MacCollaboration: ObservableObject {
     private var talkReceiveGrant: SessionPermission?
     private var transportSend: ((Message, ((Bool) -> Void)?) -> Void)?
     private var audioRouteAvailable = true
+    private var annotationWithdrawn = false
+    private var speechWithdrawn = false
+    private var listeningWithdrawn = false
+
+    private func currentlyGranted(_ grant: SessionPermission?) -> Bool {
+        grant.flatMap { snapshot?.permissions.contains($0) } == true
+    }
 
     var hostVoiceGrants: SessionPermission {
         var result: SessionPermission = []
@@ -68,6 +87,18 @@ final class MacCollaboration: ObservableObject {
     private(set) var declaration: VideoStreamState?
     private var generation: UInt32 = 0
     private var lastHostStream: MediaStreamID?
+    private var preparedCanvas: (VideoStreamState, MediaStreamID)?
+    private(set) var hostCanvasConfiguration = UUID()
+
+    func prepareHostBinding(_ state: VideoStreamState, stream: MediaStreamID) {
+        preparedCanvas = (state, stream)
+    }
+
+    func commitHostBinding(stream: MediaStreamID) -> Bool {
+        guard let (state, pending) = preparedCanvas, pending == stream else { return false }
+        preparedCanvas = nil
+        return bindHost(state, stream: stream) != nil
+    }
     private var penGrant: SessionPermission?
     private var penSequence: UInt64 = 0
     private var activePen: (revision: UInt64, point: CollaborationPoint)?
@@ -178,6 +209,13 @@ final class MacCollaboration: ObservableObject {
     }
 
     func updateSnapshot(_ snapshot: SessionPermissionSnapshot?) {
+        func regranted(_ grant: SessionPermission?) -> Bool {
+            guard let snapshot, let grant else { return false }
+            return !currentlyGranted(grant) && snapshot.permissions.contains(grant)
+        }
+        if regranted(.annotate) { annotationWithdrawn = false }
+        if regranted(talkSendGrant) { speechWithdrawn = false }
+        if regranted(talkReceiveGrant) { listeningWithdrawn = false }
         self.snapshot = snapshot
         if let pen = activePen, penRevision != pen.revision { endPen() }
         configure()
@@ -196,6 +234,8 @@ final class MacCollaboration: ObservableObject {
     }
 
     func invalidateHostBinding() {
+        hostCanvasConfiguration = UUID()
+        preparedCanvas = nil
         declaration = nil
         setCanvas(0)
     }
@@ -244,12 +284,15 @@ final class MacCollaboration: ObservableObject {
     }
 
     private func configure() {
-        var grants: SessionPermission = annotationConsent ? [.view, .annotate] : [.view]
-        if listenConsent, audioRouteAvailable, let talkReceiveGrant { grants.formUnion(talkReceiveGrant) }
-        let maySpeak = speakConsent && (talkSendGrant.flatMap { snapshot?.permissions.contains($0) } == true)
+        let annotationAllowed = annotationConsent && !annotationWithdrawn
+        var grants: SessionPermission = annotationAllowed ? [.view, .annotate] : [.view]
+        if listenConsent, audioRouteAvailable, !listeningWithdrawn, let talkReceiveGrant {
+            grants.formUnion(talkReceiveGrant)
+        }
+        let maySpeak = speakConsent && !speechWithdrawn && currentlyGranted(talkSendGrant)
         if canSpeak != maySpeak { canSpeak = maySpeak }
         voice.synchronize()
-        let allowed = canvas != 0 && annotationAvailable && annotationConsent
+        let allowed = canvas != 0 && annotationAvailable && annotationAllowed
             && snapshot?.permissions.contains([.view, .annotate]) == true
         if drawable != allowed { drawable = allowed }
         if !allowed { clearLocal() }
@@ -292,6 +335,7 @@ final class MacCollaboration: ObservableObject {
         canOfferTalkSend = false
         canOfferTalkReceive = false
         annotationAvailable = false
+        drawingEnabled = false
         penAvailable = false
         tabletDetected = false
     }
@@ -319,12 +363,16 @@ struct MacAnnotationControls: View {
     @ObservedObject var collaboration: MacCollaboration
     var host = false
     var drawingChanged: ((Bool) -> Void)?
-    @State private var drawing = false
     @State private var previous: CollaborationPoint?
 
     var body: some View {
         if collaboration.annotationAvailable {
             Toggle("同意本次会话标注", isOn: $collaboration.annotationConsent)
+            if !host {
+                Toggle("在画面上标注", isOn: Binding(get: { collaboration.drawingEnabled },
+                                                  set: { drawingChanged?($0) }))
+                    .disabled(!collaboration.drawable && !collaboration.drawingEnabled)
+            }
             if collaboration.drawable {
                 if host {
                     Canvas { context, size in
@@ -343,9 +391,6 @@ struct MacAnnotationControls: View {
                         if collaboration.draw(previous.map { [$0, point] } ?? [point]) { previous = point }
                     }.onEnded { _ in previous = nil })
                     .onGeometryChange(for: CGSize.self) { $0.size } action: { eventSize = $0 }
-                } else {
-                    Toggle("在画面上标注", isOn: $drawing)
-                        .onChange(of: drawing) { _, value in drawingChanged?(value) }
                 }
                 Button("清除我的标注", action: collaboration.clear)
             }

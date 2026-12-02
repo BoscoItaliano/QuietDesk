@@ -75,6 +75,8 @@ public final class MediaSession: @unchecked Sendable {
     public var onReceiveFrameWindow: ((Int?) -> Void)?
     public var onPrepareRecovery: ((@escaping (Bool) -> Void) -> Void)?
     public var onPrepareStream: ((MediaStreamID, @escaping (Bool) -> Void) -> Void)?
+    /// The host has accepted this exact preparation result for the current transaction.
+    public var onHostStreamPrepared: ((MediaStreamID) -> Void)?
     public var onProduceRecoveryFrame: (() -> Void)?
     public var onResumeFrames: (() -> Void)?
     public var onAcknowledged: ((UInt32) -> Void)?
@@ -1359,6 +1361,7 @@ public final class MediaSession: @unchecked Sendable {
                     self.sentHeaders.removeAll()
                     self.nextFrameID = 1
                     self.transaction?.stage = .ready
+                    self.onHostStreamPrepared?(stream)
                     if let pending = self.transaction { self.sendTransaction(.ready, pending) }
                     if self.transaction?.fast == true { self.produceFastKeyFrame() }
                 } catch { self.abortTransaction(retry: true) }

@@ -7,6 +7,10 @@ struct MacCollaborationChecks {
     @MainActor
     static func main() async throws {
         guard #available(macOS 14.4, *) else { return }
+        if let portFile = ProcessInfo.processInfo.environment["RWP34_PORT_FILE"] {
+            try await MacCollaborationTLS.run(portFile: portFile)
+            return
+        }
         let first = try Participants()
         let second = try Participants()
         let point = CollaborationPoint(id: 0, x: 1234, y: 5678)
@@ -35,6 +39,22 @@ struct MacCollaborationChecks {
         precondition(first.host.declaration?.canvasGeneration != previousGeneration)
         try first.toHost()
         precondition(first.host.remoteLayer.isEmpty && first.host.localLayer.isEmpty)
+
+        let retired = MediaStreamID(sessionID: first.stream, transportEpoch: 1, codecEpoch: 3)
+        first.host.prepareHostBinding(.init(settings: .init(), width: 1920, height: 1080), stream: retired)
+        first.host.invalidateHostBinding()
+        precondition(!first.host.commitHostBinding(stream: retired))
+        first.bind(codecEpoch: 4)
+        first.viewer.annotationConsent = false
+        first.viewer.annotationConsent = true
+        precondition(!first.viewer.drawable)
+        first.host.speakConsent = true
+        try first.toViewer()
+        precondition(!first.viewer.drawable)
+        first.host.annotationConsent = false
+        first.host.annotationConsent = true
+        try first.toViewer()
+        precondition(first.viewer.drawable)
 
         second.host.annotationConsent = false
         try second.toViewer()
@@ -105,7 +125,7 @@ struct MacCollaborationChecks {
         precondition(!sender.voice.transmitting && !listener.voice.receiving && sink.stopped)
     }
 
-    private final class SynthesizedOutput: AudioPlayoutBackend {
+    final class SynthesizedOutput: AudioPlayoutBackend {
         private let lock = NSLock()
         private var count = 0
         private var didStop = false
@@ -122,7 +142,7 @@ struct MacCollaborationChecks {
     }
 
     @MainActor
-    private static func makeVoice(_ sink: SynthesizedOutput) -> MacPushToTalk {
+    static func makeVoice(_ sink: SynthesizedOutput) -> MacPushToTalk {
         MacPushToTalk(makePlaybackBackend: { _ in sink }, recordPermission: { .granted },
                       startCapture: { _, deliver in
             deliver(Array(repeating: Data([0xfc, 0xff, 0xfe]), count: 3), SessionClock.uptime, {})
@@ -193,8 +213,10 @@ struct MacCollaborationChecks {
 
         func bind(codecEpoch: UInt32) {
             let state = VideoStreamState(settings: .init(), width: 1920, height: 1080)
-            let bound = host.bindHost(state, stream: .init(sessionID: stream, transportEpoch: 1, codecEpoch: codecEpoch))!
-            viewer.setCanvas(bound.canvasGeneration!)
+            let identity = MediaStreamID(sessionID: stream, transportEpoch: 1, codecEpoch: codecEpoch)
+            host.prepareHostBinding(state, stream: identity)
+            precondition(host.commitHostBinding(stream: identity))
+            viewer.setCanvas(host.declaration!.canvasGeneration!)
         }
 
         func toHost() throws {

@@ -3236,18 +3236,21 @@ final class DeskModel: ObservableObject, Identifiable {
                         }
                         media.onPrepareStream = { [weak self, weak streamer, weak host, weak candidate] stream, completion in
                             Task { @MainActor in
-                                if let startup = host?.captureTask { await startup.value }
-                                guard let self, let streamer, let host, let candidate,
+                                guard let host else { completion(false); return }
+                                let canvasConfiguration = host.collaboration.hostCanvasConfiguration
+                                if let startup = host.captureTask { await startup.value }
+                                guard let self, let streamer, let candidate,
+                                      host.collaboration.hostCanvasConfiguration == canvasConfiguration,
                                       self.hostSession === host, self.peer === candidate else { completion(false); return }
                                 streamer.prepareMediaRecovery { [weak self, weak host, weak candidate] ready in
                                     guard ready else { completion(false); return }
                                     DispatchQueue.main.async {
                                         guard let self, let host, let candidate, self.hostSession === host,
-                                              self.peer === candidate else { completion(false); return }
+                                              self.peer === candidate,
+                                              host.collaboration.hostCanvasConfiguration == canvasConfiguration else { completion(false); return }
                                         host.mediaPrepared = true
                                         if let state = self.activeVideoState {
-                                            _ = host.collaboration.bindHost(state, stream: stream)
-                                            self.sendHostCollaborationCanvas(host, to: candidate)
+                                            host.collaboration.prepareHostBinding(state, stream: stream)
                                         }
                                         if host.cursorSubscribed {
                                             guard let included = streamer.currentCursorIncluded else { completion(false); return }
@@ -3259,6 +3262,13 @@ final class DeskModel: ObservableObject, Identifiable {
                                         completion(true)
                                     }
                                 }
+                            }
+                        }
+                        media.onHostStreamPrepared = { [weak self, weak host, weak candidate] stream in
+                            DispatchQueue.main.async {
+                                guard let self, let host, let candidate, self.hostSession === host, self.peer === candidate,
+                                      host.collaboration.commitHostBinding(stream: stream) else { return }
+                                self.sendHostCollaborationCanvas(host, to: candidate)
                             }
                         }
                         media.onProduceRecoveryFrame = { [weak streamer] in streamer?.produceMediaRecoveryFrame() }
@@ -6118,10 +6128,7 @@ final class DeskModel: ObservableObject, Identifiable {
         inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.collaboration
     }
 
-    func setViewerAnnotationDrawing(_ enabled: Bool) {
-        if enabled { canvas.releaseControl() }
-        canvas.annotationDrawing = enabled
-    }
+    func setViewerAnnotationDrawing(_ enabled: Bool) { canvas.setAnnotationDrawing(enabled) }
 
     private func sendHostCollaborationCanvas(_ host: HostSession, to peer: Peer) {
         guard host.collaboration.annotationAvailable, host.displayUpdatesSubscribed, let state = host.collaboration.declaration,

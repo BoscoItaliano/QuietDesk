@@ -1022,6 +1022,83 @@ private struct RemoteCanvasChecks {
                         "Invalid pixel decode accepted: header-only=\(acceptedHeader), damaged IDAT=\(acceptedPixels)")
         }
 
+        if #available(macOS 14.4, *) {
+            run("Synthetic annotation rendering waits for pixels from the exact stream after a same-size rebind") {
+                let panel = NSPanel(contentRect: NSRect(x: 30, y: 100, width: 160, height: 100),
+                                    styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+                panel.title = "QuietDesk Canvas Checks (Synthetic State)"
+                panel.isReleasedWhenClosed = false
+                let display = AVSampleBufferDisplayLayer()
+                let canvas = RemoteCanvas(frame: panel.contentView!.bounds, videoLayer: display)
+                canvas.remoteSize = CGSize(width: 160, height: 100)
+                panel.contentView = canvas
+                panel.orderFrontRegardless()
+                defer { canvas.reset(); panel.close() }
+                let extensions = AppleSessionExtensions()
+                let collaboration = MacCollaboration()
+                collaboration.register(in: extensions, viewer: true) { _, _ in }
+                extensions.registerOutbound(.sessionPermissions)
+                let host = SessionCapabilities.viewer(hostAdvertised: true, local: [.sessionPermissions, .annotation])
+                _ = extensions.beginViewer(hostAdvertised: true)
+                guard let offer = host.initialOffer() else { throw CanvasCheckFailure("Missing fixture offer") }
+                _ = try extensions.receive(offer) { _ in }
+                collaboration.negotiated()
+                let gate = SessionPermissionGate(binding: .init(actorID: "synthetic viewer", targetID: "synthetic host"),
+                                                 permissions: [.view, .annotate])
+                collaboration.updateSnapshot(gate.snapshot)
+                collaboration.annotationConsent = true
+                canvas.collaboration = collaboration
+                defer { extensions.end() }
+
+                let probes = CanvasLocked<[CanvasDecoderProbe]>([])
+                let receiver = canvas.makeMediaReceiver(makeDecoder: { _ in
+                    let probe = CanvasDecoderProbe(); probes.update { $0.append(probe) }; return probe
+                })
+                let session = UUID()
+                let first = MediaStreamID(sessionID: session, transportEpoch: 1, codecEpoch: 1)
+                let second = MediaStreamID(sessionID: session, transportEpoch: 1, codecEpoch: 2)
+                @MainActor func declare(_ generation: UInt32, _ stream: MediaStreamID) {
+                    canvas.declareAnnotationCanvas(.init(settings: .init(), width: 160, height: 100,
+                                                         canvasGeneration: generation, canvasBinding: .init(stream)))
+                }
+                @MainActor func show(_ stream: MediaStreamID, index: Int, luma: UInt8) throws {
+                    receiver.receive(try mediaFrame(stream: stream, id: 1, keyFrame: true)) { _ in }
+                    probes.read()[index].finish(1, .success(try decoderLikePixel(width: 160, height: 100, luma: luma)))
+                    try require(receiver.commit(stream: stream), "Synthetic media could not commit")
+                }
+                @MainActor func waitForDrawing() throws {
+                    for _ in 0..<50 where !collaboration.drawable { drainCanvasDisplay() }
+                    try require(collaboration.drawable,
+                        "The renderer did not present pixels from the bound stream: visible=\(panel.isVisible)/\(panel.occlusionState.contains(.visible)), ready=\(display.isReadyForDisplay), status=\(display.status.rawValue), retained=\(canvas.displayedFrame != nil), rendered=\(display.sampleBufferRenderer.displayedPixelBuffer() != nil), negotiated=\(collaboration.annotationAvailable)")
+                }
+                declare(1, first)
+                try show(first, index: 0, luma: 40)
+                try require(!collaboration.drawable, "Commit enabled drawing before pixel presentation")
+                try waitForDrawing()
+
+                declare(2, second)
+                var forwarded = false
+                canvas.canControl = true
+                canvas.setAnnotationDrawing(true)
+                canvas.onInput = { _ in forwarded = true }
+                guard let press = NSEvent.mouseEvent(with: .leftMouseDown, location: CGPoint(x: 50, y: 50),
+                    modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                    eventNumber: 1, clickCount: 1, pressure: 1) else {
+                    throw CanvasCheckFailure("Could not create a synthetic annotation press")
+                }
+                canvas.mouseDown(with: press)
+                try require(!forwarded, "A drawing press during rebind fell through to system input")
+                canvas.setAnnotationDrawing(false)
+                receiver.receive(try mediaFrame(stream: first, id: 2, keyFrame: false)) { _ in }
+                probes.read()[0].finish(2, .success(try decoderLikePixel(width: 160, height: 100, luma: 85)))
+                drainCanvasDisplay()
+                try require(!collaboration.drawable, "Same-size retired pixels enabled the new generation")
+                try show(second, index: 1, luma: 155)
+                try require(!receiver.commit(stream: first), "The retired media stream recommitted")
+                try waitForDrawing()
+            }
+        }
+
         run("Cursor metadata activates only with its displayed media binding and unknown shape keeps the mode active") {
             let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
             canvas.remoteSize = CGSize(width: 400, height: 200)

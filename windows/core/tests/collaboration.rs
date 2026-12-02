@@ -101,11 +101,11 @@ fn check(samples: Samples) {
     );
     let mut receiver = Receiver::new(Access::new(&host));
     assert!(receiver.configure(Some(gate.snapshot()), Grant::VIEW | Grant::ANNOTATE, 1).is_empty());
-    let receive = |receiver: &mut Receiver<'_>, key, now| {
+    let receive = |receiver: &mut Receiver, key, now| {
         assert!(receiver.expire(now).is_empty());
         receiver.receive(&message(key), now)
     };
-    let expect = |receiver: &mut Receiver<'_>, key, now, effects: &[&str]| {
+    let expect = |receiver: &mut Receiver, key, now, effects: &[&str]| {
         assert_eq!(labels(receive(receiver, key, now).unwrap()), effects, "{key}");
     };
     expect(&mut receiver, "penBegin", 0, &[]);
@@ -238,4 +238,75 @@ fn video_canvas_state_preserves_legacy_json_and_binds_exact_media_epochs() {
     assert!(serde_json::from_value::<VideoStreamState>(bound.clone()).is_err());
     bound["canvasGeneration"] = Value::Null;
     assert!(serde_json::from_value::<VideoStreamState>(bound).unwrap().validate().is_err());
+}
+
+#[tokio::test]
+async fn mac_collaboration_over_tls_when_requested() {
+    use quietdesk_core::pairing::PairingKey;
+    use quietdesk_core::peer::{self, PeerConfig, PeerEvent};
+    use quietdesk_core::session_permissions::SessionPermissionMirror;
+    use quietdesk_core::tls;
+    use std::time::Duration;
+
+    let Some(port) = std::env::var_os("RWP34_TLS_PORT") else { return };
+    let port = port.to_str().unwrap().parse().unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let stream = tls::connect("127.0.0.1", port, &PairingKey::from_bytes([0x23; 32])).await.unwrap();
+        let (peer, mut incoming) = peer::spawn(stream, PeerConfig::default());
+        let mut capabilities = SessionCapabilities::viewer(true, FEATURES);
+        peer.send(&capabilities.initial_offer().unwrap()).unwrap();
+        let mut mirror = SessionPermissionMirror::default();
+        let grants = Grant::VIEW | Grant::ANNOTATE | Grant::TALK_TO_HOST;
+        let snapshot = loop {
+            match incoming.recv().await.unwrap() {
+                PeerEvent::Message(message) if message.kind == MessageKind::CapabilityOffer => {
+                    capabilities.receive(&message.payload).unwrap();
+                }
+                PeerEvent::Message(message) if message.kind == MessageKind::SessionPermissions => {
+                    mirror.receive(&message, &capabilities).unwrap();
+                    let snapshot = mirror.snapshot().unwrap();
+                    if snapshot.permissions().contains(grants) {
+                        assert!(!snapshot.permissions().contains(Grant::INPUT));
+                        break snapshot;
+                    }
+                }
+                PeerEvent::Closed(error) => panic!("{error}"),
+                _ => {}
+            }
+        };
+        let mut receiver = Receiver::new(Access::new(&capabilities));
+        receiver.configure(Some(snapshot), grants, 1);
+        let penless = Point { id: 0, x: 2500, y: 7500, pressure: None, tilt_x: None, tilt_y: None };
+        let annotation = |sequence, action, points| {
+            Packet::Surface(Surface::Annotation, SurfaceUpdate { revision: snapshot.revision, sequence, canvas: 1, action, points }).message().unwrap()
+        };
+        peer.send(&annotation(1, SurfaceAction::Points, vec![penless])).unwrap();
+        loop {
+            match incoming.recv().await.unwrap() {
+                PeerEvent::Message(message) if message.kind == MessageKind::AnnotationUpdate => {
+                    let effects = receiver.receive(&message, 1).unwrap();
+                    assert!(matches!(&effects[..], [Effect::Draw(points)] if points[0].x == 4321));
+                    break;
+                }
+                PeerEvent::Closed(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        peer.send(&annotation(2, SurfaceAction::Clear, vec![])).unwrap();
+        let control = |action| Packet::TalkControl(TalkControl { revision: snapshot.revision, epoch: 1, action }).message().unwrap();
+        peer.send(&control(TalkAction::Start)).unwrap();
+        for sequence in 1_u64..=3 {
+            let mut raw = vec![1, 0, 2, 0];
+            raw.extend(1_u32.to_be_bytes());
+            raw.extend(sequence.to_be_bytes());
+            raw.extend([0xfc, 0xff, 0xfe]);
+            let frame = Packet::TalkFrame { revision: snapshot.revision, packet: AudioPacket::read(&raw).unwrap() }.message().unwrap();
+            peer.send(&frame).unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        peer.send(&control(TalkAction::Stop)).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    })
+    .await
+    .unwrap();
 }
