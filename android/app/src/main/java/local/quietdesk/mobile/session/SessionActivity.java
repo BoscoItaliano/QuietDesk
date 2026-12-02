@@ -87,6 +87,23 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private static final java.util.concurrent.atomic.AtomicReference<IDLaunch> idLaunch = new java.util.concurrent.atomic.AtomicReference<>();
     private String accountSecret;
     private boolean accountViewer;
+    private String teamOrganization;
+    private String teamMachine;
+    private String teamOwner;
+    private long teamEpoch;
+
+    public static void launchTeam(Activity activity, String organization, String machine, String name, String owner, long epoch) {
+        activity.startActivity(new Intent(activity, SessionActivity.class).putExtra("team_organization", organization)
+                .putExtra("team_machine", machine).putExtra("team_owner", owner).putExtra("team_epoch", epoch)
+                .putExtra(EXTRA_ACCOUNT_NAME, name));
+    }
+
+    private boolean teamScopeCurrent() {
+        JSONObject state = AccountManager.get(this).state();
+        JSONObject owner = state.optJSONObject("account");
+        return owner != null && "loggedIn".equals(state.optString("phase"))
+                && java.util.Objects.equals(teamOwner, owner.optString("id")) && teamEpoch == state.optLong("directoryEpoch");
+    }
     public static final String EXTRA_RECORD_ID = "record_id";
 
     private static volatile int activeSessionCount = 0;
@@ -354,12 +371,23 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
         store = new DeviceRecordStore(this);
         int nid = getIntent().getIntExtra(EXTRA_ACCOUNT_NID, 0);
-        accountViewer = nid >= 100000000 && nid <= 999999999;
+        teamOrganization = getIntent().getStringExtra("team_organization");
+        teamMachine = getIntent().getStringExtra("team_machine");
+        teamOwner = getIntent().getStringExtra("team_owner");
+        teamEpoch = getIntent().getLongExtra("team_epoch", 0);
+        if (teamOrganization != null && !teamScopeCurrent()) {
+            finish();
+            return;
+        }
+        accountViewer = teamOrganization != null || (nid >= 100000000 && nid <= 999999999);
         IDLaunch launch = idLaunch.get();
         if (accountViewer && launch != null && launch.token().equals(getIntent().getStringExtra(EXTRA_ACCOUNT_LAUNCH))
                 && idLaunch.compareAndSet(launch, null)) accountSecret = launch.secret();
         record = store.findById(getIntent().getStringExtra(EXTRA_RECORD_ID));
-        if (accountViewer && (record == null || AccountAddress.deviceId(record.address) != nid)) {
+        if (teamOrganization != null) {
+            record = new DeviceRecord("", getIntent().getStringExtra(EXTRA_ACCOUNT_NAME), "organization:" + teamOrganization + "/" + teamMachine,
+                    5908, "", false, 1920, 60, 12, "", "direct", "", "", 0);
+        } else if (accountViewer && (record == null || AccountAddress.deviceId(record.address) != nid)) {
             record = new DeviceRecord("", getIntent().getStringExtra(EXTRA_ACCOUNT_NAME), "qd:" + nid, 5908, "",
                     false, 1920, 60, 12, "", "direct", "", "", 0);
         }
@@ -1286,7 +1314,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
             JSONObject cfg = viewerConfig();
             cfg.put("code", pairingCode);
             cfg.put("approvedId", approvedID);
-            if (accountViewer) {
+            if (teamOrganization != null) {
+                if (!teamScopeCurrent()) {
+                    showOverlay("无法启动会话", "团队会话登录已失效", null, null, "返回");
+                    return;
+                }
+                cfg.put("teamDevice", new JSONObject().put("organizationId", teamOrganization)
+                        .put("machineId", teamMachine).put("directoryEpoch", teamEpoch));
+            } else if (accountViewer) {
                 cfg.put("accountSecret", accountSecret);
                 accountSecret = null;
                 JSONObject owner = AccountManager.get(this).state().optJSONObject("account");
@@ -1297,7 +1332,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             cfg.put("longestEdge", record.longestEdge);
             cfg.put("framesPerSecond", record.framesPerSecond);
             cfg.put("megabits", record.megabits);
-            cfg.put("autoReconnect", true);
+            cfg.put("autoReconnect", teamOrganization == null);
             JSONObject videoCapabilities = new JSONObject().put("decoders", decoders);
             android.view.Display display = surfaceView.getDisplay();
             if (display != null) videoCapabilities.put("displayRefreshHz", Math.round(display.getRefreshRate()));

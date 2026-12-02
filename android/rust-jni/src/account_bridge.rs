@@ -93,6 +93,8 @@ pub struct AccountState {
     host_epoch: u64,
     #[serde(skip)]
     login_epoch: u64,
+    #[serde(default)]
+    pub directory_epoch: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

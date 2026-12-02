@@ -202,6 +202,7 @@ struct StartViewerConfig {
     code: String,
     approved_id: Option<Uuid>,
     account_secret: Option<String>,
+    team_device: Option<quietdesk_core::account::TeamDeviceReference>,
     assistance: Option<assistance::Invitation>,
     account_approved: Option<account_viewer::SavedCredential>,
     #[serde(default = "default_edge")]
@@ -1577,7 +1578,8 @@ fn start_viewer_internal(config_json: &str) -> u64 {
     let Ok(account_target) = parse_account_address(&cfg.host) else {
         return 0;
     };
-    let legacy = if account_target.is_none() {
+    let team_device = cfg.team_device;
+    let legacy = if account_target.is_none() && team_device.is_none() {
         let Ok(key) = PairingKey::parse(&cfg.code) else {
             return 0;
         };
@@ -1612,8 +1614,10 @@ fn start_viewer_internal(config_json: &str) -> u64 {
 
     let host = cfg.host;
     let port = cfg.port;
-    let auto_reconnect =
-        cfg.auto_reconnect && cfg.account_secret.is_none() && cfg.account_approved.is_none();
+    let auto_reconnect = cfg.auto_reconnect
+        && team_device.is_none()
+        && cfg.account_secret.is_none()
+        && cfg.account_approved.is_none();
     let account_secret = cfg.account_secret.map(Arc::<str>::from);
     let account_approved = cfg.account_approved.map(Arc::new);
     let allow_udp = cfg.allow_udp;
@@ -1664,6 +1668,15 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                 let account_secret = account_secret.clone();
                 let account_approved = account_approved.clone();
                 async move {
+                    if let Some(team) = team_device {
+                        let (stream, hello, route) = account_viewer::viewer_team(team, allow_udp,
+                            || ev_ref.shared.lock().unwrap().events.push_back(json!({"event":"accountWaiting"})),
+                        ).await?;
+                        ev_ref.shared.lock().unwrap().events.push_back(json!({
+                            "event": "accountRoute", "label": &route.label, "scope": route.credential.scope,
+                        }));
+                        return Ok((stream, Some(hello), route.relay.clone(), None, Some(route)));
+                    }
                     if let Some(nid) = account_target {
                         let (stream, hello, mut route) = account_viewer::viewer(
                             nid, &account_grant, account_secret.as_deref(), account_approved.as_deref(), allow_udp,

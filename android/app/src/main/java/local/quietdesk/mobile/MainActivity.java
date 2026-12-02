@@ -51,6 +51,7 @@ import local.quietdesk.mobile.account.AccountAddress;
 import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.account.DeviceDirectory;
 import local.quietdesk.mobile.account.SiteWake;
+import local.quietdesk.mobile.account.TeamDirectory;
 import local.quietdesk.mobile.files.AccountFilesActivity;
 import local.quietdesk.mobile.qr.QrScannerActivity;
 import local.quietdesk.mobile.session.SessionActivity;
@@ -90,12 +91,14 @@ public final class MainActivity extends Activity {
     private View accountLineSettings;
     private DeviceDirectory directory;
     private SiteWake siteWake;
+    private TeamDirectory teamDirectory;
     private final AccountManager.Listener accountListener = (state, error) -> {
         if (accountLineSettings != null) {
             accountLineSettings.setVisibility("loggedIn".equals(state.optString("phase")) ? View.VISIBLE : View.GONE);
         }
         directory.reconcile(state);
         siteWake.reconcile(state);
+        teamDirectory.reconcile(state);
         renderLists();
     };
     private LinearLayout bottomBar;
@@ -150,6 +153,7 @@ public final class MainActivity extends Activity {
         super.onStart();
         if (directory == null) directory = new DeviceDirectory(this, this::renderLists);
         if (siteWake == null) siteWake = new SiteWake(this);
+        if (teamDirectory == null) teamDirectory = new TeamDirectory(this);
         lanDiscovery.start();
         AccountManager.get(this).addListener(accountListener);
         renderLists();
@@ -175,6 +179,7 @@ public final class MainActivity extends Activity {
         HostCaptureService.removeListener(sharingListener);
         AccountManager.get(this).removeListener(accountListener);
         directory.stop();
+        teamDirectory.close();
         lanDiscovery.stop();
         discoveredHosts = new ArrayList<>();
         super.onStop();
@@ -513,7 +518,10 @@ public final class MainActivity extends Activity {
         accountSection.setVisibility(active ? View.VISIBLE : View.GONE);
         if (devicesHeading != null) devicesHeading.setText(active ? "设备" : "我的设备");
         if (!active || directory == null) return merged;
-        addSpaced(accountSection, sectionTitle("我的设备"), 14);
+        addSpaced(accountSection, sectionTitle("我的设备 · 个人空间"), 14);
+        Button teams = ui.button("团队设备", false);
+        teams.setOnClickListener(view -> teamDirectory.show());
+        addSpaced(accountSection, teams, 6);
         LinearLayout rows = group();
         JSONArray devices = state.optJSONArray("devices");
         long epoch = state.optLong("directoryEpoch");
