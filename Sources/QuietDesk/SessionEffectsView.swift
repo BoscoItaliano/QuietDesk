@@ -139,8 +139,8 @@ struct SessionEffectsView: View {
             )
         } else if !model.supportsSessionEffects {
             DeskCalloutBox(
-                title: "共享端版本不支持",
-                message: "需要升级被控端 QuietDesk 后才可使用防窥、静音与断开锁屏。",
+                title: "此共享端未提供远端会话特效",
+                message: "当前连接无法从控制端设置防窥、静音或结束锁屏。",
                 symbol: "exclamationmark.triangle",
                 tone: .warning
             )

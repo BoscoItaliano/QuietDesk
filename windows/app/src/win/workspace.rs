@@ -50,6 +50,7 @@ pub(super) const SHARED_DISPLAY: usize = 1111;
 pub(super) const SHARING_SUMMARY: usize = 1112;
 pub(super) const AUTHORIZED_DEVICES: usize = 1113;
 pub(super) const HOST_SESSION_TOOLS: usize = 1114;
+pub(super) const HOST_LOCK_NEXT: usize = 1115;
 pub(super) const UPDATE_STATUS: usize = 1201;
 pub(super) const UPDATE_ACTION: usize = 1202;
 pub(super) const UPDATE_NOTES: usize = 1203;
@@ -641,7 +642,8 @@ impl Workspace {
             &[
                 (title, 0, "本机共享", 0, 88, 0, 36),
                 (subtitle, 0, "管理这台电脑的共享端口、配对码和访问能力。", 0, 129, 0, 23),
-                (label, HOST_STATUS, "未共享", 14, 175, -134, 24),
+                (label, HOST_STATUS, "未共享", 14, 164, -134, 24),
+                (Check, HOST_LOCK_NEXT, "下一次会话结束后锁定此电脑", 14, 188, -134, 27),
                 (Button, SHARE, "开始共享", -116, 170, 101, 31),
             ],
         )?;

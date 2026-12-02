@@ -1808,17 +1808,19 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 };
                 self.peer.send(&Message::json(MessageKind::TypeTextResult, &reply)?)?;
             }
-            MessageKind::SessionEffectsRequest if self.platform.supports_session_lock() => {
+            MessageKind::SessionEffectsRequest => {
                 let req: SessionEffectsRequest = message.read_json()?;
-                let error = if !self.options.allow_control {
-                    Some("当前未允许远端控制".into())
+                let error = if !self.platform.supports_session_lock() {
+                    Some("此会话未提供远端隐私屏、系统静音、屏幕调暗或结束锁屏".into())
+                } else if !self.options.allow_control || self.paused || self.state.is_none() {
+                    Some("当前未允许远端修改会话特效".into())
                 } else {
                     self.lock_on_disconnect = req.state.lock_on_disconnect;
-                    None
+                    (req.state.privacy || req.state.muted || req.state.dim_built_in_display).then(|| "此会话仅支持结束锁屏".into())
                 };
                 let reply = SessionEffectsResult {
                     id: Some(req.id),
-                    state: SessionEffectsState { muted: false, privacy: false, lock_on_disconnect: self.lock_on_disconnect, dim_built_in_display: false },
+                    state: SessionEffectsState { lock_on_disconnect: self.lock_on_disconnect, ..Default::default() },
                     error,
                 };
                 self.peer.send(&Message::json(MessageKind::SessionEffectsResult, &reply)?)?;
@@ -2190,12 +2192,23 @@ mod tests {
         };
         let session = run(host, incoming, &mut desktop, options, queue, |_| {});
         let scenario = async {
-            receive(&mut events, MessageKind::Hello).await;
+            let hello: Hello = receive(&mut events, MessageKind::Hello).await.read_json().unwrap();
+            assert_eq!(hello.session_effects, None);
+            assert_eq!(hello.session_lock_v1, None);
             let subscribe = SessionTermination { operation: TerminationOperation::Subscribe, desktop: None };
             viewer.send(&Message::json(MessageKind::SessionTermination, &subscribe).unwrap()).unwrap();
             let request = StreamSettingsRequest::new(settings);
             viewer.send(&Message::json(MessageKind::StreamSettingsRequest, &request).unwrap()).unwrap();
             receive(&mut events, MessageKind::StreamSettingsResult).await;
+            let effects = SessionEffectsRequest {
+                id: Uuid::new_v4(),
+                state: SessionEffectsState { privacy: true, muted: true, lock_on_disconnect: true, dim_built_in_display: true },
+            };
+            viewer.send(&Message::json(MessageKind::SessionEffectsRequest, &effects).unwrap()).unwrap();
+            let reply: SessionEffectsResult = receive(&mut events, MessageKind::SessionEffectsResult).await.read_json().unwrap();
+            assert_eq!(reply.id, Some(effects.id));
+            assert_eq!(reply.state, SessionEffectsState::default());
+            assert!(reply.error.unwrap().contains("此会话未提供"));
             let mut down = RemoteInput::new(InputKind::KeyDown);
             down.key_code = 8;
             viewer.send(&Message::json(MessageKind::Input, &down).unwrap()).unwrap();
