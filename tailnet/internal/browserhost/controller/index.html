@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuietDesk browser pairing</title>
+<style>
+  body { max-width: 48rem; margin: 3rem auto; padding: 0 1rem; font: 1rem system-ui; color-scheme: light dark }
+  label { display: block; margin: 1rem 0 }
+  textarea, input:not([type=checkbox]) { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem }
+  code { overflow-wrap: anywhere }
+  video { display: block; width: 100%; height: auto }
+  button { padding: .5rem .8rem }
+</style>
+<h1>QuietDesk browser pairing</h1>
+<label>Invitation from the host <textarea id="invite" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
+<p>Host fingerprint <code id="fingerprint"></code></p>
+<label><input id="verified" type="checkbox"> I scanned the QR on the Mac or compared this fingerprint with the Mac’s display.</label>
+<details>
+  <summary>TURN allocation</summary>
+  <label>TURN URL <input id="turn" autocomplete="off"></label>
+  <label>Username <input id="user" autocomplete="off"></label>
+  <label>Password <input id="pass" type="password" autocomplete="off"></label>
+</details>
+<p>
+  <button id="connect" disabled>Pair</button>
+  <button id="end" disabled>End session</button>
+</p>
+<p id="status" role="status">Waiting for a host invitation.</p>
+<video id="video" autoplay muted playsinline aria-label="Shared Mac screen"></video>
+<script src="controller.js" defer></script>
+</html>

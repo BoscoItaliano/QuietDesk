@@ -68,6 +68,7 @@ struct SharingView: View {
                     switch page {
                     case .sharing:
                         sharingStatus
+                        BrowserHostView(blocked: locked)
                         DeskSettingsColumns(minimumColumnWidth: 340) {
                             connectionInformation
                         } trailing: {

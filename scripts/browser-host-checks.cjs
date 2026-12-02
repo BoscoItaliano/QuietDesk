@@ -1,0 +1,229 @@
+const assert = require("node:assert/strict");
+const {spawn} = require("node:child_process");
+const {randomBytes} = require("node:crypto");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const readline = require("node:readline");
+
+const root = process.argv[2];
+const {chromium, webkit} = require(path.join(root, "npm/node_modules/playwright"));
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const loopback = "127.0.0.1";
+const scratch = fs.mkdtempSync(path.join(root, "run-"));
+const children = new Set();
+
+function child(name, args, env) {
+    const process = spawn(path.join(root, name), args, {env});
+    children.add(process);
+    process.once("exit", () => children.delete(process));
+    return process;
+}
+async function waitFor(fn, timeout = 12000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+        const result = await fn();
+        if (result) return result;
+        await delay(30);
+    }
+    throw new Error("Timed out waiting for host check");
+}
+function lines(stream) {
+    const seen = [];
+    readline.createInterface({input: stream}).on("line", line => seen.push(line));
+    return seen;
+}
+async function listen(handler) {
+    const server = http.createServer(handler);
+    await new Promise(resolve => server.listen(0, loopback, resolve));
+    return server;
+}
+async function freePort() {
+    const server = await listen();
+    const port = server.address().port;
+    await new Promise(resolve => server.close(resolve));
+    return port;
+}
+const url = port => `http://${loopback}:${port}`;
+const decode = value => JSON.parse(Buffer.from(value, "base64url"));
+const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
+
+async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
+    const upstream = await freePort();
+    let body, signed, pair, host, requestPath;
+    const proxy = await listen(async (req, res) => {
+        try {
+            let payload = "";
+            for await (const chunk of req) payload += chunk;
+            assert(!pair || !payload.includes(pair.ticket));
+            const forward = async (input, origin) => fetch(url(upstream) + req.url, {
+                method: req.method,
+                headers: {
+                    "Content-Type": "application/json", Origin: origin,
+                    "Access-Control-Request-Method": "POST"
+                },
+                body: req.method === "POST" ? input : undefined
+            });
+            if (req.method === "POST") {
+                body = payload;
+                requestPath = req.url;
+                const edited = JSON.parse(payload);
+                edited.sdp += "\r\n";
+                assert.equal((await forward(JSON.stringify(edited), hostOrigin)).status, 403);
+                assert.equal((await forward(payload, "https://untrusted.example")).status, 403);
+            }
+            const reply = await forward(payload, req.headers.origin);
+            for (const [key, value] of reply.headers) res.setHeader(key, value);
+            res.statusCode = reply.status;
+            let output = await reply.text();
+            if (req.method === "POST" && reply.ok) {
+                const envelope = JSON.parse(output);
+                signed = decode(envelope.statement);
+                if (mode === "tamper") {
+                    signed.answer += "\r\n";
+                    envelope.statement = encode(signed);
+                    output = JSON.stringify(envelope);
+                    res.removeHeader("content-length");
+                }
+            }
+            res.end(output);
+        } catch (error) {
+            res.statusCode = 502;
+            res.end(error.message);
+        }
+    });
+
+    const page = await browser.newPage();
+    try {
+        await page.addInitScript(() => {
+            const NativePeer = window.RTCPeerConnection;
+            window.RTCPeerConnection = class extends NativePeer {
+                constructor(config) {
+                    super(config);
+                    window.checkPeer = this;
+                }
+            };
+        });
+        const signal = url(proxy.address().port);
+        host = child("BrowserHostChecks",
+            [path.join(root, "QuietDeskTailnet"), path.join(scratch, "identity"), hostOrigin, String(upstream), signal, turn], env);
+        const events = lines(host.stdout);
+        host.stderr.pipe(process.stderr);
+        const invite = (await waitFor(() => events.find(line => line.startsWith("pair ")))).slice(5);
+        pair = decode(invite);
+        if (mode === "wrong-pin") assert.notEqual(pair.fingerprint, expectedPin);
+        else if (expectedPin) assert.equal(pair.fingerprint, expectedPin);
+        const code = mode === "wrong-pin" ? encode({...pair, fingerprint: expectedPin}) : invite;
+        await page.goto(hostOrigin + "/#pair=" + code);
+        assert.equal(new URL(page.url()).hash, "");
+        await page.locator("#turn").evaluate(element => { element.closest("details").open = true; });
+        await page.fill("#turn", turn);
+        await page.fill("#user", "fixture");
+        await page.fill("#pass", env.RWP59_TURN_PASSWORD);
+        await page.check("#verified");
+        await page.click("#connect");
+        const status = text => page.waitForFunction(expected => document.querySelector("#status").textContent === expected, text);
+        if (mode === "tamper" || mode === "wrong-pin") {
+            await status(mode === "tamper" ? "Host identity signature is invalid." : "Host identity or session binding did not match.");
+            assert.equal(await page.evaluate(() => document.querySelector("#video").srcObject), null);
+            return;
+        }
+
+        await status("Paired. Waiting for host viewing approval.");
+        assert.equal(await page.locator("#video").evaluate(video => video.videoWidth), 0);
+        const replay = await fetch(url(upstream) + requestPath, {
+            method: "POST", headers: {Origin: hostOrigin, "Content-Type": "application/json"}, body
+        });
+        assert.equal(replay.status, 410);
+
+        host.stdin.write("view\n");
+        await status("Viewing.");
+        await page.waitForFunction(() => document.querySelector("#video").videoWidth === 320);
+        const decoded = await page.evaluate(async () => {
+            const video = document.querySelector("#video");
+            const canvas = document.createElement("canvas");
+            canvas.width = 320;
+            canvas.height = 180;
+            const context = canvas.getContext("2d");
+            context.drawImage(video, 0, 0);
+            const pixel = Array.from(context.getImageData(160, 90, 1, 1).data);
+            const stats = await window.checkPeer.getStats();
+            const transport = [...stats.values()].find(report => report.type === "transport" && report.selectedCandidatePairId);
+            const pair = stats.get(transport.selectedCandidatePairId);
+            return {
+                pixel, local: stats.get(pair.localCandidateId).candidateType, remote: stats.get(pair.remoteCandidateId).candidateType,
+                srtp: transport.srtpCipher
+            };
+        });
+        assert.equal(decoded.local, "relay");
+        assert.equal(decoded.remote, "relay");
+        assert.match(decoded.srtp, /AEAD_AES_128_GCM/);
+        assert(decoded.pixel[0] > 220 && decoded.pixel[1] < 45 && decoded.pixel[2] < 45);
+
+        if (mode === "refresh") {
+            await page.reload();
+            await waitFor(() => events.includes("stopped"), 16000);
+        } else {
+            const click = () => page.locator("#video").click({position: {x: 100, y: 100}});
+            await click();
+            host.stdin.write("control\n");
+            await status("One click approved on the shared screen.");
+            host.stdin.write("revoke\n");
+            await status("Viewing.");
+            await click();
+            assert.equal(events.filter(line => line.startsWith("click ")).length, 0);
+            host.stdin.write("control\n");
+            await status("One click approved on the shared screen.");
+            await click();
+            await status("Viewing.");
+            await waitFor(() => events.find(line => line.startsWith("click ")));
+            await click();
+            await page.click("#end");
+            await status("Session ended.");
+            await waitFor(() => events.includes("stopped"));
+            assert.equal(events.filter(line => line.startsWith("click ")).length, 1);
+        }
+        console.log(mode, decoded);
+        return {pin: pair.fingerprint, dtls: signed.answer.match(/^a=fingerprint:.*$/m)?.[0]};
+    } finally {
+        host?.stdin.end();
+        await page.close();
+        proxy.closeAllConnections();
+        proxy.close();
+    }
+}
+
+(async () => {
+    try {
+        const port = await freePort();
+        const origin = url(port);
+        child("QuietDeskTailnet", ["--browser-controller", String(port)], process.env).stderr.pipe(process.stderr);
+        await waitFor(() => fetch(origin).catch(() => false));
+        const env = {...process.env, RWP59_TURN_PASSWORD: randomBytes(24).toString("hex")};
+        const relay = child("turn-fixture", ["relay"], env);
+        const ready = lines(relay.stderr);
+        const address = (await waitFor(() => ready.find(line => line.startsWith("turn ")))).slice(5);
+        const turn = `turn:${address}?transport=tcp`;
+        for (const [name, engine, options] of [["Chrome", chromium, {channel: "chrome"}], ["WebKit", webkit, {}]]) {
+            const browser = await engine.launch(options);
+            try {
+                const first = await check(browser, origin, env, turn, "session");
+                const second = await check(browser, origin, env, turn, "refresh", first.pin);
+                assert(first.dtls && second.dtls && first.dtls !== second.dtls);
+                await check(browser, origin, env, turn, "tamper", first.pin);
+                fs.unlinkSync(path.join(scratch, "identity", "host-identity"));
+                await check(browser, origin, env, turn, "wrong-pin", first.pin);
+                console.log(name, browser.version(), "passed");
+            } finally {
+                await browser.close();
+            }
+        }
+        relay.stdin.write("inspect\n");
+        const audit = await waitFor(() => ready.find(line => line.startsWith("relay dtls_application=")));
+        assert.match(audit, /dtls_application=[1-9]\d* rtp_header=[1-9]\d*/);
+        console.log(audit.split(" clear_click_marker=")[0]);
+    } finally {
+        for (const child of children) child.kill();
+        fs.rmSync(scratch, {recursive: true, force: true});
+    }
+})().catch(error => { console.error(error); process.exitCode = 1; });

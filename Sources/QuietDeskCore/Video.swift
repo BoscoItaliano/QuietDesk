@@ -65,15 +65,15 @@ public final class VideoEncoder {
 
     public convenience init(width: Int, height: Int, settings: StreamSettings, codec: VideoCodec = .h264,
                             chromaSubsampling: VideoChromaSubsampling = .yuv420,
-                            colorSpace: VideoColorSpace = .sRGB) throws {
+                            colorSpace: VideoColorSpace = .sRGB, h264Baseline: Bool = false) throws {
         try self.init(width: width, height: height, settings: settings, codec: codec,
-                      chromaSubsampling: chromaSubsampling, colorSpace: colorSpace,
+                      chromaSubsampling: chromaSubsampling, colorSpace: colorSpace, h264Baseline: h264Baseline,
                       writeProperty: VTSessionSetProperty)
     }
 
     init(width: Int, height: Int, settings: StreamSettings, codec: VideoCodec = .h264,
          chromaSubsampling: VideoChromaSubsampling = .yuv420, colorSpace: VideoColorSpace = .sRGB,
-         writeProperty: @escaping (VTCompressionSession, CFString, CFTypeRef?) -> OSStatus) throws {
+         h264Baseline: Bool = false, writeProperty: @escaping (VTCompressionSession, CFString, CFTypeRef?) -> OSStatus) throws {
         guard chromaSubsampling == .yuv420 || codec == .hevc else {
             throw DeskError.invalid("4:4:4 真彩模式需要 HEVC 编码")
         }
@@ -112,7 +112,7 @@ public final class VideoEncoder {
                     Self.usesRealTimeMode(framesPerSecond: settings.framesPerSecond) ? kCFBooleanTrue : kCFBooleanFalse)
             try set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
             let profile: CFString = codec == .h264
-                ? kVTProfileLevel_H264_High_AutoLevel
+                ? (h264Baseline ? kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
                 : (chromaSubsampling == .yuv444 ? Self.hevcMain444AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
             try set(kVTCompressionPropertyKey_ProfileLevel, profile)
             Self.applyColorSpaceTags(colorSpace) { key, value in
