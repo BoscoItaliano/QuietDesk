@@ -18,9 +18,21 @@ func (s *Services) mountLines(mux *http.ServeMux) {
 	mux.Handle("GET "+wire.APIPrefix+"/relay-configs", s.Guard.Device(http.HandlerFunc(s.listRelayConfigs)))
 	mux.Handle("POST "+base+"/{line}/enroll", s.Guard.Device(http.HandlerFunc(s.enrollLine)))
 	mux.Handle("POST "+base+"/{line}/node", s.Guard.Device(http.HandlerFunc(s.reportLineNode)))
+	mux.Handle("POST "+base+"/{line}/usage", s.Guard.Device(http.HandlerFunc(s.reportPublicUsage)))
 	if s.options.Lifecycle != nil {
 		go s.Lines.Run()
 	}
+}
+
+func (s *Services) reportPublicUsage(w http.ResponseWriter, r *http.Request) {
+	req := wire.PublicDERPUsageRequest{Bytes: -1}
+	if httpx.DecodeJSON(auth.RequestBody(r.Context()), &req) != nil {
+		s.reply(w, 0, nil, badRequest())
+		return
+	}
+	actor, _ := auth.DeviceActor(r.Context())
+	err := s.Lines.RecordDERPUsage(r.Context(), actor, r.PathValue("line"), req)
+	s.reply(w, http.StatusOK, wire.OKResponse{OK: true}, err)
 }
 
 func (s *Services) listLines(w http.ResponseWriter, r *http.Request) {

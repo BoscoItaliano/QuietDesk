@@ -66,6 +66,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		}
 		features := options.Features
 		features.PublicNodeSelection = true
+		features.PublicDERPUsage = true
 		features.DeviceRecordID = true
 		features.RelayConfigs = true
 		features.Reports = true

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"quietdesk/account/wire"
 	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/events"
 	"quietdesk/server/internal/store"
@@ -125,6 +126,7 @@ func pruneTokens(ctx context.Context, tx *sql.Tx, now time.Time, settings config
 		{"DELETE FROM invites WHERE expires_at<=? OR exhausted_at<=?", []any{cutoff, cutoff}},
 		{"DELETE FROM web_sessions WHERE expires_at<=? OR last_seen_at<=?", []any{cutoff, cutoff - 12*3600}},
 		{"DELETE FROM request_nonces WHERE expires_ns<=?", []any{now.UnixNano()}},
+		{"DELETE FROM public_derp_usage_series WHERE day<=?", []any{now.Unix()/86400 - wire.PublicDERPUsageDays}},
 	}
 	var removed int64
 	for _, statement := range statements {

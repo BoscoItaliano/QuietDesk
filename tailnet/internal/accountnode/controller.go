@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"quietdesk/account/kernel"
 	"quietdesk/account/wire"
 	"quietdesk/tailnet/internal/node"
@@ -38,8 +40,9 @@ type Controller struct {
 }
 
 type entry struct {
-	config kernel.LineConfig
-	helper *node.Helper
+	config    kernel.LineConfig
+	helper    *node.Helper
+	usageBoot string
 }
 
 func New(lifetime context.Context, stateDir string, allowLoopbackHTTP bool) *Controller {
@@ -115,6 +118,9 @@ func (c *Controller) start(line *entry) error {
 	local, err := server.LocalClient()
 	if err != nil {
 		return errors.Join(err, server.Close())
+	}
+	if line.config.Kind == "platform" {
+		line.usageBoot = uuid.NewString()
 	}
 	line.helper = &node.Helper{Server: server, Local: local, AccountIPv6: true}
 	return nil

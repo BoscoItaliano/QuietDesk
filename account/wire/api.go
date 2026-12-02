@@ -35,6 +35,7 @@ type ServerFeatures struct {
 	IDConnect           bool  `json:"idConnect"`
 	PersonalLines       bool  `json:"personalLines"`
 	PublicNodeSelection bool  `json:"publicNodeSelection,omitempty"`
+	PublicDERPUsage     bool  `json:"publicDERPUsage,omitempty"`
 	DeviceRecordID      bool  `json:"deviceRecordID,omitempty"`
 	RelayConfigs        bool  `json:"relayConfigs,omitempty"`
 	Reports             bool  `json:"reports,omitempty"`
@@ -251,6 +252,17 @@ type PresenceLine struct {
 	IP        string `json:"ip"`
 	State     string `json:"state"`
 	LatencyMs int    `json:"latencyMs,omitempty"`
+}
+
+// PublicDERPUsageDays is the reporting and deduplication window in UTC days, including today.
+const PublicDERPUsageDays = 30
+
+// PublicDERPUsageRequest reports cumulative DERP egress for one tsnet boot and UTC day.
+type PublicDERPUsageRequest struct {
+	Boot       string `json:"boot"`
+	Day        int64  `json:"day"`
+	Bytes      int64  `json:"bytes"`
+	ControlURL string `json:"controlURL"`
 }
 
 type RelayPresence struct {

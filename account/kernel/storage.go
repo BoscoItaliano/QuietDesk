@@ -93,6 +93,7 @@ type diskState struct {
 	PublicNetwork       PublicNetworkPreference   `json:"publicNetwork,omitempty"`
 	DisabledLines       map[string]bool           `json:"disabledLines,omitempty"`
 	LineExpiryNotified  map[string]int64          `json:"lineExpiryNotified,omitempty"`
+	PublicUsage         *publicUsage              `json:"publicUsage,omitempty"`
 	LinesCleanupPending bool                      `json:"linesCleanupPending,omitempty"`
 	Notices             []Notice                  `json:"notices,omitempty"`
 }

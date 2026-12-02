@@ -3,6 +3,7 @@ module quietdesk/tailnet
 go 1.27.4
 
 require (
+	github.com/google/uuid v1.6.0
 	quietdesk/account v0.0.0
 	tailscale.com v1.106.1
 )
@@ -52,7 +53,6 @@ require (
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/go-tpm v0.9.8 // indirect
 	github.com/google/nftables v0.3.0 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/hdevalence/ed25519consensus v0.2.0 // indirect
 	github.com/huin/goupnp v1.3.0 // indirect
 	github.com/insomniacslk/dhcp v0.0.0-20260901064844-234b97448fae // indirect

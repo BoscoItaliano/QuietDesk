@@ -21,12 +21,13 @@ const maximumCertificateLifetime = 30 * 24 * time.Hour
 const visibleRevocations = 24 * time.Hour
 
 type Kernel struct {
-	mu         sync.Mutex
-	workers    sync.WaitGroup
-	ctx        context.Context
-	stop       context.CancelFunc
-	closed     bool
-	loggingOut bool
+	mu           sync.Mutex
+	usageSamples sync.Mutex
+	workers      sync.WaitGroup
+	ctx          context.Context
+	stop         context.CancelFunc
+	closed       bool
+	loggingOut   bool
 
 	clock              Clock
 	random             io.Reader
@@ -182,6 +183,7 @@ func (k *Kernel) configuredClient(origin, fingerprint string, offset time.Durati
 }
 
 func (k *Kernel) Close() {
+	k.samplePublicUsage(k.ctx, "")
 	k.mu.Lock()
 	if !k.closed {
 		k.closed = true

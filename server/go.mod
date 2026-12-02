@@ -3,6 +3,7 @@ module quietdesk/server
 go 1.25.0
 
 require (
+	github.com/dustin/go-humanize v1.0.1
 	golang.org/x/crypto v0.55.0
 	golang.org/x/time v0.15.0
 	modernc.org/sqlite v1.59.0
@@ -11,7 +12,6 @@ require (
 )
 
 require (
-	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect

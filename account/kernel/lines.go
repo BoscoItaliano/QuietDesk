@@ -227,6 +227,9 @@ func (k *Kernel) watchLines() {
 		}
 		isActive := pass.active.ctx != nil
 		if (pass.owner != previousOwner || !isActive) && activePreviously {
+			if pass.owner == previousOwner {
+				k.samplePublicUsage(k.ctx, "")
+			}
 			if err := k.nodes.stopAll(); err != nil {
 				k.publishLineUpdate(pass, pausedLines(pass, true))
 				if pass.stop != nil {
@@ -527,6 +530,7 @@ func (k *Kernel) reconcileLines(pass linePass, runtime map[string]*lineRuntime) 
 }
 
 func (k *Kernel) removeLine(id string) error {
+	k.samplePublicUsage(k.ctx, id)
 	return k.nodes.call(func(c NodeController) error {
 		if err := c.Logout(id); err != nil {
 			stopErr := c.Stop(id)
@@ -544,6 +548,7 @@ func (k *Kernel) removeLine(id string) error {
 }
 
 func (k *Kernel) stopLine(id string) error {
+	k.samplePublicUsage(k.ctx, id)
 	return k.nodes.call(func(c NodeController) error {
 		if err := c.Stop(id); err != nil {
 			return err

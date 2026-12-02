@@ -113,8 +113,16 @@ func TestManagedNodeEnrollmentAndBridge(t *testing.T) {
 		t.Fatalf("peer was unavailable through account routing: %v", err)
 	}
 	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(local)))
+	boot, origin, before, err := viewer.PublicDERPCounter(t.Context(), line)
+	if err != nil || !wire.ValidDeviceUUID(boot) || origin != control.HTTPTestServer.URL {
+		t.Fatalf("public DERP counter identity: %s %s %v", boot, origin, err)
+	}
 	roundTrip(t, "tcp", address)
 	roundTrip(t, "udp", address)
+	again, _, after, err := viewer.PublicDERPCounter(t.Context(), line)
+	if err != nil || boot != again || after <= before {
+		t.Fatalf("forced DERP round trips: before=%d after=%d err=%v", before, after, err)
+	}
 	if err := viewer.Close(local); err != nil {
 		t.Fatal(err)
 	}

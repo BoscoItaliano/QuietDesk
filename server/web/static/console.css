@@ -1377,6 +1377,17 @@ th.col-actions, td.col-actions {
   white-space: nowrap;
 }
 
+.traffic-table th[scope="row"] {
+  background: inherit;
+  color: var(--ink);
+  white-space: normal;
+}
+
+.traffic-table th[scope="row"] small {
+  display: block;
+  font-weight: 400;
+}
+
 tbody tr {
   transition: background-color 120ms ease;
 }

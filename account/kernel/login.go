@@ -562,12 +562,19 @@ func (k *Kernel) CancelLogin() error {
 }
 
 func (k *Kernel) Logout(caller context.Context) error {
+	active, err := k.activeSession()
+	if err == nil {
+		ctx, cancel := context.WithTimeout(caller, time.Second)
+		k.samplePublicUsage(ctx, "")
+		k.sendPublicUsage(ctx, active)
+		cancel()
+	}
 	k.mu.Lock()
 	if k.closed {
 		k.mu.Unlock()
 		return ErrInternal
 	}
-	if k.loggingOut {
+	if k.loggingOut || active.client != nil && active.generation != k.generation {
 		k.mu.Unlock()
 		return ErrInvalid
 	}

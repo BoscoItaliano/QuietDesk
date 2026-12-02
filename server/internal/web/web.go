@@ -131,6 +131,8 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 			return "编排 Headscale 公共控制平面实例池、监控节点容量水位与跨实例平滑迁移"
 		case "relays":
 			return "管理平台 TLS 票据中继集群、同步签名公钥文件并执行节点连通性探测"
+		case "traffic":
+			return "按 UTC 自然日汇总平台中继与公共节点 DERP 转发流量，排除局域网和 P2P 直连。"
 		case "sessions":
 			if admin {
 				return "按账号、设备、时段与结果检索全平台 ID 连接记录，支持管理员强制回收会话"
@@ -240,6 +242,7 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.protect(mux, "GET /admin/networks", "superadmin", w.networks)
 	w.protect(mux, "POST /admin/networks", "superadmin", w.networks)
 	w.protect(mux, "GET /admin/relays", "admin", w.relays)
+	w.protect(mux, "GET /admin/traffic", "admin", w.traffic)
 	w.protect(mux, "POST /admin/relays", "superadmin", w.relays)
 	w.protect(mux, "GET /admin/sessions", "admin", w.adminSessions)
 	w.protect(mux, "POST /admin/sessions", "admin", w.adminSessions)

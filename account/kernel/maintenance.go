@@ -54,6 +54,11 @@ func (k *Kernel) restartMaintenanceLocked() {
 	k.startLocked(func() { k.watchRelayConfigs(active) })
 	k.startLocked(func() { k.watchPresence(active) })
 	k.startLocked(func() { k.watchCertificate(active) })
+	if k.nodes != nil {
+		if _, ok := k.nodes.controller.(publicDERPCounter); ok {
+			k.startLocked(func() { k.watchPublicUsage(active) })
+		}
+	}
 	k.ensureIDWatchLocked(active)
 }
 

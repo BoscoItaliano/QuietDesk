@@ -220,9 +220,10 @@ func TestRealHeadscaleAccountConnectivity(t *testing.T) {
 			}
 		}
 	})
-	if _, err := f.service.Lines.UpsertInstance(t.Context(), lines.InstanceConfig{APIKey: managementKey,
+	instance, err := f.service.Lines.UpsertInstance(t.Context(), lines.InstanceConfig{APIKey: managementKey,
 		Instance: lines.Instance{Name: "Real Headscale connectivity fixture", ControlURL: upstream, ManagementURL: upstream,
-			MaxAccounts: 16, MaxNodes: 64, Enabled: true}}, false); err != nil {
+			MaxAccounts: 16, MaxNodes: 64, Enabled: true}}, false)
+	if err != nil {
 		t.Fatal(err)
 	}
 	for _, username := range []string{"connectivity-alice", "connectivity-bob"} {
@@ -280,7 +281,10 @@ func TestRealHeadscaleAccountConnectivity(t *testing.T) {
 	qdaxErrors := make(chan error, 1)
 	go receiveConnectivityTCP(tcp, host, qdaxErrors)
 	go echoPacket(udp)
-	assertEcho(t, "tcp", address)
+	const derpBytes = 16 << 10
+	assertEchoData(t, "tcp", address, bytes.Repeat([]byte("D"), derpBytes))
+	const directBytes = 256 << 10
+	assertEchoData(t, "tcp4", tcp.Addr().String(), bytes.Repeat([]byte("L"), directBytes))
 	assertEcho(t, "udp", address)
 	assertQDAX(t, viewer, hostState.Device.UUID, address)
 	select {
@@ -302,6 +306,7 @@ func TestRealHeadscaleAccountConnectivity(t *testing.T) {
 		t.Fatal("transport did not select the verified host")
 	}
 	viewer.require(t, "account.line.close", map[string]uint16{"localPort": opened.LocalPort}, nil)
+	awaitPublicTraffic(t, f, hostState.Account.ID, instance.ID, hostState.Device.UUID, viewerState.Device.UUID, derpBytes, directBytes)
 	beforeRestart := strings.Count(f.logs.String(), "/lines/{line}/enroll")
 	if beforeRestart < 3 {
 		t.Fatal("fixture did not observe initial enrollment requests")
@@ -326,6 +331,31 @@ func TestRealHeadscaleAccountConnectivity(t *testing.T) {
 	})
 	two := measureRSS(t, multi)
 	t.Logf("Account helper RSS (KiB), median of 3 samples: 0=%d, 1=%d, 2=%d (public and managed personal lines)", none, one, two)
+}
+
+func awaitPublicTraffic(t *testing.T, f fixture, account, node, host, viewer string, payloadSize, directSize int64) {
+	t.Helper()
+	const query = `SELECT coalesce(sum(CASE WHEN device=? THEN bytes ELSE 0 END),0),
+		coalesce(sum(CASE WHEN device=? THEN bytes ELSE 0 END),0),
+		(SELECT coalesce(sum(bytes),0) FROM public_derp_usage_daily WHERE account=? AND node=?)
+		FROM public_derp_usage_series WHERE account=? AND node=?`
+	var hostBytes, viewerBytes, total int64
+	for end := time.Now().Add(45 * time.Second); time.Now().Before(end); {
+		if err := f.db.QueryRowContext(t.Context(), query, host, viewer, account, node, account, node).
+			Scan(&hostBytes, &viewerBytes, &total); err != nil {
+			t.Fatal(err)
+		}
+		if hostBytes >= payloadSize && viewerBytes >= payloadSize {
+			if total != hostBytes+viewerBytes || total >= directSize {
+				t.Fatalf("public DERP accounting: host=%d viewer=%d total=%d", hostBytes, viewerBytes, total)
+			}
+			t.Logf("DERP echo %d bytes per direction, direct socket echo %d per direction; public account/node recorded host=%d viewer=%d total=%d",
+				payloadSize, directSize, hostBytes, viewerBytes, total)
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Fatalf("missing automatic public DERP report: host=%d viewer=%d total=%d", hostBytes, viewerBytes, total)
 }
 
 func measureRSS(t *testing.T, process *nativeProcess) int {
@@ -403,13 +433,17 @@ func receiveConnectivityTCP(listener net.Listener, host *nativeProcess, exchange
 
 func assertEcho(t *testing.T, network, address string) {
 	t.Helper()
+	assertEchoData(t, network, address, []byte("private account "+network+" echo"))
+}
+
+func assertEchoData(t *testing.T, network, address string, message []byte) {
+	t.Helper()
 	conn, err := net.DialTimeout(network, address, 5*time.Second)
 	if err != nil {
 		t.Fatalf("%s echo dial: %v", network, err)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
-	message := []byte("private account " + network + " echo")
 	if _, err := conn.Write(message); err != nil {
 		t.Fatal(err)
 	}

@@ -46,8 +46,8 @@ type DailyUsage struct {
 }
 
 func (u DailyUsage) Date() string { return time.Unix(u.Day*86400, 0).UTC().Format(time.DateOnly) }
-func (u DailyUsage) Bytes() int64 { return addUsage(u.TCP, u.UDP) }
-func addUsage(first, second int64) int64 {
+func (u DailyUsage) Bytes() int64 { return SumUsage(u.TCP, u.UDP) }
+func SumUsage(first, second int64) int64 {
 	return first + min(second, math.MaxInt64-first)
 }
 
@@ -63,7 +63,7 @@ func usageDays(rows *sql.Rows) ([]DailyUsage, error) {
 			days = append(days, row)
 		} else {
 			day := &days[len(days)-1]
-			day.TCP, day.UDP, day.Seconds = addUsage(day.TCP, row.TCP), addUsage(day.UDP, row.UDP), addUsage(day.Seconds, row.Seconds)
+			day.TCP, day.UDP, day.Seconds = SumUsage(day.TCP, row.TCP), SumUsage(day.UDP, row.UDP), SumUsage(day.Seconds, row.Seconds)
 		}
 	}
 	return days, rows.Err()
