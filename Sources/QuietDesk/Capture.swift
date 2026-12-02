@@ -380,6 +380,135 @@ struct CursorCaptureGate {
 }
 
 // Capture state is confined to queue; callbacks are installed before start.
+/// The capture configuration is shared only while its filter and buffer format agree.
+final class HostCapturePool: @unchecked Sendable {
+    struct Format: Equatable {
+        let display: CGDirectDisplayID
+        let width: Int
+        let height: Int
+        let fps: Int
+        let cursor: Bool
+        let chroma: VideoChromaSubsampling
+        let color: VideoColorSpace
+    }
+
+    final class Source: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+        fileprivate var format: Format?
+        fileprivate var listeners: [ObjectIdentifier: Delivery] = [:]
+        fileprivate var lastSample: CMSampleBuffer?
+        fileprivate var startup: Task<Void, Error>?
+        private let lock: NSLock
+        private let captureQueue = DispatchQueue(label: "quietdesk.shared-screen", qos: .userInteractive)
+        private(set) var stream: SCStream!
+        private(set) var lifecycle: CaptureLifecycle!
+
+        init(format: Format?, filter: SCContentFilter, configuration: SCStreamConfiguration, lock: NSLock) throws {
+            self.format = format
+            self.lock = lock
+            super.init()
+            stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+            lifecycle = CaptureLifecycle(stream: stream)
+        }
+
+        func stream(_ stream: SCStream, didStopWithError error: Error) {
+            let outputs = lock.withLock {
+                format = nil
+                return listeners.values.compactMap(\.output)
+            }
+            for output in outputs { output.stream(stream, didStopWithError: error) }
+        }
+
+        func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+            guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                    as? [[SCStreamFrameInfo: Any]],
+                  attachments.first?[.status] as? Int == SCFrameStatus.complete.rawValue else { return }
+            lock.withLock {
+                guard !listeners.isEmpty else { return }
+                lastSample = sample
+                for delivery in listeners.values { delivery.offer(sample, from: stream) }
+            }
+        }
+    }
+
+    fileprivate final class Delivery: @unchecked Sendable {
+        weak var output: ScreenStreamer?
+        private let lock = NSLock()
+        private var newest: CMSampleBuffer?
+
+        init(_ output: ScreenStreamer) { self.output = output }
+
+        func offer(_ sample: CMSampleBuffer, from stream: SCStream) {
+            guard let output else { return }
+            let schedule = lock.withLock {
+                let idle = newest == nil
+                newest = sample
+                return idle
+            }
+            guard schedule else { return }
+            output.queue.async { [weak self, weak output] in
+                guard let self, let output else { return }
+                let sample = self.lock.withLock {
+                    defer { self.newest = nil }
+                    return self.newest
+                }
+                if let sample { output.stream(stream, didOutputSampleBuffer: sample, of: .screen) }
+            }
+        }
+    }
+
+    private let lock = NSLock()
+    private var sources: [Source] = []
+
+    func attach(_ output: ScreenStreamer, format: Format?, filter: SCContentFilter,
+                configuration: SCStreamConfiguration) throws -> Source {
+        try lock.withLock {
+            let source: Source
+            if let format, let existing = sources.first(where: { $0.format == format }) {
+                source = existing
+            } else {
+                source = try Source(format: format, filter: filter, configuration: configuration, lock: lock)
+                sources.append(source)
+            }
+            source.listeners[ObjectIdentifier(output)] = Delivery(output)
+            return source
+        }
+    }
+
+    func start(_ source: Source, output: ScreenStreamer) async throws {
+        let task = try lock.withLock {
+            guard let delivery = source.listeners[ObjectIdentifier(output)] else { throw CancellationError() }
+            if let sample = source.lastSample { delivery.offer(sample, from: source.stream) }
+            if let startup = source.startup { return startup }
+            let lifecycle = source.lifecycle!
+            let startup = Task { try await lifecycle.start() }
+            source.startup = startup
+            return startup
+        }
+        try await task.value
+    }
+
+    func requireExclusive(_ source: Source) throws {
+        try lock.withLock {
+            guard source.listeners.count == 1 else {
+                throw DeskError.invalid("同屏观看期间无法更改共享采集配置")
+            }
+            source.format = nil
+            source.lastSample = nil
+        }
+    }
+
+    func detach(_ output: ScreenStreamer, from source: Source) -> CaptureLifecycle? {
+        lock.withLock {
+            source.listeners.removeValue(forKey: ObjectIdentifier(output))
+            guard source.listeners.isEmpty else { return nil }
+            sources.removeAll { $0 === source }
+            source.lastSample = nil
+            return source.lifecycle
+        }
+    }
+}
+
 final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     enum CursorConfigurationError: LocalizedError {
         case configurationTimeout, freshFrameTimeout, rollbackFailed(String)
@@ -421,6 +550,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     var onUserStop: (() -> Void)?
     private var stream: SCStream?
     private var lifecycle: CaptureLifecycle?
+    private let sharedCapture: HostCapturePool?
+    private var sharedSource: HostCapturePool.Source?
     private var encoder: VideoEncoder?
     private var encoderID = UUID()
     private var displayID: CGDirectDisplayID?
@@ -477,8 +608,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var qualityProbeTicks: UInt64 = 0
     private let encoderCleanupQueue = DispatchQueue(label: "quietdesk.capture.encoder-cleanup", qos: .userInitiated)
 
-    init(diagnostics: PerformanceDiagnostics? = nil) {
+    init(diagnostics: PerformanceDiagnostics? = nil, sharedCapture: HostCapturePool? = nil) {
         self.diagnostics = diagnostics
+        self.sharedCapture = sharedCapture
         super.init()
         queue.setSpecific(key: queueIdentity, value: true)
     }
@@ -719,17 +851,34 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let id = UUID()
         let encoder = try makeEncoder(width: width, height: height, settings: settings, codec: codec,
                                       chromaSubsampling: chromaSubsampling, colorSpace: capture.colorSpace, id: id)
-        let stream = SCStream(filter: capture.filter,
-            configuration: Self.configuration(width: width, height: height, settings: settings,
-                                              includesCursor: includesCursor,
-                                              chromaSubsampling: encoder.chromaSubsampling,
-                                              colorSpace: capture.colorSpace,
-                                              capturesAudio: capturesAudio), delegate: self)
-        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        if capturesAudio {
-            try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        let configuration = Self.configuration(width: width, height: height, settings: settings,
+            includesCursor: includesCursor, chromaSubsampling: encoder.chromaSubsampling,
+            colorSpace: capture.colorSpace, capturesAudio: capturesAudio)
+        let source: HostCapturePool.Source?
+        let stream: SCStream
+        let lifecycle: CaptureLifecycle
+        if let sharedCapture {
+            configuration.queueDepth = max(configuration.queueDepth, 6)
+            let format = HostCapturePool.Format(display: capture.displayID, width: width, height: height,
+                fps: settings.framesPerSecond, cursor: includesCursor, chroma: encoder.chromaSubsampling,
+                color: capture.colorSpace)
+            let attached = try sharedCapture.attach(self, format: capturesAudio ? nil : format,
+                                                    filter: capture.filter, configuration: configuration)
+            source = attached
+            stream = attached.stream
+            lifecycle = attached.lifecycle
+        } else {
+            source = nil
+            stream = SCStream(filter: capture.filter, configuration: configuration, delegate: self)
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            lifecycle = CaptureLifecycle(stream: stream)
         }
-        let lifecycle = CaptureLifecycle(stream: stream)
+        do {
+            if capturesAudio { try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }
+        } catch {
+            if let source { await sharedCapture?.detach(self, from: source)?.stop() }
+            throw error
+        }
         queue.sync {
             self.encoder = encoder
             self.captureColorSpace = capture.colorSpace
@@ -743,6 +892,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             lastCaptureDiagnostics = nil
             self.stream = stream
             self.lifecycle = lifecycle
+            self.sharedSource = source
             activeFilter = capture.filter
             excludedWindowIDs = []
             displayID = capture.displayID
@@ -769,7 +919,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             watchdog.resume()
         }
         do {
-            try await lifecycle.start()
+            if let source, let sharedCapture { try await sharedCapture.start(source, output: self) }
+            else { try await lifecycle.start() }
             try Task.checkCancellation()
             let current = queue.sync { () -> Bool in
                 guard self.stream === stream, running else { return false }
@@ -777,12 +928,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 syncAudioDeliveryState()
                 return true
             }
-            guard current else {
-                try? stream.removeStreamOutput(self, type: .screen)
-                if capturesAudio { try? stream.removeStreamOutput(self, type: .audio) }
-                await lifecycle.stop()
-                throw CancellationError()
-            }
+            guard current else { throw CancellationError() }
         } catch { await stop(); throw error }
     }
 
@@ -797,6 +943,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 throw DeskError.invalid("正在调整采集配置，请稍后重试光标切换")
             }
             guard included != cursorGate.included || cursorGate.needsFreshFrame else { return nil }
+            if let sharedSource { try sharedCapture?.requireExclusive(sharedSource) }
             cursorOperationID = operation
             cancelledCursorOperationID = nil
             cursorGate.request(included: included)
@@ -1051,6 +1198,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
             let state = VideoStreamState(settings: settings, width: width, height: height)
             if settings.framesPerSecond != currentSettings.framesPerSecond {
+                if let sharedSource { try sharedCapture?.requireExclusive(sharedSource) }
                 func configuration(for value: StreamSettings) -> SCStreamConfiguration {
                     Self.configuration(width: width, height: height, settings: value, includesCursor: cursorGate.included,
                         chromaSubsampling: encoder.chromaSubsampling, colorSpace: captureColorSpace, capturesAudio: capturesAudio)
@@ -1094,6 +1242,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 cancelCursorRequest(waiter.id)
                 throw DeskError.invalid("正在等待光标采集的新画面")
             }
+            if let sharedSource { try sharedCapture?.requireExclusive(sharedSource) }
             return (stream, sourceWidth, sourceHeight, outputWidth, outputHeight, currentSettings, cursorGate.included,
                     encoder?.codec ?? .h264, encoder?.chromaSubsampling ?? .yuv420, captureColorSpace, activeFilter,
                     encoder != nil && !frameFlow.encodingFailed, capturesAudio)
@@ -1212,6 +1361,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 cancelCursorRequest(waiter.id)
                 throw DeskError.invalid("正在等待光标采集的新画面")
             }
+            if let sharedSource { try sharedCapture?.requireExclusive(sharedSource) }
             return (stream, currentSettings, cursorGate.included, encoder?.codec ?? .h264,
                     encoder?.chromaSubsampling ?? .yuv420, displayID, activeFilter,
                     sourceWidth, sourceHeight, outputWidth, outputHeight, captureColorSpace,
@@ -1380,6 +1530,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             if capturesAudio == enabled && audioOutputAttached == enabled {
                 return nil
             }
+            if let sharedSource { try sharedCapture?.requireExclusive(sharedSource) }
             var newlyAttached = false
             if enabled && !audioOutputAttached {
                 try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
@@ -1440,7 +1591,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let busy = try queue.sync { () throws -> Bool in
                 guard running, let stream, let displayID else { throw DeskError.invalid("屏幕采集尚未就绪") }
                 if cursorOperationID != nil || cursorFrameWaiter != nil { return true }
-                snapshot = excludedWindowIDs == wanted ? nil : (stream, displayID)
+                if excludedWindowIDs != wanted {
+                    if let sharedSource { try sharedCapture?.requireExclusive(sharedSource) }
+                    snapshot = (stream, displayID)
+                }
                 return false
             }
             guard busy else { break }
@@ -1636,11 +1790,16 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             watchdog = nil
             encoder?.stop()
             encoder = nil
-            let old = lifecycle
+            var old = lifecycle
             if let stream {
-                try? stream.removeStreamOutput(self, type: .screen)
                 if audioOutputAttached { try? stream.removeStreamOutput(self, type: .audio) }
+                if let sharedSource, let sharedCapture {
+                    old = sharedCapture.detach(self, from: sharedSource)
+                } else {
+                    try? stream.removeStreamOutput(self, type: .screen)
+                }
             }
+            sharedSource = nil
             capturesAudio = false
             audioOutputAttached = false
             syncAudioDeliveryState()

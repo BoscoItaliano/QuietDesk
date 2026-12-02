@@ -336,9 +336,9 @@ public final class MediaSession: @unchecked Sendable {
     private var lastDecodedAt: TimeInterval?
 
     public static func host(control: Peer, key: PairingKey, port: UInt16, settings: StreamSettings,
-                            relayRouting: Bool = false) throws -> MediaSession {
+                            relayRouting: Bool = false, udpEnabled: Bool = true) throws -> MediaSession {
         try MediaSession(control: control, key: key, side: .host, host: nil, port: port, settings: settings,
-                         udpEnabled: true, relayRouting: relayRouting, relayedDatagram: false)
+                         udpEnabled: udpEnabled, relayRouting: relayRouting, relayedDatagram: false)
     }
 
     public static func viewer(control: Peer, key: PairingKey, host: String, port: UInt16,
@@ -503,9 +503,19 @@ public final class MediaSession: @unchecked Sendable {
         interactiveDatagramLock.withLock { interactiveDatagramAvailable = ready }
     }
 
-    public func acceptAuxiliary(_ peer: Peer, role: MediaChannelRole) {
+    public func matchesHostBinding(_ id: UUID) -> Bool {
+        queue.sync { side == .host && !stopped && sessionID == id }
+    }
+
+    public func acceptAuxiliary(_ peer: Peer, role: MediaChannelRole, initialBinding: Message? = nil) {
         guard role.isMediaAuxiliary else { peer.close("辅助媒体通道角色无效"); return }
         installAuxiliaryHandlers(peer, role: role, accepting: true)
+        if let initialBinding {
+            queue.async { [weak self, peer] in
+                guard let self, self.pendingAuxiliary[ObjectIdentifier(peer)] === peer else { return }
+                self.receiveMessage(initialBinding, auxiliary: peer, role: role)
+            }
+        }
     }
 
     /// `restartsStream` is false when the host changed only the running encoder's bitrate, so the
@@ -741,7 +751,8 @@ public final class MediaSession: @unchecked Sendable {
             negotiated = true
             refreshInteractiveDatagramAvailability()
             refreshHostFrameWindow(forceNotify: true)
-            if let beforeHostDatagramBind {
+            if !udpEnabled { sendOffer() }
+            else if let beforeHostDatagramBind {
                 beforeHostDatagramBind { [weak self] in
                     self?.queue.async { [weak self] in
                         guard let self, !self.stopped else { return }

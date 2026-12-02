@@ -558,13 +558,9 @@ final class DeskModel: ObservableObject, Identifiable {
         let reply: CheckedContinuation<AccountHostApproval, Never>
     }
     @Published private var pendingAccountApproval: PendingAccountApproval?
-    private var hostApprovalBlocksInput: Bool {
-        if case .requested = hostSession.tools?.recordingNotice { return true }
-        return pendingAccountApproval != nil || portMappings.hostApprovalPending
-    }
+    private var hostApprovalBlocksInput: Bool { hostRoot.inboundApprovalPending }
     private var hostApprovalBlockReason: String {
-        if case .requested = hostSession.tools?.recordingNotice { return "本机正在确认录制请求" }
-        return pendingAccountApproval != nil ? "本机正在确认账号连接" : "本机正在确认端口映射"
+        "本机正在确认连接、录制或文件请求"
     }
     private var mappingServer: PortMappingHost?
     private let fileTransferIngress = FileTransferHostIngress()
@@ -597,10 +593,153 @@ final class DeskModel: ObservableObject, Identifiable {
             services.refreshDesktopActiveOnPortMappings()
         }
     }
-    var hasActivePeerConnection: Bool { peer != nil }
+    var hasActivePeerConnection: Bool { mode == .host ? hasIncomingControlConnection : peer != nil }
     private var dataChannel: SessionDataChannel?
     private var pending: [UUID: Peer] = [:]
     private var hostSession = HostSession()
+    private var inboundModels: [UUID: DeskModel] = [:]
+    private weak var hostParent: DeskModel?
+    private var hostRoot: DeskModel { hostParent ?? self }
+    private var inboundControl = InboundControlPolicy()
+    private var deferredInboundLock = false
+    private var hostInputCleanup: Task<Void, Never>?
+    private var handoffTask: Task<Void, Never>?
+    private var inboundPanel: InboundSessionsPanel?
+    private var inboundFileApproval = false
+    private let sharedHostCapture = HostCapturePool()
+
+    private var holdsInboundControl: Bool {
+        hostSession.connectionID.map { hostRoot.inboundControl.holder == $0 } ?? false
+    }
+
+    private var mayInjectInboundInput: Bool {
+        holdsInboundControl && hostRoot.hostAllowsRemoteControl && hostRoot.hostInputCleanup == nil
+    }
+
+    private var usesInboundClipboard: Bool {
+        mode != .host || !hostRoot.inboundControl.requiresExplicitGrant || holdsInboundControl
+    }
+
+    private func refreshInboundClipboard() {
+        for owner in inboundSessions where owner.connected {
+            owner.updateClipboardSync()
+            if owner.supportsClipboard, let peer = owner.peer {
+                try? owner.sendClipboardPreference(to: peer)
+            }
+        }
+    }
+
+    private var inboundSessions: [DeskModel] {
+        ([self] + Array(inboundModels.values)).filter { $0.hostSession.peer != nil }
+    }
+
+    private var inboundApprovalPending: Bool {
+        pendingAccountApproval != nil || pendingConnectionApproval != nil || portMappings.hostApprovalPending
+            || inboundSessions.contains {
+                if case .requested = $0.hostSession.tools?.recordingNotice { return true }
+                return $0.inboundFileApproval
+            }
+    }
+
+    private func inboundOwner(for candidate: Peer, id: UUID) -> DeskModel? {
+        let owner = inboundModels[id] ?? self
+        return owner.peer === candidate ? owner : nil
+    }
+
+    private func canAdmitDesktop() -> Bool {
+        inboundControl.count < InboundControlPolicy.maximumSessions
+            && effectsCleanupsRunning == 0
+            && inboundSessions.allSatisfy { $0.hostSession.effectsTask == nil && $0.sessionEffects == .init() }
+    }
+
+    private func publishInboundSessions() {
+        objectWillChange.send()
+        let rows = inboundSessionRows
+        guard rows.count > 1 || inboundPanel != nil, !rows.isEmpty else {
+            inboundPanel?.dismiss()
+            inboundPanel = nil
+            return
+        }
+        let panel = inboundPanel ?? InboundSessionsPanel()
+        inboundPanel = panel
+        panel.show(rows, handoffPending: handoffTask != nil, select: { [weak self] id in
+            self?.selectInboundController(id)
+        }, disconnect: { [weak self] id in
+            self?.disconnectInboundSession(id)
+        })
+    }
+
+    var inboundSessionRows: [InboundSessionRow] {
+        inboundSessions.compactMap { model in
+            let host = model.hostSession
+            guard let id = host.connectionID else { return nil }
+            return InboundSessionRow(id: id, name: host.inboundLabel,
+                selected: model.holdsInboundControl && hostAllowsRemoteControl, controlling: host.canControl,
+                canSelect: model.connected && host.controlStatusSubscribed && hostAllowsRemoteControl)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    func selectInboundController(_ id: UUID?) {
+        guard !ScreenLockState.isLockedOnConsole, let event = NSApp.currentEvent, let cg = event.cgEvent,
+              PortMappingManager.acceptsApproval(type: event.type,
+                  sourcePID: cg.getIntegerValueField(.eventSourceUnixProcessID),
+                  timestamp: event.timestamp, requestedAt: 0),
+              handoffTask == nil, id != inboundControl.holder else { return }
+        if let id {
+            guard hostAllowsRemoteControl, hostInputCleanup == nil, !inboundApprovalPending,
+                  inboundSessionRows.contains(where: { $0.id == id && $0.canSelect }) else { return }
+        }
+        revokeInboundControl()
+        let cleanup = hostInputCleanup
+        handoffTask = Task { [weak self] in
+            await cleanup?.value
+            guard let self, !Task.isCancelled else { return }
+            self.handoffTask = nil
+            if let id, self.hostAllowsRemoteControl, !self.inboundApprovalPending,
+               let next = self.inboundSessions.first(where: { $0.hostSession.connectionID == id }),
+               next.hostSession.inputGate.snapshot().closed == false,
+               self.inboundControl.grant(id) {
+                next.refreshHostControl(accessibilityGranted: AXIsProcessTrusted(), refreshSharingStatus: true)
+                self.refreshInboundClipboard()
+            }
+            self.publishInboundSessions()
+        }
+        publishInboundSessions()
+    }
+
+    private func trackInboundInputCleanup(for host: HostSession) {
+        let work = host.pendingInputCleanup
+        guard !work.isEmpty else { return }
+        let previous = hostInputCleanup
+        hostInputCleanup = Task { [weak self] in
+            await previous?.value
+            for task in work { await task.value }
+            guard let self else { return }
+            self.hostInputCleanup = nil
+            self.refreshPermissions()
+            self.publishInboundSessions()
+        }
+    }
+
+    private func revokeInboundControl() {
+        let previous = inboundSessions.first(where: \.holdsInboundControl)
+        if let previous { trackInboundInputCleanup(for: previous.hostSession) }
+        inboundControl.revoke()
+        if let previous {
+            if !previous.hostSession.canControl { previous.hostSession.suspendInput() }
+            previous.refreshHostControl(accessibilityGranted: AXIsProcessTrusted(), refreshSharingStatus: true)
+        }
+        refreshInboundClipboard()
+    }
+
+    func disconnectInboundSession(_ id: UUID) {
+        guard !hostRestartingForUpdate, let owner = inboundSessions.first(where: { $0.hostSession.connectionID == id }) else { return }
+        owner.closeHostSession(owner.hostSession, reason: "已断开控制端", notify: true)
+    }
+
+    func inboundTools(_ id: UUID) -> MacHostSessionTools? {
+        inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.tools
+    }
     private var hostRestartingForUpdate = false
     private var hostCaptureCleanup: Task<Void, Never>?
     private var viewerSession = ViewerSession()
@@ -624,14 +763,16 @@ final class DeskModel: ObservableObject, Identifiable {
         permissionGuide?.isVisible == true || error != nil || pendingFileOffer != nil
             || hostApprovalBlocksInput || pendingConnectionApproval != nil
     }
-    var hasIncomingControlConnection: Bool { mode == .host && peer != nil }
+    var hasIncomingControlConnection: Bool { mode == .host && !inboundSessions.isEmpty }
+    var hasInboundController: Bool { inboundSessions.contains { $0.hostSession.canControl } }
     var accountControllerName: String? { hostSession.accountConnection?.peer.name }
-    var currentHostConnectionID: UUID? { mode == .host ? hostSession.connectionID : nil }
-    var isHostQualityProbeActive: Bool { mode == .host && hostSession.qualityProbeActive }
-    var isHostUpdateCheckReady: Bool { mode == .host && hostSession.updateCheckReady && !hostRestartingForUpdate }
+    var currentHostConnectionID: UUID? { mode == .host ? inboundSessions.first?.hostSession.connectionID : nil }
+    var isHostQualityProbeActive: Bool { mode == .host && inboundSessions.contains { $0.hostSession.qualityProbeActive } }
+    var isHostUpdateCheckReady: Bool { mode == .host && !hostRestartingForUpdate && inboundSessions.allSatisfy { $0.hostSession.updateCheckReady } }
     var currentHostSharedScreen: NSScreen? {
         guard mode == .host else { return nil }
-        let sharedDisplayID = hostSession.capturedDisplay?.id ?? displayID
+        let owner = inboundSessions.first(where: \.holdsInboundControl) ?? inboundSessions.first
+        let sharedDisplayID = owner?.hostSession.capturedDisplay?.id ?? displayID
         return NSScreen.screens.first {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == sharedDisplayID
         } ?? NSScreen.main
@@ -784,7 +925,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var freshFrameRequiredOnReconnect = false
     private var controlResumption = ControlResumption()
 
-    init(mode: Mode, services: DeskServices) {
+    init(mode: Mode, services: DeskServices, hostParent: DeskModel? = nil) {
         self.mode = mode
         self.services = services
         portMappings = services.portMappings
@@ -793,7 +934,6 @@ final class DeskModel: ObservableObject, Identifiable {
         connectionReportHistory = services.connectionReportHistory
         connectionReportHistoryStore = services.connectionReportHistoryStore
         routeBenchmarkStore = services.routeBenchmarkStore
-        services.register(self)
         idlePolicy = SessionIdlePolicy(now: SessionClock.now, enabled: !disableIdleAutoPause)
         if let data = UserDefaults.standard.data(forKey: "streamSettings"),
            let saved = try? JSONDecoder().decode(StreamSettings.self, from: data),
@@ -810,6 +950,17 @@ final class DeskModel: ObservableObject, Identifiable {
             sessionEffectsMemory = SessionEffectsMemory(remembered: saved)
         }
         displayID = preferredDisplayID
+        self.hostParent = hostParent
+        if let hostParent {
+            clipboardEnabled = hostParent.clipboardEnabled
+            chosenSettings = hostParent.chosenSettings
+            preferredDisplayID = hostParent.preferredDisplayID
+            displayID = hostParent.displayID
+            active = true
+            hostingRequested = true
+            return
+        }
+        services.register(self)
         if mode == .host {
             let powerMonitor = HostPowerMonitor()
             let activityController = HostActivityController(
@@ -840,6 +991,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.displayRefreshTask = Task { [weak self] in
                         do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
                         self?.refreshDisplays()
+                        if let self { for owner in self.inboundModels.values { owner.refreshDisplays() } }
                         self?.refreshHostActivity()
                         self?.displayRefreshTask = nil
                     }
@@ -983,7 +1135,7 @@ final class DeskModel: ObservableObject, Identifiable {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let guideVisible = self.permissionGuide?.isVisible == true
-                guard self.connected || self.capsLockEnabled || guideVisible else { return }
+                guard self.connected || self.hasIncomingControlConnection || self.capsLockEnabled || guideVisible else { return }
                 self.refreshPermissions(checkScreenCapture: guideVisible)
             }
         }
@@ -1166,7 +1318,15 @@ final class DeskModel: ObservableObject, Identifiable {
             if localScreenRecording != allowed { localScreenRecording = allowed }
         }
 
-        if mode == .host, connected { refreshHostControl(accessibilityGranted: accessibility) }
+        if mode == .host {
+            let sessions = inboundSessions.filter(\.connected)
+            let controlled = sessions.contains(where: { $0.hostSession.canControl })
+            for owner in sessions {
+                owner.localAccessibility = accessibility
+                owner.refreshHostControl(accessibilityGranted: accessibility)
+            }
+            if controlled != sessions.contains(where: { $0.hostSession.canControl }) { publishInboundSessions() }
+        }
 
         canvas.updateSystemShortcutCapture(sessionActive: mode == .viewer && connected && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking,
             accessibility: accessibility, inputMonitoring: inputMonitoring, retry: retryCapsLock)
@@ -1204,13 +1364,13 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func hostControlSharingStatus(effectiveControl: Bool, accessibilityGranted: Bool) -> String {
         if effectiveControl { return "正在共享 · 允许键盘鼠标控制" }
-        if !hostAllowsRemoteControl { return "正在共享 · 仅允许观看（已在本机禁止远端键鼠控制）" }
+        if !hostRoot.hostAllowsRemoteControl { return "正在共享 · 仅允许观看（已在本机禁止远端键鼠控制）" }
         return accessibilityGranted ? "正在共享 · 仅观看" : "正在共享 · 仅观看（辅助功能未生效）"
     }
 
     private func refreshHostControl(accessibilityGranted: Bool, refreshSharingStatus: Bool = false) {
         let host = hostSession
-        guard host.updateControl(accessibilityGranted: accessibilityGranted, locallyAllowed: hostAllowsRemoteControl) else {
+        guard host.updateControl(accessibilityGranted: accessibilityGranted, locallyAllowed: mayInjectInboundInput) else {
             if refreshSharingStatus {
                 status = hostControlSharingStatus(effectiveControl: host.canControl, accessibilityGranted: accessibilityGranted)
             }
@@ -1237,7 +1397,21 @@ final class DeskModel: ObservableObject, Identifiable {
         guard mode == .host else { return }
         let accessibility = AXIsProcessTrusted()
         localAccessibility = accessibility
-        if connected { refreshHostControl(accessibilityGranted: accessibility, refreshSharingStatus: true) }
+        if !allowed {
+            if inboundControl.requiresExplicitGrant {
+                revokeInboundControl()
+                handoffTask?.cancel()
+                handoffTask = nil
+            } else if let previous = inboundSessions.first(where: \.holdsInboundControl) {
+                trackInboundInputCleanup(for: previous.hostSession)
+                previous.hostSession.suspendInput()
+            }
+        }
+        for owner in inboundSessions where owner.connected {
+            owner.refreshHostControl(accessibilityGranted: accessibility, refreshSharingStatus: true)
+        }
+        refreshInboundClipboard()
+        publishInboundSessions()
     }
 
     func setViewerViewOnlyLock(_ locked: Bool) {
@@ -1311,8 +1485,8 @@ final class DeskModel: ObservableObject, Identifiable {
             try approvedConnectionStore.revoke(id: id)
             accountHost.credentials.remove(id, reason: "设备信任已撤销")
             refreshApprovedConnectionDevices()
-            if hostSession.authenticatedCredentialID == id {
-                closeHostSession(hostSession, reason: "设备信任已撤销")
+            for owner in inboundSessions where owner.hostSession.authenticatedCredentialID == id {
+                owner.closeHostSession(owner.hostSession, reason: "设备信任已撤销")
             }
         } catch {
             approvedConnectionStorageError = error.localizedDescription
@@ -1450,7 +1624,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 scheduleHostDisplayHotUpdate(targetDisplayID: id, requestID: nil, peer: peer)
             } else {
                 DiagnosticLog.shared.record(.displayChanged, role: .host, state: .requested)
-                restartHostAfterFailure("已切换共享显示器，正在重新准备共享")
+                recoverHostDisplayFailure("已切换共享显示器，正在重新准备共享")
             }
         }
     }
@@ -1492,7 +1666,7 @@ final class DeskModel: ObservableObject, Identifiable {
             guard let nextSelection = DisplaySelection.select(preferred: effectiveHostPreferredDisplayID,
                                                               main: CGMainDisplayID(), available: available) else {
                 DiagnosticLog.shared.record(.displayChanged, role: .host, state: .requested)
-                restartHostAfterFailure("当前没有可共享的显示器，等待显示器恢复")
+                recoverHostDisplayFailure("当前没有可共享的显示器，等待显示器恢复")
                 return
             }
             displayID = nextSelection.id
@@ -1512,7 +1686,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 scheduleHostDisplayHotUpdate(targetDisplayID: nextSelection.id, requestID: nil, peer: peer)
             } else {
                 DiagnosticLog.shared.record(.displayChanged, role: .host, state: .requested)
-                restartHostAfterFailure("共享显示器已变化，正在重新准备共享")
+                recoverHostDisplayFailure("共享显示器已变化，正在重新准备共享")
             }
             return
         }
@@ -1527,7 +1701,7 @@ final class DeskModel: ObservableObject, Identifiable {
         if mode == .host, hostingRequested, active, let capturedDisplay = hostSession.capturedDisplay,
            DisplaySelection.requiresRestart(captured: capturedDisplay, available: available) {
             DiagnosticLog.shared.record(.displayChanged, role: .host, state: .requested)
-            restartHostAfterFailure("共享显示器已变化，正在重新准备共享")
+            recoverHostDisplayFailure("共享显示器已变化，正在重新准备共享")
         }
     }
 
@@ -2014,12 +2188,21 @@ final class DeskModel: ObservableObject, Identifiable {
             (request.session.map { snapshot?.idConnect?.available != true || snapshot?.endedSessions?.contains($0) == true } ?? false) {
             finishAccountApproval(id: request.id, allowed: false)
         }
-        if let session = hostSession.accountConnection?.session {
+        for owner in inboundSessions {
+            let host = owner.hostSession
+            guard let account = host.accountConnection else { continue }
+            guard let session = account.session else {
+                if changes.invalidatesEveryone || snapshot?.settings.accountDirect != true
+                    || changes.removedDevices.contains(account.peer.uuid) {
+                    owner.closeHostSession(host, reason: "账号会话已结束")
+                }
+                continue
+            }
             if !changes.invalidatesEveryone, let settings = snapshot?.idConnect {
-                hostSession.accountConnection?.lockAfterSession = settings.lockAfterSession
+                host.accountConnection?.lockAfterSession = settings.lockAfterSession
             }
             if changes.invalidatesEveryone || snapshot?.idConnect?.available != true || snapshot?.endedSessions?.contains(session) == true {
-                closeHostSession(hostSession, reason: "账号会话已结束")
+                owner.closeHostSession(host, reason: "账号会话已结束")
             }
         }
         reconcilePlatformRelay(snapshot)
@@ -2473,7 +2656,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private var mayRequestConnectionApproval: Bool {
-        mayRequestAccountApproval && peer == nil && pendingAccountApproval == nil
+        mayRequestAccountApproval && canAdmitDesktop() && pendingAccountApproval == nil
     }
 
     private var mayAcceptAccountHandshake: Bool {
@@ -2486,9 +2669,11 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func refreshHostApprovalInputGate() {
-        syncHostInputGate()
-        guard hostApprovalBlocksInput else { return }
-        hostSession.suspendInput()
+        let root = hostRoot
+        for owner in root.inboundSessions {
+            owner.syncHostInputGate()
+            if root.inboundApprovalPending, owner.holdsInboundControl { owner.hostSession.suspendInput() }
+        }
     }
 
     private func requestAccountApproval(id: UUID, generation token: UUID,
@@ -2542,7 +2727,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func requestConnectionApproval(id: UUID, generation token: UUID, deviceName: String,
                                            verificationNumber: String) async -> ApprovedConnectionCredential? {
         guard mayRequestConnectionApproval, generation == token, pending[id] != nil,
-              pendingConnectionApproval == nil, !Task.isCancelled else { return nil }
+              !inboundApprovalPending, !Task.isCancelled else { return nil }
         let deadline = SessionClock.now + 60
         return await withTaskCancellationHandler {
             await withCheckedContinuation { reply in
@@ -2556,6 +2741,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 pendingConnectionApproval = PendingConnectionApproval(id: id, deviceName: deviceName, deadline: deadline,
                                                                       panel: panel, timeout: timeout, reply: reply)
+                refreshHostApprovalInputGate()
                 panel.present()
             }
         } onCancel: {
@@ -2568,6 +2754,7 @@ final class DeskModel: ObservableObject, Identifiable {
         pendingConnectionApproval = nil
         request.timeout.cancel()
         request.panel.dismiss()
+        refreshHostApprovalInputGate()
         guard allowed, SessionClock.now < request.deadline, mayRequestConnectionApproval, pending[id] != nil else {
             request.reply.resume(returning: nil)
             return
@@ -2612,7 +2799,7 @@ final class DeskModel: ObservableObject, Identifiable {
                            authorize: { [weak self, weak candidate] decision in
                                guard let self, let candidate, self.generation == token,
                                      self.pending[id] === candidate, self.mayAcceptAccountHandshake else { return false }
-                               guard decision.mode != .code || ((relay || line) && self.peer == nil) else { return false }
+                               guard decision.mode != .code || ((relay || line) && self.canAdmitDesktop()) else { return false }
                                return self.accountHost.permits(decision, for: exchange)
                            },
                            confirm: { [weak self] decision in
@@ -2698,8 +2885,6 @@ final class DeskModel: ObservableObject, Identifiable {
         let history = trafficHistoryStore
         let mapping = mappingServer
         let files = fileTransferIngress
-        let auxiliaryHost = hostSession
-        let auxiliarySession = auxiliaryHost.media
         let platformRegistration = platformRelay
         let relayRegistrations = relayHostRegistrations + (platformRegistration.map { [$0] } ?? [])
         let credentialStore = approvedConnectionStore
@@ -2716,7 +2901,7 @@ final class DeskModel: ObservableObject, Identifiable {
             guard !state.closed else { return false }
             guard state.sessionReady else {
                 DispatchQueue.main.async { [weak self, weak candidate] in
-                    guard let self, let candidate, self.generation == token, self.active, self.peer === candidate, !self.connected else { return }
+                    guard let root = self, let candidate, root.generation == token, root.active, let self = root.inboundOwner(for: candidate, id: id), !self.connected else { return }
                     candidate.close("屏幕共享尚未就绪", retryable: true)
                 }
                 return false
@@ -2731,7 +2916,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 return true
             } catch {
                 DispatchQueue.main.async { [weak self, weak candidate] in
-                    guard let self, let candidate, self.generation == token, self.active, self.peer === candidate else { return }
+                    guard let root = self, let candidate, root.generation == token, root.active, let self = root.inboundOwner(for: candidate, id: id) else { return }
                     self.recordDiagnosticFailure(.connectionFailed, error: error)
                     candidate.close(error.localizedDescription)
                 }
@@ -2751,8 +2936,7 @@ final class DeskModel: ObservableObject, Identifiable {
                                                          id: id, reservation: reservation)
             }
         }
-        candidate.onReady = { [weak self, weak candidate, weak auxiliaryHost] in
-            admission.authenticated(id)
+        candidate.onReady = { [weak self, weak candidate] in
             // The node that forwarded this control channel, if any; every node carries the same device ID.
             let relayRegistration = relayRegistrations.first { $0.ownsLocalEndpoint(connection.endpoint) }
             let relayed = relayRegistration != nil
@@ -2766,12 +2950,14 @@ final class DeskModel: ObservableObject, Identifiable {
                 return
             }
             if role == .fileTransfer {
+                admission.authenticated(id)
                 if let host = files.host, identity.permitsStandalone { host.accept(candidate) }
                 else { candidate.close("此连接无法使用独立文件传输") }
                 DispatchQueue.main.async { self?.pending.removeValue(forKey: id) }
                 return
             }
             if role == .portMapping {
+                admission.authenticated(id)
                 candidate.onReady = nil
                 candidate.onTraffic = nil
                 candidate.trafficMeter.onUpdate = nil
@@ -2786,30 +2972,37 @@ final class DeskModel: ObservableObject, Identifiable {
                 return
             }
             if let role, role != .control {
-                guard let auxiliarySession else {
-                    candidate.close("媒体控制会话不存在")
-                    return
+                guard role == .video || role == .bulk else { candidate.close("辅助媒体通道角色无效"); return }
+                candidate.onMessageHandled = { [weak self, weak candidate] message, resume in
+                    Task { @MainActor in
+                        defer { resume() }
+                        guard let self, let candidate, self.pending.removeValue(forKey: id) === candidate,
+                              self.generation == token, message.kind == .mediaControl,
+                              let binding = try? MediaControl.read(message.payload), binding.operation == .bind,
+                              binding.role == role, let sessionID = binding.sessionID,
+                              let media = self.inboundSessions.lazy.map(\.hostSession).first(where: {
+                                  $0.acceptsAuxiliary(key: key) && $0.media?.matchesHostBinding(sessionID) == true
+                              })?.media else {
+                            candidate?.close("媒体会话或凭据不匹配")
+                            return
+                        }
+                        admission.authenticated(id)
+                        candidate.configureDuringDelivery {
+                            media.acceptAuxiliary(candidate, role: role, initialBinding: message)
+                        }
+                    }
                 }
-                guard auxiliaryHost?.acceptsAuxiliary(key: key) == true else {
-                    candidate.close("账号媒体凭据与控制连接不一致", retryable: false)
-                    return
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self, weak candidate] in
+                    guard let self, let candidate, self.pending[id] === candidate else { return }
+                    candidate.close("媒体通道绑定超时")
                 }
-                auxiliarySession.acceptAuxiliary(candidate, role: role)
-                DispatchQueue.main.async { self?.pending.removeValue(forKey: id) }
                 return
             }
             Task { @MainActor in
-                guard let self, self.pending[id] === candidate, !activeInputGate.snapshot().closed,
-                      self.generation == token, self.active, self.hostingRequested else { candidate.close("桌面共享尚未开启"); return }
-                guard !self.hostRestartingForUpdate else {
-                    candidate.close("被控端正在安装更新并重新启动", retryable: true)
-                    return
-                }
-                guard MultiSessionPolicy.allowsIncomingHostConnection(
-                    existingHostPeerActive: self.peer != nil,
-                    outgoingViewerSessionCount: self.services.otherModels(excluding: self).filter(\.isControllingAnotherMac).count
-                ) else {
-                    candidate.close("这台 Mac 当前已有控制连接")
+                guard let root = self, root.pending[id] === candidate, !activeInputGate.snapshot().closed,
+                      root.generation == token, root.active, root.hostingRequested else { candidate.close("桌面共享尚未开启"); return }
+                guard !root.hostRestartingForUpdate, root.canAdmitDesktop() else {
+                    candidate.close("当前无法加入共享，或已达到三路连接上限", retryable: true)
                     return
                 }
                 var trustedIDViewer: TrustedIDViewer?
@@ -2832,20 +3025,20 @@ final class DeskModel: ObservableObject, Identifiable {
                     )
                 } else if identity.account?.session != nil || trustedIDViewer != nil {
                     guard let id = key.approvedConnectionID, platformRelayed || (loopback && !relayed),
-                          self.services.account.snapshot?.idConnect?.available == true,
-                          trustedIDViewer.map({ $0.owner == AccountInstallationBinding(snapshot: self.services.account.snapshot) }) ?? true,
+                          root.services.account.snapshot?.idConnect?.available == true,
+                          trustedIDViewer.map({ $0.owner == AccountInstallationBinding(snapshot: root.services.account.snapshot) }) ?? true,
                           let attestedPeer = identity.account?.peer ?? trustedIDViewer?.peer else {
                         candidate.close("ID 连接的会话或线路不可用", retryable: false)
                         return
                     }
                     do {
-                        let hosted = try await self.beginIDHostControl(session: identity.account?.session, attestedPeer: attestedPeer,
+                        let hosted = try await root.beginIDHostControl(session: identity.account?.session, attestedPeer: attestedPeer,
                             credentialID: id, route: platformRelayed ? .relay : .line)
-                        guard !activeInputGate.snapshot().closed, self.generation == token, self.mayAcceptAccountHandshake, self.peer == nil,
-                              self.services.account.snapshot?.idConnect?.available == true,
-                              hosted.session.map({ self.services.account.snapshot?.endedSessions?.contains($0) != true }) ?? false,
+                        guard !activeInputGate.snapshot().closed, root.generation == token, root.mayAcceptAccountHandshake, root.canAdmitDesktop(),
+                              root.services.account.snapshot?.idConnect?.available == true,
+                              hosted.session.map({ root.services.account.snapshot?.endedSessions?.contains($0) != true }) ?? false,
                               (identity.account != nil ? credentials.key(for: id) : try? credentialStore.credential(for: id))?.data == key.data else {
-                            hosted.report(using: self.services.account.bridge, success: false)
+                            hosted.report(using: root.services.account.bridge, success: false)
                             candidate.close("ID 会话已结束或设备信任已撤销", retryable: false)
                             return
                         }
@@ -2855,45 +3048,59 @@ final class DeskModel: ObservableObject, Identifiable {
                         return
                     }
                 }
+                guard root.inboundControl.join(id) else { candidate.close("已达到三路连接上限"); return }
+                admission.authenticated(id)
+                let owner = root.peer == nil ? root : DeskModel(mode: .host, services: root.services, hostParent: root)
+                host.connectionID = id
+                let approvedName = key.approvedConnectionID.flatMap { credentialID in
+                    (try? credentialStore.devices())?.first { $0.id == credentialID }?.name
+                }
+                host.inboundLabel = host.accountConnection?.peer.name
+                    ?? trustedIDViewer?.peer.name ?? approvedName
+                    ?? (try? TrafficEndpoint(remoteEndpoint: connection.endpoint, listeningPort: listeningPort))?.address
+                    ?? "观看端"
+                host.inboundLabel += " · " + id.uuidString.prefix(6).uppercased()
+                if owner !== root { root.inboundModels[id] = owner }
                 DiagnosticLog.shared.record(.connectionReady, role: .host, state: .ready,
                     values: relayed ? [.relayControl: 1] : ackStretchingDisabled.map { [.tcpAckStretchingDisabled: $0 ? 1 : 0] } ?? [:])
-                self.cancelConnectionApproval()
-                self.pending.removeValue(forKey: id)
-                self.hostSession = host
-                self.services.refreshDesktopActiveOnPortMappings()
-                self.attachPerformanceDiagnostics(diagnostics, role: .host)
-                self.dataChannel = channel
-                self.trafficSession = session
+                root.pending.removeValue(forKey: id)
+                owner.hostSession = host
+                root.refreshInboundClipboard()
+                root.publishInboundSessions()
+                owner.services.refreshDesktopActiveOnPortMappings()
+                owner.attachPerformanceDiagnostics(diagnostics, role: .host)
+                owner.dataChannel = channel
+                owner.trafficSession = session
                 do {
                     let endpoint: TrafficEndpoint
                     if relayed, let node = relayRegistration?.endpoint { endpoint = try TrafficEndpoint(address: node.host, port: node.port) }
                     else { endpoint = try TrafficEndpoint(remoteEndpoint: connection.endpoint, listeningPort: listeningPort) }
                     try session.bind(endpoint)
-                    if relayed { self.trafficHistoryStatus = "按中继节点地址＋端口累计：\(endpoint.label)" }
-                    else if loopback { self.trafficHistoryStatus = "按本机转接地址＋监听端口累计：\(endpoint.label)" }
-                    else { self.trafficHistoryStatus = "按控制端来源 IP＋本机监听端口累计：\(endpoint.label)" }
+                    if relayed { owner.trafficHistoryStatus = "按中继节点地址＋端口累计：\(endpoint.label)" }
+                    else if loopback { owner.trafficHistoryStatus = "按本机转接地址＋监听端口累计：\(endpoint.label)" }
+                    else { owner.trafficHistoryStatus = "按控制端来源 IP＋本机监听端口累计：\(endpoint.label)" }
                     if let name = identity.account?.peer.name {
-                        self.trafficHistoryStatus = "\(name) · \(self.trafficHistoryStatus)"
+                        owner.trafficHistoryStatus = "\(name) · \(owner.trafficHistoryStatus)"
                     }
                 } catch {
-                    self.trafficHistoryStatus = "当前连接的来源地址不可识别，未累计此连接的历史流量。"
+                    owner.trafficHistoryStatus = "当前连接的来源地址不可识别，未累计此连接的历史流量。"
                     history.reportCountingError(error.localizedDescription)
                 }
-                self.status = "正在准备连接画面…"
+                owner.status = "正在准备连接画面…"
                 let toolBinding = SessionPermissionBinding(
                     actorID: host.accountConnection?.peer.uuid.uuidString
                         ?? host.authenticatedCredentialID?.uuidString ?? Self.fingerprint(key),
-                    targetID: self.trafficHistoryStore.localDeviceID?.uuidString ?? "local-mac")
+                    targetID: owner.trafficHistoryStore.localDeviceID?.uuidString ?? "local-mac")
                 let tools = MacHostSessionTools(binding: toolBinding)
                 host.tools = tools
-                tools.onRecordingNotice = { [weak self, weak host] notice in
+                tools.onRecordingNotice = { [weak self = owner, weak host] notice in
                     guard let self, let host else { return }
                     self.updateHostRecordingNotice(notice, host: host)
                 }
                 tools.register(in: host.extensions) { [weak candidate] message in candidate?.send(message) }
                 host.extensions.registerOutbound(.qualityPreset)
                 host.extensions.registerOutbound(.powerActionOutcome)
-                host.extensions.registerLegacy(.controlStatus) { [weak self, weak candidate] message in
+                host.extensions.registerLegacy(.controlStatus) { [weak self = owner, weak candidate] message in
                     guard let self, let candidate else { return }
                     try self.receiveControlStatusSubscription(message, peer: candidate)
                 }
@@ -2904,8 +3111,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     candidate.close("共享画面准备超过 30 秒未完成，重新建立会话", retryable: true)
                 }
                 host.usesRelayControl = relayed
-                self.controlTransportStatus = relayed ? "中继控制" : (loopback ? "本机转接控制" : "直连控制")
-                host.prepareCapture(after: self.effectsCleanupTask, and: self.hostCaptureCleanup) { [weak self, weak candidate] host in
+                owner.controlTransportStatus = relayed ? "中继控制" : (loopback ? "本机转接控制" : "直连控制")
+                host.prepareCapture(after: root.effectsCleanupTask, and: root.hostCaptureCleanup) { [weak self = owner, weak candidate] host in
                     guard let self, let candidate else { return }
                     do {
                         self.installHostSessionEffects(for: candidate)
@@ -2924,7 +3131,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         self.connected = true
                         let accessibilityGranted = AXIsProcessTrusted()
                         self.localAccessibility = accessibilityGranted
-                        host.updateControl(accessibilityGranted: accessibilityGranted, locallyAllowed: self.hostAllowsRemoteControl)
+                        host.updateControl(accessibilityGranted: accessibilityGranted, locallyAllowed: self.mayInjectInboundInput)
                         self.canControl = host.canControl
                         self.status = self.hostControlSharingStatus(
                             effectiveControl: self.canControl,
@@ -2939,10 +3146,10 @@ final class DeskModel: ObservableObject, Identifiable {
                         host.injector = InputInjector(displayID: display.displayID)
                         self.syncHostInputGate(host)
                         host.deviceIdentityAdvertised = self.trafficHistoryStore.localDeviceID != nil
-                        let streamer = ScreenStreamer(diagnostics: diagnostics)
+                        let streamer = ScreenStreamer(diagnostics: diagnostics, sharedCapture: self.hostRoot.sharedHostCapture)
                         host.streamer = streamer
                         let media = try MediaSession.host(control: candidate, key: key, port: listeningPort, settings: settings,
-                                                          relayRouting: true)
+                                                          relayRouting: true, udpEnabled: self.hostParent == nil)
                         let tailnet = self.services.tailnet
                         media.beforeHostDatagramBind = { begin in
                             DispatchQueue.main.async { tailnet.afterSharingChanges(begin) }
@@ -3060,7 +3267,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             relayTransportV1: true, relayDeviceID: platformRelayed ? platformRegistration?.deviceID
                                 : (self.relayEnabled ? UUID(uuidString: self.relayDeviceID) : nil),
                             sessionLockV1: true,
-                            adaptiveVideoV1: true, sessionUnlockV1: !managedMac.recoveryEnabled, screenLocked: ScreenLockState.isLockedOnConsole,
+                            adaptiveVideoV1: true, sessionUnlockV1: !self.hostRoot.managedMac.recoveryEnabled, screenLocked: ScreenLockState.isLockedOnConsole,
                             higherFrameRateVideoV1: true, preferredHigherFrameRateSettings: preferredSettings,
                             displayDimmingV1: true, builtInDisplayDimmable: host.effects?.canDimBuiltInDisplay == true,
                             sessionTerminationV1: true, desktopActionsV1: true,
@@ -3088,8 +3295,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         self.refreshHostToolPermissions()
                         host.extensions.beginHost(advertised: hello.advertised)
                         candidate.send(hello.message)
-                        host.connectionID = UUID()
-                        self.objectWillChange.send()
+                        self.hostRoot.publishInboundSessions()
                         candidate.setVideoPacing(VideoSendPacing(megabits: settings.megabits))
                         // A legacy viewer may never subscribe. Its first validated frame acknowledgement
                         // establishes readiness after any ordered quality-probe request.
@@ -3216,7 +3422,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     } catch {
                         guard !activeInputGate.snapshot().closed else { return }
                         self.recordDiagnosticFailure(.captureFailed, error: error)
-                        if host.capturedDisplay == nil { self.restartHostAfterFailure("共享准备失败：\(error.localizedDescription)") }
+                        if host.capturedDisplay == nil, self.hostParent == nil, self.inboundControl.count == 1 { self.restartHostAfterFailure("共享准备失败：\(error.localizedDescription)") }
                         else { candidate.close(error.localizedDescription, retryable: true) }
                     }
                 }
@@ -3237,7 +3443,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         _ = flushImmediateInputsOnInputQueue()
                         DispatchQueue.main.async {
                             defer { resume() }
-                            guard let self, let candidate, self.generation == token, self.active, self.peer === candidate else { return }
+                            guard let root = self, let candidate, root.generation == token, root.active, let self = root.inboundOwner(for: candidate, id: id) else { return }
                             self.recordDiagnosticFailure(.connectionFailed, error: error)
                             candidate.close(error.localizedDescription)
                         }
@@ -3266,7 +3472,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 Task { @MainActor in
                     defer { resume() }
                     guard flushed else { return }
-                    guard let self, let candidate, self.generation == token, self.active, self.peer === candidate else { return }
+                    guard let root = self, let candidate, root.generation == token, root.active, let self = root.inboundOwner(for: candidate, id: id) else { return }
                     guard !activeInputGate.snapshot().closed else { return }
                     guard self.connected else {
                         if message.kind != .releaseInput { candidate.close("屏幕共享尚未就绪", retryable: true) }
@@ -3297,10 +3503,10 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.pending.removeValue(forKey: id)
                 self.finishConnectionApproval(id: id, allowed: false)
                 self.finishAccountApproval(id: id, allowed: false)
-                if let candidate, self.generation == token, self.peer === candidate {
-                    self.recordDisconnect(reason)
-                    self.clearSession()
-                    self.status = self.active ? "等待重新连接 · \(reason)" : "共享已停止"
+                if let candidate, self.generation == token, let owner = self.inboundOwner(for: candidate, id: id) {
+                    owner.recordDisconnect(reason)
+                    owner.clearSession()
+                    owner.status = owner.active ? "等待重新连接 · \(reason)" : "共享已停止"
                 }
             }
         }
@@ -5877,7 +6083,6 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     var hostAppliedPresetTitle: String? { hostSession.appliedPreset?.title }
-    var hostSessionTools: MacHostSessionTools? { hostSession.tools }
     var viewerSessionTools: ViewerSessionTools { viewerSession.tools }
 
     func viewerPermits(_ permission: SessionPermission) -> Bool {
@@ -5886,22 +6091,19 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var previousRecordingTools: ViewerSessionTools?
 
     private func updateHostRecordingNotice(_ notice: MacHostSessionTools.RecordingNotice?, host: HostSession) {
-        syncHostInputGate(host)
+        hostRoot.refreshHostApprovalInputGate()
         guard let notice else {
             host.recordingNoticePanel?.dismiss()
             host.recordingNoticePanel = nil
             return
         }
-        if case .requested = notice {
-            guard !ScreenLockState.isLockedOnConsole, host.peer != nil else {
-                host.tools?.stopRecording()
-                return
-            }
-            host.suspendInput()
+        if case .requested = notice, ScreenLockState.isLockedOnConsole || host.peer == nil {
+            host.tools?.stopRecording()
+            return
         }
         let panel = host.recordingNoticePanel ?? RecordingNoticePanel()
         host.recordingNoticePanel = panel
-        panel.show(notice, decide: { [weak tools = host.tools] ticket, allow in
+        panel.show(notice, sessionName: host.inboundLabel, decide: { [weak tools = host.tools] ticket, allow in
             try? tools?.decideRecording(ticket, allow: allow)
         }, stop: { [weak tools = host.tools] in tools?.stopRecording() })
     }
@@ -5910,7 +6112,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard let tools = hostSession.tools, connected else { return }
         var grants: SessionPermission = [.view, .chat, .systemSummary, .recording]
         if hostSession.canControl { grants.formUnion([.input, .power]) }
-        if clipboardEnabled {
+        if clipboardEnabled, usesInboundClipboard {
             grants.formUnion([.clipboardToHost, .clipboardToViewer])
             if remoteClipboardEnabled, supportsClipboard {
                 grants.insert(.filesToHost)
@@ -5924,6 +6126,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard message.payload.isEmpty else { throw DeskError.invalid("控制权限订阅消息无效") }
         refreshPermissions()
         hostSession.controlStatusSubscribed = true
+        hostRoot.publishInboundSessions()
         status = hostControlSharingStatus(effectiveControl: canControl, accessibilityGranted: localAccessibility)
         peer.send(try Wire.json(.controlStatus, ControlStatus(canControl: canControl)))
     }
@@ -6028,7 +6231,7 @@ final class DeskModel: ObservableObject, Identifiable {
             hostSession.qualityProbeRequested = true
             if control.enabled, !hostSession.qualityProbeActive {
                 hostSession.qualityProbeActive = true
-                objectWillChange.send()
+                hostRoot.objectWillChange.send()
             }
             hostSession.streamer?.setQualityProbe(enabled: control.enabled, durationSeconds: control.durationSeconds)
         default: throw DeskError.invalid("收到当前角色不支持的消息")
@@ -6038,7 +6241,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func markHostUpdateCheckReady() {
         guard hostSession.connectionID != nil, !hostSession.updateCheckReady else { return }
         hostSession.updateCheckReady = true
-        objectWillChange.send()
+        hostRoot.objectWillChange.send()
     }
 
     private func receiveControlStatusUpdate(_ message: Message) throws {
@@ -7048,12 +7251,12 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func applyHostUnlock(_ request: SessionUnlockRequest, peer: Peer) {
         let host = hostSession
-        if managedMac.recoveryEnabled {
+        if hostRoot.managedMac.recoveryEnabled {
             if let reply = try? Wire.json(.sessionUnlockResult, SessionUnlockResult(id: request.id, outcome: .failed,
                 error: "等待现场解锁")) { peer.send(reply) }
             return
         }
-        if !hostAllowsRemoteControl {
+        if !mayInjectInboundInput {
             if let reply = try? Wire.json(.sessionUnlockResult, SessionUnlockResult(id: request.id, outcome: .failed,
                 error: "被控端已设为仅允许观看，禁止远端自动输入锁屏密码")) { peer.send(reply) }
             return
@@ -7201,7 +7404,7 @@ final class DeskModel: ObservableObject, Identifiable {
             return
         }
         let rejection: String?
-        if !canControl || !hostAllowsRemoteControl || host.injector == nil {
+        if !canControl || host.injector == nil {
             rejection = "被控端当前不允许接收键盘输入"
         } else if hostApprovalBlocksInput {
             rejection = hostApprovalBlockReason
@@ -7228,7 +7431,6 @@ final class DeskModel: ObservableObject, Identifiable {
             return self.peer === peer
                 && self.hostSession === host
                 && self.canControl
-                && self.hostAllowsRemoteControl
                 && !host.paused
                 && host.pauseTask == nil
                 && !self.hostApprovalBlocksInput
@@ -7329,9 +7531,9 @@ final class DeskModel: ObservableObject, Identifiable {
     private func applyHostSessionEffects(_ request: SessionEffectsRequest, peer: Peer) {
         let host = hostSession
         guard let effects = host.effects, let streamer = host.streamer else { return }
-        if !hostAllowsRemoteControl, request.state != effects.state {
+        if (!hostRoot.hostAllowsRemoteControl || !holdsInboundControl || hostRoot.inboundControl.count > 1), request.state != effects.state {
             if let reply = try? Wire.json(.sessionEffectsResult, SessionEffectsResult(id: request.id, state: effects.state,
-                error: "被控端已设为仅允许观看，禁止远端修改本机防窥或静音状态")) { peer.send(reply) }
+                error: "被控端已设为仅允许观看，当前会话不能修改本机防窥或静音状态")) { peer.send(reply) }
             return
         }
         guard host.effectsTask == nil else {
@@ -7981,7 +8183,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                 } else if requestID == nil {
                     DiagnosticLog.shared.record(.displayChanged, role: .host, state: .failed)
-                    self.restartHostAfterFailure("共享显示器已变化，正在重新准备共享")
+                    self.recoverHostDisplayFailure("共享显示器已变化，正在重新准备共享")
                 }
             }
         }
@@ -8066,7 +8268,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard clipboardEnabled != enabled else { return }
         clipboardEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "clipboardEnabled")
-        for other in services.otherModels(excluding: self) {
+        for other in services.otherModels(excluding: self) + Array(inboundModels.values) {
             other.setClipboardEnabled(enabled)
         }
         if supportsClipboard, let peer {
@@ -8085,7 +8287,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var clipboardControlsRemote: Bool { mode == .viewer && controlling }
 
     private func sendClipboardPreference(to peer: Peer) throws {
-        let enabled = activeRouteBenchmarkOverride == nil && clipboardEnabled
+        let enabled = activeRouteBenchmarkOverride == nil && clipboardEnabled && usesInboundClipboard
         let receives = enabled && !sessionInputSuspended && !hostSession.paused && (mode == .viewer ? !controlling : true)
         peer.send(try Wire.json(.clipboardSettings, ClipboardPreference(enabled: enabled,
             session: clipboardSession, receivesAutomaticUpdates: receives, physicalFilePasteV1: remotePhysicalFilePaste ? true : nil,
@@ -8146,7 +8348,8 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func updateClipboardSync() {
         refreshHostToolPermissions()
-        let enabled = activeRouteBenchmarkOverride == nil && connected && supportsClipboard && clipboardEnabled && remoteClipboardEnabled
+        let enabled = activeRouteBenchmarkOverride == nil && connected && supportsClipboard
+            && clipboardEnabled && remoteClipboardEnabled && usesInboundClipboard
         canvas.synchronizesClipboard = enabled
         if enabled, remotePhysicalFilePaste, remoteProvidesFileRootNames, let sync = clipboardSync, !sync.usesFinderFilePaste {
             clipboardHandledChange = sync.handledChange
@@ -8156,6 +8359,10 @@ final class DeskModel: ObservableObject, Identifiable {
             dismissClipboardPrompt()
             clipboardFilePrompt = nil
             pendingFileOffer = nil
+            if inboundFileApproval {
+                inboundFileApproval = false
+                hostRoot.refreshHostApprovalInputGate()
+            }
         }
         if enabled, clipboardSync == nil, let peer, let clipboardSession {
             let channel = dataChannel
@@ -8203,11 +8410,14 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.dismissClipboardPrompt()
                 self.clipboardFilePrompt = nil
                 self.pendingFileOffer = offer
+                if self.mode == .host {
+                    self.inboundFileApproval = offer != nil
+                    self.hostRoot.refreshHostApprovalInputGate()
+                }
                 guard let offer else { return }
                 self.receivedFilesKeptInFolder = false
                 if self.mode == .viewer { self.canvas.releaseControl() }
-                else { self.hostSession.injector?.releaseAll() }
-                let prompt = ClipboardFilePrompt(offer: offer, peerName: self.mode == .viewer ? self.remoteName : "") { [weak self, weak sync] accepted in
+                let prompt = ClipboardFilePrompt(offer: offer, peerName: self.mode == .viewer ? self.remoteName : self.hostSession.inboundLabel) { [weak self, weak sync] accepted in
                     self?.recordSessionActivity()
                     sync?.respondToFileOffer(id: offer.id, accept: accepted)
                 }
@@ -8231,6 +8441,10 @@ final class DeskModel: ObservableObject, Identifiable {
             clipboardHandledChange = nil
             dismissClipboardPrompt(); clipboardFilePrompt = nil
             pendingFileOffer = nil
+            if inboundFileApproval {
+                inboundFileApproval = false
+                hostRoot.refreshHostApprovalInputGate()
+            }
             receivedFilesKeptInFolder = false
             fileTransferNotice = nil
             if connected { clipboardStatus = supportsClipboard ? "自动剪贴板已关闭" : "对端版本较旧，可使用手动文字同步" }
@@ -8389,6 +8603,14 @@ final class DeskModel: ObservableObject, Identifiable {
         else { shouldMinimizeOnLaunch = true }
     }
 
+    private func recoverHostDisplayFailure(_ reason: String) {
+        if hostParent != nil || inboundControl.count > 1 {
+            peer?.close(reason, retryable: true)
+            return
+        }
+        restartHostAfterFailure(reason)
+    }
+
     private func restartHostAfterFailure(_ reason: String) {
         let retry = hostingRequested
         recordDisconnect(reason)
@@ -8536,18 +8758,38 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func clearSession() {
         let oldHost = hostSession
+        let root = hostRoot
+        let inboundID = oldHost.connectionID
         let oldEffectsState = oldHost.effects?.state
         var lockAfterID = false
         if let hosted = hostSession.accountConnection {
             hostSession.accountConnection = nil
             hosted.report(using: services.account.bridge, success: connected)
             if let session = hosted.session {
-                accountHost.credentials.removeSessions([session], reason: "账号会话已结束")
+                root.accountHost.credentials.removeSessions([session], reason: "账号会话已结束")
                 lockAfterID = connected && hosted.lockAfterSession
             }
         }
-        oldHost.end(lockAfterSession: lockAfterID)
-        if let cleanup = oldHost.captureCleanup { hostCaptureCleanup = cleanup }
+        root.deferredInboundLock = root.deferredInboundLock || lockAfterID
+        if holdsInboundControl { root.trackInboundInputCleanup(for: oldHost) }
+        if let inboundID { root.inboundControl.leave(inboundID) }
+        let lockNow = inboundID != nil && root.inboundControl.count == 0 && root.deferredInboundLock
+        if lockNow { root.deferredInboundLock = false }
+        oldHost.end(lockAfterSession: lockNow)
+        if let inboundID { root.inboundModels.removeValue(forKey: inboundID) }
+        inboundFileApproval = false
+        if inboundID != nil {
+            root.refreshHostApprovalInputGate()
+            root.refreshInboundClipboard()
+            root.publishInboundSessions()
+        }
+        if let cleanup = oldHost.captureCleanup {
+            let previous = root.hostCaptureCleanup
+            root.hostCaptureCleanup = Task {
+                await previous?.value
+                await cleanup.value
+            }
+        }
         if let attempt = accountAttempt {
             attempt.work?.cancel()
             attempt.work = nil
@@ -8691,17 +8933,17 @@ final class DeskModel: ObservableObject, Identifiable {
             let token = generation
             let hadCurtain = oldEffectsState?.privacy == true
             let hadDimmedDisplay = oldEffectsState?.dimBuiltInDisplay == true
-            effectsCleanupsRunning += 1
-            effectsCleanupTask = Task { [weak self] in
+            root.effectsCleanupsRunning += 1
+            root.effectsCleanupTask = Task { [weak self, weak root] in
                 let message = await effects.reset()
-                guard let self else { return }
-                self.effectsCleanupsRunning -= 1
+                guard let root else { return }
+                root.effectsCleanupsRunning -= 1
                 if hadCurtain { DiagnosticLog.shared.record(.privacyCurtain, role: .host, state: .disabled) }
                 if hadDimmedDisplay {
                     DiagnosticLog.shared.record(.displayDim, role: .host, state: effects.state.dimBuiltInDisplay ? .failed : .disabled)
                 }
-                self.removeStrayPrivacyCovers()
-                if let message, self.generation == token, self.hostSession.effects == nil { self.sessionEffectsStatus = message }
+                if root.inboundControl.count == 0 { root.removeStrayPrivacyCovers() }
+                if let message, let self, self.generation == token, self.hostSession.effects == nil { self.sessionEffectsStatus = message }
             }
         }
         hostSession = HostSession()
@@ -8785,7 +9027,8 @@ final class DeskModel: ObservableObject, Identifiable {
     /// Ends only the authenticated control session. The listener and relay registrations stay available.
     func disconnectController() {
         guard !hostRestartingForUpdate else { return }
-        closeHostSession(hostSession, reason: "已断开控制端", notify: true)
+        let owner = inboundSessions.first(where: \.holdsInboundControl) ?? inboundSessions.first
+        if let owner { owner.closeHostSession(owner.hostSession, reason: "已断开控制端", notify: true) }
     }
 
     private func closeHostSession(_ session: HostSession, reason: String, notify: Bool = false) {
@@ -8800,17 +9043,36 @@ final class DeskModel: ObservableObject, Identifiable {
     func prepareHostForUpdateRestart(targetVersion: String) async {
         guard mode == .host, !hostRestartingForUpdate else { return }
         hostRestartingForUpdate = true
-        guard let oldPeer = peer else { return }
-        let notify = hostSession.viewerSupportsUpdateRestart
-        recordDisconnect("被控端正在安装更新并重新启动")
-        clearSession()
+        let connections = inboundSessions.compactMap { owner -> (Peer, Bool)? in
+            guard let oldPeer = owner.peer else { return nil }
+            let notify = owner.hostSession.viewerSupportsUpdateRestart
+            owner.recordDisconnect("被控端正在安装更新并重新启动")
+            owner.clearSession()
+            return (oldPeer, notify)
+        }
         status = "正在安装更新并重新启动…"
-        await withCheckedContinuation { continuation in
-            oldPeer.closeAfterHostUpdateRestart(version: targetVersion, notify: notify) { continuation.resume() }
+        await withTaskGroup(of: Void.self) { group in
+            for (oldPeer, notify) in connections {
+                group.addTask {
+                    await withCheckedContinuation { continuation in
+                        oldPeer.closeAfterHostUpdateRestart(version: targetVersion, notify: notify) { continuation.resume() }
+                    }
+                }
+            }
+        }
+    }
+
+    private func endOtherInboundSessions(reason: String) {
+        handoffTask?.cancel()
+        handoffTask = nil
+        for owner in Array(inboundModels.values) {
+            owner.closeHostSession(owner.hostSession, reason: reason, notify: true)
         }
     }
 
     func stop(reason: String? = nil, exitFullScreen: Bool = true) {
+        if let hostParent { hostParent.stop(reason: reason, exitFullScreen: exitFullScreen); return }
+        endOtherInboundSessions(reason: reason ?? "共享已停止")
         managedMacRecovery.cancel()
         clearHostUpdateWait()
         let report: ConnectionDiagnosticReport?

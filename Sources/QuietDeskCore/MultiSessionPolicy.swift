@@ -69,16 +69,6 @@ public struct ActiveRemoteSessionSummary: Identifiable, Equatable, Sendable {
 }
 
 public enum MultiSessionPolicy {
-    /// Host sharing accepts one incoming controller at a time, regardless of how many outgoing
-    /// remote control sessions (`B -> D`, `B -> E`) this Mac is currently running.
-    public static func allowsIncomingHostConnection(
-        existingHostPeerActive: Bool,
-        outgoingViewerSessionCount: Int
-    ) -> Bool {
-        _ = outgoingViewerSessionCount
-        return !existingHostPeerActive
-    }
-
     /// Outgoing viewer sessions and route quality benchmarks are allowed even while another Mac
     /// is actively controlling this Mac (`A -> B` while `B -> D`).
     public static func allowsOutgoingViewerConnection(
@@ -118,5 +108,37 @@ public enum MultiSessionPolicy {
         viewerPeersActiveCount: Int
     ) -> Bool {
         hostPeerActive || viewerPeersActiveCount > 0
+    }
+}
+
+/// Tracks admitted desktop connections independently of outbound windows and media channels.
+public struct InboundControlPolicy: Sendable {
+    public static let maximumSessions = 3
+    private var sessions: Set<UUID> = []
+    public private(set) var holder: UUID?
+    public private(set) var requiresExplicitGrant = false
+    public var count: Int { sessions.count }
+
+    public init() {}
+
+    public mutating func join(_ id: UUID) -> Bool {
+        guard count < Self.maximumSessions, sessions.insert(id).inserted else { return false }
+        if count == 1 { holder = id }
+        else { requiresExplicitGrant = true }
+        return true
+    }
+
+    public mutating func leave(_ id: UUID) {
+        sessions.remove(id)
+        if holder == id { holder = nil }
+        if sessions.isEmpty { requiresExplicitGrant = false }
+    }
+
+    public mutating func revoke() { holder = nil; requiresExplicitGrant = true }
+
+    public mutating func grant(_ id: UUID) -> Bool {
+        guard holder == nil, sessions.contains(id) else { return false }
+        holder = id
+        return true
     }
 }
