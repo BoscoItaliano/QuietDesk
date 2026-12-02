@@ -9,6 +9,7 @@ enum CollaborationChecks {
 
     static func main() throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
+        try checkCanvasState()
         let samples = try fixtures()
         if CommandLine.arguments.contains("--emit") {
             let encoder = JSONEncoder()
@@ -19,6 +20,35 @@ enum CollaborationChecks {
         let foreign = try JSONDecoder().decode([String: [UInt8]].self, from: Data(contentsOf: root.appendingPathComponent("rust.json")))
         try check(foreign)
         print("Swift accepted Rust frames and passed collaboration lifecycle checks")
+    }
+
+    static func checkCanvasState() throws {
+        struct LegacyVideoState: Codable, Equatable {
+            let settings: StreamSettings
+            let width: Int
+            let height: Int
+        }
+        let legacy = LegacyVideoState(settings: .automaticDefault, width: 1920, height: 1080)
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let oldPayload = try encoder.encode(legacy)
+        let fromLegacy = try decoder.decode(VideoStreamState.self, from: oldPayload)
+        try fromLegacy.validate()
+        precondition(fromLegacy.canvasGeneration == nil)
+
+        let current = VideoStreamState(settings: legacy.settings, width: legacy.width, height: legacy.height,
+                                       canvasGeneration: 42)
+        let newPayload = try encoder.encode(current)
+        let readByLegacy = try decoder.decode(LegacyVideoState.self, from: newPayload)
+        let readByCurrent = try decoder.decode(VideoStreamState.self, from: newPayload)
+        precondition(readByLegacy == legacy && readByCurrent == current)
+        try readByCurrent.validate()
+
+        let invalid = VideoStreamState(settings: legacy.settings, width: legacy.width, height: legacy.height,
+                                       canvasGeneration: 0)
+        var rejectedZero = false
+        do { try invalid.validate() } catch { rejectedZero = true }
+        precondition(rejectedZero)
     }
 
     static func fixtures() throws -> [String: [UInt8]] {
