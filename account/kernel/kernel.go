@@ -242,6 +242,12 @@ func (k *Kernel) Snapshot() Snapshot {
 		state.Login.Error = &e
 	}
 	state.Devices = slices.Clone(state.Devices)
+	for i := range state.Devices {
+		if machine := state.Devices[i].ManagedMachine; machine != nil {
+			value := *machine
+			state.Devices[i].ManagedMachine = &value
+		}
+	}
 	state.Lines = slices.Clone(state.Lines)
 	if state.PublicNetwork != nil {
 		pn := *state.PublicNetwork
@@ -305,8 +311,8 @@ func (k *Kernel) refreshLocked() {
 		next.Incoming, next.EndedSessions = k.idSnapshotsLocked(now.Unix())
 		for _, device := range s.Directory.Devices {
 			next.Devices = append(next.Devices, PeerSnapshot{UUID: device.UUID, NID: device.NID, Name: device.Name,
-				NativeDeviceID: device.NativeDeviceID,
-				Platform:       device.Platform, Model: device.Model, AppVersion: device.AppVersion, Self: device.UUID == s.Identity.UUID,
+				NativeDeviceID: device.NativeDeviceID, ManagedMachine: machinePresenceAt(device.ManagedMachine, now.Unix()),
+				Platform: device.Platform, Model: device.Model, AppVersion: device.AppVersion, Self: device.UUID == s.Identity.UUID,
 				Online: device.Online, LastSeen: device.LastSeen, Status: peerStatus(device)})
 			if device.UUID == s.Identity.UUID {
 				next.Device.Name = device.Name

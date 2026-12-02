@@ -38,6 +38,9 @@ func (s *Services) startDirectory(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-expiry.C:
+				if err := s.Devices.SweepManagedMachines(ctx); err != nil && ctx.Err() == nil && s.logger != nil {
+					s.logger.Error("managed machine sweep failed")
+				}
 				if err := s.Presence.Sweep(ctx); err != nil && ctx.Err() == nil && s.logger != nil {
 					s.logger.Error("presence sweep failed")
 				}

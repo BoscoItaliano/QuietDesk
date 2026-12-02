@@ -161,17 +161,18 @@ type DeviceSnapshot struct {
 }
 
 type PeerSnapshot struct {
-	UUID           string `json:"uuid"`
-	NativeDeviceID string `json:"nativeDeviceID,omitempty"`
-	NID            int    `json:"nid"`
-	Name           string `json:"name"`
-	Platform       string `json:"platform"`
-	Model          string `json:"model"`
-	AppVersion     string `json:"appVersion"`
-	Self           bool   `json:"self"`
-	Online         bool   `json:"online"`
-	LastSeen       int64  `json:"lastSeen"`
-	Status         string `json:"status"`
+	ManagedMachine *wire.ManagedMachinePresence `json:"managedMachine,omitempty"`
+	UUID           string                       `json:"uuid"`
+	NativeDeviceID string                       `json:"nativeDeviceID,omitempty"`
+	NID            int                          `json:"nid"`
+	Name           string                       `json:"name"`
+	Platform       string                       `json:"platform"`
+	Model          string                       `json:"model"`
+	AppVersion     string                       `json:"appVersion"`
+	Self           bool                         `json:"self"`
+	Online         bool                         `json:"online"`
+	LastSeen       int64                        `json:"lastSeen"`
+	Status         string                       `json:"status"`
 }
 
 type LineSnapshot struct {

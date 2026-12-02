@@ -33,6 +33,7 @@ type ServerFeatures struct {
 	PlatformNetwork     bool  `json:"platformNetwork"`
 	PlatformRelay       bool  `json:"platformRelay"`
 	IDConnect           bool  `json:"idConnect"`
+	ManagedMachines     bool  `json:"managedMachines,omitempty"`
 	TemporaryAssist     bool  `json:"temporaryAssist,omitempty"`
 	PersonalLines       bool  `json:"personalLines"`
 	PublicNodeSelection bool  `json:"publicNodeSelection,omitempty"`
@@ -200,24 +201,25 @@ type IDConnectPermissions struct {
 }
 
 type DirectoryDevice struct {
-	UUID           string              `json:"uuid"`
-	NativeDeviceID string              `json:"nativeDeviceID,omitempty"`
-	NID            int                 `json:"nid"`
-	Name           string              `json:"name"`
-	Platform       string              `json:"platform"`
-	Model          string              `json:"model"`
-	AppVersion     string              `json:"appVersion"`
-	Caps           []string            `json:"caps"`
-	Online         bool                `json:"online"`
-	LastSeen       int64               `json:"lastSeen"`
-	Sharing        *bool               `json:"sharing,omitempty"`
-	Port           int                 `json:"port,omitempty"`
-	UDP            *bool               `json:"udp,omitempty"`
-	AccountDirect  *bool               `json:"accountDirect,omitempty"`
-	LAN            []string            `json:"lan,omitzero"`
-	Lines          []DirectoryLine     `json:"lines,omitzero"`
-	Relay          *RelayPresence      `json:"relay,omitempty"`
-	IDConnect      *DirectoryIDConnect `json:"idConnect,omitempty"`
+	ManagedMachine *ManagedMachinePresence `json:"managedMachine,omitempty"`
+	UUID           string                  `json:"uuid"`
+	NativeDeviceID string                  `json:"nativeDeviceID,omitempty"`
+	NID            int                     `json:"nid"`
+	Name           string                  `json:"name"`
+	Platform       string                  `json:"platform"`
+	Model          string                  `json:"model"`
+	AppVersion     string                  `json:"appVersion"`
+	Caps           []string                `json:"caps"`
+	Online         bool                    `json:"online"`
+	LastSeen       int64                   `json:"lastSeen"`
+	Sharing        *bool                   `json:"sharing,omitempty"`
+	Port           int                     `json:"port,omitempty"`
+	UDP            *bool                   `json:"udp,omitempty"`
+	AccountDirect  *bool                   `json:"accountDirect,omitempty"`
+	LAN            []string                `json:"lan,omitzero"`
+	Lines          []DirectoryLine         `json:"lines,omitzero"`
+	Relay          *RelayPresence          `json:"relay,omitempty"`
+	IDConnect      *DirectoryIDConnect     `json:"idConnect,omitempty"`
 }
 
 type DirectoryLine struct {
