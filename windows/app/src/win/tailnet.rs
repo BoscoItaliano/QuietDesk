@@ -678,7 +678,7 @@ impl ViewerTarget {
         let key = key.ok_or_else(|| DeskError::invalid("连接需要配对码"))?;
         let (address, port, router, preference) = match &self.0 {
             Endpoint::Direct(host, port) => {
-                return Ok(ViewerConnection { stream: tls::connect(host, *port, key).await?, initial_hello: None, route: ViewerRoute::Direct });
+                return Ok(ViewerConnection { stream: tls::dial_device(host, *port, key, None).await?, initial_hello: None, route: ViewerRoute::Direct });
             }
             Endpoint::SelfHostedRelay(target) => {
                 let (stream, hello, route) = target.connect(key).await?;

@@ -558,7 +558,13 @@ impl Account {
         let process = ChildProcess::start(&self.0.root, generation, self.0.test_loopback)
             .map_err(|_| failure("helper_start", "无法启动账号辅助程序，请重新安装 QuietDesk"))?;
         let channel = process.channel.clone();
-        channel.send("account.start", self.0.startup.clone(), START_TIMEOUT)?;
+        let mut startup = self.0.startup.clone();
+        if !self.0.test_loopback {
+            let outbound = quietdesk_core::outbound_proxy::account_startup()
+                .map_err(|error| failure("proxy_configuration", &error.to_string()))?;
+            if let Some(profile) = outbound { startup["outboundProxy"] = json!(profile); }
+        }
+        channel.send("account.start", startup, START_TIMEOUT)?;
         state.process = Some(process);
         Ok(channel)
     }

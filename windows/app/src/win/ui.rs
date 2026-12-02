@@ -2870,6 +2870,16 @@ impl Main {
                     Err(error) => self.alert(&error),
                 }
             }
+            (OUTBOUND_PROXY, BN_CLICKED) => {
+                self.modal_prompt_open.store(true, Ordering::Release);
+                let result = super::outbound_proxy::edit(self.window, &mut self.settings);
+                self.modal_prompt_open.store(false, Ordering::Release);
+                match result {
+                    Ok(true) => self.alert("代理设置已保存。退出并重新打开 QuietDesk 后生效。"),
+                    Ok(false) => {}
+                    Err(error) => self.alert(&error),
+                }
+            }
             (DIRECT_MODE | TAILNET_MODE, BN_CLICKED) => self.select_connection_mode(id == TAILNET_MODE),
             (SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY, BN_CLICKED) => self.show_synced_relay(),
             (ADDRESS | PORT | CODE, EN_CHANGE) => {
@@ -3631,6 +3641,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             None,
         )?;
         let settings = Settings::load();
+        super::outbound_proxy::install(&settings);
         let managed_install = crate::managed::is_managed_app();
         let mut updater = super::update::WindowUpdater::new();
         let post_update_options = if managed_install {

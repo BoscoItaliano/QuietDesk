@@ -30,6 +30,7 @@ pub mod invitation;
 pub mod keymap;
 pub mod media;
 pub mod messages;
+pub mod outbound_proxy;
 pub mod pairing;
 pub mod pairing_approval;
 pub mod peer;

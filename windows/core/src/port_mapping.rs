@@ -216,6 +216,7 @@ type MappingConnector = dyn Fn() -> RoutedConnection + Send + Sync;
 
 #[derive(Clone)]
 enum MappingEndpoint {
+    Device { host: String, port: u16, key: PairingKey, credential: Option<(Uuid, CredentialScope)> },
     Direct { host: String, port: u16, key: PairingKey, credential: Option<(Uuid, CredentialScope)> },
     Routed(Arc<MappingConnector>),
 }
@@ -223,6 +224,14 @@ enum MappingEndpoint {
 impl MappingEndpoint {
     async fn connect(&self) -> Result<SecureStream> {
         match self {
+            Self::Device { host, port, key, credential } => {
+                use crate::outbound_proxy::{self, Scope};
+                let tcp = outbound_proxy::connect(Scope::Direct, host, *port, Duration::from_secs(12)).await?;
+                match credential {
+                    Some((id, scope)) => tls::connect_trusted_port_mapping_on(tcp, *id, key, *scope).await,
+                    None => tls::connect_port_mapping_on(tcp, key).await,
+                }
+            }
             Self::Direct { host, port, key, credential: Some((id, scope)) } => tls::connect_trusted_port_mapping(host, *port, *id, key, *scope).await,
             Self::Direct { host, port, key, credential: None } => tls::connect_port_mapping(host, *port, key).await,
             Self::Routed(dial) => dial().await,
@@ -252,6 +261,13 @@ impl PortMappingViewer {
     /// Uses the account key in the configuration for both the authorization and attached flows.
     pub fn start_trusted(cfg: PortMappingViewerConfig, id: Uuid, scope: CredentialScope) -> Self {
         Self::start_with(cfg, Some((id, scope)))
+    }
+
+    /// Applies device-direct routing to authorization and attached mapping flows.
+    pub fn start_device(cfg: PortMappingViewerConfig, credential: Option<(Uuid, CredentialScope)>) -> Self {
+        let endpoint = MappingEndpoint::Device { host: cfg.remote_host, port: cfg.remote_port, key: cfg.key, credential };
+        let request = MappingRequest { target: cfg.target, local_port: cfg.local_port, device_id: cfg.device_id, on_state: cfg.on_state };
+        Self::start_endpoint(request, endpoint)
     }
 
     /// Uses the authenticated route for the authorization channel and for each attached TCP flow.
