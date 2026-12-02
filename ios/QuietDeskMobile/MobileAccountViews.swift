@@ -8,6 +8,7 @@ struct MobileAccountDevicesSection: View {
     var onConnect: (AccountPeerState) -> Void
     let query: String
     @State private var editor: AccountDeviceReference?
+    @State private var wakeDevice: AccountPeerState?
 
     init(account: MobileAccountManager, query: String = "", onConnect: @escaping (AccountPeerState) -> Void) {
         self.account = account
@@ -19,6 +20,7 @@ struct MobileAccountDevicesSection: View {
 
     var body: some View {
         if let state = account.snapshot, state.phase == .loggedIn || state.phase == .suspended {
+            let wakeEnabled = state.phase == .loggedIn && state.server.features.wakeRelay == true
             let peers = state.devices.filter { !$0.isSelf }
             let devices = book.ordered(peers.filter {
                 query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) ||
@@ -30,7 +32,10 @@ struct MobileAccountDevicesSection: View {
                     .font(.headline)
                     .foregroundStyle(MobilePalette.ink)
                     .accessibilityAddTraits(.isHeader)
-                AccountBookActions(book: book, peers: peers)
+                AccountBookActions(book: book, peers: state.devices)
+                if wakeEnabled, let local = state.devices.first(where: { $0.isSelf && $0.managedMachine != nil }) {
+                    Button("本机站点设置") { wakeDevice = local }
+                }
                 if !state.server.reachable {
                     Text("无法连接账号服务，已登录的设备仍可互连。")
                         .font(.footnote)
@@ -58,6 +63,13 @@ struct MobileAccountDevicesSection: View {
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("传输文件至\(peer.name)")
                                 }
+                                if wakeEnabled {
+                                    Button { wakeDevice = peer } label: {
+                                        Image(systemName: "power").frame(width: 44, height: 44)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("\(peer.name)的唤醒与站点")
+                                }
                                 if book.available { AccountBookDeviceMenu(peer: peer) { editor = $0 } }
                             }
                             if peer.id != devices.last?.id {
@@ -66,6 +78,11 @@ struct MobileAccountDevicesSection: View {
                         }
                     }
                     .mobileCard()
+                }
+            }
+            .sheet(item: $wakeDevice) { peer in
+                NavigationStack {
+                    AccountWakeView(wake: account.wake, peer: peer, peers: state.devices, bridge: account)
                 }
             }
             .sheet(item: $editor) { ref in

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -27,6 +28,14 @@ type enrollment struct {
 	Identity   kernel.MachineIdentity
 	StorageKey []byte
 	Version    int64
+	Wake       *wakeBinding `json:",omitempty"`
+}
+
+type wakeBinding struct {
+	Site      string
+	Interface string
+	Hardware  string
+	Address   string
 }
 
 func main() {
@@ -104,6 +113,24 @@ func execute(ctx context.Context, dir string, args []string, output io.Writer) e
 	}
 	defer clear(state.Identity.Seed)
 	defer clear(state.StorageKey)
+	switch args[0] {
+	case "wake-enable":
+		if len(args) != 3 || !wire.ValidDeviceUUID(args[1]) || state.Version <= 0 {
+			return errors.New("provide the assigned site UUID and local LAN interface after proving enrollment")
+		}
+		binding, err := localWakeBinding(args[1], args[2])
+		if err != nil {
+			return err
+		}
+		state.Wake = &binding
+		return save(path, state)
+	case "wake-disable":
+		if len(args) != 1 {
+			return errors.New("wake-disable takes no arguments")
+		}
+		state.Wake = nil
+		return save(path, state)
+	}
 	request := wire.ManagedMachineRuntimeRequest{Version: state.Version}
 	switch args[0] {
 	case "prove":
@@ -132,6 +159,16 @@ func execute(ctx context.Context, dir string, args []string, output io.Writer) e
 		return kernel.PublicError(err)
 	}
 	if request.Role == wire.MachineAgent {
+		if state.Wake != nil && status.State == wire.MachineBound {
+			binding, err := localWakeBinding(state.Wake.Site, state.Wake.Interface)
+			if err != nil || binding != *state.Wake {
+				log.Print("wake relay paused: verify the local LAN interface and renew the binding")
+				return nil
+			}
+			if _, err := k.RelayWake(ctx, state.Identity, state.Version, binding.Site, binding.Interface); err != nil {
+				log.Print("wake relay unavailable: ", kernel.PublicError(err))
+			}
+		}
 		return nil
 	}
 	state.Version = status.Version
@@ -139,6 +176,45 @@ func execute(ctx context.Context, dir string, args []string, output io.Writer) e
 		return err
 	}
 	return json.NewEncoder(output).Encode(status)
+}
+
+func localWakeBinding(site, interfaceName string) (wakeBinding, error) {
+	iface, err := net.InterfaceByName(interfaceName)
+	if err != nil {
+		return wakeBinding{}, errors.New("wake relay LAN interface is unavailable")
+	}
+	addresses, err := iface.Addrs()
+	if err != nil {
+		return wakeBinding{}, err
+	}
+	return validatedWakeBinding(site, iface, addresses)
+}
+
+func validatedWakeBinding(site string, iface *net.Interface, addresses []net.Addr) (wakeBinding, error) {
+	if iface.Flags&(net.FlagUp|net.FlagBroadcast) != net.FlagUp|net.FlagBroadcast ||
+		iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 || len(iface.HardwareAddr) != 6 {
+		return wakeBinding{}, errors.New("wake relay requires an active broadcast LAN interface")
+	}
+	var address string
+	for _, candidate := range addresses {
+		ipnet, ok := candidate.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		prefix, bits := ipnet.Mask.Size()
+		ip := ipnet.IP.To4()
+		if ip == nil || !ip.IsGlobalUnicast() || bits != 32 || prefix < 1 || prefix > 30 {
+			continue
+		}
+		if address != "" {
+			return wakeBinding{}, errors.New("wake relay requires a single LAN IPv4 address")
+		}
+		address = ipnet.String()
+	}
+	if address == "" {
+		return wakeBinding{}, errors.New("wake relay LAN interface has no usable IPv4 address")
+	}
+	return wakeBinding{Site: site, Interface: iface.Name, Hardware: iface.HardwareAddr.String(), Address: address}, nil
 }
 
 func provision(ctx context.Context, path string, args []string, output io.Writer) error {

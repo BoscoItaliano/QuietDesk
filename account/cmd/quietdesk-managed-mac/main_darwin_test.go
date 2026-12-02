@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -108,5 +109,27 @@ func TestEnrollmentProofAndHeartbeatUseOnlyMachineIdentity(t *testing.T) {
 	run("remove")
 	if err := execute(t.Context(), dir, []string{"heartbeat"}, io.Discard); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("heartbeat after removal returned %v", err)
+	}
+}
+
+func TestWakeBindingRevalidatesLocalInterface(t *testing.T) {
+	iface := &net.Interface{Name: "fixture", Flags: net.FlagUp | net.FlagBroadcast, HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1}}
+	ip := func(last byte) net.Addr {
+		return &net.IPNet{IP: net.IPv4(192, 0, 2, last), Mask: net.CIDRMask(24, 32)}
+	}
+	initial, err := validatedWakeBinding("site", iface, []net.Addr{ip(2)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := validatedWakeBinding("site", iface, []net.Addr{ip(3)})
+	if err != nil || changed == initial {
+		t.Fatalf("changed IPv4 retained the provisioned binding: %v, %v", changed, err)
+	}
+	if _, err := validatedWakeBinding("site", iface, []net.Addr{ip(2), ip(3)}); err == nil {
+		t.Fatal("ambiguous IPv4 source accepted")
+	}
+	iface.Flags = net.FlagBroadcast
+	if _, err := validatedWakeBinding("site", iface, []net.Addr{ip(2)}); err == nil {
+		t.Fatal("inactive interface accepted")
 	}
 }

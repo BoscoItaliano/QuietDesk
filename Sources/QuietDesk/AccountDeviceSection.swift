@@ -5,9 +5,17 @@ struct AccountDeviceSection: View {
     let devices: [AccountPeerState]
     @ObservedObject var book: AccountAddressBook
     @State private var editor: AccountDeviceReference?
+    @State private var wakeDevice: AccountPeerState?
     let locked: Bool
     let openAccountDevice: (AccountPeerState) -> Void
     let openFileTransfer: (AccountPeerState) -> Void
+    var allPeers: [AccountPeerState] = []
+    var wakeControls: WakeControls?
+
+    struct WakeControls {
+        let wake: AccountWake
+        let bridge: any AccountKernelBridge
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -15,7 +23,10 @@ struct AccountDeviceSection: View {
             if devices.isEmpty {
                 Text("此账号下暂无其他设备").font(.system(size: 13)).foregroundStyle(DeskPalette.secondary)
             }
-            AccountBookActions(book: book, peers: devices)
+            AccountBookActions(book: book, peers: allPeers)
+            if wakeControls != nil, let local = allPeers.first(where: { $0.isSelf && $0.managedMachine != nil }) {
+                Button("本机站点设置") { wakeDevice = local }.buttonStyle(DeskButtonStyle(.quiet))
+            }
             ForEach(book.ordered(devices)) { peer in
                 HStack(spacing: 12) {
                     Button { openAccountDevice(peer) } label: {
@@ -39,6 +50,11 @@ struct AccountDeviceSection: View {
                         .buttonStyle(DeskButtonStyle(.secondary))
                         .accessibilityLabel("与\(peer.name)传输文件")
                         .disabled(locked || peer.status != .connectable)
+                    if wakeControls != nil {
+                        Button(peer.status == .offline ? "唤醒" : "站点") { wakeDevice = peer }
+                            .buttonStyle(DeskButtonStyle(.secondary))
+                            .accessibilityLabel("\(peer.name)的唤醒与站点")
+                    }
                     if book.available { AccountBookDeviceMenu(peer: peer) { editor = $0 } }
                 }
                 .padding(11)
@@ -48,6 +64,13 @@ struct AccountDeviceSection: View {
         }
         .sheet(item: $editor) { ref in
             NavigationStack { AccountBookEditor(book: book, ref: ref, title: "地址簿资料") }
+        }
+        .sheet(item: $wakeDevice) { peer in
+            if let wakeControls {
+                NavigationStack {
+                    AccountWakeView(wake: wakeControls.wake, peer: peer, peers: allPeers, bridge: wakeControls.bridge)
+                }
+            }
         }
         .onChange(of: book.generation) { _, _ in editor = nil }
     }

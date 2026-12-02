@@ -39,6 +39,7 @@ final class AccountModel: ObservableObject {
 
     let bridge: any AccountKernelBridge
     let addressBook: AccountAddressBook
+    let wake = AccountWake()
     let defaultServer: String
     @Published private(set) var snapshot: AccountStateSnapshot?
     @Published private(set) var transportError: String?
@@ -198,6 +199,7 @@ final class AccountModel: ObservableObject {
                 revision = rev
             }
             addressBook.reconcile(snapshot, through: bridge)
+            wake.reconcile(snapshot)
             deliverLineLogin()
         } catch is CancellationError {
             return
@@ -221,6 +223,7 @@ final class AccountModel: ObservableObject {
         perform { owner in
             let _: Acknowledgement = try await owner.bridge.call("account.server.clear", params: Empty())
             owner.addressBook.invalidate()
+            owner.wake.invalidate()
             owner.pendingPin = nil
         }
     }
@@ -228,7 +231,10 @@ final class AccountModel: ObservableObject {
     private func configure(_ url: String, fingerprint: String?) {
         perform { owner in
             let response: ServerReply = try await owner.bridge.call("account.server.set", params: ServerRequest(url: url, fingerprint: fingerprint))
-            if !response.needsPin, owner.snapshot?.server.url != url { owner.addressBook.invalidate() }
+            if !response.needsPin, owner.snapshot?.server.url != url {
+                owner.addressBook.invalidate()
+                owner.wake.invalidate()
+            }
             owner.pendingPin = response.needsPin ? response.fingerprint.map { ServerPin(url: url, fingerprint: $0) } : nil
         }
     }
@@ -263,6 +269,7 @@ final class AccountModel: ObservableObject {
         perform { owner in
             let _: Acknowledgement = try await owner.bridge.call("account.logout", params: Empty())
             owner.addressBook.invalidate()
+            owner.wake.invalidate()
         }
     }
 

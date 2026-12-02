@@ -169,6 +169,7 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
     }
 
     public let addressBook: AccountAddressBook
+    let wake = AccountWake()
     @Published public private(set) var snapshot: AccountStateSnapshot?
     @Published public private(set) var runtimeError: String?
     @Published public private(set) var isStarting = false
@@ -325,6 +326,7 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         }
         executor.reconcile(next, previouslyRevoked: snapshot?.revocationCutoffs ?? [:])
         addressBook.reconcile(next, through: transport)
+        wake.reconcile(next)
         snapshot = next
         defaults?.set(!next.server.url.isEmpty || next.account != nil, forKey: Self.resumeKey)
     }
@@ -334,7 +336,10 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         if let fingerprint { params["fingerprint"] = fingerprint }
         let result: ServerProbe = try await call("account.server.set", params: params)
         if !result.needsPin {
-            if snapshot?.server.url != url { addressBook.invalidate() }
+            if snapshot?.server.url != url {
+                addressBook.invalidate()
+                wake.invalidate()
+            }
             try await refresh()
         }
         return result
@@ -343,6 +348,7 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
     public func clearServer() async throws {
         try await checked("account.server.clear", params: Empty())
         addressBook.invalidate()
+        wake.invalidate()
         try await refresh()
     }
 
@@ -423,6 +429,7 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         do {
             try await checked("account.logout", params: Empty())
             addressBook.invalidate()
+            wake.invalidate()
         } catch {
             try? await refresh()
             throw error
