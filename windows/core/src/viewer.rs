@@ -1800,11 +1800,11 @@ mod tests {
         assert!(end.local_stop);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn tool_receipts_match_the_active_request_and_revocation_stops_new_commands() {
         let (left, right) = tokio::io::duplex(8192);
         let (host, mut from_viewer) = peer::spawn(left, PeerConfig::default());
-        let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+        let (viewer, incoming) = peer::spawn(right, PeerConfig { heartbeat: Duration::from_millis(10), ..PeerConfig::default() });
         let (input, commands) = mpsc::unbounded_channel();
         let (_decoder, acks) = mpsc::unbounded_channel();
         let (notices, mut events) = mpsc::unbounded_channel();
@@ -1845,8 +1845,19 @@ mod tests {
                     break;
                 }
             }
+            // Allow a heartbeat result to queue before the local action rejection.
+            tokio::time::sleep(Duration::from_millis(20)).await;
             input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::RestartSystem)).unwrap();
-            assert!(matches!(events.recv().await.unwrap(), ViewerEvent::DesktopAction(result) if result.error.is_some()));
+            loop {
+                match events.recv().await.unwrap() {
+                    ViewerEvent::RoundTrip(_) => continue,
+                    ViewerEvent::DesktopAction(result) => {
+                        assert!(result.error.is_some());
+                        break;
+                    }
+                    event => panic!("unexpected event after control withdrawal: {event:?}"),
+                }
+            }
             assert!(tokio::time::timeout(Duration::from_millis(100), next(&mut from_viewer)).await.is_err());
             input.send(ViewerCommand::Disconnect).unwrap();
         };
