@@ -9,6 +9,7 @@ pub enum SessionCapability {
     TextChat = 1,
     SessionPermissions = 2,
     RecordingConsent = 3,
+    SystemSummary = 4,
 }
 
 const MAXIMUM_CAPABILITY_OFFER_BYTES: usize = 128;

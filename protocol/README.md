@@ -141,3 +141,24 @@ The default omits remote audio and local microphone consent is a separate
 platform concern. Use a fresh state machine and request on reconnect. The
 consent result conveys permission, and the recorder reports disk/format
 outcomes independently.
+
+### System summary
+
+Capabilities 2 and 4 enable viewer-to-host request 57 and host-to-viewer result
+58. On the authenticated control connection, a request carries the snapshot
+`sessionID` and a fresh UUID `id`. The reply echoes both and carries exactly
+one of `summary` or `failure` (`denied`, `unavailable`). A partial summary may
+include OS version, architecture, hardware model, logical processor count and
+memory in MiB. Omit unknown fields, and use `unavailable` if no fields are
+available. Each string is a single display label of at most 128 UTF-8 bytes.
+Keep names, identifiers, network information and other inventory off this
+contract. The existing Hello platform field continues to describe the host
+platform.
+
+Use `SessionSystemSummaryQuery` with one outstanding viewer request and a
+10-second local deadline. Discard stale replies, clear the summary on
+permission removal or disconnect, and use fresh request IDs. The host
+validates the request against the bound connection, authorizes
+`systemSummary` before local collection and rechecks the same ticket before
+replying with data. Cache local OS facts or rate-limit collection per session.
+Only an explicit tool request should collect and disclose the summary.

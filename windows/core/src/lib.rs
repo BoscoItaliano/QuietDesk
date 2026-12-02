@@ -41,6 +41,7 @@ pub mod recording_consent;
 pub mod reliability;
 pub mod session_chat;
 pub mod session_permissions;
+pub mod session_system_summary;
 pub mod standalone_host;
 pub mod tailnet;
 pub mod tls;

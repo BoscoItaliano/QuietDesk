@@ -70,6 +70,7 @@ struct SessionToolsProtocolChecks {
         precondition(expired.authorize(.view, for: guest) == nil)
         try checkChat()
         try checkRecording()
+        try checkSummary()
         print("Swift isolated session tools passed")
     }
     static func checkChat() throws {
@@ -164,6 +165,30 @@ struct SessionToolsProtocolChecks {
         }
         let expires = try host.decide(expiring, allow: true, now: now + .seconds(30))
         precondition(expires == nil && viewer.expire(now: now + .seconds(30)))
+    }
+
+    static func checkSummary() throws {
+        let (host, viewer) = try negotiate([.systemSummary, .sessionPermissions])
+        var query = SessionSystemSummaryQuery(sessionID: sessionID, capabilities: viewer)!
+        let now = ContinuousClock.now
+        let id = UUID(uuidString: "11020304-0506-4708-890a-0b0c0d0e0f10")!
+        let request = try golden("systemSummary", query.request(id: id, now: now)!)
+        let extra = try query.request(now: now)
+        precondition(extra == nil)
+        let received = try SessionSystemSummaryRequest.receive(request, sessionID: sessionID, using: host)
+        let summary = SessionSystemSummary(architecture: "arm64", logicalProcessors: 8)
+        let reply = try golden("systemSummaryResult", received.reply(.available(summary)))
+        let outcome = try query.receive(reply, now: now)
+        precondition(outcome == .available(summary))
+        let replay = try query.receive(reply, now: now)
+        precondition(replay == nil)
+
+        let newRequest = try SessionSystemSummaryRequest.receive(query.request(now: now)!, sessionID: sessionID, using: host)
+        let denied = try query.receive(newRequest.reply(.failed(.denied)), now: now)
+        precondition(denied == .failed(.denied))
+        let expiring = try SessionSystemSummaryRequest.receive(query.request(now: now)!, sessionID: sessionID, using: host)
+        let late = try query.receive(expiring.reply(.available(summary)), now: now + .seconds(10))
+        precondition(late == nil)
     }
 
 }

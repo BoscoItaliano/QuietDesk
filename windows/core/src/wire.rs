@@ -67,6 +67,8 @@ pub enum MessageKind {
     RecordingRequest = 54,
     RecordingDecision = 55,
     RecordingStop = 56,
+    SessionSystemSummaryRequest = 57,
+    SessionSystemSummaryResult = 58,
 }
 
 impl MessageKind {
@@ -127,6 +129,8 @@ impl MessageKind {
             54 => Some(Self::RecordingRequest),
             55 => Some(Self::RecordingDecision),
             56 => Some(Self::RecordingStop),
+            57 => Some(Self::SessionSystemSummaryRequest),
+            58 => Some(Self::SessionSystemSummaryResult),
             _ => None,
         }
     }

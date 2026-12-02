@@ -696,6 +696,30 @@
       "requires": "recordingConsent",
       "max_payload_bytes": 4096,
       "example": "fixtures/rwp-18/swift/recordingStop.bin"
+    },
+    {
+      "id": 57,
+      "swift": "sessionSystemSummaryRequest",
+      "rust": "SessionSystemSummaryRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "systemSummary",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/systemSummary.bin"
+    },
+    {
+      "id": 58,
+      "swift": "sessionSystemSummaryResult",
+      "rust": "SessionSystemSummaryResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "systemSummary",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/systemSummaryResult.bin"
     }
   ],
   "capabilities": [
@@ -722,6 +746,14 @@
       "direction": "both",
       "requires": "mutual capability; see README.md for current permission and role requirements",
       "example": "fixtures/rwp-18/swift/recordingConsent.bin"
+    },
+    {
+      "id": 4,
+      "swift": "systemSummary",
+      "rust": "SystemSummary",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/systemSummary.bin"
     }
   ],
   "fixtures": "fixtures/rwp-01",

@@ -81,6 +81,8 @@ MESSAGE_KINDS = {
     54: "recordingRequest",
     55: "recordingDecision",
     56: "recordingStop",
+    57: "sessionSystemSummaryRequest",
+    58: "sessionSystemSummaryResult",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

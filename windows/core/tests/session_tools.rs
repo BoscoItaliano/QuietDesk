@@ -152,3 +152,26 @@ async fn recording_denial_and_withdrawal_skip_the_writer() {
     assert!(host.decide(expiring, true, now + Duration::from_secs(30)).unwrap().is_none());
     assert!(viewer.expire(now + Duration::from_secs(30)));
 }
+
+#[tokio::test]
+async fn system_summary_preserves_partial_results_and_rejects_stale_replies() {
+    use quietdesk_core::session_system_summary::{SessionSummaryFailure, SessionSystemSummary, SessionSystemSummaryQuery, SessionSystemSummaryRequest};
+    let (host, viewer) = negotiate(&[SessionCapability::SessionPermissions, SessionCapability::SystemSummary]);
+    let session_id = "01020304-0506-4708-890a-0b0c0d0e0f10".parse().unwrap();
+    let id = "11020304-0506-4708-890a-0b0c0d0e0f10".parse().unwrap();
+    let now = Instant::now();
+    let mut query = SessionSystemSummaryQuery::new(session_id, &viewer).unwrap();
+    let request = golden("systemSummary", &query.request(id, now).unwrap().unwrap()).await;
+    assert!(query.request(Uuid::new_v4(), now).unwrap().is_none());
+    let received = SessionSystemSummaryRequest::receive(&request, session_id, &host).unwrap();
+    let summary = SessionSystemSummary { architecture: Some("arm64".into()), logical_processors: Some(8), ..Default::default() };
+    let reply = golden("systemSummaryResult", &received.reply(Ok(summary.clone())).unwrap()).await;
+    assert_eq!(query.receive(&reply, now).unwrap(), Some(Ok(summary.clone())));
+    assert_eq!(query.receive(&reply, now).unwrap(), None);
+    let request = query.request(Uuid::new_v4(), now).unwrap().unwrap();
+    let received = SessionSystemSummaryRequest::receive(&request, session_id, &host).unwrap();
+    assert_eq!(query.receive(&received.reply(Err(SessionSummaryFailure::Denied)).unwrap(), now).unwrap(), Some(Err(SessionSummaryFailure::Denied)));
+    let request = query.request(Uuid::new_v4(), now).unwrap().unwrap();
+    let received = SessionSystemSummaryRequest::receive(&request, session_id, &host).unwrap();
+    assert_eq!(query.receive(&received.reply(Ok(summary)).unwrap(), now + Duration::from_secs(10)).unwrap(), None);
+}
