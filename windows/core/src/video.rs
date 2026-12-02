@@ -110,6 +110,12 @@ impl VideoPacket {
     }
 }
 
+/// HEVC base-layer NAL type. Temporal ID plus one must be nonzero.
+pub(crate) fn hevc_nal_type(unit: &[u8]) -> Option<u8> {
+    let [first, second, ..] = *unit else { return None };
+    (first & 0x81 == 0 && second >> 3 == 0 && second & 7 != 0).then_some((first >> 1) & 0x3f)
+}
+
 /// The NAL units of a length-prefixed access unit.
 pub fn nal_units(avcc: &[u8]) -> Result<Vec<&[u8]>> {
     let mut reader = ByteReader::new(avcc);

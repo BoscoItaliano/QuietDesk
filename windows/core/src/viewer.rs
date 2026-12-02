@@ -999,6 +999,17 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn decoded(&mut self, receipt: DecodeReceipt) -> Result<()> {
+        if let DecodeReceipt::HevcFailed = receipt {
+            if !self.allow_hevc {
+                return Ok(());
+            }
+            self.allow_hevc = false;
+            self.awaiting_h264 = true;
+            // A pending request can also carry initial cursor negotiation. Keep its
+            // acknowledgement independent of the replacement quality request.
+            let fallback = self.selection(self.desired)?;
+            return self.send_selection(fallback, false);
+        }
         if let Some(media) = &mut self.media {
             let events = media.decoded(receipt)?;
             return self.apply_media_events(events);
@@ -1088,6 +1099,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             ViewerCommand::Input(input) => self.queue_input(input, false),
             ViewerCommand::FlushPointer(input) => self.queue_input(*input, true),
             ViewerCommand::DecoderFailed(receipt) => match receipt {
+                DecodeReceipt::HevcFailed => self.decoded(receipt),
                 DecodeReceipt::Media(stream, sequence) => self.update_media(|media| media.decoder_failed(stream, sequence, Instant::now())),
                 DecodeReceipt::Legacy(sequence) => {
                     if let Some(media) = self.media.as_mut().filter(|media| media.has_offer()) {
@@ -1294,6 +1306,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_profile_is_retried_once_and_playback_and_manual_changes_continue_in_h264() {
+        check_h264_fallback(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_decoder_failure_requests_h264_and_preserves_manual_quality() {
+        check_h264_fallback(true).await;
+    }
+
+    async fn check_h264_fallback(decoder_failure: bool) {
         struct ReceivingViewer(mpsc::UnboundedSender<VideoCodec>);
         impl ViewerPlatform for ReceivingViewer {
             fn video_capabilities(&self) -> ViewerVideoCapabilities {
@@ -1314,7 +1335,7 @@ mod tests {
         let (viewer, incoming) = peer::spawn(client, PeerConfig::default());
         let (host, mut requests) = peer::spawn(server, PeerConfig::default());
         let (control, commands) = mpsc::unbounded_channel();
-        let (_acks, receivers) = mpsc::unbounded_channel();
+        let (acks, receivers) = mpsc::unbounded_channel();
         let (pictures, mut decoded) = mpsc::unbounded_channel();
         let mut platform = ReceivingViewer(pictures);
         let desired = StreamSettings::new(3840, 60, 30);
@@ -1337,7 +1358,11 @@ mod tests {
             let initial: StreamSettingsRequest = next(&mut requests).await.read_json().unwrap();
             assert_eq!((initial.codec, initial.settings), (Some(VideoCodec::Hevc), limit));
             control.send(ViewerCommand::Quality(StreamSettings::new(1280, 60, 30))).unwrap();
-            host.send(&reply(initial.id, "future-profile", limit)).unwrap();
+            if decoder_failure {
+                acks.send(DecodeReceipt::HevcFailed).unwrap();
+            } else {
+                host.send(&reply(initial.id, "future-profile", limit)).unwrap();
+            }
             let fallback: StreamSettingsRequest = next(&mut requests).await.read_json().unwrap();
             assert_eq!(fallback.codec, Some(VideoCodec::H264));
             assert_ne!(initial.id, fallback.id);
