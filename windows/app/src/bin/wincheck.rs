@@ -2,6 +2,10 @@
 //! `capture` grabs the screen, `codec` encodes captured or synthetic frames and decodes them again,
 //! `host` shares this machine, `viewer` connects and decodes without drawing.
 
+#[cfg(any(windows, test))]
+#[path = "wincheck/temporary_display.rs"]
+mod temporary_display;
+
 #[cfg(not(windows))]
 fn main() {}
 
@@ -85,6 +89,9 @@ fn main() {
             quietdesk_windows::win::app::verify_id_connection(manifest.trim_end(), host.trim_end_matches(['\r', '\n']), viewer.trim_end_matches(['\r', '\n']))
                 .unwrap_or_else(|error| fail("Windows relay ID connection", error));
             println!("PASS Windows platform relay registration, desktop scope, DPAPI trust reconnect, revocation and code prompt");
+        }
+        Some("temporary-display") if arguments == ["temporary-display", "--local-admin"] => {
+            temporary_display::run().unwrap_or_else(|error| fail("temporary display", error));
         }
         Some("display-modes") => {
             let read_dimension = |name, fallback| {
@@ -325,7 +332,7 @@ fn main() {
         }
         _ => {
             println!(
-                "usage: quietdesk-wincheck capture | displays | display-modes [--edge N] [--fps N] | cursor | codec | host --code C [--port P] [--seconds S] | viewer --code C [--host H] [--port P] [--seconds S] [--require-media] [--require-cursor] [--require-reconnect] [--require-display]"
+                "usage: quietdesk-wincheck capture | displays | display-modes [--edge N] [--fps N] | temporary-display --local-admin | cursor | codec | host --code C [--port P] [--seconds S] | viewer --code C [--host H] [--port P] [--seconds S] [--require-media] [--require-cursor] [--require-reconnect] [--require-display]"
             )
         }
     }

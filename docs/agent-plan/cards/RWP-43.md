@@ -6,6 +6,8 @@
 
 **仓库入口**　`windows/app/src/win/displays.rs`、`Sources/QuietDesk/Capture.swift`、`windows/installer`。路径相对于 QuietDesk 根目录，先检查现有调用方和目标平台的真实入口。
 
+[Windows 本地验收入口、macOS 可行路径及回退](../rwp43-temporary-displays.md)
+
 ## 实施与交付
 
 1. Windows 先做可卸载的签名显示组件与会话租约；macOS 验证当前公开接口和可分发性；分开做无头画布、镜像和把第二台设备当扩展屏。
