@@ -144,17 +144,61 @@ func TestOrganizationIsolationMembershipAndDeletion(t *testing.T) {
 		t.Fatal("departed machine resolved as a tenant resource")
 	}
 	organizationWrite(t, c, organizationCommand(t, "assign-machine", oa, organizationBind(t, f, c)))
+	rejoinCode, _ := organizationInvite(t, c, oa)
+	organizationWrite(t, a, organizationAccept(t, rejoinCode))
+	organizationWrite(t, a, organizationCommand(t, "assign-machine", oa, ma))
+	dissolvedGroup := organizationCommand(t, "create-group", oa, "")
+	dissolvedGroup.Name = "Dissolved group"
+	move = organizationCommand(t, "move-machine", oa, ma)
+	move.GroupID = organizationWrite(t, c, dissolvedGroup)
+	organizationWrite(t, c, move)
 	if err := f.service.Accounts.Delete(t.Context(), candidate.ID, ""); err != nil {
 		t.Fatal(err)
 	}
 	if page := organizationList(t, b, ob, "machines", ""); len(page.Entries) != 1 || page.Entries[0].ID != mb {
 		t.Fatal("unrelated tenant changed on account deletion")
 	}
+	if got := organizationList(t, a, "", "organizations", ""); len(got.Entries) != 0 {
+		t.Fatal("deleting owner retained surviving member's organization")
+	}
+	survivorOrg := organizationCreate(t, a, "Survivor")
+	if got := organizationList(t, a, survivorOrg, "personal-machines", ""); len(got.Entries) != 1 || got.Entries[0].ID != ma {
+		t.Fatal("deleting owner changed surviving member's personal machine identity")
+	}
 	var remaining int
 	if err := f.db.QueryRow(`SELECT count(*) FROM organizations WHERE id=?`, oa).Scan(&remaining); err != nil || remaining != 0 {
 		t.Fatalf("deleting sole owner left organization behind: %d (%v)", remaining, err)
 	}
 	f.assertLogSafe(code)
+}
+
+type organizationWriteResult struct {
+	index, status int
+	err           error
+}
+
+func concurrentOrganizationWrites(t *testing.T, clients []*testclient.Client, commands []wire.OrganizationWriteRequest) <-chan organizationWriteResult {
+	t.Helper()
+	results := make(chan organizationWriteResult, len(clients))
+	start := make(chan struct{})
+	var ready sync.WaitGroup
+	ready.Add(len(clients))
+	for i, client := range clients {
+		go func() {
+			ready.Done()
+			<-start
+			res, err := client.Do(t.Context(), http.MethodPost, wire.APIPrefix+wire.OrganizationWritePath, commands[i])
+			status := 0
+			if err == nil {
+				status = res.StatusCode
+				res.Body.Close()
+			}
+			results <- organizationWriteResult{i, status, err}
+		}()
+	}
+	ready.Wait()
+	close(start)
+	return results
 }
 
 func TestOrganizationConcurrentInviteAndPagination(t *testing.T) {
@@ -166,29 +210,7 @@ func TestOrganizationConcurrentInviteAndPagination(t *testing.T) {
 	code, _ := organizationInvite(t, owner, org)
 	commands := []wire.OrganizationWriteRequest{organizationAccept(t, code), organizationAccept(t, code)}
 	clients := []*testclient.Client{a, b}
-	type response struct {
-		index, status int
-		err           error
-	}
-	results := make(chan response, 2)
-	start := make(chan struct{})
-	var ready sync.WaitGroup
-	ready.Add(2)
-	for i, client := range clients {
-		go func() {
-			ready.Done()
-			<-start
-			res, err := client.Do(t.Context(), http.MethodPost, wire.APIPrefix+wire.OrganizationWritePath, commands[i])
-			status := 0
-			if err == nil {
-				status = res.StatusCode
-				res.Body.Close()
-			}
-			results <- response{i, status, err}
-		}()
-	}
-	ready.Wait()
-	close(start)
+	results := concurrentOrganizationWrites(t, clients, commands)
 	accepted, rejected := -1, 0
 	for range 2 {
 		r := <-results
@@ -219,5 +241,54 @@ func TestOrganizationConcurrentInviteAndPagination(t *testing.T) {
 	if len(page.Entries) != organizations.PageSize || len(next.Entries) != 1 || next.Next != "" ||
 		next.Entries[0].ID <= page.Entries[len(page.Entries)-1].ID {
 		t.Fatalf("incorrect cursor: first count %d next %+v", len(page.Entries), next)
+	}
+}
+
+func TestOrganizationConcurrentOwnershipTransfer(t *testing.T) {
+	f := newFixture(t, false)
+	first, owner := organizationFixtureAccount(t, f, "transfer-owner", "user")
+	a, aDevice := organizationFixtureAccount(t, f, "transfer-first", "user")
+	b, bDevice := organizationFixtureAccount(t, f, "transfer-second", "user")
+	org := organizationCreate(t, owner, "Concurrent ownership")
+	for _, device := range []*testclient.Client{aDevice, bDevice} {
+		code, _ := organizationInvite(t, owner, org)
+		organizationWrite(t, device, organizationAccept(t, code))
+	}
+	before := organizationList(t, owner, org, "members", "").Organization.Revision
+	targets := []string{a.ID, b.ID}
+	commands := []wire.OrganizationWriteRequest{
+		organizationCommand(t, "transfer", org, a.ID),
+		organizationCommand(t, "transfer", org, b.ID),
+	}
+	results := concurrentOrganizationWrites(t, []*testclient.Client{owner, owner}, commands)
+	winner, rejected := -1, 0
+	for range 2 {
+		r := <-results
+		switch {
+		case r.err != nil:
+			t.Fatal(r.err)
+		case r.status == http.StatusOK && winner == -1:
+			winner = r.index
+		case r.status == http.StatusForbidden:
+			rejected++
+		default:
+			t.Fatalf("unexpected concurrent transfer response: %+v", r)
+		}
+	}
+	if winner == -1 || rejected != 1 {
+		t.Fatal("exactly one transfer must commit")
+	}
+	after := organizationList(t, owner, org, "members", "")
+	if after.Organization.OwnerID != targets[winner] || after.Organization.Role != wire.OrganizationAdmin ||
+		after.Organization.Revision <= before || len(after.Entries) != 3 {
+		t.Fatalf("invalid organization after transfer: %+v", after)
+	}
+	organizationWrite(t, owner, commands[winner])
+	if err := f.service.Accounts.Delete(t.Context(), first.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	newOwner := []*testclient.Client{aDevice, bDevice}[winner]
+	if got := organizationList(t, newOwner, org, "members", ""); got.Organization.Role != wire.OrganizationOwner || len(got.Entries) != 2 {
+		t.Fatalf("deleting former owner altered current ownership: %+v", got)
 	}
 }
