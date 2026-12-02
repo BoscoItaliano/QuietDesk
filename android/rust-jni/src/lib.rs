@@ -266,6 +266,7 @@ enum BridgeCommand {
         longest_edge: i64,
         frames_per_second: i64,
         megabits: i64,
+        preset_id: Option<String>,
     },
     SelectDisplay {
         display_id: u32,
@@ -353,6 +354,10 @@ struct BridgeViewerPlatform {
 }
 
 impl ViewerPlatform for BridgeViewerPlatform {
+    fn supports_quality_presets(&self) -> bool {
+        true
+    }
+
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
         self.video_capabilities.clone()
     }
@@ -1715,14 +1720,15 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
             longest_edge,
             frames_per_second,
             megabits,
-        } => send_one(
-            ViewerCommand::Quality(StreamSettings::new(
-                longest_edge,
-                frames_per_second,
-                megabits,
-            ))
-            .into(),
-        ),
+            preset_id,
+        } => {
+            let settings = StreamSettings::new(longest_edge, frames_per_second, megabits);
+            let command = match preset_id {
+                Some(id) => ViewerCommand::QualityPreset(settings, id),
+                None => ViewerCommand::Quality(settings),
+            };
+            send_one(command.into())
+        }
         BridgeCommand::SelectDisplay { display_id } => {
             send_one(ViewerCommand::SelectDisplay(display_id).into())
         }

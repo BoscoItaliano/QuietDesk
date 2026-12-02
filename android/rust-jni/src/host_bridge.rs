@@ -1532,6 +1532,10 @@ impl AndroidHostPlatform {
 }
 
 impl HostPlatform for AndroidHostPlatform {
+    fn supports_quality_presets(&self) -> bool {
+        true
+    }
+
     fn display_size(&mut self) -> Result<(u32, u32)> {
         let guard = self.instance.shared.lock().unwrap();
         Ok((guard.screen_width, guard.screen_height))

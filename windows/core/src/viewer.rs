@@ -86,6 +86,7 @@ pub enum ViewerCommand {
     /// The window lost the keyboard: the host lets go of every key and button.
     ReleaseInput,
     Quality(StreamSettings),
+    QualityPreset(StreamSettings, String),
     SelectDisplay(u32),
     RemoteAudio(bool),
     SendClipboard(String),
@@ -208,6 +209,9 @@ pub trait ViewerPlatform {
     fn tracks_tool_replies(&self) -> bool {
         false
     }
+    fn supports_quality_presets(&self) -> bool {
+        false
+    }
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
         ViewerVideoCapabilities::default()
     }
@@ -267,6 +271,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     pending_cursor: Option<(Uuid, Instant)>,
     stream: Option<VideoStreamState>,
     desired: StreamSettings,
+    desired_preset: Option<String>,
     video_capabilities: ViewerVideoCapabilities,
     applied_codec: VideoCodec,
     allow_hevc: bool,
@@ -331,6 +336,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         pending_cursor: None,
         stream: None,
         desired: quality,
+        desired_preset: None,
         applied_codec: VideoCodec::H264,
         allow_hevc: true,
         awaiting_h264: false,
@@ -673,8 +679,14 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn connected(&mut self, mut hello: Hello) -> Result<()> {
-        let tool_capabilities: &[SessionCapability] = if self.tracks_tool_replies { &[SessionCapability::PowerActionOutcome] } else { &[] };
-        self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), tool_capabilities);
+        let mut tool_capabilities = Vec::new();
+        if self.tracks_tool_replies {
+            tool_capabilities.push(SessionCapability::PowerActionOutcome);
+        }
+        if self.platform.supports_quality_presets() {
+            tool_capabilities.push(SessionCapability::QualityPreset);
+        }
+        self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), &tool_capabilities);
         if let Some(offer) = self.capabilities.initial_offer() {
             self.peer.send(&offer)?;
         }
@@ -1091,7 +1103,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         if self.stream.is_some_and(|stream| stream.settings == desired.settings) && self.applied_codec == desired.codec {
             return Ok(());
         }
-        self.send_selection(desired, false)
+        let mut request = StreamSettingsRequest::new(desired.settings);
+        request.set_preset_id(self.desired_preset.as_deref(), &self.capabilities);
+        self.send_settings(request, desired, false)
     }
 
     fn send_selection(&mut self, selection: Selection, automatic: bool) -> Result<()> {
@@ -1127,19 +1141,23 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         Ok(())
     }
 
+    fn choose_quality(&mut self, settings: StreamSettings, preset: Option<String>) -> Result<()> {
+        settings.validate_control_values()?;
+        if self.hello.is_some() {
+            let selection = self.selection(settings)?;
+            if let Some(adaptive) = &mut self.adaptive {
+                adaptive.choose(selection.settings.megabits, Instant::now());
+            }
+        }
+        self.desired = settings;
+        self.desired_preset = preset;
+        self.request_settings()
+    }
+
     fn command(&mut self, command: ViewerCommand) -> Result<()> {
         match command {
-            ViewerCommand::Quality(settings) => {
-                settings.validate_control_values()?;
-                if self.hello.is_some() {
-                    let selection = self.selection(settings)?;
-                    if let Some(adaptive) = &mut self.adaptive {
-                        adaptive.choose(selection.settings.megabits, Instant::now());
-                    }
-                }
-                self.desired = settings;
-                self.request_settings()
-            }
+            ViewerCommand::Quality(settings) => self.choose_quality(settings, None),
+            ViewerCommand::QualityPreset(settings, id) => self.choose_quality(settings, Some(id)),
             _ if self.hello.is_none() => Ok(()),
             ViewerCommand::Input(input) => self.queue_input(input, false),
             ViewerCommand::FlushPointer(input) => self.queue_input(*input, true),
@@ -1355,6 +1373,9 @@ mod tests {
     struct Decoder;
 
     impl ViewerPlatform for Decoder {
+        fn supports_quality_presets(&self) -> bool {
+            true
+        }
         fn video(&mut self, _: VideoPacket) -> Result<()> {
             Ok(())
         }
@@ -1371,6 +1392,60 @@ mod tests {
                 PeerEvent::RoundTrip(_) | PeerEvent::AssistanceInput(..) => {}
                 PeerEvent::Closed(error) => panic!("session ended before expected message: {error}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_preset_is_tagged_only_after_agreement() {
+        for negotiated in [false, true] {
+            let (left, right) = tokio::io::duplex(8192);
+            let (host, mut requests) = peer::spawn(left, PeerConfig::default());
+            let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+            let (input, commands) = mpsc::unbounded_channel();
+            let (_decoder, acks) = mpsc::unbounded_channel();
+            let initial = StreamSettings::new(1920, 30, 8);
+            let mut capabilities = SessionCapabilities::host(negotiated, &[SessionCapability::QualityPreset]);
+            let exchange = async {
+                let mut hello = serde_json::json!({
+                    "version": 1, "name": "host", "width": 1920, "height": 1080,
+                    "settings": initial, "canControl": false, "liveSettings": true,
+                    "initialStreamNegotiationV1": true
+                });
+                if negotiated {
+                    hello["capabilityNegotiationV1"] = true.into();
+                }
+                host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+                if negotiated {
+                    let offer = next(&mut requests).await;
+                    assert_eq!(offer.kind, MessageKind::CapabilityOffer);
+                    host.send(&capabilities.receive(&offer.payload).unwrap().unwrap()).unwrap();
+                }
+                let first: StreamSettingsRequest = next(&mut requests).await.read_json().unwrap();
+                let applied = StreamSettingsResult {
+                    id: first.id,
+                    state: VideoStreamState { settings: initial, width: 1920, height: 1080 },
+                    codec: None,
+                    chroma_subsampling: None,
+                    restarts_stream: None,
+                    error: None,
+                };
+                host.send(&Message::json(MessageKind::StreamSettingsResult, &applied).unwrap()).unwrap();
+                let chosen = StreamSettings::new(1920, 30, 4);
+                input.send(ViewerCommand::QualityPreset(chosen, "android.smooth".into())).unwrap();
+                let request = next(&mut requests).await;
+                let body: serde_json::Value = request.read_json().unwrap();
+                let request: StreamSettingsRequest = request.read_json().unwrap();
+                assert_eq!(request.settings, StreamSettings::new(1920, 30, 3));
+                assert_eq!(body["presetID"].as_str(), negotiated.then_some("android.smooth"));
+                input.send(ViewerCommand::Disconnect).unwrap();
+            };
+            let mut platform = Decoder;
+            let (end, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(run(viewer, incoming, &mut platform, initial, commands, acks), exchange)
+            })
+            .await
+            .unwrap();
+            assert!(end.local_stop);
         }
     }
 

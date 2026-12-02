@@ -115,7 +115,22 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
     private static final String IME_SENTINEL = "\u200B";
     private static final int REQ_PICK_SEND_FILES = 401;
-    private static final long[] QUALITY_PRESETS = {4, 8, 15, 30};
+    private enum BitratePreset {
+        SMOOTH("流畅", 4, "android.smooth"),
+        HD("高清", 8, "android.hd"),
+        ULTRA_HD("超清", 15, "android.ultraHD"),
+        ORIGINAL("原画", 30, "android.original");
+
+        final String title;
+        final long megabits;
+        final String id;
+
+        BitratePreset(String title, long megabits, String id) {
+            this.title = title;
+            this.megabits = megabits;
+            this.id = id;
+        }
+    }
 
     private static final long FLAG_CONTROL = (1L << 18) | 0x01L;
     private static final long FLAG_SHIFT = (1L << 17) | 0x02L;
@@ -2040,8 +2055,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void openOperationsPage(OperationsPage page) {
         if (page == OperationsPage.DISPLAY && operationsPage != OperationsPage.RESOLUTION) {
             customBitrate = true;
-            for (long preset : QUALITY_PRESETS) {
-                if (appliedMbps == preset) customBitrate = false;
+            for (BitratePreset preset : BitratePreset.values()) {
+                if (appliedMbps == preset.megabits) customBitrate = false;
             }
         }
         operationsPage = page;
@@ -2234,9 +2249,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 quality.addView(sliderRow);
             } else {
                 int selected = -1;
-                for (int i = 0; i < QUALITY_PRESETS.length; i++) if (QUALITY_PRESETS[i] == appliedMbps) selected = i;
-                LinearLayout presets = SessionWidgets.segments(this, new String[] {"流畅\n4M", "高清\n8M", "超清\n15M", "原画\n30M"},
-                        selected, index -> sendQuality(appliedLongestEdge, appliedFps, QUALITY_PRESETS[index]));
+                BitratePreset[] choices = BitratePreset.values();
+                String[] labels = new String[choices.length];
+                for (int i = 0; i < choices.length; i++) {
+                    BitratePreset choice = choices[i];
+                    labels[i] = choice.title + "\n" + choice.megabits + "M";
+                    if (choice.megabits == appliedMbps) selected = i;
+                }
+                LinearLayout presets = SessionWidgets.segments(this, labels, selected, index -> {
+                    BitratePreset choice = choices[index];
+                    sendQuality(appliedLongestEdge, appliedFps, choice.megabits, choice.id);
+                });
                 LinearLayout.LayoutParams presetParams = new LinearLayout.LayoutParams(-1, dp(58));
                 presetParams.setMargins(dp(5), 0, dp(5), dp(5));
                 quality.addView(presets, presetParams);
@@ -2293,12 +2316,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void sendQuality(long edge, long fps, long mbps) {
+        sendQuality(edge, fps, mbps, null);
+    }
+
+    private void sendQuality(long edge, long fps, long mbps, String presetId) {
         try {
             JSONObject cmd = new JSONObject();
             cmd.put("op", "quality");
             cmd.put("longestEdge", edge);
             cmd.put("framesPerSecond", fps);
             cmd.put("megabits", mbps);
+            cmd.put("presetId", presetId);
             NativeBridge.viewerCommand(sessionHandle, cmd.toString());
         } catch (JSONException ignored) {}
     }

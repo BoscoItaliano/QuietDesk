@@ -301,6 +301,10 @@ impl HostCursor {
 
 /// What a host needs from its machine. The session calls these from one task, never concurrently.
 pub trait HostPlatform {
+    fn supports_quality_presets(&self) -> bool {
+        false
+    }
+
     fn desktop_status(&self) -> std::result::Result<(), DesktopWait> {
         Ok(())
     }
@@ -863,7 +867,14 @@ impl<P: HostPlatform> HostSession<'_, P> {
             host_platform: self.platform.host_platform().map(str::to_owned),
         }
         .announce_capabilities()?;
-        self.capabilities = SessionCapabilities::host(advertised, if self.assist.is_some() { &[SessionCapability::SessionPermissions] } else { &[] });
+        let implemented: &[SessionCapability] = if self.assist.is_some() {
+            &[SessionCapability::SessionPermissions]
+        } else if self.platform.supports_quality_presets() {
+            &[SessionCapability::QualityPreset]
+        } else {
+            &[]
+        };
+        self.capabilities = SessionCapabilities::host(advertised, implemented);
         self.peer.send(&hello)?;
         Ok(initial)
     }
