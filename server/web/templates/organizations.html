@@ -34,6 +34,7 @@
     <a href="{{organizationURL $org.ID "members" "" ""}}"{{if eq $d.View "members"}} aria-current="page"{{end}}>成员</a>
     {{if $org.Role.Manages}}<a href="{{organizationURL $org.ID "invites" "" ""}}"{{if eq $d.View "invites"}} aria-current="page"{{end}}>邀请</a>{{end}}
     {{if $org.Role.Manages}}<a href="{{organizationURL $org.ID "deployment" "" ""}}"{{if eq $d.View "deployment"}} aria-current="page"{{end}}>设备入组</a>{{end}}
+    <a href="/me/organizations/{{$org.ID}}/helpdesk">服务台</a>
     {{if $org.Role.Manages}}<a href="/me/organizations/{{$org.ID}}/activity">审计与管理令牌</a>{{end}}
   </nav>
   <p>{{organizationRole $org.Role}}</p>

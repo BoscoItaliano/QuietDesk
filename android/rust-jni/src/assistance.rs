@@ -61,6 +61,8 @@ impl Status {
     fn ended(&self) -> DeskError {
         DeskError::invalid(match self.reason.as_deref() {
             Some("host_denied") => "求助者拒绝了邀请",
+            Some("helpdesk_transferred") => "工单已转派。请提交新邀请并重新确认技术员。",
+            Some("helpdesk_closed" | "helpdesk_cancelled") => "工单已结束，协助授权已撤销。",
             Some("participant_revoked") => "邀请已撤回",
             Some("participant_ended") => "协助已结束",
             Some("technician_unavailable") => "技术员已离线",
