@@ -105,8 +105,8 @@ impl PeerHandle {
         let _ = self.outgoing.send(Outgoing::Close(None));
     }
 
-    /// Discards queued media when its parent connection ends or rejects this channel.
-    pub(crate) fn abort(&self) {
+    /// Discards queued messages and closes the transport immediately.
+    pub fn abort(&self) {
         self.abort.send_replace(true);
     }
 

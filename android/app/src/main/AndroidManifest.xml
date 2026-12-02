@@ -57,6 +57,12 @@
             android:exported="false" />
 
         <activity
+            android:name="local.quietdesk.mobile.session.AssistanceActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
             android:name="local.quietdesk.mobile.session.SessionActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
             android:exported="false"
