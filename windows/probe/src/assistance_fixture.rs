@@ -86,6 +86,11 @@ pub async fn run() -> Result<()> {
                 Some("withdraw") => {
                     let _ = command.send(HostCommand::AllowControl(false));
                 }
+                Some("extend") => {
+                    if scope.gate.renew(Instant::now() + Duration::from_secs(30)) {
+                        emit(json!("extended"));
+                    }
+                }
                 Some("end") => break,
                 _ => {}
             }

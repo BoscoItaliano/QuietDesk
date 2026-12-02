@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,7 +25,21 @@ func TestTemporaryAssistMobileViewer(t *testing.T) {
 		t.Skip("mobile assistance subprocess fixtures")
 	}
 
-	f, pin := pinnedAccountFixture(t)
+	var stall atomic.Bool
+	resume := make(chan struct{})
+	f, pin := pinnedAccountFixture(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == wire.APIPrefix+wire.AssistDevicePath && stall.Load() {
+				select {
+				case <-r.Context().Done():
+				case <-resume:
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
 	if err := config.Update(t.Context(), f.db, func(s *config.Settings) error {
 		s.TemporaryAssist = true
 		return nil
@@ -35,9 +51,13 @@ func TestTemporaryAssistMobileViewer(t *testing.T) {
 	if _, err := f.service.Accounts.CreateAdmin(t.Context(), accounts.NewAccount{Username: user, Password: password}); err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"denial", "timeout", "logout", "viewing"} {
+	modes := []string{"denial", "timeout", "logout", "viewing", "lease"}
+	if os.Getenv("QUIETDESK_ASSIST_ANDROID_UI") == "1" {
+		modes = []string{"denial", "viewing", "background"}
+	}
+	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 			defer cancel()
 			guestKernel := openKernel(t, "", "Mobile assistance guest fixture")
 			if _, err := guestKernel.SetServer(ctx, f.url, pin); err != nil {
@@ -51,7 +71,8 @@ func TestTemporaryAssistMobileViewer(t *testing.T) {
 			viewer, viewerIn, viewerOut := startMobileAssistProcess(t, ctx, viewerPath, filepath.Join(t.TempDir(), "account"))
 			config := map[string]string{"url": f.url, "pin": pin, "user": user, "password": password, "mode": mode, "relay": relay}
 			var invite string
-			if mode != "viewing" {
+			createFromViewer := mode == "viewing" || mode == "lease" || mode == "background"
+			if !createFromViewer {
 				create, err := kernel.NewAssistInvitation()
 				if err != nil {
 					t.Fatal(err)
@@ -64,7 +85,7 @@ func TestTemporaryAssistMobileViewer(t *testing.T) {
 			if err := viewerIn.Encode(config); err != nil {
 				t.Fatal(err)
 			}
-			if mode == "viewing" {
+			if createFromViewer {
 				created := readMobileAssistEvent(t, viewerOut)
 				claim, err := guest.Request(ctx, wire.AssistRequest{Action: wire.AssistClaim, Code: created})
 				if err != nil {
@@ -114,9 +135,42 @@ func TestTemporaryAssistMobileViewer(t *testing.T) {
 			}
 			assertMobileAssistEvent(t, hostOut, "ready")
 			assertMobileAssistEvent(t, viewerOut, "viewing")
+			if mode == "background" {
+				assertMobileAssistEvent(t, viewerOut, "background")
+				waitIDCondition(t, "backgrounded viewer closes the invitation", func() bool {
+					reply, err := guest.Request(ctx, wire.AssistRequest{Action: wire.AssistStatus, Invite: invite})
+					return err == nil && !reply.State.Live() && reply.Handoff == nil
+				})
+				if err := viewer.Wait(); err != nil {
+					t.Fatal(err)
+				}
+				if err := host.Wait(); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
 			expectNoMobileAssistEvent(t, hostOut)
 			if _, err := guest.Request(ctx, wire.AssistRequest{Action: wire.AssistConnected, Invite: invite}); err != nil {
 				t.Fatal(err)
+			}
+			if mode == "lease" {
+				if err := hostIn.Encode("extend"); err != nil {
+					t.Fatal(err)
+				}
+				assertMobileAssistEvent(t, hostOut, "extended")
+				stall.Store(true)
+				defer func() {
+					stall.Store(false)
+					close(resume)
+				}()
+				assertMobileAssistEvent(t, viewerOut, "lease")
+				if err := viewer.Wait(); err != nil {
+					t.Fatal(err)
+				}
+				if err := host.Wait(); err != nil {
+					t.Fatal(err)
+				}
+				return
 			}
 			if err := hostIn.Encode("control"); err != nil {
 				t.Fatal(err)
@@ -188,7 +242,7 @@ func readMobileAssistEvent(t *testing.T, events <-chan string) string {
 			return event
 		}
 		t.Fatal("native mobile assistance fixture exited")
-	case <-time.After(60 * time.Second):
+	case <-time.After(100 * time.Second):
 		t.Fatal("timed out waiting for native mobile assistance")
 	}
 	return ""

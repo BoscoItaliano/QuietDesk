@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 import QuietDeskCore
 
@@ -60,6 +59,14 @@ struct MobileAssistanceChecks {
         viewer.stage.click(normX: 0.5, normY: 0.5)
         viewer.stage.tapKey(0)
         emit("viewing")
+        if input["mode"] == "lease" {
+            try await until { !viewer.running }
+            guard viewer.status == "协助授权已过期", viewer.stage.mailbox.takeLatest() == nil else {
+                throw DeskError.invalid("The stalled account poll did not expire the video lease")
+            }
+            emit("lease")
+            return
+        }
 
         try await until { viewer.stage.effectiveCanControl }
         viewer.stage.tapKey(0)
