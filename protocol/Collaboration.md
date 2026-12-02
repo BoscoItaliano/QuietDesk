@@ -1,6 +1,6 @@
 # RWP-33 collaboration v1
 
-IDs and limits are registered in [registry.json](registry.json). All five messages travel on the authenticated, reliable control connection. An endpoint advertises each capability only after its platform handlers can commit and release that feature. These IDs are currently offered only by isolated fixtures. Hello stays unchanged. A legacy Hello or a missing capability intersection leaves the extension disabled.
+IDs and limits are registered in [registry.json](registry.json). All five messages travel on the authenticated, reliable control connection. An endpoint advertises each capability only after its platform handlers can commit and release that feature. Hello stays unchanged. A legacy Hello or a missing capability intersection leaves the extension disabled.
 
 ## Admission and ownership
 
@@ -42,7 +42,7 @@ On physical release, microphone authorization withdrawal, OS interruption, or se
 
 - RWP-34 routes annotation to the SwiftUI/AppKit canvas and voice to separate AVAudio capture and playback. Use native pen injection only with verified platform support.
 - RWP-35 routes accepted snapshots through the Win32 canvas and native injection owner. The Rust core is also shared by the Android JNI layer. A platform advertises only lanes it has wired.
-- RWP-36 maps iPad Pencil and native touches through the active display transform. The legacy mouse mapping remains available. Mark iOS broadcast hosts according to their actual supported input policy.
+- RWP-36 maps annotation, iPad Pencil and native touches through the active SwiftUI/UIKit stage. iOS 17.4 or later uses the display renderer to match the displayed pixel buffer to its media stream. Earlier versions retain legacy mouse mapping and can negotiate independent voice. iOS broadcast hosts do not offer surface or voice lanes.
 
 Run `bash scripts/run-collaboration-protocol-checks.sh` on macOS with the Rust toolchain specified in `windows/Cargo.toml`. The harness consumes committed samples and independently emits fresh frames in both languages. The checks exercise protocol effects with synthetic actors, normalized coordinates and a fixed Opus silence packet. They require no microphone, system input, app session or user data. Platform-specific hardware and transport acceptance belong to the downstream cards.
 
