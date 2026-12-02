@@ -16,7 +16,7 @@
 | [RWP-06　锁屏、登录及重启后的会话恢复](cards/RWP-06.md) | Windows | RWP-01、RWP-05 | 源端状态隔离已合并；Windows VM 状态机已验，真实 UAC/用户切换待验 |
 | [RWP-07　机器身份、可见性和撤销](cards/RWP-07.md) | Windows | RWP-04、RWP-06 | 机器登记、撤销和租约已合入；SCM/SID/DPAPI 重启等本机行为待验 |
 | [RWP-08　服务更新、回滚和卸载](cards/RWP-08.md) | Windows | RWP-07 | 已合入，双架构编译、升级回退和首次安装中断恢复已测；真实 UAC/SCM 待验 |
-| [RWP-09　隐私屏、静音、结束锁屏和本地控制](cards/RWP-09.md) | Windows | RWP-01、RWP-05 | 开发中，Windows 会话效果及本机恢复 |
+| [RWP-09　隐私屏、静音、结束锁屏和本地控制](cards/RWP-09.md) | Windows | RWP-01、RWP-05 | 锁屏选项、现场静音与可退出隐私屏已合入；物理屏幕、音量恢复及系统锁定待验 |
 | [RWP-10　Rust 主控画质协商](cards/RWP-10.md) | 协议 | RWP-01 | 画质协商已验；物理高刷待验 |
 | [RWP-11　Windows HEVC 与高刷新率](cards/RWP-11.md) | 媒体 | RWP-10 | HEVC 双端接入与回退已合并；仍限 60 fps，暂无高刷实机 |
 | [RWP-12　Windows 主控工具与线路入口补差](cards/RWP-12.md) | Windows | RWP-01 | 工具已合并；Win11 ARM64 隔离 VM 及 x64 模拟执行已验 |
@@ -24,7 +24,7 @@
 | [RWP-14　macOS 重启后可达性与登录态交接](cards/RWP-14.md) | Apple | RWP-04、RWP-13 | 机器心跳及登录后交接已合并，真实双架构系统批准待验 |
 | [RWP-15　Android 传统配对、组网发布与画质补差](cards/RWP-15.md) | 移动 | RWP-10 | 传统配对与组网发布已合并；厂商物理机待验 |
 | [RWP-16　Authenticode、macOS 公证与交付身份](cards/RWP-16.md) | 发行 | RWP-03 | 自愿启用的签名与公证流程已合并；正式发布身份及公证待验 |
-| [RWP-17　桌面可接入性与发行验收](cards/RWP-17.md) | 质量 | RWP-05、RWP-06、RWP-07、RWP-08、RWP-09、RWP-11、RWP-12、RWP-14、RWP-15、RWP-16 | 待领取 |
+| [RWP-17　桌面可接入性与发行验收](cards/RWP-17.md) | 质量 | RWP-05、RWP-06、RWP-07、RWP-08、RWP-09、RWP-11、RWP-12、RWP-14、RWP-15、RWP-16 | 开发中，受管桌面与发行门槛验收 |
 
 ## B　日常协助与设备目录
 
@@ -34,14 +34,14 @@
 | [RWP-19　macOS 会话工具与本地录制](cards/RWP-19.md) | Apple | RWP-02、RWP-18 | Mac 会话工具、iOS↔Mac 回环与本地录制已合入；真实权限/电源操作待验 |
 | [RWP-20　Windows 会话工具与本地录制](cards/RWP-20.md) | Windows | RWP-12、RWP-18 | 已合入，双架构编译、录制分段与撤权回执已验；Windows 原生 UI 待验 |
 | [RWP-21　iOS/iPadOS 会话工具](cards/RWP-21.md) | 移动 | RWP-02、RWP-18 | iOS/iPadOS 模拟器已验，导出目标与物理机等场景待验 |
-| [RWP-22　Android 会话工具](cards/RWP-22.md) | 移动 | RWP-15、RWP-18 | Android 分支和双模拟器验收已交回，正在与 RWP-20 合并 Rust 会话核心 |
+| [RWP-22　Android 会话工具](cards/RWP-22.md) | 移动 | RWP-15、RWP-18 | 已合入共用 Rust 核心，双角色互通、拒录零写入及 Android 模拟器已验 |
 | [RWP-23　跨网唤醒请求、同网代理与回执](cards/RWP-23.md) | 服务端 | RWP-04 | 服务端与隔离网络代发已验，真实网卡唤醒待验 |
 | [RWP-24　个人地址簿同步与冲突](cards/RWP-24.md) | 服务端 | RWP-04 | 服务端、内核与冲突处理已验收 |
 | [RWP-25　Apple 设备列表、同步与唤醒](cards/RWP-25.md) | Apple | RWP-23、RWP-24 | 已合入，Apple 目录、离线冲突和唤醒阶段通过专项，真实设备唤醒待验 |
 | [RWP-26　Windows 与 Android 设备列表](cards/RWP-26.md) | 移动 | RWP-23、RWP-24 | 已合入，Windows/Android 目录与唤醒桥接通过专项，真实网卡待验 |
 | [RWP-27　一次性临时协助邀请](cards/RWP-27.md) | 服务端 | 可直接开始 | 已验收服务端与内核，原生交互归 28 |
 | [RWP-28　临时协助精简包与主控入口](cards/RWP-28.md) | 桌面 | RWP-27、RWP-18 | Windows/Mac 求助、Mac 及移动主控均已合并；完整 iOS UI 与物理跨端待验 |
-| [RWP-29　日常协助里程碑联调](cards/RWP-29.md) | 质量 | RWP-19、RWP-20、RWP-21、RWP-22、RWP-25、RWP-26、RWP-28 | 待领取 |
+| [RWP-29　日常协助里程碑联调](cards/RWP-29.md) | 质量 | RWP-19、RWP-20、RWP-21、RWP-22、RWP-25、RWP-26、RWP-28 | 隔离协助与家庭设备里程碑已合入，原生界面从物理唤醒到挂断待验 |
 
 ## C　多人、多屏与会话工具
 
@@ -50,7 +50,7 @@
 | [RWP-30　macOS 多会话与控制权](cards/RWP-30.md) | Apple | RWP-13、RWP-18 | 开发中，Mac 多观看者及控制权交接 |
 | [RWP-31　Windows 多会话调度](cards/RWP-31.md) | Windows | RWP-18、RWP-07 | 待领取 |
 | [RWP-32　同一主机多屏同时分窗](cards/RWP-32.md) | 桌面 | RWP-30、RWP-31 | 待领取 |
-| [RWP-33　标注、反向语音与精细输入契约](cards/RWP-33.md) | 协议 | RWP-18 | 待领取 |
+| [RWP-33　标注、反向语音与精细输入契约](cards/RWP-33.md) | 协议 | RWP-18 | 开发中，双核心标注、音轨和笔触契约 |
 | [RWP-34　Mac 标注、通话与数位笔](cards/RWP-34.md) | Apple | RWP-02、RWP-30、RWP-33 | 待领取 |
 | [RWP-35　Win32 标注、通话、压感与触摸](cards/RWP-35.md) | Windows | RWP-31、RWP-33 | 待领取 |
 | [RWP-36　iPad Pencil、移动标注与对讲](cards/RWP-36.md) | 移动 | RWP-02、RWP-33 | 待领取 |
@@ -191,6 +191,10 @@
 - **25 / 26** 在 `c6b55b5`、`c5d48fb` 合入。四端按稳定引用保存地址簿，离线冲突需用户选择。站点代理上报已发包之后，目标须自行报告在线。Apple 界面模型和 Win/Android 桥接、账户分域及重试已用合成数据验证。[站点与回执](wake-relay.md)
 - **47** 在 `8eea116` 合入。迁移 022 保留个人目录，新增组织成员、组、设备和所有权。服务端与迁移专项已复跑竞态检查。账号所有者删号将解散仍由其拥有的组织，移交后可保留组织。[组织 API 和删除语义](../account/12-organizations.md)
 - **62** 在 `fcdc127` 合入。集成源码通过 Chrome 与 WebKit 的文件分块、取消、重试、逐项撤权、剪贴板手动输入及模拟多屏回环。系统声音用合成静音 Opus 验证，真实采音、物理多屏及系统文件面板仍待现场验证。[网页功能与验证范围](browser-host-pairing.md)
+
+- **20 / 22** 的共用 Rust 会话核心在 `dbb5749` 合入。Windows 与 Android 两端互换主控/被控，实测双向聊天、摘要许可与撤回、拒录后持续收帧且零写入。Android 的账户回归在正常脚本入口通过，涵盖账户登录、Swift 控制、独立映射和移除设备。
+- **09** 的本机结束锁屏选择在 `0b753e4` 合入，现场同意的静音与可见隐私窗口在 `e58bc36` 合入。原端点不可访问、硬件音频回传无法核实、显示/采集路径不支持等情况分别受限。Windows 实机上的实际声音、显示器和恢复过程待验。
+- **29** 在 `fba8d15` 合入。无账号访客使用一次性协助码，家庭设备从已登记身份和站点唤醒进入普通会话。原生物理唤醒、真实操作系统许可与旧版客户端的整条过程仍待实机。[专项矩阵](cards/RWP-29.md)
 
 ## 领取登记
 
