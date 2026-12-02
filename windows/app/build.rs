@@ -128,6 +128,9 @@ fn main() {
             .expect("building the embedded Tailscale node requires Go");
         assert!(status.success(), "building the embedded Tailscale node failed");
         let file_version = format!("QD_FILE_VERSION={},{}", version.replace('.', ","), build);
-        embed_resource::compile("resources/app.rc", [file_version]).manifest_required().expect("the application resources compile");
+        // Unit tests also call TaskDialogIndirect, which requires common controls v6.
+        embed_resource::compile_for_everything("resources/app.rc", [file_version])
+            .manifest_required()
+            .expect("the application resources compile");
     }
 }
