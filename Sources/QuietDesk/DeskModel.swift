@@ -501,6 +501,11 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var reconnectWait: ReconnectWait?
     @Published var lastDisconnect = UserDefaults.standard.string(forKey: "lastDisconnect") ?? ""
     @Published var clipboardEnabled = UserDefaults.standard.object(forKey: "clipboardEnabled") as? Bool ?? true
+    lazy var managedMac = ManagedMacLifecycle()
+    @Published private(set) var managedMacRecovery = ManagedMacRecovery()
+    func cancelManagedMacRecovery() { managedMacRecovery.cancel() }
+    var managedMacSharingReady: Bool { active && hostListenerReady }
+
     @Published var loginEnabled = LaunchSettings.enabled
     @Published var loginNeedsApproval = LaunchSettings.needsApproval
     @Published var autoStartSharing = UserDefaults.standard.bool(forKey: "autoStartSharing") {
@@ -1138,9 +1143,10 @@ final class DeskModel: ObservableObject, Identifiable {
         if !enabled { inputStatus = "Caps Lock 转发已关闭" }
     }
 
-    func refreshPermissions(checkScreenCapture: Bool = false, retryCapsLock: Bool = false) {
+    func refreshPermissions(checkScreenCapture: Bool = false, retryCapsLock: Bool = false,
+                            managedDesktop: ManagedMacDesktop? = nil) {
         permissionGuide?.refreshStatus()
-        let accessibility = AXIsProcessTrusted()
+        let accessibility = managedDesktop?.accessibility ?? AXIsProcessTrusted()
         let inputMonitoring = mode == .viewer && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
         if localAccessibility != accessibility || localInputMonitoring != inputMonitoring {
             DiagnosticLog.shared.record(.permissionChanged, role: diagnosticRole,
@@ -1149,7 +1155,7 @@ final class DeskModel: ObservableObject, Identifiable {
         if localAccessibility != accessibility { localAccessibility = accessibility }
         if localInputMonitoring != inputMonitoring { localInputMonitoring = inputMonitoring }
         if checkScreenCapture, mode == .host {
-            let allowed = CGPreflightScreenCaptureAccess()
+            let allowed = managedDesktop?.screenRecording ?? CGPreflightScreenCaptureAccess()
             if localScreenRecording != allowed {
                 DiagnosticLog.shared.record(.permissionChanged, role: .host, values: [.screenRecordingGranted: allowed ? 1 : 0])
             }
@@ -2122,6 +2128,9 @@ final class DeskModel: ObservableObject, Identifiable {
 
     /// Called after the host preparation task has selected an allowed capture display.
     func startPreparedHostListener(_ config: HostListenerConfiguration) throws {
+        if managedMac.recoveryEnabled, !managedMac.permitsSharing {
+            throw DeskError.invalid("等待现场解锁或批准屏幕录制")
+        }
         if config.manualKey == nil && !canShareWithoutManualCode { throw DeskError.invalid("账号共享已停止") }
         let requested = hostingRequested
         hostingRequested = true
@@ -2140,6 +2149,12 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func startHosting(interactive: Bool = true) {
         guard !active, !working, !systemSleeping else { return }
+        if managedMac.recoveryEnabled, managedMac.currentSession != .foreground {
+            managedMacRecovery.suspend(resume: !interactive)
+            status = "等待现场解锁"
+            return
+        }
+        managedMacRecovery.cancel()
         deferredAccountAutoStart = false
         prepareHostCode()
         guard !hostCode.isEmpty || canShareWithoutManualCode else {
@@ -2154,6 +2169,7 @@ final class DeskModel: ObservableObject, Identifiable {
             let config = try hostListenerConfiguration()
             guard CGPreflightScreenCaptureAccess() else {
                 localScreenRecording = false
+                if managedMac.recoveryEnabled { managedMacRecovery.suspend(resume: !interactive) }
                 let failure = DeskError.invalid("请在系统设置中允许屏幕录制，权限实际生效后再开启共享")
                 recordDiagnosticFailure(.hostStopped, error: failure)
                 status = "共享未启动：\(failure.localizedDescription)"
@@ -2457,6 +2473,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private var mayAcceptAccountHandshake: Bool {
         active && hostingRequested && hostListenerReady && !systemSleeping && !hostRestartingForUpdate
+            && (!managedMac.recoveryEnabled || managedMac.permitsSharing)
     }
 
     private var mayRequestAccountApproval: Bool {
@@ -3025,7 +3042,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             relayTransportV1: true, relayDeviceID: platformRelayed ? platformRegistration?.deviceID
                                 : (self.relayEnabled ? UUID(uuidString: self.relayDeviceID) : nil),
                             sessionLockV1: true,
-                            adaptiveVideoV1: true, sessionUnlockV1: true, screenLocked: ScreenLockState.isLockedOnConsole,
+                            adaptiveVideoV1: true, sessionUnlockV1: !managedMac.recoveryEnabled, screenLocked: ScreenLockState.isLockedOnConsole,
                             higherFrameRateVideoV1: true, preferredHigherFrameRateSettings: preferredSettings,
                             displayDimmingV1: true, builtInDisplayDimmable: host.effects?.canDimBuiltInDisplay == true,
                             sessionTerminationV1: true, desktopActionsV1: true,
@@ -6895,6 +6912,11 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func applyHostUnlock(_ request: SessionUnlockRequest, peer: Peer) {
         let host = hostSession
+        if managedMac.recoveryEnabled {
+            if let reply = try? Wire.json(.sessionUnlockResult, SessionUnlockResult(id: request.id, outcome: .failed,
+                error: "等待现场解锁")) { peer.send(reply) }
+            return
+        }
         if !hostAllowsRemoteControl {
             if let reply = try? Wire.json(.sessionUnlockResult, SessionUnlockResult(id: request.id, outcome: .failed,
                 error: "被控端已设为仅允许观看，禁止远端自动输入锁屏密码")) { peer.send(reply) }
@@ -8181,7 +8203,26 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         guard !initialLaunchHandled else { return }
         initialLaunchHandled = true
-        if autoStartSharing, mode == .host { restoreAutomaticSharing() }
+        guard mode == .host else { return }
+        managedMac.observe { [weak self] in self?.managedMacDesktopChanged() }
+        if autoStartSharing { restoreAutomaticSharing() }
+    }
+
+    private func managedMacDesktopChanged() {
+        guard let desktop = managedMac.desktop else {
+            managedMacRecovery.cancel()
+            return
+        }
+        refreshPermissions(checkScreenCapture: true, managedDesktop: desktop)
+        if !desktop.permitsSharing {
+            let resume = hostingRequested || active || working || deferredAccountAutoStart
+            if resume {
+                stop(reason: "等待现场解锁或批准屏幕录制")
+                managedMacRecovery.suspend(resume: true)
+            }
+        } else if managedMacRecovery.consume(ifReady: !systemSleeping) {
+            restoreAutomaticSharing()
+        }
     }
 
     func prepareShowWindow() {
@@ -8256,6 +8297,9 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func systemDidWake() {
         systemSleeping = false
+        if mode == .host, managedMac.recoveryEnabled {
+            managedMac.refresh()
+        }
         refreshPermissions(checkScreenCapture: mode == .host, retryCapsLock: true)
         // A host left idle across sleep keeps its listener. Rebuild it: ScreenCaptureKit and a socket
         // that slept for a long time do not reliably resume, which is what forces a manual relaunch.
@@ -8267,6 +8311,9 @@ final class DeskModel: ObservableObject, Identifiable {
                 hostingRequested = true
             }
             startHosting(interactive: false)
+        } else if mode == .host, managedMac.recoveryEnabled,
+                  managedMacRecovery.consume(ifReady: managedMac.desktop?.permitsSharing == true) {
+            restoreAutomaticSharing()
         } else if let target, active || working || reconnecting {
             if expireHostUpdateWaitIfNeeded() { return }
             reconnectTask?.cancel()
@@ -8609,6 +8656,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func stop(reason: String? = nil, exitFullScreen: Bool = true) {
+        managedMacRecovery.cancel()
         clearHostUpdateWait()
         let report: ConnectionDiagnosticReport?
         if let diagnostics = connectionDiagnostics {

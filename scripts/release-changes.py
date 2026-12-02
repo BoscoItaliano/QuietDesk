@@ -185,6 +185,9 @@ def classify_path(path: str) -> tuple[frozenset[str], str]:
     if normalized in ALL_TARGET_EXACT_FILES:
         return ALL_TARGETS, "shared release metadata/license"
 
+    if normalized.startswith("account/cmd/quietdesk-managed-mac/"):
+        return frozenset({"macos"}), "macOS managed heartbeat"
+
     # Shared across all 4 clients + Account Server
     if normalized.startswith("account/"):
         return CLIENT_AND_SERVER_SET, "shared account module"

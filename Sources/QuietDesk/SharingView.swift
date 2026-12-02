@@ -909,6 +909,8 @@ struct SharingView: View {
                 }
             }
 
+            ManagedMacSettings(model: model, lifecycle: model.managedMac, account: model.services.account)
+
             SharingInlineHelp(
                 "后台共享说明",
                 expanded: $showBackgroundDetails,

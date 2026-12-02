@@ -74,6 +74,7 @@ else
 fi
 
 codesign --force "${sign_args[@]}" "$APP/Contents/Helpers/QuietDeskTailnet"
+codesign --force "${sign_args[@]}" "$APP/Contents/Helpers/QuietDeskManagedMac"
 if [[ -n "${app_entitlements:-}" ]]; then
     codesign --force "${sign_args[@]}" --entitlements "$app_entitlements" "$APP"
 else

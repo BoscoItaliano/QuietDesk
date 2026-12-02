@@ -7,7 +7,11 @@ import QuietDeskCore
 enum ScreenLockState {
     static var isLockedOnConsole: Bool {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
-        return session?["CGSSessionScreenIsLocked"] as? Bool == true && session?["kCGSSessionOnConsoleKey"] as? Bool == true
+        return isLocked(session) && session?["kCGSSessionOnConsoleKey"] as? Bool == true
+    }
+
+    static func isLocked(_ session: [String: Any]?) -> Bool {
+        session?["CGSSessionScreenIsLocked"] as? Bool == true
     }
 }
 

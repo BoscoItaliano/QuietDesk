@@ -31,8 +31,9 @@ else
 fi
 BINARIES=()
 TAILNET_BINARIES=()
+MANAGED_BINARIES=()
 for TARGET_ARCH in "${ARCHES[@]}"; do
-  swift build --product QuietDesk -c release --arch "$TARGET_ARCH" --scratch-path "$BUILD_ROOT" --disable-sandbox \
+  swift build --jobs "${QUIETDESK_SWIFT_JOBS:-2}" --product QuietDesk -c release --arch "$TARGET_ARCH" --scratch-path "$BUILD_ROOT" --disable-sandbox \
     --cache-path "$BUILD_ROOT/cache" --config-path "$BUILD_ROOT/config" --security-path "$BUILD_ROOT/security"
   BIN_DIR="$(swift build -c release --arch "$TARGET_ARCH" --show-bin-path --scratch-path "$BUILD_ROOT" --disable-sandbox \
     --cache-path "$BUILD_ROOT/cache" --config-path "$BUILD_ROOT/config" --security-path "$BUILD_ROOT/security")"
@@ -43,18 +44,26 @@ for TARGET_ARCH in "${ARCHES[@]}"; do
   CGO_ENABLED=0 GOARCH="$GO_ARCH" GOOS=darwin go -C tailnet build -mod=readonly -trimpath -buildvcs=false \
     -tags ts_omit_logtail -ldflags="-s -w" -o "${TAILNET_SLICE:A}" .
   TAILNET_BINARIES+=("$TAILNET_SLICE")
+  MANAGED_SLICE="$BIN_DIR/QuietDeskManagedMac"
+  CGO_ENABLED=0 GOARCH="$GO_ARCH" GOOS=darwin go -C account build -mod=readonly -trimpath -buildvcs=false \
+    -ldflags="-s -w" -o "${MANAGED_SLICE:A}" ./cmd/quietdesk-managed-mac
+  MANAGED_BINARIES+=("$MANAGED_SLICE")
 done
 APP="$DIST_ROOT/QuietDesk.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/Library/LaunchDaemons"
+cp "$PWD/Resources/local.quietdesk.managed-mac.plist" "$APP/Contents/Library/LaunchDaemons/"
 cp "$PWD/Resources/QuietDesk.icns" "$APP/Contents/Resources/QuietDesk.icns"
 cp "$PWD/Resources/DeskDeviceIllustration.jpg" "$APP/Contents/Resources/"
 cp "$PWD/Resources/Tailnet-Licenses.txt" "$APP/Contents/Resources/"
 if [[ "${#BINARIES[@]}" == "2" ]]; then
   xcrun lipo -create "${BINARIES[@]}" -output "$APP/Contents/MacOS/QuietDesk.building"
   xcrun lipo -create "${TAILNET_BINARIES[@]}" -output "$APP/Contents/Helpers/QuietDeskTailnet"
+  xcrun lipo -create "${MANAGED_BINARIES[@]}" -output "$APP/Contents/Helpers/QuietDeskManagedMac"
 else
   cp "${BINARIES[1]}" "$APP/Contents/MacOS/QuietDesk.building"
   cp "${TAILNET_BINARIES[1]}" "$APP/Contents/Helpers/QuietDeskTailnet"
+  cp "${MANAGED_BINARIES[1]}" "$APP/Contents/Helpers/QuietDeskManagedMac"
 fi
 mv -f "$APP/Contents/MacOS/QuietDesk.building" "$APP/Contents/MacOS/QuietDesk"
 cat > "$APP/Contents/Info.plist" <<PLIST
