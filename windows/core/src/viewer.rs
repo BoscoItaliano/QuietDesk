@@ -26,6 +26,7 @@ use crate::reliability::{Attempt, AttemptProgress};
 use crate::tls::AuxiliaryRole;
 use crate::video::VideoPacket;
 use crate::host::ChatCommand;
+use crate::recording_consent::{RecordingConsent, RecordingConsentEvent, RecordingRole};
 use crate::session_chat::{SessionChat, SessionChatEvent};
 use crate::session_permissions::{SessionPermission, SessionPermissionMirror, SessionPermissionSnapshot};
 use crate::session_system_summary::{SessionSummaryFailure, SessionSummaryOutcome, SessionSystemSummaryQuery};
@@ -113,6 +114,8 @@ pub enum ViewerCommand {
     DesktopAction(RemoteDesktopAction),
     SystemSummary,
     Chat(ChatCommand),
+    StartRecording,
+    StopRecording,
     Disconnect,
 }
 
@@ -211,6 +214,15 @@ impl From<DeskError> for ViewerEnd {
     }
 }
 
+#[derive(Debug)]
+pub enum ViewerRecordingState {
+    Pending,
+    Approved,
+    Denied,
+    Stopped,
+    Failed(String),
+}
+
 pub trait ViewerPlatform {
     /// Interactive tool menus can serialize requests and wait for a correlated result.
     fn tracks_tool_replies(&self) -> bool {
@@ -220,6 +232,13 @@ pub trait ViewerPlatform {
         false
     }
     fn permission_snapshot_changed(&mut self, _snapshot: Option<SessionPermissionSnapshot>) {}
+    fn supports_recording(&self) -> bool {
+        false
+    }
+    fn record_video(&mut self, _packet: &VideoPacket, _size: (i64, i64), _new_stream: bool) -> Result<()> {
+        Ok(())
+    }
+    fn recording_state(&mut self, _state: ViewerRecordingState) {}
     fn supports_chat(&self) -> bool {
         false
     }
@@ -290,6 +309,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     permissions: SessionPermissionMirror,
     summary: Option<SessionSystemSummaryQuery>,
     chat: Option<SessionChat>,
+    recording: Option<RecordingConsent>,
     peer: &'a PeerHandle,
     platform: &'a mut P,
     hello: Option<Hello>,
@@ -357,6 +377,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         permissions: SessionPermissionMirror::default(),
         summary: None,
         chat: None,
+        recording: None,
         peer: &peer,
         video_capabilities: platform.video_capabilities(),
         tracks_tool_replies: platform.tracks_tool_replies(),
@@ -406,6 +427,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let display_by = session.display_request.map(|(_, _, deadline)| deadline);
         let input_by = session.input_reply_deadline;
         let typing_by = session.pending_type_text.filter(|_| session.tracks_tool_replies).map(|(_, deadline)| deadline);
+        let recording_by = session.recording.as_ref().and_then(RecordingConsent::deadline).map(Instant::from_std);
         let summary_by = session.summary.as_ref().and_then(SessionSystemSummaryQuery::deadline).map(Instant::from_std);
         let desktop_by = session.pending_desktop_actions.front().map(|(_, deadline)| *deadline);
         let fragment_by = session.udp_receiver.as_ref().map(|receiver| receiver.poll_at);
@@ -467,6 +489,9 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
                 }));
                 Ok(())
             }
+            _ = tokio::time::sleep_until(recording_by.unwrap_or(hello_by)), if recording_by.is_some() => {
+                session.expire_recording()
+            }
             _ = tokio::time::sleep_until(summary_by.unwrap_or(hello_by)), if summary_by.is_some() => {
                 if session.summary.as_mut().is_some_and(|query| query.expire(Instant::now().into_std())) {
                     session.platform.system_summary_result(Some(Err(SessionSummaryFailure::Unavailable)));
@@ -503,6 +528,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     while !session.pending_desktop_actions.is_empty() {
         session.expire_desktop_action();
     }
+    let _ = session.stop_recording(ViewerRecordingState::Stopped);
     session.platform.permission_snapshot_changed(None);
     let _ = progress.end.set(std::time::Instant::now());
     peer.close();
@@ -523,6 +549,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 let removed = self.permissions.receive(&message, &self.capabilities)?;
                 let snapshot = self.permissions.snapshot().expect("accepted permission snapshot");
                 self.platform.permission_snapshot_changed(Some(snapshot));
+                if self.recording.is_none() {
+                    self.recording = RecordingConsent::new(snapshot.session_id, RecordingRole::Viewer, &self.capabilities);
+                }
+                if removed.contains(SessionPermission::RECORDING) || removed.contains(SessionPermission::VIEW) {
+                    self.stop_recording(ViewerRecordingState::Stopped)?;
+                }
                 if self.chat.is_none() {
                     self.chat = SessionChat::new(snapshot.session_id, &self.capabilities);
                 }
@@ -547,6 +579,15 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     return Err(DeskError::Network("远端已停止观看许可".into()));
                 }
             }
+            MessageKind::RecordingDecision | MessageKind::RecordingStop => {
+                let recording = self.recording.as_mut().ok_or_else(|| DeskError::invalid("当前未协商录制许可"))?;
+                match recording.receive(&message, Instant::now().into_std())? {
+                    Some(RecordingConsentEvent::Decided(true)) => self.platform.recording_state(ViewerRecordingState::Approved),
+                    Some(RecordingConsentEvent::Decided(false)) => self.platform.recording_state(ViewerRecordingState::Denied),
+                    Some(RecordingConsentEvent::Stopped) => self.platform.recording_state(ViewerRecordingState::Stopped),
+                    _ => {}
+                }
+            }
             MessageKind::SessionChat => {
                 let allowed = self.permits(SessionPermission::CHAT);
                 let chat = self.chat.as_mut().ok_or_else(|| DeskError::invalid("当前未协商会话聊天"))?;
@@ -568,6 +609,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     media.legacy(packet.sequence, message.payload.len())?;
                 }
                 if self.accepts_packet(&packet, packet.is_key_frame())? {
+                    self.record_packet(&packet, false)?;
                     self.platform.video(packet)?;
                 }
             }
@@ -778,6 +820,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         }
         if self.platform.supports_permission_snapshots() {
             tool_capabilities.push(SessionCapability::SessionPermissions);
+            if self.platform.supports_recording() {
+                tool_capabilities.push(SessionCapability::RecordingConsent);
+            }
             if self.platform.supports_chat() {
                 tool_capabilities.push(SessionCapability::TextChat);
             }
@@ -1078,6 +1123,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                         quality.received(stream, packet.avcc.len());
                     }
                     if self.accepts_packet(&packet, first_in_stream)? {
+                        self.record_packet(&packet, first_in_stream)?;
                         self.platform.media_video(packet, stream, first_in_stream)?;
                     }
                 }
@@ -1240,8 +1286,35 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         Ok(())
     }
 
+    fn record_packet(&mut self, packet: &VideoPacket, new_stream: bool) -> Result<()> {
+        let Some(state) = self.stream else { return Ok(()) };
+        let Some(recording) = &self.recording else { return Ok(()) };
+        let Some(ticket) = recording.ticket() else { return Ok(()) };
+        if let Some(Err(error)) = recording.write_sample(ticket, false, || self.platform.record_video(packet, (state.width, state.height), new_stream)) {
+            self.stop_recording(ViewerRecordingState::Failed(error.to_string()))?;
+        }
+        Ok(())
+    }
 
+    fn expire_recording(&mut self) -> Result<()> {
+        if let Some(recording) = &mut self.recording
+            && let Some(stop) = recording.expire(Instant::now().into_std())?
+        {
+            self.platform.recording_state(ViewerRecordingState::Failed("未在限时内收到录制许可".into()));
+            self.peer.send(&stop)?;
+        }
+        Ok(())
+    }
 
+    fn stop_recording(&mut self, state: ViewerRecordingState) -> Result<()> {
+        if let Some(recording) = &mut self.recording
+            && let Some(stop) = recording.stop()?
+        {
+            self.platform.recording_state(state);
+            self.peer.send(&stop)?;
+        }
+        Ok(())
+    }
 
     fn permits(&self, required: SessionPermission) -> bool {
         !self.capabilities.supports(SessionCapability::SessionPermissions)
@@ -1406,6 +1479,18 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 }
                 self.peer.send(&Message::json(MessageKind::DesktopActionRequest, &req)?)
             }
+            ViewerCommand::StartRecording => {
+                if !self.permits(SessionPermission::VIEW | SessionPermission::RECORDING) {
+                    self.platform.recording_state(ViewerRecordingState::Denied);
+                } else if let Some(recording) = &mut self.recording
+                    && let Some(request) = recording.request(false, Instant::now().into_std())?
+                {
+                    self.peer.send(&request)?;
+                    self.platform.recording_state(ViewerRecordingState::Pending);
+                }
+                Ok(())
+            }
+            ViewerCommand::StopRecording => self.stop_recording(ViewerRecordingState::Stopped),
             ViewerCommand::Chat(command) => {
                 let allowed = self.permits(SessionPermission::CHAT);
                 let Some(chat) = &mut self.chat else { return Ok(()) };

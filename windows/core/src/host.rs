@@ -306,10 +306,25 @@ pub trait HostPlatform {
         None
     }
 
+    fn supports_recording(&self) -> bool {
+        false
+    }
 
+    fn receive_recording(&mut self, _message: &Message, _peer: &PeerHandle) -> Result<()> {
+        Err(DeskError::invalid("当前未协商录制许可"))
+    }
 
+    fn recording_command(&mut self, _token: Uuid, _command: RecordingCommand, _peer: &PeerHandle) -> Result<bool> {
+        Ok(false)
+    }
 
+    fn recording_deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
 
+    fn expire_recording(&mut self, _peer: &PeerHandle) -> Result<()> {
+        Ok(())
+    }
 
     fn supports_chat(&self) -> bool {
         false
@@ -483,6 +498,12 @@ pub enum ChatCommand {
 }
 
 #[derive(Debug)]
+pub enum RecordingCommand {
+    Decide(bool),
+    Stop,
+}
+
+#[derive(Debug)]
 pub enum HostCommand {
     /// The user ended the session; a subscribed viewer is told so and does not reconnect by itself.
     End,
@@ -490,6 +511,7 @@ pub enum HostCommand {
     Clipboard(bool),
     RefreshPermissions,
     Chat(Uuid, ChatCommand),
+    Recording(Uuid, RecordingCommand),
     SelectDisplay(Option<u32>),
     RefreshDisplays,
 }
@@ -772,6 +794,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 }
                 self.sync_gate();
             }
+            let recording_by = self.platform.recording_deadline().map(Instant::from_std);
             let media_deadline = self.media.deadline().into_iter().chain(self.media.recovery().map(|_| self.recover_after)).min();
             let gesture_check = self.platform.gesture_check_at();
             let udp_by = self.udp_frames.as_ref().map(DatagramFrames::deadline);
@@ -796,6 +819,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 },
                 _ = tokio::time::sleep_until(start_by), if admitted && self.state.is_none() => self.start(initial, events).await.map(drop),
                 _ = statistics.tick() => self.report_statistics(),
+                _ = tokio::time::sleep_until(recording_by.unwrap_or(start_by)), if recording_by.is_some() => self.platform.expire_recording(self.peer),
                 _ = tokio::time::sleep_until(media_deadline.unwrap_or(start_by)), if !self.paused && media_deadline.is_some() => self.tick_media(),
                 _ = tokio::time::sleep_until(gesture_check.unwrap_or(start_by)), if gesture_check.is_some() => { self.platform.check_gestures(); Ok(()) }
                 audio = self.audio.next() => self.audio.deliver(audio, self.paused, self.peer, self.media.datagram_audio.then_some(&self.datagrams)),
@@ -838,6 +862,13 @@ impl<P: HostPlatform> HostSession<'_, P> {
                         self.clipboard.as_ref().map_or(Ok(()), |copy| copy.preferences(enabled, !self.paused))
                     }
                     Some(HostCommand::RefreshPermissions) => self.publish_permission_snapshot(),
+                    Some(HostCommand::Recording(token, command)) => {
+                        match self.platform.recording_command(token, command, self.peer) {
+                            Ok(true) => self.platform.request_key_frame().await,
+                            Ok(false) => Ok(()),
+                            Err(error) => Err(error),
+                        }
+                    }
                     Some(HostCommand::Chat(id, command)) => {
                         self.platform.chat_command(id, command, self.peer).and_then(|()| self.publish_permission_snapshot())
                     }
@@ -925,6 +956,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
         } else {
             if self.platform.permission_snapshot().is_some() {
                 implemented.push(SessionCapability::SessionPermissions);
+                if self.platform.supports_recording() {
+                    implemented.push(SessionCapability::RecordingConsent);
+                }
                 if self.platform.supports_chat() {
                     implemented.push(SessionCapability::TextChat);
                 }
@@ -1647,6 +1681,11 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     self.platform.session_capabilities(&self.capabilities);
                     self.publish_permission_snapshot()?;
                 }
+            }
+            MessageKind::RecordingRequest | MessageKind::RecordingStop if self.capabilities.supports(SessionCapability::RecordingConsent)
+                && self.capabilities.supports(SessionCapability::SessionPermissions) =>
+            {
+                self.platform.receive_recording(&message, self.peer)?;
             }
             MessageKind::SessionChat if self.capabilities.supports(SessionCapability::TextChat) => {
                 self.platform.receive_chat(&message, self.peer)?;

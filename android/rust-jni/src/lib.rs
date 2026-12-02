@@ -20,6 +20,8 @@ use jni_ffi::{
     JNIEnv, jboolean, jbyteArray, jclass, jfloatArray, jint, jlong, jstring, make_jbyte_array,
     make_jfloat_array, make_jstring, read_jbyte_array, read_jstring,
 };
+#[cfg(target_os = "android")]
+mod recording;
 use quietdesk_core::capabilities::{SessionCapabilities, SessionCapability};
 use quietdesk_core::session_system_summary::SessionSummaryOutcome;
 use quietdesk_core::host::ChatCommand;
@@ -263,6 +265,8 @@ fn default_true() -> bool {
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum BridgeCommand {
     SystemSummary,
+    StartRecording,
+    StopRecording,
     ChatConsent { allowed: bool },
     SendChat { text: String },
     Disconnect,
@@ -366,6 +370,10 @@ struct BridgeViewerPlatform {
     identity: Option<DeviceIdentity>,
     storage_dir: Option<PathBuf>,
     relay_bridge: Option<Arc<RelayViewerBridge>>,
+    #[cfg(target_os = "android")]
+    recorder: recording::VideoRecorder,
+    #[cfg(target_os = "android")]
+    recording_writing: bool,
 }
 
 impl ViewerPlatform for BridgeViewerPlatform {
@@ -391,6 +399,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
             "power": permissions.map(|p| p.contains(SessionPermission::POWER)),
             "systemSummary": permissions.map(|p| p.contains(SessionPermission::SYSTEM_SUMMARY)),
             "chat": permissions.map(|p| p.contains(SessionPermission::CHAT)),
+            "recording": permissions.map(|p| p.contains(SessionPermission::RECORDING)),
             "filesToHost": permissions.map(|p| p.contains(SessionPermission::FILES_TO_HOST)),
             "clipboardToHost": permissions.map(|p| p.contains(SessionPermission::CLIPBOARD_TO_HOST)),
             "clipboardToViewer": permissions.map(|p| p.contains(SessionPermission::CLIPBOARD_TO_VIEWER)),
@@ -398,8 +407,45 @@ impl ViewerPlatform for BridgeViewerPlatform {
         shared.events.push_back(event);
     }
 
+    fn supports_recording(&self) -> bool {
+        cfg!(target_os = "android") && self.storage_dir.is_some()
+    }
 
+    #[cfg(target_os = "android")]
+    fn record_video(&mut self, packet: &VideoPacket, size: (i64, i64), new_stream: bool) -> quietdesk_core::error::Result<()> {
+        let directory = self.storage_dir.as_ref().expect("recording requires app storage").join("recordings");
+        let wrote = self.recorder.write(&directory, packet, size, new_stream)?;
+        if wrote && !self.recording_writing {
+            self.recording_writing = true;
+            self.shared.shared.lock().unwrap().events.push_back(json!({ "event": "recording", "state": "writing" }));
+        }
+        Ok(())
+    }
 
+    fn recording_state(&mut self, state: quietdesk_core::viewer::ViewerRecordingState) {
+        use quietdesk_core::viewer::ViewerRecordingState::*;
+        let (state, mut error) = match state {
+            Pending => ("pending", None),
+            Approved => ("approved", None),
+            Denied => ("denied", None),
+            Stopped => ("stopped", None),
+            Failed(error) => ("failed", Some(error)),
+        };
+        #[cfg(target_os = "android")]
+        let segments = if matches!(state, "stopped" | "failed") {
+            self.recording_writing = false;
+            let (segments, finish_error) = self.recorder.finish();
+            error = error.or(finish_error);
+            segments
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(target_os = "android"))]
+        let segments: Vec<PathBuf> = Vec::new();
+        self.shared.shared.lock().unwrap().events.push_back(json!({
+            "event": "recording", "state": state, "error": error.take(), "segments": segments,
+        }));
+    }
 
     fn supports_chat(&self) -> bool {
         true
@@ -429,6 +475,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
         self.shared.shared.lock().unwrap().events.push_back(json!({
             "event": "sessionCapabilities",
             "chat": capabilities.supports(SessionCapability::TextChat),
+            "recording": capabilities.supports(SessionCapability::RecordingConsent),
             "systemSummary": capabilities.supports(SessionCapability::SessionPermissions)
                 && capabilities.supports(SessionCapability::SystemSummary),
         }));
@@ -1719,6 +1766,10 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         guard.relay_bridge = relay_bridge.clone();
                     }
                     let mut platform = BridgeViewerPlatform {
+                        #[cfg(target_os = "android")]
+                        recorder: recording::VideoRecorder::default(),
+                        #[cfg(target_os = "android")]
+                        recording_writing: false,
                         shared: platform_ref.clone(),
                         video_capabilities,
                         identity,
@@ -1826,6 +1877,8 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
     match parsed {
         BridgeCommand::ChatConsent { allowed } => send_one(ViewerCommand::Chat(ChatCommand::Consent(allowed)).into()),
         BridgeCommand::SendChat { text } => send_one(ViewerCommand::Chat(ChatCommand::Send(text)).into()),
+        BridgeCommand::StartRecording => send_one(ViewerCommand::StartRecording.into()),
+        BridgeCommand::StopRecording => send_one(ViewerCommand::StopRecording.into()),
         BridgeCommand::SystemSummary => send_one(ViewerCommand::SystemSummary.into()),
         BridgeCommand::Disconnect => send_one(ViewerCommand::Disconnect.into()),
         BridgeCommand::Idle { idle } => send_one(ViewerControl::Idle(idle)),

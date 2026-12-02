@@ -23,7 +23,7 @@ use quietdesk_core::clipboard_session::SessionClipboard;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{
     self, ChatCommand, FrameSink, FrameSubmission, HostCommand, HostConnections, HostEvent, HostOptions,
-    HostPlatform,
+    HostPlatform, RecordingCommand,
 };
 use quietdesk_core::input::{InjectOp, MouseButton};
 use quietdesk_core::keymap::{MacModifierMapping, PcKey, pc};
@@ -37,6 +37,7 @@ use quietdesk_core::relay::{
     self, RelayCandidateKind, RelayCredential, RelayEndpoint, RelayHostConfig,
     RelayHostRegistration, RelayHostStatus, RelayPeerAssistMode, RelayPeerPathState, RelayTrust,
 };
+use quietdesk_core::recording_consent::{RecordingConsent, RecordingConsentEvent, RecordingRole, RecordingTicket};
 use quietdesk_core::capabilities::{SessionCapabilities, SessionCapability};
 use quietdesk_core::session_system_summary::{SessionSummaryFailure, SessionSystemSummary, SessionSystemSummaryRequest};
 use quietdesk_core::session_chat::{SessionChat, SessionChatEvent};
@@ -190,6 +191,8 @@ enum HostBridgeCommand {
     ClaimPowerAction { id: Uuid },
     SetSummaryPermission { id: Uuid, allowed: bool },
     ChatConsent { id: Uuid, allowed: bool },
+    DecideRecording { token: Uuid, allowed: bool },
+    StopRecording { token: Uuid },
     SendChat { id: Uuid, text: String },
     #[serde(rename_all = "camelCase")]
     AuthorizeControlEvent { session_id: Uuid, revision: u64 },
@@ -239,6 +242,7 @@ enum ListenerControl {
     AllowControl(bool),
     PermissionsChanged,
     Chat(Uuid, ChatCommand),
+    Recording(Uuid, RecordingCommand),
     DisconnectViewer,
     RotateKey(tls::Acceptor),
     Stop,
@@ -299,8 +303,8 @@ struct PendingPowerAction {
 }
 
 impl PendingPowerAction {
-    fn claim(&mut self, id: Uuid) -> bool {
-        if self.id != id || self.claimed || self.reply.is_closed() || !self.authorization.valid() {
+    fn claim(&mut self) -> bool {
+        if self.claimed || self.reply.is_closed() || !self.authorization.valid() {
             return false;
         }
         self.claimed = true;
@@ -308,6 +312,11 @@ impl PendingPowerAction {
     }
 }
 
+struct LocalRecordingRequest {
+    token: Uuid,
+    consent: RecordingTicket,
+    permission: SessionPermissionTicket,
+}
 
 struct HostSessionPolicy {
     binding: SessionPermissionBinding,
@@ -318,6 +327,8 @@ struct HostSessionPolicy {
     summary_allowed: bool,
     chat: Option<SessionChat>,
     chat_allowed: bool,
+    recording: Option<RecordingConsent>,
+    recording_request: Option<LocalRecordingRequest>,
 }
 
 impl HostSessionPolicy {
@@ -332,7 +343,7 @@ impl HostSessionPolicy {
             target_id: device_id.to_string(),
         };
         let gate = SessionPermissionGate::new(binding.clone(), SessionPermission::default(), None);
-        Self { binding, gate, authorization, input: None, summary_supported: false, summary_allowed: false, chat: None, chat_allowed: false }
+        Self { binding, gate, authorization, input: None, summary_supported: false, summary_allowed: false, chat: None, chat_allowed: false, recording: None, recording_request: None }
     }
 
     fn update(&mut self, allow_control: bool, clipboard: bool, lock_screen: bool) {
@@ -352,6 +363,9 @@ impl HostSessionPolicy {
         }
         if self.chat_allowed {
             grants = grants | SessionPermission::CHAT;
+        }
+        if self.recording.is_some() {
+            grants = grants | SessionPermission::RECORDING;
         }
         self.gate.replace(grants);
         self.input = self.gate.authorize(SessionPermission::INPUT, &self.binding);
@@ -1077,7 +1091,7 @@ async fn serve_mobile_host(
                         Some(ListenerControl::AllowControl(allowed)) => {
                             instance.shared.lock().unwrap().allow_control = allowed;
                         }
-                        Some(ListenerControl::DisconnectViewer | ListenerControl::PermissionsChanged | ListenerControl::Chat(..)) => {}
+                        Some(ListenerControl::DisconnectViewer | ListenerControl::PermissionsChanged | ListenerControl::Chat(..) | ListenerControl::Recording(..)) => {}
                         Some(ListenerControl::RotateKey(acceptor)) => ingress.rotate(acceptor),
                         Some(ListenerControl::Stop) | None => return,
                     }
@@ -1270,6 +1284,9 @@ async fn serve_mobile_host(
                         }
                         Some(ListenerControl::Chat(id, command)) => {
                             let _ = session_cmd_tx.send(HostCommand::Chat(id, command));
+                        }
+                        Some(ListenerControl::Recording(token, command)) => {
+                            let _ = session_cmd_tx.send(HostCommand::Recording(token, command));
                         }
                         Some(ListenerControl::DisconnectViewer) => {
                             ending = true;
@@ -1699,6 +1716,9 @@ impl HostPlatform for AndroidHostPlatform {
             policy.summary_supported = supported;
             let id = policy.binding.session_id;
             policy.chat = SessionChat::new(id, capabilities);
+            if cfg!(target_os = "android") {
+                policy.recording = RecordingConsent::new(id, RecordingRole::Host, capabilities);
+            }
             let chat = policy.chat.is_some();
             shared.refresh_permissions();
             shared.push_event(json!({ "event": "chatAvailable", "id": id, "supported": chat }));
@@ -1706,10 +1726,77 @@ impl HostPlatform for AndroidHostPlatform {
         }
     }
 
+    fn supports_recording(&self) -> bool {
+        cfg!(target_os = "android")
+    }
 
+    fn receive_recording(&mut self, message: &Message, peer: &peer::PeerHandle) -> Result<()> {
+        let mut shared = self.instance.shared.lock().unwrap();
+        let Some(policy) = shared.policy.as_mut() else { return Ok(()) };
+        let Some(recording) = policy.recording.as_mut() else { return Ok(()) };
+        let now = Instant::now();
+        match recording.receive(message, now)? {
+            Some(RecordingConsentEvent::Requested { ticket, remote_audio }) => {
+                let required = SessionPermission::VIEW | SessionPermission::RECORDING;
+                let permission = policy.authorization.valid().then(|| policy.gate.authorize(required, &policy.binding)).flatten();
+                if let Some(permission) = permission.filter(|_| !remote_audio) {
+                    let token = Uuid::new_v4();
+                    policy.recording_request = Some(LocalRecordingRequest { token, consent: ticket, permission });
+                    shared.push_event(json!({ "event": "recordingConsent", "state": "pending", "token": token }));
+                } else if let Some(denial) = recording.decide(ticket, false, now)? {
+                    peer.send(&denial)?;
+                }
+            }
+            Some(RecordingConsentEvent::Stopped) => {
+                policy.recording_request = None;
+                shared.push_event(json!({ "event": "recordingConsent", "state": "stopped" }));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 
+    fn recording_command(&mut self, token: Uuid, command: RecordingCommand, peer: &peer::PeerHandle) -> Result<bool> {
+        let mut shared = self.instance.shared.lock().unwrap();
+        let Some(policy) = shared.policy.as_mut() else { return Ok(false) };
+        let Some(request) = policy.recording_request.as_ref().filter(|request| request.token == token) else { return Ok(false) };
+        let Some(recording) = policy.recording.as_mut() else { return Ok(false) };
+        let approved = match command {
+            RecordingCommand::Decide(allow) => {
+                let required = SessionPermission::VIEW | SessionPermission::RECORDING;
+                let approved = allow && policy.authorization.valid() && policy.gate.perform(&request.permission, required, || ()).is_some();
+                let Some(decision) = recording.decide(request.consent, approved, Instant::now())? else { return Ok(false) };
+                peer.send(&decision)?;
+                approved
+            }
+            RecordingCommand::Stop => {
+                if let Some(stop) = recording.stop()? { peer.send(&stop)?; }
+                false
+            }
+        };
+        if !approved { policy.recording_request = None; }
+        shared.push_event(json!({
+            "event": "recordingConsent", "state": if approved { "approved" } else { "stopped" }, "token": token,
+        }));
+        Ok(approved)
+    }
 
+    fn recording_deadline(&self) -> Option<Instant> {
+        self.instance.shared.lock().unwrap().policy.as_ref()?.recording.as_ref()?.deadline()
+    }
 
+    fn expire_recording(&mut self, peer: &peer::PeerHandle) -> Result<()> {
+        let mut shared = self.instance.shared.lock().unwrap();
+        if let Some(policy) = shared.policy.as_mut()
+            && let Some(recording) = policy.recording.as_mut()
+            && let Some(stop) = recording.expire(Instant::now())?
+        {
+            policy.recording_request = None;
+            peer.send(&stop)?;
+            shared.push_event(json!({ "event": "recordingConsent", "state": "stopped" }));
+        }
+        Ok(())
+    }
 
     fn supports_chat(&self) -> bool {
         true
@@ -2547,6 +2634,12 @@ pub fn host_command_json(handle: u64, cmd_json: &str) -> String {
             let _ = inst.control_tx.send(ListenerControl::AllowControl(allowed));
             json!({ "ok": true, "allowControl": allowed }).to_string()
         }
+        HostBridgeCommand::DecideRecording { token, allowed } => {
+            json!({ "ok": inst.control_tx.send(ListenerControl::Recording(token, RecordingCommand::Decide(allowed))).is_ok() }).to_string()
+        }
+        HostBridgeCommand::StopRecording { token } => {
+            json!({ "ok": inst.control_tx.send(ListenerControl::Recording(token, RecordingCommand::Stop)).is_ok() }).to_string()
+        }
         HostBridgeCommand::ChatConsent { id, allowed } => {
             json!({ "ok": inst.control_tx.send(ListenerControl::Chat(id, ChatCommand::Consent(allowed))).is_ok() }).to_string()
         }
@@ -2583,7 +2676,7 @@ pub fn host_command_json(handle: u64, cmd_json: &str) -> String {
             let ok = allowed && policy.as_ref().zip(power_action.as_mut()).is_some_and(|(policy, action)| {
                 if action.id != id { return false; }
                 let Some(ticket) = action.ticket.take() else { return false };
-                policy.gate.perform(&ticket, SessionPermission::INPUT | SessionPermission::POWER, || action.claim(id)).unwrap_or(false)
+                policy.gate.perform(&ticket, SessionPermission::INPUT | SessionPermission::POWER, || action.claim()).unwrap_or(false)
             });
             json!({ "ok": ok }).to_string()
         }
@@ -2729,13 +2822,13 @@ mod tests {
         };
 
         revoked.send_replace(true);
-        assert!(!action.claim(id));
+        assert!(!action.claim());
 
         let (reply, waiting) = oneshot::channel();
         action.reply = reply;
         action.authorization = Authorization::Manual(1);
-        assert!(action.claim(id));
-        assert!(!action.claim(id));
+        assert!(action.claim());
+        assert!(!action.claim());
         assert!(action.reply.send(DesktopPowerOutcome::Failed).is_ok());
         assert_eq!(waiting.blocking_recv().unwrap(), DesktopPowerOutcome::Failed);
     }

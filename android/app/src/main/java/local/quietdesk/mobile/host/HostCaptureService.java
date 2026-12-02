@@ -47,6 +47,7 @@ import org.json.JSONObject;
 public final class HostCaptureService extends Service {
     public static final String ACTION_START = "local.quietdesk.mobile.host.START";
     public static final String ACTION_STOP = "local.quietdesk.mobile.host.STOP";
+    private static final String ACTION_STOP_RECORDING = "local.quietdesk.mobile.host.STOP_RECORDING";
     public static final String EXTRA_RESULT_CODE = "result_code";
     public static final String EXTRA_RESULT_DATA = "result_data";
     public static final String EXTRA_ALLOW_CONTROL = "allow_control";
@@ -116,6 +117,7 @@ public final class HostCaptureService extends Service {
     }
 
     public record AccountVisitor(String accountID, long deviceID, String session) {}
+    public record RecordingNotice(String token, boolean approved) {}
     public record SummaryPermission(String id, boolean allowed) {}
     public record PairingApproval(String id, String name, String code) {}
     public record MappingApproval(String id, String address) {}
@@ -171,6 +173,7 @@ public final class HostCaptureService extends Service {
     private String relaySummary = "未配置";
     private boolean viewerConnected = false;
     private volatile SummaryPermission summaryPermission;
+    private RecordingNotice recordingNotice;
     private final SessionChatPanel chat = new SessionChatPanel();
     private String chatSessionId;
     private String viewerName = "";
@@ -251,8 +254,24 @@ public final class HostCaptureService extends Service {
         }
     }
 
+    public static RecordingNotice currentRecordingNotice() {
+        HostCaptureService svc = sActiveService;
+        return svc == null ? null : svc.recordingNotice;
+    }
 
+    public static void answerRecording(RecordingNotice notice, boolean allow) {
+        HostCaptureService svc = sActiveService;
+        if (svc != null) svc.sendRecordingCommand(notice.token(), notice.approved() ? "stopRecording" : "decideRecording", allow);
+    }
 
+    private void sendRecordingCommand(String token, String operation, boolean allow) {
+        if (hostHandle == 0 || recordingNotice == null || !recordingNotice.token().equals(token)) return;
+        try {
+            JSONObject command = new JSONObject().put("cmd", operation).put("token", token);
+            if ("decideRecording".equals(operation)) command.put("allowed", allow);
+            NativeBridge.hostCommand(hostHandle, command.toString());
+        } catch (JSONException ignored) {}
+    }
 
     public static boolean hasSessionChat() {
         HostCaptureService svc = sActiveService;
@@ -418,6 +437,10 @@ public final class HostCaptureService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null || ACTION_STOP.equals(intent.getAction())) {
             stopSharingAndSelf();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_STOP_RECORDING.equals(intent.getAction())) {
+            sendRecordingCommand(intent.getStringExtra("token"), "stopRecording", false);
             return START_NOT_STICKY;
         }
         if (ACTION_START.equals(intent.getAction())) {
@@ -788,6 +811,17 @@ public final class HostCaptureService extends Service {
                         dirty = true;
                         break;
                     }
+                    case "recordingConsent": {
+                        mainHandler.post(() -> {
+                            if (hostHandle != handle) return;
+                            String state = ev.optString("state");
+                            recordingNotice = "stopped".equals(state) ? null
+                                    : new RecordingNotice(ev.optString("token"), "approved".equals(state));
+                            updateForegroundBanner();
+                            publishSnapshot();
+                        });
+                        break;
+                    }
                     case "chatAvailable": {
                         mainHandler.post(() -> {
                             if (hostHandle != handle) return;
@@ -811,6 +845,7 @@ public final class HostCaptureService extends Service {
                         mainHandler.post(() -> {
                             chatSessionId = null;
                             chat.reset();
+                            recordingNotice = null;
                             updateForegroundBanner();
                             publishSnapshot();
                         });
@@ -1058,7 +1093,9 @@ public final class HostCaptureService extends Service {
         if (hostHandle == 0L) {
             return;
         }
-        String text = hasLocalConsent() ? "有远端设备等待本机确认"
+        String text = recordingNotice != null
+                ? (recordingNotice.approved() ? "已允许远端录制视频，可随时停止" : "远端请求录制视频，等待本机同意")
+                : hasLocalConsent() ? "有远端设备等待本机确认"
                 : viewerConnected
                 ? ("远端已连接：" + viewerName + (effectiveControl() ? "（允许控制）" : "（仅观看）"))
                 : ("等待连接 · 端口 " + localPort);
@@ -1088,6 +1125,12 @@ public final class HostCaptureService extends Service {
                         new Notification.Action.Builder(
                                         null, "立即停止共享", stopPi)
                                 .build());
+        if (recordingNotice != null && recordingNotice.approved()) {
+            Intent end = new Intent(this, HostCaptureService.class).setAction(ACTION_STOP_RECORDING)
+                    .putExtra("token", recordingNotice.token());
+            PendingIntent endRecording = PendingIntent.getService(this, 3, end, piFlags);
+            builder.addAction(new Notification.Action.Builder(null, "停止录制", endRecording).build());
+        }
         return builder.build();
     }
 
