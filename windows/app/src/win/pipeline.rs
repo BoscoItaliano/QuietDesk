@@ -10,6 +10,7 @@ use super::displays::{self, Display};
 use super::gesture_host::GestureHost;
 use super::gpu_video::GpuScaler;
 use super::host_cursor::{CursorTarget, CursorWorker};
+use super::local_privacy::{self, Overlay, PrivacyState};
 use super::util::{Com, failed};
 use super::video_stats::VideoStats;
 use super::{clipboard, inject};
@@ -33,6 +34,7 @@ use windows::core::Interface;
 
 enum Command {
     Stop,
+    Privacy(bool, Option<oneshot::Sender<Result<()>>>),
     Size(Sender<Result<(u32, u32)>>),
     Displays(oneshot::Sender<Result<HostDisplays>>),
     SwitchDisplay(u32, StreamSettings, FrameSink, oneshot::Sender<Result<DisplaySwitch>>),
@@ -344,6 +346,7 @@ fn run(
     capture_lost: impl Fn() -> bool,
     assist: Option<Arc<AssistScope>>,
     desktop: DesktopLease,
+    privacy_state: Arc<PrivacyState>,
 ) {
     let _com = Com::enter();
     let media = MediaFoundation::start();
@@ -353,6 +356,7 @@ fn run(
     let mut sampler: Option<CursorWorker> = None;
     let mut paused = false;
     let mut selected = None;
+    let mut privacy: Option<Overlay> = None;
     let mut hardware_allowed = true;
     let open = |capture: &mut Option<ScreenCapture>, selected: &mut Option<u32>, cursor: Option<&CursorWorker>, paused: bool| -> Result<(usize, usize)> {
         if capture.is_none() {
@@ -380,7 +384,16 @@ fn run(
     loop {
         let active = stream.as_ref().filter(|_| !paused && capture.is_some());
         let now = Instant::now();
-        let video_wait = active.map(|active| active.video_wait(now));
+        let mut video_wait = active.map(|active| active.video_wait(now));
+        if let Some(overlay) = &privacy {
+            if stream.is_none() || !overlay.pump() || !capture.as_ref().is_some_and(|screen| screen.display.still_at_bounds()) {
+                privacy = None;
+            } else {
+                let poll = Duration::from_millis(24);
+                video_wait = Some(video_wait.map_or(poll, |wait| wait.min(poll)));
+            }
+        }
+        privacy_state.set_available(active.is_some() && capture.as_ref().is_some_and(ScreenCapture::is_plain_gdi));
         let command = match video_wait {
             Some(wait) => commands.recv_timeout(wait),
             None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -390,6 +403,24 @@ fn run(
             return;
         }
         match command {
+            Ok(Command::Privacy(enable, reply)) => {
+                if !enable {
+                    privacy = None;
+                }
+                if let Some(reply) = reply.filter(|reply| !reply.is_closed()) {
+                    let result = if enable && privacy.is_none() {
+                        capture.as_mut().filter(|_| !paused && stream.is_some()).ok_or_else(local_privacy::unavailable).and_then(|screen| {
+                            privacy = Some(Overlay::show(screen, privacy_state.clone(), || reply.is_closed())?);
+                            Ok(())
+                        })
+                    } else {
+                        Ok(())
+                    };
+                    if reply.send(result).is_err() && enable {
+                        privacy = None;
+                    }
+                }
+            }
             Ok(Command::Size(reply)) => {
                 let _ = reply.send(open(&mut capture, &mut selected, sampler.as_ref(), paused).map(|(width, height)| (width as u32, height as u32)));
             }
@@ -397,6 +428,11 @@ fn run(
                 let snapshot = displays::outputs().map(|outputs| {
                     let target = displays::preferred(&outputs, selected.or(preferred));
                     let selected_display_id = target.info.id;
+                    if privacy.is_some()
+                        && !matches!(outputs.as_slice(), [display] if capture.as_ref().is_some_and(|screen| screen.display.same_surface(display)))
+                    {
+                        privacy = None;
+                    }
                     let needs_restart = match &capture {
                         Some(current) => !current.display.same_surface(target),
                         None => stream.is_some(),
@@ -430,6 +466,7 @@ fn run(
                                 sampler.set_target(target)?;
                             }
                             if let Some(replacement) = replacement {
+                                privacy = None;
                                 capture = Some(replacement);
                             }
                             selected = Some(id);
@@ -477,6 +514,9 @@ fn run(
                 let _ = reply.send(result);
             }
             Ok(Command::Pause(pause, reply)) => {
+                if pause {
+                    privacy = None;
+                }
                 let result = (|| {
                     if stream.is_some() {
                         request_stream_key_frame(&mut stream, false, &mut hardware_allowed)?;
@@ -508,6 +548,7 @@ fn run(
                         (_, None) => None,
                     };
                     if next_sampler.is_some() != sampler.is_some() {
+                        privacy = None;
                         if stream.is_some() {
                             request_stream_key_frame(&mut stream, false, &mut hardware_allowed)?;
                         }
@@ -589,6 +630,7 @@ fn run(
             Err(error) => {
                 // The desktop was switched (lock screen, elevation prompt) or the display mode changed.
                 log::warn!("screen capture was interrupted: {error}");
+                privacy = None;
                 capture = None;
                 *input_display.lock().unwrap() = None;
                 if let Some(sampler) = &sampler {
@@ -678,6 +720,7 @@ pub struct WindowsHost {
     session_tool_identity: Option<(String, String)>,
     effects_dialog: Option<EffectsDialog>,
     local_mute: Option<super::local_mute::Lease>,
+    privacy: Arc<PrivacyState>,
 }
 
 impl WindowsHost {
@@ -707,9 +750,11 @@ impl WindowsHost {
         let input_display = Arc::new(Mutex::new(None));
         let shared = input_display.clone();
         let capture_desktop = desktop.clone();
+        let privacy = Arc::new(PrivacyState::default());
+        let capture_privacy = privacy.clone();
         std::thread::Builder::new()
             .name("capture".to_string())
-            .spawn(move || run(queue, shared, preferred, capture_lost, assist, capture_desktop))
+            .spawn(move || run(queue, shared, preferred, capture_lost, assist, capture_desktop, capture_privacy))
             .expect("the capture thread starts");
         Self {
             commands,
@@ -721,6 +766,7 @@ impl WindowsHost {
             session_tool_identity: None,
             effects_dialog: None,
             local_mute: None,
+            privacy,
         }
     }
 
@@ -733,6 +779,12 @@ impl WindowsHost {
         dialog: impl Fn(SessionEffectsState, super::app::MappingConsent, oneshot::Sender<bool>) + Send + Sync + 'static,
     ) {
         self.effects_dialog = Some(Box::new(dialog));
+    }
+
+    async fn set_privacy(&self, enable: bool) -> Result<()> {
+        let (reply, answer) = oneshot::channel();
+        self.commands.send(Command::Privacy(enable, Some(reply))).map_err(|_| stopped())?;
+        tokio::time::timeout(Duration::from_secs(2), answer).await.map_err(|_| DeskError::platform("本机隐私屏验证超时"))?.map_err(|_| stopped())?
     }
 
     pub(super) fn suspend_input_while(&mut self, suspended: Arc<Mutex<bool>>) {
@@ -764,12 +816,16 @@ impl HostPlatform for WindowsHost {
     }
 
     fn session_effects(&self) -> SessionEffectsState {
-        SessionEffectsState { muted: self.local_mute.as_ref().is_some_and(super::local_mute::Lease::active), ..Default::default() }
+        SessionEffectsState {
+            muted: self.local_mute.as_ref().is_some_and(super::local_mute::Lease::active),
+            privacy: self.privacy.active(),
+            ..Default::default()
+        }
     }
 
     fn request_effect_consent(&self, add: SessionEffectsState) -> Result<oneshot::Receiver<bool>> {
-        if add.privacy {
-            return Err(DeskError::platform("本机隐私屏不可用：当前捕获路径未经验证"));
+        if add.privacy && !self.privacy.available() {
+            return Err(local_privacy::unavailable());
         }
         let dialog = self.effects_dialog.as_ref().ok_or_else(|| DeskError::platform("当前会话无本机确认窗口"))?;
         let consent = super::app::acquire_local_consent(&self.input_suspended).ok_or_else(|| DeskError::platform("本机正在确认另一项请求"))?;
@@ -778,10 +834,13 @@ impl HostPlatform for WindowsHost {
         Ok(decision)
     }
 
-    async fn set_session_effects(&mut self, state: SessionEffectsState) -> Result<()> {
+    async fn set_session_effects(&mut self, state: SessionEffectsState, approved: SessionEffectsState) -> Result<()> {
+        if !state.privacy && self.privacy.active() {
+            self.set_privacy(false).await?;
+        }
         if !state.muted {
             self.local_mute = None;
-        } else if !self.session_effects().muted {
+        } else if approved.muted && !self.session_effects().muted {
             self.local_mute = None;
             self.desktop.check().map_err(|reason| DeskError::platform(reason.message()))?;
             let (lease, ready) = super::local_mute::Lease::start()?;
@@ -791,11 +850,17 @@ impl HostPlatform for WindowsHost {
                 .map_err(|_| DeskError::platform("本机静音保护已停止"))??;
             self.local_mute = Some(lease);
         }
+        if state.privacy && approved.privacy && !self.privacy.active() {
+            self.set_privacy(true).await?;
+        }
         Ok(())
     }
 
     fn clear_session_effects(&mut self) {
         self.local_mute = None;
+        if self.privacy.active() {
+            let _ = self.commands.send(Command::Privacy(false, None));
+        }
     }
 
     fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {

@@ -1966,6 +1966,8 @@ impl Main {
         let active = self.sharing.is_some();
         let text = if !active {
             "共享未开启"
+        } else if self.host_effects.privacy {
+            "正在共享 · 本机隐私屏已开启"
         } else if self.host_effects.muted {
             "正在共享 · 默认播放设备已静音"
         } else if self.host_activity.connected() {
@@ -2417,15 +2419,23 @@ impl Main {
         self.refresh_sharing_summary();
     }
 
-    fn show_local_effects_approval(&self, _add: quietdesk_core::messages::SessionEffectsState, reply: tokio::sync::oneshot::Sender<bool>) {
+    fn show_local_effects_approval(&self, add: quietdesk_core::messages::SessionEffectsState, reply: tokio::sync::oneshot::Sender<bool>) {
+        let (question, description) = match (add.muted, add.privacy) {
+            (true, true) => (
+                w!("允许本次共享开启静音和本机隐私屏？"),
+                w!("请先播放持续声音以验证独立回传。本机隐私屏会显示共享状态和退出按钮。可取消控制或停止共享来撤销效果。"),
+            ),
+            (_, true) => (w!("允许本次共享开启本机隐私屏？"), w!("QuietDesk 会自测控制端是否仍能看到画面。本机隐私屏会标明正在共享，并提供退出按钮。")),
+            _ => (w!("允许本次共享静音默认播放设备？"), w!("请先播放持续声音以验证独立回传。可取消控制或停止共享来撤销静音。")),
+        };
         let config = TASKDIALOGCONFIG {
             cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
             hwndParent: self.window,
             dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
             dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
             pszWindowTitle: w!("QuietDesk · 正在共享"),
-            pszMainInstruction: w!("允许本次共享静音默认播放设备？"),
-            pszContent: w!("请先播放一段持续声音，以验证静音后控制端仍能听到。可取消控制或停止共享来撤销静音。"),
+            pszMainInstruction: question,
+            pszContent: description,
             nDefaultButton: IDNO.0,
             pfCallback: Some(connection_approval_event),
             lpCallbackData: std::ptr::from_ref(&reply) as isize,

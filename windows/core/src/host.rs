@@ -410,7 +410,7 @@ pub trait HostPlatform {
     fn request_effect_consent(&self, _add: SessionEffectsState) -> Result<oneshot::Receiver<bool>> {
         Err(DeskError::platform("当前会话无法取得本机效果许可"))
     }
-    fn set_session_effects(&mut self, _state: SessionEffectsState) -> impl Future<Output = Result<()>> + Send {
+    fn set_session_effects(&mut self, _state: SessionEffectsState, _approved: SessionEffectsState) -> impl Future<Output = Result<()>> + Send {
         std::future::ready(Ok(()))
     }
     fn clear_session_effects(&mut self) {}
@@ -790,12 +790,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     let (_, _, decision, deadline) = self.pending_effects.as_mut().expect("pending effect consent");
                     matches!(tokio::time::timeout_at(*deadline, decision).await, Ok(Ok(true)))
                 }, if self.pending_effects.is_some() => {
-                    let (mut request, approved, _, _) = self.pending_effects.take().expect("pending effect consent");
+                    let (request, approved, _, _) = self.pending_effects.take().expect("pending effect consent");
                     if accepted {
-                        let current = self.effects_state();
-                        request.state.muted &= approved.muted || current.muted;
-                        request.state.privacy &= approved.privacy || current.privacy;
-                        self.apply_effects(request, events).await
+                        self.apply_effects(request, approved, events).await
                     } else {
                         self.reply_effects(Some(request.id), Some("本机未批准会话效果".into()), events)
                     }
@@ -1694,8 +1691,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     fn publish_effects_change(&mut self, events: &impl Fn(HostEvent)) -> Result<()> {
-        if self.effects_state() != self.last_effects {
-            self.reply_effects(None, None, events)?;
+        let state = self.effects_state();
+        if state != self.last_effects {
+            let revoked = (self.last_effects.privacy && !state.privacy) || (self.last_effects.muted && !state.muted);
+            self.reply_effects(None, revoked.then(|| "本机已撤销会话效果，或设备路径已变化".into()), events)?;
         }
         Ok(())
     }
@@ -1719,7 +1718,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let add = SessionEffectsState { muted: requested.muted && !current.muted, privacy: requested.privacy && !current.privacy, ..Default::default() };
         if add.muted || add.privacy {
             let retained = SessionEffectsState { muted: requested.muted && current.muted, privacy: requested.privacy && current.privacy, ..Default::default() };
-            if let Err(error) = self.platform.set_session_effects(retained).await {
+            if let Err(error) = self.platform.set_session_effects(retained, SessionEffectsState::default()).await {
                 return self.reply_effects(Some(request.id), Some(error.to_string()), events);
             }
             self.release_input();
@@ -1731,17 +1730,17 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 Err(error) => self.reply_effects(Some(request.id), Some(error.to_string()), events),
             };
         }
-        self.apply_effects(request, events).await
+        self.apply_effects(request, SessionEffectsState::default(), events).await
     }
 
-    async fn apply_effects(&mut self, request: SessionEffectsRequest, events: &impl Fn(HostEvent)) -> Result<()> {
+    async fn apply_effects(&mut self, request: SessionEffectsRequest, approved: SessionEffectsState, events: &impl Fn(HostEvent)) -> Result<()> {
         if !self.permits_effects() {
             return self.reply_effects(Some(request.id), Some("当前未允许远端修改会话特效".into()), events);
         }
         if self.platform.supports_session_lock() {
             self.lock_on_disconnect = request.state.lock_on_disconnect;
         }
-        let result = self.platform.set_session_effects(request.state).await;
+        let result = self.platform.set_session_effects(request.state, approved).await;
         let actual = self.effects_state();
         let error = result.err().map(|error| error.to_string()).or_else(|| (request.state != actual).then(|| "当前系统或会话不支持所请求的效果".into()));
         self.reply_effects(Some(request.id), error, events)

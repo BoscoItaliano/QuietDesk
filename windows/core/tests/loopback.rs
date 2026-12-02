@@ -9,14 +9,17 @@ use quietdesk_core::host::{self, FrameSink, HostCommand, HostEvent, HostOptions,
 use quietdesk_core::input::InjectOp;
 use quietdesk_core::keymap::MacModifierMapping;
 use quietdesk_core::media::{DecodeReceipt, MediaControl, MediaFrame, MediaOperation, MediaStreamId, ViewerMedia, ViewerMediaEvent};
-use quietdesk_core::messages::{DeviceIdentity, Hello, InputAction, InputFeedback, InputKind, RemoteInput, StreamSettings, VideoCodec, VideoStreamState};
+use quietdesk_core::messages::{
+    DeviceIdentity, Hello, InputAction, InputFeedback, InputKind, RemoteInput, SessionEffectsRequest, SessionEffectsResult, SessionEffectsState,
+    StreamSettings, StreamSettingsRequest, VideoCodec, VideoStreamState,
+};
 use quietdesk_core::peer::{self, PeerConfig, PeerEvent};
 use quietdesk_core::video::{EncodedFrame, VideoPacket};
 use quietdesk_core::viewer::{self, ViewerCommand, ViewerEnd, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities};
 use quietdesk_core::wire::{Message, MessageKind};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Default)]
 struct HostLog {
@@ -43,6 +46,9 @@ struct HostLog {
     gesture_check: Option<tokio::time::Instant>,
     checked_gesture: bool,
     refuse_next_button_down: bool,
+    effect_approval: Option<mpsc::UnboundedSender<(SessionEffectsState, oneshot::Sender<bool>)>>,
+    effects: SessionEffectsState,
+    privacy_probe_passes: bool,
 }
 
 struct Capture {
@@ -59,6 +65,31 @@ struct FakeHost {
 }
 
 impl HostPlatform for FakeHost {
+    fn offers_session_effects(&self) -> bool {
+        self.log.lock().unwrap().effect_approval.is_some()
+    }
+
+    fn session_effects(&self) -> SessionEffectsState {
+        self.log.lock().unwrap().effects
+    }
+
+    fn request_effect_consent(&self, effects: SessionEffectsState) -> Result<oneshot::Receiver<bool>> {
+        let (approve, answer) = oneshot::channel();
+        self.log.lock().unwrap().effect_approval.as_ref().unwrap().send((effects, approve)).unwrap();
+        Ok(answer)
+    }
+
+    async fn set_session_effects(&mut self, requested: SessionEffectsState, approved: SessionEffectsState) -> Result<()> {
+        let mut log = self.log.lock().unwrap();
+        log.effects.muted = requested.muted && (approved.muted || log.effects.muted);
+        log.effects.privacy = requested.privacy && (log.effects.privacy || (approved.privacy && log.privacy_probe_passes));
+        Ok(())
+    }
+
+    fn clear_session_effects(&mut self) {
+        self.log.lock().unwrap().effects = SessionEffectsState::default();
+    }
+
     fn supports_desktop_actions(&self) -> bool {
         self.log.lock().unwrap().supports_desktop_actions
     }
@@ -1145,6 +1176,86 @@ async fn next_message(messages: &mut mpsc::Receiver<PeerEvent>) -> Message {
             PeerEvent::Closed(reason) => panic!("session closed while waiting for a message: {reason}"),
         }
     }
+}
+
+#[tokio::test]
+async fn session_effects_require_local_approval_and_report_actual_state_after_path_change_and_revocation() {
+    let (host_stream, viewer_stream) = tokio::io::duplex(64 * 1024);
+    let (host, incoming) = peer::spawn(host_stream, PeerConfig::default());
+    let (viewer, mut messages) = peer::spawn(viewer_stream, PeerConfig::default());
+    let (consent, mut local) = mpsc::unbounded_channel();
+    let log = Arc::new(Mutex::new(HostLog { effect_approval: Some(consent), ..HostLog::default() }));
+    let mut platform = FakeHost { log: log.clone(), sink: Arc::new(Mutex::new(None)) };
+    let (commands, command_queue) = mpsc::unbounded_channel();
+    let send_effects = |state| {
+        let request = SessionEffectsRequest { id: uuid::Uuid::new_v4(), state };
+        viewer.send(&Message::json(MessageKind::SessionEffectsRequest, &request).unwrap()).unwrap();
+        request.id
+    };
+
+    async fn result(messages: &mut mpsc::Receiver<PeerEvent>, id: Option<uuid::Uuid>) -> SessionEffectsResult {
+        loop {
+            let message = next_message(messages).await;
+            if message.kind == MessageKind::SessionEffectsResult {
+                let result: SessionEffectsResult = message.read_json().unwrap();
+                if result.id == id {
+                    return result;
+                }
+            }
+        }
+    }
+
+    let scenario = async {
+        let hello: Hello = next_message(&mut messages).await.read_json().unwrap();
+        assert_eq!(hello.session_effects, Some(true));
+        assert_eq!(hello.session_lock_v1, None);
+        let settings = StreamSettingsRequest::new(host_options().preferred);
+        viewer.send(&Message::json(MessageKind::StreamSettingsRequest, &settings).unwrap()).unwrap();
+        while next_message(&mut messages).await.kind != MessageKind::StreamSettingsResult {}
+
+        let both = SessionEffectsState { muted: true, privacy: true, ..Default::default() };
+        let denied = send_effects(both);
+        let (prompt, approve) = local.recv().await.unwrap();
+        assert_eq!(prompt, both);
+        assert_eq!(log.lock().unwrap().effects, SessionEffectsState::default());
+        approve.send(false).unwrap();
+        let answer = result(&mut messages, Some(denied)).await;
+        assert_eq!(answer.state, SessionEffectsState::default());
+        assert!(answer.error.is_some());
+
+        // The audio path passes its probe, while the screen path cannot be separated.
+        let mixed = send_effects(both);
+        local.recv().await.unwrap().1.send(true).unwrap();
+        let answer = result(&mut messages, Some(mixed)).await;
+        assert_eq!(answer.state, SessionEffectsState { muted: true, ..Default::default() });
+        assert!(answer.error.is_some());
+
+        log.lock().unwrap().privacy_probe_passes = true;
+        let requested = send_effects(both);
+        let (prompt, approve) = local.recv().await.unwrap();
+        assert!(prompt.privacy && !prompt.muted);
+        approve.send(true).unwrap();
+        assert_eq!(result(&mut messages, Some(requested)).await.state, both);
+
+        // Simulate loss of the verified display surface.
+        log.lock().unwrap().effects.privacy = false;
+        let changed = result(&mut messages, None).await;
+        assert!(changed.state.muted && !changed.state.privacy && changed.error.is_some());
+
+        let cancelled = send_effects(both);
+        let (_, approve) = local.recv().await.unwrap();
+        commands.send(HostCommand::AllowControl(false)).unwrap();
+        assert_eq!(result(&mut messages, Some(cancelled)).await.state, SessionEffectsState::default());
+        assert!(approve.send(true).is_err());
+
+        commands.send(HostCommand::End).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(host::run(host, incoming, &mut platform, host_options(), command_queue, |_| {}), scenario);
+    })
+    .await
+    .unwrap();
+    assert_eq!(log.lock().unwrap().effects, SessionEffectsState::default());
 }
 
 #[tokio::test]
