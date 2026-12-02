@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 
+	"quietdesk/tailnet/internal/browserhost"
 	"quietdesk/tailnet/internal/node"
 
 	"tailscale.com/tsnet"
@@ -33,6 +34,20 @@ var (
 )
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--browser-host" {
+		if err := browserhost.Run(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "--browser-controller" {
+		if err := browserhost.ServeController(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "--account" {
 		if err := runAccount(os.Args[2:], os.Stdin, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintln(os.Stderr, err)
