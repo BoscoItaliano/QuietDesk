@@ -94,6 +94,9 @@ function finish(session, message, sendEnd = false) {
     active = undefined;
     session.abort.abort();
     for (const feature of textFeatures) clearTextFeature(feature);
+    resetFile(session);
+    $("files").hidden = true;
+    $("files").open = false;
     if (session.account) {
         void accountRequest(session.account, {close: true}, undefined, true).catch(() => {});
     }
@@ -228,7 +231,7 @@ async function pair() {
                 session.viewing = true;
                 if (session.supportsCollaboration && !session.collaborationStarted) {
                     session.collaborationStarted = true;
-                    if (!sendCollaboration(session, {action: "hello"})) return;
+                    if (!sendCollaboration(session, {action: "hello", features: collaborationFeatures, receiveFiles: canSaveFiles})) return;
                 }
                 session.control = "";
                 if (data === "viewing") {
@@ -380,6 +383,7 @@ function send(session, message) {
 }
 
 const textFeatures = ["chat", "clipboard"];
+const collaborationFeatures = [...textFeatures, "files"];
 
 function sendCollaboration(session, collaboration) {
     return send(session, {type: "collaboration", collaboration});
@@ -410,14 +414,21 @@ function receiveCollaboration(session, data) {
     if (!session.collaborationStarted || data.length > 32 * 1024) return;
     let message;
     try { message = JSON.parse(data.slice("collaboration:".length)); } catch { return; }
-    if (!message || !textFeatures.includes(message.feature)) return;
+    if (!message || !collaborationFeatures.includes(message.feature)) return;
     const {feature, action, grant, text} = message;
     if (action === "available" && !session.collaborationGrants.has(feature)) {
         session.collaborationGrants.set(feature, "");
     } else if (action === "permission" && session.collaborationGrants.has(feature)) {
-        clearTextFeature(feature);
+        if (feature === "files") {
+            resetFile(session);
+            $("files").open = false;
+        } else {
+            clearTextFeature(feature);
+        }
         session.collaborationGrants.set(feature, grant || "");
         $(feature).hidden = !grant;
+    } else if (feature === "files" && grant && session.collaborationGrants.get(feature) === grant) {
+        void receiveFile(session, message);
     } else if (action === "text" && grant && session.collaborationGrants.get(feature) === grant &&
         typeof text === "string" && utf8.encode(text).length <= textLimit(feature)) {
         if (feature === "chat") appendChat("Mac: ", text);
@@ -469,6 +480,158 @@ $("clipboard-copy").onclick = async event => {
         }
     }
 };
+
+const fileChunkBytes = 12 * 1024;
+const fileSizeLimit = 1024 ** 3;
+const canSaveFiles = typeof window.showSaveFilePicker === "function";
+const fileInput = $("file-source");
+
+function setFileStatus(session, status = "") {
+    const transfer = session.fileTransfer;
+    $("file-status").textContent = status;
+    $("file-source").disabled = $("file-send").disabled = !!transfer;
+    $("file-save").hidden = !transfer || !!transfer.source || !!transfer.sink || transfer.pending;
+    $("file-cancel").hidden = !transfer || !!transfer.committing;
+}
+
+function resetFile(session, status = "", notify = false) {
+    const transfer = session.fileTransfer;
+    session.fileTransfer = undefined;
+    if (transfer) {
+        if (notify) fileMessage(session, transfer, "cancel");
+        void transfer.sink?.abort().catch(() => {});
+    }
+    fileInput.value = "";
+    setFileStatus(session, status);
+}
+
+function fileMessage(session, transfer, action, details = {}) {
+    return sendCollaboration(session, {feature: "files", action, grant: transfer.grant, id: transfer.id, ...details});
+}
+
+function currentFile(session, transfer) {
+    return active === session && session.fileTransfer === transfer && !document.hidden &&
+        session.collaborationGrants.get("files") === transfer.grant;
+}
+
+$("file-send").onclick = event => {
+    const session = active;
+    const grant = session?.collaborationGrants.get("files");
+    if (!event.isTrusted || document.hidden || !grant || session.fileTransfer) return;
+    const source = fileInput.files[0];
+    if (!source || source.size > fileSizeLimit || utf8.encode(source.name).length > 255 || /[\u0000-\u001f\u007f-\u009f/\\:]/u.test(source.name)) {
+        setFileStatus(session, "Choose a file with a valid name, up to 1 GiB.");
+        return;
+    }
+    const transfer = {id: crypto.randomUUID(), grant, source, size: source.size, offset: 0};
+    session.fileTransfer = transfer;
+    fileInput.value = "";
+    setFileStatus(session, "Waiting for the Mac to accept " + source.name);
+    fileMessage(session, transfer, "offer", {text: source.name, size: source.size});
+};
+
+$("file-save").onclick = async event => {
+    const session = active;
+    const transfer = session?.fileTransfer;
+    if (!event.isTrusted || !transfer || !currentFile(session, transfer) || transfer.pending || transfer.sink) return;
+    transfer.pending = true;
+    setFileStatus(session, "Choose where to save " + transfer.name);
+    try {
+        const handle = await window.showSaveFilePicker({suggestedName: transfer.name});
+        if (!currentFile(session, transfer)) return;
+        const sink = await handle.createWritable();
+        if (!currentFile(session, transfer)) {
+            await sink.abort();
+            return;
+        }
+        transfer.sink = sink;
+        transfer.pending = false;
+        setFileStatus(session, "Receiving " + transfer.name);
+        fileMessage(session, transfer, "accept");
+    } catch {
+        if (currentFile(session, transfer)) resetFile(session, "File save canceled or denied.", true);
+    }
+};
+
+$("file-cancel").onclick = event => {
+    if (event.isTrusted && active?.fileTransfer && !active.fileTransfer.committing) resetFile(active, "Transfer canceled.", true);
+};
+
+async function receiveFile(session, message) {
+    const {id, grant, action, text, size, offset, bytes} = message;
+    const transfer = session.fileTransfer;
+    if (action === "offer") {
+        if (!canSaveFiles || transfer || document.hidden || typeof text !== "string" ||
+            !text || !Number.isSafeInteger(size) || size < 0 || size > fileSizeLimit) {
+            fileMessage(session, {id, grant}, "cancel");
+            return;
+        }
+        session.fileTransfer = {id, grant, name: text, size, offset: 0};
+        setFileStatus(session, `The Mac offers ${text} (${size.toLocaleString()} bytes).`);
+        return;
+    }
+    if (!transfer || id !== transfer.id) return;
+    if (action === "cancel") {
+        resetFile(session, "The Mac canceled the transfer.");
+        return;
+    }
+    if (!currentFile(session, transfer) || transfer.pending) {
+        resetFile(session, "Transfer interrupted.", true);
+        return;
+    }
+    transfer.pending = true;
+    try {
+        if (transfer.source && ((action === "accept" && !transfer.started) ||
+            (action === "ack" && transfer.started && !transfer.finishing && offset === transfer.offset))) {
+            transfer.started = true;
+            if (transfer.offset === transfer.size) {
+                transfer.finishing = true;
+                fileMessage(session, transfer, "finish");
+            } else {
+                const start = transfer.offset;
+                const data = await transfer.source.slice(start, start + fileChunkBytes).arrayBuffer();
+                if (!currentFile(session, transfer)) return;
+                transfer.offset += data.byteLength;
+                setFileStatus(session, `Sending ${transfer.source.name} · ${transfer.offset.toLocaleString()} bytes`);
+                fileMessage(session, transfer, "chunk", {offset: start, bytes: btoa(String.fromCharCode(...new Uint8Array(data)))});
+            }
+        } else if (action === "chunk" && transfer.sink && offset === transfer.offset) {
+            const data = decode(bytes);
+            if (!data.length || data.length > fileChunkBytes || data.length > transfer.size - transfer.offset) {
+                throw new Error("Invalid chunk");
+            }
+            await transfer.sink.write(data);
+            if (!currentFile(session, transfer)) return;
+            transfer.offset += data.length;
+            setFileStatus(session, `Receiving ${transfer.name} · ${transfer.offset.toLocaleString()} bytes`);
+            fileMessage(session, transfer, "ack", {offset: transfer.offset});
+        } else if (action === "finish" && transfer.sink && transfer.offset === transfer.size) {
+            transfer.committing = true;
+            setFileStatus(session, "Saving " + transfer.name);
+            await transfer.sink.close();
+            transfer.sink = undefined;
+            if (active !== session || session.fileTransfer !== transfer) return;
+            fileMessage(session, transfer, "complete");
+            resetFile(session, "Saved " + transfer.name);
+        } else if (action === "complete" && transfer.finishing) {
+            resetFile(session, "The Mac saved " + transfer.source.name);
+        } else {
+            throw new Error("Invalid transfer state");
+        }
+    } catch {
+        if (currentFile(session, transfer)) resetFile(session, "Could not complete the file transfer.", true);
+    } finally {
+        transfer.pending = false;
+    }
+}
+
+function interruptFiles() {
+    if (active?.fileTransfer && !active.fileTransfer.committing) resetFile(active, "Transfer interrupted.", true);
+    fileInput.value = "";
+}
+if (screen.orientation) screen.orientation.addEventListener("change", interruptFiles);
+else window.addEventListener("orientationchange", interruptFiles);
+document.addEventListener("visibilitychange", () => { if (document.hidden) interruptFiles(); });
 
 $("request-control").onclick = () => {
     const session = active;

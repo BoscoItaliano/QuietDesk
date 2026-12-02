@@ -80,6 +80,14 @@
     <button id="clipboard-copy" hidden>Copy received text</button>
     <p id="clipboard-status" role="status">You can also paste or copy text manually in these fields.</p>
   </details>
+  <details id="files" hidden>
+    <summary>File transfer</summary>
+    <label>Choose a file to send <input id="file-source" type="file"></label>
+    <button id="file-send">Send selected file</button>
+    <button id="file-save" hidden>Choose where to save</button>
+    <button id="file-cancel" hidden>Cancel transfer</button>
+    <p id="file-status" role="status"></p>
+  </details>
 </section>
 <script src="controller.js" defer></script>
 </html>

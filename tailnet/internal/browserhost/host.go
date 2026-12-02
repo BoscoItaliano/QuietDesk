@@ -32,6 +32,8 @@ var h264 = webrtc.RTPCodecCapability{
 }
 
 type event struct {
+	Features      []string            `json:"features,omitempty"`
+	ReceiveFiles  bool                `json:"receiveFiles,omitempty"`
 	Collaboration *collaboration      `json:"collaboration,omitempty"`
 	Type          string              `json:"type"`
 	Answer        *wire.BrowserAnswer `json:"answer,omitempty"`
@@ -55,20 +57,21 @@ type command struct {
 }
 
 type session struct {
-	features   map[string]string
-	mu         sync.Mutex
-	emit       func(event)
-	stop       context.CancelFunc
-	track      *webrtc.TrackLocalStaticSample
-	channel    *webrtc.DataChannel
-	claimed    bool
-	ready      bool
-	viewing    bool
-	control    string
-	continuous string
-	requested  string
-	budget     rate.Limiter
-	ended      bool
+	browserReceivesFiles bool
+	features             map[string]string
+	mu                   sync.Mutex
+	emit                 func(event)
+	stop                 context.CancelFunc
+	track                *webrtc.TrackLocalStaticSample
+	channel              *webrtc.DataChannel
+	claimed              bool
+	ready                bool
+	viewing              bool
+	control              string
+	continuous           string
+	requested            string
+	budget               rate.Limiter
+	ended                bool
 }
 
 func Run(dir string) error {

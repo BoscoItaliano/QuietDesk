@@ -92,6 +92,10 @@ struct BrowserCollaboration: Codable {
     var action: String
     var grant: String
     var text: String? = nil
+    var id: String? = nil
+    var size: Int64? = nil
+    var offset: Int64? = nil
+    var bytes: Data? = nil
 }
 
 final class BrowserHostPipe: @unchecked Sendable {
@@ -189,6 +193,8 @@ final class BrowserHostSession: ObservableObject {
         let request: String?
         let input: BrowserInput?
         let collaboration: BrowserCollaboration?
+        let receiveFiles: Bool?
+        let features: [String]?
     }
 
     @Published private(set) var invitation: BrowserHostInvitation?
@@ -200,16 +206,20 @@ final class BrowserHostSession: ObservableObject {
     @Published private(set) var controlRequest: String?
     @Published private(set) var status = ""
 
-    @Published private(set) var collaborationReady = false
+    let files = BrowserHostFiles()
+    @Published private(set) var browserReceivesFiles = false
+    @Published private(set) var collaborationFeatures: Set<String> = []
+    var collaborationReady: Bool { !collaborationFeatures.isEmpty }
     @Published private(set) var collaborationGrants: [String: String] = [:]
     @Published private(set) var chatTranscript: [String] = []
     @Published private(set) var receivedText: [String: String] = [:]
 
     func setCollaboration(_ feature: String, enabled: Bool) {
-        guard viewing, collaborationReady else { return }
+        guard viewing, collaborationFeatures.contains(feature) else { return }
         let grant = enabled ? UUID().uuidString : ""
         collaborationGrants[feature] = enabled ? grant : nil
         receivedText[feature] = nil
+        if feature == "files" { files.reset() }
         if feature == "chat" { chatTranscript.removeAll() }
         sendCollaboration(.init(feature: feature, action: "permission", grant: grant))
     }
@@ -263,6 +273,12 @@ final class BrowserHostSession: ObservableObject {
 
         let pipe = BrowserHostPipe(input: input.fileHandleForWriting)
         writer = pipe
+        files.send = { [weak self] message in
+            guard let self, let grant = self.collaborationGrants["files"] else { return }
+            var authorized = message
+            authorized.grant = grant
+            self.sendCollaboration(authorized)
+        }
         process = child
         running = true
         status = "正在创建邀请"
@@ -360,7 +376,10 @@ final class BrowserHostSession: ObservableObject {
         running = false
         connected = false
         viewing = false
-        collaborationReady = false
+        collaborationFeatures.removeAll()
+        browserReceivesFiles = false
+        files.reset()
+        files.send = nil
         collaborationGrants.removeAll()
         receivedText.removeAll()
         chatTranscript.removeAll()
@@ -439,9 +458,14 @@ final class BrowserHostSession: ObservableObject {
             connected = true
             status = "浏览器已配对，等待本机批准观看"
         case "collaboration-ready":
-            collaborationReady = viewing
+            if viewing { collaborationFeatures = Set(event.features ?? []) }
+            browserReceivesFiles = event.receiveFiles == true
         case "collaboration":
             guard let message = event.collaboration, collaborationGrants[message.feature] == message.grant else { return }
+            if message.feature == "files" {
+                files.receive(message)
+                return
+            }
             receivedText[message.feature] = message.text
             if message.feature == "chat", let text = message.text { appendChat("网页：" + text) }
         case "request-control":

@@ -70,6 +70,90 @@ async function checkCollaboration(page, host, events) {
     console.log("Chat and clipboard approval, denied clipboard read, manual send and revocation passed");
 }
 
+async function checkFiles(page, host, events) {
+    await page.locator("#files").waitFor({state: "hidden"});
+    host.stdin.write("approve-files\n");
+    await page.locator("#files summary").click();
+    const source = {name: "fixture-upload.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(32000, 0x52)};
+    const offer = async () => {
+        await page.locator("#file-source").setInputFiles(source);
+        await page.click("#file-send");
+        await waitFor(() => events.some(line => line.includes("fixture-upload.bin")));
+    };
+    await page.evaluate(() => { window.holdFileChunk = true; });
+    await offer();
+    host.stdin.write("accept-file\n");
+    await page.waitForFunction(() => document.querySelector("#file-status").textContent.includes("bytes"));
+    await page.click("#file-cancel");
+    await page.waitForFunction(() => document.querySelector("#file-status").textContent === "Transfer canceled.");
+    await waitFor(() => events.some(line => line === "file-status 对方取消了文件传输"));
+    host.stdin.write("inspect-file\n");
+    await waitFor(() => events.includes("file-contents 0 true"));
+
+    const startInterruptibleTransfer = async () => {
+        const before = events.filter(line => line.startsWith("file-status 网页请求发送")).length;
+        await offer();
+        await waitFor(() => events.filter(line => line.startsWith("file-status 网页请求发送")).length > before);
+        host.stdin.write("accept-file\n");
+        await page.waitForFunction(() => document.querySelector("#file-status").textContent.startsWith("Sending"));
+    };
+    const confirmInterruption = async () => {
+        await page.waitForFunction(() => document.querySelector("#file-status").textContent === "Transfer interrupted.");
+        await page.locator("#file-cancel").waitFor({state: "hidden"});
+    };
+    await startInterruptibleTransfer();
+    const otherTab = await page.context().newPage();
+    await otherTab.bringToFront();
+    const observedBackground = await page.evaluate(() => document.hidden);
+    if (!observedBackground) {
+        await page.evaluate(() => {
+            Object.defineProperty(document, "hidden", {configurable: true, value: true});
+            document.dispatchEvent(new Event("visibilitychange"));
+        });
+    }
+    await confirmInterruption();
+    await otherTab.close();
+    await page.bringToFront();
+    if (!observedBackground) await page.evaluate(() => { delete document.hidden; });
+    console.log(observedBackground ? "Background tab interrupted the transfer" : "Fixture visibility change interrupted the transfer");
+
+    if (page.context().browser().browserType().name() === "chromium") {
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send("Emulation.setDeviceMetricsOverride", {width: 390, height: 844, deviceScaleFactor: 1, mobile: true,
+            screenOrientation: {type: "portraitPrimary", angle: 0}});
+        await page.waitForFunction(() => screen.orientation.type === "portrait-primary");
+        await startInterruptibleTransfer();
+        await cdp.send("Emulation.setDeviceMetricsOverride", {width: 844, height: 390, deviceScaleFactor: 1, mobile: true,
+            screenOrientation: {type: "landscapePrimary", angle: 90}});
+        await confirmInterruption();
+        await cdp.send("Emulation.clearDeviceMetricsOverride");
+        await cdp.detach();
+        console.log("Chromium mobile orientation emulation interrupted the transfer");
+    }
+    await page.evaluate(() => { window.holdFileChunk = false; });
+    const offered = events.filter(line => line.startsWith("file-status 网页请求发送")).length;
+    await offer();
+    await waitFor(() => events.filter(line => line.startsWith("file-status 网页请求发送")).length > offered);
+    host.stdin.write("accept-file\n");
+    await page.waitForFunction(() => document.querySelector("#file-status").textContent === "The Mac saved fixture-upload.bin");
+    host.stdin.write("inspect-file\n");
+    await waitFor(() => events.includes("file-contents 32000 true"));
+
+    if (events.includes("files-browser-save true")) {
+        host.stdin.write("offer-file\n");
+        await page.locator("#file-save").click();
+        await page.waitForFunction(() => document.querySelector("#file-status").textContent === "Saved fixture-offer.bin");
+        const saved = await page.evaluate(async () => {
+            const dir = await navigator.storage.getDirectory();
+            const handle = await dir.getFileHandle("fixture-offer.bin");
+            const file = await handle.getFile();
+            return [file.size, new Uint8Array(await file.arrayBuffer()).every(byte => byte === 0x6a)];
+        });
+        assert.deepEqual(saved, [40000, true]);
+    }
+    console.log("File offer, receiver selection, chunk cancellation, retry and byte verification passed.");
+}
+
 async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
     const upstream = await freePort();
     let body, signed, pair, host, requestPath;
@@ -121,6 +205,20 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
             Object.defineProperty(navigator, "clipboard", {
                 value: {readText: () => Promise.reject(new DOMException("Fixture denial", "NotAllowedError"))}
             });
+            const send = RTCDataChannel.prototype.send;
+            RTCDataChannel.prototype.send = function (data) {
+                if (window.holdFileChunk && typeof data === "string") {
+                    const message = JSON.parse(data).collaboration;
+                    if (message?.feature === "files" && message.action === "chunk" && message.offset > 0) return;
+                }
+                return send.call(this, data);
+            };
+            if (typeof window.showSaveFilePicker === "function") {
+                window.showSaveFilePicker = async ({suggestedName}) => {
+                    const dir = await navigator.storage.getDirectory();
+                    return dir.getFileHandle(suggestedName, {create: true});
+                };
+            }
             const NativePeer = window.RTCPeerConnection;
             window.RTCPeerConnection = class extends NativePeer {
                 constructor(config) {
@@ -192,6 +290,7 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
             await waitFor(() => events.includes("stopped"), 16000);
         } else {
             await checkCollaboration(page, host, events);
+            await checkFiles(page, host, events);
             if (await page.evaluate(() => document.fullscreenEnabled)) {
                 await page.click("#fullscreen");
                 await page.waitForFunction(() => document.fullscreenElement?.id === "viewport");

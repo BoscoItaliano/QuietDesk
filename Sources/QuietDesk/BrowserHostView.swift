@@ -72,8 +72,21 @@ struct BrowserHostView: View {
                         Button("结束网页会话", role: .destructive) { session.stop() }
                     }
                     if session.collaborationReady {
-                        collaborationRow("chat", title: "聊天")
-                        collaborationRow("clipboard", title: "共享剪贴板文本")
+                        if session.collaborationFeatures.contains("chat") {
+                            collaborationRow("chat", title: "聊天")
+                        }
+                        if session.collaborationFeatures.contains("clipboard") {
+                            collaborationRow("clipboard", title: "共享剪贴板文本")
+                        }
+                        if session.collaborationFeatures.contains("files") {
+                            let filesAllowed = session.collaborationGrants["files"] != nil
+                            Button(filesAllowed ? "撤销文件传输" : "允许本次会话传输文件") {
+                                session.setCollaboration("files", enabled: !filesAllowed)
+                            }
+                            if filesAllowed {
+                                BrowserHostFilesView(files: session.files, canSend: session.browserReceivesFiles)
+                            }
+                        }
                     }
                 } else {
                     DisclosureGroup("配置并创建一次性邀请") {
@@ -257,5 +270,21 @@ struct BrowserHostView: View {
             .transformed(by: CGAffineTransform(scaleX: 6, y: 6))
         guard let cg = CIContext().createCGImage(padded, from: padded.extent) else { return nil }
         return NSImage(cgImage: cg, size: .zero)
+    }
+}
+
+private struct BrowserHostFilesView: View {
+    @ObservedObject var files: BrowserHostFiles
+    let canSend: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !files.status.isEmpty { Text(files.status).font(.footnote) }
+            HStack {
+                if canSend { Button("选择要发送的文件", action: files.chooseSource).disabled(files.busy) }
+                if files.awaitingSave { Button("选择保存位置", action: files.chooseDestination) }
+                if files.busy { Button("取消传输", action: files.cancel) }
+            }
+        }
     }
 }

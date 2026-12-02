@@ -1,14 +1,25 @@
 package browserhost
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"unicode"
+)
 
 const textLimit = 4096
 
 type collaboration struct {
-	Feature string `json:"feature,omitempty"`
-	Action  string `json:"action"`
-	Grant   string `json:"grant,omitempty"`
-	Text    string `json:"text,omitempty"`
+	Features     []string `json:"features,omitempty"`
+	Feature      string   `json:"feature,omitempty"`
+	Action       string   `json:"action"`
+	Grant        string   `json:"grant,omitempty"`
+	ReceiveFiles bool     `json:"receiveFiles,omitempty"`
+	ID           string   `json:"id,omitempty"`
+	Size         *int64   `json:"size,omitempty"`
+	Offset       *int64   `json:"offset,omitempty"`
+	Bytes        []byte   `json:"bytes,omitempty"`
+	Text         string   `json:"text,omitempty"`
 }
 
 func (s *session) sendCollaboration(msg collaboration) {
@@ -26,15 +37,21 @@ func (s *session) receiveCollaboration(msg collaboration) {
 		return
 	}
 	if msg.Action == "hello" && s.features == nil {
-		s.features = map[string]string{"clipboard": "", "chat": ""}
-		for _, feature := range []string{"clipboard", "chat"} {
-			s.sendCollaboration(collaboration{Action: "available", Feature: feature})
+		s.features = make(map[string]string)
+		var agreed []string
+		for _, feature := range []string{"clipboard", "chat", "files"} {
+			if slices.Contains(msg.Features, feature) {
+				s.features[feature] = ""
+				agreed = append(agreed, feature)
+				s.sendCollaboration(collaboration{Action: "available", Feature: feature})
+			}
 		}
-		s.emit(event{Type: "collaboration-ready"})
+		s.browserReceivesFiles = msg.ReceiveFiles && slices.Contains(agreed, "files")
+		s.emit(event{Type: "collaboration-ready", Features: agreed, ReceiveFiles: s.browserReceivesFiles})
 		return
 	}
 	grant := s.features[msg.Feature]
-	if grant != "" && msg.Grant == grant && msg.Action == "text" && len(msg.Text) > 0 && len(msg.Text) <= collaborationTextLimit(msg.Feature) {
+	if grant != "" && msg.Grant == grant && validCollaborationPayload(msg) {
 		s.emit(event{Type: "collaboration", Collaboration: &msg})
 	}
 }
@@ -48,8 +65,9 @@ func (s *session) localCollaboration(msg collaboration) {
 	case "permission":
 		s.features[msg.Feature] = msg.Grant
 		s.sendCollaboration(msg)
-	case "text":
-		if grant != "" && msg.Grant == grant && len(msg.Text) > 0 && len(msg.Text) <= collaborationTextLimit(msg.Feature) {
+	default:
+		if grant != "" && msg.Grant == grant && validCollaborationPayload(msg) &&
+			(msg.Feature != "files" || msg.Action != "offer" || s.browserReceivesFiles) {
 			s.sendCollaboration(msg)
 		}
 	}
@@ -60,4 +78,29 @@ func collaborationTextLimit(feature string) int {
 		return 1024
 	}
 	return textLimit
+}
+
+func validCollaborationPayload(msg collaboration) bool {
+	if msg.Feature != "files" {
+		return msg.Action == "text" && len(msg.Text) > 0 && len(msg.Text) <= collaborationTextLimit(msg.Feature)
+	}
+	if len(msg.ID) != 36 {
+		return false
+	}
+	const maxFile = 1 << 30
+	switch msg.Action {
+	case "offer":
+		return msg.Size != nil && *msg.Size >= 0 && *msg.Size <= maxFile &&
+			len(msg.Text) > 0 && len(msg.Text) <= 255 && msg.Text != "." && msg.Text != ".." &&
+			!strings.ContainsAny(msg.Text, "/\\:") && strings.IndexFunc(msg.Text, unicode.IsControl) == -1
+	case "chunk":
+		return msg.Offset != nil && *msg.Offset >= 0 && *msg.Offset <= maxFile &&
+			len(msg.Bytes) > 0 && len(msg.Bytes) <= 12<<10
+	case "ack":
+		return msg.Offset != nil && *msg.Offset >= 0 && *msg.Offset <= maxFile
+	case "accept", "finish", "complete", "cancel":
+		return true
+	default:
+		return false
+	}
 }

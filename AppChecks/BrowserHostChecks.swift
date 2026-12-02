@@ -112,6 +112,8 @@ struct BrowserHostChecks {
                 continuation.finish()
             }
         }
+        let receivePath = stateDirectory.appendingPathComponent("fixture-received.bin")
+        let sendPath = stateDirectory.appendingPathComponent("fixture-offer.bin")
         let workers = Task {
             for await command in commands {
                 switch command {
@@ -133,6 +135,19 @@ struct BrowserHostChecks {
                     host.setCollaboration("clipboard", enabled: true)
                     host.setCollaboration("chat", enabled: true)
                     host.sendText("Fixture host chat", feature: "chat")
+                case "approve-files":
+                    host.setCollaboration("files", enabled: true)
+                    print("files-browser-save \(host.browserReceivesFiles)")
+                    fflush(stdout)
+                case "accept-file":
+                    host.files.accept(receivePath)
+                case "offer-file":
+                    try? Data(repeating: 0x6a, count: 40_000).write(to: sendPath)
+                    host.files.offer(sendPath)
+                case "inspect-file":
+                    let bytes = (try? Data(contentsOf: receivePath)) ?? Data()
+                    print("file-contents \(bytes.count) \(bytes.allSatisfy { $0 == 0x52 })")
+                    fflush(stdout)
                 case "revoke-text":
                     host.setCollaboration("clipboard", enabled: false)
                     host.setCollaboration("chat", enabled: false)
@@ -146,8 +161,14 @@ struct BrowserHostChecks {
 
         var tick: Int64 = 0
         var lastControlRequest: String?
+        var lastFileStatus = ""
         var lastText: [String: String] = [:]
         while !stopped {
+            if host.files.status != lastFileStatus {
+                lastFileStatus = host.files.status
+                print("file-status \(lastFileStatus)")
+                fflush(stdout)
+            }
             for (feature, value) in host.receivedText where lastText[feature] != value {
                 print("text \(feature) \(value)")
                 fflush(stdout)

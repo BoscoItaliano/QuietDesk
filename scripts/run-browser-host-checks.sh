@@ -3,14 +3,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD/work/rwp60"
 mkdir -p "$root"
-swift_build=(swift build --jobs 3 --scratch-path "$root/swift" --disable-sandbox)
+swift_build=(swift build --jobs 2 --scratch-path "$root/swift" --disable-sandbox)
 "${swift_build[@]}" --product QuietDesk
 build_directory="$("${swift_build[@]}" --show-bin-path)"
 core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
-swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+swiftc -j2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
     "${core_objects[@]}" Sources/QuietDesk/AppDataLocation.swift Sources/QuietDesk/KeyStore.swift \
-    Sources/QuietDesk/AccountKernelProcess.swift Sources/QuietDesk/BrowserHostSession.swift Sources/QuietDesk/BrowserHostCapture.swift \
+    Sources/QuietDesk/AccountKernelProcess.swift Sources/QuietDesk/BrowserHostSession.swift Sources/QuietDesk/BrowserHostFiles.swift Sources/QuietDesk/BrowserHostCapture.swift \
     Sources/QuietDesk/Capture.swift Sources/QuietDesk/CaptureLifecycle.swift Sources/QuietDesk/InputSources.swift \
     Sources/QuietDesk/InputSourceContext.swift AppChecks/BrowserHostChecks.swift -o "$root/BrowserHostChecks"
 GOFLAGS=-p=2 go -C tailnet build -mod=readonly -tags ts_omit_logtail -o "$root/QuietDeskTailnet" .
