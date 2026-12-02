@@ -48,6 +48,28 @@ const url = port => `http://${loopback}:${port}`;
 const decode = value => JSON.parse(Buffer.from(value, "base64url"));
 const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
 
+async function checkCollaboration(page, host, events) {
+    await page.locator("#clipboard").waitFor({state: "hidden"});
+    await page.locator("#chat").waitFor({state: "hidden"});
+    host.stdin.write("approve-text\n");
+    await page.locator("#chat summary").click();
+    await page.waitForFunction(() => document.querySelector("#chat-received").textContent === "Mac: Fixture host chat");
+    await page.fill("#chat-draft", "Fixture browser chat");
+    await page.click("#chat-send");
+    await waitFor(() => events.includes("text chat Fixture browser chat"));
+    await page.locator("#clipboard summary").click();
+    await page.click("#clipboard-read");
+    await page.waitForFunction(() => document.querySelector("#clipboard-status").textContent.includes("was denied"));
+    await page.fill("#clipboard-draft", "Fixture manual text");
+    await page.click("#clipboard-send");
+    await waitFor(() => events.includes("text clipboard Fixture manual text"));
+    host.stdin.write("revoke-text\n");
+    await page.locator("#clipboard").waitFor({state: "hidden"});
+    await page.locator("#chat").waitFor({state: "hidden"});
+    assert.equal(await page.inputValue("#clipboard-draft"), "");
+    console.log("Chat and clipboard approval, denied clipboard read, manual send and revocation passed");
+}
+
 async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
     const upstream = await freePort();
     let body, signed, pair, host, requestPath;
@@ -96,6 +118,9 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
     const page = await browser.newPage();
     try {
         await page.addInitScript(() => {
+            Object.defineProperty(navigator, "clipboard", {
+                value: {readText: () => Promise.reject(new DOMException("Fixture denial", "NotAllowedError"))}
+            });
             const NativePeer = window.RTCPeerConnection;
             window.RTCPeerConnection = class extends NativePeer {
                 constructor(config) {
@@ -166,6 +191,7 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
             await page.reload();
             await waitFor(() => events.includes("stopped"), 16000);
         } else {
+            await checkCollaboration(page, host, events);
             const click = () => page.locator("#video").click({position: {x: 100, y: 100}});
             await click();
             host.stdin.write("control\n");
@@ -219,6 +245,7 @@ if (require.main === module) (async () => {
         const address = (await waitFor(() => ready.find(line => line.startsWith("turn ")))).slice(5);
         const turn = `turn:${address}?transport=tcp`;
         for (const [name, engine, options] of [["Chrome", chromium, {channel: "chrome"}], ["WebKit", webkit, {}]]) {
+            if (process.env.RWP62_TEST_ENGINE && process.env.RWP62_TEST_ENGINE !== name) continue;
             const browser = await engine.launch(options);
             try {
                 const first = await check(browser, origin, env, turn, "session");

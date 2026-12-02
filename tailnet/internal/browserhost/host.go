@@ -32,27 +32,30 @@ var h264 = webrtc.RTPCodecCapability{
 }
 
 type event struct {
-	Type    string              `json:"type"`
-	Answer  *wire.BrowserAnswer `json:"answer,omitempty"`
-	Pair    *invitation         `json:"pair,omitempty"`
-	X       *float64            `json:"x,omitempty"`
-	Y       *float64            `json:"y,omitempty"`
-	Request string              `json:"request,omitempty"`
-	Grant   string              `json:"grant,omitempty"`
-	Input   json.RawMessage     `json:"input,omitempty"`
+	Collaboration *collaboration      `json:"collaboration,omitempty"`
+	Type          string              `json:"type"`
+	Answer        *wire.BrowserAnswer `json:"answer,omitempty"`
+	Pair          *invitation         `json:"pair,omitempty"`
+	X             *float64            `json:"x,omitempty"`
+	Y             *float64            `json:"y,omitempty"`
+	Request       string              `json:"request,omitempty"`
+	Grant         string              `json:"grant,omitempty"`
+	Input         json.RawMessage     `json:"input,omitempty"`
 }
 
 type signalRequest = wire.BrowserOffer
 
 type command struct {
-	Offer   *wire.BrowserOffer `json:"offer"`
-	Type    string             `json:"type"`
-	Frame   []byte             `json:"frame"`
-	Request string             `json:"request"`
-	Grant   string             `json:"grant"`
+	Collaboration *collaboration     `json:"collaboration"`
+	Offer         *wire.BrowserOffer `json:"offer"`
+	Type          string             `json:"type"`
+	Frame         []byte             `json:"frame"`
+	Request       string             `json:"request"`
+	Grant         string             `json:"grant"`
 }
 
 type session struct {
+	features   map[string]string
 	mu         sync.Mutex
 	emit       func(event)
 	stop       context.CancelFunc
@@ -347,21 +350,23 @@ func (s *session) attach(ch *webrtc.DataChannel) {
 		s.emit(event{Type: "connected"})
 		_ = ch.SendText("waiting")
 		_ = ch.SendText("continuous-available")
+		_ = ch.SendText("collaboration-available")
 	})
 	ch.OnMessage(s.receive)
 }
 
 func (s *session) receive(message webrtc.DataChannelMessage) {
-	if !message.IsString || len(message.Data) > 384 {
+	if !message.IsString || len(message.Data) > 32<<10 {
 		s.stop()
 		return
 	}
 	var input struct {
-		Type    string
-		Grant   string
-		Request string
-		X, Y    *float64
-		Input   json.RawMessage
+		Collaboration *collaboration
+		Type          string
+		Grant         string
+		Request       string
+		X, Y          *float64
+		Input         json.RawMessage
 	}
 	if err := json.Unmarshal(message.Data, &input); err != nil {
 		s.stop()
@@ -376,7 +381,15 @@ func (s *session) receive(message webrtc.DataChannelMessage) {
 		s.stop()
 		return
 	}
+	if input.Type != "collaboration" && len(message.Data) > 384 {
+		s.stop()
+		return
+	}
 	switch input.Type {
+	case "collaboration":
+		if input.Collaboration != nil {
+			s.receiveCollaboration(*input.Collaboration)
+		}
 	case "end":
 		s.ended, s.viewing, s.control, s.continuous = true, false, "", ""
 		_ = s.channel.SendText("ended")
@@ -416,6 +429,10 @@ func (s *session) local(msg command) {
 		return
 	}
 	switch msg.Type {
+	case "collaboration":
+		if msg.Collaboration != nil {
+			s.localCollaboration(*msg.Collaboration)
+		}
 	case "view":
 		if s.ready && !s.viewing {
 			s.viewing = true

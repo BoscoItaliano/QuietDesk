@@ -87,12 +87,20 @@ struct BrowserHostAccount: Sendable {
     }
 }
 
+struct BrowserCollaboration: Codable {
+    var feature: String
+    var action: String
+    var grant: String
+    var text: String? = nil
+}
+
 final class BrowserHostPipe: @unchecked Sendable {
     private struct Command: Encodable {
         let type: String
         var frame: Data?
         var grant: String?
         var request: String?
+        var collaboration: BrowserCollaboration? = nil
     }
 
     private let input: FileHandle
@@ -109,11 +117,11 @@ final class BrowserHostPipe: @unchecked Sendable {
         queue.async { [self] in write(value) }
     }
 
-    func command(_ type: String, grant: String? = nil, request: String? = nil) -> Bool {
+    func command(_ type: String, grant: String? = nil, request: String? = nil, collaboration: BrowserCollaboration? = nil) -> Bool {
         guard commandSlots.wait(timeout: .now()) == .success else { return false }
         queue.async { [self] in
             defer { commandSlots.signal() }
-            write(Command(type: type, grant: grant, request: request))
+            write(Command(type: type, grant: grant, request: request, collaboration: collaboration))
         }
         return true
     }
@@ -180,6 +188,7 @@ final class BrowserHostSession: ObservableObject {
         let grant: String?
         let request: String?
         let input: BrowserInput?
+        let collaboration: BrowserCollaboration?
     }
 
     @Published private(set) var invitation: BrowserHostInvitation?
@@ -190,6 +199,39 @@ final class BrowserHostSession: ObservableObject {
     @Published private(set) var continuous = false
     @Published private(set) var controlRequest: String?
     @Published private(set) var status = ""
+
+    @Published private(set) var collaborationReady = false
+    @Published private(set) var collaborationGrants: [String: String] = [:]
+    @Published private(set) var chatTranscript: [String] = []
+    @Published private(set) var receivedText: [String: String] = [:]
+
+    func setCollaboration(_ feature: String, enabled: Bool) {
+        guard viewing, collaborationReady else { return }
+        let grant = enabled ? UUID().uuidString : ""
+        collaborationGrants[feature] = enabled ? grant : nil
+        receivedText[feature] = nil
+        if feature == "chat" { chatTranscript.removeAll() }
+        sendCollaboration(.init(feature: feature, action: "permission", grant: grant))
+    }
+
+    func sendText(_ text: String, feature: String) {
+        guard let grant = collaborationGrants[feature], !text.isEmpty, text.utf8.count <= (feature == "chat" ? 1024 : 4096) else { return }
+        if sendCollaboration(.init(feature: feature, action: "text", grant: grant, text: text)), feature == "chat" {
+            appendChat("我：" + text)
+        }
+    }
+
+    private func appendChat(_ message: String) {
+        if chatTranscript.count == 20 { chatTranscript.removeFirst() }
+        chatTranscript.append(message)
+    }
+
+    @discardableResult
+    private func sendCollaboration(_ message: BrowserCollaboration) -> Bool {
+        if writer?.command("collaboration", collaboration: message) == true { return true }
+        stop("网页会话繁忙，已结束")
+        return false
+    }
 
     var onClick: ((Double, Double) -> Void)?
     var onStop: (() -> Void)?
@@ -318,6 +360,10 @@ final class BrowserHostSession: ObservableObject {
         running = false
         connected = false
         viewing = false
+        collaborationReady = false
+        collaborationGrants.removeAll()
+        receivedText.removeAll()
+        chatTranscript.removeAll()
         clearControl(release: true)
         invitation = nil
         status = message
@@ -392,6 +438,12 @@ final class BrowserHostSession: ObservableObject {
             invitation = nil
             connected = true
             status = "浏览器已配对，等待本机批准观看"
+        case "collaboration-ready":
+            collaborationReady = viewing
+        case "collaboration":
+            guard let message = event.collaboration, collaborationGrants[message.feature] == message.grant else { return }
+            receivedText[message.feature] = message.text
+            if message.feature == "chat", let text = message.text { appendChat("网页：" + text) }
         case "request-control":
             clearControl(release: false)
             controlRequest = event.request

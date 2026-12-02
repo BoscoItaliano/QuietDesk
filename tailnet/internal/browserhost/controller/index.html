@@ -61,6 +61,21 @@
   <div id="viewport">
     <video id="video" autoplay muted playsinline aria-label="Shared Mac screen" aria-describedby="input-help"></video>
   </div>
+  <details id="chat" hidden>
+    <summary>Chat</summary>
+    <ol id="chat-received" role="log"></ol>
+    <label>Message <textarea id="chat-draft" rows="2" maxlength="1024"></textarea></label>
+    <button id="chat-send">Send message</button>
+  </details>
+  <details id="clipboard" hidden>
+    <summary>Clipboard text</summary>
+    <label>Text to send <textarea id="clipboard-draft" rows="2" maxlength="4096"></textarea></label>
+    <button id="clipboard-read" hidden>Read clipboard into draft</button>
+    <button id="clipboard-send">Send text</button>
+    <label>Received text <textarea id="clipboard-received" rows="2" readonly></textarea></label>
+    <button id="clipboard-copy" hidden>Copy received text</button>
+    <p id="clipboard-status" role="status">You can also paste or copy text manually in these fields.</p>
+  </details>
 </section>
 <script src="controller.js" defer></script>
 </html>

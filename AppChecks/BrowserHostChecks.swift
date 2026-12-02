@@ -126,6 +126,16 @@ struct BrowserHostChecks {
                     print(host.continuous ? "control-approved" : "control-unavailable")
                     fflush(stdout)
                 case "revoke": host.setControl(false)
+                case "approve-text":
+                    while host.running && !host.collaborationReady && !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(20))
+                    }
+                    host.setCollaboration("clipboard", enabled: true)
+                    host.setCollaboration("chat", enabled: true)
+                    host.sendText("Fixture host chat", feature: "chat")
+                case "revoke-text":
+                    host.setCollaboration("clipboard", enabled: false)
+                    host.setCollaboration("chat", enabled: false)
                 case "stop": host.stop()
                 default: break
                 }
@@ -136,7 +146,13 @@ struct BrowserHostChecks {
 
         var tick: Int64 = 0
         var lastControlRequest: String?
+        var lastText: [String: String] = [:]
         while !stopped {
+            for (feature, value) in host.receivedText where lastText[feature] != value {
+                print("text \(feature) \(value)")
+                fflush(stdout)
+            }
+            lastText = host.receivedText
             if host.controlRequest != lastControlRequest {
                 lastControlRequest = host.controlRequest
                 print(lastControlRequest == nil ? "control-request-cleared" : "control-requested")

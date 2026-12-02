@@ -93,6 +93,7 @@ function finish(session, message, sendEnd = false) {
     if (active !== session) return;
     active = undefined;
     session.abort.abort();
+    for (const feature of textFeatures) clearTextFeature(feature);
     if (session.account) {
         void accountRequest(session.account, {close: true}, undefined, true).catch(() => {});
     }
@@ -178,7 +179,7 @@ async function pair() {
         });
         const peer = new RTCPeerConnection({certificates: [certificate], iceServers, iceTransportPolicy: turn ? "relay" : "all"});
         session = {peer, account, abort: new AbortController(), channel: peer.createDataChannel(version),
-            control: "", keys: new Set(), buttons: new Set()};
+            collaborationGrants: new Map(), control: "", keys: new Set(), buttons: new Set()};
         active = session;
         $("invite").disabled = true;
         $("invite").value = "";
@@ -197,7 +198,13 @@ async function pair() {
                 return;
             }
             if (session.ending) return;
-            if (data === "continuous-available") {
+            if (data.startsWith("collaboration:")) {
+                receiveCollaboration(session, data);
+                return;
+            }
+            if (data === "collaboration-available") {
+                session.supportsCollaboration = true;
+            } else if (data === "continuous-available") {
                 session.supportsControl = true;
             } else if (data.startsWith("continuous:")) {
                 if (!session.request || session.releasing) return;
@@ -217,6 +224,10 @@ async function pair() {
                     }, 12000);
                 }
                 session.viewing = true;
+                if (session.supportsCollaboration && !session.collaborationStarted) {
+                    session.collaborationStarted = true;
+                    if (!sendCollaboration(session, {action: "hello"})) return;
+                }
                 session.control = "";
                 if (data === "viewing") {
                     resetInput(session);
@@ -363,6 +374,97 @@ function send(session, message) {
     finish(session, "The input connection ended.");
     return false;
 }
+
+const textFeatures = ["chat", "clipboard"];
+
+function sendCollaboration(session, collaboration) {
+    return send(session, {type: "collaboration", collaboration});
+}
+
+function textLimit(feature) { return feature === "chat" ? 1024 : 4096; }
+
+function appendChat(label, text) {
+    const log = $("chat-received");
+    if (log.childElementCount === 20) log.firstElementChild.remove();
+    const message = document.createElement("li");
+    message.textContent = label + text;
+    log.append(message);
+}
+
+function clearTextFeature(feature) {
+    $(feature).hidden = true;
+    $(feature).open = false;
+    $(feature + "-draft").value = "";
+    if (feature === "chat") $("chat-received").textContent = "";
+    else {
+        $("clipboard-received").value = "";
+        $("clipboard-status").textContent = "You can also paste or copy text manually in these fields.";
+    }
+}
+
+function receiveCollaboration(session, data) {
+    if (!session.collaborationStarted || data.length > 32 * 1024) return;
+    let message;
+    try { message = JSON.parse(data.slice("collaboration:".length)); } catch { return; }
+    if (!message || !textFeatures.includes(message.feature)) return;
+    const {feature, action, grant, text} = message;
+    if (action === "available" && !session.collaborationGrants.has(feature)) {
+        session.collaborationGrants.set(feature, "");
+    } else if (action === "permission" && session.collaborationGrants.has(feature)) {
+        clearTextFeature(feature);
+        session.collaborationGrants.set(feature, grant || "");
+        $(feature).hidden = !grant;
+    } else if (action === "text" && grant && session.collaborationGrants.get(feature) === grant &&
+        typeof text === "string" && utf8.encode(text).length <= textLimit(feature)) {
+        if (feature === "chat") appendChat("Mac: ", text);
+        else $("clipboard-received").value = text;
+    }
+}
+
+for (const feature of textFeatures) {
+    $(feature + "-send").onclick = event => {
+        const session = active;
+        const grant = session?.collaborationGrants.get(feature);
+        const draft = $(feature + "-draft");
+        if (!event.isTrusted || document.hidden || !grant || !draft.value || utf8.encode(draft.value).length > textLimit(feature)) return;
+        if (sendCollaboration(session, {feature, action: "text", grant, text: draft.value})) {
+            if (feature === "chat") appendChat("You: ", draft.value);
+            draft.value = "";
+        }
+    };
+}
+$("clipboard-read").hidden = typeof navigator.clipboard?.readText !== "function";
+$("clipboard-copy").hidden = typeof navigator.clipboard?.writeText !== "function";
+$("clipboard-read").onclick = async event => {
+    const session = active;
+    const grant = session?.collaborationGrants.get("clipboard");
+    if (!event.isTrusted || document.hidden || !grant) return;
+    const current = () => active === session && !document.hidden && session.collaborationGrants.get("clipboard") === grant;
+    try {
+        const text = await navigator.clipboard.readText();
+        if (!current()) return;
+        if (utf8.encode(text).length > 4096) {
+            $("clipboard-status").textContent = "Clipboard text exceeds 4 KB. Paste a shorter selection manually.";
+            return;
+        }
+        $("clipboard-draft").value = text;
+        $("clipboard-status").textContent = "Review the draft and select Send text to share it.";
+    } catch {
+        if (current()) $("clipboard-status").textContent = "Clipboard access was denied. Paste text into the draft manually.";
+    }
+};
+$("clipboard-copy").onclick = async event => {
+    const session = active;
+    const grant = session?.collaborationGrants.get("clipboard");
+    const text = $("clipboard-received").value;
+    if (!event.isTrusted || document.hidden || !grant || !text) return;
+    try { await navigator.clipboard.writeText(text); }
+    catch {
+        if (active === session && session.collaborationGrants.get("clipboard") === grant) {
+            $("clipboard-status").textContent = "Clipboard access was denied. Select and copy the received text manually.";
+        }
+    }
+};
 
 $("request-control").onclick = () => {
     const session = active;

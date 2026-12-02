@@ -15,6 +15,8 @@ struct BrowserHostView: View {
     @State private var captureTask: Task<Void, Never>?
     @State private var injector: InputInjector?
 
+    @State private var drafts: [String: String] = [:]
+
     var body: some View {
         DeskSurfaceCard(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
@@ -69,6 +71,10 @@ struct BrowserHostView: View {
                         }
                         Button("结束网页会话", role: .destructive) { session.stop() }
                     }
+                    if session.collaborationReady {
+                        collaborationRow("chat", title: "聊天")
+                        collaborationRow("clipboard", title: "共享剪贴板文本")
+                    }
                 } else {
                     DisclosureGroup("配置并创建一次性邀请") {
                         VStack(alignment: .leading, spacing: 8) {
@@ -114,8 +120,50 @@ struct BrowserHostView: View {
         }
     }
 
+    private func collaborationRow(_ feature: String, title: String) -> some View {
+        let allowed = session.collaborationGrants[feature] != nil
+        let draft = Binding(get: { drafts[feature, default: ""] }, set: { drafts[feature] = $0 })
+        return VStack(alignment: .leading, spacing: 6) {
+            Button(allowed ? "撤销" + title : "允许本次会话" + title) {
+                session.setCollaboration(feature, enabled: !allowed)
+                drafts[feature] = nil
+            }
+            if allowed {
+                if feature == "chat", !session.chatTranscript.isEmpty {
+                    ScrollView {
+                        Text(session.chatTranscript.joined(separator: "\n")).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 100)
+                } else if let text = session.receivedText[feature] {
+                    Text(text).textSelection(.enabled)
+                    if feature == "clipboard" {
+                        Button("复制收到的文本") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                        }
+                    }
+                }
+                if feature == "clipboard" {
+                    Button("读取剪贴板到草稿") {
+                        if let text = NSPasteboard.general.string(forType: .string), text.utf8.count <= 4096 {
+                            draft.wrappedValue = text
+                        }
+                    }
+                }
+                TextField(title, text: draft)
+                Button("发送") {
+                    session.sendText(draft.wrappedValue, feature: feature)
+                    draft.wrappedValue = ""
+                }
+                .disabled(draft.wrappedValue.isEmpty || draft.wrappedValue.utf8.count > (feature == "chat" ? 1024 : 4096))
+            }
+        }
+    }
+
     private func start() {
         session.onStop = {
+            drafts.removeAll()
             captureTask?.cancel()
             captureTask = nil
             injector = nil
