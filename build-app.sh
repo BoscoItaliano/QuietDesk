@@ -81,6 +81,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>QuietDeskBuildRevision</key><string>$BUILD_REVISION</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>仅在你按住说话时，将麦克风语音发送给已获准的会话参与者。</string>
   <key>NSScreenCaptureUsageDescription</key><string>用于将这台 Mac 的屏幕传输到你自己的另一台 Mac。</string>
   <key>NSLocalNetworkUsageDescription</key><string>用于与你自己的另一台 Mac 建立远程桌面连接。</string>
   <key>NSInputMonitoringUsageDescription</key><string>仅在远程画面聚焦时处理 Caps Lock，并在全屏控制时转发系统快捷键。</string>

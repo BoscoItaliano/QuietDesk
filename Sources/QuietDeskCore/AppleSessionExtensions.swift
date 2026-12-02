@@ -29,8 +29,9 @@ public final class AppleSessionExtensions {
     public init() {}
 
     /// Legacy handlers own their existing admission and response semantics.
-    public func registerLegacy(_ kind: MessageKind, receive: @escaping (Message) throws -> Void) {
-        register(kind, Handler(capability: nil, permits: { _ in true }, receive: receive, end: nil))
+    public func registerLegacy(_ kind: MessageKind, onEnd: (() -> Void)? = nil,
+                               receive: @escaping (Message) throws -> Void) {
+        register(kind, Handler(capability: nil, permits: { _ in true }, receive: receive, end: onEnd))
     }
 
     public func register(_ kind: MessageKind, requiring capability: SessionCapability,

@@ -3108,6 +3108,12 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.updateHostRecordingNotice(notice, host: host)
                 }
                 tools.register(in: host.extensions) { [weak candidate] message in candidate?.send(message) }
+                host.collaboration.register(in: host.extensions) { [weak candidate] message, completion in
+                    guard let candidate else { completion?(false); return }
+                    candidate.send(message, completion: completion)
+                }
+                tools.onSnapshot = { [weak host] in host?.collaboration.updateSnapshot($0) }
+                host.collaboration.consentChanged = { [weak self = owner] in self?.refreshHostToolPermissions() }
                 host.extensions.registerOutbound(.qualityPreset)
                 host.extensions.registerOutbound(.powerActionOutcome)
                 host.extensions.registerLegacy(.controlStatus) { [weak self = owner, weak candidate] message in
@@ -3230,15 +3236,22 @@ final class DeskModel: ObservableObject, Identifiable {
                         }
                         media.onPrepareStream = { [weak self, weak streamer, weak host, weak candidate] stream, completion in
                             Task { @MainActor in
-                                if let startup = host?.captureTask { await startup.value }
-                                guard let self, let streamer, let host, let candidate,
+                                guard let host else { completion(false); return }
+                                let canvasConfiguration = host.collaboration.hostCanvasConfiguration
+                                if let startup = host.captureTask { await startup.value }
+                                guard let self, let streamer, let candidate,
+                                      host.collaboration.hostCanvasConfiguration == canvasConfiguration,
                                       self.hostSession === host, self.peer === candidate else { completion(false); return }
                                 streamer.prepareMediaRecovery { [weak self, weak host, weak candidate] ready in
                                     guard ready else { completion(false); return }
                                     DispatchQueue.main.async {
                                         guard let self, let host, let candidate, self.hostSession === host,
-                                              self.peer === candidate else { completion(false); return }
+                                              self.peer === candidate,
+                                              host.collaboration.hostCanvasConfiguration == canvasConfiguration else { completion(false); return }
                                         host.mediaPrepared = true
+                                        if let state = self.activeVideoState {
+                                            host.collaboration.prepareHostBinding(state, stream: stream)
+                                        }
                                         if host.cursorSubscribed {
                                             guard let included = streamer.currentCursorIncluded else { completion(false); return }
                                             do {
@@ -3249,6 +3262,13 @@ final class DeskModel: ObservableObject, Identifiable {
                                         completion(true)
                                     }
                                 }
+                            }
+                        }
+                        media.onHostStreamPrepared = { [weak self, weak host, weak candidate] stream in
+                            DispatchQueue.main.async {
+                                guard let self, let host, let candidate, self.hostSession === host, self.peer === candidate,
+                                      host.collaboration.commitHostBinding(stream: stream) else { return }
+                                self.sendHostCollaborationCanvas(host, to: candidate)
                             }
                         }
                         media.onProduceRecoveryFrame = { [weak streamer] in streamer?.produceMediaRecoveryFrame() }
@@ -5345,9 +5365,16 @@ final class DeskModel: ObservableObject, Identifiable {
         viewer.helloReceived = false
         if activeRouteBenchmarkOverride == nil {
             viewer.extensions.registerOutbound(.powerActionOutcome)
+            viewer.collaboration.register(in: viewer.extensions, viewer: true) { [weak candidate] message, completion in
+                guard let candidate else { completion?(false); return }
+                candidate.send(message, completion: completion)
+            }
+            canvas.collaboration = viewer.collaboration
+            viewer.collaboration.layersChanged = { [weak canvas] in canvas?.updateAnnotationLayers() }
             viewer.tools.register(in: viewer.extensions, send: { [weak candidate] message in candidate?.send(message) },
                                   permissionsChanged: { [weak self] removed in
                 guard let self else { return }
+                self.viewerSession.collaboration.updateSnapshot(self.viewerSession.tools.snapshot)
                 if removed.contains(.input) || !self.effectiveViewerCanControl { self.canvas.releaseControl() }
                 self.canvas.canControl = self.effectiveViewerCanControl
                 self.canvas.usesCapsLockActions = self.capsLockRunning && self.capsLockEnabled
@@ -6095,6 +6122,25 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     var hostAppliedPresetTitle: String? { hostSession.appliedPreset?.title }
+    var viewerCollaboration: MacCollaboration { viewerSession.collaboration }
+
+    func inboundCollaboration(_ id: UUID) -> MacCollaboration? {
+        inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.collaboration
+    }
+
+    func setViewerAnnotationDrawing(_ enabled: Bool) { canvas.setAnnotationDrawing(enabled) }
+
+    private func sendHostCollaborationCanvas(_ host: HostSession, to peer: Peer) {
+        guard host.collaboration.annotationAvailable, host.displayUpdatesSubscribed, let state = host.collaboration.declaration,
+              let captured = host.capturedDisplay else { return }
+        let displays = hostRemoteDisplays(selectedID: captured.id, fallbackSnapshot: captured)
+        if !displays.isEmpty,
+           let message = try? DisplayControl.state(displays: displays, selectedDisplayID: captured.id,
+                                                   videoState: state).message() {
+            peer.send(message)
+        }
+    }
+
     var viewerSessionTools: ViewerSessionTools { viewerSession.tools }
 
     func viewerPermits(_ permission: SessionPermission) -> Bool {
@@ -6131,6 +6177,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 if remoteFileApproval { grants.insert(.filesToViewer) }
             }
         }
+        if hostSession.collaboration.annotationConsent { grants.insert(.annotate) }
+        grants.formUnion(hostSession.collaboration.hostVoiceGrants)
         tools.setPermissions(grants)
     }
 
@@ -6146,7 +6194,10 @@ final class DeskModel: ObservableObject, Identifiable {
     private func handleHost(_ message: Message, peer: Peer) throws {
         if try hostSession.extensions.receive(message, reply: { peer.send($0) }) {
             if message.kind == .capabilityOffer {
+                hostSession.collaboration.negotiated()
                 try hostSession.tools?.negotiated()
+                sendHostCollaborationCanvas(hostSession, to: peer)
+                hostRoot.publishInboundSessions()
             }
             return
         }
@@ -6163,7 +6214,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     if !displays.isEmpty {
                         hostSession.lastSentDisplays = displays
                         peer.send(try DisplayControl.state(displays: displays, selectedDisplayID: captured.id,
-                                                           videoState: nil).message())
+                                                           videoState: hostSession.collaboration.annotationAvailable
+                                                               ? hostSession.collaboration.declaration : nil).message())
                     }
                 }
             case .select:
@@ -6271,7 +6323,10 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func handleViewer(_ message: Message, peer: Peer) throws {
-        if try viewerSession.extensions.receive(message, reply: { peer.send($0) }) { return }
+        if try viewerSession.extensions.receive(message, reply: { peer.send($0) }) {
+            if message.kind == .capabilityOffer { viewerSession.collaboration.negotiated() }
+            return
+        }
         switch message.kind {
         case .desktopActionResult:
             guard supportsDesktopActions else { throw DeskError.invalid("桌面操作未协商") }
@@ -6839,13 +6894,17 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func applyViewerDisplayVideoState(_ videoState: VideoStreamState) throws {
+        canvas.declareAnnotationCanvas(videoState)
+        if videoState.canvasBinding != nil,
+           activeVideoState?.width == videoState.width, activeVideoState?.height == videoState.height,
+           activeVideoState?.settings == videoState.settings { return }
         activeVideoState = videoState
         canvas.setPointerFrameRate(videoState.settings.framesPerSecond)
         if var tuning = videoTuning {
             try tuning.synchronizeHostState(videoState)
             videoTuning = tuning
         }
-        viewerSession.media?.updateSettings(videoState.settings, restartsStream: true)
+        viewerSession.media?.updateSettings(videoState.settings, restartsStream: videoState.canvasBinding == nil)
         try viewerSession.mediaQuality?.synchronizeApplied(videoState.settings,
                                                            size: (videoState.width, videoState.height),
                                                            now: SessionClock.now)
@@ -8206,6 +8265,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func suspendMediaForConfiguration(_ media: MediaSession?) async {
         guard let media else { return }
+        if hostSession.media === media { hostSession.collaboration.invalidateHostBinding() }
         await withCheckedContinuation { continuation in
             media.suspendForConfiguration { continuation.resume() }
         }

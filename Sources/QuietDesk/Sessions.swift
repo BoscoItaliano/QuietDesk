@@ -59,6 +59,7 @@ final class HostInputGate: @unchecked Sendable {
 @MainActor
 final class HostSession {
     let extensions = AppleSessionExtensions()
+    let collaboration = MacCollaboration()
     var tools: MacHostSessionTools?
     var recordingNoticePanel: RecordingNoticePanel?
     var appliedPreset: SessionQualityPreset?
@@ -274,6 +275,7 @@ final class ViewerSession {
     let tools = ViewerSessionTools()
     var pendingPreset: (preset: SessionQualityPreset, settings: StreamSettings)?
     let extensions = AppleSessionExtensions()
+    let collaboration = MacCollaboration()
     struct HostUpdateWait {
         let version: String
         let startedAt: TimeInterval
