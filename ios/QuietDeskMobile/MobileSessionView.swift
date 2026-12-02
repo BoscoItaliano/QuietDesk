@@ -128,6 +128,9 @@ struct MobileSessionContainerView: View {
                 showMessage(result.error ?? fallback, seconds: 5)
             }
         }
+        .onChange(of: session.pushToTalk.error) { _, error in
+            if let error { showMessage(error, seconds: 5) }
+        }
         .onChange(of: session.remoteAudioError) { _, error in
             if let error { showMessage(error, seconds: 5) }
         }
@@ -141,12 +144,13 @@ struct MobileSessionContainerView: View {
                     session: session,
                     mapping: mapping,
                     virtualMouseExpanded: virtualMouseExpanded && showVirtualMouse && !controlsHidden && keyboardMode == nil,
+                    surfaceBlocked: operationsVisible || scenePhase != .active || !connected,
                     keyboardPresented: $keyboardPresented,
                     zoomScale: $zoomScale,
                     landscape: $landscape
                 )
                 .allowsHitTesting(!operationsVisible)
-                if session.effectiveCanControl && !operationsVisible && !controlsHidden && keyboardMode == nil &&
+                if session.collaboration.mode == .mouse && session.effectiveCanControl && !operationsVisible && !controlsHidden && keyboardMode == nil &&
                     ((session.touchMode == .directTouch && showVirtualMouse) ||
                      (session.touchMode == .trackpad && showPointerButtons)) {
                     MobilePointerAids(session: session, mapping: mapping, landscape: landscape,
@@ -178,6 +182,11 @@ struct MobileSessionContainerView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .topTrailing) { stageStatus }
+            .overlay(alignment: .bottomLeading) {
+                if connected && !operationsVisible && !controlsHidden && keyboardMode == nil {
+                    collaborationControls
+                }
+            }
             .overlay(alignment: .topLeading) {
                 let state = session.sessionTools.recordingState
                 if state.canStop || state == .finalizing, let status = state.label {
@@ -202,6 +211,51 @@ struct MobileSessionContainerView: View {
             } else if shortcutsVisible && connected && !controlsHidden {
                 MobileKeyboardAccessoryBar(session: session) { passwordSheet = true }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var collaborationControls: some View {
+        let available = MobileCollaboration.Mode.allCases.filter { session.collaboration.allows($0) }
+        let canListen = session.collaboration.supportsReceivingTalk() &&
+            session.sessionTools.allows([.view, .talkToViewer])
+        let canTalk = session.collaboration.outboundTalkRevision() != nil
+        if available.count > 1 || canListen || canTalk {
+            HStack(spacing: 4) {
+                if available.count > 1 {
+                    Menu {
+                        Picker("输入模式", selection: Binding(get: { session.collaboration.mode },
+                                                            set: session.selectCollaborationMode)) {
+                            ForEach(available, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+                        }
+                        if session.collaboration.mode == .annotation {
+                            Button(session.collaboration.marksEnabled ? "暂停画笔" : "继续画笔") {
+                                session.collaboration.toggleMarker()
+                            }
+                            Button("清除我的标注", systemImage: "trash") { session.collaboration.clearInk() }
+                        }
+                    } label: {
+                        Label(session.collaboration.mode == .annotation && !session.collaboration.marksEnabled
+                              ? "标注已暂停" : session.collaboration.mode.rawValue, systemImage: "hand.point.up.left")
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityLabel("输入模式")
+                    .accessibilityValue(session.collaboration.mode.rawValue)
+                }
+                if canListen {
+                    Button(action: session.toggleCollaborationListening) {
+                        Image(systemName: session.pushToTalk.listening ? "speaker.wave.2" : "speaker.slash")
+                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel(session.pushToTalk.listening ? "关闭远端对讲声音" : "播放远端对讲声音")
+                }
+                if canTalk {
+                    MobileTalkButton(talk: session.pushToTalk)
+                }
+            }
+            .background(.regularMaterial, in: Capsule())
+            .padding(8)
         }
     }
 
@@ -450,6 +504,37 @@ struct MobileSessionContainerView: View {
             Button(exit, role: .cancel, action: onClose).buttonStyle(SessionStatusButtonStyle(primary: false))
             Button(retry) { session.retryNow() }.buttonStyle(SessionStatusButtonStyle(primary: true))
         }
+    }
+}
+
+private struct MobileTalkButton: View {
+    @ObservedObject var talk: MobilePushToTalk
+    @GestureState private var held = false
+    @State private var attempted = false
+
+    var body: some View {
+        Label(talk.transmitting ? "松开静音" : "按住说话", systemImage: talk.transmitting ? "mic.fill" : "mic.slash")
+            .font(.footnote.weight(.semibold))
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($held) { _, pressed, _ in pressed = true }
+                .onChanged { _ in
+                    guard !attempted else { return }
+                    attempted = true
+                    talk.hold()
+                }
+                .onEnded { _ in stop() })
+            .onChange(of: held) { _, value in if !value { stop() } }
+            .onDisappear(perform: stop)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint("持续按住时发送麦克风声音")
+    }
+
+    private func stop() {
+        attempted = false
+        talk.release()
     }
 }
 

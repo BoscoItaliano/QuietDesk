@@ -130,6 +130,7 @@ public final class MobileViewerSession: ObservableObject {
             if viewOnly {
                 releaseAllInputs()
             }
+            refreshCollaboration()
         }
     }
     @Published public var stickyModifiers = MobileStickyModifiers()
@@ -228,6 +229,17 @@ public final class MobileViewerSession: ObservableObject {
     private var attemptGeneration: UInt64 = 0
     private var controlPeer: Peer?
     private var extensions: AppleSessionExtensions?
+    let collaboration = MobileCollaboration()
+    #if os(iOS)
+    let pushToTalk: MobilePushToTalk
+    private var talkObservation: AnyCancellable?
+    #endif
+    private var collaborationObservation: AnyCancellable?
+    private var collaborationGeometry: VideoStreamState?
+    private var presentedFrame: (width: Int, height: Int, stream: MediaStreamID)?
+    var declaredCollaborationCanvas: UInt32? { collaborationGeometry?.canvasGeneration }
+    private var newestCanvas: UInt32 = 0
+    private var newestCanvasBinding: CursorStreamBinding?
     let sessionTools = ViewerSessionTools()
     private var toolsObservation: AnyCancellable?
     private var queuedQualityPresetID: String?
@@ -271,7 +283,18 @@ public final class MobileViewerSession: ObservableObject {
         self.account = account
         self.relayStore = relayStore
         self.audioPlayer = MobileAudioPlayer(enableHardwareOutput: enableHardwareAudioOutput)
+        #if os(iOS)
+        pushToTalk = MobilePushToTalk(enableHardwareOutput: enableHardwareAudioOutput)
+        #endif
         self.clipboardBaseDirectory = clipboardBaseDirectory
+        collaborationObservation = collaboration.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        #if os(iOS)
+        talkObservation = pushToTalk.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        collaboration.onAudioEffect = { [weak self] effect in
+            guard let self else { return }
+            self.pushToTalk.receive(effect) { [weak self] in self?.collaboration.expire() }
+        }
+        #endif
         toolsObservation = sessionTools.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
     }
 
@@ -383,6 +406,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func releaseAllInputs() {
+        collaboration.releaseContact()
         stickyModifiers.clearAll()
         physicalModifierFlags = 0
         isDraggingButton = nil
@@ -652,6 +676,7 @@ public final class MobileViewerSession: ObservableObject {
         releaseAllInputs()
         let reqID = UUID()
         pendingDisplayRequestID = reqID
+        refreshCollaboration()
         if let msg = try? DisplayControl.select(id: reqID, displayID: displayID).message() {
             peer.send(msg)
         }
@@ -806,11 +831,64 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
+    private func refreshCollaboration(allowListening: Bool = true) {
+        var local: SessionPermission = [.view, .annotate]
+        if effectiveCanControl { local.formUnion([.input, .pen, .touch]) }
+        #if os(iOS)
+        if phase == .connected && !isBackgrounded {
+            local.insert(.talkToHost)
+            if pushToTalk.listening && allowListening { local.insert(.talkToViewer) }
+        }
+        #endif
+        var canvas: UInt32 = 0
+        if pendingDisplayRequestID == nil, let geometry = collaborationGeometry, let frame = presentedFrame,
+           frame.stream == geometry.canvasBinding?.stream, frame.width == geometry.width,
+           frame.height == geometry.height, frame.width == videoWidth, frame.height == videoHeight {
+            canvas = geometry.canvasGeneration ?? 0
+        }
+        collaboration.configure(snapshot: sessionTools.snapshot, available: local, canvas: canvas)
+        #if os(iOS)
+        pushToTalk.synchronize()
+        #endif
+    }
+
+    #if os(iOS)
+    func toggleCollaborationListening() {
+        pushToTalk.listening.toggle()
+        refreshCollaboration()
+    }
+    #endif
+
+    func presentedCollaborationFrame(width: Int, height: Int, stream: MediaStreamID?) {
+        if let stream {
+            if let frame = presentedFrame, frame.stream == stream, frame.width == width, frame.height == height { return }
+            presentedFrame = (width, height, stream)
+        } else {
+            guard presentedFrame != nil else { return }
+            presentedFrame = nil
+        }
+        refreshCollaboration()
+    }
+
+    private func updateCollaborationGeometry(_ state: VideoStreamState?) {
+        if let canvas = state?.canvasGeneration {
+            newestCanvas = canvas
+            if let binding = state?.canvasBinding { newestCanvasBinding = binding }
+        }
+        collaborationGeometry = state
+    }
+
+    func selectCollaborationMode(_ mode: MobileCollaboration.Mode) {
+        releaseAllInputs()
+        collaboration.select(mode)
+    }
+
     // MARK: - Scene Lifecycle & Transport
 
     public func setSceneBackgrounded(_ backgrounded: Bool) {
         guard isBackgrounded != backgrounded else { return }
         isBackgrounded = backgrounded
+        refreshCollaboration()
         updateIdleTimer()
 
         if backgrounded {
@@ -1177,12 +1255,26 @@ public final class MobileViewerSession: ObservableObject {
             extensions.registerLegacy(.controlStatus) { [weak self] message in
                 let status = try Wire.readJSON(ControlStatus.self, message.payload)
                 self?.canControl = status.canControl
+                self?.refreshCollaboration()
             }
             sessionTools.register(in: extensions, send: { [weak peer] in peer?.send($0) }) { [weak self] removed in
                 guard let self else { return }
+                self.refreshCollaboration()
                 if removed.contains(.input) { self.releaseAllInputs() }
                 if removed.contains(.filesToViewer) { self.respondToFileOffer(accept: false) }
             }
+            #if os(iOS)
+            if #available(iOS 17.4, *) {
+                extensions.register(.annotationUpdate, requiring: .annotation, consent: {
+                    .init(hostAllows: true, viewerAllows: true)
+                }) { [weak self] message in try self?.collaboration.receive(message) }
+            }
+            for kind in [MessageKind.talkControl, .talkFrame] {
+                extensions.register(kind, requiring: .talkToViewer, consent: {
+                    .init(hostAllows: true, viewerAllows: true)
+                }) { [weak self] message in try self?.collaboration.receive(message) }
+            }
+            #endif
             self.extensions = extensions
 
             peer.onRoundTripMilliseconds = { [weak self] ms in
@@ -1292,7 +1384,22 @@ public final class MobileViewerSession: ObservableObject {
         if clipboardCoordinator?.receive(message) == true { return }
         do {
             if try extensions?.receive(message, reply: { peer.send($0) }) == true {
-                if message.kind == .capabilityOffer { objectWillChange.send() }
+                if message.kind == .capabilityOffer, let capabilities = extensions?.capabilities {
+                    collaboration.connect(capabilities) { [weak peer] in peer?.send($0) }
+                    #if os(iOS)
+                    if !capabilities.negotiated.isDisjoint(with: [.talkToHost, .talkToViewer]) {
+                        pushToTalk.connect(revision: { [weak self] in self?.collaboration.outboundTalkRevision() },
+                                           send: { [weak peer] message, completion in
+                                               guard let peer else { completion?(false); return }
+                                               peer.send(message, completion: completion)
+                                           }, onAudioLoss: { [weak self] in
+                                               self?.refreshCollaboration(allowListening: false)
+                                               self?.refreshCollaboration()
+                                           })
+                    }
+                    #endif
+                    refreshCollaboration()
+                }
                 return
             }
             switch message.kind {
@@ -1310,7 +1417,14 @@ public final class MobileViewerSession: ObservableObject {
                         return
                     }
                 }
-                let outboundTools: Set<SessionCapability> = hello.liveSettings == true ? [.qualityPreset] : []
+                var outboundTools: Set<SessionCapability> = hello.liveSettings == true ? [.qualityPreset] : []
+                #if os(iOS)
+                if #available(iOS 17.4, *) {
+                    outboundTools.formUnion(MobileCollaboration.outboundSurfaceCapabilities)
+                    if UIDevice.current.userInterfaceIdiom != .pad { outboundTools.remove(.penInput) }
+                }
+                outboundTools.insert(.talkToHost)
+                #endif
                 if let offer = extensions?.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true,
                                                         outbound: outboundTools) { peer.send(offer) }
                 connectedAtUptime = SessionClock.uptime
@@ -1490,6 +1604,7 @@ public final class MobileViewerSession: ObservableObject {
                     )
                     let activeDecoder = self.decoder
                     let frameMailbox = self.mailbox
+                    let frameToken = frameMailbox.activeConnectionToken
                     let activeRelayBridge = self.relayBridge
                     if viaRelay {
                         media.onDatagramPathRetired = { [weak activeRelayBridge] in
@@ -1551,12 +1666,14 @@ public final class MobileViewerSession: ObservableObject {
                             case .success(let pixelBuffer):
                                 let w = CVPixelBufferGetWidth(pixelBuffer)
                                 let h = CVPixelBufferGetHeight(pixelBuffer)
-                                _ = frameMailbox.offer(pixelBuffer)
+                                guard frameMailbox.offer(pixelBuffer, stream: frame.header.stream, connectionToken: frameToken)
+                                else { ack(false); return }
                                 ack(true)
                                 Task { @MainActor [weak self] in
                                     guard let self, self.attemptGeneration == generation else { return }
                                     self.videoWidth = w
                                     self.videoHeight = h
+                                    if self.collaboration.canvas != 0 || self.presentedFrame != nil { self.refreshCollaboration() }
                                     self.recordDiagnosticFrame(frame.packet.codec)
                                     self.sessionTools.record(frame.packet, stream: frame.header.stream,
                                                              frameID: frame.header.frameID, receivedAt: receivedAt)
@@ -1587,6 +1704,7 @@ public final class MobileViewerSession: ObservableObject {
                     appliedChroma = videoTuning.appliedChroma
                     videoWidth = videoTuning.applied.width
                     videoHeight = videoTuning.applied.height
+                    refreshCollaboration()
                     if let followUp = videoTuning.nextRequest() {
                         try sendQualityRequest(followUp, via: peer)
                     } else {
@@ -1599,11 +1717,21 @@ public final class MobileViewerSession: ObservableObject {
             case .displayControl:
                 guard supportsDisplaySwitching else { return }
                 let ctrl = try DisplayControl.read(message.payload)
+                if let next = ctrl.videoState?.canvasGeneration {
+                    guard next >= newestCanvas else { return }
+                    if next > newestCanvas, let binding = ctrl.videoState?.canvasBinding,
+                       binding == newestCanvasBinding { return }
+                }
+                defer { refreshCollaboration() }
                 switch ctrl.operation {
                 case .state:
+                    if let selected = ctrl.selectedDisplayID, selected != selectedDisplayID {
+                        updateCollaborationGeometry(nil)
+                    }
                     if let list = ctrl.displays { displays = list }
                     if let sel = ctrl.selectedDisplayID { selectedDisplayID = sel }
                     if let vs = ctrl.videoState {
+                        updateCollaborationGeometry(vs)
                         videoWidth = vs.width
                         videoHeight = vs.height
                         appliedSettings = vs.settings
@@ -1617,6 +1745,7 @@ public final class MobileViewerSession: ObservableObject {
                     if let list = ctrl.displays { displays = list }
                     if let sel = ctrl.selectedDisplayID { selectedDisplayID = sel }
                     if ctrl.error == nil, let vs = ctrl.videoState {
+                        updateCollaborationGeometry(vs)
                         videoWidth = vs.width
                         videoHeight = vs.height
                         appliedSettings = vs.settings
@@ -1718,6 +1847,7 @@ public final class MobileViewerSession: ObservableObject {
                 let res = try Wire.readJSON(SessionPauseResult.self, message.payload)
                 if res.error == nil {
                     isPaused = res.paused
+                    refreshCollaboration()
                 }
 
             case .sessionTermination:
@@ -1735,11 +1865,12 @@ public final class MobileViewerSession: ObservableObject {
                 let packet = try VideoPacket.decode(message.payload)
                 let activeDecoder = self.decoder
                 let frameMailbox = self.mailbox
+                let frameToken = frameMailbox.activeConnectionToken
                 activeDecoder.decode(packet) { [weak self, weak peer] result in
                     if case .success(let pixelBuffer) = result {
                         let w = CVPixelBufferGetWidth(pixelBuffer)
                         let h = CVPixelBufferGetHeight(pixelBuffer)
-                        _ = frameMailbox.offer(pixelBuffer)
+                        guard frameMailbox.offer(pixelBuffer, connectionToken: frameToken) else { return }
                         if let peer {
                             var ack = Data()
                             ack.put(packet.sequence)
@@ -1749,6 +1880,7 @@ public final class MobileViewerSession: ObservableObject {
                             guard let self, self.attemptGeneration == generation else { return }
                             self.videoWidth = w
                             self.videoHeight = h
+                            if self.collaboration.canvas != 0 || self.presentedFrame != nil { self.refreshCollaboration() }
                             self.recordDiagnosticFrame(packet.codec)
                             self.sessionTools.record(packet, receivedAt: receivedAt)
                         }
@@ -1947,6 +2079,15 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func teardownActiveTransport(result: String = "ok", reason: String = "") {
+        #if os(iOS)
+        pushToTalk.disconnect()
+        #endif
+        collaboration.disconnect()
+        updateCollaborationGeometry(nil)
+        presentedFrame = nil
+        newestCanvas = 0
+        newestCanvasBinding = nil
+        mailbox.retireConnection()
         let oldExtensions = extensions
         extensions = nil
         oldExtensions?.end()
