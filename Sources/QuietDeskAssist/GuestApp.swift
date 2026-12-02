@@ -129,8 +129,8 @@ private struct GuestView: View {
                 if !session.screenAllowed {
                     permissionHelp(
                         "等待屏幕录制权限。在系统设置中允许此 App 后返回。若系统要求重新打开 App，请重新开始协助。",
-                        button: "开启屏幕录制权限", pane: "Privacy_ScreenCapture"
-                    ) { _ = CGRequestScreenCaptureAccess() }
+                        button: "打开屏幕录制设置", pane: "Privacy_ScreenCapture"
+                    )
                 }
                 HStack {
                     Button("拒绝邀请") { session.decide(view: false) }
@@ -144,10 +144,7 @@ private struct GuestView: View {
                     .font(.headline)
                 if !session.inputAllowed {
                     permissionHelp("等待辅助功能权限。系统授权生效后，可在这里单独允许键鼠控制。",
-                                   button: "开启辅助功能权限", pane: "Privacy_Accessibility") {
-                        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-                        _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
-                    }
+                                   button: "打开辅助功能设置", pane: "Privacy_Accessibility")
                 }
                 Button(session.controlling ? "撤回键鼠控制" : "允许键鼠控制", action: session.toggleControl)
                     .disabled(!session.inputAllowed)
@@ -186,11 +183,10 @@ private struct GuestView: View {
         code = ""
     }
 
-    private func permissionHelp(_ detail: String, button: String, pane: String, prompt: @escaping () -> Void) -> some View {
+    private func permissionHelp(_ detail: String, button: String, pane: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(detail).foregroundStyle(.secondary)
             Button(button) {
-                prompt()
                 if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
                     NSWorkspace.shared.open(url)
                 }
