@@ -1510,6 +1510,7 @@ public final class MobileViewerSession: ObservableObject {
                         audioPlayer.push(packet)
                     }
                     media.onVideo = { [weak self] frame, ack in
+                        let receivedAt = SessionClock.uptime
                         activeDecoder.decode(frame.packet) { result in
                             switch result {
                             case .success(let pixelBuffer):
@@ -1522,6 +1523,8 @@ public final class MobileViewerSession: ObservableObject {
                                     self.videoWidth = w
                                     self.videoHeight = h
                                     self.recordDiagnosticFrame(frame.packet.codec)
+                                    self.sessionTools.record(frame.packet, stream: frame.header.stream,
+                                                             frameID: frame.header.frameID, receivedAt: receivedAt)
                                 }
                             case .failure:
                                 ack(false)
@@ -1693,6 +1696,7 @@ public final class MobileViewerSession: ObservableObject {
                 hostUpdateRestartStartedAt = SessionClock.uptime
 
             case .video:
+                let receivedAt = SessionClock.uptime
                 let packet = try VideoPacket.decode(message.payload)
                 let activeDecoder = self.decoder
                 let frameMailbox = self.mailbox
@@ -1711,6 +1715,7 @@ public final class MobileViewerSession: ObservableObject {
                             self.videoWidth = w
                             self.videoHeight = h
                             self.recordDiagnosticFrame(packet.codec)
+                            self.sessionTools.record(packet, receivedAt: receivedAt)
                         }
                     }
                 }

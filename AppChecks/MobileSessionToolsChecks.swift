@@ -1,3 +1,5 @@
+import AVFoundation
+import CoreVideo
 import Foundation
 import QuietDeskCore
 
@@ -10,7 +12,7 @@ struct MobileSessionToolsChecks {
     }
 
     @MainActor
-    static func main() throws {
+    static func main() async throws {
         let tools = MobileSessionTools()
         let viewer = AppleSessionExtensions()
         var outbound: [Message] = []
@@ -68,6 +70,7 @@ struct MobileSessionToolsChecks {
         viewer.end()
         try check(tools.snapshot == nil && !tools.hasChat && !tools.hasSummary, "Disconnect retained negotiated session state")
         try checkQualityAttribution()
+        try await checkRecording()
         print("Mobile session tools: legacy, snapshot, two-way consent, text, summary, withdrawal and teardown passed")
     }
     @MainActor
@@ -89,6 +92,180 @@ struct MobileSessionToolsChecks {
         let legacy = try Wire.json(.streamSettingsRequest, request)
         try check(try Wire.readJSON(StreamSettingsRequest.self, legacy.payload).negotiatedPresetID(using: host) == nil,
                   "Legacy host received a preset field")
+    }
+
+    @MainActor
+    private static func checkRecording() async throws {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let recordingDirectory = scratch.appendingPathComponent("movies")
+        let tools = MobileSessionTools(recordingDirectory: recordingDirectory)
+        let viewer = AppleSessionExtensions()
+        var outbound: [Message] = []
+        tools.register(in: viewer, send: { outbound.append($0) }, permissionsChanged: { _ in })
+        var host = SessionCapabilities.host(local: [.sessionPermissions, .recordingConsent])
+        guard let offer = viewer.beginViewer(hostAdvertised: true), let reply = try host.receive(offer.payload) else {
+            throw Failure(detail: "No recording offer")
+        }
+        func deliver(_ message: Message) throws {
+            _ = try viewer.receive(message, reply: { _ in })
+        }
+        try deliver(reply)
+        let binding = SessionPermissionBinding(actorID: "viewer", targetID: "host")
+        let gate = SessionPermissionGate(binding: binding, permissions: [.view, .recording])
+        func snapshot() throws {
+            guard let snapshot = try gate.snapshot.message(using: host) else {
+                throw Failure(detail: "Missing snapshot")
+            }
+            try deliver(snapshot)
+        }
+        try snapshot()
+        guard var consent = RecordingConsent(sessionID: binding.sessionID, role: .host, capabilities: host) else {
+            throw Failure(detail: "No host recording")
+        }
+        let packets = try await makeRecordingFrames()
+        func startRequest() throws -> RecordingTicket {
+            try tools.requestRecording()
+            guard !outbound.isEmpty,
+                  case .requested(let ticket, let audio) = try consent.receive(outbound.removeFirst()) else {
+                throw Failure(detail: "Missing recording request")
+            }
+            try check(!audio, "Video recording must not request audio")
+            return ticket
+        }
+        func decide(_ allow: Bool, ticket: RecordingTicket) throws {
+            guard let decision = try consent.decide(ticket, allow: allow) else {
+                throw Failure(detail: "Host did not produce a decision")
+            }
+            try deliver(decision)
+        }
+
+        let refused = try startRequest()
+        tools.record(packets[0], receivedAt: SessionClock.uptime)
+        try check(!FileManager.default.fileExists(atPath: recordingDirectory.path), "Pending consent created a file")
+        try decide(false, ticket: refused)
+        tools.record(packets[0], receivedAt: SessionClock.uptime)
+        try check(!FileManager.default.fileExists(atPath: recordingDirectory.path), "Refused consent wrote a file")
+
+        let approved = try startRequest()
+        let oldFrameTime = SessionClock.uptime
+        try await Task.sleep(for: .milliseconds(5))
+        try decide(true, ticket: approved)
+        tools.record(packets[0], receivedAt: oldFrameTime)
+        try check(!FileManager.default.fileExists(atPath: recordingDirectory.path), "Pre-consent frame entered a new recording")
+        let base = SessionClock.uptime
+        for (index, packet) in packets.enumerated() {
+            tools.record(packet, frameID: UInt64(index + 1), receivedAt: base + Double(index) / 30)
+            try await Task.sleep(for: .milliseconds(12))
+        }
+        try check(tools.recordingState == .recording(.h264), "Valid video encoded no samples")
+        gate.replace([.view])
+        try snapshot()
+        try check(!tools.recordingState.canStop && !tools.mayRequestRecording, "Permission withdrawal left writes active")
+        try check(try consent.receive(outbound.removeFirst()) == .stopped, "Host did not receive a stop on revoke")
+        tools.record(packets[0], receivedAt: base + 1)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while tools.recordingState == .finalizing, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        try check(tools.recordingURLs.count == 1, "Finalize did not produce exactly one movie")
+        let movie = tools.recordingURLs[0]
+        let asset = AVURLAsset(url: movie)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        try check(tracks.count == 1, "Movie has no independent video track")
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        try check(audioTracks.isEmpty, "Video-only recording added audio")
+        let reader = try AVAssetReader(asset: asset)
+        let track = AVAssetReaderTrackOutput(track: tracks[0], outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        reader.add(track)
+        try check(reader.startReading(), "Movie could not start playback decode")
+        var count = 0
+        while let sample = track.copyNextSampleBuffer() {
+            try check(CMSampleBufferGetImageBuffer(sample) != nil, "Decoded sample was missing its image")
+            count += 1
+        }
+        try check(reader.status == .completed && count == packets.count, "Unexpected decoded frame count: \(count)")
+        if let output = ProcessInfo.processInfo.environment["QUIETDESK_RWP21_SAMPLE"] {
+            try FileManager.default.copyItem(at: movie, to: URL(fileURLWithPath: output))
+        }
+
+        try FileManager.default.removeItem(at: recordingDirectory)
+        try Data("blocks directory creation".utf8).write(to: recordingDirectory)
+        gate.replace([.view, .recording])
+        try snapshot()
+        let blocked = try startRequest()
+        try decide(true, ticket: blocked)
+        tools.record(packets[0], receivedAt: SessionClock.uptime)
+        guard case .stopped(let reason) = tools.recordingState else {
+            throw Failure(detail: "Storage failure did not stop the recording")
+        }
+        try check(reason.contains("写入失败"), "Storage failure was reported as an ordinary stop")
+        try check(try consent.receive(outbound.removeFirst()) == .stopped, "Storage failure did not clear host consent")
+        viewer.end()
+        print("Mobile recording: refused, waiting, stale sample, revoke, decoded \(count) H.264 frames, no audio, storage failure")
+    }
+
+    private static func makeRecordingFrames() async throws -> [VideoPacket] {
+        let count = 8
+        let settings = StreamSettings(longestEdge: 1280, framesPerSecond: 30, megabits: 4)
+        let encoder = try VideoEncoder(width: 320, height: 240, settings: settings, codec: .h264)
+        defer { encoder.stop() }
+        return try await withCheckedThrowingContinuation { continuation in
+            let collector = RecordingFrameCollector(remaining: count, continuation: continuation)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+                collector.receive(.failure(Failure(detail: "Timed out encoding synthetic frames")))
+            }
+            encoder.onOutput = { collector.receive($0) }
+            do {
+                for index in 0..<count {
+                    var storage: CVPixelBuffer?
+                    let status = CVPixelBufferCreate(nil, 320, 240, kCVPixelFormatType_32BGRA,
+                                                    [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &storage)
+                    guard status == kCVReturnSuccess, let pixelBuffer = storage else {
+                        throw Failure(detail: "Fixture pixel buffer allocation failed")
+                    }
+                    CVPixelBufferLockBaseAddress(pixelBuffer, [])
+                    if let bytes = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                        memset(bytes, Int32(index * 23), CVPixelBufferGetBytesPerRow(pixelBuffer) * 240)
+                    }
+                    CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+                    try encoder.encode(pixelBuffer, time: CMTime(value: Int64(index), timescale: 30),
+                                       sequence: UInt32(index + 1), forceKeyFrame: index == 0)
+                }
+            } catch {
+                collector.receive(.failure(error))
+            }
+        }
+    }
+
+    private final class RecordingFrameCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private let target: Int
+        private var packets: [VideoPacket] = []
+        private var continuation: CheckedContinuation<[VideoPacket], Error>?
+
+        init(remaining: Int, continuation: CheckedContinuation<[VideoPacket], Error>) {
+            target = remaining
+            self.continuation = continuation
+        }
+
+        func receive(_ result: Result<VideoPacket, Error>) {
+            lock.withLock {
+                guard let continuation else { return }
+                switch result {
+                case .success(let packet):
+                    packets.append(packet)
+                    guard packets.count == target else { return }
+                    self.continuation = nil
+                    continuation.resume(returning: packets.sorted { $0.sequence < $1.sequence })
+                case .failure(let failure):
+                    self.continuation = nil
+                    continuation.resume(throwing: failure)
+                }
+            }
+        }
     }
 
 }

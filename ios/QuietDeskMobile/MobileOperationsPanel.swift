@@ -5,13 +5,13 @@ import SwiftUI
 struct MobileOperationsPanel: View {
     private enum Page: String {
         case root, display = "显示", resolution = "分辨率", security = "安全", more = "更多"
-        case permissions = "会话授权", chat = "聊天", summary = "系统摘要"
+        case permissions = "会话授权", chat = "聊天", summary = "系统摘要", recording = "本地录制"
         case system = "系统快捷操作", details = "连接详情", clipboard = "剪贴板与文件"
 
         var parent: Page {
             switch self {
             case .resolution: return .display
-            case .clipboard, .permissions, .chat, .summary: return .more
+            case .clipboard, .permissions, .chat, .summary, .recording: return .more
             default: return .root
             }
         }
@@ -33,6 +33,8 @@ struct MobileOperationsPanel: View {
     @State private var customBitrate = false
     @State private var sliderIndex = 0.0
     @State private var draggingBitrate = false
+    @State private var exportingRecordings = false
+    @State private var recordingExportStatus: String?
     @State private var chatDraft = ""
     @State private var unlockPrompt = false
     @State private var unlockPassword = ""
@@ -85,6 +87,7 @@ struct MobileOperationsPanel: View {
                     case .permissions: permissions
                     case .chat: chat
                     case .summary: summary
+                    case .recording: recording
                     }
                 }
                 .padding(.horizontal, 19)
@@ -105,6 +108,14 @@ struct MobileOperationsPanel: View {
         }
         .onChange(of: session.appliedSettings.megabits) { _, value in
             sliderIndex = bitrateIndex(value)
+        }
+        .sheet(isPresented: $exportingRecordings, onDismiss: {
+            if recordingExportStatus == nil { recordingExportStatus = "已取消导出" }
+        }) {
+            MobileSessionDocumentExport(urls: session.sessionTools.recordingURLs) { saved in
+                exportingRecordings = false
+                recordingExportStatus = saved ? "已导出录制" : "已取消导出"
+            }
         }
         .alert("远端锁屏密码解锁", isPresented: $unlockPrompt) {
             SecureField("输入被控电脑锁屏密码", text: $unlockPassword)
@@ -389,6 +400,11 @@ struct MobileOperationsPanel: View {
                     }
                 }
             }
+            if session.sessionTools.hasRecording || !session.sessionTools.recordingURLs.isEmpty {
+                SessionCard {
+                    SessionRow(title: "本地录制", symbol: "record.circle", chevron: true) { page = .recording }
+                }
+            }
             if session.effectiveCanControl && session.supportsDesktopActions {
                 SessionCard {
                     SessionRow(title: "远端桌面空间")
@@ -497,6 +513,43 @@ struct MobileOperationsPanel: View {
             } else {
                 section("远端未授权系统摘要")
             }
+        }
+    }
+
+    private var recording: some View {
+        let tools = session.sessionTools
+        return VStack(alignment: .leading, spacing: 14) {
+            SessionCard {
+                SessionRow(title: "录制内容", value: "远端视频")
+                if let status = tools.recordingState.label {
+                    SessionDivider()
+                    SessionRow(title: status)
+                }
+                if tools.recordingState.canStop {
+                    SessionDivider()
+                    SessionRow(title: tools.recordingState == .awaitingConsent ? "取消请求" : "停止录制",
+                               symbol: "stop.circle") { tools.stopRecording() }
+                } else if tools.hasRecording {
+                    SessionDivider()
+                    SessionRow(title: "请求远端同意录制", symbol: "record.circle") {
+                        recordingExportStatus = nil
+                        perform { try tools.requestRecording() }
+                    }.disabled(!tools.mayRequestRecording)
+                }
+            }
+            if tools.hasRecording && !tools.allows([.view, .recording]) {
+                section("远端未授权录制")
+            }
+            if !tools.recordingURLs.isEmpty {
+                SessionCard {
+                    SessionRow(title: "导出录制…", symbol: "square.and.arrow.up",
+                               value: "\(tools.recordingURLs.count) 段") {
+                        recordingExportStatus = nil
+                        exportingRecordings = true
+                    }
+                }
+            }
+            if let recordingExportStatus { section(recordingExportStatus) }
         }
     }
 

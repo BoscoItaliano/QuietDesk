@@ -12,5 +12,6 @@ swift_build=(swift build --jobs 2 --scratch-path "$root" --disable-sandbox --cac
 bin="$("${swift_build[@]}" --show-bin-path)"
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
     -I "$bin/Modules" "$bin"/QuietDeskCore.build/*.swift.o \
-    ios/QuietDeskMobile/MobileSessionTools.swift AppChecks/MobileSessionToolsChecks.swift -o "$bin/MobileSessionToolsChecks"
+    ios/QuietDeskMobile/MobileSessionMovie.swift \
+        ios/QuietDeskMobile/MobileSessionTools.swift AppChecks/MobileSessionToolsChecks.swift -o "$bin/MobileSessionToolsChecks"
 "$bin/MobileSessionToolsChecks"

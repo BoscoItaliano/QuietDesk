@@ -105,6 +105,7 @@ struct MobileSessionContainerView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { setKeyboardMode(nil) }
+            if phase == .background { session.sessionTools.stopRecording(reason: "应用已进入后台，录制已停止") }
             session.setSceneBackgrounded(phase != .active)
         }
         .onChange(of: session.effectiveCanControl) { _, canControl in
@@ -177,6 +178,17 @@ struct MobileSessionContainerView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .topTrailing) { stageStatus }
+            .overlay(alignment: .topLeading) {
+                let state = session.sessionTools.recordingState
+                if state.canStop || state == .finalizing, let status = state.label {
+                    Label(status, systemImage: "record.circle")
+                        .font(.caption.weight(.semibold))
+                        .padding(8)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if controlsHidden { showControlsButton }
             }
