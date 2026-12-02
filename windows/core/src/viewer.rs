@@ -44,6 +44,7 @@ use uuid::Uuid;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a requested clipboard text is still accepted.
 const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING_DESKTOP_ACTIONS: usize = 8;
 const TOOL_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
 /// A host that does not confirm a quality change in this time has stopped responding.
@@ -313,7 +314,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     tracks_tool_replies: bool,
     tracks_desktop_action_replies: bool,
     pending_type_text: Option<(Uuid, Instant)>,
-    pending_desktop_action: Option<(DesktopActionRequest, Instant)>,
+    pending_desktop_actions: VecDeque<(DesktopActionRequest, Instant)>,
     paused: bool,
     input_reply_deadline: Option<Instant>,
     queued_input: VecDeque<(RemoteInput, bool)>,
@@ -380,7 +381,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         pending_settings: None,
         pending_pause: None,
         pending_type_text: None,
-        pending_desktop_action: None,
+        pending_desktop_actions: VecDeque::new(),
         paused: false,
         input_reply_deadline: None,
         queued_input: VecDeque::new(),
@@ -406,7 +407,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let input_by = session.input_reply_deadline;
         let typing_by = session.pending_type_text.filter(|_| session.tracks_tool_replies).map(|(_, deadline)| deadline);
         let summary_by = session.summary.as_ref().and_then(SessionSystemSummaryQuery::deadline).map(Instant::from_std);
-        let desktop_by = session.pending_desktop_action.as_ref().map(|(_, deadline)| *deadline);
+        let desktop_by = session.pending_desktop_actions.front().map(|(_, deadline)| *deadline);
         let fragment_by = session.udp_receiver.as_ref().map(|receiver| receiver.poll_at);
         let bulk = session.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
         let outcome = tokio::select! {
@@ -499,7 +500,9 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             break end;
         }
     };
-    session.expire_desktop_action();
+    while !session.pending_desktop_actions.is_empty() {
+        session.expire_desktop_action();
+    }
     session.platform.permission_snapshot_changed(None);
     let _ = progress.end.set(std::time::Instant::now());
     peer.close();
@@ -749,7 +752,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     self.platform.event(ViewerEvent::DesktopAction(res));
                     return Ok(());
                 }
-                if let Some((request, _)) = self.pending_desktop_action.take_if(|(request, _)| request.id == res.id) {
+                if let Some(index) = self.pending_desktop_actions.iter().position(|(request, _)| request.id == res.id) {
+                    let (request, _) = self.pending_desktop_actions.remove(index).expect("active desktop action");
                     if request.action.is_power_action() {
                         let outcome = res.negotiated_power_outcome(&request, &self.capabilities).unwrap_or(DesktopPowerOutcome::Unconfirmed);
                         res = DesktopActionResult::local_power_result(res.id, outcome, res.error);
@@ -1376,7 +1380,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::DesktopAction(action) => {
                 let Some(hello) = &self.hello else { return Ok(()) };
-                if self.pending_desktop_action.is_some() {
+                if self.tracks_tool_replies && !self.pending_desktop_actions.is_empty()
+                    || self.pending_desktop_actions.len() >= MAX_PENDING_DESKTOP_ACTIONS
+                    || self.pending_desktop_actions.iter().any(|(request, _)| action.is_power_action() && request.action == action)
+                {
                     return Ok(());
                 }
                 let req = DesktopActionRequest { id: Uuid::new_v4(), action };
@@ -1395,7 +1402,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                         self.platform.event(ViewerEvent::DesktopAction(result));
                         return Ok(());
                     }
-                    self.pending_desktop_action = Some((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
+                    self.pending_desktop_actions.push_back((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
                 }
                 self.peer.send(&Message::json(MessageKind::DesktopActionRequest, &req)?)
             }
@@ -1502,7 +1509,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn expire_desktop_action(&mut self) {
-        if let Some((request, _)) = self.pending_desktop_action.take() {
+        if let Some((request, _)) = self.pending_desktop_actions.pop_front() {
             let error = Some("未收到回执，执行结果未知".into());
             let result = if request.action.is_power_action() {
                 DesktopActionResult::local_power_result(request.id, DesktopPowerOutcome::Unconfirmed, error)
