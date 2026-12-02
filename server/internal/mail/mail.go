@@ -18,9 +18,11 @@ import (
 type Purpose string
 
 const (
-	Verify    Purpose = "verify"
-	Reset     Purpose = "reset"
-	NewDevice Purpose = "new-device"
+	Verify              Purpose = "verify"
+	Reset               Purpose = "reset"
+	NewDevice           Purpose = "new-device"
+	OrganizationVisit   Purpose = "organization-visit"
+	OrganizationOffline Purpose = "organization-offline"
 )
 
 var ErrUnavailable = errors.New("email service is unavailable")
@@ -121,6 +123,12 @@ func (c *SMTP) Send(ctx context.Context, to string, purpose Purpose, payload str
 	if purpose == NewDevice {
 		subject = "QuietDesk 新设备登录提醒"
 		content = "您的账号有一台新设备登录。\r\n" + payload
+	}
+	switch purpose {
+	case OrganizationVisit:
+		subject, content = "QuietDesk 组织设备来访", "有连接请求通过组织授权校验，可能仍在等待本机确认。\r\n"+payload
+	case OrganizationOffline:
+		subject, content = "QuietDesk 组织设备离线", "组织设备已超过心跳有效期。\r\n"+payload
 	}
 	_, err = fmt.Fprintf(writer, "From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n", c.From, to, mime.QEncoding.Encode("UTF-8", subject), content)
 	closeErr := writer.Close()

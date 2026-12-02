@@ -235,6 +235,7 @@ public struct AccountExchangeDecision: Codable, Equatable, Sendable {
     public let session: String?
     public let peer: Peer
     public let policy: OrganizationSessionPolicy?
+    public let organizationGrantId: UUID?
 }
 
 public struct AccountExchangeRejection: Codable, Equatable, Sendable {

@@ -3,6 +3,7 @@ package wire
 const (
 	OrganizationGrantIssuePath  = "/organizations/grants/issue"
 	OrganizationGrantCheckPath  = "/organizations/grants/check"
+	OrganizationGrantEndPath    = "/organizations/grants/end"
 	OrganizationGrantRevokePath = "/organizations/grants/revoke"
 
 	OrganizationHostCapability = "org-grant1"
@@ -42,4 +43,8 @@ type OrganizationGrantLease struct {
 type OrganizationGrantRevoke struct {
 	OrganizationID string `json:"organizationId"`
 	ID             string `json:"id"`
+}
+
+type OrganizationGrantEnd struct {
+	ID string `json:"id"`
 }

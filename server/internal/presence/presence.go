@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"quietdesk/account/wire"
+	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/clock"
 	"quietdesk/server/internal/devices"
@@ -123,6 +124,9 @@ func (s *Service) Report(ctx context.Context, actor auth.Actor, request wire.Pre
 		}
 		expired := sameEpoch && !before.online(now)
 		if expired {
+			if err := (audit.Log{Clock: s.clock}).OrganizationOffline(ctx, tx, key.uuid, before.seen); err != nil {
+				return err
+			}
 			if err := s.changed(ctx, tx, actor.AccountID); err != nil {
 				return err
 			}
@@ -230,6 +234,9 @@ func (s *Service) Sweep(ctx context.Context) error {
 				return err
 			}
 			if !o.online(now) {
+				if err := (audit.Log{Clock: s.clock}).OrganizationOffline(ctx, tx, key.uuid, o.seen); err != nil {
+					return err
+				}
 				if err := s.changed(ctx, tx, key.account); err != nil {
 					return err
 				}

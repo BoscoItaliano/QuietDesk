@@ -1,0 +1,42 @@
+{{define "organization-activity"}}
+{{$d := .Data.Activity}}
+<section class="panel">
+  <nav class="action-row"><a href="/me/organizations">我的组织</a><a href="{{$d.Export}}">下载此页 CSV</a></nav>
+  <form method="get" action="{{$d.Path}}">
+    <label>起始时间（Unix 秒，含）<input type="number" name="from" min="1" value="{{$d.Filter.From}}" required></label>
+    <label>截止时间（Unix 秒，不含）<input type="number" name="until" min="1" value="{{$d.Filter.Until}}" required></label>
+    <button class="secondary">筛选</button>
+  </form>
+  <div class="table-wrap"><table>
+    <thead><tr><th>时间（Unix 秒）</th><th>操作者</th><th>目标</th><th>操作</th><th>结果</th><th>关联 ID</th></tr></thead>
+    <tbody>{{range $d.Records}}<tr><td>{{.At}}</td><td>{{.ActorKind}} {{.Actor}}</td><td>{{.Target}}</td><td>{{.Action}}</td><td>{{.Outcome}}</td><td>{{.CorrelationID}}</td></tr>
+    {{else}}<tr><td colspan="6">此时间段暂无记录</td></tr>{{end}}</tbody>
+  </table></div>
+  {{if $d.Next}}<a href="{{$d.Next}}">下一页</a>{{end}}
+</section>
+<section class="panel">
+  <h2>来访与离线通知</h2>
+  <form method="post" action="{{$d.Path}}">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    {{if $d.Subscribed}}<button class="secondary" name="action" value="notice-off">关闭邮件通知</button>{{else}}<button class="secondary" name="action" value="notice-on">向我的已验证邮箱发送通知</button>{{end}}
+  </form>
+</section>
+<section class="panel">
+  <h2>我的管理令牌</h2>
+  {{if $d.Secret}}<label>立即复制令牌，此页仅显示一次<input type="text" readonly value="{{$d.Secret}}" spellcheck="false"></label>{{end}}
+  <form method="post" action="{{$d.Path}}">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label>权限<select name="scope"><option value="audit:read">查询审计</option><option value="audit:export">下载 CSV</option></select></label>
+    <label>有效小时数<input type="number" name="hours" min="1" max="24" value="1" required></label>
+    <button name="action" value="issue">签发令牌</button>
+  </form>
+  {{range $d.Tokens}}
+  <form method="post" action="{{$d.Path}}" class="action-row">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="id" value="{{.ID}}">
+    <span>{{.ID}} · {{.Scope}} · 到期 {{.ExpiresAt}}</span>
+    <button class="secondary" name="action" value="revoke">撤销</button>
+  </form>
+  {{end}}
+</section>
+{{end}}

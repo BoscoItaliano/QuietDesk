@@ -170,16 +170,16 @@ func (s *Service) RevokeGrant(ctx context.Context, actor auth.Actor, req wire.Or
 		if !principal.Role.Manages() {
 			return denied()
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE organization_grants SET revoked_at=?
-			WHERE id=? AND organization_id=? AND revoked_at IS NULL`, s.Clock.Now().Unix(), req.ID, req.OrganizationID)
+		var machine string
+		err = tx.QueryRowContext(ctx, `UPDATE organization_grants SET revoked_at=?
+			WHERE id=? AND organization_id=? AND revoked_at IS NULL RETURNING machine_id`, s.Clock.Now().Unix(), req.ID, req.OrganizationID).Scan(&machine)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		count, err := result.RowsAffected()
-		if err != nil || count == 0 {
-			return err
-		}
-		return s.grantAudit(ctx, tx, actor, "revoked", req.ID, req.OrganizationID, "")
+		return s.grantAudit(ctx, tx, actor, "revoked", req.ID, req.OrganizationID, machine)
 	})
 	return reply, err
 }
@@ -192,7 +192,8 @@ func (s *Service) grantAudit(ctx context.Context, tx *sql.Tx, actor auth.Actor, 
 		detail["machineId"] = machine
 	}
 	return s.Audit.Write(ctx, tx, audit.Entry{ActorKind: "device", ActorID: actor.DeviceUUID,
-		AccountID: actor.AccountID, IP: actor.IP, Action: "organization.grant." + operation, Target: id, Detail: detail})
+		AccountID: actor.AccountID, IP: actor.IP, Action: "organization.grant." + operation, Target: id, Detail: detail,
+		OrganizationID: org, Outcome: "ok", CorrelationID: id, OrganizationResource: machine})
 }
 
 func policyUnsupported() error {

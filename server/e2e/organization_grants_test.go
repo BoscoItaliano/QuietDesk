@@ -361,6 +361,23 @@ func TestOrganizationGrantNativeLoopback(t *testing.T) {
 	}
 	write("revoked", []byte(fmt.Sprint(time.Now().UnixMilli())))
 	wait("closed-online")
+	reportDeadline := time.Now().Add(3 * time.Second)
+	for {
+		var actionCount int
+		if err := f.db.QueryRow(`SELECT count(*) FROM audit
+			WHERE organization_id=? AND correlation_id=? AND organization_resource=? AND actor_id=?
+				AND action='organization.session.ended' AND outcome='host_reported_closed'`,
+			req.OrganizationID, id, req.MachineID, host.DeviceUUID).Scan(&actionCount); err != nil {
+			t.Fatal(err)
+		}
+		if actionCount == 1 {
+			break
+		}
+		if time.Now().After(reportDeadline) {
+			t.Fatal("native control closure did not produce a correlated host audit event")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	wait("policy-online")
 	policy.IfRevision = 1
 	policy.Profile.DenyControl = true

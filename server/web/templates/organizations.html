@@ -7,6 +7,8 @@
 {{$d := .Data}}
 {{if .Problem}}
 <section class="panel"><a class="btn-secondary" href="{{$d.Back}}">返回组织管理</a></section>
+{{else if $d.Activity}}
+{{template "organization-activity" .}}
 {{else if $d.InviteCode}}
 <section class="panel">
   <p>将邀请码私下发给要邀请的成员。邀请码在 24 小时内有效，可供一个账号使用。</p>
@@ -22,6 +24,7 @@
     <a href="{{organizationURL $org.ID "groups" "" ""}}"{{if eq $d.View "groups"}} aria-current="page"{{end}}>设备组</a>
     <a href="{{organizationURL $org.ID "members" "" ""}}"{{if eq $d.View "members"}} aria-current="page"{{end}}>成员</a>
     {{if $org.Role.Manages}}<a href="{{organizationURL $org.ID "invites" "" ""}}"{{if eq $d.View "invites"}} aria-current="page"{{end}}>邀请</a>{{end}}
+    {{if $org.Role.Manages}}<a href="/me/organizations/{{$org.ID}}/activity">审计与管理令牌</a>{{end}}
   </nav>
   <p>{{organizationRole $org.Role}}</p>
 </section>

@@ -60,6 +60,7 @@ func (s *Service) Write(ctx context.Context, actor auth.Actor, req wire.Organiza
 		}
 		return s.Audit.Write(ctx, tx, audit.Entry{ActorKind: "account", ActorID: actor.AccountID, IP: actor.IP,
 			AccountID: actor.AccountID, Action: "organization." + req.Action, Target: org,
+			OrganizationID: org, Outcome: "ok", CorrelationID: req.MutationID, OrganizationResource: result,
 			Detail: map[string]any{"resourceId": result}})
 	})
 	return reply, err

@@ -2,6 +2,8 @@ import Foundation
 import Network
 import QuietDeskCore
 
+private struct BridgeEmpty: Decodable {}
+
 enum AccountHostApproval { case deny, allow, trust }
 
 @MainActor
@@ -38,7 +40,7 @@ final class AccountHostExchange {
         }
         let result = try await AccountExchange.serve(connection: connection, bridge: bridge, firstByte: firstByte,
                                                      decideWithStart: { decision, startedAt in
-            await self.decide(decision, startedAt: startedAt, permits: authorize, confirm: confirm)
+            await self.decide(decision, startedAt: startedAt, bridge: bridge, permits: authorize, confirm: confirm)
         })
         if let issuanceFailure { throw issuanceFailure }
         if case .approved(let credential, _) = result {
@@ -52,6 +54,7 @@ final class AccountHostExchange {
     }
 
     private func decide(_ decision: AccountExchangeDecision, startedAt: ContinuousClock.Instant,
+                        bridge: any AccountKernelBridge,
                         permits: @MainActor (AccountExchangeDecision) -> Bool,
                         confirm: @MainActor (AccountExchangeDecision) async -> AccountHostApproval) async -> AccountExchangeAuthorization {
         guard permits(decision) else { return .deny }
@@ -71,7 +74,18 @@ final class AccountHostExchange {
                 issued = first
                 return .allow(credential)
             }
-            guard let entry = try credentials.register(decision, startedAt: startedAt) else { return .deny }
+            let reportEnd: (@Sendable () -> Void)?
+            if let grant = decision.organizationGrantId, decision.mode == .organization {
+                reportEnd = {
+                    Task {
+                        let _: BridgeEmpty? = try? await bridge.call("qdax.host.organizationEnded",
+                            params: ["id": grant.uuidString.lowercased()])
+                    }
+                }
+            } else {
+                reportEnd = nil
+            }
+            guard let entry = try credentials.register(decision, startedAt: startedAt, reportEnd: reportEnd) else { return .deny }
             issued = entry
             return .allow(entry.credential)
         } catch {
