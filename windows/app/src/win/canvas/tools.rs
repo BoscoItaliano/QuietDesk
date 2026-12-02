@@ -3,6 +3,7 @@ use super::{Canvas, GWLP_USERDATA, GetWindowLongPtrW, HWND, WPARAM};
 use crate::win::util::wide;
 use quietdesk_core::messages::{RemoteDesktopAction, TypeTextRequest};
 use quietdesk_core::viewer::ViewerCommand;
+use std::sync::Arc;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETLIMITTEXT;
@@ -139,14 +140,14 @@ pub(super) unsafe fn command(window: HWND, canvas: *mut Canvas, id: usize) -> bo
         return false;
     }
 
-    let (generation, name) = unsafe {
+    let (mailbox, generation, name) = unsafe {
         let canvas = &mut *canvas;
         if let Some(reason) = canvas.tool_unavailable(id) {
             canvas.set_status(reason);
             return true;
         }
         canvas.release();
-        (canvas.generation, canvas.name.replace(char::is_control, " "))
+        (canvas.mailbox.clone(), canvas.generation, canvas.name.replace(char::is_control, " "))
     };
     let command = if let Some(index) = desktop {
         let (_, action, label) = DESKTOP[index];
@@ -158,10 +159,13 @@ pub(super) unsafe fn command(window: HWND, canvas: *mut Canvas, id: usize) -> bo
 
     // Modal dialogs dispatch session events. Re-read the window and session before sending.
     let current = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Canvas };
-    if current != canvas || unsafe { (*current).generation } != generation {
+    if current != canvas {
         return true;
     }
     let canvas = unsafe { &mut *current };
+    if !Arc::ptr_eq(&mailbox, &canvas.mailbox) || canvas.generation != generation {
+        return true;
+    }
     let command = match command {
         Ok(command) => command,
         Err(error) => {
