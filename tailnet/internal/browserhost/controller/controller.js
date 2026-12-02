@@ -101,6 +101,8 @@ function finish(session, message, sendEnd = false) {
         try { session.channel.send('{"type":"end"}'); } catch {}
     }
     session.peer.close();
+    if (document.fullscreenElement === $("viewport")) void document.exitFullscreen().catch(() => {});
+    if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen?.();
     clearTimeout(session.expiry);
     clearTimeout(session.decodeDeadline);
     resetInput(session);
@@ -361,6 +363,8 @@ function updateSession(session) {
     $("view-only").disabled = !!session.releasing;
     $("input-help").hidden = !session.grant;
     video.tabIndex = session.grant ? 0 : -1;
+    $("fullscreen").hidden = !(document.fullscreenEnabled || video.webkitSupportsFullscreen);
+    $("fullscreen").disabled = !session.viewing || !frameReady();
 }
 
 function send(session, message) {
@@ -487,6 +491,25 @@ $("view-only").onclick = () => {
     $("status").textContent = "Switching to viewing only…";
     updateSession(session);
 };
+$("fullscreen").onclick = async event => {
+    if (!event.isTrusted || $("fullscreen").disabled || document.hidden) return;
+    leaveScreen();
+    try {
+        if (document.fullscreenElement === $("viewport")) await document.exitFullscreen();
+        else if (document.fullscreenEnabled) await $("viewport").requestFullscreen();
+        else video.webkitEnterFullscreen();
+    } catch {
+        $("status").textContent = "The browser did not allow full screen.";
+    }
+};
+function syncFullscreen() {
+    leaveScreen();
+    $("fullscreen").textContent = document.fullscreenElement === $("viewport") ? "Exit full screen" : "Enter full screen";
+}
+document.addEventListener("fullscreenchange", syncFullscreen);
+video.addEventListener("webkitbeginfullscreen", syncFullscreen);
+video.addEventListener("webkitendfullscreen", syncFullscreen);
+
 $("zoom").onchange = event => { video.dataset.zoom = event.target.value; };
 for (const event of ["loadeddata", "resize", "emptied"]) {
     video.addEventListener(event, () => { if (active && !active.ending) updateSession(active); });
@@ -569,7 +592,7 @@ function keyEvent(event) {
     const session = inputSession(event);
     if (!session) return;
     if (event.code === "Escape") {
-        event.preventDefault();
+        if (!document.fullscreenElement) event.preventDefault();
         $("view-only").focus();
         return;
     }

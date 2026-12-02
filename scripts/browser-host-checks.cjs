@@ -192,6 +192,13 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
             await waitFor(() => events.includes("stopped"), 16000);
         } else {
             await checkCollaboration(page, host, events);
+            if (await page.evaluate(() => document.fullscreenEnabled)) {
+                await page.click("#fullscreen");
+                await page.waitForFunction(() => document.fullscreenElement?.id === "viewport");
+                await page.click("#fullscreen");
+                await page.waitForFunction(() => !document.fullscreenElement);
+                console.log("Full screen entered and exited through the session button");
+            }
             const click = () => page.locator("#video").click({position: {x: 100, y: 100}});
             await click();
             host.stdin.write("control\n");
