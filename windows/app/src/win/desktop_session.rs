@@ -56,6 +56,10 @@ impl DesktopLease {
         }))
     }
 
+    pub(super) fn same_generation(&self, other: &Self) -> bool {
+        self.0.is_ok() && self.0 == other.0
+    }
+
     pub(super) fn initial_status(&self) -> Result<(), DesktopWait> {
         self.0.map(drop)
     }

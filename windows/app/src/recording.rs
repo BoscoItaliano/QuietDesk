@@ -455,7 +455,7 @@ mod tests {
         let start = Instant::now();
         let mut audio = AudioEncoder::new(NonZeroU32::MIN, false).unwrap();
         let mut recorder = Recorder::new(root.join("synthetic.mp4"), true);
-        let first = VideoStreamState { width: 320, height: 180, settings: StreamSettings::new(1280, 30, 3) };
+        let first = VideoStreamState { canvas_generation: None, canvas_binding: None, width: 320, height: 180, settings: StreamSettings::new(1280, 30, 3) };
         let second = VideoStreamState { width: 640, height: 360, ..first };
         feed(&mut recorder, fixture(&root.join("intro.h264"), VideoCodec::H264), first, start, &mut audio, true).unwrap();
         feed(&mut recorder, fixture(&root.join("repeat.hevc"), VideoCodec::Hevc), second, start + Duration::from_millis(1500), &mut audio, true).unwrap();
@@ -470,7 +470,7 @@ mod tests {
     fn filesystem_write_failure_is_reported_and_retains_completed_fragments() {
         let root = PathBuf::from(std::env::var_os("QUIETDESK_RECORDING_FIXTURE").unwrap());
         let start = Instant::now();
-        let format = VideoStreamState { width: 320, height: 180, settings: StreamSettings::new(1280, 30, 3) };
+        let format = VideoStreamState { canvas_generation: None, canvas_binding: None, width: 320, height: 180, settings: StreamSettings::new(1280, 30, 3) };
         let mut audio = AudioEncoder::new(NonZeroU32::MIN, false).unwrap();
         let path = root.join("limited.mp4");
         let mut recorder = Recorder::new(path.clone(), false);

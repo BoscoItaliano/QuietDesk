@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::account_host::ApprovalChoice;
-use super::app::{ConnectionApproval, HostActivity, HostNotice, computer_name, network_runtime, serve_host_with_account, start_logging};
+use super::app::{ConnectionApproval, HostActivity, HostNotice, Participant, computer_name, network_runtime, serve_host_with_account, start_logging};
 use super::approved_connections::ApprovedConnections;
 use super::canvas::{self, WM_CANVAS_CLOSED, WM_CANVAS_CONNECTED, WM_CAPS_PREFERENCE, WM_ID_SECRET_REQUIRED};
 use super::clipboard;
@@ -25,7 +25,7 @@ use super::util::{display_label, from_wide, wide};
 use super::workspace::*;
 use super::{device_table, displays, qr_dialog, relay_dialog};
 use quietdesk_core::display::RemoteDisplayInfo;
-use quietdesk_core::host::{HostCommand, HostEvent, HostOptions};
+use quietdesk_core::host::{HostCommand, HostEvent, HostOptions, ParticipantAction};
 use quietdesk_core::invitation::ConnectionInvitation;
 use quietdesk_core::keymap::{MacModifierMapping, PcModifierMapping};
 use quietdesk_core::messages::{DeviceIdentity, device_display_name};
@@ -108,6 +108,7 @@ struct Main {
     local_identity: Option<DeviceIdentity>,
     viewer_name: Option<String>,
     extension_tools: super::session_tools::ToolView,
+    participants: Vec<Participant>,
     session_status: String,
     host_effects: quietdesk_core::messages::SessionEffectsState,
     displays: Vec<RemoteDisplayInfo>,
@@ -2366,6 +2367,10 @@ impl Main {
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
             }
+            HostNotice::Participants(participants) => {
+                self.participants = participants;
+                self.update_host_tool_indicator();
+            }
             HostNotice::Session(HostEvent::ViewerIdentity(device)) => {
                 self.viewer_name = Some(device.name);
                 self.show_session_status();
@@ -2525,6 +2530,49 @@ impl Main {
         }
     }
 
+    fn participant_menu(&self) -> bool {
+        let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return false };
+        let participants = self.participants.clone();
+        let action = unsafe {
+            let mut anchor = RECT::default();
+            let _ = AppendMenuW(menu, MF_STRING, 1, w!("会话工具…"));
+            for (index, viewer) in participants.iter().enumerate() {
+                let base = 10 + index * 2;
+                let role = if viewer.controls { "键鼠控制" } else { "仅观看" };
+                let header = wide(&format!("{}（{}）", viewer.name.replace('&', "&&"), role));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(header.as_ptr()));
+                let access = if viewer.controls { w!("降为仅观看") } else { w!("交接键鼠控制") };
+                let flags = if self.settings.allow_control { MF_STRING } else { MF_STRING | MF_GRAYED };
+                let _ = AppendMenuW(menu, flags, base, access);
+                let _ = AppendMenuW(menu, MF_STRING, base + 1, w!("移除观看者"));
+            }
+            self.modal_prompt_open.store(true, Ordering::Release);
+            let selected = if GetWindowRect(self.item(HOST_SESSION_TOOLS), &mut anchor).is_ok() {
+                TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, anchor.left, anchor.bottom, None, self.window, None).0 as usize
+            } else {
+                0
+            };
+            self.modal_prompt_open.store(false, Ordering::Release);
+            let _ = DestroyMenu(menu);
+            selected
+        };
+        if let Some(index) = action.checked_sub(10)
+            && let Some(viewer) = participants.get(index / 2)
+            && let Some(sharing) = &self.sharing
+        {
+            let action = if index % 2 == 1 {
+                ParticipantAction::Remove
+            } else if viewer.controls {
+                ParticipantAction::ViewOnly
+            } else {
+                ParticipantAction::GrantInput
+            };
+            let _ = sharing.send(HostCommand::Participant(viewer.id, action));
+        }
+        action == 1
+    }
+
     fn update_host_tool_indicator(&self) {
         use quietdesk_core::session_recording::RecordingStatus;
         let button = match self.extension_tools.recording_status {
@@ -2532,7 +2580,8 @@ impl Main {
             Some(RecordingStatus::Approved) => "录制已授权",
             _ => "会话工具",
         };
-        self.set_text(HOST_SESSION_TOOLS, button);
+        let label = if self.participants.len() < 2 { button.to_owned() } else { format!("会话（{}）", self.participants.len()) };
+        self.set_text(HOST_SESSION_TOOLS, &label);
         let title = match self.extension_tools.recording_indicator(false) {
             Some(indicator) => format!("QuietDesk {} · {indicator}", env!("QUIETDESK_VERSION")),
             None => format!("QuietDesk {}", env!("QUIETDESK_VERSION")),
@@ -2865,6 +2914,9 @@ impl Main {
             (HOST_QR_CODE, BN_CLICKED) => self.show_qr_code(),
             (AUTHORIZED_DEVICES, BN_CLICKED) => self.show_authorized_devices(),
             (HOST_SESSION_TOOLS, BN_CLICKED) => {
+                if !self.participants.is_empty() && !self.participant_menu() {
+                    return;
+                }
                 let view = self.extension_tools.clone();
                 let sharing = self.sharing.clone();
                 self.modal_prompt_open.store(true, Ordering::Release);
@@ -3430,6 +3482,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             local_identity: local_device_id().map(|id| DeviceIdentity { id, name: device_display_name(&computer_name()) }),
             viewer_name: None,
             extension_tools: Default::default(),
+            participants: Vec::new(),
             session_status: String::new(),
             host_effects: Default::default(),
             auto_reconnect: watch::Sender::new(settings.auto_reconnect),

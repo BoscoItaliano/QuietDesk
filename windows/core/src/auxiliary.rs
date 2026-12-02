@@ -7,6 +7,7 @@ use crate::peer::{self, PeerConfig, PeerEvent, PeerHandle};
 use crate::tls::{self, AuxiliaryRole, SecureStream};
 use crate::wire::{self, MAXIMUM_CONTROL_BYTES, Message, MessageKind};
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -16,6 +17,53 @@ use uuid::Uuid;
 
 pub type Accepted = mpsc::Receiver<(AuxiliaryRole, SecureStream)>;
 const BIND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A binding read once after the listener authenticates the transport credential.
+pub struct BoundAuxiliary {
+    role: AuxiliaryRole,
+    stream: SecureStream,
+    binding: MediaControl,
+}
+
+impl BoundAuxiliary {
+    pub async fn read(role: AuxiliaryRole, mut stream: SecureStream) -> Result<Self> {
+        let binding = read_binding(&mut stream).await?;
+        if binding.operation != MediaOperation::Bind || binding.role.as_deref() != Some(role.as_str()) {
+            return Err(DeskError::invalid("辅助通道角色与绑定信息不符"));
+        }
+        Ok(Self { role, stream, binding })
+    }
+
+    pub fn source(&self) -> Option<SocketAddr> {
+        self.stream.get_ref().peer_addr().ok()
+    }
+}
+
+pub struct RoutedAuxiliary {
+    incoming: mpsc::Receiver<BoundAuxiliary>,
+    session: Arc<Mutex<Option<Uuid>>>,
+}
+
+pub struct AuxiliaryRouter {
+    outgoing: mpsc::Sender<BoundAuxiliary>,
+    session: Arc<Mutex<Option<Uuid>>>,
+}
+
+impl AuxiliaryRouter {
+    pub fn channel() -> (Self, RoutedAuxiliary) {
+        let (outgoing, incoming) = mpsc::channel(4);
+        let session = Arc::new(Mutex::new(None));
+        (Self { outgoing, session: session.clone() }, RoutedAuxiliary { incoming, session })
+    }
+
+    pub fn matches(&self, candidate: &BoundAuxiliary) -> bool {
+        candidate.binding.session_id.is_some_and(|id| *self.session.lock().unwrap() == Some(id))
+    }
+
+    pub fn try_route(&self, candidate: BoundAuxiliary) {
+        let _ = self.outgoing.try_send(candidate);
+    }
+}
 
 struct Lane {
     peer: PeerHandle,
@@ -74,6 +122,7 @@ impl ViewerTarget {
 
 enum Side {
     Host(Option<Accepted>),
+    Routed(RoutedAuxiliary),
     Viewer(Option<ViewerTarget>),
 }
 
@@ -99,11 +148,15 @@ impl Auxiliary {
     pub fn host(incoming: Option<Accepted>) -> Self {
         Self::new(Side::Host(incoming))
     }
+    pub fn routed_host(incoming: RoutedAuxiliary) -> Self {
+        Self::new(Side::Routed(incoming))
+    }
+
     pub fn viewer(target: Option<ViewerTarget>) -> Self {
         Self::new(Side::Viewer(target))
     }
     pub fn enabled(&self) -> bool {
-        matches!(self.side, Side::Host(Some(_)) | Side::Viewer(Some(_)))
+        matches!(self.side, Side::Host(Some(_)) | Side::Routed(_) | Side::Viewer(Some(_)))
     }
 
     pub fn offer(&mut self, offer: &MediaControl) {
@@ -112,6 +165,9 @@ impl Auxiliary {
         }
         let (Some(session), Some(token)) = (offer.session_id, offer.token.as_deref().and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())) else { return };
         self.grant = Some(Grant { session, token, expires: Instant::now() + Duration::from_secs(15), video_used: false, bulk_used: false });
+        if let Side::Routed(route) = &self.side {
+            *route.session.lock().unwrap() = Some(session);
+        }
         if let Side::Viewer(Some(target)) = &self.side {
             for role in [AuxiliaryRole::Video, AuxiliaryRole::Bulk] {
                 let target = target.clone();
@@ -147,7 +203,7 @@ impl Auxiliary {
     }
 
     fn install(&mut self, role: AuxiliaryRole, stream: SecureStream, binding: MediaControl) -> bool {
-        let host = matches!(self.side, Side::Host(_));
+        let host = matches!(self.side, Side::Host(_) | Side::Routed(_));
         let expected = if host { MediaOperation::Bind } else { MediaOperation::Bound };
         let Some(grant) = self.grant.as_mut() else { return false };
         if !grant.consume(role, &binding, Instant::now(), expected) {
@@ -170,18 +226,27 @@ impl Auxiliary {
             let (role, event) = tokio::select! {
                 candidate = async {
                     match &mut self.side {
-                        Side::Host(Some(rx)) => rx.recv().await,
+                        Side::Host(Some(rx)) => (rx.recv().await, None),
+                        Side::Routed(route) => (None, route.incoming.recv().await),
                         _ => std::future::pending().await,
                     }
                 } => {
-                    if let Some((role, mut stream)) = candidate {
-                        if self.grant.as_ref().is_some_and(|grant| Instant::now() <= grant.expires) && self.pending.len() < 4 {
-                            self.pending.spawn(async move {
-                                let bind = read_binding(&mut stream).await?;
-                                Ok((role, stream, bind))
-                            });
+                    match candidate {
+                        (Some((role, mut stream)), None) => {
+                            if self.grant.as_ref().is_some_and(|grant| Instant::now() <= grant.expires) && self.pending.len() < 4 {
+                                self.pending.spawn(async move {
+                                    let bind = read_binding(&mut stream).await?;
+                                    Ok((role, stream, bind))
+                                });
+                            }
                         }
-                    } else { self.side = Side::Host(None); }
+                        (None, Some(BoundAuxiliary { role, stream, binding })) => {
+                            if self.install(role, stream, binding) {
+                                return AuxiliaryEvent::Bound(role);
+                            }
+                        }
+                        _ => self.side = Side::Host(None),
+                    }
                     continue;
                 },
                 result = self.pending.join_next(), if !self.pending.is_empty() => {

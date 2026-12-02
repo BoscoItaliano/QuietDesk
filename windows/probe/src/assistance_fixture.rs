@@ -25,7 +25,7 @@ impl HostPlatform for FixtureHost {
         let packet = VideoPacket::decode(&bytes[5..])?;
         frames.submit(EncodedFrame { codec: packet.codec, vps: packet.vps, sps: packet.sps, pps: packet.pps, avcc: packet.avcc });
         self.0 = Some(frames);
-        Ok(VideoStreamState { width: 32, height: 32, settings })
+        Ok(VideoStreamState { canvas_generation: None, canvas_binding: None, width: 32, height: 32, settings })
     }
 
     async fn request_key_frame(&mut self) -> Result<()> {

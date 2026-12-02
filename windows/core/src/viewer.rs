@@ -826,7 +826,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         if let Some(offer) = self.capabilities.initial_offer() {
             self.peer.send(&offer)?;
         }
-        let stream = VideoStreamState { settings: hello.settings, width: hello.width, height: hello.height };
+        let stream = VideoStreamState { canvas_generation: None, canvas_binding: None, settings: hello.settings, width: hello.width, height: hello.height };
         self.stream = Some(stream);
         let live_settings = hello.live_settings == Some(true);
         let _ = self.progress.hello.set(std::time::Instant::now());
@@ -1625,7 +1625,7 @@ mod tests {
                 let first: StreamSettingsRequest = next(&mut requests).await.read_json().unwrap();
                 let applied = StreamSettingsResult {
                     id: first.id,
-                    state: VideoStreamState { settings: initial, width: 1920, height: 1080 },
+                    state: VideoStreamState { canvas_generation: None, canvas_binding: None, settings: initial, width: 1920, height: 1080 },
                     codec: None,
                     chroma_subsampling: None,
                     restarts_stream: None,
@@ -2145,7 +2145,7 @@ mod tests {
             let updated = DisplayControl::State {
                 displays: screens.clone(),
                 selected: 1,
-                video_state: Some(VideoStreamState { settings: quality, width: 1280, height: 720 }),
+                video_state: Some(VideoStreamState { canvas_generation: None, canvas_binding: None, settings: quality, width: 1280, height: 720 }),
             }
             .message()
             .unwrap();
@@ -2168,7 +2168,7 @@ mod tests {
                     id,
                     selected: 2,
                     displays: screens.clone(),
-                    video_state: VideoStreamState { settings: quality, width: 720, height: 1280 },
+                    video_state: VideoStreamState { canvas_generation: None, canvas_binding: None, settings: quality, width: 720, height: 1280 },
                     error: None,
                 }
                 .message()
@@ -2503,7 +2503,13 @@ mod tests {
                 }
                 let result = StreamSettingsResult {
                     id: settings.id,
-                    state: VideoStreamState { settings: if reject_initial { original } else { desired }, width: 640, height: 360 },
+                    state: VideoStreamState {
+                        canvas_generation: None,
+                        canvas_binding: None,
+                        settings: if reject_initial { original } else { desired },
+                        width: 640,
+                        height: 360,
+                    },
                     error: reject_initial.then(|| "settings unavailable".into()),
                     codec: None,
                     chroma_subsampling: None,

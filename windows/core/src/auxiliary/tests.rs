@@ -178,3 +178,28 @@ async fn an_incorrect_video_binding_keeps_the_existing_bulk_socket_and_grant() {
     bulk.write_all(&receipt.framed().unwrap()).await.unwrap();
     assert!(matches!(timeout(Duration::from_secs(3), host.next()).await, Ok(AuxiliaryEvent::Message(AuxiliaryRole::Bulk, m)) if m == receipt));
 }
+
+#[tokio::test]
+async fn a_routed_binding_on_the_same_pairing_key_and_address_reaches_only_its_session() {
+    let endpoint = Endpoint::new().await;
+    let (first_route, first_incoming) = AuxiliaryRouter::channel();
+    let (second_route, second_incoming) = AuxiliaryRouter::channel();
+    let mut first = Auxiliary::routed_host(first_incoming);
+    let mut second = Auxiliary::routed_host(second_incoming);
+    first.offer(&offer());
+    let second_offer = offer();
+    second.offer(&second_offer);
+
+    let (mut client, server) = endpoint.sockets(AuxiliaryRole::Video).await;
+    let request = binding(&second_offer, MediaOperation::Bind, AuxiliaryRole::Video);
+    client.write_all(&request.message().unwrap().framed().unwrap()).await.unwrap();
+    let socket = BoundAuxiliary::read(AuxiliaryRole::Video, server).await.unwrap();
+    assert!(!first_route.matches(&socket));
+    assert!(second_route.matches(&socket));
+    second_route.try_route(socket);
+    assert!(matches!(timeout(Duration::from_secs(3), second.next()).await, Ok(AuxiliaryEvent::Bound(AuxiliaryRole::Video))));
+    assert!(first.peer(AuxiliaryRole::Video).is_none());
+    let reply = read_binding(&mut client).await.unwrap();
+    assert_eq!(reply.session_id, request.session_id);
+    assert_eq!(reply.token, request.token);
+}

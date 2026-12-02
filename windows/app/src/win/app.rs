@@ -1,4 +1,4 @@
-//! The sessions behind the windows: a listener that serves one viewer at a time, and a viewer connection
+//! The sessions behind the windows: a listener for authenticated viewers, and a viewer connection
 //! with its decode thread. Both run on the network thread's runtime and report through callbacks.
 
 pub use super::account::verify_helper as verify_account_helper;
@@ -17,7 +17,7 @@ use super::util::Com;
 use quietdesk_core::clipboard::{Exchange, Role};
 use quietdesk_core::clipboard_session::SessionClipboard;
 use quietdesk_core::error::{DeskError, Result};
-use quietdesk_core::host::{self, HostCommand, HostConnections, HostEvent, HostOptions};
+use quietdesk_core::host::{self, AuxiliaryRouter, BoundAuxiliary, HostCommand, HostConnections, HostEvent, HostOptions, ParticipantAction};
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId, window};
 use quietdesk_core::messages::{DesktopWait, DeviceIdentity, RemoteDesktopAction, SessionEffectsState, StreamSettings, VideoCodec};
 use quietdesk_core::pairing::PairingKey;
@@ -29,7 +29,7 @@ use quietdesk_core::tls;
 use quietdesk_core::tls::{ChannelRole, CredentialScope};
 use quietdesk_core::video::VideoPacket;
 use quietdesk_core::viewer::{DecoderCapability, ViewerEnd, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -37,6 +37,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 const ACCOUNT_GRANT_ENDED: &str = "账号会话凭据已撤销或到期";
 
@@ -60,6 +61,7 @@ pub enum HostNotice {
     },
     DisplayError(String),
     Connected,
+    Participants(Vec<Participant>),
     Session(HostEvent),
     Ended(String),
 }
@@ -79,7 +81,6 @@ impl std::fmt::Debug for ConnectionApproval {
 
 struct HostGrant {
     id: uuid::Uuid,
-    acceptor: tls::Acceptor,
     origin: GrantOrigin,
     persistent: bool,
 }
@@ -89,7 +90,7 @@ enum HostOpening {
     Approval { pending: Box<HostPending>, address: Option<SocketAddr>, store: ApprovedConnections },
     AccountExchange(TcpStream),
     Standalone(ChannelRole, uuid::Uuid, tls::SecureStream),
-    Auxiliary,
+    Auxiliary(Option<Uuid>, BoundAuxiliary),
 }
 
 async fn open_host_connection(
@@ -108,7 +109,10 @@ async fn open_host_connection(
         Incoming::Legacy => {
             let acceptor = acceptor.ok_or_else(|| DeskError::invalid("本机配对码待配置"))?;
             let (role, stream) = acceptor.accept_role(tcp).await?;
-            Ok(if role.is_none() { HostOpening::Control { stream, grant: None } } else { HostOpening::Auxiliary })
+            Ok(match role {
+                None => HostOpening::Control { stream, grant: None },
+                Some(role) => HostOpening::Auxiliary(None, BoundAuxiliary::read(role, stream).await?),
+            })
         }
         Incoming::Approval => {
             let store = approved.ok_or_else(|| DeskError::platform("本机无法保存设备授权"))?;
@@ -137,50 +141,12 @@ async fn open_host_connection(
                 return Err(DeskError::Pairing("此设备的连接授权已撤销".into()));
             }
             Ok(match role {
-                ChannelRole::Control => HostOpening::Control { stream, grant: Some(HostGrant { id, acceptor, origin, persistent }) },
+                ChannelRole::Control => HostOpening::Control { stream, grant: Some(HostGrant { id, origin, persistent }) },
                 ChannelRole::Mapping | ChannelRole::Files => HostOpening::Standalone(role, id, stream),
-                ChannelRole::Media(_) => HostOpening::Auxiliary,
+                ChannelRole::Media(role) => HostOpening::Auxiliary(Some(id), BoundAuxiliary::read(role, stream).await?),
             })
         }
     }
-}
-
-enum ActiveOpening {
-    Auxiliary(tls::AuxiliaryRole, tls::SecureStream),
-    AccountExchange(TcpStream),
-    Standalone(ChannelRole, uuid::Uuid, tls::SecureStream),
-    Ignored,
-}
-
-async fn open_active_channel(
-    mut tcp: TcpStream,
-    acceptor: tls::Acceptor,
-    credential: Option<uuid::Uuid>,
-    account: super::account_host::Host,
-    synced_relay: bool,
-) -> Result<ActiveOpening> {
-    let incoming = pairing_approval::classify(&mut tcp).await?;
-    if synced_relay && incoming != Incoming::Legacy {
-        return Ok(ActiveOpening::Ignored);
-    }
-    let (acceptor, id) = match incoming {
-        Incoming::Exchange => return Ok(ActiveOpening::AccountExchange(tcp)),
-        Incoming::Legacy if credential.is_none() => (acceptor, None),
-        Incoming::Trusted(id) if credential == Some(id) => (acceptor, Some(id)),
-        Incoming::Trusted(id) => {
-            let Some((key, _, _, CredentialScope::Full)) = account.lookup(id) else {
-                return Ok(ActiveOpening::Ignored);
-            };
-            (tls::Acceptor::new_trusted_scoped(id, &key, CredentialScope::Full)?, Some(id))
-        }
-        _ => return Ok(ActiveOpening::Ignored),
-    };
-    let (role, stream) = acceptor.accept_channel(tcp).await?;
-    Ok(match (role, id) {
-        (ChannelRole::Media(role), id) if id == credential => ActiveOpening::Auxiliary(role, stream),
-        (ChannelRole::Mapping | ChannelRole::Files, Some(id)) => ActiveOpening::Standalone(role, id, stream),
-        _ => ActiveOpening::Ignored,
-    })
 }
 
 fn serve_standalone(
@@ -382,7 +348,32 @@ async fn accept_host(listener: &TcpListener, synced_relay: Option<&HostRelay>) -
     }
 }
 
-/// Shares this PC on `port` until `commands` closes. One viewer is served at a time.
+#[derive(Clone, Debug)]
+pub struct Participant {
+    pub(super) id: Uuid,
+    pub(super) name: String,
+    pub(super) controls: bool,
+}
+
+struct ActiveViewer {
+    participant: Participant,
+    commands: mpsc::UnboundedSender<HostCommand>,
+    auxiliary: AuxiliaryRouter,
+    credential: Option<Uuid>,
+    source: Option<SocketAddr>,
+    via_sync: bool,
+    registration: Option<Arc<quietdesk_core::relay::RelayHostRegistration>>,
+    ready: bool,
+    ending: bool,
+    release_pending: bool,
+    task: tokio::task::Id,
+}
+
+fn broadcast_participants(viewers: &BTreeMap<Uuid, ActiveViewer>, notify: &impl Fn(HostNotice)) {
+    notify(HostNotice::Participants(viewers.values().filter(|viewer| viewer.ready && !viewer.ending).map(|viewer| viewer.participant.clone()).collect()));
+}
+
+/// Shares this PC on `port` until `commands` closes.
 pub async fn serve_host(
     port: u16,
     key: PairingKey,
@@ -446,270 +437,405 @@ pub(super) async fn serve_host_with_account(
     let input_suspended = Arc::new(Mutex::new(false));
     let mut next_approval = Instant::now();
     let mut account_exchanges = JoinSet::new();
-    let remember = |options: &Mutex<HostOptions>, command: &HostCommand| match command {
-        HostCommand::AllowControl(allowed) => options.lock().unwrap().allow_control = *allowed,
-        HostCommand::Clipboard(enabled) => options.lock().unwrap().clipboard = *enabled,
-        HostCommand::End | HostCommand::SelectDisplay(_) | HostCommand::RefreshDisplays | HostCommand::RefreshToolPolicy | HostCommand::Tool(..) => {}
-    };
+    let shared_capture = super::pipeline::SharedCaptures::default();
+    let mut waiting = JoinSet::new();
+    let mut approvals = JoinSet::new();
+    let mut sessions = JoinSet::new();
+    let mut viewers: BTreeMap<Uuid, ActiveViewer> = BTreeMap::new();
+    let mut activity_guard = None;
+    let mut tool_owner = None;
+    let mut input_owner = None;
+    let mut stopping = false;
+    let mut display_check = tokio::time::interval(Duration::from_secs(2));
+    display_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (events, mut session_events) = mpsc::unbounded_channel();
     loop {
-        let mut waiting = JoinSet::new();
-        let mut approvals = JoinSet::new();
-        let (stream, grant, via_sync, desktop) = loop {
-            tokio::select! {
-                accepted = accept_host(&listener, synced_relay.as_ref()) => {
-                    if let Ok((tcp, via_sync)) = accepted && waiting.len() < 4 {
-                        let opening = open_host_connection(tcp, acceptor.clone(), approved.clone(), host_name.clone(), account.clone(), via_sync);
-                        let desktop = DesktopLease::acquire();
-                        waiting.spawn(async move { opening.await.map(|opening| (opening, via_sync, desktop)) });
-                    }
+        if stopping && sessions.is_empty() {
+            return;
+        }
+        tokio::select! {
+            accepted = accept_host(&listener, synced_relay.as_ref()), if !stopping => {
+                if let Ok((tcp, via_sync)) = accepted && waiting.len() < 4 {
+                    let opening = open_host_connection(tcp, acceptor.clone(), approved.clone(), host_name.clone(), account.clone(), via_sync);
+                    let desktop = DesktopLease::acquire();
+                    waiting.spawn(async move { opening.await.map(|opening| (opening, via_sync, desktop)) });
                 }
-                command = commands.recv() => match command {
-                    Some(command) => {
-                        if matches!(command, HostCommand::SelectDisplay(_) | HostCommand::RefreshDisplays) {
-                            match super::displays::outputs() {
-                                Ok(outputs) => {
-                                    let mut preference = options.lock().unwrap().preferred_display;
-                                    let mut error = None;
-                                    if let HostCommand::SelectDisplay(requested) = command {
-                                        if requested.is_none_or(|id| outputs.iter().any(|d| d.info.id == id)) {
-                                            preference = requested;
-                                            options.lock().unwrap().preferred_display = requested;
-                                            notify(HostNotice::Session(HostEvent::LocalDisplaySelected(requested)));
-                                        } else {
-                                            error = Some("所选显示器当前不可用".into());
-                                        }
-                                    }
-                                    let selected = super::displays::preferred(&outputs, preference).info.id;
-                                    let displays = super::displays::directory(outputs, Some(selected));
-                                    notify(HostNotice::Session(HostEvent::Displays { displays, selected, error }));
-                                }
-                                Err(error) => notify(HostNotice::DisplayError(error.to_string())),
-                            }
-                        } else {
-                            remember(&options, &command);
-                        }
-                        continue
-                    }
-                    None => return,
-                },
-                secured = waiting.join_next(), if !waiting.is_empty() => match secured {
-                    Some(Ok(Ok((HostOpening::Control { stream, grant }, via_sync, desktop)))) => break (stream, grant, via_sync, desktop),
+            }
+            secured = waiting.join_next(), if !waiting.is_empty() && !stopping => {
+                let (stream, grant, via_sync, desktop) = match secured {
+                    Some(Ok(Ok((HostOpening::Control { stream, grant }, via_sync, desktop)))) => (stream, grant, via_sync, desktop),
                     Some(Ok(Ok((HostOpening::Approval { pending, address, store }, _, desktop)))) => {
-                        if desktop.check().is_ok() && approvals.is_empty() && Instant::now() >= next_approval {
+                        if desktop.check().is_ok() && viewers.is_empty() && approvals.is_empty() && Instant::now() >= next_approval {
                             next_approval = Instant::now() + Duration::from_secs(5);
                             approvals.spawn(settle_approval(*pending, address, store, desktop, notify.clone()));
                         }
+                        continue;
                     }
                     Some(Ok(Ok((HostOpening::AccountExchange(tcp), _, desktop)))) => {
                         start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), managed.then_some(desktop), notify.clone());
+                        continue;
                     }
                     Some(Ok(Ok((HostOpening::Standalone(role, id, stream), false, _)))) => {
                         serve_standalone(&mut standalone, role, id, stream, account.clone(), input_suspended.clone(), notify.clone());
+                        continue;
                     }
-                    Some(Ok(Err(error))) => log::info!("a connection did not complete the pairing handshake: {error}"),
-                    _ => {}
-                },
-                _ = account_exchanges.join_next(), if !account_exchanges.is_empty() => {},
-                settled = approvals.join_next(), if !approvals.is_empty() => {
-                    if let Some(Ok(Err(error))) = settled {
-                        log::warn!("could not complete a device approval: {error}");
-                    }
-                }
-            }
-        };
-        drop(approvals);
-        drop(waiting);
-        if let Err(reason) = desktop.check() {
-            notify(HostNotice::Ended(reason.message().into()));
-            continue;
-        }
-        let Some(session_activity) = activity.start_session() else { continue };
-        let source = stream.get_ref().peer_addr().ok();
-        let registration = source
-            .and_then(|source| if via_sync { synced_relay.as_ref()?.registration_for(source) } else { platform_relay.as_ref()?.registration_for(source) });
-        if via_sync && registration.is_none() {
-            continue;
-        }
-        let id_route = if via_sync {
-            None
-        } else if registration.is_some() {
-            Some("relay")
-        } else {
-            source.filter(|address| address.ip().is_loopback()).map(|_| "line")
-        };
-        let mut id_session = if let Some(grant) = &grant
-            && matches!(grant.origin, GrantOrigin::Code(_) | GrantOrigin::TrustedId(_))
-        {
-            let Some(route) = id_route else { continue };
-            match account.id_session(grant.origin.clone(), route).await {
-                Ok(Some(session)) => Some(session),
-                Ok(None) => continue,
-                Err(error) => {
-                    log::info!("could not start the authorized ID session: {error}");
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        let ephemeral_grant = grant.as_ref().filter(|grant| !grant.persistent).map(|grant| grant.id);
-        let trusted_id_grant = grant.as_ref().filter(|grant| grant.persistent && id_session.is_some()).map(|grant| grant.id);
-        let grant_ended = || {
-            ephemeral_grant.is_some_and(|id| account.lookup(id).is_none())
-                || trusted_id_grant.is_some_and(|id| !approved.as_ref().is_some_and(|store| store.contains(id)))
-                || id_session.as_ref().is_some_and(|id| !id.valid() || !account.may_keep_code())
-        };
-        if commands.is_closed() {
-            return;
-        }
-        if id_session.as_ref().is_some_and(|session| !session.valid())
-            || trusted_id_grant.is_some_and(|id| !approved.as_ref().is_some_and(|store| store.contains(id)))
-        {
-            continue;
-        }
-        let (active_acceptor, active_credential) = match grant {
-            Some(grant) => (grant.acceptor, Some(grant.id)),
-            None => (acceptor.as_ref().expect("legacy approval requires the legacy acceptor").clone(), None),
-        };
-        let mut active = JoinSet::new();
-        let (auxiliary, accepted) = mpsc::channel(4);
-        let address = stream.get_ref().local_addr().ok();
-        let report = notify.clone();
-        let connections = HostConnections {
-            auxiliary: Some(accepted),
-            datagram: address,
-            datagram_observer: address.filter(|a| !via_sync && a.ip() == std::net::Ipv4Addr::LOCALHOST).map(|_| {
-                Arc::new(move |active, socket| report(HostNotice::MediaSocket(active, socket))) as quietdesk_core::datagram_transport::HostSocketObserver
-            }),
-        };
-        let lock_after_session = lock_next_session.take();
-        let lock_choice = lock_after_session.as_deref();
-        notify(HostNotice::Connected);
-        let (peer, incoming) = peer::spawn(stream, PeerConfig::default());
-        let (session_commands, queue) = mpsc::unbounded_channel();
-        let current = options.lock().unwrap().clone();
-        let rescan = session_commands.clone();
-        let mut platform = WindowsHost::start_notifying(current.preferred_display, desktop.clone(), move || rescan.send(HostCommand::RefreshDisplays).is_ok());
-        let actor = active_credential.map_or_else(|| format!("pairing:{}", uuid::Uuid::new_v4()), |id| id.to_string());
-        let target = current.device_id.map_or_else(|| "local-installation".into(), |id| id.to_string());
-        platform.bind_session_tools(actor, target);
-        platform.suspend_input_while(input_suspended.clone());
-        let effects_notice = notify.clone();
-        platform.bind_effects_dialog(move |add, consent, reply| effects_notice(HostNotice::EffectsApproval { add, consent, reply }));
-        let report = notify.clone();
-        let saved = options.clone();
-        let relay_assist = registration.clone().map(|relay| Arc::new(move |secret| relay.enable_peer_assist(secret)) as Arc<dyn Fn([u8; 32]) + Send + Sync>);
-        let session = host::run_with_relay_assist(
-            peer.clone(),
-            incoming,
-            &mut platform,
-            current,
-            queue,
-            move |event| {
-                if let HostEvent::Streaming(_) = &event
-                    && let Some(choice) = lock_choice
-                {
-                    choice.stream_started();
-                }
-                if let HostEvent::LocalDisplaySelected(preferred) = &event {
-                    saved.lock().unwrap().preferred_display = *preferred;
-                }
-                report(HostNotice::Session(event));
-            },
-            connections,
-            relay_assist,
-        );
-        tokio::pin!(session);
-        let period = std::time::Duration::from_secs(2);
-        let mut display_check = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        display_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut stopping = false;
-        let mut revoking = false;
-        let reason = loop {
-            tokio::select! {
-                reason = &mut session => break reason,
-                connected = accept_host(&listener, synced_relay.as_ref()), if !stopping && !revoking => {
-                    if let Ok((tcp, from_sync)) = connected && active.len() < 4 {
-                        let opening = open_active_channel(tcp, active_acceptor.clone(), active_credential, account.clone(), from_sync);
-                        active.spawn(async move { opening.await.map(|opening| (opening, from_sync)) });
-                    }
-                }
-                secured = active.join_next(), if !active.is_empty() && !stopping && !revoking => match secured {
-                    Some(Ok(Ok((ActiveOpening::Auxiliary(role, stream), from_sync)))) => {
-                        let same_route = match (via_sync, from_sync) {
-                            (true, true) => stream.get_ref().peer_addr().ok().is_some_and(|source| {
-                                let actual = synced_relay.as_ref().and_then(|relay| relay.registration_for(source));
-                                registration.as_ref().zip(actual).is_some_and(|(expected, actual)| Arc::ptr_eq(expected, &actual))
-                            }),
-                            (false, false) => id_session.is_none() || stream.get_ref().peer_addr().ok().is_some_and(|source| {
-                                let relay = platform_relay.as_ref().and_then(|relay| relay.registration_for(source));
-                                match (&registration, relay) {
-                                    (Some(expected), Some(actual)) => Arc::ptr_eq(expected, &actual),
-                                    (None, None) => source.ip().is_loopback(),
+                    Some(Ok(Ok((HostOpening::Auxiliary(credential, candidate), via_sync, _)))) => {
+                        let source = candidate.source();
+                        let registration = source.and_then(|source| {
+                            if via_sync { synced_relay.as_ref()?.registration_for(source) } else { platform_relay.as_ref()?.registration_for(source) }
+                        });
+                        let viewer = viewers.values().find(|viewer| {
+                            !viewer.ending && viewer.auxiliary.matches(&candidate) && viewer.credential == credential && viewer.via_sync == via_sync
+                                && match (&viewer.registration, &registration) {
+                                    (Some(expected), Some(actual)) => Arc::ptr_eq(expected, actual),
+                                    (None, None) if !via_sync => source.zip(viewer.source).is_some_and(|(a, b)| a.ip() == b.ip()),
                                     _ => false,
                                 }
-                            }),
-                            _ => false,
+                        });
+                        if let Some(viewer) = viewer {
+                            viewer.auxiliary.try_route(candidate);
+                        }
+                        continue;
+                    }
+                    Some(Ok(Err(error))) => {
+                        log::info!("a connection did not complete the pairing handshake: {error}");
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if sessions.len() >= host::WINDOWS_VIEWER_LIMIT || desktop.check().is_err() {
+                    continue;
+                }
+                let source = stream.get_ref().peer_addr().ok();
+                let registration = source
+                    .and_then(|source| if via_sync { synced_relay.as_ref()?.registration_for(source) } else { platform_relay.as_ref()?.registration_for(source) });
+                if via_sync && registration.is_none() {
+                    continue;
+                }
+                let id_route = if via_sync {
+                    None
+                } else if registration.is_some() {
+                    Some("relay")
+                } else {
+                    source.filter(|address| address.ip().is_loopback()).map(|_| "line")
+                };
+                if activity_guard.is_none() {
+                    let Some(guard) = activity.start_session() else { continue };
+                    activity_guard = Some(guard);
+                }
+                approvals.abort_all();
+                let id = Uuid::new_v4();
+                let first = viewers.is_empty();
+                let current = options.lock().unwrap().clone();
+                let current = if first { current } else { current.additional_windows_viewer() };
+                let (session_commands, queue) = mpsc::unbounded_channel();
+                let (auxiliary, accepted) = AuxiliaryRouter::channel();
+                let credential = grant.as_ref().map(|grant| grant.id);
+                let description = source.map_or_else(|| "观看者".into(), |address| format!("观看者 {address}"));
+                let control = session_commands.clone();
+                let route_registration = registration.clone();
+                let can_control = current.allow_control;
+                let lock_after_session = first.then(|| lock_next_session.take()).flatten();
+                let events = events.clone();
+                let report = notify.clone();
+                let account = account.clone();
+                let approved = approved.clone();
+                let input_suspended = input_suspended.clone();
+                let shared_capture = shared_capture.clone();
+                let task = sessions.spawn(async move {
+                    let run = async {
+                        let mut id_session = if let Some(grant) = &grant
+                            && matches!(grant.origin, GrantOrigin::Code(_) | GrantOrigin::TrustedId(_))
+                        {
+                            let route = id_route.ok_or_else(|| DeskError::Pairing("账号会话连接路径无效".into()))?;
+                            let authorization = tokio::select! {
+                                result = tokio::time::timeout(Duration::from_secs(10), account.id_session(grant.origin.clone(), route)) => {
+                                    result.map_err(|_| DeskError::Pairing("账号会话授权超时".into()))??
+                                }
+                                reason = desktop.clone().interrupted() => return Err(DeskError::platform(reason.message())),
+                            };
+                            Some(authorization.ok_or_else(|| DeskError::Pairing("账号会话凭据不可用".into()))?)
+                        } else {
+                            None
                         };
-                        if same_route {
-                            let _ = auxiliary.try_send((role, stream));
+                        let ephemeral_grant = grant.as_ref().filter(|grant| !grant.persistent).map(|grant| grant.id);
+                        let trusted_grant = grant.as_ref().filter(|grant| grant.persistent).map(|grant| grant.id);
+                        let grant_ended = || {
+                            ephemeral_grant.is_some_and(|id| account.lookup(id).is_none())
+                                || trusted_grant.is_some_and(|id| !approved.as_ref().is_some_and(|store| store.contains(id)))
+                                || id_session.as_ref().is_some_and(|id| !id.valid() || !account.may_keep_code())
+                        };
+                        desktop.check().map_err(|reason| DeskError::platform(reason.message()))?;
+                        if grant_ended() {
+                            return Err(DeskError::Pairing(ACCOUNT_GRANT_ENDED.into()));
+                        }
+                        let address = stream.get_ref().local_addr().ok();
+                        let media_report = report.clone();
+                        let connections = HostConnections {
+                            routed_auxiliary: Some(accepted),
+                            datagram: address,
+                            datagram_observer: address.filter(|a| !via_sync && a.ip() == std::net::Ipv4Addr::LOCALHOST).map(|_| {
+                                Arc::new(move |active, socket| media_report(HostNotice::MediaSocket(active, socket))) as quietdesk_core::datagram_transport::HostSocketObserver
+                            }),
+                            ..Default::default()
+                        };
+                        let lock_choice = lock_after_session.as_deref();
+                        let _ = events.send((id, None));
+                        let (peer, incoming) = peer::spawn(stream, PeerConfig::default());
+                        let rescan = session_commands.clone();
+                        let mut platform = WindowsHost::start_shared(
+                            current.preferred_display, desktop.clone(), shared_capture,
+                            move || rescan.send(HostCommand::RefreshDisplays).is_ok(),
+                        );
+                        let actor = credential.map_or_else(|| format!("pairing:{id}"), |id| id.to_string());
+                        let target = current.device_id.map_or_else(|| "local-installation".into(), |id| id.to_string());
+                        platform.bind_session_tools(actor, target);
+                        platform.suspend_input_while(input_suspended);
+                        platform.bind_effects_dialog(move |add, consent, reply| report(HostNotice::EffectsApproval { add, consent, reply }));
+                        let relay_assist = registration.map(|relay| Arc::new(move |secret| relay.enable_peer_assist(secret)) as Arc<dyn Fn([u8; 32]) + Send + Sync>);
+                        let session = host::run_with_relay_assist(
+                            peer.clone(), incoming, &mut platform, current, queue,
+                            |event| {
+                                if matches!(event, HostEvent::Streaming(_)) && let Some(choice) = lock_choice {
+                                    choice.stream_started();
+                                }
+                                let _ = events.send((id, Some(event)));
+                            },
+                            connections, relay_assist,
+                        );
+                        tokio::pin!(session);
+                        let mut checks = tokio::time::interval(Duration::from_millis(250));
+                        checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        let mut revoking = false;
+                        let reason = loop {
+                            tokio::select! {
+                                reason = &mut session => break reason,
+                                _ = checks.tick(), if !revoking => {
+                                    if grant_ended() {
+                                        revoking = true;
+                                        let _ = session_commands.send(HostCommand::End);
+                                    }
+                                }
+                            }
+                        };
+                        if tokio::time::timeout(Duration::from_millis(250), peer.finished()).await.is_err() {
+                            peer.abort();
+                        }
+                        let local_lock = lock_choice.is_some_and(EndLock::take_request) && !revoking && !grant_ended();
+                        let available = desktop.check().is_ok();
+                        let mut id_lock = false;
+                        if let Some(mut id_session) = id_session.take() {
+                            id_lock = id_session.lock_after_session();
+                            id_session.set_result(if revoking || !available { "failed" } else { "ok" });
+                        }
+                        let mut detail = if revoking { ACCOUNT_GRANT_ENDED.into() } else { reason.to_string() };
+                        if (id_lock || local_lock) && desktop.check().is_ok() {
+                            match super::inject::desktop_action(RemoteDesktopAction::LockScreen) {
+                                Ok(()) if local_lock => {
+                                    let observed = tokio::time::timeout(Duration::from_secs(1), desktop.interrupted()).await;
+                                    if !matches!(observed, Ok(DesktopWait::Locked)) {
+                                        detail.push_str(" · 已请求 Windows 锁屏，锁定状态尚未确认");
+                                    }
+                                }
+                                Ok(()) => {}
+                                Err(error) => detail = format!("{detail} · {error}"),
+                            }
+                        }
+                        Ok::<_, DeskError>(detail)
+                    }.await;
+                    (id, run.unwrap_or_else(|error| error.to_string()))
+                });
+                viewers.insert(id, ActiveViewer {
+                    participant: Participant { id, name: description, controls: can_control },
+                    commands: control, auxiliary, credential, source, via_sync, registration: route_registration, ready: false, ending: false, release_pending: false, task: task.id(),
+                });
+                if can_control {
+                    input_owner = Some(id);
+                }
+                if first {
+                    tool_owner = Some(id);
+                }
+
+            }
+            finished = sessions.join_next_with_id(), if !sessions.is_empty() => {
+                let (id, detail) = match finished {
+                    Some(Ok((_, ended))) => ended,
+                    Some(Err(error)) => {
+                        let Some(id) = viewers.values().find(|viewer| viewer.task == error.id()).map(|viewer| viewer.participant.id) else { continue };
+                        (id, "共享会话意外退出".into())
+                    }
+                    None => continue,
+                };
+                viewers.remove(&id);
+                if input_owner == Some(id) {
+                    input_owner = None;
+                }
+                if tool_owner == Some(id) {
+                    let present = viewers.values().find(|viewer| viewer.ready && !viewer.ending);
+                    tool_owner = present.map(|viewer| viewer.participant.id).or_else(|| viewers.keys().next().copied());
+                    if present.is_some() {
+                        notify(HostNotice::Connected);
+                    }
+                }
+                broadcast_participants(&viewers, &notify);
+                if viewers.is_empty() {
+                    activity_guard = None;
+                    notify(HostNotice::Ended(detail));
+                }
+            }
+            Some((id, event)) = session_events.recv() => {
+                if let Some(viewer) = viewers.get_mut(&id) {
+                    let Some(event) = event else {
+                        viewer.ready = true;
+                        if tool_owner == Some(id) {
+                            notify(HostNotice::Connected);
+                        }
+                        broadcast_participants(&viewers, &notify);
+                        continue;
+                    };
+                    if let HostEvent::ControlPermission(allowed) = event {
+                        if input_owner == Some(id) && viewer.release_pending && !allowed {
+                            input_owner = None;
+                            viewer.participant.controls = false;
+                            viewer.release_pending = false;
+                            broadcast_participants(&viewers, &notify);
+                        }
+                        continue;
+                    }
+                    if let HostEvent::ViewerIdentity(identity) = &event {
+                        viewer.participant.name = format!("{} · {}", identity.name, viewer.source.map_or_else(|| "远程连接".into(), |addr| addr.to_string()));
+                        broadcast_participants(&viewers, &notify);
+                    }
+                    if tool_owner == Some(id) {
+                        if let HostEvent::LocalDisplaySelected(preferred) = &event {
+                            options.lock().unwrap().preferred_display = *preferred;
+                        }
+                        notify(HostNotice::Session(event));
+                    }
+                }
+            }
+            _ = account_exchanges.join_next(), if !account_exchanges.is_empty() => {},
+            settled = approvals.join_next(), if !approvals.is_empty() => {
+                if let Some(Ok(Err(error))) = settled {
+                    log::warn!("could not complete a device approval: {error}");
+                }
+            }
+            _ = display_check.tick(), if !viewers.is_empty() && !stopping => {
+                for viewer in viewers.values() {
+                    let _ = viewer.commands.send(HostCommand::RefreshDisplays);
+                }
+            }
+            command = commands.recv(), if !stopping => {
+                let command = match command {
+                    Some(command) => command,
+                    None => {
+                        stopping = true;
+                        waiting.abort_all();
+                        approvals.abort_all();
+                        HostCommand::End
+                    }
+                };
+                match command {
+                    HostCommand::Participant(id, ParticipantAction::Remove) => {
+                        if let Some(viewer) = viewers.get_mut(&id) {
+                            viewer.ending = true;
+                            let _ = viewer.commands.send(HostCommand::End);
                         }
                     }
-                    Some(Ok(Ok((ActiveOpening::AccountExchange(tcp), _)))) => {
-                        start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), managed.then(|| desktop.clone()), notify.clone());
+                    HostCommand::Participant(id, ParticipantAction::ViewOnly) if input_owner == Some(id) => {
+                        if relinquish(&mut viewers, &mut input_owner).await {
+                            input_owner = None;
+                        }
                     }
-                    Some(Ok(Ok((ActiveOpening::Standalone(role, id, stream), false)))) => {
-                        serve_standalone(&mut standalone, role, id, stream, account.clone(), input_suspended.clone(), notify.clone());
+                    HostCommand::Participant(id, ParticipantAction::GrantInput) => {
+                        let input_enabled = options.lock().unwrap().allow_control;
+                        if input_enabled && viewers.get(&id).is_some_and(|viewer| viewer.ready && !viewer.ending)
+                            && input_owner != Some(id) && relinquish(&mut viewers, &mut input_owner).await
+                        {
+                            grant_input(&mut viewers, &mut input_owner, id);
+                        }
+                    }
+                    HostCommand::AllowControl(allowed) => {
+                        options.lock().unwrap().allow_control = allowed;
+                        if !allowed {
+                            let _ = relinquish(&mut viewers, &mut input_owner).await;
+                        } else if input_owner.is_none() && let Some(id) = tool_owner {
+                            grant_input(&mut viewers, &mut input_owner, id);
+                        }
+                    }
+                    HostCommand::Clipboard(enabled) => {
+                        options.lock().unwrap().clipboard = enabled;
+                        for viewer in viewers.values() {
+                            let _ = viewer.commands.send(HostCommand::Clipboard(enabled));
+                        }
+                    }
+                    HostCommand::End => {
+                        for viewer in viewers.values_mut() {
+                            viewer.ending = true;
+                            let _ = viewer.commands.send(HostCommand::End);
+                        }
+                    }
+                    HostCommand::RefreshDisplays if !viewers.is_empty() => {
+                        for viewer in viewers.values() {
+                            let _ = viewer.commands.send(HostCommand::RefreshDisplays);
+                        }
+                    }
+                    command if tool_owner.is_some() => {
+                        if let Some(viewer) = tool_owner.and_then(|id| viewers.get(&id)) {
+                            let _ = viewer.commands.send(command);
+                        }
+                    }
+                    HostCommand::SelectDisplay(requested) => {
+                        match super::displays::outputs() {
+                            Ok(outputs) if requested.is_none_or(|id| outputs.iter().any(|d| d.info.id == id)) => {
+                                options.lock().unwrap().preferred_display = requested;
+                                notify(HostNotice::Session(HostEvent::LocalDisplaySelected(requested)));
+                            }
+                            Ok(_) => notify(HostNotice::DisplayError("所选显示器当前不可用".into())),
+                            Err(error) => notify(HostNotice::DisplayError(error.to_string())),
+                        }
+                    }
+                    HostCommand::RefreshDisplays => {
+                        match super::displays::outputs() {
+                            Ok(outputs) => {
+                                let selected = super::displays::preferred(&outputs, options.lock().unwrap().preferred_display).info.id;
+                                let displays = super::displays::directory(outputs, Some(selected));
+                                notify(HostNotice::Session(HostEvent::Displays { displays, selected, error: None }));
+                            }
+                            Err(error) => notify(HostNotice::DisplayError(error.to_string())),
+                        }
                     }
                     _ => {}
-                },
-                _ = account_exchanges.join_next(), if !account_exchanges.is_empty() => {},
-                // A headless host has no WM_DISPLAYCHANGE for newly connected, unselected outputs.
-                _ = display_check.tick(), if !stopping => {
-                    if !revoking && grant_ended() {
-                        revoking = true;
-                        let _ = session_commands.send(HostCommand::End);
-                    } else {
-                        let _ = session_commands.send(HostCommand::RefreshDisplays);
-                    }
                 }
-                command = commands.recv(), if !stopping => match command {
-                    Some(command) => { remember(&options, &command); let _ = session_commands.send(command); }
-                    None => { stopping = true; let _ = session_commands.send(HostCommand::End); }
-                },
-            }
-        };
-        drop(active);
-        peer.finished().await;
-        let local_lock = lock_choice.is_some_and(EndLock::take_request) && !revoking && !grant_ended();
-        let available = desktop.check().is_ok();
-        let mut id_lock = false;
-        if let Some(mut id_session) = id_session.take() {
-            id_lock = id_session.lock_after_session();
-            id_session.set_result(if revoking || !available { "failed" } else { "ok" });
-            drop(id_session);
-        }
-        let mut detail = if revoking { ACCOUNT_GRANT_ENDED.into() } else { reason.to_string() };
-        if (id_lock || local_lock) && desktop.check().is_ok() {
-            match super::inject::desktop_action(RemoteDesktopAction::LockScreen) {
-                Ok(()) if local_lock => {
-                    let observed = tokio::time::timeout(Duration::from_secs(1), desktop.interrupted()).await;
-                    if !matches!(observed, Ok(DesktopWait::Locked)) {
-                        detail.push_str(" · 已请求 Windows 锁屏，锁定状态尚未确认");
-                    }
-                }
-                Ok(()) => {}
-                Err(error) => {
-                    log::warn!("could not request workstation lock: {error}");
-                    detail = format!("{detail} · {error}");
-                }
+                broadcast_participants(&viewers, &notify);
             }
         }
-        drop(session_activity);
-        notify(HostNotice::Ended(detail));
-        if stopping {
-            return;
-        }
+    }
+}
+
+async fn relinquish(viewers: &mut BTreeMap<Uuid, ActiveViewer>, owner: &mut Option<Uuid>) -> bool {
+    let Some(viewer) = owner.and_then(|id| viewers.get_mut(&id)) else { return true };
+    let (released, confirmation) = oneshot::channel();
+    if viewer.commands.send(HostCommand::RelinquishInput(released)).is_err() {
+        return false;
+    }
+    if !matches!(tokio::time::timeout(Duration::from_secs(2), confirmation).await, Ok(Ok(()))) {
+        viewer.release_pending = true;
+        return false;
+    }
+    viewer.release_pending = false;
+    viewer.participant.controls = false;
+    *owner = None;
+    true
+}
+
+fn grant_input(viewers: &mut BTreeMap<Uuid, ActiveViewer>, owner: &mut Option<Uuid>, id: Uuid) {
+    if let Some(viewer) = viewers.get_mut(&id)
+        && !viewer.ending
+        && viewer.commands.send(HostCommand::AllowControl(true)).is_ok()
+    {
+        viewer.participant.controls = true;
+        *owner = Some(id);
     }
 }
 

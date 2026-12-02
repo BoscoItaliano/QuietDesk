@@ -1273,6 +1273,7 @@ async fn serve_mobile_host(
         let observed_udp = instance.clone();
         let connections = HostConnections {
             auxiliary: Some(aux_rx),
+            routed_auxiliary: None,
             datagram: local_addr,
             datagram_observer: Some(Arc::new(move |active, _| {
                 if active {
@@ -1368,7 +1369,9 @@ async fn serve_mobile_host(
                 }
                 HostEvent::Displays { .. }
                 | HostEvent::LocalDisplaySelected(_)
-                | HostEvent::AssistanceControl(_) => {}
+                | HostEvent::AssistanceControl(_)
+                | HostEvent::ControlPermission(_)
+                | HostEvent::Effects(_) => {}
                 HostEvent::Tool(event) => evt_inst.shared.lock().unwrap().tool_event(event),
             },
             connections,
@@ -1908,6 +1911,8 @@ impl HostPlatform for AndroidHostPlatform {
             (w, h)
         };
         Ok(VideoStreamState {
+            canvas_generation: None,
+            canvas_binding: None,
             width: i64::from(width),
             height: i64::from(height),
             settings,
