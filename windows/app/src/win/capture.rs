@@ -185,6 +185,7 @@ pub struct ScreenCapture {
     pub frame: Vec<u8>,
     has_frame: bool,
     independent: bool,
+    accumulated_frames: u32,
 }
 
 // The capture thread is the only user of these handles and COM objects.
@@ -326,7 +327,14 @@ impl ScreenCapture {
                         fallback: None,
                         frame_from_gdi: false,
                     });
-                    return Ok(Self { source, display: display.clone(), frame: vec![0; (width * height * 4) as usize], has_frame: false, independent: false });
+                    return Ok(Self {
+                        source,
+                        display: display.clone(),
+                        frame: vec![0; (width * height * 4) as usize],
+                        has_frame: false,
+                        independent: false,
+                        accumulated_frames: 0,
+                    });
                 }
             }
         }
@@ -336,13 +344,17 @@ impl ScreenCapture {
     fn open_gdi(display: &Display, independent: bool) -> Result<Self> {
         let gdi = Gdi::open(display.bounds)?;
         let frame = vec![0; gdi.surface.bytes];
-        Ok(Self { source: Source::Gdi(gdi), display: display.clone(), frame, has_frame: false, independent })
+        Ok(Self { source: Source::Gdi(gdi), display: display.clone(), frame, has_frame: false, independent, accumulated_frames: 0 })
     }
 
     /// Waits up to `wait_milliseconds` for the screen or pointer to change. `Ok(true)` means `frame` or the
     /// pointer differs from the last call; an error means the capture has to be opened again.
     pub fn grab(&mut self, wait_milliseconds: u32) -> Result<bool> {
         self.grab_timed(wait_milliseconds, &mut Duration::default())
+    }
+
+    pub(super) fn accumulated_frames(&self) -> u32 {
+        self.accumulated_frames
     }
 
     pub(super) fn backend(&self) -> &'static str {
@@ -406,6 +418,7 @@ impl ScreenCapture {
 
     fn grab_source(&mut self, wait_milliseconds: u32, refresh_surface: bool, independent: bool, waited: &mut Duration) -> Result<bool> {
         let row_bytes = self.width() * 4;
+        self.accumulated_frames = 0;
         let first = !self.has_frame || refresh_surface;
         match &mut self.source {
             Source::Duplication(source) => unsafe {
@@ -419,6 +432,7 @@ impl ScreenCapture {
                     Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => false,
                     Err(error) => return Err(failed("获取桌面画面")(error)),
                 };
+                self.accumulated_frames = if acquired { info.AccumulatedFrames } else { 0 };
                 let mut changed = false;
                 if acquired && info.LastMouseUpdateTime != 0 {
                     source.position = info.PointerPosition.Visible.as_bool().then_some(info.PointerPosition.Position);

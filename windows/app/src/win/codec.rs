@@ -71,6 +71,9 @@ unsafe fn take_output(transform: &IMFTransform, stream: u32) -> windows::core::R
         } else {
             let sample = MFCreateSample()?;
             let capacity = info.cbSize.max(1 << 16);
+            if capacity > 128 * 1024 * 1024 {
+                return Err(E_INVALIDARG.into());
+            }
             let buffer = if info.cbAlignment != 0 { MFCreateAlignedMemoryBuffer(capacity, info.cbAlignment)? } else { MFCreateMemoryBuffer(capacity)? };
             sample.AddBuffer(&buffer)?;
             Some(sample)
@@ -527,7 +530,14 @@ impl VideoDecoder {
                 _ => (coded_width, coded_height),
             };
             let stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(coded_width, |stride| (stride as i32).unsigned_abs() as usize);
-            if coded_width > 8192 || coded_height > 8192 || width > coded_width || height > coded_height || stride > 16384 {
+            let maximum_edge = StreamSettings::NATIVE_LONGEST_EDGE as usize;
+            if coded_width > maximum_edge
+                || coded_height > maximum_edge
+                || width > coded_width
+                || height > coded_height
+                || width * height > StreamSettings::MAXIMUM_PIXELS
+                || stride > 2 * maximum_edge
+            {
                 return Err(E_INVALIDARG.into());
             }
             self.layout = Layout { width: width / 2 * 2, height: height / 2 * 2, coded_height, stride: stride.max(coded_width), color };

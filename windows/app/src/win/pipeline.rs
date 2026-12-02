@@ -1,6 +1,9 @@
 //! The host's capture thread: screen to NV12 to H.264 to the session, paced by the viewer's acknowledgements.
 
 use super::capture::ScreenCapture;
+
+#[path = "capture_clock.rs"]
+mod capture_clock;
 use super::codec::{H264Encoder, HardwareEncoder, MediaFoundation, encoder_texture};
 use super::displays::{self, Display};
 use super::gesture_host::GestureHost;
@@ -9,6 +12,7 @@ use super::host_cursor::{CursorTarget, CursorWorker};
 use super::util::{Com, failed};
 use super::video_stats::VideoStats;
 use super::{clipboard, inject};
+use capture_clock::CaptureCadence;
 use quietdesk_core::display::{DisplaySwitch, HostDisplays};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{FrameSink, FrameSubmission, HostCursorSample, HostPlatform, InputActionOutcome};
@@ -34,26 +38,6 @@ enum Command {
     Pause(bool, oneshot::Sender<Result<()>>),
     KeyFrame(oneshot::Sender<Result<()>>),
     Cursor(Option<watch::Sender<Option<HostCursorSample>>>, oneshot::Sender<Result<()>>),
-}
-
-struct CaptureCadence {
-    interval: Duration,
-    due: Instant,
-}
-
-impl CaptureCadence {
-    fn wait(&self, now: Instant) -> Duration {
-        self.due.saturating_duration_since(now)
-    }
-
-    fn take_slot(&mut self, now: Instant) -> bool {
-        if now < self.due {
-            return false;
-        }
-        // Capture and encoding share the interval. A late start schedules only one capture.
-        self.due = now + self.interval;
-        true
-    }
 }
 
 struct PictureConversion {
@@ -193,7 +177,7 @@ impl Stream {
         let (width, height) = self.picture.size;
         log::warn!("{:?} hardware encoding stopped; resuming with software H.264 at {width}x{height}: {error}", self.codec());
         self.encoder = Encoder::Software(H264Encoder::new(width, height, self.settings)?);
-        self.cadence.due = Instant::now();
+        self.cadence.resume(Instant::now());
         self.restart_from_key_frame(false)
     }
 
@@ -344,8 +328,7 @@ fn build_stream(
     sink: FrameSink,
 ) -> (Stream, VideoStreamState) {
     let picture = PictureConversion::new(source, (width, height), settings.frames_per_second as u32);
-    let interval = Duration::from_secs_f64(1.0 / settings.frames_per_second as f64);
-    let cadence = CaptureCadence { interval, due: Instant::now() };
+    let cadence = CaptureCadence::new(Instant::now(), settings.frames_per_second as u32);
     let stream = Stream { stats: None, picture, encoder, settings, sink, cadence, fresh: true, refused_key_frames: 0, fed: 0, flush: 0 };
     (stream, VideoStreamState { settings, width: i64::from(width), height: i64::from(height) })
 }
@@ -566,21 +549,22 @@ fn run(commands: Receiver<Command>, input_display: Arc<Mutex<Option<Display>>>, 
         }
         let hardware = matches!(active.encoder, Encoder::Hardware(_));
         let stats = active.stats.as_mut().expect("statistics were started above");
-        let current = match active.picture.prepare(screen).and_then(|()| {
+        let (converted, changed) = match active.picture.prepare(screen).and_then(|()| {
             let start = Instant::now();
             let mut waited = Duration::ZERO;
             let captured = screen.grab_timed(0, &mut waited);
             stats.captured(screen.backend(), start.elapsed(), waited, matches!(captured, Ok(true)));
+            stats.desktop_updates(screen.accumulated_frames());
             let changed = captured?;
             if !screen.has_frame() || !(changed || active.fresh) {
-                return Ok(false);
+                return Ok((false, false));
             }
             let start = Instant::now();
             active.picture.convert(screen, hardware)?;
             stats.convert.record(start.elapsed());
-            Ok(true)
+            Ok((true, changed))
         }) {
-            Ok(current) => current,
+            Ok(picture) => picture,
             Err(error) => {
                 // The desktop was switched (lock screen, elevation prompt) or the display mode changed.
                 log::warn!("screen capture was interrupted: {error}");
@@ -600,14 +584,14 @@ fn run(commands: Receiver<Command>, input_display: Arc<Mutex<Option<Display>>>, 
         if !screen.has_frame() {
             continue;
         }
-        if !current && active.flush == 0 {
+        if !converted && active.flush == 0 {
             continue;
         }
         let start = Instant::now();
         if let Encoder::Hardware(hardware) = &mut active.encoder {
             match hardware.submit(&active.picture) {
                 Ok(true) => {
-                    stats.encoded(start.elapsed(), !current);
+                    stats.encoded(start.elapsed(), !changed, active.picture.gpu_picture);
                     active.fed += 1;
                 }
                 Ok(false) => {}
@@ -624,7 +608,7 @@ fn run(commands: Receiver<Command>, input_display: Arc<Mutex<Option<Display>>>, 
         let Encoder::Software(software) = &mut active.encoder else { unreachable!() };
         let encoded = software.encode(&active.picture.nv12, &mut outputs);
         let elapsed = start.elapsed();
-        stats.encoded(elapsed, !current);
+        stats.encoded(elapsed, !changed, false);
         if encoded.is_ok() {
             active.sink.record_encode_time(elapsed);
         }
@@ -636,7 +620,7 @@ fn run(commands: Receiver<Command>, input_display: Arc<Mutex<Option<Display>>>, 
         active.fed += 1;
         // A one-in-one-out encoder holds nothing and needs no repeats. One that delays its output would
         // keep the newest picture, and the pointer in it, until the screen changes again.
-        active.flush = if current { software.pending() } else { active.flush - 1 };
+        active.flush = if converted { software.pending() } else { active.flush - 1 };
         let produced = !outputs.is_empty();
         match active.output(&mut outputs) {
             FrameSubmission::Dropped => {
@@ -865,23 +849,6 @@ impl HostPlatform for WindowsHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn capture_cadence_counts_processing_time_and_skips_missed_slots() {
-        let start = Instant::now();
-        let interval = Duration::from_nanos(16_666_667);
-        let work = Duration::from_millis(8);
-        let mut cadence = CaptureCadence { interval, due: start };
-        assert!(cadence.take_slot(start));
-        assert_eq!(cadence.wait(start + work), interval - work);
-        assert!(!cadence.take_slot(start + work));
-        assert!(cadence.take_slot(start + interval));
-
-        let resumed = start + 4 * interval;
-        assert!(cadence.take_slot(resumed));
-        assert!(!cadence.take_slot(resumed + work));
-        assert!(cadence.take_slot(resumed + interval));
-    }
 
     #[tokio::test]
     async fn slow_display_enumeration_yields_the_network_thread_and_preserves_worker_errors() {
