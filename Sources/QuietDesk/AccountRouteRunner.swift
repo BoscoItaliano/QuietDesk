@@ -105,9 +105,9 @@ struct AccountRouteRunner {
         }
         let plan: AccountRoutePlan
         if let peer = target.peer, !target.discoversByID {
-            plan = try await AccountIDConnection.routes(for: peer.uuid, through: bridge)
+            plan = try await AccountIDConnection.routes(for: peer.uuid, through: bridge, stage: .preferred)
         }
-        else { plan = try await AccountIDConnection.routes(for: AccountAddress(nid: target.nid), through: bridge) }
+        else { plan = try await AccountIDConnection.routes(for: AccountAddress(nid: target.nid), through: bridge, staged: true) }
         let exchangeTarget: AccountExchangeTarget?
         let session = plan.session
         var succeeded = false
@@ -131,8 +131,23 @@ struct AccountRouteRunner {
         }
         var lastFailure: Error?
         var closedAfterPrefix = 0
-        for route in plan.routes {
+        var candidates = plan.routes.makeIterator()
+        var nextStage = plan.nextStage
+        var attempted = 0
+        while true {
             try Task.checkCancellation()
+            guard let route = candidates.next() else {
+                guard let stage = nextStage else { break }
+                guard stage != .preferred, plan.mode == .account, let uuid = plan.target.uuid else { throw invalidRoute }
+                let fallback = try await AccountIDConnection.routes(for: uuid, through: bridge, stage: stage)
+                guard fallback.mode == .account, fallback.session == nil, fallback.target.uuid == uuid,
+                      fallback.target.nid == target.nid,
+                      fallback.nextStage == nil || (stage == .lines && fallback.nextStage == .relay) else { throw invalidRoute }
+                nextStage = fallback.nextStage
+                candidates = fallback.routes.makeIterator()
+                continue
+            }
+            attempted += 1
             if let relay = route.relay, let expected = plan.target.uuid ?? trusted?.peer.uuid, relay.deviceID != expected {
                 lastFailure = invalidRoute
                 continue
@@ -184,7 +199,7 @@ struct AccountRouteRunner {
             }
         }
         try Task.checkCancellation()
-        if closedAfterPrefix > 0, closedAfterPrefix == plan.routes.count {
+        if closedAfterPrefix > 0, closedAfterPrefix == attempted {
             throw AccountKernelError(code: "unsupported", message: "对端版本不支持账号直连，请升级对端或改用配对码连接。")
         }
         throw AccountKernelError(code: "no_route", message: lastFailure?.localizedDescription ?? "没有可达线路")

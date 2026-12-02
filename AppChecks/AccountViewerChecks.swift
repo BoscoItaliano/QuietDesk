@@ -11,10 +11,19 @@ private final class HostKeys: @unchecked Sendable {
     private let lock = NSLock()
     private var keys: [UUID: PairingKey] = [:]
     private var denying = false
+    private var dropNextExchange = false
 
     func key(_ id: UUID) -> PairingKey? { lock.withLock { keys[id] } }
     func remove(_ id: UUID) { lock.withLock { keys[id] = nil } }
     func deny(_ value: Bool) { lock.withLock { denying = value } }
+    func dropOneExchange() { lock.withLock { dropNextExchange = true } }
+
+    func shouldDropExchange() -> Bool {
+        lock.withLock {
+            defer { dropNextExchange = false }
+            return dropNextExchange
+        }
+    }
 
     func decide(_ decision: AccountExchangeDecision) -> AccountExchangeAuthorization {
         lock.withLock {
@@ -88,6 +97,8 @@ struct AccountViewerChecks {
                     try await start(connection, queue: queue)
                     if MediaSecureTransport.negotiatedRole(on: connection) != nil {
                         try await serveEcho(on: connection)
+                    } else if keys.shouldDropExchange() {
+                        connection.cancel()
                     } else {
                         _ = try await AccountExchange.serve(connection: connection, bridge: host) { keys.decide($0) }
                     }
@@ -154,18 +165,18 @@ struct AccountViewerChecks {
         let afterRefusal = await counting.opens
         try require(afterRefusal == initialOpens, "a decisive denial retried a different route")
         keys.deny(false)
-        let unreachable = "192.0.2.1"
-        let _: OK = try await host.call("account.host.set", params: Host(port: port, lan: [unreachable]))
-        let waitDeadline = ContinuousClock.now + .seconds(16)
-        var ready = false
-        while ContinuousClock.now < waitDeadline {
-            if let plan: AccountRoutePlan = try? await viewer.call("account.routes", params: PeerID(uuid: peer.uuid.uuidString.lowercased())),
-               plan.routes.first?.host == unreachable && plan.routes.contains(where: { $0.kind == .line }) { ready = true; break }
+        let deadline = ContinuousClock.now + .seconds(16)
+        let peerID = PeerID(uuid: peer.uuid.uuidString.lowercased())
+        while true {
+            if let plan: AccountRoutePlan = try? await viewer.call("account.routes", params: peerID),
+               plan.routes.contains(where: { $0.kind == .line }) { break }
+            guard ContinuousClock.now < deadline else { throw FixtureFailure(text: "no shared Headscale line for the fallback check") }
             try await Task.sleep(for: .milliseconds(100))
         }
-        try require(ready, "real service did not deliver both ordered routes")
+        // Simulate the LAN peer disappearing after selection, using the isolated listener.
+        keys.dropOneExchange()
         let fallback = try await runner.connect(target, cached: nil)
-        try require(fallback.lease.route.kind == .line, "unreachable LAN did not fall back to real Headscale")
+        try require(fallback.lease.route.kind == .line, "interrupted LAN handshake did not fall back to real Headscale")
         try await echo(fallback, role: .control, queue: queue)
         guard let forward = fallback.lease.forwardPort else { throw FixtureFailure(text: "line has no owned forward") }
         fallback.lease.close()

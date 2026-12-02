@@ -1,0 +1,46 @@
+package kernel_test
+
+import (
+	"net/netip"
+	"sync/atomic"
+	"testing"
+
+	"quietdesk/account/kernel"
+	"quietdesk/account/kernel/nodetest"
+	"quietdesk/account/wire"
+)
+
+type countingRouteNode struct {
+	*nodetest.Controller
+	lookups atomic.Int32
+}
+
+func (n *countingRouteNode) PeerOnline(line string, ip netip.Addr) (bool, bool, error) {
+	n.lookups.Add(1)
+	return n.Controller.PeerOnline(line, ip)
+}
+
+func TestRouteBatchesDeferNetworkWorkUntilFallback(t *testing.T) {
+	var node *countingRouteNode
+	k, f := lineTestKernel(t, lineFixtureOptions{relayQuota: true, nodeController: func(c *nodetest.Controller) kernel.NodeController {
+		node = &countingRouteNode{Controller: c}
+		return node
+	}})
+	waitLineCheck(t, "directory and running node", func() bool { return len(k.Snapshot().Devices) == 2 && lineState(k) == "running" })
+	node.SetPeer(netip.MustParseAddr("100.64.0.51"), true)
+
+	direct, err := k.InitialRouteBatchByNID(t.Context(), 987654321, true, "preferred")
+	if err != nil || len(direct.Routes) == 0 || direct.Routes[0].Kind != "lan" || direct.NextStage != "lines" ||
+		node.lookups.Load() != 0 || f.viewerTickets.Load() != 0 {
+		t.Fatalf("LAN batch %+v, error %v, lookups %d, tickets %d", direct, err, node.lookups.Load(), f.viewerTickets.Load())
+	}
+	lines, err := k.RouteBatch(t.Context(), direct.Target.UUID, true, direct.NextStage)
+	if err != nil || len(lines.Routes) != 1 || lines.Routes[0].Kind != "line" || lines.NextStage != "relay" ||
+		node.lookups.Load() != 1 || f.viewerTickets.Load() != 0 {
+		t.Fatalf("line batch %+v, error %v, lookups %d, tickets %d", lines, err, node.lookups.Load(), f.viewerTickets.Load())
+	}
+	_, err = k.RouteBatch(t.Context(), direct.Target.UUID, true, lines.NextStage)
+	if kernel.PublicError(err).Code != string(wire.CodeQuotaExceeded) || node.lookups.Load() != 1 || f.viewerTickets.Load() != 1 {
+		t.Fatalf("relay fallback error %v, lookups %d, tickets %d", err, node.lookups.Load(), f.viewerTickets.Load())
+	}
+}

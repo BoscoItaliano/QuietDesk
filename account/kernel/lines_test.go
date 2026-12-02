@@ -47,6 +47,7 @@ type lineFixture struct {
 	relayQuota       bool
 	mode             atomic.Int32
 	enrolled         atomic.Int32
+	viewerTickets    atomic.Int32
 	reported         atomic.Int32
 	mu               sync.Mutex
 	device           wire.DeviceRegistration
@@ -175,6 +176,7 @@ func (f *lineFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		value = directory
 	case "/api/v1/relay/tickets":
+		f.viewerTickets.Add(1)
 		if !f.relayQuota {
 			w.WriteHeader(http.StatusNotFound)
 			return

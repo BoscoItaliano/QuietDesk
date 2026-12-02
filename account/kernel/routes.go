@@ -9,10 +9,11 @@ import (
 )
 
 type RoutePlan struct {
-	Mode    string         `json:"mode"`
-	Session string         `json:"session,omitempty"`
-	Target  ExchangeTarget `json:"target"`
-	Routes  []Route        `json:"routes"`
+	Mode      string         `json:"mode"`
+	Session   string         `json:"session,omitempty"`
+	Target    ExchangeTarget `json:"target"`
+	Routes    []Route        `json:"routes"`
+	NextStage string         `json:"nextStage,omitempty"`
 }
 
 type Route struct {
@@ -36,7 +37,12 @@ func (k *Kernel) Routes(uuid string) (RoutePlan, error) {
 }
 
 func (k *Kernel) RoutesWithTicket(ctx context.Context, uuid string, ticketRelay bool) (RoutePlan, error) {
-	if !wire.ValidDeviceUUID(uuid) {
+	return k.RouteBatch(ctx, uuid, ticketRelay, "")
+}
+
+// An empty stage preserves the full plan for callers that do not request batches.
+func (k *Kernel) RouteBatch(ctx context.Context, uuid string, ticketRelay bool, stage string) (RoutePlan, error) {
+	if !wire.ValidDeviceUUID(uuid) || (stage != "" && stage != "preferred" && stage != "lines" && stage != "relay") {
 		return RoutePlan{}, ErrInvalid
 	}
 	k.mu.Lock()
@@ -84,10 +90,13 @@ func (k *Kernel) RoutesWithTicket(ctx context.Context, uuid string, ticketRelay 
 	}
 	result := RoutePlan{Mode: "account", Target: ExchangeTarget{UUID: target.UUID, NID: target.NID, Name: target.Name, Platform: target.Platform}}
 	// The native app may have access to local addresses that Go cannot enumerate.
-	if reportedLAN || slices.ContainsFunc(k.localAddresses(), netip.Addr.IsGlobalUnicast) {
+	if (stage == "" || stage == "preferred") && (reportedLAN || slices.ContainsFunc(k.localAddresses(), netip.Addr.IsGlobalUnicast)) {
 		result.Routes = append(result.Routes, lanRoutes(target.LAN, target.Port)...)
 	}
-	if k.nodes != nil {
+	tryLines := k.nodes != nil && len(local) > 0 && len(target.Lines) > 0 && stage != "relay"
+	if tryLines && stage == "preferred" && len(result.Routes) > 0 {
+		result.NextStage = "lines"
+	} else if tryLines {
 		var platformCandidates []platformCandidate
 		for _, line := range local {
 			if line.Kind == "platform" && hasPubNet && pubNet.Mode == wire.PublicNetworkModeFixed &&
@@ -126,7 +135,11 @@ func (k *Kernel) RoutesWithTicket(ctx context.Context, uuid string, ticketRelay 
 		}
 	}
 	var relayQuota error
-	if useRelay {
+	if useRelay && stage != "" && len(result.Routes) > 0 {
+		if result.NextStage == "" {
+			result.NextStage = "relay"
+		}
+	} else if useRelay {
 		ticket, err := k.ViewerTicket(ctx, uuid, "")
 		if err == nil && ticket.Node == target.Relay.Node {
 			result.Routes = append(result.Routes, Route{Kind: "relay", RelayRoute: &ticket.RelayRoute, UDP: target.UDP})
@@ -146,7 +159,10 @@ func (k *Kernel) RoutesWithTicket(ctx context.Context, uuid string, ticketRelay 
 		if relayQuota != nil {
 			return RoutePlan{}, relayQuota
 		}
-		return RoutePlan{}, noRoute("双方没有共同的可用线路")
+		if stage != "lines" && stage != "relay" {
+			return RoutePlan{}, noRoute("双方没有共同的可用线路")
+		}
+		result.Routes = []Route{}
 	}
 	return result, nil
 }

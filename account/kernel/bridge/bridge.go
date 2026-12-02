@@ -383,6 +383,7 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			UUID        string `json:"uuid"`
 			NID         *int   `json:"nid"`
 			TicketRelay bool   `json:"ticketRelay"`
+			Stage       string `json:"stage"`
 		}
 		if err := read(request.Params, &params); err != nil {
 			return nil, err
@@ -391,9 +392,9 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, kernel.ErrInvalid
 		}
 		if params.NID != nil {
-			return k.RoutesByNID(ctx, *params.NID, params.TicketRelay)
+			return k.InitialRouteBatchByNID(ctx, *params.NID, params.TicketRelay, params.Stage)
 		}
-		return k.RoutesWithTicket(ctx, params.UUID, params.TicketRelay)
+		return k.RouteBatch(ctx, params.UUID, params.TicketRelay, params.Stage)
 	case "account.line.open":
 		var params struct {
 			Line    string `json:"line"`

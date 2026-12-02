@@ -104,10 +104,13 @@ public struct AccountRouteTarget: Codable, Equatable, Sendable {
 }
 
 public struct AccountRoutePlan: Codable, Equatable, Sendable {
+    public enum Stage: String, Codable, Sendable { case preferred, lines, relay }
+
     public let mode: AccountExchangeMode
     public let session: String?
     public let target: AccountRouteTarget
     public let routes: [Route]
+    public let nextStage: Stage?
 
     public struct Route: Codable, Equatable, Sendable {
         public enum Kind: String, Codable, Sendable { case lan, line, relay }

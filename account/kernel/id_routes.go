@@ -14,7 +14,11 @@ import (
 )
 
 func (k *Kernel) RoutesByNID(ctx context.Context, nid int, ticketRelay bool) (RoutePlan, error) {
-	if !wire.ValidNID(nid) {
+	return k.InitialRouteBatchByNID(ctx, nid, ticketRelay, "")
+}
+
+func (k *Kernel) InitialRouteBatchByNID(ctx context.Context, nid int, ticketRelay bool, stage string) (RoutePlan, error) {
+	if !wire.ValidNID(nid) || (stage != "" && stage != "preferred") {
 		return RoutePlan{}, ErrInvalid
 	}
 	active, err := k.activeSession()
@@ -29,7 +33,7 @@ func (k *Kernel) RoutesByNID(ctx context.Context, nid int, ticketRelay bool) (Ro
 	for _, peer := range k.state.Directory.Devices {
 		if peer.NID == nid {
 			k.mu.Unlock()
-			return k.RoutesWithTicket(ctx, peer.UUID, ticketRelay)
+			return k.RouteBatch(ctx, peer.UUID, ticketRelay, stage)
 		}
 	}
 	var preferredLine string

@@ -88,10 +88,11 @@ public enum AccountIDConnection {
         return parsed
     }
 
-    public static func routes(for address: AccountAddress, through bridge: any AccountKernelBridge) async throws -> AccountRoutePlan {
+    public static func routes(for address: AccountAddress, through bridge: any AccountKernelBridge,
+                              staged: Bool = false) async throws -> AccountRoutePlan {
         // Capture the offer even if the caller cancels, so its grants can be released.
         let opening = Task.detached {
-            try await bridge.call("account.routes", params: Target(nid: address.nid), as: AccountRoutePlan.self)
+            try await bridge.call("account.routes", params: Target(nid: address.nid, stage: staged ? .preferred : nil), as: AccountRoutePlan.self)
         }
         let plan = try await opening.value
         if Task.isCancelled || plan.target.nid != address.nid {
@@ -102,8 +103,9 @@ public enum AccountIDConnection {
         return plan
     }
 
-    public static func routes(for uuid: UUID, through bridge: any AccountKernelBridge) async throws -> AccountRoutePlan {
-        try await bridge.call("account.routes", params: Target(uuid: uuid.uuidString.lowercased()))
+    public static func routes(for uuid: UUID, through bridge: any AccountKernelBridge,
+                              stage: AccountRoutePlan.Stage? = nil) async throws -> AccountRoutePlan {
+        try await bridge.call("account.routes", params: Target(uuid: uuid.uuidString.lowercased(), stage: stage))
     }
 
     public static func begin(_ session: String, role: Role, route: Route, through bridge: any AccountKernelBridge) async throws {
@@ -205,6 +207,7 @@ public enum AccountIDConnection {
     private struct Target: Encodable {
         var uuid: String?
         var nid: Int?
+        var stage: AccountRoutePlan.Stage?
         let ticketRelay = true
     }
     private struct TicketTarget: Encodable {
