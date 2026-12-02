@@ -29,16 +29,21 @@ func (s *Service) Route(ctx context.Context, actor auth.Actor, ref wire.Organiza
 			}
 
 			var epoch int64
-			var supportsGrant, supportsPolicy bool
+			var supportsGrant, supportsPolicy, supportsViewOnly bool
 			err = tx.QueryRowContext(ctx, `SELECT nid,name,platform,presence_epoch,
 				EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?),
+				EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?),
 				EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?)
-				FROM devices WHERE uuid=?`, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability, target.DeviceUUID).
-				Scan(&route.Device.NID, &route.Device.Name, &route.Platform, &epoch, &supportsGrant, &supportsPolicy)
+				FROM devices WHERE uuid=?`, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability, wire.OrganizationViewOnlyCapability, target.DeviceUUID).
+				Scan(&route.Device.NID, &route.Device.Name, &route.Platform, &epoch, &supportsGrant, &supportsPolicy, &supportsViewOnly)
 			if err != nil {
 				return err
 			}
-			if !supportsGrant || !supportsPolicy {
+			policy, err := sessionPolicy(ctx, tx, target)
+			if err != nil {
+				return err
+			}
+			if !supportsGrant || !policy.SupportedBy(supportsPolicy, supportsViewOnly) {
 				return policyUnsupported()
 			}
 			online, ok := lookup(target.CustodianID, target.DeviceUUID, epoch)

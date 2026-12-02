@@ -492,6 +492,18 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, err
 		}
 		return k.ListOrganizationDirectory(ctx, params)
+	case "account.organization.registerDevice":
+		var params struct {
+			OrganizationID string  `json:"organizationId"`
+			DirectoryEpoch *uint64 `json:"directoryEpoch"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		if params.DirectoryEpoch == nil {
+			return nil, kernel.ErrInvalid
+		}
+		return k.RegisterOrganizationDevice(ctx, params.OrganizationID, *params.DirectoryEpoch)
 	case "account.organization.route":
 		var params wire.OrganizationDeviceReference
 		if err := read(request.Params, &params); err != nil {

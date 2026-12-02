@@ -64,10 +64,13 @@ func (k *Kernel) checkOrganizationGrant(ctx context.Context, active session, req
 	req.Action = wire.OrganizationDesktopAction
 	if slices.Contains(k.metadata.Caps, wire.OrganizationPolicyCapability) {
 		req.PolicyCapability = wire.OrganizationPolicyCapability
+	} else if slices.Contains(k.metadata.Caps, wire.OrganizationViewOnlyCapability) {
+		req.PolicyCapability = wire.OrganizationViewOnlyCapability
 	}
 	var lease wire.OrganizationGrantLease
 	err := k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationGrantCheckPath, req, &lease)
 	if err == nil && (!wire.ValidUUID(lease.ID) || req.ID != "" && req.ID != lease.ID ||
+		req.PolicyCapability == wire.OrganizationViewOnlyCapability && lease.Policy == nil ||
 		lease.RemainingMillis <= 0 || lease.RemainingMillis > wire.OrganizationGrantSeconds*1000) {
 		err = ErrInternal
 	}
