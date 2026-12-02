@@ -1033,7 +1033,9 @@ async fn serve_mobile_host(
                         "status": status,
                     }));
                 }
-                HostEvent::Displays { .. } | HostEvent::LocalDisplaySelected(_) => {}
+                HostEvent::Displays { .. }
+                | HostEvent::LocalDisplaySelected(_)
+                | HostEvent::AssistanceControl(_) => {}
             },
             connections,
             peer_assist_observer,
