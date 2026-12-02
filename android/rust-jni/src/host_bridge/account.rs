@@ -34,12 +34,12 @@ pub(super) enum Choice {
 pub(super) struct Accounts {
     entries: Mutex<HashMap<Uuid, Arc<Grant>>>,
     approvals: Mutex<HashMap<Uuid, oneshot::Sender<Choice>>>,
-    store: Option<Box<dyn trust::Store>>,
+    store: Option<Arc<dyn trust::Store>>,
     changes: Mutex<trust::Changes>,
 }
 
 impl Accounts {
-    pub(super) fn new(store: Option<Box<dyn trust::Store>>) -> Self {
+    pub(super) fn new(store: Option<Arc<dyn trust::Store>>) -> Self {
         Self {
             store,
             ..Self::default()

@@ -19,6 +19,7 @@ import android.os.Looper;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.view.WindowManager;
+import android.widget.Toast;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -68,6 +69,7 @@ public final class HostCaptureService extends Service {
         public final String viewerName;
         public final String streamSummary;
         public final String lastError;
+        public final PairingApproval pairingApproval;
         public final List<AccountApproval> accountApprovals;
         public final List<MappingApproval> mappingApprovals;
 
@@ -84,6 +86,7 @@ public final class HostCaptureService extends Service {
                 String viewerName,
                 String streamSummary,
                 String lastError,
+                PairingApproval pairingApproval,
                 List<AccountApproval> accountApprovals,
                 List<MappingApproval> mappingApprovals) {
             this.sharing = sharing;
@@ -98,12 +101,14 @@ public final class HostCaptureService extends Service {
             this.viewerName = viewerName;
             this.streamSummary = streamSummary;
             this.lastError = lastError;
+            this.pairingApproval = pairingApproval;
             this.accountApprovals = Collections.unmodifiableList(new ArrayList<>(accountApprovals));
             this.mappingApprovals = Collections.unmodifiableList(new ArrayList<>(mappingApprovals));
         }
     }
 
     public record AccountVisitor(String accountID, long deviceID, String session) {}
+    public record PairingApproval(String id, String name, String code) {}
     public record MappingApproval(String id, String address) {}
 
     public record AccountApproval(String id, String deviceName, long deviceId, String mode, String accountName,
@@ -130,7 +135,7 @@ public final class HostCaptureService extends Service {
     private static volatile HostCaptureService sActiveService = null;
     private static volatile HostSnapshot sLatestSnapshot = new HostSnapshot(
             false, true, false, 5908, "", "", Collections.emptyList(), "未启用", false, "", "", "",
-            Collections.emptyList(), Collections.emptyList());
+            null, Collections.emptyList(), Collections.emptyList());
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private HandlerThread pollThread;
@@ -159,6 +164,7 @@ public final class HostCaptureService extends Service {
     private AccountManager account;
     private DeviceRecordStore relayStore;
     private byte[] relayConfigurationHash;
+    private PairingApproval pairingApproval;
     private final LinkedHashMap<String, AccountApproval> accountApprovals = new LinkedHashMap<>();
     private final LinkedHashMap<String, MappingApproval> mappingApprovals = new LinkedHashMap<>();
     private final AccountManager.Listener accountListener = (state, failure) -> {
@@ -242,6 +248,27 @@ public final class HostCaptureService extends Service {
         }
     }
 
+    static boolean decidePairing(String id, boolean allow) {
+        return pairingCommand("decidePairing", id, allow);
+    }
+
+    static boolean revokePairing(AccountHostTrustStore store, String id) {
+        HostCaptureService svc = sActiveService;
+        if (svc == null || svc.hostHandle == 0L) return store.revokeManualWhileStopped(id);
+        return pairingCommand("revokePairing", id, null);
+    }
+
+    private static boolean pairingCommand(String operation, String id, Boolean allow) {
+        HostCaptureService svc = sActiveService;
+        if (svc == null || svc.hostHandle == 0L) return false;
+        try {
+            JSONObject command = new JSONObject().put("cmd", operation).put("id", id).put("allow", allow);
+            return new JSONObject(NativeBridge.hostCommand(svc.hostHandle, command.toString())).optBoolean("ok");
+        } catch (Exception error) {
+            return false;
+        }
+    }
+
     static boolean revokeAccountTrust(AccountHostTrustStore store, AccountHostTrustStore.Owner owner,
                                       String id) {
         HostCaptureService svc = sActiveService;
@@ -296,7 +323,7 @@ public final class HostCaptureService extends Service {
     }
 
     private boolean hasLocalConsent() {
-        return !accountApprovals.isEmpty() || !mappingApprovals.isEmpty();
+        return pairingApproval != null || !accountApprovals.isEmpty() || !mappingApprovals.isEmpty();
     }
 
     public static String readPersistedPairingCode(DeviceRecordStore store) {
@@ -684,6 +711,35 @@ public final class HostCaptureService extends Service {
                         mainHandler.post(this::updateForegroundBanner);
                         break;
                     }
+                    case "pairingApproval":
+                    case "pairingApprovalDismissed": {
+                        String id = ev.getString("id");
+                        PairingApproval request = "pairingApproval".equals(type)
+                                ? new PairingApproval(id, ev.getString("name"), ev.getString("code"))
+                                : null;
+                        if (request != null) {
+                            awaitingLocalConsent = true;
+                            QuietDeskAccessibilityService.cancelActiveGesture();
+                        }
+                        mainHandler.post(() -> {
+                            if (hostHandle != handle) return;
+                            if (request != null || (pairingApproval != null && id.equals(pairingApproval.id()))) {
+                                pairingApproval = request;
+                            }
+                            awaitingLocalConsent = hasLocalConsent();
+                            syncEffectiveControl();
+                            updateForegroundBanner();
+                            publishSnapshot();
+                        });
+                        break;
+                    }
+                    case "pairingTrustSaveFailed": {
+                        mainHandler.post(() -> {
+                            if (hostHandle != handle) return;
+                            Toast.makeText(this, "无法保存传统连接授权", Toast.LENGTH_LONG).show();
+                        });
+                        break;
+                    }
                     case "accountApproval":
                     case "accountApprovalDismissed": {
                         String id = ev.getString("id");
@@ -945,6 +1001,7 @@ public final class HostCaptureService extends Service {
             } catch (Exception ignored) {
             }
         }
+        pairingApproval = null;
         accountApprovals.clear();
         mappingApprovals.clear();
         awaitingLocalConsent = false;
@@ -986,6 +1043,7 @@ public final class HostCaptureService extends Service {
                 viewerName,
                 streamSummary,
                 lastError,
+                pairingApproval,
                 new ArrayList<>(accountApprovals.values()),
                 new ArrayList<>(mappingApprovals.values()));
         sLatestSnapshot = snap;
