@@ -422,7 +422,7 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var hostAllowsRemoteControl = UserDefaults.standard.object(forKey: "hostAllowsRemoteControl") as? Bool ?? true
     @Published private(set) var viewerViewOnlyLock = UserDefaults.standard.bool(forKey: "viewerViewOnlyLock")
     private var viewerViewOnlyLockedForLaunch = false
-    var effectiveViewerCanControl: Bool { canControl && !viewerViewOnlyLock }
+    var effectiveViewerCanControl: Bool { canControl && !viewerViewOnlyLock && viewerPermits(.input) }
     var desktopActionUnavailableReason: String? {
         if !connected { return "连接后可选择远端桌面" }
         if !supportsDesktopActions { return "被控端需更新后才能使用桌面操作" }
@@ -2996,8 +2996,8 @@ final class DeskModel: ObservableObject, Identifiable {
                             catch { candidate?.close(error.localizedDescription) }
                         }
                         media.onInteractiveInput = { input in
-                            guard activeInputGate.snapshot().sessionReady else { return }
-                            if immediateInputs.enqueueDatagram(input) {
+                            guard let permission = activeInputGate.authorizeInput() else { return }
+                            if immediateInputs.enqueueDatagram(input, permission: permission) {
                                 inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
                             }
                         }
@@ -3226,7 +3226,7 @@ final class DeskModel: ObservableObject, Identifiable {
             do {
                 if try channel.receive(message) { resume(); return }
             } catch { candidate?.close(error.localizedDescription); resume(); return }
-            let sourceSwitch: RemoteInput?
+            let sourceSwitch: (RemoteInput, SessionPermissionTicket?)?
             if message.kind == .input {
                 let decodedInput: RemoteInput
                 do {
@@ -3244,8 +3244,9 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                     return
                 }
+                let permission = activeInputGate.authorizeInput()
                 if decodedInput.kind != .switchInputSource {
-                    if immediateInputs.enqueue(decodedInput, resume: resume) {
+                    if immediateInputs.enqueue(decodedInput, permission: permission, resume: resume) {
                         if activeInputGate.snapshot().sessionReady {
                             inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
                         } else {
@@ -3256,7 +3257,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                     return
                 }
-                sourceSwitch = decodedInput
+                sourceSwitch = (decodedInput, permission)
             } else {
                 sourceSwitch = nil
             }
@@ -3272,8 +3273,8 @@ final class DeskModel: ObservableObject, Identifiable {
                         return
                     }
                     do {
-                        if let sourceSwitch {
-                            if let feedback = try await self.hostSession.switchInputSource(sourceSwitch) {
+                        if let (input, permission) = sourceSwitch {
+                            if let feedback = try await self.hostSession.switchInputSource(input, permission: permission) {
                                 candidate.send(try Wire.json(.inputStatus, feedback))
                             }
                         } else {
@@ -5128,7 +5129,12 @@ final class DeskModel: ObservableObject, Identifiable {
             viewer.extensions.registerOutbound(.powerActionOutcome)
             viewer.tools.register(in: viewer.extensions, send: { [weak candidate] message in candidate?.send(message) },
                                   permissionsChanged: { [weak self] removed in
-                if removed.contains(.input) { self?.canvas.releaseControl() }
+                guard let self else { return }
+                if removed.contains(.input) || !self.effectiveViewerCanControl { self.canvas.releaseControl() }
+                self.canvas.canControl = self.effectiveViewerCanControl
+                self.canvas.usesCapsLockActions = self.capsLockRunning && self.capsLockEnabled
+                    && self.supportsInputActions && self.effectiveViewerCanControl && !self.sessionInputSuspended && !self.desktopActionWorking
+                self.objectWillChange.send()
             })
         }
         viewer.extensions.registerLegacy(.controlStatus) { [weak self] message in
@@ -5873,6 +5879,10 @@ final class DeskModel: ObservableObject, Identifiable {
     var hostAppliedPresetTitle: String? { hostSession.appliedPreset?.title }
     var hostSessionTools: MacHostSessionTools? { hostSession.tools }
     var viewerSessionTools: ViewerSessionTools { viewerSession.tools }
+
+    func viewerPermits(_ permission: SessionPermission) -> Bool {
+        viewerSession.tools.snapshot?.permissions.contains(permission) != false
+    }
     @Published private(set) var previousRecordingTools: ViewerSessionTools?
 
     private func updateHostRecordingNotice(_ notice: MacHostSessionTools.RecordingNotice?, host: HostSession) {
@@ -5986,10 +5996,16 @@ final class DeskModel: ObservableObject, Identifiable {
         case .acknowledgement: break // Routed through SessionDataChannel; a late one has no frame to release.
         case .releaseInput: hostSession.injector?.releaseAll()
         case .clipboard:
-            guard clipboardEnabled else { clipboardStatus = "已忽略远端发送的剪贴板文字（剪贴板同步已关闭）"; return }
+            guard hostSession.tools?.gate.snapshot.permissions.contains(.clipboardToHost) == true else {
+                clipboardStatus = "已忽略远端发送的剪贴板文字（剪贴板同步已关闭）"
+                return
+            }
             try receiveClipboard(message.payload)
         case .requestClipboard:
-            guard clipboardEnabled else { clipboardStatus = "已拒绝远端读取剪贴板（剪贴板同步已关闭）"; return }
+            guard hostSession.tools?.gate.snapshot.permissions.contains(.clipboardToViewer) == true else {
+                clipboardStatus = "已拒绝远端读取剪贴板（剪贴板同步已关闭）"
+                return
+            }
             sendClipboard(to: peer)
         case .clipboardSettings:
             let preference = try Wire.readJSON(ClipboardPreference.self, message.payload)
@@ -6931,7 +6947,7 @@ final class DeskModel: ObservableObject, Identifiable {
     func sendDesktopAction(_ action: RemoteDesktopAction) {
         guard mode == .viewer, desktopActionUnavailableReason == nil, let peer,
               supportsDesktopAction(action),
-              viewerSession.tools.snapshot?.permissions.contains(action.requiredSessionPermissions) != false else { return }
+              viewerPermits(action.requiredSessionPermissions) else { return }
         canvas.releaseControl()
         let viewer = viewerSession
         let request = DesktopActionRequest(action: action)
@@ -8004,9 +8020,11 @@ final class DeskModel: ObservableObject, Identifiable {
         clipboardStatus = "剪贴板文字已发送"
     }
 
-    func pushClipboard() { if let peer, connected { sendClipboard(to: peer) } }
+    func pushClipboard() {
+        if let peer, connected, viewerPermits(.clipboardToHost) { sendClipboard(to: peer) }
+    }
     func pullClipboard() {
-        guard connected, let peer else { return }
+        guard connected, viewerPermits(.clipboardToViewer), let peer else { return }
         let viewer = viewerSession
         viewer.clipboardPullTimeout?.cancel()
         viewer.clipboardPullPending = true

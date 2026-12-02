@@ -7,6 +7,7 @@ final class HostInputGate: @unchecked Sendable {
         var sessionReady = false
         var canInject = false
         var desktopActionRunning = false
+        var permissions: SessionPermissionGate?
         var injector: InputInjector?
         var unlocker: HostScreenUnlocker?
         var textTyper: HostTextTyper?
@@ -23,6 +24,13 @@ final class HostInputGate: @unchecked Sendable {
         lock.withLock { state }
     }
 
+    func authorizeInput() -> SessionPermissionTicket? {
+        lock.withLock {
+            guard state.canInject, !state.desktopActionRunning, let gate = state.permissions else { return nil }
+            return gate.authorize(.input, for: gate.binding)
+        }
+    }
+
     func receiveImmediate(_ item: HostImmediateInputQueue.Item) throws -> InputFeedback? {
         try lock.withLock {
             let input = item.input
@@ -33,8 +41,12 @@ final class HostInputGate: @unchecked Sendable {
                 DiagnosticLog.shared.count(.scrollReceived)
                 if !state.canInject { DiagnosticLog.shared.count(.scrollSuppressed) }
             }
-            guard state.canInject else { return nil }
-            return try state.injector?.receiveImmediateOnInputQueue(input, validated: true, fromDatagram: item.fromDatagram)
+            guard state.canInject, let gate = state.permissions, let ticket = item.permission else { return nil }
+            var feedback: InputFeedback?
+            try gate.perform(ticket, requiring: .input) {
+                feedback = try state.injector?.receiveImmediateOnInputQueue(input, validated: true, fromDatagram: item.fromDatagram)
+            }
+            return feedback
         }
     }
 
@@ -151,15 +163,17 @@ final class HostSession {
             snapshot.sessionReady = ready
             snapshot.canInject = ready && canControl && !paused && pauseTask == nil && !approvalBlocksInput
             snapshot.desktopActionRunning = desktopActionTask != nil
+            snapshot.permissions = tools?.gate
             snapshot.injector = injector
             snapshot.unlocker = unlocker
             snapshot.textTyper = textTyper
         }
     }
 
-    func switchInputSource(_ input: RemoteInput) async throws -> InputFeedback? {
+    func switchInputSource(_ input: RemoteInput, permission: SessionPermissionTicket?) async throws -> InputFeedback? {
         let state = inputGate.snapshot()
-        guard state.canInject, !state.desktopActionRunning,
+        guard state.canInject, !state.desktopActionRunning, let gate = state.permissions, let permission,
+              gate.perform(permission, requiring: .input, {}),
               let feedback = try await state.injector?.receive(input, validated: true),
               inputGate.snapshot().canInject else { return nil }
         return feedback
