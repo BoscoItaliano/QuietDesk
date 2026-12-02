@@ -127,6 +127,7 @@ fn main() {
             .status()
             .expect("building the embedded Tailscale node requires Go");
         assert!(status.success(), "building the embedded Tailscale node failed");
-        embed_resource::compile("resources/app.rc", embed_resource::NONE).manifest_required().expect("the application resources compile");
+        let file_version = format!("QD_FILE_VERSION={},{}", version.replace('.', ","), build);
+        embed_resource::compile("resources/app.rc", [file_version]).manifest_required().expect("the application resources compile");
     }
 }

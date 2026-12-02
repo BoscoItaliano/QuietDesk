@@ -11,6 +11,8 @@
 1. 为管理员显式选择的每机安装设计受限服务，只负责状态和签名组件生命周期；普通桌面逻辑在用户会话。
 2. 分离安装、停止、故障恢复和卸载，限定本机 IPC 身份与操作清单。
 
+[Managed installation, packaging and isolated acceptance](../../windows-managed-installation.md)
+
 ## 专项验收
 
 1. 隔离 Win10/11 下普通账户无法改变机器设置。

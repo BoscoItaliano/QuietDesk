@@ -118,6 +118,7 @@ struct Main {
     notices: Arc<Mutex<VecDeque<HostNotice>>>,
     viewers: Vec<(canvas::ViewerWindow, ViewerHistory)>,
     updater: super::update::WindowUpdater,
+    managed_install: bool,
     tailnet: TailnetPanel,
     account: AccountSlot,
     account_ui: super::account_ui::Ui,
@@ -174,6 +175,10 @@ impl Main {
     }
 
     fn refresh_update_controls(&self) {
+        if self.managed_install {
+            self.set_text(UPDATE_STATUS, crate::managed::status_text());
+            return;
+        }
         self.set_text(UPDATE_STATUS, &self.updater.status_text);
         self.set_text(UPDATE_ACTION, self.updater.action_button_label(self.host_activity.connected()));
         let enabled = self.updater.config.enabled();
@@ -332,6 +337,12 @@ impl Main {
     }
 
     fn tick_updater(&mut self) {
+        if self.managed_install {
+            if self.workspace.page() == Page::Updates {
+                self.refresh_update_controls();
+            }
+            return;
+        }
         let ctx = self.update_context();
         if self.updater.tick(self.window, WM_UPDATE_EVENT, &self.settings, ctx, &self.host_activity) {
             self.finish_for_update_restart();
@@ -2500,6 +2511,7 @@ impl Main {
                 self.settings.mac_modifiers = if chosen(self, id) == 0 { MacModifierMapping::CommandAsControl } else { MacModifierMapping::Standard };
                 self.save();
             }
+            (UPDATE_ACTION, BN_CLICKED) if self.managed_install => self.refresh_update_controls(),
             (UPDATE_ACTION, BN_CLICKED) => {
                 use super::update::UpdaterState;
                 match self.updater.state {
@@ -2758,7 +2770,7 @@ pub fn verify_account_lines_ui() -> Result<(), String> {
         unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk synthetic account lines"), WS_POPUP, 0, 0, 760, 492, None, None, None, None) }
             .map_err(|error| error.to_string())?;
     let result = (|| {
-        let workspace = Workspace::new(window, 96, 5908, "").map_err(|error| error.to_string())?;
+        let workspace = Workspace::new(window, 96, 5908, "", false).map_err(|error| error.to_string())?;
         workspace.select(Page::Tailscale);
         let shown = |id| {
             let control = unsafe { GetDlgItem(Some(window), id as i32) }.unwrap_or_default();
@@ -2963,10 +2975,16 @@ unsafe fn run_window() -> windows::core::Result<()> {
             None,
         )?;
         let settings = Settings::load();
+        let managed_install = crate::managed::is_managed_app();
         let mut updater = super::update::WindowUpdater::new();
-        let post_update_options = updater.apply_startup_result();
+        let post_update_options = if managed_install {
+            updater.config.public_keys.clear();
+            None
+        } else {
+            updater.apply_startup_result()
+        };
         let dpi = GetDpiForWindow(window);
-        let workspace = match Workspace::new(window, dpi, settings.port, &updater.status_text) {
+        let workspace = match Workspace::new(window, dpi, settings.port, &updater.status_text, managed_install) {
             Ok(workspace) => Rc::new(workspace),
             Err(error) => {
                 let _ = DestroyWindow(window);
@@ -2998,6 +3016,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             notices: Arc::new(Mutex::new(VecDeque::new())),
             viewers: Vec::new(),
             updater,
+            managed_install,
             tailnet: TailnetPanel::default(),
             account: AccountSlot::default(),
             account_ui: super::account_ui::Ui::default(),

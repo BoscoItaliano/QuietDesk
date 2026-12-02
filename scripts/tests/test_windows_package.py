@@ -6,7 +6,7 @@ import struct
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -57,7 +57,11 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
             "        k, v = arg[2:].split('=', 1)\n"
             "        defines[k] = v\n"
             "assert pathlib.Path(defines['BinaryPath']).is_file()\n"
-            "out = pathlib.Path(defines['OutputDir']) / f\"QuietDesk-{defines['MyAppVersion']}-Windows-{defines['TargetArch']}-Setup.exe\"\n"
+            "suffix = '-Managed' if 'ManagedServicePath' in defines else ''\n"
+            "if suffix:\n"
+            "    assert pathlib.Path(defines['ManagedServicePath']).is_file()\n"
+            "    assert any(arg.startswith('/Smanaged=') for arg in sys.argv[1:])\n"
+            "out = pathlib.Path(defines['OutputDir']) / f\"QuietDesk-{defines['MyAppVersion']}-Windows-{defines['TargetArch']}{suffix}-Setup.exe\"\n"
             f"out.write_bytes(bytes.fromhex('{stub_hex}'))\n",
             encoding="utf-8",
         )
@@ -119,6 +123,61 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
                 "QuietDesk-0.8.0-Windows-x64.zip",
             },
         )
+
+    def test_managed_build_verifies_both_payloads_and_keeps_portable_archive(self):
+        dist = self.work / "dist"
+        for arch, machine in module.EXPECTED_EXE_MACHINE.items():
+            portable = self.make_portable_zip(dist, "0.8.0", arch, synthetic_pe(machine))
+            service = dist / "managed-input" / arch / "QuietDeskManagedService.exe"
+            service.parent.mkdir(parents=True)
+            service.write_bytes(synthetic_pe(machine))
+        portable_before = portable.read_bytes()
+        signing = Mock()
+        signing.inno_argument.return_value = "/Smanaged=fixture $f"
+
+        installers, checksums = module.build_installers(
+            dist_dir=dist, version="0.8.0", build=31, iscc_path=self.make_fake_iscc(), managed_signing=signing,
+        )
+        self.assertEqual([p.name for p in installers], [
+            "QuietDesk-0.8.0-Windows-x64-Managed-Setup.exe",
+            "QuietDesk-0.8.0-Windows-arm64-Managed-Setup.exe",
+        ])
+        self.assertEqual([(call.args[0].name, call.args[1]) for call in signing.sign_component.call_args_list],
+                         [("QuietDesk.exe", "0.8.0.31"), ("QuietDeskManagedService.exe", "0.8.0.31")] * 2)
+        self.assertEqual([call.args[0].name for call in signing.verify.call_args_list], [p.name for p in installers])
+        self.assertIn(installers[1].name, checksums.read_text())
+        self.assertEqual(portable.read_bytes(), portable_before)
+
+    def test_managed_build_rejects_mismatched_service_before_signing(self):
+        dist = self.work / "dist"
+        self.make_portable_zip(dist, "0.8.0", "arm64", synthetic_pe(0xAA64))
+        service = dist / "managed-input" / "arm64" / "QuietDeskManagedService.exe"
+        service.parent.mkdir(parents=True)
+        service.write_bytes(synthetic_pe(0x8664))
+        signing = Mock()
+        with self.assertRaisesRegex(ValueError, "0xaa64"):
+            module.build_installers(
+                dist_dir=dist, version="0.8.0", build=31, arches=("arm64",),
+                iscc_path=self.make_fake_iscc(), managed_signing=signing,
+            )
+        signing.sign_component.assert_not_called()
+
+    def test_managed_package_is_not_written_when_setup_signature_verification_fails(self):
+        dist = self.work / "dist"
+        self.make_portable_zip(dist, "0.8.0", "x64", synthetic_pe(0x8664))
+        service = dist / "managed-input" / "x64" / "QuietDeskManagedService.exe"
+        service.parent.mkdir(parents=True)
+        service.write_bytes(synthetic_pe(0x8664))
+        signing = Mock()
+        signing.inno_argument.return_value = "/Smanaged=fixture $f"
+        signing.verify.side_effect = ValueError("unexpected signer")
+
+        with self.assertRaisesRegex(ValueError, "unexpected signer"):
+            module.build_installers(
+                dist_dir=dist, version="0.8.0", build=31, arches=("x64",),
+                iscc_path=self.make_fake_iscc(), managed_signing=signing,
+            )
+        self.assertEqual(list(dist.glob("*-Managed-Setup.exe")), [])
 
     def test_rejects_mismatched_pe_architecture_or_console_subsystem(self):
         dist = self.work / "bad"

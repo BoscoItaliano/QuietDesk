@@ -15,6 +15,10 @@ path = "src/lib.rs"
 name = "QuietDesk"
 path = "src/main.rs"
 
+[[bin]]
+name = "QuietDeskManagedService"
+path = "src/bin/managed_service.rs"
+
 # Console entry to the same platform code, for checks on Windows or under Wine. It is not packaged.
 [[bin]]
 name = "quietdesk-wincheck"
@@ -26,6 +30,7 @@ flexi_logger.workspace = true
 log.workspace = true
 openssl.workspace = true
 png = "0.18.1"
+windows-service = "0.8.1"
 windows-core = "0.62.2"
 serde.workspace = true
 serde_json.workspace = true
@@ -50,6 +55,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -61,6 +67,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_Shutdown",
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
