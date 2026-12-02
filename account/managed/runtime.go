@@ -130,6 +130,19 @@ func (r *Runtime) Tick(ctx context.Context) error {
 			}
 			r.report(ctx, role)
 			r.nextReport = time.Now().Add(25 * time.Second)
+			if r.state != nil {
+				if err := ProcessDeployment(r.Control, r.Private, r.state.Proposal.ID, r.state.Version,
+					func(req wire.MachineEnrollmentRequest) (wire.MachineEnrollmentReceipt, error) {
+						var receipt wire.MachineEnrollmentReceipt
+						b, err := r.channel()
+						if err == nil {
+							err = call(ctx, b, "machine.enroll", map[string]any{"credential": r.state.Credential, "request": req}, &receipt)
+						}
+						return receipt, err
+					}); err != nil {
+					return err
+				}
+			}
 			r.publishStatus = true
 			if role == "" && r.status.Machine != nil && r.status.Machine.State == wire.MachineBound {
 				r.report(ctx, wire.MachineAgent)

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"quietdesk/account/managed"
 	"quietdesk/account/wire"
 )
 
@@ -28,6 +29,7 @@ func TestEnrollmentProofAndHeartbeatUseOnlyMachineIdentity(t *testing.T) {
 	const personalDevice = "f3ad9393-b66b-49d9-8146-db541474e6e8"
 	var reservation wire.ManagedMachineOwnerRequest
 	requests := make(chan wire.ManagedMachineRuntimeRequest, 3)
+	deployments := make(chan wire.MachineEnrollmentRequest, 1)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -39,6 +41,25 @@ func TestEnrollmentProofAndHeartbeatUseOnlyMachineIdentity(t *testing.T) {
 				CertKeys: []wire.SigningKey{{KID: "c1", Pub: wire.EncodeB64U(serverKey)}},
 				Policy:   wire.ServerPolicy{CertTTL: 86400, PresenceInterval: 30},
 			})
+		case wire.APIPrefix + wire.ManagedMachineEnrollmentPath:
+			body, _ := io.ReadAll(r.Body)
+			key, _ := reservation.PublicKey()
+			headers, err := wire.ReadRequestHeaders(r.Header)
+			if err != nil || headers.Device != reservation.ID ||
+				wire.VerifyRequest(r.Method, r.RequestURI, body, headers, key, time.Now()) != nil {
+				t.Error("deployment was not signed by the machine key")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			var request wire.MachineEnrollmentRequest
+			if json.Unmarshal(body, &request) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			deployments <- request
+			json.NewEncoder(w).Encode(wire.MachineEnrollmentReceipt{InviteID: request.InviteID,
+				OrganizationID: request.OrganizationID, GroupID: request.GroupID, MachineID: request.MachineID,
+				MachineVersion: request.MachineVersion, InstallVersion: request.InstallVersion, EnrolledAt: time.Now().Unix()})
 		case wire.APIPrefix + wire.ManagedMachineRuntimePath:
 			body, _ := io.ReadAll(r.Body)
 			key, _ := reservation.PublicKey()
@@ -96,7 +117,27 @@ func TestEnrollmentProofAndHeartbeatUseOnlyMachineIdentity(t *testing.T) {
 		t.Fatal("heartbeat before proof")
 	}
 	run("prove", "1")
+	code, err := wire.GenerateEnrollmentToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployment := wire.MachineEnrollmentRequest{MachineID: reservation.ID, MachineVersion: 1, Code: code,
+		InstallVersion: "0.7.69.129", InviteID: "25c33f80-3775-4766-8fe9-cac45cbebacc",
+		OrganizationID: "80013d94-7891-4b70-bc85-dfc4327d9dab", GroupID: "bd3fc6f0-3f0e-404f-8aad-d89bacc317af"}
+	if err := managed.Write(filepath.Join(dir, managed.DeploymentFile), deployment); err != nil {
+		t.Fatal(err)
+	}
 	run("heartbeat")
+	if len(deployments) != 1 || <-deployments != deployment {
+		t.Fatal("helper did not submit the staged machine deployment")
+	}
+	output.Reset()
+	run("deployment-status")
+	var result managed.DeploymentResult
+	if err := json.Unmarshal(output.Bytes(), &result); err != nil || result.Receipt == nil ||
+		result.Receipt.InviteID != deployment.InviteID || bytes.Contains(output.Bytes(), []byte(code)) {
+		t.Fatal("missing or unsafe local enrollment receipt")
+	}
 	if len(requests) != 2 {
 		t.Fatalf("expected signed proof and heartbeat, got %d reports", len(requests))
 	}

@@ -8,6 +8,7 @@ import (
 	"quietdesk/account/managed"
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/accounts"
+	"quietdesk/server/internal/auth"
 )
 
 func TestManagedMachineUsesSeparateKernelCredential(t *testing.T) {
@@ -177,6 +178,42 @@ func TestWindowsMachineRuntimeEnrollmentRevocationAndDisable(t *testing.T) {
 	out := read(r, nil)
 	if out.Machine == nil || out.Machine.OnlineRole != wire.MachineAgent {
 		t.Fatalf("restart did not resume the agent-only heartbeat: %+v", out)
+	}
+	account := owner.Snapshot().Account
+	actor := auth.Actor{AccountID: account.ID, DeviceUUID: owner.Snapshot().Device.UUID}
+	write := func(req wire.OrganizationWriteRequest) string {
+		t.Helper()
+		mutation, err := auth.NewUUID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.MutationID = mutation
+		reply, err := f.service.Organizations.Write(ctx, actor, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply.ID
+	}
+	org := write(wire.OrganizationWriteRequest{Action: "create", Name: "Windows pilot"})
+	group := write(wire.OrganizationWriteRequest{Action: "create-group", OrganizationID: org, Name: "QA"})
+	code, err := wire.GenerateEnrollmentToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	invite := write(wire.OrganizationWriteRequest{Action: "issue-deployment-invite", OrganizationID: org, GroupID: group,
+		TargetID: account.ID, InviteCode: code, MaxUses: 1, LifetimeMinutes: 30})
+	deployment := wire.MachineEnrollmentRequest{InviteID: invite, OrganizationID: org, GroupID: group,
+		MachineID: pending.ID, MachineVersion: pending.Version, InstallVersion: "0.7.69.129", Code: code}
+	if err := managed.Write(filepath.Join(dir, managed.DeploymentFile), deployment); err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	r = restart()
+	read(r, nil)
+	var result managed.DeploymentResult
+	if err := managed.Read(filepath.Join(dir, managed.DeploymentResultFile), &result); err != nil ||
+		result.Receipt == nil || result.Receipt.MachineID != pending.ID || result.Receipt.GroupID != group {
+		t.Fatalf("Windows worker deployment result: %+v (%v)", result, err)
 	}
 	inspect := wire.ManagedMachineOwnerRequest{Action: wire.MachineInspect, ID: pending.ID}
 	if _, err := otherUser.ManageMachine(ctx, inspect); err == nil {

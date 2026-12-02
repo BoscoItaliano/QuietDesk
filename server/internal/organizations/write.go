@@ -86,20 +86,27 @@ func validateWrite(req wire.OrganizationWriteRequest) ([]byte, error) {
 		if req.TargetID != "" {
 			return nil, invalid()
 		}
-	case "rename-group", "delete-group", "revoke-invite", "set-role", "remove-member", "transfer", "assign-machine", "move-machine", "release-machine":
+	case "issue-deployment-invite", "revoke-deployment-invite", "rename-group", "delete-group", "revoke-invite", "set-role", "remove-member", "transfer", "assign-machine", "move-machine", "release-machine":
 		if !wire.ValidUUID(req.TargetID) {
 			return nil, invalid()
 		}
 	default:
 		return nil, invalid()
 	}
-	if req.GroupID != "" && (req.Action != "move-machine" || !wire.ValidUUID(req.GroupID)) {
+	if req.GroupID != "" && ((req.Action != "move-machine" && req.Action != "issue-deployment-invite") || !wire.ValidUUID(req.GroupID)) {
 		return nil, invalid()
 	}
 	if req.Action == "set-role" && req.Role != wire.OrganizationAdmin && req.Role != wire.OrganizationMember {
 		return nil, invalid()
 	}
-	if req.Action == "issue-invite" || req.Action == "accept" {
+	if req.Action == "issue-deployment-invite" {
+		if req.GroupID == "" || req.MaxUses < 1 || req.MaxUses > 1000 || req.LifetimeMinutes < 1 || req.LifetimeMinutes > 1440 {
+			return nil, invalid()
+		}
+	} else if req.MaxUses != 0 || req.LifetimeMinutes != 0 {
+		return nil, invalid()
+	}
+	if req.Action == "issue-invite" || req.Action == "accept" || req.Action == "issue-deployment-invite" {
 		digest, err := auth.TokenDigest(req.InviteCode)
 		if err != nil {
 			return nil, invalid()
@@ -176,6 +183,11 @@ func (s *Service) applyScoped(ctx context.Context, tx *sql.Tx, actor string, p w
 		return target, changed(ctx, tx, `UPDATE organization_machines SET group_id=NULLIF(?,'')
 			WHERE organization_id=? AND machine_id=? AND (?='' OR EXISTS(
 				SELECT 1 FROM organization_groups WHERE organization_id=? AND id=?))`, req.GroupID, org, target, req.GroupID, org, req.GroupID)
+	case "issue-deployment-invite":
+		return issueDeploymentInvite(ctx, tx, req, digest, now.Unix())
+	case "revoke-deployment-invite":
+		return target, changed(ctx, tx, `UPDATE organization_deployment_invites SET revoked_at=COALESCE(revoked_at,?)
+			WHERE organization_id=? AND id=?`, now.Unix(), org, target)
 	case "issue-invite":
 		id, err := auth.NewUUID()
 		if err != nil {

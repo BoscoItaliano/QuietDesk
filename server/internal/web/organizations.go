@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/auth"
@@ -13,13 +14,16 @@ const organizationHome = "/me/organizations"
 
 type organizationView struct {
 	wire.OrganizationPage
-	View       string
-	Actor      string
-	MoveTarget string
-	InviteCode string
-	Back       string
-	NextURL    string
-	Activity   *activityView
+	View                   string
+	Actor                  string
+	MoveTarget             string
+	InviteCode             string
+	DeploymentInviteID     string
+	DeploymentOrganization string
+	DeploymentGroup        string
+	Back                   string
+	NextURL                string
+	Activity               *activityView
 }
 
 func organizationURL(id, view, after, machine string) string {
@@ -64,6 +68,10 @@ func (w *Web) organizationPage(response http.ResponseWriter, request *http.Reque
 			Action: collected(request, "action"), TargetID: collected(request, "target"), Name: collected(request, "name"),
 			GroupID: collected(request, "group"), Role: wire.OrganizationRole(collected(request, "role")),
 			InviteCode: collected(request, "code")}
+		if req.Action == "issue-deployment-invite" {
+			req.MaxUses, _ = strconv.ParseInt(collected(request, "uses"), 10, 64)
+			req.LifetimeMinutes, _ = strconv.ParseInt(collected(request, "minutes"), 10, 64)
+		}
 		if session.EnterpriseOrg != "" && (req.Action == "create" || req.Action == "accept") {
 			w.fail(response, request, session, localLoginRequired)
 			return
@@ -78,6 +86,10 @@ func (w *Web) organizationPage(response http.ResponseWriter, request *http.Reque
 			return
 		}
 		switch req.Action {
+		case "issue-deployment-invite":
+			data.DeploymentInviteID, data.DeploymentOrganization, data.DeploymentGroup = reply.ID, org, req.GroupID
+			data.Back = organizationURL(org, "deployment", "", "")
+			fallthrough
 		case "issue-invite":
 			data.InviteCode = req.InviteCode
 			w.render(response, request, http.StatusOK, Page{Title: "组织邀请码", View: "organizations", Session: session, Data: data})

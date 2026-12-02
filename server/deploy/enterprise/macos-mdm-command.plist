@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CommandUUID</key>
+    <string>REPLACE-WITH-COMMAND-UUID</string>
+    <key>Command</key>
+    <dict>
+        <key>RequestType</key>
+        <string>InstallEnterpriseApplication</string>
+        <key>ManifestURL</key>
+        <string>https://mdm.example.invalid/quietdesk/manifest.plist</string>
+    </dict>
+</dict>
+</plist>
