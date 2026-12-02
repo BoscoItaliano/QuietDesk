@@ -6,7 +6,7 @@ Open **设置 → 软件更新** in the managed edition to see the latest state 
 
 ## Enable a machine identity
 
-Machine identity is opt-in. Start with a managed installation running on a server that advertises managed machines. In the signed-in Windows owner's QuietDesk app, open **设置 → 软件更新 → 受管机器 → 本机设备 UUID…**. The installation administrator and the QuietDesk account owner may be different people.
+Machine identity is opt-in. Start with a managed installation running on a server that advertises managed machines. In the signed-in Windows owner's QuietDesk app, open **设置 → 软件更新 → 受管机器 → 本机设备 UUID…**. The installation administrator and the QuietDesk account owner may be different people. If machine status remains unavailable just after installation while SCM reports the service running, restart Windows so the service SID can take effect. Then retry **刷新状态**.
 
 1. In an administrator PowerShell on this Windows machine, submit the public enrollment parameters. Use the server origin configured in the owner's app.
 

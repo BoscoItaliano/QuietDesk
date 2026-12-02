@@ -101,19 +101,28 @@ mod platform {
         let (ready, startup) = mpsc::sync_channel(1);
         thread::spawn(move || {
             let mut byte = [0];
-            let _ = ready.send(stdout.read_exact(&mut byte).is_ok() && byte == [1]);
+            let _ = ready.send(stdout.read_exact(&mut byte).map(|()| byte[0]));
         });
-        if startup.recv_timeout(Duration::from_secs(5)) != Ok(true) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("machine identity worker could not open protected storage".into());
-        }
+        let mut child = match startup.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(1)) => Some(child),
+            Ok(Ok(2)) => {
+                child.wait()?;
+                None
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("machine identity worker could not open protected storage".into());
+            }
+        };
         status.set_service_status(state.clone())?;
         loop {
             if stopped.recv_timeout(Duration::from_millis(500)).is_ok() {
                 break;
             }
-            if child.try_wait()?.is_some() {
+            if let Some(worker) = &mut child
+                && worker.try_wait()?.is_some()
+            {
                 return Err("machine identity worker stopped unexpectedly".into());
             }
         }
@@ -121,15 +130,17 @@ mod platform {
         state.controls_accepted = ServiceControlAccept::empty();
         state.wait_hint = Duration::from_secs(5);
         status.set_service_status(state.clone())?;
-        drop(child.stdin.take());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while child.try_wait()?.is_none() {
-            if Instant::now() >= deadline {
-                child.kill()?;
-                child.wait()?;
-                break;
+        if let Some(mut worker) = child {
+            drop(worker.stdin.take());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while worker.try_wait()?.is_none() {
+                if Instant::now() >= deadline {
+                    worker.kill()?;
+                    worker.wait()?;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
             }
-            thread::sleep(Duration::from_millis(100));
         }
         state.current_state = ServiceState::Stopped;
         state.wait_hint = Duration::ZERO;

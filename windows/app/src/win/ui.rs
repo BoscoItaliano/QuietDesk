@@ -200,7 +200,7 @@ impl Main {
             Some(status) if status["disabled"] == true => "本机机器身份已停用",
             Some(status) if status["error"].is_object() => "机器身份操作未完成",
             Some(_) => "机器身份未启用",
-            None => "等待读取机器身份状态",
+            None => "等待机器身份状态 · 首次安装可能需要重启 Windows",
         };
         self.set_text(MACHINE_LOCAL, text);
         let text = match DesktopLease::acquire().initial_status() {

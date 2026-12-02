@@ -96,7 +96,9 @@ func serve(r *managed.Runtime) error {
 		return err
 	}
 	if !member {
-		return errors.New("start the machine runtime through QuietDeskManaged")
+		// SCM may apply the newly configured service SID on the next Windows boot.
+		_, err := os.Stdout.Write([]byte{2})
+		return err
 	}
 	if err := r.Load(); err != nil {
 		return err
