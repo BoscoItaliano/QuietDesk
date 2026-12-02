@@ -1098,6 +1098,7 @@ struct DeskView: View {
         }
         .overlay(alignment: .bottomLeading) {
             VStack(alignment: .leading, spacing: 8) {
+                MacViewerPrintNotice(printer: model.viewerPDFPrint)
                 MacViewerCameraStatus(camera: model.viewerCamera)
                 MacRecordingStatus(tools: model.viewerSessionTools)
             }

@@ -759,6 +759,7 @@ struct SessionControlsView: View {
         SessionToolsView(presentation: presentation,
             settings: VStack(alignment: .leading, spacing: 8) {
                 ConnectionOptionsSections(model: model, compact: true)
+                MacSessionPDFPrintControls(printer: model.viewerPDFPrint, host: false)
                 MacCameraAvailability(camera: model.viewerCamera)
                 MacViewerSessionToolsControls(tools: model.viewerSessionTools)
                 MacAnnotationControls(collaboration: model.viewerCollaboration,

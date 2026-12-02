@@ -261,6 +261,9 @@ struct SharingView: View {
                                 }
                                 Button("断开", role: .destructive) { model.disconnectInboundSession(session.id) }
                             }
+                            if let printer = model.inboundPDFPrint(session.id) {
+                                MacSessionPDFPrintControls(printer: printer, host: true) { model.chooseInboundPDF(session.id) }
+                            }
                             if let camera = model.inboundCamera(session.id) {
                                 MacHostCameraControls(camera: camera) { model.chooseInboundCamera(session.id) }
                             }

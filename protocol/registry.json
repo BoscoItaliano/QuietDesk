@@ -806,6 +806,26 @@
       "requires": "localCamera + sessionPermissions + current local camera lease",
       "max_payload_bytes": 98320,
       "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 66,
+      "swift": "pdfPrintControl",
+      "rust": null,
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "sessionPDFPrint + sessionPermissions + filesToViewer grant",
+      "max_payload_bytes": 256,
+      "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 67,
+      "swift": "pdfPrintFile",
+      "rust": null,
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "sessionPDFPrint + sessionPermissions + filesToViewer grant",
+      "max_payload_bytes": 32817,
+      "example": "SessionPeripherals.md"
     }
   ],
   "capabilities": [
@@ -903,6 +923,14 @@
       "rust": "LocalCamera",
       "direction": "host",
       "requires": "sessionPermissions",
+      "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 13,
+      "swift": "sessionPDFPrint",
+      "rust": "SessionPDFPrint",
+      "direction": "host",
+      "requires": "sessionPermissions + filesToViewer",
       "example": "SessionPeripherals.md"
     }
   ],

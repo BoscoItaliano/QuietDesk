@@ -80,6 +80,8 @@ public enum MessageKind: UInt8, Sendable {
     case talkFrame = 63
     case cameraControl = 64
     case cameraJPEG = 65
+    case pdfPrintControl = 66
+    case pdfPrintFile = 67
 }
 // END WIRE REGISTRY
 
