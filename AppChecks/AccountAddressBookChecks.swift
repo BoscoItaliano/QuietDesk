@@ -68,8 +68,9 @@ struct AccountAddressBookChecks {
         let name = "QuietDesk.RWP25.\(UUID())"
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
+        let machine = AccountPeerState.ManagedMachine(id: UUID(), onlineRole: nil)
         let first = AccountPeerState(uuid: UUID(), nid: 1, name: "Workshop", platform: "macos", online: false, status: .offline,
-                                     nativeDeviceID: UUID())
+                                     nativeDeviceID: UUID(), managedMachine: machine)
         let second = AccountPeerState(uuid: UUID(), nid: 2, name: "Workshop", platform: "macos", online: false, status: .offline)
         precondition(first.matchesSavedDeviceID(first.nativeDeviceID) && !second.matchesSavedDeviceID(first.nativeDeviceID))
         let ref = first.bookReference
@@ -119,8 +120,12 @@ struct AccountAddressBookChecks {
         restored.stage(ref, value: merged, baseVersion: server.version, base: server.value, generation: restored.generation)
         try await until { restored.pendingCount == 0 }
         precondition(restored.title(first) == "Local draft" && restored.title(second) == "Workshop")
+        restored.stage(.init(.machine, machine.id), value: .init(pinned: true), baseVersion: 2, base: nil,
+                       generation: restored.generation)
+        try await until { restored.pendingCount == 0 }
+        precondition(restored.ordered([second, first]).map(\.uuid) == [first.uuid, second.uuid])
         restored.sync()
-        try await until { await fixture.cursors().count >= 4 }
+        try await until { await fixture.cursors().count >= 5 }
         let cursors = await fixture.cursors()
         precondition(cursors.last == 1, "A write receipt must leave the pull cursor unchanged")
 
