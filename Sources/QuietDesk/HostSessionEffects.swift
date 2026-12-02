@@ -444,7 +444,7 @@ final class SessionAudioExitBarrier {
 
 @MainActor
 final class SessionAudioClient: SessionAudioControlling {
-    static let watchdogArgument = "--quietdesk-session-audio-watchdog-v1"
+    nonisolated static let watchdogArgument = "--quietdesk-session-audio-watchdog-v1"
     private static let readerQueue = DispatchQueue(label: "quietdesk.session-audio.reader")
     private(set) var isMuted = false
     var onChange: ((Bool, String?) -> Void)?
