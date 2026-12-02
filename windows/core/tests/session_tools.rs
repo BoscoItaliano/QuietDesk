@@ -175,3 +175,24 @@ async fn system_summary_preserves_partial_results_and_rejects_stale_replies() {
     let received = SessionSystemSummaryRequest::receive(&request, session_id, &host).unwrap();
     assert_eq!(query.receive(&received.reply(Ok(summary)).unwrap(), now + Duration::from_secs(10)).unwrap(), None);
 }
+
+#[tokio::test]
+async fn settings_preserve_custom_values_with_an_optional_preset_tag() {
+    use quietdesk_core::messages::{StreamSettings, StreamSettingsRequest};
+    use quietdesk_core::wire::MessageKind;
+    let (host, viewer) = negotiate(&[SessionCapability::QualityPreset]);
+    let legacy = SessionCapabilities::viewer(false, &[]);
+    let custom = StreamSettings { longest_edge: 1920, frames_per_second: 30, megabits: 8 };
+    let mut request = StreamSettingsRequest::new(custom);
+    request.id = "01020304-0506-4708-890a-0b0c0d0e0f10".parse().unwrap();
+    request.set_preset_id(Some("clearOffice"), &legacy);
+    let legacy_message = Message::json(MessageKind::StreamSettingsRequest, &request).unwrap();
+    assert!(legacy_message.read_json::<serde_json::Value>().unwrap().get("presetID").is_none());
+    request.set_preset_id(Some("clearOffice"), &viewer);
+    let foreign = golden("qualityPreset", &Message::json(MessageKind::StreamSettingsRequest, &request).unwrap()).await;
+    let decoded: StreamSettingsRequest = foreign.read_json().unwrap();
+    decoded.settings.validate_control_values().unwrap();
+    assert_eq!(decoded.negotiated_preset_id(&host), Some("clearOffice"));
+    assert_eq!(decoded.negotiated_preset_id(&legacy), None);
+    assert_eq!(decoded.settings, custom);
+}

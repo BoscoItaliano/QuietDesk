@@ -10,6 +10,7 @@ pub enum SessionCapability {
     SessionPermissions = 2,
     RecordingConsent = 3,
     SystemSummary = 4,
+    QualityPreset = 5,
 }
 
 const MAXIMUM_CAPABILITY_OFFER_BYTES: usize = 128;

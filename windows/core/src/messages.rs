@@ -1,6 +1,7 @@
 //! JSON control messages. Field names and optionality follow `Sources/QuietDeskCore`; a field the other
 //! side does not know is ignored there, and a field missing here keeps the older behaviour.
 
+use crate::capabilities::{SessionCapabilities, SessionCapability};
 use crate::display::{self, RemoteDisplayInfo};
 use crate::error::{DeskError, Result};
 use crate::wire;
@@ -290,6 +291,8 @@ pub struct StreamSettingsRequest {
     pub independent_cursor: Option<bool>,
     #[serde(rename = "inPlaceBitrateV1", default, skip_serializing_if = "Option::is_none")]
     pub in_place_bitrate_v1: Option<bool>,
+    #[serde(rename = "presetID", default, skip_serializing_if = "Option::is_none")]
+    preset_id: Option<String>,
 }
 
 impl StreamSettingsRequest {
@@ -302,8 +305,27 @@ impl StreamSettingsRequest {
             cursor_request_id: None,
             independent_cursor: None,
             in_place_bitrate_v1: None,
+            preset_id: None,
         }
     }
+
+    /// Tag a request with its selected preset. The concrete settings remain authoritative.
+    pub fn set_preset_id(&mut self, id: Option<&str>, capabilities: &SessionCapabilities) {
+        self.preset_id = Self::preset_identifier(id, capabilities).map(str::to_owned);
+    }
+
+    pub fn negotiated_preset_id(&self, capabilities: &SessionCapabilities) -> Option<&str> {
+        Self::preset_identifier(self.preset_id.as_deref(), capabilities)
+    }
+
+    fn preset_identifier<'a>(id: Option<&'a str>, capabilities: &SessionCapabilities) -> Option<&'a str> {
+        id.filter(|id| {
+            capabilities.negotiated().any(|cap| cap == SessionCapability::QualityPreset)
+                && (1..=64).contains(&id.len())
+                && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
+    }
+
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

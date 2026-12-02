@@ -162,3 +162,14 @@ validates the request against the bound connection, authorizes
 `systemSummary` before local collection and rechecks the same ticket before
 replying with data. Cache local OS facts or rate-limit collection per session.
 Only an explicit tool request should collect and disclose the summary.
+
+### Quality preset attribution
+
+Capability 5 allows optional `presetID` on existing stream settings request
+18, subject to the existing live settings support. The tag is 1–64 ASCII
+letters, digits, period, hyphen or underscore. Apple handlers may use the
+existing `SessionQualityPreset` raw value. The host validates and applies the
+ordinary explicit `settings` with its existing limits. An unknown or invalid
+tag has no effect on those values. The existing result 19 is authoritative
+for what actually applied. Keep saved custom values in local settings and
+omit the tag when sending a custom selection or talking to a legacy peer.

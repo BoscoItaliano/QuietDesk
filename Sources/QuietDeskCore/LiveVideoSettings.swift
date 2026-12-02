@@ -46,6 +46,8 @@ public struct StreamSettingsRequest: Codable, Sendable {
     public let inPlaceBitrateV1: Bool?
     // Sent only to a host that advertised videoViewportV1. Missing clears the limit.
     public let viewport: VideoViewport?
+    private var presetID: String?
+
     public init(id: UUID = UUID(), settings: StreamSettings, codec: VideoCodec? = nil,
                 chromaSubsampling: VideoChromaSubsampling? = nil,
                 cursorRequestID: UUID? = nil, independentCursor: Bool? = nil, inPlaceBitrateV1: Bool? = nil,
@@ -59,6 +61,26 @@ public struct StreamSettingsRequest: Codable, Sendable {
         self.inPlaceBitrateV1 = inPlaceBitrateV1
         self.viewport = viewport
     }
+    /// Tag a request with its selected preset. The concrete settings remain authoritative.
+    public mutating func setPresetID(_ id: String?, using capabilities: SessionCapabilities) {
+        presetID = Self.presetIdentifier(id, using: capabilities)
+    }
+
+    public func negotiatedPresetID(using capabilities: SessionCapabilities) -> String? {
+        Self.presetIdentifier(presetID, using: capabilities)
+    }
+
+    private static func presetIdentifier(_ id: String?, using capabilities: SessionCapabilities) -> String? {
+        guard capabilities.negotiated.contains(.qualityPreset), let id,
+              (1...64).contains(id.utf8.count), id.utf8.allSatisfy({ byte in
+                  switch byte {
+                  case 45, 46, 48...57, 65...90, 95, 97...122: true
+                  default: false
+                  }
+              }) else { return nil }
+        return id
+    }
+
     public func validate() throws {
         try settings.validateControlValues()
         try viewport?.validate()

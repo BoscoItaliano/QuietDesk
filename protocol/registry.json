@@ -754,6 +754,14 @@
       "direction": "both",
       "requires": "mutual capability; see README.md for current permission and role requirements",
       "example": "fixtures/rwp-18/swift/systemSummary.bin"
+    },
+    {
+      "id": 5,
+      "swift": "qualityPreset",
+      "rust": "QualityPreset",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/qualityPreset.bin"
     }
   ],
   "fixtures": "fixtures/rwp-01",

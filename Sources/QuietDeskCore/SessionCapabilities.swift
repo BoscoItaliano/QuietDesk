@@ -6,6 +6,7 @@ public enum SessionCapability: UInt16, CaseIterable, Sendable {
     case sessionPermissions = 2
     case recordingConsent = 3
     case systemSummary = 4
+    case qualityPreset = 5
 }
 
 private let maximumCapabilityOfferBytes = 128

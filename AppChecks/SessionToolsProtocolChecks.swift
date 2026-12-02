@@ -71,6 +71,7 @@ struct SessionToolsProtocolChecks {
         try checkChat()
         try checkRecording()
         try checkSummary()
+        try checkQualityPreset()
         print("Swift isolated session tools passed")
     }
     static func checkChat() throws {
@@ -189,6 +190,23 @@ struct SessionToolsProtocolChecks {
         let expiring = try SessionSystemSummaryRequest.receive(query.request(now: now)!, sessionID: sessionID, using: host)
         let late = try query.receive(expiring.reply(.available(summary)), now: now + .seconds(10))
         precondition(late == nil)
+    }
+
+    static func checkQualityPreset() throws {
+        let (host, viewer) = try negotiate([.qualityPreset])
+        let legacy = SessionCapabilities.viewer(hostAdvertised: false)
+        let custom = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
+        var request = StreamSettingsRequest(id: sessionID, settings: custom)
+        request.setPresetID("clearOffice", using: legacy)
+        let legacyMessage = try Wire.json(.streamSettingsRequest, request)
+        let legacyObject = try JSONSerialization.jsonObject(with: legacyMessage.payload) as! [String: Any]
+        precondition(legacyObject["presetID"] == nil)
+        request.setPresetID("clearOffice", using: viewer)
+        let foreign = try golden("qualityPreset", Wire.json(.streamSettingsRequest, request))
+        let decoded = try Wire.readJSON(StreamSettingsRequest.self, foreign.payload)
+        try decoded.validate()
+        precondition(decoded.negotiatedPresetID(using: host) == "clearOffice" && decoded.negotiatedPresetID(using: legacy) == nil)
+        precondition(decoded.settings == custom)
     }
 
 }
