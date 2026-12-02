@@ -2,8 +2,11 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -136,12 +139,15 @@ func TestBrowserHostNativeFlow(t *testing.T) {
 	f := newFixture(t, false)
 	f.now.Store(0)
 	owner := f.create("browser-native")
+	account := httptest.NewTLSServer(f.test.Config.Handler)
+	defer account.Close()
 	script, err := filepath.Abs("../../../scripts/browser-account-checks.cjs")
 	if err != nil {
 		t.Fatal(err)
 	}
 	command := exec.CommandContext(t.Context(), "node", script, root)
-	command.Env = append(os.Environ(), "RWP60_ACCOUNT_URL="+f.test.URL,
+	command.Env = append(os.Environ(), "RWP60_ACCOUNT_URL="+account.URL,
+		fmt.Sprintf("RWP61_ACCOUNT_CERT=%x", sha256.Sum256(account.Certificate().Raw)),
 		"RWP60_ACCOUNT_USER="+owner.Username, "RWP60_ACCOUNT_PASSWORD="+syntheticPass)
 	command.Stdout, command.Stderr = os.Stdout, os.Stderr
 	if err := command.Run(); err != nil {

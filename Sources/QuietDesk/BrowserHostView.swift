@@ -35,12 +35,27 @@ struct BrowserHostView: View {
                             Text(invite.code).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
                         }
                     }
-                    if session.viewing { Text("批准点击后，请在本机切换到要操作的应用。").font(.footnote) }
+                    if session.continuous {
+                        Text("网页可持续操作键盘与鼠标。切换到目标应用开始操作，可随时撤销。").font(.footnote)
+                    } else if session.controlRequest != nil {
+                        Text("网页请求在本次会话中持续操作键盘与鼠标。").font(.footnote)
+                    } else if session.viewing {
+                        Text("批准一次点击后，请切换到目标应用。").font(.footnote)
+                    }
                     HStack {
                         if session.connected && !session.viewing {
                             Button("批准观看", action: startCapture).disabled(captureTask != nil)
                         }
-                        if session.viewing {
+                        if session.continuous {
+                            Button("撤销键鼠控制") { session.setControl(false) }
+                        } else if session.controlRequest != nil {
+                            Button("允许本次会话持续控制") {
+                                if AXIsProcessTrusted() { session.grantContinuousControl() }
+                                else { session.setControl(false) }
+                            }
+                            .disabled(captureTask != nil)
+                            Button("仅观看") { session.setControl(false) }
+                        } else if session.viewing {
                             Button(session.control ? "撤销本次点击" : "批准一次点击") {
                                 if session.control {
                                     session.setControl(false)
@@ -91,6 +106,9 @@ struct BrowserHostView: View {
         .onReceive(NotificationCenter.default.publisher(for: SystemQuitHandler.dismissSheets)) { _ in
             if session.running { session.stop() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            injector?.releaseAll()
+        }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification)) { _ in
             if session.running { session.stop() }
         }
@@ -100,29 +118,20 @@ struct BrowserHostView: View {
         session.onStop = {
             captureTask?.cancel()
             captureTask = nil
-            injector?.releaseAll()
             injector = nil
             if let previous = capture {
                 capture = nil
                 Task { await previous.stop() }
             }
         }
+        session.onRelease = { injector?.releaseAll() }
+        session.onInput = inject
         session.onClick = { x, y in
-            guard let injector, let capture, !NSApp.isActive else { return }
-            guard CGDisplayIsActive(capture.displayID) != 0 else {
-                session.stop("共享显示器已断开")
-                return
-            }
-            injector.updateBounds(CGDisplayBounds(capture.displayID))
-            do {
-                for kind in [RemoteInput.Kind.down, .up] {
-                    var input = RemoteInput(kind: kind)
-                    input.x = x
-                    input.y = y
-                    _ = try injector.receiveImmediate(input, validated: true)
-                }
-            } catch {
-                session.stop(error.localizedDescription)
+            for kind in [RemoteInput.Kind.down, .up] {
+                var input = RemoteInput(kind: kind)
+                input.x = x
+                input.y = y
+                inject(input)
             }
         }
         var cfg = configuration
@@ -142,6 +151,20 @@ struct BrowserHostView: View {
             session.stop(error.localizedDescription)
         }
         configuration.pass = ""
+    }
+
+    private func inject(_ input: RemoteInput) {
+        guard let injector, let capture, !NSApp.isActive else { return }
+        guard CGDisplayIsActive(capture.displayID) != 0 else {
+            session.stop("共享显示器已断开")
+            return
+        }
+        injector.updateBounds(CGDisplayBounds(capture.displayID))
+        do {
+            _ = try injector.receiveImmediate(input, validated: true)
+        } catch {
+            session.stop(error.localizedDescription)
+        }
     }
 
     private func startCapture() {

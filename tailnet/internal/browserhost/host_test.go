@@ -4,8 +4,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/pion/webrtc/v4"
+	"golang.org/x/time/rate"
 )
 
 func TestSignalingListenerRejectsOverflowAndRecovers(t *testing.T) {
@@ -49,5 +53,37 @@ func TestSignalingListenerRejectsOverflowAndRecovers(t *testing.T) {
 		conn.Close()
 	case <-time.After(time.Second):
 		t.Fatal("released connection slot not reusable")
+	}
+}
+
+func TestContinuousInputRequiresCurrentGrantAndIsBounded(t *testing.T) {
+	var events []event
+	var stopped bool
+	s := session{
+		budget:     *rate.NewLimiter(0, 4),
+		emit:       func(e event) { events = append(events, e) },
+		stop:       func() { stopped = true },
+		viewing:    true,
+		control:    "one-click",
+		continuous: "current",
+	}
+	send := func(payload string) {
+		s.receive(webrtc.DataChannelMessage{IsString: true, Data: []byte(payload)})
+	}
+	send(`{"type":"input","grant":"one-click","input":{"kind":"keyDown","keyCode":0}}`)
+	send(`{"type":"input","grant":"previous","input":{"kind":"keyDown","keyCode":0}}`)
+	send(`{"type":"input","grant":"current","input":{"kind":"keyDown","keyCode":0}}`)
+	send(`{"type":"release","grant":"current"}`)
+	if len(events) != 2 || events[0].Type != "input" || events[1].Type != "release" || stopped {
+		t.Fatalf("unexpected input events: %v, stopped: %v", events, stopped)
+	}
+	send(`{"type":"input","grant":"current","input":{"kind":"keyDown","keyCode":0}}`)
+	if !stopped || len(events) != 2 {
+		t.Fatal("overflow reached the input sink")
+	}
+	stopped = false
+	send(strings.Repeat(" ", 385))
+	if !stopped {
+		t.Fatal("oversized input did not close the session")
 	}
 }

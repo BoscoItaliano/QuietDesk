@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>QuietDesk browser pairing</title>
+<title>QuietDesk browser control</title>
 <style>
   body { max-width: 48rem; margin: 3rem auto; padding: 0 1rem; font: 1rem system-ui; color-scheme: light dark }
   [hidden] { display: none !important }
@@ -10,13 +10,20 @@
   textarea, input:not([type=checkbox]) { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem }
   code { overflow-wrap: anywhere }
   video { display: block; width: 100%; height: auto }
-  button { padding: .5rem .8rem }
+  button, select { min-height: 44px; padding: .5rem .8rem }
+  :focus-visible { outline: 3px solid Highlight; outline-offset: 3px }
+  .actions { display: flex; flex-wrap: wrap; gap: .5rem }
+  #viewport { overflow: auto; max-height: 76vh; padding: 4px }
+  #video[data-zoom="150"] { width: 150% }
+  #video[data-zoom="200"] { width: 200% }
 </style>
-<h1>QuietDesk browser pairing</h1>
+<h1>QuietDesk browser control</h1>
+<p>Scan the QR displayed on the Mac with your device’s camera and open it on this trusted controller, or paste the host’s private invitation below and compare the fingerprint.</p>
 <label>Invitation from the host <textarea id="invite" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
 <label id="account-ticket" hidden>Account ticket from the browser directory
   <input id="account-token" type="password" autocomplete="off" spellcheck="false">
 </label>
+<p id="target-line" hidden>Target device <code id="target"></code></p>
 <p>Host fingerprint <code id="fingerprint"></code></p>
 <label><input id="verified" type="checkbox"> I scanned the QR on the Mac or compared this fingerprint with the Mac’s display.</label>
 <label id="save-trust"><input id="remember" type="checkbox"> Save this verified host on this controller.</label>
@@ -32,11 +39,28 @@
   <label>Username <input id="user" autocomplete="off"></label>
   <label>Password <input id="pass" type="password" autocomplete="off"></label>
 </details>
-<p>
-  <button id="connect" disabled>Pair</button>
+<p class="actions">
+  <button id="connect" disabled>Connect</button>
   <button id="end" disabled>End session</button>
 </p>
 <p id="status" role="status">Waiting for a host invitation.</p>
-<video id="video" autoplay muted playsinline aria-label="Shared Mac screen"></video>
+<section id="session" hidden aria-label="Remote session">
+  <p id="media" role="status"></p>
+  <div class="actions">
+    <button id="request-control" hidden disabled>Request keyboard and mouse</button>
+    <button id="view-only" hidden>Switch to viewing only</button>
+  </div>
+  <label>Screen zoom
+    <select id="zoom">
+      <option value="fit">Fit width</option>
+      <option value="150">150%</option>
+      <option value="200">200%</option>
+    </select>
+  </label>
+  <p id="input-help" hidden>Focus the shared screen to send keyboard and mouse input. Press Escape or Tab to leave the screen and release held inputs.</p>
+  <div id="viewport">
+    <video id="video" autoplay muted playsinline aria-label="Shared Mac screen" aria-describedby="input-help"></video>
+  </div>
+</section>
 <script src="controller.js" defer></script>
 </html>

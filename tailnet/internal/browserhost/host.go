@@ -19,6 +19,7 @@ import (
 	"github.com/pion/dtls/v3"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
+	"golang.org/x/time/rate"
 	"quietdesk/account/wire"
 )
 
@@ -31,34 +32,40 @@ var h264 = webrtc.RTPCodecCapability{
 }
 
 type event struct {
-	Type   string              `json:"type"`
-	Answer *wire.BrowserAnswer `json:"answer,omitempty"`
-	Pair   *invitation         `json:"pair,omitempty"`
-	X      *float64            `json:"x,omitempty"`
-	Y      *float64            `json:"y,omitempty"`
-	Grant  string              `json:"grant,omitempty"`
+	Type    string              `json:"type"`
+	Answer  *wire.BrowserAnswer `json:"answer,omitempty"`
+	Pair    *invitation         `json:"pair,omitempty"`
+	X       *float64            `json:"x,omitempty"`
+	Y       *float64            `json:"y,omitempty"`
+	Request string              `json:"request,omitempty"`
+	Grant   string              `json:"grant,omitempty"`
+	Input   json.RawMessage     `json:"input,omitempty"`
 }
 
 type signalRequest = wire.BrowserOffer
 
 type command struct {
-	Offer *wire.BrowserOffer `json:"offer"`
-	Type  string             `json:"type"`
-	Frame []byte             `json:"frame"`
-	Grant string             `json:"grant"`
+	Offer   *wire.BrowserOffer `json:"offer"`
+	Type    string             `json:"type"`
+	Frame   []byte             `json:"frame"`
+	Request string             `json:"request"`
+	Grant   string             `json:"grant"`
 }
 
 type session struct {
-	mu      sync.Mutex
-	emit    func(event)
-	stop    context.CancelFunc
-	track   *webrtc.TrackLocalStaticSample
-	channel *webrtc.DataChannel
-	claimed bool
-	ready   bool
-	viewing bool
-	control string
-	ended   bool
+	mu         sync.Mutex
+	emit       func(event)
+	stop       context.CancelFunc
+	track      *webrtc.TrackLocalStaticSample
+	channel    *webrtc.DataChannel
+	claimed    bool
+	ready      bool
+	viewing    bool
+	control    string
+	continuous string
+	requested  string
+	budget     rate.Limiter
+	ended      bool
 }
 
 func Run(dir string) error {
@@ -103,7 +110,7 @@ func Run(dir string) error {
 	}
 	encoder := json.NewEncoder(os.Stdout)
 	var output sync.Mutex
-	s := session{stop: cancel, emit: func(e event) {
+	s := session{budget: *rate.NewLimiter(180, 60), stop: cancel, emit: func(e event) {
 		output.Lock()
 		defer output.Unlock()
 		if err := encoder.Encode(e); err != nil {
@@ -339,19 +346,22 @@ func (s *session) attach(ch *webrtc.DataChannel) {
 		s.ready = true
 		s.emit(event{Type: "connected"})
 		_ = ch.SendText("waiting")
+		_ = ch.SendText("continuous-available")
 	})
 	ch.OnMessage(s.receive)
 }
 
 func (s *session) receive(message webrtc.DataChannelMessage) {
-	if !message.IsString || len(message.Data) > 120 {
+	if !message.IsString || len(message.Data) > 384 {
 		s.stop()
 		return
 	}
 	var input struct {
-		Type  string
-		Grant string
-		X, Y  *float64
+		Type    string
+		Grant   string
+		Request string
+		X, Y    *float64
+		Input   json.RawMessage
 	}
 	if err := json.Unmarshal(message.Data, &input); err != nil {
 		s.stop()
@@ -362,11 +372,29 @@ func (s *session) receive(message webrtc.DataChannelMessage) {
 	if s.ended {
 		return
 	}
+	if !s.budget.Allow() {
+		s.stop()
+		return
+	}
 	switch input.Type {
 	case "end":
-		s.ended, s.viewing, s.control = true, false, ""
+		s.ended, s.viewing, s.control, s.continuous = true, false, "", ""
 		_ = s.channel.SendText("ended")
 		time.AfterFunc(250*time.Millisecond, s.stop)
+	case "request-control":
+		if s.viewing && s.requested == "" && input.Request != "" {
+			s.requested, s.control = input.Request, ""
+			s.emit(event{Type: "request-control", Request: s.requested})
+		}
+	case "view-only":
+		if s.requested != "" && input.Request == s.requested {
+			s.emit(event{Type: "view-only", Request: s.requested})
+			s.clearControl()
+		}
+	case "input", "release":
+		if s.continuous != "" && input.Grant == s.continuous {
+			s.emit(event{Type: input.Type, Grant: s.continuous, Input: input.Input})
+		}
 	case "click":
 		if s.control == "" || input.Grant != s.control {
 			return
@@ -394,18 +422,37 @@ func (s *session) local(msg command) {
 			_ = s.channel.SendText("viewing")
 		}
 	case "control":
-		if s.viewing {
+		if s.viewing && s.continuous == "" && s.requested == "" {
 			s.control = msg.Grant
 			_ = s.channel.SendText("control:" + s.control)
 		}
+	case "continuous":
+		if s.viewing && s.requested != "" && msg.Request == s.requested && s.continuous == "" {
+			s.continuous = msg.Grant
+			_ = s.channel.SendText("continuous:" + s.continuous)
+		}
 	case "revoke":
-		s.control = ""
-		if s.viewing {
-			_ = s.channel.SendText("viewing")
+		if s.requested != msg.Request {
+			return
+		}
+		if msg.Request == "" {
+			s.control = ""
+			if s.viewing {
+				_ = s.channel.SendText("control-used")
+			}
+		} else {
+			s.clearControl()
 		}
 	case "frame":
 		if s.viewing && len(msg.Frame) > 0 {
 			_ = s.track.WriteSample(media.Sample{Data: msg.Frame, Duration: 100 * time.Millisecond})
 		}
+	}
+}
+
+func (s *session) clearControl() {
+	s.control, s.continuous, s.requested = "", "", ""
+	if s.viewing {
+		_ = s.channel.SendText("viewing")
 	}
 }

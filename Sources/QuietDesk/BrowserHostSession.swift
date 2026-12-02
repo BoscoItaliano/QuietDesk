@@ -92,6 +92,7 @@ final class BrowserHostPipe: @unchecked Sendable {
         let type: String
         var frame: Data?
         var grant: String?
+        var request: String?
     }
 
     private let input: FileHandle
@@ -108,12 +109,13 @@ final class BrowserHostPipe: @unchecked Sendable {
         queue.async { [self] in write(value) }
     }
 
-    func command(_ type: String, grant: String? = nil) {
-        guard commandSlots.wait(timeout: .now()) == .success else { return }
+    func command(_ type: String, grant: String? = nil, request: String? = nil) -> Bool {
+        guard commandSlots.wait(timeout: .now()) == .success else { return false }
         queue.async { [self] in
             defer { commandSlots.signal() }
-            write(Command(type: type, grant: grant))
+            write(Command(type: type, grant: grant, request: request))
         }
+        return true
     }
 
     func frame(_ data: Data) {
@@ -133,6 +135,42 @@ final class BrowserHostPipe: @unchecked Sendable {
 
 @MainActor
 final class BrowserHostSession: ObservableObject {
+    private struct BrowserInput: Decodable {
+        let kind: RemoteInput.Kind
+        let x: Double?
+        let y: Double?
+        let button: Int?
+        let keyCode: UInt16?
+        let flags: UInt64?
+        let deltaX: Double?
+        let deltaY: Double?
+        let clicks: Int?
+        let isRepeat: Bool?
+
+        func validatedInput() throws -> RemoteInput {
+            var input = RemoteInput(kind: kind)
+            input.flags = flags ?? 0
+            switch kind {
+            case .keyDown, .keyUp, .flags:
+                guard let keyCode else { throw DeskError.invalid("网页键盘输入缺少键码") }
+                input.keyCode = keyCode
+                input.isRepeat = isRepeat ?? false
+            case .move, .drag, .down, .up, .scroll:
+                guard let x, let y else { throw DeskError.invalid("网页指针输入缺少坐标") }
+                input.x = x
+                input.y = y
+                input.button = button ?? 0
+                input.clicks = clicks ?? 1
+                input.deltaX = deltaX ?? 0
+                input.deltaY = deltaY ?? 0
+            default:
+                throw DeskError.invalid("当前网页会话不支持此输入")
+            }
+            try input.validate()
+            return input
+        }
+    }
+
     private struct Event: Decodable {
         let type: String
         let pair: BrowserHostInvitation?
@@ -140,6 +178,8 @@ final class BrowserHostSession: ObservableObject {
         let x: Double?
         let y: Double?
         let grant: String?
+        let request: String?
+        let input: BrowserInput?
     }
 
     @Published private(set) var invitation: BrowserHostInvitation?
@@ -147,10 +187,14 @@ final class BrowserHostSession: ObservableObject {
     @Published private(set) var connected = false
     @Published private(set) var viewing = false
     @Published private(set) var control = false
+    @Published private(set) var continuous = false
+    @Published private(set) var controlRequest: String?
     @Published private(set) var status = ""
 
     var onClick: ((Double, Double) -> Void)?
     var onStop: (() -> Void)?
+    var onInput: ((RemoteInput) -> Void)?
+    var onRelease: (() -> Void)?
     private var process: Process?
     private var controlGrant: String?
     private var accountTask: Task<Void, Never>?
@@ -182,7 +226,7 @@ final class BrowserHostSession: ObservableObject {
         status = "正在创建邀请"
         pipe.send(configuration)
 
-        let events = AsyncStream<Event> { continuation in
+        let events = AsyncStream<Event>(bufferingPolicy: .bufferingOldest(128)) { continuation in
             DispatchQueue.global(qos: .utility).async {
                 let reader = output.fileHandleForReading
                 var pending = Data()
@@ -191,8 +235,13 @@ final class BrowserHostSession: ObservableObject {
                     if chunk.isEmpty { break }
                     pending.append(chunk)
                     while let newline = pending.firstIndex(of: 10) {
-                        if let event = try? JSONDecoder().decode(Event.self, from: pending[..<newline]) {
-                            continuation.yield(event)
+                        guard let event = try? JSONDecoder().decode(Event.self, from: pending[..<newline]) else {
+                            continuation.finish()
+                            return
+                        }
+                        if case .dropped = continuation.yield(event) {
+                            continuation.finish()
+                            return
                         }
                         pending.removeSubrange(...newline)
                     }
@@ -214,14 +263,44 @@ final class BrowserHostSession: ObservableObject {
         guard connected, !viewing, let writer else { return }
         viewing = true
         status = "已批准观看"
-        writer.command("view")
+        if !writer.command("view") { stop("网页会话繁忙，已结束") }
     }
 
     func setControl(_ enabled: Bool) {
         guard viewing else { return }
-        controlGrant = enabled ? UUID().uuidString : nil
-        control = enabled
-        writer?.command(enabled ? "control" : "revoke", grant: controlGrant)
+        if enabled {
+            guard controlRequest == nil, !continuous else { return }
+            controlGrant = UUID().uuidString
+            control = true
+            sendControl("control")
+        } else {
+            let request = controlRequest
+            clearControl(release: continuous)
+            if writer?.command("revoke", request: request) != true {
+                stop("网页会话繁忙，已结束")
+            }
+        }
+    }
+
+    func grantContinuousControl() {
+        guard viewing, controlRequest != nil, !continuous else { return }
+        controlGrant = UUID().uuidString
+        continuous = true
+        sendControl("continuous")
+    }
+
+    private func sendControl(_ command: String) {
+        if writer?.command(command, grant: controlGrant, request: controlRequest) != true {
+            stop("网页会话繁忙，已结束")
+        }
+    }
+
+    private func clearControl(release: Bool) {
+        if release { onRelease?() }
+        control = false
+        continuous = false
+        controlGrant = nil
+        controlRequest = nil
     }
 
     func stop(_ message: String = "网页会话已结束") {
@@ -239,13 +318,14 @@ final class BrowserHostSession: ObservableObject {
         running = false
         connected = false
         viewing = false
-        control = false
-        controlGrant = nil
+        clearControl(release: true)
         invitation = nil
         status = message
         let cleanup = onStop
         onStop = nil
         onClick = nil
+        onInput = nil
+        onRelease = nil
         cleanup?()
     }
 
@@ -312,8 +392,25 @@ final class BrowserHostSession: ObservableObject {
             invitation = nil
             connected = true
             status = "浏览器已配对，等待本机批准观看"
+        case "request-control":
+            clearControl(release: false)
+            controlRequest = event.request
+        case "view-only":
+            if controlRequest == event.request { clearControl(release: continuous) }
+        case "input", "release":
+            guard continuous, let controlGrant, event.grant == controlGrant else { return }
+            if event.type == "release" {
+                onRelease?()
+            } else {
+                do {
+                    guard let input = event.input else { throw DeskError.invalid("网页输入缺少事件") }
+                    onInput?(try input.validatedInput())
+                } catch {
+                    stop(error.localizedDescription)
+                }
+            }
         case "click":
-            guard let controlGrant, event.grant == controlGrant, let x = event.x, let y = event.y else { return }
+            guard control, let controlGrant, event.grant == controlGrant, let x = event.x, let y = event.y else { return }
             self.controlGrant = nil
             control = false
             onClick?(x, y)

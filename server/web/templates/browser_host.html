@@ -8,7 +8,7 @@
   {{range .Data.Targets}}
   <article>
     <h2>{{.Name}}</h2>
-    <p>控制器来源 <code>{{.Origin}}</code></p>
+    <p>请核对控制器来源。<a href="{{.Origin}}" target="_blank" rel="noopener noreferrer">打开网页控制器</a> <code>{{.Origin}}</code></p>
     <p>设备申报的指纹 <code>{{.Fingerprint}}</code></p>
     <form method="post" action="/me/browser">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">

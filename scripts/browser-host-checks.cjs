@@ -187,6 +187,16 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
         }
         console.log(mode, decoded);
         return {pin: pair.fingerprint, dtls: signed.answer.match(/^a=fingerprint:.*$/m)?.[0]};
+    } catch (error) {
+        console.error(await page.evaluate(async () => {
+            const video = document.querySelector("#video");
+            const stats = await window.checkPeer?.getStats();
+            const inbound = stats && [...stats.values()].find(report => report.type === "inbound-rtp" && report.kind === "video");
+            return {status: document.querySelector("#status").textContent, media: document.querySelector("#media").textContent,
+                width: video.videoWidth, ready: video.readyState, paused: video.paused,
+                packets: inbound?.packetsReceived, frames: inbound?.framesDecoded};
+        }).catch(() => ({})));
+        throw error;
     } finally {
         host?.stdin.end();
         await page.close();

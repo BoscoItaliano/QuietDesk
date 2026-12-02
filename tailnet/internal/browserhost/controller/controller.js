@@ -7,6 +7,7 @@ const encode = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).repl
 const digest = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
     byte => byte.toString(16).padStart(2, "0")).join("");
 const trustPrefix = "quietdesk.host.";
+const video = $("video");
 const accountPath = "/api/v1/browser/signal";
 let active;
 let pairing = false;
@@ -42,7 +43,9 @@ function updateConnect() {
 
 function inviteFromField() {
     const raw = $("invite").value.trim();
-    const invite = JSON.parse(new TextDecoder().decode(decode(raw)));
+    if (raw.length > 4096) throw new Error("Invitation is too large.");
+    const code = raw.startsWith(location.origin + "/#pair=") ? raw.slice(location.origin.length + 7) : raw;
+    const invite = JSON.parse(new TextDecoder().decode(decode(code)));
     const signal = new URL(invite.signal);
     if (invite.version !== version || invite.origin !== location.origin ||
         !/^[a-f0-9]{64}$/.test(invite.fingerprint) ||
@@ -65,12 +68,15 @@ function updateInvite() {
     $("account-ticket").hidden = true;
     $("connect").disabled = true;
     $("fingerprint").textContent = "";
+    $("target-line").hidden = true;
     if (!$("invite").value.trim()) return;
     try {
         const invite = inviteFromField();
         const saved = savedFingerprint(invite);
         $("account-ticket").hidden = !invite.target;
         $("fingerprint").textContent = invite.fingerprint;
+        $("target").textContent = invite.target || invite.fingerprint;
+        $("target-line").hidden = false;
         const trusted = saved === invite.fingerprint;
         $("verified").checked = trusted;
         $("save-trust").hidden = trusted;
@@ -78,8 +84,8 @@ function updateInvite() {
             ? "Host identity changed. Compare the new fingerprint with the Mac before pairing."
             : "Verify the Mac’s fingerprint before pairing.";
         updateConnect();
-    } catch (error) {
-        $("status").textContent = error.message;
+    } catch {
+        $("status").textContent = "Invitation is invalid, expired, or belongs to another controller origin.";
     }
 }
 
@@ -87,13 +93,19 @@ function finish(session, message, sendEnd = false) {
     if (active !== session) return;
     active = undefined;
     session.abort.abort();
-    if (session.account?.submitted) {
+    if (session.account) {
         void accountRequest(session.account, {close: true}, undefined, true).catch(() => {});
     }
-    if (sendEnd && session.channel.readyState === "open") session.channel.send('{"type":"end"}');
+    if (sendEnd && session.channel.readyState === "open") {
+        try { session.channel.send('{"type":"end"}'); } catch {}
+    }
     session.peer.close();
     clearTimeout(session.expiry);
-    $("video").srcObject = null;
+    clearTimeout(session.decodeDeadline);
+    resetInput(session);
+    video.srcObject = null;
+    video.removeAttribute("tabindex");
+    $("session").hidden = true;
     $("invite").disabled = false;
     $("invite").value = "";
     $("pass").value = "";
@@ -135,7 +147,6 @@ async function exchangeAccountOffer(session, offer) {
     const signal = session.abort.signal;
     const accepted = await accountRequest(session.account, {offer}, signal);
     if (!accepted.ok) throw new Error("Account signal rejected (" + accepted.status + ").");
-    session.account.submitted = true;
     while (!signal.aborted) {
         const response = await accountRequest(session.account, {}, signal);
         if (response.status !== 204) return response;
@@ -152,6 +163,10 @@ async function pair() {
     let session;
     try {
         const invite = inviteFromField();
+        const codecs = window.RTCRtpReceiver?.getCapabilities?.("video")?.codecs;
+        if (codecs && !codecs.some(codec => codec.mimeType.toLowerCase() === "video/h264")) {
+            throw new Error("This browser does not offer H.264 for WebRTC. Use a browser with H.264 support.");
+        }
         const account = invite.target ? {
             endpoint: invite.signal, route: invite.route, token: $("account-token").value.trim()
         } : undefined;
@@ -162,7 +177,8 @@ async function pair() {
             name: "ECDSA", namedCurve: "P-256", expires: Math.max(1, invite.expires * 1000 - Date.now())
         });
         const peer = new RTCPeerConnection({certificates: [certificate], iceServers, iceTransportPolicy: turn ? "relay" : "all"});
-        session = {peer, account, abort: new AbortController(), channel: peer.createDataChannel(version), control: ""};
+        session = {peer, account, abort: new AbortController(), channel: peer.createDataChannel(version),
+            control: "", keys: new Set(), buttons: new Set()};
         active = session;
         $("invite").disabled = true;
         $("invite").value = "";
@@ -170,33 +186,60 @@ async function pair() {
         $("pass").value = "";
         $("end").disabled = false;
         $("status").textContent = "Pairing…";
+        $("session").hidden = false;
+        updateSession(session);
         session.expiry = setTimeout(() => finish(session, "Session expired."), invite.expires * 1000 - Date.now());
         session.channel.onclose = () => finish(session, "Host ended the session.");
         session.channel.onmessage = ({data}) => {
+            if (active !== session || typeof data !== "string") return;
             if (data === "ended") {
                 finish(session, "Session ended.");
                 return;
             }
-            if (data.startsWith("control:")) {
+            if (session.ending) return;
+            if (data === "continuous-available") {
+                session.supportsControl = true;
+            } else if (data.startsWith("continuous:")) {
+                if (!session.request || session.releasing) return;
+                session.grant = data.slice("continuous:".length);
+                $("status").textContent = "Keyboard and mouse approved.";
+            } else if (data.startsWith("control:")) {
+                if (session.request) return;
                 session.control = data.slice("control:".length);
                 $("status").textContent = "One click approved on the shared screen.";
-                return;
-            }
-            const status = {
-                waiting: "Paired. Waiting for host viewing approval.",
-                viewing: "Viewing.",
-                "control-used": "Viewing."
-            }[data];
-            if (status) {
+            } else if (data === "viewing" || data === "control-used") {
+                if (!session.viewing && !frameReady()) {
+                    session.decodeDeadline = setTimeout(() => {
+                        if (!frameReady()) {
+                            session.decodeDelayed = true;
+                            updateSession(session);
+                        }
+                    }, 12000);
+                }
+                session.viewing = true;
                 session.control = "";
-                $("status").textContent = status;
+                if (data === "viewing") {
+                    resetInput(session);
+                    session.grant = session.request = undefined;
+                    session.releasing = false;
+                }
+                if (!session.request) $("status").textContent = "Viewing.";
+            } else if (data === "waiting") {
+                $("status").textContent = "Paired. Waiting for host viewing approval.";
             }
+            const returnFocus = document.activeElement === $("view-only") && !session.request;
+            updateSession(session);
+            if (returnFocus) $("request-control").focus();
         };
         peer.onconnectionstatechange = () => {
             if (["failed", "disconnected"].includes(peer.connectionState)) finish(session, "WebRTC connection ended.");
         };
         peer.addTransceiver("video", {direction: "recvonly"});
-        peer.ontrack = ({track}) => { $("video").srcObject = new MediaStream([track]); };
+        peer.ontrack = ({track}) => {
+            if (active !== session) return;
+            video.srcObject = new MediaStream([track]);
+            void video.play().catch(() => {});
+        };
         await peer.setLocalDescription(await peer.createOffer());
         await gather(peer, session.abort.signal);
         const sdp = peer.localDescription.sdp;
@@ -276,27 +319,219 @@ $("forget").onclick = () => {
 refreshSavedHosts();
 $("connect").onclick = pair;
 $("end").onclick = () => {
-    if (!active) return;
     const session = active;
-    if (session.channel.readyState !== "open") {
+    if (!session) return;
+    if (!send(session, {type: "end"})) {
         finish(session, "Session ended.");
         return;
     }
-    session.control = "";
-    $("video").srcObject = null;
+    session.ending = true;
+    resetInput(session);
+    video.srcObject = null;
     $("end").disabled = true;
-    session.channel.send('{"type":"end"}');
+    $("session").hidden = true;
     setTimeout(() => finish(session, "Session ended."), 1500);
 };
 window.addEventListener("pagehide", () => { if (active) finish(active, "Session ended.", true); });
-$("video").onclick = event => {
-    if (!event.isTrusted || !active?.control || !$("video").videoWidth) return;
-    const rect = $("video").getBoundingClientRect();
-    const grant = active.control;
-    active.control = "";
-    active.channel.send(JSON.stringify({type: "click", grant, x: (event.clientX - rect.left) / rect.width,
-        y: (event.clientY - rect.top) / rect.height}));
+
+function frameReady() {
+    return video.videoWidth > 0 && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+}
+
+function updateSession(session) {
+    const mediaStatus = frameReady() ? "H.264 ready" : session.decodeDelayed
+        ? "No decoded frame. Check browser H.264 support and the host connection."
+        : session.viewing ? "Waiting for a decoded H.264 frame" : "Waiting for host approval";
+    const media = "Video · " + mediaStatus + " | Audio · unavailable";
+    if ($("media").textContent !== media) $("media").textContent = media;
+    $("request-control").hidden = !session.supportsControl || !!session.request;
+    $("request-control").disabled = !session.viewing || !frameReady();
+    $("view-only").hidden = !session.request;
+    $("view-only").disabled = !!session.releasing;
+    $("input-help").hidden = !session.grant;
+    video.tabIndex = session.grant ? 0 : -1;
+}
+
+function send(session, message) {
+    if (session.channel.readyState !== "open") return false;
+    try {
+        if (session.channel.bufferedAmount <= 16 * 1024) {
+            session.channel.send(JSON.stringify(message));
+            return true;
+        }
+    } catch {}
+    finish(session, "The input connection ended.");
+    return false;
+}
+
+$("request-control").onclick = () => {
+    const session = active;
+    if (!session || $("request-control").disabled || session.request) return;
+    const request = crypto.randomUUID();
+    if (!send(session, {type: "request-control", request})) return;
+    session.request = request;
+    session.control = "";
+    $("status").textContent = "Waiting for host keyboard and mouse approval.";
+    updateSession(session);
+    $("view-only").focus();
 };
+$("view-only").onclick = () => {
+    const session = active;
+    if (!session?.request || session.releasing) return;
+    if (!send(session, {type: "view-only", request: session.request})) return;
+    resetInput(session);
+    session.grant = undefined;
+    session.releasing = true;
+    $("status").textContent = "Switching to viewing only…";
+    updateSession(session);
+};
+$("zoom").onchange = event => { video.dataset.zoom = event.target.value; };
+for (const event of ["loadeddata", "resize", "emptied"]) {
+    video.addEventListener(event, () => { if (active && !active.ending) updateSession(active); });
+}
+video.ondragstart = event => event.preventDefault();
+video.oncontextmenu = event => { if (active?.grant) event.preventDefault(); };
+
+function point(event, clamp = false) {
+    const rect = video.getBoundingClientRect();
+    if (!rect.width || !rect.height || !frameReady()) return null;
+    const x = (event.clientX - rect.left) / rect.width;
+    const y = (event.clientY - rect.top) / rect.height;
+    if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
+    return {x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y))};
+}
+
+video.onclick = event => {
+    const session = active;
+    if (!event.isTrusted || !session?.control || event.button !== 0) return;
+    const location = point(event);
+    if (!location) return;
+    const grant = session.control;
+    session.control = "";
+    send(session, {type: "click", grant, ...location});
+};
+
+const keyCodes = {
+    KeyA: 0, KeyS: 1, KeyD: 2, KeyF: 3, KeyH: 4, KeyG: 5, KeyZ: 6, KeyX: 7, KeyC: 8, KeyV: 9,
+    KeyB: 11, KeyQ: 12, KeyW: 13, KeyE: 14, KeyR: 15, KeyY: 16, KeyT: 17, Digit1: 18, Digit2: 19,
+    Digit3: 20, Digit4: 21, Digit6: 22, Digit5: 23, Equal: 24, Digit9: 25, Digit7: 26, Minus: 27,
+    Digit8: 28, Digit0: 29, BracketRight: 30, KeyO: 31, KeyU: 32, BracketLeft: 33, KeyI: 34,
+    KeyP: 35, Enter: 36, KeyL: 37, KeyJ: 38, Quote: 39, KeyK: 40, Semicolon: 41, Backslash: 42,
+    Comma: 43, Slash: 44, KeyN: 45, KeyM: 46, Period: 47, Space: 49, Backquote: 50, Backspace: 51,
+    MetaRight: 54, MetaLeft: 55, ShiftLeft: 56, AltLeft: 58, ControlLeft: 59, ShiftRight: 60,
+    AltRight: 61, ControlRight: 62, NumpadDecimal: 65, NumpadMultiply: 67, NumpadAdd: 69,
+    NumpadDivide: 75, NumpadEnter: 76, NumpadSubtract: 78, NumpadEqual: 81, Numpad0: 82,
+    Numpad1: 83, Numpad2: 84, Numpad3: 85, Numpad4: 86, Numpad5: 87, Numpad6: 88, Numpad7: 89,
+    Numpad8: 91, Numpad9: 92, F5: 96, F6: 97, F7: 98, F3: 99, F8: 100, F9: 101, F11: 103,
+    F10: 109, F12: 111, Home: 115, PageUp: 116, Delete: 117, F4: 118, End: 119, F2: 120,
+    PageDown: 121, F1: 122, ArrowLeft: 123, ArrowRight: 124, ArrowDown: 125, ArrowUp: 126
+};
+const modifiers = {
+    ShiftLeft: 0x20002, ShiftRight: 0x20004, ControlLeft: 0x40001, ControlRight: 0x42000,
+    AltLeft: 0x80020, AltRight: 0x80040, MetaLeft: 0x100008, MetaRight: 0x100010
+};
+const flags = session => Array.from(session.keys).reduce((mask, key) => mask | (modifiers[key] || 0), 0);
+function sendInput(session, input) {
+    return send(session, {type: "input", grant: session.grant, input: {...input, flags: flags(session)}});
+}
+
+function resetInput(session) {
+    cancelAnimationFrame(session.motion);
+    session.motion = 0;
+    session.keys.clear();
+    session.buttons.clear();
+    const pointer = session.pointer;
+    session.pointer = undefined;
+    if (pointer !== undefined && video.hasPointerCapture(pointer)) video.releasePointerCapture(pointer);
+}
+
+function releaseInput() {
+    const session = active;
+    if (!session?.grant || (!session.keys.size && !session.buttons.size && !session.motion)) return;
+    resetInput(session);
+    send(session, {type: "release", grant: session.grant});
+}
+
+video.onblur = releaseInput;
+function leaveScreen() {
+    releaseInput();
+    video.blur();
+}
+window.addEventListener("blur", leaveScreen);
+document.addEventListener("visibilitychange", () => { if (document.hidden) leaveScreen(); });
+video.addEventListener("compositionstart", releaseInput);
+function inputSession(event) {
+    if (event.isTrusted && active?.grant && !document.hidden && document.activeElement === video) return active;
+}
+function keyEvent(event) {
+    const session = inputSession(event);
+    if (!session) return;
+    if (event.code === "Escape") {
+        event.preventDefault();
+        $("view-only").focus();
+        return;
+    }
+    if (event.isComposing || event.keyCode === 229 || !Object.hasOwn(keyCodes, event.code)) return;
+    event.preventDefault();
+    const down = event.type === "keydown";
+    if (down) session.keys.add(event.code);
+    else if (!session.keys.delete(event.code)) return;
+    sendInput(session, {kind: modifiers[event.code] ? "flags" : down ? "keyDown" : "keyUp",
+        keyCode: keyCodes[event.code], isRepeat: event.repeat});
+}
+video.onkeydown = video.onkeyup = keyEvent;
+
+const buttons = [0, 2, 1];
+function mouseButton(event, down) {
+    const session = inputSession(event);
+    const button = buttons[event.button];
+    if (!session || button === undefined) return;
+    const location = point(event, !down);
+    if (!location || (!down && !session.buttons.has(button))) return;
+    cancelAnimationFrame(session.motion);
+    session.motion = 0;
+    if (down) session.buttons.add(button);
+    else session.buttons.delete(button);
+    const clicks = Math.max(1, Math.min(3, event.detail));
+    sendInput(session, {kind: down ? "down" : "up", button, clicks, ...location});
+}
+video.onpointerdown = event => {
+    if (!event.isTrusted || !active?.grant || event.pointerType !== "mouse") return;
+    video.focus({preventScroll: true});
+    active.pointer = event.pointerId;
+    video.setPointerCapture(event.pointerId);
+};
+// Mouse events also report individual button changes when multiple buttons share a pointer.
+video.onmousedown = event => mouseButton(event, true);
+window.addEventListener("mouseup", event => mouseButton(event, false));
+video.onpointercancel = releaseInput;
+video.onlostpointercapture = () => {
+    if (active?.buttons.size) releaseInput();
+};
+video.onpointermove = event => {
+    const session = inputSession(event);
+    if (!session || event.pointerType !== "mouse") return;
+    const location = point(event, !!session.buttons.size);
+    if (!location) return;
+    session.location = location;
+    if (session.motion) return;
+    session.motion = requestAnimationFrame(() => {
+        session.motion = 0;
+        const button = session.buttons.values().next().value;
+        sendInput(session, {kind: button === undefined ? "move" : "drag", button, ...session.location});
+    });
+};
+video.addEventListener("wheel", event => {
+    const session = inputSession(event);
+    if (!session || event.ctrlKey) return;
+    const location = point(event);
+    if (!location) return;
+    event.preventDefault();
+    const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? video.clientHeight : 1;
+    const pixels = delta => Math.max(-3000, Math.min(3000, -delta * scale));
+    sendInput(session, {kind: "scroll", ...location, deltaX: pixels(event.deltaX), deltaY: pixels(event.deltaY)});
+}, {passive: false});
+
 function readInvitationFragment() {
     if (!location.hash.startsWith("#pair=")) return;
     const code = location.hash.slice(6);
