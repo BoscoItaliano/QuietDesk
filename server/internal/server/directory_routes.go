@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +74,11 @@ func (s *Services) startOrganizationNotices(ctx context.Context) {
 func (s *Services) directory(w http.ResponseWriter, r *http.Request) {
 	actor, _ := auth.DeviceActor(r.Context())
 	reply, err := s.Presence.Directory(r.Context(), actor)
+	if r.URL.Query().Get(wire.LinuxDevicesQuery) != "1" {
+		reply.Devices = slices.DeleteFunc(reply.Devices, func(device wire.DirectoryDevice) bool {
+			return device.Platform == wire.PlatformLinux
+		})
+	}
 	s.reply(w, http.StatusOK, reply, err)
 }
 
@@ -128,7 +135,22 @@ func (s *Services) pollEvents(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, wire.CodeUnavailable, "服务暂不可用")
 		return
 	}
+	if query.Get(wire.LinuxDevicesQuery) != "1" {
+		reply.Events = slices.DeleteFunc(reply.Events, linuxDeviceEvent)
+	}
 	s.reply(w, http.StatusOK, reply, err)
+}
+
+func linuxDeviceEvent(event wire.Event) bool {
+	switch event.Type {
+	case wire.EventNewDevice, wire.EventDeviceApproval:
+		var details struct {
+			Platform string `json:"platform"`
+		}
+		return json.Unmarshal(event.Data, &details) == nil && details.Platform == wire.PlatformLinux
+	default:
+		return false
+	}
 }
 
 func (s *Services) auditSession(w http.ResponseWriter, r *http.Request) {

@@ -508,3 +508,28 @@ func TestConcurrentSignedLongPollsAndPresenceReports(t *testing.T) {
 		t.Fatalf("presence concurrency result: rev %d, devices %d, waiting %d", dir.Rev, len(dir.Devices), f.service.EventStream.Waiting())
 	}
 }
+
+func TestLinuxRegistrationKeepsLegacyDirectoryAndCursorUsable(t *testing.T) {
+	f := newFixture(t, false)
+	f.create("linux-directory")
+	legacy, linux := f.device(), f.device()
+	f.logIn(legacy, "linux-directory")
+	cursor := currentCursor(t, legacy)
+	linux.Device.Platform = wire.PlatformLinux
+	f.logIn(linux, "linux-directory")
+
+	optIn := wire.LinuxDevicesQuery + "=1"
+	legacyDirectory := signed[wire.DirectoryResponse](t, legacy, http.MethodGet, "/devices", nil, http.StatusOK)
+	newDirectory := signed[wire.DirectoryResponse](t, legacy, http.MethodGet, "/devices?"+optIn, nil, http.StatusOK)
+	if len(legacyDirectory.Devices) != 1 || len(newDirectory.Devices) != 2 ||
+		directoryMember(t, newDirectory, linux.Device.UUID).Platform != wire.PlatformLinux || legacyDirectory.Rev != newDirectory.Rev {
+		t.Fatal("legacy and opted-in directory projections do not agree")
+	}
+	path := eventPath(cursor, 0)
+	legacyEvents := signed[wire.EventsResponse](t, legacy, http.MethodGet, path, nil, http.StatusOK)
+	newEvents := signed[wire.EventsResponse](t, legacy, http.MethodGet, path+"&"+optIn, nil, http.StatusOK)
+	if len(legacyEvents.Events) != 1 || legacyEvents.Events[0].Type != wire.EventDirectoryChanged ||
+		len(newEvents.Events) != 2 || newEvents.Events[0].Type != wire.EventNewDevice || legacyEvents.Cursor != newEvents.Cursor {
+		t.Fatal("filtering Linux login events changed legacy directory invalidation or cursor")
+	}
+}

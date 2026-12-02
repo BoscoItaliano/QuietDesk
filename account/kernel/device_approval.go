@@ -113,7 +113,7 @@ func (k *Kernel) DeviceApprovals(ctx context.Context) (wire.DeviceApprovalsRespo
 		return wire.DeviceApprovalsResponse{}, err
 	}
 	var response wire.DeviceApprovalsResponse
-	err = k.deviceRequest(ctx, active, http.MethodGet, "/enroll/approvals", nil, &response)
+	err = k.deviceRequest(ctx, active, http.MethodGet, "/enroll/approvals?"+wire.LinuxDevicesQuery+"=1", nil, &response)
 	if err != nil {
 		return response, err
 	}
