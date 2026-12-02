@@ -205,7 +205,15 @@ impl Main {
             Some(_) => "机器身份未启用",
             None => "等待机器身份状态 · 首次安装可能需要重启 Windows",
         };
-        self.set_text(MACHINE_LOCAL, text);
+        let wake = live
+            .and_then(|status| {
+                status["wakeSite"].as_str().map(|site| {
+                    let issue = status["wakeIssue"].as_str().unwrap_or("本机代发已配置");
+                    format!(" · {issue}（{site}）")
+                })
+            })
+            .unwrap_or_default();
+        self.set_text(MACHINE_LOCAL, &format!("{text}{wake}"));
         let text = match DesktopLease::acquire().initial_status() {
             Err(wait) => wait.message(),
             Ok(()) if !self.account_share.sharing => "当前用户会话 · 桌面共享未开启",
@@ -666,7 +674,10 @@ impl Main {
             .is_some_and(|state| state.devices.iter().any(|peer| Some(peer.device.uuid) == wanted && peer.status == DeviceStatus::Connectable));
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_CONNECT), ready) };
         let book_ready = self.directory.available() && !self.directory.busy();
-        let _ = unsafe { EnableWindow(self.item(ACCOUNT_BOOK_EDIT), book_ready && wanted.is_some()) };
+        let wake_ready = self.account.get().and_then(|account| account.snapshot()).is_some_and(|state| {
+            state.server.features.wake_relay && state.devices.iter().any(|peer| Some(peer.device.uuid) == wanted && peer.managed_machine.is_some())
+        });
+        let _ = unsafe { EnableWindow(self.item(ACCOUNT_BOOK_EDIT), (book_ready || wake_ready) && wanted.is_some()) };
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_BOOK_GROUPS), book_ready) };
     }
 
@@ -689,9 +700,24 @@ impl Main {
         {
             self.alert(&error.message);
         }
+        if let Some((Action::Wake(target, _), Err(error))) = &account_reply
+            && target.current(&account)
+        {
+            self.alert(&error.message);
+        }
         if let Some((action, Ok(reply))) = account_reply {
             match action {
                 Action::Update | Action::IdSetting => {}
+                Action::Wake(target, action) => {
+                    if target.current(&account) {
+                        self.modal_prompt_open.store(true, Ordering::Release);
+                        let choice = target.show(self.window, &reply, action);
+                        self.modal_prompt_open.store(false, Ordering::Release);
+                        if let Some((action, params)) = choice {
+                            target.request(&mut self.account_ui, account.clone(), action, params);
+                        }
+                    }
+                }
                 Action::Machine(owner) => {
                     if account.snapshot().and_then(|state| state.membership()).as_ref() == Some(&owner) {
                         if let Some(id) = reply["id"].as_str() {
@@ -1526,24 +1552,37 @@ impl Main {
         if matches!(id, ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS) {
             let Some(account) = self.account.get() else { return };
             let Some(state) = account.snapshot() else { return };
-            if !self.directory.available() || self.directory.busy() || state.membership().map(|member| (member, state.directory_epoch)) != self.directory_member
-            {
+            let Some(owner) = state.membership() else { return };
+            if Some((owner.clone(), state.directory_epoch)) != self.directory_member {
                 return;
             }
             self.modal_prompt_open.store(true, Ordering::Release);
-            if id == ACCOUNT_BOOK_GROUPS {
+            let book_ready = self.directory.available() && !self.directory.busy();
+            if id == ACCOUNT_BOOK_GROUPS && book_ready {
                 self.directory.groups(self.window, &account, state.devices.iter().map(|peer| (peer.device.uuid, peer.managed_machine.as_ref().map(|m| m.id))));
-            } else if let Some(uuid) = self.account_selected(ACCOUNT_MINE)
+            } else if id == ACCOUNT_BOOK_EDIT
+                && let Some(uuid) = self.account_selected(ACCOUNT_MINE)
                 && let Some(peer) = state.devices.iter().find(|peer| peer.device.uuid == uuid)
             {
                 if let Some(machine) = &peer.managed_machine {
-                    let action = super::device_directory::choose(self.window, "设备资料", &["个人设备资料", "受管机器资料"]);
-                    match action {
-                        Some(0) => self.directory.edit(self.window, &account, "personal", uuid),
-                        Some(1) => self.directory.edit(self.window, &account, "machine", machine.id),
+                    let mut labels = Vec::new();
+                    if book_ready {
+                        labels.extend(["个人设备资料", "受管机器资料"]);
+                    }
+                    if state.server.features.wake_relay {
+                        labels.push("站点唤醒");
+                    }
+                    let choice = (!labels.is_empty()).then(|| super::device_directory::choose(self.window, "设备操作", &labels)).flatten();
+                    match choice.map(|index| labels[index]) {
+                        Some("个人设备资料") => self.directory.edit(self.window, &account, "personal", uuid),
+                        Some("受管机器资料") => self.directory.edit(self.window, &account, "machine", machine.id),
+                        Some("站点唤醒") => {
+                            let target = super::site_wake::Target { owner, epoch: state.directory_epoch, machine: machine.id, name: peer.device.name.clone() };
+                            target.request(&mut self.account_ui, account.clone(), "inspect", json!({}));
+                        }
                         _ => {}
                     }
-                } else {
+                } else if book_ready {
                     self.directory.edit(self.window, &account, "personal", uuid);
                 }
             }

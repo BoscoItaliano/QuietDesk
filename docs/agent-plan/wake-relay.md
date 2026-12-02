@@ -68,8 +68,9 @@ operations are:
   This is the signed `POST /api/v1/wake/runtime` entry point
   (`Kernel.WakeMachine`) for an approved platform-owned runtime. Use it only
   with a local sender that can pin egress to the configured site interface.
-  Windows can call the owner/runtime bridge. Windows relay egress needs its
-  own adapter and acceptance before offering that role.
+  Windows uses the managed service and its protected confirmed machine
+  credential. Android can request wake from its device directory while in the
+  foreground. It has no managed wake relay runtime.
 
 A runtime request with no `id` atomically claims one pending job for that
 proxy/version. Only the first claim returns the enrolled MAC and a relative
@@ -91,6 +92,26 @@ The service consumes it within the same job's deadline and checks the target
 machine identity and version. The proxy, an old presence snapshot and a
 heartbeat recorded before the receipt cannot complete the job. An older target
 that does not echo the challenge leaves the job at sent until timeout.
+
+### Windows managed service
+
+In the device directory, open **Device actions → Site wake** for a confirmed
+machine. Site settings create or assign a site and authorize a known agent by
+machine UUID with the target MAC. The server returns site memberships and
+registrations. The local agent configuration is checked on the relay machine.
+
+On the authorized Windows relay, with the managed service running, an
+administrator can submit
+`QuietDeskMachine.exe wake-enable <site-uuid> "<interface-name>"`.
+`QuietDeskMachine.exe status` reports the selected site and any local issue.
+The interface must be up, support broadcast, have one usable IPv4 address and
+have a Windows network identity. The service retains the interface GUID, network
+GUID, source address and directed broadcast in its protected enrollment state.
+Changing the local binding pauses polling until the configured network returns
+or an administrator explicitly binds the replacement. Egress uses Winsock
+`IP_PKTINFO` to set the interface and source address for the directed broadcast.
+`QuietDeskMachine.exe wake-disable` stops local dispatch. Revoke the target's
+owner authorization as well when removing the relay from a site.
 
 ## Migration and verification
 

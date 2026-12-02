@@ -28,6 +28,9 @@ type Response struct {
 }
 
 type Bridge struct {
+	wakeMu       sync.Mutex
+	wakeSession  context.Context
+	wakeAttempts map[string]ownerWakeAttempt
 	mu           sync.Mutex
 	options      kernel.Options
 	current      *kernel.Kernel
@@ -138,6 +141,10 @@ func (b *Bridge) Dispatch(ctx context.Context, request Request) Response {
 	b.mu.Unlock()
 	if current == nil {
 		return reply(request.ID, nil, kernel.Error{Code: "not_started", Message: "账号内核尚未启动"})
+	}
+	if request.Op == "directory.wake" {
+		result, err := b.deviceWake(ctx, current, request)
+		return reply(request.ID, result, err)
 	}
 	if strings.HasPrefix(request.Op, "directory.book.") {
 		result, err := b.deviceDirectory(ctx, current, request)

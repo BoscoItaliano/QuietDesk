@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"quietdesk/account/kernel"
 	"quietdesk/account/managed"
 )
 
@@ -33,9 +34,9 @@ func main() {
 
 func run(base string, args []string) error {
 	r := managed.Runtime{Private: filepath.Join(base, "Private"), Control: filepath.Join(base, "Control"),
-		Public: filepath.Join(base, "Public"), Seal: protect, Open: unprotect}
+		Public: filepath.Join(base, "Public"), Seal: protect, Open: unprotect, WakeBinding: kernel.WindowsWakeBinding}
 	if len(args) == 0 {
-		return errors.New("specify provision, prove, status, or disable")
+		return errors.New("specify provision, prove, status, disable, wake-enable, or wake-disable")
 	}
 	switch args[0] {
 	case "--init":
@@ -72,9 +73,14 @@ func run(base string, args []string) error {
 			return errors.New("invalid reservation version")
 		}
 		command.Machine, command.Version = args[1], version
-	case "disable":
+	case "wake-enable":
+		if len(args) != 3 {
+			return errors.New("usage: wake-enable site-UUID interface-name")
+		}
+		command.Site, command.Interface = args[1], args[2]
+	case "disable", "wake-disable":
 		if len(args) != 1 {
-			return errors.New("usage: disable")
+			return errors.New("usage: " + command.Action)
 		}
 	default:
 		return errors.New("unknown machine command")

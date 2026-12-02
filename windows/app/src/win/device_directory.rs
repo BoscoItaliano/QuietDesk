@@ -222,17 +222,12 @@ impl Directory {
     fn fields(&self, parent: HWND, group: bool, current: &Value) -> Option<Value> {
         let mut fields = Fields {
             group,
+            title: if group { "分组名称" } else { "设备别名" },
             name: current[if group { "name" } else { "alias" }].as_str().unwrap_or_default().to_owned(),
             tags: tags(current).collect::<Vec<_>>().join("\r\n"),
             pinned: current["pinned"] == true,
         };
-        let instance = unsafe { GetModuleHandleW(None) }.ok()?;
-        let result = unsafe {
-            DialogBoxParamW(Some(instance.into()), PCWSTR(206usize as _), Some(parent), Some(edit_proc), LPARAM(std::ptr::from_mut(&mut fields) as isize))
-        };
-        if result != IDOK.0 as isize {
-            return None;
-        }
+        run_editor(parent, &mut fields)?;
         if group {
             return Some(json!({"name":fields.name}));
         }
@@ -281,9 +276,23 @@ fn summary(entry: &Value) -> String {
 
 struct Fields {
     group: bool,
+    title: &'static str,
     name: String,
     tags: String,
     pinned: bool,
+}
+
+pub(super) fn prompt(parent: HWND, title: &'static str, initial: &str) -> Option<String> {
+    let mut fields = Fields { title, group: true, name: initial.to_owned(), tags: String::new(), pinned: false };
+    run_editor(parent, &mut fields)?;
+    Some(fields.name)
+}
+
+fn run_editor(parent: HWND, fields: &mut Fields) -> Option<()> {
+    let instance = unsafe { GetModuleHandleW(None) }.ok()?;
+    let result =
+        unsafe { DialogBoxParamW(Some(instance.into()), PCWSTR(206usize as _), Some(parent), Some(edit_proc), LPARAM(std::ptr::from_mut(fields) as isize)) };
+    (result == IDOK.0 as isize).then_some(())
 }
 
 unsafe extern "system" fn edit_proc(dialog: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
@@ -292,8 +301,8 @@ unsafe extern "system" fn edit_proc(dialog: HWND, message: u32, wparam: WPARAM, 
             WM_INITDIALOG => {
                 SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam.0);
                 let fields = &*(lparam.0 as *const Fields);
-                let title = if fields.group { "分组名称" } else { "设备别名" };
-                let _ = SetDlgItemTextW(dialog, 510, PCWSTR(wide(title).as_ptr()));
+                let _ = SetWindowTextW(dialog, PCWSTR(wide(fields.title).as_ptr()));
+                let _ = SetDlgItemTextW(dialog, 510, PCWSTR(wide(fields.title).as_ptr()));
                 let _ = SetDlgItemTextW(dialog, 501, PCWSTR(wide(&fields.name).as_ptr()));
                 let _ = SetDlgItemTextW(dialog, 502, PCWSTR(wide(&fields.tags).as_ptr()));
                 use windows::Win32::UI::Controls::EM_SETLIMITTEXT;

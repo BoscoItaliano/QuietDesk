@@ -42,6 +42,7 @@ mod relative_mouse;
 mod relay_dialog;
 mod session_tools;
 pub mod settings;
+mod site_wake;
 mod tailnet;
 pub mod ui;
 pub mod update;

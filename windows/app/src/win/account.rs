@@ -126,6 +126,7 @@ pub(super) struct Features {
     pub reports: bool,
     pub managed_machines: bool,
     pub address_book: bool,
+    pub wake_relay: bool,
     pub mail_configured: Option<bool>,
 }
 

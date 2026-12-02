@@ -137,7 +137,7 @@ public final class DeviceDirectory {
         return groups;
     }
 
-    public void openDevice(MobileUi ui, JSONObject device) {
+    public void openDevice(MobileUi ui, JSONObject device, Runnable wake) {
         List<String> labels = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
         String id = device.optString("uuid");
@@ -147,6 +147,10 @@ public final class DeviceDirectory {
         if (!machine.isEmpty()) {
             labels.add("编辑受管机器资料");
             actions.add(() -> editor(ui, "machine", machine, "受管机器"));
+        }
+        if (wake != null) {
+            labels.add("站点唤醒");
+            actions.add(wake);
         }
         String token = token();
         ui.alert().setTitle(title(id, device.optString("name"))).setItems(labels.toArray(new String[0]),

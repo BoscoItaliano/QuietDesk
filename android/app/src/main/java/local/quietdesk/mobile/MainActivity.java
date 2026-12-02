@@ -50,6 +50,7 @@ import local.quietdesk.mobile.account.AccountLinesDialog;
 import local.quietdesk.mobile.account.AccountAddress;
 import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.account.DeviceDirectory;
+import local.quietdesk.mobile.account.SiteWake;
 import local.quietdesk.mobile.files.AccountFilesActivity;
 import local.quietdesk.mobile.qr.QrScannerActivity;
 import local.quietdesk.mobile.session.SessionActivity;
@@ -88,11 +89,13 @@ public final class MainActivity extends Activity {
     private TextView devicesHeading;
     private View accountLineSettings;
     private DeviceDirectory directory;
+    private SiteWake siteWake;
     private final AccountManager.Listener accountListener = (state, error) -> {
         if (accountLineSettings != null) {
             accountLineSettings.setVisibility("loggedIn".equals(state.optString("phase")) ? View.VISIBLE : View.GONE);
         }
         directory.reconcile(state);
+        siteWake.reconcile(state);
         renderLists();
     };
     private LinearLayout bottomBar;
@@ -146,11 +149,25 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         if (directory == null) directory = new DeviceDirectory(this, this::renderLists);
+        if (siteWake == null) siteWake = new SiteWake(this);
         lanDiscovery.start();
         AccountManager.get(this).addListener(accountListener);
         renderLists();
         HostCaptureService.addListener(sharingListener);
         AndroidUpdater.maybeAutoCheckWhenIdle(this);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        siteWake.resume(AccountManager.get(this).state());
+        renderLists();
+    }
+
+    @Override
+    protected void onPause() {
+        siteWake.stop();
+        super.onPause();
     }
 
     @Override
@@ -499,6 +516,7 @@ public final class MainActivity extends Activity {
         addSpaced(accountSection, sectionTitle("我的设备"), 14);
         LinearLayout rows = group();
         JSONArray devices = state.optJSONArray("devices");
+        long epoch = state.optLong("directoryEpoch");
         if (directory.available()) {
             Button groups = ui.button("地址簿与分组", false);
             groups.setOnClickListener(view -> directory.openGroups(ui, devices));
@@ -541,6 +559,7 @@ public final class MainActivity extends Activity {
                     + (labels.isEmpty() ? "" : " · " + labels) + (managed.isEmpty() ? "" : " · 受管机器 " + managed);
             View row = detailRow(Icon.MONITOR, title, subtitle,
                     connectable ? ui.success : ui.muted, Icon.CHEVRON, v -> {
+                        if (epoch != AccountManager.get(this).state().optLong("directoryEpoch")) return;
                         if (connectable) {
                             String recordId = savedRecord != null && AccountAddress.deviceId(savedRecord.address) == nid
                                     ? savedRecord.id : null;
@@ -563,9 +582,13 @@ public final class MainActivity extends Activity {
                     .putExtra(AccountFilesActivity.EXTRA_PEER, uuid)
                     .putExtra(AccountFilesActivity.EXTRA_NAME, title)));
             item.addView(files, new LinearLayout.LayoutParams(WRAP, WRAP));
-            if (directory.available()) {
-                ImageView more = ui.iconButton(Icon.MORE, title + "的地址簿操作");
-                more.setOnClickListener(view -> directory.openDevice(ui, device));
+            if (directory.available() || siteWake.available(device)) {
+                ImageView more = ui.iconButton(Icon.MORE, title + "的设备操作");
+                more.setOnClickListener(view -> {
+                    if (epoch != AccountManager.get(this).state().optLong("directoryEpoch")) return;
+                    if (!directory.available()) { siteWake.open(ui, device); return; }
+                    directory.openDevice(ui, device, siteWake.available(device) ? () -> siteWake.open(ui, device) : null);
+                });
                 item.addView(more, new LinearLayout.LayoutParams(dp(48), dp(48)));
             }
             addRow(rows, item);
