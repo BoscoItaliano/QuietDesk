@@ -34,15 +34,28 @@ cat > "$bundle/Info.plist" <<PLIST
 <key>MinimumOSVersion</key><string>17.0</string>
 <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
 <key>UILaunchScreen</key><dict/>
+<key>UIApplicationSceneManifest</key><dict>
+    <key>UIApplicationSupportsMultipleScenes</key><false/>
+    <key>UISceneConfigurations</key><dict>
+        <key>UIWindowSceneSessionRoleApplication</key><array><dict>
+            <key>UISceneConfigurationName</key><string>RWP36</string>
+            <key>UISceneDelegateClassName</key><string>RWP36FixtureSceneDelegate</string>
+        </dict></array>
+    </dict>
+</dict>
 </dict></plist>
 PLIST
 cp protocol/fixtures/rwp-33/rust.json "$bundle/rust.json"
 codesign --force --sign - "$bundle"
+if [[ "${4:-}" == "--headless" ]]; then
+    xcrun simctl spawn "$simulator" "$bundle/RWP36Fixture" --headless
+    exit
+fi
 xcrun simctl install "$simulator" "$bundle"
 container="$(xcrun simctl get_app_container "$simulator" "$bundle_id" data)"
 result="$container/Documents/rwp36-result.txt"
 rm -f "$result"
-xcrun simctl launch --terminate-running-process "$simulator" "$bundle_id"
+xcrun simctl launch "$simulator" "$bundle_id"
 for _ in {1..45}; do
     if [[ -s "$result" ]]; then
         cp "$result" "$root/result.txt"

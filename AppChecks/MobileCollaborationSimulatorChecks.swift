@@ -5,6 +5,29 @@ import UIKit
 @testable import QuietDeskMobile
 
 @main
+enum CollaborationFixtureEntry {
+    @MainActor
+    static func main() {
+        if CommandLine.arguments.contains("--headless") {
+            Task {
+                let fixture = MobileCollaborationSimulatorChecks()
+                do {
+                    try await fixture.run(in: nil)
+                    print("PASS: iOS synthetic TLS, injected presentation identity, surfaces and voice mute")
+                    exit(0)
+                } catch {
+                    print("FAIL: \(error)")
+                    exit(1)
+                }
+            }
+            RunLoop.main.run()
+            return
+        }
+        UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil,
+                          NSStringFromClass(MobileCollaborationSimulatorChecks.self))
+    }
+}
+
 @MainActor
 final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
@@ -17,12 +40,15 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
     private var hostEffects: [CollaborationEffect] = []
     private let display = RemoteDisplayInfo(id: 1, name: "SYNTHETIC iOS loopback", width: 320, height: 240, isMain: true)
 
-    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+    func start(in scene: UIWindowScene) {
+        guard window == nil else { return }
+        let fixtureWindow = UIWindow(windowScene: scene)
+        window = fixtureWindow
         NSLog("RWP36 synthetic fixture starting")
         Task {
             let outcome: String
             do {
-                try await run()
+                try await run(in: fixtureWindow)
                 outcome = "PASS: synthetic Swift TLS loopback, iOS stage, canvas, annotation, contacts, voice mute"
             } catch {
                 outcome = "FAIL: \(error)"
@@ -30,11 +56,10 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
             NSLog("%@", outcome)
             try? Data(outcome.utf8).write(to: URL.documentsDirectory.appending(path: "rwp36-result.txt"), options: .atomic)
         }
-        return true
     }
 
-    private func run() async throws {
-        let key = try PairingKey(code: "123456")
+    fileprivate func run(in window: UIWindow?) async throws {
+        let key = try PairingKey(code: String(repeating: "36", count: 32))
         let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: [.control])
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)
@@ -47,11 +72,9 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         guard let port = listener.port?.rawValue else { throw Failure("port") }
 
         let viewer = MobileViewerSession(enableHardwareAudioOutput: false)
-        let stage = MobileStageViewController(session: viewer)
-        let window = UIWindow(frame: UIScreen.main.bounds)
-        window.rootViewController = stage
-        window.makeKeyAndVisible()
-        self.window = window
+        let stage = window.map { _ in MobileStageViewController(session: viewer) }
+        window?.rootViewController = stage
+        window?.makeKeyAndVisible()
         viewer.start(.init(displayTitle: display.name, host: "127.0.0.1", port: port,
                            key: key, udpEnabled: false, autoReconnect: false))
         defer { viewer.disconnect() }
@@ -71,14 +94,16 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         try offerFrame(viewer, stream: stream(1))
         try await until("matching frame displayed") { viewer.collaboration.allows(.annotation) }
 
-        for size in [CGSize(width: 300, height: 500), CGSize(width: 500, height: 300)] {
-            stage.view.frame.size = size
-            stage.view.setNeedsLayout()
-            stage.view.layoutIfNeeded()
-            let scale = min(size.width / 320, size.height / 240)
-            let location = CGPoint(x: size.width / 2 - 80 * scale, y: size.height / 2 + 60 * scale)
-            let point = stage.normalizedPoint(for: location)
-            try require(point?.0 == 0.25 && point?.1 == 0.75, "rotated geometry drift")
+        if let stage {
+            for size in [CGSize(width: 300, height: 500), CGSize(width: 500, height: 300)] {
+                stage.view.frame.size = size
+                stage.view.setNeedsLayout()
+                stage.view.layoutIfNeeded()
+                let scale = min(size.width / 320, size.height / 240)
+                let location = CGPoint(x: size.width / 2 - 80 * scale, y: size.height / 2 + 60 * scale)
+                let point = stage.normalizedPoint(for: location)
+                try require(point?.0 == 0.25 && point?.1 == 0.75, "rotated geometry drift")
+            }
         }
         viewer.selectCollaborationMode(.annotation)
         try require(!viewer.collaboration.allows(.pen), "view-only grant enabled pen")
@@ -182,6 +207,10 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
     private func offerFrame(_ viewer: MobileViewerSession, stream: MediaStreamID?) throws {
         let pixel = try makeFrame()
         try require(viewer.mailbox.offer(pixel, stream: stream), "synthetic sample creation")
+        if window == nil, let item = viewer.mailbox.takeLatest() {
+            // The headless fixture supplies a synthetic confirmation at the stage boundary.
+            viewer.presentedCollaborationFrame(width: item.width, height: item.height, stream: item.stream)
+        }
     }
 
     private func makeFrame() throws -> CVPixelBuffer {
@@ -275,5 +304,15 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
             try await Task.sleep(for: .milliseconds(20))
         }
         throw Failure("timed out: \(description)")
+    }
+}
+
+
+@objc(RWP36FixtureSceneDelegate)
+final class CollaborationFixtureSceneDelegate: UIResponder, UIWindowSceneDelegate {
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let scene = scene as? UIWindowScene,
+              let delegate = UIApplication.shared.delegate as? MobileCollaborationSimulatorChecks else { return }
+        delegate.start(in: scene)
     }
 }
