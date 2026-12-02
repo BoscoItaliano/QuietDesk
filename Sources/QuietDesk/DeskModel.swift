@@ -422,7 +422,7 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var hostAllowsRemoteControl = UserDefaults.standard.object(forKey: "hostAllowsRemoteControl") as? Bool ?? true
     @Published private(set) var viewerViewOnlyLock = UserDefaults.standard.bool(forKey: "viewerViewOnlyLock")
     private var viewerViewOnlyLockedForLaunch = false
-    var effectiveViewerCanControl: Bool { canControl && !viewerViewOnlyLock }
+    var effectiveViewerCanControl: Bool { canControl && !viewerViewOnlyLock && viewerPermits(.input) }
     var desktopActionUnavailableReason: String? {
         if !connected { return "连接后可选择远端桌面" }
         if !supportsDesktopActions { return "被控端需更新后才能使用桌面操作" }
@@ -558,9 +558,13 @@ final class DeskModel: ObservableObject, Identifiable {
         let reply: CheckedContinuation<AccountHostApproval, Never>
     }
     @Published private var pendingAccountApproval: PendingAccountApproval?
-    private var hostApprovalBlocksInput: Bool { pendingAccountApproval != nil || portMappings.hostApprovalPending }
+    private var hostApprovalBlocksInput: Bool {
+        if case .requested = hostSession.tools?.recordingNotice { return true }
+        return pendingAccountApproval != nil || portMappings.hostApprovalPending
+    }
     private var hostApprovalBlockReason: String {
-        pendingAccountApproval != nil ? "本机正在确认账号连接" : "本机正在确认端口映射"
+        if case .requested = hostSession.tools?.recordingNotice { return "本机正在确认录制请求" }
+        return pendingAccountApproval != nil ? "本机正在确认账号连接" : "本机正在确认端口映射"
     }
     private var mappingServer: PortMappingHost?
     private let fileTransferIngress = FileTransferHostIngress()
@@ -1216,6 +1220,7 @@ final class DeskModel: ObservableObject, Identifiable {
         syncHostInputGate(host)
         if !effective { host.suspendInput() }
         canControl = effective
+        refreshHostToolPermissions()
         status = hostControlSharingStatus(effectiveControl: effective, accessibilityGranted: accessibilityGranted)
         if host.controlStatusSubscribed, let peer = host.peer {
             do { peer.send(try Wire.json(.controlStatus, ControlStatus(canControl: effective))) }
@@ -2875,6 +2880,19 @@ final class DeskModel: ObservableObject, Identifiable {
                     history.reportCountingError(error.localizedDescription)
                 }
                 self.status = "正在准备连接画面…"
+                let toolBinding = SessionPermissionBinding(
+                    actorID: host.accountConnection?.peer.uuid.uuidString
+                        ?? host.authenticatedCredentialID?.uuidString ?? Self.fingerprint(key),
+                    targetID: self.trafficHistoryStore.localDeviceID?.uuidString ?? "local-mac")
+                let tools = MacHostSessionTools(binding: toolBinding)
+                host.tools = tools
+                tools.onRecordingNotice = { [weak self, weak host] notice in
+                    guard let self, let host else { return }
+                    self.updateHostRecordingNotice(notice, host: host)
+                }
+                tools.register(in: host.extensions) { [weak candidate] message in candidate?.send(message) }
+                host.extensions.registerOutbound(.qualityPreset)
+                host.extensions.registerOutbound(.powerActionOutcome)
                 host.extensions.registerLegacy(.controlStatus) { [weak self, weak candidate] message in
                     guard let self, let candidate else { return }
                     try self.receiveControlStatusSubscription(message, peer: candidate)
@@ -2978,8 +2996,8 @@ final class DeskModel: ObservableObject, Identifiable {
                             catch { candidate?.close(error.localizedDescription) }
                         }
                         media.onInteractiveInput = { input in
-                            guard activeInputGate.snapshot().sessionReady else { return }
-                            if immediateInputs.enqueueDatagram(input) {
+                            guard let permission = activeInputGate.authorizeInput() else { return }
+                            if immediateInputs.enqueueDatagram(input, permission: permission) {
                                 inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
                             }
                         }
@@ -3067,6 +3085,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             showDesktopV1: true, lockScreenActionV1: true,
                             restartSystemV1: true, shutDownSystemV1: true,
                             hostPlatform: "macos").announceCapabilities()
+                        self.refreshHostToolPermissions()
                         host.extensions.beginHost(advertised: hello.advertised)
                         candidate.send(hello.message)
                         host.connectionID = UUID()
@@ -3207,7 +3226,7 @@ final class DeskModel: ObservableObject, Identifiable {
             do {
                 if try channel.receive(message) { resume(); return }
             } catch { candidate?.close(error.localizedDescription); resume(); return }
-            let sourceSwitch: RemoteInput?
+            let sourceSwitch: (RemoteInput, SessionPermissionTicket?)?
             if message.kind == .input {
                 let decodedInput: RemoteInput
                 do {
@@ -3225,8 +3244,9 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                     return
                 }
+                let permission = activeInputGate.authorizeInput()
                 if decodedInput.kind != .switchInputSource {
-                    if immediateInputs.enqueue(decodedInput, resume: resume) {
+                    if immediateInputs.enqueue(decodedInput, permission: permission, resume: resume) {
                         if activeInputGate.snapshot().sessionReady {
                             inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
                         } else {
@@ -3237,7 +3257,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                     return
                 }
-                sourceSwitch = decodedInput
+                sourceSwitch = (decodedInput, permission)
             } else {
                 sourceSwitch = nil
             }
@@ -3253,8 +3273,8 @@ final class DeskModel: ObservableObject, Identifiable {
                         return
                     }
                     do {
-                        if let sourceSwitch {
-                            if let feedback = try await self.hostSession.switchInputSource(sourceSwitch) {
+                        if let (input, permission) = sourceSwitch {
+                            if let feedback = try await self.hostSession.switchInputSource(input, permission: permission) {
                                 candidate.send(try Wire.json(.inputStatus, feedback))
                             }
                         } else {
@@ -4332,12 +4352,17 @@ final class DeskModel: ObservableObject, Identifiable {
         channel.configureReliableData { [weak media] in media?.sendReliableData($0) }
         renderer.reportDecodeTime { [weak media] milliseconds in media?.recordComputeTiming(decodeMilliseconds: milliseconds) }
         let export = connectionDiagnostics?.anonymousExport
-        media.onVideo = { [weak renderer] frame, completion in
+        media.onVideo = { [weak renderer, weak viewer] frame, completion in
+            let receivedAt = SessionClock.uptime
             guard let renderer else { completion(false); return }
             channel.mediaFrameReceived(frame.header)
             renderer.receive(frame) { succeeded in
-                if succeeded, channel.recordFrame(), frame.header.isIDR {
-                    export?.update { $0.codec = frame.packet.codec }
+                if succeeded, channel.recordFrame() {
+                    if frame.header.isIDR { export?.update { $0.codec = frame.packet.codec } }
+                    DispatchQueue.main.async { [weak viewer] in
+                        viewer?.tools.record(frame.packet, stream: frame.header.stream,
+                                             frameID: frame.header.frameID, receivedAt: receivedAt)
+                    }
                 }
                 completion(succeeded)
             }
@@ -5100,6 +5125,18 @@ final class DeskModel: ObservableObject, Identifiable {
         let viewer = viewerSession
         viewer.usesRelayControl = viaRelay; viewer.transportHost = host; viewer.transportPort = port
         viewer.helloReceived = false
+        if activeRouteBenchmarkOverride == nil {
+            viewer.extensions.registerOutbound(.powerActionOutcome)
+            viewer.tools.register(in: viewer.extensions, send: { [weak candidate] message in candidate?.send(message) },
+                                  permissionsChanged: { [weak self] removed in
+                guard let self else { return }
+                if removed.contains(.input) || !self.effectiveViewerCanControl { self.canvas.releaseControl() }
+                self.canvas.canControl = self.effectiveViewerCanControl
+                self.canvas.usesCapsLockActions = self.capsLockRunning && self.capsLockEnabled
+                    && self.supportsInputActions && self.effectiveViewerCanControl && !self.sessionInputSuspended && !self.desktopActionWorking
+                self.objectWillChange.send()
+            })
+        }
         viewer.extensions.registerLegacy(.controlStatus) { [weak self] message in
             try self?.receiveControlStatusUpdate(message)
         }
@@ -5839,6 +5876,50 @@ final class DeskModel: ObservableObject, Identifiable {
         UserDefaults.standard.set(lastDisconnect, forKey: "lastDisconnect")
     }
 
+    var hostAppliedPresetTitle: String? { hostSession.appliedPreset?.title }
+    var hostSessionTools: MacHostSessionTools? { hostSession.tools }
+    var viewerSessionTools: ViewerSessionTools { viewerSession.tools }
+
+    func viewerPermits(_ permission: SessionPermission) -> Bool {
+        viewerSession.tools.snapshot?.permissions.contains(permission) != false
+    }
+    @Published private(set) var previousRecordingTools: ViewerSessionTools?
+
+    private func updateHostRecordingNotice(_ notice: MacHostSessionTools.RecordingNotice?, host: HostSession) {
+        syncHostInputGate(host)
+        guard let notice else {
+            host.recordingNoticePanel?.dismiss()
+            host.recordingNoticePanel = nil
+            return
+        }
+        if case .requested = notice {
+            guard !ScreenLockState.isLockedOnConsole, host.peer != nil else {
+                host.tools?.stopRecording()
+                return
+            }
+            host.suspendInput()
+        }
+        let panel = host.recordingNoticePanel ?? RecordingNoticePanel()
+        host.recordingNoticePanel = panel
+        panel.show(notice, decide: { [weak tools = host.tools] ticket, allow in
+            try? tools?.decideRecording(ticket, allow: allow)
+        }, stop: { [weak tools = host.tools] in tools?.stopRecording() })
+    }
+
+    private func refreshHostToolPermissions() {
+        guard let tools = hostSession.tools, connected else { return }
+        var grants: SessionPermission = [.view, .chat, .systemSummary, .recording]
+        if hostSession.canControl { grants.formUnion([.input, .power]) }
+        if clipboardEnabled {
+            grants.formUnion([.clipboardToHost, .clipboardToViewer])
+            if remoteClipboardEnabled, supportsClipboard {
+                grants.insert(.filesToHost)
+                if remoteFileApproval { grants.insert(.filesToViewer) }
+            }
+        }
+        tools.setPermissions(grants)
+    }
+
     private func receiveControlStatusSubscription(_ message: Message, peer: Peer) throws {
         guard message.payload.isEmpty else { throw DeskError.invalid("控制权限订阅消息无效") }
         refreshPermissions()
@@ -5848,7 +5929,12 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func handleHost(_ message: Message, peer: Peer) throws {
-        if try hostSession.extensions.receive(message, reply: { peer.send($0) }) { return }
+        if try hostSession.extensions.receive(message, reply: { peer.send($0) }) {
+            if message.kind == .capabilityOffer {
+                try hostSession.tools?.negotiated()
+            }
+            return
+        }
         switch message.kind {
         case .desktopActionRequest:
             applyHostDesktopAction(try Wire.readJSON(DesktopActionRequest.self, message.payload), peer: peer)
@@ -5910,10 +5996,16 @@ final class DeskModel: ObservableObject, Identifiable {
         case .acknowledgement: break // Routed through SessionDataChannel; a late one has no frame to release.
         case .releaseInput: hostSession.injector?.releaseAll()
         case .clipboard:
-            guard clipboardEnabled else { clipboardStatus = "已忽略远端发送的剪贴板文字（剪贴板同步已关闭）"; return }
+            guard hostSession.tools?.gate.snapshot.permissions.contains(.clipboardToHost) == true else {
+                clipboardStatus = "已忽略远端发送的剪贴板文字（剪贴板同步已关闭）"
+                return
+            }
             try receiveClipboard(message.payload)
         case .requestClipboard:
-            guard clipboardEnabled else { clipboardStatus = "已拒绝远端读取剪贴板（剪贴板同步已关闭）"; return }
+            guard hostSession.tools?.gate.snapshot.permissions.contains(.clipboardToViewer) == true else {
+                clipboardStatus = "已拒绝远端读取剪贴板（剪贴板同步已关闭）"
+                return
+            }
             sendClipboard(to: peer)
         case .clipboardSettings:
             let preference = try Wire.readJSON(ClipboardPreference.self, message.payload)
@@ -5974,8 +6066,18 @@ final class DeskModel: ObservableObject, Identifiable {
             viewerSession.desktopActionTimeout = nil
             viewerSession.desktopActionRequest = nil
             desktopActionWorking = false
-            desktopActionStatus = result.error ?? "已向远端发送“\(request.action.title)”快捷键；请点按远端画面继续。"
-            if let error = result.error { showDesktopActionNotice(error) }
+            if request.action.isPowerAction {
+                let outcome = viewerSession.extensions.capabilities.flatMap {
+                    result.negotiatedPowerOutcome(for: request, using: $0)
+                }
+                desktopActionStatus = result.error ?? (outcome == .submitted
+                    ? "被控端已提交“\(request.action.title)”"
+                    : "已收到“\(request.action.title)”回执，系统状态未确认")
+                showDesktopActionNotice(desktopActionStatus)
+            } else {
+                desktopActionStatus = result.error ?? "已向远端发送“\(request.action.title)”快捷键；请点按远端画面继续。"
+                if let error = result.error { showDesktopActionNotice(error) }
+            }
             publishSessionPause()
         case .typeTextResult:
             guard supportsRemoteTextTyping else { throw DeskError.invalid("模拟键入功能未协商") }
@@ -6052,7 +6154,9 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             connectionDiagnostics?.anonymousExport?.connected(hello: hello)
             viewerSession.helloReceived = true
-            if let offer = viewerSession.extensions.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true) { peer.send(offer) }
+            if let offer = viewerSession.extensions.beginViewer(
+                hostAdvertised: hello.capabilityNegotiationV1 == true,
+                outbound: hello.liveSettings == true ? [.qualityPreset] : []) { peer.send(offer) }
             remotePhysicalFilePaste = hello.clipboardSync == true && hello.physicalFilePasteV1 == true
             viewerSession.helloDeadline.cancel()
             if var override = activeRouteBenchmarkOverride {
@@ -6070,7 +6174,16 @@ final class DeskModel: ObservableObject, Identifiable {
                     supportsUpdateRestart: viewerSession.hostUpdateRestartNegotiated ? true : nil).message())
             }
             if viewerSession.usesRelayControl { relayFallbackAttempted = false; relayFallbackCooldown.reset() }
-            dataChannel?.configureVideo(canvas.makeVideoReceiver(diagnostics: performanceDiagnostics))
+            let videoReceiver = canvas.makeVideoReceiver(diagnostics: performanceDiagnostics)
+            dataChannel?.configureVideo { [weak viewer = viewerSession] packet, acknowledge in
+                let receivedAt = SessionClock.uptime
+                videoReceiver(packet) {
+                    acknowledge()
+                    DispatchQueue.main.async { [weak viewer] in
+                        viewer?.tools.record(packet, receivedAt: receivedAt)
+                    }
+                }
+            }
             viewerSession.mappingRecordID = currentRecordID ?? target?.recordID
             viewerSession.mappingHostDeviceID = hello.deviceID
             connected = true
@@ -6569,10 +6682,11 @@ final class DeskModel: ObservableObject, Identifiable {
                                                frameRates: viewerFrameRates,
                                                bitRates: viewerBitRates)
         let chroma: VideoChromaSubsampling? = supportsHEVC444Video ? (preset.prefersTrueColor ? .yuv444 : .yuv420) : nil
-        applyManualViewerVideoChoice(settings: settings, chroma: chroma)
+        applyManualViewerVideoChoice(settings: settings, chroma: chroma, preset: preset)
     }
 
-    private func applyManualViewerVideoChoice(settings: StreamSettings, chroma: VideoChromaSubsampling?) {
+    private func applyManualViewerVideoChoice(settings: StreamSettings, chroma: VideoChromaSubsampling?,
+                                              preset: SessionQualityPreset? = nil) {
         guard connected, supportsLiveSettings, var tuning = videoTuning else { return }
         guard supportsExtendedVideoSettings || settings == settings.legacyCompatible else {
             videoSettingsStatus = "共享端需更新后才能使用原分辨率和 30 Mbps"
@@ -6594,6 +6708,7 @@ final class DeskModel: ObservableObject, Identifiable {
             tuning.chooseChromaSubsampling(chroma)
             savedChromaPreference = chroma
         }
+        viewerSession.pendingPreset = preset.map { ($0, settings) }
         viewerQualityPolicy.chooseManually()
         viewerSession.automaticVideoSettings = nil
         viewerSession.automaticVideoAdjustment = nil
@@ -6608,6 +6723,7 @@ final class DeskModel: ObservableObject, Identifiable {
            tuning.applied.settings == settings,
            tuning.desiredCodec == tuning.appliedCodec,
            tuning.desiredChroma == tuning.appliedChroma {
+            viewerSession.pendingPreset = nil
             _ = viewerQualityPolicy.confirm(settings, maySave: true)
             saveVideoPreference(settings)
             return
@@ -6831,7 +6947,8 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func sendDesktopAction(_ action: RemoteDesktopAction) {
         guard mode == .viewer, desktopActionUnavailableReason == nil, let peer,
-              supportsDesktopAction(action) else { return }
+              supportsDesktopAction(action),
+              viewerPermits(action.requiredSessionPermissions) else { return }
         canvas.releaseControl()
         let viewer = viewerSession
         let request = DesktopActionRequest(action: action)
@@ -6879,15 +6996,25 @@ final class DeskModel: ObservableObject, Identifiable {
             if let reply = try? Wire.json(.desktopActionResult, result) { peer.send(reply) }
             return
         }
+        let power = request.action.isPowerAction
+        let required = request.action.requiredSessionPermissions
+        let gate = host.tools?.gate
+        let powerTicket = power ? gate.flatMap { $0.authorize(required, for: $0.binding) } : nil
+        func powerResult(_ submission: PowerSubmission) -> DesktopActionResult {
+            DesktopActionResult(for: request, powerOutcome: submission.outcome, error: submission.error,
+                                using: host.extensions.capabilities ?? .host(advertised: false))
+        }
         let rejection: String?
         if !canControl || host.injector == nil { rejection = "被控端尚不能接收控制输入" }
+        else if power && powerTicket == nil { rejection = "本机未授予电源操作权限" }
         else if hostApprovalBlocksInput { rejection = hostApprovalBlockReason }
         else if host.paused || host.pauseTask != nil { rejection = "远端画面暂停或恢复中，请稍候" }
         else if host.unlockTask != nil { rejection = "远端正在解锁，请稍候" }
         else if host.desktopActionTask != nil { rejection = "正在发送上一次桌面操作，请稍候" }
         else { rejection = nil }
         if let rejection {
-            if let reply = try? Wire.json(.desktopActionResult, DesktopActionResult(id: request.id, error: rejection)) { peer.send(reply) }
+            let result = power ? powerResult((.denied, rejection)) : DesktopActionResult(id: request.id, error: rejection)
+            if let reply = try? Wire.json(.desktopActionResult, result) { peer.send(reply) }
             return
         }
         host.injector?.releaseAll()
@@ -6895,16 +7022,24 @@ final class DeskModel: ObservableObject, Identifiable {
         host.desktopActions = executor
         host.desktopActionTask = Task { [weak self, weak peer, weak host] in
             guard let self, let peer, let host, self.peer === peer, self.hostSession === host else { return }
-            let error: String?
-            if !self.canControl || host.paused || host.pauseTask != nil || host.unlockTask != nil || Task.isCancelled {
-                error = "会话状态已变化，桌面操作已取消"
+            let result: DesktopActionResult
+            @MainActor func sessionReady() -> Bool {
+                self.peer === peer && self.hostSession === host && !self.hostApprovalBlocksInput
+                    && !host.paused && host.pauseTask == nil && host.unlockTask == nil && !Task.isCancelled
+            }
+            if let gate, let powerTicket {
+                let submission = await executor.performPower(request.action) {
+                    sessionReady() && gate.perform(powerTicket, requiring: required) {}
+                }
+                result = powerResult(submission)
             } else {
-                error = await executor.perform(request.action)
+                let error = sessionReady() && self.canControl
+                    ? await executor.perform(request.action) : "会话状态已变化，桌面操作已取消"
+                result = DesktopActionResult(id: request.id, error: error)
             }
             guard self.peer === peer, self.hostSession === host else { return }
             host.desktopActionTask = nil
             self.syncHostInputGate(host)
-            let result = DesktopActionResult(id: request.id, error: error)
             host.lastDesktopActionResult = result
             if let reply = try? Wire.json(.desktopActionResult, result) { peer.send(reply) }
         }
@@ -7245,7 +7380,13 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func sendNextVideoSettings() {
         guard connected, supportsLiveSettings, let peer, var tuning = videoTuning,
-              let request = tuning.nextRequest() else { return }
+              var request = tuning.nextRequest() else { return }
+        if let pending = viewerSession.pendingPreset, request.settings == pending.settings {
+            viewerSession.pendingPreset = nil
+            if let capabilities = viewerSession.extensions.capabilities {
+                request.setPresetID(pending.preset.rawValue, using: capabilities)
+            }
+        }
         videoTuning = tuning
         let viewportOnly = request.viewport != tuning.appliedViewport && tuning.applied.settings == request.settings
             && tuning.appliedCodec == tuning.desiredCodec && tuning.appliedChroma == tuning.desiredChroma
@@ -7590,6 +7731,9 @@ final class DeskModel: ObservableObject, Identifiable {
             if let result = try? Wire.json(.streamSettingsResult, reply(state, error.localizedDescription, false)) { peer.send(result) }
             return
         }
+        let preset = host.extensions.capabilities.flatMap { request.negotiatedPresetID(using: $0) }
+            .flatMap(SessionQualityPreset.init(rawValue:))
+        let changeLabel = preset.map { "控制端选择“\($0.title)”" } ?? "控制端已调整"
         if host.isAwaitingInitialSettings {
             host.settingsRequestID = request.id
             host.resolveInitialSettings(request)
@@ -7600,6 +7744,10 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         if request.settings == state.settings, codec == activeVideoCodec, chroma == activeVideoChroma,
            request.viewport == host.videoViewport {
+            if let preset {
+                host.appliedPreset = preset
+                objectWillChange.send()
+            }
             if let result = try? Wire.json(.streamSettingsResult, reply(state, nil, false)) { peer.send(result) }
             return
         }
@@ -7637,9 +7785,10 @@ final class DeskModel: ObservableObject, Identifiable {
                 } else { inPlace = nil }
                 if let updated = inPlace {
                     host.videoViewport = request.viewport
+                    if updated.settings != state.settings || preset != nil { host.appliedPreset = preset }
                     self.activeVideoState = updated
                     self.recordVideoConfiguration(updated)
-                    self.videoSettingsStatus = "控制端已调整：\(updated.settings.summary)" + self.activeVideoFormatSuffix
+                    self.videoSettingsStatus = "\(changeLabel)：\(updated.settings.summary)" + self.activeVideoFormatSuffix
                     peer.setVideoPacing(VideoSendPacing(megabits: updated.settings.megabits))
                     host.media?.updateSettings(updated.settings, restartsStream: false)
                     peer.send(try Wire.json(.streamSettingsResult, reply(updated, nil, false)))
@@ -7652,12 +7801,13 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard self.generation == token, self.peer === peer, self.hostSession === host, host.streamer === streamer,
                       host.settingsRequestID == request.id, !Task.isCancelled else { return }
                 host.videoViewport = request.viewport
+                if updated.settings != state.settings || preset != nil { host.appliedPreset = preset }
                 self.activeVideoState = updated
                 self.activeVideoCodec = streamer.videoCodec
                 self.activeVideoChroma = streamer.videoChromaSubsampling
                 self.recordVideoConfiguration(updated)
                 self.resolution = "\(updated.width) × \(updated.height)"
-                self.videoSettingsStatus = "控制端已调整：\(updated.settings.summary)" + self.activeVideoFormatSuffix
+                self.videoSettingsStatus = "\(changeLabel)：\(updated.settings.summary)" + self.activeVideoFormatSuffix
                 peer.setVideoPacing(VideoSendPacing(megabits: updated.settings.megabits))
                 host.media?.updateSettings(updated.settings)
                 peer.send(try Wire.json(.streamSettingsResult, reply(updated, nil, true)))
@@ -7871,9 +8021,11 @@ final class DeskModel: ObservableObject, Identifiable {
         clipboardStatus = "剪贴板文字已发送"
     }
 
-    func pushClipboard() { if let peer, connected { sendClipboard(to: peer) } }
+    func pushClipboard() {
+        if let peer, connected, viewerPermits(.clipboardToHost) { sendClipboard(to: peer) }
+    }
     func pullClipboard() {
-        guard connected, let peer else { return }
+        guard connected, viewerPermits(.clipboardToViewer), let peer else { return }
         let viewer = viewerSession
         viewer.clipboardPullTimeout?.cancel()
         viewer.clipboardPullPending = true
@@ -7993,6 +8145,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func updateClipboardSync() {
+        refreshHostToolPermissions()
         let enabled = activeRouteBenchmarkOverride == nil && connected && supportsClipboard && clipboardEnabled && remoteClipboardEnabled
         canvas.synchronizesClipboard = enabled
         if enabled, remotePhysicalFilePaste, remoteProvidesFileRootNames, let sync = clipboardSync, !sync.usesFinderFilePaste {
@@ -8467,6 +8620,7 @@ final class DeskModel: ObservableObject, Identifiable {
         if mode == .viewer, target != nil, sessionInputSuspended { freshFrameRequiredOnReconnect = true }
         let oldViewer = viewerSession
         oldViewer.extensions.end()
+        if oldViewer.tools.recordingState.label != nil { previousRecordingTools = oldViewer.tools }
         oldViewer.helloDeadline.cancel()
         oldViewer.media?.stop()
         oldViewer.mediaReceiver?.stop()

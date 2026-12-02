@@ -20,6 +20,7 @@ public final class AppleSessionExtensions {
         let end: (() -> Void)?
     }
 
+    private var outboundCapabilities: Set<SessionCapability> = []
     private var handlers: [MessageKind: Handler] = [:]
     /// Read by typed tool handlers on this connection after the offer exchange.
     public private(set) var capabilities: SessionCapabilities?
@@ -48,13 +49,22 @@ public final class AppleSessionExtensions {
         handlers[kind] = handler
     }
 
+    public func registerOutbound(_ capability: SessionCapability) {
+        precondition(!ended && capabilities == nil)
+        outboundCapabilities.insert(capability)
+    }
+
     public func beginHost(advertised: Bool) {
-        capabilities = .host(advertised: advertised, local: Set(handlers.values.compactMap(\.capability)))
+        capabilities = .host(advertised: advertised, local: localCapabilities)
+    }
+
+    private var localCapabilities: Set<SessionCapability> {
+        Set(handlers.values.compactMap(\.capability)).union(outboundCapabilities)
     }
 
     /// Outbound tools can use an existing response handler, as live quality settings do.
     public func beginViewer(hostAdvertised: Bool, outbound: Set<SessionCapability> = []) -> Message? {
-        let local = Set(handlers.values.compactMap(\.capability)).union(outbound)
+        let local = localCapabilities.union(outbound)
         capabilities = .viewer(hostAdvertised: hostAdvertised, local: local)
         return capabilities?.initialOffer()
     }

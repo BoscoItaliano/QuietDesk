@@ -5,9 +5,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 python3 scripts/check-wire-registry.py
+mac_tools_only=0
+if [[ "${1:-}" == "--mac-tools-only" ]]; then mac_tools_only=1; fi
 account_only=0
 if [[ "${1:-}" == "--account-only" ]]; then account_only=1; fi
-if [[ "${1:-}" != "--run-only" ]]; then
+if [[ "$mac_tools_only" == 0 && "${1:-}" != "--run-only" ]]; then
     cmake_bin="$(bash scripts/windows-cmake.sh)"
     export PATH="$cmake_bin:$PATH"
 fi
@@ -23,24 +25,26 @@ tailnet_dylib="$check_root/libquietdesk_tailnet.dylib"
 account_host="$check_root/QuietDeskTailnet-account-fixture"
 account_server="$check_root/quietdesk-account-fixture"
 id_fixture="$check_root/quietdesk-id-fixture"
-if [[ "${1:-}" != "--run-only" ]]; then
-    (cd windows && cargo build --locked -p quietdesk-mobile-jni)
-    if [[ "$account_only" == 0 ]]; then
-        go -C relay build -o "$relay_bin" ./cmd/quietdesk-relay
+if [[ "$mac_tools_only" == 0 ]]; then
+    if [[ "${1:-}" != "--run-only" ]]; then
+        (cd windows && cargo build --locked -p quietdesk-mobile-jni)
+        if [[ "$account_only" == 0 ]]; then
+            go -C relay build -o "$relay_bin" ./cmd/quietdesk-relay
+        fi
+        ./scripts/build-tailnet-mobile.sh macos "$check_root"
+        CGO_ENABLED=0 go -C tailnet build -mod=readonly -tags ts_omit_logtail -o "$account_host" .
+        go -C server build -o "$account_server" ./cmd/quietdesk-server
+        go -C server test -mod=readonly -c -o "$id_fixture" ./e2e
     fi
-    ./scripts/build-tailnet-mobile.sh macos "$check_root"
-    CGO_ENABLED=0 go -C tailnet build -mod=readonly -tags ts_omit_logtail -o "$account_host" .
-    go -C server build -o "$account_server" ./cmd/quietdesk-server
-    go -C server test -mod=readonly -c -o "$id_fixture" ./e2e
+    [[ -f "$dylib" ]] || { echo "Missing $dylib" >&2; exit 1; }
+    if [[ "$account_only" == 0 ]]; then
+        [[ -x "$relay_bin" ]] || { echo "Missing $relay_bin" >&2; exit 1; }
+    fi
+    [[ -f "$tailnet_dylib" ]] || { echo "Missing $tailnet_dylib" >&2; exit 1; }
+    [[ -x "$account_host" && -x "$account_server" && -x "$id_fixture" ]] || { echo "Missing executable account fixtures" >&2; exit 1; }
 fi
-[[ -f "$dylib" ]] || { echo "Missing $dylib" >&2; exit 1; }
-if [[ "$account_only" == 0 ]]; then
-    [[ -x "$relay_bin" ]] || { echo "Missing $relay_bin" >&2; exit 1; }
-fi
-[[ -f "$tailnet_dylib" ]] || { echo "Missing $tailnet_dylib" >&2; exit 1; }
-[[ -x "$account_host" && -x "$account_server" && -x "$id_fixture" ]] || { echo "Missing executable account fixtures" >&2; exit 1; }
 
-swift_build=(swift build --scratch-path "$check_root" --disable-sandbox --cache-path "$check_root/cache" \
+swift_build=(swift build --jobs 2 --scratch-path "$check_root" --disable-sandbox --cache-path "$check_root/cache" \
     --config-path "$check_root/configuration" --security-path "$check_root/security")
 if [[ "${1:-}" != "--run-only" ]]; then
     "${swift_build[@]}" --target QuietDeskCore
@@ -65,15 +69,30 @@ if [[ "${1:-}" != "--run-only" ]]; then
         ios/QuietDeskMobile/MobileTailnetManager.swift \
         ios/QuietDeskMobile/MobileUpdateManager.swift \
         ios/QuietDeskMobile/MobileVideoCanvasView.swift \
-        ios/QuietDeskMobile/MobileSessionMovie.swift \
-        ios/QuietDeskMobile/MobileSessionTools.swift \
         ios/QuietDeskMobile/MobileViewerSession.swift \
+        Sources/QuietDesk/MacHostSessionTools.swift \
         AppChecks/MobileInteropChecks.swift \
         AppChecks/RelaySyncLiveFixture.swift \
         AppChecks/MobileRelaySyncChecks.swift \
         AppChecks/AndroidAccountHostChecks.swift \
         AppChecks/AndroidIDConnectChecks.swift \
         -o "$build_directory/MobileInteropChecks"
+    if [[ "$mac_tools_only" == 1 ]]; then
+        test_bundle="$check_root/MobileMacSessionToolsChecks.app/Contents"
+        mkdir -p "$test_bundle/MacOS" "$check_root/mobile-tools-fixture-home/Library"
+        cp "$build_directory/MobileInteropChecks" "$test_bundle/MacOS/MobileInteropChecks"
+        cat > "$test_bundle/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>test.quietdesk.mobile-mac-session-tools</string>
+<key>CFBundleExecutable</key><string>MobileInteropChecks</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+PLIST
+        CFFIXED_USER_HOME="$check_root/mobile-tools-fixture-home" \
+            "$test_bundle/MacOS/MobileInteropChecks" --mac-tools-only
+        exit 0
+    fi
     swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
         -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
         "${core_objects[@]}" AppChecks/AndroidAccountChecks.swift -o "$check_root/AndroidAccountChecks"

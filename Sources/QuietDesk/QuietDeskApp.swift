@@ -476,7 +476,12 @@ struct DeskView: View {
                     }
                 }
             } else {
-                workspaceShell
+                VStack(spacing: 0) {
+                    if let tools = model.previousRecordingTools {
+                        MacRecordingStatus(tools: tools, previousSession: true)
+                    }
+                    workspaceShell
+                }
             }
         }
         .background(immersive ? Color.black : DeskPalette.canvasBackground)
@@ -1059,6 +1064,10 @@ struct DeskView: View {
                 }
             }
             .padding(.top, immersive ? (fullScreenToolbar.revealed ? fullScreenToolbarBottom + 12 : 44) : 16).allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottomLeading) {
+            MacRecordingStatus(tools: model.viewerSessionTools)
+                .padding(12)
         }
         .overlay(alignment: .top) {
             if immersive && fullScreenToolbar.revealed {

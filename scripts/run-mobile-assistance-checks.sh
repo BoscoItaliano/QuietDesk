@@ -44,9 +44,7 @@ swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
         ios/QuietDeskMobile/MobileTailnetManager.swift \
         ios/QuietDeskMobile/MobileUpdateManager.swift \
         ios/QuietDeskMobile/MobileVideoCanvasView.swift \
-        ios/QuietDeskMobile/MobileSessionMovie.swift \
-        ios/QuietDeskMobile/MobileSessionTools.swift \
-        ios/QuietDeskMobile/MobileViewerSession.swift \
+                ios/QuietDeskMobile/MobileViewerSession.swift \
         ios/QuietDeskMobile/MobileAssistance.swift \
         AppChecks/MobileAssistanceChecks.swift -o "$check_root/MobileAssistanceChecks"
 export QUIETDESK_ASSIST_GO_DYLIB="$check_root/libquietdesk_tailnet.dylib"

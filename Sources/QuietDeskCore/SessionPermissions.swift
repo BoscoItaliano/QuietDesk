@@ -76,7 +76,7 @@ public enum SessionPermissionError: Error {
     case unexpected, stale
 }
 
-public struct SessionPermissionTicket: Sendable {
+public struct SessionPermissionTicket: Equatable, Sendable {
     fileprivate let gateID: UUID
     fileprivate let revision: UInt64
     fileprivate let required: SessionPermission

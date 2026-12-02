@@ -1,22 +1,26 @@
 import Combine
 import Foundation
-import QuietDeskCore
 #if os(iOS)
 import UIKit
 #endif
 
 @MainActor
-final class MobileSessionTools: ObservableObject {
-    struct ChatLine: Identifiable {
-        let id = UUID()
-        let text: String
-        let incoming: Bool
+public final class ViewerSessionTools: ObservableObject {
+    public struct ChatLine: Identifiable {
+        public let id = UUID()
+        public let text: String
+        public let incoming: Bool
+
+        public init(text: String, incoming: Bool) {
+            self.text = text
+            self.incoming = incoming
+        }
     }
 
-    enum RecordingState: Equatable {
+    public enum RecordingState: Equatable {
         case idle, awaitingConsent, awaitingFrame, recording(VideoCodec), finalizing, stopped(String)
 
-        var label: String? {
+        public var label: String? {
             switch self {
             case .idle: nil
             case .awaitingConsent: "等待远端同意录制"
@@ -27,7 +31,7 @@ final class MobileSessionTools: ObservableObject {
             }
         }
 
-        var canStop: Bool {
+        public var canStop: Bool {
             switch self {
             case .awaitingConsent, .awaitingFrame, .recording: true
             default: false
@@ -35,14 +39,14 @@ final class MobileSessionTools: ObservableObject {
         }
     }
 
-    @Published private(set) var recordingState: RecordingState = .idle
-    @Published private(set) var recordingURLs: [URL] = []
-    @Published private(set) var snapshot: SessionPermissionSnapshot?
-    @Published private(set) var localChatConsent = false
-    @Published private(set) var peerChatConsent = false
-    @Published private(set) var transcript: [ChatLine] = []
-    @Published private(set) var summary: SessionSummaryOutcome?
-    @Published private(set) var summaryPending = false
+    @Published public private(set) var recordingState: RecordingState = .idle
+    @Published public private(set) var recordingURLs: [URL] = []
+    @Published public private(set) var snapshot: SessionPermissionSnapshot?
+    @Published public private(set) var localChatConsent = false
+    @Published public private(set) var peerChatConsent = false
+    @Published public private(set) var transcript: [ChatLine] = []
+    @Published public private(set) var summary: SessionSummaryOutcome?
+    @Published public private(set) var summaryPending = false
 
     private var mirror = SessionPermissionMirror()
     private var chat: SessionChat?
@@ -50,33 +54,34 @@ final class MobileSessionTools: ObservableObject {
     private var summaryTimeout: Task<Void, Never>?
     private var send: ((Message) -> Void)?
     private var recordingConsent: RecordingConsent?
-    private let recordingDirectory: URL
+    private var recordingDirectory: URL
     private var recordingTimeout: Task<Void, Never>?
     private var approvedAt: TimeInterval?
-    private var movie: MobileSessionMovie?
+    private var movie: SessionMovie?
     private var movieStream: MediaStreamID?
     private var finalizingMovie = false
+    private var nextSegmentKeyframe: (packet: VideoPacket, stream: MediaStreamID?, frameID: UInt64?, time: TimeInterval)?
     private var completionNote: String?
 #if os(iOS)
     private var recordingBackgroundTask = UIBackgroundTaskIdentifier.invalid
 #endif
 
-    init(recordingDirectory: URL = URL.documentsDirectory.appendingPathComponent("QuietDeskRecordings", isDirectory: true)) {
+    public init(recordingDirectory: URL = URL.documentsDirectory.appendingPathComponent("QuietDeskRecordings", isDirectory: true)) {
         self.recordingDirectory = recordingDirectory
     }
 
-    var hasChat: Bool { chat != nil }
-    var hasSummary: Bool { summaryQuery != nil }
-    var hasRecording: Bool { recordingConsent != nil }
-    var mayRequestRecording: Bool {
+    public var hasChat: Bool { chat != nil }
+    public var hasSummary: Bool { summaryQuery != nil }
+    public var hasRecording: Bool { recordingConsent != nil }
+    public var mayRequestRecording: Bool {
         hasRecording && allows([.view, .recording]) && !recordingState.canStop && !finalizingMovie
     }
 
-    func allows(_ permission: SessionPermission) -> Bool {
+    public func allows(_ permission: SessionPermission) -> Bool {
         snapshot?.permissions.contains(permission) == true
     }
 
-    func register(in extensions: AppleSessionExtensions, send: @escaping (Message) -> Void,
+    public func register(in extensions: AppleSessionExtensions, send: @escaping (Message) -> Void,
                   permissionsChanged: @escaping (SessionPermission) -> Void) {
         self.send = send
         extensions.register(.sessionPermissions, requiring: .sessionPermissions, consent: {
@@ -128,13 +133,13 @@ final class MobileSessionTools: ObservableObject {
         }
     }
 
-    func setChatConsent(_ allows: Bool) throws {
+    public func setChatConsent(_ allows: Bool) throws {
         guard self.allows(.chat), let packet = try chat?.setConsent(allows) else { return }
         localChatConsent = allows
         send?(packet)
     }
 
-    func sendChat(_ text: String) throws {
+    public func sendChat(_ text: String) throws {
         guard allows(.chat), let packet = try chat?.send(text) else {
             throw DeskError.invalid("请确认双方已同意聊天，稍后重试")
         }
@@ -142,7 +147,7 @@ final class MobileSessionTools: ObservableObject {
         addChatLine(text, incoming: false)
     }
 
-    func requestSummary() throws {
+    public func requestSummary() throws {
         guard allows(.systemSummary), let packet = try summaryQuery?.request() else { return }
         summary = nil
         summaryPending = true
@@ -157,8 +162,9 @@ final class MobileSessionTools: ObservableObject {
         }
     }
 
-    func requestRecording() throws {
+    public func requestRecording(directory: URL? = nil) throws {
         guard mayRequestRecording, let packet = try recordingConsent?.request() else { return }
+        if let directory { recordingDirectory = directory }
         completionNote = nil
         recordingState = .awaitingConsent
         send?(packet)
@@ -170,30 +176,38 @@ final class MobileSessionTools: ObservableObject {
         }
     }
 
-    func stopRecording(reason: String = "录制已停止", notifyHost: Bool = true) {
+    public func stopRecording(reason: String = "录制已停止", notifyHost: Bool = true) {
         guard recordingState.canStop else { return }
         if let stop = try? recordingConsent?.stop(), notifyHost { send?(stop) }
         recordingTimeout?.cancel()
         recordingTimeout = nil
         approvedAt = nil
+        nextSegmentKeyframe = nil
         completionNote = reason
         if movie != nil { finalizeMovie() }
         recordingState = finalizingMovie ? .finalizing : .stopped(reason)
     }
 
-    func record(_ packet: VideoPacket, stream: MediaStreamID? = nil, frameID: UInt64? = nil,
+    public func record(_ packet: VideoPacket, stream: MediaStreamID? = nil, frameID: UInt64? = nil,
                 receivedAt time: TimeInterval) {
-        guard let approvedAt, time >= approvedAt, !finalizingMovie,
-              let ticket = recordingConsent?.ticket else { return }
+        guard let approvedAt, time >= approvedAt, let ticket = recordingConsent?.ticket else { return }
+        let keyframe = packet.hasParameterSets ? (packet, stream, frameID, time) : nil
+        if finalizingMovie {
+            if let keyframe, time > (nextSegmentKeyframe?.time ?? -.infinity) {
+                nextSegmentKeyframe = keyframe
+            }
+            return
+        }
         do {
             _ = try recordingConsent?.writeSample(ticket) {
                 if let movie, stream != movieStream || (packet.hasParameterSets && time - movie.startedAt >= 60) {
+                    nextSegmentKeyframe = keyframe
                     finalizeMovie()
                     return
                 }
                 if movie == nil {
                     guard packet.hasParameterSets else { return }
-                    movie = try MobileSessionMovie(directory: recordingDirectory, packet: packet, at: time)
+                    movie = try SessionMovie(directory: recordingDirectory, packet: packet, at: time)
                     movieStream = stream
                 }
                 guard let movie else { return }
@@ -205,6 +219,7 @@ final class MobileSessionTools: ObservableObject {
                 case .skipped:
                     break
                 case .newFormat:
+                    nextSegmentKeyframe = keyframe
                     finalizeMovie()
                 }
             }
@@ -264,6 +279,10 @@ final class MobileSessionTools: ObservableObject {
                 recordingState = .stopped(failure)
             } else if approvedAt != nil {
                 awaitKeyframe()
+                if let next = nextSegmentKeyframe {
+                    nextSegmentKeyframe = nil
+                    record(next.packet, stream: next.stream, frameID: next.frameID, receivedAt: next.time)
+                }
             } else {
                 recordingState = .stopped(completionNote ?? "录制已停止")
             }

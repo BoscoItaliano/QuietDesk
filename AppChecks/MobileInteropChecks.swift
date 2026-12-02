@@ -92,6 +92,25 @@ private func encodeSyntheticOpusPayloads(count: Int = 12) throws -> (magicCookie
     return (encoder.magicCookie, payloads)
 }
 
+@MainActor
+final class MacToolsLoopback {
+    let extensions = AppleSessionExtensions()
+    let tools = MacHostSessionTools(binding: .init(actorID: "fixture-mobile", targetID: "fixture-mac")) {
+        .init(osVersion: "Synthetic Mac", logicalProcessors: 4)
+    }
+
+    func begin(peer: Peer) {
+        tools.register(in: extensions) { [weak peer] in peer?.send($0) }
+        tools.setPermissions([.view, .input, .chat, .systemSummary, .recording])
+        extensions.beginHost(advertised: true)
+    }
+
+    func receive(_ message: Message, peer: Peer) throws {
+        _ = try extensions.receive(message, reply: { peer.send($0) })
+        if message.kind == .capabilityOffer { try tools.negotiated() }
+    }
+}
+
 /// Real `QuietDeskCore` host listener speaking TLS 1.2 PSK + ALPN + `MediaSession.host` over loopback.
 final class SyntheticMacHost {
     struct State {
@@ -141,10 +160,13 @@ final class SyntheticMacHost {
     private let listener: NWListener
     private var timer: DispatchSourceTimer?
     private let tempClipboardDir: URL
+    private let macTools: MacToolsLoopback?
 
     init(key: PairingKey, packets: [VideoPacket], preferredPort: UInt16? = nil, hostDeviceID: UUID = UUID(),
          width: Int = 320, height: Int = 240, localHost: NWEndpoint.Host = "127.0.0.1",
-         accountBridge: (any AccountKernelBridge)? = nil, idAdmission: MobileIDHostAdmission? = nil) throws {
+         accountBridge: (any AccountKernelBridge)? = nil, idAdmission: MobileIDHostAdmission? = nil,
+         macTools: MacToolsLoopback? = nil) throws {
+        self.macTools = macTools
         self.key = key
         self.packets = packets
         self.hostDeviceID = hostDeviceID
@@ -367,7 +389,14 @@ final class SyntheticMacHost {
                     restartSystemV1: true,
                     hostPlatform: "macos"
                 )
-                peer.send(try Wire.json(.hello, hello))
+                if let macTools = self.macTools {
+                    DispatchQueue.main.async {
+                        macTools.begin(peer: peer)
+                        if let handshake = try? hello.announceCapabilities() { peer.send(handshake.message) }
+                    }
+                } else {
+                    peer.send(try Wire.json(.hello, hello))
+                }
                 DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
                     self?.state.update { $0.streaming = true }
                 }
@@ -395,6 +424,17 @@ final class SyntheticMacHost {
         }
         peer.onMessage = { [weak self, weak peer] message in
             guard let self, let peer else { return }
+            if let macTools = self.macTools {
+                switch message.kind {
+                case .capabilityOffer, .sessionChat, .sessionSystemSummaryRequest, .recordingRequest, .recordingStop:
+                    DispatchQueue.main.async {
+                        do { try macTools.receive(message, peer: peer) }
+                        catch { peer.close(error.localizedDescription) }
+                    }
+                    return
+                default: break
+                }
+            }
             do {
                 if self.state.get().media?.receive(message) == true { return }
                 if message.kind == .clipboardSettings {
@@ -1207,9 +1247,75 @@ private final class LocalRelayNodeProcess {
     }
 }
 
+@MainActor
+private func checkMacToolsFromMobileViewer() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("qd-mac-tools-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = MobileDeviceStore(directory: root, secrets: InMemoryMobileSecretStore())
+    let fixture = MacToolsLoopback()
+    let key = try PairingKey.generate()
+    let host = try SyntheticMacHost(key: key, packets: encodeSyntheticFrames(), macTools: fixture)
+    defer { host.stop(); fixture.extensions.end() }
+    let viewer = MobileViewerSession(store: store)
+    defer { viewer.disconnect() }
+    viewer.start(.init(recordID: nil, displayTitle: "Synthetic Mac", host: "127.0.0.1",
+                       port: host.port, key: key, autoReconnect: false))
+    try waitUntil("real iOS viewer decodes the synthetic Mac stream and binds permissions") {
+        viewer.phase == .connected && viewer.decodedFrameCount >= 4 && viewer.sessionTools.hasChat
+    }
+    try viewer.sessionTools.setChatConsent(true)
+    try fixture.tools.setChatConsent(true)
+    try waitUntil("both tool models receive consent") {
+        viewer.sessionTools.peerChatConsent && fixture.tools.peerChatConsent
+    }
+    try viewer.sessionTools.sendChat("from iOS viewer")
+    try fixture.tools.sendChat("from Mac host")
+    try viewer.sessionTools.requestSummary()
+    try waitUntil("two-way chat and explicit host summary") {
+        viewer.sessionTools.transcript.last?.text == "from Mac host"
+            && fixture.tools.transcript.last?.text == "from iOS viewer"
+            && viewer.sessionTools.summary == .available(.init(osVersion: "Synthetic Mac", logicalProcessors: 4))
+    }
+    try viewer.sessionTools.requestRecording(directory: root.appendingPathComponent("recordings"))
+    try waitUntil("Mac host observes the viewer recording request") {
+        if case .requested = fixture.tools.recordingNotice { return true }
+        return false
+    }
+    guard case .requested(let ticket) = fixture.tools.recordingNotice else {
+        throw MobileCheckFailure("Mac did not own the consent ticket")
+    }
+    try fixture.tools.decideRecording(ticket, allow: false)
+    try waitUntil("host refusal reaches real iOS viewer") {
+        viewer.sessionTools.recordingState == .stopped("远端拒绝录制")
+    }
+    try require(viewer.sessionTools.recordingURLs.isEmpty, "Refused iOS recording created a movie")
+    try viewer.sessionTools.requestRecording()
+    try waitUntil("second iOS recording request reaches Mac") {
+        if case .requested = fixture.tools.recordingNotice { return true }
+        return false
+    }
+    guard case .requested(let freshTicket) = fixture.tools.recordingNotice else {
+        throw MobileCheckFailure("Missing fresh Mac recording ticket")
+    }
+    try fixture.tools.decideRecording(freshTicket, allow: true)
+    try waitUntil("iOS records delivered synthetic video") {
+        viewer.sessionTools.recordingState == .recording(.h264)
+    }
+    fixture.tools.setPermissions([.view])
+    try waitUntil("iOS applies the Mac permission withdrawal") {
+        !viewer.effectiveCanControl && viewer.sessionTools.transcript.isEmpty && viewer.sessionTools.summary == nil
+            && !viewer.sessionTools.recordingState.canStop && !viewer.sessionTools.recordingURLs.isEmpty
+    }
+    print("PASS iOS MobileViewerSession → Mac host tools over TLS loopback with synthetic video")
+}
+
 @main
 private struct MobileInteropChecks {
     static func main() throws {
+        if CommandLine.arguments.dropFirst().first == "--mac-tools-only" {
+            try MainActor.assumeIsolated { try checkMacToolsFromMobileViewer() }
+            return
+        }
         guard CommandLine.arguments.count >= 4 else {
             throw MobileCheckFailure("Usage: MobileInteropChecks <path-to-libquietdesk_mobile_jni.dylib> <path-to-quietdesk-relay> <path-to-libquietdesk_tailnet.dylib>")
         }

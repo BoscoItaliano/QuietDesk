@@ -1900,6 +1900,7 @@ final class HostImmediateInputQueue: @unchecked Sendable {
     struct Item: Sendable {
         let input: RemoteInput
         let fromDatagram: Bool
+        let permission: SessionPermissionTicket?
     }
 
     private let lock = NSLock()
@@ -1912,11 +1913,11 @@ final class HostImmediateInputQueue: @unchecked Sendable {
         self.capacity = max(1, capacity)
     }
 
-    func enqueue(_ input: RemoteInput, resume: @escaping () -> Void) -> Bool {
-        let item = Item(input: input, fromDatagram: false)
+    func enqueue(_ input: RemoteInput, permission: SessionPermissionTicket? = nil, resume: @escaping () -> Void) -> Bool {
+        let item = Item(input: input, fromDatagram: false, permission: permission)
         let result = lock.withLock { () -> (resumeNow: Bool, scheduleFlush: Bool) in
             if let last = pending.last, Self.canCoalesce(previous: last, next: item) {
-                pending[pending.count - 1] = Item(input: item.input.accumulatingPointerDelta(from: last.input), fromDatagram: false)
+                pending[pending.count - 1] = Item(input: item.input.accumulatingPointerDelta(from: last.input), fromDatagram: false, permission: permission)
             } else {
                 pending.append(item)
             }
@@ -1932,11 +1933,11 @@ final class HostImmediateInputQueue: @unchecked Sendable {
         return result.scheduleFlush
     }
 
-    func enqueueDatagram(_ input: RemoteInput) -> Bool {
-        let item = Item(input: input, fromDatagram: true)
+    func enqueueDatagram(_ input: RemoteInput, permission: SessionPermissionTicket? = nil) -> Bool {
+        let item = Item(input: input, fromDatagram: true, permission: permission)
         return lock.withLock { () -> Bool in
             if let last = pending.last, Self.canCoalesce(previous: last, next: item) {
-                pending[pending.count - 1] = Item(input: item.input.accumulatingPointerDelta(from: last.input), fromDatagram: true)
+                pending[pending.count - 1] = Item(input: item.input.accumulatingPointerDelta(from: last.input), fromDatagram: true, permission: permission)
             } else if pending.count < capacity {
                 pending.append(item)
             } else {
@@ -1965,7 +1966,7 @@ final class HostImmediateInputQueue: @unchecked Sendable {
     }
 
     private static func canCoalesce(previous: Item, next: Item) -> Bool {
-        guard previous.fromDatagram == next.fromDatagram,
+        guard previous.fromDatagram == next.fromDatagram, previous.permission == next.permission,
               previous.input.flags == next.input.flags,
               previous.input.independentCapsLock == next.input.independentCapsLock,
               previous.input.relativeMouse == next.input.relativeMouse else { return false }

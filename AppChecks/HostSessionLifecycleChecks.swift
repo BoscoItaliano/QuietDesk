@@ -41,15 +41,21 @@ private struct HostSessionLifecycleChecks {
         let credentialKey = try AccountSessionCredential(id: UUID(), key: key.data, scope: .desktop,
                                                          exp: 0, persistent: true).pairingKey
         let host = makeSession(key: credentialKey)
+        let tools = MacHostSessionTools(binding: .init(actorID: "fixture-viewer", targetID: "fixture-host"))
+        host.tools = tools
+        tools.register(in: host.extensions) { _ in }
         let pending = HostInputGate()
         let events = EventLog()
         host.injector = InputInjector(concurrentBounds: CGRect(x: 0, y: 0, width: 100, height: 100),
                                       isTrusted: { true }, postEvent: { events.post($0) },
                                       capsLockState: { false }, pointerLocation: { nil })
-        let down = HostImmediateInputQueue.Item(input: RemoteInput(kind: .keyDown), fromDatagram: false)
+        func keyDown() -> HostImmediateInputQueue.Item {
+            .init(input: RemoteInput(kind: .keyDown), fromDatagram: false,
+                  permission: host.inputGate.authorizeInput())
+        }
         host.updateControl(accessibilityGranted: false, locallyAllowed: true)
         host.syncInput(ready: true, approvalBlocksInput: false)
-        _ = try host.inputGate.receiveImmediate(down)
+        _ = try host.inputGate.receiveImmediate(keyDown())
         try require(events.snapshot().isEmpty, "Local consent alone enabled input")
 
         let wrongKey = try PairingKey.generate()
@@ -57,18 +63,26 @@ private struct HostSessionLifecycleChecks {
                     && !host.acceptsAuxiliary(key: wrongKey) && host.authenticatedCredentialID == credentialKey.approvedConnectionID,
                     "Auxiliary session accepted a different authenticated key")
         host.controlStatusSubscribed = true
+        tools.setPermissions([.view, .input])
         host.updateControl(accessibilityGranted: true, locallyAllowed: true)
         host.syncInput(ready: true, approvalBlocksInput: false)
-        _ = try pending.receiveImmediate(down)
+        _ = try pending.receiveImmediate(keyDown())
         try require(events.snapshot().isEmpty, "A candidate reached the current controller's injector")
-        _ = try host.inputGate.receiveImmediate(down)
+        _ = try host.inputGate.receiveImmediate(keyDown())
 
+        let queued = keyDown()
+        tools.setPermissions([.view])
         host.updateControl(accessibilityGranted: false, locallyAllowed: true)
         host.syncInput(ready: true, approvalBlocksInput: false)
         host.suspendInput()
-        _ = try host.inputGate.receiveImmediate(down)
+        _ = try host.inputGate.receiveImmediate(keyDown())
         try require(events.snapshot() == [.keyDown, .keyUp] && host.controlStatusSubscribed,
                     "Permission withdrawal failed to release input or retain the subscription")
+        tools.setPermissions([.view, .input])
+        host.updateControl(accessibilityGranted: true, locallyAllowed: true)
+        host.syncInput(ready: true, approvalBlocksInput: false)
+        _ = try host.inputGate.receiveImmediate(queued)
+        try require(events.snapshot() == [.keyDown, .keyUp], "Input queued before revoke survived regrant")
         host.end(lockAfterSession: false)
         host.syncInput(ready: true, approvalBlocksInput: false)
         try require(host.inputGate.snapshot().closed && !host.acceptsAuxiliary(key: credentialKey),
