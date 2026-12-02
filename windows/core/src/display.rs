@@ -18,6 +18,21 @@ pub struct DisplayWindow {
     pub host: Option<Uuid>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDisplayBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl RemoteDisplayBounds {
+    fn is_valid(self) -> bool {
+        (-262_144..=262_144).contains(&self.x) && (-262_144..=262_144).contains(&self.y)
+            && (1..=32_768).contains(&self.width) && (1..=32_768).contains(&self.height)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDisplayInfo {
@@ -26,11 +41,13 @@ pub struct RemoteDisplayInfo {
     pub width: u32,
     pub height: u32,
     pub is_main: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<RemoteDisplayBounds>,
 }
 
 impl RemoteDisplayInfo {
     pub fn new(id: u32, name: &str, width: u32, height: u32, is_main: bool) -> Self {
-        Self { id, name: name.graphemes(true).take(96).collect(), width, height, is_main }
+        Self { id, name: name.graphemes(true).take(96).collect(), width, height, is_main, bounds: None }
     }
 }
 
@@ -44,6 +61,7 @@ pub(crate) fn validate_list(displays: &[RemoteDisplayInfo], selected: Option<u32
             || display.name.graphemes(true).nth(96).is_some()
             || !(MIN_DISPLAY_DIMENSION..=MAX_DISPLAY_DIMENSION).contains(&display.width)
             || !(MIN_DISPLAY_DIMENSION..=MAX_DISPLAY_DIMENSION).contains(&display.height)
+            || display.bounds.is_some_and(|bounds| !bounds.is_valid())
         {
             return Err(DeskError::invalid("远端显示器信息无效"));
         }
@@ -178,6 +196,24 @@ mod tests {
         let read = |value| DisplayControl::read(&Message::json(MessageKind::DisplayControl, &value).unwrap());
         assert_eq!(read(serde_json::json!({"operation": "subscribe", "extension":42})).unwrap(), DisplayControl::Subscribe);
         assert!(read(serde_json::json!({"operation":"subscribe", "selectedDisplayID":17})).is_err());
+    }
+
+    #[test]
+    fn display_layout_preserves_signed_origins_and_legacy_directories() {
+        let mut portrait = RemoteDisplayInfo::new(4, "Portrait", 1800, 2400, false);
+        portrait.bounds = Some(RemoteDisplayBounds { x: -900, y: -240, width: 900, height: 1200 });
+        let legacy = RemoteDisplayInfo::new(2, "Main", 3200, 2400, true);
+        let state = DisplayControl::State { displays: vec![legacy, portrait], selected: 4, video_state: None };
+        let wire = state.message().unwrap();
+        let json: serde_json::Value = wire.read_json().unwrap();
+        assert!(json["displays"][0].get("bounds").is_none());
+        assert_eq!(json["displays"][1]["bounds"]["x"], -900);
+        assert_eq!(DisplayControl::read(&wire).unwrap(), state);
+
+        let mut rejected = json;
+        rejected["displays"][1]["bounds"]["width"] = 0.into();
+        let message = Message::json(MessageKind::DisplayControl, &rejected).unwrap();
+        assert!(DisplayControl::read(&message).is_err());
     }
 
     #[test]

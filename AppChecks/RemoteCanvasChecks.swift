@@ -276,7 +276,7 @@ private struct RemoteCanvasChecks {
             catch { failed += 1; print("FAIL \(name): \(error)") }
         }
 
-        run("RWP32 two display windows reject an unrelated presented stream") {
+        run("RWP32 mixed-DPI layout and same-size streams keep separate presented previews") {
             guard #available(macOS 14.4, *) else { return }
             let main = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 360, height: 240))
             let side = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 200, height: 300))
@@ -301,9 +301,23 @@ private struct RemoteCanvasChecks {
             let first = MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1)
             let second = MediaStreamID(sessionID: UUID(), transportEpoch: 2, codecEpoch: 1)
             let previous = MediaStreamID(sessionID: second.sessionID, transportEpoch: 1, codecEpoch: 1)
-            let firstPixel = try decoderLikePixel(width: 64, height: 48, luma: 235)
+            let firstPixel = try OrganizationWatermark().apply(to: decoderLikePixel(width: 960, height: 720, luma: 162))
             let secondPixel = try decoderLikePixel(width: 48, height: 64, luma: 100)
             let previousPixel = try decoderLikePixel(width: 48, height: 64, luma: 40)
+            let screens = [
+                RemoteDisplayInfo(id: 10, name: "Retina", width: 3200, height: 2400, isMain: true,
+                                  bounds: RemoteDisplayBounds(rect: CGRect(x: 0, y: 0, width: 1600, height: 1200))),
+                RemoteDisplayInfo(id: 20, name: "Portrait", width: 900, height: 1200, isMain: false,
+                                  bounds: RemoteDisplayBounds(rect: CGRect(x: -900, y: -240, width: 900, height: 1200)))
+            ]
+            guard let layout = DisplayOverviewLayout(screens) else { throw CanvasCheckFailure("Missing display layout") }
+            let rects = layout.rectangles(in: CGSize(width: 500, height: 288))
+            try require(rects[0] == CGRect(x: 180, y: 48, width: 320, height: 240)
+                         && rects[1] == CGRect(x: 0, y: 0, width: 180, height: 240),
+                        "The layout mixed backing pixels with logical geometry, or lost negative coordinates")
+            try require(DisplayOverviewLayout([RemoteDisplayInfo(id: 30, name: "Legacy", width: 3200,
+                                                               height: 2400, isMain: true)]) == nil,
+                        "Legacy directory fabricated monitor positions")
 
             @MainActor func present(_ stream: MediaStreamID, _ pixel: CVPixelBuffer, _ receiver: MediaCanvasReceiver,
                          _ decoder: @autoclosure () -> CanvasDecoderProbe) throws {
@@ -318,26 +332,66 @@ private struct RemoteCanvasChecks {
             }
             main.requiresDisplayWindowBinding = true
             side.requiresDisplayWindowBinding = true
-            declare(main, first, width: 64, height: 48)
+            declare(main, first, width: 960, height: 720)
             declare(side, second, width: 48, height: 64)
             try present(first, firstPixel, mainReceiver, mainDecoder)
             try present(previous, previousPixel, sideReceiver, sideDecoders.read()[0])
             for _ in 0..<20 where !main.displayWindowReady { drainCanvasDisplay() }
-            try require(main.displayWindowReady && !side.displayWindowReady, "The portrait window accepted the main window stream")
+            try require(main.presentedDisplayPreview()?.stream == first && side.presentedDisplayPreview() == nil,
+                        "A same-size frame from an earlier transport became a preview")
             try present(second, secondPixel, sideReceiver, sideDecoders.read()[1])
             for _ in 0..<20 where !side.displayWindowReady { drainCanvasDisplay() }
             try require(side.displayWindowReady && main.displayWindowReady, "Both separately bound pictures did not become ready")
-            if let directory = ProcessInfo.processInfo.environment["QUIETDESK_DISPLAY_WINDOW_EVIDENCE"] {
-                for (canvas, name) in [(main, "landscape"), (side, "portrait")] {
-                    guard let frame = canvas.displayedFrame, let png = RemoteFrameSnapshot(frame: frame).pngData() else {
-                        throw CanvasCheckFailure("Could not export rendered synthetic \(name) frame")
-                    }
-                    try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("RWP32-synthetic-\(name).png"))
+            guard let mainFrame = main.presentedDisplayPreview(), let thumbnail = RemoteFrameSnapshot(frame: mainFrame.frame).previewImage()
+            else { throw CanvasCheckFailure("The watermarked frame could not be downscaled") }
+            try require(thumbnail.width == 640 && thumbnail.height == 480, "The preview exceeded its pixel budget")
+            let thumbnailBitmap = NSBitmapImageRep(cgImage: thumbnail)
+            let hasLightStamp = (10..<48).contains { y in
+                (20..<460).contains { x in
+                    (thumbnailBitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB)?.redComponent ?? 0) > 0.85
                 }
             }
+            try require(hasLightStamp, "Downscaling lost the source session watermark")
+            @MainActor func snapshot(_ stitched: Bool, name: String) throws {
+                guard let directory = ProcessInfo.processInfo.environment["QUIETDESK_DISPLAY_WINDOW_EVIDENCE"] else { return }
+                let images = [main, side].map { canvas in
+                    canvas.presentedDisplayPreview().flatMap { RemoteFrameSnapshot(frame: $0.frame).previewImage() }
+                }
+                let image: (RemoteDisplayInfo) -> CGImage? = { display in
+                    display.id == screens[0].id ? images[0] : images[1]
+                }
+                let view = VStack(alignment: .leading, spacing: 12) {
+                    Text(stitched ? "QuietDesk · 合成拼接测试" : "QuietDesk · 合成缩略图测试").font(.headline)
+                    if stitched {
+                        StitchedDisplayBoard(displays: screens, layout: layout, image: image)
+                    } else {
+                        HStack {
+                            ForEach(screens) { display in
+                                VStack {
+                                    DisplayOverviewPicture(display: display, image: image(display))
+                                    Text(display.summary).font(.callout)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+                .frame(width: 640, height: 360)
+                let renderer = ImageRenderer(content: view.foregroundStyle(.white).background(Color(white: 0.13)))
+                renderer.scale = 2
+                guard let rendered = renderer.cgImage,
+                      let png = NSBitmapImageRep(cgImage: rendered).representation(using: .png, properties: [:]) else {
+                    throw CanvasCheckFailure("Could not export the overview")
+                }
+                try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("RWP32-synthetic-\(name).png"))
+            }
+            try snapshot(true, name: "stitched")
+            try snapshot(false, name: "thumbnails")
             side.reset()
             sideWindow.close()
-            try require(main.displayWindowReady && !side.displayWindowReady, "Closing the portrait window reset the main binding")
+            try require(main.presentedDisplayPreview()?.stream == first && side.presentedDisplayPreview() == nil,
+                        "Closing a window exposed cached pixels or cleared the other display")
+            try snapshot(false, name: "window-closed")
         }
 
         run("A precise AppKit scroll reaches the wire input callback with both axes") {

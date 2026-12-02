@@ -363,13 +363,24 @@ final class DeskModels: ObservableObject {
         }
     }
 
-    func openDisplayWindow(_ displayID: UInt32, beside source: DeskModel) {
+    func displayPreviewFrame(for display: RemoteDisplayInfo, beside source: DeskModel) -> RemoteCanvas.DisplayPreview? {
+        guard source.connected, source.viewerPermits(.view) else { return nil }
+        let session = source.remoteSelectedDisplayID == display.id ? source : viewerSessions.first {
+            $0.displayWindowGroup == source.displayWindowGroup && $0.remoteSelectedDisplayID == display.id
+                && $0.connected && !$0.displaySwitchWorking
+        }
+        guard let session, session.connected, !session.displaySwitchWorking, !session.sessionInputSuspended,
+              session.viewerPermits(.view), session.remoteDisplays.contains(display) else { return nil }
+        return session.previewFrame(for: display)
+    }
+
+    func openDisplayWindow(_ displayID: UInt32, beside source: DeskModel, viewOnly: Bool = false) {
         guard source.connected, source.supportsDisplayWindows, !source.displaySwitchWorking,
               displayID != source.remoteSelectedDisplayID,
               displayAvailable(displayID, beside: source),
               source.remoteDisplays.contains(where: { $0.id == displayID }),
               let launch = source.displayWindowLaunch else { return }
-        spawnViewerSession(with: launch, startViewOnly: source.viewerViewOnlyLock,
+        spawnViewerSession(with: launch, startViewOnly: viewOnly || source.viewerViewOnlyLock,
                            displayWindow: displayID, displayHostID: source.authenticatedDisplayHostID, group: source.displayWindowGroup)
     }
 

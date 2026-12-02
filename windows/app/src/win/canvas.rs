@@ -48,6 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 mod chrome;
+mod display_overview;
 mod mapping;
 mod tools;
 
@@ -256,6 +257,7 @@ struct Canvas {
     bitmap: Option<(ID2D1Bitmap, usize, usize)>,
     uploaded_serial: Option<u64>,
     presented_serial: Option<u64>,
+    presented_at: Option<Instant>,
     draw_stats: DrawStats,
     uploaded_codec: Option<quietdesk_core::messages::VideoCodec>,
     uploaded_display: Option<DisplayGeometry>,
@@ -469,6 +471,7 @@ fn open_window(
             bitmap: None,
             uploaded_serial: None,
             presented_serial: None,
+            presented_at: None,
             draw_stats: DrawStats::default(),
             uploaded_codec: None,
             uploaded_display: None,
@@ -592,6 +595,7 @@ impl Attention {
 struct DisplayMenu {
     popup: Rc<Popup>,
     ids: Vec<u32>,
+    directory: Vec<RemoteDisplayInfo>,
     selected: Option<DisplayGeometry>,
     pending: bool,
 }
@@ -604,13 +608,14 @@ impl DisplayMenu {
 
     unsafe fn new() -> windows::core::Result<Self> {
         let popup = Rc::new(unsafe { Popup::new()? });
-        Ok(Self { popup, ids: Vec::new(), selected: None, pending: false })
+        Ok(Self { popup, ids: Vec::new(), directory: Vec::new(), selected: None, pending: false })
     }
 
     unsafe fn update(&mut self, displays: &[RemoteDisplayInfo], selected: Option<DisplayGeometry>, pending: bool, opens_windows: bool, pinned: bool) -> windows::core::Result<()> {
         self.selected = selected;
         self.pending = pending;
         self.ids.clear();
+        self.directory.clear();
         unsafe {
             let popup = Popup::new()?;
             let mut ids = Vec::with_capacity(displays.len());
@@ -622,6 +627,11 @@ impl DisplayMenu {
                 AppendMenuW(popup.0, flags, MENU_DISPLAY + ids.len(), PCWSTR(label.as_ptr()))?;
                 ids.push(display.id);
             }
+            if displays.len() > 1 {
+                AppendMenuW(popup.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+                AppendMenuW(popup.0, MF_STRING, MENU_DISPLAY_PREVIEWS, w!("缩略图…"))?;
+                AppendMenuW(popup.0, MF_STRING, MENU_DISPLAY_STITCHED, w!("拼接观看…"))?;
+            }
             if opens_windows && displays.len() > 1 {
                 AppendMenuW(popup.0, MF_SEPARATOR, 0, PCWSTR::null())?;
                 for (index, display) in displays.iter().enumerate().filter(|(_, display)| Some(display.id) != selected.map(|s| s.id)) {
@@ -631,6 +641,7 @@ impl DisplayMenu {
             }
             self.popup = Rc::new(popup);
             self.ids = ids;
+            self.directory = displays.to_vec();
             Ok(())
         }
     }
@@ -1276,6 +1287,7 @@ impl Canvas {
                 log::debug!("could not draw the independent cursor: {error}");
             }
             if target.EndDraw(None, None).is_err() {
+                self.presented_at = None;
                 self.presented_stream = None;
                 self.target = None;
                 self.bitmap = None;
@@ -1286,6 +1298,7 @@ impl Canvas {
                         self.draw_stats.record(Instant::now(), self.presented_serial, serial);
                     }
                     self.presented_serial = self.uploaded_serial;
+                    self.presented_at = Some(Instant::now());
                     self.diagnostic.frame(*width, *height, self.uploaded_codec);
                 }
                 let changed_display = self.presented_display != self.uploaded_display;
@@ -2327,6 +2340,12 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     let _ = canvas.commands.send(ViewerControl::RetryNow);
                 }
                 CANCEL_RETRY | MENU_DISCONNECT => canvas.disconnect(),
+                id @ (MENU_DISPLAY_PREVIEWS | MENU_DISPLAY_STITCHED) if canvas.connected && canvas.current_generation() && !canvas.closing => {
+                    canvas.release();
+                    if let Err(error) = display_overview::open(window, id == MENU_DISPLAY_STITCHED) {
+                        canvas.set_status(&format!("无法打开多屏观看：{error}"));
+                    }
+                }
                 id if (MENU_DISPLAY_WINDOW..MENU_DISPLAY_WINDOW + quietdesk_core::display::MAX_DISPLAYS).contains(&id) => {
                     if let Some(&target) = canvas.displays.ids.get(id - MENU_DISPLAY_WINDOW) {
                         let _ = PostMessageW(Some(canvas.owner), WM_CANVAS_OPEN_DISPLAY,

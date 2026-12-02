@@ -864,6 +864,7 @@ pub struct DisplayGeometry {
     pub revision: u64,
     width: u32,
     height: u32,
+    bounds: Option<quietdesk_core::display::RemoteDisplayBounds>,
 }
 
 impl DisplayGeometry {
@@ -872,6 +873,7 @@ impl DisplayGeometry {
             id: display.id,
             width: display.width,
             height: display.height,
+            bounds: display.bounds,
             revision,
         })
     }

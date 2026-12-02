@@ -38,6 +38,8 @@ pub(super) const MENU_QUALITY: usize = 200;
 pub(super) const MENU_PRESET: usize = 210;
 pub(super) const MENU_DISPLAY: usize = 300;
 pub(super) const MENU_DISPLAY_WINDOW: usize = 320;
+pub(super) const MENU_DISPLAY_PREVIEWS: usize = 336;
+pub(super) const MENU_DISPLAY_STITCHED: usize = 337;
 
 const TOOLBAR_HEIGHT: i32 = 48;
 const STATUS_HEIGHT: i32 = 30;
