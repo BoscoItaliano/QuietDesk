@@ -49,6 +49,7 @@ final class HostSession {
     let extensions = AppleSessionExtensions()
     var tools: MacHostSessionTools?
     var recordingNoticePanel: RecordingNoticePanel?
+    var appliedPreset: SessionQualityPreset?
     let inputGate: HostInputGate
     private let key: PairingKey?
     var authenticatedCredentialID: UUID? { key?.approvedConnectionID }
@@ -239,6 +240,7 @@ final class HostSession {
 @MainActor
 final class ViewerSession {
     let tools = ViewerSessionTools()
+    var pendingPreset: (preset: SessionQualityPreset, settings: StreamSettings)?
     let extensions = AppleSessionExtensions()
     struct HostUpdateWait {
         let version: String

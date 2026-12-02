@@ -247,7 +247,8 @@ struct SharingView: View {
                     }
                     if model.connected, let state = model.activeVideoState {
                         Divider()
-                        DeskSettingsRow(title: "当前生效画面", detail: "当前会话调整不会回写默认值。") {
+                        DeskSettingsRow(title: "当前生效画面", detail: model.hostAppliedPresetTitle.map { "控制端选择：\($0)" }
+                            ?? "当前会话调整不会回写默认值。") {
                             Text("\(state.settings.summary)\(model.activeVideoFormatSuffix)")
                                 .font(.system(size: 13, design: .monospaced))
                                 .foregroundStyle(DeskPalette.secondary)

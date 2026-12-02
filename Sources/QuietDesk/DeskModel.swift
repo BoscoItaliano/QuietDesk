@@ -2891,6 +2891,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.updateHostRecordingNotice(notice, host: host)
                 }
                 tools.register(in: host.extensions) { [weak candidate] message in candidate?.send(message) }
+                host.extensions.registerOutbound(.qualityPreset)
                 host.extensions.registerLegacy(.controlStatus) { [weak self, weak candidate] message in
                     guard let self, let candidate else { return }
                     try self.receiveControlStatusSubscription(message, peer: candidate)
@@ -5867,6 +5868,7 @@ final class DeskModel: ObservableObject, Identifiable {
         UserDefaults.standard.set(lastDisconnect, forKey: "lastDisconnect")
     }
 
+    var hostAppliedPresetTitle: String? { hostSession.appliedPreset?.title }
     var hostSessionTools: MacHostSessionTools? { hostSession.tools }
     var viewerSessionTools: ViewerSessionTools { viewerSession.tools }
     @Published private(set) var previousRecordingTools: ViewerSessionTools?
@@ -6123,7 +6125,9 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             connectionDiagnostics?.anonymousExport?.connected(hello: hello)
             viewerSession.helloReceived = true
-            if let offer = viewerSession.extensions.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true) { peer.send(offer) }
+            if let offer = viewerSession.extensions.beginViewer(
+                hostAdvertised: hello.capabilityNegotiationV1 == true,
+                outbound: hello.liveSettings == true ? [.qualityPreset] : []) { peer.send(offer) }
             remotePhysicalFilePaste = hello.clipboardSync == true && hello.physicalFilePasteV1 == true
             viewerSession.helloDeadline.cancel()
             if var override = activeRouteBenchmarkOverride {
@@ -6649,10 +6653,11 @@ final class DeskModel: ObservableObject, Identifiable {
                                                frameRates: viewerFrameRates,
                                                bitRates: viewerBitRates)
         let chroma: VideoChromaSubsampling? = supportsHEVC444Video ? (preset.prefersTrueColor ? .yuv444 : .yuv420) : nil
-        applyManualViewerVideoChoice(settings: settings, chroma: chroma)
+        applyManualViewerVideoChoice(settings: settings, chroma: chroma, preset: preset)
     }
 
-    private func applyManualViewerVideoChoice(settings: StreamSettings, chroma: VideoChromaSubsampling?) {
+    private func applyManualViewerVideoChoice(settings: StreamSettings, chroma: VideoChromaSubsampling?,
+                                              preset: SessionQualityPreset? = nil) {
         guard connected, supportsLiveSettings, var tuning = videoTuning else { return }
         guard supportsExtendedVideoSettings || settings == settings.legacyCompatible else {
             videoSettingsStatus = "共享端需更新后才能使用原分辨率和 30 Mbps"
@@ -6674,6 +6679,7 @@ final class DeskModel: ObservableObject, Identifiable {
             tuning.chooseChromaSubsampling(chroma)
             savedChromaPreference = chroma
         }
+        viewerSession.pendingPreset = preset.map { ($0, settings) }
         viewerQualityPolicy.chooseManually()
         viewerSession.automaticVideoSettings = nil
         viewerSession.automaticVideoAdjustment = nil
@@ -6688,6 +6694,7 @@ final class DeskModel: ObservableObject, Identifiable {
            tuning.applied.settings == settings,
            tuning.desiredCodec == tuning.appliedCodec,
            tuning.desiredChroma == tuning.appliedChroma {
+            viewerSession.pendingPreset = nil
             _ = viewerQualityPolicy.confirm(settings, maySave: true)
             saveVideoPreference(settings)
             return
@@ -7325,7 +7332,13 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func sendNextVideoSettings() {
         guard connected, supportsLiveSettings, let peer, var tuning = videoTuning,
-              let request = tuning.nextRequest() else { return }
+              var request = tuning.nextRequest() else { return }
+        if let pending = viewerSession.pendingPreset, request.settings == pending.settings {
+            viewerSession.pendingPreset = nil
+            if let capabilities = viewerSession.extensions.capabilities {
+                request.setPresetID(pending.preset.rawValue, using: capabilities)
+            }
+        }
         videoTuning = tuning
         let viewportOnly = request.viewport != tuning.appliedViewport && tuning.applied.settings == request.settings
             && tuning.appliedCodec == tuning.desiredCodec && tuning.appliedChroma == tuning.desiredChroma
@@ -7670,6 +7683,9 @@ final class DeskModel: ObservableObject, Identifiable {
             if let result = try? Wire.json(.streamSettingsResult, reply(state, error.localizedDescription, false)) { peer.send(result) }
             return
         }
+        let preset = host.extensions.capabilities.flatMap { request.negotiatedPresetID(using: $0) }
+            .flatMap(SessionQualityPreset.init(rawValue:))
+        let changeLabel = preset.map { "控制端选择“\($0.title)”" } ?? "控制端已调整"
         if host.isAwaitingInitialSettings {
             host.settingsRequestID = request.id
             host.resolveInitialSettings(request)
@@ -7680,6 +7696,10 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         if request.settings == state.settings, codec == activeVideoCodec, chroma == activeVideoChroma,
            request.viewport == host.videoViewport {
+            if let preset {
+                host.appliedPreset = preset
+                objectWillChange.send()
+            }
             if let result = try? Wire.json(.streamSettingsResult, reply(state, nil, false)) { peer.send(result) }
             return
         }
@@ -7717,9 +7737,10 @@ final class DeskModel: ObservableObject, Identifiable {
                 } else { inPlace = nil }
                 if let updated = inPlace {
                     host.videoViewport = request.viewport
+                    if updated.settings != state.settings || preset != nil { host.appliedPreset = preset }
                     self.activeVideoState = updated
                     self.recordVideoConfiguration(updated)
-                    self.videoSettingsStatus = "控制端已调整：\(updated.settings.summary)" + self.activeVideoFormatSuffix
+                    self.videoSettingsStatus = "\(changeLabel)：\(updated.settings.summary)" + self.activeVideoFormatSuffix
                     peer.setVideoPacing(VideoSendPacing(megabits: updated.settings.megabits))
                     host.media?.updateSettings(updated.settings, restartsStream: false)
                     peer.send(try Wire.json(.streamSettingsResult, reply(updated, nil, false)))
@@ -7732,12 +7753,13 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard self.generation == token, self.peer === peer, self.hostSession === host, host.streamer === streamer,
                       host.settingsRequestID == request.id, !Task.isCancelled else { return }
                 host.videoViewport = request.viewport
+                if updated.settings != state.settings || preset != nil { host.appliedPreset = preset }
                 self.activeVideoState = updated
                 self.activeVideoCodec = streamer.videoCodec
                 self.activeVideoChroma = streamer.videoChromaSubsampling
                 self.recordVideoConfiguration(updated)
                 self.resolution = "\(updated.width) × \(updated.height)"
-                self.videoSettingsStatus = "控制端已调整：\(updated.settings.summary)" + self.activeVideoFormatSuffix
+                self.videoSettingsStatus = "\(changeLabel)：\(updated.settings.summary)" + self.activeVideoFormatSuffix
                 peer.setVideoPacing(VideoSendPacing(megabits: updated.settings.megabits))
                 host.media?.updateSettings(updated.settings)
                 peer.send(try Wire.json(.streamSettingsResult, reply(updated, nil, true)))
