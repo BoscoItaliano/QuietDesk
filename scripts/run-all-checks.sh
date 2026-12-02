@@ -17,7 +17,10 @@ swift_build=(swift build --scratch-path "$check_root" --disable-sandbox --cache-
 "${swift_build[@]}" --product QuietDeskChecks
 build_directory="$("${swift_build[@]}" --show-bin-path)"
 "$build_directory/QuietDeskChecks"
-for script in app file-result connection-entry session-tools connection-recovery input caps-lock video session-quality cursor privacy-cursor session-data session-termination connection-startup capture-lifecycle host-power multi-session remote-desktop-actions session-effects unlock text-typing traffic log credential permission permission-next-step media-transport media-session media-blackhole media-impairment port-mapping file-transfer update; do
+QUIETDESK_DIAGNOSTIC_CHECK_DIR="${QUIETDESK_DIAGNOSTIC_CHECK_DIR:-$check_root/diagnostic-export}" \
+    QUIETDESK_DIAGNOSTIC_EVIDENCE_DIR="${QUIETDESK_DIAGNOSTIC_EVIDENCE_DIR:-$check_root/diagnostic-evidence}" \
+    ./scripts/run-diagnostic-export-checks.sh
+for script in app file-result connection-entry session-tools connection-recovery input caps-lock video session-quality cursor privacy-cursor session-data apple-session-extension session-termination connection-startup capture-lifecycle host-power multi-session remote-desktop-actions session-effects unlock text-typing traffic log credential permission permission-next-step media-transport media-session media-blackhole media-impairment port-mapping file-transfer update; do
     "./scripts/run-$script-checks.sh"
 done
 ./scripts/run-update-controller-checks.sh
