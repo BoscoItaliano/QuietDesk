@@ -105,6 +105,7 @@ pub(super) const SYNCED_RELAY_MODE: usize = 1680;
 pub(super) const OPEN_SYNCED_RELAY: usize = 1681;
 const CONNECTION_ROUTE_HINT: usize = 1682;
 pub(super) const LAN_WAKE: usize = 1683;
+pub(super) const LAN_DISCOVER: usize = 1684;
 pub(super) const CANCEL_CONNECTION: usize = 1339;
 pub(super) const NEW_OPTIONS: usize = 1340;
 pub(super) const ENDPOINT_LABEL: usize = 1341;
@@ -561,7 +562,8 @@ impl Workspace {
                 (Button, DIRECT_MODE, "地址直连", 10, 182, -10, 37),
                 (Button, TAILNET_MODE, "Tailscale", 10, 227, -10, 37),
                 (Button, SYNCED_RELAY_MODE, "账号中继", 10, 272, -10, 37),
-                (Button, LAN_WAKE, "局域网唤醒…", 10, 314, -10, 32),
+                (Button, LAN_DISCOVER, "发现局域网设备…", 10, 314, -10, 32),
+                (Button, LAN_WAKE, "局域网唤醒…", 10, 350, -10, 32),
             ],
         )?;
         add(

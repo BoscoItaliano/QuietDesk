@@ -1,5 +1,7 @@
+mod discovery;
 use super::account_id_ui::pick_option;
 use super::util::wide;
+pub(super) use discovery::discover;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use windows::Win32::Foundation::*;
