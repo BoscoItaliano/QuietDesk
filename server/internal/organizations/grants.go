@@ -35,6 +35,20 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		if target.DeviceUUID == actor.DeviceUUID {
 			return denied()
 		}
+		policy, err := sessionPolicy(ctx, tx, target)
+		if err != nil {
+			return err
+		}
+		if policy.DenyControl || policy.RequireWatermark {
+			var supportsPolicy bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM devices, json_each(devices.caps_json)
+				WHERE devices.uuid=? AND json_each.value=?)`, target.DeviceUUID, wire.OrganizationPolicyCapability).Scan(&supportsPolicy); err != nil {
+				return err
+			}
+			if !supportsPolicy {
+				return policyUnsupported()
+			}
+		}
 		grant.ID, err = auth.NewUUID()
 		if err != nil {
 			return err
@@ -120,6 +134,15 @@ func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		if lease.RemainingMillis <= 0 || lease.RemainingMillis > wire.OrganizationGrantSeconds*1000 {
 			return grantDenied()
 		}
+		policy, err := sessionPolicy(ctx, tx, target)
+		if err != nil {
+			return err
+		}
+		if req.PolicyCapability == wire.OrganizationPolicyCapability {
+			lease.Policy = &policy
+		} else if policy.DenyControl || policy.RequireWatermark {
+			return policyUnsupported()
+		}
 		if !claim {
 			return nil
 		}
@@ -170,4 +193,8 @@ func (s *Service) grantAudit(ctx context.Context, tx *sql.Tx, actor auth.Actor, 
 	}
 	return s.Audit.Write(ctx, tx, audit.Entry{ActorKind: "device", ActorID: actor.DeviceUUID,
 		AccountID: actor.AccountID, IP: actor.IP, Action: "organization.grant." + operation, Target: id, Detail: detail})
+}
+
+func policyUnsupported() error {
+	return auth.Reject(wire.CodeOrganizationPolicyUnsupported, "被控端版本无法执行组织会话策略")
 }

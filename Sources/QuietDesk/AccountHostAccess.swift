@@ -168,9 +168,11 @@ struct AccountHostSession {
     let route: Route
     let startedAt: Date
     var session: String? = nil
+    var organization = false
     var lockAfterSession = false
 
     func report(using bridge: any AccountKernelBridge, success: Bool) {
+        guard !organization else { return }
         if let session {
             let seconds = max(0, Int64(Date().timeIntervalSince(startedAt)))
             Task.detached { try? await AccountIDConnection.end(session, result: success ? .ok : .failed, seconds: seconds, through: bridge) }

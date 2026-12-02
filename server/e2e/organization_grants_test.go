@@ -330,6 +330,11 @@ func TestOrganizationGrantNativeLoopback(t *testing.T) {
 	host := auth.Actor{AccountID: devices[0].Account, DeviceUUID: devices[0].Device}
 	viewer := auth.Actor{AccountID: devices[1].Account, DeviceUUID: devices[1].Device}
 	req := orgGrantSetup(t, f, host, viewer)
+	policy := wire.OrganizationPolicyWrite{OrganizationID: req.OrganizationID, TargetID: req.OrganizationID,
+		Scope: "organization", Profile: &wire.OrganizationPermissionProfile{RequireWatermark: true}}
+	if _, err := f.service.Organizations.WritePolicy(ctx, host, policy); err != nil {
+		t.Fatal(err)
+	}
 	write := func(name string, data []byte) {
 		t.Helper()
 		tmp := filepath.Join(root, name+".tmp")
@@ -347,7 +352,7 @@ func TestOrganizationGrantNativeLoopback(t *testing.T) {
 	write("target.json", data)
 	wait("online")
 	var id string
-	if err := f.db.QueryRow("SELECT id FROM organization_grants WHERE claimed_at IS NOT NULL").Scan(&id); err != nil {
+	if err := f.db.QueryRow("SELECT id FROM organization_grants WHERE claimed_at IS NOT NULL ORDER BY rowid DESC LIMIT 1").Scan(&id); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.service.Organizations.RevokeGrant(t.Context(), host, wire.OrganizationGrantRevoke{
@@ -356,6 +361,14 @@ func TestOrganizationGrantNativeLoopback(t *testing.T) {
 	}
 	write("revoked", []byte(fmt.Sprint(time.Now().UnixMilli())))
 	wait("closed-online")
+	wait("policy-online")
+	policy.IfRevision = 1
+	policy.Profile.DenyControl = true
+	if _, err := f.service.Organizations.WritePolicy(ctx, host, policy); err != nil {
+		t.Fatal(err)
+	}
+	write("policy-updated", []byte(fmt.Sprint(time.Now().UnixMilli())))
+	wait("policy-closed")
 
 	// Compress the second lease at issuance to exercise real timers without
 	// waiting for the full production maximum.

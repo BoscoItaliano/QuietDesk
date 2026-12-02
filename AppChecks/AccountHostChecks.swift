@@ -28,6 +28,7 @@ private final class HostCheckListener {
     let listener: NWListener
     var confirmation: Confirmation = .deny
     var confirmationCount = 0
+    private(set) var organizationPolicy: OrganizationSessionPolicy?
     private(set) var authenticatedRoles: Set<MediaChannelRole> = []
     private let bridge: any AccountKernelBridge
     private var retained: [UUID: Peer] = [:]
@@ -81,7 +82,8 @@ private final class HostCheckListener {
                     guard first == AccountExchange.prefix.first else { return }
                     _ = try await AccountHostExchange(credentials: credentials).serve(on: connection, firstByte: first, bridge: self.bridge,
                         authorize: { self.access.permits($0, for: exchange) },
-                        confirm: { _ in
+                        confirm: { decision in
+                            self.organizationPolicy = decision.policy
                             self.confirmationCount += 1
                             switch self.confirmation {
                             case .allow: return .allow
@@ -171,7 +173,7 @@ struct AccountHostChecks {
             return AccountKernelProcess(executable: host ? wrapper : executable, stateDirectory: directory.appendingPathComponent(name),
                                         restartInterval: .milliseconds(100), testLoopback: origin.hasPrefix("http://")) {
                 AccountKernelStart(storageKey: key, device: .init(name: name, platform: "macos", model: "Synthetic",
-                    appVersion: "0.8.0", osVersion: "14", caps: host ? ["host", "viewer", "qdax1", "scope-full1", "org-grant1"] : ["viewer", "qdax1"]),
+                    appVersion: "0.8.0", osVersion: "14", caps: host ? ["host", "viewer", "qdax1", "scope-full1", "org-grant1", "org-policy1"] : ["viewer", "qdax1"]),
                     defaultServer: "", foreground: true)
             }
         }
@@ -365,6 +367,9 @@ struct AccountHostChecks {
         try JSONEncoder().encode(devices).write(to: root.appendingPathComponent("devices.json"), options: .atomic)
         let target = try await JSONDecoder().decode(Target.self, from: waitFile("target.json"))
         let exchangeTarget = AccountExchangeTarget.organization(id: target.organizationId, machine: target.machineId)
+        listener.confirmation = .deny
+        try reject(try await exchange(with: bridge, target: exchangeTarget, endpoint: endpoint), reason: "denied")
+        print("PASS mandatory organization policy preserves onsite refusal")
         listener.confirmation = .allow
         func connect() async throws -> (AccountSessionCredential, HostCheckChannel) {
             let result = try await exchange(with: bridge, target: exchangeTarget, endpoint: endpoint)
@@ -404,9 +409,28 @@ struct AccountHostChecks {
         try await assertReject(try HostCheckChannel(grant.pairingKey, endpoint: endpoint, role: .control))
         print("PASS organization grant: native control and video closed \(elapsed) ms after revocation commit")
         try signal("closed-online")
+        let (policyGrant, policyControl) = try await connect()
+        defer { policyControl.close() }
+        let policyMedia = try HostCheckChannel(policyGrant.pairingKey, endpoint: endpoint, role: .video)
+        defer { policyMedia.close() }
+        let policyMediaOpened = try await policyMedia.open()
+        try requireHost(policyMediaOpened, "Video channel failed before policy tightening")
+        try requireHost(listener.organizationPolicy?.requireWatermark == true &&
+                        listener.organizationPolicy?.denyControl == false, "Initial policy did not reach native host")
+        try signal("policy-online")
+        let update = try await waitFile("policy-updated")
+        guard let policyTime = Int64(String(decoding: update, as: UTF8.self)) else {
+            throw HostCheckFailure("Invalid policy update timestamp")
+        }
+        try await closed([policyControl, policyMedia], label: "Policy tightening must close control and video")
+        let policyDelay = Int64(Date().timeIntervalSince1970 * 1000) - policyTime
+        try requireHost((0...4_000).contains(policyDelay), "Online policy tightening exceeded the test budget")
+        print("PASS organization policy: native control and video closed \(policyDelay) ms after policy commit")
+        try signal("policy-closed")
         _ = try await waitFile("short-lease")
         let offlineStart = ContinuousClock.now
         let (shortGrant, offlineControl) = try await connect()
+        try requireHost(listener.organizationPolicy?.denyControl == true, "Tightened policy did not reach the next native session")
         defer { offlineControl.close() }
         try signal("going-offline")
         _ = try await waitFile("offline")

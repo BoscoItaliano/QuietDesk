@@ -60,13 +60,14 @@ type ExchangePeer struct {
 }
 
 type ExchangeDecision struct {
-	Mode        string               `json:"mode"`
-	Action      string               `json:"action"`
-	Scope       wire.CredentialScope `json:"scope"`
-	ExpiresAt   int64                `json:"exp"`
-	ExpiresInMS int64                `json:"expiresInMs,omitempty"`
-	Session     string               `json:"session,omitempty"`
-	Peer        ExchangePeer         `json:"peer"`
+	Policy      *wire.OrganizationSessionPolicy `json:"policy,omitempty"`
+	Mode        string                          `json:"mode"`
+	Action      string                          `json:"action"`
+	Scope       wire.CredentialScope            `json:"scope"`
+	ExpiresAt   int64                           `json:"exp"`
+	ExpiresInMS int64                           `json:"expiresInMs,omitempty"`
+	Session     string                          `json:"session,omitempty"`
+	Peer        ExchangePeer                    `json:"peer"`
 }
 
 type ExchangeRejection struct {
@@ -755,12 +756,12 @@ func (k *Kernel) HostFinishContext(ctx context.Context, id string, allow bool, c
 		}
 		active := k.sessionLocked(k.work)
 		k.mu.Unlock()
-		_, err := k.checkOrganizationGrant(ctx, active, wire.OrganizationGrantCheck{ID: s.organizationGrant.id})
+		lease, err := k.checkOrganizationGrant(ctx, active, wire.OrganizationGrantCheck{ID: s.organizationGrant.id})
 		k.mu.Lock()
 		if k.exchanges[id] != s || ctx.Err() != nil {
 			return ExchangeStep{}, errHandshake
 		}
-		if err != nil || !k.liveOrganizationGrantLocked(s.organizationGrant) ||
+		if err != nil || !sameOrganizationPolicy(s.organizationGrant.policy, lease.Policy) || !k.liveOrganizationGrantLocked(s.organizationGrant) ||
 			!k.clock.Now().Before(s.until) {
 			return encryptedRejection(s, wire.ExchangeNotAllowed)
 		}

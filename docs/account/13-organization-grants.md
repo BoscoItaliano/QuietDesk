@@ -1,6 +1,6 @@
 # Organization desktop grants
 
-An organization owner or administrator can request one desktop connection from their enrolled device to a bound machine in that organization. Regular members have directory access under RWP-47. The grant uses the existing organization role, resource and revision. Issuance is limited to the caller's own account and device. Delegated technician approvals and per-group policies require their own policy contracts.
+An organization owner or administrator can request one desktop connection from their enrolled device to a bound machine in that organization. Regular members have directory access under RWP-47. The grant uses the existing organization role, resource and revision. Issuance is limited to the caller's own account and device. Delegated technician approval is separate. See [Versioned organization session policy](14-organization-session-policy.md) for group and device permission profiles.
 
 The grant expires at most 120 seconds after issuance. The host must have desktop sharing and account direct access enabled, satisfy the local account/device list, and obtain on-device approval. A desktop grant can authenticate one control channel and its associated media channels. Independent file transfer, port mapping and persistent trust require separate authorization.
 

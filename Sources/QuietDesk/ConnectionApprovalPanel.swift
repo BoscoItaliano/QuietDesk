@@ -9,12 +9,14 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
     private enum Prompt {
         case manual(deviceName: String, verificationNumber: String)
         case account(deviceName: String, deviceID: AccountAddress)
+        case organization(deviceName: String, deviceID: AccountAddress, policy: OrganizationSessionPolicy?)
         case idConnect(deviceName: String, account: String, deviceID: AccountAddress, visitActions: AccountIDVisitActions?)
 
         var height: CGFloat {
             switch self {
             case .manual: 260
             case .account: 205
+            case .organization(_, _, let policy): 228 + CGFloat(policy?.sources.count ?? 0) * 32
             case .idConnect(_, _, _, let actions): actions == nil ? 224 : 302
             }
         }
@@ -35,6 +37,13 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
 
     convenience init(accountDeviceName: String, deviceID: AccountAddress, onDecision: @escaping (Bool) -> Void) {
         self.init(prompt: .account(deviceName: accountDeviceName, deviceID: deviceID)) { onDecision($0 != .deny) }
+    }
+
+    convenience init(organizationDeviceName: String, deviceID: AccountAddress, policy: OrganizationSessionPolicy?,
+                     onDecision: @escaping (Bool) -> Void) {
+        self.init(prompt: .organization(deviceName: organizationDeviceName, deviceID: deviceID, policy: policy)) {
+            onDecision($0 != .deny)
+        }
     }
 
     convenience init(idDeviceName: String, account: String, deviceID: AccountAddress,
@@ -137,6 +146,19 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
                 Text("「\(name)」（\(id.displayName)）请求连接此设备。它与此设备登录了同一账号。")
                     .foregroundStyle(DeskPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            case .organization(let name, let id, let policy):
+                Text("「\(name)」（设备 ID \(id.displayName)）请求发起组织桌面会话。")
+                    .foregroundStyle(DeskPalette.secondary)
+                    .lineLimit(2)
+                if let policy {
+                    ForEach(policy.sources, id: \.scope) { source in
+                        let scope = source.scope == .organization ? "组织" : (source.scope == .group ? "组" : "设备")
+                        let limits = [source.denyControl ? "禁止键鼠控制" : nil,
+                                      source.requireWatermark ? "强制水印" : nil].compactMap { $0 }
+                        Text("\(scope)版本 \(source.version) · \(limits.isEmpty ? "沿用上级限制" : limits.joined(separator: "、"))")
+                            .font(.subheadline)
+                    }
+                }
             case .idConnect(let name, let account, let id, let actions):
                 Text("「\(name)」（账号 \(account)，设备 ID \(id.displayName)）请求远程此设备。验证码已核对正确。")
                     .foregroundStyle(DeskPalette.secondary)
