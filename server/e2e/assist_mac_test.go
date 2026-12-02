@@ -99,19 +99,30 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		t.Skip("Mac guest synthetic desktop fixture")
 	}
 	f := runServer(t)
-	if err := config.Update(t.Context(), f.db, func(s *config.Settings) error { s.TemporaryAssist = true; return nil }); err != nil {
+	if err := config.Update(t.Context(), f.db, func(s *config.Settings) error {
+		s.TemporaryAssist = true
+		// openKernel accelerates its background refreshes; keep the invitation budget at its default.
+		s.Limits.DeviceAPI = config.Bucket{Count: 6000, Seconds: 60}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	accountIDRelay(t, f)
-	const technician = "mac-assist-technician"
-	if _, err := f.service.Accounts.CreateAdmin(t.Context(), accounts.NewAccount{Username: technician, Password: password}); err != nil {
-		t.Fatal(err)
+	login := func(username string) installation {
+		t.Helper()
+		if _, err := f.service.Accounts.CreateAdmin(t.Context(), accounts.NewAccount{Username: username, Password: password}); err != nil {
+			t.Fatal(err)
+		}
+		client := openKernel(t, f.url, username)
+		if err := client.LoginPassword(kernel.PasswordLogin{Username: username, Password: password}); err != nil {
+			t.Fatal(err)
+		}
+		waitSnapshotWithin(t, client.Kernel, 20*time.Second, func(s kernel.Snapshot) bool { return s.Phase == kernel.LoggedIn })
+		return client
 	}
-	tech := openKernel(t, f.url, "Mac technician fixture")
-	if err := tech.LoginPassword(kernel.PasswordLogin{Username: technician, Password: password}); err != nil {
-		t.Fatal(err)
-	}
-	waitSnapshotWithin(t, tech.Kernel, 20*time.Second, func(s kernel.Snapshot) bool { return s.Phase == kernel.LoggedIn })
+	const technician, otherTechnician = "mac-assist-technician", "mac-assist-other"
+	first, second := login(technician), login(otherTechnician)
+	tech := first
 	request := func(action wire.AssistAction, invite string) wire.AssistStatusResponse {
 		t.Helper()
 		reply, err := tech.AssistDevice(t.Context(), wire.AssistRequest{Action: action, Invite: invite})
@@ -182,14 +193,39 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		proxy.ServeHTTP(w, r)
 	}))
 	defer outer.Close()
-	for _, loseNetwork := range []bool{false, true} {
+	// Run a fresh guest process after the offline lease expires.
+	for _, ending := range []string{"offline", "revoke-screen", "end"} {
+		offline.Store(false)
 		guest := start(outer.URL)
 		code := guest.next()
-		claim, err := tech.AssistDevice(t.Context(), wire.AssistRequest{Action: wire.AssistClaim, Code: code})
-		if err != nil || claim.State != wire.AssistConfirmation {
-			t.Fatalf("could not claim guest invitation: %v", err)
+		type claimResult struct {
+			client installation
+			name   string
+			reply  wire.AssistStatusResponse
+			err    error
 		}
-		guest.expect(technician)
+		results := make(chan claimResult, 2)
+		gate := make(chan struct{})
+		claimCode := func(client installation, name string) {
+			<-gate
+			reply, err := client.AssistDevice(t.Context(), wire.AssistRequest{Action: wire.AssistClaim, Code: code})
+			results <- claimResult{client, name, reply, err}
+		}
+		go claimCode(first, technician)
+		go claimCode(second, otherTechnician)
+		close(gate)
+		winner, loser := <-results, <-results
+		if winner.err != nil {
+			winner, loser = loser, winner
+		}
+		if winner.err != nil || winner.reply.State != wire.AssistConfirmation ||
+			loser.err == nil || kernel.PublicError(loser.err).Code != kernel.ErrNotFound.Code {
+			t.Fatalf("%s: expected one confirmation and one unavailable code: %s, %v (retry %ds), %v (retry %ds)",
+				ending, winner.reply.State, winner.err, kernel.AssistRetryAfter(winner.err), loser.err, kernel.AssistRetryAfter(loser.err))
+		}
+		tech = winner.client
+		claim := winner.reply
+		guest.expect(winner.name)
 		guest.send("blocked")
 		guest.expect("blocked")
 		if before := request(wire.AssistHandoff, claim.Invite); before.Handoff != nil {
@@ -209,6 +245,12 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		guest.expect("capture")
 		viewer.expect("first-frame")
 		waitStatus(wire.AssistStatus, claim.Invite, func(reply wire.AssistStatusResponse) bool { return reply.State == wire.AssistActive })
+		for _, action := range []wire.AssistAction{wire.AssistHandoff, wire.AssistClose} {
+			if _, err := loser.client.AssistDevice(t.Context(), wire.AssistRequest{Action: action, Invite: claim.Invite}); err == nil ||
+				kernel.PublicError(err).Code != kernel.ErrNotFound.Code {
+				t.Fatalf("other account could access active invitation via %s: %v", action, err)
+			}
+		}
 
 		viewer.send("5")
 		viewer.send("barrier")
@@ -224,14 +266,19 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		viewer.send("barrier")
 		guest.expect("barrier")
 
-		if loseNetwork {
+		switch ending {
+		case "offline":
 			offline.Store(true)
 			guest.expect("stopped")
 			if got := guest.next(); !strings.Contains(got, "授权已过期") {
 				t.Fatalf("lost lease did not end the session: %q", got)
 			}
 			_ = guest.input.Close()
-		} else {
+		case "revoke-screen":
+			guest.send(ending)
+			guest.expect("stopped")
+			guest.expect("屏幕录制权限已撤回")
+		case "end":
 			guest.send("end")
 			guest.expect("stopped")
 		}
@@ -244,12 +291,13 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		if err := viewer.cmd.Wait(); err != nil {
 			t.Fatal(err)
 		}
-		if !loseNetwork {
+		if ending != "offline" {
 			waitStatus(wire.AssistStatus, claim.Invite, func(reply wire.AssistStatusResponse) bool { return reply.State == wire.AssistEnded })
 			if reused, err := tech.AssistDevice(t.Context(), wire.AssistRequest{Action: wire.AssistClaim, Code: code}); err == nil && reused.State.Live() {
 				t.Fatal("ended guest invitation became live again")
 			}
 		}
 	}
-	t.Log("PASS synthetic video reached the Swift viewer, view-only ignored input, control allowed input, withdrawal released keys, and end or lease lapse disconnected both processes")
+	t.Log("PASS one technician won each simultaneous claim, the other account could neither join nor end it, and a fresh code connected after offline lease expiry")
+	t.Log("PASS the Swift viewer decoded video, control withdrawal released keys, and screen permission withdrawal, normal end, or lease lapse disconnected both processes")
 }

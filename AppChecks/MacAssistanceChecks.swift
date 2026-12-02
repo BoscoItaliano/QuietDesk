@@ -66,10 +66,13 @@ enum MacAssistanceChecks {
                 session.decide(view: true)
             case "deny": session.decide(view: false)
             case "toggle": session.toggleControl()
+            case "revoke-screen":
+                screen = false
+                session.refreshPermissions()
             case "end": session.finish("协助已结束", exit: true)
             default: throw DeskError.invalid("Unexpected fixture command")
             }
-            if command == "end" { break }
+            if command == "end" || command == "revoke-screen" { break }
         }
         while session.running || !exit && (captured || session.status == "协助已结束") {
             try await Task.sleep(for: .milliseconds(20))
