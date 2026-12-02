@@ -24,12 +24,6 @@ func dispatchMachine(ctx context.Context, k *kernel.Kernel, request Request) (an
 		}
 		defer clear(params.Credential.Seed)
 		return params.Credential.Reservation(params.DeviceUUID)
-	case "machine.owner":
-		var params wire.ManagedMachineOwnerRequest
-		if err := read(request.Params, &params); err != nil {
-			return nil, err
-		}
-		return k.ManageMachine(ctx, params)
 	case "machine.report":
 		params := struct {
 			Credential kernel.MachineIdentity            `json:"credential"`

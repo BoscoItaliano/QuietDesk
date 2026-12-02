@@ -141,6 +141,9 @@ func (b *Bridge) Dispatch(ctx context.Context, request Request) Response {
 		result, err := b.dispatchAssist(ctx, current, request)
 		return reply(request.ID, result, err)
 	}
+	if request.Op == "machine.owner" {
+		request.Op = "account.machines.manage"
+	}
 	if strings.HasPrefix(request.Op, "wake.") || strings.HasPrefix(request.Op, "machine.") {
 		result, err := dispatchMachine(ctx, current, request)
 		return reply(request.ID, result, err)

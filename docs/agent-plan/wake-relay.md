@@ -54,7 +54,7 @@ operations are:
 - `machine.reservation` takes `{credential,deviceUUID}`. Send its public reply
   with `machine.owner` to reserve. The existing proof and owner confirmation
   flow still applies.
-- `machine.owner` takes a managed-machine owner request directly.
+- Use `account.machines.manage` for a managed-machine owner request. The initial wake bridge spelling `machine.owner` aliases the same operation.
 - `machine.report` takes `{credential,request:{version,role?}}`. Calling it on
   each normal target heartbeat automatically completes any wake challenge.
 - `wake.relay` takes `{credential,version,site,interface}` and processes at most
