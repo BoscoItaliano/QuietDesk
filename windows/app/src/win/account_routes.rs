@@ -157,7 +157,7 @@ impl ViewerTarget {
         if let Some((route, credential, cached_cutoff)) = cached
             && cutoff <= cached_cutoff
             && credential.exp > unix_time()
-            && routes.contains(&route)
+            && route.reconnect_position(&routes).is_some()
             && let Ok(dial) = self.prepare(&route, None).await
             && let Ok((stream, hello)) = dial.trusted(&credential).await
         {

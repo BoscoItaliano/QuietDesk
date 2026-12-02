@@ -350,7 +350,7 @@ func openCapacityDevice(root string, child capacityChild, index, perAccount int)
 		StateDir:   filepath.Join(root, "devices", strconv.Itoa(index)),
 		StorageKey: storage[:], Foreground: true, DefaultServer: child.ready.Origin,
 		Transport: child.transport, Nodes: nodetest.New("100.64.0.2"),
-		LocalAddresses: func() []netip.Addr { return nil },
+		LocalPrefixes: func() []netip.Prefix { return nil },
 		Device: kernel.DeviceMetadata{Name: fmt.Sprintf("Synthetic device %d", index), Platform: "macos",
 			Model: "Capacity fixture", AppVersion: "0.7.3", OSVersion: "14", Caps: caps},
 	})

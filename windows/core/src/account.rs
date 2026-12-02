@@ -154,6 +154,14 @@ pub enum AccountRoute {
     Relay(AccountRelayRoute),
 }
 
+impl AccountRoute {
+    /// Keep a proven endpoint within the currently preferred transport.
+    pub fn reconnect_position(&self, routes: &[Self]) -> Option<usize> {
+        let kind = std::mem::discriminant(self);
+        routes.iter().take_while(|route| std::mem::discriminant(*route) == kind).position(|route| route == self)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(try_from = "CredentialFields")]
 pub struct AccountCredential {
@@ -265,6 +273,17 @@ pub struct ExchangeDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_keeps_lan_ahead_of_cached_overlay() {
+        let lan = AccountRoute::Lan { host: "192.168.1.2".parse().unwrap(), port: 5908 };
+        let other = AccountRoute::Lan { host: "192.168.1.3".parse().unwrap(), port: 5908 };
+        let overlay = AccountRoute::Line { line: "platform".into(), ip: "100.64.0.2".parse().unwrap(), port: 5908 };
+        let routes = [lan, other.clone(), overlay.clone()];
+        assert_eq!(overlay.reconnect_position(&routes), None);
+        assert_eq!(other.reconnect_position(&routes), Some(1));
+        assert_eq!(overlay.reconnect_position(&routes[2..]), Some(0));
+    }
 
     #[test]
     fn account_address_canonicalizes_user_input() {

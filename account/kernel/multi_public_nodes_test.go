@@ -253,7 +253,7 @@ func TestKernelMultiPublicNodesAutoOptimalFixedAndRealLatencyProbe(t *testing.T)
 		Foreground:        true,
 		Clock:             &f.clock,
 		Nodes:             f.nodes,
-		LocalAddresses:    func() []netip.Addr { return nil },
+		LocalPrefixes:     func() []netip.Prefix { return nil },
 		Device: kernel.DeviceMetadata{
 			Name: "MultiViewer", Platform: "macos", AppVersion: "0.9.0",
 			Caps: []string{"host", "viewer", "qdax1", wire.CapPublicNodes},
@@ -418,7 +418,7 @@ func TestKernelMultiPublicNodesAutoOptimalFixedAndRealLatencyProbe(t *testing.T)
 		AllowLoopbackHTTP: true,
 		Clock:             &f.clock,
 		Nodes:             f.nodes,
-		LocalAddresses:    func() []netip.Addr { return nil },
+		LocalPrefixes:     func() []netip.Prefix { return nil },
 	})
 	defer b.Close()
 	fg := true

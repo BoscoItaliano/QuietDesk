@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/netip"
 	"strings"
 	"sync"
 
@@ -342,16 +343,17 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return ok{true}, k.DismissNotice(params.ID)
 	case "account.host.set":
 		var params struct {
-			Sharing *bool     `json:"sharing"`
-			Port    *int      `json:"port"`
-			UDP     *bool     `json:"udp"`
-			LAN     *[]string `json:"lan"`
+			Sharing     *bool          `json:"sharing"`
+			Port        *int           `json:"port"`
+			UDP         *bool          `json:"udp"`
+			LAN         *[]string      `json:"lan"`
+			LANPrefixes []netip.Prefix `json:"lanPrefixes"`
 		}
 		if err := read(request.Params, &params); err != nil || params.Sharing == nil || params.Port == nil ||
 			params.UDP == nil || params.LAN == nil {
 			return nil, kernel.ErrInvalid
 		}
-		return ok{true}, k.SetHost(kernel.HostStatus{Sharing: *params.Sharing, Port: *params.Port, UDP: *params.UDP, LAN: *params.LAN})
+		return ok{true}, k.SetHost(kernel.HostStatus{Sharing: *params.Sharing, Port: *params.Port, UDP: *params.UDP, LAN: *params.LAN, LANPrefixes: params.LANPrefixes})
 	case "account.line.login":
 		var params struct {
 			Line string `json:"line"`

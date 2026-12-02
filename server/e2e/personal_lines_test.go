@@ -79,7 +79,7 @@ func TestPersonalSharedKeySignedKernels(t *testing.T) {
 		nodes := &sharedKeyNodes{Controller: nodetest.New(ip), key: sharedKey}
 		client, err := kernel.Open(kernel.Options{
 			StateDir: filepath.Join(t.TempDir(), "account"), StorageKey: key[:], Foreground: true, AllowLoopbackHTTP: true,
-			Nodes: nodes, Clock: quickPoll{}, LocalAddresses: func() []netip.Addr { return nil },
+			Nodes: nodes, Clock: quickPoll{}, LocalPrefixes: func() []netip.Prefix { return nil },
 			Device: kernel.DeviceMetadata{Name: name, Platform: "macos", Model: "Fixture", AppVersion: "0.8.0",
 				OSVersion: "14", Caps: []string{"host", "viewer", "qdax1", "scope-full1"}},
 		})

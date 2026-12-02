@@ -435,10 +435,11 @@ async fn authorize(
         .filter(|grant| {
             grant.owner == owner && Some(grant.peer) == peer && grant.credential.exp > now()
         });
-    if let Some(grant) = cached.as_ref()
-        && let Some(index) = routes.iter().position(|route| route == &grant.route)
+    if let Some(index) = cached
+        .as_ref()
+        .and_then(|grant| grant.route.reconnect_position(&routes))
     {
-        routes.swap(0, index);
+        routes[..=index].rotate_right(1);
     }
     let mut last_network_error = None;
     let mut closed_after_prefix = 0;

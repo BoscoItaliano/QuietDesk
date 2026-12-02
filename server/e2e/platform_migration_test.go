@@ -69,7 +69,7 @@ func TestSignedKernelsRetainOfflineNodesAndRollBackMigration(t *testing.T) {
 		nodes := nodetest.New(ip)
 		app, err := kernel.Open(kernel.Options{StateDir: filepath.Join(t.TempDir(), "account"), StorageKey: key[:],
 			Foreground: true, AllowLoopbackHTTP: true, Nodes: nodes, Clock: quickPoll{},
-			LocalAddresses: func() []netip.Addr { return nil },
+			LocalPrefixes: func() []netip.Prefix { return nil },
 			Device: kernel.DeviceMetadata{Name: name, Platform: platform, AppVersion: "0.8.0",
 				Caps: []string{"host", "viewer", "qdax1", "scope-full1"}}})
 		if err != nil {

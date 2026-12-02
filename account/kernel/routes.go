@@ -54,7 +54,7 @@ func (k *Kernel) RouteBatch(ctx context.Context, uuid string, ticketRelay bool, 
 	generation := k.lineEpoch
 	target, ok := k.routeTargetLocked(uuid)
 	useRelay := ticketRelay && k.state.Info.Features.PlatformRelay && target.Relay != nil && target.Relay.Online
-	reportedLAN := len(k.host.LAN) > 0
+	hostStatus := k.host
 	pubNet, hasPubNet := k.effectivePublicNetworkLocked()
 	localLatency := make(map[string]int, len(k.lineLatencies))
 	for id, st := range k.lineLatencies {
@@ -89,9 +89,14 @@ func (k *Kernel) RouteBatch(ctx context.Context, uuid string, ticketRelay bool, 
 		return RoutePlan{}, noRoute("对方尚未发布共享端口")
 	}
 	result := RoutePlan{Mode: "account", Target: ExchangeTarget{UUID: target.UUID, NID: target.NID, Name: target.Name, Platform: target.Platform}}
-	// The native app may have access to local addresses that Go cannot enumerate.
-	if (stage == "" || stage == "preferred") && (reportedLAN || slices.ContainsFunc(k.localAddresses(), netip.Addr.IsGlobalUnicast)) {
-		result.Routes = append(result.Routes, lanRoutes(target.LAN, target.Port)...)
+	if stage == "" || stage == "preferred" {
+		prefixes := hostStatus.LANPrefixes
+		if prefixes == nil {
+			prefixes = k.localPrefixes()
+		}
+		// Older mobile helpers may expose only addresses when OS interface enumeration is restricted.
+		legacy := prefixes == nil && len(hostStatus.LAN) > 0
+		result.Routes = lanRoutes(target.LAN, target.Port, prefixes, legacy)
 	}
 	tryLines := k.nodes != nil && len(local) > 0 && len(target.Lines) > 0 && stage != "relay"
 	if tryLines && stage == "preferred" && len(result.Routes) > 0 {
@@ -167,11 +172,11 @@ func (k *Kernel) RouteBatch(ctx context.Context, uuid string, ticketRelay bool, 
 	return result, nil
 }
 
-func lanRoutes(addresses []string, port int) []Route {
+func lanRoutes(addresses []string, port int, prefixes []netip.Prefix, allowUnverified bool) []Route {
 	var v4, v6 []Route
 	for _, raw := range addresses {
 		ip, err := netip.ParseAddr(raw)
-		if err != nil {
+		if err != nil || (!allowUnverified && !slices.ContainsFunc(prefixes, func(prefix netip.Prefix) bool { return prefix.Contains(ip) })) {
 			continue
 		}
 		route := Route{Kind: "lan", Host: ip.String(), Port: port}

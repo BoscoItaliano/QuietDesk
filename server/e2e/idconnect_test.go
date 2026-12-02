@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -59,7 +60,7 @@ func TestKernelsCompleteIDSessionWithLiveServiceAndRelay(t *testing.T) {
 	if err := same.SetHost(kernel.HostStatus{Sharing: true, Port: 5909, LAN: []string{"192.168.50.91"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := viewer.SetHost(kernel.HostStatus{LAN: []string{"192.168.50.90"}}); err != nil {
+	if err := viewer.SetHost(kernel.HostStatus{LAN: []string{"192.168.50.90"}, LANPrefixes: []netip.Prefix{netip.MustParsePrefix("192.168.50.90/24")}}); err != nil {
 		t.Fatal(err)
 	}
 	sameDevice := same.Snapshot().Device

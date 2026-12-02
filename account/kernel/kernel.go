@@ -64,7 +64,7 @@ type Kernel struct {
 	stopMaint      context.CancelFunc
 	wakePresence   chan struct{}
 	nodes          *lineNodes
-	localAddresses func() []netip.Addr
+	localPrefixes  func() []netip.Prefix
 	probeLatency   func(ctx context.Context, line wire.Line) (int, bool)
 	lineEpoch      uint64
 	cancelLinePass context.CancelFunc
@@ -125,9 +125,9 @@ func Open(options Options) (*Kernel, error) {
 		store: store, metadata: options.Device, state: state, phase: LoggedOut, login: LoginSnapshot{Stage: "idle"},
 		foreground: options.Foreground, wakePresence: make(chan struct{}, 1), changed: make(chan struct{}), exchanges: make(map[string]*exchangeSession)}
 	k.metadata.Caps = slices.Clone(options.Device.Caps)
-	k.localAddresses = options.LocalAddresses
-	if k.localAddresses == nil {
-		k.localAddresses = defaultLocalAddresses
+	k.localPrefixes = options.LocalPrefixes
+	if k.localPrefixes == nil {
+		k.localPrefixes = defaultLocalPrefixes
 	}
 	k.probeLatency = options.ProbeLatency
 	if options.Nodes != nil {
@@ -389,7 +389,7 @@ func (k *Kernel) maintenanceAllowed() bool {
 }
 
 func (k *Kernel) SetHost(host HostStatus) error {
-	if host.Port < 0 || host.Port > 65535 || host.Sharing && host.Port == 0 || len(host.LAN) > 4 {
+	if host.Port < 0 || host.Port > 65535 || host.Sharing && host.Port == 0 || len(host.LAN) > 4 || len(host.LANPrefixes) > 4 {
 		return ErrInvalid
 	}
 	for _, rawAddress := range host.LAN {
@@ -397,7 +397,13 @@ func (k *Kernel) SetHost(host HostStatus) error {
 			return ErrInvalid
 		}
 	}
+	for _, prefix := range host.LANPrefixes {
+		if prefix.Bits() <= 0 || !prefix.Addr().IsGlobalUnicast() || prefix.Addr().Is4In6() {
+			return ErrInvalid
+		}
+	}
 	host.LAN = slices.Clone(host.LAN)
+	host.LANPrefixes = slices.Clone(host.LANPrefixes)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.closed {

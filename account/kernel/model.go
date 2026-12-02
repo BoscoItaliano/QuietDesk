@@ -42,7 +42,7 @@ type Options struct {
 	Transport         *http.Transport
 	AllowLoopbackHTTP bool
 	Nodes             NodeController
-	LocalAddresses    func() []netip.Addr
+	LocalPrefixes     func() []netip.Prefix
 	ProbeLatency      func(ctx context.Context, line wire.Line) (int, bool)
 }
 
@@ -121,10 +121,11 @@ type SettingsPatch struct {
 }
 
 type HostStatus struct {
-	Sharing bool     `json:"sharing"`
-	Port    int      `json:"port"`
-	UDP     bool     `json:"udp"`
-	LAN     []string `json:"lan"`
+	Sharing     bool           `json:"sharing"`
+	Port        int            `json:"port"`
+	UDP         bool           `json:"udp"`
+	LAN         []string       `json:"lan"`
+	LANPrefixes []netip.Prefix `json:"lanPrefixes,omitempty"`
 }
 
 type ServerSnapshot struct {

@@ -9,6 +9,7 @@ import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -222,7 +223,12 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
         boolean sharing = endpoint.port() != 0;
         ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
         Set<String> local = new LinkedHashSet<>();
+        Set<String> prefixes = new LinkedHashSet<>();
         if (manager != null) for (Network network : manager.getAllNetworks()) {
+            NetworkCapabilities caps = manager.getNetworkCapabilities(network);
+            if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    || !(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) continue;
             LinkProperties properties = manager.getLinkProperties(network);
             if (properties == null) continue;
             for (LinkAddress link : properties.getLinkAddresses()) {
@@ -232,14 +238,17 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
                 String value = address.getHostAddress();
                 if (value != null) {
                     int zone = value.indexOf('%');
-                    local.add(zone < 0 ? value : value.substring(0, zone));
+                    String hostAddress = zone < 0 ? value : value.substring(0, zone);
+                    if (local.add(hostAddress) && link.getPrefixLength() > 0) {
+                        prefixes.add(hostAddress + "/" + link.getPrefixLength());
+                    }
                     if (local.size() == 4) break;
                 }
             }
             if (local.size() == 4) break;
         }
         JSONObject status = new JSONObject().put("sharing", sharing).put("port", endpoint.port())
-                .put("udp", endpoint.udp()).put("lan", new JSONArray(local));
+                .put("udp", endpoint.udp()).put("lan", new JSONArray(local)).put("lanPrefixes", new JSONArray(prefixes));
         String serialized = status.toString();
         if (generation == hostGeneration && publishedHost.equals(serialized)) return;
         request("account.host.set", status);

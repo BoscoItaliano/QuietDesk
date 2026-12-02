@@ -124,19 +124,22 @@ type linePass struct {
 	stop             context.CancelFunc
 }
 
-func defaultLocalAddresses() []netip.Addr {
-	values, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil
-	}
-	var addresses []netip.Addr
-	for _, value := range values {
-		prefix, err := netip.ParsePrefix(value.String())
-		if err == nil && prefix.Addr().IsGlobalUnicast() {
-			addresses = append(addresses, prefix.Addr().Unmap())
+func defaultLocalPrefixes() []netip.Prefix {
+	interfaces, _ := net.Interfaces()
+	var prefixes []netip.Prefix
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&(net.FlagPointToPoint|net.FlagLoopback) != 0 {
+			continue
+		}
+		addresses, _ := iface.Addrs()
+		for _, address := range addresses {
+			prefix, err := netip.ParsePrefix(address.String())
+			if err == nil && prefix.Bits() > 0 && prefix.Addr().IsGlobalUnicast() {
+				prefixes = append(prefixes, prefix)
+			}
 		}
 	}
-	return addresses
+	return prefixes
 }
 
 func (k *Kernel) linePassLocked() linePass {

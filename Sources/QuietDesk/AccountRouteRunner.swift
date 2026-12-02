@@ -96,13 +96,6 @@ struct AccountRouteRunner {
         if target.peer == nil && (secret?.isEmpty ?? true) && trusted == nil {
             throw AccountKernelError(code: "id_code_required", message: "请输入对方的验证码或固定密码。")
         }
-        if let cached, cached.valid, cached.host.uuid == target.peer?.uuid {
-            do {
-                let lease = try await open(cached.route, peerAssist: peerAssist)
-                return Resolved(lease: lease, cache: cached, reusedCredential: true)
-            } catch is CancellationError { throw CancellationError() }
-            catch { try Task.checkCancellation() }
-        }
         let plan: AccountRoutePlan
         if let peer = target.peer, !target.discoversByID {
             plan = try await AccountIDConnection.routes(for: peer.uuid, through: bridge, stage: .preferred)
@@ -131,7 +124,16 @@ struct AccountRouteRunner {
         }
         var lastFailure: Error?
         var closedAfterPrefix = 0
-        var candidates = plan.routes.makeIterator()
+        var preferred = plan.routes
+        let reusable = cached.flatMap { entry in
+            plan.mode == .account && entry.host.uuid == target.peer?.uuid && entry.host.nid == target.nid ? entry : nil
+        }
+        if let cached = reusable, cached.valid,
+           let index = preferred.prefix(while: { $0.kind == cached.route.kind }).firstIndex(of: cached.route) {
+            let previous = preferred.remove(at: index)
+            preferred.insert(previous, at: 0)
+        }
+        var candidates = preferred.makeIterator()
         var nextStage = plan.nextStage
         var attempted = 0
         while true {
@@ -156,6 +158,11 @@ struct AccountRouteRunner {
             do { lease = try await open(route, session: session, peerAssist: peerAssist) }
             catch { lastFailure = error; continue }
             do {
+                if let cached = reusable, cached.route == route, cached.valid {
+                    try Task.checkCancellation()
+                    succeeded = true
+                    return Resolved(lease: lease, cache: cached, reusedCredential: true)
+                }
                 guard let exchangeTarget else {
                     guard let trusted else { throw invalidRoute }
                     succeeded = true

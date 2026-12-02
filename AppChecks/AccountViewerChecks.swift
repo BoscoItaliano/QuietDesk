@@ -188,6 +188,10 @@ struct AccountViewerChecks {
             try await Task.sleep(for: .milliseconds(50))
         }
         try require(closed, "closing the viewer lease left the real Headscale forward open")
+        let restored = try await runner.connect(target, cached: fallback.cache)
+        defer { restored.lease.close() }
+        try require(restored.lease.route.kind == .lan, "a cached Headscale route overrode the reachable LAN")
+        try await echo(restored, role: .control, queue: queue)
         print("PASS real denial stops fallback, unavailable LAN falls back to Headscale, and the forward is released")
         if ProcessInfo.processInfo.environment["QUIETDESK_ACCOUNT_INTEROP"] == "1" {
             try await checkLegacyAndOutage(host: host, viewer: viewer, runner: runner, target: target,
