@@ -152,6 +152,7 @@ pub(super) fn start(invitation: Invitation) -> u64 {
     let (stop_tx, mut stop) = watch::channel(false);
     let (command_tx, mut commands) = mpsc::unbounded_channel();
     let session = Arc::new(ViewerBridgeSession {
+        voice_slot: crate::collaboration_bridge::sample_slot(),
         command_tx,
         assist_stop: Some(stop_tx),
         shared: Default::default(),
@@ -327,6 +328,8 @@ async fn desktop(
     let (ack, mut decoded) = mpsc::unbounded_channel();
     session.shared.lock().unwrap().ack_sender = Some(ack);
     let mut platform = BridgeViewerPlatform {
+        collaboration: false,
+        capabilities: Vec::new(),
         #[cfg(target_os = "android")]
         recorder: crate::recording::VideoRecorder::default(),
         #[cfg(target_os = "android")]

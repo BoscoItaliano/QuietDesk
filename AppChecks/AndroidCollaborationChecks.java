@@ -1,0 +1,211 @@
+package local.quietdesk.mobile.session;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Context;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.MotionEvent;
+import android.widget.FrameLayout;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+public final class AndroidCollaborationChecks extends Instrumentation {
+    private final ArrayList<JSONObject> commands = new ArrayList<>();
+    private CollaborationSurface surface;
+    private boolean inject;
+    private long time;
+    private final UUID session = UUID.fromString("14ee94de-9d57-4c4c-a429-19d8b9f21d5e");
+
+    @Override public void onCreate(Bundle args) {
+        super.onCreate(args);
+        start();
+    }
+
+    @Override public void onStart() {
+        Bundle result = new Bundle();
+        try {
+            onMain(this::setup);
+            onMain(this::viewOnly);
+            onMain(this::replaceDisplay);
+            onMain(this::pen);
+            SystemClock.sleep(130);
+            onMain(this::penExit);
+            onMain(this::multitouch);
+            SystemClock.sleep(80);
+            onMain(this::checkMultitouch);
+            onMain(this::quickContacts);
+            SystemClock.sleep(80);
+            onMain(this::checkQuickContacts);
+            result.putString("stream", "\nPASS Android MotionEvent collaboration checks\n");
+            finish(Activity.RESULT_OK, result);
+        } catch (Throwable error) {
+            result.putString("stream", "\nFAIL " + error + "\n");
+            finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private void onMain(Runnable action) {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        runOnMainSync(() -> {
+            try { action.run(); } catch (Throwable error) { failure.set(error); }
+        });
+        if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    private void setup() {
+        Context context = getTargetContext();
+        FrameLayout stage = new FrameLayout(context);
+        FrameLayout zoom = new FrameLayout(context);
+        CursorOverlayView cursor = new CursorOverlayView(context);
+        stage.layout(0, 0, 1000, 1000);
+        cursor.layout(0, 250, 1000, 750);
+        TouchInputController controller = new TouchInputController(context, stage, zoom, cursor, new TouchInputController.Callback() {
+            public long sessionHandle() { return 0; }
+            public boolean canInjectControl() { return inject; }
+            public long activeModifierFlags() { return 0; }
+            public void consumeOneShotModifiers() {}
+            public int remoteWidth() { return 1600; }
+            public int remoteHeight() { return 800; }
+            public boolean supportsRelativeMouse() { return false; }
+            public void onZoomChanged(float scale) {}
+            public void onDragChanged(boolean dragging) {}
+        });
+        controller.setTouchMode(TouchInputController.MODE_DIRECT_TOUCH);
+        surface = new CollaborationSurface(context, controller, () -> inject, text -> commands.add(json(text)));
+        surface.geometry(1600, 800);
+        surface.capabilities(json("{\"annotation\":true,\"pen\":true,\"touch\":true}"));
+        surface.permissions(json("{\"revision\":1,\"view\":true,\"annotate\":true,\"pen\":true,\"touch\":true}"));
+        declare(1);
+        presented(1);
+    }
+
+    private void viewOnly() {
+        require(!touch(MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_FINGER, 4), "view-only touch stays out of the injection lane");
+        surface.setDrawing(true);
+        require(touch(MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_FINGER, 4), "view-only marker accepts a finger");
+        require(lastSurface().optInt("lane") == 0, "view-only finger sends annotation");
+        touch(MotionEvent.ACTION_UP, MotionEvent.TOOL_TYPE_FINGER, 4);
+        surface.setDrawing(false);
+    }
+
+    private void replaceDisplay() {
+        surface.setDrawing(true);
+        declare(2);
+        int sent = updates().size();
+        touch(MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_FINGER, 4);
+        touch(MotionEvent.ACTION_UP, MotionEvent.TOOL_TYPE_FINGER, 4);
+        require(updates().size() == sent, "the previous same-size frame cannot arm a replacement display");
+        presented(2);
+        surface.setDrawing(false);
+    }
+
+    private void pen() {
+        inject = true;
+        require(!touch(MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_MOUSE, 0), "mouse retains the legacy pointer path");
+        require(touch(MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_STYLUS, 8), "stylus enters the pen lane");
+    }
+
+    private void penExit() {
+        JSONObject update = lastSurface();
+        require(update.optInt("lane") == 1, "stylus sends a pen packet");
+        JSONObject point = update.optJSONArray("points").optJSONObject(0);
+        require(point.optInt("pressure") == 6300 && point.optInt("tiltY") != 0, "synthetic stylus pressure and tilt survive");
+        require(point.optInt("x") == 3000 && point.optInt("y") == 4000, "stylus maps through the aspect-fitted image");
+        MotionEvent event = event(MotionEvent.ACTION_HOVER_EXIT, MotionEvent.TOOL_TYPE_STYLUS, 8);
+        surface.penLeft(event);
+        event.recycle();
+        require(lastSurface().optString("action").equals("end"), "leaving the pen surface releases it");
+    }
+
+    private void multitouch() {
+        touch(MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_FINGER, 8);
+        touch(MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), MotionEvent.TOOL_TYPE_FINGER, 8, 17);
+        touch(MotionEvent.ACTION_POINTER_UP | (0 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), MotionEvent.TOOL_TYPE_FINGER, 8, 17);
+        touch(MotionEvent.ACTION_UP, MotionEvent.TOOL_TYPE_FINGER, 17);
+    }
+
+    private void checkMultitouch() {
+        List<JSONObject> finger = updates().stream().filter(update -> update.optInt("lane") == 2).collect(java.util.stream.Collectors.toList());
+        require(finger.size() == 4, "begin, membership additions/removals and end survive coalescing");
+        require(finger.get(1).optJSONArray("points").length() == 2, "two contacts are present");
+        require(finger.get(2).optJSONArray("points").optJSONObject(0).optInt("id") == 1, "the retained finger keeps its ID");
+        require(finger.get(3).optString("action").equals("end"), "touch end releases all contacts");
+    }
+
+    private void quickContacts() {
+        touch(MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_FINGER, 3);
+        touch(MotionEvent.ACTION_UP, MotionEvent.TOOL_TYPE_FINGER, 3);
+        touch(MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_FINGER, 5);
+        touch(MotionEvent.ACTION_UP, MotionEvent.TOOL_TYPE_FINGER, 5);
+    }
+
+    private void checkQuickContacts() {
+        List<JSONObject> finger = updates().stream().filter(update -> update.optInt("lane") == 2)
+                .collect(java.util.stream.Collectors.toList());
+        require(finger.size() == 8, "two rapid taps retain both pairs of boundaries");
+        for (int i = 4; i < 8; i++) {
+            require(finger.get(i).optString("action").equals(i % 2 == 0 ? "begin" : "end"), "ordered touch boundaries");
+        }
+    }
+
+    private boolean touch(int action, int tool, int... ids) {
+        MotionEvent event = event(action, tool, ids);
+        try { return surface.touch(event); } finally { event.recycle(); }
+    }
+
+    private MotionEvent event(int action, int tool, int... ids) {
+        if (action == MotionEvent.ACTION_DOWN) time = SystemClock.uptimeMillis();
+        MotionEvent.PointerProperties[] properties = new MotionEvent.PointerProperties[ids.length];
+        MotionEvent.PointerCoords[] coordinates = new MotionEvent.PointerCoords[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            properties[i] = new MotionEvent.PointerProperties();
+            properties[i].id = ids[i];
+            properties[i].toolType = tool;
+            coordinates[i] = new MotionEvent.PointerCoords();
+            coordinates[i].x = 300 + i * 100;
+            coordinates[i].y = 450;
+            coordinates[i].pressure = 0.63f;
+            coordinates[i].setAxisValue(MotionEvent.AXIS_TILT, 0.5f);
+        }
+        int source = switch (tool) {
+            case MotionEvent.TOOL_TYPE_STYLUS -> InputDevice.SOURCE_STYLUS;
+            case MotionEvent.TOOL_TYPE_MOUSE -> InputDevice.SOURCE_MOUSE;
+            default -> InputDevice.SOURCE_TOUCHSCREEN;
+        };
+        return MotionEvent.obtain(time, SystemClock.uptimeMillis(), action, ids.length, properties, coordinates,
+                0, 0, 1, 1, 0, 0, source, 0);
+    }
+
+    private void declare(int epoch) {
+        surface.declare(json("{\"canvasGeneration\":" + epoch + ",\"canvasBinding\":{\"sessionID\":\"" + session
+                + "\",\"transportEpoch\":1,\"codecEpoch\":" + epoch + "},\"width\":1600,\"height\":800}"));
+    }
+
+    private void presented(int epoch) {
+        var stream = new VideoSurfaceDecoder.Identity(session, 1, epoch);
+        surface.presented(new VideoSurfaceDecoder.Presented(stream, 1600, 800));
+    }
+
+    private JSONObject lastSurface() {
+        List<JSONObject> updates = updates();
+        return updates.get(updates.size() - 1);
+    }
+
+    private List<JSONObject> updates() {
+        return commands.stream().filter(command -> command.optString("op").equals("collaborationSurface")).collect(java.util.stream.Collectors.toList());
+    }
+
+    private static JSONObject json(String text) {
+        try { return new JSONObject(text); } catch (JSONException error) { throw new AssertionError(error); }
+    }
+
+    private static void require(boolean condition, String label) {
+        if (!condition) throw new AssertionError(label);
+    }
+}

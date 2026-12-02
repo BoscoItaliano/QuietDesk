@@ -5,12 +5,16 @@ import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.LinkedHashMap;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import local.quietdesk.mobile.core.NativeBridge;
 
@@ -23,11 +27,46 @@ public final class VideoSurfaceDecoder {
     private final Surface surface;
     private final Runnable onFirstFrameRendered;
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private static final int HEADER_BYTES = 16;
+    record Identity(UUID sessionID, long transportEpoch, long codecEpoch) {}
+    record Presented(Identity stream, int width, int height) {}
+    private record Submitted(long at, Identity identity) {}
+    interface PresentationListener {
+        void changed(VideoSurfaceDecoder decoder, Presented frame);
+    }
+
+    private static final int HEADER_BYTES = 40;
     private static final int KEY_FRAME = 1;
     private static final int NEW_STREAM = 2;
     private static final long CODEC_STALL_MS = 1_000;
-    private final LinkedHashMap<Long, Long> submittedAt = new LinkedHashMap<>();
+    private final LinkedHashMap<Long, Submitted> submittedAt = new LinkedHashMap<>();
+    // Codec callbacks are asynchronous and can lag behind released output buffers.
+    private final LinkedHashMap<Long, Presented> released = new LinkedHashMap<>();
+    private PresentationListener presentationListener;
+    private MediaCodec presentingCodec;
+    private Presented presented;
+
+    void setPresentationListener(PresentationListener listener) {
+        presentationListener = listener;
+    }
+
+    private synchronized void retirePresentation() {
+        presentingCodec = null;
+        released.clear();
+        if (presentationListener != null) {
+            new Handler(Looper.getMainLooper()).post(() -> publishPresentation(null, null, 0));
+        }
+    }
+
+    private void publishPresentation(MediaCodec codec, Presented frame, long tag) {
+        synchronized (this) {
+            if (!running.get() || (codec != null && codec != presentingCodec)) return;
+            if (codec != null) released.entrySet().removeIf(entry -> entry.getKey() <= tag);
+            if (Objects.equals(presented, frame)) return;
+            presented = frame;
+        }
+        presentationListener.changed(this, frame);
+    }
+
     private Thread workerThread;
     private volatile int configuredCodec = -1;
     private volatile int streamWidth = 1920;
@@ -114,6 +153,7 @@ public final class VideoSurfaceDecoder {
                             int flags = readBeInt(pending, 12);
                             if ((flags & NEW_STREAM) != 0 || codecId != configuredCodec) {
                                 if (codec != null) {
+                                    retirePresentation();
                                     safeRelease(codec);
                                     codec = null;
                                 }
@@ -151,7 +191,7 @@ public final class VideoSurfaceDecoder {
                     }
                     drainOutput(codec, info, pending == null ? 4_000 : 0);
                     long now = SystemClock.elapsedRealtime();
-                    if (!submittedAt.isEmpty() && now - submittedAt.values().iterator().next() >= CODEC_STALL_MS) {
+                    if (!submittedAt.isEmpty() && now - submittedAt.values().iterator().next().at() >= CODEC_STALL_MS) {
                         throw new IllegalStateException("decoder produced no output");
                     }
                     if (pending == null) {
@@ -175,7 +215,12 @@ public final class VideoSurfaceDecoder {
                     input.put(pending, inputOffset, bytes);
                     int flags = (readBeInt(pending, 12) & KEY_FRAME) != 0 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
                     codec.queueInputBuffer(index, 0, bytes, tag, flags);
-                    submittedAt.put(tag, SystemClock.elapsedRealtime());
+                    ByteBuffer header = ByteBuffer.wrap(pending);
+                    long transport = Integer.toUnsignedLong(header.getInt(32));
+                    long epoch = Integer.toUnsignedLong(header.getInt(36));
+                    Identity identity = transport == 0 || epoch == 0 ? null
+                            : new Identity(new UUID(header.getLong(16), header.getLong(24)), transport, epoch);
+                    submittedAt.put(tag, new Submitted(SystemClock.elapsedRealtime(), identity));
                     pending = null;
                 } catch (Exception failure) {
                     if (!running.get()) {
@@ -197,6 +242,7 @@ public final class VideoSurfaceDecoder {
                         }
                     }
                     if (codec != null) {
+                        retirePresentation();
                         safeRelease(codec);
                         codec = null;
                     }
@@ -220,21 +266,25 @@ public final class VideoSurfaceDecoder {
 
     private void drainOutput(MediaCodec codec, MediaCodec.BufferInfo info, long timeoutUs) {
         int newest = -1;
+        long newestTag = 0;
+        Identity newestIdentity = null;
         while (running.get()) {
             int index = codec.dequeueOutputBuffer(info, timeoutUs);
             timeoutUs = 0;
             if (index >= 0) {
                 long tag = info.presentationTimeUs;
                 boolean picture = (info.flags & (MediaCodec.BUFFER_FLAG_CODEC_CONFIG | MediaCodec.BUFFER_FLAG_END_OF_STREAM)) == 0;
-                Long submitted = picture ? submittedAt.remove(tag) : null;
+                Submitted submitted = picture ? submittedAt.remove(tag) : null;
                 // ACK all actual decoder outputs, including those superseded before presentation.
                 if (submitted != null && NativeBridge.viewerFinishVideoFrame(sessionHandle, tag, true)) {
                     synchronized (this) {
                         lastOutputMs = SystemClock.elapsedRealtime();
-                        lastInputToOutputMs = lastOutputMs - submitted;
+                        lastInputToOutputMs = lastOutputMs - submitted.at();
                     }
                     int previous = newest;
                     newest = index;
+                    newestTag = tag;
+                    newestIdentity = submitted.identity();
                     index = previous;
                 }
                 if (index >= 0) {
@@ -260,6 +310,15 @@ public final class VideoSurfaceDecoder {
         }
         // Input PTS is a receipt tag. SurfaceView needs a timestamp in its monotonic clock domain
         // so it can present or replace this image at the next vsync.
+        if (presentationListener != null) {
+            MediaFormat output = codec.getOutputFormat(newest);
+            int width = visibleSize(output, MediaFormat.KEY_WIDTH, "crop-left", "crop-right");
+            int height = visibleSize(output, MediaFormat.KEY_HEIGHT, "crop-top", "crop-bottom");
+            synchronized (this) {
+                released.put(newestTag, new Presented(newestIdentity, width, height));
+                if (released.size() > 64) released.remove(released.keySet().iterator().next());
+            }
+        }
         codec.releaseOutputBuffer(newest, System.nanoTime());
         if (!renderedOnce) {
             renderedOnce = true;
@@ -267,6 +326,13 @@ public final class VideoSurfaceDecoder {
                 onFirstFrameRendered.run();
             }
         }
+    }
+
+    private static int visibleSize(MediaFormat format, String size, String low, String high) {
+        if (format.containsKey(low) && format.containsKey(high)) {
+            return format.getInteger(high) - format.getInteger(low) + 1;
+        }
+        return format.getInteger(size, 0);
     }
 
     MediaCodec createConfiguredDecoder(String mime, MediaFormat format, int minimumInputBytes) throws IOException {
@@ -328,6 +394,18 @@ public final class VideoSurfaceDecoder {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
             }
             decoder.configure(format, surface, null, 0);
+            if (presentationListener != null) {
+                decoder.setOnFrameRenderedListener((codec, tag, nanos) -> {
+                    Presented frame;
+                    synchronized (this) {
+                        frame = released.get(tag);
+                    }
+                    if (frame != null) publishPresentation(codec, frame, tag);
+                }, new Handler(Looper.getMainLooper()));
+                synchronized (this) {
+                    presentingCodec = decoder;
+                }
+            }
             decoder.start();
             synchronized (this) {
                 decoderComponent = decoder.getName();
