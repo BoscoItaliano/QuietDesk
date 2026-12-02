@@ -33,6 +33,8 @@ func Lock(directory string, exclusive bool) (*os.File, error) {
 
 type SnapshotVerifier func(context.Context, *sql.DB) error
 
+const organizationManagementTokenSchemaVersion = 25
+
 // Backup opens the current schema without triggering a migration.
 func Backup(ctx context.Context, directory, output string, verify SnapshotVerifier) error {
 	source, err := dataPath(directory)
@@ -103,17 +105,34 @@ func Restore(ctx context.Context, directory, input string, verify SnapshotVerifi
 	defer os.Remove(stage.Name())
 	defer os.Remove(stage.Name() + "-wal")
 	defer os.Remove(stage.Name() + "-shm")
+	defer os.Remove(stage.Name() + "-journal")
 	_, copyErr := io.Copy(stage, source)
-	if err := errors.Join(copyErr, stage.Sync(), stage.Close()); err != nil {
+	if err := errors.Join(copyErr, stage.Close()); err != nil {
 		return err
 	}
-	if err := verifySnapshot(ctx, stage.Name(), verify); err != nil {
+	version, err := verifySnapshot(ctx, stage.Name(), verify)
+	if err != nil {
 		return fmt.Errorf("validate restore snapshot: %w", err)
+	}
+	if version >= organizationManagementTokenSchemaVersion {
+		if err := revokeRestoredManagementTokens(ctx, stage.Name()); err != nil {
+			return fmt.Errorf("revoke restored organization management tokens: %w", err)
+		}
+	}
+	file, err := os.Open(stage.Name())
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(file.Sync(), file.Close()); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := prepareRestore(ctx, target, info); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := os.Rename(stage.Name(), target); err != nil {
@@ -133,31 +152,51 @@ func dataPath(directory string) (string, error) {
 	return filepath.Abs(filepath.Join(directory, DatabaseName))
 }
 
-func verifySnapshot(ctx context.Context, name string, verify SnapshotVerifier) error {
+func verifySnapshot(ctx context.Context, name string, verify SnapshotVerifier) (int, error) {
 	db, err := openDatabase(name, "ro")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer db.Close()
 	var result string
 	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check(1)").Scan(&result); err != nil {
-		return err
+		return 0, err
 	}
 	if result != "ok" {
-		return errors.New("database integrity check failed")
+		return 0, errors.New("database integrity check failed")
 	}
 	files, err := fs.Glob(migrations, "migrations/*.sql")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	version, err := currentVersion(ctx, db, len(files))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if version == 0 {
-		return errors.New("database snapshot is not initialized")
+		return 0, errors.New("database snapshot is not initialized")
 	}
-	return verify(ctx, db)
+	return version, verify(ctx, db)
+}
+
+func revokeRestoredManagementTokens(ctx context.Context, name string) (err error) {
+	db, err := openDatabase(name, "rw")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+
+	// Restore publishes a single file, so the update must land in that file.
+	var mode string
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil {
+		return err
+	}
+	if mode != "delete" {
+		return fmt.Errorf("unexpected restore journal mode %q", mode)
+	}
+	_, err = db.ExecContext(ctx, `UPDATE organization_management_tokens
+		SET revoked_at=unixepoch() WHERE revoked_at IS NULL`)
+	return err
 }
 
 func prepareRestore(ctx context.Context, target string, source os.FileInfo) error {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -12,11 +13,169 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"quietdesk/account/wire"
+	"quietdesk/server/internal/audit"
+	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/clock"
 	"quietdesk/server/internal/keys"
+	"quietdesk/server/internal/organizations"
 	"quietdesk/server/internal/secret"
 	"quietdesk/server/internal/store"
 )
+
+func TestRestoreRevokesOrganizationManagementTokens(t *testing.T) {
+	ctx := t.Context()
+	dir, key, cipher := opsFiles(t)
+	snapshot := filepath.Join(dir, "snapshot.sqlite")
+	rejected := filepath.Join(dir, "rejected.sqlite")
+	ops(t, ctx, dir, key, "init")
+	now := time.Now()
+	clk := clock.Func(func() time.Time { return now })
+	service := organizations.Service{Clock: clk, Audit: audit.Log{Clock: clk}}
+	closeDB := func() {
+		t.Helper()
+		if service.DB != nil {
+			if err := service.DB.Close(); err != nil {
+				t.Fatal(err)
+			}
+			service.DB = nil
+		}
+	}
+	reopen := func() {
+		t.Helper()
+		closeDB()
+		db, err := store.Open(ctx, dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		service.DB = db
+	}
+	reopen()
+	t.Cleanup(closeDB)
+	execSQL := func(query string) {
+		t.Helper()
+		if _, err := service.DB.ExecContext(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execSQL(`INSERT INTO accounts(id,username,display_name,password_hash,created_at,updated_at)
+		VALUES ('alice','alice','Alice','fixture',1,1), ('bob','bob','Bob','fixture',1,1);
+		BEGIN;
+		INSERT INTO organizations(id,name,owner_id) VALUES ('team-a','Team A','alice'), ('team-b','Team B','bob');
+		INSERT INTO organization_members VALUES ('team-a','alice','admin'), ('team-b','bob','admin');
+		INSERT INTO organization_groups VALUES ('team-a','group-a','Existing Group');
+		COMMIT;`)
+	issue := func(account, org, scope string) organizations.ManagementToken {
+		t.Helper()
+		token, err := service.IssueManagementToken(ctx, auth.Actor{AccountID: account}, org, scope, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	readAudit := func(org string, token organizations.ManagementToken, allowed bool) organizations.AuditPage {
+		t.Helper()
+		principal := service.TokenAuditPrincipal(org, "Bearer "+token.Secret, token.Scope)
+		page, err := service.ReadAudit(ctx, principal, org, organizations.AuditFilter{Until: now.Unix() + 1, Limit: 10})
+		if allowed {
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			var failure auth.Failure
+			if !errors.As(err, &failure) || failure.Response.Error.Code != wire.CodeDenied {
+				t.Fatalf("expected bearer denial for %s, got %v", org, err)
+			}
+		}
+		return page
+	}
+
+	read := issue("alice", "team-a", organizations.AuditRead)
+	export := issue("bob", "team-b", organizations.AuditExport)
+	alreadyRevoked := issue("alice", "team-a", organizations.AuditRead)
+	now = now.Add(-time.Minute)
+	if err := service.RevokeManagementToken(ctx, auth.Actor{AccountID: "alice"}, "team-a", alreadyRevoked.ID); err != nil {
+		t.Fatal(err)
+	}
+	revokedAt := now.Unix()
+	now = now.Add(time.Minute)
+	ops(t, ctx, dir, key, "backup", "--out", snapshot)
+	original, err := os.ReadFile(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.RevokeManagementToken(ctx, auth.Actor{AccountID: "alice"}, "team-a", read.ID); err != nil {
+		t.Fatal(err)
+	}
+	reopen()
+	readAudit("team-a", read, false)
+	readAudit("team-b", export, true)
+	execSQL(`UPDATE organization_groups SET name='Changed Group';
+		CREATE TRIGGER restore_fixture_abort BEFORE UPDATE ON organization_management_tokens
+		BEGIN SELECT RAISE(ABORT, 'fixture update failed'); END;`)
+	ops(t, ctx, dir, key, "backup", "--out", rejected)
+	closeDB()
+
+	if err := runOps(ctx, dir, key, "restore", "--in", rejected); err == nil ||
+		!strings.Contains(err.Error(), "fixture update failed") {
+		t.Fatalf("expected a restore-time SQL failure, got %v", err)
+	}
+	interrupt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	verify := snapshotVerifier(cipher)
+	if err := store.Restore(interrupt, dir, snapshot, func(ctx context.Context, db *sql.DB) error {
+		err := verify(ctx, db)
+		cancel()
+		return err
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected an interrupted restore, got %v", err)
+	}
+	stages, err := filepath.Glob(filepath.Join(dir, ".quietdesk-restore-*"))
+	if err != nil || len(stages) != 0 {
+		t.Fatalf("failed restores left staging files: %v (%v)", stages, err)
+	}
+	reopen()
+	readAudit("team-a", read, false)
+	readAudit("team-b", export, true)
+	var group string
+	if err := service.DB.QueryRow("SELECT name FROM organization_groups").Scan(&group); err != nil || group != "Changed Group" {
+		t.Fatalf("failed restore changed live business data: %s (%v)", group, err)
+	}
+	closeDB()
+
+	// A process killed before publication can leave a private, unprocessed stage.
+	if err := os.WriteFile(filepath.Join(dir, ".quietdesk-restore-abandoned"), original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ops(t, ctx, dir, key, "restore", "--in", snapshot)
+	after, err := os.ReadFile(snapshot)
+	if err != nil || !bytes.Equal(after, original) {
+		t.Fatalf("restore changed backup bytes: %v", err)
+	}
+	reopen()
+	readAudit("team-a", read, false)
+	readAudit("team-b", export, false)
+	readAudit("team-a", alreadyRevoked, false)
+	var preservedRevocation int64
+	if err := service.DB.QueryRow("SELECT revoked_at FROM organization_management_tokens WHERE id=?", alreadyRevoked.ID).
+		Scan(&preservedRevocation); err != nil || preservedRevocation != revokedAt {
+		t.Fatalf("restore changed an existing revocation: %d (%v)", preservedRevocation, err)
+	}
+	if err := service.DB.QueryRow("SELECT name FROM organization_groups").Scan(&group); err != nil || group != "Existing Group" {
+		t.Fatalf("restore did not recover snapshot business data: %s (%v)", group, err)
+	}
+	fresh := issue("alice", "team-a", organizations.AuditRead)
+	freshExport := issue("bob", "team-b", organizations.AuditExport)
+	reopen()
+	page := readAudit("team-a", fresh, true)
+	if len(page.Records) != 4 || page.Records[len(page.Records)-1].Target != read.ID {
+		t.Fatal("restore did not preserve the snapshot's organization audit")
+	}
+	readAudit("team-b", freshExport, true)
+	readAudit("team-b", fresh, false)
+}
 
 func TestOnlineBackupAndOfflineRestoreProtectCurrentState(t *testing.T) {
 	ctx := t.Context()
