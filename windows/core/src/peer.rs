@@ -9,7 +9,7 @@ use crate::video_pacing::VideoPacer;
 use crate::wire::{self, MAXIMUM_MESSAGE_BYTES, Message, MessageKind};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -48,10 +48,12 @@ enum Outgoing {
     },
     /// Send what is queued, then close; with a reason when the connection itself gave up.
     Close(Option<DeskError>),
+    Final(Vec<u8>),
 }
 
 struct Shared {
     ordered_ping_kind: AtomicU8,
+    retiring: AtomicBool,
     pending_bytes: AtomicUsize,
     last_received: Mutex<Instant>,
     ping: Mutex<Option<(u64, Instant)>>,
@@ -108,6 +110,14 @@ impl PeerHandle {
     /// Discards queued messages and closes the transport immediately.
     pub fn abort(&self) {
         self.abort.send_replace(true);
+    }
+
+    /// Sends a final control notice ahead of queued traffic. The caller bounds any in-flight write.
+    pub(crate) fn retire_with_notice(&self, message: &Message) -> Result<()> {
+        let bytes = message.framed()?;
+        self.shared.retiring.store(true, Ordering::Release);
+        let _ = self.outgoing.send(Outgoing::Final(bytes));
+        Ok(())
     }
 
     /// Completes once the connection has closed and everything it could still send or receive is done.
@@ -179,6 +189,7 @@ where
     let (abort, mut aborted) = watch::channel(false);
     let shared = Arc::new(Shared {
         ordered_ping_kind: AtomicU8::new(0),
+        retiring: AtomicBool::new(false),
         pending_bytes: AtomicUsize::new(0),
         last_received: Mutex::new(Instant::now()),
         ping: Mutex::new(None),
@@ -243,6 +254,10 @@ where
                 tokio::select! {
                     next = queued.recv() => match next {
                         Some(Outgoing::Message { bytes, video_target }) => {
+                            if shared.retiring.load(Ordering::Acquire) {
+                                shared.pending_bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
+                                continue;
+                            }
                             let written = if let Some(target) = video_target {
                                 let now = Instant::now();
                                 let pacing = pacer.get_or_insert_with(|| VideoPacer::at(target, now));
@@ -254,6 +269,11 @@ where
                             shared.pending_bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
                             if let Err(error) = written { break Err(DeskError::from(error)); }
                         }
+                        Some(Outgoing::Final(bytes)) => {
+                            let sent = writer.write_all(&bytes).await;
+                            break Err(sent.err().map_or_else(|| DeskError::Network("已断开连接".into()), DeskError::from));
+                        }
+                        Some(Outgoing::Close(_)) if shared.retiring.load(Ordering::Acquire) => continue,
                         Some(Outgoing::Close(reason)) => break Err(reason.unwrap_or_else(|| DeskError::Network("已断开连接".to_string()))),
                         None => break Err(DeskError::Network("已断开连接".to_string())),
                     },
@@ -365,6 +385,18 @@ mod tests {
         assert_eq!(next_message(&mut received).await.unwrap().payload, first.payload);
         assert!(start.elapsed() >= Duration::from_millis(26));
         assert_eq!(next_message(&mut received).await.unwrap().payload, second.payload);
+    }
+
+    #[tokio::test]
+    async fn desktop_retirement_discards_queued_media_and_sends_only_the_final_notice() {
+        let (left, right) = tokio::io::duplex(64 * 1024);
+        let (sender, _) = spawn(left, fast());
+        let (_receiver, mut events) = spawn(right, fast());
+        sender.send(&Message::new(MessageKind::Video, vec![0; 8192])).unwrap();
+        let notice = Message::empty(MessageKind::SessionTermination);
+        sender.retire_with_notice(&notice).unwrap();
+        assert_eq!(next_message(&mut events).await.unwrap().kind, MessageKind::SessionTermination);
+        assert!(next_message(&mut events).await.is_none());
     }
 
     #[tokio::test]

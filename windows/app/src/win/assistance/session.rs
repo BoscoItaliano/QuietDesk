@@ -111,6 +111,14 @@ impl Guest {
 struct PortableHost(WindowsHost);
 
 impl HostPlatform for PortableHost {
+    fn desktop_status(&self) -> std::result::Result<(), quietdesk_core::messages::DesktopWait> {
+        self.0.desktop_status()
+    }
+
+    fn desktop_interrupted(&self) -> impl std::future::Future<Output = quietdesk_core::messages::DesktopWait> + Send + 'static {
+        self.0.desktop_interrupted()
+    }
+
     fn host_platform(&self) -> Option<&'static str> {
         self.0.host_platform()
     }
@@ -130,6 +138,9 @@ impl HostPlatform for PortableHost {
     }
     fn inject(&mut self, operations: &[InjectOp]) -> bool {
         self.0.inject(operations)
+    }
+    fn release_input(&mut self, operations: &[InjectOp]) {
+        self.0.release_input(operations);
     }
     fn clipboard_text(&mut self) -> Option<String> {
         None
@@ -182,9 +193,14 @@ async fn live_session(
     let (authenticated, mut streaming) = watch::channel(false);
     let guarded = scope.clone();
     let host = async {
-        let stream = transport.accept().await?;
+        let desktop = super::super::desktop_session::DesktopLease::acquire();
+        let stream = tokio::select! {
+            biased;
+            reason = desktop.clone().interrupted() => return Err(DeskError::platform(reason.message())),
+            stream = transport.accept() => stream?,
+        };
         let (peer, incoming) = peer::spawn_assistance(stream, peer::PeerConfig::default(), guarded.clone());
-        let mut platform = PortableHost(WindowsHost::start_assistance(guarded.clone()));
+        let mut platform = PortableHost(WindowsHost::start_assistance(guarded.clone(), desktop));
         let quality = StreamSettings::new(1920, 15, 3);
         let options = HostOptions {
             name: "QuietDesk 临时协助".into(),

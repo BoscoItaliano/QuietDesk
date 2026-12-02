@@ -1584,6 +1584,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     let _ = KillTimer(Some(window), RETRY_TIMER);
                     canvas.retry_panel.visible(false);
                     canvas.set_status(&format!("已结束：{}", end.reason));
+                    *canvas.mailbox.frame.lock().unwrap() = Frame::default();
+                    canvas.bitmap = None;
+                    canvas.draw();
                     let detail = canvas
                         .session_tools
                         .unconfirmed_on_disconnect()

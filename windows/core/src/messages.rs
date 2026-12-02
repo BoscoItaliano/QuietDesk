@@ -385,6 +385,37 @@ pub enum TerminationOperation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTermination {
     pub operation: TerminationOperation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopWait>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopWait {
+    Locked,
+    Protected,
+    SignedOut,
+    SessionChanged,
+    SystemEnding,
+    Suspended,
+    Resumed,
+    #[serde(other)]
+    Unavailable,
+}
+
+impl DesktopWait {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Locked => "等待现场用户解锁 Windows 后重新连接",
+            Self::Protected => "等待现场用户完成系统批准或返回普通 Windows 桌面后重新连接",
+            Self::SignedOut => "Windows 用户正在注销，等待登录后重新授权",
+            Self::SessionChanged => "Windows 交互用户会话已切换，请返回原会话后重新连接",
+            Self::SystemEnding => "Windows 正在结束系统会话，等待系统恢复后重新连接",
+            Self::Suspended => "Windows 正在休眠，等待唤醒后重新连接",
+            Self::Resumed => "Windows 已从休眠恢复，请重新连接并验证授权",
+            Self::Unavailable => "无法验证 Windows 交互桌面，等待现场用户检查后重新连接",
+        }
+    }
 }
 
 pub const HOST_ENDED_REASON: &str = "被控端已结束本次连接";
@@ -1164,7 +1195,7 @@ mod tests {
 
     #[test]
     fn termination_and_identifiers_use_the_macos_spelling() {
-        let subscribe = SessionTermination { operation: TerminationOperation::Subscribe };
+        let subscribe = SessionTermination { operation: TerminationOperation::Subscribe, desktop: None };
         assert_eq!(serde_json::to_string(&subscribe).unwrap(), r#"{"operation":"subscribe"}"#);
         let request: StreamSettingsRequest = serde_json::from_str(
             r#"{"id":"E621E1F8-C36C-495A-93FC-0C247A3E6E5F","settings":{"longestEdge":8192,"framesPerSecond":60,"megabits":100},

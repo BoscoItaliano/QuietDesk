@@ -603,6 +603,17 @@ pub(super) fn inject(operations: &[InjectOp], display: Option<RECT>, buttons: &m
     complete & send(&mut inputs)
 }
 
+pub(super) fn release_keys(operations: &[InjectOp]) {
+    let mut keys = operations
+        .iter()
+        .filter_map(|op| match *op {
+            InjectOp::Key { key: pressed, down: false } => Some(key(pressed, false)),
+            _ => None,
+        })
+        .collect();
+    send(&mut keys);
+}
+
 fn send(inputs: &mut Vec<INPUT>) -> bool {
     if inputs.is_empty() {
         return true;

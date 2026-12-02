@@ -16,7 +16,7 @@ use crate::media::window::{self, RoundTrips};
 use crate::media::{FeedbackKind, FragmentFeatures, MediaFrameHeader, MediaPath, MediaStreamId};
 use crate::media::{Gate, HostFrame, HostMedia, HostMediaEvent, MediaControl, MediaFeedback, MediaOperation};
 use crate::messages::{
-    ControlStatus, DesktopActionRequest, DesktopActionResult, DeviceIdentity, HOST_ENDED_REASON, Hello, InputAction, InputFeedback, InputKind,
+    ControlStatus, DesktopActionRequest, DesktopActionResult, DesktopWait, DeviceIdentity, HOST_ENDED_REASON, Hello, InputAction, InputFeedback, InputKind,
     RemoteDesktopAction, RemoteInput, SessionEffectsRequest, SessionEffectsResult, SessionEffectsState, SessionPauseRequest, SessionPauseResult,
     SessionTermination, StreamSettings, StreamSettingsRequest, StreamSettingsResult, TerminationOperation, TypeTextRequest, TypeTextResult, VideoCodec,
     VideoStreamState, device_display_name,
@@ -301,6 +301,13 @@ impl HostCursor {
 
 /// What a host needs from its machine. The session calls these from one task, never concurrently.
 pub trait HostPlatform {
+    fn desktop_status(&self) -> std::result::Result<(), DesktopWait> {
+        Ok(())
+    }
+    fn desktop_interrupted(&self) -> impl Future<Output = DesktopWait> + Send + 'static {
+        std::future::pending()
+    }
+
     /// Pixel size of the display that will be shared.
     fn display_size(&mut self) -> Result<(u32, u32)>;
     /// Current topology and the actual source (or the available replacement after removal).
@@ -349,6 +356,9 @@ pub trait HostPlatform {
     fn set_paused(&mut self, paused: bool) -> impl Future<Output = Result<()>> + Send;
     /// Returns true when the system accepted the complete batch for the shared display.
     fn inject(&mut self, operations: &[InjectOp]) -> bool;
+    fn release_input(&mut self, operations: &[InjectOp]) {
+        self.inject(operations);
+    }
     fn supports_input_actions(&self) -> bool {
         false
     }
@@ -644,10 +654,21 @@ async fn run_session<P: HostPlatform>(
         peer_assist_observer,
     };
     session.datagrams.host_observer = connections.datagram_observer;
-    let reason = session.serve(&mut incoming, &mut commands, &events).await;
+    let reason = {
+        let interruption = session.platform.desktop_interrupted();
+        tokio::select! {
+            biased;
+            reason = interruption => Err(reason),
+            reason = session.serve(&mut incoming, &mut commands, &events) => session.platform.desktop_status().map(|()| reason),
+        }
+    };
+    let reason = match reason {
+        Ok(reason) => reason,
+        Err(wait) => return session.end_for_desktop(wait).await,
+    };
     if assist.is_none() {
         session.release_input();
-        if session.lock_on_disconnect && session.platform.supports_session_lock() {
+        if session.lock_on_disconnect && session.platform.supports_session_lock() && session.platform.desktop_status().is_ok() {
             let _ = session.platform.lock_screen();
         }
         session.platform.stop();
@@ -674,6 +695,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
         commands: &mut mpsc::UnboundedReceiver<HostCommand>,
         events: &impl Fn(HostEvent),
     ) -> DeskError {
+        if let Err(reason) = self.platform.desktop_status() {
+            return DeskError::Network(reason.message().into());
+        }
         let initial = match self.announce(events).await {
             Ok(settings) => settings,
             Err(error) => return error,
@@ -683,6 +707,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let mut statistics = tokio::time::interval(Duration::from_secs(1));
         statistics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if let Err(reason) = self.platform.desktop_status() {
+                return DeskError::Network(reason.message().into());
+            }
             if self.udp_frames.as_ref().is_some_and(|frames| Some(frames.stream) != self.media.udp_frame_stream()) {
                 self.retire_datagram_frames();
             }
@@ -722,6 +749,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 audio = self.audio.next() => self.audio.deliver(audio, self.paused, self.peer, self.media.datagram_audio.then_some(&self.datagrams)),
                 event = self.datagrams.next() => self.datagram_event(event).await,
                 _ = tokio::time::sleep_until(udp_by.unwrap_or(start_by)), if udp_by.is_some() && !self.paused => {
+                    if let Err(reason) = self.platform.desktop_status() {
+                        return DeskError::Network(reason.message().into());
+                    }
                     if self.udp_frames.as_mut().is_some_and(|frames| !frames.pump(&self.datagrams, Instant::now())) {
                         self.interrupt_datagram_stream()
                     } else { Ok(()) }
@@ -732,7 +762,12 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     Ok(None) => Ok(()),
                     Err(error) => Err(error),
                 },
-                frame = next_frame(&mut self.frames) => self.send_frame(frame),
+                frame = next_frame(&mut self.frames) => {
+                    if let Err(reason) = self.platform.desktop_status() {
+                        return DeskError::Network(reason.message().into());
+                    }
+                    self.send_frame(frame)
+                },
                 feedback = async { self.input_action.as_mut().expect("active input action").await }, if self.input_action.is_some() => self.finish_input_action(feedback),
                 sample = self.cursor.changed(), if !self.paused => match sample {
                     Ok(Some(sample)) => self.publish_cursor(sample),
@@ -1335,9 +1370,34 @@ impl<P: HostPlatform> HostSession<'_, P> {
         Ok(())
     }
 
+    async fn end_for_desktop(&mut self, reason: DesktopWait) -> DeskError {
+        self.window.lock().unwrap().set_gate(Gate::Closed);
+        self.frames = None;
+        self.udp_frames = None;
+        self.datagrams.retire();
+        self.auxiliary.close(AuxiliaryRole::Video);
+        self.auxiliary.close(AuxiliaryRole::Bulk);
+        self.audio.pause(true);
+        self.release_input();
+        self.platform.stop();
+        if let Some(scope) = self.assist {
+            scope.gate.end();
+        }
+
+        if self.termination_subscribed
+            && let Ok(notice) =
+                Message::json(MessageKind::SessionTermination, &SessionTermination { operation: TerminationOperation::Ended, desktop: Some(reason) })
+        {
+            let _ = self.peer.retire_with_notice(&notice);
+            let _ = tokio::time::timeout(Duration::from_millis(250), self.peer.finished()).await;
+        }
+        self.peer.abort();
+        DeskError::Network(reason.message().into())
+    }
+
     fn end(&mut self) -> DeskError {
         if self.termination_subscribed
-            && let Ok(message) = Message::json(MessageKind::SessionTermination, &SessionTermination { operation: TerminationOperation::Ended })
+            && let Ok(message) = Message::json(MessageKind::SessionTermination, &SessionTermination { operation: TerminationOperation::Ended, desktop: None })
         {
             let _ = self.peer.send(&message);
         }
@@ -1372,7 +1432,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             // The platform may still own contacts if a preceding final frame failed.
             released.push(InjectOp::CancelGestures);
         }
-        self.platform.inject(&released);
+        self.platform.release_input(&released);
     }
 
     fn require_keyboard_refocus(&mut self) {
@@ -1915,6 +1975,109 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn desktop_interruption_releases_input_and_retires_the_frame_sink_before_reconnect() {
+        use crate::peer::{self, PeerConfig};
+
+        struct Desktop {
+            state: watch::Receiver<Option<DesktopWait>>,
+            sink: Option<FrameSink>,
+            actions: mpsc::UnboundedSender<Vec<InjectOp>>,
+        }
+
+        impl HostPlatform for Desktop {
+            fn desktop_interrupted(&self) -> impl Future<Output = DesktopWait> + Send + 'static {
+                let mut state = self.state.clone();
+                async move { state.wait_for(Option::is_some).await.unwrap().unwrap() }
+            }
+            fn display_size(&mut self) -> Result<(u32, u32)> {
+                Ok((640, 360))
+            }
+            async fn configure(&mut self, settings: StreamSettings, sink: FrameSink) -> Result<VideoStreamState> {
+                self.sink = Some(sink);
+                Ok(VideoStreamState { width: 640, height: 360, settings })
+            }
+            async fn request_key_frame(&mut self) -> Result<()> {
+                Ok(())
+            }
+            async fn set_paused(&mut self, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn inject(&mut self, ops: &[InjectOp]) -> bool {
+                if !ops.is_empty() {
+                    self.actions.send(ops.to_vec()).unwrap();
+                }
+                true
+            }
+            fn clipboard_text(&mut self) -> Option<String> {
+                None
+            }
+            fn set_clipboard_text(&mut self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+
+        async fn receive(events: &mut mpsc::Receiver<PeerEvent>, kind: MessageKind) -> Message {
+            loop {
+                match events.recv().await.unwrap() {
+                    PeerEvent::Message(message) if message.kind == kind => return message,
+                    PeerEvent::Closed(reason) => panic!("host ended early: {reason}"),
+                    _ => {}
+                }
+            }
+        }
+
+        let (left, right) = tokio::io::duplex(65536);
+        let (host, incoming) = peer::spawn(left, PeerConfig::default());
+        let (viewer, mut events) = peer::spawn(right, PeerConfig::default());
+        let (_commands, queue) = mpsc::unbounded_channel();
+        let (state, monitored) = watch::channel(None);
+        let (actions, mut injected) = mpsc::unbounded_channel();
+        let mut desktop = Desktop { state: monitored, sink: None, actions };
+        let settings = StreamSettings::new(640, 15, 3);
+        let options = HostOptions {
+            name: "test".into(),
+            device_id: None,
+            allow_control: true,
+            clipboard: false,
+            preferred: settings,
+            limit: settings,
+            modifiers: Default::default(),
+            preferred_display: None,
+        };
+        let session = run(host, incoming, &mut desktop, options, queue, |_| {});
+        let scenario = async {
+            receive(&mut events, MessageKind::Hello).await;
+            let subscribe = SessionTermination { operation: TerminationOperation::Subscribe, desktop: None };
+            viewer.send(&Message::json(MessageKind::SessionTermination, &subscribe).unwrap()).unwrap();
+            let request = StreamSettingsRequest::new(settings);
+            viewer.send(&Message::json(MessageKind::StreamSettingsRequest, &request).unwrap()).unwrap();
+            receive(&mut events, MessageKind::StreamSettingsResult).await;
+            let mut down = RemoteInput::new(InputKind::KeyDown);
+            down.key_code = 8;
+            viewer.send(&Message::json(MessageKind::Input, &down).unwrap()).unwrap();
+            let sent = injected.recv().await.unwrap();
+            let key = sent
+                .iter()
+                .find_map(|op| match *op {
+                    InjectOp::Key { key, down: true } => Some(key),
+                    _ => None,
+                })
+                .expect("the viewer's key was pressed");
+            state.send_replace(Some(DesktopWait::Locked));
+            viewer.send(&Message::json(MessageKind::Input, &RemoteInput::new(InputKind::Move)).unwrap()).unwrap();
+            assert_eq!(injected.recv().await.unwrap(), [InjectOp::Key { key, down: false }]);
+            let notice = receive(&mut events, MessageKind::SessionTermination).await;
+            assert_eq!(notice.read_json::<SessionTermination>().unwrap().desktop, Some(DesktopWait::Locked));
+        };
+        let (reason, ()) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(session, scenario) }).await.unwrap();
+        assert_eq!(reason.to_string(), DesktopWait::Locked.message());
+        assert!(injected.try_recv().is_err());
+        let frame = EncodedFrame { sps: vec![], pps: vec![], avcc: vec![0, 0, 0, 2, 0x41, 1] };
+        assert_eq!(desktop.sink.unwrap().try_submit(frame), FrameSubmission::Closed);
     }
 
     #[tokio::test]
