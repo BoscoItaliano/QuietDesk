@@ -427,6 +427,15 @@ private struct AccountExchangeChecks {
             try require(MediaSecureTransport.negotiatedRole(on: viewer) == role && MediaSecureTransport.negotiatedRole(on: host) == role,
                         "Full scope did not negotiate \(role)")
             let credential = ConnectionApproval.authenticatedCredential(on: host)
+            if role == .screenWall {
+                let derived = ConnectionApproval.authenticatedKey(on: host)
+                let expected = Data(HMAC<SHA256>.authenticationCode(for: Data(role.applicationProtocol.utf8),
+                                                                   using: SymmetricKey(data: full.key.data)))
+                try require(credential?.id == full.id && credential?.scope == .desktop && derived?.scope == .desktop
+                            && derived?.data == expected && derived?.data != full.key.data,
+                            "Screen wall did not retain the issuer's ID and isolate the read-only channel key")
+                continue
+            }
             try require(credential?.id == full.id && credential?.scope == .full, "Host lost full credential attribution for \(role)")
             if role == .fileTransfer || role == .portMapping {
                 try require(ConnectionApproval.authenticatedKey(on: host) == nil, "Standalone channel exposed a desktop PSK")

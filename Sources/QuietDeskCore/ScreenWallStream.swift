@@ -11,6 +11,6 @@ public enum ScreenWallStream {
     static func key(_ credential: PairingKey) -> PairingKey {
         let bytes = HMAC<SHA256>.authenticationCode(for: Data("quietdesk-screen-wall/1".utf8),
                                                     using: SymmetricKey(data: credential.data))
-        return PairingKey(data: Data(bytes), approvedConnectionID: credential.approvedConnectionID, scope: credential.scope)
+        return PairingKey(data: Data(bytes), approvedConnectionID: credential.approvedConnectionID, scope: .desktop)
     }
 }
