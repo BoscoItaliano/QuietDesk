@@ -37,11 +37,12 @@ func (k *Kernel) AssistDevice(ctx context.Context, req wire.AssistRequest) (repl
 
 // AssistGuest keeps the host credential in memory for the lifetime of one invitation.
 type AssistGuest struct {
-	client *apiClient
-	ctx    context.Context
-	cancel context.CancelFunc
-	mu     sync.Mutex
-	token  string
+	client       *apiClient
+	ctx          context.Context
+	cancel       context.CancelFunc
+	mu           sync.Mutex
+	token        string
+	organization string
 }
 
 func (k *Kernel) NewAssistGuest() (*AssistGuest, error) {
@@ -58,6 +59,18 @@ func (k *Kernel) NewAssistGuest() (*AssistGuest, error) {
 
 // OpenPortableAssistGuest opens a single invitation without initializing account storage or device identity.
 func OpenPortableAssistGuest(ctx context.Context, origin string, allowLoopback bool) (*AssistGuest, error) {
+	return openPortableAssistGuest(ctx, origin, "", "", allowLoopback)
+}
+
+// OpenScopedPortableAssistGuest requires a server that enforces organization-scoped assistance.
+func OpenScopedPortableAssistGuest(ctx context.Context, origin, serverID, organization string, allowLoopback bool) (*AssistGuest, error) {
+	if !wire.ValidUUID(organization) || !wire.ValidServerID(serverID) {
+		return nil, ErrInvalid
+	}
+	return openPortableAssistGuest(ctx, origin, serverID, organization, allowLoopback)
+}
+
+func openPortableAssistGuest(ctx context.Context, origin, serverID, organization string, allowLoopback bool) (*AssistGuest, error) {
 	origin = strings.TrimSpace(origin)
 	if !wire.ValidServerURL(origin, allowLoopback) {
 		return nil, ErrInvalid
@@ -70,7 +83,14 @@ func OpenPortableAssistGuest(ctx context.Context, origin string, allowLoopback b
 	if !info.Features.TemporaryAssist {
 		return nil, Error{Code: "not_available", Message: "此账号服务器未开启临时协助"}
 	}
-	return newAssistGuest(context.Background(), client)
+	if organization != "" && (!info.Features.ScopedAssist || info.ServerID != serverID) {
+		return nil, ErrInvalid
+	}
+	guest, err := newAssistGuest(context.Background(), client)
+	if err == nil {
+		guest.organization = organization
+	}
+	return guest, err
 }
 
 func newAssistGuest(parent context.Context, client *apiClient) (*AssistGuest, error) {
@@ -85,11 +105,15 @@ func newAssistGuest(parent context.Context, client *apiClient) (*AssistGuest, er
 func (g *AssistGuest) Request(caller context.Context, req wire.AssistRequest) (reply wire.AssistStatusResponse, err error) {
 	g.mu.Lock()
 	req.GuestToken = g.token
+	req.OrganizationID = g.organization
 	g.mu.Unlock()
 	ctx, cancel := bindContext(g.ctx, caller)
 	defer cancel()
 	if _, err := g.client.request(ctx, http.MethodPost, wire.AssistGuestPath, req, nil, &reply); err != nil {
 		return wire.AssistStatusResponse{}, err
+	}
+	if g.organization != "" && reply.OrganizationID != g.organization {
+		return wire.AssistStatusResponse{}, ErrInvalid
 	}
 	return reply, nil
 }

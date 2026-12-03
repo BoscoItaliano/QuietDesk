@@ -24,9 +24,10 @@ func (s *Service) linkDeskAssist(ctx context.Context, tx *sql.Tx, actor auth.Act
 	var id string
 	err = tx.QueryRowContext(ctx, `UPDATE assist_invites SET helpdesk_ticket=?
 		WHERE code_digest=? AND issued_by_guest=1 AND state='waiting' AND expires_at>? AND helpdesk_ticket=''
+		AND (organization_id='' OR organization_id=(SELECT organization_id FROM helpdesk_tickets WHERE id=?))
 		AND NOT EXISTS(SELECT 1 FROM helpdesk_attempts a JOIN assist_invites i ON i.id=a.invite
 			WHERE a.ticket=? AND a.ended_at IS NULL AND i.expires_at>?)
-		RETURNING id`, ticket, digest[:], now, ticket, now).Scan(&id)
+		RETURNING id`, ticket, digest[:], now, ticket, ticket, now).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", notFound
 	}

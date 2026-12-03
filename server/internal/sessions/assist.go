@@ -54,12 +54,12 @@ func (c assistCaller) participant(x assistInvite) bool {
 }
 
 const assistFields = `id,code_digest,issued_by_guest,guest_digest,technician_device,technician_account,
-	technician_epoch,technician_name,state,reason,expires_at,helpdesk_ticket`
+	technician_epoch,technician_name,state,reason,expires_at,helpdesk_ticket,organization_id`
 
 func scanAssist(row scanner) (assistInvite, error) {
 	var x assistInvite
 	err := row.Scan(&x.Invite, &x.codeDigest, &x.guestInitiated, &x.guestDigest, &x.technician.DeviceUUID,
-		&x.technician.AccountID, &x.epoch, &x.Technician, &x.State, &x.Reason, &x.ExpiresAt, &x.deskTicket)
+		&x.technician.AccountID, &x.epoch, &x.Technician, &x.State, &x.Reason, &x.ExpiresAt, &x.deskTicket, &x.OrganizationID)
 	return x, err
 }
 
@@ -71,6 +71,9 @@ func (s *Service) Assist(ctx context.Context, actor auth.Actor, guest bool, req 
 			return out, badRequest
 		}
 	} else if req.GuestToken != "" {
+		return out, badRequest
+	}
+	if req.OrganizationID != "" && (!guest || !wire.ValidUUID(req.OrganizationID)) {
 		return out, badRequest
 	}
 	var digest [sha256.Size]byte
@@ -121,11 +124,15 @@ func (s *Service) Assist(ctx context.Context, actor auth.Actor, guest bool, req 
 			if !enabled {
 				return notAllowed
 			}
-			x, err = s.createAssist(ctx, tx, caller, req.Invite, digest[:], now, settings.Limits)
+			x, err = s.createAssist(ctx, tx, caller, req.Invite, req.OrganizationID, digest[:], now, settings.Limits)
 		case errors.Is(err, sql.ErrNoRows):
 			return notFound
 		case err == nil:
 			participant := caller.participant(x)
+			unboundClaim := req.Action == wire.AssistClaim && !participant && x.OrganizationID == ""
+			if caller.guest() && !unboundClaim && req.OrganizationID != x.OrganizationID {
+				return notFound
+			}
 			if req.Action == wire.AssistCreate &&
 				(!participant || caller.guest() != x.guestInitiated || !bytes.Equal(digest[:], x.codeDigest)) {
 				return notFound
@@ -153,7 +160,7 @@ func (s *Service) Assist(ctx context.Context, actor auth.Actor, guest bool, req 
 					refused = notFound
 					return nil
 				}
-				err = s.claimAssist(ctx, tx, caller, &x, now, settings.Limits)
+				err = s.claimAssist(ctx, tx, caller, &x, req.OrganizationID, now, settings.Limits)
 			} else if !participant {
 				return notFound
 			} else {
@@ -228,19 +235,26 @@ func (s *Service) bindAssistTechnician(ctx context.Context, tx *sql.Tx, c assist
 	return err
 }
 
-func (s *Service) createAssist(ctx context.Context, tx *sql.Tx, c assistCaller, id string, digest []byte, now int64, limits config.Limits) (assistInvite, error) {
-	x := assistInvite{AssistStatusResponse: wire.AssistStatusResponse{Invite: id, State: wire.AssistWaiting, ExpiresAt: now + assistInviteTTL},
+func (s *Service) createAssist(ctx context.Context, tx *sql.Tx, c assistCaller, id, organization string, digest []byte, now int64, limits config.Limits) (assistInvite, error) {
+	x := assistInvite{AssistStatusResponse: wire.AssistStatusResponse{Invite: id, State: wire.AssistWaiting, ExpiresAt: now + assistInviteTTL, OrganizationID: organization},
 		codeDigest: digest, guestDigest: c.guestDigest, guestInitiated: c.guest()}
 	if !c.guest() {
 		if err := s.bindAssistTechnician(ctx, tx, c, &x, now, limits); err != nil {
 			return x, err
 		}
 	}
+	if organization != "" {
+		if err := assistProvider(ctx, tx, &x); errors.Is(err, sql.ErrNoRows) {
+			return x, notFound
+		} else if err != nil {
+			return x, err
+		}
+	}
 	// The client retains its request ID and code across a lost create response.
 	err := tx.QueryRowContext(ctx, `INSERT INTO assist_invites (`+assistFields+`)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`,
 		x.Invite, x.codeDigest, x.guestInitiated, x.guestDigest, x.technician.DeviceUUID, x.technician.AccountID,
-		x.epoch, x.Technician, x.State, "", x.ExpiresAt, "").Scan(&id)
+		x.epoch, x.Technician, x.State, "", x.ExpiresAt, "", organization).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return x, notFound
 	}
@@ -250,16 +264,24 @@ func (s *Service) createAssist(ctx context.Context, tx *sql.Tx, c assistCaller, 
 	return x, s.auditAssist(ctx, tx, c, x)
 }
 
-func (s *Service) claimAssist(ctx context.Context, tx *sql.Tx, c assistCaller, x *assistInvite, now int64, limits config.Limits) error {
+func (s *Service) claimAssist(ctx context.Context, tx *sql.Tx, c assistCaller, x *assistInvite, organization string, now int64, limits config.Limits) error {
 	if c.guest() {
 		x.guestDigest = c.guestDigest
+		x.OrganizationID = organization
 	} else if err := s.bindAssistTechnician(ctx, tx, c, x, now, limits); err != nil {
 		return err
 	}
+	if x.OrganizationID != "" {
+		if err := assistProvider(ctx, tx, x); errors.Is(err, sql.ErrNoRows) {
+			return notFound
+		} else if err != nil {
+			return err
+		}
+	}
 	// store.Transaction uses an immediate write transaction, so the waiting read and claim are serialized.
 	err := tx.QueryRowContext(ctx, `UPDATE OR IGNORE assist_invites SET guest_digest=?,technician_device=?,technician_account=?,
-		technician_epoch=?,technician_name=? WHERE id=? RETURNING id`, x.guestDigest, x.technician.DeviceUUID, x.technician.AccountID,
-		x.epoch, x.Technician, x.Invite).Scan(&x.Invite)
+		technician_epoch=?,technician_name=?,organization_id=? WHERE id=? RETURNING id`, x.guestDigest, x.technician.DeviceUUID, x.technician.AccountID,
+		x.epoch, x.Technician, x.OrganizationID, x.Invite).Scan(&x.Invite)
 	if errors.Is(err, sql.ErrNoRows) {
 		return notFound
 	}
@@ -279,6 +301,13 @@ func (s *Service) refreshAssist(ctx context.Context, tx *sql.Tx, x *assistInvite
 	}
 	if !enabled {
 		return s.transitionAssist(ctx, tx, assistCaller{}, x, wire.AssistRevoked, "service_disabled", now)
+	}
+	if x.OrganizationID != "" {
+		if err := assistProvider(ctx, tx, x); errors.Is(err, sql.ErrNoRows) {
+			return s.transitionAssist(ctx, tx, assistCaller{}, x, wire.AssistRevoked, "technician_unavailable", now)
+		} else if err != nil {
+			return err
+		}
 	}
 	if x.technician.DeviceUUID == "" {
 		return nil
@@ -300,6 +329,13 @@ func (s *Service) refreshAssist(ctx context.Context, tx *sql.Tx, x *assistInvite
 		return s.transitionAssist(ctx, tx, assistCaller{}, x, wire.AssistRevoked, "technician_unavailable", now)
 	}
 	return nil
+}
+
+func assistProvider(ctx context.Context, tx *sql.Tx, x *assistInvite) error {
+	return tx.QueryRowContext(ctx, `SELECT o.name FROM organizations o
+		WHERE o.id=? AND (?='' OR EXISTS(SELECT 1 FROM organization_members m
+			WHERE m.organization_id=o.id AND m.account_id=?))`,
+		x.OrganizationID, x.technician.AccountID, x.technician.AccountID).Scan(&x.Provider)
 }
 
 func (s *Service) actAssist(ctx context.Context, tx *sql.Tx, c assistCaller, x *assistInvite, req wire.AssistRequest,

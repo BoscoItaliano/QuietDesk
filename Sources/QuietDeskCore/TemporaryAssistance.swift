@@ -23,6 +23,7 @@ public enum TemporaryAssistance {
         public let state: String
         public let reason: String?
         public let technician: String?
+        public let provider: String?
         public let pollAfter: Int?
         public let lease: Int?
         public let handoff: Route?

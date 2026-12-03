@@ -17,7 +17,11 @@ final class GuestHelper: @unchecked Sendable {
         let error: Failure?
     }
 
-    struct Open: Encodable { let server: String }
+    struct Open: Encodable {
+        let server: String
+        let serverId: String?
+        let organizationId: String?
+    }
     struct New: Encodable { let new = true }
 
     private let queue = DispatchQueue(label: "quietdesk.assist.helper")
