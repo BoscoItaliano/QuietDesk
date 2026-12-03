@@ -124,3 +124,20 @@ func (k *Kernel) EnrollMachine(caller context.Context, credential MachineIdentit
 	}
 	return reply, nil
 }
+
+func (k *Kernel) AuthorizeManagedBackup(caller context.Context, credential MachineIdentity, req wire.ManagedBackupRequest) (wire.ManagedBackupGrant, error) {
+	var grant wire.ManagedBackupGrant
+	ctx, cancel, client, err := k.machineContext(caller, credential)
+	if err != nil {
+		return grant, err
+	}
+	defer cancel()
+	id := identity(credential)
+	if _, err = client.request(ctx, http.MethodPost, wire.ManagedBackupPath, req, &id, &grant); err != nil {
+		return grant, err
+	}
+	if !wire.ValidUUID(grant.Organization) || grant.Now <= 0 || grant.ExpiresAt <= grant.Now {
+		return grant, ErrInternal
+	}
+	return grant, nil
+}

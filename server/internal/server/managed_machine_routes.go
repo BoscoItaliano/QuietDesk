@@ -6,6 +6,7 @@ import (
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/devices"
 	"quietdesk/server/internal/httpx"
 )
 
@@ -13,6 +14,7 @@ func (s *Services) mountManagedMachines(mux *http.ServeMux) {
 	mux.Handle("POST "+wire.APIPrefix+wire.ManagedMachineOwnerPath, s.Guard.Device(http.HandlerFunc(s.manageMachine)))
 	mux.Handle("POST "+wire.APIPrefix+wire.ManagedMachineEnrollmentPath, s.publicIngress(http.HandlerFunc(s.enrollMachine)))
 	mux.Handle("POST "+wire.APIPrefix+wire.ManagedMachineRuntimePath, s.publicIngress(http.HandlerFunc(s.reportMachine)))
+	mux.Handle("POST "+wire.APIPrefix+wire.ManagedBackupPath, s.publicIngress(http.HandlerFunc(s.machineBackup)))
 }
 
 func (s *Services) manageMachine(w http.ResponseWriter, r *http.Request) {
@@ -64,5 +66,19 @@ func (s *Services) enrollMachine(w http.ResponseWriter, r *http.Request) {
 	var request wire.MachineEnrollmentRequest
 	s.withMachine(w, r, &request, func(id string, key ed25519.PublicKey) (any, error) {
 		return s.Organizations.EnrollMachine(r.Context(), id, key, request)
+	})
+}
+
+func (s *Services) machineBackup(w http.ResponseWriter, r *http.Request) {
+	var req wire.ManagedBackupRequest
+	s.withMachine(w, r, &req, func(id string, key ed25519.PublicKey) (any, error) {
+		if s.options.BackupPolicyFile == "" {
+			return nil, auth.Reject(wire.CodeNotAllowed, "受管备份尚未启用")
+		}
+		policies, err := devices.LoadBackupPolicies(s.options.BackupPolicyFile)
+		if err != nil {
+			return nil, auth.Reject(wire.CodeUnavailable, "受管备份授权配置暂不可用")
+		}
+		return s.Devices.ManagedBackup(r.Context(), id, key, req, policies)
 	})
 }

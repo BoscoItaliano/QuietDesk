@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"quietdesk/account/managed"
+	"quietdesk/account/managed/backup"
 	"quietdesk/account/wire"
 )
 
@@ -32,6 +33,7 @@ func TestEnrollmentProofAndHeartbeatUseOnlyMachineIdentity(t *testing.T) {
 	requests := make(chan wire.ManagedMachineRuntimeRequest, 5)
 	var grantHealth atomic.Bool
 	deployments := make(chan wire.MachineEnrollmentRequest, 1)
+	var backupRequests atomic.Int64
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -62,6 +64,19 @@ func TestEnrollmentProofAndHeartbeatUseOnlyMachineIdentity(t *testing.T) {
 			json.NewEncoder(w).Encode(wire.MachineEnrollmentReceipt{InviteID: request.InviteID,
 				OrganizationID: request.OrganizationID, GroupID: request.GroupID, MachineID: request.MachineID,
 				MachineVersion: request.MachineVersion, InstallVersion: request.InstallVersion, EnrolledAt: time.Now().Unix()})
+		case wire.APIPrefix + wire.ManagedBackupPath:
+			body, _ := io.ReadAll(r.Body)
+			key, _ := reservation.PublicKey()
+			headers, err := wire.ReadRequestHeaders(r.Header)
+			if err != nil || headers.Device != reservation.ID ||
+				wire.VerifyRequest(r.Method, r.RequestURI, body, headers, key, time.Now()) != nil {
+				t.Error("backup request failed machine signature verification")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			backupRequests.Add(1)
+			now := time.Now().Unix()
+			json.NewEncoder(w).Encode(wire.ManagedBackupGrant{Organization: "80013d94-7891-4b70-bc85-dfc4327d9dab", Now: now, ExpiresAt: now + 3600})
 		case wire.APIPrefix + wire.ManagedMachineRuntimePath:
 			body, _ := io.ReadAll(r.Body)
 			key, _ := reservation.PublicKey()
@@ -162,6 +177,46 @@ func TestEnrollmentProofAndHeartbeatUseOnlyMachineIdentity(t *testing.T) {
 		report.Health.Inventory == nil || report.Health.Inventory.Platform != "darwin" ||
 		report.Health.DiskFree == nil || report.Health.CollectedAt <= 0 {
 		t.Fatalf("unexpected health upload to isolated endpoint: %+v", report.Health)
+	}
+	local := t.TempDir()
+	src, target, dest := filepath.Join(local, "source"), filepath.Join(local, "target"), filepath.Join(local, "restore")
+	for _, folder := range []string{src, target, dest} {
+		if err := os.Mkdir(folder, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const targetID = "27cbc61b-673b-49d8-af8f-74358b6b4500"
+	if err := os.WriteFile(filepath.Join(src, "synthetic.txt"), []byte("backup fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run("backup-target-init", targetID, target)
+	output.Reset()
+	run("backup", targetID, target, src)
+	var snapshot backup.Result
+	if err := json.Unmarshal(output.Bytes(), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	var state enrollment
+	if err := managed.Read(filepath.Join(dir, "enrollment.json"), &state); err != nil {
+		t.Fatal(err)
+	}
+	denied := errors.New("operator declined")
+	calls := backupRequests.Load()
+	restored := filepath.Join(dest, "new.txt")
+	args := []string{"restore", targetID, target, snapshot.Snapshot, "synthetic.txt", restored}
+	if err := runBackup(t.Context(), dir, state, args, io.Discard, func(req backup.Request) error {
+		if filepath.Base(req.Destination) != "new.txt" || req.File != "synthetic.txt" {
+			t.Fatal("confirmation did not receive the selected file and destination")
+		}
+		return denied
+	}); !errors.Is(err, denied) || backupRequests.Load() != calls {
+		t.Fatalf("declined restore reached the provider or authorization API: %v", err)
+	}
+	if err := runBackup(t.Context(), dir, state, args, io.Discard, func(backup.Request) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(restored); err != nil || string(data) != "backup fixture" {
+		t.Fatalf("restore did not write the confirmed new path: %v", err)
 	}
 	run("remove")
 	run("remove")

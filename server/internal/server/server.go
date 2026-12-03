@@ -19,6 +19,7 @@ import (
 )
 
 type Options struct {
+	BackupPolicyFile   string
 	OIDC               *oidclogin.Registry
 	SCIM               *scim.Config
 	ServerID           string
