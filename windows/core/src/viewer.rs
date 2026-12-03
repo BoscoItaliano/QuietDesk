@@ -194,6 +194,7 @@ pub enum ViewerEvent {
     InputStatus(InputFeedback),
     InputActionTimeout,
     Displays {
+        canvas: Option<VideoStreamState>,
         displays: Vec<RemoteDisplayInfo>,
         selected: Option<u32>,
         pending: Option<u32>,
@@ -257,6 +258,10 @@ impl From<DeskError> for ViewerEnd {
 }
 
 pub trait ViewerPlatform {
+    fn requests_presentation_binding(&self) -> bool {
+        false
+    }
+
     fn display_window(&self) -> Option<DisplayWindow> {
         None
     }
@@ -1227,7 +1232,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             if self.display_window.is_none() {
                 self.display_event(None);
             }
-            self.peer.send(&DisplayControl::Subscribe.message()?)?;
+            let subscription = if self.platform.requests_presentation_binding() && hello.host_platform.as_deref() == Some("macos") {
+                DisplayControl::subscribe_with_binding()?
+            } else {
+                DisplayControl::Subscribe.message()?
+            };
+            self.peer.send(&subscription)?;
         }
         if hello.media_transport_v1 == Some(true) {
             let mut media = ViewerMedia::default();
@@ -1274,6 +1284,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
 
     fn display_event(&mut self, error: Option<String>) {
         self.platform.event(ViewerEvent::Displays {
+            canvas: self.canvas,
             displays: self.displays.clone(),
             selected: self.selected_display,
             pending: self.display_request.map(|(_, target, _)| target),

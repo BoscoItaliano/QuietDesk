@@ -14,7 +14,7 @@ pub(super) struct Session {
     receiving: Option<MediaStreamId>,
     display: Option<DisplayGeometry>,
     display_pending: bool,
-    canvas_binding: Option<MediaStreamId>,
+    canvas: Option<quietdesk_core::messages::VideoStreamState>,
     locked: bool,
     stream_at_unlock: Option<Option<MediaStreamId>>,
     revision: u64,
@@ -32,17 +32,26 @@ impl Session {
                 }
                 self.invalidate();
             }
-            ViewerEvent::Displays { displays, selected, pending, revision, .. } => {
+            ViewerEvent::Displays { canvas, displays, selected, pending, revision, .. } => {
                 let display = DisplayGeometry::selected(displays, *selected, *revision);
                 let pending = pending.is_some();
-                if self.display != display || self.display_pending != pending {
+                let bound = canvas.filter(|state| state.canvas_generation.is_some() && state.canvas_binding.is_some());
+                if self.canvas != bound || self.display != display || self.display_pending != pending {
+                    self.canvas = bound;
                     self.display = display;
                     self.display_pending = pending;
                     self.invalidate();
                 }
             }
-            ViewerEvent::Stream { stream, .. } if self.canvas_binding != stream.canvas_binding => {
-                self.canvas_binding = stream.canvas_binding;
+            // A binding notice precedes its display snapshot. In-place quality receipts can omit the binding.
+            ViewerEvent::Stream { stream, .. }
+                if stream.canvas_binding.is_some()
+                    && self.canvas.is_some_and(|old| {
+                        (old.canvas_generation, old.canvas_binding, old.width, old.height)
+                            != (stream.canvas_generation, stream.canvas_binding, stream.width, stream.height)
+                    }) =>
+            {
+                self.canvas = None;
                 self.invalidate();
             }
             ViewerEvent::Paused { .. } => self.invalidate(),
@@ -71,8 +80,10 @@ impl Session {
 
     fn confirms(&self, frame: &Frame) -> bool {
         !self.display_pending
+            && self.display.is_some()
             && self.display == frame.display
             && frame.stream == self.receiving
+            && self.canvas.is_some_and(|canvas| canvas.canvas_binding == frame.stream && canvas.width == frame.width as i64 && canvas.height == frame.height as i64)
             // Unlock is sent on the control channel. Old media can still arrive on a separate route.
             && self.stream_at_unlock.is_none_or(|old| frame.stream.is_some() && frame.stream != old)
     }
@@ -216,8 +227,10 @@ fn write_png(path: &Path, png: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quietdesk_core::messages::{StreamSettings, VideoStreamState};
     use quietdesk_core::session_permissions::{SessionPermissionBinding, SessionPermissionGate};
     use std::io::Cursor;
+    use std::num::NonZeroU32;
     use uuid::Uuid;
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
@@ -234,6 +247,24 @@ mod tests {
             talk_to_host: false,
             talk_to_viewer: false,
         }));
+    }
+
+    fn stream_state(stream: MediaStreamId, generation: u32) -> VideoStreamState {
+        VideoStreamState {
+            canvas_generation: NonZeroU32::new(generation),
+            canvas_binding: Some(stream),
+            settings: StreamSettings::new(1280, 30, 5),
+            width: 2,
+            height: 2,
+        }
+    }
+
+    fn declare_stream(mailbox: &Mailbox, stream: VideoStreamState) {
+        mailbox.event(ViewerEvent::Stream { stream, error: None });
+    }
+
+    fn declare_display(mailbox: &Mailbox, displays: &[RemoteDisplayInfo], pending: Option<u32>, revision: u64, canvas: Option<VideoStreamState>) {
+        mailbox.event(ViewerEvent::Displays { displays: displays.to_vec(), selected: Some(1), pending, revision, canvas, error: None });
     }
 
     static CANCELLED_PICKER: AtomicBool = AtomicBool::new(false);
@@ -264,12 +295,25 @@ mod tests {
             (*pointer).connected = true;
             let mailbox = (*pointer).mailbox.clone();
             let stream = MediaStreamId { session_id: Uuid::new_v4(), transport_epoch: 1, codec_epoch: 1 };
+            let displays = vec![RemoteDisplayInfo::new(1, "Primary", 1280, 720, true), RemoteDisplayInfo::new(2, "Secondary", 1280, 720, false)];
+            let selected = DisplayGeometry::selected(&displays, Some(1), 0);
+            let declared = stream_state(stream, 1);
+            declare_stream(&mailbox, declared);
+            declare_display(&mailbox, &displays, None, 0, Some(declared));
             mailbox.media_receiving(Some(stream));
             // Synthetic marker pixels stand in for the pixels already watermarked by the host.
-            *mailbox.frame.lock().unwrap() =
-                Frame { stream: Some(stream), serial: 1, width: 2, height: 1, bgra: vec![0, 0, 250, 255, 9, 8, 7, 0], ..Frame::default() };
+            *mailbox.frame.lock().unwrap() = Frame {
+                stream: Some(stream),
+                display: selected,
+                serial: 1,
+                width: 2,
+                height: 2,
+                bgra: vec![0, 0, 250, 255, 9, 8, 7, 0, 6, 5, 4, 255, 3, 2, 1, 255],
+                ..Frame::default()
+            };
+            SendMessageW(window, WM_SESSION_EVENT, None, None);
             (*pointer).draw();
-            assert!((*pointer).capture_screenshot().is_none(), "legacy host has no snapshot");
+            assert!((*pointer).capture_screenshot().is_none(), "session has no permission snapshot");
 
             let gate = SessionPermissionGate::new(
                 SessionPermissionBinding { session_id: stream.session_id, actor_id: "viewer".into(), target_id: "host".into() },
@@ -283,6 +327,39 @@ mod tests {
             }
             grant(&mailbox, &gate, REQUIRED);
             SendMessageW(window, WM_SESSION_EVENT, None, None);
+
+            for (state, reason) in [
+                (None, "display has no presentation declaration"),
+                (Some(VideoStreamState { canvas_binding: None, ..declared }), "declaration has no media binding"),
+                (Some(VideoStreamState { canvas_generation: None, ..declared }), "declaration has no canvas generation"),
+                (Some(VideoStreamState { width: 4, ..declared }), "declared and decoded sizes differ"),
+            ] {
+                declare_display(&mailbox, &displays, None, 0, state);
+                SendMessageW(window, WM_SESSION_EVENT, None, None);
+                assert!((*pointer).capture_screenshot().is_none(), "{reason}");
+            }
+            declare_stream(&mailbox, declared);
+            declare_display(&mailbox, &displays, None, 0, Some(declared));
+            SendMessageW(window, WM_SESSION_EVENT, None, None);
+            for (geometry, reason) in [
+                (None, "decoded frame has no display geometry"),
+                (DisplayGeometry::selected(&displays, Some(2), 0), "decoded frame is from another display with the same dimensions"),
+            ] {
+                {
+                    let mut frame = mailbox.frame.lock().unwrap();
+                    frame.display = geometry;
+                    frame.serial += 1;
+                }
+                (*pointer).draw();
+                assert!((*pointer).capture_screenshot().is_none(), "{reason}");
+            }
+            {
+                let mut frame = mailbox.frame.lock().unwrap();
+                frame.display = selected;
+                frame.serial += 1;
+            }
+            assert!((*pointer).capture_screenshot().is_none(), "updated display frame has not been drawn");
+            (*pointer).draw();
             let capture = (*pointer).capture_screenshot().expect("ordinary view-only session grants screenshot independently");
             assert!(!(*pointer).can_control);
 
@@ -294,12 +371,16 @@ mod tests {
             let mut image = png::Decoder::new(Cursor::new(std::fs::read(&output).unwrap())).read_info().unwrap();
             let mut pixels = vec![0; image.output_buffer_size().unwrap()];
             image.next_frame(&mut pixels).unwrap();
-            assert_eq!(pixels, [250, 0, 0, 7, 8, 9]);
+            assert_eq!(pixels, [250, 0, 0, 7, 8, 9, 4, 5, 6, 1, 2, 3]);
             let directory_destination = dir.join("directory.png");
             std::fs::create_dir(&directory_destination).unwrap();
             assert!((*pointer).finish_screenshot(&capture, &directory_destination, &png).unwrap().is_err());
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
             assert_eq!(std::fs::read(&output).unwrap(), png);
+
+            declare_stream(&mailbox, VideoStreamState { canvas_generation: None, canvas_binding: None, ..declared });
+            SendMessageW(window, WM_SESSION_EVENT, None, None);
+            assert!((*pointer).capture_screenshot().is_some(), "an unbound in-place quality reply preserves the authoritative display binding");
 
             grant(&mailbox, &gate, SessionPermission::VIEW);
             assert!((*pointer).finish_screenshot(&capture, &output, &png).is_none(), "revocation pending in window queue");
@@ -308,27 +389,41 @@ mod tests {
             assert!((*pointer).finish_screenshot(&capture, &output, &png).is_none(), "new snapshot does not authorize an old capture");
             let capture = (*pointer).capture_screenshot().unwrap();
 
-            let displays = vec![RemoteDisplayInfo::new(1, "Synthetic display", 1280, 720, true)];
-            mailbox.event(ViewerEvent::Displays { displays: displays.clone(), selected: Some(1), pending: Some(1), revision: 1, error: None });
-            assert!((*pointer).finish_screenshot(&capture, &output, &png).is_none(), "a display transition is pending");
-            mailbox.event(ViewerEvent::Displays { displays: displays.clone(), selected: Some(1), pending: None, revision: 1, error: None });
-            SendMessageW(window, WM_SESSION_EVENT, None, None);
             let next = MediaStreamId { codec_epoch: 2, ..stream };
+            let next_declaration = stream_state(next, 2);
+            assert_eq!((*pointer).presented_stream, Some(stream));
+            declare_stream(&mailbox, next_declaration);
+            assert_eq!((*pointer).presented_stream, Some(stream), "window thread has not consumed the new declaration");
+            assert!((*pointer).capture_screenshot().is_none(), "same-sized old stream is still presented after the new host binding arrived");
+            let stale_destination = dir.join("stale.png");
+            assert!((*pointer).finish_screenshot(&capture, &stale_destination, &png).is_none(), "an open picker holds the old stream capture");
+            assert!(!stale_destination.exists());
+            declare_display(&mailbox, &displays, None, 1, Some(next_declaration));
+            SendMessageW(window, WM_SESSION_EVENT, None, None);
             mailbox.media_receiving(Some(next));
-            assert!((*pointer).finish_screenshot(&capture, &output, &png).is_none());
             assert!((*pointer).capture_screenshot().is_none(), "same-sized retired stream");
-            mailbox.event(ViewerEvent::ManagedIdleLocked(true));
-            assert!((*pointer).capture_screenshot().is_none());
-            mailbox.event(ViewerEvent::ManagedIdleLocked(false));
             {
                 let mut frame = mailbox.frame.lock().unwrap();
                 frame.stream = Some(next);
                 frame.display = DisplayGeometry::selected(&displays, Some(1), 1);
                 frame.serial += 1;
             }
+            assert!((*pointer).capture_screenshot().is_none(), "newly bound media has not reached the display");
+            (*pointer).draw();
+            let capture = (*pointer).capture_screenshot().expect("new host binding and matching presented frame restore capture");
+            declare_display(&mailbox, &displays, Some(2), 1, Some(next_declaration));
+            assert!((*pointer).finish_screenshot(&capture, &output, &png).is_none(), "a display transition is pending");
+            declare_display(&mailbox, &displays, None, 1, Some(next_declaration));
+            SendMessageW(window, WM_SESSION_EVENT, None, None);
+            mailbox.event(ViewerEvent::ManagedIdleLocked(true));
+            assert!((*pointer).capture_screenshot().is_none());
+            mailbox.event(ViewerEvent::ManagedIdleLocked(false));
             (*pointer).draw();
             assert!((*pointer).capture_screenshot().is_none(), "a frame from the stream active at unlock");
             let resumed = MediaStreamId { codec_epoch: 3, ..stream };
+            let resumed_declaration = stream_state(resumed, 3);
+            declare_stream(&mailbox, resumed_declaration);
+            declare_display(&mailbox, &displays, None, 1, Some(resumed_declaration));
             mailbox.media_receiving(Some(resumed));
             {
                 let mut frame = mailbox.frame.lock().unwrap();
@@ -336,6 +431,7 @@ mod tests {
                 frame.serial += 1;
             }
             assert!((*pointer).capture_screenshot().is_none(), "a fresh frame that has not been drawn");
+            SendMessageW(window, WM_SESSION_EVENT, None, None);
             (*pointer).draw();
             let capture = (*pointer).capture_screenshot().unwrap();
             // Open the real menu command and cancel its system dialog without touching the clipboard.

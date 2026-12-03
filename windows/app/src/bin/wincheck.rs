@@ -241,7 +241,7 @@ fn main() {
                 }
 
                 fn event(&self, event: ViewerEvent) {
-                    if let ViewerEvent::Displays { displays, selected, pending: None, error: None, revision } = &event {
+                    if let ViewerEvent::Displays { displays, selected, pending: None, error: None, revision, .. } = &event {
                         self.0.lock().unwrap().display = DisplayGeometry::selected(displays, *selected, *revision);
                     }
                     if let ViewerEvent::Cursor(cursor) = &event {

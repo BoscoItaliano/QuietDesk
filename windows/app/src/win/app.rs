@@ -1155,6 +1155,7 @@ struct WindowsViewer<S: ViewerSink> {
     sink: Arc<S>,
     display: Option<DisplayGeometry>,
     media_display: Option<DisplayGeometry>,
+    bound_display_stream: Option<MediaStreamId>,
     display_window: Option<quietdesk_core::display::DisplayWindow>,
     relay: Option<Arc<quietdesk_core::relay::RelayViewerBridge>>,
     pdf_print: bool,
@@ -1249,6 +1250,10 @@ impl<S: ViewerSink> Drop for WindowsViewer<S> {
 }
 
 impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
+    fn requests_presentation_binding(&self) -> bool {
+        self.sink.session_tools()
+    }
+
     fn display_window(&self) -> Option<quietdesk_core::display::DisplayWindow> {
         self.display_window
     }
@@ -1351,7 +1356,8 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
 
     fn media_video(&mut self, packet: VideoPacket, stream: MediaStreamId, first: bool) -> Result<()> {
         let receipt = DecodeReceipt::Media(stream, packet.sequence);
-        if first {
+        if first || self.bound_display_stream == Some(stream) {
+            // Display metadata can arrive after the first packet on the media connection.
             self.media_display = self.display;
         }
         self.packets.send(DecodeCommand::Packet { packet, receipt, first, display: self.media_display })
@@ -1362,7 +1368,8 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
     }
 
     fn event(&mut self, event: ViewerEvent) {
-        if let ViewerEvent::Displays { displays, selected, revision, .. } = &event {
+        if let ViewerEvent::Displays { canvas, displays, selected, revision, .. } = &event {
+            self.bound_display_stream = canvas.and_then(|state| state.canvas_binding);
             self.display = DisplayGeometry::selected(displays, *selected, *revision);
             if *revision == 0 && self.media_display.is_none() {
                 self.media_display = self.display;
@@ -1775,7 +1782,7 @@ async fn viewer_session<S: ViewerSink>(
     let ViewerSessionOptions { display_window, route_allows_print } = options;
     let pdf_print = route_allows_print && display_window.is_none() && !crate::managed::is_managed_app();
     let mut platform =
-        WindowsViewer { packets, hevc_decodable, main10_pq, av1_decodable, sink, display: None, media_display: None, relay, display_window, pdf_print };
+        WindowsViewer { packets, hevc_decodable, main10_pq, av1_decodable, sink, display: None, media_display: None, bound_display_stream: None, relay, display_window, pdf_print };
     let mut end = attempt.run(peer.clone(), incoming, &mut platform, acknowledged).await;
     drop(platform);
     let (_, decode_result) = tokio::join!(peer.finished(), decode_result);
@@ -1853,6 +1860,7 @@ mod display_tests {
             sink: Arc::new(Silent),
             display: None,
             media_display: None,
+            bound_display_stream: None,
             display_window: None,
             relay: None,
             pdf_print: false,
@@ -1906,12 +1914,13 @@ mod display_tests {
             sink: Arc::new(Silent),
             display: None,
             media_display: None,
+            bound_display_stream: None,
             display_window: None,
             relay: None,
             pdf_print: false,
         };
         let displays = vec![RemoteDisplayInfo::new(8, "左", 1920, 1080, true), RemoteDisplayInfo::new(9, "右", 1920, 1080, false)];
-        let selection = |id, revision| ViewerEvent::Displays { displays: displays.clone(), selected: Some(id), pending: None, error: None, revision };
+        let selection = |id, revision| ViewerEvent::Displays { canvas: None, displays: displays.clone(), selected: Some(id), pending: None, error: None, revision };
         let packet = |sequence| VideoPacket::h264(sequence, EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![] });
         let first = MediaStreamId { session_id: Default::default(), transport_epoch: 1, codec_epoch: 1 };
         viewer.media_receiving(Some(first));
@@ -1928,6 +1937,18 @@ mod display_tests {
         viewer.media_video(packet(3), next, true).unwrap();
         let DecodeCommand::Packet { display, .. } = queue.recv().unwrap() else { panic!("expected the opening keyframe") };
         assert_eq!(display.unwrap().id, 9);
+        let canvas = quietdesk_core::messages::VideoStreamState {
+            settings: StreamSettings::new(1920, 30, 5),
+            width: 1920,
+            height: 1080,
+            canvas_generation: std::num::NonZeroU32::new(1),
+            canvas_binding: Some(next),
+        };
+        viewer.event(ViewerEvent::Displays { canvas: Some(canvas), displays, selected: Some(8), pending: None, error: None, revision: 2 });
+        viewer.media_video(packet(4), next, false).unwrap();
+        let DecodeCommand::Packet { display, .. } = queue.recv().unwrap() else { panic!("expected a frame after the delayed binding") };
+        let display = display.unwrap();
+        assert_eq!((display.id, display.revision), (8, 2));
     }
 }
 

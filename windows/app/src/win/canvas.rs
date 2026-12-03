@@ -1791,7 +1791,7 @@ impl Canvas {
                     None => self.set_status(&stream.settings.summary()),
                 }
             }
-            ViewerEvent::Displays { displays, selected, pending, error, revision } => unsafe {
+            ViewerEvent::Displays { displays, selected, pending, error, revision, .. } => unsafe {
                 let next = DisplayGeometry::selected(&displays, selected, revision);
                 if self.displays.selected != next || pending.is_some() {
                     self.release();

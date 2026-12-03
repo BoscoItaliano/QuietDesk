@@ -867,6 +867,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 pending,
                 error,
                 revision,
+                ..
             } => json!({
                 "event": "displays",
                 "selected": selected,

@@ -129,6 +129,10 @@ pub enum DisplayControl {
 }
 
 impl DisplayControl {
+    pub(crate) fn subscribe_with_binding() -> Result<Message> {
+        Message::json(MessageKind::DisplayControl, &serde_json::json!({"operation": "subscribe", "presentationBinding": true}))
+    }
+
     pub fn message(&self) -> Result<Message> {
         Message::json(MessageKind::DisplayControl, self)
     }
@@ -197,6 +201,10 @@ mod tests {
     fn a_display_subscription_ignores_extensions_but_rejects_fields_of_other_operations() {
         let read = |value| DisplayControl::read(&Message::json(MessageKind::DisplayControl, &value).unwrap());
         assert_eq!(read(serde_json::json!({"operation": "subscribe", "extension":42})).unwrap(), DisplayControl::Subscribe);
+        let bound = DisplayControl::subscribe_with_binding().unwrap();
+        assert_eq!(bound.read_json::<serde_json::Value>().unwrap()["presentationBinding"], true);
+        assert_eq!(DisplayControl::read(&bound).unwrap(), DisplayControl::Subscribe);
+        assert!(DisplayControl::Subscribe.message().unwrap().read_json::<serde_json::Value>().unwrap().get("presentationBinding").is_none());
         assert!(read(serde_json::json!({"operation":"subscribe", "selectedDisplayID":17})).is_err());
     }
 
