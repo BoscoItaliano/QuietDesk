@@ -553,12 +553,13 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return struct{}{}, k.ReportOrganizationEnd(ctx, params)
 	case "qdax.host.organizationActive":
 		var params struct {
-			Credential string `json:"credential"`
+			Credential    string `json:"credential"`
+			IdleChallenge string `json:"idleChallenge,omitempty"`
 		}
-		if err := read(request.Params, &params); err != nil || !wire.ValidUUID(params.Credential) {
+		if err := read(request.Params, &params); err != nil || !wire.ValidUUID(params.Credential) || (params.IdleChallenge != "" && !wire.ValidUUID(params.IdleChallenge)) {
 			return nil, kernel.ErrInvalid
 		}
-		return k.OrganizationCredentialStatus(ctx, params.Credential), nil
+		return k.OrganizationCredentialIdleStatus(ctx, params.Credential, params.IdleChallenge), nil
 	case "qdax.viewer.start":
 		var params struct {
 			Mode    string `json:"mode"`

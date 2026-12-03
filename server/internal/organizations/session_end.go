@@ -33,6 +33,9 @@ func (s *Service) ReportGrantEnd(ctx context.Context, actor auth.Actor, req wire
 		if err != nil || reported {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM settings WHERE key=?", idleLockPrefix+req.ID); err != nil {
+			return err
+		}
 		return s.Audit.Write(ctx, tx, audit.Entry{ActorKind: "device", ActorID: actor.DeviceUUID, AccountID: actor.AccountID,
 			Action: "organization.session.ended", Target: machine, OrganizationID: org, OrganizationResource: machine,
 			CorrelationID: req.ID, Outcome: "host_reported_closed"})

@@ -28,12 +28,22 @@ func (k *Kernel) ViewerStartOrganization(ctx context.Context, req wire.Organizat
 		return ExchangeStart{}, err
 	}
 	req.DirectoryEpoch = nil
+	req.IdleLockCapability = ""
+	if active.organizationIdleLock && slices.Contains(k.metadata.Caps, wire.OrganizationIdleLockCapability) {
+		req.IdleLockCapability = wire.OrganizationIdleLockCapability
+	}
 	req.DataRulesCapability = ""
 	if slices.Contains(k.metadata.Caps, wire.OrganizationDataRulesCapability) {
 		req.DataRulesCapability = wire.OrganizationDataRulesCapability
 	}
 	var grant wire.OrganizationGrant
-	if err := k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationGrantIssuePath, req, &grant); err != nil {
+	err = k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationGrantIssuePath, req, &grant)
+	if req.IdleLockCapability != "" && serviceCode(err) == wire.CodeBadRequest {
+		// An older server may reject the new field after a rolling downgrade.
+		req.IdleLockCapability = ""
+		err = k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationGrantIssuePath, req, &grant)
+	}
+	if err != nil {
 		return ExchangeStart{}, err
 	}
 	k.mu.Lock()
@@ -66,6 +76,9 @@ func (k *Kernel) checkOrganizationGrant(ctx context.Context, active session, req
 	ctx, cancel := context.WithTimeout(ctx, organizationCheckTimeout)
 	defer cancel()
 	req.Action = wire.OrganizationDesktopAction
+	if active.organizationIdleLock && slices.Contains(k.metadata.Caps, wire.OrganizationIdleLockCapability) {
+		req.IdleLockCapability = wire.OrganizationIdleLockCapability
+	}
 	if slices.Contains(k.metadata.Caps, wire.OrganizationPolicyCapability) {
 		req.PolicyCapability = wire.OrganizationPolicyCapability
 		if slices.Contains(k.metadata.Caps, wire.OrganizationDataRulesCapability) {
@@ -76,6 +89,10 @@ func (k *Kernel) checkOrganizationGrant(ctx context.Context, active session, req
 	}
 	var lease wire.OrganizationGrantLease
 	err := k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationGrantCheckPath, req, &lease)
+	if req.IdleLockCapability != "" && req.IdleChallenge == "" && serviceCode(err) == wire.CodeBadRequest {
+		req.IdleLockCapability = ""
+		err = k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationGrantCheckPath, req, &lease)
+	}
 	if err == nil && (!wire.ValidUUID(lease.ID) || req.ID != "" && req.ID != lease.ID ||
 		req.PolicyCapability == wire.OrganizationViewOnlyCapability && lease.Policy == nil ||
 		lease.RemainingMillis <= 0 || lease.RemainingMillis > wire.OrganizationGrantSeconds*1000) {
@@ -158,8 +175,10 @@ func sameOrganizationPolicy(a, b *wire.OrganizationSessionPolicy) bool {
 }
 
 type OrganizationCredentialStatus struct {
-	OK    bool   `json:"ok"`
-	State string `json:"state"`
+	OK           bool                           `json:"ok"`
+	State        string                         `json:"state"`
+	IdleRecovery *wire.OrganizationIdleRecovery `json:"idleRecovery,omitempty"`
+	IdleVerified bool                           `json:"idleVerified,omitempty"`
 }
 
 func (k *Kernel) OrganizationCredentialActive(ctx context.Context, credential string) bool {
@@ -169,6 +188,10 @@ func (k *Kernel) OrganizationCredentialActive(ctx context.Context, credential st
 // OrganizationCredentialStatus rechecks the effective sources bound during
 // onsite approval. Offline use only consumes the original monotonic lease.
 func (k *Kernel) OrganizationCredentialStatus(ctx context.Context, credential string) OrganizationCredentialStatus {
+	return k.OrganizationCredentialIdleStatus(ctx, credential, "")
+}
+
+func (k *Kernel) OrganizationCredentialIdleStatus(ctx context.Context, credential, challenge string) OrganizationCredentialStatus {
 	k.mu.Lock()
 	grant := k.organizationGrants[credential]
 	if !k.liveOrganizationGrantLocked(grant) {
@@ -178,7 +201,7 @@ func (k *Kernel) OrganizationCredentialStatus(ctx context.Context, credential st
 	}
 	active := k.sessionLocked(k.work)
 	k.mu.Unlock()
-	lease, err := k.checkOrganizationGrant(ctx, active, wire.OrganizationGrantCheck{ID: grant.id})
+	lease, err := k.checkOrganizationGrant(ctx, active, wire.OrganizationGrantCheck{ID: grant.id, IdleChallenge: challenge})
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.organizationGrants[credential].id != grant.id {
@@ -189,7 +212,7 @@ func (k *Kernel) OrganizationCredentialStatus(ctx context.Context, credential st
 		return k.inactiveOrganizationStatus(grant)
 	}
 	if err == nil && sameOrganizationPolicy(grant.policy, lease.Policy) {
-		return OrganizationCredentialStatus{OK: true, State: "online"}
+		return OrganizationCredentialStatus{OK: true, State: "online", IdleRecovery: lease.IdleRecovery, IdleVerified: lease.IdleVerified}
 	}
 	if err != nil && PublicError(err).Code == ErrNetwork.Code && (grant.policy == nil || grant.policy.DataRules == nil) {
 		return OrganizationCredentialStatus{OK: true, State: "offline"}

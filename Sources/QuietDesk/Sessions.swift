@@ -15,6 +15,26 @@ final class HostInputGate: @unchecked Sendable {
 
     private let lock = NSLock()
     private var state = Snapshot()
+    private var idleLock: ManagedDesktopIdleLock?
+
+    func armIdleLock(seconds: Int) {
+        lock.withLock { idleLock = ManagedDesktopIdleLock(seconds: seconds, now: .now) }
+    }
+
+    func allowsManagedTraffic() -> Bool {
+        lock.withLock { !state.closed && (idleLock?.evaluate(at: .now) ?? true) }
+    }
+
+    func idleChallenge() -> UUID? {
+        lock.withLock {
+            idleLock?.evaluate(at: .now)
+            return idleLock?.challenge
+        }
+    }
+
+    func resumeIdleLock(_ challenge: UUID) -> Bool {
+        lock.withLock { !state.closed && idleLock?.resume(challenge: challenge, at: .now) == true }
+    }
 
     func update(_ body: (inout Snapshot) -> Void) {
         lock.withLock { body(&state) }
@@ -24,10 +44,12 @@ final class HostInputGate: @unchecked Sendable {
         lock.withLock { state }
     }
 
-    func authorizeInput() -> SessionPermissionTicket? {
+    func authorizeInput(epoch: UUID?) -> SessionPermissionTicket? {
         lock.withLock {
-            guard state.canInject, !state.desktopActionRunning, let gate = state.permissions else { return nil }
-            return gate.authorize(.input, for: gate.binding)
+            guard state.canInject, !state.desktopActionRunning, let gate = state.permissions,
+                  let ticket = gate.authorize(.input, for: gate.binding),
+                  idleLock?.recordInput(at: .now, epoch: epoch) ?? true else { return nil }
+            return ticket
         }
     }
 
@@ -41,7 +63,7 @@ final class HostInputGate: @unchecked Sendable {
                 DiagnosticLog.shared.count(.scrollReceived)
                 if !state.canInject { DiagnosticLog.shared.count(.scrollSuppressed) }
             }
-            guard state.canInject, let gate = state.permissions, let ticket = item.permission else { return nil }
+            guard state.canInject, idleLock?.evaluate(at: .now) ?? true, let gate = state.permissions, let ticket = item.permission else { return nil }
             var feedback: InputFeedback?
             try gate.perform(ticket, requiring: .input) {
                 feedback = try state.injector?.receiveImmediateOnInputQueue(input, validated: true, fromDatagram: item.fromDatagram)
@@ -134,6 +156,10 @@ final class HostSession {
     var remoteDeviceID: UUID?
     var accountConnection: AccountHostSession?
     var organizationPolicy: OrganizationSessionPolicy?
+    var managedIdleTask: Task<Void, Never>?
+    var managedIdleNotice: ManagedDesktopRecovery?
+    var managedIdleLocked = false
+    var managedInputEpoch: UUID?
     var qualityProbeRequested = false
     var desktopActions: RemoteDesktopActionExecutor?
     var desktopActionTask: Task<Void, Never>?
@@ -155,7 +181,7 @@ final class HostSession {
     }
 
     func permitsRemoteControl(locallyAllowed: Bool) -> Bool {
-        presentationID == nil && !screenWall && locallyAllowed && organizationPolicy?.denyControl != true
+        presentationID == nil && !screenWall && !managedIdleLocked && locallyAllowed && organizationPolicy?.denyControl != true
     }
 
     nonisolated func acceptsAuxiliary(key: PairingKey) -> Bool {
@@ -200,7 +226,7 @@ final class HostSession {
 
     func switchInputSource(_ input: RemoteInput, permission: SessionPermissionTicket?) async throws -> InputFeedback? {
         let state = inputGate.snapshot()
-        guard state.canInject, !state.desktopActionRunning, let gate = state.permissions, let permission,
+        guard state.canInject, inputGate.allowsManagedTraffic(), !state.desktopActionRunning, let gate = state.permissions, let permission,
               gate.perform(permission, requiring: .input, {}), let injector = state.injector else { return nil }
         let task = Task { try await injector.receive(input, validated: true) }
         sourceSwitchTask = task
@@ -222,6 +248,7 @@ final class HostSession {
         guard peer != nil else { return }
         peer = nil
         inputGate.close()
+        managedIdleTask?.cancel()
         canControl = false
         suspendInput()
         extensions.end()
@@ -334,6 +361,7 @@ final class ViewerSession {
     var mediaReceiver: MediaCanvasReceiver?
     var mediaCommitted = false
     var pointerSequence: UInt64 = 0
+    var managedInputEpoch: UUID?
     var mediaQuality: MediaQualityPolicy?
     /// Identifies this session's video route for the starting-bitrate memory; nil when it takes no part.
     var startingBitrateRoute: String?

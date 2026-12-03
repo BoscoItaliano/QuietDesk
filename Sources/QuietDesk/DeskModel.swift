@@ -578,7 +578,9 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var sessionPaused = false
     @Published private(set) var sessionPauseWorking = false
     @Published private(set) var sessionPauseStatus = ""
-    var sessionInputSuspended: Bool { mode == .viewer && (idlePolicy.isPaused || pauseTransmission.inputSuspended) }
+    @Published private(set) var managedIdleLocked = false
+    @Published private(set) var managedIdleRecoveryURL: URL?
+    var sessionInputSuspended: Bool { mode == .viewer && (managedIdleLocked || idlePolicy.isPaused || pauseTransmission.inputSuspended) }
     var remoteKeyboardNextStep: PermissionNextStep {
         .remoteKeyboard(connected: connected, reconnecting: reconnecting, canControl: canControl,
             livePermissionUpdates: mode == .host ? hostSession.controlStatusSubscribed : controlStatusUpdatesEnabled, supportsInputActions: supportsInputActions,
@@ -1473,6 +1475,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 return
             }
             var input = value
+            input.managedInputEpoch = self.viewerSession.managedInputEpoch
             if input.kind == .switchInputSource || input.kind == .toggleCapsLock {
                 guard self.supportsInputActions else { return }
             }
@@ -1533,10 +1536,12 @@ final class DeskModel: ObservableObject, Identifiable {
             self.recordSessionActivity()
             guard !self.sessionInputSuspended, !self.desktopActionWorking else { return }
             let interaction = self.canvas.interactionRevision
+            let inputEpoch = self.viewerSession.managedInputEpoch
             self.clipboardStatus = "正在等待剪贴板同步后粘贴…"
             self.clipboardSync?.prepareForPaste { [weak self, weak peer] success in
                 guard let self, let peer, self.peer === peer, self.connected else { return }
                 guard success, !self.sessionInputSuspended, !self.desktopActionWorking, self.canvas.interactionRevision == interaction,
+                      self.viewerSession.managedInputEpoch == inputEpoch,
                       self.canvas.window?.firstResponder === self.canvas, self.canvas.window?.isKeyWindow == true else {
                     self.clipboardStatus = "粘贴未执行：同步失败、焦点离开或等待期间进行了其他操作"
                     return
@@ -1544,6 +1549,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 do {
                     self.clipboardStatus = "剪贴板已就绪，已发送粘贴"
                     var down = input
+                    down.managedInputEpoch = inputEpoch
                     if self.canvas.usesCapsLockActions { down.independentCapsLock = true }
                     peer.send(try Wire.json(.input, down))
                     var up = down
@@ -1815,6 +1821,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func hostControlSharingStatus(effectiveControl: Bool, accessibilityGranted: Bool) -> String {
+        if hostSession.managedIdleLocked { return "组织策略已锁定此空闲会话，等待观看者重新验证" }
         if effectiveControl { return "正在共享 · 允许键盘鼠标控制" }
         if hostSession.organizationPolicy?.denyControl == true { return "正在共享 · 组织策略已禁止远端键鼠控制" }
         if hostSession.presentationID != nil { return "正在演示 · 仅观看" }
@@ -3573,6 +3580,10 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                 }
                 if screenWall {
+                    if identity.account?.policy?.dataRules?.idleLockSeconds ?? 0 > 0 {
+                        candidate.close("该组织会话要求空闲锁定，请使用桌面会话连接", retryable: false)
+                        return
+                    }
                     guard let account = identity.account, account.session == nil,
                           account.mode == .account || account.mode == .organization,
                           await root.requestScreenWallApproval(id: id, generation: token, account: account) else {
@@ -3776,7 +3787,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     }) { [weak candidate] in candidate?.send($0) }
                 }
                 host.collaboration.register(in: host.extensions) { [weak candidate] message, completion in
-                    guard let candidate else { completion?(false); return }
+                    guard let candidate, activeInputGate.allowsManagedTraffic() else { completion?(false); return }
                     candidate.send(message, completion: completion)
                 }
                 host.collaboration.forwardPointer = { [weak owner, weak host] point in
@@ -3854,8 +3865,16 @@ final class DeskModel: ObservableObject, Identifiable {
                         let streamer = ScreenStreamer(diagnostics: diagnostics, sharedCapture: self.hostRoot.sharedHostCapture,
                             requiresOrganizationWatermark: host.organizationPolicy?.requireWatermark == true)
                         host.streamer = streamer
+                        let idleSeconds = host.organizationPolicy?.dataRules?.idleLockSeconds ?? 0
+                        let allowsSensitiveTraffic: (@Sendable () -> Bool)?
+                        if idleSeconds > 0 {
+                            allowsSensitiveTraffic = { activeInputGate.allowsManagedTraffic() }
+                        } else {
+                            allowsSensitiveTraffic = nil
+                        }
                         let media = try MediaSession.host(control: candidate, key: key, port: listeningPort, settings: settings,
-                                                          relayRouting: true, udpEnabled: self.hostParent == nil)
+                                                          relayRouting: true, udpEnabled: self.hostParent == nil,
+                                                          hostAllowsSensitiveTraffic: allowsSensitiveTraffic)
                         let tailnet = self.services.tailnet
                         media.beforeHostDatagramBind = { begin in
                             DispatchQueue.main.async { tailnet.afterSharingChanges(begin) }
@@ -3901,15 +3920,20 @@ final class DeskModel: ObservableObject, Identifiable {
                         media.onVideoSendBacklog = { [weak streamer] limited in streamer?.setVideoSendBacklogLimited(limited) }
                         media.hasRecentMappedPayload = { [weak mapping] in mapping?.hasRecentPayload == true }
                         streamer.onFrameCreditWait = { [weak media] in media?.recordFrameCreditWait() }
+                        if idleSeconds > 0, let credential = host.authenticatedCredentialID {
+                            activeInputGate.armIdleLock(seconds: idleSeconds)
+                            self.watchManagedIdleLock(host, peer: candidate, credential: credential)
+                        }
                         host.media = media
                         channel.configureMedia { [weak media] in media?.receive($0) ?? false }
                         channel.configureReliableData { [weak media] in media?.sendReliableData($0) }
                         media.onReliableData = { [weak candidate] message in
+                            guard activeInputGate.allowsManagedTraffic() else { return }
                             do { _ = try channel.receive(message) }
                             catch { candidate?.close(error.localizedDescription) }
                         }
                         media.onInteractiveInput = { input in
-                            guard let permission = activeInputGate.authorizeInput() else { return }
+                            guard let permission = activeInputGate.authorizeInput(epoch: input.managedInputEpoch) else { return }
                             if immediateInputs.enqueueDatagram(input, permission: permission) {
                                 inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
                             }
@@ -4157,6 +4181,12 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         candidate.onMessageHandled = { [weak self, weak candidate] message, resume in
+            if !activeInputGate.allowsManagedTraffic(), message.kind != .mediaControl,
+               message.kind != .mediaFeedback, message.kind != .acknowledgement,
+               message.kind != .controlStatus, message.kind != .sessionTermination, message.kind != .sessionPauseRequest {
+                resume()
+                return
+            }
             do {
                 if try channel.receive(message) { resume(); return }
             } catch { candidate?.close(error.localizedDescription); resume(); return }
@@ -4178,7 +4208,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                     return
                 }
-                let permission = activeInputGate.authorizeInput()
+                let permission = activeInputGate.authorizeInput(epoch: decodedInput.managedInputEpoch)
                 if decodedInput.kind != .switchInputSource {
                     if immediateInputs.enqueue(decodedInput, permission: permission, resume: resume) {
                         if activeInputGate.snapshot().sessionReady {
@@ -4211,8 +4241,12 @@ final class DeskModel: ObservableObject, Identifiable {
                             if let feedback = try await self.hostSession.switchInputSource(input, permission: permission) {
                                 candidate.send(try Wire.json(.inputStatus, feedback))
                             }
-                        } else {
+                        } else if activeInputGate.allowsManagedTraffic() || message.kind == .controlStatus || message.kind == .sessionTermination {
                             try self.handleHost(message, peer: candidate)
+                        } else if message.kind == .sessionPauseRequest {
+                            let request = try Wire.readJSON(SessionPauseRequest.self, message.payload)
+                            candidate.send(try Wire.json(.sessionPauseResult, SessionPauseResult(id: request.id,
+                                paused: self.hostSession.paused, error: "该空闲会话已锁定，请在组织控制台重新验证")))
                         }
                         if self.peer === candidate, message.kind != .capabilityOffer { self.markHostUpdateCheckReady() }
                     } catch {
@@ -5832,7 +5866,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     let sender = try HostAudioSender(
                         epoch: nextEpoch,
                         piggybackPreviousFrame: useRedundantOpus
-                    ) { [weak media, weak peer] packet in
+                    ) { [weak media, weak peer, inputGate = host.inputGate] packet in
+                        guard inputGate.allowsManagedTraffic() else { return }
                         if let media {
                             _ = media.sendAudioPacket(packet)
                         } else if let peer, peer.queuedSendBytes <= MediaSession.maximumTCPAudioFallbackPendingBytes {
@@ -5897,13 +5932,13 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func startHostCursorSampler(_ host: HostSession, peer: Peer) {
         host.cursorSampler?.stop()
-        guard host.cursorSubscribed, host.cursorEnabled, !host.paused, let display = host.capturedDisplay else { return }
+        guard host.cursorSubscribed, host.cursorEnabled, !host.paused, !host.managedIdleLocked, let display = host.capturedDisplay else { return }
         let epoch = host.cursorEpoch
         let sampler = HostCursorSampler(display: display, interval: 1.0 / 60)
         host.cursorSampler = sampler
         sampler.onSample = { [weak self, weak host, weak peer] sample in
             guard let self, let host, let peer, self.hostSession === host, self.peer === peer,
-                  host.cursorEpoch == epoch, host.cursorEnabled, !host.paused else { return }
+                  host.cursorEpoch == epoch, host.cursorEnabled, !host.paused, host.inputGate.allowsManagedTraffic() else { return }
             guard host.cursorShapeRevision < UInt64.max, host.cursorPositionSequence < UInt64.max else {
                 peer.close("光标消息序号已耗尽，请重新连接", retryable: true); return
             }
@@ -7174,11 +7209,16 @@ final class DeskModel: ObservableObject, Identifiable {
         guard let id = hostSession.accountConnection?.credentialID else { return { false } }
         let credentials = hostRoot.accountHost.credentials
         let managed = hostRoot.services.account.managedHostAccess
-        return { credentials.isCurrent(id) && managed.permitsOrganization(true) }
+        let inputGate = hostSession.inputGate
+        return { inputGate.allowsManagedTraffic() && credentials.isCurrent(id) && managed.permitsOrganization(true) }
     }
 
     private func refreshHostToolPermissions() {
         guard let tools = hostSession.tools, connected else { return }
+        if hostSession.managedIdleLocked {
+            tools.setPermissions([], screenshotEligible: false)
+            return
+        }
         let presenting = hostSession.presentationID != nil
         var grants: SessionPermission = [.view]
         if !presenting {
@@ -7204,13 +7244,101 @@ final class DeskModel: ObservableObject, Identifiable {
         hostSession.serialBridge.accessChanged()
     }
 
+    private struct ManagedIdleStatus: Decodable {
+        let ok: Bool
+        let idleRecovery: ManagedDesktopRecovery?
+        let idleVerified: Bool?
+    }
+
+    private func watchManagedIdleLock(_ host: HostSession, peer: Peer, credential: UUID) {
+        let bridge = services.account.bridge
+        host.managedIdleTask = Task { [weak self, weak host, weak peer] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                guard let self, let host, let peer, self.hostSession === host, host.peer === peer else { return }
+                guard let challenge = host.inputGate.idleChallenge() else { continue }
+                if !host.managedIdleLocked {
+                    host.managedIdleLocked = true
+                    host.suspendInput()
+                    host.media?.setPaused(true)
+                    host.audioSender?.setPaused(true)
+                    host.cursorSampler?.stop()
+                    self.refreshHostControl(accessibilityGranted: AXIsProcessTrusted(), refreshSharingStatus: true)
+                    self.updateClipboardSync()
+                    self.sendManagedIdleStatus(host, to: peer)
+                }
+                // The host must still have its onsite approval and permit this desktop.
+                guard self.hostRoot.mayRequestAccountApproval, !self.hostApprovalBlocksInput,
+                      self.hostRoot.accountHost.credentials.isCurrent(credential),
+                      self.services.account.managedHostAccess.permitsOrganization(true) else { continue }
+                let result: ManagedIdleStatus
+                do {
+                    result = try await bridge.call("qdax.host.organizationActive", params: [
+                        "credential": credential.uuidString.lowercased(),
+                        "idleChallenge": challenge.uuidString.lowercased()
+                    ])
+                } catch { continue }
+                guard !Task.isCancelled, self.hostSession === host, host.peer === peer else { return }
+                guard result.ok else { return } // The existing grant watcher closes the connection.
+                if result.idleVerified == true {
+                    guard self.hostRoot.mayRequestAccountApproval, !self.hostApprovalBlocksInput,
+                          self.hostRoot.accountHost.credentials.isCurrent(credential),
+                          self.services.account.managedHostAccess.permitsOrganization(true),
+                          host.inputGate.resumeIdleLock(challenge) else {
+                        peer.close("现场授权已失效，请重新连接", retryable: false)
+                        return
+                    }
+                    host.managedIdleLocked = false
+                    host.managedInputEpoch = challenge
+                    host.managedIdleNotice = nil
+                    self.refreshHostControl(accessibilityGranted: AXIsProcessTrusted(), refreshSharingStatus: true)
+                    self.updateClipboardSync()
+                    self.sendManagedIdleStatus(host, to: peer)
+                    host.media?.setPaused(host.paused)
+                    host.audioSender?.setPaused(host.paused)
+                    if !host.paused {
+                        self.startHostCursorSampler(host, peer: peer)
+                        host.streamer?.resumeAfterReconfiguration()
+                    }
+                } else if host.managedIdleNotice != result.idleRecovery {
+                    host.managedIdleNotice = result.idleRecovery
+                    self.sendManagedIdleStatus(host, to: peer)
+                }
+                do { try await Task.sleep(for: .milliseconds(750)) } catch { return }
+            }
+        }
+    }
+
+    private func sendManagedIdleStatus(_ host: HostSession, to peer: Peer) {
+        if let message = try? Wire.json(.controlStatus, ControlStatus(canControl: host.canControl,
+            managedIdleLocked: host.managedIdleLocked, managedInputEpoch: host.managedInputEpoch, managedRecovery: host.managedIdleNotice)) {
+            peer.send(message)
+        }
+    }
+
+    private func managedIdleURL(_ recovery: ManagedDesktopRecovery) -> URL? {
+        guard let account = services.account.snapshot,
+              account.device.uuid == recovery.viewerDevice,
+              var url = URLComponents(string: account.server.url) else { return nil }
+        url.path = "/me/organizations/\(recovery.organizationId.uuidString.lowercased())"
+        url.queryItems = [
+            URLQueryItem(name: "view", value: "access"),
+            URLQueryItem(name: "targetMachine", value: recovery.machineId.uuidString.lowercased()),
+            URLQueryItem(name: "viewerDevice", value: recovery.viewerDevice.uuidString.lowercased()),
+            URLQueryItem(name: "idleGrant", value: recovery.grantId.uuidString.lowercased()),
+            URLQueryItem(name: "idleChallenge", value: recovery.challenge.uuidString.lowercased())
+        ]
+        return url.url
+    }
+
     private func receiveControlStatusSubscription(_ message: Message, peer: Peer) throws {
         guard message.payload.isEmpty else { throw DeskError.invalid("控制权限订阅消息无效") }
         refreshPermissions()
         hostSession.controlStatusSubscribed = true
         hostRoot.publishInboundSessions()
         status = hostControlSharingStatus(effectiveControl: canControl, accessibilityGranted: localAccessibility)
-        peer.send(try Wire.json(.controlStatus, ControlStatus(canControl: canControl)))
+        peer.send(try Wire.json(.controlStatus, ControlStatus(canControl: canControl,
+            managedIdleLocked: hostSession.managedIdleLocked ? true : nil, managedRecovery: hostSession.managedIdleNotice)))
     }
 
     private func handleHost(_ message: Message, peer: Peer) throws {
@@ -7349,12 +7477,36 @@ final class DeskModel: ObservableObject, Identifiable {
     private func receiveControlStatusUpdate(_ message: Message) throws {
         guard viewerSession.helloReceived, controlStatusUpdatesEnabled else { throw DeskError.invalid("对端不支持控制权限更新") }
         let permission = try Wire.readJSON(ControlStatus.self, message.payload)
+        if let locked = permission.managedIdleLocked {
+            let wasLocked = managedIdleLocked
+            managedIdleLocked = locked
+            viewerSession.media?.setPaused(locked || pauseTransmission.appliedPaused)
+            if locked {
+                if pauseTransmission.pending == nil { viewerSession.pauseRequestTimeout?.cancel() }
+                canvas.releaseControl()
+                managedIdleRecoveryURL = permission.managedRecovery.flatMap(managedIdleURL)
+                status = "组织策略已锁定此空闲会话"
+            } else {
+                managedIdleRecoveryURL = nil
+                viewerSession.managedInputEpoch = permission.managedInputEpoch
+                status = "桌面已重新验证"
+                if wasLocked, !pauseTransmission.appliedPaused, !pauseTransmission.desiredPaused, let peer {
+                    pauseTransmission.requireFreshFrame()
+                    if let token = pauseTransmission.freshFrameToken { scheduleFreshFrameTimeout(token, peer: peer) }
+                    sessionPauseStatus = "验证已完成，正在等待新的远端画面。"
+                }
+            }
+            publishSessionPause()
+            updateClipboardSync()
+            if !locked { sendNextSessionPause() }
+        }
         if canControl != permission.canControl {
             if !permission.canControl { canvas.releaseControl() }
             canControl = permission.canControl
             viewerTerminal.accessChanged()
             canvas.canControl = effectiveViewerCanControl
             canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
+            if managedIdleLocked { return }
             status = !permission.canControl
                 ? "已连接 · 仅观看（被控端已关闭控制权限或辅助功能未生效）"
                 : (viewerViewOnlyLock ? "已连接 · 被控端允许控制（本机仅观看防误触锁定中）" : "已连接 · 控制权限已生效，点击画面开始操作")
@@ -7798,7 +7950,7 @@ final class DeskModel: ObservableObject, Identifiable {
             let result = try Wire.readJSON(SessionPauseResult.self, message.payload)
             let oldRequest = pauseTransmission.pending
             guard pauseTransmission.receive(result) else { return }
-            viewerSession.media?.setPaused(result.paused)
+            viewerSession.media?.setPaused(result.paused || managedIdleLocked)
             viewerSession.mediaQuality?.resetObservation(now: SessionClock.now)
             DiagnosticLog.shared.record(result.paused ? .sessionPaused : .sessionResumed, role: .viewer,
                 state: result.error == nil ? .succeeded : .failed)
@@ -7812,7 +7964,7 @@ final class DeskModel: ObservableObject, Identifiable {
             } else { sessionPauseStatus = result.paused ? "空闲暂停 · 加密会话仍保持" : "正在等待恢复后的新画面…" }
             publishSessionPause()
             sendNextSessionPause()
-            if let token = pauseTransmission.freshFrameToken { scheduleFreshFrameTimeout(token, peer: peer) }
+            if !managedIdleLocked, let token = pauseTransmission.freshFrameToken { scheduleFreshFrameTimeout(token, peer: peer) }
         case .sessionEffectsResult:
             guard viewerSession.helloReceived, supportsSessionEffects else { throw DeskError.invalid("当前连接未启用被控端设置") }
             let result = try Wire.readJSON(SessionEffectsResult.self, message.payload)
@@ -9050,7 +9202,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func sendNextSessionPause() {
-        guard mode == .viewer, connected, supportsSessionPause, let peer,
+        guard mode == .viewer, connected, supportsSessionPause, !managedIdleLocked, let peer,
               let request = pauseTransmission.nextRequest() else { return }
         publishSessionPause()
         canvas.releaseControl()
@@ -9688,6 +9840,7 @@ final class DeskModel: ObservableObject, Identifiable {
         refreshHostToolPermissions()
         let policy = hostClipboardPolicy
         let enabled = activeRouteBenchmarkOverride == nil && connected && supportsClipboard
+            && !managedIdleLocked && !hostSession.managedIdleLocked
             && clipboardEnabled && remoteClipboardEnabled && usesInboundClipboard && policy.hasAllowedContent
         canvas.synchronizesClipboard = enabled
         if enabled, remotePhysicalFilePaste, remoteProvidesFileRootNames, let sync = clipboardSync, !sync.usesFinderFilePaste {
@@ -10218,6 +10371,8 @@ final class DeskModel: ObservableObject, Identifiable {
         if mode == .viewer, target != nil, sessionInputSuspended { freshFrameRequiredOnReconnect = true }
         keyboardShortcutOverride = nil
         applyKeyboardShortcutOverride()
+        managedIdleLocked = false
+        managedIdleRecoveryURL = nil
         let oldViewer = viewerSession
         oldViewer.extensions.end()
         oldViewer.terminalPanel?.dismiss()

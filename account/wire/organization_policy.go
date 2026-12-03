@@ -55,9 +55,11 @@ func (p OrganizationPermissionProfile) SupportedBy(full, viewOnly bool) bool {
 }
 
 const OrganizationDataRulesCapability = "org-data-rules1"
+const OrganizationIdleLockCapability = "org-idle-lock1"
 
 // OrganizationDataRules applies to the host side of an organization desktop session.
 type OrganizationDataRules struct {
+	IdleLockSeconds   int  `json:"idleLockSeconds,omitempty"`
 	VerifyViewer      bool `json:"verifyViewer,omitempty"`
 	FilesToHost       bool `json:"denyFilesToHost,omitempty"`
 	FilesToViewer     bool `json:"denyFilesToViewer,omitempty"`

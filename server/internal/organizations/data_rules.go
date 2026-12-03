@@ -33,13 +33,16 @@ func dataRules(ctx context.Context, tx *sql.Tx, org string) (*wire.OrganizationD
 }
 
 func (s *Service) SetDataRules(ctx context.Context, actor auth.Actor, org string, ifRevision int64, rules wire.OrganizationDataRules, allowPasskey bool, verify func(*sql.Tx) error) error {
+	if rules.IdleLockSeconds != 0 && (rules.IdleLockSeconds < 15 || rules.IdleLockSeconds > 60) {
+		return invalid()
+	}
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		if err := requirePolicyManager(ctx, tx, actor, org); err != nil {
 			return err
 		}
 		var revision int64
 		err := tx.QueryRowContext(ctx, `UPDATE organizations SET revision=revision+1,policy_revision=policy_revision+1,desktop_passkey_enabled=?
-			WHERE id=? AND policy_revision=? RETURNING policy_revision`, allowPasskey && rules.VerifyViewer, org, ifRevision).Scan(&revision)
+			WHERE id=? AND policy_revision=? RETURNING policy_revision`, allowPasskey && (rules.VerifyViewer || rules.IdleLockSeconds != 0), org, ifRevision).Scan(&revision)
 		if errors.Is(err, sql.ErrNoRows) {
 			return conflict("组织策略版本已变化，请刷新后重试")
 		}
@@ -62,9 +65,10 @@ func (s *Service) SetDataRules(ctx context.Context, actor auth.Actor, org string
 					AND EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?)
 					AND EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?)
 					AND EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?)
-					AND EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?)))`,
+					AND EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?)
+					AND (NOT ? OR EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?))))`,
 				org, wire.ManagedHostAccessCapability, wire.OrganizationDataRulesCapability,
-				wire.OrganizationHostCapability, wire.OrganizationPolicyCapability).Scan(&unsupported); err != nil {
+				wire.OrganizationHostCapability, wire.OrganizationPolicyCapability, rules.IdleLockSeconds != 0, wire.OrganizationIdleLockCapability).Scan(&unsupported); err != nil {
 				return err
 			}
 			if unsupported {
@@ -88,6 +92,7 @@ func (s *Service) SetDataRules(ctx context.Context, actor auth.Actor, org string
 
 type DesktopBinding struct {
 	Organization, Machine, Account, Key string
+	IdleGrant, IdleChallenge            string
 	Revision, Version, Generation       int64
 }
 
@@ -100,9 +105,9 @@ type desktopProof struct {
 
 // VerifyDesktop stores one short-lived verification for the selected signing
 // installation. Grant issue consumes it in the transaction that creates the grant.
-func (s *Service) VerifyDesktop(ctx context.Context, actor auth.Actor, org, machine string, session []byte, passkey bool, verify func(*sql.Tx, DesktopBinding) (string, error)) error {
+func (s *Service) VerifyDesktop(ctx context.Context, actor auth.Actor, org, machine string, session []byte, passkey bool, idleGrant, idleChallenge string, verify func(*sql.Tx, DesktopBinding) (string, error)) error {
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
-		binding, err := s.BindDesktopVerification(ctx, tx, actor, org, machine, passkey)
+		binding, err := s.BindDesktopVerification(ctx, tx, actor, org, machine, passkey, idleGrant, idleChallenge)
 		if err != nil {
 			return err
 		}
@@ -112,6 +117,9 @@ func (s *Service) VerifyDesktop(ctx context.Context, actor auth.Actor, org, mach
 		}
 		proof := desktopProof{DesktopBinding: binding, Passkey: credentialID,
 			Session: hex.EncodeToString(session), Until: s.Clock.Now().Add(5 * time.Minute).Unix()}
+		if idleGrant != "" {
+			return s.saveIdleProof(ctx, tx, actor, proof)
+		}
 		if err := saveDesktopProof(ctx, tx, actor.DeviceUUID, proof); err != nil {
 			return err
 		}
@@ -119,7 +127,7 @@ func (s *Service) VerifyDesktop(ctx context.Context, actor auth.Actor, org, mach
 	})
 }
 
-func (s *Service) BindDesktopVerification(ctx context.Context, tx *sql.Tx, actor auth.Actor, org, machine string, passkey bool) (DesktopBinding, error) {
+func (s *Service) BindDesktopVerification(ctx context.Context, tx *sql.Tx, actor auth.Actor, org, machine string, passkey bool, idleGrant, idleChallenge string) (DesktopBinding, error) {
 	var binding DesktopBinding
 	if !wire.ValidUUID(org) || !wire.ValidUUID(machine) || !wire.ValidDeviceUUID(actor.DeviceUUID) {
 		return binding, invalid()
@@ -163,7 +171,7 @@ func (s *Service) BindDesktopVerification(ctx context.Context, tx *sql.Tx, actor
 	if err != nil {
 		return binding, err
 	}
-	if rules == nil || !rules.VerifyViewer {
+	if rules == nil || (idleGrant == "" && !rules.VerifyViewer) || (idleGrant != "" && rules.IdleLockSeconds == 0) {
 		return binding, denied()
 	}
 	if passkey {
@@ -175,7 +183,12 @@ func (s *Service) BindDesktopVerification(ctx context.Context, tx *sql.Tx, actor
 			return binding, denied()
 		}
 	}
-	binding = DesktopBinding{Organization: org, Machine: machine, Account: actor.AccountID,
+	if idleGrant != "" || idleChallenge != "" {
+		if err := s.bindIdleVerification(ctx, tx, target, actor, idleGrant, idleChallenge); err != nil {
+			return binding, err
+		}
+	}
+	binding = DesktopBinding{IdleGrant: idleGrant, IdleChallenge: idleChallenge, Organization: org, Machine: machine, Account: actor.AccountID,
 		Revision: target.Revision, Version: target.MachineVersion}
 	err = tx.QueryRowContext(ctx, `SELECT hex(d.sign_pub),a.auth_generation FROM devices d
 			JOIN accounts a ON a.id=d.account_id WHERE d.uuid=?`, actor.DeviceUUID).Scan(&binding.Key, &binding.Generation)
@@ -207,26 +220,31 @@ func (s *Service) checkDesktopProof(ctx context.Context, tx *sql.Tx, actor auth.
 		proof.Account != actor.AccountID || proof.Revision != target.Revision || proof.Version != target.MachineVersion || proof.Grant != grant {
 		return proof, desktopVerificationRequired()
 	}
+	return proof, liveDesktopProof(ctx, tx, actor, proof, now.Unix())
+}
+
+func liveDesktopProof(ctx context.Context, tx *sql.Tx, actor auth.Actor, proof desktopProof, now int64) error {
 	var live bool
-	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM devices d JOIN accounts a ON a.id=d.account_id
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM devices d JOIN accounts a ON a.id=d.account_id
 		JOIN web_sessions w ON w.account_id=a.id WHERE d.uuid=? AND a.id=? AND a.auth_generation=?
 		AND hex(d.sign_pub)=? AND lower(hex(w.id_hash))=? AND w.expires_at>?
 		AND (?='' OR EXISTS(SELECT 1 FROM account_passkeys p WHERE p.id=? AND p.account_id=a.id)))`,
-		actor.DeviceUUID, actor.AccountID, proof.Generation, proof.Key, proof.Session, now.Unix(), proof.Passkey, proof.Passkey).Scan(&live)
+		actor.DeviceUUID, actor.AccountID, proof.Generation, proof.Key, proof.Session, now, proof.Passkey, proof.Passkey).Scan(&live)
 	if err == nil && !live {
 		err = desktopVerificationRequired()
 	}
-	return proof, err
+	return err
 }
 
 func desktopVerificationRequired() error {
 	return auth.Reject(wire.CodeDenied, "请在组织控制台「委派与审批」为当前设备与桌面目标重新完成桌面验证")
 }
 
-func requireDataRulesViewer(ctx context.Context, tx *sql.Tx, device string) error {
+func requireDataRulesViewer(ctx context.Context, tx *sql.Tx, device string, idleLock bool) error {
 	var supported bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?)
-		FROM devices WHERE uuid=?`, wire.OrganizationDataRulesCapability, device).Scan(&supported)
+		AND (NOT ? OR EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?))
+		FROM devices WHERE uuid=?`, wire.OrganizationDataRulesCapability, idleLock, wire.OrganizationIdleLockCapability, device).Scan(&supported)
 	if err == nil && !supported {
 		return viewerPolicyUnsupported()
 	}

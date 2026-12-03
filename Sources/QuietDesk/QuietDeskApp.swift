@@ -1026,8 +1026,26 @@ struct DeskView: View {
         ZStack {
             if model.connected || immersive { Color.black } else { DeskPalette.insetBackground }
             CanvasView(canvas: model.canvas)
-                .opacity(model.connected ? 1 : 0)
-            if model.connected && model.sessionInputSuspended {
+                .opacity(model.connected && !model.managedIdleLocked ? 1 : 0)
+                .accessibilityHidden(model.managedIdleLocked)
+            if model.connected && model.managedIdleLocked {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("组织会话已锁定", systemImage: "lock.fill")
+                        .font(.headline)
+                    Text("此会话超过组织设定的空闲时间。请在组织控制台重新验证以继续。")
+                        .foregroundStyle(DeskPalette.secondary)
+                    if let url = model.managedIdleRecoveryURL {
+                        Link("打开组织控制台重新验证", destination: url)
+                    } else {
+                        Text("正在等待主机提供验证入口…")
+                            .foregroundStyle(DeskPalette.secondary)
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: 420)
+                .foregroundStyle(DeskPalette.ink)
+                .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 12))
+            } else if model.connected && model.sessionInputSuspended {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 10) {
                         Image(systemName: model.sessionPauseWorking ? "arrow.triangle.2.circlepath" : "pause.circle")
