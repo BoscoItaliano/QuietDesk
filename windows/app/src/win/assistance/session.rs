@@ -1,5 +1,6 @@
 use super::super::desktop_session::DesktopLease;
 use super::super::pipeline::WindowsHost;
+use super::brand::{Brand, EXPIRED, Profile, hidden_character};
 use super::window_capture::{SelectedWindow, WindowChoice};
 use super::window_host::{WindowHost, WindowStream};
 use quietdesk_core::error::{DeskError, Result};
@@ -20,15 +21,15 @@ use tokio::sync::{mpsc, watch};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub(super) enum Decision {
-    View,
-    ViewWindow { choice: WindowChoice, technician: String },
+    View(Identity),
+    ViewWindow { choice: WindowChoice, identity: Identity },
     Deny,
     SetControl(bool),
 }
 
 pub(super) enum Update {
     Waiting(String),
-    Confirm { technician: String, error: Option<String> },
+    Confirm { identity: Identity, error: Option<String> },
     Connecting,
     Viewing(bool),
     ViewingWindow(String),
@@ -44,7 +45,37 @@ struct Status {
     poll_after: Option<u64>,
     lease: Option<u64>,
     technician: Option<String>,
+    provider: Option<String>,
     handoff: Option<AssistHostRoute>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Identity {
+    technician: String,
+    provider: Option<String>,
+}
+
+impl Identity {
+    fn from_status(status: &Status, branded: bool) -> Result<Self> {
+        let technician = status.technician.as_deref().unwrap_or_default().replace(|c: char| if branded { hidden_character(c) } else { c.is_control() }, " ");
+        let provider = if branded {
+            let provider = status.provider.as_deref().unwrap_or_default().replace(hidden_character, " ");
+            if technician.trim().is_empty() || provider.trim().is_empty() {
+                return Err(DeskError::invalid("账号服务器未返回可核对的服务组织和技术员身份。"));
+            }
+            Some(provider)
+        } else {
+            None
+        };
+        Ok(Self { technician, provider })
+    }
+
+    pub fn display(&self, status: &str) -> String {
+        match &self.provider {
+            Some(provider) => format!("服务组织  {provider}\r\n技术员  {}\r\n{status}", self.technician),
+            None => format!("技术员  {}\r\n{status}", self.technician),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -63,10 +94,11 @@ struct Process {
     child: Child,
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
+    scoped: bool,
 }
 
 impl Process {
-    fn launch() -> Result<Self> {
+    fn launch(scoped: bool) -> Result<Self> {
         let executable = std::env::current_exe()?.with_file_name("QuietDeskAssistKernel.exe");
         let mut child = Command::new(executable)
             .creation_flags(CREATE_NO_WINDOW.0)
@@ -77,7 +109,7 @@ impl Process {
             .map_err(|_| DeskError::platform("找不到临时协助组件，请完整解压安装包后重试"))?;
         let input = child.stdin.take();
         let output = BufReader::new(child.stdout.take().expect("piped stdout"));
-        Ok(Self { child, input, output })
+        Ok(Self { child, input, output, scoped })
     }
 
     fn request<T: DeserializeOwned>(&mut self, body: Value) -> Result<T> {
@@ -89,6 +121,9 @@ impl Process {
         let reply: Reply<T> = serde_json::from_str(&line).map_err(|_| DeskError::platform("临时协助组件已停止"))?;
         reply.result.ok_or_else(|| match reply.error {
             Some(error) if error.code == "network" => DeskError::Network(error.message),
+            Some(error) if error.code == "not_found" && self.scoped => {
+                DeskError::invalid("协助码不适用于此组织，或已失效或被领取。请向此协助包的服务方获取新码。")
+            }
             Some(error) if error.code == "not_found" => DeskError::invalid("协助码已失效或已被领取，请获取新码"),
             Some(error) => DeskError::platform(error.message),
             None => DeskError::platform("临时协助服务未返回结果"),
@@ -158,6 +193,14 @@ impl HostPlatform for PortableHost {
     }
 }
 
+struct EndScope(Arc<AssistScope>);
+
+impl Drop for EndScope {
+    fn drop(&mut self) {
+        self.0.gate.end();
+    }
+}
+
 fn timeout() -> DeskError {
     DeskError::invalid("临时协助授权已过期")
 }
@@ -192,13 +235,15 @@ async fn live_session(
     decisions: &mut mpsc::UnboundedReceiver<Decision>,
     ui: &Sender<Update>,
     selected: Option<&SelectedWindow>,
+    profile: Option<Profile>,
+    confirmed: &Identity,
 ) -> Result<String> {
     let invite = status.invite.clone();
     let route = status.handoff.ok_or_else(|| DeskError::invalid("中继凭据不可用"))?;
-    let scope = Arc::new(AssistScope::new(route.session, invite.clone(), false, initial_deadline));
+    let scope = EndScope(Arc::new(AssistScope::new(route.session, invite.clone(), false, initial_deadline)));
     let (commands, inbox) = mpsc::unbounded_channel();
     let (authenticated, mut streaming) = watch::channel(false);
-    let guarded = scope.clone();
+    let guarded = scope.0.clone();
     let host = async {
         let desktop = DesktopLease::acquire();
         let transport = route.register().await?;
@@ -261,7 +306,7 @@ async fn live_session(
                 }
                 choice = decisions.recv(), if reported => {
                     match choice {
-                        Some(Decision::SetControl(allowed)) if selected.is_none() => { let _ = commands.send(HostCommand::AllowControl(allowed)); }
+                        Some(Decision::SetControl(allowed)) if selected.is_none() && profile != Some(Profile::ViewOnly) => { let _ = commands.send(HostCommand::AllowControl(allowed)); }
                         Some(_) => {}
                         None => return Ok("协助已结束".into()),
                     }
@@ -272,13 +317,17 @@ async fn live_session(
                     let renewed = tokio::time::timeout_at(expires.into(), guest.request::<Status>(json!({"action": action, "invite":invite}))).await;
                     match renewed {
                         Ok(Ok(next)) if matches!(next.state.as_str(), "approved" | "connected") => {
+                            if profile.is_some() && Identity::from_status(&next, true)? != *confirmed {
+                                return Err(DeskError::invalid("服务组织或技术员已更换，协助已结束。"));
+                            }
                             connected = next.state == "connected";
                             let next_deadline = deadline(&next, sent)?;
-                            if !scope.gate.renew(next_deadline) { return Err(timeout()); }
+                            if !scope.0.gate.renew(next_deadline) { return Err(timeout()); }
                             expires = expires.max(next_deadline);
                             next_poll = Instant::now() + poll_delay(&next);
                         }
                         Ok(Ok(next)) => return Ok(ended(next)),
+                        Ok(Err(error)) if profile.is_some() && !matches!(error, DeskError::Network(_)) => return Err(error),
                         Ok(Err(_)) => next_poll = Instant::now() + Duration::from_secs(1),
                         Err(_) => return Err(timeout()),
                     }
@@ -292,17 +341,21 @@ async fn live_session(
             None => std::future::pending().await,
         }
     };
-    let result = tokio::select! {
+    tokio::select! {
         biased;
         reason = source_lost => Err(reason),
         result = monitor => result,
         result = host => result.map(|()| "协助已结束".into()),
-    };
-    scope.gate.end();
-    result
+    }
 }
 
-async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::UnboundedReceiver<Decision>, ui: &Sender<Update>) -> Result<String> {
+async fn invitation(
+    guest: &Guest,
+    code: String,
+    profile: Option<Profile>,
+    decisions: &mut mpsc::UnboundedReceiver<Decision>,
+    ui: &Sender<Update>,
+) -> Result<String> {
     let request = if code.is_empty() { guest.request(json!({"new":true})).await? } else { json!({"action":"claim", "code":code}) };
     let mut status: Status = match guest.request(request.clone()).await {
         Err(DeskError::Network(_)) => guest.request(request.clone()).await?,
@@ -311,6 +364,7 @@ async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::Unbounded
     let invite = status.invite.clone();
     let mut approval_error = None;
     let mut approved_locally = false;
+    let mut confirmed = Identity::default();
     let mut selected: Option<SelectedWindow> = None;
     loop {
         match status.state.as_str() {
@@ -318,8 +372,8 @@ async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::Unbounded
                 let _ = ui.send(Update::Waiting(request["code"].as_str().unwrap_or_default().to_string()));
             }
             "confirmation" => {
-                let name = status.technician.as_deref().unwrap_or("").replace(char::is_control, " ");
-                let _ = ui.send(Update::Confirm { technician: name, error: approval_error.clone() });
+                let identity = Identity::from_status(&status, profile.is_some())?;
+                let _ = ui.send(Update::Confirm { identity, error: approval_error.clone() });
             }
             "approved" if approved_locally => {
                 if let Some(target) = &selected {
@@ -331,8 +385,11 @@ async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::Unbounded
                 if status.state != "approved" {
                     return Ok(ended(status));
                 }
+                if profile.is_some() && Identity::from_status(&status, true)? != confirmed {
+                    return Err(DeskError::invalid("服务组织或技术员已更换，协助已结束。"));
+                }
                 let expires = deadline(&status, started)?;
-                return live_session(guest, status, expires, decisions, ui, selected.as_ref()).await;
+                return live_session(guest, status, expires, decisions, ui, selected.as_ref(), profile, &confirmed).await;
             }
             _ => return Ok(ended(status)),
         }
@@ -340,15 +397,20 @@ async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::Unbounded
             _ = tokio::time::sleep(poll_delay(&status)) => json!({"action":"status", "invite":invite}),
             choice = decisions.recv(), if status.state == "confirmation" => {
                 let decision = match choice {
-                    Some(Decision::View) => {
+                    Some(Decision::View(identity)) => {
+                        if profile.is_some() && Identity::from_status(&status, true)? != identity {
+                            return Err(DeskError::invalid("服务组织或技术员已更换。请重新核对邀请。"));
+                        }
+                        confirmed = identity;
                         approved_locally = true;
                         "view"
                     }
-                    Some(Decision::ViewWindow { choice, technician }) if !approved_locally => {
-                        if status.technician.as_deref().unwrap_or("").replace(char::is_control, " ") != technician {
-                            return Err(DeskError::invalid("技术员已更换，协助已结束。"));
+                    Some(Decision::ViewWindow { choice, identity }) if !approved_locally => {
+                        if Identity::from_status(&status, profile.is_some())? != identity {
+                            return Err(DeskError::invalid("服务组织或技术员已更换。请重新核对邀请。"));
                         }
                         selected = Some(SelectedWindow::bind(choice)?);
+                        confirmed = identity;
                         approved_locally = true;
                         "view"
                     }
@@ -377,19 +439,35 @@ async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::Unbounded
 
 pub(super) async fn run(
     server: String,
+    brand: Option<Brand>,
     code: String,
     mut decisions: mpsc::UnboundedReceiver<Decision>,
     mut stop: watch::Receiver<Option<&'static str>>,
     ui: Sender<Update>,
 ) {
     let result = async {
-        let guest = Guest(Arc::new(Mutex::new(Process::launch()?)));
-        let _: bool = guest.request(json!({"server":server})).await?;
-        invitation(&guest, code, &mut decisions, &ui).await
+        let guest = Guest(Arc::new(Mutex::new(Process::launch(brand.is_some())?)));
+        let open = match &brand {
+            Some(brand) => json!({"server":brand.origin, "serverId":brand.server_id, "organizationId":brand.organization_id}),
+            None => json!({"server":server}),
+        };
+        let _: bool = guest.request(open).await?;
+        invitation(&guest, code, brand.as_ref().map(|brand| brand.profile), &mut decisions, &ui).await
+    };
+    let expiry = async {
+        if let Some(brand) = &brand {
+            while let Ok(remaining) = brand.remaining() {
+                tokio::time::sleep(remaining.min(Duration::from_secs(1))).await;
+            }
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Err(DeskError::invalid(EXPIRED))
     };
     let result = tokio::select! {
         biased;
         _ = stop.changed() => Ok(stop.borrow().unwrap_or("已取消或结束协助").into()),
+        expired = expiry => expired,
         result = result => result,
     };
     let _ = ui.send(Update::Finished(result.unwrap_or_else(|error: DeskError| error.to_string())));

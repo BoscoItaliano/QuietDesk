@@ -83,8 +83,13 @@ func openPortableAssistGuest(ctx context.Context, origin, serverID, organization
 	if !info.Features.TemporaryAssist {
 		return nil, Error{Code: "not_available", Message: "此账号服务器未开启临时协助"}
 	}
-	if organization != "" && (!info.Features.ScopedAssist || info.ServerID != serverID) {
-		return nil, ErrInvalid
+	if organization != "" {
+		if info.ServerID != serverID {
+			return nil, Error{Code: "assist_server_mismatch", Message: "账号服务器身份与协助包绑定的服务器不匹配"}
+		}
+		if !info.Features.ScopedAssist {
+			return nil, Error{Code: "assist_scope_unavailable", Message: "此账号服务器不支持组织限定的临时协助"}
+		}
 	}
 	guest, err := newAssistGuest(context.Background(), client)
 	if err == nil {
@@ -113,7 +118,7 @@ func (g *AssistGuest) Request(caller context.Context, req wire.AssistRequest) (r
 		return wire.AssistStatusResponse{}, err
 	}
 	if g.organization != "" && reply.OrganizationID != g.organization {
-		return wire.AssistStatusResponse{}, ErrInvalid
+		return wire.AssistStatusResponse{}, Error{Code: "assist_scope_unavailable", Message: "账号服务器未确认此协助包绑定的组织，协助已停止"}
 	}
 	return reply, nil
 }

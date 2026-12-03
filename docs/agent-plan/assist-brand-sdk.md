@@ -32,6 +32,21 @@ bash scripts/build-mac-assist.sh
 
 The build checks the manifest, package signature, both macOS architectures and ZIP integrity. Use your normal distribution signing and notarization workflow for production. The standard build without these variables retains manual server entry and interoperates with legacy temporary-assistance servers. A branded build requires the updated service. Roll back a branded deployment by removing its portable app and distributing a previously approved package with a still-valid manifest. For a compromised manifest key, replace the trusted public key in a newly signed app. Disable temporary assistance on the server to recall active sessions while replacing affected packages.
 
+## Build the Windows portable package
+
+Use the same signed v1 envelope and per-organization trust JSON. Build each organization into a separate output directory. Distribute the archive as a unit and start `QuietDeskAssist.exe` from the extracted directory.
+
+```sh
+QUIETDESK_ASSIST_BRAND_MANIFEST=/absolute/path/to/signed-envelope.json \
+QUIETDESK_ASSIST_BRAND_TRUST=/absolute/path/to/organization-trust.json \
+QUIETDESK_WINDOWS_ASSIST_DIST_DIR=/absolute/path/to/brand-output \
+bash scripts/build-windows-assist.sh x64
+```
+
+The Windows executable embeds the organization's trust root and the expected envelope. When the panel opens it verifies the signature and checks that the adjacent `assist-brand.json` belongs to that archive. The brand name appears in the title. The optional support link and logo fields are accepted as manifest metadata. The panel fixes the HTTPS server and asks the user to verify the organization and technician reported by that server before choosing a sharing mode. `view-only` omits the input control action and rejects input permission changes in the session. Invitations and approval require local actions in the portable panel. Release distribution should preserve the provenance of both executables and the manifest.
+
+Build without either brand variable to produce the standard portable guest. Its server field remains editable and works with services that support temporary assistance without organization scoping. Run the branded archive against the target service before distribution.
+
 ## Embed the host SDK
 
 Trust the provenance of the installed app and supply its bundle URL to `AssistanceHost`. The macOS Swift package product `QuietDeskAssistSDK` exposes version 1 and three typed calls.
@@ -48,4 +63,4 @@ Run the example with the path to an isolated installed assistance app.
 swift run --package-path examples/assist-host assist-host /path/to/QuietDeskAssist.app
 ```
 
-The first supported branded combination is the macOS portable guest with existing temporary-assistance viewers. Validate production distribution identity, Gatekeeper, real screen recording and control permissions, and the target technician/client combination before rolling out. Windows portable and the Android and iOS viewers retain their existing temporary-assistance paths.
+Branded portable guests use the existing temporary-assistance viewers. Validate production distribution identity, operating system permissions, and the target technician/client combination before rolling out. The host SDK is available on macOS.

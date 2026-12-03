@@ -87,6 +87,32 @@ fn main() {
     println!("cargo:rerun-if-changed=../../Resources/update-feed.json");
     println!("cargo:rerun-if-env-changed=QUIETDESK_VERSION");
     println!("cargo:rerun-if-env-changed=QUIETDESK_ACCOUNT_SERVER");
+    println!("cargo:rerun-if-env-changed=QUIETDESK_ASSIST_BRAND_TRUST");
+    println!("cargo:rerun-if-env-changed=QUIETDESK_ASSIST_BRAND_MANIFEST");
+    if std::env::var_os("CARGO_FEATURE_PORTABLE_ASSISTANCE").is_some() {
+        let manifest = std::env::var_os("QUIETDESK_ASSIST_BRAND_MANIFEST").filter(|path| !path.is_empty());
+        let trust = std::env::var_os("QUIETDESK_ASSIST_BRAND_TRUST").filter(|path| !path.is_empty());
+        assert_eq!(manifest.is_some(), trust.is_some(), "Provide both the signed assistance manifest and organization trust");
+        let manifest = manifest.map(|path| {
+            let path = std::path::PathBuf::from(path);
+            println!("cargo:rerun-if-changed={}", path.display());
+            let bytes = std::fs::read(path).expect("read signed assistance manifest");
+            assert!(!bytes.is_empty() && bytes.len() <= 48 * 1024, "Invalid assistance manifest size");
+            bytes
+        });
+        let trust = trust.map(|path| {
+            let path = std::path::PathBuf::from(path);
+            println!("cargo:rerun-if-changed={}", path.display());
+            let bytes = std::fs::read(path).expect("read assistance organization trust");
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("parse assistance organization trust");
+            assert!(parsed["organizationId"].as_str().is_some(), "Missing assistance organization ID");
+            assert_eq!(parsed["publicKey"].as_str().and_then(decode_base64_len), Some(32), "Expected a raw Ed25519 public key");
+            serde_json::to_vec(&parsed).expect("encode assistance organization trust")
+        });
+        let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory"));
+        std::fs::write(output.join("assist-brand-trust.json"), trust.unwrap_or_default()).expect("embed assistance organization trust");
+        std::fs::write(output.join("assist-brand-pinned.json"), manifest.unwrap_or_default()).expect("embed signed assistance manifest");
+    }
     let account_server = std::env::var("QUIETDESK_ACCOUNT_SERVER").unwrap_or_default();
     assert!(!account_server.contains(['\n', '\r']), "Invalid QUIETDESK_ACCOUNT_SERVER");
     println!("cargo:rustc-env=QUIETDESK_ACCOUNT_SERVER={account_server}");
