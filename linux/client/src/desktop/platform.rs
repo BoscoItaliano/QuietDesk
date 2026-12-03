@@ -218,6 +218,7 @@ impl ViewerPlatform for Platform {
                     maximum_megabits: 20,
                 })
                 .collect(),
+            main10_pq: false,
             display_refresh_hz: None,
         }
     }
