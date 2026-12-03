@@ -87,6 +87,7 @@ public actor FileTransferClient {
     private let onDisconnect: @Sendable (FileTransferClientError) -> Void
     private var opening: CheckedContinuation<FileTransferRemote, Error>?
     private var remote: FileTransferRemote?
+    private var checksums = false
     private var disconnectError: FileTransferClientError?
     private var requests: [UUID: Request] = [:]
     private var active: Active?
@@ -116,7 +117,7 @@ public actor FileTransferClient {
         if let remote { return remote }
         guard opening == nil else { throw DeskError.invalid("文件传输连接正在建立") }
         let hello = try FileTransferControl.hello(clientVersion: FileTransferControl.version, clientName: name, deviceID: deviceID,
-                                                  distribution: distribution ? true : nil).message()
+                                                  distribution: distribution ? true : nil, checksums: true).message()
         return try await withCheckedThrowingContinuation { continuation in
             opening = continuation
             peer.onReady = { [weak peer] in
@@ -316,9 +317,10 @@ public actor FileTransferClient {
     private func receiveControl(_ control: FileTransferControl) throws {
         if let opening {
             switch control {
-            case let .welcome(version, name, platform, scope, supported) where version == FileTransferControl.version:
+            case let .welcome(version, name, platform, scope, supported, checksums) where version == FileTransferControl.version:
                 let info = FileTransferRemote(hostName: name, platform: platform, scopeTitle: scope,
                                               supportsDistribution: supported == true)
+                self.checksums = checksums == true
                 remote = info
                 self.opening = nil
                 opening.resume(returning: info)
@@ -388,7 +390,8 @@ public actor FileTransferClient {
         case let .uploadReady(id, offset, window) where id == active.id:
             guard active.stoppedBy == nil else { return }
             guard case .upload(let source) = active.direction, active.sender == nil else { throw DeskError.invalid("上传响应无效") }
-            let sender = try TransferFileSender(id: id, source: source, offset: offset, window: window)
+            let sender = try TransferFileSender(id: id, source: source, offset: offset, window: window,
+                                                checksums: checksums)
             active.sender = sender
             active.resumeOffset = offset
             report(active, bytes: offset)
@@ -410,12 +413,15 @@ public actor FileTransferClient {
             }
             active.resumeOffset = offset
             report(active, bytes: offset)
-        case let .downloadEOF(id) where id == active.id:
+        case let .downloadEOF(id, checksum) where id == active.id:
             guard active.stoppedBy == nil else { return }
             guard case .download(let partial, _) = active.direction, active.resumeOffset != nil else {
                 throw DeskError.invalid("下载结束响应无效")
             }
-            finish(active, result: Result { .init(finalPath: try partial.finish(), bytes: partial.total) })
+            finish(active, result: Result {
+                guard !checksums || checksum != nil else { throw DeskError.invalid("缺少文件校验值") }
+                return .init(finalPath: try partial.finish(checksum: checksums ? checksum : nil), bytes: partial.total)
+            })
         case let .transferCompleted(id, path, bytes) where id == active.id:
             guard case .upload(let source) = active.direction, bytes == source.size,
                   active.sender == nil || active.finishing else { throw DeskError.invalid("上传完成响应无效") }
@@ -465,7 +471,7 @@ public actor FileTransferClient {
         do {
             if sender.fullyAcknowledged {
                 try sender.source.verifyUnchanged()
-                peer.send(try FileTransferControl.uploadFinish(transferID: active.id).message())
+                peer.send(try FileTransferControl.uploadFinish(transferID: active.id, sha256: sender.checksum).message())
                 active.finishing = true
             } else if sender.available > 0, let traffic {
                 guard !sender.pacingPending else { return }

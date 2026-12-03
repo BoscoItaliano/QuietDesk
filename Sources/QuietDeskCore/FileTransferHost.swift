@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 final class TransferFileSender {
@@ -8,8 +9,9 @@ final class TransferFileSender {
     var pacingPending = false
     private(set) var sent: UInt64
     private(set) var acknowledged: UInt64
+    private var digest: SHA256?
 
-    init(id: UUID, source: TransferSource, offset: UInt64, window: UInt32) throws {
+    init(id: UUID, source: TransferSource, offset: UInt64, window: UInt32, checksums: Bool) throws {
         guard offset <= source.size, window > 0, window <= FileTransferControl.windowBytes else {
             throw DeskError.invalid("文件偏移或传输窗口无效")
         }
@@ -18,6 +20,7 @@ final class TransferFileSender {
         self.window = UInt64(window)
         sent = offset
         acknowledged = offset
+        digest = checksums ? try source.hashPrefix(offset) : nil
     }
 
     var available: Int {
@@ -29,9 +32,12 @@ final class TransferFileSender {
     func nextMessage(maximumBytes: Int = FileTransferDataFrame.maximumChunkBytes) throws -> Message {
         let data = try source.read(offset: sent, count: min(available, maximumBytes))
         let frame = FileTransferDataFrame(transferID: id, offset: sent, bytes: data)
+        digest?.update(data: data)
         sent += UInt64(frame.bytes.count)
         return try frame.message()
     }
+
+    var checksum: Data? { digest.map { Data($0.finalize()) } }
 
     func acknowledge(_ offset: UInt64) throws {
         guard offset >= acknowledged, offset <= sent else { throw DeskError.invalid("文件确认偏移无效") }
@@ -61,6 +67,7 @@ public final class FileTransferHost: @unchecked Sendable {
         let peer: Peer
         var welcomed = false
         var distribution = false
+        var checksums = false
         var revoking = false
         var clientName = ""
         var distributionRequest: FileDistributionRequest?
@@ -179,7 +186,7 @@ public final class FileTransferHost: @unchecked Sendable {
         }
         let control = try FileTransferControl.read(message, fromClient: true)
         guard session.welcomed else {
-            guard case let .hello(version, name, _, distribution) = control, version == FileTransferControl.version,
+            guard case let .hello(version, name, _, distribution, checksums) = control, version == FileTransferControl.version,
                   name.utf8.count <= 512 else {
                 let response = try FileTransferControl.rejected(reason: "文件传输协议版本不兼容").message()
                 session.peer.send(response) { [weak session] _ in session?.peer.close("文件传输握手失败") }
@@ -187,6 +194,7 @@ public final class FileTransferHost: @unchecked Sendable {
             }
             session.welcomed = true
             session.distribution = distribution == true
+            session.checksums = checksums == true
             session.clientName = String(name.unicodeScalars.filter {
                 $0.properties.generalCategory != .control && $0.properties.generalCategory != .format
             })
@@ -198,7 +206,8 @@ public final class FileTransferHost: @unchecked Sendable {
             #endif
             try send(.welcome(serverVersion: FileTransferControl.version, hostName: hostName, platform: platform,
                               scopeTitle: scope.title,
-                              distribution: session.distribution && approveDistribution != nil ? true : nil), to: session)
+                              distribution: session.distribution && approveDistribution != nil ? true : nil,
+                              checksums: session.checksums ? true : nil), to: session)
             return true
         }
         if case let .requestDistribution(id, destination, count) = control {
@@ -246,13 +255,14 @@ public final class FileTransferHost: @unchecked Sendable {
         case let .uploadBegin(id, directory, path, size, date, resume, overwrite):
             let request = UploadRequest(directory: directory, path: path, size: size, modifiedAt: date, overwrite: overwrite)
             try transfer(id, in: session) { try beginUpload(id, request: request, resume: resume, files: files, in: session) }
-        case let .uploadFinish(id):
+        case let .uploadFinish(id, checksum):
             try transfer(id, in: session) {
                 guard let upload = session.upload, upload.id == id else {
                     if session.lastInactiveID == id { return }
                     throw DeskError.invalid("找不到上传任务")
                 }
-                let path = try upload.partial.finish()
+                guard !session.checksums || checksum != nil else { throw DeskError.invalid("缺少文件校验值") }
+                let path = try upload.partial.finish(checksum: session.checksums ? checksum : nil)
                 completed[id] = (upload.request, path)
                 completedIDs.append(id)
                 if completedIDs.count > 512 { completed.removeValue(forKey: completedIDs.removeFirst()) }
@@ -264,7 +274,8 @@ public final class FileTransferHost: @unchecked Sendable {
             try transfer(id, in: session) {
                 try requireIdle(session)
                 let source = try files.openRead(path)
-                let sender = try TransferFileSender(id: id, source: source, offset: offset, window: window)
+                let sender = try TransferFileSender(id: id, source: source, offset: offset, window: window,
+                                                    checksums: session.checksums)
                 session.download = sender
                 try send(.downloadReady(transferID: id, totalBytes: source.size, resumeOffset: offset,
                                         modifiedAt: source.modifiedAt), to: session)
@@ -352,7 +363,7 @@ public final class FileTransferHost: @unchecked Sendable {
         if sender.fullyAcknowledged {
             try sender.source.verifyUnchanged()
             stopDownload(sender, in: session)
-            try send(.downloadEOF(transferID: sender.id), to: session)
+            try send(.downloadEOF(transferID: sender.id, sha256: sender.checksum), to: session)
         } else if sender.available > 0, let traffic {
             guard !sender.pacingPending else { return }
             sender.pacingPending = true
