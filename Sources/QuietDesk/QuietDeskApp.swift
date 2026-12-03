@@ -1026,8 +1026,8 @@ struct DeskView: View {
         ZStack {
             if model.connected || immersive { Color.black } else { DeskPalette.insetBackground }
             CanvasView(canvas: model.canvas)
-                .opacity(model.connected && !model.managedIdleLocked ? 1 : 0)
-                .accessibilityHidden(model.managedIdleLocked)
+                .opacity(model.connected && !model.managedIdleCanvasCovered ? 1 : 0)
+                .accessibilityHidden(model.managedIdleCanvasCovered)
             if model.connected && model.managedIdleLocked {
                 VStack(alignment: .leading, spacing: 12) {
                     Label("组织会话已锁定", systemImage: "lock.fill")

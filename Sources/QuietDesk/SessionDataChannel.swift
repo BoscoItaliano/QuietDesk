@@ -27,6 +27,9 @@ final class SessionDataChannel: @unchecked Sendable {
     private var latestCursorPosition: CursorPosition?
     private var cursorFlushScheduled = false
     private var freshFrameToken: UUID?
+    private var freshFrameRequiresEnqueue = false
+    private var committedMediaStream: MediaStreamID?
+    private var preLockMediaStream: MediaStreamID?
     private var mediaFreshFrame: (stream: MediaStreamID, token: UUID?)?
     private var bytes = 0
     private var legacyBytes = 0
@@ -105,10 +108,19 @@ final class SessionDataChannel: @unchecked Sendable {
         let handler = lock.withLock { valid ? (reliableData ?? send) : nil }
         handler?(message)
     }
-    func expectFreshFrame(_ token: UUID?) { lock.withLock { if valid { freshFrameToken = token } } }
+    func expectFreshFrame(_ token: UUID?, requireEnqueue: Bool = false) {
+        lock.withLock {
+            guard valid else { return }
+            freshFrameToken = token
+            if requireEnqueue && !freshFrameRequiresEnqueue { preLockMediaStream = committedMediaStream }
+            freshFrameRequiresEnqueue = requireEnqueue
+        }
+    }
 
     func receive(_ message: Message) throws -> Bool {
-        let handlers = lock.withLock { (valid, video, acknowledgement, clipboard, freshFrameToken, media) }
+        let handlers = lock.withLock {
+            (valid, video, acknowledgement, clipboard, freshFrameRequiresEnqueue ? nil : freshFrameToken, media)
+        }
         guard handlers.0 else { return true }
         if handlers.5?(message) == true { return true }
         switch message.kind {
@@ -205,11 +217,16 @@ final class SessionDataChannel: @unchecked Sendable {
             if valid, header.isIDR { mediaFreshFrame = (header.stream, freshFrameToken) }
         }
     }
-    func mediaStreamCommitted(_ stream: MediaStreamID) {
+    func mediaStreamCommitted(_ stream: MediaStreamID, enqueued: Bool = false) {
         let token = lock.withLock { () -> UUID? in
-            guard valid, let received = mediaFreshFrame, received.stream == stream,
-                  received.token == freshFrameToken else { return nil }
-            return received.token
+            guard valid else { return nil }
+            if !enqueued { committedMediaStream = stream }
+            guard let received = mediaFreshFrame, received.stream == stream,
+                  let token = received.token, token == freshFrameToken,
+                  enqueued == freshFrameRequiresEnqueue,
+                  !enqueued || stream != preLockMediaStream else { return nil }
+            mediaFreshFrame = nil
+            return token
         }
         if let token { onFreshFrame(token) }
     }

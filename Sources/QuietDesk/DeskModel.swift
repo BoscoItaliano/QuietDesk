@@ -579,8 +579,10 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var sessionPauseWorking = false
     @Published private(set) var sessionPauseStatus = ""
     @Published private(set) var managedIdleLocked = false
+    @Published private(set) var managedIdleAwaitingFrame = false
+    var managedIdleCanvasCovered: Bool { managedIdleLocked || managedIdleAwaitingFrame }
     @Published private(set) var managedIdleRecoveryURL: URL?
-    var sessionInputSuspended: Bool { mode == .viewer && (managedIdleLocked || idlePolicy.isPaused || pauseTransmission.inputSuspended) }
+    var sessionInputSuspended: Bool { mode == .viewer && (managedIdleCanvasCovered || idlePolicy.isPaused || pauseTransmission.inputSuspended) }
     var remoteKeyboardNextStep: PermissionNextStep {
         .remoteKeyboard(connected: connected, reconnecting: reconnecting, canControl: canControl,
             livePermissionUpdates: mode == .host ? hostSession.controlStatusSubscribed : controlStatusUpdatesEnabled, supportsInputActions: supportsInputActions,
@@ -5309,6 +5311,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard let self, let peer, let viewer, self.peer === peer, self.viewerSession === viewer,
                       self.pauseTransmission.decodedFreshFrame(token: token) else { return }
                 self.dataChannel?.expectFreshFrame(nil)
+                if !self.managedIdleLocked { self.managedIdleAwaitingFrame = false }
                 viewer.pauseRequestTimeout?.cancel()
                 self.sessionPauseStatus = ""
                 self.freshFrameRequiredOnReconnect = false
@@ -5333,6 +5336,8 @@ final class DeskModel: ObservableObject, Identifiable {
         }, onHDRFailure: { [weak self, weak viewer] in
             guard let self, let viewer, self.viewerSession === viewer else { return }
             self.fallbackFromHDR()
+        }, clearRetainedImage: { [weak self] in
+            self?.managedIdleCanvasCovered == true
         })
         let media = try MediaSession.viewer(control: peer, key: target.key, host: viewer.transportHost ?? target.address, port: viewer.transportPort ?? target.port,
                                             settings: settings, udpEnabled: !effectiveMediaTCPOnly, relayRouting: relayRouting,
@@ -5377,6 +5382,9 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         viewer.media = media
         viewer.mediaReceiver = renderer
+        canvas.onMediaFrameEnqueued = { [weak channel] stream in
+            channel?.mediaStreamCommitted(stream, enqueued: true)
+        }
         canvas.onCursorPresentation = { [weak self, weak viewer] enabled, known in
             guard let self, let viewer, self.viewerSession === viewer else { return }
             self.cursorStatus = enabled ? (known ? "本地即时光标" : "本地即时光标 · 通用指针") : "视频光标"
@@ -6404,7 +6412,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard let self, let candidate, self.peer === candidate else { return }
                 do {
                     try self.handleViewer(message, peer: candidate)
-                    channel.expectFreshFrame(self.pauseTransmission.freshFrameToken)
+                    channel.expectFreshFrame(self.pauseTransmission.freshFrameToken, requireEnqueue: self.managedIdleAwaitingFrame)
                 } catch {
                     self.recordDiagnosticFailure(.connectionFailed, error: error)
                     candidate.close(error.localizedDescription, retryable: self.viewerSession.awaitingHostUpdate == nil)
@@ -7480,8 +7488,8 @@ final class DeskModel: ObservableObject, Identifiable {
         if let locked = permission.managedIdleLocked {
             let wasLocked = managedIdleLocked
             managedIdleLocked = locked
-            viewerSession.media?.setPaused(locked || pauseTransmission.appliedPaused)
             if locked {
+                managedIdleAwaitingFrame = true
                 if pauseTransmission.pending == nil { viewerSession.pauseRequestTimeout?.cancel() }
                 canvas.releaseControl()
                 managedIdleRecoveryURL = permission.managedRecovery.flatMap(managedIdleURL)
@@ -7496,6 +7504,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     sessionPauseStatus = "验证已完成，正在等待新的远端画面。"
                 }
             }
+            dataChannel?.expectFreshFrame(pauseTransmission.freshFrameToken, requireEnqueue: managedIdleAwaitingFrame)
+            viewerSession.media?.setPaused(locked || pauseTransmission.appliedPaused)
             publishSessionPause()
             updateClipboardSync()
             if !locked { sendNextSessionPause() }
@@ -7950,6 +7960,7 @@ final class DeskModel: ObservableObject, Identifiable {
             let result = try Wire.readJSON(SessionPauseResult.self, message.payload)
             let oldRequest = pauseTransmission.pending
             guard pauseTransmission.receive(result) else { return }
+            dataChannel?.expectFreshFrame(pauseTransmission.freshFrameToken, requireEnqueue: managedIdleAwaitingFrame)
             viewerSession.media?.setPaused(result.paused || managedIdleLocked)
             viewerSession.mediaQuality?.resetObservation(now: SessionClock.now)
             DiagnosticLog.shared.record(result.paused ? .sessionPaused : .sessionResumed, role: .viewer,
@@ -10372,6 +10383,7 @@ final class DeskModel: ObservableObject, Identifiable {
         keyboardShortcutOverride = nil
         applyKeyboardShortcutOverride()
         managedIdleLocked = false
+        managedIdleAwaitingFrame = false
         managedIdleRecoveryURL = nil
         let oldViewer = viewerSession
         oldViewer.extensions.end()

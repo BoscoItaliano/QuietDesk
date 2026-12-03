@@ -738,6 +738,7 @@ final class RemoteCanvas: NSView {
     var onToggleFullScreen: (() -> Void)?
     var onDecodedFormat: ((SessionDecodedColor, VideoCodec) -> Void)?
     var onCaptureFrame: (() -> Void)?
+    var onMediaFrameEnqueued: ((MediaStreamID) -> Void)?
     var canAcceptFileDrop: (([URL]) -> Bool)?
     var onDropFiles: (([URL]) -> Bool)?
     private(set) var isFileDropTargeted = false
@@ -1266,6 +1267,7 @@ final class RemoteCanvas: NSView {
 
     func makeMediaReceiver(diagnostics: PerformanceDiagnostics? = nil,
                            onAV1Failure: (@MainActor () -> Void)? = nil, onHDRFailure: (@MainActor () -> Void)? = nil,
+                           clearRetainedImage: @escaping @MainActor () -> Bool = { false },
                            makeDecoder: @escaping (PerformanceDiagnostics?) -> MediaCanvasDecoding = { VideoDecoder(diagnostics: $0) }) -> MediaCanvasReceiver {
         mediaReceiver?.stop()
         self.diagnostics = diagnostics
@@ -1278,7 +1280,7 @@ final class RemoteCanvas: NSView {
             self.screenshotCandidates.removeAll()
             self.annotationDisplayCandidates.removeAll()
             self.provedAnnotationGeometry = nil
-            if self.requiresDisplayWindowBinding { self.videoLayer.flushAndRemoveImage() }
+            if self.requiresDisplayWindowBinding || clearRetainedImage() { self.videoLayer.flushAndRemoveImage() }
             self.updateDisplayWindowCover()
             self.collaboration?.setCanvas(0)
         }, onAV1Failure: onAV1Failure, onHDRFailure: onHDRFailure) { [weak self] inbox in
@@ -1389,7 +1391,9 @@ final class RemoteCanvas: NSView {
         videoLayer.enqueue(sample)
         screenshotCandidates.append(image, at: SessionClock.uptime)
         if let codec = received.codec { onDecodedFormat?(hdr ? (useHDR ? .pq : .toneMappedPQ) : .sdr, codec) }
+        let firstEnqueueInStream = displayedFrame == nil
         displayedFrame = image
+        if firstEnqueueInStream, let displayStream { onMediaFrameEnqueued?(displayStream) }
         if (requiresDisplayWindowBinding || annotationDeclaration != nil || collaboration?.surfaceAvailable == true), displayStream != nil {
             if let last = annotationDisplayCandidates.last,
                CVPixelBufferGetWidth(last) != CVPixelBufferGetWidth(image)

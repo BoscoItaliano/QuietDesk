@@ -272,6 +272,7 @@ private struct RemoteCanvasChecks {
         var passed = 0, failed = 0
         func run(_ name: String, _ body: () throws -> Void) {
             if CommandLine.arguments.contains("--display-windows") && !name.hasPrefix("RWP32 ") { return }
+            if CommandLine.arguments.contains("--managed-idle") && !name.hasPrefix("Managed idle ") { return }
             do { try body(); passed += 1; print("PASS \(name)") }
             catch { failed += 1; print("FAIL \(name): \(error)") }
         }
@@ -1000,6 +1001,44 @@ private struct RemoteCanvasChecks {
             receiver.receive(try mediaFrame(stream: streams[0], id: 5, keyFrame: true)) { rejected.append($0) }
             receiver.receive(try mediaFrame(stream: .init(sessionID: UUID(), transportEpoch: 4, codecEpoch: 1), id: 6, keyFrame: true)) { rejected.append($0) }
             try require(rejected == [false, false] && probes.read().count == 3, "A stale epoch or different session allocated a decoder")
+        }
+
+        run("Managed idle recovery drops the retained sample and waits for canvas enqueue") {
+            let display = CanvasDisplayLayerProbe()
+            let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 300), videoLayer: display)
+            let probes = CanvasLocked<[CanvasDecoderProbe]>([])
+            var covered = false
+            var enqueued: [MediaStreamID] = []
+            canvas.onMediaFrameEnqueued = { enqueued.append($0) }
+            let receiver = canvas.makeMediaReceiver(clearRetainedImage: { covered }, makeDecoder: { _ in
+                let probe = CanvasDecoderProbe()
+                probes.update { $0.append(probe) }
+                return probe
+            })
+            defer { canvas.reset() }
+            let session = UUID()
+            let old = MediaStreamID(sessionID: session, transportEpoch: 1, codecEpoch: 1)
+            let next = MediaStreamID(sessionID: session, transportEpoch: 2, codecEpoch: 2)
+            let oldImage = try canvasPixel()
+            let newImage = try canvasPixel()
+            receiver.receive(try mediaFrame(stream: old, id: 1, keyFrame: true)) { _ in }
+            probes.read()[0].finish(1, .success(oldImage))
+            try require(receiver.commit(stream: old), "Initial stream did not commit")
+            drainCanvasDisplay()
+            try require(enqueued == [old] && display.displayedImage === oldImage, "Initial sample did not reach the native canvas")
+
+            covered = true
+            display.acceptsFrames = false
+            receiver.receive(try mediaFrame(stream: next, id: 1, keyFrame: true)) { _ in }
+            probes.read()[1].finish(1, .success(newImage))
+            try require(receiver.commit(stream: next), "Recovered stream did not commit")
+            drainCanvasDisplay()
+            try require(enqueued == [old] && display.displayedImage == nil,
+                        "Recovery exposed the retained image or completed while the layer was busy")
+            display.becomeReady(callbacks: 3)
+            drainCanvasDisplay()
+            try require(enqueued == [old, next] && display.displayedImage === newImage,
+                        "Recovery did not enqueue and signal the new image exactly once")
         }
 
         run("Recovery preserves the old image through failed candidates and display backpressure without clearing an unchanged cursor mode") {
