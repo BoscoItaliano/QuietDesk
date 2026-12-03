@@ -330,7 +330,12 @@ mod tests {
                 return 0;
             }
             let found = [ROWS, BODY, STATUS, PRIMARY, REMOVE, REFRESH].into_iter().all(|id| unsafe { GetDlgItem(Some(dialog), id).is_ok() });
-            let _ = unsafe { EndDialog(dialog, isize::from(found)) };
+            let mut title = [0u16; 32];
+            let mut close = [0u16; 16];
+            let title_len = unsafe { GetWindowTextW(dialog, &mut title) } as usize;
+            let close_len = unsafe { GetDlgItemTextW(dialog, IDCANCEL.0, &mut close) } as usize;
+            let labels_match = title[..title_len].iter().copied().eq("会后留言".encode_utf16()) && close[..close_len].iter().copied().eq("关闭".encode_utf16());
+            let _ = unsafe { EndDialog(dialog, isize::from(found && labels_match)) };
             1
         }
 

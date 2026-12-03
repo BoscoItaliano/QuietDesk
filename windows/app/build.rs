@@ -108,6 +108,10 @@ fn main() {
     println!("cargo:rustc-env=QUIETDESK_UPDATE_PUBLIC_KEYS_JSON={keys_json}");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let target = std::env::var("TARGET").expect("Cargo target");
+        println!("cargo:rerun-if-env-changed=RC");
+        println!("cargo:rerun-if-env-changed=RC_{target}");
+        println!("cargo:rerun-if-env-changed=RC_{}", target.replace('-', "_"));
         println!("cargo:rerun-if-changed=../../tailnet");
         println!("cargo:rerun-if-changed=../../account");
         let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {

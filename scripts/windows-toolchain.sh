@@ -25,13 +25,14 @@ export CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang
 export CXX_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang++
 export AR_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-llvm-ar
 export RANLIB_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-llvm-ranlib
-export RC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-windres
+# embed-resource passes the UTF-8 input code page to llvm-rc for app.rc.
+export RC_x86_64_pc_windows_gnullvm="$toolchain_directory/bin/llvm-rc"
 export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=aarch64-w64-mingw32-clang
 export CC_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-clang
 export CXX_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-clang++
 export AR_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-llvm-ar
 export RANLIB_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-llvm-ranlib
-export RC_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-windres
+export RC_aarch64_pc_windows_gnullvm="$toolchain_directory/bin/llvm-rc"
 # libopus 1.6.1 guards NEON prototype declarations behind OPUS_ARM_MAY_HAVE_NEON_INTR even when OPUS_PRESUME_NEON is on without RTCD.
 export CFLAGS_aarch64_pc_windows_gnullvm="-DOPUS_ARM_MAY_HAVE_NEON_INTR -DOPUS_ARM_MAY_HAVE_NEON"
 export CARGO_TARGET_DIR="${QUIETDESK_WINDOWS_TARGET_DIR:-$PWD/work/windows-build/target}"
