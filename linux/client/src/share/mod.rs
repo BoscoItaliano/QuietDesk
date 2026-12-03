@@ -3,7 +3,7 @@ mod platform;
 
 use crate::Result;
 use native::*;
-use platform::{Platform, Screen};
+use platform::{Platform, Portal, Screen, Source};
 use quietdesk_core::{
     PairingKey,
     host::{self, HostCommand, HostEvent, HostOptions},
@@ -32,13 +32,10 @@ const CHECK_SESSION: Duration = Duration::from_millis(100);
 struct Login(NonNull<c_void>);
 
 impl Login {
-    fn open() -> Result<Self> {
-        NonNull::new(unsafe { qd_login_open() })
+    fn open(wayland: bool) -> Result<Self> {
+        NonNull::new(unsafe { qd_login_open(i32::from(wayland)) })
             .map(Self)
-            .ok_or_else(|| {
-                "Sharing requires an unlocked, active local X11 login with a verified display"
-                    .into()
-            })
+            .ok_or_else(|| "Sharing requires an unlocked, active local graphical login".into())
     }
 
     fn status(&self) -> Option<DesktopWait> {
@@ -61,10 +58,10 @@ impl Drop for Login {
 struct Panel(NonNull<c_void>);
 
 impl Panel {
-    fn open() -> Result<Self> {
-        NonNull::new(unsafe { qd_panel_open() })
+    fn open(wayland: bool) -> Result<Self> {
+        NonNull::new(unsafe { qd_panel_open(i32::from(wayland)) })
             .map(Self)
-            .ok_or_else(|| "Could not open the local X11 sharing panel".into())
+            .ok_or_else(|| "Could not open the local sharing panel".into())
     }
 
     fn poll(&self) -> i32 {
@@ -95,7 +92,7 @@ async fn action(panel: &Panel, status: &impl Fn() -> Option<DesktopWait>) -> Res
     loop {
         if time::Instant::now() >= session_check {
             if status().is_some() {
-                return Err("The current X11 login is no longer available".into());
+                return Err("The current desktop login is no longer available".into());
             }
             session_check = time::Instant::now() + CHECK_SESSION;
         }
@@ -109,14 +106,27 @@ async fn action(panel: &Panel, status: &impl Fn() -> Option<DesktopWait>) -> Res
 
 pub fn run(bind: Option<&str>) -> Result<()> {
     let address: SocketAddr = bind.unwrap_or("0.0.0.0:9999").parse()?;
-    let login = Login::open()?;
-    let screen = Screen::open()?;
-    screen.size()?;
-    let panel = Panel::open()?;
+    let wayland = std::env::var_os("XDG_SESSION_TYPE").is_some_and(|value| value == "wayland")
+        || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let login = Login::open(wayland)?;
+    let portal = wayland.then(|| Arc::new(Portal::open()));
+    let source = if let Some(portal) = &portal {
+        if let Some(error) = portal.status() {
+            return Err(error.into());
+        }
+        Source::Wayland(portal.clone())
+    } else {
+        let source = Source::X11(Screen::open()?);
+        source.size()?;
+        source
+    };
+    let panel = Panel::open(wayland)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(share(address, &panel, screen, || login.status()))
+        .block_on(share(address, &panel, source, portal.as_ref(), || {
+            login.status()
+        }))
 }
 
 async fn authenticated_connection(
@@ -135,7 +145,8 @@ async fn authenticated_connection(
 async fn share(
     address: SocketAddr,
     panel: &Panel,
-    screen: Screen,
+    source: Source,
+    portal: Option<&Arc<Portal>>,
     status: impl Fn() -> Option<DesktopWait>,
 ) -> Result<()> {
     if action(panel, &status).await? != 1 || status().is_some() {
@@ -159,7 +170,10 @@ async fn share(
             result.map_err(|_| "The pairing code expired")??,
     };
 
-    let can_control = screen.supports_control();
+    let can_control = match &source {
+        Source::X11(screen) => screen.supports_control(),
+        Source::Wayland(portal) => portal.supports_control(),
+    };
     panel.show(
         2,
         &format!(
@@ -177,19 +191,58 @@ async fn share(
         _ => return Ok(()),
     };
     if status().is_some() {
-        return Err("The current X11 login is no longer available".into());
+        return Err("The current desktop login is no longer available".into());
     }
 
-    let monitor_screen = Screen::open()?;
-    let mut size = monitor_screen.size()?;
+    let allow_control = if let Some(portal) = portal {
+        panel.show(
+            6,
+            "Choose what to share in the desktop dialog. Close this panel to cancel.",
+            false,
+        );
+        portal.start(allow_control);
+        let ready = time::timeout(Duration::from_secs(90), async {
+            loop {
+                if panel.poll() == 5 || status().is_some() {
+                    return Ok::<_, Box<dyn std::error::Error>>(false);
+                }
+                if let Some(error) = portal.status() {
+                    return Err(error.into());
+                }
+                if source.size().is_ok() {
+                    return Ok(true);
+                }
+                time::sleep(TICK).await;
+            }
+        })
+        .await
+        .map_err(|_| "Screen selection or PipeWire startup timed out")??;
+        if !ready {
+            return Ok(());
+        }
+        portal.input_enabled()
+    } else {
+        allow_control
+    };
+    let monitor_source = match portal {
+        Some(portal) => Source::Wayland(portal.clone()),
+        None => Source::X11(Screen::open()?),
+    };
+    let mut size = monitor_source.size()?;
     let (peer, incoming) = peer::spawn(stream, peer::PeerConfig::default());
     let retiring_peer = peer.clone();
     let (commands, command_queue) = mpsc::unbounded_channel();
     let (desktop, desktop_status) = watch::channel(None);
     let input_allowed = Arc::new(AtomicBool::new(allow_control));
-    let mut platform = Platform::new(screen, desktop_status, input_allowed.clone());
+    let name = if portal.is_some() {
+        "QuietDesk Wayland"
+    } else {
+        "QuietDesk X11"
+    }
+    .into();
+    let mut platform = Platform::new(source, desktop_status, input_allowed.clone());
     let options = HostOptions {
-        name: "QuietDesk X11".into(),
+        name,
         device_id: None,
         allow_control,
         clipboard: false,
@@ -218,13 +271,22 @@ async fn share(
                 }
                 _ => {}
             }
-            if time::Instant::now() >= next_check {
+            let portal_failure = portal.and_then(|portal| portal.status());
+            if portal_failure.is_some() || time::Instant::now() >= next_check {
                 let mut wait = status();
+                if let Some(error) = portal_failure {
+                    eprintln!("QuietDesk: {error}");
+                    wait = wait.or(Some(DesktopWait::Unavailable));
+                }
                 if wait.is_none() {
-                    match monitor_screen.size() {
+                    match monitor_source.size() {
                         Ok(current) if current != size => {
-                            size = current;
-                            let _ = commands.send(HostCommand::RefreshDisplays);
+                            if portal.is_some() {
+                                wait = Some(DesktopWait::Unavailable);
+                            } else {
+                                size = current;
+                                let _ = commands.send(HostCommand::RefreshDisplays);
+                            }
                         }
                         Ok(_) => {}
                         Err(_) => wait = Some(DesktopWait::Unavailable),
@@ -233,6 +295,9 @@ async fn share(
                 if wait.is_some() {
                     input_allowed.store(false, Ordering::Release);
                     let _ = desktop.send(wait);
+                    if let Some(portal) = portal {
+                        portal.cancel();
+                    }
                     break;
                 }
                 next_check = time::Instant::now() + CHECK_SESSION;
@@ -242,11 +307,15 @@ async fn share(
         std::future::pending::<()>().await;
     };
     let reason = tokio::select! {
+        biased;
+        () = monitor => unreachable!("monitor remains alive while the host cleans up"),
         reason = host::run(peer, incoming, &mut platform, options, command_queue, |event| {
             if event == HostEvent::ControlPermission(false) { panel.show(3, &detail, false); }
         }) => reason,
-        () = monitor => unreachable!("monitor remains alive while the host cleans up"),
     };
+    if let Some(portal) = portal {
+        portal.cancel();
+    }
     // This short-lived runtime must give the shared peer time to send its termination notice.
     if time::timeout(Duration::from_millis(250), retiring_peer.finished())
         .await

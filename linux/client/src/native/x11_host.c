@@ -13,6 +13,7 @@
 typedef struct {
     char *id, *path;
     sd_bus *bus;
+    int interrupted;
 } Login;
 
 void qd_login_free(Login *login) {
@@ -23,8 +24,41 @@ void qd_login_free(Login *login) {
     free(login);
 }
 
+static int session_changed(sd_bus_message *message, void *data, sd_bus_error *error) {
+    (void)error;
+    Login *login = data;
+    if (sd_bus_message_is_signal(message, "org.freedesktop.login1.Session", "Lock")) {
+        login->interrupted = 3;
+        return 0;
+    }
+    const char *interface;
+    if (sd_bus_message_read(message, "s", &interface) <= 0 ||
+        strcmp(interface, "org.freedesktop.login1.Session")) return 0;
+    if (sd_bus_message_enter_container(message, 'a', "{sv}") <= 0) return 0;
+    while (sd_bus_message_enter_container(message, 'e', "sv") > 0) {
+        const char *key;
+        int value;
+        if (sd_bus_message_read(message, "s", &key) <= 0) break;
+        if ((!strcmp(key, "Active") || !strcmp(key, "LockedHint")) &&
+            sd_bus_message_enter_container(message, 'v', "b") > 0) {
+            if (sd_bus_message_read(message, "b", &value) <= 0) break;
+            if (!strcmp(key, "LockedHint") && value) login->interrupted = 3;
+            if (!strcmp(key, "Active") && !value) login->interrupted = 2;
+            if (sd_bus_message_exit_container(message) < 0) break;
+        } else if (sd_bus_message_skip(message, "v") < 0) break;
+        if (sd_bus_message_exit_container(message) < 0) break;
+    }
+    return 0;
+}
+
 // 0 = available, 1 = session gone, 2 = inactive, 3 = locked, 4 = cannot verify.
 int qd_login_status(Login *login) {
+    for (int i = 0; i < 32 && !login->interrupted; ++i) {
+        int pending = sd_bus_process(login->bus, NULL);
+        if (pending < 0) return 4;
+        if (!pending) break;
+    }
+    if (login->interrupted) return login->interrupted;
     char *state = NULL;
     if (sd_session_get_state(login->id, &state) < 0) return 1;
     int available = !strcmp(state, "active") ? 0 : !strcmp(state, "closing") ? 1 : 2;
@@ -42,9 +76,10 @@ static int matches_display(const char *id, const char *display) {
     uid_t uid;
     int matches = sd_session_get_uid(id, &uid) >= 0 && uid == getuid()
         && sd_session_is_remote(id) == 0
-        && sd_session_is_active(id) > 0
-        && sd_session_get_type(id, &type) >= 0 && !strcmp(type, "x11")
-        && sd_session_get_display(id, &registered) >= 0 && !strcmp(registered, display);
+        && sd_session_get_type(id, &type) >= 0
+        && (display ? sd_session_is_active(id) > 0 && !strcmp(type, "x11")
+            && sd_session_get_display(id, &registered) >= 0 && !strcmp(registered, display)
+            : !strcmp(type, "wayland"));
     free(registered);
     free(type);
     return matches;
@@ -52,7 +87,7 @@ static int matches_display(const char *id, const char *display) {
 
 static char *login_for_display(const char *display) {
     char *id = NULL;
-    if (sd_pid_get_session(0, &id) >= 0) {
+    if (display && sd_pid_get_session(0, &id) >= 0) {
         if (matches_display(id, display)) return id;
         free(id);
         return NULL;
@@ -60,7 +95,7 @@ static char *login_for_display(const char *display) {
 
     // Launchers in the same user's systemd app scope may have no PID session.
     char **sessions = NULL;
-    int count = sd_uid_get_sessions(getuid(), 1, &sessions);
+    int count = sd_uid_get_sessions(getuid(), display != NULL, &sessions);
     int matches = 0;
     for (int i = 0; i < count; ++i) {
         if (matches_display(sessions[i], display) && ++matches == 1)
@@ -68,16 +103,22 @@ static char *login_for_display(const char *display) {
         free(sessions[i]);
     }
     free(sessions);
-    if (matches == 1) return id;
+    if (matches == 1) {
+        char *process_session = NULL;
+        int has_session = sd_pid_get_session(0, &process_session) >= 0;
+        int expected = !has_session || !strcmp(process_session, id);
+        free(process_session);
+        if (expected) return id;
+    }
     free(id);
     return NULL;
 }
 
-Login *qd_login_open(void) {
+Login *qd_login_open(int wayland) {
     if (!getuid() || getuid() != geteuid()) return NULL;
-    const char *display = getenv("DISPLAY");
-    if (!display || display[0] != ':' || !display[1] ||
-        display[1 + strspn(display + 1, "0123456789")] != '\0') return NULL;
+    const char *display = wayland ? NULL : getenv("DISPLAY");
+    if (!wayland && (!display || display[0] != ':' || !display[1] ||
+        display[1 + strspn(display + 1, "0123456789")] != '\0')) return NULL;
 
     Login *login = calloc(1, sizeof(*login));
     if (!login) return NULL;
@@ -93,7 +134,12 @@ Login *qd_login_open(void) {
         && sd_bus_call_method(login->bus, "org.freedesktop.login1", "/org/freedesktop/login1",
             "org.freedesktop.login1.Manager", "GetSession", NULL, &reply, "s", login->id) >= 0
         && sd_bus_message_read(reply, "o", &path) > 0
-        && (login->path = strdup(path)) && qd_login_status(login) == 0;
+        && (login->path = strdup(path))
+        && (!wayland || (sd_bus_match_signal(login->bus, NULL, "org.freedesktop.login1", path,
+                "org.freedesktop.login1.Session", "Lock", session_changed, login) >= 0
+            && sd_bus_match_signal(login->bus, NULL, "org.freedesktop.login1", path,
+                "org.freedesktop.DBus.Properties", "PropertiesChanged", session_changed, login) >= 0))
+        && qd_login_status(login) == 0;
     sd_bus_message_unref(reply);
     if (valid) return login;
     qd_login_free(login);
@@ -188,17 +234,17 @@ void qd_encoder_free(Encoder *encoder) {
     free(encoder);
 }
 
-Encoder *qd_encoder_open(uint32_t size, int width, int height, int fps, int mbps) {
+Encoder *qd_encoder_open(uint32_t size, int width, int height, int fps, int mbps, int portal) {
     const AVCodec *codec = avcodec_find_encoder_by_name("libx264");
     if (!codec) return NULL;
     Encoder *encoder = calloc(1, sizeof(*encoder));
     if (!encoder) return NULL;
-    encoder->screen = qd_screen_open();
+    if (!portal) encoder->screen = qd_screen_open();
     encoder->context = avcodec_alloc_context3(codec);
     encoder->frame = av_frame_alloc();
     encoder->packet = av_packet_alloc();
     encoder->size = size;
-    if (!encoder->screen || !encoder->context || !encoder->frame || !encoder->packet) goto fail;
+    if ((!portal && !encoder->screen) || !encoder->context || !encoder->frame || !encoder->packet) goto fail;
     AVCodecContext *ctx = encoder->context;
     ctx->width = width;
     ctx->height = height;
@@ -228,6 +274,23 @@ fail:
     return NULL;
 }
 
+int qd_encoder_pixels(Encoder *encoder, int key, const uint8_t *pixels, int pitch,
+                      const uint8_t **bytes) {
+    const uint8_t *source[] = {pixels};
+    int stride[] = {pitch};
+    int height = encoder->size & 0xffff;
+    if (av_frame_make_writable(encoder->frame) < 0 ||
+        sws_scale(encoder->scale, source, stride, 0, height,
+                  encoder->frame->data, encoder->frame->linesize) != encoder->frame->height) return -1;
+    encoder->frame->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    encoder->frame->pts = encoder->pts++;
+    av_packet_unref(encoder->packet);
+    if (avcodec_send_frame(encoder->context, encoder->frame) < 0 ||
+        avcodec_receive_packet(encoder->context, encoder->packet) < 0) return -1;
+    *bytes = encoder->packet->data;
+    return encoder->packet->size;
+}
+
 // A resize discards the frame and leaves the recovery transaction to the shared host.
 int qd_encoder_frame(Encoder *encoder, int key, const uint8_t **bytes) {
     Screen *screen = encoder->screen;
@@ -242,21 +305,9 @@ int qd_encoder_frame(Encoder *encoder, int key, const uint8_t **bytes) {
         free(image);
         return 0;
     }
-    int ok = image && xcb_get_image_data_length(image) == 4 * width * height
-        && av_frame_make_writable(encoder->frame) >= 0;
-    if (ok) {
-        const uint8_t *source[] = {xcb_get_image_data(image)};
-        int stride[] = {width * 4};
-        ok = sws_scale(encoder->scale, source, stride, 0, height,
-            encoder->frame->data, encoder->frame->linesize) == encoder->frame->height;
-    }
+    int result = -1;
+    if (image && xcb_get_image_data_length(image) == 4 * width * height)
+        result = qd_encoder_pixels(encoder, key, xcb_get_image_data(image), width * 4, bytes);
     free(image);
-    if (!ok) return -1;
-    encoder->frame->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-    encoder->frame->pts = encoder->pts++;
-    av_packet_unref(encoder->packet);
-    if (avcodec_send_frame(encoder->context, encoder->frame) < 0 ||
-        avcodec_receive_packet(encoder->context, encoder->packet) < 0) return -1;
-    *bytes = encoder->packet->data;
-    return encoder->packet->size;
+    return result;
 }

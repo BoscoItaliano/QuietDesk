@@ -10,7 +10,7 @@ use quietdesk_core::{
 };
 use std::{
     collections::BTreeSet,
-    ffi::c_void,
+    ffi::{CStr, c_void},
     num::NonZeroU32,
     ptr::{self, NonNull},
     sync::{
@@ -39,20 +39,8 @@ impl Screen {
             .ok_or_else(|| DeskError::platform("No supported X11 display is available"))
     }
 
-    pub fn size(&self) -> Result<u32> {
-        let size = unsafe { qd_screen_size(self.0.as_ptr()) };
-        let (width, height) = dimensions(size);
-        if width < 2
-            || height < 2
-            || width > 8192
-            || height > 8192
-            || (width as usize) * (height as usize) > StreamSettings::MAXIMUM_PIXELS
-        {
-            return Err(DeskError::platform(
-                "No supported X11 screen size is available",
-            ));
-        }
-        Ok(size)
+    fn size(&self) -> u32 {
+        unsafe { qd_screen_size(self.0.as_ptr()) }
     }
 
     pub fn supports_control(&self) -> bool {
@@ -67,6 +55,109 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         unsafe { qd_screen_free(self.0.as_ptr()) }
+    }
+}
+
+pub struct Portal(NonNull<c_void>, AtomicBool);
+
+// The GTK thread owns D-Bus and pipeline lifecycle. The capture worker only
+// pulls from the appsink, which supports cross-thread pulls. The main Arc
+// outlives the capture worker and the pipeline is immutable after creation.
+unsafe impl Send for Portal {}
+unsafe impl Sync for Portal {}
+
+impl Portal {
+    pub fn open() -> Self {
+        Self(
+            NonNull::new(unsafe { qd_portal_open() }).expect("GLib allocation"),
+            AtomicBool::new(false),
+        )
+    }
+
+    pub fn status(&self) -> Option<&'static str> {
+        if self.1.load(Ordering::Acquire) {
+            return Some("The PipeWire capture format changed or encoding failed");
+        }
+        let message = unsafe { qd_portal_poll(self.0.as_ptr()) };
+        if message.is_null() {
+            None
+        } else {
+            // The portal adapter returns only static error strings.
+            Some(
+                unsafe { CStr::from_ptr(message) }
+                    .to_str()
+                    .expect("portal error text"),
+            )
+        }
+    }
+
+    pub fn supports_control(&self) -> bool {
+        unsafe { qd_portal_control(self.0.as_ptr()) != 0 }
+    }
+
+    pub fn input_enabled(&self) -> bool {
+        unsafe { qd_portal_input_enabled(self.0.as_ptr()) != 0 }
+    }
+
+    pub fn start(&self, control: bool) {
+        unsafe { qd_portal_start(self.0.as_ptr(), i32::from(control)) }
+    }
+
+    pub fn cancel(&self) {
+        unsafe { qd_portal_cancel(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for Portal {
+    fn drop(&mut self) {
+        unsafe { qd_portal_free(self.0.as_ptr()) }
+    }
+}
+
+pub enum Source {
+    X11(Screen),
+    Wayland(Arc<Portal>),
+}
+
+impl Source {
+    pub fn size(&self) -> Result<u32> {
+        let size = match self {
+            Self::X11(screen) => screen.size(),
+            Self::Wayland(portal) => unsafe { qd_portal_size(portal.0.as_ptr()) },
+        };
+        let (width, height) = dimensions(size);
+        if width < 2
+            || height < 2
+            || width > 8192
+            || height > 8192
+            || (width as usize) * (height as usize) > StreamSettings::MAXIMUM_PIXELS
+        {
+            return Err(DeskError::platform(
+                "No supported capture size is available",
+            ));
+        }
+        Ok(size)
+    }
+
+    fn send(&self, kind: u8, detail: u8, x: f64, y: f64, canvas: (u32, u32)) -> bool {
+        match self {
+            Self::X11(screen) => screen.send(
+                kind,
+                detail,
+                (x * f64::from(canvas.0.saturating_sub(1))).round() as i16,
+                (y * f64::from(canvas.1.saturating_sub(1))).round() as i16,
+            ),
+            Self::Wayland(portal) => unsafe {
+                qd_portal_input(portal.0.as_ptr(), kind, detail, x, y) != 0
+            },
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::X11(_) => "X11 desktop",
+            Self::Wayland(_) => "Wayland portal source",
+        }
     }
 }
 
@@ -101,7 +192,7 @@ impl Drop for Capture {
 }
 
 pub struct Platform {
-    screen: Screen,
+    source: Source,
     desktop: watch::Receiver<Option<DesktopWait>>,
     input_allowed: Arc<AtomicBool>,
     pressed: BTreeSet<(u8, u8)>,
@@ -114,12 +205,12 @@ pub struct Platform {
 
 impl Platform {
     pub fn new(
-        screen: Screen,
+        source: Source,
         desktop: watch::Receiver<Option<DesktopWait>>,
         input_allowed: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            screen,
+            source,
             desktop,
             input_allowed,
             pressed: BTreeSet::new(),
@@ -136,7 +227,10 @@ impl Platform {
         if !down && !self.pressed.contains(&key) {
             return true;
         }
-        if !self.screen.send(kind + u8::from(!down), detail, 0, 0) {
+        if !self
+            .source
+            .send(kind + u8::from(!down), detail, 0.0, 0.0, (0, 0))
+        {
             return false;
         }
         if down {
@@ -228,20 +322,20 @@ impl HostPlatform for Platform {
     }
 
     fn canvas_available(&self) -> bool {
-        self.screen.size().ok() == self.canvas
+        self.source.size().ok() == self.canvas
     }
 
     fn display_size(&mut self) -> Result<(u32, u32)> {
-        self.screen.size().map(dimensions)
+        self.source.size().map(dimensions)
     }
 
     async fn displays(&mut self) -> Result<Option<HostDisplays>> {
-        let size = self.screen.size()?;
+        let size = self.source.size()?;
         let (width, height) = dimensions(size);
         Ok(Some(HostDisplays {
             displays: vec![RemoteDisplayInfo::new(
                 DISPLAY_ID,
-                "X11 desktop",
+                self.source.name(),
                 width,
                 height,
                 true,
@@ -271,9 +365,9 @@ impl HostPlatform for Platform {
             capture.signals.stop.store(true, Ordering::Release);
             (&mut capture.task)
                 .await
-                .map_err(|_| DeskError::platform("X11 capture worker stopped"))?;
+                .map_err(|_| DeskError::platform("Capture worker stopped"))?;
         }
-        let size = self.screen.size()?;
+        let size = self.source.size()?;
         let (source_width, source_height) = dimensions(size);
         let (width, height) = settings.dimensions(source_width, source_height);
         let signals = Arc::new(CaptureSignals {
@@ -284,6 +378,10 @@ impl HostPlatform for Platform {
         let worker = signals.clone();
         let desktop = self.desktop.clone();
         let (opened, ready) = tokio::sync::oneshot::channel();
+        let portal = match &self.source {
+            Source::X11(_) => None,
+            Source::Wayland(portal) => Some(portal.clone()),
+        };
         let task = tokio::task::spawn_blocking(move || {
             let native = NonNull::new(unsafe {
                 qd_encoder_open(
@@ -292,6 +390,7 @@ impl HostPlatform for Platform {
                     height as i32,
                     settings.frames_per_second as i32,
                     settings.megabits as i32,
+                    i32::from(portal.is_some()),
                 )
             })
             .map(Encoder);
@@ -308,9 +407,24 @@ impl HostPlatform for Platform {
                 if !worker.paused.load(Ordering::Acquire) && frames.has_credit() {
                     let key = worker.key.swap(false, Ordering::AcqRel);
                     let mut bytes = ptr::null();
-                    let len =
-                        unsafe { qd_encoder_frame(encoder.0.as_ptr(), i32::from(key), &mut bytes) };
+                    let len = unsafe {
+                        match &portal {
+                            Some(portal) => qd_portal_frame(
+                                portal.0.as_ptr(),
+                                encoder.0.as_ptr(),
+                                size,
+                                i32::from(key),
+                                &mut bytes,
+                            ),
+                            None => {
+                                qd_encoder_frame(encoder.0.as_ptr(), i32::from(key), &mut bytes)
+                            }
+                        }
+                    };
                     if len < 0 {
+                        if let Some(portal) = &portal {
+                            portal.1.store(true, Ordering::Release);
+                        }
                         return;
                     }
                     if len > 0 {
@@ -336,7 +450,7 @@ impl HostPlatform for Platform {
         });
         self.capture = Some(Capture { signals, task });
         if ready.await != Ok(true) {
-            return Err(DeskError::platform("X11 H.264 capture is unavailable"));
+            return Err(DeskError::platform("H.264 capture is unavailable"));
         }
         self.canvas = Some(size);
         self.generation = self.generation.wrapping_add(1).max(1);
@@ -374,20 +488,18 @@ impl HostPlatform for Platform {
         let Some(canvas) = self.canvas else {
             return false;
         };
-        if self.screen.size().ok() != Some(canvas) {
+        if self.source.size().ok() != Some(canvas) {
             return false;
         }
-        let (width, height) = dimensions(canvas);
+        let size = dimensions(canvas);
         operations.iter().all(|operation| match *operation {
             InjectOp::Key { key, down } => {
                 keycode(key).is_none_or(|code| self.press(KEY_PRESS, code, down))
             }
-            InjectOp::Move { x, y } => self.screen.send(
-                MOTION_NOTIFY,
-                0,
-                (x.clamp(0.0, 1.0) * f64::from(width - 1)).round() as i16,
-                (y.clamp(0.0, 1.0) * f64::from(height - 1)).round() as i16,
-            ),
+            InjectOp::Move { x, y } => {
+                self.source
+                    .send(MOTION_NOTIFY, 0, x.clamp(0.0, 1.0), y.clamp(0.0, 1.0), size)
+            }
             InjectOp::Button { button, down } => self.press(
                 BUTTON_PRESS,
                 match button {
@@ -409,7 +521,7 @@ impl HostPlatform for Platform {
 
     fn release_input(&mut self, _operations: &[InjectOp]) {
         for (kind, detail) in std::mem::take(&mut self.pressed) {
-            self.screen.send(kind + 1, detail, 0, 0);
+            self.source.send(kind + 1, detail, 0.0, 0.0, (0, 0));
         }
         self.wheel = (0, 0);
     }

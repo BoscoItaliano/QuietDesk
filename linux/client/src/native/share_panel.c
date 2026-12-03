@@ -46,12 +46,12 @@ static GtkWidget *button(Panel *panel, GtkWidget *box, const char *label, int ac
 }
 
 void qd_panel_state(Panel *panel, int state, const char *details, int can_control) {
-    const char *titles[] = {"Share this X11 desktop", "Waiting for a viewer",
+    const char *titles[] = {"Share this desktop", "Waiting for a viewer",
         "Approve screen sharing?", "Sharing screen · View only", "Sharing screen · Keyboard and mouse enabled",
-        "Sharing stopped"};
+        "Sharing stopped", "Waiting for desktop permission"};
     gtk_label_set_text(GTK_LABEL(panel->title), titles[state]);
     gtk_label_set_text(GTK_LABEL(panel->details), details);
-    const char *end_labels[] = {"Close", "Stop waiting", "Deny", "Stop sharing", "Stop sharing", "Close"};
+    const char *end_labels[] = {"Close", "Stop waiting", "Deny", "Stop sharing", "Stop sharing", "Close", "Cancel"};
     gtk_button_set_label(GTK_BUTTON(panel->end), end_labels[state]);
     gtk_widget_set_visible(panel->start, state == 0);
     gtk_widget_set_visible(panel->view, state == 2);
@@ -59,13 +59,13 @@ void qd_panel_state(Panel *panel, int state, const char *details, int can_contro
     gtk_widget_set_visible(panel->downgrade, state == 4);
 }
 
-Panel *qd_panel_open(void) {
+Panel *qd_panel_open(int wayland) {
     struct sigaction action = {0};
     action.sa_handler = request_stop;
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL) ||
         sigaction(SIGHUP, &action, NULL)) return NULL;
-    gdk_set_allowed_backends("x11");
+    gdk_set_allowed_backends(wayland ? "wayland" : "x11");
     if (!gtk_init_check(NULL, NULL)) return NULL;
     Panel *panel = calloc(1, sizeof(*panel));
     if (!panel) return NULL;
@@ -104,7 +104,7 @@ Panel *qd_panel_open(void) {
 }
 
 int qd_panel_poll(Panel *panel) {
-    for (int i = 0; i < 32 && gtk_events_pending(); i++) gtk_main_iteration_do(FALSE);
+    for (int i = 0; i < 32 && g_main_context_iteration(NULL, FALSE); i++) {}
     int action = stop_requested ? 5 : panel->action;
     if (action != 5) panel->action = 0;
     return action;

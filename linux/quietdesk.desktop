@@ -8,5 +8,5 @@ Categories=Network;RemoteAccess;
 Actions=Share;
 
 [Desktop Action Share]
-Name=Share this X11 desktop
+Name=Share this desktop
 Exec=quietdesk share
