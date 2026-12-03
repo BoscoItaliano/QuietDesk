@@ -55,10 +55,11 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 			}
 		}
 		if policy.DataRules != nil {
-			if req.DataRulesCapability != wire.OrganizationDataRulesCapability {
+			if req.DataRulesCapability != wire.OrganizationDataRulesCapability ||
+				(policy.DataRules.IdleLockSeconds != 0 && req.IdleLockCapability != wire.OrganizationIdleLockCapability) {
 				return viewerPolicyUnsupported()
 			}
-			if err := requireDataRulesViewer(ctx, tx, actor.DeviceUUID); err != nil {
+			if err := requireDataRulesViewer(ctx, tx, actor.DeviceUUID, policy.DataRules.IdleLockSeconds != 0); err != nil {
 				return err
 			}
 		}
@@ -117,6 +118,9 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.OrganizationGrantCheck) (wire.OrganizationGrantLease, error) {
 	var lease wire.OrganizationGrantLease
 	claim := req.Token != ""
+	if req.IdleChallenge != "" && (claim || !wire.ValidUUID(req.IdleChallenge)) {
+		return lease, invalid()
+	}
 	if req.Action != wire.OrganizationDesktopAction ||
 		claim && (req.ID != "" || !wire.ValidUUID(req.SubjectAccount) || !wire.ValidDeviceUUID(req.SubjectDevice)) ||
 		!claim && (!wire.ValidUUID(req.ID) || req.SubjectAccount != "" || req.SubjectDevice != "") {
@@ -135,6 +139,9 @@ func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.Org
 	} else {
 		query += "id=? AND claimed_at IS NOT NULL"
 		args = append(args, req.ID)
+		if req.IdleChallenge != "" {
+			query += " AND NOT EXISTS(SELECT 1 FROM audit WHERE action='organization.session.ended' AND correlation_id=organization_grants.id)"
+		}
 	}
 	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		if err := auth.RequireActive(ctx, tx, actor); err != nil {
@@ -178,6 +185,14 @@ func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.Org
 				return grantDenied()
 			}
 			actor.IP = ""
+		} else if req.IdleChallenge != "" {
+			principal, err := Principal(ctx, tx, org, account)
+			if err != nil {
+				return err
+			}
+			if !principal.Role.Manages() {
+				return grantDenied()
+			}
 		}
 		lease.RemainingMillis = time.Unix(lease.ExpiresAt, 0).Sub(now).Milliseconds()
 		if lease.RemainingMillis <= 0 || lease.RemainingMillis > wire.OrganizationGrantSeconds*1000 {
@@ -189,13 +204,13 @@ func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		}
 		supportsRules := req.DataRulesCapability == wire.OrganizationDataRulesCapability && req.PolicyCapability == wire.OrganizationPolicyCapability
 		if policy.DataRules != nil {
-			if !supportsRules {
+			if !supportsRules || (policy.DataRules.IdleLockSeconds != 0 && req.IdleLockCapability != wire.OrganizationIdleLockCapability) {
 				return policyUnsupported()
 			}
 			if err := rejectUnsupportedManagedHost(ctx, tx, org, actor.DeviceUUID); err != nil {
 				return err
 			}
-			if err := requireDataRulesViewer(ctx, tx, device); err != nil {
+			if err := requireDataRulesViewer(ctx, tx, device, policy.DataRules.IdleLockSeconds != 0); err != nil {
 				return err
 			}
 			if policy.DataRules.VerifyViewer {
@@ -208,6 +223,17 @@ func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.Org
 			lease.Policy = &policy
 		} else if policy.DenyControl || policy.RequireWatermark || policy.DataRules != nil {
 			return policyUnsupported()
+		}
+		if req.IdleChallenge != "" {
+			if policy.DataRules == nil || policy.DataRules.IdleLockSeconds == 0 {
+				return grantDenied()
+			}
+			lease.IdleVerified, err = s.checkIdleLock(ctx, tx, lease.ID, req.IdleChallenge, lease.ExpiresAt, auth.Actor{AccountID: account, DeviceUUID: device})
+			if err == nil && !lease.IdleVerified {
+				lease.IdleRecovery = &wire.OrganizationIdleRecovery{OrganizationID: org, MachineID: machine,
+					ViewerDevice: device, GrantID: lease.ID, Challenge: req.IdleChallenge}
+			}
+			return err
 		}
 		if !claim {
 			return nil

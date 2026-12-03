@@ -112,7 +112,7 @@ func TestWebPasskeyDesktopReverification(t *testing.T) {
 	machine := organizationBind(t, f, host)
 	organizationWrite(t, host, organizationCommand(t, "assign-machine", org, machine))
 	encoded, err := json.Marshal([]string{wire.OrganizationHostCapability, wire.OrganizationPolicyCapability,
-		wire.ManagedHostAccessCapability, wire.OrganizationDataRulesCapability})
+		wire.ManagedHostAccessCapability, wire.OrganizationDataRulesCapability, wire.OrganizationIdleLockCapability})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,6 +327,101 @@ func TestWebPasskeyDesktopReverification(t *testing.T) {
 	totp.Set("viewerDevice", viewer.Device.UUID)
 	totp.Set("totp", nextTOTP())
 	recovered.post(path, totp, http.StatusSeeOther)
+
+	idlePolicy := organizationForm(t, b.get(path, http.StatusOK).body, "save-data-rules")
+	idlePolicy.Set("idleLockSeconds", "15")
+	idlePolicy.Set("allowPasskey", "on")
+	idlePolicy.Set("totp", nextTOTP())
+	b.post(path, idlePolicy, http.StatusSeeOther)
+	fail(t, viewer, http.MethodPost, wire.OrganizationGrantIssuePath, issue, wire.CodeOrganizationPolicyUnsupported)
+	issue.IdleLockCapability = wire.OrganizationIdleLockCapability
+
+	lockSession := func() (wire.OrganizationGrantCheck, url.Values) {
+		t.Helper()
+		grant := signed[wire.OrganizationGrant](t, viewer, http.MethodPost, wire.OrganizationGrantIssuePath, issue, http.StatusOK)
+		claim := wire.OrganizationGrantCheck{Action: wire.OrganizationDesktopAction, Token: grant.Token, SubjectAccount: owner.ID,
+			SubjectDevice: viewer.Device.UUID, PolicyCapability: wire.OrganizationPolicyCapability,
+			DataRulesCapability: wire.OrganizationDataRulesCapability}
+		fail(t, host, http.MethodPost, wire.OrganizationGrantCheckPath, claim, wire.CodeOrganizationPolicyUnsupported)
+		claim.IdleLockCapability = wire.OrganizationIdleLockCapability
+		lease := signed[wire.OrganizationGrantLease](t, host, http.MethodPost, wire.OrganizationGrantCheckPath, claim, http.StatusOK)
+		if lease.Policy.DataRules.IdleLockSeconds != 15 {
+			t.Fatal("managed host was not sent the effective idle timeout")
+		}
+		f.now.Add(15)
+		challenge, err := auth.NewUUID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		poll := wire.OrganizationGrantCheck{ID: grant.ID, Action: claim.Action, IdleChallenge: challenge,
+			PolicyCapability: claim.PolicyCapability, DataRulesCapability: claim.DataRulesCapability, IdleLockCapability: claim.IdleLockCapability}
+		locked := signed[wire.OrganizationGrantLease](t, host, http.MethodPost, wire.OrganizationGrantCheckPath, poll, http.StatusOK)
+		if locked.IdleVerified || locked.IdleRecovery == nil || locked.IdleRecovery.Challenge != challenge || locked.IdleRecovery.ViewerDevice != viewer.Device.UUID {
+			t.Fatalf("unexpected idle recovery state: %+v", locked)
+		}
+		recoveryParams := url.Values{"idleGrant": {grant.ID}, "idleChallenge": {challenge}, "viewerDevice": {viewer.Device.UUID},
+			"targetMachine": {machine}}
+		body := b.get(path+"&"+recoveryParams.Encode(), http.StatusOK).body
+		if !strings.Contains(body, `name="idleChallenge" value="`+challenge+`"`) {
+			t.Fatal("recovery form was not prefilled")
+		}
+		recoveryParams.Set("csrf", hidden(t, body, "csrf"))
+		return poll, recoveryParams
+	}
+	assertLocked := func(poll wire.OrganizationGrantCheck, verified bool) {
+		t.Helper()
+		lease := signed[wire.OrganizationGrantLease](t, host, http.MethodPost, wire.OrganizationGrantCheckPath, poll, http.StatusOK)
+		if lease.IdleVerified != verified {
+			t.Fatalf("idle approval = %t, want %t", lease.IdleVerified, verified)
+		}
+	}
+
+	firstWindow, firstForm := lockSession()
+	secondWindow, secondForm := lockSession()
+	pending = start(b, path, firstForm)
+	b.post(path, url.Values{"csrf": firstForm["csrf"], "action": {"passkey-cancel"}, "challengeID": {pending.ID}}, http.StatusOK)
+	finish(b, path, firstForm, pending, newProof(), http.StatusForbidden)
+	assertLocked(firstWindow, false)
+
+	pending = start(b, path, firstForm)
+	otherDevice := maps.Clone(firstForm)
+	otherDevice.Set("viewerDevice", replacement.Device.UUID)
+	finish(b, path, otherDevice, pending, newProof(), http.StatusForbidden)
+	pending = start(b, path, firstForm)
+	finish(b, path, secondForm, pending, newProof(), http.StatusForbidden)
+	assertLocked(firstWindow, false)
+	assertLocked(secondWindow, false)
+
+	pending = start(b, path, firstForm)
+	finish(b, path, firstForm, pending, newProof(), http.StatusOK)
+	assertLocked(secondWindow, false)
+	assertLocked(firstWindow, true)
+	assertLocked(firstWindow, false)
+
+	secondForm.Set("action", "verify-desktop")
+	secondForm.Set("totp", nextTOTP())
+	b.post(path, secondForm, http.StatusSeeOther)
+	assertLocked(secondWindow, true)
+	assertLocked(secondWindow, false)
+
+	revoking, revokedForm := lockSession()
+	pending = start(b, path, revokedForm)
+	finish(b, path, revokedForm, pending, newProof(), http.StatusOK)
+	signed[wire.EmptyRequest](t, host, http.MethodPost, wire.OrganizationGrantRevokePath,
+		wire.OrganizationGrantRevoke{ID: revoking.ID, OrganizationID: org}, http.StatusOK)
+	fail(t, host, http.MethodPost, wire.OrganizationGrantCheckPath, revoking, wire.CodeDenied)
+
+	disconnected, disconnectedForm := lockSession()
+	pending = start(b, path, disconnectedForm)
+	signed[wire.EmptyRequest](t, host, http.MethodPost, wire.OrganizationGrantEndPath, wire.OrganizationGrantEnd{ID: disconnected.ID}, http.StatusOK)
+	finish(b, path, disconnectedForm, pending, newProof(), http.StatusForbidden)
+	fail(t, host, http.MethodPost, wire.OrganizationGrantCheckPath, disconnected, wire.CodeDenied)
+
+	revised, revisedForm := lockSession()
+	pending = start(b, path, revisedForm)
+	save(false)
+	finish(b, path, revisedForm, pending, newProof(), http.StatusForbidden)
+	fail(t, host, http.MethodPost, wire.OrganizationGrantCheckPath, revised, wire.CodeDenied)
 
 	if err := f.service.Accounts.Delete(t.Context(), owner.ID, ""); err != nil {
 		t.Fatal(err)

@@ -22,11 +22,13 @@ type session struct {
 	identity   identity
 	accountID  string
 	relayWake  chan struct{}
+
+	organizationIdleLock bool
 }
 
 func (k *Kernel) sessionLocked(ctx context.Context) session {
 	return session{ctx: ctx, generation: k.generation, client: k.client,
-		identity: k.state.Identity, accountID: k.state.Account.ID}
+		identity: k.state.Identity, accountID: k.state.Account.ID, organizationIdleLock: k.state.Info.Features.OrganizationIdleLock}
 }
 
 func (k *Kernel) sessionCurrentLocked(s session) bool {

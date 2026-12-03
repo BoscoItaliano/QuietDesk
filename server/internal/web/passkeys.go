@@ -95,8 +95,9 @@ type passkeyChallenge struct {
 }
 
 type passkeyOperation struct {
-	actor        auth.Actor
-	org, machine string
+	actor                    auth.Actor
+	org, machine             string
+	idleGrant, idleChallenge string
 }
 
 func passkeyRejected() error {
@@ -148,7 +149,7 @@ func (w *Web) passkeyStart(request *http.Request, session *Session, op passkeyOp
 			options, ceremony, err = w.passkeys.BeginRegistration(user, webauthn.WithExclusions(
 				webauthn.Credentials(user.credentials).CredentialDescriptors()))
 		} else {
-			challenge.Desktop, err = w.Organizations.BindDesktopVerification(ctx, tx, op.actor, op.org, op.machine, true)
+			challenge.Desktop, err = w.Organizations.BindDesktopVerification(ctx, tx, op.actor, op.org, op.machine, true, op.idleGrant, op.idleChallenge)
 			if err != nil {
 				return err
 			}
@@ -190,7 +191,8 @@ func (w *Web) passkeyFinish(request *http.Request, session *Session, op passkeyO
 		return err
 	}
 	if challenge.Origin != w.passkeys.Config.RPOrigins[0] || challenge.Desktop.Organization != op.org ||
-		challenge.Desktop.Machine != op.machine || challenge.Viewer != op.actor.DeviceUUID {
+		challenge.Desktop.Machine != op.machine || challenge.Desktop.IdleGrant != op.idleGrant ||
+		challenge.Desktop.IdleChallenge != op.idleChallenge || challenge.Viewer != op.actor.DeviceUUID {
 		return passkeyRejected()
 	}
 	load := func(tx *sql.Tx) (passkeyUser, error) {
@@ -246,7 +248,7 @@ func (w *Web) passkeyFinish(request *http.Request, session *Session, op passkeyO
 	if err != nil {
 		return passkeyRejected()
 	}
-	return w.Organizations.VerifyDesktop(ctx, op.actor, op.org, op.machine, session.digest, true, func(tx *sql.Tx, binding organizations.DesktopBinding) (string, error) {
+	return w.Organizations.VerifyDesktop(ctx, op.actor, op.org, op.machine, session.digest, true, op.idleGrant, op.idleChallenge, func(tx *sql.Tx, binding organizations.DesktopBinding) (string, error) {
 		if binding != challenge.Desktop {
 			return "", passkeyRejected()
 		}

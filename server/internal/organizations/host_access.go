@@ -117,7 +117,8 @@ func rejectUnsupportedManagedHost(ctx context.Context, tx *sql.Tx, org, device s
 	var supported bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?)
 		AND (NOT ? OR EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?))
-		FROM devices WHERE uuid=?`, wire.ManagedHostAccessCapability, rules != nil, wire.OrganizationDataRulesCapability, device).Scan(&supported); err != nil {
+		AND (NOT ? OR EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?))
+		FROM devices WHERE uuid=?`, wire.ManagedHostAccessCapability, rules != nil, wire.OrganizationDataRulesCapability, rules != nil && rules.IdleLockSeconds != 0, wire.OrganizationIdleLockCapability, device).Scan(&supported); err != nil {
 		return err
 	}
 	if !supported {

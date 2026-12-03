@@ -45,7 +45,7 @@ continue to apply.
 
 System screenshots, system or external recording and printing, viewer frame copying, and data copied
 through arbitrary applications inside a remotely controlled desktop are outside these controls.
-Mobile approval notifications and inactivity-based desktop lock remain outside this implementation.
+Mobile approval notifications remain outside this implementation.
 
 A managed installation polls its binding. At the next successful update it removes personal
 channels when managed-only access becomes required. Already accepted organization sessions recheck
@@ -61,6 +61,30 @@ organization manager with TOTP can clear all switches from the same page. Use th
 clear the rules before a server binary downgrade. After a database restore, users must verify again
 and obtain fresh grants. Rules retained in the restored snapshot remain active.
 
+
+## Managed macOS desktop inactivity lock
+
+An organization owner or administrator can set a 15–60 second inactivity timeout in **Delegation
+and approvals → Desktop verification and data transfer**. The default is off. Saving requires a
+fresh TOTP and advances the existing policy revision. Assigned hosts and connecting viewers must
+advertise idle lock support. Screen wall access to a device with this policy requires opening a
+desktop session instead.
+
+The host starts an independent monotonic timer for each accepted desktop. Only authorized remote
+keyboard or pointer input renews that timer. Watching a desktop, leaving a window in the foreground,
+receiving frames, and activity in other sessions do not renew it. At the deadline QuietDesk blocks
+the session’s input and sensitive transfers and covers the viewer’s canvas. The host displays why
+the session is locked. The viewer can open the prefilled organization console directly from its
+lock screen.
+
+Complete a fresh TOTP or an allowed passkey ceremony while the grant is active. The host consumes
+the proof once and rechecks local sharing authorization, the signed grant, current policy and
+applicable delegation. The same window resumes when those checks pass. A cancelled authenticator
+prompt leaves the session locked and allows another attempt. Revocation, disconnect, and expiry
+require a new connection. The original two-minute grant ceiling still applies. A new connection
+requires a new grant and onsite approval. The lock is scoped to QuietDesk and uses no macOS screen
+lock or mobile approval notification. Local emergency administrator and authenticator recovery paths
+remain available.
 
 ## Passkey re-verification
 
