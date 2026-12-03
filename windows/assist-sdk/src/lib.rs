@@ -13,6 +13,7 @@ pub enum State {
     Confirmation,
     Approved,
     Connected,
+    Stopping,
     Denied,
     Revoked,
     Expired,
