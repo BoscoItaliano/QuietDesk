@@ -941,7 +941,11 @@ impl Frame {
         self.width = picture.width;
         self.height = picture.height;
         self.bgra.resize(self.width * self.height * 4, 0);
-        nv12_to_bgra(picture.luma, picture.chroma, self.width, self.height, picture.color, &mut self.bgra);
+        if picture.main10_pq {
+            quietdesk_core::pixel::hdr::p010_to_bgra(picture.luma, picture.chroma, self.width, self.height, &mut self.bgra);
+        } else {
+            nv12_to_bgra(picture.luma, picture.chroma, self.width, self.height, picture.color, &mut self.bgra);
+        }
     }
 
     fn present(&mut self, next: &mut Self) {
@@ -991,6 +995,7 @@ pub trait ViewerSink: Send + Sync + 'static {
 struct WindowsViewer<S: ViewerSink> {
     packets: Arc<DecodeQueue>,
     hevc_decodable: bool,
+    main10_pq: bool,
     av1_decodable: bool,
     sink: Arc<S>,
     display: Option<DisplayGeometry>,
@@ -1113,7 +1118,8 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
     }
 
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
-        let mut caps = ViewerVideoCapabilities { display_refresh_hz: self.sink.display_refresh_hz(), ..ViewerVideoCapabilities::default() };
+        let mut caps =
+            ViewerVideoCapabilities { display_refresh_hz: self.sink.display_refresh_hz(), main10_pq: self.main10_pq, ..ViewerVideoCapabilities::default() };
         if self.hevc_decodable {
             caps.decoders.push(DecoderCapability { codec: VideoCodec::Hevc, maximum_frame_rate: 60, maximum_megabits: 100 });
         }
@@ -1194,14 +1200,26 @@ fn decode<S: ViewerSink>(
     acknowledgements: mpsc::UnboundedSender<DecodeReceipt>,
     frame: Arc<Mutex<Frame>>,
     sink: Arc<S>,
-    ready: tokio::sync::oneshot::Sender<(bool, bool)>,
+    ready: tokio::sync::oneshot::Sender<(bool, bool, bool)>,
 ) -> Result<()> {
     let _com = Com::enter();
     let _media = MediaFoundation::start()?;
     let mut first_decoder = Some(VideoDecoder::new()?);
-    let hevc = VideoDecoder::probe_codec(VideoCodec::Hevc);
-    let av1 = VideoDecoder::probe_codec(VideoCodec::Av1);
-    if ready.send((hevc.is_some(), av1.is_some())).is_err() {
+    let hevc = VideoDecoder::probe_codec(VideoCodec::Hevc, false, |_| true);
+    let main10 = hevc.as_ref().and_then(|_| {
+        VideoDecoder::probe_codec(VideoCodec::Hevc, true, |picture| {
+            let mut rendered = Frame::default();
+            // The fixture is neutral 128/1023 PQ. A range conversion or an 8-bit surface changes these codes.
+            let y = u16::from_le_bytes(picture.luma.data[..2].try_into().unwrap()) >> 6;
+            let uv = u16::from_le_bytes(picture.chroma.data[..2].try_into().unwrap()) >> 6;
+            rendered.update(picture);
+            y.abs_diff(128) <= 2
+                && uv.abs_diff(514) <= 2
+                && rendered.bgra.chunks_exact(4).all(|pixel| (20..=60).contains(&pixel[0]) && pixel[0].abs_diff(pixel[2]) <= 6 && pixel[3] == 255)
+        })
+    });
+    let av1 = VideoDecoder::probe_codec(VideoCodec::Av1, false, |_| true);
+    if ready.send((hevc.is_some(), av1.is_some(), main10.is_some())).is_err() {
         return Ok(());
     }
     let mut legacy_decoder = None;
@@ -1210,11 +1228,17 @@ fn decode<S: ViewerSink>(
     let mut media_codec = VideoCodec::H264;
     let mut advanced_failed = false;
     let failure = |codec| if codec == VideoCodec::Av1 { DecodeReceipt::Av1Failed } else { DecodeReceipt::HevcFailed };
-    let open = |codec, first_decoder: &mut Option<VideoDecoder>| match codec {
+    let open = |codec, pq, first_decoder: &mut Option<VideoDecoder>| match codec {
         VideoCodec::H264 => first_decoder.take().map_or_else(VideoDecoder::new, Ok),
         VideoCodec::Hevc | VideoCodec::Av1 => {
-            let activate = if codec == VideoCodec::Av1 { &av1 } else { &hevc };
-            VideoDecoder::open_codec(activate.as_ref().ok_or_else(|| DeskError::platform("视频解码器不可用"))?, codec)
+            let activate = if codec == VideoCodec::Av1 {
+                &av1
+            } else if pq {
+                &main10
+            } else {
+                &hevc
+            };
+            VideoDecoder::open_codec(activate.as_ref().ok_or_else(|| DeskError::platform("视频解码器不可用"))?, codec, pq)
         }
         _ => Err(DeskError::platform("不支持的视频解码格式")),
     };
@@ -1236,10 +1260,14 @@ fn decode<S: ViewerSink>(
         if packet.codec != VideoCodec::H264 && advanced_failed {
             continue;
         }
+        let profile = (!packet.sps.is_empty()).then(|| packet.codec == VideoCodec::Hevc && quietdesk_core::video::hevc_sps_is_main10_pq(&packet.sps));
         let stream = match receipt {
             DecodeReceipt::Legacy(_) => {
                 let result = (|| {
-                    if display != legacy_display || packet.codec != legacy_codec {
+                    if display != legacy_display
+                        || packet.codec != legacy_codec
+                        || profile.is_some_and(|pq| legacy_decoder.as_ref().is_some_and(|decoder: &VideoDecoder| decoder.main10_pq != pq))
+                    {
                         legacy_decoder = None;
                         legacy_display = display;
                         legacy_codec = packet.codec;
@@ -1247,7 +1275,7 @@ fn decode<S: ViewerSink>(
                     let opening = legacy_decoder.is_none();
                     let decoder = match &mut legacy_decoder {
                         Some(decoder) => decoder,
-                        None => legacy_decoder.insert(open(packet.codec, &mut first_decoder)?),
+                        None => legacy_decoder.insert(open(packet.codec, profile.unwrap_or(false), &mut first_decoder)?),
                     };
                     let mut decoded = false;
                     decoder.decode(&packet.decoder_bytes()?, &packet.sps, |picture| {
@@ -1287,7 +1315,7 @@ fn decode<S: ViewerSink>(
         let outcome = (|| {
             // A fresh MFT isolates the candidate from buffered pictures and timestamps of retired streams.
             if first {
-                media_decoder = Some(open(packet.codec, &mut first_decoder)?);
+                media_decoder = Some(open(packet.codec, profile.unwrap_or(false), &mut first_decoder)?);
                 media_codec = packet.codec;
                 pending.clear();
                 candidate = None;
@@ -1297,6 +1325,10 @@ fn decode<S: ViewerSink>(
             }
             let annex_b = packet.decoder_bytes()?;
             let decoder = media_decoder.as_mut().expect("the media receiver starts each stream with its opening frame");
+            if profile.is_some_and(|pq| decoder.main10_pq != pq) {
+                return Err(DeskError::invalid("媒体流内的视频色彩格式已改变"));
+            }
+
             // A buffering transform may need another copy of the same IDR to yield the first picture.
             let copies = if first && packet.codec == VideoCodec::H264 { 3 } else { 1 };
             for _ in 0..copies {
@@ -1527,14 +1559,14 @@ async fn viewer_session<S: ViewerSink>(
     if let Err(error) = decoding {
         return ViewerEnd { reason: format!("无法启动解码线程：{error}"), host_ended: false, retryable: false, local_stop: false };
     }
-    let Ok((hevc_decodable, av1_decodable)) = decode_ready.await else {
+    let Ok((hevc_decodable, av1_decodable, main10_pq)) = decode_ready.await else {
         return match decode_result.await {
             Ok(Err(error)) => error.into(),
             _ => DeskError::platform("视频解码已停止").into(),
         };
     };
     let (peer, incoming) = peer::spawn_with_initial_message(stream, PeerConfig::default(), initial_hello);
-    let mut platform = WindowsViewer { packets, hevc_decodable, av1_decodable, sink, display: None, media_display: None, relay, display_window };
+    let mut platform = WindowsViewer { packets, hevc_decodable, main10_pq, av1_decodable, sink, display: None, media_display: None, relay, display_window };
     let mut end = attempt.run(peer.clone(), incoming, &mut platform, acknowledged).await;
     drop(platform);
     let (_, decode_result) = tokio::join!(peer.finished(), decode_result);
@@ -1607,6 +1639,7 @@ mod display_tests {
         let mut viewer = WindowsViewer {
             packets: queue.clone(),
             hevc_decodable: false,
+            main10_pq: false,
             av1_decodable: false,
             sink: Arc::new(Silent),
             display: None,
@@ -1658,6 +1691,7 @@ mod display_tests {
         let mut viewer = WindowsViewer {
             packets: queue.clone(),
             hevc_decodable: false,
+            main10_pq: false,
             av1_decodable: false,
             sink: Arc::new(Silent),
             display: None,

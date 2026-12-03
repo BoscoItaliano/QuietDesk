@@ -129,6 +129,8 @@ pub struct Hello {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hevc_video_v1: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main10_encode_color_v1: Option<VideoColorProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub av1_video_v1: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maximum_video_settings: Option<StreamSettings>,
@@ -311,6 +313,22 @@ pub enum ChromaSubsampling {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct VideoColorProfile {
+    pub primaries: String,
+    pub transfer: String,
+    pub matrix: String,
+    pub range: String,
+    pub bit_depth: u8,
+}
+
+impl VideoColorProfile {
+    pub fn main10_pq() -> Self {
+        Self { primaries: "p3-d65".into(), transfer: "pq".into(), matrix: "bt709".into(), range: "full".into(), bit_depth: 10 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StreamSettingsRequest {
     pub id: Uuid,
     pub settings: StreamSettings,
@@ -318,6 +336,8 @@ pub struct StreamSettingsRequest {
     pub codec: Option<VideoCodec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chroma_subsampling: Option<ChromaSubsampling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main10_decode_color_v1: Option<VideoColorProfile>,
     #[serde(rename = "cursorRequestID", default, skip_serializing_if = "Option::is_none")]
     pub cursor_request_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,6 +355,7 @@ impl StreamSettingsRequest {
             settings,
             codec: None,
             chroma_subsampling: None,
+            main10_decode_color_v1: None,
             cursor_request_id: None,
             independent_cursor: None,
             in_place_bitrate_v1: None,
@@ -1027,6 +1048,7 @@ mod tests {
             preferred_high_refresh_settings: None,
             higher_frame_rate_video_v1: None,
             hevc_video_v1: None,
+            main10_encode_color_v1: None,
             av1_video_v1: None,
             maximum_video_settings: None,
             adaptive_video_v1: None,

@@ -12,18 +12,23 @@ pub struct DecoderCapability {
     pub maximum_megabits: i64,
 }
 
-/// The Windows and Android renderers consume 8-bit 4:2:0. Each entry describes
-/// one decoder on that path. Display cadence is measured independently.
+/// Each decoder entry describes a 4:2:0 path. Display cadence is measured independently.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewerVideoCapabilities {
     pub decoders: Vec<DecoderCapability>,
+    #[serde(default)]
+    pub main10_pq: bool,
     pub display_refresh_hz: Option<i64>,
 }
 
 impl Default for ViewerVideoCapabilities {
     fn default() -> Self {
-        Self { decoders: vec![DecoderCapability { codec: VideoCodec::H264, maximum_frame_rate: 60, maximum_megabits: 100 }], display_refresh_hz: None }
+        Self {
+            decoders: vec![DecoderCapability { codec: VideoCodec::H264, maximum_frame_rate: 60, maximum_megabits: 100 }],
+            main10_pq: false,
+            display_refresh_hz: None,
+        }
     }
 }
 

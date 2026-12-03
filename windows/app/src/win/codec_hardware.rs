@@ -7,7 +7,7 @@ use std::ptr::{self, from_ref};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, E_POINTER};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{MEError as ERROR_EVENT, METransformHaveOutput as HAVE_OUTPUT, METransformNeedInput as NEED_INPUT};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -23,7 +23,7 @@ type EnumForAdapter = unsafe extern "system" fn(
     *mut u32,
 ) -> HRESULT;
 
-fn hardware_encoders(device: &ID3D11Device, codec: VideoCodec) -> windows::core::Result<Vec<IMFActivate>> {
+fn hardware_encoders(device: &ID3D11Device, codec: VideoCodec, main10_pq: bool) -> windows::core::Result<Vec<IMFActivate>> {
     unsafe {
         // Earlier Windows 10 versions keep loading even when this optional export is absent.
         let library = GetModuleHandleW(w!("mfplat.dll"))?;
@@ -35,7 +35,7 @@ fn hardware_encoders(device: &ID3D11Device, codec: VideoCodec) -> windows::core:
         let attributes = attributes.ok_or(E_POINTER)?;
         attributes.SetBlob(&MFT_ENUM_ADAPTER_LUID, std::slice::from_raw_parts(from_ref(&adapter).cast(), size_of_val(&adapter)))?;
 
-        let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+        let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: if main10_pq { MFVideoFormat_P010 } else { MFVideoFormat_NV12 } };
         let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: *compressed_subtype(codec) };
         let mut encoders = ptr::null_mut();
         let mut count = 0;
@@ -48,21 +48,22 @@ fn hardware_encoders(device: &ID3D11Device, codec: VideoCodec) -> windows::core:
     }
 }
 
-pub(in crate::win) fn encoder_texture(device: &ID3D11Device, (width, height): (u32, u32), nv12: Option<&[u8]>) -> Result<ID3D11Texture2D> {
+pub(in crate::win) fn encoder_texture(device: &ID3D11Device, (width, height): (u32, u32), pixels: Option<&[u8]>, main10_pq: bool) -> Result<ID3D11Texture2D> {
+    let row_bytes = width * if main10_pq { 2 } else { 1 };
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
+        Format: if main10_pq { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 },
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_VIDEO_ENCODER.0 as u32,
         ..Default::default()
     };
-    let initial = nv12.map(|pixels| {
-        assert_eq!(pixels.len(), (width * height * 3 / 2) as usize);
-        D3D11_SUBRESOURCE_DATA { pSysMem: pixels.as_ptr().cast(), SysMemPitch: width, ..Default::default() }
+    let initial = pixels.map(|pixels| {
+        assert_eq!(pixels.len(), (row_bytes * height * 3 / 2) as usize);
+        D3D11_SUBRESOURCE_DATA { pSysMem: pixels.as_ptr().cast(), SysMemPitch: row_bytes, ..Default::default() }
     });
     let mut texture = None;
     unsafe { device.CreateTexture2D(&desc, initial.as_ref().map(std::ptr::from_ref), Some(&mut texture)) }.map_err(failed("创建硬件编码输入纹理"))?;
@@ -91,6 +92,7 @@ impl Drop for EncoderTransform {
 
 pub struct HardwareEncoder {
     driver: Option<EncoderTransform>,
+    pub(in crate::win) main10_pq: bool,
     assembler: FrameAssembler,
     input_id: u32,
     output_id: u32,
@@ -108,11 +110,11 @@ impl HardwareEncoder {
     const MAX_IN_FLIGHT: usize = 2;
     const STALL_LIMIT: Duration = Duration::from_millis(500);
 
-    pub fn new(width: u32, height: u32, settings: StreamSettings, device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
-        let matches = hardware_encoders(device, codec).map_err(failed("枚举同一显卡上的 H.264 编码器"))?;
+    pub fn new(width: u32, height: u32, settings: StreamSettings, device: &ID3D11Device, codec: VideoCodec, main10_pq: bool) -> Result<Self> {
+        let matches = hardware_encoders(device, codec, main10_pq).map_err(failed("枚举同一显卡上的 H.264 编码器"))?;
         let mut rejection = DeskError::platform("当前显卡没有可用的 硬件视频编码器");
         for activate in matches {
-            match Self::configure(&activate, device, width, height, settings, codec) {
+            match Self::configure(&activate, device, width, height, settings, codec, main10_pq) {
                 Ok(mut encoder) => {
                     if codec != VideoCodec::H264
                         && let Err(error) = encoder.probe(device)
@@ -134,7 +136,15 @@ impl HardwareEncoder {
         Err(rejection)
     }
 
-    fn configure(activate: &IMFActivate, device: &ID3D11Device, width: u32, height: u32, settings: StreamSettings, codec: VideoCodec) -> Result<Self> {
+    fn configure(
+        activate: &IMFActivate,
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        settings: StreamSettings,
+        codec: VideoCodec,
+        main10_pq: bool,
+    ) -> Result<Self> {
         let (rate, bits) = encoder_rate(settings);
         let configure = || -> windows::core::Result<Self> {
             unsafe {
@@ -174,7 +184,7 @@ impl HardwareEncoder {
                         log::debug!("hardware encoder option {label} was not accepted: {status:?}");
                     }
                 }
-                let (input, output) = encoder_types(width, height, rate, bits, codec)?;
+                let (input, output) = encoder_types(width, height, rate, bits, codec, main10_pq)?;
                 transform.SetOutputType(output_id, &output, 0)?;
                 transform.SetInputType(input_id, &input, 0)?;
                 transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -186,6 +196,7 @@ impl HardwareEncoder {
                 Ok(Self {
                     driver: Some(EncoderTransform { activate: activate.clone(), transform, events, control, _manager: manager }),
                     assembler,
+                    main10_pq,
                     input_id,
                     output_id,
                     size: (width, height),
@@ -208,8 +219,25 @@ impl HardwareEncoder {
 
     fn probe(&mut self, device: &ID3D11Device) -> Result<()> {
         let (width, height) = self.size;
-        let pixels = vec![128u8; (width * height * 3 / 2) as usize];
-        let texture = encoder_texture(device, self.size, Some(&pixels))?;
+        let mut pixels = vec![128u8; (width * height * 3 / 2) as usize];
+        if self.main10_pq {
+            pixels.resize((width * height * 3) as usize, 0);
+            quietdesk_core::pixel::hdr::scrgb_to_p010(
+                (width as usize, height as usize),
+                |x, y| {
+                    // Neutral highlights, small text-like edges, and mixed colors.
+                    if y % 16 < 2 && x % 12 < 6 {
+                        [0.05; 3]
+                    } else if x < width as usize / 2 {
+                        [4.0; 3]
+                    } else {
+                        [1.0, 0.1, 0.4]
+                    }
+                },
+                &mut pixels,
+            );
+        }
+        let texture = encoder_texture(device, self.size, Some(&pixels), self.main10_pq)?;
         unsafe { device.GetImmediateContext().map_err(failed("读取视频编码探测设备"))?.Flush() };
         let deadline = Instant::now() + Self::STALL_LIMIT;
         let mut submitted = false;
@@ -232,7 +260,7 @@ impl HardwareEncoder {
     pub fn restart(&mut self, settings: StreamSettings, device: &ID3D11Device) -> Result<()> {
         let (width, height) = self.size;
         self.driver = None;
-        *self = Self::new(width, height, settings, device, self.codec())?;
+        *self = Self::new(width, height, settings, device, self.codec(), self.main10_pq)?;
         Ok(())
     }
 
@@ -347,6 +375,9 @@ impl HardwareEncoder {
         let (input, needs_idr) = take_picture_input(&mut self.in_flight, time)?;
         if needs_idr && !picture.is_key_frame() {
             return Err(DeskError::platform("硬件视频编码没有生成所需的关键帧"));
+        }
+        if self.main10_pq && picture.is_key_frame() && !quietdesk_core::video::hevc_sps_is_main10_pq(&picture.sps) {
+            return Err(DeskError::platform("HEVC Main10 编码未保留 HDR 色彩描述"));
         }
         self.encode_elapsed = Some(ready_at.duration_since(input.started_at));
         Ok(Some(picture))

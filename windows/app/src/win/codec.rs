@@ -125,6 +125,10 @@ fn compressed_subtype(codec: VideoCodec) -> &'static GUID {
     }
 }
 
+fn hevc_profile(main10_pq: bool) -> u32 {
+    (if main10_pq { eAVEncH265VProfile_Main_420_10 } else { eAVEncH265VProfile_Main_420_8 }).0 as u32
+}
+
 fn encoder_profile(codec: VideoCodec) -> u32 {
     match codec {
         VideoCodec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
@@ -145,21 +149,28 @@ fn transform_name(activate: &IMFActivate) -> Option<String> {
     }
 }
 
-unsafe fn encoder_types(width: u32, height: u32, rate: u32, bits: u32, codec: VideoCodec) -> windows::core::Result<(IMFMediaType, IMFMediaType)> {
+unsafe fn encoder_types(
+    width: u32,
+    height: u32,
+    rate: u32,
+    bits: u32,
+    codec: VideoCodec,
+    main10_pq: bool,
+) -> windows::core::Result<(IMFMediaType, IMFMediaType)> {
     unsafe {
         let output = video_type(compressed_subtype(codec))?;
         output.SetUINT32(&MF_MT_AVG_BITRATE, bits)?;
-        output.SetUINT32(&MF_MT_MPEG2_PROFILE, encoder_profile(codec))?;
-        let input = video_type(&MFVideoFormat_NV12)?;
+        output.SetUINT32(&MF_MT_MPEG2_PROFILE, if main10_pq { hevc_profile(true) } else { encoder_profile(codec) })?;
+        let input = video_type(if main10_pq { &MFVideoFormat_P010 } else { &MFVideoFormat_NV12 })?;
         for media_type in [&output, &input] {
             media_type.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
             media_type.SetUINT64(&MF_MT_FRAME_RATE, pack(rate, 1))?;
             media_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             media_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-            media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+            media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, if main10_pq { MF_VIDEO_PRIMARIES_DISPLAY_P3 } else { MFVideoPrimaries_BT709.0 as u32 })?;
+            media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, (if main10_pq { MFVideoTransFunc_2084 } else { MFVideoTransFunc_709 }).0 as u32)?;
             media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-            media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+            media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, (if main10_pq { MFNominalRange_0_255 } else { MFNominalRange_16_235 }).0 as u32)?;
         }
         Ok((input, output))
     }
@@ -242,7 +253,7 @@ impl H264Encoder {
                 }
             }
             let configure = || -> windows::core::Result<()> {
-                let (input, output) = encoder_types(width, height, rate, bits, VideoCodec::H264)?;
+                let (input, output) = encoder_types(width, height, rate, bits, VideoCodec::H264, false)?;
                 // The encoder accepts an input type only once it knows what it will produce.
                 transform.SetOutputType(0, &output, 0)?;
                 transform.SetInputType(0, &input, 0)
@@ -352,6 +363,7 @@ pub struct Picture<'a> {
     pub width: usize,
     pub height: usize,
     pub color: Nv12Color,
+    pub main10_pq: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -413,6 +425,7 @@ pub struct VideoDecoder {
     next_sample_time: i64,
     sps: Vec<u8>,
     sps_color: Nv12Color,
+    pub(super) main10_pq: bool,
 }
 
 // Used by the decode thread alone.
@@ -426,24 +439,25 @@ impl VideoDecoder {
 
     pub fn new() -> Result<Self> {
         let transform = unsafe { CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }.map_err(failed("创建 H.264 解码器"))?;
-        Self::configure(transform, VideoCodec::H264)
+        Self::configure(transform, VideoCodec::H264, false)
     }
 
-    pub(super) fn open_codec(activate: &IMFActivate, codec: VideoCodec) -> Result<Self> {
+    pub(super) fn open_codec(activate: &IMFActivate, codec: VideoCodec, main10_pq: bool) -> Result<Self> {
         let transform = unsafe { activate.ActivateObject() }.map_err(failed("创建视频解码器"))?;
         // Give each media epoch its own transform, even when the activation object is reused.
         unsafe { activate.DetachObject() }.map_err(failed("分离视频解码器"))?;
-        Self::configure(transform, codec)
+        Self::configure(transform, codec, main10_pq)
     }
 
-    pub(super) fn probe_codec(codec: VideoCodec) -> Option<IMFActivate> {
+    pub(super) fn probe_codec(codec: VideoCodec, main10_pq: bool, mut render: impl FnMut(Picture) -> bool) -> Option<IMFActivate> {
         let probe = match codec {
+            VideoCodec::Hevc if main10_pq => &include_bytes!("../../../core/src/video/fixtures/main10-p3-pq.hevc")[..],
             VideoCodec::Hevc => &include_bytes!("../../../../android/app/src/main/res/raw/viewer_hevc_probe.hevc")[..],
             VideoCodec::Av1 => &include_bytes!("../../../../android/app/src/main/res/raw/viewer_av1_probe.obu")[..],
             _ => return None,
         };
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: *compressed_subtype(codec) };
-        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: if main10_pq { MFVideoFormat_P010 } else { MFVideoFormat_NV12 } };
         let candidates = unsafe {
             let (mut registrations, mut count) = (std::ptr::null_mut(), 0);
             MFTEnumEx(
@@ -464,21 +478,22 @@ impl VideoDecoder {
             candidates
         };
         candidates.into_iter().find(|activate| {
-            let Ok(mut decoder) = Self::open_codec(activate, codec) else { return false };
+            let Ok(mut decoder) = Self::open_codec(activate, codec, main10_pq) else { return false };
             let mut usable = false;
             let time = decoder.next_sample_time();
+            let edge = if main10_pq { 64 } else { 128 };
             let result = decoder.decode(probe, &[], |picture| {
-                usable |= picture.sample_time == Some(time) && (picture.width, picture.height) == (128, 128);
+                usable |= picture.sample_time == Some(time) && (picture.width, picture.height) == (edge, edge) && render(picture);
             });
             if result.is_ok() && usable {
-                log::info!("Media Foundation {codec:?} decoder {:?} produced its opening NV12 picture", transform_name(activate));
+                log::info!("Media Foundation {codec:?} decoder {:?} produced its opening picture (Main10 PQ: {main10_pq})", transform_name(activate));
                 return true;
             }
             false
         })
     }
 
-    fn configure(transform: IMFTransform, codec: VideoCodec) -> Result<Self> {
+    fn configure(transform: IMFTransform, codec: VideoCodec, main10_pq: bool) -> Result<Self> {
         unsafe {
             // Without this the decoder holds frames back for reordering the stream never uses.
             if let Ok(attributes) = transform.GetAttributes() {
@@ -497,11 +512,11 @@ impl VideoDecoder {
             })
             .map_err(failed("配置视频解码器"))?;
             if codec == VideoCodec::Hevc {
-                input.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32).map_err(failed("配置 HEVC Main"))?;
+                input.SetUINT32(&MF_MT_MPEG2_PROFILE, hevc_profile(main10_pq)).map_err(failed("配置 HEVC Main"))?;
             }
             input.SetUINT64(&MF_MT_FRAME_RATE, pack(Self::CLOCK_RATE, 1)).map_err(failed("配置解码时间基准"))?;
             transform.SetInputType(0, &input, 0).map_err(failed("配置 视频解码器"))?;
-            let mut decoder = Self { transform, layout: Layout::default(), next_sample_time: 0, sps: Vec::new(), sps_color: Nv12Color::Bt709 };
+            let mut decoder = Self { transform, layout: Layout::default(), next_sample_time: 0, sps: Vec::new(), sps_color: Nv12Color::Bt709, main10_pq };
             decoder.choose_output().map_err(failed("配置 视频解码输出"))?;
             decoder.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(failed("启动 视频解码器"))?;
             decoder.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).map_err(failed("启动 视频解码器"))?;
@@ -512,17 +527,19 @@ impl VideoDecoder {
     /// Selects NV12 among the output types and reads where the picture lies in the buffers it describes.
     unsafe fn choose_output(&mut self) -> windows::core::Result<()> {
         unsafe {
+            let subtype = if self.main10_pq { MFVideoFormat_P010 } else { MFVideoFormat_NV12 };
             let mut index = 0;
             let output = loop {
                 let candidate = self.transform.GetOutputAvailableType(0, index)?;
-                if candidate.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 {
+                if candidate.GetGUID(&MF_MT_SUBTYPE)? == subtype {
                     break candidate;
                 }
                 index += 1;
             };
             self.transform.SetOutputType(0, &output, 0)?;
             let current_type = self.transform.GetOutputCurrentType(0);
-            let color = decoded_nv12_color(current_type.as_ref().unwrap_or(&output));
+            let actual = current_type.as_ref().unwrap_or(&output);
+            let color = if self.main10_pq { None } else { decoded_nv12_color(actual) };
             let size = output.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
             let (coded_width, coded_height) = ((size >> 32) as usize, (size & 0xFFFF_FFFF) as usize);
             // The coded size is padded to whole macroblocks; the aperture is the picture inside it.
@@ -536,7 +553,8 @@ impl VideoDecoder {
                 Ok(()) if area.Area.cx > 0 && area.Area.cy > 0 => (area.Area.cx as usize, area.Area.cy as usize),
                 _ => (coded_width, coded_height),
             };
-            let stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(coded_width, |stride| (stride as i32).unsigned_abs() as usize);
+            let row_bytes = coded_width * if self.main10_pq { 2 } else { 1 };
+            let stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(row_bytes, |stride| (stride as i32).unsigned_abs() as usize);
             let maximum_edge = StreamSettings::NATIVE_LONGEST_EDGE as usize;
             if coded_width > maximum_edge
                 || coded_height > maximum_edge
@@ -547,7 +565,7 @@ impl VideoDecoder {
             {
                 return Err(E_INVALIDARG.into());
             }
-            self.layout = Layout { width: width / 2 * 2, height: height / 2 * 2, coded_height, stride: stride.max(coded_width), color };
+            self.layout = Layout { width: width / 2 * 2, height: height / 2 * 2, coded_height, stride: stride.max(row_bytes), color };
             Ok(())
         }
     }
@@ -602,7 +620,8 @@ impl VideoDecoder {
                 buffer.Lock(&mut data, None, Some(&mut length)).map_err(failed("读取解码输出"))?;
                 let bytes = if length == 0 { &[] } else { std::slice::from_raw_parts(data, length as usize) };
                 let chroma_start = layout.stride * layout.coded_height;
-                if bytes.len() >= chroma_start + layout.stride * (layout.height / 2 - 1) + layout.width {
+                let row_bytes = layout.width * if self.main10_pq { 2 } else { 1 };
+                if bytes.len() >= chroma_start + layout.stride * (layout.height / 2 - 1) + row_bytes {
                     picture(Picture {
                         sample_time,
                         luma: Plane { data: &bytes[..chroma_start], stride: layout.stride },
@@ -610,6 +629,7 @@ impl VideoDecoder {
                         width: layout.width,
                         height: layout.height,
                         color: layout.color.unwrap_or(self.sps_color),
+                        main10_pq: self.main10_pq,
                     });
                 } else {
                     log::warn!(

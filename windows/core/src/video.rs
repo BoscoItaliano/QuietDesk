@@ -10,7 +10,9 @@ use crate::wire::{ByteReader, MAXIMUM_MESSAGE_BYTES};
 
 mod av1;
 mod h264_sps;
+mod hevc_sps;
 pub use h264_sps::h264_sps_is_display_p3;
+pub use hevc_sps::hevc_sps_is_main10_pq;
 
 const H264_HEADER_BYTES: usize = 8;
 const HEVC_FLAG: u16 = 0x8000;

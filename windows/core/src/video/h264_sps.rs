@@ -6,12 +6,17 @@ pub fn h264_sps_is_display_p3(sps: &[u8]) -> bool {
     if header & 0x9f != 7 || header & 0x60 == 0 || sps.len() > MAXIMUM_PARAMETER_SET_BYTES {
         return false;
     }
+    let Some(rbsp) = unescape(payload) else { return false };
+    sequence_parameter_set(&mut Bits::new(&rbsp)).is_some()
+}
+
+pub(super) fn unescape(payload: &[u8]) -> Option<Vec<u8>> {
     let mut rbsp = Vec::with_capacity(payload.len());
     let mut zeros = 0;
     for (index, &byte) in payload.iter().enumerate() {
         if zeros == 2 && byte <= 3 {
             if byte != 3 || payload.get(index + 1).is_none_or(|next| *next > 3) {
-                return false;
+                return None;
             }
             zeros = 0;
             continue;
@@ -19,16 +24,29 @@ pub fn h264_sps_is_display_p3(sps: &[u8]) -> bool {
         zeros = if byte == 0 { zeros + 1 } else { 0 };
         rbsp.push(byte);
     }
-    sequence_parameter_set(&mut Bits { data: &rbsp, offset: 0 }).is_some()
+    Some(rbsp)
 }
 
-struct Bits<'a> {
+pub(super) struct Bits<'a> {
     data: &'a [u8],
     offset: usize,
 }
 
-impl Bits<'_> {
-    fn read(&mut self, count: usize) -> Option<u32> {
+impl<'a> Bits<'a> {
+    pub(super) fn new(data: &'a [u8]) -> Self {
+        Self { data, offset: 0 }
+    }
+
+    pub(super) fn skip(&mut self, count: usize) -> Option<()> {
+        let end = self.offset + count;
+        if end > self.data.len() * 8 {
+            return None;
+        }
+        self.offset = end;
+        Some(())
+    }
+
+    pub(super) fn read(&mut self, count: usize) -> Option<u32> {
         let end = self.offset + count;
         if end > self.data.len() * 8 {
             return None;
@@ -41,12 +59,12 @@ impl Bits<'_> {
         Some(value)
     }
 
-    fn flag(&mut self) -> Option<bool> {
+    pub(super) fn flag(&mut self) -> Option<bool> {
         Some(self.read(1)? != 0)
     }
 
     // Signed Exp-Golomb fields use the same codeword lengths when only skipping them.
-    fn golomb(&mut self) -> Option<u32> {
+    pub(super) fn golomb(&mut self) -> Option<u32> {
         for zeros in 0..32 {
             if self.flag()? {
                 return Some((1 << zeros) - 1 + self.read(zeros)?);
