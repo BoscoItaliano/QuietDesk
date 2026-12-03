@@ -192,6 +192,10 @@ public final class MobileViewerSession: ObservableObject {
 
     public private(set) var idAddress: AccountAddress?
     var existingIDRecord: UUID? { target?.recordID }
+    var gameKeyProfileID: String? {
+        guard let target else { return nil }
+        return target.recordID?.uuidString ?? target.accountDeviceID?.uuidString ?? "\(target.host):\(target.port)"
+    }
 
     public let mailbox = LatestMobileFrameMailbox()
     private let store: MobileDeviceStore?
@@ -557,6 +561,14 @@ public final class MobileViewerSession: ObservableObject {
         if !down {
             stickyModifiers.consumeOneShot()
         }
+    }
+
+    func sendGameKey(_ code: UInt16, down: Bool) {
+        guard effectiveCanControl, let peer = inputPeer else { return }
+        var input = RemoteInput(kind: down ? .keyDown : .keyUp)
+        input.keyCode = code
+        input.flags = MobileKeyMap.intrinsicFlags(for: code)
+        if let message = try? Wire.json(.input, input) { peer.send(message) }
     }
 
     public func tapQuickKey(_ quickKey: MobileKeyMap.QuickKey) {

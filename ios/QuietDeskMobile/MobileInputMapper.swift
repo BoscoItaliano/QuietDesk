@@ -334,4 +334,35 @@ extension CollaborationPoint {
                      tiltY: Int16((tiltY * 18_000 / .pi).rounded()))
     }
 }
+/// Physical key positions in order: forward, left, back, right, turn left and turn right.
+struct MobileGameKeyProfile: Equatable {
+    static let defaultText = "W A S D LEFT RIGHT"
+    static let defaults = MobileGameKeyProfile(defaultText)!
+    let labels: [String]
+    let codes: [UInt16]
+
+    init?(_ text: String) {
+        guard text.utf8.count <= 64 else { return nil }
+        let labels = text.split(whereSeparator: \.isWhitespace).map { $0.uppercased() }
+        guard labels.count == 6, Set(labels).count == labels.count else { return nil }
+        let codes = labels.compactMap { key -> UInt16? in
+            switch key {
+            case "UP": return 0x7E
+            case "LEFT": return 0x7B
+            case "DOWN": return 0x7D
+            case "RIGHT": return 0x7C
+            case "SPACE": return 0x31
+            default:
+                guard key.utf8.count == 1, let ascii = key.utf8.first,
+                      (65...90).contains(ascii) || (48...57).contains(ascii),
+                      let character = key.first else { return nil }
+                return MobileKeyMap.asciiKey(for: character)?.keyCode
+            }
+        }
+        guard codes.count == labels.count else { return nil }
+        self.labels = labels
+        self.codes = codes
+    }
+}
+
 #endif

@@ -24,6 +24,7 @@ struct MobileOperationsPanel: View {
     @Binding var zoomScale: CGFloat
     let onDisconnect: () -> Void
     let onRotate: () -> Void
+    let onGameKeys: () -> Void
     let onFullscreen: () -> Void
     let onPassword: () -> Void
     let onSystemAction: (RemoteDesktopAction) -> Void
@@ -160,6 +161,9 @@ struct MobileOperationsPanel: View {
                 HStack(spacing: 9) {
                     SessionTile(title: "退出远控", symbol: "rectangle.portrait.and.arrow.right", action: onDisconnect)
                     SessionTile(title: "旋转屏幕", symbol: "rotate.right", action: onRotate)
+                    if session.effectiveCanControl {
+                        SessionTile(title: "游戏触屏键位", symbol: "gamecontroller", action: onGameKeys)
+                    }
                     if session.supportsRemoteAudio {
                         SessionTile(title: "声音", symbol: "speaker.wave.2.fill",
                                     selected: session.remoteAudioEnabled || session.remoteAudioPending) {

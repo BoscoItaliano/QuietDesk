@@ -12,6 +12,7 @@ struct MobileInteractiveStageRepresentable: UIViewControllerRepresentable {
     @ObservedObject var session: MobileViewerSession
     let mapping: MobileStageMapping
     let virtualMouseExpanded: Bool
+    var gameKeysActive = false
     var surfaceBlocked = false
     @Binding var keyboardPresented: Bool
     @Binding var zoomScale: CGFloat
@@ -41,7 +42,7 @@ struct MobileInteractiveStageRepresentable: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ vc: MobileStageViewController, context: Context) {
-        vc.syncSessionState(virtualMouseExpanded: virtualMouseExpanded, surfaceBlocked: surfaceBlocked)
+        vc.syncSessionState(virtualMouseExpanded: virtualMouseExpanded, surfaceBlocked: surfaceBlocked, gameKeysActive: gameKeysActive)
         vc.setKeyboardPresented(keyboardPresented)
         if zoomScale == 1.0 && vc.currentZoomScale > 1.01 {
             vc.resetZoom()
@@ -97,6 +98,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     private var previousLandscape: Bool?
     private var lastTap: (position: CGPoint, time: TimeInterval, count: Int)?
     private var virtualMouseExpanded = false
+    private var gameKeysActive = false
     private var keyboardRequested = false
     private var lastCursorPngCount: Int = -1
     private var pointerLocked = false
@@ -191,7 +193,8 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         videoView.detach()
     }
 
-    func syncSessionState(virtualMouseExpanded: Bool, surfaceBlocked: Bool) {
+    func syncSessionState(virtualMouseExpanded: Bool, surfaceBlocked: Bool, gameKeysActive: Bool) {
+        self.gameKeysActive = gameKeysActive
         collaborationSurface.sync(blocked: surfaceBlocked)
         let mouseMode = session.collaboration.mode == .mouse
         for gesture in view.gestureRecognizers ?? [] where gesture.isEnabled != mouseMode {
@@ -713,7 +716,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         keyboard.keyboardInput?.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
             guard let macCode = MobileKeyMap.macKeyCode(for: keyCode) else { return }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.gameKeysActive else { return }
                 if keyCode == .escape && pressed && self.pointerLocked {
                     self.pointerLocked = false
                     self.setNeedsUpdateOfPrefersPointerLocked()

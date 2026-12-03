@@ -24,6 +24,11 @@ struct MobileSessionContainerView: View {
     @State private var virtualMouseExpanded = false
     @State private var showPointerButtons = true
     @State private var operationsVisible = false
+    @State private var gameKeysEnabled = false
+    @State private var gameProfileSheet = false
+    @State private var gameProfile = MobileGameKeyProfile.defaults
+    @State private var gameProfileText = MobileGameKeyProfile.defaultText
+    @State private var heldGameKeys: Set<UInt16> = []
     @State private var passwordSheet = false
     @State private var orientationMessage: String?
     @State private var disconnectConfirmation = false
@@ -43,6 +48,11 @@ struct MobileSessionContainerView: View {
     private var connected: Bool { session.phase == .connected }
     private var controlsHidden: Bool { connected && immersive }
     private var title: String { session.hostName.isEmpty ? QuietDeskText.text("远程桌面") : session.hostName }
+
+    private var gameKeysActive: Bool {
+        gameKeysEnabled && session.effectiveCanControl && scenePhase == .active && !operationsVisible &&
+            !gameProfileSheet && keyboardMode == nil && session.collaboration.mode == .mouse
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -65,6 +75,7 @@ struct MobileSessionContainerView: View {
         .persistentSystemOverlays(.hidden)
         .tint(MobilePalette.Session.accent)
         .sheet(isPresented: $passwordSheet) { MobileSecurePasswordSheet(session: session) }
+        .sheet(isPresented: $gameProfileSheet) { gameProfileEditor }
         .confirmationDialog(QuietDeskText.text("结束远控会话？"), isPresented: $disconnectConfirmation, titleVisibility: .visible) {
             Button(QuietDeskText.text("断开连接"), role: .destructive, action: onClose)
             Button(QuietDeskText.text("取消"), role: .cancel) {}
@@ -116,7 +127,16 @@ struct MobileSessionContainerView: View {
             if !canControl { setKeyboardMode(nil) }
         }
         .onChange(of: connected) { _, isConnected in
-            if !isConnected { operationsVisible = false }
+            if !isConnected { operationsVisible = false; gameKeysEnabled = false }
+        }
+        .onChange(of: gameKeysActive) { _, active in
+            if !active { releaseGameKeys() }
+        }
+        .onChange(of: landscape) { _, _ in releaseGameKeys() }
+        .onReceive(NotificationCenter.default.publisher(for: UIWindow.didResignKeyNotification)) { note in
+            if let window = note.object as? UIWindow, window === mapping.controller?.viewIfLoaded?.window {
+                releaseGameKeys()
+            }
         }
         .onChange(of: keyboardPresented) { _, presented in
             if !presented && keyboardMode == .inputMethod { setKeyboardMode(nil) }
@@ -138,7 +158,85 @@ struct MobileSessionContainerView: View {
         .onChange(of: session.remoteAudioError) { _, error in
             if let error { showMessage(error, seconds: 5) }
         }
-        .onDisappear { messageTask?.cancel() }
+        .onDisappear { releaseGameKeys(); messageTask?.cancel() }
+    }
+
+    private func openGameProfile() {
+        guard let id = session.gameKeyProfileID else { return }
+        gameProfile = UserDefaults.standard.string(forKey: "session.gameKeys." + id)
+            .flatMap(MobileGameKeyProfile.init) ?? .defaults
+        gameProfileText = gameProfile.labels.joined(separator: " ")
+        gameProfileSheet = true
+    }
+
+    private var gameProfileEditor: some View {
+        NavigationStack {
+            Form {
+                Section("预览 · 物理键位置") {
+                    let actions = ["前进", "左移", "后退", "右移", "左转", "右转"]
+                    ForEach(actions.indices, id: \.self) { index in
+                        LabeledContent(actions[index], value: gameProfile.labels[index])
+                    }
+                }
+                Section("导入键位") {
+                    TextField("六个键，以空格分隔", text: $gameProfileText)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                    Text("可用 A–Z、0–9、UP、LEFT、DOWN、RIGHT、SPACE")
+                    Button("导入") {
+                        if let profile = MobileGameKeyProfile(gameProfileText) { saveGameProfile(profile) }
+                    }
+                    .disabled(MobileGameKeyProfile(gameProfileText) == nil)
+                    Button("恢复默认") { saveGameProfile(.defaults) }
+                }
+                Button(gameKeysEnabled ? "暂停游戏键位" : "启用游戏键位") {
+                    session.releaseAllInputs()
+                    session.selectCollaborationMode(.mouse)
+                    gameKeysEnabled.toggle()
+                    operationsVisible = false
+                    gameProfileSheet = false
+                }
+                .disabled(!session.effectiveCanControl)
+            }
+            .navigationTitle("游戏触屏键位")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("完成") { gameProfileSheet = false } }
+        }
+    }
+
+    private func saveGameProfile(_ profile: MobileGameKeyProfile) {
+        guard let id = session.gameKeyProfileID else { return }
+        releaseGameKeys()
+        gameProfile = profile
+        gameProfileText = profile.labels.joined(separator: " ")
+        UserDefaults.standard.set(gameProfileText, forKey: "session.gameKeys." + id)
+    }
+
+    private var gameKeyControls: some View {
+        let names = ["前进", "左移", "后退", "右移", "左转", "右转"]
+        return HStack(spacing: 6) {
+            ForEach(gameProfile.codes.indices, id: \.self) { index in
+                if index == 4 { Spacer(minLength: 0) }
+                MobileGameKeyButton(label: gameProfile.labels[index], actionName: names[index]) { down in
+                    let code = gameProfile.codes[index]
+                    if down {
+                        guard gameKeysActive, mapping.controller?.viewIfLoaded?.window?.isKeyWindow == true,
+                              heldGameKeys.insert(code).inserted else { return }
+                    } else {
+                        guard heldGameKeys.remove(code) != nil else { return }
+                    }
+                    session.sendGameKey(code, down: down)
+                }
+                .frame(width: 44, height: 44)
+            }
+        }
+        .padding(8)
+    }
+
+    private func releaseGameKeys() {
+        guard !heldGameKeys.isEmpty else { return }
+        heldGameKeys.removeAll()
+        session.releaseAllInputs()
     }
 
     private func stageWithKeyboard(window: CGSize) -> some View {
@@ -147,14 +245,15 @@ struct MobileSessionContainerView: View {
                 MobileInteractiveStageRepresentable(
                     session: session,
                     mapping: mapping,
-                    virtualMouseExpanded: virtualMouseExpanded && showVirtualMouse && !controlsHidden && keyboardMode == nil,
+                    virtualMouseExpanded: virtualMouseExpanded && showVirtualMouse && !controlsHidden && keyboardMode == nil && !gameKeysActive,
+                    gameKeysActive: gameKeysActive,
                     surfaceBlocked: operationsVisible || scenePhase != .active || !connected,
                     keyboardPresented: $keyboardPresented,
                     zoomScale: $zoomScale,
                     landscape: $landscape
                 )
                 .allowsHitTesting(!operationsVisible)
-                if session.collaboration.mode == .mouse && session.effectiveCanControl && !operationsVisible && !controlsHidden && keyboardMode == nil &&
+                if !gameKeysActive && session.collaboration.mode == .mouse && session.effectiveCanControl && !operationsVisible && !controlsHidden && keyboardMode == nil &&
                     ((session.touchMode == .directTouch && showVirtualMouse) ||
                      (session.touchMode == .trackpad && showPointerButtons)) {
                     MobilePointerAids(session: session, mapping: mapping, landscape: landscape,
@@ -172,6 +271,7 @@ struct MobileSessionContainerView: View {
                         zoomScale: $zoomScale,
                         onDisconnect: { disconnectConfirmation = true },
                         onRotate: rotateSession,
+                        onGameKeys: openGameProfile,
                         onFullscreen: { operationsVisible = false; immersive = true },
                         onPassword: { operationsVisible = false; passwordSheet = true },
                         onSystemAction: systemAction,
@@ -187,7 +287,9 @@ struct MobileSessionContainerView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .topTrailing) { stageStatus }
             .overlay(alignment: .bottomLeading) {
-                if connected && !operationsVisible && !controlsHidden && keyboardMode == nil {
+                if gameKeysActive {
+                    gameKeyControls
+                } else if connected && !operationsVisible && !controlsHidden && keyboardMode == nil {
                     collaborationControls
                 }
             }
@@ -583,4 +685,52 @@ private struct SessionStatusButtonStyle: ButtonStyle {
             .opacity(configuration.isPressed ? 0.75 : 1)
     }
 }
+private struct MobileGameKeyButton: UIViewRepresentable {
+    let label: String
+    let actionName: String
+    let edge: (Bool) -> Void
+
+    func makeUIView(context: Context) -> KeyButton {
+        let button = KeyButton(type: .system)
+        var config = UIButton.Configuration.filled()
+        config.contentInsets = .zero
+        config.baseBackgroundColor = .darkGray
+        config.baseForegroundColor = .white
+        button.configuration = config
+        return button
+    }
+
+    func updateUIView(_ button: KeyButton, context: Context) {
+        button.configuration?.title = label
+        button.accessibilityLabel = actionName + " " + label
+        button.edge = edge
+    }
+
+    final class KeyButton: UIButton {
+        var edge: ((Bool) -> Void)?
+
+        override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            guard touch.type == .direct else { return false }
+            edge?(true)
+            return super.beginTracking(touch, with: event)
+        }
+
+        override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+            edge?(false)
+            super.endTracking(touch, with: event)
+        }
+
+        override func cancelTracking(with event: UIEvent?) {
+            edge?(false)
+            super.cancelTracking(with: event)
+        }
+
+        override func accessibilityActivate() -> Bool {
+            edge?(true)
+            edge?(false)
+            return true
+        }
+    }
+}
+
 #endif
