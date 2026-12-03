@@ -15,7 +15,9 @@ use window_capture::WindowChoice;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::SS_NOPREFIX;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus, VK_ESCAPE};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -27,11 +29,18 @@ const CONTROL: u16 = 4;
 const END: u16 = 5;
 const VIEW_WINDOW: u16 = 6;
 const WINDOWS: u16 = 7;
+const SUPPORT: u16 = 8;
 
 struct Session {
     decisions: mpsc::UnboundedSender<Decision>,
     stop: watch::Sender<Option<&'static str>>,
     updates: Receiver<Update>,
+}
+
+struct BrandedFields {
+    provider: (HWND, HWND),
+    technician: (HWND, HWND),
+    support: Option<HWND>,
 }
 
 struct Window {
@@ -55,6 +64,7 @@ struct Window {
     live_control: Option<bool>,
     identity: Option<Identity>,
     brand: Option<Brand>,
+    branded_fields: Option<BrandedFields>,
 }
 
 thread_local! { static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) }; }
@@ -85,6 +95,9 @@ impl Window {
         for handle in [self.code, self.join, self.create] {
             enabled(handle, idle);
         }
+        if let Some(support) = self.branded_fields.as_ref().and_then(|fields| fields.support) {
+            enabled(support, idle);
+        }
         enabled(self.end, !idle);
     }
 
@@ -95,8 +108,34 @@ impl Window {
     }
 
     fn sharing_status(&self, status: &str) {
-        let message = self.identity.as_ref().map_or_else(|| status.to_owned(), |identity| identity.display(status));
-        label(self.status, &message);
+        if self.branded_fields.is_none()
+            && let Some(identity) = &self.identity
+        {
+            label(self.status, &format!("技术员  {}\r\n{status}", identity.technician_label()));
+        } else {
+            label(self.status, status);
+        }
+    }
+
+    fn set_identity(&mut self, identity: Option<Identity>) {
+        if let Some(fields) = &self.branded_fields {
+            let provider = identity.as_ref().and_then(Identity::provider_label);
+            let technician = identity.as_ref().map(Identity::technician_label);
+            for ((caption, field), value) in [(fields.provider, provider), (fields.technician, technician)] {
+                let visibility = if let Some(value) = value {
+                    label(field, &value);
+                    SW_SHOW
+                } else {
+                    label(field, "");
+                    SW_HIDE
+                };
+                unsafe {
+                    let _ = ShowWindow(caption, visibility);
+                    let _ = ShowWindow(field, visibility);
+                }
+            }
+        }
+        self.identity = identity;
     }
 
     fn hide_picker(&mut self) {
@@ -205,7 +244,7 @@ impl Window {
         if self.window_mode && session.stop.borrow().is_none() && !window_capture::visible(self.window) {
             self.stop_with("协助窗口已隐藏，共享已停止。");
         }
-        loop {
+        while let Some(session) = &self.session {
             let update = match session.updates.try_recv() {
                 Ok(update) => update,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -222,14 +261,21 @@ impl Window {
                 Update::Confirm { identity, error } => {
                     if self.candidates.is_some() || self.window_mode {
                         if self.identity.as_ref() != Some(&identity) {
-                            self.stop_with("技术员已更换，协助已结束。");
+                            let reason = if self.branded_fields.is_some() {
+                                "服务组织或技术员已更换，协助已结束。"
+                            } else {
+                                "技术员已更换，协助已结束。"
+                            };
+                            self.stop_with(reason);
                         }
                         continue;
                     }
                     if self.desktop_attempted && error.is_none() {
                         continue;
                     }
-                    self.identity = Some(identity);
+                    if self.identity.as_ref() != Some(&identity) {
+                        self.set_identity(Some(identity));
+                    }
                     label(self.code, "");
                     let prompt = error.as_deref().unwrap_or("请先核对技术员身份，再选择是否允许观看。此时尚未共享。");
                     self.sharing_status(prompt);
@@ -249,18 +295,26 @@ impl Window {
                     label(self.control, if control { "收回键鼠控制" } else { "允许键鼠控制" });
                     let status = if control { "正在共享屏幕，已允许键鼠控制。" } else { "正在共享屏幕，仅允许观看。" };
                     self.sharing_status(status);
+                    if self.branded_fields.is_some() {
+                        label(self.end, "停止共享");
+                    }
                 }
                 Update::ViewingWindow(title) => {
-                    self.sharing_status(&format!("正在共享窗口（仅观看）\r\n{title}\r\n选择“停止共享”即可结束。"));
+                    let status = if self.branded_fields.is_some() {
+                        format!("正在共享窗口（仅观看）。选择“停止共享”即可结束。\r\n{title}")
+                    } else {
+                        format!("正在共享窗口（仅观看）\r\n{title}\r\n选择“停止共享”即可结束。")
+                    };
+                    self.sharing_status(&status);
                     label(self.end, "停止共享");
                 }
                 Update::Finished(reason) => {
-                    let completed = self.live_control.take().is_some() || self.identity.take().is_some() || session.stop.borrow().is_some();
+                    let completed = self.live_control.take().is_some() || self.identity.is_some() || session.stop.borrow().is_some();
                     self.session = None;
                     self.hide_picker();
                     self.window_mode = false;
                     self.desktop_attempted = false;
-                    self.identity = None;
+                    self.set_identity(None);
                     self.choices(false, false);
                     self.idle(!completed);
                     enabled(self.end, false);
@@ -318,8 +372,19 @@ impl Window {
                 _ => return,
             };
             let _ = session.decisions.send(choice);
-        } else if self.close_at.is_none() && (id == JOIN || id == CREATE) {
-            self.start(id == JOIN);
+        } else if self.close_at.is_none() {
+            match id {
+                JOIN | CREATE => self.start(id == JOIN),
+                SUPPORT => {
+                    if let Some(url) = self.brand.as_ref().and_then(|brand| brand.support_url.as_ref()) {
+                        let result = unsafe { ShellExecuteW(Some(self.window), w!("open"), PCWSTR(wide(url).as_ptr()), None, None, SW_SHOWNORMAL) };
+                        if result.0 as isize <= 32 {
+                            label(self.status, "无法打开服务支持网页。");
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -386,6 +451,42 @@ pub fn run() {
 }
 
 fn launch(brand: Option<Brand>) -> windows::core::Result<()> {
+    let state = build_window(brand)?;
+    let window = state.window;
+    let first_field = state.brand.as_ref().map(|_| state.code);
+    WINDOW.with(|shared| *shared.borrow_mut() = Some(state));
+    unsafe {
+        SetTimer(Some(window), 1, 75, None);
+        let _ = ShowWindow(window, SW_SHOW);
+        if let Some(field) = first_field {
+            let _ = SetFocus(Some(field));
+        }
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if message.message == WM_KEYDOWN
+                && message.wParam.0 == usize::from(VK_ESCAPE.0)
+                && WINDOW.with(|shared| {
+                    shared.borrow().as_ref().is_some_and(|state| {
+                        if state.candidates.is_none() {
+                            return false;
+                        }
+                        state.stop();
+                        true
+                    })
+                })
+            {
+                continue;
+            }
+            if !IsDialogMessageW(window, &message).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn build_window(brand: Option<Brand>) -> windows::core::Result<Window> {
     unsafe {
         let module = HINSTANCE(GetModuleHandleW(None)?.0);
         let cursor = LoadCursorW(None, IDC_ARROW)?;
@@ -407,7 +508,7 @@ fn launch(brand: Option<Brand>) -> windows::core::Result<()> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             545,
-            408,
+            if brand.is_some() { 565 } else { 408 },
             None,
             None,
             Some(module),
@@ -433,39 +534,64 @@ fn launch(brand: Option<Brand>) -> windows::core::Result<()> {
             Ok::<_, windows::core::Error>(handle)
         };
         let static_style = WINDOW_STYLE::default();
+        let literal_text = WINDOW_STYLE(SS_NOPREFIX.0);
         let edit_style = WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_BORDER | WS_TABSTOP;
+        let readable = WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32) | WS_VSCROLL | WS_TABSTOP;
+        let origin_offset = if let Some(brand) = &brand {
+            let heading = child(w!("EDIT"), w!(""), readable, 20, 14, 490, 47, 0)?;
+            label(heading, &brand.name);
+            53
+        } else {
+            0
+        };
         let server_label =
             if brand.is_some() { w!("此协助包绑定的账号服务器（HTTPS）") } else { w!("技术员提供的账号服务器（HTTPS）") };
-        child(w!("STATIC"), server_label, static_style, 20, 18, 490, 20, 0)?;
-        let server = child(w!("EDIT"), w!(""), edit_style, 20, 40, 490, 25, 0)?;
+        child(w!("STATIC"), server_label, static_style, 20, 18 + origin_offset, 490, 20, 0)?;
+        let server = child(w!("EDIT"), w!(""), edit_style, 20, 40 + origin_offset, 490, 25, 0)?;
         if let Some(brand) = &brand {
             label(server, &brand.origin);
         }
-        child(w!("STATIC"), w!("协助码"), static_style, 20, 76, 490, 20, 0)?;
-        let code = child(w!("EDIT"), w!(""), edit_style, 20, 98, 490, 25, 0)?;
+        child(w!("STATIC"), w!("协助码"), static_style, 20, 76 + origin_offset, 490, 20, 0)?;
+        let code = child(w!("EDIT"), w!(""), edit_style, 20, 98 + origin_offset, 490, 25, 0)?;
         let button = |title, x, y, width, id| child(w!("BUTTON"), title, WS_TABSTOP, x, y, width, 29, id);
-        let join = button(w!("领取邀请"), 20, 137, 126, JOIN)?;
-        let create = button(w!("生成协助码"), 155, 137, 126, CREATE)?;
+        let join = button(w!("领取邀请"), 20, 137 + origin_offset, 126, JOIN)?;
+        let create = button(w!("生成协助码"), 155, 137 + origin_offset, 126, CREATE)?;
+        let support = if brand.as_ref().is_some_and(|brand| brand.support_url.is_some()) {
+            Some(button(w!("服务支持"), 385, 137 + origin_offset, 125, SUPPORT)?)
+        } else {
+            None
+        };
         let status = child(
             w!("STATIC"),
             w!("打开技术员的邀请，或生成一个协助码。"),
-            WINDOW_STYLE(windows::Win32::System::SystemServices::SS_NOPREFIX.0),
+            literal_text,
             20,
-            182,
+            182 + origin_offset,
             490,
-            83,
+            if brand.is_some() { 61 } else { 83 },
             0,
         )?;
-        let picker = child(w!("COMBOBOX"), w!(""), WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP | WS_VSCROLL, 20, 261, 490, 200, WINDOWS)?;
-        let view = button(w!("观看整个屏幕"), 20, 308, 112, VIEW)?;
-        let view_window = button(w!("共享一个窗口…"), 138, 308, 119, VIEW_WINDOW)?;
-        let control = button(w!("允许键鼠控制"), 263, 308, 116, CONTROL)?;
-        let end = button(w!("结束协助"), 385, 308, 125, END)?;
+        let branded_fields = if brand.is_some() {
+            let identity_field = |title, top| {
+                let caption = child(w!("STATIC"), title, literal_text, 20, top, 490, 18, 0)?;
+                let field = child(w!("EDIT"), w!(""), readable | WS_BORDER, 20, top + 20, 490, 49, 0)?;
+                Ok::<_, windows::core::Error>((caption, field))
+            };
+            Some(BrandedFields { provider: identity_field(w!("服务组织"), 297)?, technician: identity_field(w!("技术员"), 374)?, support })
+        } else {
+            None
+        };
+        let (picker_top, actions_top) = if brand.is_some() { (450, 480) } else { (261, 308) };
+        let picker = child(w!("COMBOBOX"), w!(""), WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP | WS_VSCROLL, 20, picker_top, 490, 200, WINDOWS)?;
+        let view = button(w!("观看整个屏幕"), 20, actions_top, 112, VIEW)?;
+        let view_window = button(w!("共享一个窗口…"), 138, actions_top, 119, VIEW_WINDOW)?;
+        let control = button(w!("允许键鼠控制"), 263, actions_top, 116, CONTROL)?;
+        let end = button(w!("结束协助"), 385, actions_top, 125, END)?;
         let _ = ShowWindow(picker, SW_HIDE);
         if brand.as_ref().is_some_and(|brand| brand.profile == Profile::ViewOnly) {
             let _ = ShowWindow(control, SW_HIDE);
         }
-        let state = Window {
+        let mut state = Window {
             window,
             server,
             code,
@@ -486,33 +612,11 @@ fn launch(brand: Option<Brand>) -> windows::core::Result<()> {
             live_control: None,
             identity: None,
             brand,
+            branded_fields,
         };
+        state.set_identity(None);
         state.choices(false, false);
         state.idle(true);
-        WINDOW.with(|shared| *shared.borrow_mut() = Some(state));
-        SetTimer(Some(window), 1, 75, None);
-        let _ = ShowWindow(window, SW_SHOW);
-        let mut message = MSG::default();
-        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-            if message.message == WM_KEYDOWN
-                && message.wParam.0 == usize::from(VK_ESCAPE.0)
-                && WINDOW.with(|shared| {
-                    shared.borrow().as_ref().is_some_and(|state| {
-                        if state.candidates.is_none() {
-                            return false;
-                        }
-                        state.stop();
-                        true
-                    })
-                })
-            {
-                continue;
-            }
-            if !IsDialogMessageW(window, &message).as_bool() {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
-        Ok(())
+        Ok(state)
     }
 }

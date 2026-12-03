@@ -57,24 +57,27 @@ pub(super) struct Identity {
 
 impl Identity {
     fn from_status(status: &Status, branded: bool) -> Result<Self> {
-        let technician = status.technician.as_deref().unwrap_or_default().replace(|c: char| if branded { hidden_character(c) } else { c.is_control() }, " ");
+        let technician = status.technician.as_deref().unwrap_or_default();
         let provider = if branded {
-            let provider = status.provider.as_deref().unwrap_or_default().replace(hidden_character, " ");
-            if technician.trim().is_empty() || provider.trim().is_empty() {
+            let provider = status.provider.as_deref().unwrap_or_default();
+            let visible = |name: &str| name.chars().any(|c| !hidden_character(c) && !c.is_whitespace());
+            if !visible(technician) || !visible(provider) {
                 return Err(DeskError::invalid("账号服务器未返回可核对的服务组织和技术员身份。"));
             }
-            Some(provider)
+            Some(provider.to_owned())
         } else {
             None
         };
-        Ok(Self { technician, provider })
+        Ok(Self { technician: technician.to_owned(), provider })
     }
 
-    pub fn display(&self, status: &str) -> String {
-        match &self.provider {
-            Some(provider) => format!("服务组织  {provider}\r\n技术员  {}\r\n{status}", self.technician),
-            None => format!("技术员  {}\r\n{status}", self.technician),
-        }
+    pub(super) fn technician_label(&self) -> String {
+        let hidden = if self.provider.is_some() { hidden_character } else { char::is_control };
+        self.technician.replace(hidden, " ")
+    }
+
+    pub(super) fn provider_label(&self) -> Option<String> {
+        self.provider.as_ref().map(|provider| provider.replace(hidden_character, " "))
     }
 }
 
@@ -471,4 +474,122 @@ pub(super) async fn run(
         result = result => result,
     };
     let _ = ui.send(Update::Finished(result.unwrap_or_else(|error: DeskError| error.to_string())));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn confirmation(provider: &str, technician: &str) -> Identity {
+        let status: Status = serde_json::from_value(json!({
+            "invite": "fixture",
+            "state": "confirmation",
+            "provider": provider,
+            "technician": technician,
+        }))
+        .unwrap();
+        Identity::from_status(&status, true).unwrap()
+    }
+
+    #[test]
+    fn equal_labels_do_not_make_different_service_identities_equal() {
+        let original = confirmation("Fixture\u{200b}support", "First\u{2060}technician");
+        let changed_provider = confirmation("Fixture support", "First\u{2060}technician");
+        let changed_technician = confirmation("Fixture\u{200b}support", "First technician");
+        assert_eq!(original.provider_label(), changed_provider.provider_label());
+        assert_eq!(original.technician_label(), changed_technician.technician_label());
+        assert!(original != changed_provider);
+        assert!(original != changed_technician);
+    }
+
+    #[test]
+    #[ignore = "opens a synthetic panel on an isolated Windows or Wine desktop"]
+    fn branded_maximum_names_keep_sharing_status_and_stop_visible() {
+        use super::super::{END, Session, VIEW, build_window, text};
+        use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::UI::Controls::{EM_POSFROMCHAR, EM_SCROLLCARET, EM_SETSEL};
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, GetClientRect, GetNextDlgTabItem, GetWindowRect, IsWindowVisible, SW_SHOW, SendMessageW, ShowWindow,
+        };
+
+        let brand = serde_json::from_value(json!({
+            "version": 1,
+            "organizationId": "33333333-3333-4333-8333-333333333333",
+            "serverId": "44444444444444444444444444444444",
+            "origin": "https://fixture.invalid",
+            "name": "Synthetic Support",
+            "profile": "view-only",
+            "expiresAt": 4_102_444_800_i64,
+            "supportURL": "https://fixture.invalid/support",
+        }))
+        .unwrap();
+        let mut panel = build_window(Some(brand)).unwrap();
+        let (decisions, mut approved) = mpsc::unbounded_channel();
+        let (stop, stopped) = watch::channel(None);
+        let (ui, updates) = std::sync::mpsc::channel();
+        panel.session = Some(Session { decisions, stop, updates });
+        panel.idle(false);
+
+        let provider = format!("{}组织尾", "W".repeat(77));
+        let technician = format!("{}技术尾", "W".repeat(61));
+        let identity = confirmation(&provider, &technician);
+        ui.send(Update::Confirm { identity: identity.clone(), error: None }).unwrap();
+        unsafe {
+            let _ = ShowWindow(panel.window, SW_SHOW);
+        }
+        panel.tick();
+        let fields = panel.branded_fields.as_ref().unwrap();
+        let (provider_field, technician_field) = (fields.provider.1, fields.technician.1);
+        assert_eq!(text(provider_field), provider);
+        assert_eq!(text(technician_field), technician);
+        for (field, name) in [(provider_field, &provider), (technician_field, &technician)] {
+            let last = name.encode_utf16().count() - 1;
+            let mut bounds = RECT::default();
+            unsafe {
+                GetClientRect(field, &mut bounds).unwrap();
+                SendMessageW(field, EM_SETSEL, Some(WPARAM(last)), Some(LPARAM(last as isize)));
+                SendMessageW(field, EM_SCROLLCARET, None, None);
+                let position = SendMessageW(field, EM_POSFROMCHAR, Some(WPARAM(last)), None).0;
+                let x = i32::from(position as i16);
+                let y = i32::from((position >> 16) as i16);
+                assert!(x >= 0 && x < bounds.right && y >= 0 && y < bounds.bottom);
+            }
+        }
+        assert_eq!(unsafe { GetNextDlgTabItem(panel.window, Some(provider_field), false) }.unwrap(), technician_field);
+        assert!(!unsafe { IsWindowEnabled(fields.support.unwrap()) }.as_bool());
+        assert!(approved.try_recv().is_err());
+        panel.action(VIEW);
+        assert!(matches!(approved.try_recv().unwrap(), Decision::View(approved) if approved == identity));
+
+        ui.send(Update::Viewing(false)).unwrap();
+        panel.tick();
+        assert_eq!(text(panel.status), "正在共享屏幕，仅允许观看。");
+        assert_eq!(text(panel.end), "停止共享");
+        assert!(!unsafe { IsWindowVisible(panel.control) }.as_bool());
+        let rect = |window: HWND| {
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(window, &mut rect) }.unwrap();
+            rect
+        };
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        unsafe {
+            GetClientRect(panel.window, &mut client).unwrap();
+            assert!(ClientToScreen(panel.window, &mut origin).as_bool());
+        }
+        let mut previous_bottom = origin.y;
+        for handle in [panel.status, provider_field, technician_field, panel.end] {
+            assert!(unsafe { IsWindowVisible(handle) }.as_bool());
+            let visible = rect(handle);
+            assert!(visible.left >= origin.x && visible.right <= origin.x + client.right);
+            assert!(visible.top >= previous_bottom && visible.bottom <= origin.y + client.bottom);
+            previous_bottom = visible.bottom;
+        }
+        assert!(unsafe { IsWindowEnabled(panel.end) }.as_bool());
+        panel.action(END);
+        assert_eq!(*stopped.borrow(), Some("已取消或结束协助"));
+        unsafe { DestroyWindow(panel.window) }.unwrap();
+    }
 }
