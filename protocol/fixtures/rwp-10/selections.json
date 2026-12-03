@@ -36,5 +36,21 @@
     "viewer": {"decoders":[{"codec":"hevc","maximumFrameRate":60,"maximumMegabits":100}],"displayRefreshHz":60},
     "advertised": {},
     "user": {"longestEdge":1920,"framesPerSecond":30,"megabits":8}
+  },
+  {
+    "name": "AV1 offer with an H.264-only viewer",
+    "viewer": {"decoders":[{"codec":"h264","maximumFrameRate":60,"maximumMegabits":100}]},
+    "advertised": {"av1VideoV1":true},
+    "user": {"longestEdge":1920,"framesPerSecond":30,"megabits":8},
+    "settings": {"longestEdge":1920,"framesPerSecond":30,"megabits":8},
+    "codec": "h264"
+  },
+  {
+    "name": "AV1 viewer connected to an old host",
+    "viewer": {"decoders":[{"codec":"av1","maximumFrameRate":60,"maximumMegabits":30},{"codec":"h264","maximumFrameRate":60,"maximumMegabits":100}]},
+    "advertised": {},
+    "user": {"longestEdge":1920,"framesPerSecond":30,"megabits":8},
+    "settings": {"longestEdge":1920,"framesPerSecond":30,"megabits":8},
+    "codec": "h264"
   }
 ]

@@ -47,7 +47,7 @@ public final class NativeBridge {
     public static native float[] viewerPopTalkPcm(long handle, long epoch);
     public static native byte[] viewerPopVideoFrame(long handle);
 
-    public static native boolean viewerFinishVideoFrame(long handle, long tag, boolean decoded);
+    public static native boolean viewerFinishVideoFrame(long handle, long tag, boolean decoded, boolean downgrade);
 
     public static native byte[] viewerGetCursorPng(long handle);
 
@@ -93,7 +93,9 @@ public final class NativeBridge {
 
     public static native boolean hostHasFrameCredit(long handle);
 
-    public static native int hostSubmitH264AnnexB(long handle, byte[] annexB);
+    public static native int hostSubmitVideo(long handle, long generation, boolean av1, boolean config, byte[] bytes);
+    public static native void hostFinishEncoderConfigure(long handle, long generation, boolean av1);
+    public static native void hostFinishAv1Probe(long handle, String id, byte[] config, byte[] picture);
 
     public static native int hostSubmitAudioPcm(long handle, byte[] pcmLeBytes);
 

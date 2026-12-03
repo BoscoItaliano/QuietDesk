@@ -343,7 +343,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     desired_preset: Option<String>,
     video_capabilities: ViewerVideoCapabilities,
     applied_codec: VideoCodec,
-    allow_hevc: bool,
+    allow_advanced: bool,
     awaiting_h264: bool,
     adaptive: Option<AdaptiveQuality>,
     displays: Vec<RemoteDisplayInfo>,
@@ -430,7 +430,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         desired: quality,
         desired_preset: None,
         applied_codec: VideoCodec::H264,
-        allow_hevc: true,
+        allow_advanced: true,
         awaiting_h264: false,
         adaptive: None,
         displays: Vec::new(),
@@ -815,14 +815,14 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 let changed = selection != request.selection;
                 let h264_fallback = codec == VideoCodec::H264 && request.selection.codec != codec;
                 if h264_fallback {
-                    self.allow_hevc = false;
+                    self.allow_advanced = false;
                 }
                 let effective = self.selection(result.state.settings)?;
                 if !known_chroma || effective.codec != codec || (h264_fallback && effective.settings != result.state.settings) {
                     if self.awaiting_h264 {
                         return Err(DeskError::invalid("画质回复超出已协商的范围"));
                     }
-                    self.allow_hevc = false;
+                    self.allow_advanced = false;
                     self.awaiting_h264 = true;
                     if self.pending_cursor.is_some_and(|(id, _)| Some(id) == request.cursor_request_id) {
                         self.pending_cursor = None;
@@ -1468,11 +1468,11 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn decoded(&mut self, receipt: DecodeReceipt) -> Result<()> {
-        if let DecodeReceipt::HevcFailed = receipt {
-            if !self.allow_hevc {
+        if matches!(receipt, DecodeReceipt::HevcFailed | DecodeReceipt::Av1Failed) {
+            if !self.allow_advanced {
                 return Ok(());
             }
-            self.allow_hevc = false;
+            self.allow_advanced = false;
             self.awaiting_h264 = true;
             // A pending request can also carry initial cursor negotiation. Keep its
             // acknowledgement independent of the replacement quality request.
@@ -1491,7 +1491,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
 
     fn selection(&self, settings: StreamSettings) -> Result<Selection> {
         self.video_capabilities
-            .select(self.hello.as_ref().expect("quality negotiation follows the host hello"), settings, self.allow_hevc)
+            .select(self.hello.as_ref().expect("quality negotiation follows the host hello"), settings, self.allow_advanced)
             .ok_or_else(|| DeskError::platform("没有双方都支持的视频解码格式"))
     }
 
@@ -1502,8 +1502,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         // The first media keyframe can arrive before the initial settings result.
         let requested = self.pending_settings.as_ref().is_some_and(|pending| pending.selection.codec == packet.codec);
         let decodable = self.video_capabilities.decoders.iter().any(|decoder| decoder.codec == packet.codec);
-        if decodable && opening && packet.is_key_frame() && packet.codec == VideoCodec::H264 && self.applied_codec == VideoCodec::Hevc {
-            self.allow_hevc = false;
+        if decodable && opening && packet.is_key_frame() && packet.codec == VideoCodec::H264 && matches!(self.applied_codec, VideoCodec::Hevc | VideoCodec::Av1)
+        {
+            self.allow_advanced = false;
             self.applied_codec = VideoCodec::H264;
             return Ok(true);
         }
@@ -1532,8 +1533,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn send_settings(&mut self, mut request: StreamSettingsRequest, selection: Selection, automatic: bool) -> Result<()> {
-        let named_codec = self.hello.as_ref().is_some_and(|hello| hello.hevc_video_v1 == Some(true));
-        request.codec = (named_codec && (selection.codec == VideoCodec::Hevc || self.awaiting_h264)).then_some(selection.codec);
+        let named_codec = self.hello.as_ref().is_some_and(|hello| hello.hevc_video_v1 == Some(true) || hello.av1_video_v1 == Some(true));
+        request.codec = (named_codec && (selection.codec != VideoCodec::H264 || self.awaiting_h264)).then_some(selection.codec);
         request.in_place_bitrate_v1 = self.adaptive.is_some().then_some(true);
         self.pending_settings =
             Some(SettingsRequest { id: request.id, sent: Instant::now(), selection, automatic, cursor_request_id: request.cursor_request_id });
@@ -1585,7 +1586,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             ViewerCommand::Input(input) => self.queue_input(input, false),
             ViewerCommand::FlushPointer(input) => self.queue_input(*input, true),
             ViewerCommand::DecoderFailed(receipt) => match receipt {
-                DecodeReceipt::HevcFailed => self.decoded(receipt),
+                DecodeReceipt::HevcFailed | DecodeReceipt::Av1Failed => self.decoded(receipt),
                 DecodeReceipt::Media(stream, sequence) => self.update_media(|media| media.decoder_failed(stream, sequence, Instant::now())),
                 DecodeReceipt::Legacy(sequence) => {
                     if let Some(media) = self.media.as_mut().filter(|media| media.has_offer()) {
@@ -2065,20 +2066,27 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_profile_is_retried_once_and_playback_and_manual_changes_continue_in_h264() {
-        check_h264_fallback(false).await;
+        check_named_codec_fallback(VideoCodec::Hevc, false).await;
     }
 
     #[tokio::test]
     async fn a_decoder_failure_requests_h264_and_preserves_manual_quality() {
-        check_h264_fallback(true).await;
+        check_named_codec_fallback(VideoCodec::Hevc, true).await;
     }
 
-    async fn check_h264_fallback(decoder_failure: bool) {
-        struct ReceivingViewer(mpsc::UnboundedSender<VideoCodec>);
+    #[tokio::test]
+    async fn av1_reconnect_renegotiates_and_decode_failure_falls_back() {
+        for _ in 0..2 {
+            check_named_codec_fallback(VideoCodec::Av1, true).await;
+        }
+    }
+
+    async fn check_named_codec_fallback(codec: VideoCodec, decoder_failure: bool) {
+        struct ReceivingViewer(mpsc::UnboundedSender<VideoCodec>, VideoCodec);
         impl ViewerPlatform for ReceivingViewer {
             fn video_capabilities(&self) -> ViewerVideoCapabilities {
                 let mut caps = ViewerVideoCapabilities::default();
-                caps.decoders.push(DecoderCapability { codec: VideoCodec::Hevc, maximum_megabits: 100, maximum_frame_rate: 60 });
+                caps.decoders.push(DecoderCapability { codec: self.1, maximum_megabits: 100, maximum_frame_rate: 60 });
                 caps
             }
             fn video(&mut self, packet: VideoPacket) -> Result<()> {
@@ -2096,7 +2104,7 @@ mod tests {
         let (control, commands) = mpsc::unbounded_channel();
         let (acks, receivers) = mpsc::unbounded_channel();
         let (pictures, mut decoded) = mpsc::unbounded_channel();
-        let mut platform = ReceivingViewer(pictures);
+        let mut platform = ReceivingViewer(pictures, codec);
         let desired = StreamSettings::new(3840, 60, 30);
         let limit = StreamSettings::new(1920, 30, 12);
         let reply = |id: Uuid, codec: &str, settings| {
@@ -2111,14 +2119,26 @@ mod tests {
         let exchange = async {
             let hello = serde_json::json!({"version":1,"name":"host","width":640,"height":360,
                 "settings":limit,"maximumVideoSettings":limit,"canControl":false,
-                "hevcVideoV1":true,"liveSettings":true,"initialStreamNegotiationV1":true,
+                "hevcVideoV1":codec == VideoCodec::Hevc,"av1VideoV1":codec == VideoCodec::Av1,"liveSettings":true,"initialStreamNegotiationV1":true,
                 "extendedVideoSettings":true,"highRefreshVideoSettings":true});
             host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
             let initial: StreamSettingsRequest = next(&mut requests).await.read_json().unwrap();
-            assert_eq!((initial.codec, initial.settings), (Some(VideoCodec::Hevc), limit));
+            assert_eq!((initial.codec, initial.settings), (Some(codec), limit));
             control.send(ViewerCommand::Quality(StreamSettings::new(1280, 60, 30))).unwrap();
             if decoder_failure {
-                acks.send(DecodeReceipt::HevcFailed).unwrap();
+                if codec == VideoCodec::Av1 {
+                    let data = include_bytes!("../../../android/app/src/main/res/raw/viewer_av1_probe.obu");
+                    let mut assembler = crate::video::FrameAssembler::new(codec);
+                    let mut frame = assembler.assemble(data).unwrap().unwrap();
+                    // Damage the coded picture while retaining the OBU envelope, as a
+                    // decoder failure happens after a packet has passed wire validation.
+                    frame.avcc[6..].fill(0);
+                    let packet = VideoPacket::from_encoded(1, frame);
+                    host.send(&Message::new(MessageKind::Video, packet.encode().unwrap())).unwrap();
+                    assert_eq!(decoded.recv().await, Some(codec));
+                }
+                let failure = if codec == VideoCodec::Av1 { DecodeReceipt::Av1Failed } else { DecodeReceipt::HevcFailed };
+                acks.send(failure).unwrap();
             } else {
                 host.send(&reply(initial.id, "future-profile", limit)).unwrap();
             }

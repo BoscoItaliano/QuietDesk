@@ -20,6 +20,30 @@ public final class VideoDecoder {
     /// A viewer asks for HEVC only when it decodes it in hardware; software decoding would cost the frame rate HEVC buys.
     public static var hardwareHEVCAvailable: Bool { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) }
 
+    public static let hardwareAV1Available: Bool = {
+        guard VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) else { return false }
+        guard let sample = try? VideoSamples().sample(for: AV1Video.probePacket),
+              let format = CMSampleBufferGetFormatDescription(sample) else { return false }
+        var session: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(allocator: nil, formatDescription: format,
+            decoderSpecification: av1DecoderSpecification,
+            imageBufferAttributes: nil, outputCallback: nil, decompressionSessionOut: &session)
+        guard status == noErr, let session else { return false }
+        defer { VTDecompressionSessionInvalidate(session) }
+        var opened = false
+        let decode = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { status, _, image, _, _ in
+            if status == noErr, let image {
+                opened = CVPixelBufferGetWidth(image) == 128 && CVPixelBufferGetHeight(image) == 128
+            }
+        }
+        return decode == noErr && opened
+    }()
+
+    private static var av1DecoderSpecification: CFDictionary {
+        [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue,
+         kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: kCFBooleanTrue] as CFDictionary
+    }
+
     /// Whether this Mac decodes HEVC Main 4:4:4 in hardware.
     public static let hardwareHEVC444Available: Bool = {
         #if arch(arm64)
@@ -86,7 +110,8 @@ public final class VideoDecoder {
                 if format == nil || !CMFormatDescriptionEqual(format!, otherFormatDescription: description) {
                     if let session { VTDecompressionSessionWaitForAsynchronousFrames(session); VTDecompressionSessionInvalidate(session) }
                     session = nil
-                    let specification = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue] as CFDictionary
+                    let specification = packet.codec == .av1 ? Self.av1DecoderSpecification
+                        : [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue] as CFDictionary
                     let result = VTDecompressionSessionCreate(allocator: nil, formatDescription: description,
                         decoderSpecification: specification,
                         imageBufferAttributes: [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,

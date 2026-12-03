@@ -42,7 +42,7 @@ enum Command {
     InitialSize(oneshot::Sender<Result<(u32, u32)>>),
     Displays(oneshot::Sender<Result<HostDisplays>>),
     SwitchDisplay(u32, StreamSettings, FrameSink, oneshot::Sender<Result<DisplaySwitch>>),
-    ProbeHevc(StreamSettings, oneshot::Sender<bool>),
+    ProbeCodec(StreamSettings, VideoCodec, oneshot::Sender<bool>),
     Configure(StreamSettings, VideoCodec, FrameSink, oneshot::Sender<Result<(VideoStreamState, VideoCodec)>>),
     Bitrate(i64, oneshot::Sender<Result<()>>),
     Pause(bool, oneshot::Sender<Result<()>>),
@@ -305,12 +305,12 @@ fn open_stream(
     let source = (screen.width(), screen.height());
     let settings = settings.high_refresh_compatible();
     let (width, height) = settings.dimensions(source.0 as u32, source.1 as u32);
-    if codec == VideoCodec::Hevc
+    if matches!(codec, VideoCodec::Hevc | VideoCodec::Av1)
         && let Some(device) = screen.gpu_device().filter(|_| hardware_allowed)
     {
         match HardwareVideo::new(device, width, height, settings, codec) {
             Ok(hardware) => return Ok(build_stream(source, (width, height), settings, Encoder::Hardware(Box::new(hardware)), sink)),
-            Err(error) => log::info!("HEVC at {width}x{height} was unavailable; opening H.264: {error}"),
+            Err(error) => log::info!("{codec:?} at {width}x{height} was unavailable; opening H.264: {error}"),
         }
     }
     let edges = [settings.longest_edge, 3840, 2560, 1920, 1280];
@@ -616,14 +616,14 @@ fn run(
                 })();
                 let _ = reply.send(result);
             }
-            Ok(Command::ProbeHevc(settings, reply)) => {
+            Ok(Command::ProbeCodec(settings, codec, reply)) => {
                 let available = media.is_ok()
                     && capture
                         .as_ref()
                         .and_then(|screen| {
                             let device = screen.gpu_device()?;
                             let (width, height) = settings.dimensions(screen.width() as u32, screen.height() as u32);
-                            HardwareEncoder::new(width, height, settings, device, VideoCodec::Hevc).ok()
+                            HardwareEncoder::new(width, height, settings, device, codec).ok()
                         })
                         .is_some();
                 let _ = reply.send(available);
@@ -1291,7 +1291,12 @@ impl HostPlatform for WindowsHost {
 
     async fn probe_hevc(&mut self, settings: StreamSettings) -> bool {
         let (reply, answer) = oneshot::channel();
-        self.commands.send(Command::ProbeHevc(settings, reply)).is_ok() && answer.await.unwrap_or(false)
+        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Hevc, reply)).is_ok() && answer.await.unwrap_or(false)
+    }
+
+    async fn probe_av1(&mut self, settings: StreamSettings) -> bool {
+        let (reply, answer) = oneshot::channel();
+        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Av1, reply)).is_ok() && answer.await.unwrap_or(false)
     }
 
     async fn configure_codec(&mut self, settings: StreamSettings, codec: VideoCodec, frames: FrameSink) -> Result<(VideoStreamState, VideoCodec)> {

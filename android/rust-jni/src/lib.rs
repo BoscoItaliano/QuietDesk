@@ -114,7 +114,7 @@ struct VideoQueue {
     frames: VecDeque<QueuedFrame>,
     receiving: Option<MediaStreamId>,
     next_tag: u64,
-    pending: VecDeque<(u64, DecodeReceipt)>,
+    pending: VecDeque<(u64, DecodeReceipt, u32)>,
 }
 
 impl VideoQueue {
@@ -137,7 +137,7 @@ impl VideoQueue {
             self.frames
                 .retain(|f| matches!(f.receipt, DecodeReceipt::Legacy(_)));
             self.pending
-                .retain(|(_, r)| matches!(r, DecodeReceipt::Legacy(_)));
+                .retain(|(_, r, _)| matches!(r, DecodeReceipt::Legacy(_)));
         }
     }
 
@@ -152,13 +152,16 @@ impl VideoQueue {
     fn pop(&mut self) -> Option<(QueuedFrame, u64)> {
         let frame = self.frames.pop_front()?;
         self.next_tag += 1;
-        self.pending.push_back((self.next_tag, frame.receipt));
+        self.pending
+            .push_back((self.next_tag, frame.receipt, frame.meta.codec));
         Some((frame, self.next_tag))
     }
 
-    fn take_tag(&mut self, tag: u64) -> Option<DecodeReceipt> {
-        let index = self.pending.iter().position(|(t, _)| *t == tag)?;
-        self.pending.remove(index).map(|(_, r)| r)
+    fn take_tag(&mut self, tag: u64) -> Option<(DecodeReceipt, u32)> {
+        let index = self.pending.iter().position(|(t, _, _)| *t == tag)?;
+        self.pending
+            .remove(index)
+            .map(|(_, receipt, codec)| (receipt, codec))
     }
 }
 
@@ -716,11 +719,15 @@ impl ViewerPlatform for BridgeViewerPlatform {
     }
 
     fn video(&mut self, packet: VideoPacket) -> quietdesk_core::error::Result<()> {
-        let annex_b = packet.annex_b()?;
+        let annex_b = packet.decoder_bytes()?;
         let sequence = packet.sequence;
         let meta = QdVideoFrameMeta {
             sequence,
-            codec: u32::from(packet.codec == VideoCodec::Hevc),
+            codec: match packet.codec {
+                VideoCodec::Av1 => 2,
+                VideoCodec::Hevc => 1,
+                _ => 0,
+            },
             is_keyframe: u32::from(packet.is_key_frame()),
             is_media_frame: 0,
         };
@@ -743,11 +750,15 @@ impl ViewerPlatform for BridgeViewerPlatform {
         stream: MediaStreamId,
         first_in_stream: bool,
     ) -> quietdesk_core::error::Result<()> {
-        let annex_b = packet.annex_b()?;
+        let annex_b = packet.decoder_bytes()?;
         let sequence = packet.sequence;
         let meta = QdVideoFrameMeta {
             sequence,
-            codec: u32::from(packet.codec == VideoCodec::Hevc),
+            codec: match packet.codec {
+                VideoCodec::Av1 => 2,
+                VideoCodec::Hevc => 1,
+                _ => 0,
+            },
             is_keyframe: u32::from(packet.is_key_frame()),
             is_media_frame: 1,
         };
@@ -2442,22 +2453,22 @@ fn confirm_viewer_decoded_internal(handle: u64, sequence: u32) -> bool {
         return false;
     };
     let mut guard = session.shared.lock().unwrap();
-    let Some(index) = guard.video.pending.iter().position(|(_, r)| {
+    let Some(index) = guard.video.pending.iter().position(|(_, r, _)| {
         matches!(r, DecodeReceipt::Legacy(seq) | DecodeReceipt::Media(_, seq) if *seq == sequence)
     }) else { return false };
-    let (_, receipt) = guard.video.pending.remove(index).unwrap();
+    let (_, receipt, _) = guard.video.pending.remove(index).unwrap();
     guard
         .ack_sender
         .as_ref()
         .is_some_and(|sender| sender.send(receipt).is_ok())
 }
 
-fn complete_viewer_tag(handle: u64, tag: u64, success: bool) -> bool {
+fn complete_viewer_tag(handle: u64, tag: u64, success: bool, downgrade: bool) -> bool {
     let Some(session) = VIEWERS.lock().unwrap().get(&handle).cloned() else {
         return false;
     };
     let mut guard = session.shared.lock().unwrap();
-    let Some(receipt) = guard.video.take_tag(tag) else {
+    let Some((receipt, codec)) = guard.video.take_tag(tag) else {
         return false;
     };
     if success {
@@ -2468,7 +2479,14 @@ fn complete_viewer_tag(handle: u64, tag: u64, success: bool) -> bool {
     } else {
         session
             .command_tx
-            .send(ViewerCommand::DecoderFailed(receipt).into())
+            .send(
+                ViewerCommand::DecoderFailed(if downgrade && codec == 2 {
+                    DecodeReceipt::Av1Failed
+                } else {
+                    receipt
+                })
+                .into(),
+            )
             .is_ok()
     }
 }
@@ -2961,8 +2979,14 @@ pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_viewerFinis
     handle: jlong,
     tag: jlong,
     success: jboolean,
+    downgrade: jboolean,
 ) -> jboolean {
-    jboolean::from(complete_viewer_tag(handle as u64, tag as u64, success != 0))
+    jboolean::from(complete_viewer_tag(
+        handle as u64,
+        tag as u64,
+        success != 0,
+        downgrade != 0,
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -3172,17 +3196,59 @@ pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostHasFram
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostSubmitH264AnnexB(
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostSubmitVideo(
     env: *mut JNIEnv,
     _class: jclass,
     handle: jlong,
-    annex_b: jbyteArray,
+    generation: jlong,
+    av1: jboolean,
+    config: jboolean,
+    bytes: jbyteArray,
 ) -> jint {
-    const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-    let Some(bytes) = (unsafe { read_jbyte_array(env, annex_b, MAX_FRAME_BYTES) }) else {
+    let Some(bytes) = (unsafe { read_jbyte_array(env, bytes, 8 * 1024 * 1024) }) else {
         return -2;
     };
-    host_bridge::host_submit_h264_annex_b(handle as u64, &bytes)
+    let codec = if av1 != 0 {
+        VideoCodec::Av1
+    } else {
+        VideoCodec::H264
+    };
+    host_bridge::host_submit_video(
+        handle as u64,
+        Some(generation as u64),
+        codec,
+        config != 0,
+        &bytes,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostFinishEncoderConfigure(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+    generation: jlong,
+    av1: jboolean,
+) {
+    host_bridge::host_finish_encoder_configure(handle as u64, generation as u64, av1 != 0);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostFinishAv1Probe(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+    id: jstring,
+    config: jbyteArray,
+    picture: jbyteArray,
+) {
+    let Some(id) = (unsafe { read_jstring(env, id) }).and_then(|id| Uuid::parse_str(&id).ok())
+    else {
+        return;
+    };
+    let config = unsafe { read_jbyte_array(env, config, 16 * 1024) }.unwrap_or_default();
+    let picture = unsafe { read_jbyte_array(env, picture, 8 * 1024 * 1024) }.unwrap_or_default();
+    host_bridge::host_finish_av1_probe(handle as u64, id, &config, &picture);
 }
 
 #[unsafe(no_mangle)]
@@ -3261,7 +3327,7 @@ mod video_queue_tests {
         for (sequence, tag) in (10..15).zip(tags) {
             queue.receiving(Some(stream));
             assert_eq!(
-                queue.take_tag(tag),
+                queue.take_tag(tag).map(|(receipt, _)| receipt),
                 Some(DecodeReceipt::Media(stream, sequence))
             );
         }
@@ -3291,13 +3357,19 @@ mod video_queue_tests {
         queue.enqueue(frame(DecodeReceipt::Media(next, 7))).unwrap();
         let new_tag = queue.pop().unwrap().1;
         assert_eq!(queue.take_tag(old_tag), None);
-        assert_eq!(queue.take_tag(legacy), Some(DecodeReceipt::Legacy(7)));
+        assert_eq!(
+            queue.take_tag(legacy).map(|(receipt, _)| receipt),
+            Some(DecodeReceipt::Legacy(7))
+        );
         queue.reset();
         queue.enqueue(frame(DecodeReceipt::Legacy(7))).unwrap();
         let reconnected = queue.pop().unwrap().1;
         assert_ne!(reconnected, new_tag);
         assert_eq!(queue.take_tag(new_tag), None);
-        assert_eq!(queue.take_tag(reconnected), Some(DecodeReceipt::Legacy(7)));
+        assert_eq!(
+            queue.take_tag(reconnected).map(|(receipt, _)| receipt),
+            Some(DecodeReceipt::Legacy(7))
+        );
     }
     #[test]
     fn legacy_queue_bounds_include_handed_off_pictures_without_forging_receipts() {
@@ -3307,7 +3379,10 @@ mod video_queue_tests {
         }
         let (_, tag) = queue.pop().unwrap();
         assert!(queue.enqueue(frame(DecodeReceipt::Legacy(42))).is_err());
-        assert_eq!(queue.take_tag(tag), Some(DecodeReceipt::Legacy(0)));
+        assert_eq!(
+            queue.take_tag(tag).map(|(receipt, _)| receipt),
+            Some(DecodeReceipt::Legacy(0))
+        );
         queue.enqueue(frame(DecodeReceipt::Legacy(42))).unwrap();
     }
 }

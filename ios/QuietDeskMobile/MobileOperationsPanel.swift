@@ -247,8 +247,8 @@ struct MobileOperationsPanel: View {
                     .font(.system(size: captionSize)).foregroundStyle(MobilePalette.Session.secondary)
                 if session.supportsHEVC && VideoDecoder.hardwareHEVCAvailable {
                     SessionCard {
-                        SessionRow(title: "视频编码")
-                        SessionSegments(labels: ["H.264", "HEVC"], selected: session.appliedCodec == .hevc ? 1 : 0) {
+                        SessionRow(title: "视频编码", value: session.appliedCodec.displayName)
+                        SessionSegments(labels: ["H.264", "HEVC"], selected: session.appliedCodec == .av1 ? -1 : (session.appliedCodec == .hevc ? 1 : 0)) {
                             quality(codec: $0 == 0 ? .h264 : .hevc)
                         }.padding(.horizontal, 7).padding(.bottom, 7)
                         if session.appliedCodec == .hevc && session.supportsHEVC444 && VideoDecoder.hardwareHEVC444Available {
@@ -609,7 +609,7 @@ struct MobileOperationsPanel: View {
             }
             if session.decodedFrameCount > 0 {
                 SessionDivider()
-                SessionRow(title: "视频", value: "\(session.videoWidth) × \(session.videoHeight) · \(session.appliedCodec == .hevc ? "HEVC" : "H.264")")
+                SessionRow(title: "视频", value: "\(session.videoWidth) × \(session.videoHeight) · \(session.appliedCodec.displayName)")
             }
         }
     }

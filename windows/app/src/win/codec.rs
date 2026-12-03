@@ -1,4 +1,4 @@
-//! H.264 and HEVC through Windows Media Foundation transforms.
+//! H.264, HEVC and AV1 through Windows Media Foundation transforms.
 
 use super::util::failed;
 use quietdesk_core::error::{DeskError, Result};
@@ -120,6 +120,7 @@ fn set_encoder_bitrate(control: &ICodecAPI, megabits: i64) -> Result<()> {
 fn compressed_subtype(codec: VideoCodec) -> &'static GUID {
     match codec {
         VideoCodec::Hevc => &MFVideoFormat_HEVC,
+        VideoCodec::Av1 => &MFVideoFormat_AV1,
         _ => &MFVideoFormat_H264,
     }
 }
@@ -127,6 +128,7 @@ fn compressed_subtype(codec: VideoCodec) -> &'static GUID {
 fn encoder_profile(codec: VideoCodec) -> u32 {
     match codec {
         VideoCodec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
+        VideoCodec::Av1 => eAVEncAV1VProfile_Main_420_8.0 as u32,
         _ => eAVEncH264VProfile_High.0 as u32,
     }
 }
@@ -185,7 +187,7 @@ unsafe fn assemble_output(transform: &IMFTransform, stream: u32, assembler: &mut
         let bytes = if length == 0 { &[] } else { std::slice::from_raw_parts(data, length as usize) };
         let assembled = match assembler.assemble(bytes) {
             // Some AVC drivers publish their first SPS/PPS only after emitting the first frame.
-            Err(_) if assembler.codec() == VideoCodec::H264 => {
+            Err(_) if matches!(assembler.codec(), VideoCodec::H264 | VideoCodec::Av1) => {
                 load_parameter_sets(transform, stream, assembler);
                 assembler.assemble(bytes)
             }
@@ -427,16 +429,20 @@ impl VideoDecoder {
         Self::configure(transform, VideoCodec::H264)
     }
 
-    pub(super) fn open_hevc(activate: &IMFActivate) -> Result<Self> {
-        let transform = unsafe { activate.ActivateObject() }.map_err(failed("创建 HEVC 解码器"))?;
+    pub(super) fn open_codec(activate: &IMFActivate, codec: VideoCodec) -> Result<Self> {
+        let transform = unsafe { activate.ActivateObject() }.map_err(failed("创建视频解码器"))?;
         // Give each media epoch its own transform, even when the activation object is reused.
-        unsafe { activate.DetachObject() }.map_err(failed("分离 HEVC 解码器"))?;
-        Self::configure(transform, VideoCodec::Hevc)
+        unsafe { activate.DetachObject() }.map_err(failed("分离视频解码器"))?;
+        Self::configure(transform, codec)
     }
 
-    pub(super) fn probe_hevc() -> Option<IMFActivate> {
-        const PROBE: &[u8] = include_bytes!("../../../../android/app/src/main/res/raw/viewer_hevc_probe.hevc");
-        let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_HEVC };
+    pub(super) fn probe_codec(codec: VideoCodec) -> Option<IMFActivate> {
+        let probe = match codec {
+            VideoCodec::Hevc => &include_bytes!("../../../../android/app/src/main/res/raw/viewer_hevc_probe.hevc")[..],
+            VideoCodec::Av1 => &include_bytes!("../../../../android/app/src/main/res/raw/viewer_av1_probe.obu")[..],
+            _ => return None,
+        };
+        let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: *compressed_subtype(codec) };
         let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
         let candidates = unsafe {
             let (mut registrations, mut count) = (std::ptr::null_mut(), 0);
@@ -458,14 +464,14 @@ impl VideoDecoder {
             candidates
         };
         candidates.into_iter().find(|activate| {
-            let Ok(mut decoder) = Self::open_hevc(activate) else { return false };
+            let Ok(mut decoder) = Self::open_codec(activate, codec) else { return false };
             let mut usable = false;
             let time = decoder.next_sample_time();
-            let result = decoder.decode(PROBE, &[], |picture| {
+            let result = decoder.decode(probe, &[], |picture| {
                 usable |= picture.sample_time == Some(time) && (picture.width, picture.height) == (128, 128);
             });
             if result.is_ok() && usable {
-                log::info!("Media Foundation HEVC Main decoder {:?} produced its opening NV12 picture", transform_name(activate));
+                log::info!("Media Foundation {codec:?} decoder {:?} produced its opening NV12 picture", transform_name(activate));
                 return true;
             }
             false
@@ -486,6 +492,7 @@ impl VideoDecoder {
             let input = video_type(match codec {
                 VideoCodec::H264 => &MFVideoFormat_H264,
                 VideoCodec::Hevc => &MFVideoFormat_HEVC,
+                VideoCodec::Av1 => &MFVideoFormat_AV1,
                 _ => return Err(DeskError::platform("不支持的视频解码格式")),
             })
             .map_err(failed("配置视频解码器"))?;

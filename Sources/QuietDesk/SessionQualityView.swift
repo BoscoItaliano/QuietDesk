@@ -166,7 +166,7 @@ struct SessionQualityView: View {
                             .accessibilityHidden(true)
                     }
                     .font(.system(size: 12))
-                    .help("\(state.settings.summary) · \(state.width)×\(state.height) · \(appliedCodec == .hevc ? (appliedChroma == .yuv444 ? "HEVC 4:4:4" : "HEVC 4:2:0") : "H.264")")
+                    .help("\(state.settings.summary) · \(state.width)×\(state.height) · \(appliedCodec == .hevc ? (appliedChroma == .yuv444 ? "HEVC 4:4:4" : "HEVC 4:2:0") : appliedCodec.displayName)")
                 }
             }
 

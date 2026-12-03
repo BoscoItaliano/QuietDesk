@@ -81,10 +81,12 @@ public struct MediaFrame: Sendable {
 
     private init(header: MediaFrameHeader, packet: VideoPacket, packetBytes: Data) throws {
         guard packetBytes.count <= Self.maximumPacketBytes else { throw DeskError.invalid("媒体帧超过协议上限") }
-        let idr = try Self.containsIDR(packet.avcc, codec: packet.codec)
+        // AV1 keyframe and sequence-header agreement was validated by VideoPacket.
+        let idr = try packet.codec == .av1 ? packet.hasParameterSets : Self.containsIDR(packet.avcc, codec: packet.codec)
         guard header.isIDR == idr else { throw DeskError.invalid("媒体关键帧标志与视频内容不符") }
         if idr {
             switch packet.codec {
+            case .av1: break
             case .h264:
                 guard packet.sps.first.map({ $0 & 0x9F == 7 }) == true,
                       packet.pps.first.map({ $0 & 0x9F == 8 }) == true else {
@@ -128,6 +130,7 @@ public struct MediaFrame: Sendable {
     }
 
     public static func containsIDR(_ avcc: Data, codec: VideoCodec = .h264) throws -> Bool {
+        if codec == .av1 { return try AV1Video.isKey(avcc) }
         var reader = ByteReader(avcc)
         var idr = false
         guard reader.remaining > 0 else { throw DeskError.invalid(codec == .hevc ? "空 HEVC 数据" : "空 H.264 数据") }

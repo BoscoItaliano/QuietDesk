@@ -1335,6 +1335,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void startDecoderIfReady(SurfaceHolder holder) {
         if (sessionHandle == 0 || decoder != null || !holder.getSurface().isValid()) return;
         decoder = new VideoSurfaceDecoder(
+                getSystemService(android.os.PowerManager.class),
                 sessionHandle,
                 holder.getSurface(),
                 videoWidth,
@@ -2794,7 +2795,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "实际线路", liveRouteLabel(), false, null));
         if (!rttLabel().isEmpty()) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "控制往返延迟", rttLabel(), false, null));
         String video = videoWidth + " × " + videoHeight;
-        if (pictureReady && decoder != null && decoder.currentCodec() >= 0) video += decoder.currentCodec() == 1 ? " · HEVC" : " · H.264";
+        if (pictureReady && decoder != null && decoder.currentCodec() >= 0) video += switch (decoder.currentCodec()) { case 2 -> " · AV1"; case 1 -> " · HEVC"; default -> " · H.264"; };
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "视频尺寸", video, false, null));
         if (mediaCommitted) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "媒体流", "已就绪", false, null));
         if (decoder != null) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "解码", decoder.diagnosticSummary(), false, null));

@@ -56,7 +56,7 @@ public final class DiagnosticReport {
         if (firstFrameMs == null) firstFrameMs = elapsed();
         this.width = width;
         this.height = height;
-        this.codec = switch (codec) { case 0 -> "h264"; case 1 -> "hevc"; default -> null; };
+        this.codec = switch (codec) { case 0 -> "h264"; case 1 -> "hevc"; case 2 -> "av1"; default -> null; };
     }
 
     public void route(Route route) { controlRoute = route; }

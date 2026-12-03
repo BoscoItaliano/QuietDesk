@@ -991,6 +991,7 @@ pub trait ViewerSink: Send + Sync + 'static {
 struct WindowsViewer<S: ViewerSink> {
     packets: Arc<DecodeQueue>,
     hevc_decodable: bool,
+    av1_decodable: bool,
     sink: Arc<S>,
     display: Option<DisplayGeometry>,
     media_display: Option<DisplayGeometry>,
@@ -1116,6 +1117,9 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
         if self.hevc_decodable {
             caps.decoders.push(DecoderCapability { codec: VideoCodec::Hevc, maximum_frame_rate: 60, maximum_megabits: 100 });
         }
+        if self.av1_decodable {
+            caps.decoders.push(DecoderCapability { codec: VideoCodec::Av1, maximum_frame_rate: 60, maximum_megabits: 100 });
+        }
         caps
     }
 
@@ -1190,23 +1194,28 @@ fn decode<S: ViewerSink>(
     acknowledgements: mpsc::UnboundedSender<DecodeReceipt>,
     frame: Arc<Mutex<Frame>>,
     sink: Arc<S>,
-    ready: tokio::sync::oneshot::Sender<bool>,
+    ready: tokio::sync::oneshot::Sender<(bool, bool)>,
 ) -> Result<()> {
     let _com = Com::enter();
     let _media = MediaFoundation::start()?;
     let mut first_decoder = Some(VideoDecoder::new()?);
-    let hevc = VideoDecoder::probe_hevc();
-    if ready.send(hevc.is_some()).is_err() {
+    let hevc = VideoDecoder::probe_codec(VideoCodec::Hevc);
+    let av1 = VideoDecoder::probe_codec(VideoCodec::Av1);
+    if ready.send((hevc.is_some(), av1.is_some())).is_err() {
         return Ok(());
     }
     let mut legacy_decoder = None;
     let mut legacy_display = None;
     let mut legacy_codec = VideoCodec::H264;
     let mut media_codec = VideoCodec::H264;
-    let mut hevc_failed = false;
+    let mut advanced_failed = false;
+    let failure = |codec| if codec == VideoCodec::Av1 { DecodeReceipt::Av1Failed } else { DecodeReceipt::HevcFailed };
     let open = |codec, first_decoder: &mut Option<VideoDecoder>| match codec {
         VideoCodec::H264 => first_decoder.take().map_or_else(VideoDecoder::new, Ok),
-        VideoCodec::Hevc => VideoDecoder::open_hevc(hevc.as_ref().ok_or_else(|| DeskError::platform("HEVC 解码器不可用"))?),
+        VideoCodec::Hevc | VideoCodec::Av1 => {
+            let activate = if codec == VideoCodec::Av1 { &av1 } else { &hevc };
+            VideoDecoder::open_codec(activate.as_ref().ok_or_else(|| DeskError::platform("视频解码器不可用"))?, codec)
+        }
         _ => Err(DeskError::platform("不支持的视频解码格式")),
     };
     let mut media_decoder = None;
@@ -1224,7 +1233,7 @@ fn decode<S: ViewerSink>(
                 continue;
             }
         };
-        if packet.codec == VideoCodec::Hevc && hevc_failed {
+        if packet.codec != VideoCodec::H264 && advanced_failed {
             continue;
         }
         let stream = match receipt {
@@ -1241,7 +1250,7 @@ fn decode<S: ViewerSink>(
                         None => legacy_decoder.insert(open(packet.codec, &mut first_decoder)?),
                     };
                     let mut decoded = false;
-                    decoder.decode(&packet.annex_b()?, &packet.sps, |picture| {
+                    decoder.decode(&packet.decoder_bytes()?, &packet.sps, |picture| {
                         decoded = true;
                         {
                             let mut visible = frame.lock().unwrap();
@@ -1253,26 +1262,26 @@ fn decode<S: ViewerSink>(
                         }
                         sink.frame_ready(None);
                     })?;
-                    if opening && packet.codec == VideoCodec::Hevc && !decoded {
-                        return Err(DeskError::platform("HEVC 解码器未能输出首帧"));
+                    if opening && packet.codec != VideoCodec::H264 && !decoded {
+                        return Err(DeskError::platform("视频解码器未能输出首帧"));
                     }
                     Ok(())
                 })();
                 if let Err(error) = result {
-                    if packet.codec != VideoCodec::Hevc {
+                    if packet.codec == VideoCodec::H264 {
                         return Err(error);
                     }
-                    log::warn!("HEVC decoding stopped: {error}");
+                    log::warn!("{:?} decoding stopped: {error}", packet.codec);
                     legacy_decoder = None;
-                    hevc_failed = true;
-                    let _ = acknowledgements.send(DecodeReceipt::HevcFailed);
+                    advanced_failed = true;
+                    let _ = acknowledgements.send(failure(packet.codec));
                 } else if acknowledgements.send(receipt).is_err() {
                     break;
                 }
                 continue;
             }
             DecodeReceipt::Media(stream, _) => stream,
-            DecodeReceipt::HevcFailed => unreachable!("decoder queue holds video submissions"),
+            DecodeReceipt::HevcFailed | DecodeReceipt::Av1Failed => unreachable!("decoder queue holds video submissions"),
         };
 
         let outcome = (|| {
@@ -1286,7 +1295,7 @@ fn decode<S: ViewerSink>(
             if packet.codec != media_codec {
                 return Err(DeskError::invalid("媒体流内的编解码格式已改变"));
             }
-            let annex_b = packet.annex_b()?;
+            let annex_b = packet.decoder_bytes()?;
             let decoder = media_decoder.as_mut().expect("the media receiver starts each stream with its opening frame");
             // A buffering transform may need another copy of the same IDR to yield the first picture.
             let copies = if first && packet.codec == VideoCodec::H264 { 3 } else { 1 };
@@ -1332,13 +1341,13 @@ fn decode<S: ViewerSink>(
         if let Err(error) = outcome
             && packets.while_current(stream, || ()).is_some()
         {
-            if packet.codec != VideoCodec::Hevc {
+            if packet.codec == VideoCodec::H264 {
                 return Err(error);
             }
-            log::warn!("HEVC decoding stopped: {error}");
+            log::warn!("{:?} decoding stopped: {error}", packet.codec);
             media_decoder = None;
-            hevc_failed = true;
-            let _ = acknowledgements.send(DecodeReceipt::HevcFailed);
+            advanced_failed = true;
+            let _ = acknowledgements.send(failure(packet.codec));
         }
     }
     Ok(())
@@ -1512,14 +1521,14 @@ async fn viewer_session<S: ViewerSink>(
     if let Err(error) = decoding {
         return ViewerEnd { reason: format!("无法启动解码线程：{error}"), host_ended: false, retryable: false, local_stop: false };
     }
-    let Ok(hevc_decodable) = decode_ready.await else {
+    let Ok((hevc_decodable, av1_decodable)) = decode_ready.await else {
         return match decode_result.await {
             Ok(Err(error)) => error.into(),
             _ => DeskError::platform("视频解码已停止").into(),
         };
     };
     let (peer, incoming) = peer::spawn_with_initial_message(stream, PeerConfig::default(), initial_hello);
-    let mut platform = WindowsViewer { packets, hevc_decodable, sink, display: None, media_display: None, relay, display_window };
+    let mut platform = WindowsViewer { packets, hevc_decodable, av1_decodable, sink, display: None, media_display: None, relay, display_window };
     let mut end = attempt.run(peer.clone(), incoming, &mut platform, acknowledged).await;
     drop(platform);
     let (_, decode_result) = tokio::join!(peer.finished(), decode_result);
@@ -1592,6 +1601,7 @@ mod display_tests {
         let mut viewer = WindowsViewer {
             packets: queue.clone(),
             hevc_decodable: false,
+            av1_decodable: false,
             sink: Arc::new(Silent),
             display: None,
             media_display: None,
@@ -1642,6 +1652,7 @@ mod display_tests {
         let mut viewer = WindowsViewer {
             packets: queue.clone(),
             hevc_decodable: false,
+            av1_decodable: false,
             sink: Arc::new(Silent),
             display: None,
             media_display: None,

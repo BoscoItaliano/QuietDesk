@@ -216,7 +216,7 @@ public final class AssistanceActivity extends Activity implements TouchInputCont
     private void startDecoder() {
         if (decoder != null || handle == 0 || width == 0 || !surface.getHolder().getSurface().isValid()) return;
         long current = handle;
-        decoder = new VideoSurfaceDecoder(current, surface.getHolder().getSurface(), width, height,
+        decoder = new VideoSurfaceDecoder(getSystemService(android.os.PowerManager.class), current, surface.getHolder().getSurface(), width, height,
                 () -> main.post(() -> {
                     if (handle != current) return;
                     picture = true;

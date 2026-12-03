@@ -114,10 +114,10 @@ impl HardwareEncoder {
         for activate in matches {
             match Self::configure(&activate, device, width, height, settings, codec) {
                 Ok(mut encoder) => {
-                    if codec == VideoCodec::Hevc
+                    if codec != VideoCodec::H264
                         && let Err(error) = encoder.probe(device)
                     {
-                        log::debug!("HEVC hardware encoder failed its opening picture: {error}");
+                        log::debug!("{codec:?} hardware encoder failed its opening picture: {error}");
                         rejection = error;
                         continue;
                     }
@@ -180,7 +180,7 @@ impl HardwareEncoder {
                 transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
                 transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
                 let mut assembler = FrameAssembler::new(codec);
-                if codec == VideoCodec::Hevc {
+                if codec != VideoCodec::H264 {
                     load_parameter_sets(&transform, output_id, &mut assembler);
                 }
                 Ok(Self {
@@ -210,7 +210,7 @@ impl HardwareEncoder {
         let (width, height) = self.size;
         let pixels = vec![128u8; (width * height * 3 / 2) as usize];
         let texture = encoder_texture(device, self.size, Some(&pixels))?;
-        unsafe { device.GetImmediateContext().map_err(failed("读取 HEVC 探测设备"))?.Flush() };
+        unsafe { device.GetImmediateContext().map_err(failed("读取视频编码探测设备"))?.Flush() };
         let deadline = Instant::now() + Self::STALL_LIMIT;
         let mut submitted = false;
         let mut frames = Vec::new();
@@ -362,10 +362,11 @@ impl HardwareEncoder {
                 let output = transform.GetOutputAvailableType(self.output_id, index)?;
                 if output.GetGUID(&MF_MT_SUBTYPE).ok() == Some(*compressed_subtype(codec))
                     && output.GetUINT64(&MF_MT_FRAME_SIZE).ok() == Some(size)
-                    && (codec == VideoCodec::H264 || output.GetUINT32(&MF_MT_MPEG2_PROFILE).ok() == Some(encoder_profile(codec)))
+                    && (codec == VideoCodec::H264
+                        || output.GetUINT32(&MF_MT_MPEG2_PROFILE).map_or(codec == VideoCodec::Av1, |profile| profile == encoder_profile(codec)))
                 {
                     transform.SetOutputType(self.output_id, &output, 0)?;
-                    if codec == VideoCodec::Hevc {
+                    if codec != VideoCodec::H264 {
                         self.assembler = FrameAssembler::new(codec);
                         load_parameter_sets(&transform, self.output_id, &mut self.assembler);
                     }

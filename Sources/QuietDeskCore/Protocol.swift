@@ -289,6 +289,7 @@ public struct Hello: Codable, Sendable {
     // Optional platform hint for viewer input labels, never a source of capabilities.
     public let hostPlatform: String?
     // The host has a hardware HEVC encoder and switches to it when a stream settings request asks for HEVC.
+    public let av1VideoV1: Bool?
     public let hevcVideoV1: Bool?
     // The host briefly awaits the viewer's initial stream settings/codec before starting capture once.
     public let initialStreamNegotiationV1: Bool?
@@ -320,7 +321,7 @@ public struct Hello: Codable, Sendable {
     public private(set) var capabilityNegotiationV1: Bool?
     public let relayNodeDigests: [String]?
     public let organizationWatermark: Bool?
-    public init(name: String, width: Int, height: Int, settings: StreamSettings, canControl: Bool, inputActions: Bool? = true, clipboardSync: Bool? = true, liveSettings: Bool? = true, controlStatusUpdates: Bool? = true, extendedVideoSettings: Bool? = true, preferredSettings: StreamSettings? = nil, deviceID: UUID? = nil, deviceIdentityExchange: Bool? = nil, highRefreshVideoSettings: Bool? = nil, preferredHighRefreshSettings: StreamSettings? = nil, sessionEffects: Bool? = nil, sessionPause: Bool? = nil, mediaTransportV1: Bool? = nil, independentCursorV1: Bool? = nil, relayTransportV1: Bool? = nil, relayDeviceID: UUID? = nil, sessionLockV1: Bool? = nil, adaptiveVideoV1: Bool? = nil, sessionUnlockV1: Bool? = nil, screenLocked: Bool? = nil, higherFrameRateVideoV1: Bool? = nil, preferredHigherFrameRateSettings: StreamSettings? = nil, displayDimmingV1: Bool? = nil, builtInDisplayDimmable: Bool? = nil, sessionTerminationV1: Bool? = nil, desktopActionsV1: Bool? = nil, hevcVideoV1: Bool? = nil, initialStreamNegotiationV1: Bool? = nil, hevc444VideoV1: Bool? = nil, displaySwitchingV1: Bool? = nil, displayWindowsV1: Bool? = nil, displays: [RemoteDisplayInfo]? = nil, selectedDisplayID: UInt32? = nil, remoteAudioV1: Bool? = nil, relativeMouseV1: Bool? = nil, trackpadGesturesV1: Bool? = nil, initialCursorNegotiationV1: Bool? = nil, qualityProbeV1: Bool? = nil, typeTextV1: Bool? = nil, physicalFilePasteV1: Bool? = nil, automaticDefaultQualityV1: Bool? = nil, videoViewportV1: Bool? = nil, hostUpdateRestartV1: Bool? = nil, relayNodeDigests: [String]? = nil, showDesktopV1: Bool? = nil, lockScreenActionV1: Bool? = nil, restartSystemV1: Bool? = nil, shutDownSystemV1: Bool? = nil, hostPlatform: String? = nil, capabilityNegotiationV1: Bool? = nil, organizationWatermark: Bool? = nil) {
+    public init(name: String, width: Int, height: Int, settings: StreamSettings, canControl: Bool, inputActions: Bool? = true, clipboardSync: Bool? = true, liveSettings: Bool? = true, controlStatusUpdates: Bool? = true, extendedVideoSettings: Bool? = true, preferredSettings: StreamSettings? = nil, deviceID: UUID? = nil, deviceIdentityExchange: Bool? = nil, highRefreshVideoSettings: Bool? = nil, preferredHighRefreshSettings: StreamSettings? = nil, sessionEffects: Bool? = nil, sessionPause: Bool? = nil, mediaTransportV1: Bool? = nil, independentCursorV1: Bool? = nil, relayTransportV1: Bool? = nil, relayDeviceID: UUID? = nil, sessionLockV1: Bool? = nil, adaptiveVideoV1: Bool? = nil, sessionUnlockV1: Bool? = nil, screenLocked: Bool? = nil, higherFrameRateVideoV1: Bool? = nil, preferredHigherFrameRateSettings: StreamSettings? = nil, displayDimmingV1: Bool? = nil, builtInDisplayDimmable: Bool? = nil, sessionTerminationV1: Bool? = nil, desktopActionsV1: Bool? = nil, hevcVideoV1: Bool? = nil, initialStreamNegotiationV1: Bool? = nil, hevc444VideoV1: Bool? = nil, displaySwitchingV1: Bool? = nil, displayWindowsV1: Bool? = nil, displays: [RemoteDisplayInfo]? = nil, selectedDisplayID: UInt32? = nil, remoteAudioV1: Bool? = nil, relativeMouseV1: Bool? = nil, trackpadGesturesV1: Bool? = nil, initialCursorNegotiationV1: Bool? = nil, qualityProbeV1: Bool? = nil, typeTextV1: Bool? = nil, physicalFilePasteV1: Bool? = nil, automaticDefaultQualityV1: Bool? = nil, videoViewportV1: Bool? = nil, hostUpdateRestartV1: Bool? = nil, relayNodeDigests: [String]? = nil, showDesktopV1: Bool? = nil, lockScreenActionV1: Bool? = nil, restartSystemV1: Bool? = nil, shutDownSystemV1: Bool? = nil, hostPlatform: String? = nil, capabilityNegotiationV1: Bool? = nil, organizationWatermark: Bool? = nil, av1VideoV1: Bool? = nil) {
         self.capabilityNegotiationV1 = capabilityNegotiationV1
         self.organizationWatermark = organizationWatermark
         self.name = name
@@ -360,6 +361,7 @@ public struct Hello: Codable, Sendable {
         self.restartSystemV1 = restartSystemV1
         self.shutDownSystemV1 = shutDownSystemV1
         self.hostPlatform = hostPlatform
+        self.av1VideoV1 = av1VideoV1
         self.hevcVideoV1 = hevcVideoV1
         self.initialStreamNegotiationV1 = initialStreamNegotiationV1
         self.hevc444VideoV1 = hevc444VideoV1
@@ -543,7 +545,9 @@ public struct RemoteInput: Codable, Sendable {
 
 // HEVC is sent only after the viewer asked for it in a stream settings request, so an older peer never receives it.
 public enum VideoCodec: String, Codable, Sendable {
-    case h264, hevc
+    case h264, hevc, av1
+
+    public var displayName: String { self == .h264 ? "H.264" : rawValue.uppercased() }
 }
 
 public enum VideoChromaSubsampling: String, Codable, Equatable, Sendable {
@@ -577,21 +581,24 @@ public struct VideoPacket: Sendable {
     }
 
     /// Every parameter set the codec needs to start decoding is present.
-    public var hasParameterSets: Bool { !sps.isEmpty && !pps.isEmpty && (codec == .h264 || !vps.isEmpty) }
+    public var hasParameterSets: Bool { !sps.isEmpty && (codec == .av1 || (!pps.isEmpty && (codec == .h264 || !vps.isEmpty))) }
 
     // An HEVC packet sets the top bit of the SPS length and adds a VPS length after the PPS length. Earlier
     // builds reject that length, so a misrouted HEVC packet fails instead of being decoded as H.264.
     private static let hevcFlag: UInt16 = 0x8000
+    private static let av1Flag: UInt16 = 0x4000
 
     public func encode() throws -> Data {
         let overhead = codec == .hevc ? 12_299 : 8201
-        guard vps.count <= 4096, sps.count <= 4096, pps.count <= 4096, codec == .hevc || vps.isEmpty, !avcc.isEmpty,
+        guard vps.count <= 4096, sps.count <= 4096, pps.count <= 4096, codec == .hevc || vps.isEmpty, codec != .av1 || pps.isEmpty, !avcc.isEmpty,
               avcc.count < Wire.maximumMessageBytes - overhead else {
             throw DeskError.invalid("编码帧大小无效")
         }
+        if codec == .av1 { _ = try AV1Video.validate(self) }
         var data = Data()
         data.put(sequence)
-        data.put(UInt16(sps.count) | (codec == .hevc ? Self.hevcFlag : 0))
+        let flag = codec == .hevc ? Self.hevcFlag : (codec == .av1 ? Self.av1Flag : 0)
+        data.put(UInt16(sps.count) | flag)
         data.put(UInt16(pps.count))
         if codec == .hevc {
             data.put(UInt16(vps.count))
@@ -609,11 +616,18 @@ public struct VideoPacket: Sendable {
         let sequence: UInt32 = try reader.take()
         let spsField: UInt16 = try reader.take()
         let ppsLength: UInt16 = try reader.take()
-        let codec: VideoCodec = spsField & hevcFlag != 0 ? .hevc : .h264
-        let spsLength = spsField & ~hevcFlag
+        let codec: VideoCodec
+        switch spsField & (hevcFlag | av1Flag) {
+        case 0: codec = .h264
+        case hevcFlag: codec = .hevc
+        case av1Flag: codec = .av1
+        default: throw DeskError.invalid("视频编码标记无效")
+        }
+        let spsLength = spsField & ~(hevcFlag | av1Flag)
         let vpsLength: UInt16 = try codec == .hevc ? reader.take() : 0
         guard spsLength <= 4096, ppsLength <= 4096, vpsLength <= 4096,
-              (spsLength == 0) == (ppsLength == 0), codec == .h264 || (vpsLength == 0) == (spsLength == 0) else {
+              (codec == .av1 ? ppsLength == 0 : (spsLength == 0) == (ppsLength == 0)),
+              codec != .hevc || (vpsLength == 0) == (spsLength == 0) else {
             throw DeskError.invalid("视频参数无效")
         }
         let vps = try reader.bytes(Int(vpsLength))
@@ -621,6 +635,11 @@ public struct VideoPacket: Sendable {
         let pps = try reader.bytes(Int(ppsLength))
         let avcc = try reader.bytes(reader.remaining)
         guard !avcc.isEmpty else { throw DeskError.invalid("空视频帧") }
+        let packet = VideoPacket(sequence: sequence, codec: codec, vps: vps, sps: sps, pps: pps, avcc: avcc)
+        if codec == .av1 {
+            _ = try AV1Video.validate(packet)
+            return packet
+        }
         var nalReader = ByteReader(avcc)
         while nalReader.remaining > 0 {
             let length: UInt32 = try nalReader.take()
@@ -629,7 +648,7 @@ public struct VideoPacket: Sendable {
             }
             try nalReader.skip(Int(length))
         }
-        return VideoPacket(sequence: sequence, codec: codec, vps: vps, sps: sps, pps: pps, avcc: avcc)
+        return packet
     }
 }
 

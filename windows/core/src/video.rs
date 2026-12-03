@@ -8,11 +8,13 @@ use crate::error::{DeskError, Result};
 use crate::messages::VideoCodec;
 use crate::wire::{ByteReader, MAXIMUM_MESSAGE_BYTES};
 
+mod av1;
 mod h264_sps;
 pub use h264_sps::h264_sps_is_display_p3;
 
 const H264_HEADER_BYTES: usize = 8;
 const HEVC_FLAG: u16 = 0x8000;
+const AV1_FLAG: u16 = 0x4000;
 const MAXIMUM_PARAMETER_SET_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,10 +23,10 @@ pub struct VideoPacket {
     pub codec: VideoCodec,
     /// HEVC only.
     pub vps: Vec<u8>,
-    /// Present on keyframes; an empty SPS marks a frame that depends on earlier ones.
+    /// SPS or AV1 sequence header, present only on keyframes.
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
-    /// NAL units, each behind a four-byte big-endian length.
+    /// Length-prefixed NAL units for H.264/HEVC, raw sized OBUs for AV1.
     pub avcc: Vec<u8>,
 }
 
@@ -49,11 +51,17 @@ impl VideoPacket {
 
     pub fn encode(&self) -> Result<Vec<u8>> {
         let hevc = self.codec == VideoCodec::Hevc;
+        let flag = match self.codec {
+            VideoCodec::Av1 => AV1_FLAG,
+            VideoCodec::Hevc => HEVC_FLAG,
+            _ => 0,
+        };
         let overhead = if hevc { 12_299 } else { 8201 };
         let sets = [&self.vps, &self.sps, &self.pps];
         if self.codec == VideoCodec::Unknown
             || sets.iter().any(|set| set.len() > MAXIMUM_PARAMETER_SET_BYTES)
             || (!hevc && !self.vps.is_empty())
+            || (self.codec == VideoCodec::Av1 && !self.pps.is_empty())
             || self.avcc.is_empty()
             || self.avcc.len() >= MAXIMUM_MESSAGE_BYTES - overhead
         {
@@ -61,7 +69,7 @@ impl VideoPacket {
         }
         let mut data = Vec::with_capacity(self.encoded_len());
         data.extend_from_slice(&self.sequence.to_be_bytes());
-        data.extend_from_slice(&(self.sps.len() as u16 | if hevc { HEVC_FLAG } else { 0 }).to_be_bytes());
+        data.extend_from_slice(&(self.sps.len() as u16 | flag).to_be_bytes());
         data.extend_from_slice(&(self.pps.len() as u16).to_be_bytes());
         if hevc {
             data.extend_from_slice(&(self.vps.len() as u16).to_be_bytes());
@@ -81,13 +89,18 @@ impl VideoPacket {
         let sequence = reader.u32()?;
         let sps_field = reader.u16()?;
         let pps_length = usize::from(reader.u16()?);
-        let codec = if sps_field & HEVC_FLAG != 0 { VideoCodec::Hevc } else { VideoCodec::H264 };
-        let sps_length = usize::from(sps_field & !HEVC_FLAG);
+        let codec = match sps_field & (HEVC_FLAG | AV1_FLAG) {
+            0 => VideoCodec::H264,
+            HEVC_FLAG => VideoCodec::Hevc,
+            AV1_FLAG => VideoCodec::Av1,
+            _ => return Err(DeskError::invalid("视频编码标记无效")),
+        };
+        let sps_length = usize::from(sps_field & !(HEVC_FLAG | AV1_FLAG));
         let vps_length = if codec == VideoCodec::Hevc { usize::from(reader.u16()?) } else { 0 };
         if sps_length > MAXIMUM_PARAMETER_SET_BYTES
             || pps_length > MAXIMUM_PARAMETER_SET_BYTES
             || vps_length > MAXIMUM_PARAMETER_SET_BYTES
-            || (sps_length == 0) != (pps_length == 0)
+            || if codec == VideoCodec::Av1 { pps_length != 0 } else { (sps_length == 0) != (pps_length == 0) }
             || (codec == VideoCodec::Hevc && (vps_length == 0) != (sps_length == 0))
         {
             return Err(DeskError::invalid("视频参数无效"));
@@ -99,11 +112,27 @@ impl VideoPacket {
         if avcc.is_empty() {
             return Err(DeskError::invalid("空视频帧"));
         }
-        nal_units(&avcc)?;
+        if codec == VideoCodec::Av1 {
+            av1::check(&sps, &avcc)?;
+        } else {
+            nal_units(&avcc)?;
+        }
         Ok(Self { sequence, codec, vps, sps, pps, avcc })
     }
 
     /// The access unit as an Annex B byte stream, with the parameter sets first on a keyframe.
+    pub(crate) fn av1_is_key_frame(&self) -> Result<bool> {
+        av1::check(&self.sps, &self.avcc)
+    }
+
+    /// Bytes expected by the platform decoder.
+    pub fn decoder_bytes(&self) -> Result<Vec<u8>> {
+        if self.codec == VideoCodec::Av1 {
+            return Ok(av1::decoder_bytes(&self.sps, &self.avcc));
+        }
+        self.annex_b()
+    }
+
     pub fn annex_b(&self) -> Result<Vec<u8>> {
         let mut stream = Vec::with_capacity(self.avcc.len() + self.vps.len() + self.sps.len() + self.pps.len() + 16);
         let units = [&self.vps[..], &self.sps[..], &self.pps[..]].into_iter().filter(|set| !set.is_empty()).chain(nal_units(&self.avcc)?);
@@ -209,12 +238,16 @@ impl FrameAssembler {
         match self.codec {
             VideoCodec::H264 => Some(unit[0] & 0x1f),
             VideoCodec::Hevc => hevc_nal_type(unit),
-            VideoCodec::Unknown => None,
+            VideoCodec::Av1 | VideoCodec::Unknown => None,
         }
     }
 
     /// Parameter sets can also be announced by the transform's output type.
     pub fn set_parameter_sets(&mut self, annex_b: &[u8]) {
+        if self.codec == VideoCodec::Av1 {
+            av1::remember(&mut self.sps, annex_b);
+            return;
+        }
         for unit in annex_b_units(annex_b) {
             if let Some(kind) = self.kind(unit) {
                 self.remember(kind, unit);
@@ -239,6 +272,9 @@ impl FrameAssembler {
 
     /// An output containing only parameter sets produces no frame.
     pub fn assemble(&mut self, annex_b: &[u8]) -> Result<Option<EncodedFrame>> {
+        if self.codec == VideoCodec::Av1 {
+            return av1::assemble(&mut self.sps, annex_b);
+        }
         let mut avcc = Vec::with_capacity(annex_b.len() + 16);
         let mut key = false;
         for unit in annex_b_units(annex_b) {
@@ -247,13 +283,13 @@ impl FrameAssembler {
             let picture = match self.codec {
                 VideoCodec::H264 => (1..=5).contains(&kind),
                 VideoCodec::Hevc => kind <= 31,
-                VideoCodec::Unknown => false,
+                VideoCodec::Av1 | VideoCodec::Unknown => false,
             };
             if picture {
                 key |= match self.codec {
                     VideoCodec::H264 => kind == 5,
                     VideoCodec::Hevc => (16..=21).contains(&kind),
-                    VideoCodec::Unknown => false,
+                    VideoCodec::Av1 | VideoCodec::Unknown => false,
                 };
                 avcc.extend_from_slice(&(unit.len() as u32).to_be_bytes());
                 avcc.extend_from_slice(unit);

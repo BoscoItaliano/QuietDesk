@@ -352,6 +352,7 @@ public final class MobileViewerSession: ObservableObject {
     var usesWindowsKeyboard: Bool { hostPlatform == "windows" }
 
     private func recordDiagnosticFrame(_ codec: VideoCodec) {
+        if appliedCodec != codec && (appliedCodec == .av1 || codec == .av1) { appliedCodec = codec }
         decodedFrameCount += 1
         if decodedFrameCount == 1 { diagnosticExport?.firstFrame() }
         diagnosticExport?.update {
@@ -1588,7 +1589,12 @@ public final class MobileViewerSession: ObservableObject {
                     preferred: initialDesired,
                     supportsInPlaceBitrate: hello.adaptiveVideoV1 == true
                 )
-                if hello.hevcVideoV1 == true && VideoDecoder.hardwareHEVCAvailable {
+                if hello.av1VideoV1 == true && hello.liveSettings == true
+                    && (target.preferredChroma != .yuv444 || hello.hevc444VideoV1 != true || !VideoDecoder.hardwareHEVC444Available)
+                    && ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
+                    && VideoDecoder.hardwareAV1Available {
+                    videoTuning.chooseCodec(.av1)
+                } else if hello.hevcVideoV1 == true && VideoDecoder.hardwareHEVCAvailable {
                     videoTuning.chooseCodec(.hevc)
                     if target.preferredChroma == .yuv444
                         && hello.hevc444VideoV1 == true
@@ -1684,6 +1690,12 @@ public final class MobileViewerSession: ObservableObject {
                     }
                     media.onVideo = { [weak self] frame, ack in
                         let receivedAt = SessionClock.uptime
+                        if frame.packet.codec == .av1,
+                           ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+                            ack(false)
+                            Task { @MainActor [weak self] in self?.fallbackFromAV1(generation: generation) }
+                            return
+                        }
                         activeDecoder.decode(frame.packet) { result in
                             switch result {
                             case .success(let pixelBuffer):
@@ -1703,6 +1715,9 @@ public final class MobileViewerSession: ObservableObject {
                                 }
                             case .failure:
                                 ack(false)
+                                if frame.packet.codec == .av1 {
+                                    Task { @MainActor [weak self] in self?.fallbackFromAV1(generation: generation) }
+                                }
                             }
                         }
                     }
@@ -1889,6 +1904,11 @@ public final class MobileViewerSession: ObservableObject {
                 let activeDecoder = self.decoder
                 let frameMailbox = self.mailbox
                 let frameToken = frameMailbox.activeConnectionToken
+                if packet.codec == .av1,
+                   ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+                    fallbackFromAV1(generation: generation)
+                    return
+                }
                 activeDecoder.decode(packet) { [weak self, weak peer] result in
                     if case .success(let pixelBuffer) = result {
                         let w = CVPixelBufferGetWidth(pixelBuffer)
@@ -1907,6 +1927,8 @@ public final class MobileViewerSession: ObservableObject {
                             self.recordDiagnosticFrame(packet.codec)
                             self.sessionTools.record(packet, receivedAt: receivedAt)
                         }
+                    } else if packet.codec == .av1 {
+                        Task { @MainActor [weak self] in self?.fallbackFromAV1(generation: generation) }
                     }
                 }
 
@@ -1916,6 +1938,15 @@ public final class MobileViewerSession: ObservableObject {
         } catch {
             peer.close(error.localizedDescription)
         }
+    }
+
+    private func fallbackFromAV1(generation: UInt64) {
+        guard attemptGeneration == generation, let peer = controlPeer,
+              var videoTuning = tuning, videoTuning.desiredCodec == .av1 else { return }
+        videoTuning.chooseCodec(.h264)
+        let request = videoTuning.nextRequest()
+        tuning = videoTuning
+        if let request { try? sendQualityRequest(request, via: peer) }
     }
 
     private func requestIndependentCursorIfNeeded() {

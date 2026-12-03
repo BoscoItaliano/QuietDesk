@@ -71,6 +71,30 @@ private struct VideoSampleChecks {
             catch { failed += 1; print("FAIL \(name): \(error)") }
         }
 
+        run("A sized AV1 keyframe crosses the media envelope and opens a 128x128 VideoToolbox format") {
+            let packet = AV1Video.probePacket
+            let stream = MediaStreamID(sessionID: UUID(), transportEpoch: 2, codecEpoch: 3)
+            let header = MediaFrameHeader(stream: stream, frameID: 1, isIDR: true)
+            let frame = try MediaFrame.decode(MediaFrame(header: header, packet: packet).encode())
+            let sample = try VideoSamples().sample(for: frame.packet)
+            let format = CMSampleBufferGetFormatDescription(sample)!
+            let size = CMVideoFormatDescriptionGetDimensions(format)
+            try require(frame.header == header && frame.packet.codec == .av1 && size.width == 128 && size.height == 128,
+                        "AV1 sequence header did not survive the media frame")
+            guard VideoDecoder.hardwareAV1Available else { return }
+            let decoder = VideoDecoder()
+            defer { decoder.stop() }
+            let ready = DispatchSemaphore(value: 0)
+            let decoded = ResultBox(false)
+            decoder.decode(frame.packet) { result in
+                if case .success(let image) = result {
+                    decoded.set(CVPixelBufferGetWidth(image) == 128 && CVPixelBufferGetHeight(image) == 128)
+                }
+                ready.signal()
+            }
+            try require(ready.wait(timeout: .now() + 5) == .success && decoded.get(), "Probed AV1 pipeline failed to open")
+        }
+
         run("Higher-rate VideoToolbox configurations encode and decode synthetic frames") {
             for rate in [75, 90, 120, 144, 165, 240] {
                 let packets = try encodedPackets(framesPerSecond: rate)
