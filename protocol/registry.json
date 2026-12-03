@@ -810,7 +810,7 @@
     {
       "id": 66,
       "swift": "pdfPrintControl",
-      "rust": null,
+      "rust": "PdfPrintControl",
       "direction": "both",
       "channels": ["control"],
       "requires": "sessionPDFPrint + sessionPermissions + filesToViewer grant",
@@ -820,7 +820,7 @@
     {
       "id": 67,
       "swift": "pdfPrintFile",
-      "rust": null,
+      "rust": "PdfPrintFile",
       "direction": "both",
       "channels": ["control"],
       "requires": "sessionPDFPrint + sessionPermissions + filesToViewer grant",
@@ -1084,7 +1084,7 @@
     {
       "id": 19,
       "swift": "sessionPrintQueue",
-      "rust": null,
+      "rust": "SessionPrintQueue",
       "direction": "both",
       "requires": "sessionPDFPrint + sessionPermissions + filesToViewer",
       "example": "SessionPeripherals.md"

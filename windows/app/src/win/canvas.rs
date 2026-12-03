@@ -12,6 +12,7 @@ use super::viewer_cursor::ViewerCursor;
 use super::viewer_gestures::{TouchGestures, Touchpad};
 use super::workspace_style::{ButtonKind, FontRole, Surface, TextTone};
 use chrome::*;
+use quietdesk_core::clipboard::pdf_print::Event as PrintEvent;
 use quietdesk_core::collaboration::{Point as Mark, Surface as RemoteSurface, SurfaceAction, SurfaceUpdate};
 use quietdesk_core::cursor::CursorPresentationState;
 use quietdesk_core::display::{DisplayWindow, RemoteDisplayInfo};
@@ -78,6 +79,7 @@ const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 /// What the session threads leave for the window thread.
 enum Notice {
     Session(ViewerEvent),
+    Print(PrintEvent),
     TailnetRoute(Option<TailnetRoute>),
     AccountRoute(String),
     AccountTools(Option<ViewerToolsRoute>),
@@ -135,6 +137,11 @@ impl ViewerSink for Mailbox {
         }
         events.push_back(Notice::Session(event));
         drop(events);
+        self.post(WM_SESSION_EVENT);
+    }
+
+    fn pdf_print_event(&self, event: PrintEvent) {
+        self.events.lock().unwrap().push_back(Notice::Print(event));
         self.post(WM_SESSION_EVENT);
     }
 
@@ -303,6 +310,7 @@ struct Canvas {
     gamepads: ViewerDevices<windows::Gaming::Input::Gamepad>,
     gamepad_runtime: Option<gamepad::Runtime>,
     extension_tools: super::session_tools::ToolView,
+    pdf_print: Option<PrintEvent>,
     session_tools: tools::Tools,
     supports_pause: bool,
     supports_clipboard: bool,
@@ -536,6 +544,7 @@ fn open_window(
             gamepads: ViewerDevices::default(),
             gamepad_runtime: None,
             extension_tools: Default::default(),
+            pdf_print: None,
             session_tools: tools::Tools::default(),
             supports_pause: false,
             supports_clipboard: false,
@@ -965,6 +974,18 @@ impl Canvas {
             Vec::new()
         };
         self.submit_surface(RemoteSurface::Annotation, action, points);
+    }
+
+    fn pdf_print_event(&mut self, event: PrintEvent) {
+        let (action, status) = match &event {
+            PrintEvent::Offer { .. } => (Some("确认接收 PDF…"), "被控端请求打印 PDF · 请在更多菜单确认"),
+            PrintEvent::Preview { .. } => (Some("预览收到的 PDF…"), "PDF 已接收 · 请在更多菜单预览"),
+            PrintEvent::Receiving { .. } => (Some("取消 PDF 接收"), "正在接收 PDF"),
+            PrintEvent::Closed(outcome) => (None, outcome.status()),
+        };
+        self.chrome.set_pdf_print(action);
+        self.set_status(status);
+        self.pdf_print = action.map(|_| event);
     }
 
     fn send(&self, mut command: ViewerCommand) {
@@ -1571,6 +1592,8 @@ impl Canvas {
             self.handoff_requested = false;
             self.handoff_withdrawn = false;
             self.extension_tools = Default::default();
+            self.pdf_print = None;
+            self.chrome.set_pdf_print(None);
             self.annotation_canvas = None;
             self.bound_canvas_size = None;
             self.annotation_points.clear();
@@ -2025,6 +2048,23 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 }
                 return LRESULT(0);
             }
+            if id == MENU_PDF_PRINT {
+                let current = &mut *canvas;
+                if current.connected
+                    && current.current_generation()
+                    && !current.closing
+                    && let Some(event) = current.pdf_print.take()
+                {
+                    current.release();
+                    current.chrome.set_pdf_print(None);
+                    if let PrintEvent::Receiving { id } = event {
+                        current.send(ViewerCommand::CancelPdfPrint(id));
+                    } else {
+                        super::pdf_print::open(event);
+                    }
+                }
+                return LRESULT(0);
+            }
             if id == MENU_EXTENSIONS {
                 let (view, mailbox, generation, audio_playing) = {
                     let current = &mut *canvas;
@@ -2152,12 +2192,13 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     for event in events {
                         match event {
                             Notice::Session(event) if canvas.current_generation() => canvas.session_event(event),
+                            Notice::Print(event) if canvas.current_generation() => canvas.pdf_print_event(event),
                             Notice::TailnetRoute(route) if canvas.current_generation() => canvas.update_tailnet_route(route),
                             Notice::AccountRoute(label) if canvas.current_generation() => canvas.chrome.set_tailnet_route(Some(label)),
                             Notice::AccountTools(route) if canvas.current_generation() => {
                                 canvas.tools = route;
                             }
-                            Notice::Session(_) | Notice::TailnetRoute(_) | Notice::AccountRoute(_) | Notice::AccountTools(_) => {}
+                            Notice::Session(_) | Notice::Print(_) | Notice::TailnetRoute(_) | Notice::AccountRoute(_) | Notice::AccountTools(_) => {}
                             Notice::Retry { status, serial, generation } => {
                                 canvas.generation = generation;
                                 canvas.retry_event(status, serial);
@@ -2170,6 +2211,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 let Some(end) = canvas.mailbox.ended.lock().unwrap().take() else { return LRESULT(0) };
                 canvas.diagnostic.ended(!end.local_stop && !end.host_ended);
                 canvas.connected = false;
+                canvas.pdf_print = None;
+                canvas.chrome.set_pdf_print(None);
                 canvas.gamepad_access = None;
                 canvas.update_gamepad_timer();
                 canvas.release();

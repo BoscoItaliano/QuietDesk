@@ -31,6 +31,7 @@ const TOOL_SETTINGS: usize = 114;
 pub(super) const MENU_RELEASE: usize = 115;
 pub(super) const MENU_PORT_MAPPING: usize = 116;
 pub(super) const MENU_EXTENSIONS: usize = 117;
+pub(super) const MENU_PDF_PRINT: usize = 118;
 pub(super) const MENU_ANNOTATE: usize = 135;
 pub(super) const MENU_CLEAR_ANNOTATION: usize = 136;
 pub(super) const MENU_TALK: usize = 137;
@@ -181,6 +182,7 @@ impl Chrome {
                 (MENU_GAMEPAD, w!("手柄转发（当前会话不可用）")),
                 (MENU_PORT_MAPPING, w!("TCP 端口映射…")),
                 (MENU_EXTENSIONS, w!("会话工具…")),
+                (MENU_PDF_PRINT, w!("PDF 打印")),
                 (MENU_ANNOTATE, w!("画面标注")),
                 (MENU_CLEAR_ANNOTATION, w!("清除标注")),
                 (MENU_TALK, w!("按住 F8 说话")),
@@ -341,6 +343,17 @@ impl Chrome {
             self.enable_button(TOOL_CLIPBOARD, connected);
             self.more.set_item(MENU_RELEASE, connected, false);
             self.more.set_item(MENU_EXTENSIONS, connected, false);
+            if !connected {
+                self.set_pdf_print(None);
+            }
+        }
+    }
+
+    pub(super) fn set_pdf_print(&self, action: Option<&str>) {
+        let label = wide(action.unwrap_or("PDF 打印"));
+        unsafe {
+            let _ = ModifyMenuW(self.more.0, MENU_PDF_PRINT as u32, MF_BYCOMMAND | MF_STRING, MENU_PDF_PRINT, PCWSTR(label.as_ptr()));
+            self.more.set_item(MENU_PDF_PRINT, action.is_some(), false);
         }
     }
 

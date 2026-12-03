@@ -21,6 +21,7 @@ pub enum SessionCapability {
     SessionPDFPrint = 13,
     Gamepad = 15,
     ControlHandoff = 17,
+    SessionPrintQueue = 19,
 }
 
 const MAXIMUM_CAPABILITY_OFFER_BYTES: usize = 128;

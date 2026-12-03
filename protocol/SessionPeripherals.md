@@ -1,10 +1,6 @@
 # Session peripherals
 
-These capabilities are advertised by the native macOS desktop app. They use the
-authenticated desktop control connection and require negotiated session permissions.
-Organization and desktop-only scoped sessions do not advertise these capabilities.
-Windows, Linux, iOS, Android, browser sharing, and the Mac Assist helper currently
-do not advertise either capability. Older peers continue their existing session.
+The native macOS desktop app advertises both capabilities. The native Windows viewer also advertises PDF receipt and support for jobs from the Mac one-time queue on personal sessions. These capabilities use the authenticated desktop control connection and negotiated session permissions. Organization and desktop-only scoped sessions omit them. Older peers continue their existing session.
 
 ## Camera
 
@@ -41,7 +37,7 @@ handed to the platform spool is managed by the platform queue.
 
 ### One-time system print queue
 
-In a supported macOS-to-macOS session with the file grant active, the host
+With a supported macOS host, a macOS or Windows viewer, and the file grant active, the host
 locally selects **开启此会话的打印队列** on the intended inbound session.
 In the source application's Print dialog, select the temporary **QuietDesk PDF**
 printer whose suffix matches the session controls. The controls also show the
@@ -70,10 +66,7 @@ unconfirmed. Reopen the queue and submit again only after checking the viewer
 queue. The viewer's queue acknowledgement does not certify paper output.
 
 The queue uses the macOS-supplied CUPS tools and adds no signed helper or print
-driver. The QuietDesk app still follows RWP-16 distribution signing. Windows
-print capture and receipt are outside this implementation. A Windows prototype
-would need clean-VM validation of the inbox IPP class driver and the target
-formats before selecting a driver route. A vendor driver would have its own
+driver. The QuietDesk app still follows RWP-16 distribution signing. The Windows viewer receives the existing protocol, previews PDF pages in memory and submits approved jobs through the native Windows print dialog and spooler. Windows host intake needs clean-VM validation of the inbox IPP class driver and its supported formats before it can be enabled. [Windows operation and acceptance](../docs/agent-plan/rwp76-windows-print-receive.md). A vendor driver would have its own
 hardware and Microsoft signing acceptance. [Microsoft print platform guidance](https://learn.microsoft.com/en-us/windows-hardware/drivers/print/point-and-print-with-driver-packages)
 
 ## Reproduction and remaining acceptance

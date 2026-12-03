@@ -2712,7 +2712,7 @@ impl Main {
             return;
         }
         let text = if restoring { wide(label) } else { wide(&format!("{label}。最多 30 分钟，会影响使用此显示器的所有会话。")) };
-        let consent = DisplayModeConsent { reply: &reply, hardware_button: Cell::new(false) };
+        let consent = LocalHardwareConsent { expired: &|| reply.is_closed(), hardware_button: Cell::new(false) };
         let config = TASKDIALOGCONFIG {
             cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
             hwndParent: self.window,
@@ -2722,7 +2722,7 @@ impl Main {
             pszMainInstruction: if restoring { w!("恢复原显示模式？") } else { w!("临时更改正在共享的显示器？") },
             pszContent: PCWSTR(text.as_ptr()),
             nDefaultButton: IDNO.0,
-            pfCallback: Some(display_mode_approval_event),
+            pfCallback: Some(local_hardware_approval_event),
             lpCallbackData: std::ptr::from_ref(&consent) as isize,
             ..Default::default()
         };
@@ -3649,26 +3649,32 @@ unsafe extern "system" fn connection_approval_event(hwnd: HWND, notification: TA
     S_OK
 }
 
-struct DisplayModeConsent<'a> {
-    reply: &'a tokio::sync::oneshot::Sender<bool>,
-    hardware_button: Cell<bool>,
+pub(super) struct LocalHardwareConsent<'a> {
+    pub expired: &'a dyn Fn() -> bool,
+    pub hardware_button: Cell<bool>,
 }
 
-unsafe extern "system" fn display_mode_approval_event(hwnd: HWND, notification: TASKDIALOG_NOTIFICATIONS, button: WPARAM, _: LPARAM, data: isize) -> HRESULT {
-    let consent = unsafe { &*(data as *const DisplayModeConsent<'_>) };
+pub(super) unsafe extern "system" fn local_hardware_approval_event(
+    hwnd: HWND,
+    notification: TASKDIALOG_NOTIFICATIONS,
+    button: WPARAM,
+    _: LPARAM,
+    data: isize,
+) -> HRESULT {
+    let consent = unsafe { &*(data as *const LocalHardwareConsent<'_>) };
     if notification == TDN_CREATED {
         let installed = unsafe { GetDlgItem(Some(hwnd), IDYES.0) }
-            .is_ok_and(|yes| unsafe { SetWindowSubclass(yes, Some(display_mode_button), 1, data as usize) }.as_bool());
+            .is_ok_and(|yes| unsafe { SetWindowSubclass(yes, Some(local_hardware_button), 1, data as usize) }.as_bool());
         if !installed {
             unsafe {
                 let _ = PostMessageW(Some(hwnd), TDM_CLICK_BUTTON.0 as u32, WPARAM(IDNO.0 as usize), LPARAM(0));
             }
         }
     } else if notification == TDN_BUTTON_CLICKED && button.0 as i32 == IDYES.0 {
-        if consent.reply.is_closed() || !consent.hardware_button.get() || unsafe { GetForegroundWindow() } != hwnd {
+        if (consent.expired)() || !consent.hardware_button.get() || unsafe { GetForegroundWindow() } != hwnd {
             return S_FALSE;
         }
-    } else if notification == TDN_TIMER && consent.reply.is_closed() {
+    } else if notification == TDN_TIMER && (consent.expired)() {
         unsafe {
             let _ = PostMessageW(Some(hwnd), TDM_CLICK_BUTTON.0 as u32, WPARAM(IDNO.0 as usize), LPARAM(0));
         }
@@ -3676,9 +3682,9 @@ unsafe extern "system" fn display_mode_approval_event(hwnd: HWND, notification: 
     S_OK
 }
 
-unsafe extern "system" fn display_mode_button(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, data: usize) -> LRESULT {
+unsafe extern "system" fn local_hardware_button(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, data: usize) -> LRESULT {
     if message == WM_LBUTTONUP || (message == WM_KEYUP && wparam.0 == usize::from(VK_SPACE.0)) {
-        let consent = unsafe { &*(data as *const DisplayModeConsent<'_>) };
+        let consent = unsafe { &*(data as *const LocalHardwareConsent<'_>) };
         let mut source = INPUT_MESSAGE_SOURCE::default();
         let local = unsafe { GetCurrentInputMessageSource(&mut source) }.is_ok() && source.originId == IMO_HARDWARE;
         consent.hardware_button.set(local);
