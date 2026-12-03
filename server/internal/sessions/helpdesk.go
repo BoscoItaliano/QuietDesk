@@ -127,6 +127,9 @@ func (s *Service) ChangeDesk(ctx context.Context, actor auth.Actor, org string, 
 				return deskConflict
 			}
 			err = s.updateDesk(ctx, tx, actor, p, t, req, digest, now, detail)
+			if err == nil && (req.Action == "close" || req.Action == "cancel" || req.Action == "transfer") {
+				err = s.sweepBookings(ctx, tx, org, now)
+			}
 		}
 		if err != nil {
 			return err

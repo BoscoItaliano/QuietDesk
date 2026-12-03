@@ -458,7 +458,7 @@ func (s *Service) transitionAssist(ctx context.Context, tx *sql.Tx, c assistCall
 		return err
 	}
 	if x.deskTicket != "" {
-		if err := recordDeskAssist(ctx, tx, *x, now); err != nil {
+		if err := s.recordDeskAssist(ctx, tx, *x, now); err != nil {
 			return err
 		}
 	}

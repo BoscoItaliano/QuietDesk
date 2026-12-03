@@ -305,7 +305,10 @@ func (s *Service) Sweep(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM session_blocks WHERE until<=?`, now); err != nil {
 			return err
 		}
-		return s.sweepAssist(ctx, tx, now)
+		if err := s.sweepAssist(ctx, tx, now); err != nil {
+			return err
+		}
+		return s.sweepBookings(ctx, tx, "", now)
 	})
 	if err != nil {
 		return err
