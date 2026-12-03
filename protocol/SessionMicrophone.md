@@ -23,6 +23,12 @@ consent, mute and stop are independent of playback and push-to-talk.
   request needs fresh consent. Session closure or loss of either
   participating PipeWire daemon releases the route.
 
+Only one QuietDesk session for the same local user can capture a selected
+source in a PipeWire graph at a time. The viewer reports when a source is
+already in use, and the current session keeps its lease while muted. Another
+QuietDesk session can use a different source or graph at the same time.
+Local recording applications can still use the source.
+
 The desktop package uses the native userspace PipeWire client library.
 A session manager is needed for input selection. The acceptance target is
 PipeWire 1.0 with WirePlumber 0.4 on Ubuntu 24.04 ARM64. Camera mapping,

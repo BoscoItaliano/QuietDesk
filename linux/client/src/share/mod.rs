@@ -97,6 +97,7 @@ impl Panel {
             MicStatus::Muted => "Session microphone muted by the sender",
             MicStatus::Stopped => "Session microphone stopped",
             MicStatus::Failed => "PipeWire session microphone stopped",
+            MicStatus::SourceBusy => "Microphone source in use by another QuietDesk session",
         };
         let label = CString::new(label).unwrap();
         unsafe {
