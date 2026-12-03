@@ -3,7 +3,16 @@ fn main() {
     {
         println!("cargo:rerun-if-changed=src/native");
         let mut build = cc::Build::new();
-        let packages = ["sdl2", "libavcodec", "libavutil", "libswscale"];
+        let packages = [
+            "sdl2",
+            "libavcodec",
+            "libavutil",
+            "libswscale",
+            "gtk+-3.0",
+            "xcb-xtest",
+            "xcb",
+            "libsystemd",
+        ];
         let probe = |package, cargo_metadata| {
             let mut config = pkg_config::Config::new();
             config.cargo_metadata(cargo_metadata);
@@ -18,7 +27,12 @@ fn main() {
             build.includes(probe(package, false).include_paths);
         }
         build
-            .files(["src/native/window.c", "src/native/decoder.c"])
+            .files([
+                "src/native/window.c",
+                "src/native/decoder.c",
+                "src/native/x11_host.c",
+                "src/native/share_panel.c",
+            ])
             .compile("quietdesk_desktop");
 
         // GNU ld with --as-needed resolves the static adapter before its shared libraries.
