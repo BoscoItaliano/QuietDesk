@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 	"quietdesk/account/kernel"
 	"quietdesk/account/managed"
+	"quietdesk/account/managed/backup"
 	"quietdesk/account/wire"
 )
 
@@ -81,6 +82,12 @@ func execute(ctx context.Context, dir string, args []string, output io.Writer) e
 	if !info.IsDir() || info.Mode().Perm() != 0700 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
 		return errors.New("machine state requires a private administrator-owned directory")
 	}
+	if args[0] == "backup-target-init" {
+		if len(args) != 3 {
+			return errors.New("usage: backup-target-init TARGET_UUID EMPTY_PRIVATE_TARGET_FOLDER")
+		}
+		return backup.InitTarget(args[2], args[1], dir)
+	}
 	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
@@ -89,8 +96,6 @@ func execute(ctx context.Context, dir string, args []string, output io.Writer) e
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
 	if args[0] == "deployment-status" && len(args) == 1 {
 		var result managed.DeploymentResult
 		if err := managed.Read(filepath.Join(dir, managed.DeploymentResultFile), &result); err != nil {
@@ -100,6 +105,8 @@ func execute(ctx context.Context, dir string, args []string, output io.Writer) e
 	}
 	path := filepath.Join(dir, "enrollment.json")
 	if args[0] == "provision" {
+		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
 		return provision(ctx, path, args, output)
 	}
 	if args[0] == "remove" {
@@ -139,6 +146,14 @@ func execute(ctx context.Context, dir string, args []string, output io.Writer) e
 		state.Wake = nil
 		return save(path, state)
 	}
+	if args[0] == "backup" || args[0] == "restore" {
+		if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
+			return err
+		}
+		return runBackup(ctx, dir, state, args, output, confirmRestore)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
 	request := wire.ManagedMachineRuntimeRequest{Version: state.Version}
 	switch args[0] {
 	case "prove":
