@@ -27,6 +27,8 @@ required-features = ["portable-assistance"]
 [features]
 portable-assistance = [
     "quietdesk-core/assist-brand",
+    "dep:quietdesk-assist-sdk",
+    "windows/Win32_System_Console",
     "windows/Graphics_Capture",
     "windows/Graphics_DirectX_Direct3D11",
     "windows/Win32_Graphics_Dwm",
@@ -40,6 +42,7 @@ name = "quietdesk-wincheck"
 path = "src/bin/wincheck.rs"
 
 [target.'cfg(windows)'.dependencies]
+quietdesk-assist-sdk = { path = "../assist-sdk", optional = true }
 quietdesk-core.workspace = true
 flexi_logger.workspace = true
 log.workspace = true

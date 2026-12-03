@@ -1,4 +1,5 @@
 mod brand;
+mod host_sdk;
 mod session;
 mod window_capture;
 mod window_host;
@@ -6,6 +7,8 @@ mod window_pixels;
 
 use super::util::{from_wide, wide};
 use brand::{Brand, Profile};
+use host_sdk::HostSdk;
+use quietdesk_assist_sdk::State;
 use session::{Decision, Identity, Update};
 use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, channel};
@@ -59,6 +62,8 @@ struct Window {
     end: HWND,
     status: HWND,
     session: Option<Session>,
+    host: Option<HostSdk>,
+    sdk_state: State,
     exit_requested: bool,
     close_at: Option<Instant>,
     live_control: Option<bool>,
@@ -90,6 +95,29 @@ fn enabled(window: HWND, enabled: bool) {
 }
 
 impl Window {
+    fn show(&self) {
+        unsafe {
+            let first_show = !IsWindowVisible(self.window).as_bool();
+            let _ = ShowWindow(self.window, SW_SHOW);
+            if first_show && self.brand.is_some() {
+                let _ = SetFocus(Some(self.code));
+            }
+        }
+    }
+
+    fn poll_host(&mut self) {
+        if let Some(mut host) = self.host.take() {
+            if host.poll(self) {
+                self.host = Some(host);
+            } else {
+                self.exit_requested = true;
+                unsafe {
+                    let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
     fn idle(&self, idle: bool) {
         enabled(self.server, idle && self.brand.is_none());
         for handle in [self.code, self.join, self.create] {
@@ -205,7 +233,7 @@ impl Window {
             std::thread::Builder::new().name("assistance".into()).spawn(move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime.block_on(session::run(server, brand, code, inbox, stopping, ui)),
                 Err(_) => {
-                    let _ = ui.send(Update::Finished("无法启动临时协助。".into()));
+                    let _ = ui.send(Update::Finished(State::Ended, "无法启动临时协助。".into()));
                 }
             });
         if worker.is_err() {
@@ -213,6 +241,7 @@ impl Window {
             return;
         }
         self.session = Some(Session { decisions, stop, updates });
+        self.sdk_state = State::Starting;
         self.idle(false);
         label(self.code, "");
         label(self.status, "正在连接账号服务器…");
@@ -248,17 +277,19 @@ impl Window {
             let update = match session.updates.try_recv() {
                 Ok(update) => update,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Update::Finished("临时协助已停止。".into()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Update::Finished(State::Ended, "临时协助已停止。".into()),
             };
-            if session.stop.borrow().is_some() && !matches!(update, Update::Finished(_)) {
+            if session.stop.borrow().is_some() && !matches!(update, Update::Finished(..)) {
                 continue;
             }
             match update {
                 Update::Waiting(code) => {
+                    self.sdk_state = State::Waiting;
                     label(self.status, "等待技术员领取。请通过你信任的渠道把协助码发给技术员。");
                     label(self.code, &code);
                 }
                 Update::Confirm { identity, error } => {
+                    self.sdk_state = State::Confirmation;
                     if self.candidates.is_some() || self.window_mode {
                         if self.identity.as_ref() != Some(&identity) {
                             let reason = if self.branded_fields.is_some() {
@@ -284,12 +315,14 @@ impl Window {
                     label(self.end, "拒绝／结束");
                 }
                 Update::Connecting => {
+                    self.sdk_state = State::Approved;
                     self.choices(false, false);
                     label(self.end, if self.window_mode { "停止共享" } else { "结束协助" });
                     let connecting = if self.window_mode { "正在连接，所选窗口仅允许观看。" } else { "正在建立加密连接。" };
                     self.sharing_status(connecting);
                 }
                 Update::Viewing(control) => {
+                    self.sdk_state = State::Connected;
                     self.live_control = Some(control);
                     self.choices(false, true);
                     label(self.control, if control { "收回键鼠控制" } else { "允许键鼠控制" });
@@ -300,6 +333,7 @@ impl Window {
                     }
                 }
                 Update::ViewingWindow(title) => {
+                    self.sdk_state = State::Connected;
                     let status = if self.branded_fields.is_some() {
                         format!("正在共享窗口（仅观看）。选择“停止共享”即可结束。\r\n{title}")
                     } else {
@@ -308,7 +342,8 @@ impl Window {
                     self.sharing_status(&status);
                     label(self.end, "停止共享");
                 }
-                Update::Finished(reason) => {
+                Update::Finished(state, reason) => {
+                    self.sdk_state = state;
                     let completed = self.live_control.take().is_some() || self.identity.is_some() || session.stop.borrow().is_some();
                     self.session = None;
                     self.hide_picker();
@@ -326,7 +361,7 @@ impl Window {
                         unsafe {
                             let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
-                    } else if completed {
+                    } else if completed && self.host.as_ref().is_none_or(|host| !host.is_ending()) {
                         self.close_at = Some(Instant::now() + Duration::from_secs(2));
                     }
                     return;
@@ -336,6 +371,9 @@ impl Window {
     }
 
     fn action(&mut self, id: u16) {
+        if self.exit_requested || self.host.as_ref().is_some_and(HostSdk::is_ending) {
+            return;
+        }
         if self.session.is_some() {
             if id == VIEW_WINDOW && unsafe { IsWindowEnabled(self.view_window).as_bool() } {
                 if let Some(choice) = self.select_window() {
@@ -409,7 +447,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         CBN_SELENDCANCEL => state.stop(),
                         _ => {}
                     },
-                    WM_TIMER => state.tick(),
+                    WM_TIMER => {
+                        state.tick();
+                        state.poll_host();
+                    }
                     WM_CLOSE if state.session.is_some() => {
                         state.exit_requested = true;
                         state.stop();
@@ -434,32 +475,45 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 }
 
 pub fn run() {
+    let mut args = std::env::args_os().skip(1);
+    let host = match args.next() {
+        Some(arg) if arg == "--host-sdk-v1" && args.next().is_none() => match HostSdk::connect() {
+            Some(host) => Some(host),
+            None => return,
+        },
+        Some(arg) if arg.to_string_lossy().starts_with("--host-sdk-") => return,
+        _ => None,
+    };
+    let embedded = host.is_some();
     let brand = match brand::load() {
         Ok(brand) => brand,
         Err(error) => {
-            unsafe {
-                MessageBoxW(None, PCWSTR(wide(&error.to_string()).as_ptr()), w!("QuietDesk 临时协助"), MB_ICONERROR);
+            if !embedded {
+                unsafe {
+                    MessageBoxW(None, PCWSTR(wide(&error.to_string()).as_ptr()), w!("QuietDesk 临时协助"), MB_ICONERROR);
+                }
             }
             return;
         }
     };
-    if launch(brand).is_err() {
+    if launch(brand, host).is_err() && !embedded {
         unsafe {
             MessageBoxW(None, w!("无法打开临时协助窗口。"), w!("QuietDesk 临时协助"), MB_ICONERROR);
         }
     }
 }
 
-fn launch(brand: Option<Brand>) -> windows::core::Result<()> {
-    let state = build_window(brand)?;
+fn launch(brand: Option<Brand>, host: Option<HostSdk>) -> windows::core::Result<()> {
+    let mut state = build_window(brand)?;
     let window = state.window;
-    let first_field = state.brand.as_ref().map(|_| state.code);
+    state.host = host;
+    if state.host.is_none() {
+        state.show();
+    }
     WINDOW.with(|shared| *shared.borrow_mut() = Some(state));
     unsafe {
-        SetTimer(Some(window), 1, 75, None);
-        let _ = ShowWindow(window, SW_SHOW);
-        if let Some(field) = first_field {
-            let _ = SetFocus(Some(field));
+        if SetTimer(Some(window), 1, 75, None) == 0 {
+            return Err(windows::core::Error::from_thread());
         }
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
@@ -607,6 +661,8 @@ fn build_window(brand: Option<Brand>) -> windows::core::Result<Window> {
             end,
             status,
             session: None,
+            host: None,
+            sdk_state: State::Ready,
             exit_requested: false,
             close_at: None,
             live_control: None,

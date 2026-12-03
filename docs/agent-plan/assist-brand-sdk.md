@@ -1,4 +1,4 @@
-# Signed assistance instances and macOS host SDK
+# Signed assistance instances and portable host SDKs
 
 The macOS portable assistance package uses the existing temporary guest, approval panel and relay lease. A branded package fixes the account HTTPS origin, server ID and organization UUID. On a shared server, the technician's account must belong to that organization at claim time and for every live renewal. The service supplies the organization and technician names shown in the approval panel. Membership loss revokes the invitation. The panel retains the live sharing status, local refusal and immediate local end action.
 
@@ -47,7 +47,7 @@ The Windows executable embeds the organization's trust root and the expected env
 
 Build without either brand variable to produce the standard portable guest. Its server field remains editable and works with services that support temporary assistance without organization scoping. Run the branded archive against the target service before distribution.
 
-## Embed the host SDK
+## Embed the macOS host SDK
 
 Trust the provenance of the installed app and supply its bundle URL to `AssistanceHost`. The macOS Swift package product `QuietDeskAssistSDK` exposes version 1 and three typed calls.
 
@@ -63,4 +63,6 @@ Run the example with the path to an isolated installed assistance app.
 swift run --package-path examples/assist-host assist-host /path/to/QuietDeskAssist.app
 ```
 
-Branded portable guests use the existing temporary-assistance viewers. Validate production distribution identity, operating system permissions, and the target technician/client combination before rolling out. The host SDK is available on macOS.
+Branded portable guests use the existing temporary-assistance viewers. Validate production distribution identity, operating system permissions, and the target technician/client combination before rolling out.
+
+For the Windows API and example, see the [Windows host SDK guide](windows-assist-host-sdk.md).
