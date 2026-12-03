@@ -8,6 +8,7 @@ final class Box<T>: @unchecked Sendable {
     init(_ value: T) { self.value = value }
     func get() -> T { lock.withLock { value } }
     func update(_ body: (inout T)->Void) { lock.withLock { body(&value) } }
+    func modify<Result>(_ body: (inout T) -> Result) -> Result { lock.withLock { body(&value) } }
 }
 struct Failure: Error { let message: String }
 func require(_ value: Bool, _ message: String) throws { if !value { throw Failure(message: message) } }
@@ -64,7 +65,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
               inspectRoundTrip: Bool = false, hevc: Bool = false, recoveries: Bool = false,
               deliveryHints: Bool = false, duplicateHints: Bool = false,
               recoveryConfiguration: RecoveryConfigurationCheck = .none, retryHints: Bool = false,
-              schedulingStall: Bool = false, sendBacklog: Bool = false) throws {
+              schedulingStall: Bool = false, sendBacklog: Bool = false, managedIdle: Bool = false) throws {
     let key = try PairingKey.generate(), settings = StreamSettings(longestEdge:1920,framesPerSecond:60,megabits:12)
     let queue = DispatchQueue(label:"session.loopback-listener")
     // A random TCP port can already belong to UDP. Reserve both protocols before choosing it.
@@ -98,6 +99,12 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     let streamPreparations = Box<[MediaStreamID]>([]), streamBindings = Box<[MediaStreamID]>([])
     let streamVideos = Box<[MediaStreamID]>([]), streamCommits = Box<[MediaStreamID]>([])
     let currentStream = Box<MediaStreamID?>(nil), hostControl = Box<Peer?>(nil)
+    let managedGate = Box<ManagedDesktopIdleLock?>(nil)
+    let allowsManagedTraffic: @Sendable () -> Bool = {
+        managedGate.modify { $0?.evaluate(at: .now) ?? true }
+    }
+    let managedStatuses = Box<[ControlStatus]>([])
+    let managedStatusReceived = DispatchSemaphore(value: 0)
     let rejectedHintAttempts = Box(0), allowHintRecovery = Box(false), hintRetryRejected = DispatchSemaphore(value:0), hostResumed = DispatchSemaphore(value:0)
     let stallNextFrame = Box(false), stallDatagrams = Box(0)
     let localStallFinished = DispatchSemaphore(value:0)
@@ -113,7 +120,8 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                 return
             }
             do {
-                let session = try MediaSession.host(control:peer,key:key,port:listener.port!.rawValue,settings:settings,relayRouting:deliveryHints)
+                let session = try MediaSession.host(control:peer,key:key,port:listener.port!.rawValue,settings:settings,relayRouting:deliveryHints,
+                    hostAllowsSensitiveTraffic: managedIdle ? allowsManagedTraffic : nil)
                 hostControl.update{$0=peer}
                 hostSession.update{$0=session}
                 session.diagnostics=diagnostics
@@ -239,6 +247,10 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                 if sample.deliveryMilliseconds != nil, (sample.receivedMegabits ?? 0) > 0 { deliverySampled.signal() }
             }
             session.onVideo={ frame,complete in
+                if managedIdle, committedCount.get() > 0, frame.header.stream != currentStream.get(),
+                   managedStatuses.get().last?.managedIdleLocked != false {
+                    errors.update { $0.append("Recovery frame preceded the authorized control status") }
+                }
                 decoded.update{$0.append(frame.header.frameID)}
                 if inspectRoundTrip, frame.header.frameID == 2 { reportResumeFrame.signal() }
                 if inspectRoundTrip, frame.header.frameID == 3 { reportTailFrame.signal() }
@@ -290,7 +302,14 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
             }
             session.onState={ state in states.update{$0.append(state)};if ["UDP 视频","TCP 视频","TCP 兼容模式"].contains(state) { pathStable.signal() };print("VIEWER",state) }
             client.onMessageHandled={ message,resume in
-                if retryHints, message.kind == .mediaControl, let value = try? MediaControl.read(message.payload), value.operation == .abort {
+                if managedIdle, message.kind == .controlStatus {
+                    do {
+                        let status = try Wire.readJSON(ControlStatus.self, message.payload)
+                        managedStatuses.update { $0.append(status) }
+                        session.setPaused(status.managedIdleLocked == true)
+                        managedStatusReceived.signal()
+                    } catch { errors.update { $0.append("Invalid managed status: \(error)") } }
+                } else if retryHints, message.kind == .mediaControl, let value = try? MediaControl.read(message.payload), value.operation == .abort {
                     _=session.receive(message)
                     hintRetryRejected.signal()
                 } else if message.kind == .cursorControl, prepareHook != .unchecked {
@@ -405,6 +424,68 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     if auxiliary {
         viewerSession.get()?.sendReliableData(Message(.clipboardCancel,Data([1,2,3])))
         try wait(dataDone,"Bound bulk data was not delivered")
+    }
+    if managedIdle {
+        guard let host = hostSession.get(), let control = hostControl.get(), let original = currentStream.get() else {
+            throw Failure(message: "Missing managed desktop session")
+        }
+        let now = ContinuousClock.now
+        let proofRoot = ProcessInfo.processInfo.environment["QUIETDESK_IDLE_PROOF_ROOT"].map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        }
+        func peerProof(_ name: String) throws -> Data {
+            guard let proofRoot else { throw Failure(message: "Missing proof coordination directory") }
+            let file = proofRoot.appendingPathComponent(name)
+            let deadline = ContinuousClock.now + .seconds(10)
+            while ContinuousClock.now < deadline {
+                if let contents = try? Data(contentsOf: file) { return contents }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            throw Failure(message: "Timed out waiting for \(name)")
+        }
+        let lock = ManagedDesktopIdleLock(seconds: 15, now: now)
+        managedGate.update { $0 = lock }
+        Thread.sleep(forTimeInterval: 15)
+        let challenge = managedGate.modify { gate -> UUID? in
+            gate?.evaluate(at: .now)
+            return gate?.challenge
+        }
+        guard let challenge else { throw Failure(message: "Idle deadline did not create a challenge") }
+        let captured = decoded.get().count
+        host.sendVideo(nextPacket(false))
+        try require(managedStatusReceived.wait(timeout: .now() + 0.2) == .timedOut && decoded.get().count == captured,
+                    "Host sent a new frame after the deadline before the lock message")
+        host.setPaused(true)
+        control.send(try Wire.json(.controlStatus, ControlStatus(canControl: false, managedIdleLocked: true)))
+        try wait(managedStatusReceived, "Viewer did not receive the managed lock")
+        try require(managedStatuses.get().last?.managedIdleLocked == true, "Viewer did not stay locked")
+        if let proofRoot {
+            try Data(challenge.uuidString.lowercased().utf8).write(to: proofRoot.appendingPathComponent("challenge"), options: .atomic)
+            let recovery = try JSONDecoder().decode(ManagedDesktopRecovery.self, from: peerProof("recovery"))
+            try require(recovery.challenge == challenge, "Service returned a different recovery challenge")
+            control.send(try Wire.json(.controlStatus, ControlStatus(canControl: false, managedIdleLocked: true, managedRecovery: recovery)))
+            try wait(managedStatusReceived, "Viewer did not receive the recovery route")
+            try require(managedStatuses.get().last?.managedRecovery == recovery &&
+                        managedStatuses.get().last?.managedIdleLocked == true,
+                        "Viewer did not stay locked with the same recovery route")
+            try exercise(udp: false, auxiliary: true, rejectFirst: false, reconfigure: false)
+            try require(managedStatuses.get().last?.managedIdleLocked == true,
+                        "Personal desktop media changed the managed desktop's lock")
+            print("PASS personal desktop media while the managed desktop was locked")
+            try Data().write(to: proofRoot.appendingPathComponent("recovery-received"), options: .atomic)
+            let verified = try peerProof("verified")
+            let verifiedGrant = try JSONDecoder().decode(UUID.self, from: verified)
+            try require(verifiedGrant == recovery.grantId,
+                        "Verification was not for the grant announced to the viewer")
+        }
+        let resumed = managedGate.modify { $0?.resume(challenge: challenge, at: .now) == true }
+        try require(resumed, "Host gate rejected the matching synthetic proof")
+        control.send(try Wire.json(.controlStatus, ControlStatus(canControl: true, managedIdleLocked: false, managedInputEpoch: challenge)))
+        host.setPaused(false)
+        try wait(managedStatusReceived, "Viewer did not receive the managed recovery")
+        try require(managedStatuses.get().last?.managedInputEpoch == challenge, "Viewer received the wrong input epoch")
+        try wait(committed, "Managed recovery did not commit a new stream")
+        try require(currentStream.get() != original, "Managed recovery reused the pre-lock stream")
     }
     if pauseResume {
         viewerSession.get()?.setPaused(true)
@@ -764,6 +845,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
    run("Transient capture readiness retries UDP") { try exercise(udp:true,auxiliary:true,rejectFirst:true,reconfigure:false) }
    run("Aborting after candidate IDR requires a fresh epoch and IDR") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:true,failRecoveryCandidate:true) }
    run("Pause and resume preserve UDP and establish a fresh epoch") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:false,pauseResume:true) }
+   run("Managed idle control status precedes media recovery") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:false,managedIdle:true) }
    run("Running UDP path failure commits TCP and returns after cooldown") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:false,pathFailure:true,restoreUDP:true) }
    run("Overlapping prepare preserves current transaction and future epochs") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:true,overlapPrepare:true) }
    run("512 KiB IDR is paced, reassembled and committed byte-for-byte") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:false,inspectDiagnostics:true,largeIDR:true) }
