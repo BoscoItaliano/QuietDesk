@@ -144,6 +144,8 @@ final class DeskModels: ObservableObject {
     @Published private(set) var deviceOrder: [UUID] =
         (UserDefaults.standard.stringArray(forKey: "deviceListOrder") ?? []).compactMap { UUID(uuidString: $0) }
 
+    let screenWall = ScreenWallModel()
+
     var fileTransfers: FileTransferManager { services.fileTransfers }
     var openFileTransferWindow: ((UUID) -> Void)?
     var requestFileTransferCredentials: ((UUID) -> Void)?
@@ -527,6 +529,7 @@ final class DeskModels: ObservableObject {
     }
 
     func stopAll() {
+        screenWall.close()
         services.account.stop()
         viewer.portMappings.stopAllMappings()
         host.setMappingHosting(false)

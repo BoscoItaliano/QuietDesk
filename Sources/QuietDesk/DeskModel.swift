@@ -104,7 +104,7 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published var working = false
     @Published var connected = false {
         didSet {
-            if mode == .viewer, connected != oldValue { services.notifyMappingSessionsChanged(excluding: self) }
+            if mode == .viewer, !screenWallViewer, connected != oldValue { services.notifyMappingSessionsChanged(excluding: self) }
         }
     }
     @Published private(set) var mappingHosting = false
@@ -312,7 +312,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var lastRouteBenchmarkReport: ConnectionDiagnosticReport?
     private var effectiveMediaTCPOnly: Bool { activeRouteBenchmarkOverride?.mediaTCPOnly ?? mediaTCPOnly }
     private var effectiveRelayPeerAssist: RelayPeerAssistMode { activeRouteBenchmarkOverride?.relayPeerAssist ?? relayPeerAssist }
-    private var effectiveAutoReconnect: Bool { activeRouteBenchmarkOverride == nil && accountAttempt?.destination.teamDevice == nil && autoReconnect }
+    private var effectiveAutoReconnect: Bool { screenWallTile == nil && activeRouteBenchmarkOverride == nil && accountAttempt?.destination.teamDevice == nil && autoReconnect }
     @Published private(set) var performanceDiagnosticsEnabled = false
     @Published var showFullScreenStatistics = UserDefaults.standard.bool(forKey: "showFullScreenStatistics") {
         didSet { UserDefaults.standard.set(showFullScreenStatistics, forKey: "showFullScreenStatistics") }
@@ -703,7 +703,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func canAdmitDesktop() -> Bool {
         reversePlaybackOwner == nil
-            && inboundControl.count < InboundControlPolicy.maximumSessions
+            && inboundSessions.count < InboundControlPolicy.maximumSessions
             && effectsCleanupsRunning == 0
             && inboundSessions.allSatisfy { $0.hostSession.effectsTask == nil && $0.sessionEffects == .init() }
     }
@@ -748,7 +748,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func publishInboundSessions() {
         objectWillChange.send()
         let rows = inboundSessionRows
-        guard rows.count > 1 || rows.contains(where: \.controlRequested) || inboundPanel != nil, !rows.isEmpty else {
+        guard !rows.isEmpty, rows.count > 1 || inboundPanel != nil || rows.contains(where: { $0.controlRequested || $0.screenWall }) else {
             inboundPanel?.dismiss()
             inboundPanel = nil
             return
@@ -771,7 +771,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 selected: model.holdsInboundControl && allowed, controlling: host.canControl,
                 canSelect: reversePlaybackOwner == nil && model.connected && host.controlStatusSubscribed && allowed
                     && (!host.controlHandoff.available || host.controlHandoff.requested),
-                controlRequested: host.controlHandoff.requested && !model.holdsInboundControl)
+                controlRequested: host.controlHandoff.requested && !model.holdsInboundControl, screenWall: host.screenWall)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -1079,6 +1079,8 @@ final class DeskModel: ObservableObject, Identifiable {
             self.secret = secret
         }
     }
+    private let screenWallViewer: Bool
+    weak var screenWallTile: ScreenWallTile?
     private var accountAttempt: AccountViewerAttempt?
     struct Target {
         let address: String
@@ -1151,7 +1153,8 @@ final class DeskModel: ObservableObject, Identifiable {
     private var freshFrameRequiredOnReconnect = false
     private var controlResumption = ControlResumption()
 
-    init(mode: Mode, services: DeskServices, hostParent: DeskModel? = nil) {
+    init(mode: Mode, services: DeskServices, hostParent: DeskModel? = nil, screenWallViewer: Bool = false) {
+        self.screenWallViewer = screenWallViewer
         self.mode = mode
         self.services = services
         portMappings = services.portMappings
@@ -1186,6 +1189,7 @@ final class DeskModel: ObservableObject, Identifiable {
             hostingRequested = true
             return
         }
+        if screenWallViewer { return }
         services.register(self)
         if mode == .host {
             let powerMonitor = HostPowerMonitor()
@@ -1558,7 +1562,13 @@ final class DeskModel: ObservableObject, Identifiable {
             let controlled = sessions.contains(where: { $0.hostSession.canControl })
             for owner in sessions {
                 owner.localAccessibility = accessibility
-                owner.refreshHostControl(accessibilityGranted: accessibility)
+                if owner.hostSession.screenWall {
+                    if !ScreenLockState.isUnlockedOnConsole {
+                        owner.closeHostSession(owner.hostSession, reason: "本机已锁定", notify: true)
+                    }
+                } else {
+                    owner.refreshHostControl(accessibilityGranted: accessibility)
+                }
             }
             if controlled != sessions.contains(where: { $0.hostSession.canControl }) { publishInboundSessions() }
         }
@@ -2964,6 +2974,24 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    private func requestScreenWallApproval(id: UUID, generation token: UUID,
+                                           account: AccountCredentialTable.Entry) async -> Bool {
+        guard mayRequestAccountApproval, generation == token, pending[id] != nil, !inboundApprovalPending else { return false }
+        let approval: AccountHostApproval = await withCheckedContinuation { reply in
+            let panel = ConnectionApprovalPanel(screenWallDeviceName: account.peer.name, deviceID: account.peer.nid) { [weak self] allowed in
+                self?.finishAccountApproval(id: id, allowed: allowed)
+            }
+            pendingAccountApproval = PendingAccountApproval(id: id, peer: account.peer.uuid, session: nil, panel: panel, reply: reply)
+            refreshHostApprovalInputGate()
+            panel.present()
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(25))
+                self?.finishAccountApproval(id: id, allowed: false)
+            }
+        }
+        return approval == .allow
+    }
+
     private func finishAccountApproval(id: UUID, allowed: Bool) {
         finishAccountApproval(id: id, choice: allowed ? .allow : .deny)
     }
@@ -3228,7 +3256,18 @@ final class DeskModel: ObservableObject, Identifiable {
                 candidate.close("无法确认连接身份")
                 return
             }
-            if let role, role != .control {
+            let screenWall = role == .screenWall
+            if screenWall {
+                candidate.onMessageHandled = { [weak candidate] message, resume in
+                    defer { resume() }
+                    do {
+                        guard message.kind == .acknowledgement, try channel.receive(message) else {
+                            throw DeskError.invalid("屏幕墙仅接受画面回执")
+                        }
+                    } catch { candidate?.close(error.localizedDescription, retryable: false) }
+                }
+            }
+            if let role, role != .control, !screenWall {
                 guard role == .video || role == .bulk else { candidate.close("辅助媒体通道角色无效"); return }
                 candidate.onMessageHandled = { [weak self, weak candidate] message, resume in
                     Task { @MainActor in
@@ -3262,6 +3301,20 @@ final class DeskModel: ObservableObject, Identifiable {
                     candidate.close("当前无法加入共享，或已达到三路连接上限", retryable: true)
                     return
                 }
+                if screenWall {
+                    guard let account = identity.account, account.session == nil,
+                          account.mode == .account || account.mode == .organization,
+                          await root.requestScreenWallApproval(id: id, generation: token, account: account) else {
+                        candidate.closeAfterSessionTermination(notify: true)
+                        return
+                    }
+                    guard root.pending[id] === candidate, root.generation == token,
+                          root.canAdmitDesktop(), root.mayRequestAccountApproval,
+                          !activeInputGate.snapshot().closed else {
+                        candidate.close("屏幕墙授权已失效", retryable: false)
+                        return
+                    }
+                }
                 var trustedIDViewer: TrustedIDViewer?
                 if case .trusted = identity, let credentialID = key.approvedConnectionID {
                     guard (try? credentialStore.credential(for: credentialID))?.data == key.data else {
@@ -3271,6 +3324,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     trustedIDViewer = try? credentialStore.idViewer(for: credentialID)
                 }
                 let host = HostSession(peer: candidate, key: key, inputGate: activeInputGate)
+                host.screenWall = screenWall
+                host.terminationSubscribed = screenWall
                 host.organizationPolicy = identity.account?.policy
                 if let account = identity.account, account.session == nil {
                     guard credentials.key(for: account.credential.id) != nil else {
@@ -3307,10 +3362,10 @@ final class DeskModel: ObservableObject, Identifiable {
                         return
                     }
                 }
-                guard root.inboundControl.join(id) else { candidate.close("已达到三路连接上限"); return }
+                guard screenWall || root.inboundControl.join(id) else { candidate.close("已达到三路连接上限"); return }
                 admission.authenticated(id)
                 root.sessionDisplayRevision += 1
-                let owner = root.peer == nil ? root : DeskModel(mode: .host, services: root.services, hostParent: root)
+                let owner = root.peer == nil && !screenWall ? root : DeskModel(mode: .host, services: root.services, hostParent: root)
                 host.connectionID = id
                 let approvedName = key.approvedConnectionID.flatMap { credentialID in
                     (try? credentialStore.devices())?.first { $0.id == credentialID }?.name
@@ -3347,6 +3402,10 @@ final class DeskModel: ObservableObject, Identifiable {
                     history.reportCountingError(error.localizedDescription)
                 }
                 owner.status = "正在准备连接画面…"
+                if screenWall {
+                    owner.startScreenWallCapture(host, candidate: candidate, channel: channel, relayID: relayRegistration?.deviceID)
+                    return
+                }
                 let toolBinding = SessionPermissionBinding(
                     actorID: host.accountConnection?.peer.uuid.uuidString
                         ?? host.authenticatedCredentialID?.uuidString ?? Self.fingerprint(key),
@@ -3866,6 +3925,50 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         candidate.onTraffic = { channel.recordBytes($0) }
         candidate.start()
+    }
+
+    private func startScreenWallCapture(_ host: HostSession, candidate: Peer, channel: SessionDataChannel, relayID: UUID?) {
+        host.prepareCapture(after: hostRoot.effectsCleanupTask, and: hostRoot.hostCaptureCleanup) { [weak self, weak candidate] host in
+            guard let self, let candidate else { return }
+            do {
+                let content = try await Self.loadShareableContent()
+                guard self.hostSession === host, !host.inputGate.snapshot().closed,
+                      ScreenLockState.isUnlockedOnConsole else {
+                    candidate.close("本机共享已结束", retryable: false)
+                    return
+                }
+                let (display, snapshot) = try self.selectShareableDisplay(content.displays)
+                let settings = ScreenWallStream.settings
+                let plan = ScreenStreamer.prepareCapture(display: display, settings: settings)
+                let watermark = host.organizationPolicy?.requireWatermark == true
+                let streamer = ScreenStreamer(requiresOrganizationWatermark: watermark, allowsStaticRefinement: false)
+                host.streamer = streamer
+                host.capturedDisplay = snapshot
+                channel.configureAcknowledgement { [weak streamer] in streamer?.acknowledge($0) }
+                streamer.onFrame = { [weak candidate] packet in
+                    guard let candidate else { return }
+                    do {
+                        let payload = try packet.encode()
+                        guard payload.count <= ScreenWallStream.maximumPacketBytes else {
+                            throw DeskError.invalid("画面超出屏幕墙流量预算")
+                        }
+                        candidate.send(Message(.video, payload))
+                    } catch { candidate.close(error.localizedDescription, retryable: false) }
+                }
+                streamer.onError = { [weak candidate] in candidate?.close($0, retryable: false) }
+                streamer.onUserStop = { [weak candidate] in candidate?.closeAfterSessionTermination(notify: true) }
+                candidate.setVideoPacing(ScreenWallStream.pacing)
+                let hello = Hello(name: Host.current().localizedName ?? "Mac", width: plan.width, height: plan.height,
+                    settings: settings, canControl: false, inputActions: nil, clipboardSync: nil, liveSettings: nil,
+                    controlStatusUpdates: nil, extendedVideoSettings: nil, relayDeviceID: relayID,
+                    organizationWatermark: watermark ? true : nil)
+                candidate.send(try Wire.json(.hello, hello))
+                try await streamer.start(plan)
+                guard self.hostSession === host else { return }
+                self.connected = true
+                self.status = "正在共享屏幕墙 · 仅观看"
+            } catch { candidate.close(error.localizedDescription, retryable: false) }
+        }
     }
 
     func connect() {
@@ -4772,7 +4875,8 @@ final class DeskModel: ObservableObject, Identifiable {
             guard let self, let attempt else { return }
             do {
                 let resolved = try await runner.connect(requested, cached: reuseCredential ? attempt.cache : nil,
-                    secret: secret, trusted: trusted, peerAssist: effectiveRelayPeerAssist, requireProxy: attempt.requiresProxy,
+                    secret: secret, trusted: trusted, peerAssist: screenWallTile == nil ? effectiveRelayPeerAssist : .off,
+                    requireProxy: attempt.requiresProxy,
                     onAwaitingHostResult: { [weak self, weak attempt] in
                         await self?.waitingForIDResult(attempt, generation: token)
                     })
@@ -5693,7 +5797,18 @@ final class DeskModel: ObservableObject, Identifiable {
         guard peer == nil, !systemSleeping, !expireHostUpdateWaitIfNeeded() else { return }
         let diagnostics = PerformanceDiagnostics(enabled: performanceDiagnosticsEnabled)
         let accountLine = accountAttempt?.lease?.route.kind == .line
-        let parameters = SecureTransport.parameters(key: target.key, responsiveAcknowledgements: true)
+        let wallTile = screenWallTile
+        let parameters: NWParameters
+        if wallTile != nil {
+            guard let wallParameters = try? MediaSecureTransport.tlsParameters(key: target.key, roles: [.screenWall]) else {
+                stop(reason: "屏幕墙需要账号会话凭据")
+                connectionError = "屏幕墙需要账号会话凭据"
+                return
+            }
+            parameters = wallParameters
+        } else {
+            parameters = SecureTransport.parameters(key: target.key, responsiveAcknowledgements: true)
+        }
         let directProxy: OutboundProxy?
         let endpoint: NWEndpoint
         do {
@@ -5709,7 +5824,8 @@ final class DeskModel: ObservableObject, Identifiable {
         let connection = NWConnection(to: endpoint, using: parameters)
         let ackStretchingDisabled = (connection.parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)?.disableAckStretching
         let handshakeTimeout: TimeInterval = accountAttempt?.reusedCredential == true ? 4 : (viaRelay ? 25 : 15)
-        let candidate = Peer(connection: connection, handshakeTimeout: handshakeTimeout, diagnostics: diagnostics,
+        let candidate = Peer(connection: connection, idleTimeout: wallTile == nil ? 30 : 8, handshakeTimeout: handshakeTimeout,
+                             heartbeatInterval: wallTile == nil ? 5 : 2, diagnostics: diagnostics,
                              transportDiagnosticsSupported: !viaRelay && target.tailnetHost == nil && !accountLine && directProxy == nil,
                              usesProxy: directProxy != nil)
         attachPerformanceDiagnostics(diagnostics, role: .viewer)
@@ -5727,7 +5843,7 @@ final class DeskModel: ObservableObject, Identifiable {
         viewer.directProxy = directProxy
         viewer.usesRelayControl = viaRelay; viewer.transportHost = host; viewer.transportPort = port
         viewer.helloReceived = false
-        if activeRouteBenchmarkOverride == nil {
+        if wallTile == nil, activeRouteBenchmarkOverride == nil {
             viewer.terminal.register(in: viewer.extensions, allowed: { [weak self] in
                 guard let self else { return false }
                 return self.connected && self.canControl && !self.viewerViewOnlyLock
@@ -5813,6 +5929,13 @@ final class DeskModel: ObservableObject, Identifiable {
         candidate.onReady = { [weak self, weak candidate, weak viewer] in
             DispatchQueue.main.async {
                 guard let self, let candidate, let viewer, self.peer === candidate, self.viewerSession === viewer else { return }
+                if self.screenWallTile != nil {
+                    guard MediaSecureTransport.negotiatedRole(on: connection) == .screenWall else {
+                        candidate.close("对方版本不支持屏幕墙", retryable: false)
+                        return
+                    }
+                    self.status = "等待对方同意观看…"
+                }
                 viewer.helloDeadline.arm { [weak self, weak candidate, weak viewer] in
                     guard let self, let candidate, let viewer, self.peer === candidate,
                           self.viewerSession === viewer, !viewer.helloReceived else { return }
@@ -5866,6 +5989,21 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
             }
         }
+        if let wallTile {
+            let expectedRelayID = accountAttempt?.lease?.route.relay?.deviceID
+            candidate.onMessageHandled = { [weak self, weak wallTile, weak candidate] message, resume in
+                DispatchQueue.main.async {
+                    guard let self, let wallTile, let candidate, self.peer === candidate else { resume(); return }
+                    wallTile.receive(message, peer: candidate, expectedRelayID: expectedRelayID, resume: resume) { hello in
+                        viewer.helloDeadline.cancel()
+                        viewer.helloReceived = true
+                        self.connected = true
+                        self.working = false
+                        self.remoteName = hello.name
+                    }
+                }
+            }
+        }
         candidate.onTrafficDelta = { sent, received in
             channel.recordChannelTraffic(.controlTCP, sent: sent, received: received)
         }
@@ -5885,6 +6023,12 @@ final class DeskModel: ObservableObject, Identifiable {
                 let reason = if let relayError, let endpoint = target.relay?.endpoint {
                     self.relayConnectionFailure(relayError, endpoint: endpoint)
                 } else { originalReason }
+                if let tile = self.screenWallTile {
+                    tile.invalidateImage()
+                    self.stop(reason: reason)
+                    self.connectionError = reason
+                    return
+                }
                 if self.expireHostUpdateWaitIfNeeded() { return }
                 if let viewer, !viewer.helloReceived, let fallback = viewer.tailnetBridge?.fallback {
                     self.recordDisconnect(reason)
@@ -8131,7 +8275,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func applyHostSessionEffects(_ request: SessionEffectsRequest, peer: Peer) {
         let host = hostSession
         guard let effects = host.effects, let streamer = host.streamer else { return }
-        let locallyAllowed = mayInjectInboundInput && hostRoot.inboundControl.count == 1
+        let locallyAllowed = mayInjectInboundInput && hostRoot.inboundSessions.count == 1
         if !host.permitsRemoteControl(locallyAllowed: locallyAllowed), request.state != effects.state {
             if let reply = try? Wire.json(.sessionEffectsResult, SessionEffectsResult(id: request.id, state: effects.state,
                 error: "被控端已设为仅允许观看，当前会话不能修改本机防窥或静音状态")) { peer.send(reply) }
@@ -9425,6 +9569,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func clearSession() {
+        screenWallTile?.invalidateImage()
         let oldHost = hostSession
         let root = hostRoot
         let inboundID = oldHost.connectionID

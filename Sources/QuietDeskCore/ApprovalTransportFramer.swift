@@ -39,15 +39,16 @@ extension ConnectionApproval {
         let role = MediaSecureTransport.negotiatedRole(on: connection)
         guard role != .portMapping, role != .fileTransfer else { return nil }
         guard let metadata = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else { return nil }
+        let prefix = role == .screenWall ? ApprovalTransportFramer.wallTLSIdentityPrefix : tlsIdentityPrefix
         var key: PairingKey?
         _ = sec_protocol_metadata_access_pre_shared_keys(metadata.securityProtocolMetadata) { psk, identity in
             guard let name = String(data: Data(identity as DispatchData), encoding: .utf8) else { return }
             let bytes = Data(psk as DispatchData)
             guard bytes.count == 32 else { return }
-            if name == "quietdesk-v1" {
+            if name == "quietdesk-v1", role != .screenWall {
                 key = PairingKey(data: bytes)
-            } else if name.hasPrefix(tlsIdentityPrefix),
-                      let id = UUID(uuidString: String(name.dropFirst(tlsIdentityPrefix.count))) {
+            } else if name.hasPrefix(prefix),
+                      let id = UUID(uuidString: String(name.dropFirst(prefix.count))) {
                 let scope = ApprovalTransportFramer.fullCredential(on: connection)?.scope ?? .desktop
                 key = PairingKey(data: bytes, approvedConnectionID: id, scope: scope)
             }
@@ -114,9 +115,12 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
         return options
     }
 
-    static func clientOptions(id: UUID) -> NWProtocolFramer.Options {
+    static let wallTLSIdentityPrefix = "quietdesk-screen-wall-v1-"
+    private static let wallPrefix = Data([0x51, 0x44, 0x57, 0x4c, 0x01])
+
+    static func clientOptions(id: UUID, screenWall: Bool) -> NWProtocolFramer.Options {
         let options = NWProtocolFramer.Options(definition: definition)
-        options["prefix"] = ConnectionApproval.trustedPrefix + ConnectionApproval.uuidBytes(id)
+        options["prefix"] = (screenWall ? wallPrefix : ConnectionApproval.trustedPrefix) + ConnectionApproval.uuidBytes(id)
         return options
     }
 
@@ -144,6 +148,10 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
                 case .approval, .exchange: break
                 case .legacy(let files):
                     guard installTLS(framer, key: server.legacyKey, roles: Self.roles(offersFiles: files)) else {
+                        return fail(framer)
+                    }
+                case .screenWall(let id):
+                    guard let key = server.lookup(id), installTLS(framer, key: key, roles: [.screenWall]) else {
                         return fail(framer)
                     }
                 case .trusted(let id):
@@ -185,11 +193,11 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
         }
     }
 
-    private enum Route { case legacy(files: Bool), approval, exchange, trusted(UUID), pending(Int), invalid }
+    private enum Route { case legacy(files: Bool), approval, exchange, trusted(UUID), screenWall(UUID), pending(Int), invalid }
 
     private static func roles(offersFiles: Bool) -> [MediaChannelRole] {
         // TLS 1.2 does not bind the PSK identity to ALPN. Keep the file PSK in a separate TLS configuration.
-        offersFiles ? [.fileTransfer] : MediaChannelRole.allCases.filter { $0 != .fileTransfer }
+        offersFiles ? [.fileTransfer] : MediaChannelRole.allCases.filter { $0 != .fileTransfer && $0 != .screenWall }
     }
 
     /// Inspect the bounded ClientHello without consuming it. It can span multiple TLS records.
@@ -278,12 +286,16 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
         guard let prefix else { return .pending(5) }
         if prefix == ConnectionApproval.approvalPrefix { return .approval }
         if prefix == AccountExchange.prefix { return .exchange }
-        guard prefix == ConnectionApproval.trustedPrefix else { return .invalid }
+        guard prefix == ConnectionApproval.trustedPrefix || prefix == Self.wallPrefix else { return .invalid }
 
         var route = Route.pending(21)
         _ = framer.parseInput(minimumIncompleteLength: 21, maximumLength: 21) { buffer, _ in
             guard let buffer, buffer.count == 21 else { return 0 }
-            route = ConnectionApproval.uuid(Data(buffer.dropFirst(5))).map(Route.trusted) ?? .invalid
+            if let id = ConnectionApproval.uuid(Data(buffer.dropFirst(5))) {
+                route = prefix == Self.wallPrefix ? .screenWall(id) : .trusted(id)
+            } else {
+                route = .invalid
+            }
             return 21
         }
         return route

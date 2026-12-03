@@ -131,7 +131,7 @@ public final class VideoDecoder {
                 main10PQ = isHDR
                 if format == nil || !CMFormatDescriptionEqual(format!, otherFormatDescription: description) {
                     let size = CMVideoFormatDescriptionGetDimensions(description)
-                    guard size.width <= maximumWidth, size.height <= maximumHeight else {
+                    guard size.width > 0, size.width <= maximumWidth, size.height > 0, size.height <= maximumHeight else {
                         throw DeskError.invalid("视频超过会话允许的分辨率")
                     }
                     if let session { VTDecompressionSessionWaitForAsynchronousFrames(session); VTDecompressionSessionInvalidate(session) }

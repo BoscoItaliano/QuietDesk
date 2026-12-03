@@ -613,9 +613,11 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     private var displayChangeTime: UInt64?
     private let watermark: OrganizationWatermark?
+    private let allowsStaticRefinement: Bool
 
     init(diagnostics: PerformanceDiagnostics? = nil, sharedCapture: HostCapturePool? = nil,
-         requiresOrganizationWatermark: Bool = false) {
+         requiresOrganizationWatermark: Bool = false, allowsStaticRefinement: Bool = true) {
+        self.allowsStaticRefinement = allowsStaticRefinement
         watermark = requiresOrganizationWatermark ? OrganizationWatermark() : nil
         self.diagnostics = diagnostics
         self.sharedCapture = sharedCapture
@@ -2042,7 +2044,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func armRefinementTimer() {
-        guard !videoSendBacklogLimited, let dueAt = refinement.dueAt else { return }
+        guard allowsStaticRefinement, !videoSendBacklogLimited, let dueAt = refinement.dueAt else { return }
         let timer: DispatchSourceTimer
         if let refinementTimer { timer = refinementTimer }
         else {

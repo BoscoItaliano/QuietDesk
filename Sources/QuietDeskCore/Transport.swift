@@ -20,14 +20,15 @@ public enum SecureTransport {
         }
     }
 
-    public static func parameters(key: PairingKey, responsiveAcknowledgements: Bool = false) -> NWParameters {
-        let identity = key.approvedConnectionID.map { ConnectionApproval.tlsIdentityPrefix + $0.uuidString.lowercased() } ?? "quietdesk-v1"
+    public static func parameters(key: PairingKey, responsiveAcknowledgements: Bool = false, screenWall: Bool = false) -> NWParameters {
+        let prefix = screenWall ? ApprovalTransportFramer.wallTLSIdentityPrefix : ConnectionApproval.tlsIdentityPrefix
+        let identity = key.approvedConnectionID.map { prefix + $0.uuidString.lowercased() } ?? "quietdesk-v1"
         return parameters(psk: key.data, identity: Data(identity.utf8), responsiveAcknowledgements: responsiveAcknowledgements,
-                          approvedConnectionID: key.approvedConnectionID)
+                          approvedConnectionID: key.approvedConnectionID, screenWall: screenWall)
     }
 
     static func parameters(psk: Data, identity: Data, responsiveAcknowledgements: Bool,
-                           approvedConnectionID: UUID? = nil) -> NWParameters {
+                           approvedConnectionID: UUID? = nil, screenWall: Bool = false) -> NWParameters {
         let tls = NWProtocolTLS.Options()
         psk.withUnsafeBytes { keyBytes in
             identity.withUnsafeBytes { identityBytes in
@@ -53,7 +54,7 @@ public enum SecureTransport {
         let parameters = NWParameters(tls: tls, tcp: tcp)
         parameters.allowLocalEndpointReuse = true
         if let approvedConnectionID {
-            parameters.defaultProtocolStack.applicationProtocols.append(ApprovalTransportFramer.clientOptions(id: approvedConnectionID))
+            parameters.defaultProtocolStack.applicationProtocols.append(ApprovalTransportFramer.clientOptions(id: approvedConnectionID, screenWall: screenWall))
         }
         return parameters
     }
@@ -90,9 +91,11 @@ public final class Peer {
     private var closed = false
     private var started = false
     private var isMapping = false
+    private var isScreenWall = false
     private var isFileTransfer = false
     private var maximumReceiveBytes: Int {
         if isFileTransfer { return 512 * 1024 }
+        if isScreenWall { return ScreenWallStream.maximumPacketBytes + 1 }
         return isMapping ? PortMappingTraffic.chunkBytes + 1 : Wire.maximumMessageBytes
     }
     private var sendContext = NWConnection.ContentContext.defaultMessage
@@ -199,6 +202,7 @@ public final class Peer {
                         handler(self.connection)
                         return
                     }
+                    self.isScreenWall = MediaSecureTransport.negotiatedRole(on: connection) == .screenWall
                     self.ready = true
                     self.lastReceived = SessionClock.uptime
                     self.updateTransportDiagnostics()
