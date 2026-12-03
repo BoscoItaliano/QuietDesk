@@ -1,4 +1,4 @@
-use super::{AudioPacket, FRAMES_PER_PACKET, INTERLEAVED_SAMPLES, SAMPLE_RATE, codec_error};
+use super::{AudioLayout, AudioPacket, FRAMES_PER_PACKET, INTERLEAVED_SAMPLES, SAMPLE_RATE, codec_error};
 use crate::error::Result;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -79,47 +79,80 @@ impl JitterBuffer {
 
 /// The caller reports the number of 20 ms chunks still queued on its output device.
 pub struct AudioPlayout {
-    codec: opus::Decoder,
+    codec: Decoder,
+    samples: usize,
     jitter: JitterBuffer,
+}
+
+enum Decoder {
+    Stereo(opus::Decoder),
+    Surround(opus::MSDecoder),
 }
 
 impl AudioPlayout {
     pub fn new(epoch: NonZeroU32) -> Result<Self> {
-        let codec = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Stereo).map_err(codec_error)?;
-        Ok(Self { codec, jitter: JitterBuffer::new(epoch) })
+        Self::with_layout(epoch, AudioLayout::Stereo)
+    }
+
+    pub fn with_layout(epoch: NonZeroU32, layout: AudioLayout) -> Result<Self> {
+        let codec = if layout == AudioLayout::Stereo {
+            Decoder::Stereo(opus::Decoder::new(SAMPLE_RATE, opus::Channels::Stereo).map_err(codec_error)?)
+        } else {
+            let (streams, coupled, mapping) = layout.opus_mapping();
+            Decoder::Surround(opus::MSDecoder::new(SAMPLE_RATE, streams, coupled, mapping).map_err(codec_error)?)
+        };
+        Ok(Self { codec, samples: layout.channels() * FRAMES_PER_PACKET, jitter: JitterBuffer::new(epoch) })
     }
 
     /// Drop queued audio and codec history when the active epoch or pause state changes.
     pub fn reset(&mut self, epoch: NonZeroU32) -> Result<()> {
         self.jitter = JitterBuffer::new(epoch);
-        self.codec.reset_state().map_err(codec_error)
+        match &mut self.codec {
+            Decoder::Stereo(codec) => codec.reset_state(),
+            Decoder::Surround(codec) => codec.reset_state(),
+        }
+        .map_err(codec_error)
     }
 
     pub fn push(&mut self, packet: AudioPacket, in_flight: usize) {
-        self.jitter.push(packet, in_flight);
+        if self.samples == INTERLEAVED_SAMPLES || packet.channels() as usize * FRAMES_PER_PACKET == self.samples {
+            self.jitter.push(packet, in_flight);
+        }
     }
 
     pub fn next(&mut self, in_flight: usize) -> Result<Option<[f32; INTERLEAVED_SAMPLES]>> {
+        let mut pcm = [0.0; INTERLEAVED_SAMPLES];
+        Ok(self.next_into(in_flight, &mut pcm)?.then_some(pcm))
+    }
+
+    pub fn next_into(&mut self, in_flight: usize, pcm: &mut [f32]) -> Result<bool> {
+        if pcm.len() != self.samples {
+            return Err(crate::error::DeskError::invalid("远端音频解码缓冲区长度无效"));
+        }
         while let Some(step) = self.jitter.next(in_flight) {
             let bytes: &[u8] = match &step {
-                Step::Packet(bytes) if self.codec.get_nb_samples(bytes).ok() == Some(FRAMES_PER_PACKET) => bytes,
+                Step::Packet(bytes) if opus::packet::get_nb_samples(bytes, SAMPLE_RATE).ok() == Some(FRAMES_PER_PACKET) => bytes,
                 Step::Packet(_) => continue,
                 // An empty input asks libopus to synthesize one missing 20 ms frame from its decoder history.
                 Step::Conceal => &[],
             };
-            let mut pcm = [0.0; INTERLEAVED_SAMPLES];
-            match self.codec.decode_float(bytes, &mut pcm, false) {
-                Ok(_) => {
-                    for sample in &mut pcm {
+            let decoded = match &mut self.codec {
+                Decoder::Stereo(codec) => codec.decode_float(bytes, pcm, false),
+                Decoder::Surround(codec) => codec.decode_float(bytes, pcm, false),
+            };
+            match decoded {
+                Ok(FRAMES_PER_PACKET) => {
+                    for sample in &mut *pcm {
                         *sample = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
                     }
-                    return Ok(Some(pcm));
+                    return Ok(true);
                 }
-                Err(error) if error.code() == opus::ErrorCode::InvalidPacket => continue,
+                Ok(_) => continue,
+                Err(error) if matches!(error.code(), opus::ErrorCode::InvalidPacket | opus::ErrorCode::BufferTooSmall) => continue,
                 Err(error) => return Err(codec_error(error)),
             }
         }
-        Ok(None)
+        Ok(false)
     }
 }
 

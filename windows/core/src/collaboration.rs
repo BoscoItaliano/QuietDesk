@@ -461,6 +461,7 @@ impl Voice {
     pub(crate) fn deliver(&mut self, event: crate::audio_session::CaptureEvent, revision: u64, peer: &crate::peer::PeerHandle) -> Result<()> {
         use crate::audio_session::CaptureEvent;
         match event {
+            CaptureEvent::SurroundReady(_) | CaptureEvent::SurroundLayoutLost => return Err(DeskError::invalid("对讲仅支持立体声")),
             CaptureEvent::Ready => {
                 peer.send(&Packet::TalkControl(TalkControl { revision, epoch: self.epoch, action: TalkAction::Start }).message()?)?;
                 self.announced = true;

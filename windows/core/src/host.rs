@@ -457,6 +457,15 @@ pub trait HostPlatform {
     fn input_action(&mut self, _action: InputAction) -> impl Future<Output = Result<InputActionOutcome>> + Send + 'static {
         std::future::ready(Err(DeskError::platform("当前系统不支持远端键盘动作")))
     }
+    fn start_system_audio_capture(
+        &mut self,
+        epoch: std::num::NonZeroU32,
+        redundant: bool,
+        paused: bool,
+        _offered: crate::audio::AudioLayout,
+    ) -> Result<AudioCapture> {
+        self.start_audio_capture(epoch, redundant, paused)
+    }
     fn supports_audio_capture(&self) -> bool {
         false
     }
@@ -2381,7 +2390,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 }
                 self.termination_subscribed = true;
             }
-            MessageKind::AudioControl if self.supports_audio => self.audio.control(&message, self.platform, self.paused, self.peer)?,
+            MessageKind::AudioControl if self.supports_audio => {
+                self.audio.control(&message, self.platform, self.paused, self.peer, self.capabilities.supports(SessionCapability::SurroundSystemAudio))?
+            }
             MessageKind::TypeTextRequest if self.platform.supports_type_text() => {
                 let mut req: TypeTextRequest = message.read_json()?;
                 if !req.cancel {

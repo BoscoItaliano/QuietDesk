@@ -22,6 +22,7 @@ pub enum SessionCapability {
     Gamepad = 15,
     ControlHandoff = 17,
     SessionPrintQueue = 19,
+    SurroundSystemAudio = 23,
 }
 
 const MAXIMUM_CAPABILITY_OFFER_BYTES: usize = 128;
