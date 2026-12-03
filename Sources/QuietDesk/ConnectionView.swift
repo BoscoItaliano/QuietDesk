@@ -20,6 +20,7 @@ struct ConnectionView: View {
     @Binding var showNewConnection: Bool
     @Binding var openRecordRequest: UUID?
     @Binding var fileTransferRecordRequest: UUID?
+    @State private var showScreenWall = false
     @State private var showRelaySettings = false
     @State private var wakeConfigurationRecord: ConnectionRecord?
     @State private var idConnectEntry: IDConnectEntry?
@@ -279,6 +280,19 @@ struct ConnectionView: View {
                 return accountDevices?.contains { $0.nid == address.nid } == true
             }
         )
+        .safeAreaInset(edge: .top, spacing: 0) {
+            HStack {
+                Spacer()
+                Button("屏幕墙", systemImage: "rectangle.grid.2x2") { showScreenWall = true }
+                    .disabled(account.snapshot?.phase != .loggedIn)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .background(.background)
+        }
+        .sheet(isPresented: $showScreenWall) {
+            ScreenWallView(models: models)
+        }
         .sheet(item: $idConnectEntry) { entry in
             IDConnectSheet(nid: entry.nid, account: account, startViewOnly: entry.startViewOnly) { address, secret, save in
                 connectByDeviceID(address, secret: secret, save: save, startViewOnly: entry.startViewOnly)

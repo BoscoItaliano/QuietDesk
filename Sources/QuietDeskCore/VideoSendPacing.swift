@@ -7,6 +7,8 @@ public struct VideoSendPacing: Equatable, Sendable {
     public static let burstBytes = 64 * 1_024
     public let bytesPerSecond: Double
 
+    init(bytesPerSecond: Double) { self.bytesPerSecond = bytesPerSecond }
+
     // About 2.5 times the encoder target, kept between 40 and 200 Mbps.
     public init(megabits: Int) {
         bytesPerSecond = min(200, max(40, Double(megabits) * 2.5)) * 1_000_000 / 8

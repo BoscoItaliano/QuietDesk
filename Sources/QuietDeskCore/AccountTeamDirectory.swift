@@ -68,6 +68,7 @@ public struct AccountTeamDirectory: View {
     private let currentScope: @MainActor () -> AccountTeamScope?
     private let disabled: Bool
     private let connect: (AccountTeamDevice) -> Void
+    private let connectTitle: String
     @State private var organizations: [Entry] = []
     @State private var loadedDevices: (RefreshKey, [Entry])?
     @State private var organizationID: UUID?
@@ -76,12 +77,13 @@ public struct AccountTeamDirectory: View {
     @State private var loading = true
 
     public init(bridge: any AccountKernelBridge, scope: AccountTeamScope, disabled: Bool = false,
-                currentScope: @escaping @MainActor () -> AccountTeamScope?,
+                connectTitle: String = "连接", currentScope: @escaping @MainActor () -> AccountTeamScope?,
                 connect: @escaping (AccountTeamDevice) -> Void) {
         self.bridge = bridge
         self.scope = scope
         self.currentScope = currentScope
         self.disabled = disabled
+        self.connectTitle = connectTitle
         self.connect = connect
     }
 
@@ -126,7 +128,7 @@ public struct AccountTeamDirectory: View {
                 }
                 if let organizationID, let device = devices.first(where: { $0.id == selectedID && $0.canConnect }) {
                     HStack {
-                        Button("连接", action: {
+                        Button(connectTitle, action: {
                             if currentScope() == scope {
                                 selectedID = nil
                                 connect(.init(organizationId: organizationID, machineId: device.id, name: device.name ?? device.id.uuidString, scope: scope))

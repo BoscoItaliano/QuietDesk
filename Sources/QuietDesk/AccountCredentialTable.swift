@@ -103,7 +103,7 @@ final class AccountCredentialTable: @unchecked Sendable {
                 switch role {
                 case .fileTransfer, .portMapping:
                     return nil
-                case .control, nil:
+                case .control, .screenWall, nil:
                     guard storage[credential]?.controlConnection == nil else { return nil }
                     storage[credential]?.controlConnection = connection
                 default:

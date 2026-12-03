@@ -8,6 +8,7 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
 
     private enum Prompt {
         case manual(deviceName: String, verificationNumber: String)
+        case screenWall(deviceName: String, deviceID: Int)
         case account(deviceName: String, deviceID: AccountAddress)
         case organization(deviceName: String, deviceID: AccountAddress, policy: OrganizationSessionPolicy?)
         case idConnect(deviceName: String, account: String, deviceID: AccountAddress, visitActions: AccountIDVisitActions?)
@@ -15,7 +16,7 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
         var height: CGFloat {
             switch self {
             case .manual: 260
-            case .account: 205
+            case .account, .screenWall: 205
             case .organization(_, _, let policy): 228 + CGFloat(policy?.sources.count ?? 0) * 32
             case .idConnect(_, _, _, let actions): actions == nil ? 224 : 302
             }
@@ -33,6 +34,10 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
 
     convenience init(deviceName: String, verificationNumber: String, onDecision: @escaping (Bool) -> Void) {
         self.init(prompt: .manual(deviceName: deviceName, verificationNumber: verificationNumber)) { onDecision($0 != .deny) }
+    }
+
+    convenience init(screenWallDeviceName: String, deviceID: Int, onDecision: @escaping (Bool) -> Void) {
+        self.init(prompt: .screenWall(deviceName: screenWallDeviceName, deviceID: deviceID)) { onDecision($0 == .allow) }
     }
 
     convenience init(accountDeviceName: String, deviceID: AccountAddress, onDecision: @escaping (Bool) -> Void) {
@@ -154,6 +159,11 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
                 Text(QuietDeskText.text("同意后，此设备可在共享开启时直接连接。可在「本机共享」撤销信任。"))
                     .foregroundStyle(DeskPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            case .screenWall(let name, let id):
+                Text("「\(name)」（设备 ID \(String(id))）请求通过屏幕墙观看本机画面。")
+                    .foregroundStyle(.secondary)
+                Text("本次只共享缩略画面。可随时在「本机共享」断开。")
+                    .foregroundStyle(.secondary)
             case .account(let name, let id):
                 Text(QuietDeskText.format("「%@」（%@）请求连接此设备。它与此设备登录了同一账号。", name, id.displayName))
                     .foregroundStyle(DeskPalette.secondary)

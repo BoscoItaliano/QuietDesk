@@ -84,6 +84,7 @@ final class HostSession {
     let startupDeadline = ConnectionStartupDeadline()
     var startupPhase = DiagnosticLog.StartupPhase.sessionPreparation
     var terminationSubscribed = false
+    var screenWall = false
     var connectionID: UUID?
     var inboundLabel = "控制端"
     var updateCheckReady = false

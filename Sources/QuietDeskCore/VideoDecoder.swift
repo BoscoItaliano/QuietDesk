@@ -19,8 +19,12 @@ public final class VideoDecoder {
     private var timingStopped = false
     private var hardwareChecked = false
     private var hardware: Bool?
+    private let maximumEdge: Int?
 
-    public init(diagnostics: PerformanceDiagnostics? = nil) { self.diagnostics = diagnostics }
+    public init(diagnostics: PerformanceDiagnostics? = nil, maximumEdge: Int? = nil) {
+        self.diagnostics = diagnostics
+        self.maximumEdge = maximumEdge
+    }
 
     /// A viewer asks for HEVC only when it decodes it in hardware; software decoding would cost the frame rate HEVC buys.
     public static var hardwareHEVCAvailable: Bool { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) }
@@ -113,6 +117,12 @@ public final class VideoDecoder {
             do {
                 let sample = try samples.sample(for: packet)
                 guard let description = CMSampleBufferGetFormatDescription(sample) else { throw DeskError.invalid("缺少视频格式") }
+                if let maximumEdge {
+                    let size = CMVideoFormatDescriptionGetDimensions(description)
+                    guard (1...maximumEdge).contains(Int(size.width)), (1...maximumEdge).contains(Int(size.height)) else {
+                        throw DeskError.invalid("视频尺寸超出解码预算")
+                    }
+                }
                 let isHDR = packet.codec == .hevc && VideoColorProfile.hasPQTransfer(description)
                 main10PQ = isHDR
                 if format == nil || !CMFormatDescriptionEqual(format!, otherFormatDescription: description) {

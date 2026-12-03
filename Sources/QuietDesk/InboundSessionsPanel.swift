@@ -7,8 +7,10 @@ struct InboundSessionRow: Identifiable {
     let selected: Bool
     let controlling: Bool
     let canSelect: Bool
+    let screenWall: Bool
 
     var status: String {
+        if screenWall { return "屏幕墙共享 · 仅观看" }
         if controlling { return "持有控制权" }
         return selected ? "已指定 · 输入权限未生效" : "仅观看"
     }

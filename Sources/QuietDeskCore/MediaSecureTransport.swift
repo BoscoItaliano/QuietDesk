@@ -4,7 +4,7 @@ import Network
 import Security
 
 public enum MediaChannelRole: String, Codable, CaseIterable, Hashable, Sendable {
-    case control, video, bulk, portMapping, fileTransfer
+    case control, video, bulk, portMapping, fileTransfer, screenWall
 
     var isMediaAuxiliary: Bool { self == .video || self == .bulk }
 
@@ -15,6 +15,7 @@ public enum MediaChannelRole: String, Codable, CaseIterable, Hashable, Sendable 
         case .bulk: return "quietdesk-bulk/1"
         case .portMapping: return "quietdesk-mapping/1"
         case .fileTransfer: return "quietdesk-files/1"
+        case .screenWall: return "quietdesk-screen-wall/1"
         }
     }
 }
@@ -42,7 +43,12 @@ public enum MediaSecureTransport {
                                                     responsiveAcknowledgements: false, approvedConnectionID: key.approvedConnectionID)
             parameters.serviceClass = .background
         } else {
-            parameters = SecureTransport.parameters(key: key, responsiveAcknowledgements: responsiveAcknowledgements)
+            let screenWall = roles == [.screenWall]
+            if roles.contains(.screenWall), !screenWall || key.approvedConnectionID == nil {
+                throw DeskError.invalid("屏幕墙需要账号会话凭据")
+            }
+            parameters = SecureTransport.parameters(key: screenWall ? ScreenWallStream.key(key) : key, responsiveAcknowledgements: responsiveAcknowledgements,
+                                                    screenWall: screenWall)
         }
         guard let tls = parameters.defaultProtocolStack.applicationProtocols.first(where: { $0 is NWProtocolTLS.Options }) as? NWProtocolTLS.Options else {
             throw DeskError.invalid("媒体 TLS 配置不可用")
