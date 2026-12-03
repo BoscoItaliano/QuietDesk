@@ -31,8 +31,12 @@ final class ViewerVideoCapabilities {
         JSONArray decoders = new JSONArray();
         JSONObject avc = detectAvc();
         if (avc != null) decoders.put(avc);
-        JSONObject hevc = detectHevc(context);
+        JSONObject hevc = detectOpeningDecoder(context, false);
         if (hevc != null) decoders.put(hevc);
+        if (!VideoSurfaceDecoder.isThermallyConstrained(context.getSystemService(android.os.PowerManager.class))) {
+            JSONObject av1 = detectOpeningDecoder(context, true);
+            if (av1 != null) decoders.put(av1);
+        }
         return decoders;
     }
 
@@ -50,28 +54,29 @@ final class ViewerVideoCapabilities {
         }
     }
 
-    private static JSONObject detectHevc(Context context) {
-        String mime = MediaFormat.MIMETYPE_VIDEO_HEVC;
+    private static JSONObject detectOpeningDecoder(Context context, boolean av1) {
+        String mime = av1 ? MediaFormat.MIMETYPE_VIDEO_AV1 : MediaFormat.MIMETYPE_VIDEO_HEVC;
+        String codec = av1 ? "av1" : "hevc";
         try {
             byte[] sample;
-            try (InputStream input = context.getResources().openRawResource(R.raw.viewer_hevc_probe)) {
+            try (InputStream input = context.getResources().openRawResource(av1 ? R.raw.viewer_av1_probe : R.raw.viewer_hevc_probe)) {
                 ByteArrayOutputStream bytes = new ByteArrayOutputStream();
                 byte[] block = new byte[1024];
                 for (int count; (count = input.read(block)) != -1;) bytes.write(block, 0, count);
                 sample = bytes.toByteArray();
             }
             MediaFormat format = MediaFormat.createVideoFormat(mime, 128, 128);
-            int picture = VideoCodecConfig.configure(format, true, sample, 0);
+            int picture = av1 ? 0 : VideoCodecConfig.configure(format, true, sample, 0);
             SurfaceTexture texture = new SurfaceTexture(false);
             try {
                 Surface surface = new Surface(texture);
                 try {
-                    VideoSurfaceDecoder renderer = new VideoSurfaceDecoder(0, surface, 128, 128, null);
+                    VideoSurfaceDecoder renderer = new VideoSurfaceDecoder(null, 0, surface, 128, 128, null);
                     MediaCodec decoder = renderer.createConfiguredDecoder(mime, format, sample.length - picture);
                     try {
                         // The media host waits for the decoded opening picture before sending more input.
-                        if (decodesOpeningPicture(decoder, sample, picture)) return limits(decoder, mime, "hevc");
-                        Log.i(TAG, "HEVC capability probe produced no opening picture");
+                        if (decodesOpeningPicture(decoder, sample, picture)) return limits(decoder, mime, codec);
+                        Log.i(TAG, codec + " capability probe produced no opening picture");
                     } finally {
                         VideoSurfaceDecoder.safeRelease(decoder);
                     }
@@ -82,7 +87,7 @@ final class ViewerVideoCapabilities {
                 texture.release();
             }
         } catch (IOException | RuntimeException failure) {
-            Log.i(TAG, "Viewer decoder capability unavailable for hevc", failure);
+            Log.i(TAG, "Viewer decoder capability unavailable for " + codec, failure);
         }
         return null;
     }

@@ -29,7 +29,8 @@ use quietdesk_core::host::{
 use quietdesk_core::input::{InjectOp, MouseButton};
 use quietdesk_core::keymap::{MacModifierMapping, PcKey, pc};
 use quietdesk_core::messages::{
-    DesktopPowerOutcome, RemoteDesktopAction, StreamSettings, VideoStreamState, device_display_name,
+    DesktopPowerOutcome, RemoteDesktopAction, StreamSettings, VideoCodec, VideoStreamState,
+    device_display_name,
 };
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::pairing_approval::{Incoming, classify};
@@ -47,7 +48,7 @@ use quietdesk_core::session_recording::RecordingStatus;
 use quietdesk_core::session_system_summary::{SessionSummaryOutcome, SessionSystemSummary};
 use quietdesk_core::session_tools::{HostToolCommand, SessionToolEvent};
 use quietdesk_core::tls;
-use quietdesk_core::video::H264FrameAssembler;
+use quietdesk_core::video::FrameAssembler;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -417,7 +418,10 @@ struct HostSharedState {
     clipboard_enabled: bool,
     pairing_code: String,
     frame_sink: Option<FrameSink>,
-    assembler: H264FrameAssembler,
+    assembler: FrameAssembler,
+    encoder_generation: u64,
+    av1_probe: Option<(Uuid, oneshot::Sender<bool>)>,
+    encoder_configure: Option<(u64, oneshot::Sender<bool>)>,
     encoder_reference: EncoderReferenceChain,
     paused: bool,
     audio: Option<ActiveAudioState>,
@@ -865,7 +869,10 @@ fn start_host(runtime: &Runtime, req_json: &str, store: Option<Box<dyn trust::St
             clipboard_enabled: req.clipboard_enabled,
             pairing_code: pairing_code.clone(),
             frame_sink: None,
-            assembler: H264FrameAssembler::default(),
+            assembler: FrameAssembler::default(),
+            encoder_generation: 0,
+            av1_probe: None,
+            encoder_configure: None,
             encoder_reference: EncoderReferenceChain::idr_requested(Instant::now()),
             paused: false,
             audio: None,
@@ -1916,32 +1923,79 @@ impl HostPlatform for AndroidHostPlatform {
         Ok((guard.screen_width, guard.screen_height))
     }
 
+    async fn probe_av1(&mut self, settings: StreamSettings) -> bool {
+        let id = Uuid::new_v4();
+        let (send, receive) = oneshot::channel();
+        {
+            let mut guard = self.instance.shared.lock().unwrap();
+            let (width, height) = settings.dimensions(guard.screen_width, guard.screen_height);
+            guard.av1_probe = Some((id, send));
+            guard.push_event(json!({
+                "event": "encoderProbeAv1", "id": id, "width": width, "height": height,
+                "fps": settings.frames_per_second, "megabits": settings.megabits,
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), receive)
+            .await
+            .is_ok_and(|result| result.unwrap_or(false))
+    }
+
     async fn configure(
         &mut self,
         settings: StreamSettings,
         frames: FrameSink,
     ) -> Result<VideoStreamState> {
-        let (width, height) = {
+        self.configure_codec(settings, VideoCodec::H264, frames)
+            .await
+            .map(|(state, _)| state)
+    }
+
+    async fn configure_codec(
+        &mut self,
+        settings: StreamSettings,
+        codec: VideoCodec,
+        frames: FrameSink,
+    ) -> Result<(VideoStreamState, VideoCodec)> {
+        let (width, height, configured) = {
             let mut guard = self.instance.shared.lock().unwrap();
             let (w, h) = settings.dimensions(guard.screen_width, guard.screen_height);
             guard.frame_sink = Some(frames);
+            guard.encoder_generation += 1;
+            let generation = guard.encoder_generation;
+            let configured = if codec == VideoCodec::Av1 {
+                let (send, receive) = oneshot::channel();
+                guard.encoder_configure = Some((generation, send));
+                Some(receive)
+            } else {
+                guard.encoder_configure = None;
+                None
+            };
+            guard.assembler = FrameAssembler::new(codec);
             guard.encoder_reference = EncoderReferenceChain::idr_requested(Instant::now());
             guard.push_event(json!({
-                "event": "encoderConfigure",
-                "width": w,
-                "height": h,
-                "fps": settings.frames_per_second,
-                "megabits": settings.megabits,
+                "event": "encoderConfigure", "generation": generation, "av1": codec == VideoCodec::Av1,
+                "width": w, "height": h, "fps": settings.frames_per_second, "megabits": settings.megabits,
             }));
-            (w, h)
+            (w, h, configured)
         };
-        Ok(VideoStreamState {
-            canvas_generation: None,
-            canvas_binding: None,
-            width: i64::from(width),
-            height: i64::from(height),
-            settings,
-        })
+        let actual = match configured {
+            Some(receive) => match tokio::time::timeout(Duration::from_secs(2), receive).await {
+                Ok(Ok(true)) => VideoCodec::Av1,
+                Ok(Ok(false)) => VideoCodec::H264,
+                _ => return Err(DeskError::platform("Android AV1 编码器启动超时")),
+            },
+            None => VideoCodec::H264,
+        };
+        Ok((
+            VideoStreamState {
+                canvas_generation: None,
+                canvas_binding: None,
+                width: i64::from(width),
+                height: i64::from(height),
+                settings,
+            },
+            actual,
+        ))
     }
 
     fn supports_adaptive_video(&self) -> bool {
@@ -2546,19 +2600,76 @@ pub fn host_has_frame_credit(handle: u64) -> bool {
     !guard.paused && guard.frame_sink.as_ref().is_some_and(FrameSink::has_credit)
 }
 
+pub fn host_finish_encoder_configure(handle: u64, generation: u64, av1: bool) {
+    let Some(host) = HOSTS.lock().unwrap().get(&handle).cloned() else {
+        return;
+    };
+    let mut guard = host.shared.lock().unwrap();
+    if let Some((_, result)) = guard
+        .encoder_configure
+        .take_if(|(pending, _)| *pending == generation)
+    {
+        let _ = result.send(av1);
+    }
+}
+
+pub fn host_finish_av1_probe(handle: u64, id: Uuid, config: &[u8], picture: &[u8]) {
+    let Some(host) = HOSTS.lock().unwrap().get(&handle).cloned() else {
+        return;
+    };
+    let mut guard = host.shared.lock().unwrap();
+    let Some((_, result)) = guard.av1_probe.take_if(|(pending, _)| *pending == id) else {
+        return;
+    };
+    let mut assembler = FrameAssembler::new(VideoCodec::Av1);
+    assembler.set_parameter_sets(config);
+    let usable = matches!(assembler.assemble(picture), Ok(Some(frame)) if frame.is_key_frame());
+    let _ = result.send(usable);
+}
+
 /// Submits an H.264 Annex-B buffer produced by `MediaCodec` (either `BUFFER_FLAG_CODEC_CONFIG`
 /// parameter sets or an encoded access unit).
 /// Returns: `0` = parameter sets cached, `1` = frame queued, `2` = dropped (backpressure / awaiting IDR),
 /// `-1` = no active stream, `-2` = invalid Annex-B data.
 pub fn host_submit_h264_annex_b(handle: u64, annex_b: &[u8]) -> i32 {
-    if annex_b.is_empty() {
+    host_submit_video(handle, None, VideoCodec::H264, false, annex_b)
+}
+
+pub fn host_submit_video(
+    handle: u64,
+    generation: Option<u64>,
+    codec: VideoCodec,
+    config: bool,
+    bytes: &[u8],
+) -> i32 {
+    if bytes.is_empty() {
         return -2;
     }
     let Some(inst) = HOSTS.lock().unwrap().get(&handle).cloned() else {
         return -1;
     };
     let mut guard = inst.shared.lock().unwrap();
-    let frame = match guard.assembler.assemble(annex_b) {
+    if generation.is_some_and(|generation| generation != guard.encoder_generation) {
+        return -1;
+    }
+    let Some(sink) = guard.frame_sink.clone() else {
+        return -1;
+    };
+    if codec != guard.assembler.codec() {
+        if guard.assembler.codec() != VideoCodec::Av1
+            || codec != VideoCodec::H264
+            || generation.is_none()
+        {
+            return -1;
+        }
+        guard.assembler = FrameAssembler::new(codec);
+        guard.encoder_reference = EncoderReferenceChain::idr_requested(Instant::now());
+    }
+    if config && codec == VideoCodec::Av1 {
+        guard.assembler.set_parameter_sets(bytes);
+        return 0;
+    }
+    let frame = match guard.assembler.assemble(bytes) {
         Ok(Some(f)) => f,
         Ok(None) => return 0,
         Err(_) => {
@@ -2569,9 +2680,6 @@ pub fn host_submit_h264_annex_b(handle: u64, annex_b: &[u8]) -> i32 {
     if guard.paused {
         return 2;
     }
-    let Some(sink) = guard.frame_sink.clone() else {
-        return -1;
-    };
     match guard
         .encoder_reference
         .offer(frame.is_key_frame(), || sink.try_submit(frame))

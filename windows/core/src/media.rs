@@ -138,6 +138,9 @@ impl MediaFrame {
 
     /// A stream changes format only at a keyframe: an IDR carries its parameter sets, other frames none.
     fn check(packet: &VideoPacket) -> Result<bool> {
+        if packet.codec == VideoCodec::Av1 {
+            return packet.av1_is_key_frame();
+        }
         let sets = match packet.codec {
             VideoCodec::H264 => packet.sps.first().is_some_and(|byte| byte & 0x9F == 7) && packet.pps.first().is_some_and(|byte| byte & 0x9F == 8),
             VideoCodec::Hevc => hevc_nal_type(&packet.vps) == Some(32) && hevc_nal_type(&packet.sps) == Some(33) && hevc_nal_type(&packet.pps) == Some(34),
@@ -182,7 +185,9 @@ impl MediaFrame {
 
     fn from_packet_bytes(header: MediaFrameHeader, bytes: &[u8]) -> Result<Self> {
         let packet = VideoPacket::decode(bytes)?;
-        if Self::check(&packet)? != header.is_idr {
+        // VideoPacket checked AV1 frame-header and sequence-header agreement at ingress.
+        let idr = if packet.codec == VideoCodec::Av1 { packet.is_key_frame() } else { Self::check(&packet)? };
+        if idr != header.is_idr {
             return Err(DeskError::invalid("媒体关键帧标志与视频内容不符"));
         }
         Ok(Self { header, packet })
@@ -1010,6 +1015,7 @@ pub enum DecodeReceipt {
     Legacy(u32),
     Media(MediaStreamId, u32),
     HevcFailed,
+    Av1Failed,
 }
 
 struct PendingMediaDecode {
@@ -1468,7 +1474,7 @@ impl ViewerMedia {
                 return Ok(vec![ViewerMediaEvent::Send(Message::new(MessageKind::Acknowledgement, sequence.to_be_bytes().to_vec()))]);
             }
             DecodeReceipt::Media(stream, sequence) => (stream, sequence),
-            DecodeReceipt::HevcFailed => return Ok(Vec::new()),
+            DecodeReceipt::HevcFailed | DecodeReceipt::Av1Failed => return Ok(Vec::new()),
         };
         if self.transaction.as_ref().and_then(|tx| tx.fast.as_ref()).is_some_and(|f| f.held.is_some()) {
             return Ok(Vec::new());

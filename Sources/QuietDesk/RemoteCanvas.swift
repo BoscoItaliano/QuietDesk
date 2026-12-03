@@ -154,6 +154,7 @@ final class MediaCanvasReceiver: @unchecked Sendable {
     private let makeDecoder: (PerformanceDiagnostics?) -> MediaCanvasDecoding
     private let display: @MainActor (LatestFrameMailbox) -> Void
     private let willDisplay: @MainActor (MediaStreamID) -> Void
+    private let av1Failure: (@MainActor () -> Void)?
     private var active: Stream?
     private var candidate: Stream?
     private var newestStream: MediaStreamID?
@@ -163,8 +164,10 @@ final class MediaCanvasReceiver: @unchecked Sendable {
     init(diagnostics: PerformanceDiagnostics? = nil,
          makeDecoder: @escaping (PerformanceDiagnostics?) -> MediaCanvasDecoding = { VideoDecoder(diagnostics: $0) },
          willDisplay: @escaping @MainActor (MediaStreamID) -> Void = { _ in },
+         onAV1Failure: (@MainActor () -> Void)? = nil,
          display: @escaping @MainActor (LatestFrameMailbox) -> Void) {
         self.diagnostics = diagnostics; self.makeDecoder = makeDecoder; self.display = display; self.willDisplay = willDisplay
+        self.av1Failure = onAV1Failure
     }
 
     func receive(_ frame: MediaFrame, completion: @escaping (Bool) -> Void) {
@@ -245,6 +248,7 @@ final class MediaCanvasReceiver: @unchecked Sendable {
         else { preparedSample = nil }
         var success = false
         var shouldDisplay = false
+        var av1Failed = false
         var serviceTime: (Double, (Double) -> Void)?
         let completion: ((Bool) -> Void)? = lock.withLock {
             guard let completion = stream.pending.removeValue(forKey: token) else { return nil }
@@ -264,12 +268,15 @@ final class MediaCanvasReceiver: @unchecked Sendable {
                     let offered = stream.mailbox.offer(image, sampleBuffer: preparedSample)
                     shouldDisplay = active === stream && offered
                 }
+            } else {
+                av1Failed = frame.packet.codec == .av1
             }
             return completion
         }
         if let (milliseconds, report) = serviceTime { report(milliseconds) }
         // ACK/failure delivery does not wait for the main queue, visibility or layer readiness.
         completion?(success)
+        if av1Failed, let av1Failure { DispatchQueue.main.async { av1Failure() } }
         if shouldDisplay { scheduleDisplay(stream) }
     }
 
@@ -1168,6 +1175,7 @@ final class RemoteCanvas: NSView {
     }
 
     func makeVideoReceiver(diagnostics: PerformanceDiagnostics? = nil,
+                           onAV1Failure: (() -> Void)? = nil,
                            makeDecoder: (PerformanceDiagnostics?) -> MediaCanvasDecoding = { VideoDecoder(diagnostics: $0) }) -> (VideoPacket, @escaping () -> Void) -> Void {
         mediaReceiverID = nil
         displayStream = nil
@@ -1202,7 +1210,8 @@ final class RemoteCanvas: NSView {
                 case .failure(let error):
                     DispatchQueue.main.async {
                         guard let self, self.mailbox === inbox else { return }
-                        self.onFailure?(error.localizedDescription)
+                        if packet.codec == .av1, let onAV1Failure { onAV1Failure() }
+                        else { self.onFailure?(error.localizedDescription) }
                     }
                 }
             }
@@ -1210,6 +1219,7 @@ final class RemoteCanvas: NSView {
     }
 
     func makeMediaReceiver(diagnostics: PerformanceDiagnostics? = nil,
+                           onAV1Failure: (@MainActor () -> Void)? = nil,
                            makeDecoder: @escaping (PerformanceDiagnostics?) -> MediaCanvasDecoding = { VideoDecoder(diagnostics: $0) }) -> MediaCanvasReceiver {
         mediaReceiver?.stop()
         self.diagnostics = diagnostics
@@ -1224,7 +1234,7 @@ final class RemoteCanvas: NSView {
             if self.requiresDisplayWindowBinding { self.videoLayer.flushAndRemoveImage() }
             self.updateDisplayWindowCover()
             self.collaboration?.setCanvas(0)
-        }) { [weak self] inbox in
+        }, onAV1Failure: onAV1Failure) { [weak self] inbox in
             guard let self, self.mediaReceiverID == token else { return }
             if self.mailbox !== inbox {
                 self.decoder.stop()

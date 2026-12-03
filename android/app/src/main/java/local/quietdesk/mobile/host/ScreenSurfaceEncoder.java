@@ -1,5 +1,6 @@
 package local.quietdesk.mobile.host;
 
+import android.graphics.Color;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
@@ -8,6 +9,7 @@ import android.media.MediaFormat;
 import android.media.projection.MediaProjection;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.view.Surface;
 import java.nio.ByteBuffer;
@@ -15,7 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import local.quietdesk.mobile.core.NativeBridge;
 
 /**
- * Hardware H.264 surface encoder fed directly by a MediaProjection VirtualDisplay.
+ * Surface encoder fed directly by a MediaProjection VirtualDisplay.
  */
 final class ScreenSurfaceEncoder {
     private static final long CREDIT_GRACE_MS = 50;
@@ -23,7 +25,7 @@ final class ScreenSurfaceEncoder {
     private final long hostHandle;
     private final int densityDpi;
 
-    private MediaCodec codec;
+    private volatile MediaCodec codec;
     private Surface inputSurface;
     private VirtualDisplay virtualDisplay;
     private Thread drainThread;
@@ -31,6 +33,10 @@ final class ScreenSurfaceEncoder {
     private int currentWidth = 0;
     private int currentHeight = 0;
     private int currentFps = 0;
+    private int currentMegabits;
+    private long generation;
+    private boolean currentAv1;
+    private volatile boolean av1Failed;
 
     ScreenSurfaceEncoder(MediaProjection projection, long hostHandle, int densityDpi) {
         this.projection = projection;
@@ -45,14 +51,34 @@ final class ScreenSurfaceEncoder {
         if (virtualDisplay == null) throw new IllegalStateException("无法创建屏幕采集显示");
     }
 
-    synchronized void configure(int width, int height, int fps, int megabits) throws Exception {
+    static boolean thermallyConstrained(PowerManager power) {
+        return power != null && power.getCurrentThermalStatus() >= PowerManager.THERMAL_STATUS_SEVERE;
+    }
+
+    synchronized boolean configure(int width, int height, int fps, int megabits, long generation, boolean av1) throws Exception {
+        try {
+            configureEncoder(width, height, fps, megabits, generation, av1);
+        } catch (Exception failure) {
+            if (!av1) throw failure;
+            configureEncoder(width, height, fps, megabits, generation, false);
+        }
+        return currentAv1;
+    }
+
+    synchronized void recoverAv1(PowerManager power) throws Exception {
+        if (currentAv1 && (av1Failed || thermallyConstrained(power))) {
+            configureEncoder(currentWidth, currentHeight, currentFps, currentMegabits, generation, false);
+        }
+    }
+
+    private void configureEncoder(int width, int height, int fps, int megabits, long generation, boolean av1) throws Exception {
         int evenW = Math.max(240, (width / 2) * 2);
         int evenH = Math.max(240, (height / 2) * 2);
         int clampedFps = Math.max(15, Math.min(60, fps));
         int bitrateBps = Math.max(500_000, Math.min(25_000_000, megabits * 1_000_000));
 
         if (running.get() && codec != null && evenW == currentWidth && evenH == currentHeight
-                && clampedFps == currentFps) {
+                && clampedFps == currentFps && generation == this.generation && av1 == currentAv1) {
             setBitrate(megabits);
             requestKeyFrame();
             return;
@@ -60,23 +86,9 @@ final class ScreenSurfaceEncoder {
 
         stopEncoderOnly();
 
-        MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, evenW, evenH);
-        format.setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, clampedFps);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // Surface input may arrive at the display's 90/120 Hz refresh rate.
-            format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, clampedFps);
-        }
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 120);
-        format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-        }
-
-        MediaCodec encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        String mime = av1 ? MediaFormat.MIMETYPE_VIDEO_AV1 : MediaFormat.MIMETYPE_VIDEO_AVC;
+        MediaFormat format = encoderFormat(mime, evenW, evenH, clampedFps, bitrateBps);
+        MediaCodec encoder = MediaCodec.createEncoderByType(mime);
         this.codec = encoder;
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         Surface surface = encoder.createInputSurface();
@@ -89,18 +101,97 @@ final class ScreenSurfaceEncoder {
         this.currentWidth = evenW;
         this.currentHeight = evenH;
         this.currentFps = clampedFps;
+        this.currentMegabits = megabits;
+        this.generation = generation;
+        this.currentAv1 = av1;
+        this.av1Failed = false;
         this.running.set(true);
 
-        Thread worker = new Thread(() -> drainLoop(encoder), "qd-host-avc");
+        Thread worker = new Thread(() -> drainLoop(encoder, generation, av1), "qd-host-video");
         worker.setDaemon(true);
         this.drainThread = worker;
         worker.start();
+    }
+
+    private static MediaFormat encoderFormat(String mime, int width, int height, int fps, int bitrate) {
+        MediaFormat format = MediaFormat.createVideoFormat(mime, width, height);
+        format.setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Surface input may arrive at the display's 90/120 Hz refresh rate.
+            format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps);
+        }
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 120);
+        format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+        }
+
+        if (MediaFormat.MIMETYPE_VIDEO_AV1.equals(mime)) {
+            format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8);
+        }
+        return format;
+    }
+
+    static void probeAv1(long handle, String id, int width, int height, int fps, int megabits, PowerManager power) {
+        byte[] config = null;
+        byte[] picture = null;
+        MediaCodec probe = null;
+        Surface input = null;
+        try {
+            if (!thermallyConstrained(power)) {
+                String mime = MediaFormat.MIMETYPE_VIDEO_AV1;
+                probe = MediaCodec.createEncoderByType(mime);
+                probe.configure(encoderFormat(mime, width, height, fps, megabits * 1_000_000),
+                        null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                input = probe.createInputSurface();
+                probe.start();
+                var canvas = input.lockHardwareCanvas();
+                try {
+                    canvas.drawColor(Color.GRAY);
+                } finally {
+                    input.unlockCanvasAndPost(canvas);
+                }
+                var info = new MediaCodec.BufferInfo();
+                long deadline = SystemClock.elapsedRealtime() + 450;
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    int output = probe.dequeueOutputBuffer(info, 20_000L);
+                    if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        config = formatParameterSets(probe.getOutputFormat());
+                    } else if (output >= 0) {
+                        try {
+                            if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                                config = outputBytes(probe, output, info);
+                            } else if ((info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
+                                picture = outputBytes(probe, output, info);
+                                break;
+                            }
+                        } finally {
+                            probe.releaseOutputBuffer(output, false);
+                        }
+                    }
+                }
+            }
+        } catch (Exception unavailable) {
+            android.util.Log.i("QuietDeskVideo", "AV1 encoder probe unavailable", unavailable);
+        } finally {
+            try {
+                if (input != null) input.release();
+                if (probe != null) probe.release();
+            } finally {
+                NativeBridge.hostFinishAv1Probe(handle, id, config, picture);
+            }
+        }
     }
 
     synchronized void setBitrate(int megabits) {
         if (codec == null || !running.get()) {
             return;
         }
+        currentMegabits = megabits;
         try {
             Bundle params = new Bundle();
             params.putInt(
@@ -123,19 +214,24 @@ final class ScreenSurfaceEncoder {
         }
     }
 
-    private void drainLoop(MediaCodec activeCodec) {
+    private void drainLoop(MediaCodec activeCodec, long generation, boolean av1) {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         boolean previousPictureQueued = false;
-        while (running.get()) {
+        long openingDeadline = SystemClock.elapsedRealtime() + 1_500;
+        while (running.get() && activeCodec == codec) {
             try {
+                if (av1 && SystemClock.elapsedRealtime() >= openingDeadline) {
+                    av1Failed = true;
+                    return;
+                }
                 int outIndex = activeCodec.dequeueOutputBuffer(info, 20_000L);
                 if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     MediaFormat outFmt = activeCodec.getOutputFormat();
-                    submitFormatParameterSets(outFmt);
+                    byte[] config = formatParameterSets(outFmt);
+                    if (config.length > 0) NativeBridge.hostSubmitVideo(hostHandle, generation, av1, true, config);
                 } else if (outIndex >= 0) {
                     try {
-                        ByteBuffer buf = activeCodec.getOutputBuffer(outIndex);
-                        if (buf != null && info.size > 0) {
+                        if (info.size > 0) {
                             boolean isConfig =
                                     (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
                             if (!isConfig && !NativeBridge.hostHasFrameCredit(hostHandle)) {
@@ -154,11 +250,14 @@ final class ScreenSurfaceEncoder {
                             if (!running.get()) {
                                 return;
                             }
-                            byte[] annexB = new byte[info.size];
-                            buf.position(info.offset);
-                            buf.limit(info.offset + info.size);
-                            buf.get(annexB);
-                            int result = NativeBridge.hostSubmitH264AnnexB(hostHandle, annexB);
+                            byte[] bytes = outputBytes(activeCodec, outIndex, info);
+                            int result = NativeBridge.hostSubmitVideo(hostHandle, generation, av1, isConfig, bytes);
+                            if (result == -1) return;
+                            if (av1 && result == -2) {
+                                av1Failed = true;
+                                return;
+                            }
+                            if (result == 1) openingDeadline = Long.MAX_VALUE;
                             if (result != 0) {
                                 previousPictureQueued = result == 1;
                             }
@@ -168,21 +267,28 @@ final class ScreenSurfaceEncoder {
                     }
                 }
             } catch (Exception e) {
+                if (av1 && running.get() && activeCodec == codec) av1Failed = true;
                 break;
             }
         }
     }
 
-    private void submitFormatParameterSets(MediaFormat fmt) {
-        if (fmt == null) {
-            return;
-        }
+    private static byte[] outputBytes(MediaCodec codec, int index, MediaCodec.BufferInfo info) {
+        ByteBuffer buffer = codec.getOutputBuffer(index);
+        if (buffer == null) return new byte[0];
+        byte[] bytes = new byte[info.size];
+        buffer.position(info.offset);
+        buffer.limit(info.offset + info.size);
+        buffer.get(bytes);
+        return bytes;
+    }
+
+    private static byte[] formatParameterSets(MediaFormat fmt) {
+        if (fmt == null) return new byte[0];
         ByteBuffer csd0 = fmt.getByteBuffer("csd-0");
         ByteBuffer csd1 = fmt.getByteBuffer("csd-1");
         int total = (csd0 != null ? csd0.remaining() : 0) + (csd1 != null ? csd1.remaining() : 0);
-        if (total <= 0) {
-            return;
-        }
+
         byte[] combined = new byte[total];
         int pos = 0;
         if (csd0 != null) {
@@ -196,7 +302,7 @@ final class ScreenSurfaceEncoder {
             int n = dup.remaining();
             dup.get(combined, pos, n);
         }
-        NativeBridge.hostSubmitH264AnnexB(hostHandle, combined);
+        return combined;
     }
 
     private synchronized void stopEncoderOnly() {

@@ -74,6 +74,7 @@ public final class VideoEncoder {
     init(width: Int, height: Int, settings: StreamSettings, codec: VideoCodec = .h264,
          chromaSubsampling: VideoChromaSubsampling = .yuv420, colorSpace: VideoColorSpace = .sRGB,
          h264Baseline: Bool = false, writeProperty: @escaping (VTCompressionSession, CFString, CFTypeRef?) -> OSStatus) throws {
+        guard codec != .av1 else { throw DeskError.invalid("AV1 编码器不可用") }
         guard chromaSubsampling == .yuv420 || codec == .hevc else {
             throw DeskError.invalid("4:4:4 真彩模式需要 HEVC 编码")
         }
@@ -420,7 +421,10 @@ public final class VideoSamples {
     }
 
     public func sample(for packet: VideoPacket) throws -> CMSampleBuffer {
-        if !packet.sps.isEmpty {
+        if packet.codec == .av1 && packet.hasParameterSets {
+            format = try AV1Video.format(sequence: packet.sps)
+            formatCodec = .av1
+        } else if !packet.sps.isEmpty {
             guard packet.hasParameterSets else { throw DeskError.invalid("视频参数不完整") }
             let sets = packet.codec == .hevc ? [packet.vps, packet.sps, packet.pps] : [packet.sps, packet.pps]
             let joined = sets.reduce(into: [UInt8]()) { $0.append(contentsOf: $1) }

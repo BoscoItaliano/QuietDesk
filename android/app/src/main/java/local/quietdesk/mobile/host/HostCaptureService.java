@@ -728,6 +728,15 @@ public final class HostCaptureService extends Service {
     }
 
     private void pollOnce(long handle) {
+        var power = getSystemService(android.os.PowerManager.class);
+        try {
+            if (videoEncoder != null) videoEncoder.recoverAv1(power);
+        } catch (Exception error) {
+            mainHandler.post(() -> {
+                if (hostHandle == handle) failAndStop("无法恢复屏幕编码：" + error.getMessage());
+            });
+            return;
+        }
         String raw = NativeBridge.hostPollEvents(handle);
         if (raw == null || raw.length() <= 2) {
             return;
@@ -742,14 +751,23 @@ public final class HostCaptureService extends Service {
                 }
                 String type = ev.optString("event", "");
                 switch (type) {
+                    case "encoderProbeAv1": {
+                        ScreenSurfaceEncoder.probeAv1(handle, ev.optString("id"), ev.optInt("width"),
+                                ev.optInt("height"), ev.optInt("fps"), ev.optInt("megabits"), power);
+                        break;
+                    }
                     case "encoderConfigure": {
                         if (videoEncoder != null) {
                             try {
-                                videoEncoder.configure(
+                                long encoderGeneration = ev.optLong("generation");
+                                boolean av1 = videoEncoder.configure(
                                         ev.optInt("width", 1080),
                                         ev.optInt("height", 1920),
                                         ev.optInt("fps", 30),
-                                        ev.optInt("megabits", 8));
+                                        ev.optInt("megabits", 8),
+                                        encoderGeneration,
+                                        ev.optBoolean("av1") && !ScreenSurfaceEncoder.thermallyConstrained(power));
+                                NativeBridge.hostFinishEncoderConfigure(handle, encoderGeneration, av1);
                             } catch (Exception error) {
                                 mainHandler.post(() -> {
                                     if (hostHandle == handle) failAndStop("无法启动屏幕编码：" + error.getMessage());

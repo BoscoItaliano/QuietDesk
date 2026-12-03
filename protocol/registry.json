@@ -972,6 +972,7 @@
       "shutDownSystemV1",
       "hostPlatform",
       "hevcVideoV1",
+      "av1VideoV1",
       "initialStreamNegotiationV1",
       "hevc444VideoV1",
       "displaySwitchingV1",

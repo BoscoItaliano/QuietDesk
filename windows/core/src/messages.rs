@@ -128,6 +128,8 @@ pub struct Hello {
     pub higher_frame_rate_video_v1: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hevc_video_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub av1_video_v1: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maximum_video_settings: Option<StreamSettings>,
     #[serde(rename = "adaptiveVideoV1", default, skip_serializing_if = "Option::is_none")]
@@ -293,6 +295,7 @@ impl VideoStreamState {
 pub enum VideoCodec {
     H264,
     Hevc,
+    Av1,
     #[serde(other)]
     Unknown,
 }
@@ -1024,6 +1027,7 @@ mod tests {
             preferred_high_refresh_settings: None,
             higher_frame_rate_video_v1: None,
             hevc_video_v1: None,
+            av1_video_v1: None,
             maximum_video_settings: None,
             adaptive_video_v1: None,
             session_pause: None,

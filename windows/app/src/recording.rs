@@ -203,6 +203,7 @@ impl Segment {
         let Video { time, format, packet } = first;
         match packet.codec {
             VideoCodec::H264 if packet.sps.len() >= 4 => {}
+            VideoCodec::Av1 => {}
             VideoCodec::Hevc => {
                 // The fMP4 library writes 8-bit 4:2:0 metadata. Main-profile video matches it.
                 let config = HevcConfig::new(packet.vps.clone(), packet.sps.clone(), packet.pps.clone());
@@ -220,7 +221,7 @@ impl Segment {
             sps: packet.sps.clone(),
             pps: packet.pps.clone(),
             vps: (!packet.vps.is_empty()).then(|| packet.vps.clone()),
-            av1_sequence_header: None,
+            av1_sequence_header: (packet.codec == VideoCodec::Av1).then(|| packet.sps.clone()),
             vp9_config: None,
         };
         let mut muxer = if let Some(audio) = &audio {
@@ -407,7 +408,7 @@ mod tests {
             let delimiter = match codec {
                 VideoCodec::H264 => unit[0] & 31 == 9,
                 VideoCodec::Hevc => unit[0] >> 1 & 63 == 35,
-                VideoCodec::Unknown => unreachable!(),
+                VideoCodec::Av1 | VideoCodec::Unknown => unreachable!(),
             };
             if delimiter && let Some(packet) = assembler.assemble(&frame).unwrap() {
                 output.push(VideoPacket::from_encoded(output.len() as u32, packet));

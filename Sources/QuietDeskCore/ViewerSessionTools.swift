@@ -25,7 +25,7 @@ public final class ViewerSessionTools: ObservableObject {
             case .idle: nil
             case .awaitingConsent: "等待远端同意录制"
             case .awaitingFrame: "已获同意，等待视频关键帧"
-            case .recording(let codec): codec == .hevc ? "正在录制 HEVC 画面" : "正在录制 H.264 画面"
+            case .recording(let codec): "正在录制 \(codec.displayName) 画面"
             case .finalizing: "正在保存录制"
             case .stopped(let reason): reason
             }

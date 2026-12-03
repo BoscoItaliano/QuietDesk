@@ -377,6 +377,11 @@ pub trait HostPlatform {
     /// Starts or restarts capture and encoding with these settings, delivering to `frames` from a keyframe on.
     /// Returns the size actually encoded and the settings actually in effect.
     fn configure(&mut self, settings: StreamSettings, frames: FrameSink) -> impl Future<Output = Result<VideoStreamState>> + Send;
+    /// Probes the configured capture adapter before offering AV1 in Hello.
+    fn probe_av1(&mut self, _settings: StreamSettings) -> impl Future<Output = bool> + Send {
+        std::future::ready(false)
+    }
+
     /// Probes the configured capture adapter before offering HEVC in Hello.
     fn probe_hevc(&mut self, _settings: StreamSettings) -> impl Future<Output = bool> + Send {
         std::future::ready(false)
@@ -603,6 +608,7 @@ struct HostSession<'a, P: HostPlatform> {
     queued_input: VecDeque<(RemoteInput, bool)>,
     keyboard_needs_click: bool,
     hevc_offered: bool,
+    av1_offered: bool,
     video_codec: VideoCodec,
     /// `None` until the stream has started.
     state: Option<VideoStreamState>,
@@ -767,6 +773,7 @@ async fn run_session<P: HostPlatform>(
         queued_input: VecDeque::new(),
         keyboard_needs_click: false,
         hevc_offered: false,
+        av1_offered: false,
         video_codec: VideoCodec::H264,
         state: None,
         collaboration: None,
@@ -998,6 +1005,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let preferred = self.options.preferred.limited_to(&self.options.limit);
         let initial = preferred.legacy_compatible();
         self.hevc_offered = self.platform.probe_hevc(preferred.high_refresh_compatible()).await;
+        self.av1_offered = self.platform.probe_av1(preferred.high_refresh_compatible()).await;
         let (width, height) = initial.dimensions(pixel_width, pixel_height);
         let (hello, advertised) = Hello {
             capability_negotiation_v1: None,
@@ -1023,6 +1031,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             preferred_high_refresh_settings: Some(preferred.high_refresh_compatible()),
             higher_frame_rate_video_v1: None,
             hevc_video_v1: self.hevc_offered.then_some(true),
+            av1_video_v1: self.av1_offered.then_some(true),
             maximum_video_settings: Some(self.options.limit),
             adaptive_video_v1: self.platform.supports_adaptive_video().then_some(true),
             session_pause: Some(true),
@@ -1120,10 +1129,14 @@ impl<P: HostPlatform> HostSession<'_, P> {
 
     fn deliver_frame(&mut self, captured: CapturedFrame) -> Result<()> {
         if captured.frame.codec != self.video_codec {
-            if self.video_codec != VideoCodec::Hevc || captured.frame.codec != VideoCodec::H264 || !captured.frame.is_key_frame() {
+            if !matches!(self.video_codec, VideoCodec::Hevc | VideoCodec::Av1) || captured.frame.codec != VideoCodec::H264 || !captured.frame.is_key_frame() {
                 return Err(DeskError::platform("编码器在没有恢复帧的情况下更改了视频格式"));
             }
-            self.hevc_offered = false;
+            match self.video_codec {
+                VideoCodec::Hevc => self.hevc_offered = false,
+                VideoCodec::Av1 => self.av1_offered = false,
+                _ => unreachable!(),
+            }
             self.video_codec = VideoCodec::H264;
             if self.media.has_stream() && self.media.gate() == Gate::Open {
                 self.interrupt_media()?;
@@ -2382,14 +2395,12 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let display_restarted = !Arc::ptr_eq(&old_window, &self.window);
         let adaptive = self.platform.supports_adaptive_video();
         let previous_codec = self.video_codec;
-        let codec = if self.hevc_offered
-            && request.codec == Some(VideoCodec::Hevc)
-            && request.chroma_subsampling.is_none_or(|chroma| chroma == crate::messages::ChromaSubsampling::Yuv420)
-        {
-            VideoCodec::Hevc
-        } else {
-            VideoCodec::H264
+        let codec = match request.codec {
+            Some(VideoCodec::Av1) if self.av1_offered => VideoCodec::Av1,
+            Some(VideoCodec::Hevc) if self.hevc_offered => VideoCodec::Hevc,
+            _ => VideoCodec::H264,
         };
+        let codec = if request.chroma_subsampling.is_none_or(|chroma| chroma == crate::messages::ChromaSubsampling::Yuv420) { codec } else { VideoCodec::H264 };
         let reply = |state: VideoStreamState, actual_codec, error: Option<String>, restarted: bool| StreamSettingsResult {
             id: request.id,
             state,
@@ -2441,6 +2452,11 @@ impl<P: HostPlatform> HostSession<'_, P> {
             Some(state) if state.settings == requested && codec == previous_codec => reply(state, self.video_codec, None, display_restarted),
             previous => match self.start_codec(requested, codec, events).await {
                 Ok(state) => reply(state, self.video_codec, None, true),
+                Err(error) if codec == VideoCodec::Av1 => {
+                    self.av1_offered = false;
+                    log::warn!("AV1 stream settings {requested:?} failed; opening H.264: {error}");
+                    reply(self.start_codec(requested, VideoCodec::H264, events).await?, self.video_codec, Some(error.to_string()), true)
+                }
                 Err(error) => {
                     // The failed attempt stopped the stream. Return to what worked, or end the session.
                     let Some(previous) = previous else { return Err(error) };

@@ -5,6 +5,7 @@ import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.os.Build;
+import android.os.PowerManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -19,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import local.quietdesk.mobile.core.NativeBridge;
 
 /**
- * Low-latency hardware H.264 / HEVC decoder rendering directly onto a SurfaceView Surface
+ * Low-latency hardware H.264 / HEVC / AV1 decoder rendering directly onto a SurfaceView Surface
  * and reporting frame decode acknowledgements back to `quietdesk-core`.
  */
 public final class VideoSurfaceDecoder {
@@ -78,7 +79,10 @@ public final class VideoSurfaceDecoder {
     private long lastOutputMs = -1;
     private long lastInputToOutputMs;
 
-    public VideoSurfaceDecoder(long sessionHandle, Surface surface, int initialWidth, int initialHeight, Runnable onFirstFrameRendered) {
+    private final PowerManager power;
+
+    public VideoSurfaceDecoder(PowerManager power, long sessionHandle, Surface surface, int initialWidth, int initialHeight, Runnable onFirstFrameRendered) {
+        this.power = power;
         this.sessionHandle = sessionHandle;
         this.surface = surface;
         this.streamWidth = Math.max(2, initialWidth);
@@ -129,6 +133,11 @@ public final class VideoSurfaceDecoder {
         }
     }
 
+    static boolean isThermallyConstrained(PowerManager power) {
+        return power != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                && power.getCurrentThermalStatus() >= PowerManager.THERMAL_STATUS_SEVERE;
+    }
+
     private void decodeLoop() {
         MediaCodec codec = null;
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -151,6 +160,9 @@ public final class VideoSurfaceDecoder {
                                     | Integer.toUnsignedLong(readBeInt(pending, 4));
                             int codecId = readBeInt(pending, 8);
                             int flags = readBeInt(pending, 12);
+                            if (codecId == 2 && isThermallyConstrained(power)) {
+                                throw new IllegalStateException("AV1 thermal limit reached");
+                            }
                             if ((flags & NEW_STREAM) != 0 || codecId != configuredCodec) {
                                 if (codec != null) {
                                     retirePresentation();
@@ -160,7 +172,7 @@ public final class VideoSurfaceDecoder {
                                 // A legacy picture can still be pending as negotiated media takes over.
                                 // Release its local receipt without acknowledging an output that never arrived.
                                 for (long unfinished : submittedAt.keySet()) {
-                                    NativeBridge.viewerFinishVideoFrame(sessionHandle, unfinished, false);
+                                    NativeBridge.viewerFinishVideoFrame(sessionHandle, unfinished, false, false);
                                 }
                                 submittedAt.clear();
                                 configuredCodec = -1;
@@ -168,16 +180,17 @@ public final class VideoSurfaceDecoder {
                             if (codec == null) {
                                 if ((flags & KEY_FRAME) == 0) {
                                     if (!recoveryRequested) {
-                                        recoveryRequested = NativeBridge.viewerFinishVideoFrame(sessionHandle, tag, false);
+                                        recoveryRequested = NativeBridge.viewerFinishVideoFrame(sessionHandle, tag, false, false);
                                     }
                                     pending = null;
                                     continue;
                                 }
                                 recoveryRequested = false;
                                 boolean hevc = codecId == 1;
-                                String mime = hevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+                                String mime = codecId == 2 ? MediaFormat.MIMETYPE_VIDEO_AV1
+                                        : hevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
                                 MediaFormat format = MediaFormat.createVideoFormat(mime, streamWidth, streamHeight);
-                                inputOffset = VideoCodecConfig.configure(format, hevc, pending, HEADER_BYTES);
+                                inputOffset = codecId == 2 ? HEADER_BYTES : VideoCodecConfig.configure(format, hevc, pending, HEADER_BYTES);
                                 codec = createConfiguredDecoder(mime, format,
                                         Math.max(minimumInputBytes, pending.length - inputOffset));
                                 configuredCodec = codecId;
@@ -238,7 +251,7 @@ public final class VideoSurfaceDecoder {
                         long failedTag = pending != null ? tag
                                 : submittedAt.isEmpty() ? 0 : submittedAt.keySet().iterator().next();
                         if (failedTag != 0) {
-                            recoveryRequested = NativeBridge.viewerFinishVideoFrame(sessionHandle, failedTag, false);
+                            recoveryRequested = NativeBridge.viewerFinishVideoFrame(sessionHandle, failedTag, false, true);
                         }
                     }
                     if (codec != null) {
@@ -258,7 +271,7 @@ public final class VideoSurfaceDecoder {
             // Surface destruction may leave the final submitted frame with no output callback.
             long unfinished = pending != null ? tag : submittedAt.isEmpty() ? 0 : submittedAt.keySet().iterator().next();
             if (!recoveryRequested && unfinished != 0) {
-                NativeBridge.viewerFinishVideoFrame(sessionHandle, unfinished, false);
+                NativeBridge.viewerFinishVideoFrame(sessionHandle, unfinished, false, false);
             }
             submittedAt.clear();
         }
@@ -276,7 +289,7 @@ public final class VideoSurfaceDecoder {
                 boolean picture = (info.flags & (MediaCodec.BUFFER_FLAG_CODEC_CONFIG | MediaCodec.BUFFER_FLAG_END_OF_STREAM)) == 0;
                 Submitted submitted = picture ? submittedAt.remove(tag) : null;
                 // ACK all actual decoder outputs, including those superseded before presentation.
-                if (submitted != null && NativeBridge.viewerFinishVideoFrame(sessionHandle, tag, true)) {
+                if (submitted != null && NativeBridge.viewerFinishVideoFrame(sessionHandle, tag, true, false)) {
                     synchronized (this) {
                         lastOutputMs = SystemClock.elapsedRealtime();
                         lastInputToOutputMs = lastOutputMs - submitted.at();

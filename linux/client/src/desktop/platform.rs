@@ -85,7 +85,7 @@ impl Decoder {
                         (VideoCodec::Hevc, true) => "HEVC · VA-API",
                         (VideoCodec::H264, false) => "H.264 · software",
                         (VideoCodec::Hevc, false) => "HEVC · software",
-                        (VideoCodec::Unknown, _) => {
+                        (VideoCodec::Av1 | VideoCodec::Unknown, _) => {
                             return Err(DeskError::invalid("Unknown video codec"));
                         }
                     };

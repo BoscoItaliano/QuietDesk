@@ -225,6 +225,7 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var localNetworkQuality = false
     private var mediaLossFraction: Double?
     var activeVideoFormatBadge: String {
+        if activeVideoCodec == .av1 { return "AV1" }
         guard activeVideoCodec == .hevc else { return "" }
         return activeVideoChroma == .yuv444 ? "HEVC 4:4:4" : "HEVC"
     }
@@ -1375,13 +1376,13 @@ final class DeskModel: ObservableObject, Identifiable {
 
     /// An automatic change also records why it was made: 1 network, 2 raised, 3 host encoder, 4 local decoder,
     /// 5 sustained LAN latency; with the slower codec's time per frame for compute pressure. `videoCodec` is
-    /// 1 for H.264, 2 for HEVC 4:2:0, and 3 for HEVC 4:4:4.
+    /// 1 for H.264, 2 for HEVC 4:2:0, 3 for HEVC 4:4:4, and 4 for AV1.
     private func recordVideoConfiguration(_ state: VideoStreamState, succeeded: Bool = true,
                                           adjustment: MediaQualityPolicy.Adjustment? = nil) {
         var values: [DiagnosticLog.Field: Int] = [.width: state.width, .height: state.height, .fps: state.settings.framesPerSecond,
                                                    .targetBitrate: state.settings.megabits * 1_000_000,
                                                    .maximumDimension: state.settings.longestEdge,
-                                                   .videoCodec: activeVideoCodec == .hevc ? (activeVideoChroma == .yuv444 ? 3 : 2) : 1]
+                                                   .videoCodec: activeVideoCodec == .av1 ? 4 : (activeVideoCodec == .hevc ? (activeVideoChroma == .yuv444 ? 3 : 2) : 1)]
         switch adjustment {
         case .localLatency?: values[.qualityCause] = 5
         case .network?: values[.qualityCause] = 1
@@ -4750,7 +4751,10 @@ final class DeskModel: ObservableObject, Identifiable {
                                       relayRouting: Bool, sustained: SustainedVideoSize?) throws {
         guard let target, let channel = dataChannel else { return }
         let viewer = viewerSession
-        let renderer = canvas.makeMediaReceiver(diagnostics: performanceDiagnostics)
+        let renderer = canvas.makeMediaReceiver(diagnostics: performanceDiagnostics, onAV1Failure: { [weak self, weak viewer] in
+            guard let self, let viewer, self.viewerSession === viewer else { return }
+            self.fallbackFromAV1()
+        })
         let media = try MediaSession.viewer(control: peer, key: target.key, host: viewer.transportHost ?? target.address, port: viewer.transportPort ?? target.port,
                                             settings: settings, udpEnabled: !effectiveMediaTCPOnly, relayRouting: relayRouting,
                                             relayedDatagram: viewer.usesRelayControl, outboundProxy: viewer.directProxy)
@@ -4811,14 +4815,17 @@ final class DeskModel: ObservableObject, Identifiable {
         channel.configureReliableData { [weak media] in media?.sendReliableData($0) }
         renderer.reportDecodeTime { [weak media] milliseconds in media?.recordComputeTiming(decodeMilliseconds: milliseconds) }
         let export = connectionDiagnostics?.anonymousExport
-        media.onVideo = { [weak renderer, weak viewer] frame, completion in
+        media.onVideo = { [weak self, weak renderer, weak viewer] frame, completion in
             let receivedAt = SessionClock.uptime
             guard let renderer else { completion(false); return }
             channel.mediaFrameReceived(frame.header)
             renderer.receive(frame) { succeeded in
                 if succeeded, channel.recordFrame() {
                     if frame.header.isIDR { export?.update { $0.codec = frame.packet.codec } }
-                    DispatchQueue.main.async { [weak viewer] in
+                    DispatchQueue.main.async { [weak self, weak viewer] in
+                        if let self, let viewer, self.viewerSession === viewer, frame.header.isIDR {
+                            self.recordObservedAV1Codec(frame.packet.codec)
+                        }
                         viewer?.tools.record(frame.packet, stream: frame.header.stream,
                                              frameID: frame.header.frameID, receivedAt: receivedAt)
                     }
@@ -6710,12 +6717,19 @@ final class DeskModel: ObservableObject, Identifiable {
                     supportsUpdateRestart: viewerSession.hostUpdateRestartNegotiated ? true : nil).message())
             }
             if viewerSession.usesRelayControl { relayFallbackAttempted = false; relayFallbackCooldown.reset() }
-            let videoReceiver = canvas.makeVideoReceiver(diagnostics: performanceDiagnostics)
-            dataChannel?.configureVideo { [weak viewer = viewerSession] packet, acknowledge in
+            let videoReceiver = canvas.makeVideoReceiver(diagnostics: performanceDiagnostics,
+                onAV1Failure: { [weak self, weak viewer = viewerSession] in
+                    guard let self, let viewer, self.viewerSession === viewer else { return }
+                    self.fallbackFromAV1()
+                })
+            dataChannel?.configureVideo { [weak self, weak viewer = viewerSession] packet, acknowledge in
                 let receivedAt = SessionClock.uptime
                 videoReceiver(packet) {
                     acknowledge()
-                    DispatchQueue.main.async { [weak viewer] in
+                    DispatchQueue.main.async { [weak self, weak viewer] in
+                        if let self, let viewer, self.viewerSession === viewer, packet.hasParameterSets {
+                            self.recordObservedAV1Codec(packet.codec)
+                        }
                         viewer?.tools.record(packet, receivedAt: receivedAt)
                     }
                 }
@@ -6825,8 +6839,12 @@ final class DeskModel: ObservableObject, Identifiable {
                                                                          supportsHigherFrameRate: supportsHigherFrameRateVideo)
                 videoTuning = try VideoTuningSession(applied: state, preferred: preferred, supportsInPlaceBitrate: supportsAdaptiveVideo)
                 if viewerSession.supportsVideoViewport { videoTuning?.chooseViewport(canvas.videoViewport) }
+                if hello.av1VideoV1 == true && (!supportsHEVC444Video || savedChromaPreference != .yuv444)
+                    && VideoDecoder.hardwareAV1Available {
+                    videoTuning?.chooseCodec(.av1)
+                }
                 // HEVC needs the host's hardware encoder and this Mac's hardware decoder; either missing keeps H.264.
-                if hevcSupported {
+                if hevcSupported && videoTuning?.desiredCodec != .av1 {
                     videoTuning?.chooseCodec(.hevc)
                     if supportsHEVC444Video {
                         let defaultTrueColor: Bool
@@ -7955,6 +7973,19 @@ final class DeskModel: ObservableObject, Identifiable {
             if let reply = try? Wire.json(.sessionEffectsResult, SessionEffectsResult(id: request.id, state: effects.state, error: failure)) { peer.send(reply) }
             if filterRestoreFailed { peer.close("采集过滤器恢复失败，正在重建共享：\(failure ?? "未知错误")", retryable: true) }
         }
+    }
+
+    private func recordObservedAV1Codec(_ codec: VideoCodec) {
+        if activeVideoCodec != codec && (activeVideoCodec == .av1 || codec == .av1) {
+            activeVideoCodec = codec
+        }
+    }
+
+    private func fallbackFromAV1() {
+        guard var tuning = videoTuning, tuning.desiredCodec == .av1 else { return }
+        tuning.chooseCodec(.h264)
+        videoTuning = tuning
+        sendNextVideoSettings()
     }
 
     private func sendNextVideoSettings() {

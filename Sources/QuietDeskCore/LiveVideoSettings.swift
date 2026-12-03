@@ -46,7 +46,7 @@ public struct VideoStreamState: Codable, Equatable, Sendable {
 public struct StreamSettingsRequest: Codable, Sendable {
     public let id: UUID
     public let settings: StreamSettings
-    // Sent only to a host that advertised hevcVideoV1. Missing means H.264, which an older viewer can decode.
+    // A named codec requires its corresponding host advertisement. Missing means H.264, which an older viewer can decode.
     public let codec: VideoCodec?
     // Sent only to a host that advertised hevc444VideoV1. Missing means 4:2:0.
     public let chromaSubsampling: VideoChromaSubsampling?
@@ -152,7 +152,7 @@ public struct VideoTuningSession {
     /// Asks for this codec from the next request on; only for a host that advertised it.
     public mutating func chooseCodec(_ codec: VideoCodec) {
         desiredCodec = codec
-        if codec == .h264 { desiredChroma = .yuv420 }
+        if codec != .hevc { desiredChroma = .yuv420 }
     }
     /// Asks for 4:4:4 or 4:2:0 chroma subsampling from the next request on; 4:4:4 implies HEVC.
     public mutating func chooseChromaSubsampling(_ chroma: VideoChromaSubsampling) {

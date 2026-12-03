@@ -34,9 +34,14 @@ pub(super) struct Selection {
 }
 
 impl ViewerVideoCapabilities {
-    pub(super) fn select(&self, hello: &Hello, preferred: StreamSettings, hevc_allowed: bool) -> Option<Selection> {
-        let decoder = [VideoCodec::Hevc, VideoCodec::H264].into_iter().find_map(|codec| {
-            if codec == VideoCodec::Hevc && (!hevc_allowed || hello.hevc_video_v1 != Some(true) || hello.live_settings != Some(true)) {
+    pub(super) fn select(&self, hello: &Hello, preferred: StreamSettings, advanced_allowed: bool) -> Option<Selection> {
+        let decoder = [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264].into_iter().find_map(|codec| {
+            let offered = match codec {
+                VideoCodec::Av1 => hello.av1_video_v1,
+                VideoCodec::Hevc => hello.hevc_video_v1,
+                _ => Some(true),
+            };
+            if codec != VideoCodec::H264 && (!advanced_allowed || offered != Some(true) || hello.live_settings != Some(true)) {
                 return None;
             }
             self.decoders.iter().find(|decoder| decoder.codec == codec && decoder.maximum_frame_rate >= 10 && decoder.maximum_megabits >= 1)
