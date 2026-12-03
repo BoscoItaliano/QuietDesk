@@ -137,6 +137,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return store.Backup(ctx, opts.dataDir, opts.snapshot, snapshotVerifier(cipher))
 	case "restore":
 		return store.Restore(ctx, opts.dataDir, opts.snapshot, snapshotVerifier(cipher))
+	case "serve":
+		writer, err := store.LockServer(opts.dataDir)
+		if err != nil {
+			return err
+		}
+		defer writer.Close()
 	}
 	db, err := store.Open(ctx, opts.dataDir, command == "init")
 	if err != nil {
