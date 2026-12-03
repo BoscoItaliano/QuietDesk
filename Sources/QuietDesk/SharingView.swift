@@ -264,6 +264,9 @@ struct SharingView: View {
                             if let share = model.inboundReverseShare(session.id) {
                                 MacReverseShareControls(share: share)
                             }
+                            if let serial = model.inboundSerialBridge(session.id) {
+                                MacSerialBridgeEntry(bridge: serial) { model.openInboundSerialBridge(session.id) }
+                            }
                             if let printer = model.inboundPDFPrint(session.id) {
                                 MacSessionPDFPrintControls(printer: printer, host: true) { model.chooseInboundPDF(session.id) }
                             }

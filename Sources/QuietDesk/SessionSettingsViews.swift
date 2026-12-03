@@ -760,6 +760,7 @@ struct SessionControlsView: View {
             settings: VStack(alignment: .leading, spacing: 8) {
                 ConnectionOptionsSections(model: model, compact: true)
                 MacTerminalEntry(terminal: model.viewerTerminal, open: model.openViewerTerminal)
+                MacSerialBridgeEntry(bridge: model.viewerSerialBridge, open: model.openViewerSerialBridge)
                 MacSessionPDFPrintControls(printer: model.viewerPDFPrint, host: false)
                 MacCameraAvailability(camera: model.viewerCamera)
                 MacViewerSessionToolsControls(tools: model.viewerSessionTools)
