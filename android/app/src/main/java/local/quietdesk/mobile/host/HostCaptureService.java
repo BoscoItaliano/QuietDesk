@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.account.AccountManager;
+import local.quietdesk.mobile.account.SessionNotesScope;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.AccountHostTrustStore;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
@@ -176,10 +177,39 @@ public final class HostCaptureService extends Service {
     private String relaySummary = "未配置";
     public record SessionNoteConsent(String session, String account, long epoch) {}
     private volatile SessionNoteConsent sessionNoteConsent;
+    public enum SessionNoteDecision { APPROVED, REVOKED }
+    record NoteReceipt(SessionNoteConsent consent, SessionNoteDecision decision) {
+        static NoteReceipt confirmed(NoteReceipt previous, SessionNoteConsent current, SessionNotesScope scope,
+                                     String session, SessionNoteDecision decision) {
+            if (current == null || !current.session().equals(session) || !current.account().equals(scope.account())
+                    || current.epoch() != scope.epoch()) return previous;
+            if (previous != null && previous.consent().equals(current)
+                    && (previous.decision() == SessionNoteDecision.REVOKED || previous.decision() == decision)) return previous;
+            return new NoteReceipt(current, decision);
+        }
+    }
+    // Account callbacks and sharing-page reads run on the main thread.
+    private NoteReceipt noteReceipt;
 
     public static SessionNoteConsent currentSessionNoteConsent() {
         HostCaptureService svc = sActiveService;
         return svc == null ? null : svc.sessionNoteConsent;
+    }
+
+    public static SessionNoteDecision noteDecision(SessionNoteConsent consent) {
+        HostCaptureService svc = sActiveService;
+        NoteReceipt receipt = svc == null ? null : svc.noteReceipt;
+        return receipt != null && receipt.consent().equals(consent) ? receipt.decision() : null;
+    }
+
+    public static void recordNoteDecision(SessionNotesScope scope, String session, SessionNoteDecision decision) {
+        HostCaptureService svc = sActiveService;
+        if (svc == null || svc.account == null || !scope.equals(SessionNotesScope.from(svc.account.state()))) return;
+        NoteReceipt next = NoteReceipt.confirmed(svc.noteReceipt, svc.sessionNoteConsent, scope, session, decision);
+        if (svc.noteReceipt != next) {
+            svc.noteReceipt = next;
+            svc.publishSnapshot();
+        }
     }
 
     private boolean viewerConnected = false;

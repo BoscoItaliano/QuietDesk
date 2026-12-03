@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
 import java.util.Date;
 import local.quietdesk.mobile.MobileUi;
+import local.quietdesk.mobile.host.HostCaptureService;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -135,6 +136,9 @@ public final class SessionNotesActivity extends Activity {
         int generation = visibleGeneration;
         if (!quiet) render();
         scope.call(account, action, session, body, (reply, error) -> {
+            if (error.isEmpty() && "cancel".equals(action)) {
+                HostCaptureService.recordNoteDecision(scope, session, HostCaptureService.SessionNoteDecision.REVOKED);
+            }
             if (generation != visibleGeneration || !active || !scope.online(account.state())) return;
             busy = false;
             boolean changed = !message.equals(error);
