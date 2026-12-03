@@ -145,6 +145,7 @@ func pruneTokens(ctx context.Context, tx *sql.Tx, now time.Time, settings config
 		{"DELETE FROM invites WHERE expires_at<=? OR exhausted_at<=?", []any{cutoff, cutoff}},
 		{"DELETE FROM web_sessions WHERE expires_at<=? OR last_seen_at<=?", []any{cutoff, cutoff - 12*3600}},
 		{"DELETE FROM organization_grants WHERE expires_at<=?", []any{now.Unix()}},
+		{"DELETE FROM organization_integration_keys WHERE expires_at<=?", []any{now.Unix()}},
 		{"DELETE FROM organization_management_tokens WHERE expires_at<=?", []any{now.Unix()}},
 		{"DELETE FROM session_notes WHERE expires_at<=?", []any{now.Unix()}},
 		{"DELETE FROM browser_host_sessions WHERE expires_at<=?", []any{now.Unix()}},
