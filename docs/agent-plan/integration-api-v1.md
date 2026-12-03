@@ -36,7 +36,7 @@ python3 examples/integration-v1/demo.py "$ORIGIN" "$ORG" "$DEVICE" revoke "$REQU
 
 Use a fresh canonical UUID for `MUTATION` and the returned receipt ID for `REQUEST`. Between submit and status, sign in as the device custodian to review the request. Use the same mutation ID for a transport retry. For a production integration, the Python standard-library client in `examples/integration-v1/quietdesk_v1.py` also accepts HTTPS origins and refuses redirects.
 
-The offline assistant example offers a suggestion from one explicitly selected fictional observation. It accepts only two local fixtures, makes no network calls and uses no terminal or device tools. The operator may decline the proposed summary or confirm printing it for manual copy into a fictional ticket.
+The offline assistant example offers a suggestion from one explicitly selected fictional observation. It accepts only two local fixtures, makes no network calls and uses no terminal or device tools. The operator may decline the proposed summary or confirm writing it to a fictional ticket in memory. The same consent step can be used by an integrator before copying a summary into their ticketing system.
 
 ```sh
 python3 examples/integration-v1/assistant_demo.py --allow-fixture stale-heartbeat

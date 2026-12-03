@@ -1,4 +1,4 @@
-"""Explain a selected fictional diagnostic locally and confirm any summary by hand."""
+"""Explain a selected fictional observation and update a mock ticket after confirmation."""
 
 import argparse
 
@@ -25,14 +25,16 @@ def main():
     suggestion, summary = FIXTURES[args.allow_fixture]
     print("Suggestion:", suggestion)
     print("Proposed summary:", summary)
+    ticket = {"id": "DEMO-101", "summary": None}
     try:
-        confirmed = input("Print the summary for manual copy? [y/N] ").strip().lower() == "y"
+        confirmed = input(f"Write the summary to fictional ticket {ticket['id']}? [y/N] ").strip().lower() == "y"
     except EOFError:
         confirmed = False
     if confirmed:
-        print("Confirmed summary:", summary)
+        ticket["summary"] = summary
+        print(f"Mock ticket {ticket['id']} updated:", ticket["summary"])
     else:
-        print("Summary declined.")
+        print(f"Mock ticket {ticket['id']} still has no summary.")
 
 
 if __name__ == "__main__":
