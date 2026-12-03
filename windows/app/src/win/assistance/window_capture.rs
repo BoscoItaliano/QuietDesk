@@ -1,5 +1,6 @@
-use super::super::util::{failed, from_wide};
+use super::super::util::failed;
 use quietdesk_core::error::{DeskError, Result};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
@@ -27,21 +28,15 @@ pub(super) struct WindowChoice {
     handle: usize,
     thread: u32,
     process: u32,
-    title: String,
+    raw_title: String,
+    label: String,
+    displayed_bounds: Option<[i32; 4]>,
     application: Option<Arc<LaunchedApplication>>,
 }
 
 impl WindowChoice {
-    pub(super) fn title(&self) -> &str {
-        &self.title
-    }
-
-    pub(super) fn restrict_to(&mut self, application: &Arc<LaunchedApplication>) -> bool {
-        if !application.owns(self.process) {
-            return false;
-        }
-        self.application = Some(application.clone());
-        true
+    pub(super) fn label(&self) -> &str {
+        &self.label
     }
 
     fn hwnd(&self) -> HWND {
@@ -65,32 +60,93 @@ pub(super) fn visible(window: HWND) -> bool {
     }
 }
 
-pub(super) fn choices(owner: HWND) -> Vec<WindowChoice> {
-    unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
-        let (owner, entries) = unsafe { &mut *(data.0 as *mut (HWND, Vec<WindowChoice>)) };
-        if window == *owner || unsafe { window == GetShellWindow() || window == GetDesktopWindow() } || !visible(window) {
-            return true.into();
+fn window_title(window: HWND) -> Option<String> {
+    let length = unsafe { GetWindowTextLengthW(window) };
+    if !(1..=32_767).contains(&length) {
+        return None;
+    }
+    let mut buffer = vec![0; length as usize + 1];
+    let copied = unsafe { GetWindowTextW(window, &mut buffer) };
+    if copied <= 0 || (copied == length && unsafe { GetWindowTextLengthW(window) } > length) {
+        return None;
+    }
+    String::from_utf16(&buffer[..copied as usize]).ok()
+}
+
+fn window_bounds(window: HWND) -> Option<[i32; 4]> {
+    let mut r = windows::Win32::Foundation::RECT::default();
+    unsafe { GetWindowRect(window, &mut r) }.ok()?;
+    (r.right > r.left && r.bottom > r.top).then_some([r.left, r.top, r.right, r.bottom])
+}
+
+// The local chooser can distinguish identically titled windows by their visible
+// position. If that still leaves a tie, the user can move one window and refresh.
+fn distinguish_windows(entries: &mut Vec<WindowChoice>, bounds: impl Fn(HWND) -> Option<[i32; 4]>) -> bool {
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, choice) in entries.iter().enumerate() {
+        groups.entry(choice.label.clone()).or_default().push(i);
+    }
+    let mut omitted = false;
+    for indices in groups.values().filter(|indices| indices.len() > 1) {
+        let mut counts = HashMap::new();
+        for &i in indices {
+            let choice = &mut entries[i];
+            choice.displayed_bounds = bounds(choice.hwnd());
+            *counts.entry(choice.displayed_bounds).or_insert(0usize) += 1;
         }
-        let mut buffer = [0; 256];
-        if unsafe { GetWindowTextW(window, &mut buffer) } == 0 {
+        for &i in indices {
+            let choice = &mut entries[i];
+            if let Some([x, y, right, bottom]) = choice.displayed_bounds
+                && !counts.contains_key(&None)
+                && counts[&choice.displayed_bounds] == 1
+            {
+                choice.label = format!("左 {x}，上 {y}，{} × {} · {}", right.saturating_sub(x), bottom.saturating_sub(y), choice.label);
+            } else {
+                choice.label.clear();
+                omitted = true;
+            }
+        }
+    }
+    entries.retain(|choice| !choice.label.is_empty());
+    omitted
+}
+
+pub(super) fn choices_for_app(owner: HWND, app: Option<&Arc<LaunchedApplication>>) -> (Vec<WindowChoice>, bool) {
+    struct Enumeration<'a> {
+        owner: HWND,
+        app: Option<&'a Arc<LaunchedApplication>>,
+        entries: Vec<WindowChoice>,
+    }
+    unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(data.0 as *mut Enumeration<'_>) };
+        if window == state.owner || unsafe { window == GetShellWindow() || window == GetDesktopWindow() } {
             return true.into();
         }
         let mut process = 0;
         let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
-        if thread != 0 {
-            entries.push(WindowChoice {
-                handle: window.0 as usize,
-                thread,
-                process,
-                title: from_wide(&buffer).replace(char::is_control, " "),
-                application: None,
-            });
+        if thread == 0 || state.app.is_some_and(|app| !app.owns(process)) || !visible(window) {
+            return true.into();
+        }
+        if let Some(raw_title) = window_title(window) {
+            let label = raw_title.replace(super::brand::hidden_character, " ").trim().to_owned();
+            if !label.is_empty() {
+                state.entries.push(WindowChoice {
+                    handle: window.0 as usize,
+                    thread,
+                    process,
+                    raw_title,
+                    label,
+                    displayed_bounds: None,
+                    application: state.app.cloned(),
+                });
+            }
         }
         true.into()
     }
-    let mut enumeration = (owner, Vec::new());
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut enumeration) as isize)) };
-    enumeration.1
+    let mut state = Enumeration { owner, app, entries: Vec::new() };
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut state) as isize)) };
+    let omitted = app.is_some() && distinguish_windows(&mut state.entries, window_bounds);
+    (state.entries, omitted)
 }
 
 pub(super) fn lost_window() -> DeskError {
@@ -121,9 +177,9 @@ impl SelectedWindow {
             return Err(lost_window());
         }
         // Titles can change after consent. Check the visible label again at the binding boundary.
-        let mut buffer = [0; 256];
-        unsafe { GetWindowTextW(choice.hwnd(), &mut buffer) };
-        if from_wide(&buffer).replace(char::is_control, " ") != choice.title {
+        if window_title(choice.hwnd()).as_deref() != Some(choice.raw_title.as_str())
+            || choice.displayed_bounds.is_some_and(|bounds| window_bounds(choice.hwnd()) != Some(bounds))
+        {
             return Err(lost_window());
         }
         let prepare = failed("选择共享窗口");
@@ -147,7 +203,7 @@ impl SelectedWindow {
     }
 
     pub(super) fn title(&self) -> &str {
-        self.choice.title()
+        self.choice.label()
     }
 
     pub(super) fn check(&self) -> Result<()> {
@@ -333,6 +389,41 @@ mod tests {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::core::{PCWSTR, w};
 
+    #[test]
+    fn duplicate_shortcut_titles_require_distinct_visible_positions() {
+        let entry = |handle, title: &str| WindowChoice {
+            handle,
+            thread: 1,
+            process: 1,
+            raw_title: title.into(),
+            label: title.into(),
+            displayed_bounds: None,
+            application: None,
+        };
+        let mut entries = vec![entry(1, "Budget"), entry(2, "Budget"), entry(3, "Other")];
+        assert!(!distinguish_windows(&mut entries, |hwnd| match hwnd.0 as usize {
+            1 => Some([-300, 0, 0, 200]),
+            2 => Some([0, 10, 300, 210]),
+            _ => None,
+        }));
+        assert!(entries[0].label().starts_with("左 -300，上 0，300 × 200"));
+        assert!(entries[1].label().starts_with("左 0，上 10，300 × 200"));
+        assert_eq!(entries[2].label(), "Other");
+        let mut entries = vec![entry(1, "Budget"), entry(2, "Budget"), entry(3, "Other")];
+        assert!(distinguish_windows(&mut entries, |_| Some([0, 0, 300, 200])));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label(), "Other");
+    }
+
+    #[test]
+    #[ignore = "creates a synthetic window in an isolated Windows or Wine desktop"]
+    fn shortcut_title_reads_the_complete_utf16_caption() {
+        use windows::core::HSTRING;
+        let title = format!("{}A", "合成窗口".repeat(100));
+        let fixture = Fixture::show(w!("QuietDeskLongCaptionFixture"), PCWSTR(HSTRING::from(title.as_str()).as_ptr()), 0, 50, 200);
+        assert_eq!(window_title(fixture.0).as_deref(), Some(title.as_str()));
+    }
+
     unsafe extern "system" fn fixture_procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe { DefWindowProcW(window, message, wparam, lparam) }
     }
@@ -380,7 +471,7 @@ mod tests {
     fn physical_wgc_excludes_a_separately_colored_overlapping_window() {
         let selected_fixture = Fixture::show(w!("QuietDeskFixtureNotes"), w!("Synthetic guest notes"), 0x0947D5, 60, 280);
         let _overlay = Fixture::show(w!("QuietDeskFixtureOverlay"), w!("Synthetic private overlay"), 0xD91F04, 200, 200);
-        let choice = choices(HWND::default()).into_iter().find(|candidate| candidate.hwnd() == selected_fixture.0).unwrap();
+        let choice = choices_for_app(HWND::default(), None).0.into_iter().find(|candidate| candidate.hwnd() == selected_fixture.0).unwrap();
         let target = SelectedWindow::bind(choice).unwrap();
         let mut capture = WindowCapture::open(&target).unwrap();
         let mut pixels = Vec::new();

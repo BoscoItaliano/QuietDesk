@@ -17,6 +17,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc::Sender};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -24,14 +25,14 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub(super) enum Decision {
     View(Identity),
-    ViewWindow { choice: WindowChoice, identity: Identity },
+    ViewWindow { choice: WindowChoice, identity: Identity, app_cancelled: Option<Arc<AtomicBool>> },
     Deny,
     SetControl(bool),
 }
 
 pub(super) enum Update {
     Waiting(String),
-    Confirm { identity: Identity, error: Option<String> },
+    Confirm { identity: Identity, error: Option<String>, app_cancelled: Arc<AtomicBool> },
     Connecting,
     Viewing(bool),
     ViewingWindow(String),
@@ -74,12 +75,20 @@ impl Identity {
     }
 
     pub(super) fn technician_label(&self) -> String {
-        let hidden = if self.provider.is_some() { hidden_character } else { char::is_control };
-        self.technician.replace(hidden, " ")
+        self.technician.replace(hidden_character, " ")
     }
 
     pub(super) fn provider_label(&self) -> Option<String> {
         self.provider.as_ref().map(|provider| provider.replace(hidden_character, " "))
+    }
+}
+
+#[derive(Default)]
+struct AppApproval(Arc<AtomicBool>);
+
+impl Drop for AppApproval {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -247,16 +256,21 @@ fn poll_delay(status: &Status) -> Duration {
     Duration::from_secs(status.poll_after.unwrap_or(2).clamp(1, 10))
 }
 
+struct LocalApproval<'a> {
+    window: Option<&'a SelectedWindow>,
+    profile: Option<Profile>,
+    identity: &'a Identity,
+}
+
 async fn live_session(
     guest: &Guest,
     status: Status,
     initial_deadline: Instant,
     decisions: &mut mpsc::UnboundedReceiver<Decision>,
     ui: &Sender<Update>,
-    selected: Option<&SelectedWindow>,
-    profile: Option<Profile>,
-    confirmed: &Identity,
+    approval: LocalApproval<'_>,
 ) -> Result<Outcome> {
+    let LocalApproval { window: selected, profile, identity: confirmed } = approval;
     let invite = status.invite.clone();
     let route = status.handoff.ok_or_else(|| DeskError::invalid("中继凭据不可用"))?;
     let scope = EndScope(Arc::new(AssistScope::new(route.session, invite.clone(), false, initial_deadline)));
@@ -385,14 +399,23 @@ async fn invitation(
     let mut approved_locally = false;
     let mut confirmed = Identity::default();
     let mut selected: Option<SelectedWindow> = None;
+    let mut app_approval: Option<(Identity, AppApproval)> = None;
     loop {
+        if status.state != "confirmation" {
+            app_approval = None;
+        }
         match status.state.as_str() {
             "waiting" => {
                 let _ = ui.send(Update::Waiting(request["code"].as_str().unwrap_or_default().to_string()));
             }
             "confirmation" => {
                 let identity = Identity::from_status(&status, profile.is_some())?;
-                let _ = ui.send(Update::Confirm { identity, error: approval_error.clone() });
+                if app_approval.as_ref().is_none_or(|(previous, _)| previous != &identity) {
+                    app_approval = Some((identity.clone(), AppApproval::default()));
+                }
+                let (_, permission) = app_approval.as_ref().unwrap();
+                let app_cancelled = permission.0.clone();
+                let _ = ui.send(Update::Confirm { identity, error: approval_error.clone(), app_cancelled });
             }
             "approved" if approved_locally => {
                 if let Some(target) = &selected {
@@ -410,7 +433,8 @@ async fn invitation(
                 let Some(expires) = deadline(&status, started) else {
                     return Ok(expired());
                 };
-                return live_session(guest, status, expires, decisions, ui, selected.as_ref(), profile, &confirmed).await;
+                let approval = LocalApproval { window: selected.as_ref(), profile, identity: &confirmed };
+                return live_session(guest, status, expires, decisions, ui, approval).await;
             }
             _ => return Ok(ended(status)),
         }
@@ -426,9 +450,14 @@ async fn invitation(
                         approved_locally = true;
                         "view"
                     }
-                    Some(Decision::ViewWindow { choice, identity }) if !approved_locally => {
+                    Some(Decision::ViewWindow { choice, identity, app_cancelled }) if !approved_locally => {
                         if Identity::from_status(&status, profile.is_some())? != identity {
                             return Err(DeskError::invalid("服务组织或技术员已更换。请重新核对邀请。"));
+                        }
+                        if let Some(cancelled) = app_cancelled
+                            && (cancelled.load(Ordering::Acquire)
+                                || app_approval.as_ref().is_none_or(|(_, approval)| !Arc::ptr_eq(&approval.0, &cancelled))) {
+                            return Err(DeskError::invalid("邀请已变更。请重新核对邀请。"));
                         }
                         selected = Some(SelectedWindow::bind(choice)?);
                         confirmed = identity;
@@ -493,7 +522,10 @@ pub(super) async fn run(
     };
     let result = tokio::select! {
         biased;
-        _ = stop.changed() => Ok((State::Ended, stop.borrow().unwrap_or("已取消或结束协助").into())),
+        _ = stop.changed() => {
+            let reason = stop.borrow().unwrap_or("已取消或结束协助");
+            Ok((if reason == EXPIRED { State::Expired } else { State::Ended }, reason.into()))
+        },
         expired = expiry => expired,
         result = result => result,
     };
@@ -525,6 +557,13 @@ mod tests {
         assert_eq!(original.technician_label(), changed_technician.technician_label());
         assert!(original != changed_provider);
         assert!(original != changed_technician);
+
+        let ordinary = Identity { technician: "First\u{2060}technician".into(), provider: None };
+        let different = Identity { technician: "First technician".into(), provider: None };
+        assert_eq!(ordinary.technician_label(), different.technician_label());
+        assert!(ordinary != different);
+        let hidden = Identity { technician: "\u{200b}\u{202e}\u{2060}".into(), provider: None };
+        assert!(hidden.technician_label().trim().is_empty());
     }
 
     #[test]
@@ -534,9 +573,9 @@ mod tests {
         use std::path::PathBuf;
 
         let fixture = PathBuf::from(std::env::var_os("QUIETDESK_SYNTHETIC_LOCAL_APP").expect("synthetic fixture executable"));
-        let app = LocalApplication::register(&fixture).unwrap();
+        let app = LocalApplication::register(&fixture, &AtomicBool::default()).unwrap();
         // Another instance of the exact same image must not enter the launched instance's picker.
-        let unrelated = app.launch().unwrap();
+        let unrelated = app.launch(&AtomicBool::default()).unwrap().unwrap();
         let wait = |condition: &mut dyn FnMut() -> bool| {
             let deadline = Instant::now() + Duration::from_secs(6);
             while !condition() {
@@ -545,10 +584,11 @@ mod tests {
             }
         };
         let fixture_titles = |owner| {
-            window_capture::choices(owner)
+            window_capture::choices_for_app(owner, None)
+                .0
                 .into_iter()
-                .filter(|choice| choice.title().starts_with("Synthetic QuietDesk local app "))
-                .map(|choice| choice.title().to_owned())
+                .filter(|choice| choice.label().starts_with("Synthetic QuietDesk local app "))
+                .map(|choice| choice.label().to_owned())
                 .collect::<Vec<_>>()
         };
         wait(&mut || fixture_titles(HWND::default()).len() == 1);
@@ -568,11 +608,21 @@ mod tests {
             });
             let mut panel = build_window(brand).unwrap();
             panel.show();
-            panel.registered_app = Some(LocalApplication::register(&fixture).unwrap());
+            panel.finish_picking_application(Ok(Some(fixture.clone())));
+            assert!(panel.app_registration.is_some());
+            assert!(panel.registered_app.is_none());
+            wait(&mut || {
+                panel.tick();
+                panel.registered_app.is_some()
+            });
             panel.display_registration();
             panel.action(REMOVE_APP);
             assert!(panel.registered_app.is_none());
-            panel.registered_app = Some(LocalApplication::register(&fixture).unwrap());
+            panel.finish_picking_application(Ok(Some(fixture.clone())));
+            wait(&mut || {
+                panel.tick();
+                panel.registered_app.is_some()
+            });
             panel.action(OPEN_APP);
             assert!(panel.launched_app.is_none());
 
@@ -582,21 +632,32 @@ mod tests {
             panel.session = Some(Session { decisions, stop, updates });
             panel.idle_actions(false);
             let identity = confirmation("Synthetic Support", "Synthetic Technician");
-            ui.send(Update::Confirm { identity: identity.clone(), error: None }).unwrap();
+            let permission = AppApproval::default();
+            ui.send(Update::Confirm { identity: identity.clone(), error: None, app_cancelled: permission.0.clone() }).unwrap();
             panel.tick();
             panel.action(OPEN_APP);
-            assert!(panel.launched_app.is_some());
+            assert!(panel.app_launch.is_some());
+            assert!(panel.launched_app.is_none());
+            panel.action(OPEN_APP);
             wait(&mut || {
+                panel.tick();
                 panel.action(OPEN_APP);
                 panel.candidates.is_some()
             });
             let entries = panel.candidates.as_ref().unwrap();
             assert_eq!(entries.len(), 1);
-            let title = entries[0].title().to_owned();
+            let title = entries[0].label().to_owned();
             assert!(title.starts_with("Synthetic QuietDesk local app "));
             assert_ne!(title, unrelated_title);
             assert!(unrelated.running());
             assert!(!unsafe { IsWindowEnabled(panel.view).as_bool() || IsWindowEnabled(panel.control).as_bool() });
+            let (owner, picker) = (panel.window, panel.picker);
+            WINDOW.with(|shared| *shared.borrow_mut() = Some(panel));
+            let cancelled_dropdown = WPARAM(usize::from(WINDOWS) | ((CBN_SELENDCANCEL as usize) << 16));
+            unsafe { SendMessageW(owner, WM_COMMAND, Some(cancelled_dropdown), Some(LPARAM(picker.0 as isize))) };
+            panel = WINDOW.with(|shared| shared.borrow_mut().take().unwrap());
+            assert!(stopped.borrow().is_none());
+            assert!(panel.candidates.is_some());
             panel.action(VIEW);
             panel.action(CONTROL);
             panel.action(VIEW_WINDOW);
@@ -606,12 +667,18 @@ mod tests {
             enabled(panel.view_window, true);
             panel.action(VIEW_WINDOW);
             assert!(matches!(approvals.try_recv().unwrap(),
-                Decision::ViewWindow { choice, identity: confirmed } if choice.title() == title && confirmed == identity));
+                Decision::ViewWindow { choice, identity: confirmed, app_cancelled: Some(cancelled) }
+                    if choice.label() == title && confirmed == identity && Arc::ptr_eq(&cancelled, &permission.0)));
             if profile == Some("view-and-control") {
-                ui.send(Update::Confirm { identity: confirmation("Synthetic Support", "Changed Technician"), error: None }).unwrap();
+                ui.send(Update::Confirm { identity: confirmation("Synthetic Support", "Changed Technician"), error: None, app_cancelled: Arc::default() })
+                    .unwrap();
                 panel.tick();
                 assert!(stopped.borrow().is_some());
+            } else {
+                panel.action(END);
             }
+            assert!(permission.0.load(Ordering::Acquire));
+            assert!(panel.launched_app.as_ref().unwrap().running());
             let app_window = unsafe { FindWindowW(w!("QuietDeskLocalAppFixture"), PCWSTR(wide(&title).as_ptr())) }.unwrap();
             unsafe { PostMessageW(Some(app_window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
             wait(&mut || {
@@ -623,6 +690,54 @@ mod tests {
         let unrelated_window = unsafe { FindWindowW(w!("QuietDeskLocalAppFixture"), PCWSTR(wide(&unrelated_title).as_ptr())) }.unwrap();
         unsafe { PostMessageW(Some(unrelated_window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
         wait(&mut || !unrelated.running());
+    }
+
+    #[test]
+    #[ignore = "opens synthetic panels on an isolated Windows or Wine desktop"]
+    fn pending_shortcut_result_is_discarded_when_consent_ends() {
+        use super::super::*;
+
+        for trigger in ["end", "close", "expiry", "different technician"] {
+            let brand: Brand = serde_json::from_value(json!({
+                "version": 1,
+                "organizationId": "33333333-3333-4333-8333-333333333333",
+                "serverId": "44444444444444444444444444444444",
+                "origin": "https://fixture.invalid",
+                "name": "Synthetic Support",
+                "profile": "view-only",
+                "expiresAt": 0,
+            }))
+            .unwrap();
+            let mut panel = build_window(None).unwrap();
+            panel.show();
+            let (decisions, mut approvals) = mpsc::unbounded_channel();
+            let (stop, stopping) = watch::channel(None);
+            let (ui, updates) = std::sync::mpsc::channel();
+            panel.session = Some(Session { decisions, stop, updates });
+            let permission = AppApproval::default();
+            ui.send(Update::Confirm { identity: confirmation("Synthetic Support", "Synthetic Technician"), error: None, app_cancelled: permission.0.clone() })
+                .unwrap();
+            panel.tick();
+            let (late_result, pending) = std::sync::mpsc::channel();
+            panel.app_launch = Some(pending);
+            panel.window_mode = true;
+            panel.choices(false, false);
+            match trigger {
+                "close" => panel.request_close(),
+                "expiry" => panel.brand = Some(brand),
+                "different technician" => ui
+                    .send(Update::Confirm { identity: confirmation("Synthetic Support", "Another Technician"), error: None, app_cancelled: Arc::default() })
+                    .unwrap(),
+                _ => panel.action(END),
+            }
+            panel.tick();
+            assert!(stopping.borrow().is_some(), "{trigger}");
+            assert!(permission.0.load(Ordering::Acquire), "{trigger}");
+            assert!(late_result.send(Ok(None)).is_err(), "{trigger}");
+            assert!(panel.candidates.is_none(), "{trigger}");
+            assert!(approvals.try_recv().is_err(), "{trigger}");
+            unsafe { DestroyWindow(panel.window) }.unwrap();
+        }
     }
 
     #[test]
@@ -659,7 +774,7 @@ mod tests {
         let provider = format!("{}组织尾", "W".repeat(77));
         let technician = format!("{}技术尾", "W".repeat(61));
         let identity = confirmation(&provider, &technician);
-        ui.send(Update::Confirm { identity: identity.clone(), error: None }).unwrap();
+        ui.send(Update::Confirm { identity: identity.clone(), error: None, app_cancelled: Arc::default() }).unwrap();
         unsafe {
             let _ = ShowWindow(panel.window, SW_SHOW);
         }
