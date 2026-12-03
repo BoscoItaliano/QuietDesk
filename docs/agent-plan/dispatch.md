@@ -102,8 +102,8 @@
 
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
-| [RWP-65　分拆 DeskModel 与观察范围](cards/RWP-65.md) | Apple | RWP-02、RWP-03 | 开发中，状态归属与界面更新测量 |
-| [RWP-66　Swift 严格并发与采集生命周期](cards/RWP-66.md) | Apple | RWP-65 | 待领取 |
+| [RWP-65　分拆 DeskModel 与观察范围](cards/RWP-65.md) | Apple | RWP-02、RWP-03 | 会话指标的观察范围已拆分，合成负载及多窗口回归通过；其余状态仍依原有拥有者管理 |
+| [RWP-66　Swift 严格并发与采集生命周期](cards/RWP-66.md) | Apple | RWP-65 | 开发中，严格并发与采集回调生命周期 |
 | [RWP-67　macOS、iOS 国际化与无障碍](cards/RWP-67.md) | Apple | RWP-02 | 待领取 |
 | [RWP-68　Windows、Android、Web 国际化](cards/RWP-68.md) | 桌面 | RWP-18、RWP-62 | 待领取 |
 | [RWP-69　基础路线完整性与发布候选验收](cards/RWP-69.md) | 质量 | RWP-17、RWP-29、RWP-41、RWP-43、RWP-44、RWP-45、RWP-46、RWP-54、RWP-64、RWP-66、RWP-67、RWP-68 | 待领取 |
@@ -216,6 +216,9 @@
 
 - **40 / 42 / 70 集成包**绑定 `7c5cd33`。在 Apple 芯片 Mac 上验证普通与受管预览默认入口、摄像头/PDF 合成流程、转派后旧查看端断开与现场重新批准。两个 helper 和主程序的双架构均已核验。Intel 实机、实际外设、TCC 与正式签名待验。
 - **56** 在 `4302959` 合入 GNU 链接顺序及 Debian EGL/GLES 依赖修复。Ubuntu 24.04.3 ARM64 上从安装后的桌面入口在 X11 与 Weston 各显示 H.264 首帧。撤销控制后保持观看，挂断后清除画面。硬件 GPU、amd64 桌面包与实际 Mac/Windows 被控端仍待验。[Linux 主控验收](cards/RWP-56.md)
+
+- **63** 在 `a642281` 合入 ReplayKit 仅观看广播。父任务复跑了同意、结束与重连、H.264 和旧端协商模拟，核对未签名 IPA 内 App 与扩展的架构及身份。实际系统广播和 App Group 签名授权待真机。[接入条件](cards/RWP-63.md)
+- **65** 在 `8822dfe9` 合入会话指标观察调整。合成负载三轮中，20 次指标更新在无关窗口产生的刷新数由 20 降至 0；设备表与设置操作自身的次数保持一致。父任务复验应用检查 83 项、连接恢复 11 项。真实用户卡顿仍缺复现。
 
 ## 领取登记
 
