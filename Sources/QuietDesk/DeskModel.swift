@@ -677,6 +677,7 @@ final class DeskModel: ObservableObject, Identifiable {
             || inboundSessions.contains {
                 if case .requested = $0.hostSession.tools?.recordingNotice { return true }
                 return $0.inboundFileApproval || $0.hostSession.camera.selecting || $0.hostSession.pdfPrint.selecting
+                    || $0.hostSession.terminal.hasRequest
             }
     }
 
@@ -1616,6 +1617,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func applyViewerViewOnlyLock(_ locked: Bool, persist: Bool) {
         guard viewerViewOnlyLock != locked else { return }
         viewerViewOnlyLock = locked
+        viewerTerminal.accessChanged()
         if persist { UserDefaults.standard.set(locked, forKey: "viewerViewOnlyLock") }
         guard mode == .viewer else { return }
         if locked {
@@ -3307,6 +3309,21 @@ final class DeskModel: ObservableObject, Identifiable {
                             && self?.sessionEffects.dimBuiltInDisplay == false && host?.paused == false
                             && host?.tools?.gate.snapshot.permissions.contains(.view) == true
                     }) { [weak candidate] message in candidate?.send(message) }
+                }
+                if identity.permitsStandalone,
+                   host.organizationPolicy == nil, host.accountConnection?.organization != true {
+                    host.terminal.register(in: host.extensions, allowed: { [weak owner, weak host] in
+                        guard let owner, let host else { return false }
+                        return owner.connected && host.canControl
+                    }, mayRequest: { [weak owner] in
+                        owner?.hostApprovalBlocksInput == false && ScreenLockState.isUnlockedOnConsole
+                    }, activity: { started in
+                        DiagnosticLog.shared.recordTerminalActivity(started: started, role: .host)
+                    }) { [weak candidate] message in candidate?.send(message) }
+                    host.terminal.stateChanged = { [weak owner, weak host] in
+                        guard let owner, let host else { return }
+                        owner.updateHostTerminalPanel(host)
+                    }
                 }
                 host.collaboration.register(in: host.extensions) { [weak candidate] message, completion in
                     guard let candidate else { completion?(false); return }
@@ -5603,6 +5620,12 @@ final class DeskModel: ObservableObject, Identifiable {
         viewer.usesRelayControl = viaRelay; viewer.transportHost = host; viewer.transportPort = port
         viewer.helloReceived = false
         if activeRouteBenchmarkOverride == nil {
+            viewer.terminal.register(in: viewer.extensions, allowed: { [weak self] in
+                guard let self else { return false }
+                return self.connected && self.canControl && !self.viewerViewOnlyLock
+            }, activity: { started in
+                DiagnosticLog.shared.recordTerminalActivity(started: started, role: .viewer)
+            }) { [weak candidate] message in candidate?.send(message) }
             viewer.pdfPrint.register(in: viewer.extensions, allowed: { [weak self, weak viewer] in
                 self?.clipboardEnabled == true && viewer?.tools.allows(.filesToViewer) == true
             }) { [weak candidate] message in candidate?.send(message) }
@@ -6393,6 +6416,33 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    var viewerTerminal: MacInteractiveTerminal { viewerSession.terminal }
+
+    func openViewerTerminal() {
+        viewerTerminal.accessChanged()
+        guard viewerTerminal.available else { return }
+        canvas.releaseControl()
+        let panel = viewerSession.terminalPanel ?? MacInteractiveTerminalPanel(terminal: viewerTerminal)
+        viewerSession.terminalPanel = panel
+        panel.present()
+    }
+
+    private func updateHostTerminalPanel(_ host: HostSession) {
+        if !host.terminal.hasSession {
+            host.terminalPanel?.dismiss()
+            host.terminalPanel = nil
+        }
+        hostRoot.refreshHostApprovalInputGate()
+        if host.terminal.hasRequest {
+            let panel = MacInteractiveTerminalPanel(terminal: host.terminal, hostName: host.inboundLabel) { [weak self, weak host] in
+                guard let self, let host else { return false }
+                return self.hasLocalDisplayConfirmation(since: host.terminal.requestedAt)
+            }
+            host.terminalPanel = panel
+            panel.present()
+        }
+    }
+
     var viewerPDFPrint: MacSessionPDFPrint { viewerSession.pdfPrint }
 
     var viewerCamera: MacSessionCamera { viewerSession.camera }
@@ -6438,6 +6488,7 @@ final class DeskModel: ObservableObject, Identifiable {
         tools.setPermissions(grants)
         hostSession.camera.accessChanged()
         hostSession.pdfPrint.accessChanged()
+        hostSession.terminal.accessChanged()
     }
 
     private func receiveControlStatusSubscription(_ message: Message, peer: Peer) throws {
@@ -6576,6 +6627,7 @@ final class DeskModel: ObservableObject, Identifiable {
         if canControl != permission.canControl {
             if !permission.canControl { canvas.releaseControl() }
             canControl = permission.canControl
+            viewerTerminal.accessChanged()
             canvas.canControl = effectiveViewerCanControl
             canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
             status = !permission.canControl
@@ -6586,7 +6638,10 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func handleViewer(_ message: Message, peer: Peer) throws {
         if try viewerSession.extensions.receive(message, reply: { peer.send($0) }) {
-            if message.kind == .capabilityOffer { viewerSession.collaboration.negotiated() }
+            if message.kind == .capabilityOffer {
+                viewerSession.collaboration.negotiated()
+                viewerTerminal.accessChanged()
+            }
             return
         }
         switch message.kind {
@@ -9308,6 +9363,7 @@ final class DeskModel: ObservableObject, Identifiable {
         if mode == .viewer, target != nil, sessionInputSuspended { freshFrameRequiredOnReconnect = true }
         let oldViewer = viewerSession
         oldViewer.extensions.end()
+        oldViewer.terminalPanel?.dismiss()
         if oldViewer.tools.recordingState.label != nil { previousRecordingTools = oldViewer.tools }
         oldViewer.helloDeadline.cancel()
         oldViewer.media?.stop()

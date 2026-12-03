@@ -146,7 +146,8 @@ public final class PerformanceDiagnostics: @unchecked Sendable {
     }
 
     public func record(_ metric: PerformanceMetric, since token: Token?, kind: MessageKind? = nil, identifier: UInt64? = nil) {
-        guard let token, metric.unit == .microseconds, token.owner == ObjectIdentifier(self) else { return }
+        guard kind != .terminalSession, let token, metric.unit == .microseconds,
+              token.owner == ObjectIdentifier(self) else { return }
         let elapsed = clock() - token.startedAt
         guard elapsed.isFinite, elapsed >= 0, let value = Int(exactly: (elapsed * 1_000_000).rounded()) else { return }
         lock.withLock {
@@ -156,7 +157,7 @@ public final class PerformanceDiagnostics: @unchecked Sendable {
     }
 
     public func recordValue(_ metric: PerformanceMetric, _ value: Int, kind: MessageKind? = nil, identifier: UInt64? = nil, token: Token? = nil) {
-        guard value >= 0 else { return }
+        guard kind != .terminalSession, value >= 0 else { return }
         lock.withLock {
             guard enabled else { return }
             if let token { guard token.owner == ObjectIdentifier(self), token.generation == generation else { return } }

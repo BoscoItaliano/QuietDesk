@@ -49,7 +49,8 @@ def bindings(registry):
         + rust_dispatch + "            _ => None,\n        }\n    }\n}",
         "Sources/QuietDeskCore/SessionCapabilities.swift": swift_enum("SessionCapability", "UInt16, CaseIterable, Sendable", capabilities)
         + f"\n\nprivate let maximumCapabilityOfferBytes = {offer_limit}",
-        "windows/core/src/capabilities.rs": rust_enum("SessionCapability", "u16", "Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd", capabilities)
+        "windows/core/src/capabilities.rs": rust_enum("SessionCapability", "u16", "Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd",
+                                                  [item for item in capabilities if item["rust"] is not None])
         + f"\n\nconst MAXIMUM_CAPABILITY_OFFER_BYTES: usize = {offer_limit};",
     }
 
