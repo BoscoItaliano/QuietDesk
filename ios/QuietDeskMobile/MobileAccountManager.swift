@@ -441,10 +441,16 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
     }
 
     public func openRoute(to device: UUID, reuse: Bool = true) async throws -> MobileAccountRoute {
+        try await openRoute(to: device, reuse: reuse, onProxy: nil, requireProxy: false)
+    }
+
+    func openRoute(to device: UUID, reuse: Bool = true, onProxy: (@MainActor (UUID) -> Void)?,
+                   requireProxy: Bool) async throws -> MobileAccountRoute {
         guard let membership = MobileAccountMembership(snapshot) else {
             throw AccountKernelError(code: "not_logged_in", message: "请先登录账号")
         }
-        let route = try await executor.open(device: device, membership: membership, reuse: reuse)
+        let route = try await executor.open(device: device, membership: membership, reuse: reuse,
+                                            onProxy: onProxy, requireProxy: requireProxy)
         try validate(route)
         return route
     }
@@ -458,12 +464,14 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
     }
 
     func openIDRoute(to address: AccountAddress, secret: String?, approval: MobileIDApproval?,
-                     onAwaitingHostResult: @escaping @Sendable () async -> Void) async throws -> MobileAccountRoute {
+                     onAwaitingHostResult: @escaping @Sendable () async -> Void,
+                     onProxy: (@MainActor (UUID) -> Void)? = nil, requireProxy: Bool = false) async throws -> MobileAccountRoute {
         guard let membership = MobileAccountMembership(snapshot) else {
             throw AccountKernelError(code: "not_logged_in", message: "请先登录账号")
         }
         let route = try await executor.open(address: address, membership: membership, secret: secret,
-                                           approval: approval, onAwaitingHostResult: onAwaitingHostResult)
+                                           approval: approval, onAwaitingHostResult: onAwaitingHostResult,
+                                           onProxy: onProxy, requireProxy: requireProxy)
         try validate(route)
         return route
     }

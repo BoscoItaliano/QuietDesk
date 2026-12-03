@@ -48,7 +48,7 @@ public struct AccountIDConnectPatch: Encodable, Sendable {
     }
 }
 
-public struct AccountRelayRoute: Codable, Equatable, Sendable {
+public struct AccountRelayRoute: Codable, Hashable, Sendable {
     public let node: String
     public let endpoint: String
     public let certSHA256: String?
