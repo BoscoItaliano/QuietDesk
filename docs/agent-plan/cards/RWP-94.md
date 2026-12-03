@@ -51,4 +51,12 @@ iOS/iPadOS 17.4 及以上的普通主控会话可从「连接详情 → 保存�
 
 ## iPhone 和 iPad 会后留言
 
-登录后进入「账号 → 会后留言」。普通设备 ID 连接成功结束后，目标设备可单独批准留言。发送者能向该设备投递一次，并在收件人打开前撤回。收件人须在对应账号和设备上主动打开。重复提交、无授权的旧端、错误目标及快照恢复均经隔离签名 HTTP 复验。iPhone 和 iPad 模拟器覆盖了打开、投递、撤回与删除。[服务端复验](../../../outputs/agent-roadmap/rwp-94/notes/merged-signed-http.log) · [iPhone](../../../outputs/agent-roadmap/rwp-94/notes/iphone-ui.log) · [iPad](../../../outputs/agent-roadmap/rwp-94/notes/ipad-ui.log)
+登录后进入「账号 → 会后留言」。在普通设备 ID 会话进行期间，被控端可单独批准接收一条留言。连接成功结束后，发送者可向该设备投递，并在收件人打开前撤回。收件人须在对应账号和设备上主动打开。重复提交、无授权的旧端、错误目标及快照恢复均经隔离签名 HTTP 复验。iPhone 和 iPad 模拟器覆盖了打开、投递、撤回与删除。[服务端复验](../../../outputs/agent-roadmap/rwp-94/notes/merged-signed-http.log) · [iPhone](../../../outputs/agent-roadmap/rwp-94/notes/iphone-ui.log) · [iPad](../../../outputs/agent-roadmap/rwp-94/notes/ipad-ui.log)
+
+## Android 会后留言
+
+正常入口为「设置 → 账号 → 会后留言」。普通设备 ID 会话进行时，被控端在共享页批准「允许本次会话结束后接收一条留言」。该会话成功结束后，发件人可写入、重试或撤回。收件人从对应账号和设备手动打开才会看到正文，重新进入页面后需再次点「查看留言」。服务端支持此功能时显示入口。
+
+Android、iOS 和 macOS 的新版请求均携带登录代际。同一账号和设备退出重登后，旧页面排队的写请求会在本机账号桥被拒绝。原有 Go 方法和省略代际的旧桥接调用均保留兼容。复验使用 schema 037。
+
+Android 15 的隔离模拟器用合成的已结束会话和授权验证了打开、投递、双方撤回和切回旧页面。另用真实签名服务和 Android JNI 的设备 ID 握手验证会话资格。实体 Android、共享页现场批准到收件的连续界面流程及到期时刻的界面显示仍待验。[Android 界面记录](../../../outputs/agent-roadmap/rwp-94/android-notes/android-15-ui.md) · [JNI 回环](../../../outputs/agent-roadmap/rwp-94/android-notes/branch-jni.log) · [服务端复验](../../../outputs/agent-roadmap/rwp-94/android-notes/merged-server.log)
