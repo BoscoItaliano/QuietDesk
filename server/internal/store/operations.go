@@ -48,6 +48,7 @@ const (
 	organizationWebhookSchemaVersion         = 29
 	organizationAccessSchemaVersion          = 31
 	sessionNotesSchemaVersion                = 37
+	integrationSchemaVersion                 = 39
 )
 
 // Backup opens the current schema without triggering a migration.
@@ -218,6 +219,11 @@ func revokeRestoredOrganizationCredentials(ctx context.Context, name string, ver
 		}
 		if version >= sessionNotesSchemaVersion {
 			if _, err := tx.ExecContext(ctx, "UPDATE session_notes SET state='closed',body=NULL"); err != nil {
+				return err
+			}
+		}
+		if version >= integrationSchemaVersion {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM organization_integration_keys"); err != nil {
 				return err
 			}
 		}
