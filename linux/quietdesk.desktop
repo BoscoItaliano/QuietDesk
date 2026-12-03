@@ -5,3 +5,8 @@ Comment=Connect to a remote desktop
 Exec=quietdesk view
 Terminal=true
 Categories=Network;RemoteAccess;
+Actions=Share;
+
+[Desktop Action Share]
+Name=Share this X11 desktop
+Exec=quietdesk share

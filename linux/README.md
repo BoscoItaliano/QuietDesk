@@ -1,13 +1,13 @@
 # QuietDesk for Linux
 
-The Linux client includes a native remote desktop viewer, account sign-in, and an authenticated LAN pairing check. It uses the shared Rust viewer and the existing Go account bridge. The package installs the QuietDesk launcher and its per-user account helper.
+The Linux client includes a native remote desktop viewer, attended X11 sharing, account sign-in, and an authenticated LAN pairing check. It uses the shared Rust viewer and the existing Go account bridge. The package installs the QuietDesk launcher and its per-user account helper.
 
 ## Build a Debian package
 
 Build on a Debian-family system for the matching amd64 or arm64 architecture. Use the Rust version pinned in `windows/rust-toolchain.toml` and the Go toolchain declared by `tailnet/go.mod`. For a Debian 12 build host, install the development packages and build:
 
 ```sh
-sudo apt install build-essential cmake perl pkg-config python3 dpkg-dev libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev
+sudo apt install build-essential cmake perl pkg-config python3 dpkg-dev libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev libgtk-3-dev libxcb1-dev libxcb-xtest0-dev libsystemd-dev
 ./scripts/build-linux-client.sh amd64
 ```
 
@@ -58,7 +58,7 @@ quietdesk view invite < pairing-invitation.txt
 quietdesk view account DEVICE_UUID
 ```
 
-Address and invitation connections use TCP over the installed network routes, including system-routed Tailnet addresses. The viewer supports same-account LAN and embedded-line routes published by the account bridge, subject to host authorization. Platform relay, ID/password exchange, scoped temporary-assistance links, and Linux hosting are outside this viewer build.
+Address and invitation connections use TCP over the installed network routes, including system-routed Tailnet addresses. The viewer supports same-account LAN and embedded-line routes published by the account bridge, subject to host authorization. Platform relay, ID/password exchange, and scoped temporary-assistance links are outside this viewer build.
 
 The title bar reports the current SDL video backend, the active decoder once a picture arrives, and remote control and audio state. Native Wayland window rendering requires an EGL/OpenGL ES 2 implementation exposed to SDL. SDL may use X11 through XWayland, in which case the title reports X11. Software video decoding remains available on either backend. FFmpeg uses H.264 or negotiated HEVC. VA-API appears only after a frame is decoded on a working device. Software decoding is available when the driver or codec profile is unsuitable. Set `QUIETDESK_SOFTWARE_DECODE=1` to force software decoding.
 
@@ -72,6 +72,14 @@ The title bar reports the current SDL video backend, the active decoder once a p
 | Ctrl+Alt+Shift+6 | Select the system default or a named audio output |
 
 Actual-pixel mode centers the image and crops it when the window is smaller. The viewer forwards focused keyboard and pointer input while the host allows control. System shortcuts that the compositor consumes stay local. Audio starts off and requires compatible host capture and a working local output. Clipboard transfers require explicit confirmation. Retryable disconnects reconnect while the window is attended. Closing the window cancels the session and its retries. A deliberate remote termination ends the session.
+
+### Share your X11 desktop
+
+Launch **Share this X11 desktop** from the QuietDesk application menu or run `quietdesk share` from the active X11 desktop. The panel opens with sharing off. Select **Start sharing**, give the one-time pairing code, host address and displayed port to the viewer, then choose **Allow view only** or **Allow view and control** when the authenticated request appears. TCP port 9999 is the default. To bind to one interface, run `quietdesk share IP:PORT` with the local IP address and port.
+
+The panel stays above other windows when the window manager honors that preference. **Switch to view only** releases the viewer's held keys and buttons. **Stop sharing**, closing the panel, or minimizing it ends the session. Lock, logout, and loss of the active login end sharing and require a new pairing code and approval. A code expires after five minutes and the local approval prompt expires after one minute.
+
+Sharing requires an active local X11 session with a matching display registered in systemd-logind. The primary X11 screen is shared as a single canvas, including all monitors on that root window. The host encodes compatibility H.264 with the distribution's FFmpeg/libx264. Keyboard and mouse require XTEST on a standard evdev X11 layout. Native Wayland, XWayland hosting, service or login-screen hosting, audio and clipboard sharing are outside this host. Viewers that support live display updates can renegotiate the canvas after a resize. Older viewers may require a new connection and local approval.
 
 To upgrade, install the newer `.deb` with APT. To roll back, reinstall the previous package with `apt install --allow-downgrades ./previous-package.deb`. Sign out using `quietdesk account logout` before removing the package if the account session should end. `sudo apt remove quietdesk-client` removes the packaged files. APT leaves user-owned account state in place so reinstalling can recover it. The Linux server and relay packages have separate binaries and paths.
 

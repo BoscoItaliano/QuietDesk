@@ -1,6 +1,8 @@
 mod account;
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(feature = "desktop")]
+mod share;
 
 use quietdesk_core::{PairingKey, account::AccountBridge, messages::Hello, tls, viewer};
 use serde::Deserialize;
@@ -141,7 +143,7 @@ fn run(args: &[&str]) -> Result<()> {
             println!("{USAGE}");
             #[cfg(feature = "desktop")]
             println!(
-                "\n  quietdesk view [address HOST PORT | invite | account UUID]\n\nAddress and invite read their pairing secret from stdin."
+                "\n  quietdesk view [address HOST PORT | invite | account UUID]\n\n  quietdesk share [IP:PORT]\n\nAddress and invite read their pairing secret from stdin."
             );
         }
         ["--version"] => {
@@ -150,9 +152,11 @@ fn run(args: &[&str]) -> Result<()> {
         }
         ["lan", "probe", host, port] => lan_probe(host, port)?,
         #[cfg(feature = "desktop")]
+        ["share"] | ["share", _] => share::run(args.get(1).copied())?,
+        #[cfg(feature = "desktop")]
         ["view", args @ ..] => desktop::run(args)?,
         #[cfg(not(feature = "desktop"))]
-        ["view", ..] => {
+        ["view" | "share", ..] => {
             return Err("This build contains the CLI only. Install the desktop package.".into());
         }
         ["account", "server", url] | ["account", "server", url, _] => {
