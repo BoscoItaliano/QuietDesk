@@ -15,6 +15,7 @@ func chooseFileTransferFolder() async -> URL? {
 
 struct FileCenterView: View {
     @ObservedObject var models: DeskModels
+    @ObservedObject var account: AccountModel
     @ObservedObject var manager: FileTransferManager
     @ObservedObject var viewer: DeskModel
     @ObservedObject var host: DeskModel
@@ -22,9 +23,14 @@ struct FileCenterView: View {
     @State private var targetID: UUID?
     @State private var selectedSessionID: UUID?
     @State private var showingDistribution = false
+    @State private var historyMessage: String?
 
     private var target: ConnectionRecord? {
         models.arrangedConnections.first { $0.id == targetID }
+    }
+
+    private var history: [FileTransferHistoryEntry] {
+        manager.history.filter { $0.owner == nil || $0.owner == account.fileTransferHistoryOwner }
     }
 
     var body: some View {
@@ -55,9 +61,13 @@ struct FileCenterView: View {
                 FileDistributionApprovalsView(host: host)
             }
 
+            if let error = historyMessage ?? manager.historyError {
+                Text(error).foregroundStyle(DeskPalette.coral)
+            }
+
             HSplitView {
                 List(selection: $selectedSessionID) {
-                    ForEach(manager.sessions) { session in
+                    ForEach(manager.sessions.filter { $0.target.recoveryOwner == nil || $0.target.recoveryOwner == account.fileTransferHistoryOwner }) { session in
                         VStack(alignment: .leading) {
                             Text(session.title)
                             if session.isDistribution {
@@ -69,15 +79,25 @@ struct FileCenterView: View {
                         }
                         .tag(session.id)
                     }
+                    ForEach(history) { entry in
+                        VStack(alignment: .leading) {
+                            Text(entry.title)
+                            Text(entry.tasks.contains { !$0.state.finished } ? "已中断 · 待复核" : (entry.tasks.isEmpty ? "目录映射" : "传输历史"))
+                                .font(.caption)
+                        }
+                        .tag(entry.id)
+                    }
                 }
                 .frame(minWidth: 155, idealWidth: 215)
-                if let session = manager.session(selectedSessionID) {
+                if let session = manager.session(selectedSessionID),
+                   session.target.recoveryOwner == nil || session.target.recoveryOwner == account.fileTransferHistoryOwner {
                     VStack(alignment: .leading) {
                         if session.isDistribution {
                             HStack {
                                 Text(session.connectionLabel).lineLimit(2)
                                 Spacer()
-                                if case .disconnected = session.connection, session.hasTasks {
+                                if case .disconnected = session.connection,
+                                   session.tasks.contains(where: { !$0.state.finished && $0.state != .interrupted }) {
                                     Button(session.tasks.contains(where: \.cancelling) ? "重试清理" : "重试此设备") {
                                         session.startAll()
                                     }
@@ -88,7 +108,26 @@ struct FileCenterView: View {
                                 openWindow(id: "file-transfer", value: manager.focus(session))
                             }
                         }
+                        if let error = session.recoveryError { Text(error).foregroundStyle(DeskPalette.coral) }
                         FileTransferQueueView(session: session)
+                    }
+                    .padding(.leading, 8)
+                } else if let entry = history.first(where: { $0.id == selectedSessionID }) {
+                    VStack(alignment: .leading) {
+                        HStack {
+                            Button("复核并打开任务") {
+                                if let id = models.reviewFileTransfer(entry) {
+                                    selectedSessionID = id
+                                    historyMessage = nil
+                                } else { historyMessage = "当前账号或连接记录无法核对此设备" }
+                            }
+                            Button("移除记录") { manager.removeHistory(entry.id) }
+                        }
+                        if let folder = entry.folder { Text(folder.path).lineLimit(1) }
+                        if let mapping = entry.mapping { Text(mapping).lineLimit(1) }
+                        List(entry.tasks) { item in
+                            HStack { Text(item.name); Spacer(); Text(item.state.label) }
+                        }
                     }
                     .padding(.leading, 8)
                 } else {
@@ -226,7 +265,7 @@ private struct FileDistributionSheet: View {
     private func destinationLabel(_ record: ConnectionRecord) -> String {
         guard viewer.hasFileTransferPairing(for: record) else { return "需要已配对的设备" }
         if let folder, let target = try? viewer.fileTransferTarget(for: record),
-           let path = manager.session(for: target.identities, folder: folder)?.mappedRemotePath { return path }
+           let path = manager.mapping(for: target, folder: folder) { return path }
         return "由接收端选择文件夹"
     }
 

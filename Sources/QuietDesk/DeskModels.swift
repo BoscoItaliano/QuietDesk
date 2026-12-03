@@ -16,7 +16,10 @@ final class DeskServices {
     let tailnet = EmbeddedTailnet()
     let account: AccountModel
     let fileTransferTraffic = PortMappingTraffic()
-    let fileTransfers = FileTransferManager()
+    let fileTransfers = FileTransferManager(historyURL: URL.applicationSupportDirectory
+        .appending(path: AppDataLocation.folderName(), directoryHint: .isDirectory)
+        .appending(path: "FileCenter", directoryHint: .isDirectory)
+        .appending(path: "History.json"))
     let portMappings: PortMappingManager
     let routeBenchmarkStore = RouteQualityBenchmarkStore()
     private(set) var relayRouteRevision = UUID()
@@ -539,6 +542,14 @@ final class DeskModels: ObservableObject {
         return fileTransfers.distribute(sources, in: folder, to: targets,
                                         deviceID: services.trafficHistoryStore.localDeviceID,
                                         traffic: services.fileTransferTraffic)
+    }
+
+    func reviewFileTransfer(_ entry: FileTransferHistoryEntry) -> UUID? {
+        let target = arrangedConnections.lazy.compactMap { try? self.viewer.fileTransferTarget(for: $0, recovering: true) }
+            .first { $0.recoveryIdentity == entry.target && $0.recoveryOwner == entry.owner }
+        guard let target else { return nil }
+        return fileTransfers.restore(entry, target: target, deviceID: services.trafficHistoryStore.localDeviceID,
+                                     traffic: services.fileTransferTraffic)
     }
 
     func openScopedFileTransfer(_ record: ConnectionRecord, folder: URL) {

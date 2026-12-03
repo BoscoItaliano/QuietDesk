@@ -138,6 +138,26 @@ public struct FileTransferFileSystem: Sendable {
         _ = try Self.childDirectory(dir, name: name, creating: true)
     }
 
+    public func verifyWritableDirectory(_ path: String) throws {
+        let (_, directory) = try openDirectory(path)
+        guard faccessat(directory.fd, ".", W_OK, 0) == 0 else { throw transferSystemError("无法写入接收文件夹") }
+    }
+
+    public func recoveryFingerprint(_ path: String) throws -> (FileTreeManifest, [String: Data]) {
+        let manifest = try statTree(path)
+        var hashes: [String: Data] = [:]
+        for entry in manifest.entries where !entry.isDirectory {
+            let child = entry.relativePath.isEmpty ? path : try FileTransferPath.appending(path, relativePath: entry.relativePath)
+            let source = try openRead(child)
+            guard source.size == entry.size, source.modifiedAt == entry.modifiedAt else {
+                throw DeskError.invalid("源文件元数据已变化")
+            }
+            hashes[entry.relativePath] = Data(try source.hashPrefix(source.size).finalize())
+            try source.verifyUnchanged()
+        }
+        return (manifest, hashes)
+    }
+
     public func statTree(_ path: String) throws -> FileTreeManifest {
         let (parent, name, normalized) = try openParent(path)
         let root = try Self.info(at: parent.fd, name: name)

@@ -6,7 +6,7 @@ check_root="${QUIETDESK_CHECK_BUILD_DIR:-$PWD/work/file-transfer-checks}"
 export CLANG_MODULE_CACHE_PATH="$check_root/ModuleCache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$CLANG_MODULE_CACHE_PATH"
 mkdir -p "$CLANG_MODULE_CACHE_PATH"
-swift_build=(swift build --scratch-path "$check_root" --disable-sandbox --cache-path "$check_root/cache"
+swift_build=(swift build --jobs "${QUIETDESK_SWIFT_JOBS:-2}" --scratch-path "$check_root" --disable-sandbox --cache-path "$check_root/cache"
     --config-path "$check_root/configuration" --security-path "$check_root/security")
 "${swift_build[@]}" --target QuietDeskCore
 bin="$("${swift_build[@]}" --show-bin-path)"

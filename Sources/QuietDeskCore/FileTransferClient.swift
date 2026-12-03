@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 
@@ -154,6 +155,8 @@ public actor FileTransferClient {
         disconnect(.disconnected("等待文件传输服务响应超时", mayTryAlternateRoute: true))
     }
 
+    public var supportsVerifiedRecovery: Bool { checksums }
+
     public func requestDistribution(destination: String?, itemCount: Int) async throws -> String {
         guard distribution, remote?.supportsDistribution == true else {
             throw DeskError.invalid("目标设备不支持批准批量分发")
@@ -210,12 +213,18 @@ public actor FileTransferClient {
 
     public func upload(id: UUID, sourcePath: String, destinationDirectory: String, relativePath: String,
                        expectedSize: UInt64, expectedModifiedAt: Double?, resumeIfPartial: Bool = true,
-                       overwrite: Bool = false, progress: @escaping @Sendable (FileTransferProgress) -> Void = { _ in })
+                       overwrite: Bool = false, expectedSHA256: Data? = nil, progress: @escaping @Sendable (FileTransferProgress) -> Void = { _ in })
         async throws -> FileTransferResult {
         try requireIdle()
         let source = try files.openRead(sourcePath)
         guard source.size == expectedSize, expectedModifiedAt == nil || expectedModifiedAt == source.modifiedAt else {
             throw DeskError.invalid("上传源文件已发生变化")
+        }
+        if let expectedSHA256 {
+            guard Data(try source.hashPrefix(source.size).finalize()) == expectedSHA256 else {
+                throw DeskError.invalid("上传源文件校验值已变化")
+            }
+            try source.verifyUnchanged()
         }
         _ = try FileTransferPath.appending(destinationDirectory, relativePath: relativePath)
         let message = try FileTransferControl.uploadBegin(transferID: id, destinationDirectory: destinationDirectory,
