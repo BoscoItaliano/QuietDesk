@@ -3,7 +3,7 @@ import Foundation
 /// Adapts a callback API that does not itself support Swift task cancellation.
 /// Cancelling stops the await, not the underlying operation; its late result is discarded.
 public enum CallbackOperation {
-    public static func run<Value>(_ start: (@escaping (Result<Value, Error>) -> Void) -> Void) async throws -> Value {
+    public static func run<Value>(_ start: (@escaping @Sendable (Result<Value, Error>) -> Void) -> Void) async throws -> Value {
         let operation = Pending<Value>()
         defer { withExtendedLifetime(operation) {} }
         return try await withTaskCancellationHandler {
