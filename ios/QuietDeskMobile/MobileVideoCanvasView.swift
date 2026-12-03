@@ -23,6 +23,10 @@ public final class LatestMobileFrameMailbox: @unchecked Sendable {
 
     var activeConnectionToken: UInt64 { lock.withLock { connectionToken } }
 
+    func matches(connection: UInt64, stream: MediaStreamID) -> Bool {
+        lock.withLock { connectionToken == connection && sampleStream == stream }
+    }
+
     func retireConnection() {
         lock.withLock {
             connectionToken &+= 1
@@ -131,7 +135,7 @@ final class MobileSampleBufferUIView: UIView {
     var sampleLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
     var onDisplayedGeometry: ((Int, Int, MediaStreamID?) -> Void)?
     private var submittedGeometry: (width: Int, height: Int, stream: MediaStreamID)?
-    private var awaitingDisplay: [CVPixelBuffer] = []
+    private var submittedFrames: [(pixel: CVPixelBuffer, time: TimeInterval)] = []
     private var provedGeometry = false
     private var displayLink: CADisplayLink?
     private weak var mailbox: LatestMobileFrameMailbox?
@@ -231,27 +235,41 @@ final class MobileSampleBufferUIView: UIView {
             invalidateDisplayedGeometry()
             submittedGeometry = (width, height, stream)
         }
-        guard !provedGeometry, let pixel = CMSampleBufferGetImageBuffer(sample) else { return }
-        awaitingDisplay.append(pixel)
-        if awaitingDisplay.count > 4 { awaitingDisplay.removeFirst() }
+        guard let pixel = CMSampleBufferGetImageBuffer(sample) else { return }
+        submittedFrames.append((pixel, SessionClock.uptime))
+        if submittedFrames.count > 4 { submittedFrames.removeFirst() }
     }
 
     private func invalidateDisplayedGeometry() {
         if provedGeometry { onDisplayedGeometry?(0, 0, nil) }
         submittedGeometry = nil
-        awaitingDisplay.removeAll()
+        submittedFrames.removeAll()
         provedGeometry = false
     }
 
     private func confirmDisplayedGeometry() {
-        guard #available(iOS 17.4, *), let geometry = submittedGeometry, !awaitingDisplay.isEmpty,
-              let displayed = sampleLayer.sampleBufferRenderer.displayedPixelBuffer() else { return }
-        let displayedSurface = surfaceID(displayed)
-        guard awaitingDisplay.contains(where: { $0 === displayed || (displayedSurface != nil && surfaceID($0) == displayedSurface) })
-        else { return }
-        awaitingDisplay.removeAll()
+        guard !provedGeometry, let geometry = submittedGeometry, confirmedDisplayedFrame() != nil else { return }
         provedGeometry = true
         onDisplayedGeometry?(geometry.width, geometry.height, geometry.stream)
+    }
+
+    func screenshotFrame(for context: MobileScreenshotContext) -> CVPixelBuffer? {
+        guard window?.windowScene?.activationState == .foregroundActive,
+              displayConnectionToken == context.connection, let geometry = submittedGeometry,
+              geometry.stream == context.stream, geometry.width == context.width, geometry.height == context.height
+        else { return nil }
+        return confirmedDisplayedFrame(maxAge: 3)
+    }
+
+    private func confirmedDisplayedFrame(maxAge: TimeInterval = .infinity) -> CVPixelBuffer? {
+        guard #available(iOS 17.4, *), !submittedFrames.isEmpty,
+              let displayed = sampleLayer.sampleBufferRenderer.displayedPixelBuffer() else { return nil }
+        let displayedSurface = surfaceID(displayed)
+        let now = SessionClock.uptime
+        guard submittedFrames.contains(where: {
+            now - $0.time < maxAge && ($0.pixel === displayed || (displayedSurface != nil && surfaceID($0.pixel) == displayedSurface))
+        }) else { return nil }
+        return displayed
     }
 
     private func surfaceID(_ pixel: CVPixelBuffer) -> IOSurfaceID? {

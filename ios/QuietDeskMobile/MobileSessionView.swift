@@ -24,6 +24,8 @@ struct MobileSessionContainerView: View {
     @State private var virtualMouseExpanded = false
     @State private var showPointerButtons = true
     @State private var operationsVisible = false
+    @State private var screenshot: MobileSessionScreenshot?
+    @State private var savingScreenshotID: UUID?
     @State private var gameKeysEnabled = false
     @State private var gameProfileSheet = false
     @State private var gameProfile = MobileGameKeyProfile.defaults
@@ -74,6 +76,13 @@ struct MobileSessionContainerView: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .tint(MobilePalette.Session.accent)
+        .sheet(item: $screenshot) { request in
+            MobileSessionFolderPicker { folder in
+                guard screenshot?.id == request.id else { return }
+                screenshot = nil
+                if let folder { saveScreenshot(request, in: folder) }
+            }
+        }
         .sheet(isPresented: $passwordSheet) { MobileSecurePasswordSheet(session: session) }
         .sheet(isPresented: $gameProfileSheet) { gameProfileEditor }
         .confirmationDialog(QuietDeskText.text("结束远控会话？"), isPresented: $disconnectConfirmation, titleVisibility: .visible) {
@@ -158,7 +167,50 @@ struct MobileSessionContainerView: View {
         .onChange(of: session.remoteAudioError) { _, error in
             if let error { showMessage(error, seconds: 5) }
         }
-        .onDisappear { releaseGameKeys(); messageTask?.cancel() }
+        .onDisappear {
+            releaseGameKeys()
+            messageTask?.cancel()
+            screenshot = nil
+            savingScreenshotID = nil
+        }
+    }
+
+    private var activeScreenshotContext: MobileScreenshotContext? {
+        guard scenePhase == .active, operationsVisible,
+              mapping.controller?.viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive
+        else { return nil }
+        return session.screenshotContext
+    }
+
+    private func prepareScreenshot() {
+        guard screenshot == nil, savingScreenshotID == nil else { return }
+        guard let context = activeScreenshotContext,
+              let frame = mapping.controller?.screenshotFrame(for: context) else {
+            showMessage("当前没有可确认的新鲜画面，请等待远端画面更新。", seconds: 5)
+            return
+        }
+        screenshot = MobileSessionScreenshot(context: context, frame: frame)
+    }
+
+    private func saveScreenshot(_ request: MobileSessionScreenshot, in folder: URL) {
+        savingScreenshotID = request.id
+        Task { @MainActor in
+            defer { if savingScreenshotID == request.id { savingScreenshotID = nil } }
+            let png = await Task.detached(priority: .userInitiated) { request.pngData() }.value
+            guard savingScreenshotID == request.id else { return }
+            guard let png else {
+                showMessage("无法将远端画面转换为 PNG。", seconds: 5)
+                return
+            }
+            do {
+                let filename = try await request.save(png, in: folder) {
+                    savingScreenshotID == request.id ? activeScreenshotContext : nil
+                }
+                if savingScreenshotID == request.id { showMessage("已保存截图：\(filename)", seconds: 5) }
+            } catch {
+                if savingScreenshotID == request.id { showMessage("无法保存截图：\(error.localizedDescription)", seconds: 5) }
+            }
+        }
     }
 
     private func openGameProfile() {
@@ -275,7 +327,8 @@ struct MobileSessionContainerView: View {
                         onFullscreen: { operationsVisible = false; immersive = true },
                         onPassword: { operationsVisible = false; passwordSheet = true },
                         onSystemAction: systemAction,
-                        onMessage: { showMessage($0, seconds: 5) }
+                        onMessage: { showMessage($0, seconds: 5) },
+                        onScreenshot: session.screenshotContext != nil && savingScreenshotID == nil ? prepareScreenshot : nil
                     )
                     .frame(width: landscape ? min(420, max(320, window.width * 0.34)) : nil,
                            height: landscape ? nil : max(300, window.height * 0.36))

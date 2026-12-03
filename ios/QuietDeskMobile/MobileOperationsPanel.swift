@@ -29,6 +29,7 @@ struct MobileOperationsPanel: View {
     let onPassword: () -> Void
     let onSystemAction: (RemoteDesktopAction) -> Void
     let onMessage: (String) -> Void
+    let onScreenshot: (() -> Void)?
 
     @State private var page: Page = .root
     @AccessibilityFocusState private var pageHeadingFocused: Bool
@@ -605,6 +606,10 @@ struct MobileOperationsPanel: View {
             if session.accountLineLabel != nil {
                 SessionDivider()
                 SessionRow(title: "媒体", value: session.mediaPathLabel)
+            }
+            if let onScreenshot {
+                SessionDivider()
+                SessionRow(title: "保存远端截图…", symbol: "camera", action: onScreenshot)
             }
             if session.canSaveIDConnection {
                 SessionDivider()
