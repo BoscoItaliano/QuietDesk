@@ -5,6 +5,9 @@ mod target;
 
 use self::native::*;
 use self::platform::{Frame, Platform};
+use crate::session_microphone::{
+    Action as MicAction, Microphone, Panel as MicPanel, Status as MicStatus,
+};
 use quietdesk_core::PairingKey;
 use quietdesk_core::account::AccountBridge;
 use quietdesk_core::error::{DeskError, Result as CoreResult};
@@ -33,6 +36,8 @@ Ctrl+Alt+Shift+3   Toggle remote audio
 Ctrl+Alt+Shift+4   Approve sending local clipboard text
 Ctrl+Alt+Shift+5   Request remote text / approve copying received text
 Ctrl+Alt+Shift+6   Choose audio output
+Ctrl+Alt+Shift+7   Request or stop session microphone (if configured)
+Ctrl+Alt+Shift+8   Mute or resume session microphone
 
 Mouse and keys are sent while the picture is focused and the host allows control.
 Close this window to disconnect and stop automatic retries.";
@@ -48,6 +53,7 @@ struct View {
     remote_audio: bool,
     audio_enabled: bool,
     audio_pending: bool,
+    microphone: MicPanel,
 }
 
 impl View {
@@ -63,6 +69,7 @@ impl View {
             remote_audio: false,
             audio_enabled: false,
             audio_pending: false,
+            microphone: Default::default(),
         }
     }
 }
@@ -70,6 +77,16 @@ impl View {
 type Shared = Arc<Mutex<View>>;
 
 pub fn run(args: &[&str]) -> crate::Result<()> {
+    let (microphone_source, args) = match args {
+        ["--microphone-source", serial, rest @ ..] => {
+            let serial = serial.parse::<u64>()?;
+            if serial == 0 {
+                return Err("Select a nonzero PipeWire source object.serial".into());
+            }
+            (Some(CString::new(serial.to_string())?), rest)
+        }
+        _ => (None, args),
+    };
     let destination = match args {
         [] => prompt()?,
         ["address", host, port] => {
@@ -107,6 +124,7 @@ pub fn run(args: &[&str]) -> crate::Result<()> {
                             commands,
                             controls,
                             selection,
+                            microphone_source,
                         ))
                     });
                 let mut view = state.lock().unwrap();
@@ -138,6 +156,7 @@ async fn session(
     commands: mpsc::UnboundedSender<ViewerControl>,
     controls: mpsc::UnboundedReceiver<ViewerControl>,
     selection: Option<watch::Receiver<Option<CString>>>,
+    microphone_source: Option<CString>,
 ) -> CoreResult<ViewerEnd> {
     let target = Target::open(destination).await?;
     let hardware = Arc::new(AtomicBool::new(
@@ -171,14 +190,22 @@ async fn session(
             let commands = commands.clone();
             let selection = selection.clone();
             let hardware = hardware.clone();
+            let microphone_source = microphone_source.clone();
             async move {
                 let (stream, _line) = (connection.stream, connection._line);
                 let (peer, incoming) = peer::spawn(stream, PeerConfig::default());
                 let (ack, acknowledgements) = mpsc::unbounded_channel();
                 let mut platform = Platform::new(state.clone(), ack, commands, selection, hardware);
+                if let Some(serial) = microphone_source {
+                    platform.microphone = Some(Microphone::sender(
+                        state.lock().unwrap().microphone.clone(),
+                        serial,
+                    ));
+                }
                 let end = attempt
                     .run(peer.clone(), incoming, &mut platform, acknowledgements)
                     .await;
+                drop(platform);
                 {
                     let mut view = state.lock().unwrap();
                     *view = View::new(view.generation, "Disconnected".into());
@@ -332,7 +359,7 @@ impl Window {
         let mut actual = false;
 
         'window: loop {
-            let (generation, connected, can_control, frame, title) = {
+            let (generation, connected, can_control, frame, title, microphone_shortcuts) = {
                 let view = shared.lock().unwrap();
                 let video = view
                     .frame
@@ -353,9 +380,15 @@ impl Window {
                 } else {
                     "Audio unavailable"
                 };
+                let microphone = view.microphone.lock().unwrap().status.viewer_label();
                 let status = if view.connected {
+                    let microphone_note = if microphone.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | {microphone}")
+                    };
                     format!(
-                        "{} | {access} | {video} | {audio} | {zoom} | {}",
+                        "{} | {access} | {video} | {audio} | {zoom} | {}{microphone_note}",
                         clean(&view.host, 60),
                         clean(&view.status, 160)
                     )
@@ -368,6 +401,7 @@ impl Window {
                     view.can_control,
                     view.frame.clone(),
                     format!("QuietDesk [{backend}] | {status} | Ctrl+Alt+Shift+1 for help"),
+                    !microphone.is_empty(),
                 )
             };
             if title != last_title {
@@ -415,7 +449,9 @@ impl Window {
             let mut event = Event::default();
             let mut pending_move = None;
             for _ in 0..256 {
-                if unsafe { qd_window_poll(handle, &mut event) } == 0 {
+                if unsafe { qd_window_poll(handle, &mut event, i32::from(microphone_shortcuts)) }
+                    == 0
+                {
                     break;
                 }
                 let (x, y) = (event.nx, event.ny);
@@ -612,6 +648,27 @@ impl Window {
                 }
                 if selected > 0 && active(&shared.lock().unwrap()) {
                     output.send_replace(name.and_then(|name| CString::new(name).ok()));
+                }
+            }
+            7 => {
+                let view = shared.lock().unwrap();
+                let mut mic = view.microphone.lock().unwrap();
+                if active(&view) && mic.status != MicStatus::Unavailable {
+                    mic.action = Some((
+                        mic.id,
+                        if mic.status.in_use() {
+                            MicAction::Stop
+                        } else {
+                            MicAction::Request
+                        },
+                    ));
+                }
+            }
+            8 => {
+                let view = shared.lock().unwrap();
+                let mut mic = view.microphone.lock().unwrap();
+                if active(&view) && matches!(mic.status, MicStatus::Live | MicStatus::Muted) {
+                    mic.action = Some((mic.id, MicAction::ToggleMute));
                 }
             }
             _ => {}

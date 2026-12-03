@@ -44,7 +44,11 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn qd_window_draw(window: *mut c_void) -> c_int;
     pub fn qd_window_clear(window: *mut c_void);
-    pub fn qd_window_poll(window: *mut c_void, event: *mut Event) -> c_int;
+    pub fn qd_window_poll(
+        window: *mut c_void,
+        event: *mut Event,
+        microphone_shortcuts: c_int,
+    ) -> c_int;
     pub fn qd_dialog(
         window: *mut c_void,
         title: *const c_char,

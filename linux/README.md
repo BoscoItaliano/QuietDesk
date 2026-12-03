@@ -7,7 +7,7 @@ The Linux client includes a native remote desktop viewer, attended X11 and Wayla
 Build on a Debian-family system for the matching amd64 or arm64 architecture. Use the Rust version pinned in `windows/rust-toolchain.toml` and the Go toolchain declared by `tailnet/go.mod`. For a Debian 12 build host, install the development packages and build:
 
 ```sh
-sudo apt install build-essential cmake perl pkg-config python3 dpkg-dev libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev libgtk-3-dev libxcb1-dev libxcb-xtest0-dev libsystemd-dev libgstreamer-plugins-base1.0-dev
+sudo apt install build-essential cmake perl pkg-config python3 dpkg-dev libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev libgtk-3-dev libxcb1-dev libxcb-xtest0-dev libsystemd-dev libgstreamer-plugins-base1.0-dev libpipewire-0.3-dev
 ./scripts/build-linux-client.sh amd64
 ```
 
@@ -96,3 +96,5 @@ Run the software-decode and paired TCP loopback checks using the synthetic frame
 ```sh
 cargo test --manifest-path windows/Cargo.toml --locked -p quietdesk-linux --features desktop
 ```
+
+For opt-in Linux-to-Linux PipeWire microphone routing, see [Session microphone](../protocol/SessionMicrophone.md).

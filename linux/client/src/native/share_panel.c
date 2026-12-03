@@ -4,6 +4,7 @@
 
 typedef struct {
     GtkWidget *window, *title, *details, *start, *view, *control, *downgrade, *end;
+    GtkWidget *mic_label, *mic_buttons, *mic_allow, *mic_stop;
     int action;
 } Panel;
 
@@ -59,6 +60,15 @@ void qd_panel_state(Panel *panel, int state, const char *details, int can_contro
     gtk_widget_set_visible(panel->downgrade, state == 4);
 }
 
+void qd_panel_microphone(Panel *panel, const char *label, int approve, int stop_mic) {
+    gtk_label_set_text(GTK_LABEL(panel->mic_label), label);
+    gtk_widget_set_visible(panel->mic_label, *label != '\0');
+    gtk_widget_set_visible(panel->mic_allow, approve);
+    gtk_widget_set_visible(panel->mic_buttons, approve || stop_mic);
+    gtk_button_set_label(GTK_BUTTON(panel->mic_stop), approve ? "Decline microphone" : "Stop microphone");
+    gtk_widget_set_visible(panel->mic_stop, stop_mic);
+}
+
 Panel *qd_panel_open(int wayland) {
     struct sigaction action = {0};
     action.sa_handler = request_stop;
@@ -97,7 +107,16 @@ Panel *qd_panel_open(int wayland) {
     panel->view = button(panel, buttons, "Allow view only", 2);
     panel->control = button(panel, buttons, "Allow view and control", 3);
     panel->downgrade = button(panel, buttons, "Switch to view only", 4);
+    panel->mic_label = gtk_label_new(NULL);
+    gtk_label_set_xalign(GTK_LABEL(panel->mic_label), 0);
+    gtk_label_set_line_wrap(GTK_LABEL(panel->mic_label), TRUE);
+    gtk_box_pack_start(GTK_BOX(layout), panel->mic_label, FALSE, FALSE, 0);
+    panel->mic_buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(GTK_BOX(layout), panel->mic_buttons, FALSE, FALSE, 0);
+    panel->mic_allow = button(panel, panel->mic_buttons, "Allow microphone", 6);
+    panel->mic_stop = button(panel, panel->mic_buttons, "Stop microphone", 7);
     gtk_widget_show_all(layout);
+    qd_panel_microphone(panel, "", 0, 0);
     qd_panel_state(panel, 0, "Start to generate a one-time pairing code. You will approve the viewer separately.", 0);
     gtk_widget_show(panel->window);
     return panel;

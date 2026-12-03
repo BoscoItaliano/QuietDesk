@@ -338,6 +338,9 @@ pub trait HostPlatform {
         None
     }
 
+    /// Poll or deliver a microphone extension body after bilateral capability negotiation.
+    fn session_microphone(&mut self, _peer: &PeerHandle, _body: Option<&[u8]>) {}
+
     fn session_capabilities(&self) -> &[SessionCapability] {
         &[]
     }
@@ -896,6 +899,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
         statistics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut gamepad_poll = tokio::time::interval(gamepad::POLL);
         gamepad_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut microphone_poll = crate::peer::microphone_poll();
         loop {
             if let Err(reason) = self.platform.desktop_status() {
                 return DeskError::Network(reason.message().into());
@@ -922,6 +926,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 .and_then(crate::collaboration::Receiver::next_expiry)
                 .map(|time| self.collaboration_started + Duration::from_millis(time));
             let outcome = tokio::select! {
+                _ = microphone_poll.tick(), if self.capabilities.supports(SessionCapability::SessionMicrophone) => {
+                    self.platform.session_microphone(self.peer, None);
+                    Ok(())
+                }
                 _ = gamepad_poll.tick(), if self.gamepads.as_ref().is_some_and(HostDevices::active) => self.poll_gamepads(),
                 _ = tokio::time::sleep_until(contact_by.unwrap_or(start_by)), if contact_by.is_some() => {
                     self.refresh_collaboration();
@@ -2238,6 +2246,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
             return Err(self.end());
         }
         match message.kind {
+            MessageKind::SessionMicrophone if self.capabilities.supports(SessionCapability::SessionMicrophone) => {
+                self.platform.session_microphone(self.peer, Some(&message.payload));
+            }
             MessageKind::CapabilityOffer => {
                 if let Some(reply) = self.capabilities.receive(&message.payload)? {
                     self.peer.send(&reply)?;

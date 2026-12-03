@@ -934,6 +934,16 @@
         "control"
       ],
       "max_payload_bytes": 128
+    },
+    {
+      "id": 77,
+      "swift": "sessionMicrophone",
+      "rust": "SessionMicrophone",
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "sessionMicrophone + bilateral consent for PCM",
+      "max_payload_bytes": 1929,
+      "example": "SessionMicrophone.md"
     }
   ],
   "capabilities": [
@@ -1104,6 +1114,14 @@
       "direction": "both",
       "requires": "presentation capability + authenticated presentation membership",
       "example": "Presentation.md"
+    },
+    {
+      "id": 22,
+      "swift": "sessionMicrophone",
+      "rust": "SessionMicrophone",
+      "direction": "both",
+      "requires": "native session microphone consent UI",
+      "example": "SessionMicrophone.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",

@@ -101,7 +101,7 @@ async fn paired_tcp_viewer_decodes_reconnects_and_releases_the_link_on_cancel() 
     let (_, end) = tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(
             host,
-            session(destination, &view, commands.clone(), controls, None)
+            session(destination, &view, commands.clone(), controls, None, None)
         )
     })
     .await

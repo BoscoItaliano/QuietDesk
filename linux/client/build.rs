@@ -4,6 +4,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/native");
         let mut build = cc::Build::new();
         let packages = [
+            "libpipewire-0.3",
             "sdl2",
             "libavcodec",
             "libavutil",
@@ -31,6 +32,7 @@ fn main() {
         }
         build
             .files([
+                "src/native/session_microphone.c",
                 "src/native/window.c",
                 "src/native/decoder.c",
                 "src/native/x11_host.c",

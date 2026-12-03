@@ -1,10 +1,19 @@
-use std::{ffi::c_void, os::raw::c_char};
+use std::{
+    ffi::c_void,
+    os::raw::{c_char, c_int},
+};
 
 unsafe extern "C" {
     pub fn qd_login_open(wayland: i32) -> *mut c_void;
     pub fn qd_login_free(login: *mut c_void);
     pub fn qd_login_status(login: *mut c_void) -> i32;
     pub fn qd_panel_open(wayland: i32) -> *mut c_void;
+    pub fn qd_panel_microphone(
+        panel: *mut c_void,
+        label: *const c_char,
+        approve: c_int,
+        stop: c_int,
+    );
     pub fn qd_panel_free(panel: *mut c_void);
     pub fn qd_panel_poll(panel: *mut c_void) -> i32;
     pub fn qd_panel_state(panel: *mut c_void, state: i32, details: *const c_char, control: i32);

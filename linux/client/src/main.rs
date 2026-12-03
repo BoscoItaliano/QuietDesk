@@ -2,6 +2,8 @@ mod account;
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
+mod session_microphone;
+#[cfg(feature = "desktop")]
 mod share;
 
 use quietdesk_core::{PairingKey, account::AccountBridge, messages::Hello, tls, viewer};
@@ -143,7 +145,7 @@ fn run(args: &[&str]) -> Result<()> {
             println!("{USAGE}");
             #[cfg(feature = "desktop")]
             println!(
-                "\n  quietdesk view [address HOST PORT | invite | account UUID]\n\n  quietdesk share [IP:PORT]\n\nAddress and invite read their pairing secret from stdin."
+                "\n  quietdesk view [--microphone-source PIPEWIRE_SERIAL] [address HOST PORT | invite | account UUID]\n\n  quietdesk share [--session-microphone] [IP:PORT]\n\nAddress and invite read their pairing secret from stdin."
             );
         }
         ["--version"] => {
@@ -152,7 +154,7 @@ fn run(args: &[&str]) -> Result<()> {
         }
         ["lan", "probe", host, port] => lan_probe(host, port)?,
         #[cfg(feature = "desktop")]
-        ["share"] | ["share", _] => share::run(args.get(1).copied())?,
+        ["share", args @ ..] => share::run(args)?,
         #[cfg(feature = "desktop")]
         ["view", args @ ..] => desktop::run(args)?,
         #[cfg(not(feature = "desktop"))]

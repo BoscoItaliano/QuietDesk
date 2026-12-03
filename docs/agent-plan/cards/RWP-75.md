@@ -22,3 +22,9 @@
 **外部条件**　先在隔离环境验证本卡所需的系统接口、设备、发行身份或供应商条件，交付可行组合与证据，再开启相应功能。
 
 **交回**　提交本卡实现或实证已有的结论、实际测试环境和证据路径、未验范围、回退办法、本地 main 收录的提交。开发遵循仓库 AGENTS.md，推送和发布由负责人另行安排。
+
+## Linux PipeWire combination
+
+The opt-in Linux desktop viewer and attended Linux host can negotiate a temporary, consent-scoped PipeWire microphone. The host user selects the published microphone in their application. See the [session microphone contract and isolated acceptance](../../../protocol/SessionMicrophone.md). Windows camera and microphone tooling remains lab-only. Camera mapping, signed drivers and commercial conferencing clients remain open.
+
+The Ubuntu 24.04 ARM64/X11 fixture exercised the packaged GTK host and SDL viewer over paired TLS. A plain PipeWire recording client selected the exported node, measured the 1 kHz test signal, and recorded digital silence during mute. The fixture also checks denial, bilateral revocation, sample and node cleanup, fresh consent after pairing or daemon restart, and an explicit missing source with a synthetic fallback available. It uses two private graphs and a loopback network namespace without physical audio devices.

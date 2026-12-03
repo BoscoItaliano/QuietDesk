@@ -153,7 +153,7 @@ static const int pc_scans[SDL_NUM_SCANCODES] = {
     [SDL_SCANCODE_RALT]=EXT(0x38),[SDL_SCANCODE_RGUI]=EXT(0x5c),
 };
 
-int qd_window_poll(Window *window, Event *event) {
+int qd_window_poll(Window *window, Event *event, int microphone_shortcuts) {
     SDL_Event input;
     while (SDL_PollEvent(&input)) {
         *event = (Event){0};
@@ -177,7 +177,7 @@ int qd_window_poll(Window *window, Event *event) {
         case SDL_KEYUP: {
             SDL_Keysym key = input.key.keysym;
             if ((key.mod & KMOD_CTRL) && (key.mod & KMOD_ALT) && (key.mod & KMOD_SHIFT) &&
-                key.scancode >= SDL_SCANCODE_1 && key.scancode <= SDL_SCANCODE_6) {
+                key.scancode >= SDL_SCANCODE_1 && key.scancode <= (microphone_shortcuts ? SDL_SCANCODE_8 : SDL_SCANCODE_6)) {
                 if (input.type == SDL_KEYDOWN && !input.key.repeat) {
                     event->kind = 7;
                     event->code = key.scancode - SDL_SCANCODE_1 + 1;
