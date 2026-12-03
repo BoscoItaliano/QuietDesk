@@ -122,6 +122,7 @@ const CONNECTION_ROUTE_HINT: usize = 1682;
 pub(super) const LAN_WAKE: usize = 1683;
 pub(super) const LAN_DISCOVER: usize = 1684;
 pub(super) const MANUAL_RELAY: usize = 1685;
+pub(super) const SYSTEM_CLIENT: usize = 1686;
 pub(super) const CANCEL_CONNECTION: usize = 1339;
 pub(super) const NEW_OPTIONS: usize = 1340;
 pub(super) const ENDPOINT_LABEL: usize = 1341;
@@ -571,6 +572,7 @@ impl Workspace {
                 (title, DEVICE_HEADING, L::new_connection.text(), 0, 54, 0, 36),
                 (subtitle, DEVICE_DETAIL, L::connection_hint.text(), 0, 94, 0, 22),
                 (Button, NEW_OPTIONS, L::connection_options.text(), 14, -67, 104, 31),
+                (Button, SYSTEM_CLIENT, "外部协议连接…", 126, -67, 120, 31),
                 (Button, CANCEL_CONNECTION, L::cancel.text(), -170, -67, 57, 31),
                 (Button, CONNECT, L::connect.text(), -104, -67, 89, 31),
             ],
@@ -1488,7 +1490,7 @@ impl Workspace {
             COPY_CODE | NEW_CODE | UPDATE_NOTES | TAILSCALE_LOGOUT | HEADSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_COPY | TAILSCALE_DISABLE
             | HEADSCALE_DISABLE | HEADSCALE_SAVE | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | CANCEL_CONNECTION | DETAIL_EDIT
             | DETAIL_MENU | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | MANAGE_RECORDS | AUTHORIZED_DEVICES
-            | HOST_SESSION_TOOLS | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CANCEL_LOGIN | ACCOUNT_RENAME
+            | SYSTEM_CLIENT | HOST_SESSION_TOOLS | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CANCEL_LOGIN | ACCOUNT_RENAME
             | ACCOUNT_REMOVE | ACCOUNT_ENROLL | ACCOUNT_LOOKUP | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER | ACCOUNT_RESET | ACCOUNT_FILES
             | ACCOUNT_MAPPING | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED
             | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => ButtonKind::Secondary,

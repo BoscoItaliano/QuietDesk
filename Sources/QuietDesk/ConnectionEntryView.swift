@@ -257,6 +257,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     @State private var draftTitle: String?
     @State private var draftFailure: String?
     @State private var connectionMode: ConnectionMode = .address
+    @State private var openingSystemClient = false
     @State private var idDraft = ConnectionEntryIDDraft()
     @State private var invitation = ""
     @State private var invalidInvitation = false
@@ -274,7 +275,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     }
 
     private enum ConnectionMode: CaseIterable, Identifiable {
-        case address, deviceID, invitation
+        case address, deviceID, invitation, systemClient
 
         var id: Self { self }
 
@@ -283,6 +284,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             case .address: "地址连接"
             case .deviceID: "设备 ID"
             case .invitation: "粘贴邀请"
+            case .systemClient: "外部协议"
             }
         }
 
@@ -291,6 +293,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             case .address: "network"
             case .deviceID: "person.text.rectangle"
             case .invitation: "link"
+            case .systemClient: "arrow.up.right.square"
             }
         }
     }
@@ -1245,6 +1248,8 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                         .padding(.horizontal, 24)
                         .padding(.bottom, 16)
                     connectionFooter(draft.startViewOnly ? "仅观看连接" : "连接", action: submitInvitation)
+                case .systemClient:
+                    SystemClientConnectionView(dismiss: dismissSheet, opening: $openingSystemClient)
                 }
             }
         }
@@ -1256,7 +1261,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
 
     private var connectionModeTabs: some View {
         HStack(spacing: 8) {
-            ForEach(ConnectionMode.allCases) { mode in
+            ForEach(ConnectionMode.allCases.filter { $0 != .systemClient || draftTitle == nil }) { mode in
                 let selected = connectionMode == mode
                 let focused = focusedMode == mode
                 let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1277,7 +1282,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .disabled(locked)
+        .disabled(locked || openingSystemClient)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(QuietDeskText.text("连接方式"))
     }

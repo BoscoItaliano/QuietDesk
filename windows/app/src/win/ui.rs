@@ -2946,6 +2946,14 @@ impl Main {
                 self.reset_draft();
                 self.workspace.select(if self.selected().is_some() { Page::Detail } else { Page::Devices });
             }
+            (SYSTEM_CLIENT, BN_CLICKED) => {
+                self.modal_prompt_open.store(true, Ordering::Release);
+                let result = super::system_client::show(self.window);
+                self.modal_prompt_open.store(false, Ordering::Release);
+                if result.is_err() {
+                    self.alert("无法打开外部协议连接窗口。");
+                }
+            }
             (MANUAL_RELAY, BN_CLICKED) => {
                 self.modal_prompt_open.store(true, Ordering::Release);
                 let result = relay_dialog::manual(self.window);
@@ -3928,7 +3936,7 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             DEVICE_TABLE => {
                 SendMessageW(window, WM_COMMAND, Some(WPARAM(DEVICE_TABLE)), Some(LPARAM(0)));
             }
-            MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE | NEW_CONNECTION | NEW_CONNECTION_PAGE | NAV_DEVICES | NAV_SHARING | NAV_NETWORK | NAV_SETTINGS
+            SYSTEM_CLIENT | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE | NEW_CONNECTION | NEW_CONNECTION_PAGE | NAV_DEVICES | NAV_SHARING | NAV_NETWORK | NAV_SETTINGS
             | NAV_ACCOUNT | TAB_SHARING | TAB_HOST_QUALITY | TAB_BACKGROUND | TAB_KEYBOARD | TAB_DEFAULTS | TAB_PRIVACY | TAB_UPDATES | TAB_TAILSCALE
             | TAILSCALE_LOGIN | TAILSCALE_DISABLE | TAILSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_SAVE | HEADSCALE_LOGIN | HEADSCALE_DISABLE
             | HEADSCALE_LOGOUT | HEADSCALE_COPY | CONTINUE_CONNECTION | CONNECT | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES

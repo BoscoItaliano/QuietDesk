@@ -41,6 +41,7 @@ mod viewer_gestures;
 pub use viewer_cursor::read_back_cursor;
 pub mod inject;
 mod lan_tools;
+mod system_client;
 mod outbound_proxy;
 pub mod pipeline;
 mod qr_dialog;
