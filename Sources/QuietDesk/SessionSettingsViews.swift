@@ -758,21 +758,38 @@ struct SessionControlsView: View {
     var body: some View {
         SessionToolsView(presentation: presentation,
             settings: VStack(alignment: .leading, spacing: 8) {
-                ConnectionOptionsSections(model: model, compact: true)
-                MacTerminalEntry(terminal: model.viewerTerminal, open: model.openViewerTerminal)
-                MacSerialBridgeEntry(bridge: model.viewerSerialBridge, open: model.openViewerSerialBridge)
-                MacSessionPDFPrintControls(printer: model.viewerPDFPrint, host: false)
-                MacCameraAvailability(camera: model.viewerCamera)
-                MacViewerSessionToolsControls(tools: model.viewerSessionTools)
-                MacReverseShareControls(share: model.viewerReverseShare)
-                MacControlHandoffControls(handoff: model.viewerControlHandoff,
-                    controlling: model.canControl && model.viewerPermits(.input),
-                    canRequest: model.connected && !model.viewerViewOnlyLock,
-                    request: model.requestViewerControlHandoff)
-                MacAnnotationControls(collaboration: model.viewerCollaboration,
-                                      drawingChanged: model.setViewerAnnotationDrawing)
-                MacPenControls(collaboration: model.viewerCollaboration)
-                MacTalkControls(collaboration: model.viewerCollaboration)
+                if model.viewerInPresentation {
+                    HStack {
+                        Text("只读演示").font(.headline)
+                        Spacer()
+                        if let participant = model.viewerPresentation {
+                            Button(participant.raised ? "放下手" : "举手") {
+                                model.setPresentationHand(raised: !participant.raised)
+                            }
+                        }
+                        Button("退出演示", role: .destructive) { perform(.endSession) }
+                    }
+                    MacAnnotationControls(collaboration: model.viewerCollaboration,
+                                          drawingChanged: model.setViewerAnnotationDrawing)
+                    MacTalkControls(collaboration: model.viewerCollaboration)
+                    MacReverseShareControls(share: model.viewerReverseShare)
+                } else {
+                    ConnectionOptionsSections(model: model, compact: true)
+                    MacTerminalEntry(terminal: model.viewerTerminal, open: model.openViewerTerminal)
+                    MacSerialBridgeEntry(bridge: model.viewerSerialBridge, open: model.openViewerSerialBridge)
+                    MacSessionPDFPrintControls(printer: model.viewerPDFPrint, host: false)
+                    MacCameraAvailability(camera: model.viewerCamera)
+                    MacViewerSessionToolsControls(tools: model.viewerSessionTools)
+                    MacReverseShareControls(share: model.viewerReverseShare)
+                    MacControlHandoffControls(handoff: model.viewerControlHandoff,
+                        controlling: model.canControl && model.viewerPermits(.input),
+                        canRequest: model.connected && !model.viewerViewOnlyLock,
+                        request: model.requestViewerControlHandoff)
+                    MacAnnotationControls(collaboration: model.viewerCollaboration,
+                                          drawingChanged: model.setViewerAnnotationDrawing)
+                    MacPenControls(collaboration: model.viewerCollaboration)
+                    MacTalkControls(collaboration: model.viewerCollaboration)
+                }
             },
             keyboard: CapsLockDetails(model: model, compact: true),
             desktop: RemoteDesktopActionsView(unavailableReason: model.desktopActionUnavailableReason,

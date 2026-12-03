@@ -68,7 +68,10 @@ struct SharingView: View {
                     switch page {
                     case .sharing:
                         sharingStatus
-                        BrowserHostView(blocked: locked, account: model.services.account)
+                        presentationControls
+                        if model.presentationRoom == nil {
+                            BrowserHostView(blocked: locked, account: model.services.account)
+                        }
                         DeskSettingsColumns(minimumColumnWidth: 340) {
                             connectionInformation
                         } trailing: {
@@ -187,7 +190,26 @@ struct SharingView: View {
 
     // MARK: - 本机共享
 
+    @ViewBuilder private var presentationControls: some View {
+        if let room = model.presentationRoom {
+            DeskSettingsRow(title: "只读演示",
+                detail: "\(model.screens.first { $0.id == room.displayID }?.name ?? "所选显示器") · 已加入 \(room.viewers.count) / \(PresentationRoom.maximumViewers) 人。使用下方连接信息加入，由主持人逐人批准。") {
+                Button("结束演示", role: .destructive) { model.stop() }
+            }
+        } else if model.canStartPresentation {
+            DeskSettingsRow(title: "只读演示",
+                detail: "选择显示器，逐人批准观看。支持与主持人单独发言和反向共享。电视浏览器观看使用单独的网页接入。") {
+                Menu("发起演示") {
+                    ForEach(model.screens, id: \.id) { screen in
+                        Button(screen.name) { model.startPresentation(displayID: screen.id) }
+                    }
+                }
+            }
+        }
+    }
+
     private var sharingStatusText: String {
+        if model.presentationRoom != nil { return model.working ? "正在准备演示" : "演示已开启" }
         let sessions = model.inboundSessionRows
         if sessions.count > 1 { return "共享中 · \(sessions.count) 路连接" }
         if let session = sessions.first { return session.controlling ? "控制连接" : "仅观看连接" }
@@ -239,7 +261,7 @@ struct SharingView: View {
                                 .textSelection(.enabled)
                         }
                         Spacer(minLength: 8)
-                        if model.hasIncomingControlConnection {
+                        if model.hasIncomingControlConnection && model.presentationRoom == nil {
                             Button(QuietDeskText.text("断开控制端"), role: .destructive) { model.disconnectController() }
                                 .buttonStyle(DeskButtonStyle(.danger))
                                 .help("结束当前控制连接，共享保持开启；旧版控制端可能自动重连")
@@ -255,12 +277,12 @@ struct SharingView: View {
                                 } else if session.canSelect {
                                     Button(session.controlRequested ? "批准控制交接" : "授予控制") { model.selectInboundController(session.id) }
                                 }
-                                if model.ownsSessionDisplayMode(session.id) {
+                                if !session.presenting, model.ownsSessionDisplayMode(session.id) {
                                     Button("恢复原显示模式") { model.cancelSessionDisplayMatch(session.id) }
-                                } else if model.canMatchSessionDisplay(session.id) {
+                                } else if !session.presenting, model.canMatchSessionDisplay(session.id) {
                                     Button("匹配本机显示模式…") { model.matchSessionDisplay(session.id) }
                                 }
-                                Button(QuietDeskText.text("断开"), role: .destructive) { model.disconnectInboundSession(session.id) }
+                                Button(session.presenting ? "移出演示" : QuietDeskText.text("断开"), role: .destructive) { model.disconnectInboundSession(session.id) }
                             }
                             if let share = model.inboundReverseShare(session.id) {
                                 MacReverseShareControls(share: share)
@@ -275,7 +297,7 @@ struct SharingView: View {
                                 MacHostCameraControls(camera: camera) { model.chooseInboundCamera(session.id) }
                             }
                             if let tools = model.inboundTools(session.id) {
-                                MacHostSessionToolsControls(tools: tools)
+                                if !session.presenting { MacHostSessionToolsControls(tools: tools) }
                                 if let collaboration = model.inboundCollaboration(session.id) {
                                     MacAnnotationControls(collaboration: collaboration, host: true)
                                     MacTalkControls(collaboration: collaboration)
@@ -321,10 +343,10 @@ struct SharingView: View {
             if model.working { ProgressView().controlSize(.small) }
             DeskPillBadge(text: sharingStatusText, symbol: "circle.fill", tint: sharingStatusTint)
                 .fixedSize()
-            if locked {
+            if locked && model.presentationRoom == nil {
                 Button(QuietDeskText.text("停止共享"), role: .destructive) { model.stop() }
                     .buttonStyle(DeskButtonStyle(.danger))
-            } else {
+            } else if model.presentationRoom == nil {
                 Button {
                     model.startHosting()
                 } label: {

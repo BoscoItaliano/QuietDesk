@@ -12,6 +12,7 @@ struct MacCollaborationChecks {
             return
         }
         try await SessionRoleExchangeChecks.run()
+        try await SessionRoleExchangeChecks.runPresentation()
         try checkControlHandoff()
         let first = try Participants()
         let second = try Participants()
@@ -95,9 +96,19 @@ struct MacCollaborationChecks {
         voicePair.viewer.voice.hold()
         try voicePair.toHost()
         precondition(voicePair.host.voice.receiving)
+        for _ in 0..<30 where !voicePair.hostMessages.contains(where: { $0.kind == .talkFrame }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let lateAudio = voicePair.hostMessages.filter { $0.kind == .talkFrame }
+        precondition(!lateAudio.isEmpty)
+        voicePair.hostMessages.removeAll()
+        let deliveredBeforeRevoke = voicePair.hostSink.played
         voicePair.host.listenConsent = false
         precondition(!voicePair.host.voice.receiving)
         try voicePair.toViewer()
+        voicePair.hostMessages.append(contentsOf: lateAudio)
+        try voicePair.toHost()
+        precondition(voicePair.hostSink.played == deliveredBeforeRevoke)
         precondition(!voicePair.viewer.voice.transmitting)
         voicePair.hostExtensions.end()
         voicePair.viewerExtensions.end()

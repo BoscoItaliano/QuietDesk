@@ -9,8 +9,11 @@ struct InboundSessionRow: Identifiable {
     let canSelect: Bool
     let controlRequested: Bool
     let screenWall: Bool
+    let presenting: Bool
+    let handRaised: Bool
 
     var status: String {
+        if presenting { return handRaised ? "已举手 · 仅观看" : "演示 · 仅观看" }
         if screenWall { return "屏幕墙共享 · 仅观看" }
         if controlling { return "持有控制权" }
         if controlRequested { return "已申请键鼠控制 · 仅观看" }
@@ -49,8 +52,8 @@ final class InboundSessionsPanel {
                         } else if row.canSelect {
                             Button(row.controlRequested ? "批准控制交接" : "授予控制") { select(row.id) }.disabled(handoffPending)
                         }
-                        Button("断开", role: .destructive) { disconnect(row.id) }
-                            .accessibilityLabel("断开 \(row.name)")
+                        Button(row.presenting ? "移出演示" : "断开", role: .destructive) { disconnect(row.id) }
+                            .accessibilityLabel(row.presenting ? "移出演示：\(row.name)" : "断开 \(row.name)")
                     }
                 }
             }

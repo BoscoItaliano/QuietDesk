@@ -90,6 +90,7 @@ public enum MessageKind: UInt8, Sendable {
     case reverseShareControl = 73
     case reverseShareVideo = 74
     case serialBridge = 75
+    case presentation = 76
 }
 // END WIRE REGISTRY
 
@@ -249,6 +250,7 @@ public struct StreamSettings: Codable, Equatable, Sendable {
 }
 
 public struct Hello: Codable, Sendable {
+    public var presentationV1: Bool?
     public var version: Int = Wire.version
     public let name: String
     public let width: Int

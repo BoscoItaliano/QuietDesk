@@ -343,7 +343,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var lastRouteBenchmarkReport: ConnectionDiagnosticReport?
     private var effectiveMediaTCPOnly: Bool { activeRouteBenchmarkOverride?.mediaTCPOnly ?? mediaTCPOnly }
     private var effectiveRelayPeerAssist: RelayPeerAssistMode { activeRouteBenchmarkOverride?.relayPeerAssist ?? relayPeerAssist }
-    private var effectiveAutoReconnect: Bool { screenWallTile == nil && activeRouteBenchmarkOverride == nil && accountAttempt?.destination.teamDevice == nil && autoReconnect }
+    private var effectiveAutoReconnect: Bool { !viewerInPresentation && screenWallTile == nil && activeRouteBenchmarkOverride == nil && accountAttempt?.destination.teamDevice == nil && autoReconnect }
     @Published private(set) var performanceDiagnosticsEnabled = false
     @Published var showFullScreenStatistics = UserDefaults.standard.bool(forKey: "showFullScreenStatistics") {
         didSet { UserDefaults.standard.set(showFullScreenStatistics, forKey: "showFullScreenStatistics") }
@@ -691,6 +691,61 @@ final class DeskModel: ObservableObject, Identifiable {
     private weak var hostParent: DeskModel?
     private var hostRoot: DeskModel { hostParent ?? self }
     private var inboundControl = InboundControlPolicy()
+    @Published private(set) var presentationRoom: PresentationRoom?
+    @Published private(set) var viewerInPresentation = false
+    @Published private(set) var viewerPresentation: PresentationSignal?
+    private var pendingPresentationApproval: (id: UUID, finish: (Bool) -> Void)?
+
+    var canStartPresentation: Bool {
+        mode == .host && !active && !working && !hostingRequested && !screens.isEmpty
+            && services.account.managedHostAccess.mode == .personal && !managedMac.recoveryEnabled
+    }
+
+    func startPresentation(displayID: UInt32) {
+        guard canStartPresentation, screens.contains(where: { $0.id == displayID }) else { return }
+        presentationRoom = PresentationRoom(displayID: displayID)
+        startHosting()
+        if !hostingRequested { presentationRoom = nil }
+    }
+
+    private func approvePresentationViewer(_ id: UUID, label: String) async -> Bool {
+        guard !inboundApprovalPending, ScreenLockState.isUnlockedOnConsole else { return false }
+        return await withCheckedContinuation { reply in
+            let panel = ConnectionApprovalPanel(presentationViewer: label) { [weak self] allow in
+                self?.finishPresentationApproval(id, allow: allow)
+            }
+            let timeout = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                self?.finishPresentationApproval(id, allow: false)
+            }
+            pendingPresentationApproval = (id, { allowed in
+                timeout.cancel()
+                panel.dismiss()
+                reply.resume(returning: allowed)
+            })
+            refreshHostApprovalInputGate()
+            panel.present()
+        }
+    }
+
+    private func finishPresentationApproval(_ id: UUID, allow: Bool) {
+        guard let request = pendingPresentationApproval, request.id == id else { return }
+        pendingPresentationApproval = nil
+        refreshHostApprovalInputGate()
+        request.finish(allow && ScreenLockState.isUnlockedOnConsole)
+    }
+
+    private func sendPresentationState(_ participant: UUID, to peer: Peer) throws {
+        guard let room = hostRoot.presentationRoom, let raised = room.viewers[participant] else { return }
+        peer.send(try PresentationSignal(room: room.id, participant: participant, raised: raised).message())
+    }
+
+    func setPresentationHand(raised: Bool) {
+        guard let current = viewerPresentation, let peer,
+              let message = try? PresentationSignal(room: current.room, participant: current.participant,
+                                                    raised: raised).message() else { return }
+        peer.send(message)
+    }
     private var deferredInboundLock = false
     private var hostInputCleanup: Task<Void, Never>?
     private var handoffTask: Task<Void, Never>?
@@ -722,7 +777,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private var usesInboundClipboard: Bool {
-        mode != .host || !hostRoot.inboundControl.requiresExplicitGrant || holdsInboundControl
+        mode != .host || (hostSession.presentationID == nil && (!hostRoot.inboundControl.requiresExplicitGrant || holdsInboundControl))
     }
 
     private func refreshInboundClipboard() {
@@ -739,7 +794,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private var inboundApprovalPending: Bool {
-        pendingAccountApproval != nil || pendingConnectionApproval != nil || portMappings.hostApprovalPending
+        pendingAccountApproval != nil || pendingConnectionApproval != nil || pendingPresentationApproval != nil || portMappings.hostApprovalPending
             || inboundSessions.contains {
                 if case .requested = $0.hostSession.tools?.recordingNotice { return true }
                 return $0.inboundFileApproval || $0.hostSession.camera.selecting || $0.hostSession.pdfPrint.selecting
@@ -754,14 +809,14 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func canAdmitDesktop() -> Bool {
         reversePlaybackOwner == nil
-            && inboundSessions.count < InboundControlPolicy.maximumSessions
+            && (presentationRoom?.hasSeat ?? (inboundSessions.count < InboundControlPolicy.maximumSessions))
             && effectsCleanupsRunning == 0
             && inboundSessions.allSatisfy { $0.hostSession.effectsTask == nil && $0.sessionEffects == .init() }
     }
 
     private func beginReversePlayback(_ id: UUID) -> Bool {
         guard reversePlaybackOwner == nil, !inboundApprovalPending, !hostRestartingForUpdate,
-              !inboundSessions.isEmpty, inboundSessions.count == inboundControl.count,
+              !inboundSessions.isEmpty, inboundSessions.count == (presentationRoom?.viewers.count ?? inboundControl.count),
               inboundSessions.allSatisfy({
                   $0.connected && $0.hostSession.streamer != nil && $0.hostSession.effectsTask == nil
                       && !$0.sessionEffects.privacy && !$0.sessionEffects.dimBuiltInDisplay
@@ -799,7 +854,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func publishInboundSessions() {
         objectWillChange.send()
         let rows = inboundSessionRows
-        guard !rows.isEmpty, rows.count > 1 || inboundPanel != nil || rows.contains(where: { $0.controlRequested || $0.screenWall }) else {
+        guard !rows.isEmpty, presentationRoom != nil || rows.count > 1 || inboundPanel != nil || rows.contains(where: { $0.controlRequested || $0.screenWall }) else {
             inboundPanel?.dismiss()
             inboundPanel = nil
             return
@@ -822,7 +877,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 selected: model.holdsInboundControl && allowed, controlling: host.canControl,
                 canSelect: reversePlaybackOwner == nil && model.connected && host.controlStatusSubscribed && allowed
                     && (!host.controlHandoff.available || host.controlHandoff.requested),
-                controlRequested: host.controlHandoff.requested && !model.holdsInboundControl, screenWall: host.screenWall)
+                controlRequested: host.controlHandoff.requested && !model.holdsInboundControl, screenWall: host.screenWall,
+                presenting: host.presentationID != nil, handRaised: presentationRoom?.viewers[id] == true)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -885,7 +941,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func disconnectInboundSession(_ id: UUID) {
         guard !hostRestartingForUpdate, let owner = inboundSessions.first(where: { $0.hostSession.connectionID == id }) else { return }
-        owner.closeHostSession(owner.hostSession, reason: "已断开控制端", notify: true)
+        owner.closeHostSession(owner.hostSession, reason: owner.hostSession.presentationID == nil ? "已断开控制端" : "已移出演示", notify: true)
     }
 
     func inboundTools(_ id: UUID) -> MacHostSessionTools? {
@@ -1710,6 +1766,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func hostControlSharingStatus(effectiveControl: Bool, accessibilityGranted: Bool) -> String {
         if effectiveControl { return "正在共享 · 允许键盘鼠标控制" }
         if hostSession.organizationPolicy?.denyControl == true { return "正在共享 · 组织策略已禁止远端键鼠控制" }
+        if hostSession.presentationID != nil { return "正在演示 · 仅观看" }
         if !hostRoot.hostAllowsRemoteControl { return "正在共享 · 仅允许观看（已在本机禁止远端键鼠控制）" }
         return accessibilityGranted ? "正在共享 · 仅观看" : "正在共享 · 仅观看（辅助功能未生效）"
     }
@@ -1940,10 +1997,11 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func hostRemoteDisplays(selectedID: UInt32, fallbackSnapshot: DisplaySnapshot? = nil) -> [RemoteDisplayInfo] {
         let mainID = CGMainDisplayID()
+        let pinned = hostRoot.presentationRoom?.displayID
         var seen = Set<UInt32>()
         var result: [RemoteDisplayInfo] = []
         for (index, screen) in screens.enumerated() {
-            guard screen.id != 0, seen.insert(screen.id).inserted else { continue }
+            guard screen.id != 0, pinned == nil || screen.id == pinned, seen.insert(screen.id).inserted else { continue }
             let snapshot = screen.id == fallbackSnapshot?.id ? fallbackSnapshot! : displaySnapshot(screen.id)
             let width = min(16_384, max(2, snapshot.pixelWidth))
             let height = min(16_384, max(2, snapshot.pixelHeight))
@@ -1971,6 +2029,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func chooseDisplay(_ id: CGDirectDisplayID) {
+        guard hostRoot.presentationRoom == nil else { return }
         preferredDisplayID = id
         UserDefaults.standard.set(Int(id), forKey: "sharedDisplay")
         guard !hostSession.keepsDisplay else { return }
@@ -2004,6 +2063,15 @@ final class DeskModel: ObservableObject, Identifiable {
             return (number.uint32Value, screen.localizedName)
         }
         screens = current
+        if let room = hostRoot.presentationRoom, !current.contains(where: { $0.id == room.displayID }) {
+            let root = hostRoot
+            let roomID = room.id
+            Task { [weak root] in
+                guard let root, root.presentationRoom?.id == roomID else { return }
+                root.stop(reason: "演示显示器已断开")
+            }
+            return
+        }
         let available = current.map { displaySnapshot($0.id) }
         if mode == .host, hostingRequested, active, let capturedDisplay = hostSession.capturedDisplay,
            let peer, hostSession.streamer != nil {
@@ -2070,6 +2138,15 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func selectShareableDisplay(_ displays: [SCDisplay],
                                         preferredOverride: CGDirectDisplayID? = nil) throws -> (display: SCDisplay, snapshot: DisplaySnapshot) {
+        if let room = hostRoot.presentationRoom {
+            guard let display = displays.first(where: { $0.displayID == room.displayID }),
+                  CGDisplayIsActive(room.displayID) != 0 else {
+                throw DeskError.invalid("演示显示器不可用")
+            }
+            let snapshot = displaySnapshot(room.displayID)
+            displayID = snapshot.id
+            return (display, snapshot)
+        }
         let preferred = preferredOverride ?? effectiveHostPreferredDisplayID
         guard let selection = DisplaySelection.select(preferred: preferred, main: CGMainDisplayID(),
             available: displays.filter { CGDisplayIsActive($0.displayID) != 0 }.map { displaySnapshot($0.displayID) }),
@@ -3422,8 +3499,27 @@ final class DeskModel: ObservableObject, Identifiable {
                       root.generation == token, root.active, root.hostingRequested,
                       access.permitsOrganization(identity.account?.mode == .organization) else { candidate.close("桌面共享尚未开启"); return }
                 guard !root.hostRestartingForUpdate, root.canAdmitDesktop() else {
-                    candidate.close("当前无法加入共享，或已达到三路连接上限", retryable: true)
+                    candidate.close("当前无法加入共享，或已达到连接上限", retryable: root.presentationRoom == nil)
                     return
+                }
+                let roomID = root.presentationRoom?.id
+                if roomID != nil {
+                    guard !screenWall, identity.account?.session == nil, identity.account?.mode != .organization else {
+                        candidate.close("此连接方式不支持加入演示", retryable: false)
+                        return
+                    }
+                    let name = identity.account?.peer.name ?? key.approvedConnectionID.flatMap { credentialID in
+                        (try? credentialStore.devices())?.first { $0.id == credentialID }?.name
+                    } ?? (try? TrafficEndpoint(remoteEndpoint: connection.endpoint, listeningPort: listeningPort))?.address
+                        ?? "观看端"
+                    let label = String(name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(64))
+                    guard await root.approvePresentationViewer(id, label: "\(label) · \(id.uuidString.prefix(6))"),
+                          root.presentationRoom?.id == roomID, root.pending[id] === candidate, root.generation == token,
+                          !activeInputGate.snapshot().closed, root.canAdmitDesktop(),
+                          root.services.account.managedHostAccess.mode == .personal else {
+                        candidate.close("演示加入未获批准或已失效", retryable: false)
+                        return
+                    }
                 }
                 if screenWall {
                     guard let account = identity.account, account.session == nil,
@@ -3486,11 +3582,22 @@ final class DeskModel: ObservableObject, Identifiable {
                         return
                     }
                 }
-                guard screenWall || root.inboundControl.join(id) else { candidate.close("已达到三路连接上限"); return }
+                if roomID != nil {
+                    guard root.presentationRoom?.admit(id) == true else {
+                        candidate.close("演示席位已满", retryable: false)
+                        return
+                    }
+                } else {
+                    guard screenWall || root.inboundControl.join(id) else {
+                        candidate.close("已达到三路连接上限")
+                        return
+                    }
+                }
                 admission.authenticated(id)
                 root.sessionDisplayRevision += 1
                 let owner = root.peer == nil && !screenWall ? root : DeskModel(mode: .host, services: root.services, hostParent: root)
                 host.connectionID = id
+                host.presentationID = roomID
                 let approvedName = key.approvedConnectionID.flatMap { credentialID in
                     (try? credentialStore.devices())?.first { $0.id == credentialID }?.name
                 }
@@ -3541,7 +3648,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.updateHostRecordingNotice(notice, host: host)
                 }
                 tools.register(in: host.extensions) { [weak candidate] message in candidate?.send(message) }
-                if host.organizationPolicy == nil && host.accountConnection?.organization != true && identity.permitsStandalone {
+                if roomID == nil && host.organizationPolicy == nil && host.accountConnection?.organization != true && identity.permitsStandalone {
                     host.pdfPrint.selectionChanged = { [weak self = owner] in self?.refreshHostApprovalInputGate() }
                     host.pdfPrint.register(in: host.extensions, allowed: { [weak self = owner, weak host] in
                         self?.connected == true && host?.paused == false
@@ -3556,7 +3663,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             && host?.tools?.gate.snapshot.permissions.contains(.view) == true
                     }) { [weak candidate] message in candidate?.send(message) }
                 }
-                if identity.permitsStandalone,
+                if roomID == nil, identity.permitsStandalone,
                    host.organizationPolicy == nil, host.accountConnection?.organization != true {
                     host.terminal.register(in: host.extensions, allowed: { [weak owner, weak host] in
                         guard let owner, let host else { return false }
@@ -3573,16 +3680,18 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 if identity.permitsStandalone, host.organizationPolicy == nil,
                    host.accountConnection?.organization != true, !root.managedMac.recoveryEnabled {
-                    host.serialBridge.register(in: host.extensions, allowed: { [weak owner, weak host, weak root] in
-                        guard let owner, let host, let root else { return false }
-                        return owner.connected && !root.managedMac.recoveryEnabled && !host.paused
-                            && !owner.sessionEffects.privacy && !owner.sessionEffects.dimBuiltInDisplay
-                            && ScreenLockState.isUnlockedOnConsole
-                            && host.tools?.gate.snapshot.permissions.contains(.input) == true
-                    }) { [weak candidate] in candidate?.send($0) }
-                    host.serialBridge.sessionEnded = { [weak host] in
-                        host?.serialPanel?.dismiss()
-                        host?.serialPanel = nil
+                    if roomID == nil {
+                        host.serialBridge.register(in: host.extensions, allowed: { [weak owner, weak host, weak root] in
+                            guard let owner, let host, let root else { return false }
+                            return owner.connected && !root.managedMac.recoveryEnabled && !host.paused
+                                && !owner.sessionEffects.privacy && !owner.sessionEffects.dimBuiltInDisplay
+                                && ScreenLockState.isUnlockedOnConsole
+                                && host.tools?.gate.snapshot.permissions.contains(.input) == true
+                        }) { [weak candidate] in candidate?.send($0) }
+                        host.serialBridge.sessionEnded = { [weak host] in
+                            host?.serialPanel?.dismiss()
+                            host?.serialPanel = nil
+                        }
                     }
                     host.reverseShare.register(in: host.extensions, remoteLabel: host.inboundLabel,
                         localApproval: { [weak owner] since in
@@ -3596,12 +3705,25 @@ final class DeskModel: ObservableObject, Identifiable {
                             root?.endReversePlayback(id, window: window)
                         }, onChange: {}) { [weak candidate] in candidate?.send($0) }
                 }
-                host.controlHandoff.register(in: host.extensions, viewer: false, changed: { [weak owner] in
-                    owner?.hostRoot.publishInboundSessions()
-                }, withdrawn: { [weak owner] in
-                    guard let owner, owner.holdsInboundControl else { return }
-                    owner.hostRoot.revokeInboundControl()
-                }) { [weak candidate] in candidate?.send($0) }
+                if roomID != nil {
+                    host.extensions.register(.presentation, requiring: .presentation, consent: {
+                        .init(hostAllows: true, viewerAllows: true)
+                    }) { [weak root, weak candidate] message in
+                        guard let root, let candidate else { return }
+                        let signal = try PresentationSignal.read(message)
+                        if root.presentationRoom?.setHand(signal, from: id) == true {
+                            try root.sendPresentationState(id, to: candidate)
+                            root.publishInboundSessions()
+                        }
+                    }
+                } else {
+                    host.controlHandoff.register(in: host.extensions, viewer: false, changed: { [weak owner] in
+                        owner?.hostRoot.publishInboundSessions()
+                    }, withdrawn: { [weak owner] in
+                        guard let owner, owner.holdsInboundControl else { return }
+                        owner.hostRoot.revokeInboundControl()
+                    }) { [weak candidate] in candidate?.send($0) }
+                }
                 host.collaboration.register(in: host.extensions) { [weak candidate] message, completion in
                     guard let candidate else { completion?(false); return }
                     candidate.send(message, completion: completion)
@@ -3647,7 +3769,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 host.prepareCapture(after: root.effectsCleanupTask, and: root.hostCaptureCleanup) { [weak self = owner, weak candidate] host in
                     guard let self, let candidate else { return }
                     do {
-                        self.installHostSessionEffects(for: candidate)
+                        if roomID == nil { self.installHostSessionEffects(for: candidate) }
                         host.startupPhase = .shareableContent
                         let content = try await Self.loadShareableContent()
                         guard !activeInputGate.snapshot().closed else { return }
@@ -3675,7 +3797,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         self.activeVideoChroma = .yuv420
                         self.activeVideoState = state
                         self.recordVideoConfiguration(state)
-                        host.injector = InputInjector(displayID: display.displayID)
+                        if roomID == nil { host.injector = InputInjector(displayID: display.displayID) }
                         self.syncHostInputGate(host)
                         host.deviceIdentityAdvertised = self.trafficHistoryStore.localDeviceID != nil
                         let streamer = ScreenStreamer(diagnostics: diagnostics, sharedCapture: self.hostRoot.sharedHostCapture,
@@ -3805,31 +3927,32 @@ final class DeskModel: ObservableObject, Identifiable {
                         media.start()
                         let initialDisplays = self.hostRemoteDisplays(selectedID: snapshot.id, fallbackSnapshot: snapshot)
                         host.lastSentDisplays = initialDisplays
-                        let hello = try Hello(name: Host.current().localizedName ?? "家里 Mac",
+                        var announcement = Hello(name: Host.current().localizedName ?? "家里 Mac",
                             width: width, height: height, settings: settings, canControl: self.canControl,
+                            inputActions: roomID == nil ? true : nil, clipboardSync: roomID == nil ? true : nil,
                             preferredSettings: preferredSettings.extendedCompatible, deviceID: self.trafficHistoryStore.localDeviceID,
                             deviceIdentityExchange: host.deviceIdentityAdvertised ? true : nil,
                             highRefreshVideoSettings: true, preferredHighRefreshSettings: preferredSettings.highRefreshCompatible,
-                            sessionEffects: true, sessionPause: true, mediaTransportV1: true, independentCursorV1: true,
+                            sessionEffects: roomID == nil ? true : nil, sessionPause: true, mediaTransportV1: true, independentCursorV1: true,
                             relayTransportV1: true, relayDeviceID: platformRelayed ? platformRegistration?.deviceID
                                 : (self.relayEnabled ? UUID(uuidString: self.relayDeviceID) : nil),
                             sessionLockV1: true,
-                            adaptiveVideoV1: true, sessionUnlockV1: !self.hostRoot.managedMac.recoveryEnabled, screenLocked: ScreenLockState.isLockedOnConsole,
+                            adaptiveVideoV1: true, sessionUnlockV1: roomID == nil && !self.hostRoot.managedMac.recoveryEnabled, screenLocked: ScreenLockState.isLockedOnConsole,
                             higherFrameRateVideoV1: true, preferredHigherFrameRateSettings: preferredSettings,
                             displayDimmingV1: true, builtInDisplayDimmable: host.effects?.canDimBuiltInDisplay == true,
-                            sessionTerminationV1: true, desktopActionsV1: true,
+                            sessionTerminationV1: true, desktopActionsV1: roomID == nil ? true : nil,
                             hevcVideoV1: VideoEncoder.hardwareHEVCAvailable ? true : nil,
                             initialStreamNegotiationV1: true,
                             hevc444VideoV1: VideoEncoder.hardwareHEVC444Available ? true : nil,
-                            displaySwitchingV1: true, displayWindowsV1: true,
+                            displaySwitchingV1: roomID == nil ? true : nil, displayWindowsV1: roomID == nil ? true : nil,
                             displays: initialDisplays.isEmpty ? nil : initialDisplays,
                             selectedDisplayID: initialDisplays.isEmpty ? nil : snapshot.id,
-                            remoteAudioV1: true,
+                            remoteAudioV1: roomID == nil ? true : nil,
                             relativeMouseV1: true,
                             trackpadGesturesV1: true,
                             initialCursorNegotiationV1: true,
                             qualityProbeV1: true,
-                            typeTextV1: true,
+                            typeTextV1: roomID == nil ? true : nil,
                             automaticDefaultQualityV1: ownerChoseQuality ? nil : true,
                             videoViewportV1: true,
                             hostUpdateRestartV1: true,
@@ -3840,7 +3963,9 @@ final class DeskModel: ObservableObject, Identifiable {
                             restartSystemV1: true, shutDownSystemV1: true,
                             hostPlatform: "macos",
                             organizationWatermark: host.organizationPolicy?.requireWatermark == true ? true : nil,
-                            main10EncodeColorV1: streamer.allowsMain10PQ ? .main10PQ : nil).announceCapabilities()
+                            main10EncodeColorV1: streamer.allowsMain10PQ ? .main10PQ : nil)
+                        announcement.presentationV1 = roomID == nil ? nil : true
+                        let hello = try announcement.announceCapabilities()
                         self.refreshHostToolPermissions()
                         host.extensions.beginHost(advertised: hello.advertised)
                         candidate.send(hello.message)
@@ -3858,7 +3983,9 @@ final class DeskModel: ObservableObject, Identifiable {
                                 self.markHostUpdateCheckReady()
                             }
                         }
-                        streamer.onFrame = { [weak media] packet in media?.sendVideo(packet) }
+                        streamer.onFrame = { [weak media] packet in
+                            if roomID == nil || !activeInputGate.snapshot().closed { media?.sendVideo(packet) }
+                        }
                         streamer.onDiagnosticError = { [weak self, weak candidate, weak host] error in
                             DispatchQueue.main.async {
                                 guard let self, let candidate, let host, self.peer === candidate, self.hostSession === host else { return }
@@ -4052,6 +4179,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard let self else { return }
                 self.pending.removeValue(forKey: id)
                 self.finishConnectionApproval(id: id, allowed: false)
+                self.finishPresentationApproval(id, allow: false)
                 self.finishAccountApproval(id: id, allowed: false)
                 if let candidate, self.generation == token, let owner = self.inboundOwner(for: candidate, id: id) {
                     owner.recordDisconnect(reason)
@@ -6061,6 +6189,15 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.objectWillChange.send()
                 }) { [weak candidate] in candidate?.send($0) }
             }
+            viewer.extensions.register(.presentation, requiring: .presentation, consent: { [weak self] in
+                .init(hostAllows: self?.viewerInPresentation == true, viewerAllows: true)
+            }) { [weak self, weak viewer] message in
+                guard let self, self.viewerSession === viewer else { return }
+                let state = try PresentationSignal.read(message)
+                if let current = self.viewerPresentation,
+                   current.room != state.room || current.participant != state.participant { return }
+                self.viewerPresentation = state
+            }
             viewer.controlHandoff.register(in: viewer.extensions, viewer: true, changed: { [weak self] in
                 guard let self else { return }
                 self.canvas.canControl = self.effectiveViewerCanControl
@@ -6250,6 +6387,12 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 self.recordDisconnect(reason)
                 let wasConnected = self.connected
+                if self.viewerInPresentation {
+                    self.stop(reason: reason)
+                    self.status = reason
+                    self.connectionError = reason
+                    return
+                }
                 if let account = self.accountAttempt {
                     let rejectedCache = !wasConnected && account.reusedCredential && viewer?.helloReceived != true
                     let crossAccount = account.serviceSession != nil
@@ -6953,7 +7096,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func refreshHostToolPermissions() {
         guard let tools = hostSession.tools, connected else { return }
-        var grants: SessionPermission = [.view, .chat, .systemSummary, .recording]
+        var grants: SessionPermission = hostSession.presentationID == nil ? [.view, .chat, .systemSummary, .recording] : [.view]
         if hostSession.canControl { grants.formUnion([.input, .power]) }
         if clipboardEnabled, usesInboundClipboard {
             grants.formUnion([.clipboardToHost, .clipboardToViewer])
@@ -6983,6 +7126,10 @@ final class DeskModel: ObservableObject, Identifiable {
     private func handleHost(_ message: Message, peer: Peer) throws {
         if try hostSession.extensions.receive(message, reply: { peer.send($0) }) {
             if message.kind == .capabilityOffer {
+                if let id = hostSession.connectionID,
+                   hostSession.extensions.capabilities?.negotiated.contains(.presentation) == true {
+                    try sendPresentationState(id, to: peer)
+                }
                 hostSession.reverseShare.negotiated()
                 hostSession.controlHandoff.negotiated()
                 hostSession.collaboration.negotiated()
@@ -7013,6 +7160,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                 }
             case .select:
+                guard hostSession.presentationID == nil else { return }
                 hostSession.displayUpdatesSubscribed = true
                 guard let requestID = control.id, let targetID = control.displayID else {
                     throw DeskError.invalid("显示器切换请求字段无效")
@@ -7033,6 +7181,7 @@ final class DeskModel: ObservableObject, Identifiable {
             guard request.operation == .request, hostSession.mediaPrepared else { throw DeskError.invalid("光标功能未协商") }
             applyHostCursorRequest(request, peer: peer)
         case .audioControl:
+            guard hostSession.presentationID == nil else { return }
             let request = try RemoteAudioControl.read(message.payload)
             guard request.operation == .request else { throw DeskError.invalid("远端音频控制方向无效") }
             applyHostAudioRequest(request, peer: peer)
@@ -7071,6 +7220,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             sendClipboard(to: peer)
         case .clipboardSettings:
+            guard hostSession.presentationID == nil else { return }
             let preference = try Wire.readJSON(ClipboardPreference.self, message.payload)
             guard let session = preference.session, clipboardSession == nil || clipboardSession == session else {
                 throw DeskError.invalid("剪贴板会话无效")
@@ -7088,6 +7238,7 @@ final class DeskModel: ObservableObject, Identifiable {
             let request = try Wire.readJSON(StreamSettingsRequest.self, message.payload)
             applyHostVideoSettings(request, peer: peer)
         case .qualityProbeControl:
+            guard hostSession.presentationID == nil else { return }
             let control = try QualityProbeControl.read(message.payload)
             hostSession.qualityProbeRequested = true
             if control.enabled, !hostSession.qualityProbeActive {
@@ -7232,6 +7383,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             connectionDiagnostics?.anonymousExport?.connected(hello: hello)
             viewerSession.helloReceived = true
+            viewerInPresentation = hello.presentationV1 == true
             canvas.setAccessibilityElement(true)
             canvas.setAccessibilityLabel(hello.organizationWatermark == true ? "远端画面，带组织会话水印" : "远端画面")
             if let offer = viewerSession.extensions.beginViewer(
@@ -8914,7 +9066,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func hostVideoBudget(_ settings: StreamSettings, keepingDisplay: Bool = false) -> StreamSettings {
-        guard hostParent != nil || hostSession.keepsDisplay || keepingDisplay else { return settings }
+        guard hostParent != nil || hostSession.presentationID != nil || hostSession.keepsDisplay || keepingDisplay else { return settings }
         return StreamSettings(longestEdge: min(settings.longestEdge, 1920),
                               framesPerSecond: min(settings.framesPerSecond, 30),
                               megabits: min(settings.megabits, 6))
@@ -9056,7 +9208,8 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func scheduleHostDisplayHotUpdate(targetDisplayID: UInt32?, requestID: UUID?, peer: Peer, keepDisplay: Bool = false) {
         let host = hostSession
-        guard let streamer = host.streamer, let currentState = activeVideoState else { return }
+        guard host.presentationID == nil || targetDisplayID == nil || targetDisplayID == hostRoot.presentationRoom?.displayID,
+              let streamer = host.streamer, let currentState = activeVideoState else { return }
         if let requestID, host.displaySwitchRequestID == requestID { return }
         if host.displayTask != nil {
             if let requestID {
@@ -9660,6 +9813,11 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func restartHostAfterFailure(_ reason: String) {
+        if presentationRoom != nil {
+            stop(reason: reason)
+            status = reason
+            return
+        }
         let retry = hostingRequested
         recordDisconnect(reason)
         stop()
@@ -9703,10 +9861,12 @@ final class DeskModel: ObservableObject, Identifiable {
         if mode == .viewer { portMappings.stopAllMappings() }
         if mode == .host {
             setMappingHosting(false)
-            let resume = hostingRequested
+            let resume = hostingRequested && presentationRoom == nil
             if active || working { stop() }
             hostingRequested = resume
             if resume { status = "系统即将睡眠，唤醒后恢复共享" }
+        } else if viewerInPresentation {
+            stop(reason: "本机进入睡眠，已退出演示", exitFullScreen: false)
         } else if target != nil, active || working || reconnecting {
             let candidate = peer
             clearSession()
@@ -9823,7 +9983,10 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         root.deferredInboundLock = root.deferredInboundLock || lockAfterID
         if holdsInboundControl { root.trackInboundInputCleanup(for: oldHost) }
-        if let inboundID { root.inboundControl.leave(inboundID) }
+        if let inboundID {
+            if oldHost.presentationID != nil { root.presentationRoom?.remove(inboundID) }
+            else { root.inboundControl.leave(inboundID) }
+        }
         let lockNow = inboundID != nil && root.inboundControl.count == 0 && root.deferredInboundLock
         if lockNow { root.deferredInboundLock = false }
         oldHost.end(lockAfterSession: lockNow)
@@ -10007,6 +10170,8 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         hostSession = HostSession()
         viewerSession = ViewerSession()
+        viewerInPresentation = false
+        viewerPresentation = nil
         viewerSession.awaitingHostUpdate = oldViewer.awaitingHostUpdate
         supportsSessionPause = false
         pauseTransmission = SessionPauseTransmission(paused: idlePolicy.isPaused)
@@ -10098,7 +10263,8 @@ final class DeskModel: ObservableObject, Identifiable {
         recordDisconnect(reason)
         clearSession()
         status = active ? "\(reason) · 等待连接" : "共享已停止"
-        if notify { oldPeer.closeAfterSessionTermination(notify: session.terminationSubscribed) }
+        if session.presentationID != nil { oldPeer.close(SessionTermination.hostEndedReason, retryable: false) }
+        else if notify { oldPeer.closeAfterSessionTermination(notify: session.terminationSubscribed) }
         else { oldPeer.close(reason, retryable: false) }
     }
 
@@ -10134,7 +10300,12 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func stop(reason: String? = nil, exitFullScreen: Bool = true) {
         if let hostParent { hostParent.stop(reason: reason, exitFullScreen: exitFullScreen); return }
-        endOtherInboundSessions(reason: reason ?? "共享已停止")
+        if let pending = pendingPresentationApproval { finishPresentationApproval(pending.id, allow: false) }
+        endOtherInboundSessions(reason: reason ?? (presentationRoom == nil ? "共享已停止" : "演示已结束"))
+        if presentationRoom != nil {
+            closeHostSession(hostSession, reason: reason ?? "演示已结束", notify: true)
+            presentationRoom = nil
+        }
         managedMacRecovery.cancel()
         clearHostUpdateWait()
         let report: ConnectionDiagnosticReport?

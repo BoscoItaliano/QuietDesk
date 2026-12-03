@@ -88,6 +88,7 @@ final class HostSession {
     let startupDeadline = ConnectionStartupDeadline()
     var startupPhase = DiagnosticLog.StartupPhase.sessionPreparation
     var terminationSubscribed = false
+    var presentationID: UUID?
     var screenWall = false
     var connectionID: UUID?
     var inboundLabel = "控制端"
@@ -154,7 +155,7 @@ final class HostSession {
     }
 
     func permitsRemoteControl(locallyAllowed: Bool) -> Bool {
-        !screenWall && locallyAllowed && organizationPolicy?.denyControl != true
+        presentationID == nil && !screenWall && locallyAllowed && organizationPolicy?.denyControl != true
     }
 
     nonisolated func acceptsAuxiliary(key: PairingKey) -> Bool {

@@ -922,6 +922,18 @@
       "requires": "serialBridge + sessionPermissions + bilateral device consent for stream traffic",
       "max_payload_bytes": 1041,
       "example": "SessionSerialBridge.md"
+    },
+    {
+      "id": 76,
+      "swift": "presentation",
+      "rust": null,
+      "direction": "both",
+      "requires": "presentation capability + authenticated presentation membership",
+      "example": "Presentation.md",
+      "channels": [
+        "control"
+      ],
+      "max_payload_bytes": 128
     }
   ],
   "capabilities": [
@@ -1084,6 +1096,14 @@
       "direction": "both",
       "requires": "sessionPermissions + native serial approval UI",
       "example": "SessionSerialBridge.md"
+    },
+    {
+      "id": 21,
+      "swift": "presentation",
+      "rust": null,
+      "direction": "both",
+      "requires": "presentation capability + authenticated presentation membership",
+      "example": "Presentation.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",
@@ -1091,6 +1111,7 @@
     "source": "Sources/QuietDeskCore/Protocol.swift and windows/core/src/messages.rs",
     "encoding": "JSON object with unknown fields ignored",
     "swift": [
+      "presentationV1",
       "inputActions",
       "clipboardSync",
       "physicalFilePasteV1",

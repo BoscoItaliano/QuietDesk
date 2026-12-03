@@ -15,8 +15,12 @@ enum SessionRoleExchangeChecks {
         var forwardFrames: [VideoPacket] = []
         var failure: Error?
         var closeReason: String?
+        var heldFrame: (() -> Void)?
+        var holdNextFrame = false
+        var presentationState: PresentationSignal?
 
-        init(peer: Peer, role: ReverseShareConsent.Role, supportsReverse: Bool) {
+        init(peer: Peer, role: ReverseShareConsent.Role, supportsReverse: Bool,
+             presentation: ((PresentationSignal) throws -> Void)? = nil) {
             self.peer = peer
             consent = .init(role: role)
             extensions.registerOutbound(.sessionPermissions)
@@ -35,18 +39,32 @@ enum SessionRoleExchangeChecks {
                     reverseFrames.append(packet)
                 }
             }
+            if let presentation {
+                extensions.register(.presentation, requiring: .presentation, consent: {
+                    .init(hostAllows: true, viewerAllows: true)
+                }) { [weak self] message in
+                    let signal = try PresentationSignal.read(message)
+                    try presentation(signal)
+                    self?.presentationState = signal
+                }
+            }
             if role == .originalHost { extensions.beginHost(advertised: true) }
         }
 
         func start(viewer: Bool) {
-            peer.onMessage = { [weak self] message in
+            peer.onMessageHandled = { [weak self] message, resume in
                 DispatchQueue.main.async {
-                    guard let self else { return }
+                    guard let self else { resume(); return }
+                    defer { if self.heldFrame == nil { resume() } }
                     do {
                         if try self.extensions.receive(message, reply: { self.peer.send($0) }) {
                             if message.kind == .capabilityOffer { self.negotiated = true }
                         } else if message.kind == .video {
                             self.forwardFrames.append(try VideoPacket.decode(message.payload))
+                            if self.holdNextFrame {
+                                self.holdNextFrame = false
+                                self.heldFrame = resume
+                            }
                         }
                     } catch { self.failure = error }
                 }
@@ -124,6 +142,118 @@ enum SessionRoleExchangeChecks {
             if let failure = endpoint.failure { throw failure }
         }
         print("RWP-71 loopback passed: two independently authenticated peers, bilateral consent, decoded synthetic reverse image, stale and withdrawn frames dropped, legacy negotiation and removal isolation")
+    }
+
+    static func runPresentation() async throws {
+        let maximum = PresentationRoom.maximumViewers
+        precondition(InboundControlPolicy.maximumSessions == 3)
+        var room = PresentationRoom(displayID: 42)
+        let roomID = room.id
+        let key = try PairingKey.generate()
+        let parameters = SecureTransport.parameters(key: key)
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        var hosts: [(id: UUID, endpoint: Endpoint, media: MediaSession)] = []
+        var viewers: [Endpoint] = []
+        var ready = false
+        var rejected: Peer?
+        var failures: [Error] = []
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { DispatchQueue.main.async { ready = true } }
+        }
+        listener.newConnectionHandler = { connection in
+            DispatchQueue.main.async {
+                let peer = Peer(connection: connection)
+                let participant = UUID()
+                guard room.admit(participant), let port = listener.port else {
+                    peer.onReady = { [weak peer] in peer?.close("fixture capacity", retryable: false) }
+                    rejected = peer
+                    peer.start()
+                    return
+                }
+                do {
+                    let endpoint = Endpoint(peer: peer, role: .originalHost, supportsReverse: false) { signal in
+                        if room.setHand(signal, from: participant) { peer.send(try signal.message()) }
+                    }
+                    let media = try MediaSession.host(control: peer, key: key, port: port.rawValue,
+                                                     settings: .init(), udpEnabled: false)
+                    hosts.append((participant, endpoint, media))
+                    endpoint.start(viewer: false)
+                    media.start()
+                } catch { failures.append(error) }
+            }
+        }
+        listener.start(queue: DispatchQueue(label: "checks.presentation.listener"))
+        defer {
+            listener.cancel()
+            rejected?.close()
+            for host in hosts { host.media.stop(); host.endpoint.peer.close() }
+            for viewer in viewers { viewer.peer.close() }
+        }
+        try await until { ready }
+        guard let port = listener.port else { throw DeskError.invalid("Missing presentation loopback port") }
+        for index in 0...maximum {
+            let conn = NWConnection(host: "127.0.0.1", port: port, using: SecureTransport.parameters(key: key))
+            let endpoint = Endpoint(peer: Peer(connection: conn), role: .originalViewer, supportsReverse: false) { _ in }
+            viewers.append(endpoint)
+            endpoint.start(viewer: true)
+            if index < maximum {
+                try await until { endpoint.negotiated && hosts.count == index + 1 }
+            } else {
+                try await until { endpoint.closeReason != nil }
+            }
+        }
+        precondition(room.viewers.count == 4 && viewers[maximum].forwardFrames.isEmpty)
+        if let error = failures.first { throw error }
+
+        let packet = try await syntheticVideo()
+        viewers[0].holdNextFrame = true
+        let initialStarted = SessionClock.uptime
+        for host in hosts { host.media.sendVideo(packet) }
+        try await until { viewers.prefix(maximum).allSatisfy { $0.forwardFrames.count == 1 } && viewers[0].heldFrame != nil }
+        let initialMilliseconds = Int((SessionClock.uptime - initialStarted) * 1_000)
+        try await decode(viewers[1].forwardFrames[0])
+        let isolatedStarted = SessionClock.uptime
+        for host in hosts { host.media.sendVideo(packet) }
+        try await until { viewers[1..<maximum].allSatisfy { $0.forwardFrames.count == 2 } }
+        let isolatedMilliseconds = Int((SessionClock.uptime - isolatedStarted) * 1_000)
+        precondition(viewers[0].forwardFrames.count == 1)
+
+        let participant = hosts[1].id
+        let accepted = PresentationSignal(room: roomID, participant: participant, raised: true)
+        viewers[1].peer.send(try PresentationSignal(room: UUID(), participant: participant, raised: true).message())
+        viewers[1].peer.send(try PresentationSignal(room: roomID, participant: hosts[2].id, raised: true).message())
+        viewers[1].peer.send(try accepted.message())
+        try await until { viewers[1].presentationState == accepted }
+        precondition(room.viewers.values.filter { $0 }.count == 1)
+
+        // Close one approved viewer while another viewer is still holding its receive queue.
+        room.remove(participant)
+        hosts[1].media.stop()
+        hosts[1].endpoint.peer.close(SessionTermination.hostEndedReason, retryable: false)
+        try await until { viewers[1].closeReason != nil }
+        let held = viewers[0].heldFrame
+        viewers[0].heldFrame = nil
+        held?()
+        try await until { viewers[0].forwardFrames.count == 2 }
+        let remaining = [0, 2, 3]
+        for host in hosts { host.media.sendVideo(packet) }
+        try await until { remaining.allSatisfy { viewers[$0].forwardFrames.count == 3 } }
+        precondition(viewers[1].forwardFrames.count == 2)
+        precondition(!room.setHand(accepted, from: participant))
+
+        // An identical participant ID in the next room still cannot apply a previous signal.
+        room = PresentationRoom(displayID: 42)
+        precondition(room.admit(participant) && !room.setHand(accepted, from: participant))
+        for index in remaining {
+            hosts[index].media.stop()
+            hosts[index].endpoint.peer.close(SessionTermination.hostEndedReason, retryable: false)
+        }
+        try await until { remaining.allSatisfy { viewers[$0].closeReason != nil } }
+        for host in hosts { host.media.sendVideo(packet) }
+        precondition(remaining.allSatisfy { viewers[$0].forwardFrames.count == 3 })
+        print("RWP-97 loopback delivery including polling: four viewers \(initialMilliseconds) ms, three while one stalls \(isolatedMilliseconds) ms")
+        print("RWP-97 TLS loopback passed: four distinct viewers, fifth refused, delayed consumer isolated, synthetic H.264 decoded, late hand data rejected, removal and host stop closed old links")
     }
 
     private static func openLink(code: String, supportsReverse: Bool) async throws -> (Endpoint, Endpoint) {

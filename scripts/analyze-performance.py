@@ -100,6 +100,7 @@ MESSAGE_KINDS = {
     73: "reverseShareControl",
     74: "reverseShareVideo",
     75: "serialBridge",
+    76: "presentation",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

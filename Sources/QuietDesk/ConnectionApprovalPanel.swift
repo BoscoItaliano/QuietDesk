@@ -9,6 +9,7 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
     private enum Prompt {
         case manual(deviceName: String, verificationNumber: String)
         case screenWall(deviceName: String, deviceID: Int)
+        case presentation(viewer: String)
         case account(deviceName: String, deviceID: AccountAddress)
         case organization(deviceName: String, deviceID: AccountAddress, policy: OrganizationSessionPolicy?)
         case idConnect(deviceName: String, account: String, deviceID: AccountAddress, visitActions: AccountIDVisitActions?)
@@ -16,9 +17,17 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
         var height: CGFloat {
             switch self {
             case .manual: 260
-            case .account, .screenWall: 205
+            case .account, .screenWall, .presentation: 205
             case .organization(_, _, let policy): 228 + CGFloat(policy?.sources.count ?? 0) * 32
             case .idConnect(_, _, _, let actions): actions == nil ? 224 : 302
+            }
+        }
+
+        var permissionTitle: String {
+            switch self {
+            case .manual: QuietDeskText.text("同意并信任")
+            case .presentation: QuietDeskText.text("批准加入演示")
+            default: QuietDeskText.text("同意连接")
             }
         }
 
@@ -34,6 +43,10 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
 
     convenience init(deviceName: String, verificationNumber: String, onDecision: @escaping (Bool) -> Void) {
         self.init(prompt: .manual(deviceName: deviceName, verificationNumber: verificationNumber)) { onDecision($0 != .deny) }
+    }
+
+    convenience init(presentationViewer: String, onDecision: @escaping (Bool) -> Void) {
+        self.init(prompt: .presentation(viewer: presentationViewer)) { onDecision($0 == .allow) }
     }
 
     convenience init(screenWallDeviceName: String, deviceID: Int, onDecision: @escaping (Bool) -> Void) {
@@ -164,6 +177,10 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
                     .foregroundStyle(.secondary)
                 Text("本次只共享缩略画面。可随时在「本机共享」断开。")
                     .foregroundStyle(.secondary)
+            case .presentation(let viewer):
+                Text("「\(viewer)」请求加入本次演示。").font(.headline)
+                Text("批准后，这位参加者可以观看所选显示器。发言和反向共享各自需要授权。")
+                    .foregroundStyle(.secondary)
             case .account(let name, let id):
                 Text(QuietDeskText.format("「%@」（%@）请求连接此设备。它与此设备登录了同一账号。", name, id.displayName))
                     .foregroundStyle(DeskPalette.secondary)
@@ -214,7 +231,7 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
                     Button(QuietDeskText.text("同意并信任")) { decide(.trust) }.buttonStyle(DeskButtonStyle(.secondary)).disabled(blockRequest != nil)
                     Button(QuietDeskText.text("同意")) { decide(.allow) }.buttonStyle(DeskButtonStyle(.primary)).disabled(blockRequest != nil)
                 } else {
-                    Button(prompt.requiresPhysicalConfirmation ? QuietDeskText.text("同意连接") : QuietDeskText.text("同意并信任")) { decide(.allow) }
+                    Button(prompt.permissionTitle) { decide(.allow) }
                         .buttonStyle(DeskButtonStyle(.primary))
                 }
             }

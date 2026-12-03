@@ -659,6 +659,15 @@ struct DeskView: View {
         }
     }
 
+    @ViewBuilder private var presentationHandButton: some View {
+        if let participant = model.viewerPresentation {
+            FullScreenToolbarButton(title: participant.raised ? "放下手" : "举手",
+                                    symbol: participant.raised ? "hand.raised.fill" : "hand.raised") {
+                model.setPresentationHand(raised: !participant.raised)
+            }
+        }
+    }
+
     private var windowedSessionToolbar: some View {
         HStack(spacing: 8) {
             WindowedSessionToolbarGroup {
@@ -666,8 +675,12 @@ struct DeskView: View {
                 if model.supportsLiveSettings {
                     sessionQualityMenu.fullScreenToolbarMenu()
                 }
-                sessionInputMenu.fullScreenToolbarMenu()
-                sessionClipboardMenu.fullScreenToolbarMenu()
+                if model.viewerInPresentation {
+                    presentationHandButton
+                } else {
+                    sessionInputMenu.fullScreenToolbarMenu()
+                    sessionClipboardMenu.fullScreenToolbarMenu()
+                }
             }
             WindowedSessionToolbarGroup {
                 if model.supportsRemoteAudio {
@@ -701,9 +714,13 @@ struct DeskView: View {
                         endSession: endCurrentSessionAction
                     )
                 }
-                FullScreenToolbarButton(title: QuietDeskText.text("断开"), symbol: SessionToolAction.endSession.symbol(), destructive: true) {
-                    model.releaseControlForLocalUI()
-                    showEndSessionConfirmation = true
+                FullScreenToolbarButton(title: model.viewerInPresentation ? "退出演示" : QuietDeskText.text("断开"),
+                                        symbol: SessionToolAction.endSession.symbol(), destructive: true) {
+                    if model.viewerInPresentation { endCurrentSessionAction() }
+                    else {
+                        model.releaseControlForLocalUI()
+                        showEndSessionConfirmation = true
+                    }
                 }
                 .confirmationDialog(QuietDeskText.text("断开远程会话？"), isPresented: $showEndSessionConfirmation, titleVisibility: .visible) {
                     Button(QuietDeskText.text("断开连接"), role: .destructive, action: endCurrentSessionAction)
@@ -1128,13 +1145,15 @@ struct DeskView: View {
                     if model.supportsLiveSettings {
                         sessionQualityMenu.fullScreenToolbarMenu()
                     }
+                    if model.viewerInPresentation { presentationHandButton }
                     FullScreenToolbarDivider()
                     FullScreenToolbarButton(title: SessionToolAction.fullScreen.title(fullScreen: true),
                                             symbol: SessionToolAction.fullScreen.symbol(fullScreen: true)) {
                         sessionAction { model.toggleFullScreen() }
                     }
-                    FullScreenToolbarButton(title: SessionToolAction.endSession.title(), symbol: SessionToolAction.endSession.symbol(),
-                                            destructive: true, action: endCurrentSessionAction)
+                    FullScreenToolbarButton(title: model.viewerInPresentation ? "退出演示" : SessionToolAction.endSession.title(),
+                                            symbol: SessionToolAction.endSession.symbol(), destructive: true,
+                                            action: endCurrentSessionAction)
                 }
                 .padding(.top, FullScreenToolbarReveal.toolbarTop)
                 .transition(.opacity)
