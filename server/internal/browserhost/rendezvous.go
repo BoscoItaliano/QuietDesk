@@ -131,8 +131,8 @@ func (s Service) Targets(ctx context.Context, account string) ([]Target, error) 
 	return targets, rows.Err()
 }
 
-func (s Service) Grant(ctx context.Context, account string, session []byte, route, ip string, revoke bool) (string, error) {
-	if !routeFormat.MatchString(route) {
+func (s Service) Grant(ctx context.Context, account string, session []byte, route, ip, operation string) (string, error) {
+	if !routeFormat.MatchString(route) || (operation != "grant" && operation != "revoke") {
 		return "", invalid()
 	}
 	now := s.Clock.Now().Unix()
@@ -146,7 +146,7 @@ func (s Service) Grant(ctx context.Context, account string, session []byte, rout
 			return requireRow(err)
 		}
 		action := "browser.device.revoke"
-		if revoke {
+		if operation == "revoke" {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM browser_host_sessions WHERE route=?`, route); err != nil {
 				return err
 			}

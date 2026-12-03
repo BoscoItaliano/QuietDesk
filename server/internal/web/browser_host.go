@@ -18,7 +18,7 @@ func (w *Web) browserTargets(response http.ResponseWriter, request *http.Request
 	page := Page{Title: locale.Text("title"), View: "browser", Session: session, ContentLanguage: locale.Tag}
 	if request.Method == http.MethodPost {
 		token, err := service.Grant(request.Context(), session.Account.ID, session.digest,
-			request.PostForm.Get("route"), w.ClientIP(request), request.PostForm.Get("action") == "revoke")
+			request.PostForm.Get("route"), w.ClientIP(request), request.PostForm.Get("action"))
 		if err != nil {
 			status, _ := displayError(err)
 			page.Problem = locale.grantError(err)

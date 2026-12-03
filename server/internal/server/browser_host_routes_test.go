@@ -76,6 +76,7 @@ func TestBrowserHostAccountScopeAndTicket(t *testing.T) {
 	}
 	grant(other, host.Route, "grant", wire.CodeExpired.HTTPStatus())
 	fail(t, otherDevice, "POST", wire.BrowserHostPath, host, wire.CodeExpired)
+	grant(browser, host.Route, "", http.StatusBadRequest)
 	token := grant(browser, host.Route, "grant", 200)
 	grant(browser, host.Route, "grant", http.StatusConflict)
 	offer := &wire.BrowserOffer{SDP: "test payload", MAC: strings.Repeat("x", 43)}
