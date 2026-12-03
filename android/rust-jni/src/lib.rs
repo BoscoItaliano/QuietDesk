@@ -405,6 +405,7 @@ enum BridgeCommand {
 }
 
 struct BridgeViewerPlatform {
+    account_round_trip: Option<quietdesk_core::route_history::RoundTripObserver>,
     collaboration: bool,
     capabilities: Vec<SessionCapability>,
     shared: Arc<ViewerBridgeSession>,
@@ -887,10 +888,12 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 "paused": paused,
                 "error": error,
             }),
-            ViewerEvent::RoundTrip(ms) => json!({
-                "event": "rtt",
-                "milliseconds": ms,
-            }),
+            ViewerEvent::RoundTrip(ms) => {
+                if let Some(observe) = &self.account_round_trip {
+                    observe(ms);
+                }
+                json!({"event": "rtt", "milliseconds": ms})
+            }
             ViewerEvent::ClipboardText(text) => json!({
                 "event": "clipboardText",
                 "text": text,
@@ -1990,6 +1993,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         guard.relay_bridge = relay_bridge.clone();
                     }
                     let mut platform = BridgeViewerPlatform {
+                        account_round_trip: account_route.as_ref().and_then(|route| route.round_trip_observer()),
                         collaboration,
                         capabilities: INTERACTIVE_CAPABILITIES.iter().copied().chain([
                             SessionCapability::Annotation,

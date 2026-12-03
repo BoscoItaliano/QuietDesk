@@ -359,12 +359,7 @@ impl ViewerTarget {
             return Err(DeskError::invalid("账号中继线路的目标设备不一致"));
         }
         let cutoff = self.peer_cutoff(target)?;
-        let first_proxy = routes.iter().position(requires_proxy).unwrap_or(routes.len());
-        let mut ordered = Vec::new();
-        if !self.proxy_fence.load(Ordering::Acquire) {
-            ordered.extend(self.history.ranked(routes[..first_proxy].iter().cloned().map(|route| (target, route))));
-        }
-        ordered.extend(self.history.ranked(routes[first_proxy..].iter().filter(|route| requires_proxy(route)).cloned().map(|route| (target, route))));
+        let ordered = self.history.ranked_account_routes(&routes, self.proxy_fence.load(Ordering::Acquire), requires_proxy, |route| (target, route.clone()));
         let mut failure = no_route();
         let mut old_host = !ordered.is_empty();
         let mut fallback = None;

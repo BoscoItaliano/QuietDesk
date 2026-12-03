@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::account::AccountRoute;
 use crate::error::DeskError;
 use crate::viewer::ViewerEnd;
 use serde::Serialize;
@@ -93,6 +94,31 @@ impl<K: Clone + PartialEq> History<K> {
         self.record(key, |value| value.failed = Some((Instant::now(), reason)));
     }
 
+    /// Rank endpoints inside each transport group in the order supplied by the account kernel.
+    pub fn ranked_account_routes(
+        &self,
+        routes: &[AccountRoute],
+        mut require_proxy: bool,
+        is_proxied: impl Fn(&AccountRoute) -> bool,
+        key: impl Fn(&AccountRoute) -> K,
+    ) -> Vec<(K, Reason)> {
+        let mut ranked = Vec::with_capacity(routes.len());
+        let groups = routes.chunk_by(|left, right| match (left, right) {
+            (AccountRoute::Line { line: left, .. }, AccountRoute::Line { line: right, .. }) => left == right,
+            (AccountRoute::Lan { .. }, AccountRoute::Lan { .. }) | (AccountRoute::Relay(_), AccountRoute::Relay(_)) => true,
+            _ => false,
+        });
+        for group in groups {
+            let proxied = is_proxied(&group[0]);
+            if require_proxy && !proxied {
+                continue;
+            }
+            require_proxy = proxied;
+            ranked.extend(self.ranked(group.iter().map(&key)));
+        }
+        ranked
+    }
+
     pub fn ranked(&self, candidates: impl IntoIterator<Item = K>) -> Vec<(K, Reason)> {
         let history = self.0.lock().unwrap();
         let mut scores: Vec<_> = candidates
@@ -148,5 +174,32 @@ impl<K: Clone + PartialEq> History<K> {
         if end.retryable && !end.host_ended && !end.local_stop {
             self.failed(key, Reason::Interrupted);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_measured_line_keeps_its_place_behind_new_lan_routes() {
+        let ip = std::net::Ipv4Addr::LOCALHOST.into();
+        let lan_a = AccountRoute::Lan { host: ip, port: 1 };
+        let lan_b = AccountRoute::Lan { host: ip, port: 2 };
+        let personal = AccountRoute::Line { line: "personal".into(), ip, port: 3 };
+        let platform = AccountRoute::Line { line: "platform".into(), ip, port: 4 };
+        let history = History::default();
+        history.connected(&platform, Duration::from_millis(1));
+        history.connected(&lan_b, Duration::from_millis(5));
+        let plan = [lan_a.clone(), lan_b.clone(), personal.clone(), platform.clone()];
+        let ranked = |proxy_required| {
+            history
+                .ranked_account_routes(&plan, proxy_required, |route| matches!(route, AccountRoute::Lan { .. }) && proxy_required, Clone::clone)
+                .into_iter()
+                .map(|(route, _)| route)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ranked(false), [lan_b.clone(), lan_a.clone(), personal, platform]);
+        assert_eq!(ranked(true), [lan_b, lan_a]);
     }
 }

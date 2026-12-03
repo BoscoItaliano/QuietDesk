@@ -331,6 +331,7 @@ async fn desktop(
     let (ack, mut decoded) = mpsc::unbounded_channel();
     session.shared.lock().unwrap().ack_sender = Some(ack);
     let mut platform = BridgeViewerPlatform {
+        account_round_trip: None,
         collaboration: false,
         capabilities: Vec::new(),
         #[cfg(target_os = "android")]

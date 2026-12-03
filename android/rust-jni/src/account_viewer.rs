@@ -14,7 +14,7 @@ use quietdesk_core::relay::{
     RelayCredential, RelayEndpoint, RelayPeerAssistMode, RelayTrust, RelayViewerBridge,
     RelayViewerConfig,
 };
-use quietdesk_core::route_history::{History, Reason};
+use quietdesk_core::route_history::{History, Reason, RoundTripObserver};
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
 use quietdesk_core::viewer::{ViewerEnd, read_initial_hello};
 use quietdesk_core::wire::Message;
@@ -109,6 +109,12 @@ impl AuthorizedRoute {
             "relay" => "relay",
             _ => "tailnet",
         }
+    }
+
+    pub fn round_trip_observer(&self) -> Option<RoundTripObserver> {
+        self.selection
+            .as_ref()
+            .map(|selection| selection.history.observe(selection.route.clone()))
     }
 
     pub fn ended(&self, end: &ViewerEnd) {
@@ -243,23 +249,12 @@ impl ViewerRoutes {
     }
 
     fn ranked(&self, routes: &[AccountRoute]) -> Vec<(AccountRoute, Reason)> {
-        let first_proxy = routes
-            .iter()
-            .position(requires_proxy)
-            .unwrap_or(routes.len());
-        let mut ordered = Vec::new();
-        if !self.proxy_fence.load(Ordering::Acquire) {
-            ordered.extend(self.history.ranked(routes[..first_proxy].iter().cloned()));
-        }
-        ordered.extend(
-            self.history.ranked(
-                routes[first_proxy..]
-                    .iter()
-                    .filter(|route| requires_proxy(route))
-                    .cloned(),
-            ),
-        );
-        ordered
+        self.history.ranked_account_routes(
+            routes,
+            self.proxy_fence.load(Ordering::Acquire),
+            requires_proxy,
+            Clone::clone,
+        )
     }
 }
 

@@ -349,13 +349,20 @@ final class MobileAccountRouteExecutor {
     private func ranked(_ routes: [AccountRoutePlan.Route], device: UUID, proxied: Bool)
         -> ([AccountRoutePlan.Route], DiagnosticRoute.SelectionReason) {
         let now = SessionClock.uptime
+        // The kernel orders LAN, personal lines, public lines and relay. Compare measurements
+        // only among endpoints at the same position in that transport policy.
+        var group = 0
         let scores = routes.enumerated().map { index, route in
+            if index > 0 {
+                let previous = routes[index - 1]
+                if previous.kind != route.kind || previous.line != route.line { group += 1 }
+            }
             let entry = quality[QualityKey(device: device, route: route, proxied: proxied)]
             let recent = entry.flatMap { now - $0.updated < 600 ? $0 : nil }
             let failed = recent?.failed.map { now - $0 < 60 } ?? false
             let score = recent?.connected.map { $0 + (recent?.roundTrip ?? 0) }
             let tier = failed ? 2 : (score == nil ? 1 : 0)
-            return (route: route, index: index, failed: failed, rank: (tier, score ?? .infinity, index))
+            return (route: route, index: index, failed: failed, rank: (group, tier, score ?? .infinity, index))
         }
         let sorted = scores.sorted { $0.rank < $1.rank }
         let reason: DiagnosticRoute.SelectionReason
