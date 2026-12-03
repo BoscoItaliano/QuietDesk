@@ -25,7 +25,7 @@
 - In the host's active sharing session, explicitly enable screenshot saving for that viewer. The viewer uses **Save Remote Screenshot** in the Remote Control menu or the existing Control–Command–S shortcut. The app checks the active window and its AVFoundation presented surface before opening the PNG save sheet. An organization view-only policy blocks the grant, and a required watermark is already part of the encoded host frame. macOS 14.4 is required for screenshot capture. The app remains compatible with macOS 14.0.
 - In a verified device-ID session, the host can allow one after-session note. The sender opens **Account → After-session notes** after a successful session. The server holds the note for the exact recipient installation and permits cancellation until the recipient explicitly opens it. Both parties can remove the server copy after delivery. The database expires grants and notes after seven days. Restore clears note bodies and closes restored grants. Temporary invites, organization sessions, and legacy pairing do not use this mailbox.
 - The existing per-device video quality selection remains the starting preference for a saved record. Keyboard settings now offer a device override for forwarding system shortcuts in windowed mode. Select the global setting to clear the override. Remove a device record to clear its saved preferences and favorite. Session windows can be grouped as native tabs from **Remote Control** while a session window has focus. Use the sidebar star to filter saved records.
-- Source inspection covered macOS canvas scaling and record-backed quality, Windows workspace keyboard and quality settings, and iOS pinch/zoom and device game-key profiles. Windows workspace support is tracked separately.
+- Source inspection covered macOS canvas scaling and record-backed quality, Windows workspace keyboard and quality settings, and iOS pinch/zoom and device game-key profiles. The Windows screenshot entry and its verification follow below.
 
 ## Evidence and rollback
 
@@ -40,3 +40,10 @@
 iOS/iPadOS 17.4 及以上的普通主控会话可从「连接详情 → 保存远端截图…」选择目标文件夹。Mac 主机须为该会话单独开启截图。仅观看者获得此授权后也可保存，键鼠仍受原有输入权限约束。组织只看策略会阻止主机授予截图。旧端或尚未确认实际呈现帧时，截图入口保持关闭。
 
 选择目录期间撤权、挂断、切换屏幕或退到后台会使本次保存失效。受管会话空闲锁定后，即使收到了解锁消息，仍要等新流实际呈现才能截图。PNG 保留主机已经烧录的水印。隔离 iPad 使用合成 TLS 对端和实际显示层复验了这些条件，也验证了取消和写入失败。真机、真实文件提供方和生产会话仍待验。[模拟器回归](../../../outputs/agent-roadmap/rwp-94/ios/fixture-run.log)
+
+
+## Windows 主控截图
+
+在会话窗口选「更多操作 → 保存远端截图…」，再在系统对话框选择 PNG 的保存位置。Mac 主机须单独授权截图。Windows 会向主机请求显示器与媒体流的对应关系，只导出经 Direct2D 确认呈现的画面。主机更换显示器、授予新的截图许可或锁定会话时，之前打开的保存操作会失效。键鼠控制仍需自己的授权。
+
+隔离 Wine 覆盖独立授权、原生对话框取消、PNG 像素与水印、旧流、迟到的显示声明和写入错误。实体 Mac 到 Windows 的完整保存流程、真实磁盘满和受管现场再认证仍待验证。[画布与保存](../../../outputs/agent-roadmap/rwp-94/windows/wine-screenshot.log) · [解码入口](../../../outputs/agent-roadmap/rwp-94/windows/wine-ingress.log)
