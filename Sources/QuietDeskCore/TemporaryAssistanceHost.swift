@@ -9,7 +9,8 @@ public final class TemporaryAssistanceHost {
     private var relay: RelayHostRegistration?
     private var peer: Peer?
     private var authenticated = false
-    private var capabilities = SessionCapabilities.host(local: [.sessionPermissions])
+    private var capabilities: SessionCapabilities
+    private let camera: Bool
     private var stopped = false
 
     public var onAdmitted: (() -> Void)?
@@ -18,7 +19,14 @@ public final class TemporaryAssistanceHost {
     public var onRelease: (() -> Void)?
     public var onAcknowledgement: ((UInt32) -> Void)?
 
-    public init(route: TemporaryAssistance.Route, hello: Hello, deadline: ContinuousClock.Instant) throws {
+    public var onCameraMessage: ((Message) throws -> Void)?
+    public var snapshot: SessionPermissionSnapshot { gate.snapshot }
+    public var collaborationAccess: CollaborationAccess { .init(capabilities) }
+
+    public init(route: TemporaryAssistance.Route, hello: Hello, deadline: ContinuousClock.Instant,
+                camera: Bool = false) throws {
+        self.camera = camera
+        capabilities = .host(local: camera ? CameraAssistance.capabilities.union([.sessionPermissions]) : [.sessionPermissions])
         self.hello = hello
         gate = SessionPermissionGate(binding: .init(sessionID: route.session, actorID: "technician", targetID: "guest"),
                                      permissions: .view, deadline: deadline)
@@ -62,10 +70,49 @@ public final class TemporaryAssistanceHost {
     public func renew(until deadline: ContinuousClock.Instant) -> Bool { gate.renew(until: deadline) }
 
     public func setControl(_ enabled: Bool) throws {
+        guard !camera else { return }
         let before = gate.snapshot.permissions
         let removed = gate.replace(enabled ? [.view, .input] : .view)
         if removed.contains(.input) { onRelease?() }
         if before != gate.snapshot.permissions { try publishPermissions() }
+    }
+
+    public func configureCamera(frozen: Bool, voice: Bool) throws {
+        guard camera else { return }
+        var permissions: SessionPermission = .view
+        let negotiated = capabilities.negotiated
+        if frozen && negotiated.contains(.annotation) { permissions.insert(.annotate) }
+        if voice && negotiated.contains(.talkToHost) { permissions.insert(.talkToHost) }
+        if voice && negotiated.contains(.talkToViewer) { permissions.insert(.talkToViewer) }
+        if gate.snapshot.permissions != permissions {
+            gate.replace(permissions)
+            try publishPermissions()
+        }
+    }
+
+    public func sendCameraMessage(_ message: Message, completion: ((Bool) -> Void)? = nil) {
+        let required: SessionPermission
+        switch message.kind {
+        case .cameraControl, .cameraJPEG: required = .view
+        default:
+            guard let permission = collaborationAccess.requiredPermission(for: message.kind, sending: true) else {
+                completion?(false)
+                return
+            }
+            required = permission
+        }
+        guard camera, let peer, let ticket = gate.authorize(required, for: gate.binding) else {
+            completion?(false)
+            return
+        }
+        if message.kind == .cameraControl {
+            // Ordered with permission snapshots and JPEGs, even when the revision changes.
+            peer.send(message, completion: completion)
+        } else {
+            peer.sendGuarded(message, committing: { [gate] commit in
+                if !gate.perform(ticket, requiring: required, commit) { completion?(false) }
+            }, completion: completion)
+        }
     }
 
     public func frameSender() -> (VideoPacket) -> Void {
@@ -138,6 +185,9 @@ public final class TemporaryAssistanceHost {
             guard let offer, capabilities.negotiated.contains(.sessionPermissions) else {
                 throw DeskError.invalid("技术员客户端不支持临时协助授权")
             }
+            guard !camera || capabilities.negotiated.contains(.localCamera) else {
+                throw DeskError.invalid("技术员客户端不支持现场摄像协助")
+            }
             peer.send(offer)
             try publishPermissions()
             onAdmitted?()
@@ -149,6 +199,9 @@ public final class TemporaryAssistanceHost {
             guard let inputTicket else { return }
             let input = try Wire.readJSON(RemoteInput.self, message.payload)
             try gate.perform(inputTicket, requiring: .input) { try onInput?(input) }
+        case .cameraControl, .annotationUpdate, .talkControl, .talkFrame:
+            guard camera, gate.snapshot.permissions.contains(.view) else { return }
+            try onCameraMessage?(message)
         case .releaseInput:
             onRelease?()
         default:

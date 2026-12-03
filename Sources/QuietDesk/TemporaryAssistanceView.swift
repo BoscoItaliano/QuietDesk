@@ -11,6 +11,8 @@ final class TemporaryAssistanceViewer: ObservableObject {
     @Published private(set) var viewing = false
     @Published private(set) var control = false
 
+    @Published private(set) var cameraMode = false
+    let camera = FieldCameraViewer()
     let canvas = RemoteCanvas(frame: .zero)
     private let account: AccountModel
     private let clock = ContinuousClock()
@@ -170,7 +172,7 @@ final class TemporaryAssistanceViewer: ObservableObject {
             return
         }
         guard let session else { return }
-        admission = .init(session: session)
+        admission = .init(session: session, extensions: CameraAssistance.capabilities)
         let candidate = Peer(connection: NWConnection(host: "127.0.0.1", port: endpoint,
             using: SecureTransport.parameters(key: key)), handshakeTimeout: 12)
         peer = candidate
@@ -221,12 +223,23 @@ final class TemporaryAssistanceViewer: ObservableObject {
             peer.send(offer)
         case .capabilityOffer:
             try admission?.acceptCapabilities(message)
+            if let admission, admission.negotiated.contains(.localCamera) {
+                cameraMode = true
+                status = "现场摄像协助已连接"
+                camera.connect(access: admission.collaborationAccess, send: { [weak peer] message, completion in
+                    guard let peer else { completion?(false); return }
+                    peer.send(message, completion: completion)
+                }, timedOut: { [weak self] in self?.finish("现场摄像头画面中断，协助已结束") })
+            }
         case .sessionPermissions:
             try admission?.acceptPermissions(message)
-            control = admission?.permissions.contains(.input) == true
+            camera.update(admission?.snapshot)
+            control = !cameraMode && admission?.permissions.contains(.input) == true
             canvas.canControl = control
             if viewing { showPermission() }
-        case .video where admission?.permissions.contains(.view) == true:
+        case .cameraControl, .cameraJPEG, .talkControl, .talkFrame:
+            if cameraMode { try camera.receive(message) }
+        case .video where !cameraMode && admission?.permissions.contains(.view) == true:
             _ = try data.receive(message)
         default: break
         }
@@ -237,12 +250,13 @@ final class TemporaryAssistanceViewer: ObservableObject {
     }
 
     private func desktopClosed(_ transportReason: String) {
+        let wasCamera = cameraMode
         closeDesktop()
         guard let id = runID, let invite else {
             finish(transportReason)
             return
         }
-        status = "连接已断开，正在结束协助…"
+        status = wasCamera ? "现场摄像头已停止，正在结束协助…" : "连接已断开，正在结束协助…"
         Task {
             // The relay may close before the guest's close action reaches the service.
             try? await Task.sleep(for: .milliseconds(350))
@@ -254,6 +268,8 @@ final class TemporaryAssistanceViewer: ObservableObject {
     }
 
     private func closeDesktop() {
+        camera.stop()
+        cameraMode = false
         let closing = peer
         peer = nil
         closing?.close()
@@ -317,9 +333,12 @@ struct TemporaryAssistanceView: View {
             if let code = viewer.invitationCode {
                 Text("通过你信任的渠道把协助码发给求助者。")
                 Text(code).font(.title3.monospaced()).textSelection(.enabled)
+                FieldAssistanceQRCode(code: code)
             }
             Text(viewer.status).accessibilityLabel(viewer.status)
-            if viewer.viewing {
+            if viewer.cameraMode {
+                FieldCameraViewerPane(camera: viewer.camera)
+            } else if viewer.viewing {
                 AssistCanvas(canvas: viewer.canvas)
                     .frame(minWidth: 640, minHeight: 380)
             }
