@@ -167,6 +167,22 @@ static gboolean request(Portal *p, Step step) {
     return !strcmp(path, p->request);
 }
 
+static gboolean unattended_kde_portal(Portal *p) {
+    // Plasma 5.27 can grant RemoteDesktop to an unsandboxed app without
+    // displaying the consent dialog. The frontend does not expose the backend
+    // build or provide a way to require that dialog.
+    const char *desktop = g_getenv("XDG_CURRENT_DESKTOP");
+    g_auto(GStrv) desktops = g_strsplit(desktop ? desktop : "", ":", -1);
+    for (char **name = desktops; *name; ++name)
+        if (!g_ascii_strcasecmp(*name, "KDE")) return TRUE;
+
+    g_autoptr(GVariant) result = call(p, DBUS, DBUS_PATH, DBUS, "NameHasOwner",
+        g_variant_new("(s)", "org.freedesktop.impl.portal.desktop.kde"), G_VARIANT_TYPE("(b)"));
+    gboolean owned = TRUE;
+    if (result) g_variant_get(result, "(b)", &owned);
+    return owned;
+}
+
 Portal *qd_portal_open(void) {
     Portal *p = g_new0(Portal, 1);
     p->fd = -1;
@@ -182,7 +198,8 @@ Portal *qd_portal_open(void) {
         g_variant_new("(s)", DESKTOP), G_VARIANT_TYPE("(s)"));
     if (!owner || !(sources & 3)) return p;
     g_variant_get(owner, "(s)", &p->owner);
-    p->devices = (sources & 1) ? property(p, REMOTE, "AvailableDeviceTypes") : 0;
+    if ((sources & 1) && !unattended_kde_portal(p))
+        p->devices = property(p, REMOTE, "AvailableDeviceTypes");
     p->response_signal = g_dbus_connection_signal_subscribe(p->bus, p->owner,
         "org.freedesktop.portal.Request", "Response", NULL, NULL, 0, receive_signal, p, NULL);
     p->closed_signal = g_dbus_connection_signal_subscribe(p->bus, p->owner, SESSION, "Closed",
@@ -198,6 +215,10 @@ int qd_portal_control(Portal *p) {
 }
 
 void qd_portal_start(Portal *p, int control) {
+    if (control && unattended_kde_portal(p)) {
+        p->failure = "This desktop does not require system consent for remote control";
+        return;
+    }
     p->control = control != 0;
     if (!request(p, CREATE)) p->failure = "The desktop did not open a sharing request";
 }
