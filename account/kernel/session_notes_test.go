@@ -44,7 +44,7 @@ func TestSessionNotesRejectsQueuedWriteAfterSameAccountRelogin(t *testing.T) {
 	}
 	req := wire.SessionNotesRequest{Action: "send", Session: "synthetic", Body: "queued synthetic draft"}
 	send := func(epoch *uint64) error {
-		_, err := k.SessionNotes(t.Context(), old.Server.URL, old.Account.ID, old.Device.UUID, epoch, req)
+		_, err := k.SessionNotesAtEpoch(t.Context(), old.Server.URL, old.Account.ID, old.Device.UUID, epoch, req)
 		return err
 	}
 	if err := send(&old.DirectoryEpoch); err != ErrNotLogged || writes.Load() != 0 {
@@ -55,7 +55,10 @@ func TestSessionNotesRejectsQueuedWriteAfterSameAccountRelogin(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if writes.Load() != 2 {
-		t.Fatalf("current and legacy calls must both reach the service, got %d", writes.Load())
+	if _, err := k.SessionNotes(t.Context(), old.Server.URL, old.Account.ID, old.Device.UUID, req); err != nil {
+		t.Fatal(err)
+	}
+	if writes.Load() != 3 {
+		t.Fatalf("the current login, an omitted epoch and the original Go API must each reach the service, got %d writes", writes.Load())
 	}
 }

@@ -268,7 +268,7 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		if err := read(request.Params, &params); err != nil {
 			return nil, err
 		}
-		return k.SessionNotes(ctx, params.Server, params.Account, params.Device, params.DirectoryEpoch, params.Request)
+		return k.SessionNotesAtEpoch(ctx, params.Server, params.Account, params.Device, params.DirectoryEpoch, params.Request)
 	case "account.addressBook.scope":
 		if err := read(request.Params, &struct{}{}); err != nil {
 			return nil, err
