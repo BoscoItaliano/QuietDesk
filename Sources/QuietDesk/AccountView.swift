@@ -260,7 +260,7 @@ struct AccountView: View {
             }.disabled(model.busy)
         }.accountCard()
 
-        if let scope = SessionNotesScope(state) {
+        if let scope = AccountSessionNotes(state) {
             SessionNotesView(model: model, scope: scope)
                 .id(scope)
                 .accountCard()

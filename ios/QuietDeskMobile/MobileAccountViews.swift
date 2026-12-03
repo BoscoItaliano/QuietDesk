@@ -414,6 +414,18 @@ struct MobileAccountSheet: View {
                 Button("网页管理") { run { openURL(try await account.webLink()) } }
                     .buttonStyle(MobileActionStyle()).disabled(busy || state.phase == .suspended)
             }
+            if let scope = AccountSessionNotes(state) {
+                NavigationLink {
+                    MobileSessionNotesView(account: account, scope: scope)
+                } label: {
+                    MobileEntryRow(title: "会后留言", subtitle: nil, symbol: "envelope",
+                                   available: true, accessory: "chevron.right")
+                }
+                .buttonStyle(.plain)
+                .mobileCard()
+                .accessibilityIdentifier("accountSessionNotes")
+                .id(scope)
+            }
             if state.phase == .loggedIn, state.server.features.temporaryAssist == true {
                 Button { showAssistance = true } label: {
                     MobileEntryRow(title: "临时协助", subtitle: nil, symbol: "person.crop.rectangle",
