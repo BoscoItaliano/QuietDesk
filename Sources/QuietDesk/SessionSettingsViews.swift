@@ -965,6 +965,18 @@ private struct CapsLockDetails: View {
                         .toggleStyle(.switch)
                         .controlSize(.small)
                 }
+                if model.canEditDeviceKeyboardPreset {
+                    Divider()
+                    DeskSettingsRow(title: "此设备的窗口快捷键") {
+                        Picker("此设备的窗口快捷键", selection: Binding<Bool?>(
+                            get: { model.keyboardShortcutOverride }, set: model.setDeviceKeyboardShortcutOverride
+                        )) {
+                            Text("使用全局设置").tag(Bool?.none)
+                            Text("转发给远端").tag(Bool?.some(true))
+                            Text("在本机执行").tag(Bool?.some(false))
+                        }.labelsHidden()
+                    }
+                }
                 Divider()
                 DeskSettingsRow(title: "释放控制 / 退出全屏") {
                     HStack(spacing: 8) {

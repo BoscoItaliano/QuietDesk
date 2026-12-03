@@ -219,12 +219,55 @@ final class DeskModel: ObservableObject, Identifiable {
         didSet {
             guard oldValue != systemShortcutsInWindow else { return }
             UserDefaults.standard.set(systemShortcutsInWindow, forKey: "systemShortcutsInWindow")
-            canvas.capturesSystemShortcutsInWindow = systemShortcutsInWindow
+            applyKeyboardShortcutOverride()
             for other in services.otherModels(excluding: self) where other.systemShortcutsInWindow != systemShortcutsInWindow {
                 other.systemShortcutsInWindow = systemShortcutsInWindow
             }
         }
     }
+    @Published private(set) var keyboardShortcutOverride: Bool?
+
+    private var keyboardPresetTarget: (record: UUID, scope: String)? {
+        guard let record = viewerSession.mappingRecordID ?? currentRecordID, activeRouteBenchmarkOverride == nil else { return nil }
+        if let attempt = accountAttempt {
+            let destination = attempt.destination
+            guard destination.teamDevice == nil, destination.matches(services.account.snapshot),
+                  let verifiedHost = attempt.cache?.host.uuid else { return nil }
+            return (record, "\(destination.accountID)/\(destination.installationID)/\(verifiedHost)/\(destination.serverURL)")
+        }
+        return (record, "local")
+    }
+
+    var canEditDeviceKeyboardPreset: Bool {
+        connected && keyboardPresetTarget != nil
+    }
+
+    func setDeviceKeyboardShortcutOverride(_ value: Bool?) {
+        guard let target = keyboardPresetTarget, connected else { return }
+        do {
+            try updateConnectionRecord(target.record) { record in
+                var presets = record.keyboardShortcutOverrides ?? [:]
+                presets[target.scope] = value
+                record.keyboardShortcutOverrides = presets.isEmpty ? nil : presets
+            }
+            reloadDeviceKeyboardPreset()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func reloadDeviceKeyboardPreset() {
+        if let target = keyboardPresetTarget {
+            let record = connections.first { $0.id == target.record }
+            keyboardShortcutOverride = record?.keyboardShortcutOverrides?[target.scope]
+        } else {
+            keyboardShortcutOverride = nil
+        }
+        applyKeyboardShortcutOverride()
+    }
+
+    private func applyKeyboardShortcutOverride() {
+        canvas.capturesSystemShortcutsInWindow = keyboardShortcutOverride ?? systemShortcutsInWindow
+    }
+
     @Published var mediaTCPOnly = UserDefaults.standard.bool(forKey: "mediaTCPOnly") {
         didSet { UserDefaults.standard.set(mediaTCPOnly, forKey: "mediaTCPOnly") }
     }
@@ -4273,6 +4316,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func reloadSavedConnections() {
         connections = ConnectionStore.load()
+        if connected { reloadDeviceKeyboardPreset() }
         if let selectedConnectionID, !connections.contains(where: { $0.id == selectedConnectionID }) {
             self.selectedConnectionID = nil
         }
@@ -6519,6 +6563,22 @@ final class DeskModel: ObservableObject, Identifiable {
         startLaunchedSession(launch)
     }
 
+    func setFavorite(_ id: UUID, enabled: Bool) {
+        do { try updateConnectionRecord(id) { $0.favorite = enabled ? true : nil } }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func updateConnectionRecord(_ id: UUID, _ mutate: (inout ConnectionRecord) -> Void) throws {
+        var records = ConnectionStore.load()
+        guard let index = records.firstIndex(where: { $0.id == id }) else {
+            throw DeskError.invalid("未找到设备记录")
+        }
+        mutate(&records[index])
+        try ConnectionStore.save(records)
+        connections = records
+        services.notifyConnectionsChanged(excluding: self)
+    }
+
     func renameConnection(id: UUID, to name: String) throws {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw DeskError.invalid("请输入设备名称") }
@@ -7273,6 +7333,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 pauseTransmission.choose(paused: true)
             }
             if freshFrameRequiredOnReconnect { pauseTransmission.requireFreshFrame() }
+            defer { reloadDeviceKeyboardPreset() }
             saveConnection(name: hello.name, remoteDeviceID: hello.deviceID,
                            remoteRelayDeviceID: hello.relayDeviceID, hostRelayNodeDigests: hello.relayNodeDigests)
             if activeRouteBenchmarkOverride == nil, hello.deviceIdentityExchange == true, let id = trafficHistoryStore.localDeviceID {
@@ -9934,6 +9995,8 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         dataChannel = nil
         if mode == .viewer, target != nil, sessionInputSuspended { freshFrameRequiredOnReconnect = true }
+        keyboardShortcutOverride = nil
+        applyKeyboardShortcutOverride()
         let oldViewer = viewerSession
         oldViewer.extensions.end()
         oldViewer.terminalPanel?.dismiss()
