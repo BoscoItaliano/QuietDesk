@@ -60,6 +60,7 @@ final class HostInputGate: @unchecked Sendable {
 final class HostSession {
     let extensions = AppleSessionExtensions()
     let collaboration = MacCollaboration()
+    let controlHandoff = MacControlHandoff()
     let camera = MacSessionCamera(source: AVSessionCameraSource())
     let pdfPrint = MacSessionPDFPrint(host: true)
     let terminal = MacInteractiveTerminal(host: true)
@@ -286,6 +287,7 @@ final class ViewerSession {
     var pendingPreset: (preset: SessionQualityPreset, settings: StreamSettings)?
     let extensions = AppleSessionExtensions()
     let collaboration = MacCollaboration()
+    let controlHandoff = MacControlHandoff()
     struct HostUpdateWait {
         let version: String
         let startedAt: TimeInterval

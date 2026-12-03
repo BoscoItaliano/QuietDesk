@@ -35,6 +35,8 @@ pub(super) const MENU_CLEAR_ANNOTATION: usize = 136;
 pub(super) const MENU_TALK: usize = 137;
 pub(super) const MENU_LISTEN: usize = 138;
 pub(super) const MENU_GAMEPAD: usize = 139;
+pub(super) const MENU_REQUEST_CONTROL: usize = 140;
+pub(super) const MENU_WITHDRAW_CONTROL: usize = 141;
 pub(super) const MENU_QUALITY: usize = 200;
 pub(super) const MENU_PRESET: usize = 210;
 pub(super) const MENU_DISPLAY: usize = 300;
@@ -172,6 +174,8 @@ impl Chrome {
             let clipboard = Popup::items(&[(MENU_SEND_CLIPBOARD, w!("发送本机剪贴板文字")), (MENU_REQUEST_CLIPBOARD, w!("获取远端剪贴板文字"))])?;
             let more = Popup::items(&[
                 (MENU_RELEASE, w!("释放控制\tCtrl+Alt+Esc")),
+                (MENU_REQUEST_CONTROL, w!("申请对方键鼠控制")),
+                (MENU_WITHDRAW_CONTROL, w!("撤回申请或交还控制")),
                 (MENU_RELATIVE_MOUSE, w!("相对鼠标")),
                 (MENU_GAMEPAD, w!("手柄转发（当前会话不可用）")),
                 (MENU_PORT_MAPPING, w!("TCP 端口映射…")),
@@ -356,7 +360,7 @@ impl Chrome {
                     let _ = ModifyMenuW(self.more.0, id as u32, MF_BYCOMMAND | MF_STRING, id, title);
                     self.more.set_item(id, enabled, selected);
                 }
-                MENU_RELATIVE_MOUSE | MENU_ANNOTATE | MENU_CLEAR_ANNOTATION | MENU_TALK | MENU_LISTEN => self.more.set_item(id, enabled, selected),
+                MENU_RELATIVE_MOUSE | MENU_ANNOTATE | MENU_CLEAR_ANNOTATION | MENU_TALK | MENU_LISTEN | MENU_REQUEST_CONTROL | MENU_WITHDRAW_CONTROL => self.more.set_item(id, enabled, selected),
                 MENU_REMOTE_AUDIO => {
                     let button = self.button(id);
                     let label = if selected { w!("关闭声音") } else { w!("开启声音") };

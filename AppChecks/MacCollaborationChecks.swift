@@ -11,6 +11,7 @@ struct MacCollaborationChecks {
             try await MacCollaborationTLS.run(portFile: portFile)
             return
         }
+        try checkControlHandoff()
         let first = try Participants()
         let second = try Participants()
         let point = CollaborationPoint(id: 0, x: 1234, y: 5678)
@@ -104,6 +105,41 @@ struct MacCollaborationChecks {
         first.viewerExtensions.end()
         precondition(!first.host.drawable && !first.viewer.drawable)
         print("Mac collaboration passed: independent viewers and directions, view-only drawing, clear, rebind, revoke, teardown, synthetic pen snapshots, and bidirectional decoded push-to-talk with release and focus loss")
+    }
+
+    @MainActor
+    private static func checkControlHandoff() throws {
+        let hostExtensions = AppleSessionExtensions(), viewerExtensions = AppleSessionExtensions()
+        let host = MacControlHandoff(), viewer = MacControlHandoff()
+        var fromHost: [Message] = [], fromViewer: [Message] = []
+        var released = 0
+        host.register(in: hostExtensions, viewer: false, changed: {}, withdrawn: { released += 1 }) { fromHost.append($0) }
+        viewer.register(in: viewerExtensions, viewer: true, changed: {}, withdrawn: {}) { fromViewer.append($0) }
+        hostExtensions.registerOutbound(.sessionPermissions)
+        viewerExtensions.registerOutbound(.sessionPermissions)
+        hostExtensions.beginHost(advertised: true)
+        guard let offer = viewerExtensions.beginViewer(hostAdvertised: true) else { preconditionFailure() }
+        _ = try hostExtensions.receive(offer) { fromHost.append($0) }
+        _ = try viewerExtensions.receive(fromHost.removeFirst()) { _ in }
+        host.negotiated()
+        viewer.negotiated()
+
+        let current = UUID(), candidate = UUID(), other = UUID()
+        var policy = InboundControlPolicy()
+        precondition(policy.join(current) && policy.join(candidate) && policy.join(other))
+        viewer.request()
+        _ = try hostExtensions.receive(fromViewer.removeFirst()) { _ in }
+        precondition(host.requested && policy.holder == current && !policy.grant(other))
+        policy.revoke()
+        precondition(policy.grant(candidate) && !policy.grant(other))
+        host.grant()
+        _ = try viewerExtensions.receive(fromHost.removeFirst()) { _ in }
+        precondition(!viewer.requested && !viewer.locallyWithdrawn)
+        viewer.withdraw()
+        _ = try hostExtensions.receive(fromViewer.removeFirst()) { _ in }
+        precondition(released == 1 && viewer.locallyWithdrawn && !host.requested)
+        viewer.request()
+        precondition(viewer.locallyWithdrawn)
     }
 
     @MainActor

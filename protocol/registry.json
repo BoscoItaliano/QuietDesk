@@ -874,6 +874,18 @@
       "requires": "participantPointers + sessionPermissions + annotate",
       "max_payload_bytes": 4096,
       "example": "Collaboration.md"
+    },
+    {
+      "id": 72,
+      "swift": "controlHandoff",
+      "rust": "ControlHandoff",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "controlHandoff + sessionPermissions",
+      "max_payload_bytes": 32,
+      "example": "Collaboration.md"
     }
   ],
   "capabilities": [
@@ -1003,6 +1015,14 @@
       "rust": null,
       "direction": "both",
       "requires": "sessionPermissions + annotation",
+      "example": "Collaboration.md"
+    },
+    {
+      "id": 17,
+      "swift": "controlHandoff",
+      "rust": "ControlHandoff",
+      "direction": "both",
+      "requires": "sessionPermissions + native control review UI",
       "example": "Collaboration.md"
     }
   ],

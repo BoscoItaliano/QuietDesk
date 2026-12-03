@@ -294,6 +294,9 @@ struct Canvas {
     tailnet_route: Option<TailnetRoute>,
     tools: Option<ViewerToolsRoute>,
     can_control: bool,
+    handoff_available: bool,
+    handoff_requested: bool,
+    handoff_withdrawn: bool,
     gamepad_access: Option<u64>,
     gamepad_enabled: bool,
     gamepads: ViewerDevices<windows::Gaming::Input::Gamepad>,
@@ -524,6 +527,9 @@ fn open_window(
             tailnet_route: None,
             tools: None,
             can_control: false,
+            handoff_available: false,
+            handoff_requested: false,
+            handoff_withdrawn: false,
             gamepad_access: None,
             gamepad_enabled: true,
             gamepads: ViewerDevices::default(),
@@ -844,6 +850,7 @@ impl Canvas {
         !self.marking
             && self.relative_mouse.is_none()
             && self.can_control
+            && !self.handoff_withdrawn
             && self.surface_target().is_some()
             && self.extension_tools.allowed(SessionPermission::INPUT | required)
     }
@@ -1010,6 +1017,8 @@ impl Canvas {
             (MENU_RELATIVE_MOUSE, self.relative_supported, self.relative_enabled),
             (MENU_AUTO_CLIPBOARD, self.supports_clipboard, self.mailbox.clipboard_enabled.load(Ordering::Relaxed)),
             (MENU_REMOTE_AUDIO, self.supports_audio && !self.audio_pending, self.audio_playing),
+            (MENU_REQUEST_CONTROL, self.handoff_available && !self.handoff_requested && (!self.can_control || self.handoff_withdrawn), false),
+            (MENU_WITHDRAW_CONTROL, self.handoff_available && (self.handoff_requested || (self.can_control && !self.handoff_withdrawn)), false),
             (MENU_ANNOTATE, self.annotation_target().is_some(), self.marking),
             (MENU_CLEAR_ANNOTATION, self.annotation_target().is_some(), false),
             (MENU_TALK, self.extension_tools.allowed(SessionPermission::TALK_TO_HOST), self.voice_out),
@@ -1200,6 +1209,7 @@ impl Canvas {
     fn controlling(&self) -> bool {
         self.connected
             && self.can_control
+            && !self.handoff_withdrawn
             && self.current_generation()
             && !self.closing
             && !self.attention.idle
@@ -1556,6 +1566,9 @@ impl Canvas {
             self.needs_display_binding = self.display_window.is_some();
             self.chrome.enable_button(TOOL_DISPLAY, false);
             self.can_control = false;
+            self.handoff_available = false;
+            self.handoff_requested = false;
+            self.handoff_withdrawn = false;
             self.extension_tools = Default::default();
             self.annotation_canvas = None;
             self.bound_canvas_size = None;
@@ -1760,6 +1773,12 @@ impl Canvas {
                 if self.can_forward_gamepads() {
                     self.gamepads.feedback(feedback, tokio::time::Instant::now(), gamepad::vibrate);
                 }
+            }
+            ViewerEvent::ControlHandoff { available, requested, withdrawn } => {
+                self.handoff_available = available;
+                self.handoff_requested = requested;
+                self.handoff_withdrawn = withdrawn;
+                self.update_input_menu();
             }
             ViewerEvent::Control(can_control) => {
                 self.can_control = can_control;
@@ -1974,6 +1993,21 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     current.voice_in = !current.voice_in;
                     current.send(ViewerCommand::ListenToVoice(current.voice_in));
                     current.set_status(if current.voice_in { "已开启接收远端语音" } else { "已关闭接收远端语音" });
+                }
+                return LRESULT(0);
+            }
+            if matches!(id, MENU_REQUEST_CONTROL | MENU_WITHDRAW_CONTROL) {
+                let current = &mut *canvas;
+                if current.handoff_available && current.connected && current.current_generation() && !current.closing {
+                    let request = id == MENU_REQUEST_CONTROL;
+                    if request {
+                        current.set_status("等待主持人批准控制交接");
+                    } else {
+                        current.handoff_withdrawn = true;
+                        current.release();
+                        current.set_status("已撤回控制申请或交还键鼠控制");
+                    }
+                    current.send(ViewerCommand::ControlHandoff { request });
                 }
                 return LRESULT(0);
             }

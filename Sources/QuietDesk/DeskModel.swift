@@ -458,7 +458,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var viewerViewOnlyLockedForLaunch = false
     private var displayOverviewActive = false
     var effectiveViewerCanControl: Bool {
-        !displayOverviewActive && canControl && !viewerViewOnlyLock && viewerPermits(.input) && !displaySwitchWorking && canvas.displayWindowReady
+        !displayOverviewActive && canControl && !viewerViewOnlyLock && !viewerSession.controlHandoff.locallyWithdrawn && viewerPermits(.input) && !displaySwitchWorking && canvas.displayWindowReady
     }
     var desktopActionUnavailableReason: String? {
         if !connected { return "连接后可选择远端桌面" }
@@ -709,7 +709,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func publishInboundSessions() {
         objectWillChange.send()
         let rows = inboundSessionRows
-        guard rows.count > 1 || inboundPanel != nil, !rows.isEmpty else {
+        guard rows.count > 1 || rows.contains(where: \.controlRequested) || inboundPanel != nil, !rows.isEmpty else {
             inboundPanel?.dismiss()
             inboundPanel = nil
             return
@@ -730,7 +730,9 @@ final class DeskModel: ObservableObject, Identifiable {
             let allowed = host.permitsRemoteControl(locallyAllowed: hostAllowsRemoteControl)
             return InboundSessionRow(id: id, name: host.inboundLabel,
                 selected: model.holdsInboundControl && allowed, controlling: host.canControl,
-                canSelect: model.connected && host.controlStatusSubscribed && allowed)
+                canSelect: model.connected && host.controlStatusSubscribed && allowed
+                    && (!host.controlHandoff.available || host.controlHandoff.requested),
+                controlRequested: host.controlHandoff.requested && !model.holdsInboundControl)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -752,10 +754,12 @@ final class DeskModel: ObservableObject, Identifiable {
             self.handoffTask = nil
             if let id, !self.inboundApprovalPending,
                let next = self.inboundSessions.first(where: { $0.hostSession.connectionID == id }),
+               self.inboundSessionRows.contains(where: { $0.id == id && $0.canSelect }),
                next.hostSession.permitsRemoteControl(locallyAllowed: self.hostAllowsRemoteControl),
                next.hostSession.inputGate.snapshot().closed == false,
                self.inboundControl.grant(id) {
                 next.refreshHostControl(accessibilityGranted: AXIsProcessTrusted(), refreshSharingStatus: true)
+                next.hostSession.controlHandoff.grant()
                 self.refreshInboundClipboard()
             }
             self.publishInboundSessions()
@@ -782,6 +786,7 @@ final class DeskModel: ObservableObject, Identifiable {
         if let previous { trackInboundInputCleanup(for: previous.hostSession) }
         inboundControl.revoke()
         if let previous {
+            previous.hostSession.controlHandoff.reset()
             if !previous.hostSession.canControl { previous.hostSession.suspendInput() }
             previous.refreshHostControl(accessibilityGranted: AXIsProcessTrusted(), refreshSharingStatus: true)
         }
@@ -3342,6 +3347,12 @@ final class DeskModel: ObservableObject, Identifiable {
                         owner.updateHostTerminalPanel(host)
                     }
                 }
+                host.controlHandoff.register(in: host.extensions, viewer: false, changed: { [weak owner] in
+                    owner?.hostRoot.publishInboundSessions()
+                }, withdrawn: { [weak owner] in
+                    guard let owner, owner.holdsInboundControl else { return }
+                    owner.hostRoot.revokeInboundControl()
+                }) { [weak candidate] in candidate?.send($0) }
                 host.collaboration.register(in: host.extensions) { [weak candidate] message, completion in
                     guard let candidate else { completion?(false); return }
                     candidate.send(message, completion: completion)
@@ -5677,6 +5688,16 @@ final class DeskModel: ObservableObject, Identifiable {
                 viewer?.tools.allows(.view) == true
             }) { [weak candidate] message in candidate?.send(message) }
             viewer.extensions.registerOutbound(.powerActionOutcome)
+            viewer.controlHandoff.register(in: viewer.extensions, viewer: true, changed: { [weak self] in
+                guard let self else { return }
+                self.canvas.canControl = self.effectiveViewerCanControl
+                self.canvas.usesCapsLockActions = self.capsLockRunning && self.capsLockEnabled
+                    && self.supportsInputActions && self.effectiveViewerCanControl && !self.sessionInputSuspended && !self.desktopActionWorking
+                self.objectWillChange.send()
+            }, withdrawn: { [weak self] in
+                self?.canvas.releaseControl()
+                self?.cancelRemoteTypedText()
+            }) { [weak candidate] in candidate?.send($0) }
             viewer.collaboration.register(in: viewer.extensions, viewer: true) { [weak candidate] message, completion in
                 guard let candidate else { completion?(false); return }
                 candidate.send(message, completion: completion)
@@ -6440,6 +6461,13 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     var hostAppliedPresetTitle: String? { hostSession.appliedPreset?.title }
+    var viewerControlHandoff: MacControlHandoff { viewerSession.controlHandoff }
+
+    func requestViewerControlHandoff() {
+        guard connected, !viewerViewOnlyLock, hasLocalDisplayConfirmation() else { return }
+        viewerControlHandoff.request()
+    }
+
     var viewerCollaboration: MacCollaboration { viewerSession.collaboration }
 
     func inboundCollaboration(_ id: UUID) -> MacCollaboration? {
@@ -6547,6 +6575,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func handleHost(_ message: Message, peer: Peer) throws {
         if try hostSession.extensions.receive(message, reply: { peer.send($0) }) {
             if message.kind == .capabilityOffer {
+                hostSession.controlHandoff.negotiated()
                 hostSession.collaboration.negotiated()
                 try hostSession.tools?.negotiated()
                 hostSession.pdfPrint.accessChanged()
@@ -6683,6 +6712,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func handleViewer(_ message: Message, peer: Peer) throws {
         if try viewerSession.extensions.receive(message, reply: { peer.send($0) }) {
             if message.kind == .capabilityOffer {
+                viewerSession.controlHandoff.negotiated()
                 viewerSession.collaboration.negotiated()
                 viewerTerminal.accessChanged()
             }

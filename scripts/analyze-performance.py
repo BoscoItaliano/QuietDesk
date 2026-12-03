@@ -96,6 +96,7 @@ MESSAGE_KINDS = {
     69: "gamepadState",
     70: "gamepadFeedback",
     71: "participantPointer",
+    72: "controlHandoff",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

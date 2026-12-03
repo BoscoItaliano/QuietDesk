@@ -7,9 +7,11 @@ struct InboundSessionRow: Identifiable {
     let selected: Bool
     let controlling: Bool
     let canSelect: Bool
+    let controlRequested: Bool
 
     var status: String {
         if controlling { return "持有控制权" }
+        if controlRequested { return "已申请键鼠控制 · 仅观看" }
         return selected ? "已指定 · 输入权限未生效" : "仅观看"
     }
 }
@@ -43,7 +45,7 @@ final class InboundSessionsPanel {
                         if row.selected {
                             Button("撤销控制") { select(nil) }.disabled(handoffPending)
                         } else if row.canSelect {
-                            Button("授予控制") { select(row.id) }.disabled(handoffPending)
+                            Button(row.controlRequested ? "批准控制交接" : "授予控制") { select(row.id) }.disabled(handoffPending)
                         }
                         Button("断开", role: .destructive) { disconnect(row.id) }
                             .accessibilityLabel("断开 \(row.name)")

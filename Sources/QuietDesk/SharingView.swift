@@ -252,7 +252,7 @@ struct SharingView: View {
                                 if session.selected {
                                     Button("撤销控制") { model.selectInboundController(nil) }
                                 } else if session.canSelect {
-                                    Button("授予控制") { model.selectInboundController(session.id) }
+                                    Button(session.controlRequested ? "批准控制交接" : "授予控制") { model.selectInboundController(session.id) }
                                 }
                                 if model.ownsSessionDisplayMode(session.id) {
                                     Button("恢复原显示模式") { model.cancelSessionDisplayMatch(session.id) }

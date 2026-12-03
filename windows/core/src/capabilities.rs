@@ -20,6 +20,7 @@ pub enum SessionCapability {
     LocalCamera = 12,
     SessionPDFPrint = 13,
     Gamepad = 15,
+    ControlHandoff = 17,
 }
 
 const MAXIMUM_CAPABILITY_OFFER_BYTES: usize = 128;

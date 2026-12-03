@@ -63,3 +63,15 @@ authenticated connection records. Host forwarding scopes updates to
 participants viewing the same display and restamps each delivery with that
 recipient's binding. Revocation, departure and a canvas change clear the
 pointer. Renderers also expire idle pointers after five seconds.
+
+## Control handoff
+
+Capability 17 and kind 72 are independent of presentation. The payload is one
+JSON string: the viewer sends `request` or `withdraw`, and the host sends
+`grant` or `reset`. A request records the viewer's willingness to operate;
+effective permission still comes from the current host permission snapshot
+and control status. An explicit local host decision revokes the old holder
+and releases input before assigning the new holder. Withdrawing disables
+local input immediately, and a new request after withdrawal waits for a
+fresh grant. The existing local handoff remains available for compatible
+older viewers that do not negotiate this lane.

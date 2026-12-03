@@ -76,6 +76,7 @@ pub enum MessageKind {
     TalkFrame = 63,
     GamepadState = 69,
     GamepadFeedback = 70,
+    ControlHandoff = 72,
 }
 
 impl MessageKind {
@@ -145,6 +146,7 @@ impl MessageKind {
             63 => Some(Self::TalkFrame),
             69 => Some(Self::GamepadState),
             70 => Some(Self::GamepadFeedback),
+            72 => Some(Self::ControlHandoff),
             _ => None,
         }
     }
