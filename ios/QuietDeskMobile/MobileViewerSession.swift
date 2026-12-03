@@ -107,9 +107,7 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var comparisonCode: String?
     @Published public private(set) var comparisonConfirmed = false
     @Published public private(set) var hostName: String = ""
-    @Published public private(set) var canControl: Bool = false {
-        didSet { if canControl != oldValue { screenshotEpoch &+= 1 } }
-    }
+    @Published public private(set) var canControl: Bool = false
     @Published public private(set) var videoWidth: Int = 1920
     @Published public private(set) var videoHeight: Int = 1080
     @Published public private(set) var appliedSettings: StreamSettings = .automaticLocalDefault
@@ -131,7 +129,6 @@ public final class MobileViewerSession: ObservableObject {
     }
     @Published public var viewOnly: Bool = false {
         didSet {
-            if viewOnly != oldValue { screenshotEpoch &+= 1 }
             if viewOnly {
                 releaseAllInputs()
             }
@@ -226,6 +223,8 @@ public final class MobileViewerSession: ObservableObject {
     private var pendingAudioRequestID: UUID?
     private var pendingDisplayRequestID: UUID?
     private var screenshotEpoch: UInt64 = 0
+    private var managedScreenshotLocked = false
+    private var lockedScreenshotStream: MediaStreamID?
     private var relayBridge: RelayViewerBridge?
     private var directProxy: OutboundProxy?
     private var activeDialHost: String = ""
@@ -362,12 +361,12 @@ public final class MobileViewerSession: ObservableObject {
     #if os(iOS)
     var screenshotContext: MobileScreenshotContext? {
         guard #available(iOS 17.4, *), assistanceInput == nil, hostPlatform == "macos",
-              effectiveCanControl, !remoteScreenLocked, pendingDisplayRequestID == nil,
+              phase == .connected, !isPaused, !isBackgrounded, !remoteScreenLocked, !managedScreenshotLocked, pendingDisplayRequestID == nil,
               tuning?.pending == nil, let permission = sessionTools.snapshot,
-              permission.permissions.contains([.view, .input, .screenshot]),
+              permission.permissions.contains([.view, .screenshot]),
               let display = selectedDisplayID, let geometry = collaborationGeometry,
               let canvas = geometry.canvasGeneration, let stream = geometry.canvasBinding?.stream,
-              let frame = presentedFrame, frame.stream == stream,
+              stream != lockedScreenshotStream, let frame = presentedFrame, frame.stream == stream,
               frame.width == geometry.width, frame.height == geometry.height,
               geometry.width == videoWidth, geometry.height == videoHeight else { return nil }
         let connection = mailbox.activeConnectionToken
@@ -1329,8 +1328,16 @@ public final class MobileViewerSession: ObservableObject {
             let extensions = AppleSessionExtensions()
             extensions.registerLegacy(.controlStatus) { [weak self] message in
                 let status = try Wire.readJSON(ControlStatus.self, message.payload)
-                self?.canControl = status.canControl
-                self?.refreshCollaboration()
+                guard let self else { return }
+                if let locked = status.managedIdleLocked, locked != self.managedScreenshotLocked {
+                    self.managedScreenshotLocked = locked
+                    self.screenshotEpoch &+= 1
+                    if locked {
+                        self.lockedScreenshotStream = self.collaborationGeometry?.canvasBinding?.stream ?? self.presentedFrame?.stream
+                    }
+                }
+                self.canControl = status.canControl
+                self.refreshCollaboration()
             }
             sessionTools.register(in: extensions, send: { [weak peer] in peer?.send($0) }) { [weak self] removed in
                 guard let self else { return }
@@ -2228,6 +2235,8 @@ public final class MobileViewerSession: ObservableObject {
         collaboration.disconnect()
         updateCollaborationGeometry(nil)
         presentedFrame = nil
+        managedScreenshotLocked = false
+        lockedScreenshotStream = nil
         newestCanvas = 0
         newestCanvasBinding = nil
         mailbox.retireConnection()
