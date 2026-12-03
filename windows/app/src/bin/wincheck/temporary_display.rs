@@ -135,28 +135,48 @@ mod native {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
-    // Each listening socket stands in for a process-owned device. No system display APIs are called.
-    fn create(address: std::net::SocketAddr) -> Result<TcpListener, String> {
-        TcpListener::bind(address).map_err(|error| error.to_string())
+    // A child can inherit another test’s open file until exec closes it.
+    static PROCESS_BOUNDARY: Mutex<()> = Mutex::new(());
+
+    // Each file lock stands in for a process-owned device.
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("quietdesk-rwp43-{}-{name}", std::process::id()));
+            File::create_new(&path).unwrap();
+            Self(path)
+        }
     }
 
-    fn unused_address() -> std::net::SocketAddr {
-        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn create(path: &Path) -> Result<File, String> {
+        let file = File::options().read(true).write(true).open(path).map_err(|error| error.to_string())?;
+        file.try_lock().map_err(|error| error.to_string())?;
+        Ok(file)
     }
 
     #[test]
     fn competing_console_cannot_acquire_and_release_allows_retry() {
-        let address = unused_address();
+        let _process_boundary = PROCESS_BOUNDARY.lock().unwrap();
+        let fixture = Fixture::new("competing");
+        let owner_path = fixture.0.clone();
         let (ready, started) = mpsc::channel();
         let (revoke, released) = mpsc::channel();
         let owner = std::thread::spawn(move || {
             with_device(
-                || create(address),
+                || create(&owner_path),
                 |_| Ok(()),
                 || {
                     ready.send(()).unwrap();
@@ -166,27 +186,29 @@ mod tests {
             )
         });
         started.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(with_device(|| create(address), |_| panic!("second device started"), || unreachable!()).is_err());
+        assert!(with_device(|| create(&fixture.0), |_| panic!("second device started"), || unreachable!()).is_err());
         revoke.send(()).unwrap();
         owner.join().unwrap().unwrap();
-        with_device(|| create(address), |_| Ok(()), || Ok(())).unwrap();
+        with_device(|| create(&fixture.0), |_| Ok(()), || Ok(())).unwrap();
     }
 
     #[test]
     fn failed_driver_start_closes_device_before_retry() {
-        let address = unused_address();
-        let result = with_device(|| create(address), |_| Err("missing backend".into()), || panic!("reported a missing driver as started"));
+        let _process_boundary = PROCESS_BOUNDARY.lock().unwrap();
+        let fixture = Fixture::new("startup");
+        let result = with_device(|| create(&fixture.0), |_| Err("missing backend".into()), || panic!("reported a missing driver as started"));
         assert_eq!(result.unwrap_err(), "missing backend");
-        with_device(|| create(address), |_| Ok(()), || Ok(())).unwrap();
+        with_device(|| create(&fixture.0), |_| Ok(()), || Ok(())).unwrap();
     }
 
     #[test]
     fn synthetic_process_exit_releases_exclusive_device() {
+        let _process_boundary = PROCESS_BOUNDARY.lock().unwrap();
         use std::io::{BufRead, BufReader};
-        let address = unused_address();
+        let fixture = Fixture::new("exit");
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", concat!(module_path!(), "::synthetic_device_child").split_once("::").unwrap().1, "--include-ignored", "--nocapture"])
-            .env("QUIETDESK_RWP43_SYNTHETIC_DEVICE", address.to_string())
+            .env("QUIETDESK_RWP43_SYNTHETIC_DEVICE", &fixture.0)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -201,20 +223,20 @@ mod tests {
             }
         });
         let observed = started.recv_timeout(Duration::from_secs(5));
-        let concurrent = create(address);
+        let concurrent = create(&fixture.0);
         child.kill().unwrap();
         child.wait().unwrap();
         observed.unwrap();
         assert!(concurrent.is_err());
-        with_device(|| create(address), |_| Ok(()), || Ok(())).unwrap();
+        with_device(|| create(&fixture.0), |_| Ok(()), || Ok(())).unwrap();
     }
 
     #[test]
     #[ignore = "child process of synthetic_process_exit_releases_exclusive_device"]
     fn synthetic_device_child() {
-        let address = std::env::var("QUIETDESK_RWP43_SYNTHETIC_DEVICE").unwrap().parse().unwrap();
+        let path = PathBuf::from(std::env::var_os("QUIETDESK_RWP43_SYNTHETIC_DEVICE").unwrap());
         with_device(
-            || create(address),
+            || create(&path),
             |_| Ok(()),
             || {
                 println!("SYNTHETIC_DEVICE_STARTED");

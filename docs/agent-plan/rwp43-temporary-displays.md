@@ -22,7 +22,7 @@ For rollback, release the helper and confirm that the output disappears. Remove 
 
 ## Evidence and remaining acceptance
 
-The isolated macOS 26.5.2 arm64 check uses an exclusive loopback listener as the backend resource. It checks lease acquisition, concurrent refusal, explicit revocation, release after a failed driver-start check, and resource recovery after killing the owning test process. The child process case checks OS ownership of a synthetic resource. The combined run passed three RWP-43 cases and six existing RWP-42 mode selection and restore cases. Reproduce the new tests without any live display or sharing by running the following from the repository root.
+The isolated macOS 26.5.2 arm64 check uses an exclusive temporary file lock as the backend resource. It checks lease acquisition, concurrent refusal, explicit revocation, release after a failed driver-start check, and resource recovery after killing the owning test process. The child process case checks OS ownership of a synthetic resource. The combined run passed three RWP-43 cases and six existing RWP-42 mode selection and restore cases. Reproduce the new tests without any live display or sharing by running the following from the repository root.
 
 ```sh
 mkdir -p work/rwp43
