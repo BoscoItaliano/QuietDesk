@@ -554,25 +554,14 @@ final class RemoteCanvas: NSView {
         if displayWindowReady, #available(macOS 14.4, *) { collaboration?.setCanvas(state.canvasGeneration ?? 0) }
     }
 
-    private var screenshotCandidates: [(frame: CVPixelBuffer, enqueuedAt: TimeInterval)] = []
+    private var screenshotCandidates = PresentedScreenshotFrames()
 
     func confirmedScreenshotFrame() -> CVPixelBuffer? {
         guard #available(macOS 14.4, *), displayWindowReady, !isHiddenOrHasHiddenAncestor,
               window?.isKeyWindow == true, window?.isVisible == true, window?.isMiniaturized == false,
               videoLayer.status == .rendering,
               let presented = videoLayer.sampleBufferRenderer.displayedPixelBuffer() else { return nil }
-        let now = SessionClock.uptime
-        return screenshotCandidates.contains {
-            now - $0.enqueuedAt < 3 && Self.matchesSurface($0.frame, presented)
-        } ? presented : nil
-    }
-
-    private static func matchesSurface(_ candidate: CVPixelBuffer, _ presented: CVPixelBuffer) -> Bool {
-        if candidate === presented { return true }
-        guard let first = CVPixelBufferGetIOSurface(candidate), let second = CVPixelBufferGetIOSurface(presented) else {
-            return false
-        }
-        return IOSurfaceGetID(first.takeUnretainedValue()) == IOSurfaceGetID(second.takeUnretainedValue())
+        return screenshotCandidates.confirmed(presented, now: SessionClock.uptime)
     }
 
     struct DisplayPreview {
@@ -594,7 +583,7 @@ final class RemoteCanvas: NSView {
     private func displayedPreviewCandidate(width: Int, height: Int) -> CVPixelBuffer? {
         guard let frame = videoLayer.sampleBufferRenderer.displayedPixelBuffer(),
               CVPixelBufferGetWidth(frame) == width, CVPixelBufferGetHeight(frame) == height else { return nil }
-        return annotationDisplayCandidates.contains { Self.matchesSurface($0, frame) } ? frame : nil
+        return annotationDisplayCandidates.contains { PresentedScreenshotFrames.matchesSurface($0, frame) } ? frame : nil
     }
 
     private var waitingForAnnotationPresentation: Bool {
@@ -1398,8 +1387,7 @@ final class RemoteCanvas: NSView {
             refreshCursorImage(forcePublish: true)
         }
         videoLayer.enqueue(sample)
-        screenshotCandidates.append((image, SessionClock.uptime))
-        if screenshotCandidates.count > 4 { screenshotCandidates.removeFirst() }
+        screenshotCandidates.append(image, at: SessionClock.uptime)
         if let codec = received.codec { onDecodedFormat?(hdr ? (useHDR ? .pq : .toneMappedPQ) : .sdr, codec) }
         displayedFrame = image
         if (requiresDisplayWindowBinding || annotationDeclaration != nil || collaboration?.surfaceAvailable == true), displayStream != nil {
