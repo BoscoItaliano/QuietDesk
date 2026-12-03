@@ -105,7 +105,7 @@ public final class DiagnosticExportRecorder: @unchecked Sendable {
         update {
             $0.controlRoute = route.control
             $0.mediaRoute = route.media
-            if let reason = route.selectionReason { $0.routeSelectionReason = reason }
+            $0.routeSelectionReason = route.selectionReason
         }
     }
 

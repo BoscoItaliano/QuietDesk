@@ -25,6 +25,9 @@ struct DiagnosticExportChecks {
         let export = DiagnosticExportRecorder.snapshot(platform: .macOS)
         try verify(export, expected: ["state", "controlRoute", "mediaRoute", "routeSelectionReason"])
         guard export.routeSelectionReason == .relayCapacityFallback else { throw CheckError.invalidExport }
+        recorder.route(DiagnosticRoute(control: .direct, media: .directTCP))
+        let reconnected = DiagnosticExportRecorder.snapshot(platform: .macOS)
+        try verify(reconnected, expected: ["state", "controlRoute", "mediaRoute"])
         let packet = try makePacket()
         let key = try PairingKey.generate()
         var measured = 0
