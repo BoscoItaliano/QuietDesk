@@ -272,7 +272,7 @@ def classify_path(path: str) -> tuple[frozenset[str], str]:
     # Explicitly ignored non-release files (docs, tests, local check runners, workflow itself)
     if normalized in IGNORED_EXACT_FILES or normalized.startswith(IGNORED_PREFIXES):
         return frozenset(), "non-release file"
-    if normalized.startswith("scripts/run-") and normalized.endswith("-checks.sh"):
+    if normalized.startswith("scripts/run-") and normalized.endswith(("-checks.sh", "-checks.py")):
         return frozenset(), "non-release check script"
 
     # Conservative fallback: unknown root/shared paths trigger all targets
