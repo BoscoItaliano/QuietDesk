@@ -58,6 +58,13 @@ func TestSessionNotesSignedOfflineDelivery(t *testing.T) {
 		wire.EndSessionRequest{Result: wire.SessionFailed}, http.StatusOK)
 	fail(t, viewer, http.MethodPost, wire.SessionNotesPath, request("send", failed, "synthetic failed session"), wire.CodeNotAllowed)
 
+	withdrawn := start()
+	call(host, request("allow", withdrawn, ""))
+	call(host, request("cancel", withdrawn, ""))
+	fail(t, host, http.MethodPost, wire.SessionNotesPath, request("allow", withdrawn, ""), wire.CodeNotAllowed)
+	end(withdrawn)
+	fail(t, viewer, http.MethodPost, wire.SessionNotesPath, request("send", withdrawn, "after withdrawal"), wire.CodeNotAllowed)
+
 	// Let presence expire before sending, then re-publish once the target comes back.
 	f.now.Add(int64((10 * time.Minute) / time.Second))
 	list := request("list", "", "")
