@@ -163,7 +163,8 @@ struct FileTransferSessionChecks {
         defer { manager.shutdown() }
         let approvals = ApprovalFixture()
         let host = FileTransferHost(scope: .directoryOnly(remote), traffic: traffic,
-                                    approveDistribution: { request, reply in approvals.record(request, reply) })
+                                    approveDistribution: { request, reply in approvals.record(request, reply) },
+                                    onDistributionApproved: { id, path in approvals.recordGrant(id, path) })
         ingress.replace(with: host)
         let source = local.appendingPathComponent("distribution.bin")
         traffic.setDesktopActive(false)
@@ -230,6 +231,9 @@ struct FileTransferSessionChecks {
         request.reply(destinations[0].path)
         let approvedPath = try await approved.value
         try require(approvedPath == destinations[0].path, "Mapping was not honored")
+        try await until("The host did not report its installed folder grant") {
+            approvals.grants[request.request.id] == approvedPath
+        }
         try await reject("Approved distribution could write to a sibling root") {
             _ = try await restricted.upload(id: UUID(), sourcePath: source.path, destinationDirectory: destinations[1].path,
                                             relativePath: "escape-sibling", expectedSize: UInt64(payload.count), expectedModifiedAt: nil)
@@ -335,12 +339,16 @@ private final class ApprovalFixture: @unchecked Sendable {
 
     private let lock = NSLock()
     private var pending: [Pending] = []
+    private var grantedPaths: [UUID: String] = [:]
 
+    var grants: [UUID: String] { lock.withLock { grantedPaths } }
     var count: Int { lock.withLock { pending.count } }
 
     func record(_ request: FileDistributionRequest, _ reply: @escaping @Sendable (String?) -> Void) {
         lock.withLock { pending.append(.init(request: request, reply: reply)) }
     }
+
+    func recordGrant(_ id: UUID, _ path: String) { lock.withLock { grantedPaths[id] = path } }
 
     func take() -> [Pending] {
         lock.withLock {

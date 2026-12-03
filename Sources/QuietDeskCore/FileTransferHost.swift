@@ -85,6 +85,7 @@ public final class FileTransferHost: @unchecked Sendable {
     private let files: FileTransferFileSystem
     private let traffic: PortMappingTraffic?
     private let approveDistribution: (@Sendable (FileDistributionRequest, @escaping @Sendable (String?) -> Void) -> Void)?
+    private let onDistributionApproved: (@Sendable (UUID, String) -> Void)?
     private let onDistributionClosed: (@Sendable (UUID) -> Void)?
     private let availableCapacity: (@Sendable (URL) -> UInt64?)?
     private let onActiveSessionsChanged: (@Sendable (Int) -> Void)?
@@ -98,6 +99,7 @@ public final class FileTransferHost: @unchecked Sendable {
     public init(scope: FileTransferAccessScope, hostName: String = ProcessInfo.processInfo.hostName,
                 traffic: PortMappingTraffic? = nil, availableCapacity: (@Sendable (URL) -> UInt64?)? = nil,
                 approveDistribution: (@Sendable (FileDistributionRequest, @escaping @Sendable (String?) -> Void) -> Void)? = nil,
+                onDistributionApproved: (@Sendable (UUID, String) -> Void)? = nil,
                 onDistributionClosed: (@Sendable (UUID) -> Void)? = nil,
                 onActiveSessionsChanged: (@Sendable (Int) -> Void)? = nil) {
         self.hostName = String(hostName.prefix(128))
@@ -106,6 +108,7 @@ public final class FileTransferHost: @unchecked Sendable {
         self.traffic = traffic
         self.availableCapacity = availableCapacity
         self.approveDistribution = approveDistribution
+        self.onDistributionApproved = onDistributionApproved
         self.onDistributionClosed = onDistributionClosed
         self.onActiveSessionsChanged = onActiveSessionsChanged
     }
@@ -333,6 +336,7 @@ public final class FileTransferHost: @unchecked Sendable {
                                                             availableCapacity: self.availableCapacity)
                         try self.send(.distributionApproved(requestID: id, destination: path), to: session)
                         session.approvedFiles = scoped
+                        self.onDistributionApproved?(request.id, path)
                     }
                 } catch { self.remove(session.id, reason: error.localizedDescription) }
             }

@@ -109,6 +109,7 @@ struct FileCenterView: View {
 
 struct FileDistributionApprovalsView: View {
     @ObservedObject var host: DeskModel
+    @State private var choosingDestination = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -125,21 +126,27 @@ struct FileDistributionApprovalsView: View {
                         }
                         Spacer()
                         if approval.respond != nil {
-                            Text("\(approval.request.itemCount) 项")
+                            Text("对方申报 \(approval.request.itemCount) 项")
                             Button("拒绝") { host.respondToDistribution(approval.id, path: nil) }
                             if let path = approval.request.destination {
                                 Button("批准到此文件夹") { host.respondToDistribution(approval.id, path: path) }
                             } else {
                                 Button("选择目录并批准…") {
+                                    choosingDestination = true
                                     Task { @MainActor in
+                                        defer { choosingDestination = false }
                                         if let folder = await chooseFileTransferFolder() {
                                             host.respondToDistribution(approval.id, path: folder.path)
                                         }
                                     }
                                 }
+                                .disabled(choosingDestination)
                             }
                         } else {
-                            Button("撤销批准") { host.revokeDistribution(approval.id) }
+                            if approval.approvedPath == nil { ProgressView().controlSize(.small) }
+                            Button(approval.approvedPath == nil ? "撤回" : "撤销批准") {
+                                host.revokeDistribution(approval.id)
+                            }
                         }
                     }
                     .padding(.vertical, 3)

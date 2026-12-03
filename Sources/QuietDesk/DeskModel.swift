@@ -147,10 +147,8 @@ final class DeskModel: ObservableObject, Identifiable {
     func respondToDistribution(_ id: UUID, path: String?) {
         guard let index = distributionApprovals.firstIndex(where: { $0.id == id }),
               let respond = distributionApprovals[index].respond else { return }
-        if let path {
-            distributionApprovals[index].approvedPath = path
-            distributionApprovals[index].respond = nil
-        } else { distributionApprovals.remove(at: index) }
+        if path != nil { distributionApprovals[index].respond = nil }
+        else { distributionApprovals.remove(at: index) }
         respond(path)
     }
 
@@ -2723,6 +2721,11 @@ final class DeskModel: ObservableObject, Identifiable {
             DispatchQueue.main.async {
                 guard let self, self.fileTransferHostGeneration == generation else { respond(nil); return }
                 self.distributionApprovals.append(.init(request: request, respond: respond))
+            }
+        }, onDistributionApproved: { [weak self] id, path in
+            DispatchQueue.main.async {
+                guard let self, let index = self.distributionApprovals.firstIndex(where: { $0.id == id }) else { return }
+                self.distributionApprovals[index].approvedPath = path
             }
         }, onDistributionClosed: { [weak self] id in
             DispatchQueue.main.async { self?.distributionApprovals.removeAll { $0.id == id } }

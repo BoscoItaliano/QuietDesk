@@ -261,9 +261,9 @@ public actor FileTransferClient {
     }
 
     private func checkRequestTimeout(_ id: UUID) {
-        if requests[id] != nil {
-            disconnect(.disconnected("文件浏览或清单操作超时", mayTryAlternateRoute: true))
-        }
+        guard let request = requests[id] else { return }
+        let reason = request.kind == .distribution ? "等待接收端批准超时" : "文件浏览或清单操作超时"
+        disconnect(.disconnected(reason, mayTryAlternateRoute: true))
     }
 
     private func requireRemote() throws {
