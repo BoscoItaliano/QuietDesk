@@ -18,6 +18,7 @@ use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUnini
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Interface, factory};
 
+use super::local_app::LaunchedApplication;
 use super::window_pixels::pack_window_rows;
 
 const BGRA: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
@@ -27,11 +28,20 @@ pub(super) struct WindowChoice {
     thread: u32,
     process: u32,
     title: String,
+    application: Option<Arc<LaunchedApplication>>,
 }
 
 impl WindowChoice {
     pub(super) fn title(&self) -> &str {
         &self.title
+    }
+
+    pub(super) fn restrict_to(&mut self, application: &Arc<LaunchedApplication>) -> bool {
+        if !application.owns(self.process) {
+            return false;
+        }
+        self.application = Some(application.clone());
+        true
     }
 
     fn hwnd(&self) -> HWND {
@@ -41,7 +51,7 @@ impl WindowChoice {
     fn still_visible(&self) -> bool {
         let mut process = 0;
         let thread = unsafe { GetWindowThreadProcessId(self.hwnd(), Some(&mut process)) };
-        thread == self.thread && process == self.process && visible(self.hwnd())
+        thread == self.thread && process == self.process && self.application.as_ref().is_none_or(|app| app.owns(process)) && visible(self.hwnd())
     }
 }
 
@@ -68,7 +78,13 @@ pub(super) fn choices(owner: HWND) -> Vec<WindowChoice> {
         let mut process = 0;
         let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
         if thread != 0 {
-            entries.push(WindowChoice { handle: window.0 as usize, thread, process, title: from_wide(&buffer).replace(char::is_control, " ") });
+            entries.push(WindowChoice {
+                handle: window.0 as usize,
+                thread,
+                process,
+                title: from_wide(&buffer).replace(char::is_control, " "),
+                application: None,
+            });
         }
         true.into()
     }
