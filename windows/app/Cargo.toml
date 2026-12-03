@@ -25,7 +25,13 @@ path = "src/bin/assist.rs"
 required-features = ["portable-assistance"]
 
 [features]
-portable-assistance = []
+portable-assistance = [
+    "windows/Graphics_Capture",
+    "windows/Graphics_DirectX_Direct3D11",
+    "windows/Win32_Graphics_Dwm",
+    "windows/Win32_System_WinRT_Direct3D11",
+    "windows/Win32_System_WinRT_Graphics_Capture",
+]
 
 # Console entry to the same platform code, for checks on Windows or under Wine. It is not packaged.
 [[bin]]
