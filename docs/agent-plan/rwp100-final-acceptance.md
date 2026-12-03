@@ -2,6 +2,8 @@
 
 首轮实现及原型核对基线为本地 main `c0fdb1ff`，版本 0.7.3（25）。本轮代表性用例在该提交执行。集成候选冻结于 `50eb15a2`，增量为发行路径分类及其测试。四端候选已完成同源构建和独立验包。macOS 主程序和两个助手通过 Universal 与临时签名校验，iOS 含 arm64 广播扩展，Windows 包含 x64/ARM64，Android 的两个测试 APK 均通过 16 KiB 对齐与 v3 签名校验。源码 ZIP 的 1,797 个文件逐项匹配。同一提交的 `scripts/run-all-checks.sh` 全量回归以 0 退出。[总回归摘要](../../outputs/agent-roadmap/base-50eb15a2/evidence/full-regression.txt) · [制品及校验](../../outputs/agent-roadmap/README.md)。历史四端同源包使用 `963f7b6f`，后续集成复验的黑洞 10 项及 `63359adc` 的损伤 11 项沿用 [RWP-69 的版本与日志记录](rwp69-foundation-acceptance.md)。旧包的签名、架构和源码校验仅适用于其标记的版本。
 
+补录后的产品候选为 `16e658ae`。macOS Universal 及求助版、iOS/iPadOS、两种 Windows 架构的普通安装器及便携包和求助包、Android 两种 APK、Linux 两种桌面 deb、浏览器控制器、账号服务、中继与源码均按该提交构建或归档。源码 ZIP 已核对 1,815 个条目。该提交的全量回归以 0 退出。Windows x64 普通安装器在隔离 Wine 通过安装和卸载；受管安装器的可信发布签名、系统打印面板及实体外设留待现场验收。[下载与各端运行记录](../../outputs/agent-roadmap/base-16e658ae/README.md) · [总回归](../../outputs/agent-roadmap/base-16e658ae/evidence/full-regression.txt) · [22 件制品的 SHA-256](../../outputs/agent-roadmap/base-16e658ae/SHA256SUMS.txt)
+
 - **找操作入口**　从[使用指南](../usage.md)进入日常远控，再按下表核查新功能的平台、方向、授权与测试边界。
 - **查基础能力**　[RWP-01 至 68 逐卡矩阵及 RWP-69 验收结论](rwp69-foundation-acceptance.md)包含桌面、移动、Linux、网页、账号服务、旧端兼容和发行门槛。
 - **查竞品与档位**　[公开出处和对应场景](rwp100-competitor-review.md)保留厂商原始链接。表中采用公开文档和 QuietDesk 的分范围证据，付费 SKU、同环境性能和真实运营条件均须另验。
