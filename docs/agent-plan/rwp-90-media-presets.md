@@ -39,11 +39,13 @@ The separate UDP impairment loopback decoded 241 of 241 frames at a measured cal
 
 ## Windows viewer
 
-The ordinary Windows viewer exposes Clear Office, High Refresh and Design Gradient in its existing quality menu. Clear Office requests up to 2560 pixels, 30 fps and 12 Mbps. High Refresh targets up to 2560 pixels, 120 fps and 30 Mbps, reducing the long edge to 1920 when the usable path tops out at 60 fps or below. Design Gradient requests up to 3840 pixels, 60 fps and 60 Mbps. The decoder budget, local display refresh, peer Hello flags and optional host encode ceiling constrain these requests. The current native decoder budget is 60 fps. Design Gradient offers HEVC Main10 PQ only after the local probe and the host profile agree. The Windows viewer decodes to 4:2:0 and tone maps PQ to SDR for presentation.
+The ordinary Windows viewer exposes Clear Office (办公细字), High Refresh (快速运动) and Design Gradient (设计渐变) in its quality menu. The fixed numerical options remain available. Clear Office requests up to 2560 pixels, 30 fps and 12 Mbps. High Refresh targets up to 2560 pixels, 120 fps and 30 Mbps, reducing the long edge to 1920 when the usable path tops out at 60 fps or below. Design Gradient requests up to 3840 pixels, 60 fps and 60 Mbps. The decoder budget, local display refresh, peer Hello flags and optional host encode ceiling constrain these requests. The current native decoder budget is 60 fps. Design Gradient offers HEVC Main10 PQ only after the local probe and the host profile agree. The Windows viewer decodes to 4:2:0 and tone maps PQ to SDR for presentation.
 
 The menu lists the last decoded picture, including its codec and color path, alongside the host's encoder frame-rate cap and bitrate target. The local refresh line comes from the window's current display mode. The audio line follows the playback-ready layout and shows a transition while audio is switching. Selecting a video scenario leaves the independent cursor and remote audio controls alone.
 
 The local device record retains a confirmed professional preference across reconnects. Rejection or disconnection before confirmation keeps the previous preference. Older devices with live quality controls receive compatible numeric settings. The preset identifier is sent when both endpoints have negotiated the existing capability. Sessions without live quality controls show the media feedback with quality changes disabled.
+
+The window updates its reconnect preference on confirmation. It persists a named preset only for the verified device. Reopening a saved connection sends the numeric settings immediately if required by the host, then supplies the preset identifier after both ends negotiate that capability. Choosing a scenario on another monitor reads the current display refresh budget. A failed display switch retains the last confirmed stream settings.
 
 ## Windows system-audio surround
 
