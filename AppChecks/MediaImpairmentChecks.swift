@@ -738,6 +738,16 @@ private struct MediaImpairmentChecks {
             try expect(!outcome.usedTCP && outcome.recoveries == 0 && outcome.decoded >= 250, "Jitter alone broke playback")
         }
 
+        var feedbackLoss = Scenario(name: "Lost UDP receipts do not restart video the viewer already decoded")
+        // Keep the 1024-byte challenge traffic and drop small DTLS feedback on the uplink.
+        feedbackLoss.uplink = Impairment(drop: { bytes, _ in bytes < 512 })
+        run(feedbackLoss) { outcome in
+            try expect(outcome.toHost.dropped >= 100, "The proxy did not suppress UDP feedback")
+            try expect(outcome.finalSettings == feedbackLoss.settings, "Feedback-only loss lowered the quality")
+            try expect(!outcome.usedTCP && outcome.recoveries == 0 && outcome.decoded >= 180,
+                       "Feedback-only loss restarted the UDP stream or broke playback")
+        }
+
         var stalledHost = Scenario(name: "A host scheduling stall during UDP preparation preserves playback")
         stalledHost.seconds = 6
         stalledHost.initialHostSchedulingStall = 0.5

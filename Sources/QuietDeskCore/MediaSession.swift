@@ -312,6 +312,10 @@ public final class MediaSession: @unchecked Sendable {
     private var decoding: Set<MediaFrameHeader> = []
     private var reassembledLocally: Set<MediaFrameHeader> = []
     private var reassembledAtPeer: Set<MediaFrameHeader> = []
+    private var pendingReliableDecodeReceipt: MediaFeedback?
+    private var lastReliableDecodeReceipt: MediaFrameHeader?
+    private var nextReliableDecodeReceiptAt: TimeInterval = 0
+    private var reliableDecodeReceiptInFlight = false
     private var originalSubmittedCounts: [MediaFrameHeader: Int] = [:]
     private var sampleStartedAt = SessionClock.now
     private var samplePackets = 0
@@ -722,7 +726,7 @@ public final class MediaSession: @unchecked Sendable {
             case .mediaFeedback:
                 guard auxiliary == nil else { throw DeskError.invalid("辅助通道不接受媒体反馈") }
                 guard side == .host, negotiated else { return }
-                receiveFeedback(try MediaFeedback.decode(message.payload))
+                receiveFeedback(try MediaFeedback.decode(message.payload), viaControl: true)
             default:
                 guard let auxiliary, auxiliary === bulkPeer, bulkBound, Self.isBulk(message.kind) else {
                     throw DeskError.invalid("辅助媒体通道消息无效")
@@ -1732,9 +1736,11 @@ public final class MediaSession: @unchecked Sendable {
         }
     }
 
-    private func receiveFeedback(_ feedback: MediaFeedback) {
+    private func receiveFeedback(_ feedback: MediaFeedback, viaControl: Bool = false) {
         guard feedback.header.stream == cache?.stream,
               let targetHeader = cache?.frameHeader(for: feedback.header.frameID) else { return }
+        let udp = (transaction?.stream == targetHeader.stream ? transaction?.path : active?.path) == .udp
+        if viaControl, udp, feedback.kind != .decoded { return }
         if feedback.kind == .decoded, feedback.header == targetHeader, targetHeader.isIDR, targetHeader.frameID == 1,
            transaction?.fast == true, transaction?.stream == targetHeader.stream {
             commitFastHostTransaction()
@@ -1760,7 +1766,8 @@ public final class MediaSession: @unchecked Sendable {
             deliverySentAt.removeValue(forKey: targetHeader)
             accepted = filtered
         }
-        if feedback.kind == .reassembled || feedback.kind == .decoded, let sent = deliverySentAt.removeValue(forKey: feedback.header) {
+        if !(viaControl && udp), feedback.kind == .reassembled || feedback.kind == .decoded,
+           let sent = deliverySentAt.removeValue(forKey: feedback.header) {
             deliveryEstimator.add(max(0, SessionClock.now - sent.at - sent.paced), at: SessionClock.now)
         }
         if feedback.kind == .reassembled, feedback.header == targetHeader,
@@ -1783,8 +1790,27 @@ public final class MediaSession: @unchecked Sendable {
     private func sendFeedback(_ feedback: MediaFeedback) {
         guard side == .viewer else { return }
         let path = transaction?.path ?? active?.path
-        if path == .udp { var data = Data([4]); data.append(feedback.encode()); sendDatagram(data) }
-        else { control.send(Message(.mediaFeedback, feedback.encode())) }
+        if path == .udp {
+            var data = Data([4]); data.append(feedback.encode()); sendDatagram(data)
+            if feedback.kind == .decoded, feedback.header != lastReliableDecodeReceipt {
+                pendingReliableDecodeReceipt = feedback
+            }
+        } else { control.send(Message(.mediaFeedback, feedback.encode())) }
+    }
+
+    private func sendReliableDecodeReceipt(now: TimeInterval) {
+        guard !reliableDecodeReceiptInFlight, let feedback = pendingReliableDecodeReceipt,
+              now >= nextReliableDecodeReceiptAt else { return }
+        pendingReliableDecodeReceipt = nil
+        guard feedback.header.stream == expectedStream, (transaction?.path ?? active?.path) == .udp else { return }
+        // UDP continues to carry per-frame feedback and repair requests. A delayed
+        // uplink cannot hide already decoded video from the sender's timeout.
+        lastReliableDecodeReceipt = feedback.header
+        nextReliableDecodeReceiptAt = now + 0.05
+        reliableDecodeReceiptInFlight = true
+        control.send(Message(.mediaFeedback, feedback.encode())) { [weak self] _ in
+            self?.queue.async { [weak self] in self?.reliableDecodeReceiptInFlight = false }
+        }
     }
 
     private func requestRecovery(mediaFailure: Bool = false) {
@@ -2122,6 +2148,7 @@ public final class MediaSession: @unchecked Sendable {
                 }
             }
             handleReceiveEvents(receiver?.poll() ?? [])
+            sendReliableDecodeReceipt(now: now)
             if now - sampleStartedAt >= 1 {
                 collectLoss()
                 let duration = min(5, now - sampleStartedAt)
