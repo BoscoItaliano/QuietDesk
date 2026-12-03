@@ -58,7 +58,7 @@
 | [RWP-38　授权的交互式终端](cards/RWP-38.md) | 桌面 | RWP-18 | Mac 对 Mac 系统 SSH 交互入口已合入，现场审批、撤销和租约通过隔离回环，真实双机待验 |
 | [RWP-39　HTTP CONNECT、SOCKS5 与线路诊断](cards/RWP-39.md) | 网络 | RWP-03 | 四端三类出站代理配置已合入，认证与必经代理隔离测试通过；真机凭据和切网待验 |
 | [RWP-40　看远端摄像头与 PDF 打印](cards/RWP-40.md) | 桌面 | RWP-18、RWP-33 | Mac 桌面端两项流程及 Universal 临时签名包已验，真实外设、系统面板与正式签名待验 |
-| [RWP-41　协作与会话工具联调](cards/RWP-41.md) | 质量 | RWP-32、RWP-34、RWP-35、RWP-36、RWP-37、RWP-38、RWP-39、RWP-40 | 开发中，多主控、仅看参与者和会话工具的组合验收 |
+| [RWP-41　协作与会话工具联调](cards/RWP-41.md) | 质量 | RWP-32、RWP-34、RWP-35、RWP-36、RWP-37、RWP-38、RWP-39、RWP-40 | 三参与者的部分组合已合入，摄像头握手后的撤权、交接及录制落盘正在复验 |
 
 ## D　显示、编解码与游戏
 
@@ -67,8 +67,8 @@
 | [RWP-42　远端显示模式匹配与无头可行性](cards/RWP-42.md) | 媒体 | RWP-01、RWP-03 | Mac 启动核对和 Windows 现场批准的临时模式已合入，强制退出、真实驱动及热插拔待验 |
 | [RWP-43　虚拟显示器与扩展屏](cards/RWP-43.md) | 媒体 | RWP-42、RWP-16 | Windows 本机临时设备验收入口已合入；签名驱动、真实无头与扩展桌面待验 |
 | [RWP-44　AV1 分平台编解码](cards/RWP-44.md) | 媒体 | RWP-10、RWP-03 | AV1 独立探测与回退已合入，跨语言码流及损坏帧专项已验；GPU 和手机真机待验 |
-| [RWP-45　10-bit HDR 与跨平台色彩](cards/RWP-45.md) | 媒体 | RWP-10、RWP-03 | 开发中，10-bit 色彩契约、HDR 能力与 SDR 回退 |
-| [RWP-46　手柄映射、多人和反馈](cards/RWP-46.md) | 外设 | RWP-33、RWP-16 | 待领取 |
+| [RWP-45　10-bit HDR 与跨平台色彩](cards/RWP-45.md) | 媒体 | RWP-10、RWP-03 | Apple Main10/P3/PQ、SDR 映射及回退已合入；Windows 接入中，实体 HDR 待验 |
+| [RWP-46　手柄映射、多人和反馈](cards/RWP-46.md) | 外设 | RWP-33、RWP-16 | 开发中，手柄状态、授权、释放与反馈 |
 
 ## E　组织与受管设备
 
@@ -90,21 +90,21 @@
 | [RWP-55　Linux 工程、打包与账号内核接入](cards/RWP-55.md) | Linux | RWP-01 | Linux 原生 CLI、账户桥与 amd64 deb 已合入；尝试联网需真实 Linux 验证 |
 | [RWP-56　Linux 原生主控](cards/RWP-56.md) | Linux | RWP-55 | Ubuntu ARM64 GNU ELF、桌面 deb 及 X11/Weston 的 TLS 首帧、控制撤销与会话结束已实测，amd64 桌面包和实机互通待验 |
 | [RWP-57　Linux X11 被控](cards/RWP-57.md) | Linux | RWP-55 | Ubuntu ARM64 的 X11 被控已合入，Xvfb 实测批准、降权、变分辨率与注销释放；物理席位待验 |
-| [RWP-58　Wayland 被控与恢复边界](cards/RWP-58.md) | Linux | RWP-55 | 开发中，系统门户授予的 Wayland 共享与停止 |
+| [RWP-58　Wayland 被控与恢复边界](cards/RWP-58.md) | Linux | RWP-55 | Wayland 门户被控已合入，GNOME/KDE 系统提示与合成门户回环已验，真机确认后采集待验 |
 | [RWP-59　浏览器端到端互通原型](cards/RWP-59.md) | Web | RWP-01 | 双浏览器原型已验；新版主机 WebRTC 配对方案已选定 |
 | [RWP-60　中继浏览器入口和短期网页设备](cards/RWP-60.md) | Web | RWP-59、RWP-04 | 新版主机配对、短期浏览器身份及账号会合已合并；生产 HTTPS、双公网待验 |
 | [RWP-61　网页主控首个闭环](cards/RWP-61.md) | Web | RWP-60 | 已合入，Chrome/WebKit 账号会话、持续键鼠和撤回已验；正式 Safari 与公网待验 |
 | [RWP-62　网页端文件、剪贴板与协作](cards/RWP-62.md) | Web | RWP-61、RWP-18 | 已合入，双浏览器通过逐项授权、文件中断与协作回环；系统采音和物理多屏待验 |
 | [RWP-63　iPhone/iPad 发起仅观看共享](cards/RWP-63.md) | 移动 | RWP-01、RWP-03 | 主动发起的 ReplayKit 仅观看共享已合入，模拟回环和扩展包已验，真实系统广播与签名待验 |
-| [RWP-64　新平台互通与可用性表](cards/RWP-64.md) | 质量 | RWP-56、RWP-57、RWP-58、RWP-62、RWP-63 | 待领取 |
+| [RWP-64　新平台互通与可用性表](cards/RWP-64.md) | 质量 | RWP-56、RWP-57、RWP-58、RWP-62、RWP-63 | 开发中，新平台实际可用组合与撤权联调 |
 
 ## G　工程、国际化与基础验收
 
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
 | [RWP-65　分拆 DeskModel 与观察范围](cards/RWP-65.md) | Apple | RWP-02、RWP-03 | 会话指标的观察范围已拆分，合成负载及多窗口回归通过；其余状态仍依原有拥有者管理 |
-| [RWP-66　Swift 严格并发与采集生命周期](cards/RWP-66.md) | Apple | RWP-65 | 开发中，严格并发与采集回调生命周期 |
-| [RWP-67　macOS、iOS 国际化与无障碍](cards/RWP-67.md) | Apple | RWP-02 | 待领取 |
+| [RWP-66　Swift 严格并发与采集生命周期](cards/RWP-66.md) | Apple | RWP-65 | 严格并发诊断与媒体停止、显示刷新、采集回调修复已合入，真实热插拔和其余告警待验 |
+| [RWP-67　macOS、iOS 国际化与无障碍](cards/RWP-67.md) | Apple | RWP-02 | 开发中，Apple 端本地化和无障碍关键流程 |
 | [RWP-68　Windows、Android、Web 国际化](cards/RWP-68.md) | 桌面 | RWP-18、RWP-62 | 待领取 |
 | [RWP-69　基础路线完整性与发布候选验收](cards/RWP-69.md) | 质量 | RWP-17、RWP-29、RWP-41、RWP-43、RWP-44、RWP-45、RWP-46、RWP-54、RWP-64、RWP-66、RWP-67、RWP-68 | 待领取 |
 
@@ -224,6 +224,9 @@
 - **57** 的 `71940fb8` 接入 X11 现场批准入口，`b988fcad` 修正跨平台锁屏和注销提示。Ubuntu ARM64/Xvfb 的隔离测试验证了 H.264 的 1024×768 和 800×600 两种实收画面，以及锁屏和注销时释放按键。实际用户席位切换和物理设备待验。[X11 验收](cards/RWP-57.md)
 
 - **38** 的 `cf8fb1c1` 复用设备所有者预先配置的系统 SSH 服务。被控端单独批准端口和租期，系统 Terminal 与 OpenSSH 处理主机身份和系统账号认证。隔离测试验证了撤销、关窗、断线及租约到期后的连接释放，日志只留起止。[配置与回退](../../protocol/InteractiveTerminal.md)
+
+- **45 / 66** 分别包含 `7cb3603e` 和 `82ac2a8a`，在 `2f581528` 组合。静止画面光标回退取当前采集实例及当前编码器的色彩模式。Apple HDR 的可用性与真实 HDR 屏幕表现分别验证，不能提供 10 位源时继续走原有 SDR 路径。[并发验收](rwp66-swift-concurrency.md)
+- **58** 的 `900399cc` 交付 Wayland 门户路径。GNOME 46 与 KDE 5.27 的真实测试抵达系统选择阶段；KDE 保留仅看。合成门户上的 PipeWire/TLS 回环覆盖撤权、锁屏和门户重启。真实桌面确认后的采集和输入仍待验。[矩阵](cards/RWP-58.md)
 
 ## 领取登记
 
