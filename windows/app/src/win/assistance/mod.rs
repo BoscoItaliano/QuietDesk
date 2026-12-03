@@ -1,4 +1,7 @@
 mod session;
+mod window_capture;
+mod window_host;
+mod window_pixels;
 
 use super::util::{from_wide, wide};
 use session::{Decision, Update};
@@ -6,10 +9,11 @@ use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
+use window_capture::WindowChoice;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -19,10 +23,12 @@ const CREATE: u16 = 2;
 const VIEW: u16 = 3;
 const CONTROL: u16 = 4;
 const END: u16 = 5;
+const VIEW_WINDOW: u16 = 6;
+const WINDOWS: u16 = 7;
 
 struct Session {
     decisions: mpsc::UnboundedSender<Decision>,
-    stop: watch::Sender<bool>,
+    stop: watch::Sender<Option<&'static str>>,
     updates: Receiver<Update>,
 }
 
@@ -33,6 +39,11 @@ struct Window {
     join: HWND,
     create: HWND,
     view: HWND,
+    view_window: HWND,
+    picker: HWND,
+    candidates: Option<Vec<WindowChoice>>,
+    window_mode: bool,
+    desktop_attempted: bool,
     control: HWND,
     end: HWND,
     status: HWND,
@@ -75,7 +86,59 @@ impl Window {
 
     fn choices(&self, view: bool, control: bool) {
         enabled(self.view, view);
+        enabled(self.view_window, view);
         enabled(self.control, control);
+    }
+
+    fn hide_picker(&mut self) {
+        self.candidates = None;
+        unsafe {
+            let _ = ShowWindow(self.picker, SW_HIDE);
+        }
+        label(self.view_window, "共享一个窗口…");
+    }
+
+    fn select_window(&mut self) -> Option<Decision> {
+        if let Some(entries) = &mut self.candidates {
+            let index = unsafe { SendMessageW(self.picker, CB_GETCURSEL, None, None) }.0 as usize;
+            if index >= entries.len() {
+                return None;
+            }
+            let selected = entries.swap_remove(index);
+            self.window_mode = true;
+            self.hide_picker();
+            self.choices(false, false);
+            label(self.status, "正在确认所选窗口…");
+            label(self.end, "停止共享");
+            return Some(Decision::ViewWindow { choice: selected, technician: self.technician.clone() });
+        }
+        let mut entries = window_capture::choices(self.window);
+        if entries.is_empty() {
+            self.stop_with("没有可共享的窗口，协助已结束。");
+            return None;
+        }
+        unsafe {
+            SendMessageW(self.picker, CB_RESETCONTENT, None, None);
+            entries.retain(|choice| {
+                let item = wide(choice.title());
+                SendMessageW(self.picker, CB_ADDSTRING, None, Some(LPARAM(item.as_ptr() as isize))).0 >= 0
+            });
+        }
+        if entries.is_empty() {
+            self.stop_with("无法显示可共享窗口，协助已结束。");
+            return None;
+        }
+        self.candidates = Some(entries);
+        label(self.status, &format!("技术员  {}\r\n请选择一个窗口并确认，仅允许观看。", self.technician));
+        self.choices(false, false);
+        label(self.view_window, "确认共享窗口");
+        label(self.end, "取消协助");
+        unsafe {
+            let _ = ShowWindow(self.picker, SW_SHOW);
+            let _ = SetFocus(Some(self.picker));
+            SendMessageW(self.picker, CB_SHOWDROPDOWN, Some(WPARAM(1)), None);
+        }
+        None
     }
 
     fn start(&mut self, joining: bool) {
@@ -86,7 +149,7 @@ impl Window {
             return;
         }
         let (decisions, inbox) = mpsc::unbounded_channel();
-        let (stop, stopping) = watch::channel(false);
+        let (stop, stopping) = watch::channel(None);
         let (ui, updates) = channel();
         let worker =
             std::thread::Builder::new().name("assistance".into()).spawn(move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -106,8 +169,13 @@ impl Window {
     }
 
     fn stop(&self) {
+        self.stop_with("已取消或结束协助");
+    }
+
+    fn stop_with(&self, reason: &'static str) {
         if let Some(session) = &self.session {
-            session.stop.send_replace(true);
+            session.stop.send_replace(Some(reason));
+            enabled(self.picker, false);
             self.choices(false, false);
             enabled(self.end, false);
             label(self.status, "正在结束协助…");
@@ -123,13 +191,16 @@ impl Window {
             return;
         }
         let Some(session) = &self.session else { return };
+        if self.window_mode && session.stop.borrow().is_none() && !window_capture::visible(self.window) {
+            self.stop_with("协助窗口已隐藏，共享已停止。");
+        }
         loop {
             let update = match session.updates.try_recv() {
                 Ok(update) => update,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Update::Finished("临时协助已停止。".into()),
             };
-            if *session.stop.borrow() && !matches!(update, Update::Finished(_)) {
+            if session.stop.borrow().is_some() && !matches!(update, Update::Finished(_)) {
                 continue;
             }
             match update {
@@ -138,17 +209,28 @@ impl Window {
                     label(self.code, &code);
                 }
                 Update::Confirm { technician, error } => {
+                    if self.candidates.is_some() || self.window_mode {
+                        if self.technician != technician {
+                            self.stop_with("技术员已更换，协助已结束。");
+                        }
+                        continue;
+                    }
+                    if self.desktop_attempted && error.is_none() {
+                        continue;
+                    }
                     self.technician = technician;
                     label(self.code, "");
                     let prompt = error.as_deref().unwrap_or("请先核对技术员身份，再选择是否允许观看。此时尚未共享。");
                     label(self.status, &format!("技术员  {}\r\n{prompt}", self.technician));
                     self.choices(true, false);
+                    enabled(self.view_window, !self.desktop_attempted);
                     label(self.end, "拒绝／结束");
                 }
                 Update::Connecting => {
                     self.choices(false, false);
-                    label(self.end, "结束协助");
-                    label(self.status, &format!("技术员  {}\r\n正在建立加密连接。", self.technician));
+                    label(self.end, if self.window_mode { "停止共享" } else { "结束协助" });
+                    let connecting = if self.window_mode { "正在连接，所选窗口仅允许观看。" } else { "正在建立加密连接。" };
+                    label(self.status, &format!("技术员  {}\r\n{connecting}", self.technician));
                 }
                 Update::Viewing(control) => {
                     self.live_control = Some(control);
@@ -157,9 +239,16 @@ impl Window {
                     let status = if control { "正在共享屏幕，已允许键鼠控制。" } else { "正在共享屏幕，仅允许观看。" };
                     label(self.status, &format!("技术员  {}\r\n{status}", self.technician));
                 }
+                Update::ViewingWindow(title) => {
+                    label(self.status, &format!("技术员  {}\r\n正在共享窗口（仅观看）\r\n{title}\r\n选择“停止共享”即可结束。", self.technician));
+                    label(self.end, "停止共享");
+                }
                 Update::Finished(reason) => {
-                    let completed = self.live_control.take().is_some() || !self.technician.is_empty() || *session.stop.borrow();
+                    let completed = self.live_control.take().is_some() || !self.technician.is_empty() || session.stop.borrow().is_some();
                     self.session = None;
+                    self.hide_picker();
+                    self.window_mode = false;
+                    self.desktop_attempted = false;
                     self.technician.clear();
                     self.choices(false, false);
                     self.idle(!completed);
@@ -182,13 +271,24 @@ impl Window {
     }
 
     fn action(&mut self, id: u16) {
-        if let Some(session) = &self.session {
+        if self.session.is_some() {
+            if id == VIEW_WINDOW && unsafe { IsWindowEnabled(self.view_window).as_bool() } {
+                if let Some(choice) = self.select_window() {
+                    let _ = self.session.as_ref().unwrap().decisions.send(choice);
+                }
+                return;
+            }
+            let session = self.session.as_ref().unwrap();
+            if session.stop.borrow().is_some() {
+                return;
+            }
             let choice = match id {
-                VIEW => {
+                VIEW if unsafe { IsWindowEnabled(self.view).as_bool() } => {
+                    self.desktop_attempted = true;
                     self.choices(false, false);
                     Decision::View
                 }
-                CONTROL => {
+                CONTROL if !self.window_mode && unsafe { IsWindowEnabled(self.control).as_bool() } => {
                     self.choices(false, false);
                     let Some(allowed) = self.live_control else { return };
                     Decision::SetControl(!allowed)
@@ -224,6 +324,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 };
                 match message {
                     WM_COMMAND if wparam.0 >> 16 == 0 => state.action(wparam.0 as u16),
+                    WM_COMMAND if wparam.0 as u16 == WINDOWS && state.candidates.is_some() => match (wparam.0 >> 16) as u32 {
+                        CBN_SELCHANGE => {
+                            let selected = unsafe { SendMessageW(state.picker, CB_GETCURSEL, None, None) }.0 >= 0;
+                            enabled(state.view_window, selected);
+                        }
+                        CBN_SELENDCANCEL => state.stop(),
+                        _ => {}
+                    },
                     WM_TIMER => state.tick(),
                     WM_CLOSE if state.session.is_some() => {
                         state.exit_requested = true;
@@ -277,7 +385,7 @@ fn launch() -> windows::core::Result<()> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             545,
-            357,
+            408,
             None,
             None,
             Some(module),
@@ -311,10 +419,22 @@ fn launch() -> windows::core::Result<()> {
         let button = |title, x, y, width, id| child(w!("BUTTON"), title, WS_TABSTOP, x, y, width, 29, id);
         let join = button(w!("领取邀请"), 20, 137, 126, JOIN)?;
         let create = button(w!("生成协助码"), 155, 137, 126, CREATE)?;
-        let status = child(w!("STATIC"), w!("打开技术员的邀请，或生成一个协助码。"), static_style, 20, 182, 490, 74, 0)?;
-        let view = button(w!("仅允许观看"), 20, 264, 106, VIEW)?;
-        let control = button(w!("允许键鼠控制"), 133, 264, 116, CONTROL)?;
-        let end = button(w!("结束协助"), 385, 264, 125, END)?;
+        let status = child(
+            w!("STATIC"),
+            w!("打开技术员的邀请，或生成一个协助码。"),
+            WINDOW_STYLE(windows::Win32::System::SystemServices::SS_NOPREFIX.0),
+            20,
+            182,
+            490,
+            83,
+            0,
+        )?;
+        let picker = child(w!("COMBOBOX"), w!(""), WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP | WS_VSCROLL, 20, 261, 490, 200, WINDOWS)?;
+        let view = button(w!("观看整个屏幕"), 20, 308, 112, VIEW)?;
+        let view_window = button(w!("共享一个窗口…"), 138, 308, 119, VIEW_WINDOW)?;
+        let control = button(w!("允许键鼠控制"), 263, 308, 116, CONTROL)?;
+        let end = button(w!("结束协助"), 385, 308, 125, END)?;
+        let _ = ShowWindow(picker, SW_HIDE);
         let state = Window {
             window,
             server,
@@ -322,6 +442,11 @@ fn launch() -> windows::core::Result<()> {
             join,
             create,
             view,
+            view_window,
+            picker,
+            candidates: None,
+            window_mode: false,
+            desktop_attempted: false,
             control,
             end,
             status,
@@ -338,6 +463,20 @@ fn launch() -> windows::core::Result<()> {
         let _ = ShowWindow(window, SW_SHOW);
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if message.message == WM_KEYDOWN
+                && message.wParam.0 == usize::from(VK_ESCAPE.0)
+                && WINDOW.with(|shared| {
+                    shared.borrow().as_ref().is_some_and(|state| {
+                        if state.candidates.is_none() {
+                            return false;
+                        }
+                        state.stop();
+                        true
+                    })
+                })
+            {
+                continue;
+            }
             if !IsDialogMessageW(window, &message).as_bool() {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);

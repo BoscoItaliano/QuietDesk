@@ -1,4 +1,7 @@
+use super::super::desktop_session::DesktopLease;
 use super::super::pipeline::WindowsHost;
+use super::window_capture::{SelectedWindow, WindowChoice};
+use super::window_host::{WindowHost, WindowStream};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{self, FrameSink, HostCommand, HostEvent, HostOptions, HostPlatform};
 use quietdesk_core::input::InjectOp;
@@ -7,6 +10,7 @@ use quietdesk_core::peer;
 use quietdesk_core::temporary_assistance::{AssistHostRoute, AssistScope};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -15,9 +19,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-#[derive(Clone, Copy)]
 pub(super) enum Decision {
     View,
+    ViewWindow { choice: WindowChoice, technician: String },
     Deny,
     SetControl(bool),
 }
@@ -27,6 +31,7 @@ pub(super) enum Update {
     Confirm { technician: String, error: Option<String> },
     Connecting,
     Viewing(bool),
+    ViewingWindow(String),
     Finished(String),
 }
 
@@ -186,23 +191,23 @@ async fn live_session(
     initial_deadline: Instant,
     decisions: &mut mpsc::UnboundedReceiver<Decision>,
     ui: &Sender<Update>,
+    selected: Option<&SelectedWindow>,
 ) -> Result<String> {
     let invite = status.invite.clone();
     let route = status.handoff.ok_or_else(|| DeskError::invalid("中继凭据不可用"))?;
     let scope = Arc::new(AssistScope::new(route.session, invite.clone(), false, initial_deadline));
-    let transport = route.register().await?;
     let (commands, inbox) = mpsc::unbounded_channel();
     let (authenticated, mut streaming) = watch::channel(false);
     let guarded = scope.clone();
     let host = async {
-        let desktop = super::super::desktop_session::DesktopLease::acquire();
+        let desktop = DesktopLease::acquire();
+        let transport = route.register().await?;
         let stream = tokio::select! {
             biased;
             reason = desktop.clone().interrupted() => return Err(DeskError::platform(reason.message())),
             stream = transport.accept() => stream?,
         };
         let (peer, incoming) = peer::spawn_assistance(stream, peer::PeerConfig::default(), guarded.clone());
-        let mut platform = PortableHost(WindowsHost::start_assistance(guarded.clone(), desktop));
         let quality = StreamSettings::new(1920, 15, 3);
         let options = HostOptions {
             name: "QuietDesk 临时协助".into(),
@@ -214,24 +219,27 @@ async fn live_session(
             modifiers: Default::default(),
             preferred_display: None,
         };
-        let reason = host::run_temporary_assistance(
-            peer,
-            incoming,
-            &mut platform,
-            options,
-            inbox,
-            |event| match event {
-                HostEvent::Streaming(_) => {
-                    authenticated.send_replace(true);
-                }
-                HostEvent::AssistanceControl(allowed) => {
-                    let _ = ui.send(Update::Viewing(allowed));
-                }
-                _ => {}
-            },
-            &guarded,
-        )
-        .await;
+        let events = |event| match event {
+            HostEvent::Streaming(_) => {
+                authenticated.send_replace(true);
+            }
+            HostEvent::AssistanceControl(allowed) if selected.is_none() => {
+                let _ = ui.send(Update::Viewing(allowed));
+            }
+            _ => {}
+        };
+        let reason = if let Some(target) = selected {
+            let video = RefCell::new(None);
+            let mut platform = WindowHost::new(target, desktop, &video);
+            tokio::select! {
+                biased;
+                reason = WindowStream::drive(&video, target, &guarded) => reason,
+                reason = host::run_temporary_assistance(peer, incoming, &mut platform, options, inbox, events, &guarded) => reason,
+            }
+        } else {
+            let mut platform = PortableHost(WindowsHost::start_assistance(guarded.clone(), desktop));
+            host::run_temporary_assistance(peer, incoming, &mut platform, options, inbox, events, &guarded).await
+        };
         Err::<(), _>(reason)
     };
     let monitor = async {
@@ -246,12 +254,15 @@ async fn live_session(
                     changed.map_err(|_| timeout())?;
                     reported = true;
                     next_poll = Instant::now();
-                    let _ = ui.send(Update::Viewing(false));
+                    let _ = ui.send(match selected {
+                        Some(target) => Update::ViewingWindow(target.title().to_owned()),
+                        None => Update::Viewing(false),
+                    });
                 }
                 choice = decisions.recv(), if reported => {
                     match choice {
-                        Some(Decision::SetControl(allowed)) => { let _ = commands.send(HostCommand::AllowControl(allowed)); }
-                        Some(Decision::View | Decision::Deny) => {}
+                        Some(Decision::SetControl(allowed)) if selected.is_none() => { let _ = commands.send(HostCommand::AllowControl(allowed)); }
+                        Some(_) => {}
                         None => return Ok("协助已结束".into()),
                     }
                 }
@@ -275,11 +286,20 @@ async fn live_session(
             }
         }
     };
-    tokio::select! {
+    let source_lost = async {
+        match selected {
+            Some(window) => window.interrupted().await,
+            None => std::future::pending().await,
+        }
+    };
+    let result = tokio::select! {
         biased;
+        reason = source_lost => Err(reason),
         result = monitor => result,
         result = host => result.map(|()| "协助已结束".into()),
-    }
+    };
+    scope.gate.end();
+    result
 }
 
 async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::UnboundedReceiver<Decision>, ui: &Sender<Update>) -> Result<String> {
@@ -290,6 +310,8 @@ async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::Unbounded
     };
     let invite = status.invite.clone();
     let mut approval_error = None;
+    let mut approved_locally = false;
+    let mut selected: Option<SelectedWindow> = None;
     loop {
         match status.state.as_str() {
             "waiting" => {
@@ -299,7 +321,10 @@ async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::Unbounded
                 let name = status.technician.as_deref().unwrap_or("").replace(char::is_control, " ");
                 let _ = ui.send(Update::Confirm { technician: name, error: approval_error.clone() });
             }
-            "approved" => {
+            "approved" if approved_locally => {
+                if let Some(target) = &selected {
+                    target.check()?;
+                }
                 let _ = ui.send(Update::Connecting);
                 let started = Instant::now();
                 status = guest.request(json!({"action":"handoff", "invite":invite})).await?;
@@ -307,7 +332,7 @@ async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::Unbounded
                     return Ok(ended(status));
                 }
                 let expires = deadline(&status, started)?;
-                return live_session(guest, status, expires, decisions, ui).await;
+                return live_session(guest, status, expires, decisions, ui, selected.as_ref()).await;
             }
             _ => return Ok(ended(status)),
         }
@@ -315,31 +340,56 @@ async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::Unbounded
             _ = tokio::time::sleep(poll_delay(&status)) => json!({"action":"status", "invite":invite}),
             choice = decisions.recv(), if status.state == "confirmation" => {
                 let decision = match choice {
-                    Some(Decision::View) => "view",
+                    Some(Decision::View) => {
+                        approved_locally = true;
+                        "view"
+                    }
+                    Some(Decision::ViewWindow { choice, technician }) if !approved_locally => {
+                        if status.technician.as_deref().unwrap_or("").replace(char::is_control, " ") != technician {
+                            return Err(DeskError::invalid("技术员已更换，协助已结束。"));
+                        }
+                        selected = Some(SelectedWindow::bind(choice)?);
+                        approved_locally = true;
+                        "view"
+                    }
                     Some(Decision::Deny) => "deny",
-                    Some(Decision::SetControl(_)) => continue,
+                    Some(Decision::SetControl(_) | Decision::ViewWindow { .. }) => continue,
                     None => return Ok("协助已结束".into()),
                 };
                 json!({"action":"decide", "invite":invite,"decision":decision})
             }
         };
         let approving = next["decision"] == "view";
-        match guest.request(next).await {
+        match guest.request::<Status>(next).await {
+            Ok(result) if approving && result.state == "confirmation" => {
+                if selected.is_some() {
+                    return Err(DeskError::invalid("无法确认单窗口协助，协助已结束。"));
+                }
+                approval_error = Some("观看请求尚未确认，可重试或结束协助。".into());
+                status = result;
+            }
             Ok(result) => status = result,
-            Err(error) if approving => approval_error = Some(error.to_string()),
+            Err(error) if approving && selected.is_none() => approval_error = Some(error.to_string()),
             Err(error) => return Err(error),
         }
     }
 }
 
-pub(super) async fn run(server: String, code: String, mut decisions: mpsc::UnboundedReceiver<Decision>, mut stop: watch::Receiver<bool>, ui: Sender<Update>) {
+pub(super) async fn run(
+    server: String,
+    code: String,
+    mut decisions: mpsc::UnboundedReceiver<Decision>,
+    mut stop: watch::Receiver<Option<&'static str>>,
+    ui: Sender<Update>,
+) {
     let result = async {
         let guest = Guest(Arc::new(Mutex::new(Process::launch()?)));
         let _: bool = guest.request(json!({"server":server})).await?;
         invitation(&guest, code, &mut decisions, &ui).await
     };
     let result = tokio::select! {
-        _ = stop.changed() => Ok("已取消或结束协助".into()),
+        biased;
+        _ = stop.changed() => Ok(stop.borrow().unwrap_or("已取消或结束协助").into()),
         result = result => result,
     };
     let _ = ui.send(Update::Finished(result.unwrap_or_else(|error: DeskError| error.to_string())));
