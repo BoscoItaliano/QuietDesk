@@ -8,7 +8,7 @@ final class DiagnosticLog: @unchecked Sendable {
         case connectionStarted, connectionReady, connectionClosed, connectionFailed, connectionMetrics, reconnectScheduled, inputFailed
         case hostStarted, hostStopped, captureStarted, captureStopped, captureFailed, startupTimedOut
         case streamConfigured, displayChanged, sessionPaused, sessionResumed, sessionEffectsChanged, screenLock, privacyCurtain, sessionUnlock
-        case displayDim
+        case displayDim, terminalStarted, terminalStopped
         case clipboardOffered, clipboardOfferReceived, clipboardAccepted, clipboardRejected
         case clipboardCompleted, clipboardFailed, clipboardEchoSuppressed
         case permissionChanged, exportRequested, exportCompleted, exportFailed, counters
@@ -139,6 +139,10 @@ final class DiagnosticLog: @unchecked Sendable {
         enqueue(Entry(timestamp: Date(), event: event, role: role, state: state,
                       values: values.isEmpty ? nil : Dictionary(uniqueKeysWithValues: values.map { ($0.key.rawValue, $0.value) }),
                       error: error.map(SafeError.init), environment: event == .applicationStarted ? Metadata() : nil))
+    }
+
+    func recordTerminalActivity(started: Bool, role: Role) {
+        record(started ? .terminalStarted : .terminalStopped, role: role)
     }
 
     func recordPerformance(_ summary: PerformanceSummary, role: Role, connectionID: Int) {

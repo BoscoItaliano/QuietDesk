@@ -92,6 +92,7 @@ MESSAGE_KINDS = {
     65: "cameraJPEG",
     66: "pdfPrintControl",
     67: "pdfPrintFile",
+    68: "terminalSession",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

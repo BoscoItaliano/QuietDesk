@@ -826,6 +826,18 @@
       "requires": "sessionPDFPrint + sessionPermissions + filesToViewer grant",
       "max_payload_bytes": 32817,
       "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 68,
+      "swift": "terminalSession",
+      "rust": null,
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "interactiveTerminal + owner approval for stream traffic",
+      "max_payload_bytes": 11264,
+      "example": "InteractiveTerminal.md"
     }
   ],
   "capabilities": [
@@ -932,6 +944,14 @@
       "direction": "host",
       "requires": "sessionPermissions + filesToViewer",
       "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 14,
+      "swift": "interactiveTerminal",
+      "rust": null,
+      "direction": "both",
+      "requires": "macOS desktop session with eligible credentials",
+      "example": "InteractiveTerminal.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",

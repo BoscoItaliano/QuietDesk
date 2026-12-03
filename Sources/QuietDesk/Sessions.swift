@@ -62,6 +62,8 @@ final class HostSession {
     let collaboration = MacCollaboration()
     let camera = MacSessionCamera(source: AVSessionCameraSource())
     let pdfPrint = MacSessionPDFPrint(host: true)
+    let terminal = MacInteractiveTerminal(host: true)
+    var terminalPanel: MacInteractiveTerminalPanel?
     var tools: MacHostSessionTools?
     var recordingNoticePanel: RecordingNoticePanel?
     var appliedPreset: SessionQualityPreset?
@@ -279,6 +281,8 @@ final class ViewerSession {
     let tools = ViewerSessionTools()
     let camera = MacSessionCamera()
     let pdfPrint = MacSessionPDFPrint(host: false)
+    let terminal = MacInteractiveTerminal(host: false)
+    var terminalPanel: MacInteractiveTerminalPanel?
     var pendingPreset: (preset: SessionQualityPreset, settings: StreamSettings)?
     let extensions = AppleSessionExtensions()
     let collaboration = MacCollaboration()
