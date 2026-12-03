@@ -104,7 +104,7 @@ TARGET_APP="/Applications/QuietDesk.app"
 
 echo "========================================================"
 echo "  QuietDesk 首次安装与代码签名证书信任助手"
-echo "  （每台 Mac 仅需首次安装时运行一次，后续升级直接拖入覆盖即可）"
+echo "  用于信任当前安装包的签名证书。"
 echo "========================================================"
 echo ""
 
@@ -155,10 +155,9 @@ if [[ -d "$TARGET_APP" ]]; then
 fi
 
 echo ""
-echo "✅ 首次安装与证书信任已完成！"
-echo "   1. 现在可直接打开 /Applications/QuietDesk.app，首次授予录屏与辅助功能权限。"
-echo "   2. 今后在这台 Mac 上升级新版本（直接拖入 Applications 覆盖或应用内更新），"
-echo "      无需再次运行本脚本，也无需重复授予录屏与辅助功能权限。"
+echo "已将当前签名证书加入本机信任。"
+echo "打开 /Applications/QuietDesk.app，在「本机共享」查看录屏和辅助功能的实际状态。"
+echo "升级后若提示需要授权，请按应用指引在系统设置中确认，然后返回 QuietDesk 复查。"
 """
 
 
