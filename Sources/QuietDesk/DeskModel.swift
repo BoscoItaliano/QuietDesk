@@ -3363,6 +3363,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     host.pdfPrint.register(in: host.extensions, allowed: { [weak self = owner, weak host] in
                         self?.connected == true && host?.paused == false
                             && host?.tools?.gate.snapshot.permissions.contains(.filesToViewer) == true
+                    }, localConfirmation: { [weak owner] in
+                        owner?.hasLocalDisplayConfirmation() == true
                     }) { [weak candidate] message in candidate?.send(message) }
                     host.camera.selectionChanged = { [weak self = owner] in self?.refreshHostApprovalInputGate() }
                     host.camera.register(in: host.extensions, allowed: { [weak self = owner, weak host] in
@@ -5736,6 +5738,8 @@ final class DeskModel: ObservableObject, Identifiable {
             }) { [weak candidate] message in candidate?.send(message) }
             viewer.pdfPrint.register(in: viewer.extensions, allowed: { [weak self, weak viewer] in
                 self?.clipboardEnabled == true && viewer?.tools.allows(.filesToViewer) == true
+            }, localConfirmation: { [weak self] in
+                self?.hasLocalDisplayConfirmation() == true
             }) { [weak candidate] message in candidate?.send(message) }
             viewer.camera.register(in: viewer.extensions, allowed: { [weak viewer] in
                 viewer?.tools.allows(.view) == true

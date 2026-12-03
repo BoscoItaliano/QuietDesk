@@ -19,7 +19,7 @@ failed track. With no progress for four seconds either side ends the track.
 ## PDF printing
 
 Capability 13 uses JSON control message 66 (`action`, `id`, optional
-`outcome`) and file message 67. The host sends an `offer` with a fresh job
+`outcome` and optional `fromQueue`) and file message 67. The host sends an `offer` with a fresh job
 UUID. Each file message prefixes its existing clipboard file-transfer message
 with the 16 UUID bytes and one byte for the original kind. The restricted
 transfer instance uses the existing file offer, approval, file I/O, counters
@@ -38,6 +38,43 @@ Neither status represents paper output. Either side can send `cancelled` or
 `failed` to end the job. Ending an unsubmitted job closes any print panel
 and removes its transfer directory when file I/O has stopped. A job already
 handed to the platform spool is managed by the platform queue.
+
+### One-time system print queue
+
+In a supported macOS-to-macOS session with the file grant active, the host
+locally selects **开启此会话的打印队列** on the intended inbound session.
+In the source application's Print dialog, select the temporary **QuietDesk PDF**
+printer whose suffix matches the session controls. The controls also show the
+loopback IPP URI for clients that let you specify a destination. The destination
+accepts PDF up to 64 MiB and the intake expires in two minutes. Use the manual
+PDF picker when the source application cannot submit PDF to the IPP destination.
+
+QuietDesk launches the macOS CUPS IPP service bound to localhost, with a
+private disposable spool. The queue uses the system's local printer discovery.
+QuietDesk does not add a persistent printer, change the default, install drivers
+or run print document contents as programs. It closes the intake after one job.
+The host reviews the first page, page count and available paper/duplex settings,
+then locally confirms **发送给此会话的控制端**. Only that session receives the
+usual PDF offer. The viewer locally accepts it and independently picks the
+destination and final options in the native print panel. The source's IPP
+settings describe the input job. The destination's capabilities determine the
+final print settings.
+
+Queue intake requires capability 19, `sessionPrintQueue`, on both sides.
+Queue offers set `fromQueue: true` so the viewer requires a local action
+for both steps and rejects an already-seen job UUID. Sessions with older
+viewers retain the existing RWP-40 approval flow.
+Before send, closing the intake or losing the session discards the staged job.
+Once the PDF is sent, loss of the final receipt leaves the print result
+unconfirmed. Reopen the queue and submit again only after checking the viewer
+queue. The viewer's queue acknowledgement does not certify paper output.
+
+The queue uses the macOS-supplied CUPS tools and adds no signed helper or print
+driver. The QuietDesk app still follows RWP-16 distribution signing. Windows
+print capture and receipt are outside this implementation. A Windows prototype
+would need clean-VM validation of the inbox IPP class driver and the target
+formats before selecting a driver route. A vendor driver would have its own
+hardware and Microsoft signing acceptance. [Microsoft print platform guidance](https://learn.microsoft.com/en-us/windows-hardware/drivers/print/point-and-print-with-driver-packages)
 
 ## Reproduction and remaining acceptance
 
@@ -64,8 +101,13 @@ handed to the platform spool is managed by the platform queue.
   `QUIETDESK_CHECK_BUILD_DIR` to an existing scratch path for the same checkout
   to reuse Swift artifacts. The checks drive the production session handlers and
   workflow actions with synthetic JPEG, temporary PDF, and a fake print panel.
+  The PDF test also discovers the synthetic destination through CUPS, sends a
+  generated landscape PDF through two loopback IPP services and checks
+  one-time intake, local approval, replay, disconnect and spool cleanup.
   Native device picking, visible state across Spaces, system permission dialogs,
   real print sheet, print queue and paper output need physical acceptance.
 - For a backout, revert the PDF feature commit first if both features are being
   removed, then revert the camera visibility fix and the camera feature commit. Neither adds persisted grants
   or modifies existing credential records.
+- For an RWP-76-only backout, revert its implementation commit. The RWP-40
+  PDF picker and the existing file authorization remain available.

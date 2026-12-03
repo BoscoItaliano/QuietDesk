@@ -1,4 +1,5 @@
 import SwiftUI
+import PDFKit
 
 struct MacSessionPDFPrintControls: View {
     @ObservedObject var printer: MacSessionPDFPrint
@@ -19,9 +20,37 @@ struct MacSessionPDFPrintControls: View {
                         .truncationMode(.middle)
                     Text(ByteCountFormatter.string(fromByteCount: Int64(offer.bytes), countStyle: .file))
                 }
+                if let name = printer.queueName {
+                    LabeledContent("本机打印目标", value: name)
+                    if let uri = printer.queueURI { Text(uri).textSelection(.enabled) }
+                }
+                if let job = printer.queuedJob {
+                    if let page = job.pdf.page(at: 0) {
+                        Image(nsImage: page.thumbnail(of: NSSize(width: 144, height: 144), for: .cropBox))
+                            .accessibilityLabel("作业首页预览")
+                    }
+                    Text("\(job.pdf.pageCount) 页")
+                    if let media = job.media { LabeledContent("纸型", value: media) }
+                    if let sides = job.sides {
+                        let label = switch sides {
+                        case "one-sided": "单面"
+                        case "two-sided-long-edge": "沿长边翻转"
+                        case "two-sided-short-edge": "沿短边翻转"
+                        default: sides
+                        }
+                        LabeledContent("双面", value: label)
+                    }
+                }
                 HStack {
-                    if host && printer.permitted && !printer.active {
+                    if host && printer.permitted && !printer.active && !printer.queueActive {
                         Button("选择 PDF 交给控制端打印…") { choose?() }
+                        if printer.queuePermitted {
+                            Button("开启此会话的打印队列") { printer.startQueue() }
+                        }
+                    }
+                    if printer.queueActive {
+                        if printer.queuedJob != nil { Button("发送给此会话的控制端") { printer.sendQueuedPDF() } }
+                        Button("关闭并丢弃队列", role: .destructive) { printer.cancel() }
                     }
                     if printer.offer != nil { Button("接收 PDF") { printer.accept() } }
                     if printer.readyName != nil { Button("打开系统打印面板…") { printer.openPanel() } }

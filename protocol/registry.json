@@ -1056,6 +1056,14 @@
       "direction": "both",
       "requires": "sessionPermissions + native reverse share UI",
       "example": "Collaboration.md"
+    },
+    {
+      "id": 19,
+      "swift": "sessionPrintQueue",
+      "rust": null,
+      "direction": "both",
+      "requires": "sessionPDFPrint + sessionPermissions + filesToViewer",
+      "example": "SessionPeripherals.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",
