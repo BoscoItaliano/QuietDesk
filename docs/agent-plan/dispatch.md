@@ -105,8 +105,8 @@
 | [RWP-65　分拆 DeskModel 与观察范围](cards/RWP-65.md) | Apple | RWP-02、RWP-03 | 会话指标的观察范围已拆分，合成负载及多窗口回归通过；其余状态仍依原有拥有者管理 |
 | [RWP-66　Swift 严格并发与采集生命周期](cards/RWP-66.md) | Apple | RWP-65 | 严格并发诊断与媒体停止、显示刷新、采集回调修复已合入，真实热插拔和其余告警待验 |
 | [RWP-67　macOS、iOS 国际化与无障碍](cards/RWP-67.md) | Apple | RWP-02 | 中英文连接与现场授权等关键流程已合入。隔离 Mac 窄窗、iOS 最大辅助字号已验，真机 VoiceOver 和硬件键盘待验 |
-| [RWP-68　Windows、Android、Web 国际化](cards/RWP-68.md) | 桌面 | RWP-18、RWP-62 | 开发中，Windows、Android 与网页本地化 |
-| [RWP-69　基础路线完整性与发布候选验收](cards/RWP-69.md) | 质量 | RWP-17、RWP-29、RWP-41、RWP-43、RWP-44、RWP-45、RWP-46、RWP-54、RWP-64、RWP-66、RWP-67、RWP-68 | 待领取 |
+| [RWP-68　Windows、Android、Web 国际化](cards/RWP-68.md) | 桌面 | RWP-18、RWP-62 | 已有 Windows、Android、Web 本地化和隔离验收，系统读屏与真机待验 |
+| [RWP-69　基础路线完整性与发布候选验收](cards/RWP-69.md) | 质量 | RWP-17、RWP-29、RWP-41、RWP-43、RWP-44、RWP-45、RWP-46、RWP-54、RWP-64、RWP-66、RWP-67、RWP-68 | [01–68 审核矩阵](rwp69-foundation-acceptance.md)已记录，统一候选与正式签名、真机门槛待验 |
 
 ## H　服务台、企业协作与外设
 
