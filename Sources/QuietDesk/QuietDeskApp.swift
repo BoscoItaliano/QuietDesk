@@ -103,11 +103,11 @@ struct QuietDeskApp: App {
         .defaultSize(width: 1220, height: 800)
         .windowToolbarStyle(.unified)
         Window("文件中心", id: "file-center") {
-            FileCenterView(models: models, manager: models.fileTransfers, viewer: models.viewer, host: models.host)
+            FileCenterView(models: models, account: models.services.account, manager: models.fileTransfers, viewer: models.viewer, host: models.host)
         }
         .defaultSize(width: 1020, height: 580)
         WindowGroup("文件传输", id: "file-transfer", for: UUID.self) { $sessionID in
-            FileTransferScene(manager: models.fileTransfers, sessionID: sessionID)
+            FileTransferScene(manager: models.fileTransfers, account: models.services.account, sessionID: sessionID)
         }
         .defaultSize(width: 1080, height: 720)
         Window("关于 QuietDesk", id: "about") {
@@ -130,12 +130,14 @@ private struct FileCenterCommand: View {
 
 private struct FileTransferScene: View {
     @ObservedObject var manager: FileTransferManager
+    @ObservedObject var account: AccountModel
     let sessionID: UUID?
     @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
         Group {
-            if let session = manager.session(sessionID) {
+            if let session = manager.session(sessionID),
+               session.target.recoveryOwner == nil || session.target.recoveryOwner == account.fileTransferHistoryOwner {
                 FileTransferView(session: session)
             } else {
                 Text("文件传输会话已结束")

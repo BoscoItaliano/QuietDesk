@@ -5,7 +5,13 @@ import QuietDeskCore
 struct FileTransferTarget {
     let identities: Set<String>
     let title: String
+    var recoveryIdentity: String? = nil
+    var recoveryOwner: String? = nil
     let routes: @MainActor () throws -> [PortMappingManager.RouteCandidate]
+
+    static func accountOwner(server: String, account: UUID, installation: UUID) -> String {
+        "\(account.uuidString)/\(installation.uuidString)/\(server)"
+    }
 }
 
 enum FileTransferPane: CaseIterable { case local, remote }
@@ -51,10 +57,10 @@ struct FileTransferBrowserState {
     }
 }
 
-struct FileTransferTaskItem: Identifiable {
-    enum Direction { case upload, download }
-    enum State: Equatable {
-        case queued, preparing, transferring, paused, completed, failed(String), cancelled
+struct FileTransferTaskItem: Identifiable, Codable {
+    enum Direction: Codable { case upload, download }
+    enum State: Equatable, Codable {
+        case queued, preparing, transferring, paused, interrupted, completed, failed(String), cancelled
 
         var finished: Bool { self == .completed || self == .cancelled }
         var canStart: Bool {
@@ -69,6 +75,7 @@ struct FileTransferTaskItem: Identifiable {
             case .preparing: "准备中"
             case .transferring: "传送中"
             case .paused: "已暂停"
+            case .interrupted: "已中断 · 待复核"
             case .completed: "已完成"
             case .failed(let error): "失败 · " + error
             case .cancelled: "已取消"
@@ -76,7 +83,7 @@ struct FileTransferTaskItem: Identifiable {
         }
     }
 
-    let id = UUID()
+    var id = UUID()
     let direction: Direction
     let name: String
     let isDirectory: Bool
@@ -84,28 +91,124 @@ struct FileTransferTaskItem: Identifiable {
     var destinationDirectory: String
     var destinationPath: String
     var totalBytes: UInt64
+    var sourceModifiedAt: Double? = nil
     var transferredBytes: UInt64 = 0
     var speedBytesPerSecond: Double = 0
     var state = State.queued
     var cancelling = false
 }
 
+struct FileTransferHistoryEntry: Codable, Identifiable {
+    struct Checkpoint: Codable {
+        let rootName: String
+        let entries: [FileTreeManifestEntry]
+        var hashes: [String: Data]?
+        var cursor: Int
+        var stepID: UUID?
+        var relativePath: String?
+    }
+
+    let id: UUID
+    let target: String
+    let owner: String?
+    let title: String
+    let folder: URL?
+    let distribution: Bool
+    let destination: String?
+    let mapping: String?
+    var tasks: [FileTransferTaskItem]
+    var checkpoints: [UUID: Checkpoint]
+
+    mutating func interrupt() {
+        for index in tasks.indices where !tasks[index].state.finished {
+            tasks[index].state = .interrupted
+            tasks[index].speedBytesPerSecond = 0
+            tasks[index].transferredBytes = 0
+        }
+    }
+}
+
 @MainActor
 final class FileTransferManager: ObservableObject {
     @Published private(set) var sessions: [FileTransferWindowSession] = []
+    @Published private(set) var history: [FileTransferHistoryEntry] = []
+    @Published private(set) var historyError: String?
+    private let historyURL: URL?
+    private var saved: [FileTransferHistoryEntry] = []
+    private var historyReadable = true
     private var observations: [UUID: AnyCancellable] = [:]
+
+    init() { historyURL = nil }
+
+    init(historyURL: URL) {
+        self.historyURL = historyURL
+        do {
+            saved = try JSONDecoder().decode([FileTransferHistoryEntry].self, from: Data(contentsOf: historyURL))
+            for index in saved.indices { saved[index].interrupt() }
+            history = saved
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+        } catch {
+            historyReadable = false
+            historyError = "无法读取文件传输历史"
+        }
+    }
+
+    private func store(_ records: [FileTransferHistoryEntry]) throws {
+        if let historyURL {
+            guard historyReadable else { throw DeskError.invalid("无法读取文件传输历史") }
+            do {
+                try FileManager.default.createDirectory(at: historyURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try JSONEncoder().encode(records).write(to: historyURL, options: .atomic)
+            } catch {
+                historyError = "无法保存文件传输历史"
+                throw DeskError.invalid("无法保存文件传输历史")
+            }
+        }
+        saved = records
+        history = saved.filter { record in !sessions.contains { $0.id == record.id } }
+    }
+
+    func removeHistory(_ id: UUID) {
+        try? store(saved.filter { $0.id != id })
+    }
+
+    func mapping(for target: FileTransferTarget, folder: URL) -> String? {
+        if let session = session(for: target.identities, folder: folder), session.target.recoveryIdentity == target.recoveryIdentity {
+            return session.mappedRemotePath
+        }
+        guard let identity = target.recoveryIdentity else { return nil }
+        return saved.first { !$0.distribution && $0.target == identity && $0.owner == target.recoveryOwner && $0.folder == folder }?.mapping
+    }
+
+    func restore(_ entry: FileTransferHistoryEntry, target: FileTransferTarget, deviceID: UUID?,
+                 traffic: PortMappingTraffic) -> UUID? {
+        guard entry.target == target.recoveryIdentity, entry.owner == target.recoveryOwner,
+              history.contains(where: { $0.id == entry.id }) else { return nil }
+        let session = FileTransferWindowSession(target: target, deviceID: deviceID, traffic: traffic,
+            localScope: entry.folder.map(FileTransferAccessScope.directoryOnly) ?? .userAndVolumes,
+            initialLocalPath: entry.folder?.path,
+            distribution: entry.distribution ? .init(destination: entry.destination) : nil,
+            restored: entry)
+        observe(session)
+        history.removeAll { $0.id == entry.id }
+        return session.id
+    }
 
     var hasWindowsOrTasks: Bool { sessions.contains { $0.windowVisible || $0.hasTasks } }
 
     func open(_ target: FileTransferTarget, deviceID: UUID?, traffic: PortMappingTraffic,
               folder: URL? = nil) -> UUID {
-        if let existing = session(for: target.identities, folder: folder) {
+        if let existing = sessions.first(where: { !$0.isDistribution && $0.localFolder == folder
+            && $0.target.recoveryOwner == target.recoveryOwner && $0.target.recoveryIdentity == target.recoveryIdentity
+            && !$0.identities.isDisjoint(with: target.identities) }) {
             existing.reopen(target)
             return existing.id
         }
         let session = FileTransferWindowSession(target: target, deviceID: deviceID, traffic: traffic,
                                                 localScope: folder.map(FileTransferAccessScope.directoryOnly) ?? .userAndVolumes,
                                                 initialLocalPath: folder?.path)
+        if let folder { session.loadMapping(mapping(for: target, folder: folder)) }
         observe(session)
         session.open()
         return session.id
@@ -113,18 +216,48 @@ final class FileTransferManager: ObservableObject {
 
     func distribute(_ sources: [URL], in folder: URL, to targets: [FileTransferTarget], deviceID: UUID?,
                     traffic: PortMappingTraffic) -> [UUID] {
-        targets.map { target in
-            let destination = session(for: target.identities, folder: folder)?.mappedRemotePath
+        let jobs = targets.map { target in
+            let destination = mapping(for: target, folder: folder)
             let session = FileTransferWindowSession(target: target, deviceID: deviceID, traffic: traffic,
                                                     localScope: .directoryOnly(folder),
                                                     distribution: .init(destination: destination))
             observe(session)
-            session.enqueueDistribution(sources)
-            return session.id
+            session.enqueueDistribution(sources, prepare: historyURL != nil && target.recoveryIdentity != nil)
+            return session
         }
+        let persistent = jobs.filter { historyURL != nil && $0.target.recoveryIdentity != nil }
+        if !persistent.isEmpty {
+            let files = FileTransferFileSystem(scope: .directoryOnly(folder))
+            Task {
+                for source in sources {
+                    let result = await Task.detached(priority: .utility) {
+                        Result { try files.recoveryFingerprint(source.path) }
+                    }.value
+                    for job in persistent { job.prepareDistribution(source.path, result: result) }
+                }
+                for job in persistent { job.reconnect() }
+            }
+        }
+        return jobs.map(\.id)
     }
 
     private func observe(_ session: FileTransferWindowSession) {
+        session.saveHistory = { [weak self] record in
+            guard let self, self.historyURL != nil, let record else { return }
+            var next = self.saved.filter { $0.id != record.id }
+            if !record.distribution, record.folder != nil {
+                for index in next.indices where !next[index].distribution && next[index].target == record.target
+                    && next[index].owner == record.owner && next[index].folder == record.folder {
+                    let old = next[index]
+                    next[index] = .init(id: old.id, target: old.target, owner: old.owner, title: old.title,
+                        folder: old.folder, distribution: false, destination: nil, mapping: nil,
+                        tasks: old.tasks, checkpoints: old.checkpoints)
+                }
+            }
+            if !record.tasks.isEmpty || record.mapping != nil { next.insert(record, at: 0) }
+            next.removeAll { $0.tasks.isEmpty && $0.mapping == nil }
+            try self.store(next)
+        }
         observations[session.id] = session.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         sessions.append(session)
     }
@@ -153,6 +286,8 @@ final class FileTransferManager: ObservableObject {
         for session in sessions { session.shutdown() }
         sessions.removeAll()
         observations.removeAll()
+        history = saved
+        for index in history.indices { history[index].interrupt() }
     }
 }
 
@@ -174,6 +309,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     private enum Intent { case pause, cancel }
     private final class Work {
         let manifest: FileTreeManifest
+        var hashes: [String: Data]?
         var cursor = 0
         var committed: UInt64 = 0
         var stepID: UUID?
@@ -192,7 +328,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         init(_ candidate: PortMappingManager.RouteCandidate) { self.candidate = candidate }
     }
 
-    let id = UUID()
+    let id: UUID
     private(set) var identities: Set<String>
     private(set) var target: FileTransferTarget
     private let deviceID: UUID?
@@ -210,6 +346,9 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     private var runningID: UUID?
     private var work: [UUID: Work] = [:]
     private var intents: [UUID: Intent] = [:]
+    var saveHistory: ((FileTransferHistoryEntry?) throws -> Void)?
+    private var recoveryStarts: Set<UUID> = []
+    private var recoveryChecks: Set<UUID> = []
     private var navigationIDs: [FileTransferPane: UUID] = [:]
 
     @Published private(set) var windowVisible = true
@@ -226,10 +365,32 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
 
     func saveMapping() {
         guard localFolder != nil, connection.ready, !remote.busy, remote.error == nil, !remote.path.isEmpty else { return }
-        mappedRemotePath = remote.path
+        loadMapping(remote.path)
+        try? checkpoint()
     }
 
-    func clearMapping() { mappedRemotePath = nil }
+    func loadMapping(_ path: String?) { mappedRemotePath = path }
+
+    func clearMapping() {
+        loadMapping(nil)
+        try? checkpoint()
+    }
+
+    private func checkpoint() throws {
+        guard let targetID = target.recoveryIdentity else { return }
+        let plans = work.mapValues { plan in
+            FileTransferHistoryEntry.Checkpoint(rootName: plan.manifest.rootName, entries: plan.manifest.entries,
+                hashes: plan.hashes, cursor: plan.cursor, stepID: plan.stepID, relativePath: plan.relativePath)
+        }
+        var snapshots = tasks
+        for index in snapshots.indices {
+            if case .failed = snapshots[index].state { snapshots[index].state = .interrupted }
+            snapshots[index].speedBytesPerSecond = 0
+        }
+        try saveHistory?(.init(id: id, target: targetID, owner: target.recoveryOwner, title: title,
+            folder: localFolder, distribution: isDistribution, destination: distribution?.destination,
+            mapping: mappedRemotePath, tasks: snapshots, checkpoints: plans))
+    }
 
     var title: String { target.title }
     var connectionLabel: String {
@@ -246,7 +407,8 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
 
     init(target: FileTransferTarget, deviceID: UUID?, traffic: PortMappingTraffic,
          localScope: FileTransferAccessScope = .userAndVolumes, initialLocalPath: String? = nil,
-         distribution: Distribution? = nil) {
+         distribution: Distribution? = nil, restored: FileTransferHistoryEntry? = nil) {
+        id = restored?.id ?? UUID()
         self.target = target
         identities = target.identities
         self.deviceID = deviceID
@@ -254,9 +416,27 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         self.localScope = localScope
         files = FileTransferFileSystem(scope: localScope)
         self.distribution = distribution
-        windowVisible = distribution == nil
+        windowVisible = restored == nil && distribution == nil
         self.initialLocalPath = initialLocalPath ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Documents", isDirectory: true).path
+        if let restored {
+            var entry = restored
+            entry.interrupt()
+            tasks = entry.tasks
+            mappedRemotePath = entry.mapping
+            connection = .disconnected("已中断 · 待复核")
+            for (id, saved) in entry.checkpoints {
+                guard let manifest = try? FileTreeManifest(rootName: saved.rootName, entries: saved.entries),
+                      (0...manifest.entries.count).contains(saved.cursor) else { continue }
+                let plan = Work(manifest)
+                plan.hashes = saved.hashes
+                plan.cursor = saved.cursor
+                plan.committed = manifest.entries.prefix(saved.cursor).reduce(0) { $0 + $1.size }
+                plan.stepID = saved.stepID
+                plan.relativePath = saved.relativePath
+                work[id] = plan
+            }
+        }
     }
 
     func open() {
@@ -277,16 +457,34 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         reconnect()
     }
 
-    func enqueueDistribution(_ urls: [URL]) {
+    func enqueueDistribution(_ urls: [URL], prepare: Bool = false) {
         guard isDistribution else { return }
         tasks = urls.map { url in
             let folder = distribution?.destination ?? ""
             return .init(direction: .upload, name: url.lastPathComponent, isDirectory: url.hasDirectoryPath,
                          sourcePath: url.path, destinationDirectory: folder,
                          destinationPath: (try? FileTransferPath.appending(folder, relativePath: url.lastPathComponent)) ?? folder,
-                         totalBytes: 0)
+                         totalBytes: 0, state: prepare ? .preparing : .queued)
         }
-        reconnect()
+        try? checkpoint()
+        if !prepare { reconnect() }
+    }
+
+    func prepareDistribution(_ source: String, result: Result<(FileTreeManifest, [String: Data]), any Error>) {
+        guard let item = tasks.first(where: { $0.sourcePath == source && $0.state == .preparing }) else { return }
+        switch result {
+        case .success(let fingerprint):
+            let plan = Work(fingerprint.0)
+            plan.hashes = fingerprint.1
+            work[item.id] = plan
+            edit(item.id) {
+                $0.totalBytes = plan.manifest.entries.reduce(0) { $0 + $1.size }
+                $0.state = .queued
+            }
+        case .failure(let error):
+            edit(item.id) { $0.state = .failed(error.localizedDescription) }
+        }
+        try? checkpoint()
     }
 
     func reopen(_ target: FileTransferTarget) {
@@ -297,7 +495,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
 
     func showWindow() {
         windowVisible = true
-        if case .disconnected = connection { reconnect() }
+        if case .disconnected = connection, !tasks.contains(where: { $0.state == .interrupted }) { reconnect() }
     }
 
     func windowClosed() {
@@ -318,7 +516,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     }
 
     private func beginConnection() {
-        guard !isDistribution || hasTasks else { return }
+        guard !isDistribution || tasks.contains(where: { !$0.state.finished && $0.state != .interrupted }) else { return }
         retry?.cancel()
         retry = nil
         clearAttempt()
@@ -384,16 +582,20 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
                 if let distribution {
                     connection = .awaitingApproval
                     let destination = try await client.requestDistribution(destination: distribution.destination,
-                        itemCount: tasks.filter { !$0.state.finished }.count)
+                        itemCount: tasks.filter { !$0.state.finished && $0.state != .interrupted }.count)
                     guard attempt === current else { return }
                     let paths = try tasks.map {
                         try FileTransferPath.appending(destination, relativePath: $0.name)
+                    }
+                    guard distribution.destination == nil || distribution.destination == destination else {
+                        throw DeskError.invalid("接收端批准的目录与任务记录不同")
                     }
                     self.distribution?.destination = destination
                     for (index, path) in paths.enumerated() where tasks[index].destinationDirectory.isEmpty {
                         tasks[index].destinationDirectory = destination
                         tasks[index].destinationPath = path
                     }
+                    try checkpoint()
                     connection = .connected(remote, route: current.tailnet?.label ?? current.candidate.label)
                     beginWork()
                     return
@@ -444,7 +646,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
 
     private func connectionLost(_ error: FileTransferClientError) {
         clearAttempt()
-        if isDistribution {
+        if isDistribution || (runningID.map { recoveryChecks.contains($0) } ?? false) {
             markDisconnected(error.localizedDescription)
             return
         }
@@ -456,8 +658,12 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
 
     private func markDisconnected(_ reason: String) {
         connection = .disconnected(reason)
-        if isDistribution {
-            for index in tasks.indices where tasks[index].state == .queued || tasks[index].cancelling {
+        for index in tasks.indices where tasks[index].state == .queued
+            || (tasks[index].cancelling && tasks[index].state != .interrupted) {
+            if recoveryChecks.contains(tasks[index].id) {
+                tasks[index].state = .interrupted
+                recoveryError = reason
+            } else if isDistribution {
                 tasks[index].state = .failed(tasks[index].cancelling ? "取消待清理 · " + reason : reason)
             }
         }
@@ -578,14 +784,15 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
             guard let path = try? FileTransferPath.appending(destination, relativePath: name) else { continue }
             tasks.append(.init(direction: pane == .local ? .upload : .download, name: name,
                                isDirectory: entry.kind == .directory, sourcePath: entry.path,
-                               destinationDirectory: destination, destinationPath: path, totalBytes: entry.size))
+                               destinationDirectory: destination, destinationPath: path, totalBytes: entry.size, sourceModifiedAt: entry.modifiedAt))
         }
+        try? checkpoint()
         beginWork()
     }
 
     func startAll() {
         for item in tasks where item.state.canStart && !item.cancelling { edit(item.id) { $0.state = .queued } }
-        if case .disconnected = connection { reconnect() }
+        if case .disconnected = connection, tasks.contains(where: { $0.state == .queued || ($0.cancelling && $0.state != .interrupted) }) { reconnect() }
         beginWork()
     }
 
@@ -597,8 +804,58 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         for item in tasks where !item.state.finished { cancel(item.id) }
     }
 
-    func clearFinished() { tasks.removeAll { $0.state.finished } }
-    func remove(_ id: UUID) { tasks.removeAll { $0.id == id && $0.state.finished } }
+    func clearFinished() {
+        tasks.removeAll { $0.state.finished }
+        try? checkpoint()
+    }
+
+    func remove(_ id: UUID) {
+        guard let item = item(id), item.state.finished || item.state == .interrupted else { return }
+        work[id] = nil
+        tasks.removeAll { $0.id == id }
+        try? checkpoint()
+    }
+
+    func resumeInterrupted(_ id: UUID) {
+        guard let item = item(id), item.state == .interrupted,
+              !isDistribution || (attempt == nil && recoveryStarts.isEmpty),
+              recoveryStarts.insert(id).inserted else { return }
+        recoveryError = nil
+        let files = files
+        let prior = work[id]
+        let manifest = prior?.manifest
+        let hashes = prior?.hashes
+        Task {
+            defer { recoveryStarts.remove(id) }
+            do {
+                try await Task.detached(priority: .utility) {
+                    if item.direction == .download {
+                        try files.verifyWritableDirectory(item.destinationDirectory)
+                    } else {
+                        guard let manifest, let hashes else {
+                            throw DeskError.invalid("任务中断前尚未记录源文件校验值，请重新选择文件")
+                        }
+                        let current = try files.recoveryFingerprint(item.sourcePath)
+                        guard manifest == current.0, hashes == current.1 else {
+                            throw DeskError.invalid("源文件元数据或校验值已变化")
+                        }
+                    }
+                }.value
+                guard self.item(id)?.state == .interrupted else { return }
+                recoveryChecks.insert(id)
+                edit(id) { $0.state = .queued }
+                try checkpoint()
+                if case .disconnected = connection { reconnect() }
+                beginWork()
+            } catch {
+                edit(id) { $0.state = .interrupted }
+                recoveryError = error.localizedDescription
+            }
+        }
+    }
+
+    @Published private(set) var recoveryError: String?
+
 
     func start(_ id: UUID) {
         guard let item = item(id), item.state.canStart, !item.cancelling else { return }
@@ -615,7 +872,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     }
 
     func cancel(_ id: UUID) {
-        guard let item = item(id), !item.state.finished, !item.cancelling else { return }
+        guard let item = item(id), !item.state.finished, item.state != .interrupted, !item.cancelling else { return }
         if runningID != id, work[id]?.stepID == nil {
             endCancellation(id)
             if isDistribution, !hasTasks { shutdown() }
@@ -623,6 +880,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         }
         intents[id] = .cancel
         edit(id) { $0.cancelling = true; $0.speedBytesPerSecond = 0 }
+        try? checkpoint()
         if runningID == id { signalStop(id, deleting: true) }
         if isDistribution, case .disconnected = connection { reconnect() }
         beginWork()
@@ -635,7 +893,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
 
     private func beginWork() {
         guard worker == nil else { return }
-        let canClean = tasks.contains { $0.cancelling && ($0.direction == .download || connectedClient != nil) }
+        let canClean = tasks.contains { $0.state != .interrupted && $0.cancelling && ($0.direction == .download || connectedClient != nil) }
         guard canClean || (connectedClient != nil && tasks.contains { $0.state == .queued && !$0.cancelling }) else { return }
         worker = Task { [weak self] in await self?.processQueue() }
     }
@@ -643,10 +901,12 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     private func processQueue() async {
         defer {
             worker = nil
-            if !windowVisible, !hasTasks { shutdown() }
+            if !windowVisible, !hasTasks || (isDistribution && tasks.allSatisfy({ $0.state.finished || $0.state == .interrupted })) {
+                shutdown()
+            }
         }
         while !Task.isCancelled {
-            if let item = tasks.first(where: { $0.cancelling && ($0.direction == .download || connectedClient != nil) }) {
+            if let item = tasks.first(where: { $0.state != .interrupted && $0.cancelling && ($0.direction == .download || connectedClient != nil) }) {
                 if !(await cleanup(item)) { return }
             } else if let client = connectedClient, let item = tasks.first(where: { $0.state == .queued && !$0.cancelling }) {
                 await run(item, client: client)
@@ -681,26 +941,52 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         work[id] = nil
         intents[id] = nil
         edit(id) { $0.state = .cancelled; $0.cancelling = false; $0.speedBytesPerSecond = 0 }
+        try? checkpoint()
     }
 
     private func run(_ item: FileTransferTaskItem, client: FileTransferClient) async {
         let id = item.id
         runningID = id
-        defer { runningID = nil }
+        defer { runningID = nil; try? checkpoint() }
         do {
+            if recoveryChecks.contains(id), !(await client.supportsVerifiedRecovery) {
+                throw DeskError.invalid("对端不支持带校验的恢复")
+            }
             let plan: Work
-            if let existing = work[id] { plan = existing }
+            if let existing = work[id] {
+                if item.direction == .download {
+                    guard try await client.statTree(item.sourcePath) == existing.manifest else {
+                        throw DeskError.invalid("远端文件元数据已变化")
+                    }
+                }
+                plan = existing
+            }
             else {
                 edit(id) { $0.state = .preparing }
                 let manifest: FileTreeManifest
                 if item.direction == .upload {
                     let files = files
-                    manifest = try await Task.detached(priority: .utility) { try files.statTree(item.sourcePath) }.value
-                } else { manifest = try await client.statTree(item.sourcePath) }
-                plan = Work(manifest)
+                    if target.recoveryIdentity != nil {
+                        let fingerprint = try await Task.detached(priority: .utility) { try files.recoveryFingerprint(item.sourcePath) }.value
+                        manifest = fingerprint.0
+                        plan = Work(manifest)
+                        plan.hashes = fingerprint.1
+                    } else {
+                        manifest = try await Task.detached(priority: .utility) { try files.statTree(item.sourcePath) }.value
+                        plan = Work(manifest)
+                    }
+                } else {
+                    manifest = try await client.statTree(item.sourcePath)
+                    if recoveryChecks.contains(id), let root = manifest.entries.first {
+                        guard root.isDirectory == item.isDirectory, root.size == item.totalBytes,
+                              root.modifiedAt == item.sourceModifiedAt else { throw DeskError.invalid("远端文件元数据已变化") }
+                    }
+                    plan = Work(manifest)
+                }
                 work[id] = plan
                 edit(id) { $0.totalBytes = manifest.entries.reduce(0) { $0 + $1.size } }
             }
+            try checkpoint()
             edit(id) { $0.state = .transferring }
             while plan.cursor < plan.manifest.entries.count {
                 guard intents[id] == nil else { break }
@@ -714,6 +1000,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
                     $0.transferredBytes = plan.committed
                     if entry.relativePath.isEmpty { $0.destinationPath = resolved }
                 }
+                try checkpoint()
             }
             if intents[id] == .cancel { return }
             if plan.cursor == plan.manifest.entries.count {
@@ -726,7 +1013,10 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
             if intents[id] == .cancel { return }
             edit(id) {
                 $0.speedBytesPerSecond = 0
-                if intents[id] == .pause { $0.state = .paused }
+                if recoveryChecks.contains(id) {
+                    $0.state = .interrupted
+                    recoveryError = error.localizedDescription
+                } else if intents[id] == .pause { $0.state = .paused }
                 else if !isDistribution, case FileTransferClientError.disconnected(_, true) = error { $0.state = .queued }
                 else { $0.state = .failed(error.localizedDescription) }
             }
@@ -754,13 +1044,14 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         plan.stepID = step
         plan.relativePath = relative
         plan.lastProgress = nil
+        try checkpoint()
         let progress: @Sendable (FileTransferProgress) -> Void = { [weak self] progress in
             Task { @MainActor in self?.recordProgress(progress, id: item.id, step: step) }
         }
         let result: FileTransferResult
         if item.direction == .upload {
             result = try await client.upload(id: step, sourcePath: source, destinationDirectory: item.destinationDirectory,
-                relativePath: relative, expectedSize: entry.size, expectedModifiedAt: entry.modifiedAt, progress: progress)
+                relativePath: relative, expectedSize: entry.size, expectedModifiedAt: entry.modifiedAt, expectedSHA256: plan.hashes?[entry.relativePath], progress: progress)
         } else {
             result = try await client.download(id: step, sourcePath: source, destinationDirectory: item.destinationDirectory,
                 relativePath: relative, expectedSize: entry.size, expectedModifiedAt: entry.modifiedAt, progress: progress)

@@ -1801,12 +1801,17 @@ impl Main {
                 match file_viewer::center(self.window) {
                     CenterAction::Close => return,
                     CenterAction::Grants => return file_viewer::grants(self.window, &mut self.file_grants),
+                    CenterAction::History => {
+                        let Some(member) = account.snapshot().and_then(|state| state.membership()) else { return };
+                        return file_viewer::show_history(self.window, &self.runtime, &account, &member);
+                    }
                     CenterAction::Distribute => {
                         let Some(state) = account.snapshot() else { return };
                         let Some(member) = state.membership() else { return };
                         let peers: Vec<_> = state.devices.iter().filter(|peer| !peer.local).collect();
                         let names: Vec<_> = peers.iter().map(|peer| format!("{} · {}", peer.device.name, peer.device.nid)).collect();
-                        return file_viewer::distribute(self.window, &self.runtime, &names, |index| {
+                        let uuids: Vec<_> = peers.iter().map(|peer| peer.device.uuid).collect();
+                        return file_viewer::distribute(self.window, &self.runtime, account.clone(), member.clone(), &uuids, &names, |index| {
                             let device = &peers[index].device;
                             super::account_routes::ViewerTarget::new(account.clone(), member.clone(), device.nid, Some(device.uuid), None, None)
                         });

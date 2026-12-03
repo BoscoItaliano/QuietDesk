@@ -443,6 +443,7 @@ pub(super) async fn serve_host_with_account(
     let input_suspended = Arc::new(Mutex::new(false));
     let file_consent = input_suspended.clone();
     let file_account = account.clone();
+    let file_namespace = account.clone();
     let file_host = super::clipboard_session::storage_root()
         .and_then(|path| {
             quietdesk_core::file_transfer::FileTransferHost::new(
@@ -454,7 +455,7 @@ pub(super) async fn serve_host_with_account(
         })
         .ok()
         .map(|host| {
-            host.with_distribution(move |request| {
+            host.with_sender_namespace(move |id| file_namespace.file_sender_namespace(id)).with_distribution(move |request| {
                 let (reply, decision) = oneshot::channel();
                 if let Some(peer) = file_account.file_peer(request.credential)
                     && let Some(consent) = acquire_local_consent(&file_consent)

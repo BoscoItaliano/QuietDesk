@@ -368,7 +368,7 @@ struct FileTransferQueueView: View {
                     action("全部开始", "play", enabled: session.tasks.contains { $0.state.canStart || $0.state == .queued },
                            run: session.startAll)
                     action("全部暂停", "pause", enabled: session.tasks.contains { $0.state.canPause }, run: session.pauseAll)
-                    action("全部取消", "xmark.circle", enabled: session.tasks.contains { !$0.state.finished && !$0.cancelling },
+                    action("全部取消", "xmark.circle", enabled: session.tasks.contains { !$0.state.finished && $0.state != .interrupted && !$0.cancelling },
                            run: session.cancelAll)
                     action("清除完结任务", "trash", enabled: session.tasks.contains { $0.state.finished }, run: session.clearFinished)
                 }
@@ -434,13 +434,16 @@ struct FileTransferQueueView: View {
                 if item.state.canStart && !item.cancelling {
                     icon("play", "开始或继续") { session.start(item.id) }
                 }
-                if !item.state.finished && !item.cancelling {
+                if item.state == .interrupted {
+                    icon("play", item.cancelling ? "复核并继续清理" : "复核并继续") { session.resumeInterrupted(item.id) }
+                }
+                if !item.state.finished && item.state != .interrupted && !item.cancelling {
                     icon("xmark.circle", "取消") { session.cancel(item.id) }
                 }
                 if item.state == .completed && item.direction == .download {
                     icon("folder", "在 Finder 中显示") { revealFile(item.destinationPath) }
                 }
-                if item.state.finished {
+                if item.state.finished || item.state == .interrupted {
                     icon("trash", "移除") { session.remove(item.id) }
                 }
             }

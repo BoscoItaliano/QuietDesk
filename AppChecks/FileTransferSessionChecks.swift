@@ -7,7 +7,16 @@ import QuietDeskCore
 struct FileTransferSessionChecks {
     @MainActor
     static func main() async {
-        do { try await run() }
+        do {
+            if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--review-history" {
+                let manager = FileTransferManager(historyURL: URL(fileURLWithPath: CommandLine.arguments[2]))
+                try require(manager.sessions.isEmpty && manager.history.contains(where: { entry in
+                    entry.tasks.contains { $0.state == .interrupted && $0.transferredBytes == 0 }
+                }), "A relaunched process did not expose the interrupted checkpoint")
+            } else if CommandLine.arguments.count == 5, CommandLine.arguments[1] == "--crash-writer" {
+                try await runCrashWriter()
+            } else { try await run() }
+        }
         catch {
             FileHandle.standardError.write(Data("FAIL \(error.localizedDescription)\n".utf8))
             exit(1)
@@ -152,6 +161,26 @@ struct FileTransferSessionChecks {
                     "Opening another record for the same machine created another window")
         manager.dismiss(id)
         try require(!manager.hasWindowsOrTasks, "Closing an idle transfer window kept it active")
+        let mappingHistory = local.appendingPathComponent("mapping-history.json")
+        let mappingManager = FileTransferManager(historyURL: mappingHistory)
+        defer { mappingManager.shutdown() }
+        var mappedTarget = target
+        mappedTarget.recoveryIdentity = "mapped-fixture"
+        mappedTarget.recoveryOwner = "test-account-a"
+        let mappingID = mappingManager.open(mappedTarget, deviceID: nil, traffic: traffic, folder: documents)
+        guard let mappingSession = mappingManager.session(mappingID) else { throw DeskError.invalid("Missing mapping session") }
+        try await until("Mapping session did not connect") { mappingSession.connection.ready }
+        mappingSession.navigate(.remote, to: remote.path)
+        try await until("Mapping path did not open") { mappingSession.remote.path == remote.path && !mappingSession.remote.busy }
+        mappingSession.saveMapping()
+        let relaunchedMappings = FileTransferManager(historyURL: mappingHistory)
+        try require(relaunchedMappings.mapping(for: mappedTarget, folder: documents) == remote.path, "Mapping was lost across launch")
+        var unrelated = mappedTarget
+        unrelated.recoveryOwner = "test-account-b"
+        try require(relaunchedMappings.mapping(for: unrelated, folder: documents) == nil, "Mapping leaked across accounts")
+        mappingSession.clearMapping()
+        try require(FileTransferManager(historyURL: mappingHistory).mapping(for: mappedTarget, folder: documents) == nil,
+                    "Removed mapping reappeared across launch")
         print("PASS file-transfer queue, scoped mapping, gated file-only host, opaque relay fallback and reconnect")
         try await checkDistribution(key: key, port: port, ingress: ingress, local: local, remote: remote, traffic: traffic)
     }
@@ -159,7 +188,9 @@ struct FileTransferSessionChecks {
     @MainActor
     static func checkDistribution(key: PairingKey, port: UInt16, ingress: FileTransferHostIngress,
                                   local: URL, remote: URL, traffic: PortMappingTraffic) async throws {
-        let manager = FileTransferManager()
+        let historyURL = local.appendingPathComponent("history.json")
+        let manager = FileTransferManager(historyURL: historyURL)
+        try require(manager.history.isEmpty && manager.historyError == nil, "Missing history did not upgrade as empty")
         defer { manager.shutdown() }
         let approvals = ApprovalFixture()
         let host = FileTransferHost(scope: .directoryOnly(remote), traffic: traffic,
@@ -183,7 +214,8 @@ struct FileTransferSessionChecks {
         var lastOnline = false
         var connections = Array(repeating: 0, count: destinations.count)
         let devices = destinations.indices.map { index in
-            FileTransferTarget(identities: ["device-\(index)"], title: "Fixture \(index)") {
+            FileTransferTarget(identities: ["device-\(index)"], title: "Fixture \(index)",
+                               recoveryIdentity: "device-\(index)", recoveryOwner: "test-account-a") {
                 connections[index] += 1
                 guard index != destinations.count - 1 || lastOnline else {
                     throw DeskError.invalid("Fixture offline")
@@ -249,12 +281,11 @@ struct FileTransferSessionChecks {
         let resumeSource = local.appendingPathComponent("interrupted.bin")
         let largePayload = Data(repeating: 0x37, count: 3 * 1024 * 1024)
         try largePayload.write(to: resumeSource)
+        let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: timestamp], ofItemAtPath: resumeSource.path)
         traffic.setDesktopActive(true)
-        let resumeJob = FileTransferWindowSession(target: devices[9], deviceID: nil, traffic: traffic,
-                                                   localScope: .directoryOnly(local),
-                                                   distribution: .init(destination: resumedFolder.path))
-        defer { resumeJob.shutdown() }
-        resumeJob.enqueueDistribution([resumeSource])
+        let jobID = manager.distribute([resumeSource], in: local, to: [devices[9]], deviceID: nil, traffic: traffic)[0]
+        guard let resumeJob = manager.session(jobID) else { throw DeskError.invalid("Missing resumable job") }
         try await until("Interrupted job did not request approval") { approvals.count == 1 }
         guard let firstApproval = approvals.take().first else { throw DeskError.invalid("First approval missing") }
         firstApproval.reply(resumedFolder.path)
@@ -267,21 +298,117 @@ struct FileTransferSessionChecks {
         let names = try FileManager.default.contentsOfDirectory(atPath: resumedFolder.path)
         try require(names.contains { $0.hasSuffix(".qdpart") } && !names.contains(resumeSource.lastPathComponent),
                     "Revocation failed to retain only the partial")
-        resumeJob.startAll()
+        let launch = Process()
+        launch.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        launch.arguments = ["--review-history", historyURL.path]
+        try launch.run()
+        launch.waitUntilExit()
+        try require(launch.terminationStatus == 0, "Separate process could not review interrupted history")
+        manager.shutdown()
+        let relaunched = FileTransferManager(historyURL: historyURL)
+        defer { relaunched.shutdown() }
+        guard let record = relaunched.history.first(where: { $0.id == jobID }),
+              let task = record.tasks.first else { throw DeskError.invalid("Interrupted record disappeared") }
+        var wrongAccount = devices[9]
+        wrongAccount.recoveryOwner = "test-account-b"
+        try require(relaunched.restore(record, target: wrongAccount, deviceID: nil, traffic: traffic) == nil,
+                    "Different account reused the interrupted record")
+        try require(relaunched.restore(record, target: devices[0], deviceID: nil, traffic: traffic) == nil,
+                    "Different device reused the interrupted record")
+        guard let restoredID = relaunched.restore(record, target: devices[9], deviceID: nil, traffic: traffic),
+              let restored = relaunched.session(restoredID) else { throw DeskError.invalid("Review could not open the interrupted record") }
+        try require(restored.tasks.first?.state == .interrupted && approvals.count == 0,
+                    "Review started a new authorization or reused the previous one")
+        try Data(repeating: 0x71, count: largePayload.count).write(to: resumeSource)
+        try FileManager.default.setAttributes([.modificationDate: timestamp], ofItemAtPath: resumeSource.path)
+        restored.resumeInterrupted(task.id)
+        try await until("Changed bytes with preserved metadata were accepted") {
+            restored.recoveryError?.contains("校验值") == true
+        }
+        try require(approvals.count == 0, "Changed content triggered a new grant")
+        try largePayload.write(to: resumeSource)
+        try FileManager.default.setAttributes([.modificationDate: timestamp], ofItemAtPath: resumeSource.path)
+        restored.resumeInterrupted(task.id)
         try await until("Retry reused a revoked approval") { approvals.count == 1 }
         approvals.take().first?.reply(nil)
-        try await until("Denial did not leave a separate failure") {
-            if case .failed(let reason) = resumeJob.tasks.first?.state { return reason.contains("拒绝") }
-            return false
+        try await until("Denial did not leave a separate review entry") {
+            restored.tasks.first?.state == .interrupted && restored.recoveryError?.contains("拒绝") == true
         }
-        resumeJob.startAll()
+        restored.resumeInterrupted(task.id)
         try await until("Reapproval after denial did not arrive") { approvals.count == 1 }
         approvals.take().first?.reply(resumedFolder.path)
         traffic.setDesktopActive(false)
-        try await until("Approved retry did not complete") { resumeJob.tasks.first?.state == .completed }
+        try await until("Approved retry did not complete") { restored.tasks.first?.state == .completed }
         let resumed = try Data(contentsOf: resumedFolder.appendingPathComponent(resumeSource.lastPathComponent))
         try require(SHA256.hash(data: resumed) == SHA256.hash(data: largePayload), "Interrupted distribution changed the SHA-256")
         print("PASS ten-target distribution, isolated retry, path/approval boundaries, revocation and resumed SHA-256")
+        try await checkCrash(key: key, port: port, approvals: approvals, local: local, remote: remote, payload: largePayload)
+    }
+
+    @MainActor
+    static func runCrashWriter() async throws {
+        let arguments = CommandLine.arguments
+        guard let port = UInt16(arguments[4]),
+              let code = ProcessInfo.processInfo.environment["QUIETDESK_SYNTHETIC_FILE_KEY"] else {
+            throw DeskError.invalid("Crash writer fixture is incomplete")
+        }
+        let key = try PairingKey(code: code)
+        let folder = URL(fileURLWithPath: arguments[2], isDirectory: true)
+        let manager = FileTransferManager(historyURL: URL(fileURLWithPath: arguments[3]))
+        let traffic = PortMappingTraffic()
+        traffic.setDesktopActive(true)
+        _ = manager.distribute([folder.appendingPathComponent("crash.bin")], in: folder,
+            to: [crashTarget(port: port, key: key)], deviceID: nil, traffic: traffic)
+        try await Task.sleep(for: .seconds(30))
+        throw DeskError.invalid("Fixture did not interrupt the writer")
+    }
+
+    static func crashTarget(port: UInt16, key: PairingKey) -> FileTransferTarget {
+        .init(identities: ["crash-device"], title: "Synthetic crash device",
+              recoveryIdentity: "crash-device", recoveryOwner: "test-account-a") {
+            [.init(label: "Loopback") { opened, _ in opened("127.0.0.1", port, key); return {} }]
+        }
+    }
+
+    @MainActor
+    private static func checkCrash(key: PairingKey, port: UInt16, approvals: ApprovalFixture,
+                           local: URL, remote: URL, payload: Data) async throws {
+        let destination = remote.appendingPathComponent("crash-recovery", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let history = local.appendingPathComponent("crash-history.json")
+        let source = local.appendingPathComponent("crash.bin")
+        try payload.write(to: source)
+        let writer = Process()
+        writer.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        writer.arguments = ["--crash-writer", local.path, history.path, String(port)]
+        writer.environment = ProcessInfo.processInfo.environment.merging(["QUIETDESK_SYNTHETIC_FILE_KEY": key.code]) { _, new in new }
+        try writer.run()
+        defer { if writer.isRunning { kill(writer.processIdentifier, SIGKILL) } }
+        try await until("Crash writer did not request approval") { approvals.count == 1 }
+        approvals.take().first?.reply(destination.path)
+        try await until("Crash writer did not leave a partially received file") {
+            let paths = (try? FileManager.default.contentsOfDirectory(at: destination, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            return paths.contains { url in
+                guard url.pathExtension == "qdpart", let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return false }
+                return size > 0 && size < payload.count
+            }
+        }
+        kill(writer.processIdentifier, SIGKILL)
+        writer.waitUntilExit()
+        try require(writer.terminationStatus == SIGKILL, "Writer was not killed during transfer")
+        let manager = FileTransferManager(historyURL: history)
+        defer { manager.shutdown() }
+        guard let entry = manager.history.first, let task = entry.tasks.first, task.state == .interrupted,
+              let id = manager.restore(entry, target: crashTarget(port: port, key: key), deviceID: nil, traffic: PortMappingTraffic()),
+              let session = manager.session(id) else { throw DeskError.invalid("Missing disk checkpoint after killed writer") }
+        try require(approvals.count == 0, "A killed writer's task started without an explicit action")
+        session.resumeInterrupted(task.id)
+        try await until("Crash recovery did not request a fresh grant") { approvals.count == 1 }
+        approvals.take().first?.reply(destination.path)
+        try await until("Crash recovery did not complete") { session.tasks.first?.state == .completed }
+        let received = try Data(contentsOf: destination.appendingPathComponent(source.lastPathComponent))
+        try require(SHA256.hash(data: received) == SHA256.hash(data: payload), "Crash recovery published incorrect bytes")
+        print("PASS cross-process SIGKILL, fresh grant and restored SHA-256")
     }
 
     static func reject(_ reason: String, _ operation: () async throws -> Void) async throws {

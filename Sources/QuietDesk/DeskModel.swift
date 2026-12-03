@@ -4691,15 +4691,18 @@ final class DeskModel: ObservableObject, Identifiable {
         return accountFileTarget(attempt.destination, cached: attempt.cache)
     }
 
-    private func accountFileTarget(_ destination: AccountLaunchTarget, cached: AccountRouteRunner.Cache? = nil) -> FileTransferTarget {
+    private func accountFileTarget(_ destination: AccountLaunchTarget, cached: AccountRouteRunner.Cache? = nil, recovering: Bool = false) -> FileTransferTarget {
         let identities = Set([destination.peer?.uuid.uuidString, destination.recordID?.uuidString].compactMap { $0 })
         let cache = cached ?? services.allModels.compactMap(\.accountAttempt).first {
             $0.destination.peer?.uuid == destination.peer?.uuid && $0.destination.matches(services.account.snapshot)
                 && $0.cache?.credential.scope == .full
         }?.cache
-        return FileTransferTarget(identities: identities, title: destination.name) { [weak self] in
+        let owner = FileTransferTarget.accountOwner(server: destination.serverURL, account: destination.accountID,
+                                                    installation: destination.installationID)
+        return FileTransferTarget(identities: identities, title: destination.name,
+                                  recoveryIdentity: destination.peer?.uuid.uuidString, recoveryOwner: owner) { [weak self] in
             guard let self else { throw DeskError.invalid("连接配置不可用") }
-            return [self.accountToolCandidate(destination, cached: cache)]
+            return [self.accountToolCandidate(destination, cached: recovering ? nil : cache)]
         }
     }
 
@@ -4778,16 +4781,20 @@ final class DeskModel: ObservableObject, Identifiable {
         accountFileTarget(try accountDestination(for: peer))
     }
 
-    func fileTransferTarget(for record: ConnectionRecord, enteredKey: PairingKey? = nil) throws -> FileTransferTarget {
+    func fileTransferTarget(for record: ConnectionRecord, enteredKey: PairingKey? = nil, recovering: Bool = false) throws -> FileTransferTarget {
         if let account = try AccountAddress.parsed(record.address) {
             let destination = try accountDestination(account, recordID: record.id, savesRecord: false)
-            return accountFileTarget(destination)
+            return accountFileTarget(destination, recovering: recovering)
         }
         guard let group = portMappingMachineGroups().first(where: { $0.contains(recordID: record.id) }) else {
             throw DeskError.invalid("找不到此设备的连接记录")
         }
         let identities = Set(group.recordIDs.map(\.uuidString)).union([group.id])
-        return FileTransferTarget(identities: identities, title: ConnectionEntryPresentation.title(record)) { [weak self] in
+        let recoveryIdentity = group.hostDeviceID.map { "device:" + $0.uuidString }
+            ?? group.relayDeviceID.map { "relay:" + $0.uuidString }
+            ?? "record:\(record.id):\(record.address):\(record.port):\(group.id)"
+        return FileTransferTarget(identities: identities, title: ConnectionEntryPresentation.title(record),
+                                  recoveryIdentity: recoveryIdentity) { [weak self] in
             guard let self else { throw DeskError.invalid("连接记录不可用") }
             let current = self.portMappingMachineGroups().first { $0.contains(recordID: record.id) } ?? group
             return try self.standaloneRouteCandidates(for: current, preferredRecordID: record.id, automatic: true,

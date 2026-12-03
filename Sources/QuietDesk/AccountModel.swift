@@ -113,6 +113,12 @@ final class AccountModel: ObservableObject {
         }
     }
 
+    var fileTransferHistoryOwner: String? {
+        guard let snapshot, snapshot.phase == .loggedIn, let account = snapshot.account else { return nil }
+        return FileTransferTarget.accountOwner(server: snapshot.server.url, account: account.id,
+                                               installation: snapshot.device.uuid)
+    }
+
     var isLoggedIn: Bool { snapshot?.phase == .loggedIn || snapshot?.phase == .suspended }
     var configuredServer: String { snapshot?.server.url ?? defaultServer }
 

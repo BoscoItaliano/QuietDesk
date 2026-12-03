@@ -42,7 +42,7 @@ public struct FileTreeManifest: Equatable, Sendable {
     public let rootName: String
     public let entries: [FileTreeManifestEntry]
 
-    init(rootName: String, entries: [FileTreeManifestEntry]) throws {
+    public init(rootName: String, entries: [FileTreeManifestEntry]) throws {
         try FileTransferPath.validateName(rootName)
         guard let root = entries.first, root.relativePath.isEmpty,
               entries.count <= FileTransferControl.maximumTreeEntries else {
