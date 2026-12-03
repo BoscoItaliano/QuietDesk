@@ -79,6 +79,10 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     private var drawnInkVersion: UInt64?
     private let zoomContainer = UIView()
     private let videoView = MobileSampleBufferUIView()
+
+    func screenshotFrame(for context: MobileScreenshotContext) -> CVPixelBuffer? {
+        videoView.screenshotFrame(for: context)
+    }
     private let cursorImageView = UIImageView()
     private let fallbackCursorLayer = CAShapeLayer()
     private let hiddenInput = MobileRemoteImeField()

@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct MobileSessionDocumentExport: UIViewControllerRepresentable {
     let urls: [URL]
@@ -26,6 +27,31 @@ struct MobileSessionDocumentExport: UIViewControllerRepresentable {
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { onCompletion(false) }
+    }
+}
+struct MobileSessionFolderPicker: UIViewControllerRepresentable {
+    let onSelection: (URL?) -> Void
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ picker: UIDocumentPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(onSelection: onSelection) }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onSelection: (URL?) -> Void
+
+        init(onSelection: @escaping (URL?) -> Void) { self.onSelection = onSelection }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onSelection(urls.first)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { onSelection(nil) }
     }
 }
 #endif

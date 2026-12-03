@@ -107,7 +107,9 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var comparisonCode: String?
     @Published public private(set) var comparisonConfirmed = false
     @Published public private(set) var hostName: String = ""
-    @Published public private(set) var canControl: Bool = false
+    @Published public private(set) var canControl: Bool = false {
+        didSet { if canControl != oldValue { screenshotEpoch &+= 1 } }
+    }
     @Published public private(set) var videoWidth: Int = 1920
     @Published public private(set) var videoHeight: Int = 1080
     @Published public private(set) var appliedSettings: StreamSettings = .automaticLocalDefault
@@ -115,7 +117,9 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var mediaPathLabel: String = "直连协商中"
     @Published public private(set) var roundTripMilliseconds: Double?
     @Published public private(set) var decodedFrameCount: Int = 0
-    @Published public private(set) var isPaused: Bool = false
+    @Published public private(set) var isPaused: Bool = false {
+        didSet { if isPaused != oldValue { screenshotEpoch &+= 1 } }
+    }
 
     // M-WP3 interactive input, cursor & peripheral state
     @Published public var touchMode: MobileTouchMode = .trackpad {
@@ -127,6 +131,7 @@ public final class MobileViewerSession: ObservableObject {
     }
     @Published public var viewOnly: Bool = false {
         didSet {
+            if viewOnly != oldValue { screenshotEpoch &+= 1 }
             if viewOnly {
                 releaseAllInputs()
             }
@@ -220,6 +225,7 @@ public final class MobileViewerSession: ObservableObject {
     private var effectsMemory = SessionEffectsMemory()
     private var pendingAudioRequestID: UUID?
     private var pendingDisplayRequestID: UUID?
+    private var screenshotEpoch: UInt64 = 0
     private var relayBridge: RelayViewerBridge?
     private var directProxy: OutboundProxy?
     private var activeDialHost: String = ""
@@ -352,6 +358,25 @@ public final class MobileViewerSession: ObservableObject {
         }
         return true
     }
+
+    #if os(iOS)
+    var screenshotContext: MobileScreenshotContext? {
+        guard #available(iOS 17.4, *), assistanceInput == nil, hostPlatform == "macos",
+              effectiveCanControl, !remoteScreenLocked, pendingDisplayRequestID == nil,
+              tuning?.pending == nil, let permission = sessionTools.snapshot,
+              permission.permissions.contains([.view, .input, .screenshot]),
+              let display = selectedDisplayID, let geometry = collaborationGeometry,
+              let canvas = geometry.canvasGeneration, let stream = geometry.canvasBinding?.stream,
+              let frame = presentedFrame, frame.stream == stream,
+              frame.width == geometry.width, frame.height == geometry.height,
+              geometry.width == videoWidth, geometry.height == videoHeight else { return nil }
+        let connection = mailbox.activeConnectionToken
+        guard mailbox.matches(connection: connection, stream: stream) else { return nil }
+        return MobileScreenshotContext(connection: connection, epoch: screenshotEpoch, permission: permission,
+                                       display: display, canvas: canvas, stream: stream,
+                                       width: geometry.width, height: geometry.height)
+    }
+    #endif
 
     var usesWindowsKeyboard: Bool { hostPlatform == "windows" }
 
@@ -706,6 +731,7 @@ public final class MobileViewerSession: ObservableObject {
         guard phase == .connected, supportsDisplaySwitching, selectedDisplayID != displayID, let peer = controlPeer else { return }
         releaseAllInputs()
         let reqID = UUID()
+        screenshotEpoch &+= 1
         pendingDisplayRequestID = reqID
         refreshCollaboration()
         if let msg = try? DisplayControl.select(id: reqID, displayID: displayID).message() {
@@ -748,6 +774,7 @@ public final class MobileViewerSession: ObservableObject {
             request.setPresetID(queuedQualityPresetID, using: capabilities)
         }
         queuedQualityPresetID = nil
+        screenshotEpoch &+= 1
         peer.send(try Wire.json(.streamSettingsRequest, request))
     }
 
@@ -893,9 +920,11 @@ public final class MobileViewerSession: ObservableObject {
     func presentedCollaborationFrame(width: Int, height: Int, stream: MediaStreamID?) {
         if let stream {
             if let frame = presentedFrame, frame.stream == stream, frame.width == width, frame.height == height { return }
+            objectWillChange.send()
             presentedFrame = (width, height, stream)
         } else {
             guard presentedFrame != nil else { return }
+            objectWillChange.send()
             presentedFrame = nil
         }
         refreshCollaboration()
@@ -919,6 +948,7 @@ public final class MobileViewerSession: ObservableObject {
     public func setSceneBackgrounded(_ backgrounded: Bool) {
         guard isBackgrounded != backgrounded else { return }
         isBackgrounded = backgrounded
+        if backgrounded { screenshotEpoch &+= 1 }
         refreshCollaboration()
         updateIdleTimer()
 
@@ -1542,7 +1572,14 @@ public final class MobileViewerSession: ObservableObject {
                     peer.send(Message(.controlStatus))
                 }
                 if hello.displaySwitchingV1 == true {
-                    peer.send(try DisplayControl.subscribe().message())
+                    #if os(iOS)
+                    let needsPresentedFrameBinding: Bool? = if #available(iOS 17.4, *), hello.hostPlatform == "macos" {
+                        true
+                    } else { nil }
+                    #else
+                    let needsPresentedFrameBinding: Bool? = nil
+                    #endif
+                    peer.send(try DisplayControl.subscribe(presentationBinding: needsPresentedFrameBinding).message())
                 }
                 if hello.sessionEffects == true, let remembered = effectsMemory.connectionState {
                     peer.send(try Wire.json(.sessionEffectsRequest, SessionEffectsRequest(state: remembered)))
@@ -1810,7 +1847,10 @@ public final class MobileViewerSession: ObservableObject {
                     guard ctrl.id == pendingDisplayRequestID else { return }
                     pendingDisplayRequestID = nil
                     if let list = ctrl.displays { displays = list }
-                    if let sel = ctrl.selectedDisplayID { selectedDisplayID = sel }
+                    if let sel = ctrl.selectedDisplayID, sel != selectedDisplayID {
+                        updateCollaborationGeometry(nil)
+                        selectedDisplayID = sel
+                    }
                     if ctrl.error == nil, let vs = ctrl.videoState {
                         updateCollaborationGeometry(vs)
                         videoWidth = vs.width
