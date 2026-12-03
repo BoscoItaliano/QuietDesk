@@ -137,7 +137,7 @@ public struct VideoTuningSession {
     public private(set) var desiredViewport: VideoViewport?
     private var pendingInitialCursor: (requestID: UUID, enabled: Bool)?
     public private(set) var acceptsMain10PQ = false
-    private var colorPreferenceChanged = false
+    public private(set) var colorPreferenceChanged = false
     private let supportsInPlaceBitrate: Bool
     public init(applied: VideoStreamState, preferred: StreamSettings? = nil, supportsInPlaceBitrate: Bool = false) throws {
         try applied.validate()
@@ -208,10 +208,17 @@ public struct VideoTuningSession {
     public mutating func receive(_ result: StreamSettingsResult, maximumFrameRate: Int = StreamSettings.frameRates.last!) throws -> Bool {
         try completeRequest(result, maximumFrameRate: maximumFrameRate) != nil
     }
-    public mutating func completeRequest(_ result: StreamSettingsResult, maximumFrameRate: Int = StreamSettings.frameRates.last!) throws -> StreamSettingsRequest? {
+    public mutating func completeRequest(_ result: StreamSettingsResult, maximumFrameRate: Int = StreamSettings.frameRates.last!,
+                                         enforceRequestedCeiling: Bool = false) throws -> StreamSettingsRequest? {
         guard let pending, pending.id == result.id else { return nil }
         try result.state.validate()
         guard result.state.settings.framesPerSecond <= maximumFrameRate else { throw DeskError.invalid("画质回复超过已协商的帧率上限") }
+        if result.error == nil, enforceRequestedCeiling {
+            let selected = pending.settings
+            let actual = result.state.settings
+            guard actual.longestEdge <= selected.longestEdge, actual.framesPerSecond <= selected.framesPerSecond,
+                  actual.megabits <= selected.megabits else { throw DeskError.invalid("画质回复超过所请求的上限") }
+        }
         if result.error == nil, let viewport = pending.viewport,
            result.state.width > viewport.width || result.state.height > viewport.height {
             throw DeskError.invalid("画质回复超过控制端画面范围")

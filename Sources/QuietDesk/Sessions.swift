@@ -290,6 +290,11 @@ final class ViewerSession {
     var serialPanel: MacSerialBridgePanel?
     let terminal = MacInteractiveTerminal(host: false)
     var terminalPanel: MacInteractiveTerminalPanel?
+    var presetCapabilities: SessionPresetCapabilities?
+    var selectedPreset: SessionQualityPreset?
+    var selectedPresetPlan: SessionPresetPlan?
+    var didChooseVideoManually = false
+    var pendingVideoUsesPresetCeiling = false
     var pendingPreset: (preset: SessionQualityPreset, settings: StreamSettings)?
     let extensions = AppleSessionExtensions()
     let collaboration = MacCollaboration()

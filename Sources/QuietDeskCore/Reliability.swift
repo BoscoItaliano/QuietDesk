@@ -33,6 +33,7 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
     public var lastConnected: Date
     public var videoSettings: StreamSettings?
     public var chromaSubsampling: VideoChromaSubsampling?
+    public var videoPresetID: String?
     public var relay: RelayConnectionInfo?
     public var accountRelayID: String?
     public var deviceID: UUID?
@@ -60,7 +61,7 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
     }
     private enum CodingKeys: String, CodingKey {
         case id, address, port, name, lastConnected, videoSettings, chromaSubsampling, relay, higherFrameRateVideoSettings, deviceID, wakeOnLAN
-        case sustainedVideoSize, customName, knownRelayDeviceID, hostRelayNodeDigests, tailnetSource, tailnetControlURL, accountRelayID
+        case videoPresetID, sustainedVideoSize, customName, knownRelayDeviceID, hostRelayNodeDigests, tailnetSource, tailnetControlURL, accountRelayID
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -73,6 +74,7 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
         if customName?.isEmpty == true { customName = nil }
         lastConnected = try values.decode(Date.self, forKey: .lastConnected)
         videoSettings = try values.decodeIfPresent(StreamSettings.self, forKey: .videoSettings)
+        videoPresetID = try? values.decode(String.self, forKey: .videoPresetID)
         chromaSubsampling = try? values.decode(VideoChromaSubsampling.self, forKey: .chromaSubsampling)
         relay = try values.decodeIfPresent(RelayConnectionInfo.self, forKey: .relay)
         accountRelayID = try? values.decodeIfPresent(String.self, forKey: .accountRelayID)
@@ -102,6 +104,7 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
         try values.encode(lastConnected, forKey: .lastConnected)
         try values.encodeIfPresent(videoSettings?.highRefreshCompatible, forKey: .videoSettings)
         try values.encodeIfPresent(chromaSubsampling, forKey: .chromaSubsampling)
+        try values.encodeIfPresent(videoPresetID, forKey: .videoPresetID)
         try values.encodeIfPresent(relay, forKey: .relay)
         try values.encodeIfPresent(accountRelayID, forKey: .accountRelayID)
         try values.encodeIfPresent(deviceID, forKey: .deviceID)

@@ -4,6 +4,12 @@ import CoreVideo
 import Foundation
 import VideoToolbox
 
+public enum SessionDecodedColor: Equatable, Sendable {
+    case sdr
+    case pq
+    case toneMappedPQ
+}
+
 /// Optional negotiation tuple. The elementary stream carries the actual color description in its SPS.
 public struct VideoColorProfile: Codable, Equatable, Sendable {
     public let primaries: String

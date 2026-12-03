@@ -859,7 +859,7 @@ struct SharingView: View {
                         }
                     )) {
                         Text("自动（按线路）").tag(DefaultQualityChoice.automatic)
-                        ForEach(SessionQualityPreset.allCases, id: \.self) { preset in
+                        ForEach(SessionQualityPreset.sharingPresets, id: \.self) { preset in
                             Text(preset.title).tag(DefaultQualityChoice.preset(preset))
                         }
                         // Any other values show as custom; from automatic, choosing it opens the three values below.
