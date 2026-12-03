@@ -6,6 +6,8 @@
 - **查基础能力**　[RWP-01 至 68 逐卡矩阵及 RWP-69 验收结论](rwp69-foundation-acceptance.md)包含桌面、移动、Linux、网页、账号服务、旧端兼容和发行门槛。
 - **查竞品与档位**　[公开出处和对应场景](rwp100-competitor-review.md)保留厂商原始链接。表中采用公开文档和 QuietDesk 的分范围证据，付费 SKU、同环境性能和真实运营条件均须另验。
 
+Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Wayland、Mac 协议组件 → Linux 的 H.264 首帧及断线清帧通过，包取自 `e4858bc2`。Debian 13 amd64 在 ARM64 宿主的仿真容器内，从已安装的桌面入口验证 X11 首帧、挂断及关窗，包取自 `deb8e97d`。实体 GPU 和 Wayland 系统面板批准后的真实采集仍待验。[ARM64 记录](../../outputs/agent-roadmap/linux-e4858bc2/README.md) · [amd64 运行记录](../../outputs/agent-roadmap/linux-amd64-deb8e97d/runtime.log)
+
 ## RWP-70 至 99 逐卡状态
 
 箭头从主控或技术员指向被控或现场端。原生入口表示接入了应用，隔离运行表示实际执行了原生代码、浏览器或服务端，可同时使用合成画面、设备或账号。编译、原型、待验及关闭的产品能力均在相应行注明。每行编号链接任务卡及回归入口，代码列为可从基线追溯的实现或复验提交。日志名相对于主工作区的本地 `outputs/agent-roadmap/`，属于分项历史证据。维护责任沿用任务卡 **主责** 与[派工表](dispatch.md)。
