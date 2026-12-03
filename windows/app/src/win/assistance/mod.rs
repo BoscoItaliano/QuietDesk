@@ -1,5 +1,6 @@
 mod brand;
 mod host_sdk;
+mod local_app;
 mod session;
 mod window_capture;
 mod window_host;
@@ -8,9 +9,11 @@ mod window_pixels;
 use super::util::{from_wide, wide};
 use brand::{Brand, EXPIRED, Profile};
 use host_sdk::HostSdk;
+use local_app::{LaunchedApplication, LocalApplication};
 use quietdesk_assist_sdk::State;
 use session::{Decision, Identity, Update};
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -33,6 +36,9 @@ const END: u16 = 5;
 const VIEW_WINDOW: u16 = 6;
 const WINDOWS: u16 = 7;
 const SUPPORT: u16 = 8;
+const REGISTER_APP: u16 = 9;
+const REMOVE_APP: u16 = 10;
+const OPEN_APP: u16 = 11;
 
 struct Session {
     decisions: mpsc::UnboundedSender<Decision>,
@@ -55,6 +61,12 @@ struct Window {
     view: HWND,
     view_window: HWND,
     picker: HWND,
+    app_path: HWND,
+    register_app: HWND,
+    remove_app: HWND,
+    open_app: HWND,
+    registered_app: Option<LocalApplication>,
+    launched_app: Option<Arc<LaunchedApplication>>,
     candidates: Option<Vec<WindowChoice>>,
     window_mode: bool,
     desktop_attempted: bool,
@@ -121,6 +133,8 @@ impl Window {
         for handle in [self.code, self.join, self.create] {
             enabled(handle, available);
         }
+        enabled(self.register_app, available);
+        enabled(self.remove_app, available && self.registered_app.is_some());
         if let Some(support) = self.branded_fields.as_ref().and_then(|fields| fields.support) {
             enabled(support, available);
         }
@@ -138,6 +152,12 @@ impl Window {
     fn choices(&self, view: bool, control: bool) {
         enabled(self.view, view);
         enabled(self.view_window, view);
+        enabled(
+            self.open_app,
+            view && !self.desktop_attempted
+                && self.registered_app.is_some()
+                && self.identity.as_ref().is_some_and(|identity| !identity.technician_label().trim().is_empty()),
+        );
         enabled(self.control, control && self.brand.as_ref().is_none_or(|brand| brand.profile != Profile::ViewOnly));
     }
 
@@ -180,6 +200,42 @@ impl Window {
         label(self.view_window, "共享一个窗口…");
     }
 
+    fn display_registration(&self) {
+        label(
+            self.app_path,
+            &self.registered_app.as_ref().map_or_else(
+                || "可选：登记本机图形应用，登记保留到退出。".to_owned(),
+                |app| {
+                    let path = app.path().to_string_lossy();
+                    path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+                },
+            ),
+        );
+        enabled(self.remove_app, self.registered_app.is_some());
+    }
+
+    fn open_application(&mut self) {
+        let Some(application) = &self.registered_app else { return };
+        if self.launched_app.is_none() {
+            if self.brand.as_ref().is_some_and(|brand| brand.remaining().is_err()) {
+                self.stop_with(EXPIRED);
+                return;
+            }
+            match application.launch() {
+                Ok(process) => self.launched_app = Some(Arc::new(process)),
+                Err(error) => {
+                    self.stop_with("无法打开已登记的应用，协助已结束。");
+                    label(self.status, &error.to_string());
+                    return;
+                }
+            }
+            self.window_mode = true;
+            self.choices(false, false);
+            label(self.open_app, "刷新应用窗口");
+        }
+        self.populate_picker();
+    }
+
     fn select_window(&mut self) -> Option<Decision> {
         let identity = self.identity.clone()?;
         if let Some(entries) = &mut self.candidates {
@@ -195,10 +251,26 @@ impl Window {
             label(self.end, "停止共享");
             return Some(Decision::ViewWindow { choice: selected, identity });
         }
+        self.populate_picker();
+        None
+    }
+
+    fn populate_picker(&mut self) {
+        self.hide_picker();
         let mut entries = window_capture::choices(self.window);
+        if let Some(app) = &self.launched_app {
+            entries.retain_mut(|choice| choice.restrict_to(app));
+        }
         if entries.is_empty() {
-            self.stop_with("没有可共享的窗口，协助已结束。");
-            return None;
+            if self.launched_app.is_some() {
+                self.sharing_status("应用窗口尚未出现。打开应用窗口后，请刷新列表。");
+                enabled(self.view_window, false);
+                enabled(self.open_app, true);
+                label(self.end, "取消协助");
+            } else {
+                self.stop_with("没有可共享的窗口，协助已结束。");
+            }
+            return;
         }
         unsafe {
             SendMessageW(self.picker, CB_RESETCONTENT, None, None);
@@ -209,19 +281,21 @@ impl Window {
         }
         if entries.is_empty() {
             self.stop_with("无法显示可共享窗口，协助已结束。");
-            return None;
+            return;
         }
         self.candidates = Some(entries);
         self.sharing_status("请选择一个窗口并确认，仅允许观看。");
         self.choices(false, false);
+        enabled(self.open_app, self.launched_app.is_some());
         label(self.view_window, "确认共享窗口");
         label(self.end, "取消协助");
         unsafe {
             let _ = ShowWindow(self.picker, SW_SHOW);
             let _ = SetFocus(Some(self.picker));
-            SendMessageW(self.picker, CB_SHOWDROPDOWN, Some(WPARAM(1)), None);
+            if self.launched_app.is_none() {
+                SendMessageW(self.picker, CB_SHOWDROPDOWN, Some(WPARAM(1)), None);
+            }
         }
-        None
     }
 
     fn start(&mut self, joining: bool) {
@@ -294,8 +368,12 @@ impl Window {
 
     fn update_session(&mut self) {
         let Some(session) = &self.session else { return };
-        if self.window_mode && session.stop.borrow().is_none() && !window_capture::visible(self.window) {
-            self.stop_with("协助窗口已隐藏，共享已停止。");
+        if self.window_mode && session.stop.borrow().is_none() {
+            if !window_capture::visible(self.window) {
+                self.stop_with("协助窗口已隐藏，共享已停止。");
+            } else if self.launched_app.as_ref().is_some_and(|app| !app.running()) {
+                self.stop_with("已打开的应用已退出，协助已结束。");
+            }
         }
         while let Some(session) = &self.session {
             let update = match session.updates.try_recv() {
@@ -372,6 +450,8 @@ impl Window {
                     self.session = None;
                     self.hide_picker();
                     self.window_mode = false;
+                    self.launched_app = None;
+                    label(self.open_app, "打开已登记应用");
                     self.desktop_attempted = false;
                     self.set_identity(None);
                     self.choices(false, false);
@@ -394,15 +474,21 @@ impl Window {
         if self.exit_requested {
             return;
         }
-        if self.session.is_some() {
+        if id == OPEN_APP || id == VIEW_WINDOW {
+            self.update_session();
+        }
+        if let Some(session) = &self.session {
+            if session.stop.borrow().is_some() {
+                return;
+            }
+            if id == OPEN_APP && unsafe { IsWindowVisible(self.window).as_bool() && IsWindowEnabled(self.open_app).as_bool() } {
+                self.open_application();
+                return;
+            }
             if id == VIEW_WINDOW && unsafe { IsWindowEnabled(self.view_window).as_bool() } {
                 if let Some(choice) = self.select_window() {
                     let _ = self.session.as_ref().unwrap().decisions.send(choice);
                 }
-                return;
-            }
-            let session = self.session.as_ref().unwrap();
-            if session.stop.borrow().is_some() {
                 return;
             }
             let choice = match id {
@@ -437,6 +523,10 @@ impl Window {
             }
             match id {
                 JOIN | CREATE => self.start(id == JOIN),
+                REMOVE_APP if unsafe { IsWindowEnabled(self.remove_app).as_bool() } => {
+                    self.registered_app = None;
+                    self.display_registration();
+                }
                 SUPPORT => {
                     if let Some(url) = self.brand.as_ref().and_then(|brand| brand.support_url.as_ref()) {
                         let result = unsafe { ShellExecuteW(Some(self.window), w!("open"), PCWSTR(wide(url).as_ptr()), None, None, SW_SHOWNORMAL) };
@@ -452,6 +542,34 @@ impl Window {
 }
 
 unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if message == WM_COMMAND && wparam.0 == usize::from(REGISTER_APP) {
+        let can_register = WINDOW.with(|shared| {
+            shared.try_borrow().ok().is_some_and(|shared| {
+                shared.as_ref().is_some_and(|state| lparam.0 == state.register_app.0 as isize && unsafe { IsWindowEnabled(state.register_app).as_bool() })
+            })
+        });
+        // The native dialog runs a nested message loop. Keep SDK and close handling available.
+        if can_register {
+            let picked = local_app::pick(window).and_then(|path| path.as_deref().map(LocalApplication::register).transpose());
+            WINDOW.with(|shared| {
+                let mut shared = shared.borrow_mut();
+                let Some(state) = shared.as_mut() else { return };
+                state.refresh_idle_brand();
+                if state.exit_requested || !unsafe { IsWindowEnabled(state.register_app).as_bool() } {
+                    return;
+                }
+                match picked {
+                    Ok(Some(app)) => {
+                        state.registered_app = Some(app);
+                        state.display_registration();
+                    }
+                    Ok(None) => {}
+                    Err(error) => label(state.status, &error.to_string()),
+                }
+            });
+        }
+        return LRESULT(0);
+    }
     match message {
         WM_COMMAND | WM_TIMER | WM_CLOSE => {
             let handled = WINDOW.with(|shared| {
@@ -466,7 +584,17 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     return false;
                 };
                 match message {
-                    WM_COMMAND if wparam.0 >> 16 == 0 => state.action(wparam.0 as u16),
+                    WM_COMMAND if wparam.0 >> 16 == 0 => {
+                        let id = wparam.0 as u16;
+                        let source = match id {
+                            OPEN_APP => Some(state.open_app),
+                            REMOVE_APP => Some(state.remove_app),
+                            _ => None,
+                        };
+                        if source.is_none_or(|button| lparam.0 == button.0 as isize) {
+                            state.action(id);
+                        }
+                    }
                     WM_COMMAND if wparam.0 as u16 == WINDOWS && state.candidates.is_some() => match (wparam.0 >> 16) as u32 {
                         CBN_SELCHANGE => {
                             let selected = unsafe { SendMessageW(state.picker, CB_GETCURSEL, None, None) }.0 >= 0;
@@ -543,7 +671,7 @@ fn launch(brand: Option<Brand>, host: Option<HostSdk>) -> windows::core::Result<
                 && message.wParam.0 == usize::from(VK_ESCAPE.0)
                 && WINDOW.with(|shared| {
                     shared.borrow_mut().as_mut().is_some_and(|state| {
-                        if state.candidates.is_none() {
+                        if state.candidates.is_none() && state.launched_app.is_none() {
                             return false;
                         }
                         state.stop();
@@ -584,7 +712,7 @@ fn build_window(brand: Option<Brand>) -> windows::core::Result<Window> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             545,
-            if brand.is_some() { 565 } else { 408 },
+            if brand.is_some() { 633 } else { 476 },
             None,
             None,
             Some(module),
@@ -663,6 +791,10 @@ fn build_window(brand: Option<Brand>) -> windows::core::Result<Window> {
         let view_window = button(w!("共享一个窗口…"), 138, actions_top, 119, VIEW_WINDOW)?;
         let control = button(w!("允许键鼠控制"), 263, actions_top, 116, CONTROL)?;
         let end = button(w!("结束协助"), 385, actions_top, 125, END)?;
+        let app_path = child(w!("EDIT"), w!(""), edit_style | WINDOW_STYLE(ES_READONLY as u32), 20, actions_top + 38, 490, 23, 0)?;
+        let register_app = button(w!("登记／更换本机应用…"), 20, actions_top + 67, 158, REGISTER_APP)?;
+        let remove_app = button(w!("移除登记"), 185, actions_top + 67, 95, REMOVE_APP)?;
+        let open_app = button(w!("打开已登记应用"), 287, actions_top + 67, 223, OPEN_APP)?;
         let _ = ShowWindow(picker, SW_HIDE);
         if brand.as_ref().is_some_and(|brand| brand.profile == Profile::ViewOnly) {
             let _ = ShowWindow(control, SW_HIDE);
@@ -676,6 +808,12 @@ fn build_window(brand: Option<Brand>) -> windows::core::Result<Window> {
             view,
             view_window,
             picker,
+            app_path,
+            register_app,
+            remove_app,
+            open_app,
+            registered_app: None,
+            launched_app: None,
             candidates: None,
             window_mode: false,
             desktop_attempted: false,
@@ -696,6 +834,7 @@ fn build_window(brand: Option<Brand>) -> windows::core::Result<Window> {
         state.set_identity(None);
         state.choices(false, false);
         state.idle_actions(true);
+        state.display_registration();
         enabled(state.end, false);
         Ok(state)
     }

@@ -271,7 +271,20 @@ mod tests {
                 panel.action(CREATE);
             }
             assert_eq!(text(panel.status), EXPIRED);
-            for handle in [panel.server, panel.code, panel.join, panel.create, support, panel.end, panel.view, panel.view_window, panel.control] {
+            for handle in [
+                panel.server,
+                panel.code,
+                panel.join,
+                panel.create,
+                support,
+                panel.end,
+                panel.view,
+                panel.view_window,
+                panel.control,
+                panel.register_app,
+                panel.remove_app,
+                panel.open_app,
+            ] {
                 assert!(!unsafe { IsWindowEnabled(handle) }.as_bool());
             }
             for id in [JOIN, CREATE, SUPPORT] {

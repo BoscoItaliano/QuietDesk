@@ -336,7 +336,7 @@ async fn live_session(
                     let renewed = tokio::time::timeout_at(expires.into(), guest.request::<Status>(json!({"action": action, "invite":invite}))).await;
                     match renewed {
                         Ok(Ok(next)) if matches!(next.state.as_str(), "approved" | "connected") => {
-                            if profile.is_some() && Identity::from_status(&next, true)? != *confirmed {
+                            if (profile.is_some() || selected.is_some()) && Identity::from_status(&next, profile.is_some())? != *confirmed {
                                 return Err(DeskError::invalid("服务组织或技术员已更换，协助已结束。"));
                             }
                             connected = next.state == "connected";
@@ -404,7 +404,7 @@ async fn invitation(
                 if status.state != "approved" {
                     return Ok(ended(status));
                 }
-                if profile.is_some() && Identity::from_status(&status, true)? != confirmed {
+                if (profile.is_some() || selected.is_some()) && Identity::from_status(&status, profile.is_some())? != confirmed {
                     return Err(DeskError::invalid("服务组织或技术员已更换，协助已结束。"));
                 }
                 let Some(expires) = deadline(&status, started) else {
@@ -525,6 +525,104 @@ mod tests {
         assert_eq!(original.technician_label(), changed_technician.technician_label());
         assert!(original != changed_provider);
         assert!(original != changed_technician);
+    }
+
+    #[test]
+    #[ignore = "requires the synthetic GUI executable and an isolated Windows or Wine desktop"]
+    fn local_app_sharing_requires_the_launched_window_and_local_confirmation() {
+        use super::super::*;
+        use std::path::PathBuf;
+
+        let fixture = PathBuf::from(std::env::var_os("QUIETDESK_SYNTHETIC_LOCAL_APP").expect("synthetic fixture executable"));
+        let app = LocalApplication::register(&fixture).unwrap();
+        // Another instance of the exact same image must not enter the launched instance's picker.
+        let unrelated = app.launch().unwrap();
+        let wait = |condition: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while !condition() {
+                assert!(Instant::now() < deadline, "synthetic window did not reach the expected state");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
+        let fixture_titles = |owner| {
+            window_capture::choices(owner)
+                .into_iter()
+                .filter(|choice| choice.title().starts_with("Synthetic QuietDesk local app "))
+                .map(|choice| choice.title().to_owned())
+                .collect::<Vec<_>>()
+        };
+        wait(&mut || fixture_titles(HWND::default()).len() == 1);
+        let unrelated_title = fixture_titles(HWND::default()).pop().unwrap();
+        for profile in [None, Some("view-only"), Some("view-and-control")] {
+            let brand = profile.map(|profile| {
+                serde_json::from_value(json!({
+                    "version": 1,
+                    "organizationId": "33333333-3333-4333-8333-333333333333",
+                    "serverId": "44444444444444444444444444444444",
+                    "origin": "https://fixture.invalid",
+                    "name": "Synthetic Support",
+                    "profile": profile,
+                    "expiresAt": 4_102_444_800_i64,
+                }))
+                .unwrap()
+            });
+            let mut panel = build_window(brand).unwrap();
+            panel.show();
+            panel.registered_app = Some(LocalApplication::register(&fixture).unwrap());
+            panel.display_registration();
+            panel.action(REMOVE_APP);
+            assert!(panel.registered_app.is_none());
+            panel.registered_app = Some(LocalApplication::register(&fixture).unwrap());
+            panel.action(OPEN_APP);
+            assert!(panel.launched_app.is_none());
+
+            let (decisions, mut approvals) = mpsc::unbounded_channel();
+            let (stop, stopped) = watch::channel(None);
+            let (ui, updates) = std::sync::mpsc::channel();
+            panel.session = Some(Session { decisions, stop, updates });
+            panel.idle_actions(false);
+            let identity = confirmation("Synthetic Support", "Synthetic Technician");
+            ui.send(Update::Confirm { identity: identity.clone(), error: None }).unwrap();
+            panel.tick();
+            panel.action(OPEN_APP);
+            assert!(panel.launched_app.is_some());
+            wait(&mut || {
+                panel.action(OPEN_APP);
+                panel.candidates.is_some()
+            });
+            let entries = panel.candidates.as_ref().unwrap();
+            assert_eq!(entries.len(), 1);
+            let title = entries[0].title().to_owned();
+            assert!(title.starts_with("Synthetic QuietDesk local app "));
+            assert_ne!(title, unrelated_title);
+            assert!(unrelated.running());
+            assert!(!unsafe { IsWindowEnabled(panel.view).as_bool() || IsWindowEnabled(panel.control).as_bool() });
+            panel.action(VIEW);
+            panel.action(CONTROL);
+            panel.action(VIEW_WINDOW);
+            assert!(approvals.try_recv().is_err());
+
+            unsafe { SendMessageW(panel.picker, CB_SETCURSEL, Some(WPARAM(0)), None) };
+            enabled(panel.view_window, true);
+            panel.action(VIEW_WINDOW);
+            assert!(matches!(approvals.try_recv().unwrap(),
+                Decision::ViewWindow { choice, identity: confirmed } if choice.title() == title && confirmed == identity));
+            if profile == Some("view-and-control") {
+                ui.send(Update::Confirm { identity: confirmation("Synthetic Support", "Changed Technician"), error: None }).unwrap();
+                panel.tick();
+                assert!(stopped.borrow().is_some());
+            }
+            let app_window = unsafe { FindWindowW(w!("QuietDeskLocalAppFixture"), PCWSTR(wide(&title).as_ptr())) }.unwrap();
+            unsafe { PostMessageW(Some(app_window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+            wait(&mut || {
+                panel.tick();
+                stopped.borrow().is_some() && !panel.launched_app.as_ref().unwrap().running()
+            });
+            unsafe { DestroyWindow(panel.window) }.unwrap();
+        }
+        let unrelated_window = unsafe { FindWindowW(w!("QuietDeskLocalAppFixture"), PCWSTR(wide(&unrelated_title).as_ptr())) }.unwrap();
+        unsafe { PostMessageW(Some(unrelated_window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+        wait(&mut || !unrelated.running());
     }
 
     #[test]
