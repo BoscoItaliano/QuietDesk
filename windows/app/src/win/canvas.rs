@@ -54,6 +54,7 @@ mod chrome;
 mod display_overview;
 mod gamepad;
 mod mapping;
+mod screenshot;
 mod tools;
 
 const CANVAS_CLASS: PCWSTR = w!("QuietDeskCanvas");
@@ -91,6 +92,7 @@ struct Mailbox {
     local_identity: Option<DeviceIdentity>,
     window: isize,
     events: Mutex<VecDeque<Notice>>,
+    screenshot: Mutex<screenshot::Session>,
     account_details: Mutex<Option<ConnectedAccount>>,
     frame: Arc<Mutex<Frame>>,
     generation: AtomicU64,
@@ -129,6 +131,7 @@ impl ViewerSink for Mailbox {
     }
 
     fn event(&self, event: ViewerEvent) {
+        self.screenshot.lock().unwrap().observe(&event);
         let mut events = self.events.lock().unwrap();
         // A newer snapshot includes the previous shape and position. One pending notification suffices.
         if matches!(event, ViewerEvent::Cursor(_)) && matches!(events.back(), Some(Notice::Session(ViewerEvent::Cursor(_)))) {
@@ -171,13 +174,21 @@ impl ViewerSink for Mailbox {
     fn retry(&self, status: RetryStatus) {
         self.account_details.lock().unwrap().take();
         // Invalidate input even if the window thread has not yet processed its disconnect.
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = {
+            let mut screenshot = self.screenshot.lock().unwrap();
+            screenshot.reset();
+            self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        };
         let serial = self.frame.lock().unwrap().serial;
         let mut events = self.events.lock().unwrap();
         events.clear();
         events.push_back(Notice::Retry { status, serial, generation });
         drop(events);
         self.post(WM_SESSION_EVENT);
+    }
+
+    fn media_receiving(&self, stream: Option<MediaStreamId>) {
+        self.screenshot.lock().unwrap().media_receiving(stream);
     }
 
     fn frame_ready(&self, _stream: Option<quietdesk_core::media::MediaStreamId>) {
@@ -269,6 +280,7 @@ struct Canvas {
     uploaded_serial: Option<u64>,
     presented_serial: Option<u64>,
     presented_at: Option<Instant>,
+    screenshot_pending: bool,
     draw_stats: DrawStats,
     uploaded_codec: Option<quietdesk_core::messages::VideoCodec>,
     uploaded_display: Option<DisplayGeometry>,
@@ -467,6 +479,7 @@ fn open_window(
             local_identity,
             window: window.0 as isize,
             events: Mutex::new(VecDeque::new()),
+            screenshot: Mutex::default(),
             account_details: Mutex::new(None),
             frame: frame.clone(),
             generation: AtomicU64::new(0),
@@ -503,6 +516,7 @@ fn open_window(
             uploaded_serial: None,
             presented_serial: None,
             presented_at: None,
+            screenshot_pending: false,
             draw_stats: DrawStats::default(),
             uploaded_codec: None,
             uploaded_display: None,
@@ -595,6 +609,7 @@ fn open_window(
                     }
                 }
             };
+            mailbox.screenshot.lock().unwrap().reset();
             *mailbox.ended.lock().unwrap() = Some(end);
             mailbox.post(WM_SESSION_ENDED);
         });
@@ -1424,6 +1439,7 @@ impl Canvas {
                 log::debug!("could not draw the independent cursor: {error}");
             }
             if target.EndDraw(None, None).is_err() {
+                self.presented_serial = None;
                 self.presented_at = None;
                 self.presented_stream = None;
                 self.target = None;
@@ -1446,6 +1462,9 @@ impl Canvas {
                 if changed_display || fresh {
                     self.update_pointer();
                 }
+            } else {
+                self.presented_serial = None;
+                self.presented_at = None;
             }
         }
     }
@@ -1638,6 +1657,9 @@ impl Canvas {
             let was_idle = self.attention.idle;
             self.attention.update(now, active && visible, minimized);
             let _ = KillTimer(Some(self.window), IDLE_TIMER);
+            if self.screenshot_pending && (!visible || minimized) {
+                self.mailbox.screenshot.lock().unwrap().invalidate();
+            }
             if !self.attention.idle
                 && let Some(since) = self.attention.away_since
             {
@@ -1875,7 +1897,7 @@ impl Canvas {
                 self.diagnostic.round_trip(milliseconds);
                 self.chrome.set_latency(milliseconds);
             }
-            ViewerEvent::MediaCommitted(_) => {}
+            ViewerEvent::MediaCommitted(_) | ViewerEvent::ManagedIdleLocked(_) => {}
             ViewerEvent::Annotation { stream, generation, points } => {
                 if self.annotation_canvas == Some((generation, stream)) && self.extension_tools.allowed(SessionPermission::ANNOTATE) {
                     if let Some(points) = points {
@@ -2007,6 +2029,10 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         if message == WM_COMMAND {
             let id = wparam.0 & 0xFFFF;
             (*canvas).stop_talk();
+            if id == MENU_SCREENSHOT {
+                screenshot::choose_destination(window, canvas);
+                return LRESULT(0);
+            }
             if matches!(id, MENU_TALK | MENU_LISTEN) {
                 let current = &mut *canvas;
                 if id == MENU_TALK && current.extension_tools.allowed(SessionPermission::TALK_TO_HOST) {
@@ -2255,7 +2281,14 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 canvas.layout_chrome();
                 canvas.draw();
             }
+            WM_ACTIVATEAPP if wparam.0 == 0 && canvas.screenshot_pending => {
+                canvas.mailbox.screenshot.lock().unwrap().invalidate();
+            }
             WM_ACTIVATE => {
+                let next = HWND(lparam.0 as _);
+                if canvas.screenshot_pending && (wparam.0 & 0xffff) as u32 == WA_INACTIVE && !next.is_invalid() && GetAncestor(next, GA_ROOTOWNER) != window {
+                    canvas.mailbox.screenshot.lock().unwrap().invalidate();
+                }
                 if (wparam.0 & 0xffff) as u32 == WA_INACTIVE && (canvas.relative_mouse.is_some() || (canvas.gamepad_runtime.is_some() && canvas.owns_input())) {
                     canvas.release();
                 }
@@ -2575,6 +2608,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                         && !canvas.display_in_another_window(target)
                     {
                         canvas.release();
+                        canvas.mailbox.screenshot.lock().unwrap().invalidate();
                         canvas.displays.pending = true;
                         canvas.needs_display_binding = canvas.display_windows;
                         canvas.display_group.borrow_mut().insert(window.0 as isize, (canvas.displays.selected.map(|d| d.id), Some(target)));

@@ -1,0 +1,363 @@
+//! Saves the decoded host frame confirmed by Direct2D, including any host watermark.
+use super::*;
+use quietdesk_core::session_permissions::SessionPermissionSnapshot;
+use quietdesk_core::session_tools::SessionToolEvent;
+use std::io::{self, Write};
+use std::path::Path;
+
+const REQUIRED: SessionPermission = SessionPermission::VIEW.union(SessionPermission::SCREENSHOT);
+
+/// Updated before posting window messages so a modal save picker cannot hide a pending revocation.
+#[derive(Default)]
+pub(super) struct Session {
+    permission: Option<SessionPermissionSnapshot>,
+    receiving: Option<MediaStreamId>,
+    display: Option<DisplayGeometry>,
+    display_pending: bool,
+    canvas_binding: Option<MediaStreamId>,
+    locked: bool,
+    stream_at_unlock: Option<Option<MediaStreamId>>,
+    revision: u64,
+}
+
+impl Session {
+    pub(super) fn observe(&mut self, event: &ViewerEvent) {
+        match event {
+            ViewerEvent::Tool(SessionToolEvent::Permissions { snapshot, .. }) => self.permission = Some(*snapshot),
+            ViewerEvent::Tool(SessionToolEvent::Closed) => self.reset(),
+            ViewerEvent::ManagedIdleLocked(locked) if self.locked != *locked => {
+                self.locked = *locked;
+                if !locked {
+                    self.stream_at_unlock = Some(self.receiving);
+                }
+                self.invalidate();
+            }
+            ViewerEvent::Displays { displays, selected, pending, revision, .. } => {
+                let display = DisplayGeometry::selected(displays, *selected, *revision);
+                let pending = pending.is_some();
+                if self.display != display || self.display_pending != pending {
+                    self.display = display;
+                    self.display_pending = pending;
+                    self.invalidate();
+                }
+            }
+            ViewerEvent::Stream { stream, .. } if self.canvas_binding != stream.canvas_binding => {
+                self.canvas_binding = stream.canvas_binding;
+                self.invalidate();
+            }
+            ViewerEvent::Paused { .. } => self.invalidate(),
+            _ => {}
+        }
+    }
+
+    pub(super) fn media_receiving(&mut self, stream: Option<MediaStreamId>) {
+        if self.receiving != stream {
+            self.receiving = stream;
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.revision += 1;
+    }
+
+    pub(super) fn reset(&mut self) {
+        *self = Self { revision: self.revision + 1, ..Self::default() };
+    }
+
+    fn permits(&self, snapshot: Option<SessionPermissionSnapshot>) -> bool {
+        !self.locked && self.permission == snapshot && snapshot.is_some_and(|permission| permission.permissions().contains(REQUIRED))
+    }
+
+    fn confirms(&self, frame: &Frame) -> bool {
+        !self.display_pending
+            && self.display == frame.display
+            && frame.stream == self.receiving
+            // Unlock is sent on the control channel. Old media can still arrive on a separate route.
+            && self.stream_at_unlock.is_none_or(|old| frame.stream.is_some() && frame.stream != old)
+    }
+}
+
+struct Capture {
+    generation: u64,
+    revision: u64,
+    permission: Option<SessionPermissionSnapshot>,
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+impl Canvas {
+    fn screenshot_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.window).as_bool() && !IsIconic(self.window).as_bool() && GetForegroundWindow() == self.window }
+    }
+
+    fn screenshot_active(&self) -> bool {
+        self.connected && self.current_generation() && !self.closing && self.screenshot_visible() && !self.paused && self.pending_pause.is_none()
+    }
+
+    fn screenshot_available(&self) -> bool {
+        !self.screenshot_pending && self.screenshot_active() && self.mailbox.screenshot.lock().unwrap().permits(self.extension_tools.snapshot)
+    }
+
+    fn capture_screenshot(&self) -> Option<Capture> {
+        if !self.screenshot_active()
+            || self.fresh_after.is_some()
+            || !self.matches_uploaded_display()
+            || !self.presented_at.is_some_and(|time| time.elapsed() < Duration::from_secs(3))
+        {
+            return None;
+        }
+        let state = self.mailbox.screenshot.lock().unwrap();
+        let frame = self.mailbox.frame.lock().unwrap();
+        let permission = self.extension_tools.snapshot;
+        (state.permits(permission)
+            && state.confirms(&frame)
+            && Some(frame.serial) == self.presented_serial
+            && frame.display == self.presented_display
+            && frame.stream == self.presented_stream)
+            .then(|| Capture {
+                generation: self.generation,
+                revision: state.revision,
+                permission,
+                width: frame.width,
+                height: frame.height,
+                pixels: frame.bgra.clone(),
+            })
+    }
+
+    fn finish_screenshot(&self, capture: &Capture, path: &Path, png: &[u8]) -> Option<io::Result<()>> {
+        let session = self.mailbox.screenshot.lock().unwrap();
+        // A subsequent frame in the same stream does not invalidate the captured image.
+        (self.screenshot_active() && self.generation == capture.generation && session.revision == capture.revision && session.permits(capture.permission))
+            .then(|| write_png(path, png))
+    }
+}
+
+pub(super) unsafe fn choose_destination(window: HWND, canvas: *mut Canvas) {
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+
+    unsafe {
+        let (mailbox, capture) = {
+            let current = &mut *canvas;
+            if current.screenshot_pending {
+                return;
+            }
+            if !current.screenshot_available() {
+                current.set_status("当前会话未获截图许可，或会话窗口不可用");
+                return;
+            }
+            current.release();
+            current.draw();
+            let Some(capture) = current.capture_screenshot() else {
+                current.set_status("尚未确认新的远端画面，请稍后重试");
+                return;
+            };
+            current.screenshot_pending = true;
+            (current.mailbox.clone(), capture)
+        };
+        let path = super::super::util::save_destination_overwrite(window, w!("保存远端截图"), w!("QuietDesk-Screenshot.png"), w!("png"));
+
+        // The native picker pumps window messages, including session closure and display changes.
+        let current = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Canvas;
+        if current.is_null() || !Arc::ptr_eq(&mailbox, &(*current).mailbox) {
+            return;
+        }
+        let current = &mut *current;
+        current.screenshot_pending = false;
+        let message = match path {
+            Ok(path) => match encode_png(capture.width, capture.height, &capture.pixels)
+                .map_err(io::Error::other)
+                .map(|png| current.finish_screenshot(&capture, &path, &png))
+            {
+                Ok(Some(Ok(()))) => format!("截图已保存到\n{}", path.display()),
+                Ok(None) => "截图未保存。会话、授权或画面已改变，请返回会话后重试。".into(),
+                Ok(Some(Err(error))) | Err(error) => format!("无法将截图保存到 {}\n{error}", path.display()),
+            },
+            Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => {
+                current.set_status("已取消保存截图");
+                return;
+            }
+            Err(error) => format!("无法选择截图保存位置\n{error}"),
+        };
+        current.set_status(&message.replace('\n', " "));
+        let text = wide(&message);
+        MessageBoxW(Some(window), PCWSTR(text.as_ptr()), w!("保存远端截图"), MB_OK);
+    }
+}
+
+fn encode_png(width: usize, height: usize, bgra: &[u8]) -> Result<Vec<u8>, png::EncodingError> {
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for &[b, g, r, _] in bgra.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[r, g, b]);
+    }
+    let mut output = Vec::new();
+    let mut encoder = png::Encoder::new(&mut output, width as u32, height as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&rgb)?;
+    writer.finish()?;
+    Ok(output)
+}
+
+fn write_png(path: &Path, png: &[u8]) -> io::Result<()> {
+    let staging = path.with_file_name(format!(".quietdesk-screenshot-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::File::create_new(&staging)?;
+    let written = file.write_all(png).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| super::super::update::move_file_atomic(&staging, path, true).map_err(io::Error::other));
+    if result.is_err() {
+        let _ = std::fs::remove_file(staging);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quietdesk_core::session_permissions::{SessionPermissionBinding, SessionPermissionGate};
+    use std::io::Cursor;
+    use uuid::Uuid;
+    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+
+    fn grant(mailbox: &Mailbox, gate: &SessionPermissionGate, permissions: SessionPermission) {
+        gate.replace(permissions);
+        mailbox.event(ViewerEvent::Tool(SessionToolEvent::Permissions {
+            snapshot: gate.snapshot(),
+            chat: false,
+            summary: false,
+            recording: false,
+            annotation: false,
+            pen: false,
+            touch: false,
+            talk_to_host: false,
+            talk_to_viewer: false,
+        }));
+    }
+
+    static CANCELLED_PICKER: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn cancel_picker(_: HWND, _: u32, timer: usize, _: u32) {
+        unsafe {
+            let foreground = GetForegroundWindow();
+            if !foreground.is_invalid() && GetAncestor(foreground, GA_ROOTOWNER) != foreground {
+                let _ = KillTimer(None, timer);
+                PostMessageW(Some(foreground), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+                CANCELLED_PICKER.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private Windows or Wine desktop for the real canvas and native save picker"]
+    fn synthetic_viewer_screenshot_on_isolated_desktop() {
+        unsafe {
+            OleInitialize(None).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let (_change, reconnect) = watch::channel(false);
+            // The runtime stays parked. No host connection, local capture or clipboard is started.
+            let viewer = open(runtime.handle(), HWND::default(), ("127.0.0.1".into(), 1).into(), None, &Settings::default(), None, reconnect).unwrap();
+            let window = viewer.window;
+            SetForegroundWindow(window).ok().unwrap();
+            let pointer = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Canvas;
+            (*pointer).connected = true;
+            let mailbox = (*pointer).mailbox.clone();
+            let stream = MediaStreamId { session_id: Uuid::new_v4(), transport_epoch: 1, codec_epoch: 1 };
+            mailbox.media_receiving(Some(stream));
+            // Synthetic marker pixels stand in for the pixels already watermarked by the host.
+            *mailbox.frame.lock().unwrap() =
+                Frame { stream: Some(stream), serial: 1, width: 2, height: 1, bgra: vec![0, 0, 250, 255, 9, 8, 7, 0], ..Frame::default() };
+            (*pointer).draw();
+            assert!((*pointer).capture_screenshot().is_none(), "legacy host has no snapshot");
+
+            let gate = SessionPermissionGate::new(
+                SessionPermissionBinding { session_id: stream.session_id, actor_id: "viewer".into(), target_id: "host".into() },
+                SessionPermission::VIEW,
+                None,
+            );
+            for permission in [SessionPermission::VIEW, SessionPermission::VIEW | SessionPermission::INPUT, SessionPermission::SCREENSHOT] {
+                grant(&mailbox, &gate, permission);
+                SendMessageW(window, WM_SESSION_EVENT, None, None);
+                assert!((*pointer).capture_screenshot().is_none());
+            }
+            grant(&mailbox, &gate, REQUIRED);
+            SendMessageW(window, WM_SESSION_EVENT, None, None);
+            let capture = (*pointer).capture_screenshot().expect("ordinary view-only session grants screenshot independently");
+            assert!(!(*pointer).can_control);
+
+            let dir = std::env::temp_dir().join(format!("QuietDesk-screenshot-check-{}", Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let output = dir.join("标记.png");
+            let png = encode_png(capture.width, capture.height, &capture.pixels).unwrap();
+            (*pointer).finish_screenshot(&capture, &output, &png).unwrap().unwrap();
+            let mut image = png::Decoder::new(Cursor::new(std::fs::read(&output).unwrap())).read_info().unwrap();
+            let mut pixels = vec![0; image.output_buffer_size().unwrap()];
+            image.next_frame(&mut pixels).unwrap();
+            assert_eq!(pixels, [250, 0, 0, 7, 8, 9]);
+            let directory_destination = dir.join("directory.png");
+            std::fs::create_dir(&directory_destination).unwrap();
+            assert!((*pointer).finish_screenshot(&capture, &directory_destination, &png).unwrap().is_err());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+            assert_eq!(std::fs::read(&output).unwrap(), png);
+
+            grant(&mailbox, &gate, SessionPermission::VIEW);
+            assert!((*pointer).finish_screenshot(&capture, &output, &png).is_none(), "revocation pending in window queue");
+            grant(&mailbox, &gate, REQUIRED);
+            SendMessageW(window, WM_SESSION_EVENT, None, None);
+            assert!((*pointer).finish_screenshot(&capture, &output, &png).is_none(), "new snapshot does not authorize an old capture");
+            let capture = (*pointer).capture_screenshot().unwrap();
+
+            let displays = vec![RemoteDisplayInfo::new(1, "Synthetic display", 1280, 720, true)];
+            mailbox.event(ViewerEvent::Displays { displays: displays.clone(), selected: Some(1), pending: Some(1), revision: 1, error: None });
+            assert!((*pointer).finish_screenshot(&capture, &output, &png).is_none(), "a display transition is pending");
+            mailbox.event(ViewerEvent::Displays { displays: displays.clone(), selected: Some(1), pending: None, revision: 1, error: None });
+            SendMessageW(window, WM_SESSION_EVENT, None, None);
+            let next = MediaStreamId { codec_epoch: 2, ..stream };
+            mailbox.media_receiving(Some(next));
+            assert!((*pointer).finish_screenshot(&capture, &output, &png).is_none());
+            assert!((*pointer).capture_screenshot().is_none(), "same-sized retired stream");
+            mailbox.event(ViewerEvent::ManagedIdleLocked(true));
+            assert!((*pointer).capture_screenshot().is_none());
+            mailbox.event(ViewerEvent::ManagedIdleLocked(false));
+            {
+                let mut frame = mailbox.frame.lock().unwrap();
+                frame.stream = Some(next);
+                frame.display = DisplayGeometry::selected(&displays, Some(1), 1);
+                frame.serial += 1;
+            }
+            (*pointer).draw();
+            assert!((*pointer).capture_screenshot().is_none(), "a frame from the stream active at unlock");
+            let resumed = MediaStreamId { codec_epoch: 3, ..stream };
+            mailbox.media_receiving(Some(resumed));
+            {
+                let mut frame = mailbox.frame.lock().unwrap();
+                frame.stream = Some(resumed);
+                frame.serial += 1;
+            }
+            assert!((*pointer).capture_screenshot().is_none(), "a fresh frame that has not been drawn");
+            (*pointer).draw();
+            let capture = (*pointer).capture_screenshot().unwrap();
+            // Open the real menu command and cancel its system dialog without touching the clipboard.
+            let timer = SetTimer(None, 0, 100, Some(cancel_picker));
+            assert_ne!(timer, 0);
+            SendMessageW(window, WM_COMMAND, Some(WPARAM(MENU_SCREENSHOT)), None);
+            let _ = KillTimer(None, timer);
+            assert!(CANCELLED_PICKER.load(Ordering::Relaxed), "native save dialog was visible and closed");
+            assert!(!(*pointer).screenshot_pending);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+            let _ = ShowWindow(window, SW_HIDE);
+            assert!((*pointer).finish_screenshot(&capture, &output, &png).is_none(), "window is hidden");
+            let _ = ShowWindow(window, SW_SHOW);
+            SetForegroundWindow(window).ok().unwrap();
+            mailbox.retry(RetryStatus::Connecting { attempt: 1 });
+            assert!((*pointer).finish_screenshot(&capture, &output, &png).is_none(), "reconnect invalidates the previous session generation");
+            mailbox.event(ViewerEvent::Tool(SessionToolEvent::Closed));
+            assert!((*pointer).capture_screenshot().is_none());
+            std::fs::remove_dir_all(dir).unwrap();
+            DestroyWindow(window).unwrap();
+            OleUninitialize();
+        }
+    }
+}

@@ -597,6 +597,7 @@ impl ViewerPlatform for ReportingViewer {
             ViewerEvent::Displays { displays, selected, pending, error, .. } => json!({
                 "event": "displays", "displays": displays, "selected": selected, "pending": pending, "error": error
             }),
+            ViewerEvent::ManagedIdleLocked(locked) => json!({ "event": "managedIdleLocked", "locked": locked }),
             ViewerEvent::Control(can_control) => json!({ "event": "control", "canControl": can_control }),
             ViewerEvent::Paused { paused, error } => json!({ "event": "paused", "paused": paused, "error": error }),
             ViewerEvent::RoundTrip(milliseconds) => json!({ "event": "roundTrip", "milliseconds": milliseconds }),

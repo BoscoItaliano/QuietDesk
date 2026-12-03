@@ -1142,6 +1142,7 @@ pub trait ViewerSink: Send + Sync + 'static {
     fn account_identity(&self, _: quietdesk_core::account::AccountDevice, _: Option<quietdesk_core::account::AccountCredential>) {}
     fn id_secret_required(&self) {}
     fn retry(&self, status: RetryStatus);
+    fn media_receiving(&self, _stream: Option<MediaStreamId>) {}
     /// `frame` holds a new picture.
     fn frame_ready(&self, stream: Option<MediaStreamId>);
 }
@@ -1344,6 +1345,7 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
     }
 
     fn media_receiving(&mut self, stream: Option<MediaStreamId>) {
+        self.sink.media_receiving(stream);
         self.packets.receiving(stream);
     }
 

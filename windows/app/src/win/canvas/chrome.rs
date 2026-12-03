@@ -39,6 +39,7 @@ pub(super) const MENU_LISTEN: usize = 138;
 pub(super) const MENU_GAMEPAD: usize = 139;
 pub(super) const MENU_REQUEST_CONTROL: usize = 140;
 pub(super) const MENU_WITHDRAW_CONTROL: usize = 141;
+pub(super) const MENU_SCREENSHOT: usize = 142;
 pub(super) const MENU_QUALITY: usize = 200;
 pub(super) const MENU_PRESET: usize = 210;
 pub(super) const MENU_DISPLAY: usize = 300;
@@ -183,6 +184,7 @@ impl Chrome {
                 (MENU_PORT_MAPPING, w!("TCP 端口映射…")),
                 (MENU_EXTENSIONS, w!("会话工具…")),
                 (MENU_PDF_PRINT, w!("PDF 打印")),
+                (MENU_SCREENSHOT, w!("保存远端截图…")),
                 (MENU_ANNOTATE, w!("画面标注")),
                 (MENU_CLEAR_ANNOTATION, w!("清除标注")),
                 (MENU_TALK, w!("按住 F8 说话")),
@@ -343,6 +345,7 @@ impl Chrome {
             self.enable_button(TOOL_CLIPBOARD, connected);
             self.more.set_item(MENU_RELEASE, connected, false);
             self.more.set_item(MENU_EXTENSIONS, connected, false);
+            self.more.set_item(MENU_SCREENSHOT, connected, false);
             if !connected {
                 self.set_pdf_print(None);
             }
