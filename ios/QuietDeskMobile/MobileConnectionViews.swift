@@ -189,6 +189,8 @@ struct MobileRootView: View {
                             .font(.system(size: 18, weight: tab == item ? .semibold : .medium))
                             .accessibilityHidden(true)
                         Text(item.title).font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.65)
                     }
                     .foregroundStyle(tab == item ? MobilePalette.brand : MobilePalette.muted)
                     .frame(maxWidth: .infinity, minHeight: 53)
@@ -218,11 +220,10 @@ struct MobileRootView: View {
                     MobileEntryRow(title: QuietDeskText.text("通过设备 ID 连接"),
                                    subtitle: account.snapshot?.phase == .loggedIn ? nil : QuietDeskText.text("请先登录账号"),
                                    symbol: "number", available: account.snapshot?.phase == .loggedIn,
-                                   accessory: "chevron.right")
+                                   accessory: account.snapshot?.phase == .loggedIn ? "chevron.right" : "")
                 }
                 .buttonStyle(.plain)
                 .disabled(account.snapshot?.phase != .loggedIn)
-                .opacity(account.snapshot?.phase == .loggedIn ? 1 : 0.6)
                 .accessibilityIdentifier("mobile.idConnection")
                 VStack(spacing: 9) {
                     Button { show(.scanner) } label: { scanCard }
