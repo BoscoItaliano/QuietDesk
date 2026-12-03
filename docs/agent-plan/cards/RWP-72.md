@@ -28,3 +28,9 @@ macOS 15.2 或更新版本的受助者可在临时协助面板点「登记本机
 `5ffb9c09` 新增入口，`90c50568` 完善 Universal 签名校验并保留主线程响应，`ca6bd627` 将窗口所有者、技术员与迟到的选择回调绑定到原邀请。已验证同名同 ID 的不同安装、已运行的登记 App、Rosetta 下实际运行的 x86_64 切片、非原生切片变化、旧邀请结束后开始新邀请，以及来源丢失后不再批准。原生 WindowServer 专项只查询合成窗口的明确窗口 ID 和 PID。完全遮挡时窗口仍有效，关闭后保留窗口对象的三轮测试中，首次观察到不可用为 269–276 毫秒。此数值是查询结果变化的时间。[签名、邀请与回环](../../../outputs/agent-roadmap/base-ca6bd627/evidence/final-assist-regression.log) · [窗口存活实测](../../../outputs/agent-roadmap/rwp-72/macos-shortcut/window-server-lifetime.md) · [Rosetta 运行记录](../../../outputs/agent-roadmap/base-ca6bd627/evidence/rosetta.log)
 
 普通、Alpha 仅观看、Beta 支持单独请求键鼠三种面板与合成回环共 12 项通过。三包均验证了两个架构、签名、版本、归档及品牌配置。系统选择器真实选取、实际捕获、旧系统和 Intel 实机仍待现场验收。可从面板移除登记，或使用先前 `15ad6e35` 的求助包恢复旧入口。无需迁移服务端或设备数据。[最终验证包](../../../outputs/agent-roadmap/base-ca6bd627/README.md) · [三种面板验收](../../../outputs/agent-roadmap/base-ca6bd627/evidence/panel-retest/复验记录.md)
+
+## Windows 便携求助端的已登记应用
+
+`ffd5da75` 加入普通及品牌求助端的登记、替换、打开和移除入口。`264f4bcd` 在启动前复核文件身份及 SHA-256，选窗时复核启动实例和窗口归属。重复窗口标题显示位置，位置也无法区分时可移动窗口再刷新。现场须单独确认窗口。选窗取消、窗口失效和邀请结束会终止该操作。
+
+Windows x64 和 ARM64 均通过 Release 配置的严格 Clippy 检查。x64 Wine 专项在审批参数整理前通过 13 项，涉及文件身份、窗口区分和 SDK 生命周期。新提交的两架构最终包、普通及两种品牌最终包的原生界面、WGC 真实像素与窗口退出仍待复验。[本次交接](../roadmap-review-handoff.md)

@@ -88,7 +88,7 @@
 | 任务卡 | 负责方向 | 技术前置 | 状态 |
 | --- | --- | --- | --- |
 | [RWP-55　Linux 工程、打包与账号内核接入](cards/RWP-55.md) | Linux | RWP-01 | Linux 原生 CLI、账户桥与 amd64 deb 已合入；尝试联网需真实 Linux 验证 |
-| [RWP-56　Linux 原生主控](cards/RWP-56.md) | Linux | RWP-55 | Ubuntu ARM64 GNU ELF、桌面 deb 及 X11/Weston 的 TLS 首帧、控制撤销与会话结束已实测，amd64 桌面包和实机互通待验 |
+| [RWP-56　Linux 原生主控](cards/RWP-56.md) | Linux | RWP-55 | ARM64 Ubuntu 的 X11/Wayland 和 amd64 Debian 仿真环境的 X11 已从桌面 deb 启动、解码及断线清帧。实体 GPU、amd64 Wayland 和物理跨端互通待验。 |
 | [RWP-57　Linux X11 被控](cards/RWP-57.md) | Linux | RWP-55 | Ubuntu ARM64 的 X11 被控已合入，Xvfb 实测批准、降权、变分辨率与注销释放；物理席位待验 |
 | [RWP-58　Wayland 被控与恢复边界](cards/RWP-58.md) | Linux | RWP-55 | Wayland 门户被控已合入，GNOME/KDE 系统提示与合成门户回环已验，真机确认后采集待验 |
 | [RWP-59　浏览器端到端互通原型](cards/RWP-59.md) | Web | RWP-01 | 双浏览器原型已验；新版主机 WebRTC 配对方案已选定 |
@@ -114,7 +114,7 @@
 | --- | --- | --- | --- |
 | [RWP-70　服务台、工单与技术员转派](cards/RWP-70.md) | 服务端 | RWP-18、RWP-27、RWP-47 | 组织服务台、工单和转派已合入。两次隔离 Mac 转派的旧查看端在 1.93 和 1.99 秒内断开，其他实机待验 |
 | [RWP-71　角色互换、演示与多人指针](cards/RWP-71.md) | 桌面 | RWP-30、RWP-31、RWP-33 | Mac 双方确认的反向只看、多人指针和字幕已合入。Mac 与 Windows 控制交接已接入，真实修饰键及回切显示待验 |
-| [RWP-72　限定应用/窗口的远程协助](cards/RWP-72.md) | 桌面 | RWP-18、RWP-28 | Mac 14.2+ 与 Windows 便携求助端已接入单窗口仅观看。Mac 使用系统选择器，Windows 由本机选择窗口并通过 WGC 绑定。Mac 15.2+ 可打开本机登记的签名 App 后再选窗，普通和两种品牌面板通过合成回环。系统选窗及实体桌面仍待验 |
+| [RWP-72　限定应用/窗口的远程协助](cards/RWP-72.md) | 桌面 | RWP-18、RWP-28 | Mac 14.2+ 与 Windows 可现场选单窗口仅观看。Mac 15.2+ 和 Windows 便携求助端均可登记本机应用、打开后再选该进程的窗口。Mac 三种面板 12 项隔离用例通过。Windows 已做双架构严格编译检查和 x64 Wine 专项，最终双架构 ZIP 与原生 WGC 出帧待验。 |
 | [RWP-73　跨设备屏幕墙与只读监看](cards/RWP-73.md) | 桌面 | RWP-18、RWP-48 | Mac 只读屏幕墙已合入，逐台同意及 4、16 格回环通过。实体多台负载待验 |
 | [RWP-74　手机现场摄像协助与 AR 标注](cards/RWP-74.md) | 移动 | RWP-33、RWP-40 | iOS、Android → Mac 现场摄像与冻结二维标注已合入。两端可单独开启对讲。Android 使用合成输入跑通双向 Opus，真实麦克风采集和设备切换待验，空间锚点待开发。 |
 | [RWP-75　本地麦克风和摄像头映射到远端应用](cards/RWP-75.md) | 外设 | RWP-33、RWP-16 | Windows 合成麦克风/摄像端点工具通过双架构交叉构建。Linux 双端可逐次同意映射麦克风，Ubuntu ARM64 的 pw-record 已接收到合成音。实体音源和商业会议应用待验，摄像头映射待开发。 |
