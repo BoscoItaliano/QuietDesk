@@ -17,6 +17,14 @@ struct DiagnosticExportChecks {
         let stage = String(decoding: try projection.json(), as: UTF8.self)
         guard stage.contains("\"decode\""), !stage.contains("987654321"),
               !stage.contains("worstIdentifier") else { throw CheckError.invalidExport }
+        let oldRoute = try JSONDecoder().decode(DiagnosticRoute.self, from: Data(#"{"control":"relay","media":"relayTCP"}"#.utf8))
+        guard oldRoute.selectionReason == nil else { throw CheckError.invalidExport }
+        let recorder = DiagnosticExportRecorder.begin(platform: .macOS)
+        recorder.route(DiagnosticRoute(control: .relay, media: .relayTCP, node: "tls://[2001:db8:face::5]:7443",
+                                      selectionReason: .relayCapacityFallback))
+        let export = DiagnosticExportRecorder.snapshot(platform: .macOS)
+        try verify(export, expected: ["state", "controlRoute", "mediaRoute", "routeSelectionReason"])
+        guard export.routeSelectionReason == .relayCapacityFallback else { throw CheckError.invalidExport }
         let packet = try makePacket()
         let key = try PairingKey.generate()
         var measured = 0

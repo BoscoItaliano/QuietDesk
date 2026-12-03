@@ -31,24 +31,63 @@ public enum RelayNodeProbe {
         return Measurement(milliseconds: best, attempts: made, failures: failures)
     }
 
-    /// Orders nodes by preference, then latency. Unreachable nodes follow measured nodes, then unmeasured ones.
-    /// Ties preserve input order.
-    public static func ordered(_ nodes: [RelayEndpoint], by measurements: [RelayEndpoint: Measurement],
-                               preferredRanks: [RelayEndpoint: Int] = [:]) -> [RelayEndpoint] {
-        func rank(_ node: RelayEndpoint) -> (Int, Double) {
-            guard let measurement = measurements[node] else { return (2, 0) }
-            guard let score = measurement.score else { return (1, 0) }
-            return (0, score)
+    public enum Presence: Sendable {
+        case online, sharedConfiguration, unknown, offline
+    }
+
+    public struct Candidate: Sendable {
+        public let endpoint: RelayEndpoint
+        public let reason: DiagnosticRoute.SelectionReason
+    }
+
+    /// Keeps unproven paths as fallbacks. Only a real circuit can confirm availability and capacity.
+    public static func ranked(_ nodes: [RelayEndpoint], by measurements: [RelayEndpoint: Measurement],
+                              presence: [RelayEndpoint: Presence] = [:]) -> [Candidate] {
+        let scored = nodes.enumerated().map { index, node in
+            let availability = presence[node] ?? .unknown
+            let measurement = measurements[node]
+            let score = measurement?.score
+            let tier: Int
+            let reason: DiagnosticRoute.SelectionReason
+            if availability == .offline || (measurement.map { $0.attempts > 0 } == true && score == nil) {
+                tier = 4
+                reason = .relayAvailabilityUnconfirmed
+            } else if availability == .online {
+                tier = 0
+                reason = .relayHostOnline
+            } else if score != nil {
+                tier = 1
+                reason = .relayProbeQuality
+            } else if availability == .sharedConfiguration {
+                tier = 2
+                reason = .relaySharedConfiguration
+            } else {
+                tier = 3
+                reason = .configuredOrder
+            }
+            return (rank: (tier, score ?? .infinity, index), candidate: Candidate(endpoint: node, reason: reason))
         }
-        return nodes.enumerated().sorted { first, second in
-            let firstPreference = preferredRanks[first.element, default: 0]
-            let secondPreference = preferredRanks[second.element, default: 0]
-            if firstPreference != secondPreference { return firstPreference < secondPreference }
-            let a = rank(first.element), b = rank(second.element)
-            if a.0 != b.0 { return a.0 < b.0 }
-            if a.1 != b.1 { return a.1 < b.1 }
-            return first.offset < second.offset
-        }.map(\.element)
+        return scored.sorted { $0.rank < $1.rank }.map(\.candidate)
+    }
+
+    /// A route-selection request runs at most two probes at a time.
+    public static func measure(_ endpoints: [RelayEndpoint], attempts: Int, timeout: TimeInterval) async
+        -> [RelayEndpoint: Measurement] {
+        await withTaskGroup(of: (RelayEndpoint, Measurement).self) { group in
+            var pending = endpoints.makeIterator()
+            for _ in 0..<2 {
+                guard let endpoint = pending.next() else { break }
+                group.addTask { (endpoint, await measure(endpoint, attempts: attempts, timeout: timeout)) }
+            }
+            var results: [RelayEndpoint: Measurement] = [:]
+            for await (endpoint, measurement) in group {
+                if measurement.attempts > 0 { results[endpoint] = measurement }
+                if !Task.isCancelled, let next = pending.next() {
+                    group.addTask { (next, await measure(next, attempts: attempts, timeout: timeout)) }
+                }
+            }
+            return results
+        }
     }
 
     private final class Attempt: @unchecked Sendable {

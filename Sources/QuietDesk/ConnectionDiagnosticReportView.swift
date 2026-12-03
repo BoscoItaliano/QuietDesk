@@ -550,6 +550,11 @@ struct ConnectionDiagnosticReportView: View {
                 .foregroundStyle(DeskPalette.secondary)
                 .help(entry.route.node ?? "")
                 .textSelection(.enabled)
+            if let reason = entry.route.selectionReason {
+                Text(reason.title)
+                    .font(.caption)
+                    .foregroundStyle(DeskPalette.secondary)
+            }
             if entry.quality.hasMeasurements {
                 valuesGrid(ReportMetric.allCases.map { metric in
                     (metric.shortTitle, metric.value(entry.quality).map(metric.format) ?? "—")
@@ -889,4 +894,21 @@ private extension DiagnosticRoute.Media {
         }
     }
 
+}
+
+
+extension DiagnosticRoute.SelectionReason {
+    var title: String {
+        switch self {
+        case .configuredOrder: return "使用已配置的节点"
+        case .relayHostOnline: return "优先尝试已确认对方在线的节点"
+        case .relayProbeQuality: return "按连接延迟和失败次数选择"
+        case .relaySharedConfiguration: return "优先尝试双方已配置的节点"
+        case .relayAvailabilityUnconfirmed: return "先前无法确认可达，实际连接已接通"
+        case .relayCapacityFallback: return "上一节点容量不足，已切换"
+        case .routeFallback: return "上一条线路未接通，已切换"
+        case .accountPlan: return "按账号线路策略接通"
+        case .accountCachedRoute: return "使用上次接通且仍获授权的线路"
+        }
+    }
 }

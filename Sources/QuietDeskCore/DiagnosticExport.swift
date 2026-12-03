@@ -32,6 +32,7 @@ public struct DiagnosticExport: Encodable, Sendable {
     public var firstFrameMilliseconds: Double?
     public var roundTripMilliseconds: Double?
     public var controlRoute: DiagnosticRoute.Control?
+    public var routeSelectionReason: DiagnosticRoute.SelectionReason?
     public var mediaRoute: DiagnosticRoute.Media?
     public var codec: VideoCodec?
     public var width: Int?
@@ -101,7 +102,11 @@ public final class DiagnosticExportRecorder: @unchecked Sendable {
     }
 
     public func route(_ route: DiagnosticRoute) {
-        update { $0.controlRoute = route.control; $0.mediaRoute = route.media }
+        update {
+            $0.controlRoute = route.control
+            $0.mediaRoute = route.media
+            if let reason = route.selectionReason { $0.routeSelectionReason = reason }
+        }
     }
 
     public func firstFrame() {

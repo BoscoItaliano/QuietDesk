@@ -24,6 +24,7 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
     private var tailnetPath: String?
     private var tailnetSource: TailnetSource?
     private var accountLineName: String?
+    private var selectionReason: DiagnosticRoute.SelectionReason?
     private var node: String?
     private var videoPath = MediaSession.DiagnosticVideoPath.preparing
     private var peerPath = RelayPeerPathState.relay
@@ -52,6 +53,7 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
             self.accountLineName = accountLineName
             self.tailnetSource = tailnetSource
             tailnetPath = nil
+            self.selectionReason = nil
             self.node = node
             videoPath = .preparing
             peerPath = .relay
@@ -74,6 +76,13 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
                 sample(at: clock())
                 relaySamples.removeAll()
             }
+        }
+    }
+
+    func confirmSelection(_ reason: DiagnosticRoute.SelectionReason?) {
+        lock.withLock {
+            selectionReason = reason
+            if channel != nil { updateVideoRoute() }
         }
     }
 
@@ -237,6 +246,6 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
         }
         changeRoute(DiagnosticRoute(control: tailnet ? .tailnet : (controlRelayed ? .relay : .direct),
             media: paused ? .paused : media, node: usesNode ? node : nil, tailnetPath: tailnetPath,
-            tailnetSource: tailnetSource, accountLineName: accountLineName))
+            tailnetSource: tailnetSource, accountLineName: accountLineName, selectionReason: selectionReason))
     }
 }

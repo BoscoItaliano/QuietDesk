@@ -72,6 +72,7 @@ struct AccountRouteRunner {
         let cache: Cache
         let reusedCredential: Bool
         var session: String? = nil
+        let selectionReason: DiagnosticRoute.SelectionReason
     }
 
     private struct Open: Encodable { let line: String; let ip: String; let port: UInt16; let session: String? }
@@ -173,13 +174,15 @@ struct AccountRouteRunner {
                 if let cached = reusable, cached.route == route, cached.valid {
                     try Task.checkCancellation()
                     succeeded = true
-                    return Resolved(lease: lease, cache: cached, reusedCredential: true)
+                    return Resolved(lease: lease, cache: cached, reusedCredential: true,
+                                    selectionReason: attempted > 1 ? .routeFallback : .accountCachedRoute)
                 }
                 guard let exchangeTarget else {
                     guard let trusted else { throw invalidRoute }
                     succeeded = true
                     return Resolved(lease: lease, cache: Cache(route: route, credential: trusted.credential, host: trusted.peer),
-                                    reusedCredential: true, session: session)
+                                    reusedCredential: true, session: session,
+                                    selectionReason: attempted > 1 ? .routeFallback : .accountPlan)
                 }
                 let socket = try await readyConnection(host: lease.host, port: lease.port,
                     direct: route.kind == .lan, timeout: route.kind == .lan && !proxied ? .milliseconds(1500) : .seconds(5))
@@ -198,7 +201,8 @@ struct AccountRouteRunner {
                     try Task.checkCancellation()
                     succeeded = true
                     return Resolved(lease: lease, cache: Cache(route: route, credential: credential, host: host),
-                                    reusedCredential: false, session: session)
+                                    reusedCredential: false, session: session,
+                                    selectionReason: attempted > 1 ? .routeFallback : .accountPlan)
                 case .rejected(let rejection):
                     throw AccountKernelError(code: rejection.reason,
                         message: plan.mode == .code ? AccountIDConnection.message(for: rejection)
