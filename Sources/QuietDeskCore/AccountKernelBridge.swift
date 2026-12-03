@@ -208,6 +208,15 @@ public struct OrganizationSessionPolicy: Codable, Equatable, Sendable {
     public let denyControl: Bool
     public let requireWatermark: Bool
     public let sources: [Source]
+    public let dataRules: DataRules?
+
+    public struct DataRules: Codable, Equatable, Sendable {
+        public let denyFilesToHost: Bool?
+        public let denyFilesToViewer: Bool?
+        public let denyClipboardToHost: Bool?
+        public let denyClipboardToViewer: Bool?
+        public let denyRecording: Bool?
+    }
 }
 
 public struct AccountExchangeDecision: Codable, Equatable, Sendable {

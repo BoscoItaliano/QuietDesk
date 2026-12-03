@@ -1,6 +1,7 @@
 package web
 
 import (
+	"database/sql"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -13,9 +14,32 @@ import (
 
 func (w *Web) organizationAccess(response http.ResponseWriter, request *http.Request, session *Session, actor auth.Actor, org string, data organizationView) {
 	ctx := request.Context()
+	status, problem := http.StatusOK, ""
 	if request.Method == http.MethodPost {
 		var err error
+		verify := func(tx *sql.Tx) error {
+			return w.Accounts.VerifyWebTOTP(ctx, tx, actor.AccountID, session.digest, collected(request, "totp"), actor.IP)
+		}
 		switch action := collected(request, "action"); action {
+		case "save-data-rules":
+			var revision int64
+			revision, err = strconv.ParseInt(collected(request, "policyRevision"), 10, 64)
+			if err != nil || revision < 0 {
+				err = badInput("策略版本无效，请刷新后重试")
+				break
+			}
+			err = w.Organizations.SetDataRules(ctx, actor, org, revision, wire.OrganizationDataRules{
+				VerifyViewer:      collected(request, "verifyViewer") == "on",
+				FilesToHost:       collected(request, "filesToHost") == "on",
+				FilesToViewer:     collected(request, "filesToViewer") == "on",
+				ClipboardToHost:   collected(request, "clipboardToHost") == "on",
+				ClipboardToViewer: collected(request, "clipboardToViewer") == "on",
+				Recording:         collected(request, "recording") == "on",
+			}, verify)
+		case "verify-desktop":
+			device := actor
+			device.DeviceUUID = collected(request, "viewerDevice")
+			err = w.Organizations.VerifyDesktop(ctx, device, org, collected(request, "targetMachine"), session.digest, verify)
 		case "require-host-access", "relax-host-access":
 			err = w.Organizations.SetHostAccess(ctx, actor, org, action == "require-host-access")
 		case "delegate":
@@ -44,13 +68,11 @@ func (w *Web) organizationAccess(response http.ResponseWriter, request *http.Req
 		default:
 			err = auth.Reject(wire.CodeBadRequest, "无效的审批操作")
 		}
-		if err != nil {
-			status, problem := displayError(err)
-			w.render(response, request, status, Page{Title: "委派与审批", View: "organizations", Session: session, Data: data, Problem: problem})
+		if err == nil {
+			http.Redirect(response, request, data.Back+"&saved=1", http.StatusSeeOther)
 			return
 		}
-		http.Redirect(response, request, data.Back+"&saved=1", http.StatusSeeOther)
-		return
+		status, problem = displayError(err)
 	}
 	query := request.URL.Query()
 	page, err := w.Organizations.ReadAccess(ctx, actor, org, query.Get("delegationsAfter"), query.Get("requestsAfter"))
@@ -94,5 +116,5 @@ func (w *Web) organizationAccess(response http.ResponseWriter, request *http.Req
 	if query.Get("saved") == "1" {
 		message = "操作已保存"
 	}
-	w.render(response, request, http.StatusOK, Page{Title: page.Organization.Name + " · 委派与审批", View: "organizations", Session: session, Data: data, Message: message})
+	w.render(response, request, status, Page{Problem: problem, Title: page.Organization.Name + " · 委派与审批", View: "organizations", Session: session, Data: data, Message: message})
 }

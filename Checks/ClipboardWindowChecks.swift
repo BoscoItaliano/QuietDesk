@@ -8,6 +8,79 @@ private func receiptSequence(_ message: Message) throws -> UInt64 {
 }
 
 func runClipboardWindowChecks() {
+    run("Clipboard managed rules block files and clipboard in opposite directions") {
+        try withCheckFolder { folder in
+            let file = folder.appendingPathComponent("synthetic.txt")
+            let data = Data("Synthetic clipboard".utf8)
+            try data.write(to: file)
+            let host = ClipboardTransfer(storage: folder.appendingPathComponent("host"),
+                policy: ClipboardTransferPolicy(sendFiles: false, receiveClipboard: false))
+            let viewer = ClipboardTransfer(storage: folder.appendingPathComponent("viewer"))
+            defer { stopTransfers(host, viewer) }
+            let hostMessages = Box<[MessageKind]>([]), hostReceived = Box(false)
+            let viewerText = Box<Data?>(nil)
+            host.onSend = { message in
+                hostMessages.update { $0.append(message.kind) }
+                viewer.receive(message)
+            }
+            viewer.onSend = { host.receive($0) }
+            host.onReceive = { _ in hostReceived.set(true) }
+            viewer.onReceive = { payload in
+                if case .text(let text) = payload { viewerText.set(text) }
+            }
+
+            let done = DispatchSemaphore(value: 0)
+            let sent = Box(false)
+            host.sendExplicitFiles([file]) { sent.set($0); done.signal() }
+            try wait(done, "Denied outgoing file did not settle")
+            try check(!sent.read() && hostMessages.read().isEmpty, "Denied file advertised data")
+
+            viewer.send(.text(data)) { sent.set($0); done.signal() }
+            try wait(done, "Denied incoming clipboard did not settle")
+            try check(!sent.read() && !hostReceived.read() && hostMessages.read() == [.clipboardCancel],
+                "Denied clipboard was applied or accepted")
+
+            host.send(.text(data)) { sent.set($0); done.signal() }
+            try wait(done, "Allowed outgoing clipboard did not settle")
+            try check(sent.read() && viewerText.read() == data, "Allowed reverse direction stopped working")
+        }
+    }
+
+    run("Clipboard managed grant revocation suppresses a queued file commit") {
+        try withCheckFolder { folder in
+            let file = folder.appendingPathComponent("synthetic.txt")
+            try Data("Synthetic transfer".utf8).write(to: file)
+            let active = Box(true)
+            let hostStorage = folder.appendingPathComponent("host")
+            let host = ClipboardTransfer(storage: hostStorage, sessionAuthorized: { active.read() })
+            let viewer = ClipboardTransfer(storage: folder.appendingPathComponent("viewer"))
+            defer { stopTransfers(host, viewer) }
+            let heldEnd = Box<Message?>(nil)
+            let endReady = DispatchSemaphore(value: 0)
+            host.onSend = { viewer.receive($0) }
+            viewer.onSend = { message in
+                if message.kind == .clipboardEnd {
+                    heldEnd.set(message)
+                    endReady.signal()
+                } else {
+                    host.receive(message)
+                }
+            }
+            let published = Box(false)
+            host.onReceive = { _ in published.set(true) }
+            viewer.send(.files([file]))
+            try wait(endReady, "File transfer did not reach its commit boundary")
+            guard let end = heldEnd.read() else { throw CheckFailure("Missing file commit message") }
+            active.set(false)
+            host.receive(end)
+            let stopped = DispatchSemaphore(value: 0)
+            host.stop { stopped.signal() }
+            try wait(stopped, "Revoked clipboard did not stop")
+            try check(!published.read() && !FileManager.default.fileExists(atPath: hostStorage.appendingPathComponent("received").path),
+                "Revoked transfer published its file")
+        }
+    }
+
     run("Clipboard window sends at most sixteen messages and accepts cumulative duplicate acknowledgements") {
         try withCheckFolder { folder in
             let a = ClipboardTransfer(storage: folder.appendingPathComponent("a"), allowsChunkWindow: true)
