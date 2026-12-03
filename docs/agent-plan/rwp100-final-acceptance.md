@@ -22,7 +22,7 @@ Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Waylan
 | [71 角色互换](cards/RWP-71.md) · `b5cbe4c4`、`6ea0162a`、`ee229850`、`a623c3e1` | Mac 会话菜单提出双方确认的反向仅看；Mac/Windows 在参与者入口交接控制。Mac 协作会话显示参与者指针及字幕。 | 隔离 Swift/Rust 会话与权限复验见 `rwp-71/evidence/`。实体修饰键、焦点和显示回切待验；移动端反向共享无对应原生入口。 |
 | [72 限定窗口](cards/RWP-72.md) · `cd99b229`、`fff2578d` | Mac 14.2+ 或 Windows 便携求助端现场从单窗口入口选择目标，技术员只看。Mac 走系统选择器，Windows 用 WGC 绑定选窗。 | Mac 合成像素和权限复验、Windows 双架构编译见 `rwp-72/evidence/`。真实遮挡、弹窗、跨屏和窗口关闭待验；限定输入及已批准应用快捷启动未开放。 |
 | [73 屏幕墙](cards/RWP-73.md) · `a2a675a9`、`7a2e9446` | Mac 连接页「屏幕墙」→ 多台兼容 Mac，逐台同意，缩略流只看。进入单机控制须独立授权。 | 4、16 格隔离回环及凭据作用域见 `rwp-73/evidence/`。实体设备负载与多站线路待验；Windows 屏幕墙入口未实现。 |
-| [74 现场摄像](cards/RWP-74.md) · `b0679b02`、`920ee5e2` | iOS/Android 求助端选后置镜头 → Mac 技术员。冻结和恢复绑定当前画面，Mac 可加二维标记。iOS 可单独开启对讲。 | Android API 35 虚拟后摄通过本地账号与中继向 Mac 解码，覆盖拒绝、冻结、停止和后台退出。[Android 实测](../../outputs/agent-roadmap/rwp-74/android/validation.txt)。实体镜头、空间锚点及 Android 对讲待验或待实现。 |
+| [74 现场摄像](cards/RWP-74.md) · `b0679b02`、`920ee5e2`、`9df34e18` | iOS/Android 求助端选择后置镜头，Mac 技术员可在冻结帧上作二维标记。两端可单独开启按住对讲。 | Android 虚拟镜头经本地账号和中继解码。双向 Opus 用合成 PCM 验证了松手、撤权后保留画面，以及重新邀请后默认关闭语音。原生 AudioRecord 冒烟遇到 QEMU 挂起，实体收发及设备切换待验。空间锚点待开发。[摄像回环](../../outputs/agent-roadmap/rwp-74/android/validation.txt) · [对讲回环](../../outputs/agent-roadmap/rwp-74/talk/synthetic-input-voice-e2e-retry.log) |
 | [75 设备映射](cards/RWP-75.md) · `611ff6dc`、`86ee9615`、`92804436` | Linux 主控指定 PipeWire 音源，被控端逐次同意后，应用可选择会话虚拟麦克风。Windows 有两个本地端点实验工具。 | Ubuntu ARM64、X11 隔离会话中，普通录音程序收到 1 kHz 合成音，静音期间录得数字静默，撤回后节点消失。两会话竞争同一源时只有一路能占用，崩溃后可重新授权。实体麦克风和商业会议应用待验，虚拟摄像头尚无产品会话入口。[Linux 安装包复验](../../outputs/agent-roadmap/rwp-75/linux/16e8b431-independent-acceptance.log) |
 | [76 系统打印](cards/RWP-76.md) · `4b708384`、`273c8de8` | 被控 Mac 在入站会话选择「开启此会话的打印队列」，从办公应用提交 PDF 并确认发送。主控 Mac 或 Windows 独立接收并在系统面板选择打印机。 | 隔离队列和合成 PDF 见 `rwp-76/evidence/`。真实办公软件、实体纸张方向/双面/脱机待验；Windows 收件的协议复验和正常入口见[验收步骤](rwp76-windows-print-receive.md)，Windows 原生 spool 实机及被控端输入队列待验。 |
 | [77 外设桥接](cards/RWP-77.md) · `c633da7f` | Mac ↔ Mac，主控会话工具与被控入站会话面板打开「串口转发」，双方选择并批准设备。 | 伪终端、TLS 与释放复验见 `rwp-77/evidence/`。实体串口及目标应用待验。通用 USB、智能卡、扫描仪和 Windows 系统设备映射无产品入口。[串口协议](../../protocol/SessionSerialBridge.md) |
@@ -55,7 +55,7 @@ Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Waylan
 
 | 可继续开发的软件范围 | 现有工作卡与责任 |
 | --- | --- |
-| 单窗口输入隔离、其他端屏幕墙、空间锚点与 Android 现场对讲、摄像头与其他平台的麦克风映射、Windows 被控端系统打印输入及内嵌协议 | [72–80](cards/RWP-72.md)，桌面、移动及外设负责人按各卡范围实施。 |
+| 单窗口输入隔离、其他端屏幕墙、空间锚点、摄像头与其他平台的麦克风映射、Windows 被控端系统打印输入及内嵌协议 | [72–80](cards/RWP-72.md)，桌面、移动及外设负责人按各卡范围实施。 |
 | Windows/Android 的受管准入与数据规则、商业连接器、媒体归档、其他平台品牌入口 | [82–88](cards/RWP-82.md)、[98](cards/RWP-98.md)，服务端和对应平台、发行负责人。 |
 | 其他端线路评分、其他平台多声道和空间音频、TV/HarmonyOS 目标、跨平台工作台、会议和助手正式入口 | [89–90](cards/RWP-89.md)、[92](cards/RWP-92.md)、[94](cards/RWP-94.md)、[97](cards/RWP-97.md)、[99](cards/RWP-99.md)，各功能主责。 |
 

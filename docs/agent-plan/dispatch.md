@@ -116,7 +116,7 @@
 | [RWP-71　角色互换、演示与多人指针](cards/RWP-71.md) | 桌面 | RWP-30、RWP-31、RWP-33 | Mac 双方确认的反向只看、多人指针和字幕已合入。Mac 与 Windows 控制交接已接入，真实修饰键及回切显示待验 |
 | [RWP-72　限定应用/窗口的远程协助](cards/RWP-72.md) | 桌面 | RWP-18、RWP-28 | Mac 14.2+ 与 Windows 便携求助端已接入单窗口仅观看。Mac 使用系统选择器，Windows 由本机选择窗口并通过 WGC 绑定。真实遮挡与弹窗待验，已批准应用的快捷启动待实现 |
 | [RWP-73　跨设备屏幕墙与只读监看](cards/RWP-73.md) | 桌面 | RWP-18、RWP-48 | Mac 只读屏幕墙已合入，逐台同意及 4、16 格回环通过。实体多台负载待验 |
-| [RWP-74　手机现场摄像协助与 AR 标注](cards/RWP-74.md) | 移动 | RWP-33、RWP-40 | iOS、Android → Mac 现场摄像与冻结二维标注已合入。Android 虚拟镜头经中继解码，iOS 对讲已接入，空间锚点及 Android 对讲待实现 |
+| [RWP-74　手机现场摄像协助与 AR 标注](cards/RWP-74.md) | 移动 | RWP-33、RWP-40 | iOS、Android → Mac 现场摄像与冻结二维标注已合入。两端可单独开启对讲。Android 使用合成输入跑通双向 Opus，真实麦克风采集和设备切换待验，空间锚点待开发。 |
 | [RWP-75　本地麦克风和摄像头映射到远端应用](cards/RWP-75.md) | 外设 | RWP-33、RWP-16 | Windows 合成麦克风/摄像端点工具通过双架构交叉构建。Linux 双端可逐次同意映射麦克风，Ubuntu ARM64 的 pw-record 已接收到合成音。实体音源和商业会议应用待验，摄像头映射待开发。 |
 | [RWP-76　系统级远程打印与打印队列](cards/RWP-76.md) | 外设 | RWP-40、RWP-16 | Mac 一次性 IPP/PDF 已合入，Mac 或 Windows 主控逐份确认接收。Windows 原生预览与实体 spool 待验，Windows 被控端的系统输入队列待实现 |
 | [RWP-77　USB、智能卡、扫描仪与串口重定向](cards/RWP-77.md) | 外设 | RWP-16、RWP-18 | Mac 单向串口桥已合入，须两端批准所选设备。伪终端及 TLS 通过，实体串口待验，USB、智能卡和扫描仪待实现 |
