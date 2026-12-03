@@ -38,6 +38,7 @@ type ServerFeatures struct {
 	BrowserHost         bool  `json:"browserHost,omitempty"`
 	AddressBook         bool  `json:"addressBook,omitempty"`
 	ManagedMachines     bool  `json:"managedMachines,omitempty"`
+	ScopedAssist        bool  `json:"scopedAssist,omitempty"`
 	TemporaryAssist     bool  `json:"temporaryAssist,omitempty"`
 	PersonalLines       bool  `json:"personalLines"`
 	PublicNodeSelection bool  `json:"publicNodeSelection,omitempty"`

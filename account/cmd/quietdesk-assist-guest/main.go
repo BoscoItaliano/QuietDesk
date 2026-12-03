@@ -15,8 +15,9 @@ import (
 )
 
 type request struct {
-	Server string `json:"server,omitempty"`
-	New    bool   `json:"new,omitempty"`
+	Server   string `json:"server,omitempty"`
+	ServerID string `json:"serverId,omitempty"`
+	New      bool   `json:"new,omitempty"`
 	wire.AssistRequest
 }
 
@@ -55,7 +56,11 @@ func serve(stdin io.Reader, stdout io.Writer, allowLoopback bool) {
 		case json.Unmarshal(input.Bytes(), &req) != nil:
 			err = kernel.ErrInvalid
 		case guest == nil:
-			guest, err = kernel.OpenPortableAssistGuest(ctx, req.Server, allowLoopback)
+			if req.ServerID != "" || req.OrganizationID != "" {
+				guest, err = kernel.OpenScopedPortableAssistGuest(ctx, req.Server, req.ServerID, req.OrganizationID, allowLoopback)
+			} else {
+				guest, err = kernel.OpenPortableAssistGuest(ctx, req.Server, allowLoopback)
+			}
 			reply.Result = guest != nil
 		case req.New:
 			var created wire.AssistRequest

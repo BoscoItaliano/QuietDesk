@@ -47,23 +47,26 @@ const (
 )
 
 type AssistRequest struct {
-	Action     AssistAction   `json:"action"`
-	Invite     string         `json:"invite,omitempty"`
-	Code       string         `json:"code,omitempty"`
-	Decision   AssistDecision `json:"decision,omitempty"`
-	GuestToken string         `json:"guestToken,omitempty"`
+	Action         AssistAction   `json:"action"`
+	Invite         string         `json:"invite,omitempty"`
+	Code           string         `json:"code,omitempty"`
+	Decision       AssistDecision `json:"decision,omitempty"`
+	OrganizationID string         `json:"organizationId,omitempty"`
+	GuestToken     string         `json:"guestToken,omitempty"`
 }
 
 type AssistStatusResponse struct {
-	Invite     string         `json:"invite"`
-	State      AssistState    `json:"state"`
-	Reason     string         `json:"reason,omitempty"`
-	ExpiresAt  int64          `json:"expiresAt"`
-	PollAfter  int            `json:"pollAfter,omitempty"`
-	Lease      int            `json:"lease,omitempty"`
-	Technician string         `json:"technician,omitempty"`
-	Permission AssistDecision `json:"permission,omitempty"`
-	Handoff    *AssistRoute   `json:"handoff,omitempty"`
+	Invite         string         `json:"invite"`
+	State          AssistState    `json:"state"`
+	Reason         string         `json:"reason,omitempty"`
+	ExpiresAt      int64          `json:"expiresAt"`
+	PollAfter      int            `json:"pollAfter,omitempty"`
+	Lease          int            `json:"lease,omitempty"`
+	OrganizationID string         `json:"organizationId,omitempty"`
+	Provider       string         `json:"provider,omitempty"`
+	Technician     string         `json:"technician,omitempty"`
+	Permission     AssistDecision `json:"permission,omitempty"`
+	Handoff        *AssistRoute   `json:"handoff,omitempty"`
 }
 
 type AssistRoute struct {

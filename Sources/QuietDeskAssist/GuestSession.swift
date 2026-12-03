@@ -17,6 +17,9 @@ final class GuestSession: ObservableObject {
     @Published private(set) var status = "请输入技术员提供的账号服务器地址。"
     @Published private(set) var invitationCode: String?
     @Published private(set) var technician: String?
+    @Published private(set) var provider: String?
+    private(set) var lastState = "ready"
+    let brand: AssistBrand?
     @Published private(set) var confirming = false
     @Published private(set) var windowOnly = false
     @Published private(set) var sharing = false
@@ -45,11 +48,13 @@ final class GuestSession: ObservableObject {
     private var approvedLocally = false
     private var didShare = false
 
-    init(executable: URL, screenPermission: @escaping () -> Bool, inputPermission: @escaping () -> Bool,
+    init(executable: URL, brand: AssistBrand? = nil, screenPermission: @escaping () -> Bool, inputPermission: @escaping () -> Bool,
          prepareDesktop: @escaping () async throws -> Desktop,
          prepareWindow: @escaping (@escaping (String) -> Void) async throws -> Desktop,
          onExit: @escaping () -> Void) {
         self.executable = executable
+        self.brand = brand
+        if brand != nil { status = "请选择如何开始临时协助。" }
         self.screenPermission = screenPermission
         self.inputPermission = inputPermission
         self.prepareDesktop = prepareDesktop
@@ -62,6 +67,7 @@ final class GuestSession: ObservableObject {
         do {
             let helper = try GuestHelper(executable: executable)
             self.helper = helper
+            lastState = "starting"
             running = true
             status = "正在连接账号服务器…"
             worker = Task {
@@ -112,12 +118,13 @@ final class GuestSession: ObservableObject {
     }
 
     func toggleControl() {
-        guard sharing, !windowOnly else { return }
+        guard sharing, !windowOnly, brand?.profile != .viewOnly else { return }
         refreshPermissions()
         if sharing && inputAllowed { setControl(!controlling) }
     }
 
     func finish(_ message: String, exit: Bool = false) {
+        let runningStateWasLive = running && ["starting", "waiting", "confirmation", "approved", "connected"].contains(lastState)
         host?.stop()
         host = nil
         captureTask?.cancel()
@@ -144,6 +151,8 @@ final class GuestSession: ObservableObject {
         approvedLocally = false
         invitationCode = nil
         technician = nil
+        provider = nil
+        if exit || runningStateWasLive { lastState = "ended" }
         status = message
         if (exit || didShare) && !exiting {
             exiting = true
@@ -155,7 +164,8 @@ final class GuestSession: ObservableObject {
     }
 
     private func run(_ helper: GuestHelper, server: String, code: String?) async throws {
-        let _: Bool = try await helper.request(GuestHelper.Open(server: server))
+        let _: Bool = try await helper.request(GuestHelper.Open(server: brand?.origin.absoluteString ?? server,
+            serverId: brand?.serverId, organizationId: brand?.organizationId))
         try Task.checkCancellation()
         let initial: TemporaryAssistance.Request
         if let code {
@@ -176,6 +186,8 @@ final class GuestSession: ObservableObject {
         while !Task.isCancelled {
             refreshPermissions()
             try Task.checkCancellation()
+            lastState = latest.state
+            if let provider = latest.provider { self.provider = provider }
             switch latest.state {
             case "waiting":
                 status = "等待技术员领取邀请"
@@ -246,6 +258,9 @@ final class GuestSession: ObservableObject {
     private func request(_ request: TemporaryAssistance.Request, helper: GuestHelper) async throws -> TemporaryAssistance.Status {
         try Task.checkCancellation()
         do {
+            if let brand, Date().timeIntervalSince1970 >= Double(brand.expiresAt) {
+                throw DeskError.invalid("协助品牌配置已过期")
+            }
             let response: TemporaryAssistance.Status = try await helper.request(request)
             try Task.checkCancellation()
             return response

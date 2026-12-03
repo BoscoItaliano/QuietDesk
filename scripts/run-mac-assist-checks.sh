@@ -4,6 +4,9 @@ cd "$(dirname "$0")/.."
 scratch="${QUIETDESK_ASSIST_BUILD_DIR:-$PWD/work/mac-assist}"
 mkdir -p "$scratch"
 scratch="$(cd "$scratch" && pwd)"
+swiftc -parse-as-library Sources/QuietDeskAssist/AssistBrand.swift AppChecks/BrandedAssistanceChecks.swift \
+    -o "$scratch/BrandedAssistanceChecks"
+"$scratch/BrandedAssistanceChecks" "$scratch/synthetic-brands"
 swift_build=(swift build -j 2 --scratch-path "$scratch/swift")
 "${swift_build[@]}" --target QuietDeskCore
 bin="$("${swift_build[@]}" --show-bin-path)"
@@ -20,7 +23,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 PLIST
 export QUIETDESK_ASSIST_TEST_MAC="$app/Contents/MacOS/MacAssistanceChecks"
 swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" -I "$bin/Modules" \
-    "$bin"/QuietDeskCore.build/*.swift.o Sources/QuietDeskAssist/{GuestSession,GuestHelper}.swift \
+    "$bin"/QuietDeskCore.build/*.swift.o Sources/QuietDeskAssist/{GuestSession,GuestHelper,AssistBrand}.swift \
     AppChecks/MacAssistanceChecks.swift -o "$QUIETDESK_ASSIST_TEST_MAC"
 codesign --force --sign - "$app"
 export QUIETDESK_ASSIST_TEST_GUEST="$scratch/AssistGuestChecks"

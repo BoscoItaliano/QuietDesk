@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import ApplicationServices
 import QuietDeskCore
 import ScreenCaptureKit
@@ -9,8 +10,23 @@ import SwiftUI
 enum GuestApp {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
+        let brand: AssistBrand?
+        do {
+            brand = try AssistBrand.load(resources: Bundle.main.bundleURL.appending(path: "Contents/Resources"),
+                trustData: AssistBrand.packagedTrust)
+        } catch {
+            if CommandLine.arguments.contains("--check-brand") { exit(1) }
+            let alert = NSAlert()
+            alert.messageText = "无法启动临时协助"
+            alert.informativeText = "品牌配置无效或已过期。请向服务提供者获取新版临时协助。"
+            NSApplication.shared.setActivationPolicy(.regular)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            alert.runModal()
+            exit(1)
+        }
+        if CommandLine.arguments.contains("--check-brand") { return }
         let app = NSApplication.shared
-        let delegate = GuestAppDelegate()
+        let delegate = GuestAppDelegate(brand: brand)
         app.delegate = delegate
         app.setActivationPolicy(.regular)
         app.run()
@@ -24,10 +40,15 @@ private final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var window: NSPanel?
     private var eventMonitor: Any?
     private var session: GuestSession?
+    private let brand: AssistBrand?
+
+    init(brand: AssistBrand?) {
+        self.brand = brand
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let executable = Bundle.main.bundleURL.appending(path: "Contents/Helpers/QuietDeskAssistKernel")
-        let session = GuestSession(executable: executable, screenPermission: CGPreflightScreenCaptureAccess,
+        let session = GuestSession(executable: executable, brand: brand, screenPermission: CGPreflightScreenCaptureAccess,
                                    inputPermission: AXIsProcessTrusted, prepareDesktop: prepareDesktop,
                                    prepareWindow: prepareWindow) {
             NSApp.terminate(nil)
@@ -58,6 +79,43 @@ private final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         menu.addItem(appItem)
         NSApp.mainMenu = menu
         NSApp.activate(ignoringOtherApps: true)
+        if CommandLine.arguments == [CommandLine.arguments[0], "--host-sdk-v1"] {
+            runHostSDK()
+        }
+    }
+
+    private func runHostSDK() {
+        Task.detached { [weak self] in
+            let input = FileHandle.standardInput
+            let output = FileHandle.standardOutput
+            let encoder = JSONEncoder()
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.session?.finish("宿主已关闭，协助已结束", exit: true)
+                }
+            }
+            while let byte = try? input.read(upToCount: 1), let command = byte.first {
+                guard let state = await self?.handleHostCommand(command) else { return }
+                var line = try encoder.encode(state)
+                line.append(10)
+                try output.write(contentsOf: line)
+                if command == 69 { return }
+            }
+        }
+    }
+
+    private func handleHostCommand(_ command: UInt8) -> String? {
+        guard let session else { return nil }
+        switch command {
+        case 80: // P
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        case 83: break // S
+        case 69: // E
+            session.finish("协助已结束", exit: true)
+        default: return nil
+        }
+        return session.lastState == "connected" && !session.sharing ? "approved" : session.lastState
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -146,9 +204,22 @@ private struct GuestView: View {
                 .font(.title2.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
 
+            if let brand = session.brand {
+                HStack {
+                    if let logo = brand.logo {
+                        Image(decorative: logo, scale: 1)
+                            .resizable().scaledToFit().frame(width: 32, height: 32)
+                    }
+                    Text(brand.name).font(.headline)
+                }
+            }
+
             Text(session.status)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if let provider = session.provider {
+                LabeledContent("服务提供者", value: provider)
+            }
             if let technician = session.technician {
                 LabeledContent("技术员", value: technician)
             }
@@ -178,26 +249,33 @@ private struct GuestView: View {
                 Label(session.controlling ? "键鼠控制已开启" : "仅观看",
                       systemImage: session.controlling ? "keyboard" : "eye")
                     .font(.headline)
-                if !session.inputAllowed {
+                if session.brand?.profile != .viewOnly && !session.inputAllowed {
                     permissionHelp("等待辅助功能权限。系统授权生效后，可在这里单独允许键鼠控制。",
                                    button: "打开辅助功能设置", pane: "Privacy_Accessibility")
                 }
-                Button(session.controlling ? "撤回键鼠控制" : "允许键鼠控制", action: session.toggleControl)
-                    .disabled(!session.inputAllowed)
+                if session.brand?.profile != .viewOnly {
+                    Button(session.controlling ? "撤回键鼠控制" : "允许键鼠控制", action: session.toggleControl)
+                        .disabled(!session.inputAllowed)
+                }
             } else if !session.running && !session.exiting {
                 VStack(alignment: .leading, spacing: 8) {
-                    TextField("账号服务器", text: $server, prompt: Text("https://"))
+                    if session.brand == nil {
+                        TextField("账号服务器", text: $server, prompt: Text("https://"))
+                    }
                     TextField("协助码", text: $code)
                 }
                 .textFieldStyle(.roundedBorder)
                 HStack {
                     Button("生成协助码") { start(claiming: false) }
-                        .disabled(server.isEmpty)
+                        .disabled(session.brand == nil && server.isEmpty)
                     Button("领取邀请") { start(claiming: true) }
-                        .disabled(server.isEmpty || code.isEmpty)
+                        .disabled((session.brand == nil && server.isEmpty) || code.isEmpty)
                 }
             }
 
+            if let supportURL = session.brand?.supportURL {
+                Link("服务支持", destination: supportURL)
+            }
             Divider()
             Button(session.running ? "结束并退出" : "退出") {
                 session.finish("协助已结束", exit: true)

@@ -105,6 +105,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 			httpx.Error(w, wire.CodeUnavailable, "服务暂不可用")
 			return
 		}
+		features.ScopedAssist = true
 		features.TemporaryAssist = settings.TemporaryAssist && settings.IDConnect && features.PlatformRelay
 		features.MailConfigured = nil
 		if configured, mailErr := services.Mail.AvailableIn(ctx, db); mailErr == nil {

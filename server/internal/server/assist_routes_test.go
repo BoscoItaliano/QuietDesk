@@ -304,3 +304,47 @@ func TestAssistRelayUnavailableRetainsConfirmation(t *testing.T) {
 		t.Fatal("failed relay provisioning changed the guest confirmation")
 	}
 }
+
+func TestAssistOrganizationScope(t *testing.T) {
+	f := newAssistFixture(t)
+	_, alpha := organizationFixtureAccount(t, f, "brand-alpha", "user")
+	_, beta := organizationFixtureAccount(t, f, "brand-beta", "user")
+	orgA := organizationCreate(t, alpha, "Alpha Support")
+	orgB := organizationCreate(t, beta, "Beta Support")
+
+	token, create := assistGuestToken(t), assistInvitation(t)
+	create.OrganizationID = orgA
+	waiting := guestAssist(t, f, token, create, http.StatusOK)
+	if waiting.OrganizationID != orgA || waiting.Provider != "Alpha Support" {
+		t.Fatalf("wrong initial provider: %+v", waiting)
+	}
+	claim := wire.AssistRequest{Action: wire.AssistClaim, Code: create.Code}
+	fail(t, beta, http.MethodPost, wire.AssistDevicePath, claim, wire.CodeNotFound)
+	reply := signed[wire.AssistStatusResponse](t, alpha, http.MethodPost, wire.AssistDevicePath, claim, http.StatusOK)
+	if reply.State != wire.AssistConfirmation || reply.Provider != "Alpha Support" || reply.Technician == "" {
+		t.Fatalf("wrong technician or provider: %+v", reply)
+	}
+	decide := wire.AssistRequest{Action: wire.AssistDecide, Invite: create.Invite, Decision: wire.AssistDeny, OrganizationID: orgB}
+	guestAssist(t, f, token, decide, http.StatusNotFound)
+	decide.OrganizationID = orgA
+	if reply := guestAssist(t, f, token, decide, http.StatusOK); reply.State != wire.AssistDenied {
+		t.Fatalf("scoped denial failed: %+v", reply)
+	}
+
+	token, second := assistGuestToken(t), assistInvitation(t)
+	signed[wire.AssistStatusResponse](t, beta, http.MethodPost, wire.AssistDevicePath, second, http.StatusOK)
+	claim = wire.AssistRequest{Action: wire.AssistClaim, Code: second.Code, OrganizationID: orgA}
+	guestAssist(t, f, token, claim, http.StatusNotFound)
+	claim.OrganizationID = orgB
+	reply = guestAssist(t, f, token, claim, http.StatusOK)
+	if reply.State != wire.AssistConfirmation || reply.Provider != "Beta Support" || reply.OrganizationID != orgB {
+		t.Fatalf("second tenant did not confirm: %+v", reply)
+	}
+	if _, err := f.db.Exec("DELETE FROM organizations WHERE id=?", orgB); err != nil {
+		t.Fatal(err)
+	}
+	status := wire.AssistRequest{Action: wire.AssistStatus, Invite: second.Invite, OrganizationID: orgB}
+	if reply := guestAssist(t, f, token, status, http.StatusOK); reply.State != wire.AssistRevoked || reply.Reason != "technician_unavailable" {
+		t.Fatalf("organization removal did not revoke assistance: %+v", reply)
+	}
+}
