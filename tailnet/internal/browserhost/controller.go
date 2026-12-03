@@ -19,6 +19,7 @@ func ServeController(port string) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", controllerAsset("index.html", "text/html; charset=utf-8"))
 	mux.HandleFunc("GET /controller.js", controllerAsset("controller.js", "text/javascript; charset=utf-8"))
+	mux.HandleFunc("GET /locale.js", controllerAsset("locale.js", "text/javascript; charset=utf-8"))
 	server := http.Server{Handler: mux, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, MaxHeaderBytes: 4096}
 	return server.Serve(listener)
 }

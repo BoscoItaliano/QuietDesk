@@ -1,27 +1,38 @@
 {{define "browser"}}
-<section class="panel">
+{{$locale := .Data.Locale}}
+<section class="panel" lang="{{$locale.Tag}}">
+  <form method="get" action="/me/browser" class="fields">
+    <label>{{$locale.Text "language"}}
+      <select name="lang">
+        <option value="system" {{if eq $locale.Choice "system"}}selected{{end}}>{{$locale.Text "system_language"}}</option>
+        <option value="en" lang="en" {{if eq $locale.Choice "en"}}selected{{end}}>English</option>
+        <option value="zh-CN" lang="zh-CN" {{if eq $locale.Choice "zh-CN"}}selected{{end}}>简体中文</option>
+      </select>
+    </label>
+    <button type="submit">{{$locale.Text "language"}}</button>
+  </form>
   {{if .Data.Token}}
-  <p>将此一次性账户票据粘贴到你独立信任的控制器。主机邀请请从本机直接获取。</p>
-  <label>账户票据 <input id="browser-account-ticket" readonly value="{{.Data.Token}}" autocomplete="off"></label>
-  <p><a href="/me/browser">返回浏览器接入目录</a></p>
-  {{else}}
+  <p>{{$locale.Text "ticket_instructions"}}</p>
+  <label>{{$locale.Text "account_ticket"}} <input id="browser-account-ticket" readonly value="{{.Data.Token}}" autocomplete="off"></label>
+  <p><a href="/me/browser?lang={{$locale.Choice}}">{{$locale.Text "return"}}</a></p>
+  {{else if not .Problem}}
   {{range .Data.Targets}}
   <article>
     <h2>{{.Name}}</h2>
-    <p>请核对控制器来源。<a href="{{.Origin}}" target="_blank" rel="noopener noreferrer">打开网页控制器</a> <code>{{.Origin}}</code></p>
-    <p>设备申报的指纹 <code>{{.Fingerprint}}</code></p>
-    <form method="post" action="/me/browser">
+    <p>{{$locale.Text "origin_warning"}} <a href="{{.Origin}}" target="_blank" rel="noopener noreferrer">{{$locale.Text "open_controller"}}</a> <code>{{.Origin}}</code></p>
+    <p>{{$locale.Text "fingerprint"}} <code>{{.Fingerprint}}</code></p>
+    <form method="post" action="/me/browser?lang={{$locale.Choice}}">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <input type="hidden" name="route" value="{{.Route}}">
       {{if .Issued}}
-      <button name="action" value="revoke">撤销网页会话</button>
+      <button name="action" value="revoke">{{$locale.Text "revoke"}}</button>
       {{else}}
-      <button name="action" value="grant">登记临时网页设备并签发账户票据</button>
+      <button name="action" value="grant">{{$locale.Text "grant"}}</button>
       {{end}}
     </form>
   </article>
   {{else}}
-  <p>暂无开启浏览器接入的账户设备。请先在主机创建邀请。</p>
+  <p>{{$locale.Text "no_targets"}}</p>
   {{end}}
   {{end}}
 </section>

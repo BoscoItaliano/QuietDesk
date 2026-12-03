@@ -23,7 +23,7 @@ async function verify(engine, options, name) {
     console.log("Account browser engine", name, browser.version());
     let page;
     try {
-        const context = await browser.newContext({ignoreHTTPSErrors: true});
+        const context = await browser.newContext({ignoreHTTPSErrors: true, locale: "en-US"});
         const account = await context.newPage();
         page = await context.newPage();
         await page.addInitScript(() => {

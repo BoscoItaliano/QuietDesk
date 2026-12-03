@@ -11,7 +11,8 @@
   code, #chat-received, #file-status { overflow-wrap: anywhere }
   #chat > summary, #clipboard > summary, #files > summary { min-height: 44px; line-height: 44px }
   video { display: block; width: 100%; height: auto }
-  button, select { min-height: 44px; padding: .5rem .8rem }
+  button, select { min-height: 44px; max-width: 100%; padding: .5rem .8rem; font: inherit }
+  button { white-space: normal; overflow-wrap: anywhere }
   :focus-visible { outline: 3px solid Highlight; outline-offset: 3px }
   .actions { display: flex; flex-wrap: wrap; gap: .5rem }
   #viewport { overflow: auto; max-height: 76vh; padding: 4px }
@@ -21,80 +22,88 @@
   #video[data-zoom="150"] { width: 150% }
   #video[data-zoom="200"] { width: 200% }
 </style>
-<h1>QuietDesk browser control</h1>
-<p>Scan the QR displayed on the Mac with your device’s camera and open it on this trusted controller, or paste the host’s private invitation below and compare the fingerprint.</p>
-<label>Invitation from the host <textarea id="invite" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
-<label id="account-ticket" hidden>Account ticket from the browser directory
+<label><span data-text="language">Language</span>
+  <select id="language">
+    <option value="system" data-text="system_language">Browser language</option>
+    <option value="en" lang="en">English</option>
+    <option value="zh-CN" lang="zh-CN">简体中文</option>
+  </select>
+</label>
+<h1 data-text="title">QuietDesk browser control</h1>
+<p data-text="invite_help">Scan the QR displayed on the Mac with your device’s camera and open it on this trusted controller, or paste the host’s private invitation below and compare the fingerprint.</p>
+<label><span data-text="invite">Invitation from the host</span> <textarea id="invite" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
+<label id="account-ticket" hidden><span data-text="account_ticket">Account ticket from the browser directory</span>
   <input id="account-token" type="password" autocomplete="off" spellcheck="false">
 </label>
-<p id="target-line" hidden>Target device <code id="target"></code></p>
-<p>Host fingerprint <code id="fingerprint"></code></p>
-<label><input id="verified" type="checkbox"> I scanned the QR on the Mac or compared this fingerprint with the Mac’s display.</label>
-<label id="save-trust"><input id="remember" type="checkbox"> Save this verified host on this controller.</label>
+<p id="target-line" hidden><span data-text="target">Target device</span> <code id="target"></code></p>
+<p><span data-text="fingerprint">Host fingerprint</span> <code id="fingerprint"></code></p>
+<label><input id="verified" type="checkbox"> <span data-text="verified">I scanned the QR on the Mac or compared this fingerprint with the Mac’s display.</span></label>
+<label id="save-trust"><input id="remember" type="checkbox"> <span data-text="remember">Save this verified host on this controller.</span></label>
 <details>
-  <summary>Saved hosts</summary>
-  <label>Host identity <select id="saved-hosts"></select></label>
-  <button id="forget" disabled>Forget selected host</button>
+  <summary data-text="saved_hosts">Saved hosts</summary>
+  <label><span data-text="host_identity">Host identity</span> <select id="saved-hosts"></select></label>
+  <button id="forget" disabled data-text="forget_host">Forget selected host</button>
   <p id="trust-status" role="status"></p>
 </details>
 <details>
-  <summary>TURN allocation</summary>
-  <label>TURN URL <input id="turn" autocomplete="off"></label>
-  <label>Username <input id="user" autocomplete="off"></label>
-  <label>Password <input id="pass" type="password" autocomplete="off"></label>
+  <summary data-text="turn">TURN allocation</summary>
+  <label><span data-text="turn_url">TURN URL</span> <input id="turn" autocomplete="off"></label>
+  <label><span data-text="username">Username</span> <input id="user" autocomplete="off"></label>
+  <label><span data-text="password">Password</span> <input id="pass" type="password" autocomplete="off"></label>
 </details>
 <p class="actions">
-  <button id="connect" disabled>Connect</button>
-  <button id="end" disabled>End session</button>
+  <button id="connect" disabled data-text="connect">Connect</button>
+  <button id="end" disabled data-text="end_session">End session</button>
 </p>
-<p id="status" role="status">Waiting for a host invitation.</p>
-<section id="session" hidden aria-label="Remote session">
+<p id="status" role="status" tabindex="-1" data-text="waiting_invite">Waiting for a host invitation.</p>
+<section id="session" hidden aria-label="Remote session" data-label="session">
   <p id="media" role="status"></p>
-  <button id="listen" hidden>Play shared sound</button>
+  <button id="listen" hidden data-text="play_sound">Play shared sound</button>
   <audio id="audio" muted></audio>
   <div class="actions">
-    <button id="request-control" hidden disabled>Request keyboard and mouse</button>
-    <button id="view-only" hidden>Switch to viewing only</button>
+    <button id="request-control" hidden disabled data-text="request_control">Request keyboard and mouse</button>
+    <button id="view-only" hidden data-text="view_only">Switch to viewing only</button>
   </div>
   <div id="display-choice" hidden>
-    <label>Shared display <select id="displays"></select></label>
-    <button id="switch-display" disabled>Switch display</button>
+    <label><span data-text="shared_display">Shared display</span> <select id="displays"></select></label>
+    <button id="switch-display" disabled data-text="switch_display">Switch display</button>
   </div>
-  <label>Screen zoom
+  <label><span data-text="zoom">Screen zoom</span>
     <select id="zoom">
-      <option value="fit">Fit width</option>
+      <option value="fit" data-text="fit_width">Fit width</option>
       <option value="150">150%</option>
       <option value="200">200%</option>
     </select>
   </label>
-  <p id="input-help" hidden>Focus the shared screen to send keyboard and mouse input. Escape and Tab leave the screen and release held inputs. F5, F11 and Command or Ctrl with L, N, R, T or W stay local. The browser or system may reserve other shortcuts.</p>
+  <p id="input-help" hidden data-text="input_help">Focus the shared screen to send keyboard and mouse input. Escape and Tab leave the screen and release held inputs. F5, F11 and Command or Ctrl with L, N, R, T or W stay local. The browser or system may reserve other shortcuts.</p>
   <div id="viewport">
-    <button id="fullscreen" hidden>Enter full screen</button>
-    <video id="video" autoplay muted playsinline aria-label="Shared Mac screen" aria-describedby="input-help"></video>
+    <button id="fullscreen" hidden data-text="enter_fullscreen">Enter full screen</button>
+    <video id="video" autoplay muted playsinline aria-label="Shared Mac screen" data-label="screen" aria-describedby="input-help"></video>
   </div>
   <details id="chat" hidden>
-    <summary>Chat</summary>
+    <summary data-text="chat">Chat</summary>
     <ol id="chat-received" role="log"></ol>
-    <label>Message <textarea id="chat-draft" rows="2" maxlength="1024"></textarea></label>
-    <button id="chat-send">Send message</button>
+    <label><span data-text="message">Message</span> <textarea id="chat-draft" rows="2" maxlength="1024"></textarea></label>
+    <button id="chat-send" data-text="send_message">Send message</button>
   </details>
   <details id="clipboard" hidden>
-    <summary>Clipboard text</summary>
-    <label>Text to send <textarea id="clipboard-draft" rows="2" maxlength="4096"></textarea></label>
-    <button id="clipboard-read" hidden>Read clipboard into draft</button>
-    <button id="clipboard-send">Send text</button>
-    <label>Received text <textarea id="clipboard-received" rows="2" readonly></textarea></label>
-    <button id="clipboard-copy" hidden>Copy received text</button>
-    <p id="clipboard-status" role="status">You can also paste or copy text manually in these fields.</p>
+    <summary data-text="clipboard">Clipboard text</summary>
+    <label><span data-text="text_to_send">Text to send</span> <textarea id="clipboard-draft" rows="2" maxlength="4096"></textarea></label>
+    <button id="clipboard-read" hidden data-text="read_clipboard">Read clipboard into draft</button>
+    <button id="clipboard-send" data-text="send_text">Send text</button>
+    <label><span data-text="received_text">Received text</span> <textarea id="clipboard-received" rows="2" readonly></textarea></label>
+    <button id="clipboard-copy" hidden data-text="copy_text">Copy received text</button>
+    <p id="clipboard-status" role="status" data-text="clipboard_manual">You can also paste or copy text manually in these fields.</p>
   </details>
   <details id="files" hidden>
-    <summary>File transfer</summary>
-    <label>Choose a file to send <input id="file-source" type="file"></label>
-    <button id="file-send">Send selected file</button>
-    <button id="file-save" hidden>Choose where to save</button>
-    <button id="file-cancel" hidden>Cancel transfer</button>
+    <summary data-text="file_transfer">File transfer</summary>
+    <label><span data-text="choose_file">Choose a file to send</span> <input id="file-source" type="file"></label>
+    <button id="file-send" data-text="send_file">Send selected file</button>
+    <button id="file-save" hidden data-text="save_file">Choose where to save</button>
+    <button id="file-cancel" hidden data-text="cancel_transfer">Cancel transfer</button>
     <p id="file-status" role="status"></p>
   </details>
 </section>
+<script src="locale.js" defer></script>
 <script src="controller.js" defer></script>
 </html>
