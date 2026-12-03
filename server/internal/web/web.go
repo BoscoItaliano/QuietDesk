@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-webauthn/webauthn/webauthn"
+
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/abuse"
 	"quietdesk/server/internal/accounts"
@@ -70,6 +72,7 @@ type Dependencies struct {
 type Web struct {
 	Dependencies
 	templates *template.Template
+	passkeys  *webauthn.WebAuthn
 	audit     audit.Log
 }
 
@@ -225,7 +228,7 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 }).ParseFS(webassets.FS, "templates/*.html"))
 
 func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Context) {
-	w := &Web{Dependencies: dependencies, templates: templates, audit: audit.Log{Clock: dependencies.Clock}}
+	w := &Web{Dependencies: dependencies, templates: templates, passkeys: newPasskeyRP(dependencies.PublicURL), audit: audit.Log{Clock: dependencies.Clock}}
 	files, err := fs.Sub(webassets.FS, "static")
 	if err != nil {
 		panic(err)

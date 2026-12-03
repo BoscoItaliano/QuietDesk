@@ -32,14 +32,14 @@ func dataRules(ctx context.Context, tx *sql.Tx, org string) (*wire.OrganizationD
 	return &rules, nil
 }
 
-func (s *Service) SetDataRules(ctx context.Context, actor auth.Actor, org string, ifRevision int64, rules wire.OrganizationDataRules, verify func(*sql.Tx) error) error {
+func (s *Service) SetDataRules(ctx context.Context, actor auth.Actor, org string, ifRevision int64, rules wire.OrganizationDataRules, allowPasskey bool, verify func(*sql.Tx) error) error {
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		if err := requirePolicyManager(ctx, tx, actor, org); err != nil {
 			return err
 		}
 		var revision int64
-		err := tx.QueryRowContext(ctx, `UPDATE organizations SET revision=revision+1,policy_revision=policy_revision+1
-			WHERE id=? AND policy_revision=? RETURNING policy_revision`, org, ifRevision).Scan(&revision)
+		err := tx.QueryRowContext(ctx, `UPDATE organizations SET revision=revision+1,policy_revision=policy_revision+1,desktop_passkey_enabled=?
+			WHERE id=? AND policy_revision=? RETURNING policy_revision`, allowPasskey && rules.VerifyViewer, org, ifRevision).Scan(&revision)
 		if errors.Is(err, sql.ErrNoRows) {
 			return conflict("组织策略版本已变化，请刷新后重试")
 		}
@@ -86,75 +86,100 @@ func (s *Service) SetDataRules(ctx context.Context, actor auth.Actor, org string
 	})
 }
 
+type DesktopBinding struct {
+	Organization, Machine, Account, Key string
+	Revision, Version, Generation       int64
+}
+
 type desktopProof struct {
-	Organization, Machine, Account, Key, Session, Grant string
-	Revision, Version, Generation, Until                int64
+	DesktopBinding
+	Session, Grant string
+	Until          int64
+	Passkey        string `json:",omitempty"`
 }
 
 // VerifyDesktop stores one short-lived verification for the selected signing
 // installation. Grant issue consumes it in the transaction that creates the grant.
-func (s *Service) VerifyDesktop(ctx context.Context, actor auth.Actor, org, machine string, session []byte, verify func(*sql.Tx) error) error {
-	if !wire.ValidUUID(org) || !wire.ValidUUID(machine) || !wire.ValidDeviceUUID(actor.DeviceUUID) {
-		return invalid()
-	}
+func (s *Service) VerifyDesktop(ctx context.Context, actor auth.Actor, org, machine string, session []byte, passkey bool, verify func(*sql.Tx, DesktopBinding) (string, error)) error {
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
-		if err := active(ctx, tx, actor); err != nil {
-			return err
-		}
-		principal, err := Principal(ctx, tx, org, actor.AccountID)
-		if err != nil {
-			var failure auth.Failure
-			if !errors.As(err, &failure) {
-				return err
-			}
-			principal, err = delegatedPrincipal(ctx, tx, org, actor.AccountID, s.Clock.Now().Unix())
-		}
+		binding, err := s.BindDesktopVerification(ctx, tx, actor, org, machine, passkey)
 		if err != nil {
 			return err
 		}
-		target, err := Machine(ctx, tx, org, machine)
+		credentialID, err := verify(tx, binding)
 		if err != nil {
 			return err
 		}
-		if target.DeviceUUID == actor.DeviceUUID {
-			return denied()
-		}
-		if !principal.Role.Manages() {
-			var assigned bool
-			now := s.Clock.Now().Unix()
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM organization_delegations d
-				JOIN devices v ON v.uuid=d.device_uuid AND v.sign_pub=d.device_key
-				WHERE d.organization_id=? AND d.group_id=? AND d.account_id=? AND d.device_uuid=?
-				AND d.revoked_at IS NULL AND d.starts_at<=? AND d.ends_at>?)`,
-				org, target.GroupID, actor.AccountID, actor.DeviceUUID, now, now).Scan(&assigned); err != nil {
-				return err
-			}
-			if !assigned {
-				return denied()
-			}
-		}
-		rules, err := dataRules(ctx, tx, org)
-		if err != nil {
-			return err
-		}
-		if rules == nil || !rules.VerifyViewer {
-			return denied()
-		}
-		if err := verify(tx); err != nil {
-			return err
-		}
-		proof := desktopProof{Organization: org, Machine: machine, Account: actor.AccountID,
-			Session: hex.EncodeToString(session), Revision: target.Revision, Version: target.MachineVersion,
-			Until: s.Clock.Now().Add(5 * time.Minute).Unix()}
-		if err := tx.QueryRowContext(ctx, `SELECT hex(d.sign_pub),a.auth_generation FROM devices d
-			JOIN accounts a ON a.id=d.account_id WHERE d.uuid=?`, actor.DeviceUUID).Scan(&proof.Key, &proof.Generation); err != nil {
-			return err
-		}
+		proof := desktopProof{DesktopBinding: binding, Passkey: credentialID,
+			Session: hex.EncodeToString(session), Until: s.Clock.Now().Add(5 * time.Minute).Unix()}
 		if err := saveDesktopProof(ctx, tx, actor.DeviceUUID, proof); err != nil {
 			return err
 		}
-		return s.accessAudit(ctx, tx, actor, org, actor.DeviceUUID, machine, "desktop-verified", target.Revision)
+		return s.accessAudit(ctx, tx, actor, org, actor.DeviceUUID, machine, "desktop-verified", binding.Revision)
 	})
+}
+
+func (s *Service) BindDesktopVerification(ctx context.Context, tx *sql.Tx, actor auth.Actor, org, machine string, passkey bool) (DesktopBinding, error) {
+	var binding DesktopBinding
+	if !wire.ValidUUID(org) || !wire.ValidUUID(machine) || !wire.ValidDeviceUUID(actor.DeviceUUID) {
+		return binding, invalid()
+	}
+	if err := active(ctx, tx, actor); err != nil {
+		return binding, err
+	}
+	principal, err := Principal(ctx, tx, org, actor.AccountID)
+	if err != nil {
+		var failure auth.Failure
+		if !errors.As(err, &failure) {
+			return binding, err
+		}
+		principal, err = delegatedPrincipal(ctx, tx, org, actor.AccountID, s.Clock.Now().Unix())
+	}
+	if err != nil {
+		return binding, err
+	}
+	target, err := Machine(ctx, tx, org, machine)
+	if err != nil {
+		return binding, err
+	}
+	if target.DeviceUUID == actor.DeviceUUID {
+		return binding, denied()
+	}
+	if !principal.Role.Manages() {
+		var assigned bool
+		now := s.Clock.Now().Unix()
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM organization_delegations d
+			JOIN devices v ON v.uuid=d.device_uuid AND v.sign_pub=d.device_key
+			WHERE d.organization_id=? AND d.group_id=? AND d.account_id=? AND d.device_uuid=?
+			AND d.revoked_at IS NULL AND d.starts_at<=? AND d.ends_at>?)`,
+			org, target.GroupID, actor.AccountID, actor.DeviceUUID, now, now).Scan(&assigned); err != nil {
+			return binding, err
+		}
+		if !assigned {
+			return binding, denied()
+		}
+	}
+	rules, err := dataRules(ctx, tx, org)
+	if err != nil {
+		return binding, err
+	}
+	if rules == nil || !rules.VerifyViewer {
+		return binding, denied()
+	}
+	if passkey {
+		var allowed bool
+		if err := tx.QueryRowContext(ctx, "SELECT desktop_passkey_enabled FROM organizations WHERE id=?", org).Scan(&allowed); err != nil {
+			return binding, err
+		}
+		if !allowed {
+			return binding, denied()
+		}
+	}
+	binding = DesktopBinding{Organization: org, Machine: machine, Account: actor.AccountID,
+		Revision: target.Revision, Version: target.MachineVersion}
+	err = tx.QueryRowContext(ctx, `SELECT hex(d.sign_pub),a.auth_generation FROM devices d
+			JOIN accounts a ON a.id=d.account_id WHERE d.uuid=?`, actor.DeviceUUID).Scan(&binding.Key, &binding.Generation)
+	return binding, err
 }
 
 func saveDesktopProof(ctx context.Context, tx *sql.Tx, device string, proof desktopProof) error {
@@ -185,8 +210,9 @@ func (s *Service) checkDesktopProof(ctx context.Context, tx *sql.Tx, actor auth.
 	var live bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM devices d JOIN accounts a ON a.id=d.account_id
 		JOIN web_sessions w ON w.account_id=a.id WHERE d.uuid=? AND a.id=? AND a.auth_generation=?
-		AND hex(d.sign_pub)=? AND lower(hex(w.id_hash))=? AND w.expires_at>?)`,
-		actor.DeviceUUID, actor.AccountID, proof.Generation, proof.Key, proof.Session, now.Unix()).Scan(&live)
+		AND hex(d.sign_pub)=? AND lower(hex(w.id_hash))=? AND w.expires_at>?
+		AND (?='' OR EXISTS(SELECT 1 FROM account_passkeys p WHERE p.id=? AND p.account_id=a.id)))`,
+		actor.DeviceUUID, actor.AccountID, proof.Generation, proof.Key, proof.Session, now.Unix(), proof.Passkey, proof.Passkey).Scan(&live)
 	if err == nil && !live {
 		err = desktopVerificationRequired()
 	}
@@ -194,7 +220,7 @@ func (s *Service) checkDesktopProof(ctx context.Context, tx *sql.Tx, actor auth.
 }
 
 func desktopVerificationRequired() error {
-	return auth.Reject(wire.CodeDenied, "请在组织控制台「委派与审批」为当前设备与桌面目标重新完成动态验证码验证")
+	return auth.Reject(wire.CodeDenied, "请在组织控制台「委派与审批」为当前设备与桌面目标重新完成桌面验证")
 }
 
 func requireDataRulesViewer(ctx context.Context, tx *sql.Tx, device string) error {

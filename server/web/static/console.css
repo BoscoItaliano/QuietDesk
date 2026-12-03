@@ -958,6 +958,10 @@ code, .mono {
   gap: 14px;
 }
 
+[data-passkey][hidden], [data-passkey-start][hidden] {
+  display: none;
+}
+
 .fields > button, .form-grid > button {
   justify-self: start;
 }

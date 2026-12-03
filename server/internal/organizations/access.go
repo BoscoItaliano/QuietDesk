@@ -28,6 +28,7 @@ type AccessPage struct {
 	HostAccessRequired          bool
 	DataRules                   *wire.OrganizationDataRules
 	PolicyRevision              int64
+	DesktopPasskeyEnabled       bool
 	Organization                wire.Organization
 	Delegations                 []Delegation
 	Requests                    []AccessRequest
@@ -267,10 +268,10 @@ func (s *Service) ReadAccess(ctx context.Context, actor auth.Actor, org, afterDe
 			return err
 		}
 		manager := page.Organization.Role.Manages()
+		if err := tx.QueryRowContext(ctx, "SELECT policy_revision,desktop_passkey_enabled FROM organizations WHERE id=?", org).Scan(&page.PolicyRevision, &page.DesktopPasskeyEnabled); err != nil {
+			return err
+		}
 		if manager {
-			if err := tx.QueryRowContext(ctx, "SELECT policy_revision FROM organizations WHERE id=?", org).Scan(&page.PolicyRevision); err != nil {
-				return err
-			}
 			page.HostAccessRequired, err = hostAccessRequired(ctx, tx, org)
 			if err != nil {
 				return err

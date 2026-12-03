@@ -282,6 +282,8 @@ func (w *Web) enrollment(response http.ResponseWriter, request *http.Request, se
 }
 
 type securityPage struct {
+	Passkeys                                []passkeyItem
+	PasskeysAvailable                       bool
 	Enabled                                 bool
 	Secret                                  string
 	QR                                      template.URL
@@ -312,6 +314,15 @@ func (w *Web) mySecurity(response http.ResponseWriter, request *http.Request, se
 			return
 		}
 		switch action {
+		case "passkey-start", "passkey-finish", "passkey-cancel":
+			w.passkeyPost(response, request, session, passkeyOperation{})
+			return
+		case "revoke-passkey":
+			err = w.revokePasskey(request, session)
+			if err == nil {
+				http.Redirect(response, request, "/me/security", http.StatusSeeOther)
+				return
+			}
 		case "password":
 			err = w.Accounts.ChangePassword(ctx, account.ID, request.PostForm.Get("current"), request.PostForm.Get("password"), w.ClientIP(request))
 			if err == nil {
@@ -378,6 +389,12 @@ func (w *Web) mySecurity(response http.ResponseWriter, request *http.Request, se
 		state.EnterpriseLinks = state.EnterpriseLinks || (account.Role == "user" && len(w.OIDC.List()) > 0)
 		if err == nil {
 			state.Sessions, err = w.securitySessions(ctx, session)
+		}
+		if err == nil && w.passkeys != nil {
+			var user passkeyUser
+			user, err = w.passkeyUser(ctx, w.DB, session)
+			state.Passkeys = user.items
+			state.PasskeysAvailable = true
 		}
 		if err != nil {
 			w.fail(response, request, session, err)
