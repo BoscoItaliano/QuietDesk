@@ -35,6 +35,12 @@ public final class NativeBridge {
     public static native boolean fieldCameraReset(long handle, boolean frozen);
     public static native boolean fieldCameraFrame(long handle, byte[] jpeg);
     public static native void fieldCameraStop(long handle);
+    public static native void fieldCameraVoice(long handle, boolean enabled);
+    public static native long fieldCameraVoiceEpoch(long handle);
+    public static native long fieldCameraStartTalk(long handle);
+    public static native void fieldCameraStopTalk(long handle, long epoch);
+    public static native boolean fieldCameraSendTalkPcm(long handle, long epoch, byte[] pcm);
+    public static native float[] fieldCameraPopTalkPcm(long handle, long epoch);
 
     public static native long viewerStart(String configJson);
 

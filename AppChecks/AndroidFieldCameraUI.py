@@ -68,6 +68,12 @@ def tap(node):
     l, t, r, b = map(int, re.findall(r"\d+", node.get("bounds")))
     shell("input", "tap", (l+r)//2, (t+b)//2)
 
+def hold(label, duration):
+    node = locate(lambda n: text_matches(n, label), label)
+    l, t, r, b = map(int, re.findall(r"\d+", node.get("bounds")))
+    x, y = (l+r)//2, (t+b)//2
+    shell("input", "swipe", x, y, x, y, duration)
+
 def hit(label):
     print("UI step: " + label, file=sys.stderr, flush=True)
     tap(locate(lambda node: text_matches(node, label), label))
@@ -141,6 +147,45 @@ wait_prefix("后置摄像头正在共享")
 assert not any(text_matches(n, "冻结画面，1 个标记") for n in nodes())
 emit("cleared")
 
+if cfg["mode"] in ("voice", "voice-denial"):
+    hit("开启双向语音")
+    if cfg["mode"] == "voice":
+        uid = shell("cmd", "package", "list", "packages", "-U", package).split("uid:")[-1].strip()
+        # The isolated fixture has no other audio lane in this activity.
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            audio = shell("dumpsys", "audio")
+            if any(uid in line and "state:started" in line and "AudioTrack" in line for line in audio.splitlines()):
+                break
+            time.sleep(0.2)
+        else:
+            players = [line for line in audio.splitlines() if "AudioPlaybackConfiguration" in line and uid in line]
+            print("Android field audio players: " + repr(players), file=sys.stderr, flush=True)
+            raise RuntimeError("Mac Opus did not start the Android field AudioTrack")
+        emit("mac-audiotrack-started")
+    hold("按住说话", 250)
+    if cfg["mode"] == "voice-denial":
+        tap(locate(lambda n: n.get("resource-id", "").endswith(":id/permission_deny_button"), "deny microphone permission"))
+        wait_prefix("麦克风未获准，可继续摄像协助。")
+    else:
+        tap(locate(lambda n: n.get("resource-id", "").endswith(":id/permission_allow_foreground_only_button"), "grant microphone permission"))
+        wait_prefix("麦克风已授权，请重新按住说话。")
+        playback = shell("dumpsys", "audio")
+        assert not any(uid in line and "state:started" in line and "AudioTrack" in line
+                       for line in playback.splitlines()), "AudioTrack survived the Mac's release"
+        hold("按住说话", 1400)
+        time.sleep(0.8)
+        hit("关闭双向语音")
+        time.sleep(0.3)
+        hit("开启双向语音")
+        hold("按住说话", 1400)
+        time.sleep(0.8)
+        hit("关闭双向语音")
+    wait_prefix("后置摄像头正在共享")
+    emit("voice-ended-camera-live")
+else:
+    assert not any(text_matches(n, "开启双向语音") for n in nodes())
+
 if cfg["mode"] == "device-permission":
     shell("cmd", "sensor_privacy", "enable", "0", "camera")
     try:
@@ -156,3 +201,20 @@ else:
     wait_prefix("已离开现场摄像页面")
     assert not any(text_matches(n, "共享画面") for n in nodes())
     emit("background-stopped")
+
+
+if cfg["mode"] == "voice" and cfg.get("reconnect") == "true":
+    assert json.loads(sys.stdin.readline()) == "reconnect"
+    hit("生成协助码")
+    assigned = wait_prefix("发给技术员的协助码").get("text")
+    emit(assigned.split()[-1])
+    wait_prefix("请核对技术员身份")
+    emit("confirm")
+    hit("同意并开始共享后置摄像头")
+    emit("approved")
+    wait_prefix("后置摄像头正在共享")
+    view = nodes()
+    assert any(text_matches(n, "开启双向语音") for n in view)
+    assert not any(text_matches(n, "按住说话") for n in view)
+    hit("停止")
+    emit("reconnected-view-only")

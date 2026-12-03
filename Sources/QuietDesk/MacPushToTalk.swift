@@ -14,15 +14,32 @@ final class MacPushToTalk: ObservableObject {
         didSet { if deviceID != oldValue { release() } }
     }
     typealias CapturedPacket = ([Data], TimeInterval, @escaping () -> Void) -> Void
+    typealias SendRealtime = (Message, @escaping () -> Bool, @escaping (Bool) -> Void) -> Void
     typealias StartCapture = (AVCaptureDevice?, @escaping CapturedPacket) throws -> () -> Void
 
     private let makePlaybackBackend: ((DispatchQueue) throws -> AudioPlayoutBackend)?
-    private lazy var playback = ViewerAudioPlayer(makeBackend: makePlaybackBackend,
+    private lazy var playback = ViewerAudioPlayer(makeBackend: playbackFactory,
                                                    requireExactPacketDuration: true) { [weak self] error in
         Task { @MainActor in self?.error = error }
     }
+
+    private var playbackFactory: ((DispatchQueue) throws -> AudioPlayoutBackend)? {
+        if let makePlaybackBackend { return makePlaybackBackend }
+        guard retireOnOutputChange else { return nil }
+        return { [weak self] queue in
+            try AVAudioEnginePlayoutBackend(queue: queue, onRouteChange: { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.send != nil else { return }
+                    self.release()
+                    self.onAudioLoss?()
+                }
+            })
+        }
+    }
     private let recordPermission: () -> AVAudioApplication.recordPermission
     private let startCapture: StartCapture
+    private let useSystemDevices: Bool
+    private let retireOnOutputChange: Bool
 
     init(makePlaybackBackend: ((DispatchQueue) throws -> AudioPlayoutBackend)? = nil,
          recordPermission: @escaping () -> AVAudioApplication.recordPermission = { AVAudioApplication.shared.recordPermission },
@@ -30,15 +47,20 @@ final class MacPushToTalk: ObservableObject {
              guard let device else { throw DeskError.invalid("没有可用的麦克风") }
              let capture = try MacMicrophoneCapture(device: device, deliver: deliver)
              return { capture.stop() }
-         }) {
+         }, useSystemDevices: Bool = true, retireOnOutputChange: Bool = false) {
         self.makePlaybackBackend = makePlaybackBackend
         self.recordPermission = recordPermission
         self.startCapture = startCapture
+        self.useSystemDevices = useSystemDevices
+        self.retireOnOutputChange = retireOnOutputChange
     }
 
     private var stopCapture: (() -> Void)?
     private var observers: [NSObjectProtocol] = []
     private var press: UUID?
+    private var sendEpoch: TalkSendEpoch?
+    private var sendRealtime: SendRealtime?
+    private var onAudioLoss: (() -> Void)?
     private var epoch: UInt32 = 0
     private var sequence: UInt64 = 0
     private var inFlightFrame: UUID?
@@ -54,9 +76,11 @@ final class MacPushToTalk: ObservableObject {
     @Published private(set) var receiving = false
 
     func connect(revision: @escaping () -> UInt64?, send: @escaping (Message, ((Bool) -> Void)?) -> Void,
-                 onAudioLoss: @escaping () -> Void) {
+                 sendRealtime: SendRealtime? = nil, onAudioLoss: @escaping () -> Void) {
         self.revision = revision
         self.send = send
+        self.sendRealtime = sendRealtime
+        self.onAudioLoss = onAudioLoss
         let center = NotificationCenter.default
         refreshDevices()
         observers = [
@@ -79,6 +103,7 @@ final class MacPushToTalk: ObservableObject {
     }
 
     private func refreshDevices() {
+        guard useSystemDevices else { return }
         devices = AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external],
                                                     mediaType: .audio, position: .unspecified).devices
         if let deviceID, !devices.contains(where: { $0.uniqueID == deviceID }) { self.deviceID = nil }
@@ -112,7 +137,7 @@ final class MacPushToTalk: ObservableObject {
               lastStart.map({ now - $0 >= 0.051 }) ?? true else { press = nil; return }
         do {
             let device = deviceID.flatMap { id in devices.first { $0.uniqueID == id } }
-                ?? AVCaptureDevice.default(for: .audio)
+                ?? (useSystemDevices ? AVCaptureDevice.default(for: .audio) : nil)
             stopCapture = try startCapture(device) { [weak self] packets, latestSample, consumed in
                 Task { @MainActor in
                     defer { consumed() }
@@ -122,6 +147,7 @@ final class MacPushToTalk: ObservableObject {
             epoch += 1
             sequence = 0
             talkRevision = revision
+            sendEpoch = TalkSendEpoch()
             lastStart = now
             sendControl(.start, revision: revision)
             transmitting = true
@@ -168,17 +194,24 @@ final class MacPushToTalk: ObservableObject {
         sequence += 1
         let packetID = UUID()
         inFlightFrame = packetID
-        send?(message) { [weak self] success in
+        let completion: (Bool) -> Void = { [weak self] success in
             Task { @MainActor in
                 guard let self, self.inFlightFrame == packetID else { return }
                 self.inFlightFrame = nil
                 if !success, self.press == token { self.release() }
             }
         }
+        if let sendRealtime, let sendEpoch {
+            sendRealtime(message, { sendEpoch.isLive && SessionClock.uptime - sample.sampledAt <= 0.100 }, completion)
+        } else {
+            send?(message, completion)
+        }
     }
 
     func release() {
         press = nil
+        sendEpoch?.retire()
+        sendEpoch = nil
         sendTimer?.invalidate()
         sendTimer = nil
         pendingAudio.removeAll()
@@ -254,12 +287,22 @@ final class MacPushToTalk: ObservableObject {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers.removeAll()
         send = nil
+        sendRealtime = nil
+        onAudioLoss = nil
         revision = nil
         epoch = 0
         lastStart = nil
         inFlightFrame = nil
         error = nil
     }
+}
+
+private final class TalkSendEpoch {
+    private let lock = NSLock()
+    private var live = true
+
+    var isLive: Bool { lock.withLock { live } }
+    func retire() { lock.withLock { live = false } }
 }
 
 private final class MacMicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {

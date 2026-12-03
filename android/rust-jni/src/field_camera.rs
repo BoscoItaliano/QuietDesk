@@ -1,12 +1,15 @@
 use crate::account_bridge::{self, Kernel, account_error};
 use crate::assistance::{Desktop, Owner, Status, expiry, lease_expired, request, status};
+use crate::collaboration_bridge::{Voice, encode_mono, sample_slot};
 use crate::jni_ffi::{
     JNIEnv, jboolean, jbyteArray, jclass, jlong, jstring, make_jstring, read_jbyte_array,
     read_jstring,
 };
-use crate::{NEXT_HANDLE, RUNTIME};
+use crate::jni_ffi::{jfloatArray, make_jfloat_array};
+use crate::{INTERLEAVED_SAMPLES, NEXT_HANDLE, RUNTIME};
+use quietdesk_core::audio::{AudioEncoder, AudioPacket};
 use quietdesk_core::capabilities::{SessionCapabilities, SessionCapability::*};
-use quietdesk_core::collaboration::{Access, Effect, Receiver};
+use quietdesk_core::collaboration::{Access, Effect, Packet, Receiver, TalkAction, TalkControl};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::peer::{self, PeerEvent, PeerHandle};
 use quietdesk_core::session_permissions::SessionPermission as Grant;
@@ -15,9 +18,13 @@ use quietdesk_core::wire::{Message, MessageKind, VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, LazyLock, Mutex, atomic::Ordering};
+use std::num::NonZeroU32;
+use std::sync::{
+    Arc, LazyLock, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use uuid::Uuid;
 
 const MAX_JPEG: usize = 96 * 1024;
@@ -35,12 +42,57 @@ struct Session {
     stop: watch::Sender<bool>,
     command: mpsc::Sender<Command>,
     events: Mutex<VecDeque<Value>>,
+    voice: Mutex<FieldVoice>,
+    voice_changed: Notify,
+    voice_slot: Arc<Semaphore>,
 }
 
 impl Session {
     fn publish(&self, event: Value) {
         self.events.lock().unwrap().push_back(event);
     }
+}
+
+const TALK_GRANTS: Grant = Grant::TALK_TO_HOST.union(Grant::TALK_TO_VIEWER);
+
+#[derive(Default)]
+struct FieldVoice {
+    audio: Voice,
+    wanted: bool,
+    revoke_pending: bool,
+    revision: Option<u64>,
+    sample: Option<(AudioPacket, Instant, OwnedSemaphorePermit)>,
+}
+
+impl FieldVoice {
+    fn stop_capture(&mut self) {
+        self.audio.stop_capture();
+        self.sample = None;
+    }
+
+    fn configure_revision(&mut self, revision: Option<u64>) {
+        if self.revision != revision {
+            self.stop_capture();
+            self.audio.apply(Effect::StopTalk);
+            self.revision = revision;
+        }
+    }
+}
+
+fn send_talk_control(
+    peer: &PeerHandle,
+    revision: u64,
+    epoch: u32,
+    action: TalkAction,
+) -> Result<()> {
+    peer.send(
+        &Packet::TalkControl(TalkControl {
+            revision,
+            epoch,
+            action,
+        })
+        .message()?,
+    )
 }
 
 struct Guest {
@@ -103,6 +155,9 @@ fn start(code: Option<String>) -> u64 {
         stop,
         command,
         events: Default::default(),
+        voice: Default::default(),
+        voice_changed: Notify::new(),
+        voice_slot: sample_slot(),
     });
     let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     SESSIONS.lock().unwrap().insert(id, session.clone());
@@ -130,6 +185,7 @@ fn start(code: Option<String>) -> u64 {
             });
             result
         }.await;
+        session.voice.lock().unwrap().configure_revision(None);
         let mut events = session.events.lock().unwrap();
         events.clear();
         events.push_back(json!({"event":"ended","message": ending(&result)}));
@@ -291,8 +347,16 @@ where
             "canControl":false,"capabilityNegotiationV1":true
         }),
     )?)?;
-    let mut capabilities =
-        SessionCapabilities::host(true, &[SessionPermissions, LocalCamera, Annotation]);
+    let mut capabilities = SessionCapabilities::host(
+        true,
+        &[
+            SessionPermissions,
+            LocalCamera,
+            Annotation,
+            TalkToHost,
+            TalkToViewer,
+        ],
+    );
     let offer = tokio::time::timeout(Duration::from_secs(4), incoming.recv())
         .await
         .ok()
@@ -311,10 +375,11 @@ where
         return Err(DeskError::invalid("技术员客户端不支持现场摄像协助"));
     }
     peer.send(&response.expect("host capability response"))?;
-    if let Some(snapshot) = scope.gate.snapshot().message(&capabilities)? {
-        peer.send(&snapshot)?;
-    }
     let mut receiver = Receiver::new(Access::new(&capabilities));
+    let voice_supported = capabilities.supports(TalkToHost) && capabilities.supports(TalkToViewer);
+    let mut configured_revision = None;
+    let mut sending = None;
+    let mut last_start: Option<Instant> = None;
     let mut id = Uuid::new_v4();
     let mut ready = false;
     let mut frozen = false;
@@ -323,19 +388,102 @@ where
     frozen_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_jpeg: Option<Vec<u8>> = None;
     let started = Instant::now();
-    control(peer, Action::Started, id)?;
+    let mut announce_reset = true;
     admitted.send_replace(true);
-    session.publish(json!({"event":"admitted"}));
+    session.publish(json!({"event":"admitted","voice":voice_supported}));
     loop {
+        {
+            let mut voice = session.voice.lock().unwrap();
+            let mut camera_grants = Grant::VIEW;
+            if frozen && capabilities.supports(Annotation) {
+                camera_grants = camera_grants | Grant::ANNOTATE;
+            }
+            let revoked = std::mem::take(&mut voice.revoke_pending);
+            let grants = if voice_supported && voice.wanted && !revoked {
+                camera_grants | TALK_GRANTS
+            } else {
+                camera_grants
+            };
+            if revoked && voice.wanted {
+                session.voice_changed.notify_one();
+            }
+            let previous = scope.gate.snapshot();
+            if !previous.permissions().contains(Grant::VIEW) {
+                return Err(lease_expired());
+            }
+            if previous.permissions() != grants {
+                scope.gate.replace(grants);
+            }
+            let snapshot = scope.gate.snapshot();
+            let now = started.elapsed().as_millis() as u64;
+            if configured_revision != Some(snapshot.revision) {
+                // Retire the old playout epoch even when a freeze only changes annotation.
+                receiver.configure(Some(snapshot), camera_grants, u32::from(frozen));
+                receiver.configure(Some(snapshot), grants, u32::from(frozen));
+                voice.configure_revision(grants.contains(TALK_GRANTS).then_some(snapshot.revision));
+                configured_revision = Some(snapshot.revision);
+                if let Some(message) = snapshot.message(&capabilities)? {
+                    peer.send(&message)?;
+                }
+            }
+            if announce_reset {
+                control(peer, Action::Started, id)?;
+                announce_reset = false;
+            }
+            for effect in receiver.expire(now) {
+                voice.audio.apply(effect);
+            }
+            let capture = voice.audio.capture.as_ref().and_then(|(_, live)| {
+                voice
+                    .revision
+                    .map(|revision| ((revision, voice.audio.epoch), live.clone()))
+            });
+            if sending != capture.as_ref().map(|(identity, _)| *identity) {
+                if let Some((revision, epoch)) = sending.take() {
+                    send_talk_control(peer, revision, epoch, TalkAction::Stop)?;
+                }
+                if let Some(((revision, epoch), _)) = &capture {
+                    if last_start.is_some_and(|last| last.elapsed() < Duration::from_millis(50)) {
+                        voice.stop_capture();
+                    } else {
+                        send_talk_control(peer, *revision, *epoch, TalkAction::Start)?;
+                        sending = Some((*revision, *epoch));
+                        last_start = Some(Instant::now());
+                    }
+                }
+            }
+            if let Some((packet, time, slot)) = voice.sample.take()
+                && let Some(((revision, epoch), live)) = capture
+                && sending == Some((revision, epoch))
+            {
+                peer.send_realtime(
+                    &Packet::TalkFrame { revision, packet }.message()?,
+                    move || {
+                        let _slot = slot;
+                        live.load(Ordering::Acquire) && time.elapsed() <= Duration::from_millis(80)
+                    },
+                )?;
+            }
+        }
         enum Next {
             Peer(Option<PeerEvent>),
             Local(Option<Command>),
             RefreshFrozen,
         }
+        let until_expiry = receiver
+            .next_expiry()
+            .map(|deadline| started + Duration::from_millis(deadline));
         let next = tokio::select! {
             event = incoming.recv() => Next::Peer(event),
             command = commands.recv() => Next::Local(command),
             _ = frozen_refresh.tick(), if frozen && ready => Next::RefreshFrozen,
+            _ = session.voice_changed.notified() => continue,
+            _ = async {
+                match until_expiry {
+                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => continue,
         };
         if let Next::Local(Some(Command::Reset { frozen: requested })) = next {
             if !scope.gate.snapshot().permissions().contains(Grant::VIEW) {
@@ -351,22 +499,8 @@ where
             frozen = new_frozen;
             frozen_sent = false;
             frozen_refresh.reset_immediately();
-            let mut grants = Grant::VIEW;
-            if frozen && capabilities.supports(Annotation) {
-                grants = grants | Grant::ANNOTATE;
-            }
-            scope.gate.replace(grants);
-            let snapshot = scope.gate.snapshot();
-            receiver.configure(Some(snapshot), grants, u32::from(frozen));
-            if let Some(message) = snapshot.message(&capabilities)? {
-                peer.send(&message)?;
-            }
-            {
-                let mut events = session.events.lock().unwrap();
-                events.clear();
-                events.push_back(json!({"event":"reset","frozen":frozen}));
-            }
-            control(peer, Action::Started, id)?;
+            session.publish(json!({"event":"reset","frozen":frozen}));
+            announce_reset = true;
             continue;
         }
         scope
@@ -409,6 +543,23 @@ where
                                 }
                                 Effect::Clear => session.publish(json!({"event":"clear"})),
                                 _ => {}
+                            }
+                        }
+                    }
+                    Next::Peer(Some(PeerEvent::Message(message)))
+                        if matches!(
+                            message.kind,
+                            MessageKind::TalkControl | MessageKind::TalkFrame
+                        ) && message.payload.len() <= 4096 =>
+                    {
+                        let mut voice = session.voice.lock().unwrap();
+                        if voice.wanted
+                            && voice.revision.is_some()
+                            && let Ok(effects) =
+                                receiver.receive(&message, started.elapsed().as_millis() as u64)
+                        {
+                            for effect in effects {
+                                voice.audio.apply(effect);
                             }
                         }
                     }
@@ -535,4 +686,138 @@ pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCamera
     if let Some(session) = SESSIONS.lock().unwrap().remove(&(handle as u64)) {
         session.stop.send_replace(true);
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCameraVoice(
+    _: *mut JNIEnv,
+    _: jclass,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    if let Some(session) = lookup(handle) {
+        let mut voice = session.voice.lock().unwrap();
+        voice.wanted = enabled != 0;
+        if !voice.wanted {
+            voice.revoke_pending |= voice.revision.is_some();
+            voice.configure_revision(None);
+        }
+        session.voice_changed.notify_one();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCameraVoiceEpoch(
+    _: *mut JNIEnv,
+    _: jclass,
+    handle: jlong,
+) -> jlong {
+    lookup(handle).map_or(0, |session| {
+        let voice = session.voice.lock().unwrap();
+        voice
+            .audio
+            .play
+            .as_ref()
+            .map_or(0, |(epoch, _)| jlong::from(*epoch))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCameraStartTalk(
+    _: *mut JNIEnv,
+    _: jclass,
+    handle: jlong,
+) -> jlong {
+    let Some(session) = lookup(handle) else {
+        return 0;
+    };
+    let mut voice = session.voice.lock().unwrap();
+    if voice.revision.is_none() || voice.audio.capture.is_some() {
+        return 0;
+    }
+    let Some(epoch) = voice.audio.epoch.checked_add(1).and_then(NonZeroU32::new) else {
+        return 0;
+    };
+    let Ok(encoder) = AudioEncoder::new(epoch, false) else {
+        return 0;
+    };
+    voice.audio.epoch = epoch.get();
+    voice.audio.capture = Some((encoder, Arc::new(AtomicBool::new(true))));
+    session.voice_changed.notify_one();
+    jlong::from(epoch.get())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCameraStopTalk(
+    _: *mut JNIEnv,
+    _: jclass,
+    handle: jlong,
+    epoch: jlong,
+) {
+    if let Some(session) = lookup(handle) {
+        let mut voice = session.voice.lock().unwrap();
+        if jlong::from(voice.audio.epoch) == epoch {
+            voice.stop_capture();
+            session.voice_changed.notify_one();
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCameraSendTalkPcm(
+    env: *mut JNIEnv,
+    _: jclass,
+    handle: jlong,
+    epoch: jlong,
+    bytes: jbyteArray,
+) -> jboolean {
+    let captured = Instant::now();
+    let Some(session) = lookup(handle) else {
+        return 0;
+    };
+    let mut voice = session.voice.lock().unwrap();
+    if jlong::from(voice.audio.epoch) != epoch {
+        return 0;
+    }
+    let Some((encoder, _)) = voice.audio.capture.as_mut() else {
+        return 0;
+    };
+    let Ok(slot) = session.voice_slot.clone().try_acquire_owned() else {
+        return 1;
+    };
+    let Some(pcm) = (unsafe { read_jbyte_array(env, bytes, INTERLEAVED_SAMPLES) }) else {
+        return 0;
+    };
+    let Some(packet) = encode_mono(encoder, &pcm) else {
+        return 0;
+    };
+    voice.sample = Some((packet, captured, slot));
+    session.voice_changed.notify_one();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCameraPopTalkPcm(
+    env: *mut JNIEnv,
+    _: jclass,
+    handle: jlong,
+    epoch: jlong,
+) -> jfloatArray {
+    lookup(handle)
+        .and_then(|session| {
+            let mut voice = session.voice.lock().unwrap();
+            if voice
+                .audio
+                .play
+                .as_ref()
+                .is_some_and(|(current, _)| jlong::from(*current) == epoch)
+            {
+                voice.audio.pcm.pop_front()
+            } else {
+                None
+            }
+        })
+        .map_or(std::ptr::null_mut(), |pcm| unsafe {
+            make_jfloat_array(env, &pcm)
+        })
 }

@@ -10,7 +10,24 @@ final class FieldCameraViewer: ObservableObject {
     @Published private(set) var frozen = false
     @Published private(set) var mayTalk = false
     @Published private(set) var streamStopped = false
-    let talk = MacPushToTalk()
+    @Published private(set) var voiceOffered = false
+    @Published var voiceConsent = true {
+        didSet {
+            if oldValue != voiceConsent {
+                if voiceConsent {
+                    configureReceiver()
+                } else {
+                    retireVoice()
+                    mayTalk = false
+                }
+            }
+        }
+    }
+    let talk: MacPushToTalk
+
+    init(talk: MacPushToTalk? = nil) {
+        self.talk = talk ?? MacPushToTalk(retireOnOutputChange: true)
+    }
 
     private var stream: UUID?
     private var sequence: UInt64 = 0
@@ -22,26 +39,37 @@ final class FieldCameraViewer: ObservableObject {
     private var timedOut: (() -> Void)?
 
     func connect(access: CollaborationAccess, send: @escaping (Message, ((Bool) -> Void)?) -> Void,
-                 timedOut: @escaping () -> Void) {
+                 sendRealtime: MacPushToTalk.SendRealtime? = nil, timedOut: @escaping () -> Void) {
         self.send = send
         self.timedOut = timedOut
         receiver = .init(access: access)
         talk.connect(revision: { [weak self] in
             guard let self, self.mayTalk else { return nil }
             return self.snapshot?.revision
-        }, send: send, onAudioLoss: { [weak self] in self?.talk.receive(.stopTalk, expire: {}) })
+        }, send: send, sendRealtime: sendRealtime, onAudioLoss: { [weak self] in
+            self?.retireVoice()
+            self?.configureReceiver()
+        })
         refreshWatchdog()
     }
 
     func update(_ snapshot: SessionPermissionSnapshot?) {
-        if self.snapshot?.revision != snapshot?.revision {
-            talk.release()
-            talk.receive(.stopTalk, expire: {})
-        }
+        if self.snapshot?.revision != snapshot?.revision { retireVoice() }
         self.snapshot = snapshot
         frozen = snapshot?.permissions.contains(.annotate) == true
-        mayTalk = snapshot?.permissions.contains(.talkToHost) == true
-        apply(receiver?.configure(snapshot: snapshot, local: CameraAssistance.permissions, canvas: 0) ?? [])
+        voiceOffered = snapshot?.permissions.contains(.talkToHost) == true
+        configureReceiver()
+    }
+
+    private func retireVoice() {
+        talk.release()
+        apply(receiver?.configure(snapshot: snapshot, local: [.view, .annotate], canvas: 0) ?? [])
+    }
+
+    private func configureReceiver() {
+        mayTalk = voiceOffered && voiceConsent
+        let local: SessionPermission = voiceConsent ? CameraAssistance.permissions : [.view, .annotate]
+        apply(receiver?.configure(snapshot: snapshot, local: local, canvas: 0) ?? [])
     }
 
     func receive(_ message: Message) throws {
@@ -72,6 +100,9 @@ final class FieldCameraViewer: ObservableObject {
             if !frozen || image == nil { image = frame }
             controlSend(.ready, stream)
             refreshWatchdog()
+        case .talkControl, .talkFrame:
+            expire()
+            if let effects = try? receiver?.receive(message, now: Self.now) { apply(effects) }
         default:
             expire()
             apply(try receiver?.receive(message, now: Self.now) ?? [])
@@ -135,7 +166,9 @@ final class FieldCameraViewer: ObservableObject {
         image = nil
         marks = []
         frozen = false
+        voiceOffered = false
         mayTalk = false
+        voiceConsent = true
         sequence = 0
         lastMark = nil
     }
@@ -183,7 +216,10 @@ struct FieldCameraViewerPane: View {
                     Button("清除标记") { camera.clearMarks() }.disabled(camera.marks.isEmpty)
                 }
             }
-            if camera.mayTalk { FieldCameraMacTalk(talk: camera.talk) }
+            if camera.voiceOffered {
+                Toggle("参与双向语音", isOn: $camera.voiceConsent)
+                if camera.mayTalk { FieldCameraMacTalk(talk: camera.talk) }
+            }
         }
     }
 }

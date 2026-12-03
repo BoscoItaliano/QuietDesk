@@ -10,7 +10,7 @@ use crate::wire::{self, MAXIMUM_MESSAGE_BYTES, Message, MessageKind};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -50,7 +50,7 @@ pub enum PeerEvent {
 enum Delivery {
     Ordered,
     PacedVideo(u32),
-    Microphone(Weak<()>),
+    Realtime(Box<dyn FnOnce() -> bool + Send>),
 }
 
 enum Outgoing {
@@ -98,9 +98,15 @@ impl PeerHandle {
         debug_assert_eq!(message.kind, MessageKind::SessionMicrophone);
         // Four 20 ms PCM periods fit within this control-channel budget.
         if self.queued_send_bytes() + message.payload.len() + 5 <= 8 * 1024 {
-            self.enqueue(message, Delivery::Microphone(Arc::downgrade(consent)))?;
+            let consent = Arc::downgrade(consent);
+            self.send_realtime(message, move || consent.strong_count() != 0)?;
         }
         Ok(())
+    }
+
+    /// Drops a queued real-time sample if it is stale by the time writing can begin.
+    pub fn send_realtime(&self, message: &Message, fresh: impl FnOnce() -> bool + Send + 'static) -> Result<()> {
+        self.enqueue(message, Delivery::Realtime(Box::new(fresh)))
     }
 
     /// Dedicated video connections may pace media without delaying input on the control connection.
@@ -276,12 +282,22 @@ where
                 tokio::select! {
                     next = queued.recv() => match next {
                         Some(Outgoing::Message { bytes, delivery }) => {
-                            let muted = matches!(&delivery, Delivery::Microphone(consent) if consent.strong_count() == 0);
-                            if shared.retiring.load(Ordering::Acquire) || muted {
+                            if shared.retiring.load(Ordering::Acquire) {
                                 shared.pending_bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
                                 continue;
                             }
-                            let written = if let Delivery::PacedVideo(target) = delivery {
+                            let video_target = match delivery {
+                                Delivery::PacedVideo(target) => Some(target),
+                                Delivery::Ordered => None,
+                                Delivery::Realtime(fresh) => {
+                                    if !fresh() {
+                                        shared.pending_bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
+                                        continue;
+                                    }
+                                    None
+                                }
+                            };
+                            let written = if let Some(target) = video_target {
                                 let now = Instant::now();
                                 let pacing = pacer.get_or_insert_with(|| VideoPacer::at(target, now));
                                 pacing.set_target(target, now);
@@ -461,6 +477,27 @@ mod tests {
         sender.retire_with_notice(&notice).unwrap();
         assert_eq!(next_message(&mut events).await.unwrap().kind, MessageKind::SessionTermination);
         assert!(next_message(&mut events).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn retiring_a_talk_epoch_drops_its_sample_behind_a_blocked_camera_write() {
+        let (left, right) = tokio::io::duplex(64);
+        let (sender, _events) = spawn(left, PeerConfig::default());
+        let camera = Message::new(MessageKind::CameraJpeg, vec![0; 256]);
+        let frame = Message::new(MessageKind::TalkFrame, vec![1; 30]);
+        let stop = Message::empty(MessageKind::TalkControl);
+        let live = Arc::new(AtomicBool::new(true));
+        sender.send(&camera).unwrap();
+        tokio::task::yield_now().await;
+        let send_live = live.clone();
+        sender.send_realtime(&frame, move || send_live.load(Ordering::Acquire)).unwrap();
+        live.store(false, Ordering::Release);
+        sender.send(&stop).unwrap();
+        let (_peer, mut incoming) = spawn(right, PeerConfig::default());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(next_message(&mut incoming).await.unwrap(), camera);
+            assert_eq!(next_message(&mut incoming).await.unwrap(), stop);
+        }).await.unwrap();
     }
 
     #[tokio::test]

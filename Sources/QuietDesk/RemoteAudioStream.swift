@@ -133,7 +133,11 @@ final class AVAudioEnginePlayoutBackend: AudioPlayoutBackend {
     private var configObserver: NSObjectProtocol?
     private let queue: DispatchQueue
 
-    init(queue: DispatchQueue) throws {
+    private let onRouteChange: (@Sendable () -> Void)?
+    private let routeLock = NSLock()
+    private var routeInvalidated = false
+
+    init(queue: DispatchQueue, onRouteChange: (@Sendable () -> Void)? = nil) throws {
         guard let format = AVAudioFormat(
             standardFormatWithSampleRate: Double(RemoteAudioControl.sampleRate),
             channels: AVAudioChannelCount(RemoteAudioControl.channels)
@@ -142,6 +146,7 @@ final class AVAudioEnginePlayoutBackend: AudioPlayoutBackend {
         }
         self.format = format
         self.queue = queue
+        self.onRouteChange = onRouteChange
     }
 
     deinit {
@@ -177,7 +182,12 @@ final class AVAudioEnginePlayoutBackend: AudioPlayoutBackend {
             object: newEngine,
             queue: nil
         ) { [weak self] _ in
-            targetQueue.async {
+            guard let self else { return }
+            if let onRouteChange = self.onRouteChange {
+                self.routeLock.withLock { self.routeInvalidated = true }
+                onRouteChange()
+            }
+            targetQueue.async { [weak self] in
                 self?.teardownEngine()
             }
         }
@@ -185,6 +195,9 @@ final class AVAudioEnginePlayoutBackend: AudioPlayoutBackend {
     }
 
     func scheduleInterleavedStereo48k(_ samples: [Float], onConsumed: @escaping @Sendable () -> Void) throws {
+        guard !routeLock.withLock({ routeInvalidated }) else {
+            throw DeskError.invalid("音频输出设备已切换")
+        }
         let frameCount = samples.count / RemoteAudioControl.channels
         guard frameCount > 0 else {
             onConsumed()

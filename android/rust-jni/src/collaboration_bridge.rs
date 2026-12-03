@@ -6,10 +6,10 @@ use tokio::sync::Semaphore;
 
 #[derive(Default)]
 pub(super) struct Voice {
-    epoch: u32,
-    capture: Option<(AudioEncoder, Arc<AtomicBool>)>,
-    play: Option<(u32, AudioPlayout)>,
-    pcm: VecDeque<Vec<f32>>,
+    pub(super) epoch: u32,
+    pub(super) capture: Option<(AudioEncoder, Arc<AtomicBool>)>,
+    pub(super) play: Option<(u32, AudioPlayout)>,
+    pub(super) pcm: VecDeque<Vec<f32>>,
 }
 
 impl Voice {
@@ -44,7 +44,7 @@ impl Voice {
         }
     }
 
-    fn stop_capture(&mut self) -> Option<u32> {
+    pub(super) fn stop_capture(&mut self) -> Option<u32> {
         let (_, live) = self.capture.take()?;
         live.store(false, Ordering::Release);
         Some(self.epoch)
@@ -164,7 +164,7 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_view
     )
 }
 
-fn encode_mono(encoder: &mut AudioEncoder, bytes: &[u8]) -> Option<AudioPacket> {
+pub(super) fn encode_mono(encoder: &mut AudioEncoder, bytes: &[u8]) -> Option<AudioPacket> {
     if bytes.len() != INTERLEAVED_SAMPLES {
         return None;
     }

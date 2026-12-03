@@ -229,6 +229,9 @@ final class TemporaryAssistanceViewer: ObservableObject {
                 camera.connect(access: admission.collaborationAccess, send: { [weak peer] message, completion in
                     guard let peer else { completion?(false); return }
                     peer.send(message, completion: completion)
+                }, sendRealtime: { [weak peer] message, fresh, completion in
+                    guard let peer else { completion(false); return }
+                    peer.sendRealtime(message, fresh: fresh, completion: completion)
                 }, timedOut: { [weak self] in self?.finish("现场摄像头画面中断，协助已结束") })
             }
         case .sessionPermissions:

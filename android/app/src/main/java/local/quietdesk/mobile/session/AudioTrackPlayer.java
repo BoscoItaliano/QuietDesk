@@ -2,7 +2,11 @@ package local.quietdesk.mobile.session;
 
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioDeviceInfo;
+import android.os.Handler;
+import android.os.Looper;
 import android.media.AudioTrack;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /** One device queue per decoded audio lane. The session owns focus for all lanes. */
@@ -11,11 +15,22 @@ final class AudioTrackPlayer {
     private final Supplier<float[]> pop;
     private volatile boolean running;
     private Thread worker;
+    private final Runnable routeChanged;
+    private final BooleanSupplier currentEpoch;
+    private volatile boolean deviceChanged;
 
     AudioTrackPlayer(int usage, Supplier<float[]> pop) {
+        this(usage, pop, null, null);
+    }
+
+    AudioTrackPlayer(int usage, Supplier<float[]> pop, Runnable routeChanged, BooleanSupplier currentEpoch) {
         this.usage = usage;
+        this.routeChanged = routeChanged;
+        this.currentEpoch = currentEpoch;
         this.pop = pop;
     }
+
+    boolean deviceChanged() { return deviceChanged; }
 
     void start() {
         running = true;
@@ -36,6 +51,13 @@ final class AudioTrackPlayer {
     private void playLoop() {
         AudioTrack track = null;
         try {
+            float[] pcm = null;
+            if (currentEpoch != null) {
+                while (running && currentEpoch.getAsBoolean() && (pcm = pop.get()) == null) {
+                    Thread.sleep(5);
+                }
+                if (pcm == null) return;
+            }
             int minBuffer = AudioTrack.getMinBufferSize(48_000, AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_FLOAT);
             track = new AudioTrack.Builder()
@@ -47,10 +69,24 @@ final class AudioTrackPlayer {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .build();
+            if (!running || (currentEpoch != null && !currentEpoch.getAsBoolean())) return;
             track.play();
-            float[] pcm = null;
+            if (routeChanged != null) {
+                AudioDeviceInfo initial = track.getRoutedDevice();
+                int[] route = {initial == null ? 0 : initial.getId()};
+                track.addOnRoutingChangedListener(output -> {
+                    AudioDeviceInfo device = output.getRoutedDevice();
+                    int next = device == null ? 0 : device.getId();
+                    if (running && route[0] != 0 && route[0] != next) {
+                        deviceChanged = true;
+                        running = false;
+                        routeChanged.run();
+                    }
+                    route[0] = next;
+                }, new Handler(Looper.getMainLooper()));
+            }
             int offset = 0;
-            while (running) {
+            while (running && (currentEpoch == null || currentEpoch.getAsBoolean())) {
                 if (pcm == null) {
                     pcm = pop.get();
                     offset = 0;
