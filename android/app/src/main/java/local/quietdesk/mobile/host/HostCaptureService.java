@@ -1,5 +1,7 @@
 package local.quietdesk.mobile.host;
 
+import local.quietdesk.mobile.AppLanguage;
+
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -429,6 +431,11 @@ public final class HostCaptureService extends Service {
     }
 
     @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
+
+    @Override
     public IBinder onBind(Intent intent) {
         return null;
     }
@@ -453,7 +460,7 @@ public final class HostCaptureService extends Service {
             this.allowControl = intent.getBooleanExtra(EXTRA_ALLOW_CONTROL, true);
             this.audioEnabled = intent.getBooleanExtra(EXTRA_AUDIO_ENABLED, false);
             String codeExtra = intent.getStringExtra(EXTRA_PAIRING_CODE);
-            startForegroundWithBanner("正在准备屏幕共享监听…");
+            startForegroundWithBanner(getString(R.string.preparing_sharing));
             startHostPipeline(resultCode, resultData, codeExtra,
                     intent.getBooleanExtra(EXTRA_ACCOUNT_SHARING, false));
         }
@@ -1112,11 +1119,11 @@ public final class HostCaptureService extends Service {
             return;
         }
         String text = recordingNotice != null
-                ? (recordingNotice.approved() ? "已允许远端录制视频，可随时停止" : "远端请求录制视频，等待本机同意")
-                : hasLocalConsent() ? "有远端设备等待本机确认"
+                ? (recordingNotice.approved() ? getString(R.string.recording_approved) : getString(R.string.recording_pending))
+                : hasLocalConsent() ? getString(R.string.pending_notification)
                 : viewerConnected
-                ? ("远端已连接：" + viewerName + (effectiveControl() ? "（允许控制）" : "（仅观看）"))
-                : ("等待连接 · 端口 " + localPort);
+                ? getString(effectiveControl() ? R.string.viewer_control_notification : R.string.viewer_only_notification, viewerName)
+                : getString(R.string.wait_port, localPort);
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
             nm.notify(NOTIFICATION_ID, buildNotification(text));
@@ -1135,19 +1142,19 @@ public final class HostCaptureService extends Service {
 
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.quietdesk_notification)
-                .setContentTitle("QuietDesk 正在共享此安卓屏幕")
+                .setContentTitle(getString(R.string.sharing_notification))
                 .setContentText(subtitle)
                 .setOngoing(true)
                 .setContentIntent(openPi)
                 .addAction(
                         new Notification.Action.Builder(
-                                        null, "立即停止共享", stopPi)
+                                        null, getString(R.string.stop_notification), stopPi)
                                 .build());
         if (recordingNotice != null && recordingNotice.approved()) {
             Intent end = new Intent(this, HostCaptureService.class).setAction(ACTION_STOP_RECORDING)
                     .putExtra("token", recordingNotice.token());
             PendingIntent endRecording = PendingIntent.getService(this, 3, end, piFlags);
-            builder.addAction(new Notification.Action.Builder(null, "停止录制", endRecording).build());
+            builder.addAction(new Notification.Action.Builder(null, getString(R.string.stop_recording), endRecording).build());
         }
         return builder.build();
     }
@@ -1159,7 +1166,7 @@ public final class HostCaptureService extends Service {
         }
         NotificationChannel ch = new NotificationChannel(
                 CHANNEL_ID,
-                "QuietDesk 屏幕共享服务",
+                getString(R.string.sharing_channel),
                 NotificationManager.IMPORTANCE_LOW);
         ch.setDescription("在共享安卓屏幕期间持续显示状态并提供一键断开入口");
         nm.createNotificationChannel(ch);

@@ -1,5 +1,7 @@
 package local.quietdesk.mobile.session;
 
+import local.quietdesk.mobile.AppLanguage;
+
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
@@ -239,7 +241,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private Button optModBtn;
     private Button shiftModBtn;
 
-    private LinearLayout centerOverlay;
+    private android.widget.ScrollView centerOverlay;
     private TextView overlayTitle;
     private TextView overlayMessage;
     private Button retryButton;
@@ -337,8 +339,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
             NativeBridge.viewerStop(sessionHandle);
             sessionHandle = 0;
         }
-        showOverlay("中继节点不可用", "来自账号的中继节点已不可用", null, null, "返回");
+        showOverlay(getString(R.string.relay_unavailable), getString(R.string.account_relay_unavailable), null, null, getString(R.string.return_action));
     };
+
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable pollTask = new Runnable() {
@@ -616,10 +623,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
             return;
         }
         new AlertDialog.Builder(this)
-                .setTitle("断开连接？")
-                .setMessage("将结束与 " + currentHostName() + " 的远控会话。")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("断开连接", (dialog, which) -> finish())
+                .setTitle(getString(R.string.disconnect_prompt))
+                .setMessage(getString(R.string.disconnect_detail, currentHostName()))
+                .setNegativeButton(getString(R.string.cancel), null)
+                .setPositiveButton(getString(R.string.disconnect), (dialog, which) -> finish())
                 .show();
     }
 
@@ -1173,42 +1180,51 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void buildCenterOverlay() {
-        centerOverlay = new LinearLayout(this);
-        centerOverlay.setOrientation(LinearLayout.VERTICAL);
-        centerOverlay.setGravity(Gravity.CENTER_HORIZONTAL);
+        centerOverlay = new android.widget.ScrollView(this);
         centerOverlay.setBackground(SessionWidgets.shape(this, SessionPalette.PANEL, 14));
-        int pad = dp(15);
-        centerOverlay.setPadding(pad, pad, pad, pad);
         centerOverlay.setClickable(true);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+        int pad = dp(15);
+        content.setPadding(pad, pad, pad, pad);
 
-        overlayTitle = SessionWidgets.text(this, "正在建立加密连接", 18, SessionPalette.LABEL, true);
+        overlayTitle = SessionWidgets.text(this, getString(R.string.connect_secure), 18, SessionPalette.LABEL, true);
         overlayTitle.setGravity(Gravity.CENTER);
         overlayTitle.setAccessibilityHeading(true);
         overlayTitle.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        centerOverlay.addView(overlayTitle);
+        content.addView(overlayTitle);
 
-        overlayMessage = SessionWidgets.text(this, "正在等待远端设备响应。", 14, SessionPalette.SECONDARY, false);
+        overlayMessage = SessionWidgets.text(this, getString(R.string.wait_response), 14, SessionPalette.SECONDARY, false);
         overlayMessage.setGravity(Gravity.CENTER);
+        overlayMessage.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         overlayMessage.setPadding(0, dp(8), 0, dp(12));
-        centerOverlay.addView(overlayMessage);
+        content.addView(overlayMessage);
 
         LinearLayout actions = new LinearLayout(this);
         actions.setGravity(Gravity.CENTER);
-        retryButton = sessionButton("立即重连", v -> {
+        boolean narrow = getResources().getConfiguration().fontScale > 1.2f
+                || getResources().getConfiguration().screenWidthDp < 340;
+        if (narrow) actions.setOrientation(LinearLayout.VERTICAL);
+        retryButton = sessionButton(getString(R.string.retry_now), v -> {
             if (retryAction != null) {
                 retryAction.run();
             }
         });
         retryButton.setVisibility(View.GONE);
         styleSessionButton(retryButton, SessionPalette.LABEL, SessionPalette.ACCENT);
-        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(-2, dp(44));
-        retryParams.setMarginEnd(dp(6));
+        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(-2, -2);
+        retryButton.setMinimumHeight(dp(48));
+        if (narrow) retryParams.bottomMargin = dp(6);
+        else retryParams.setMarginEnd(dp(6));
         actions.addView(retryButton, retryParams);
 
-        returnButton = sessionButton("取消连接", v -> finish());
-        actions.addView(returnButton, new LinearLayout.LayoutParams(-2, dp(44)));
-        centerOverlay.addView(actions);
+        returnButton = sessionButton(getString(R.string.cancel_connect), v -> finish());
+        returnButton.setMinimumHeight(dp(48));
+        actions.addView(returnButton, new LinearLayout.LayoutParams(-2, -2));
+        content.addView(actions);
 
+        centerOverlay.addView(content);
         FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
         overlayParams.setMargins(dp(20), dp(4), dp(20), dp(4));
         stageLayout.addView(centerOverlay, overlayParams);
@@ -1230,7 +1246,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             String required = effectiveAccountRelayID.isEmpty() ? record.accountRelayID : effectiveAccountRelayID;
             RelayNodeStore.Resolved relay = store.relays.resolve(record.relayEndpoint, required);
             if (relay == null && !required.isEmpty()) {
-                throw new IllegalArgumentException("来自账号的中继节点已不可用");
+                throw new IllegalArgumentException(getString(R.string.account_relay_unavailable));
             }
             if (relay != null) {
                 effectiveAccountRelayID = !required.isEmpty() ? required : relay.node == null ? "" : relay.node.accountRelayID;
@@ -1245,20 +1261,20 @@ public final class SessionActivity extends Activity implements TouchInputControl
             approvalHandle = NativeBridge.approvalStart(viewerConfig().toString());
             if (approvalHandle == 0) {
                 diagnosticReport.end(true);
-                showOverlay("无法发起授权", "请检查被控端地址或中继连接设置。", null, null, "返回");
+                showOverlay(getString(R.string.approval_unavailable), getString(R.string.approval_route_hint), null, null, getString(R.string.return_action));
                 return;
             }
             approvalComparisonCode = null;
             comparisonConfirmed = false;
             pendingApprovedConnection = null;
-            showOverlay("等待对方同意连接", "正在向被控设备发起授权请求。", null, null, "取消连接");
+            showOverlay(getString(R.string.approval_wait), getString(R.string.approval_sending), null, null, getString(R.string.cancel_connect));
             uiHandler.post(approvalPollTask);
         } catch (IllegalArgumentException e) {
             diagnosticReport.end(true);
-            showOverlay("中继节点不可用", e.getMessage(), null, null, "返回");
+            showOverlay(getString(R.string.relay_unavailable), e.getMessage(), null, null, getString(R.string.return_action));
         } catch (JSONException e) {
             diagnosticReport.end(true);
-            showOverlay("无法发起授权", "连接设置无效。", null, null, "返回");
+            showOverlay(getString(R.string.approval_unavailable), getString(R.string.connection_config_invalid), null, null, getString(R.string.return_action));
         }
     }
 
@@ -1284,25 +1300,38 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     else showApprovalComparison();
                     return false;
                 default:
-                    String reason = status.optString("reason", "被控端未完成确认。");
+                    String reason = connectionReason(status, R.string.approval_incomplete);
                     stopApproval();
                     diagnosticReport.end(true);
-                    showOverlay("连接未获授权", reason, "重新申请", this::startApproval, "返回");
+                    showOverlay(getString(R.string.approval_missing), reason, getString(R.string.approval_retry), this::startApproval, getString(R.string.return_action));
                     return false;
             }
         } catch (JSONException e) {
             stopApproval();
             diagnosticReport.end(true);
-            showOverlay("连接未获授权", "无法读取被控端的授权状态。", "重新申请", this::startApproval, "返回");
+            showOverlay(getString(R.string.approval_missing), getString(R.string.approval_status_failed), getString(R.string.approval_retry), this::startApproval, getString(R.string.return_action));
             return false;
         }
     }
 
+    private String connectionReason(JSONObject event, int fallback) {
+        return switch (event.optString("reasonCode")) {
+            case "denied" -> getString(R.string.connection_denied);
+            case "bad_secret" -> getString(R.string.bad_secret);
+            default -> switch (event.optString("reason")) {
+                case "被控端已结束本次连接" -> getString(R.string.host_ended);
+                case "远端已停止观看许可" -> getString(R.string.view_revoked);
+                case "" -> getString(fallback);
+                default -> event.optString("reason");
+            };
+        };
+    }
+
     private void showApprovalComparison() {
-        showOverlay(comparisonConfirmed ? "等待对方同意连接" : "确认本次连接",
-                "校验号 " + approvalComparisonCode + "\n请与被控端核对。号码一致时，双方分别确认。",
-                comparisonConfirmed ? null : "校验号一致",
-                comparisonConfirmed ? null : this::confirmApprovalComparison, "取消连接");
+        showOverlay(comparisonConfirmed ? getString(R.string.approval_wait) : getString(R.string.approval_confirm),
+                getString(R.string.comparison_help, approvalComparisonCode),
+                comparisonConfirmed ? null : getString(R.string.approval_code_match),
+                comparisonConfirmed ? null : this::confirmApprovalComparison, getString(R.string.cancel_connect));
     }
 
     private void confirmApprovalComparison() {
@@ -1319,10 +1348,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
         try {
             store.secrets.saveApprovedConnection(record.id, approved);
         } catch (Exception e) {
-            showOverlay("无法保存授权", "请检查设备的安全存储后重新连接。", "重新申请", this::startApproval, "返回");
+            showOverlay(getString(R.string.approval_save_failed), getString(R.string.approval_storage_hint), getString(R.string.approval_retry), this::startApproval, getString(R.string.return_action));
             return;
         }
-        showOverlay("正在建立加密连接", "已保存设备授权。", null, null, "取消连接");
+        showOverlay(getString(R.string.connect_secure), getString(R.string.approval_saved), null, null, getString(R.string.cancel_connect));
         startNativeSession(approved.code, approved.id);
     }
 
@@ -1393,7 +1422,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             cfg.put("approvedId", approvedID);
             if (teamOrganization != null) {
                 if (!teamScopeCurrent()) {
-                    showOverlay("无法启动会话", "团队会话登录已失效", null, null, "返回");
+                    showOverlay(getString(R.string.session_start_failed), getString(R.string.team_login_expired), null, null, getString(R.string.return_action));
                     return;
                 }
                 cfg.put("teamDevice", new JSONObject().put("organizationId", teamOrganization)
@@ -1421,7 +1450,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             sessionHandle = NativeBridge.viewerStart(cfg.toString());
             if (sessionHandle == 0) {
                 diagnosticReport.end(true);
-                showOverlay("无法启动会话", accountViewer ? "无法初始化账号连接" : "连接配置或中继密钥无效，请检查地址与配对码", null, null, "返回");
+                showOverlay(getString(R.string.session_start_failed), accountViewer ? getString(R.string.account_connect_failed) : getString(R.string.connect_config_hint), null, null, getString(R.string.return_action));
                 return;
             }
             startDecoderIfReady(surfaceView.getHolder());
@@ -1430,7 +1459,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             uiHandler.post(pollTask);
         } catch (Exception e) {
             diagnosticReport.end(true);
-            showOverlay("启动异常", e.getMessage(), null, null, "返回");
+            showOverlay(getString(R.string.start_error), e.getMessage(), null, null, getString(R.string.return_action));
         }
     }
 
@@ -1647,7 +1676,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         handleCommittedImeText(secret, enterBox.isChecked());
                     }
                 })
-                .setNegativeButton("取消", null)
+                .setNegativeButton(getString(R.string.cancel), null)
                 .show();
     }
 
@@ -2147,7 +2176,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         refreshOperationsPage(true);
                         break;
                     case "accountWaiting":
-                        showOverlay("等待对方确认", "正在验证设备 ID 连接。", null, null, "取消连接");
+                        showOverlay(getString(R.string.id_wait), getString(R.string.id_verify), null, null, getString(R.string.cancel_connect));
                         break;
                     case "accountApprovalSaved":
                         if (!record.id.isEmpty()) {
@@ -2176,21 +2205,21 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         int secs = Math.max(1, (int) Math.ceil(ev.optDouble("delaySeconds", 1.0)));
                         String reason = ev.optString("reason", "连接已中断");
                         String message = reason + "\n" + secs + " 秒后自动重试 · 第 " + attempt + " 次";
-                        showOverlay("连接中断，正在重连", message, "立即重连",
-                                () -> sendCommandJson("{\"op\":\"retryNow\"}"), "返回");
+                        showOverlay(getString(R.string.reconnecting), message, getString(R.string.retry_now),
+                                () -> sendCommandJson("{\"op\":\"retryNow\"}"), getString(R.string.return_action));
                         break;
                     }
                     case "retryConnecting": {
                         int attempt = ev.optInt("attempt", 1);
-                        showOverlay("正在尝试重新连接", "第 " + attempt + " 次 · " + record.endpointLabel(),
-                                null, null, "取消连接");
+                        showOverlay(getString(R.string.retry_attempt), "第 " + attempt + " 次 · " + record.endpointLabel(),
+                                null, null, getString(R.string.cancel_connect));
                         break;
                     }
                     case "retryDeferred": {
                         diagnosticReport.reconnecting();
                         clearDisconnectedSessionUi();
-                        showOverlay("等待重新连接", ev.optString("reason", ""),
-                                "立即重连", () -> sendCommandJson("{\"op\":\"retryNow\"}"), "返回");
+                        showOverlay(getString(R.string.reconnect_wait), ev.optString("reason", ""),
+                                getString(R.string.retry_now), () -> sendCommandJson("{\"op\":\"retryNow\"}"), getString(R.string.return_action));
                         break;
                     }
                     case "ended": {
@@ -2198,9 +2227,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         clearDisconnectedSessionUi();
                         boolean canRetry = ev.optBoolean("retryable", false)
                                 && !ev.optBoolean("localStop", false) && !ev.optBoolean("hostEnded", false);
-                        String reason = ev.optString("reason", "会话已结束");
-                        showOverlay(canRetry ? "无法连接此设备" : "连接已结束", reason,
-                                canRetry ? "重试连接" : null, canRetry ? this::recreate : null, "返回");
+                        String reason = connectionReason(ev, R.string.session_ended);
+                        showOverlay(canRetry ? getString(R.string.connect_failed) : getString(R.string.session_ended), reason,
+                                canRetry ? getString(R.string.retry_connect) : null, canRetry ? this::recreate : null, getString(R.string.return_action));
                         break;
                     }
                     default:
@@ -2322,7 +2351,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             operationsHeader.setVisibility(View.VISIBLE);
             TextView back = SessionWidgets.text(this, "‹", 32, SessionPalette.LABEL, false);
             back.setGravity(Gravity.CENTER);
-            back.setContentDescription("返回");
+            back.setContentDescription(getString(R.string.return_action));
             back.setOnClickListener(v -> backOperationsPage());
             operationsHeader.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
             TextView title = SessionWidgets.text(this, operationsPage.title, 18, SessionPalette.LABEL, false);
@@ -2377,7 +2406,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         HorizontalScrollView tileScroll = new HorizontalScrollView(this);
         tileScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout tiles = new LinearLayout(this);
-        addTile(tiles, "退出远控", R.drawable.qd_session_exit, false, this::requestDisconnect);
+        addTile(tiles, getString(R.string.end_remote), R.drawable.qd_session_exit, false, this::requestDisconnect);
         addTile(tiles, "旋转屏幕", R.drawable.qd_session_rotate, false, this::rotateSession);
         if (collaboration.canDraw()) {
             addTile(tiles, "标注", R.drawable.qd_session_tools, collaboration.isDrawing(), () -> {
@@ -2389,7 +2418,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         }
         if (supportsRemoteAudio) addTile(tiles, "系统声音", R.drawable.qd_session_audio, sessionAudio.wantsSystem(), this::toggleRemoteAudio);
         if (voiceAllowed("talkToViewer")) addTile(tiles, "接收语音", R.drawable.qd_session_audio, sessionAudio.isListening(), this::togglePeerVoice);
-        if (hostCanControl) addTile(tiles, "仅观看", R.drawable.qd_session_eye, viewOnly, this::toggleViewOnly);
+        if (hostCanControl) addTile(tiles, getString(R.string.view_only_label), R.drawable.qd_session_eye, viewOnly, this::toggleViewOnly);
         addTile(tiles, "全屏", R.drawable.qd_session_fullscreen, false, () -> setToolsExpanded(false));
         tileScroll.addView(tiles);
         LinearLayout.LayoutParams stripParams = new LinearLayout.LayoutParams(-1, -2);
@@ -2450,9 +2479,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void addTile(LinearLayout tiles, String label, int icon, boolean selected, Runnable action) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(88), dp(88));
+        LinearLayout tile = SessionWidgets.tile(this, label, icon, selected, action);
+        tile.setMinimumHeight(dp(88));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(88), -2);
         if (tiles.getChildCount() != 0) lp.leftMargin = dp(9);
-        tiles.addView(SessionWidgets.tile(this, label, icon, selected, action), lp);
+        tiles.addView(tile, lp);
     }
 
     private void buildDisplayPage() {
@@ -2630,7 +2661,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         LinearLayout card = SessionWidgets.card(this);
         if (supportsRecording && sessionPermissions != null && allows("recording")) {
             boolean active = recordingBadge.getVisibility() == View.VISIBLE;
-            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, active ? "停止录制" : "录制到本机",
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, active ? getString(R.string.stop_recording) : "录制到本机",
                     active ? null : "H.264 视频", true, () -> {
                         if (active) sendCommandJson("{\"op\":\"stopRecording\"}");
                         else showRecordingRequest();
@@ -2681,7 +2712,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void showRecordingRequest() {
         new AlertDialog.Builder(this).setTitle("请求录制会话")
                 .setMessage("对方同意后才会写入文件。保存 H.264 视频。声音和独立光标不写入。")
-                .setNegativeButton("取消", null)
+                .setNegativeButton(getString(R.string.cancel), null)
                 .setPositiveButton("向对方请求", (d, w) -> sendCommandJson("{\"op\":\"startRecording\"}"))
                 .show();
     }
@@ -2747,7 +2778,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 .setMessage(restart
                         ? "远端电脑会请求所有应用退出后重新启动，未保存的内容可能丢失。重启期间连接会中断，远端重新登录并运行 QuietDesk 后才能再次连接。"
                         : "远端电脑会请求所有应用退出后关机，未保存的内容可能丢失。关机后需要在现场开机或使用网络唤醒，才能再次连接。")
-                .setNegativeButton("取消", null)
+                .setNegativeButton(getString(R.string.cancel), null)
                 .setPositiveButton(restart ? "重启" : "关机", (dialog, which) -> {
                     if (sendDesktopAction(restart ? "restartSystem" : "shutDownSystem")) {
                         closeOperations();
@@ -2784,7 +2815,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void buildConnectionPage() {
         LinearLayout card = SessionWidgets.card(this);
-        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "设备", currentHostName(), false, null));
+        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, getString(R.string.devices), currentHostName(), false, null));
         if (supportsSystemSummary && sessionPermissions != null) {
             boolean allowed = allows("systemSummary");
             SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "远端系统摘要", allowed ? null : "等待对方许可",
@@ -2852,7 +2883,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         }
                     }
                 })
-                .setNegativeButton("取消", null)
+                .setNegativeButton(getString(R.string.cancel), null)
                 .show();
     }
 
@@ -2928,7 +2959,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         }
                     }
                 })
-                .setNegativeButton("取消", null)
+                .setNegativeButton(getString(R.string.cancel), null)
                 .show();
     }
 
@@ -3087,7 +3118,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     responded[0] = true;
                     sendCommandJson("{\"op\":\"respondFileOffer\",\"accept\":true}");
                 })
-                .setNegativeButton("拒绝", (d, w) -> {
+                .setNegativeButton(getString(R.string.deny), (d, w) -> {
                     responded[0] = true;
                     sendCommandJson("{\"op\":\"respondFileOffer\",\"accept\":false}");
                 })
@@ -3169,7 +3200,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             status += " · " + latency;
         }
         if (viewOnly || !hostCanControl) {
-            status += " · 仅观看";
+            status += " · " + getString(R.string.view_only_label);
         }
         panelStatus.setText(status);
     }

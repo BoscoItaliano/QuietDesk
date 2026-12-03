@@ -1,5 +1,7 @@
 package local.quietdesk.mobile.host;
 
+import local.quietdesk.mobile.AppLanguage;
+
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -130,6 +132,11 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private AlertDialog connectionInfoDialog;
 
     @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         store = new DeviceRecordStore(this);
@@ -227,7 +234,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         content.setPadding(dp(20), 0, dp(20), dp(22));
         content.addView(ui.brandHeader());
 
-        TextView heading = ui.text("共享屏幕", 32, ui.text, true);
+        TextView heading = ui.text(getString(R.string.share_screen), 32, ui.text, true);
         heading.setAccessibilityHeading(true);
         content.addView(heading, spaced(8));
 
@@ -246,7 +253,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
 
         LinearLayout actions = new LinearLayout(this);
         actions.setGravity(Gravity.CENTER_VERTICAL);
-        toggleShareBtn = button("开始共享", true);
+        toggleShareBtn = button(getString(R.string.start_sharing), true);
         toggleShareBtn.setOnClickListener(v -> {
             if (HostCaptureService.isSharingActive()) {
                 stopSharingService();
@@ -256,13 +263,13 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         });
         actions.addView(toggleShareBtn, new LinearLayout.LayoutParams(0, -2, 1f));
 
-        disconnectViewerBtn = button("断开当前设备", false);
+        disconnectViewerBtn = button(getString(R.string.disconnect_device), false);
         disconnectViewerBtn.setVisibility(View.GONE);
         disconnectViewerBtn.setOnClickListener(v -> HostCaptureService.disconnectCurrentViewer());
         LinearLayout.LayoutParams disconnectParams = new LinearLayout.LayoutParams(0, -2, 1f);
         disconnectParams.setMarginStart(dp(8));
         actions.addView(disconnectViewerBtn, disconnectParams);
-        summaryPermissionBtn = button("允许查看系统摘要", false);
+        summaryPermissionBtn = button(getString(R.string.allow_summary), false);
         summaryPermissionBtn.setVisibility(View.GONE);
         summaryPermissionBtn.setOnClickListener(v -> {
             HostCaptureService.SummaryPermission permission = HostCaptureService.currentSummaryPermission();
@@ -274,7 +281,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         sessionChatBtn.setVisibility(View.GONE);
         sessionChatBtn.setOnClickListener(v -> HostCaptureService.showSessionChat(this));
         sharingCard.addView(sessionChatBtn, spaced(8));
-        sessionRecordingBtn = button("查看录制请求", false);
+        sessionRecordingBtn = button(getString(R.string.view_recording_request), false);
         sessionRecordingBtn.setVisibility(View.GONE);
         sessionRecordingBtn.setOnClickListener(v -> showRecordingNotice());
         sharingCard.addView(sessionRecordingBtn, spaced(8));
@@ -293,11 +300,11 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         content.addView(buildIDPanel(), spaced(12));
         renderAccountSettings();
 
-        addSectionTitle(content, "共享权限");
+        addSectionTitle(content, getString(R.string.sharing_permissions));
         LinearLayout permissions = card(17, 0);
         LinearLayout controlRow = actionRow();
         LinearLayout controlText = ui.vertical();
-        controlText.addView(ui.text("远端控制", 15, ui.text, true));
+        controlText.addView(ui.text(getString(R.string.remote_control), 15, ui.text, true));
         a11yStatusText = ui.text("", 12, ui.muted, false);
         controlText.addView(a11yStatusText, spaced(2));
         controlRow.addView(controlText, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -312,12 +319,12 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         audioRow.setGravity(Gravity.CENTER_VERTICAL);
         audioRow.setPadding(dp(12), dp(3), dp(12), dp(3));
         LinearLayout audioText = ui.vertical();
-        audioText.addView(ui.text("共享系统音频", 15, ui.text, true));
+        audioText.addView(ui.text(getString(R.string.share_audio), 15, ui.text, true));
         audioStatusText = ui.text("", 12, ui.muted, false);
         audioText.addView(audioStatusText, spaced(2));
         audioRow.addView(audioText, new LinearLayout.LayoutParams(0, -2, 1f));
         shareAudioSwitch = new Switch(this);
-        shareAudioSwitch.setContentDescription("共享系统音频");
+        shareAudioSwitch.setContentDescription(getString(R.string.share_audio));
         shareAudioSwitch.setMinHeight(dp(48));
         shareAudioSwitch.setMinWidth(dp(48));
         shareAudioSwitch.setChecked(desiredAudioEnabled);
@@ -338,7 +345,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         permissions.addView(audioRow);
         content.addView(permissions, spaced(8));
 
-        addSectionTitle(content, "连接信息");
+        addSectionTitle(content, getString(R.string.connection_details));
         LinearLayout connection = card(17, 0);
         LinearLayout connectionRow = actionRow();
         ImageView qrIcon = new ImageView(this);
@@ -347,7 +354,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         qrIcon.setBackground(ui.background(ui.tint, 10, 0));
         qrIcon.setPadding(dp(8), dp(8), dp(8), dp(8));
         connectionRow.addView(qrIcon, new LinearLayout.LayoutParams(dp(36), dp(36)));
-        TextView connectionLabel = ui.text("地址与离线二维码", 15, ui.text, true);
+        TextView connectionLabel = ui.text(getString(R.string.address_qr), 15, ui.text, true);
         LinearLayout.LayoutParams connectionLabelParams = new LinearLayout.LayoutParams(0, -2, 1f);
         connectionLabelParams.setMarginStart(dp(10));
         connectionRow.addView(connectionLabel, connectionLabelParams);
@@ -387,16 +394,16 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         boolean serviceLive = QuietDeskAccessibilityService.isServiceConnected();
         String message;
         if (serviceLive) {
-            message = "无障碍服务已连接。开启共享并允许远端控制后，远端才可以操作屏幕。";
+            message = getString(R.string.accessibility_connected_help);
         } else if (settingOn) {
-            message = "系统设置已开启，但无障碍服务尚未连接。可在系统设置中重新开启该服务。";
+            message = getString(R.string.accessibility_disconnected_help);
         } else {
-            message = "当前只允许观看屏幕。要让远端操作，请在系统无障碍设置中启用 QuietDesk。";
+            message = getString(R.string.view_only_help);
         }
         content.addView(ui.text(message, 14, ui.muted, false));
 
         Switch allow = new Switch(this);
-        allow.setText("允许远端控制");
+        allow.setText(getString(R.string.allow_control));
         allow.setTextColor(ui.text);
         allow.setMinHeight(dp(48));
         allow.setChecked(desiredAllowControl);
@@ -406,14 +413,14 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             refreshPermissionAndAddressState();
         });
         content.addView(allow, spaced(8));
-        Button settings = button("前往无障碍设置", true);
+        Button settings = button(getString(R.string.accessibility_settings), true);
         content.addView(settings, spaced(8));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            Button guide = button("受限设置指引", false);
+            Button guide = button(getString(R.string.restricted_guide), false);
             guide.setOnClickListener(v -> showRestrictedSettingsGuide());
             content.addView(guide, spaced(8));
         }
-        AlertDialog dialog = showDetails("远端控制", content);
+        AlertDialog dialog = showDetails(getString(R.string.remote_control), content);
         settings.setOnClickListener(v -> {
             dialog.dismiss();
             openAccessibilitySettings();
@@ -442,11 +449,11 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         pairingCodeText.setBackground(ui.background(ui.page, 10, ui.line));
         content.addView(pairingCodeText, spaced(12));
 
-        Button reveal = revealCodeButton = button("显示配对码", false);
+        Button reveal = revealCodeButton = button(getString(R.string.show_pairing_code), false);
         reveal.setOnClickListener(v -> {
             codeRevealed = !codeRevealed;
             updatePairingCodeDisplay();
-            reveal.setText(codeRevealed ? "隐藏配对码" : "显示配对码");
+            reveal.setText(codeRevealed ? getString(R.string.hide_pairing_code) : getString(R.string.show_pairing_code));
         });
         Button rotate = rotateCodeButton = button("更换配对码", false);
         rotate.setOnClickListener(v -> {
@@ -459,7 +466,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             }
             pairingCode = next;
             codeRevealed = false;
-            reveal.setText("显示配对码");
+            reveal.setText(getString(R.string.show_pairing_code));
             updatePairingCodeDisplay();
             renderSnapshot(HostCaptureService.currentSnapshot());
             Toast.makeText(this, previous.isEmpty() ? "已设置配对码"
@@ -476,15 +483,15 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         manualTrust.setOnClickListener(v -> showManualTrust());
         content.addView(manualTrust, spaced(8));
 
-        Button copyInvite = copyInviteButton = button("复制连接信息", false);
+        Button copyInvite = copyInviteButton = button(getString(R.string.copy_invitation), false);
         copyInvite.setOnClickListener(v -> copyFirstInvitationToClipboard());
         content.addView(copyInvite, spaced(8));
-        Button showQr = qrButton = button("显示离线二维码", true);
+        Button showQr = qrButton = button(getString(R.string.show_offline_qr), true);
         showQr.setOnClickListener(v -> showOfflineQrDialog());
         content.addView(showQr, spaced(8));
         codeRevealed = false;
 
-        connectionInfoDialog = showDetails("连接信息", content);
+        connectionInfoDialog = showDetails(getString(R.string.connection_details), content);
         connectionInfoDialog.setOnDismissListener(dialog -> {
             codeRevealed = false;
             connectionInfoDialog = null;
@@ -503,7 +510,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         return ui.alert()
                 .setTitle(title)
                 .setView(scroll)
-                .setPositiveButton("完成", null)
+                .setPositiveButton(getString(R.string.done), null)
                 .show();
     }
 
@@ -792,7 +799,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                 dialog.dismiss();
                 setIDValue(field, values[option]);
                 if (idSettingsDialog != null) idSettingsDialog.dismiss();
-            }).setNegativeButton("取消", null).show();
+            }).setNegativeButton(getString(R.string.cancel), null).show();
         });
         content.addView(button, spaced(7));
     }
@@ -816,7 +823,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         if (Build.VERSION.SDK_INT >= 26) password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         content.addView(password);
         AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle("固定密码").setView(content)
-                .setNegativeButton("取消", null).setPositiveButton("保存", null);
+                .setNegativeButton(getString(R.string.cancel), null).setPositiveButton("保存", null);
         if (exists) builder.setNeutralButton("清除", (dialog, which) -> setFixedPassword(""));
         AlertDialog dialog = builder.create();
         dialog.setOnDismissListener(ignored -> password.getText().clear());
@@ -854,7 +861,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             revoke.setOnClickListener(view -> revokeTrust = ui.alert()
                     .setTitle("撤销设备信任？")
                     .setMessage("撤销后，" + label + "需要重新获得你的许可。使用此凭据的会话也会断开。")
-                    .setNegativeButton("取消", null)
+                    .setNegativeButton(getString(R.string.cancel), null)
                     .setPositiveButton("撤销信任", (dialog, which) -> {
                         AccountHostTrustStore.Owner current = AccountHostTrustStore.Owner.fromState(account.state());
                         if (!owner.equals(current) || !HostCaptureService.revokeAccountTrust(store, owner, viewer.id())) {
@@ -897,7 +904,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                             }
                             showManualTrust();
                         })
-                        .setNegativeButton("取消", null).show();
+                        .setNegativeButton(getString(R.string.cancel), null).show();
             });
             content.addView(revoke, spaced(8));
         }
@@ -913,11 +920,10 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         if (next.id().equals(pairingApprovalId)) return;
         dismissPairingApproval();
         pairingApprovalId = next.id();
-        pairingApprovalDialog = ui.alert().setTitle("确认传统连接")
-                .setMessage("「" + next.name() + "」请求连接。\n校验号 " + next.code()
-                        + "\n请与主控端核对。号码一致时，双方分别确认。可在「连接信息」撤销此设备的授权。")
-                .setPositiveButton("同意并信任", (dialog, which) -> decidePairing(next.id(), true))
-                .setNegativeButton("拒绝", (dialog, which) -> decidePairing(next.id(), false))
+        pairingApprovalDialog = ui.alert().setTitle(getString(R.string.confirm_pairing))
+                .setMessage(getString(R.string.pairing_request, next.name(), next.code()))
+                .setPositiveButton(getString(R.string.approve_trust), (dialog, which) -> decidePairing(next.id(), true))
+                .setNegativeButton(getString(R.string.deny), (dialog, which) -> decidePairing(next.id(), false))
                 .setOnCancelListener(dialog -> decidePairing(next.id(), false))
                 .show();
     }
@@ -925,7 +931,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private void decidePairing(String id, boolean allow) {
         pairingApprovalDialog = null;
         if (!HostCaptureService.decidePairing(id, allow)) {
-            Toast.makeText(this, "确认请求已结束", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, getString(R.string.request_ended), Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -948,32 +954,32 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         String deviceId = groupedID(next.deviceId());
         boolean code = "code".equals(next.mode());
         boolean organization = "organization".equals(next.mode());
-        String access = next.viewOnly() ? "仅观看桌面" : "连接桌面";
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
-                .setTitle(organization ? "团队设备请求连接" : code ? "验证设备 ID 连接" : "同账号设备请求连接")
-                .setMessage(organization ? "团队设备「" + next.deviceName() + "」（" + deviceId + "）请求"
-                        + access + "，此批准仅本次有效。" : code ? "「" + next.deviceName() + "」（账号 " + next.accountName() + "，设备 ID "
-                        + deviceId + "）请求远程此设备。验证码已核对正确。"
-                        : "「" + next.deviceName() + "」（" + deviceId + "）请求连接此设备。它与此设备登录了同一账号。")
-                .setPositiveButton(next.canTrust() ? "仅本次允许" : (code ? "同意" : "允许"),
+                .setTitle(organization ? getString(R.string.team_request) : code ? getString(R.string.verify_id) : getString(R.string.same_account_request))
+                .setMessage(organization
+                        ? getString(next.viewOnly() ? R.string.team_view_request : R.string.team_control_request,
+                                next.deviceName(), deviceId)
+                        : code ? getString(R.string.code_request, next.deviceName(), next.accountName(), deviceId)
+                        : getString(R.string.account_request, next.deviceName(), deviceId))
+                .setPositiveButton(next.canTrust() ? getString(R.string.allow_once) : (code ? getString(R.string.approve) : getString(R.string.allow)),
                         (dialog, which) -> decideAccountViewer(next.id(), true, false))
-                .setNegativeButton("拒绝", (dialog, which) -> decideAccountViewer(next.id(), false, false))
+                .setNegativeButton(getString(R.string.deny), (dialog, which) -> decideAccountViewer(next.id(), false, false))
                 .setOnCancelListener(dialog -> decideAccountViewer(next.id(), false, false));
         if (next.canTrust()) {
             LinearLayout choice = new LinearLayout(this);
             choice.setOrientation(LinearLayout.VERTICAL);
             int padding = dp(20);
             choice.setPadding(padding, 0, padding, 0);
-            Button trust = button("信任此设备", false);
+            Button trust = button(getString(R.string.trust_device), false);
             trust.setOnClickListener(view -> decideAccountViewer(next.id(), true, true));
             choice.addView(trust, spaced(8));
-            choice.addView(ui.text("仅授权远程桌面。以后可以在 ID 连接设置撤销信任。", 13, ui.muted, false),
+            choice.addView(ui.text(getString(R.string.trust_help), 13, ui.muted, false),
                     spaced(4));
             builder.setView(choice);
         }
         JSONObject idConnect = account.state().optJSONObject("idConnect");
         boolean canHandleVisitor = code && next.visitor() != null && idConnect != null && idConnect.has("listMode");
-        if (canHandleVisitor) builder.setNeutralButton("更多操作", null);
+        if (canHandleVisitor) builder.setNeutralButton(getString(R.string.more_actions), null);
         AlertDialog dialog = builder.create();
         accountApprovalDialog = dialog;
         dialog.setOnShowListener(ignored -> {
@@ -989,7 +995,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private void decideAccountViewer(String id, boolean allow, boolean trust) {
         dismissApprovalDialog();
         if (!HostCaptureService.decideAccountViewer(id, allow, trust)) {
-            Toast.makeText(this, "确认请求已结束", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, getString(R.string.request_ended), Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1008,17 +1014,17 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         if (next.id().equals(mappingApprovalId)) return;
         dismissMappingApproval();
         mappingApprovalId = next.id();
-        mappingApprovalDialog = ui.alert().setTitle("允许 TCP 端口映射？")
-                .setMessage("同账号设备请求将 TCP 端口映射到本机 " + next.address() + "。")
-                .setPositiveButton("允许", (dialog, which) -> decideMapping(next.id(), true))
-                .setNegativeButton("拒绝", (dialog, which) -> decideMapping(next.id(), false))
+        mappingApprovalDialog = ui.alert().setTitle(getString(R.string.allow_mapping))
+                .setMessage(getString(R.string.mapping_request, next.address()))
+                .setPositiveButton(getString(R.string.allow), (dialog, which) -> decideMapping(next.id(), true))
+                .setNegativeButton(getString(R.string.deny), (dialog, which) -> decideMapping(next.id(), false))
                 .setOnCancelListener(dialog -> decideMapping(next.id(), false)).show();
     }
 
     private void decideMapping(String id, boolean allow) {
         dismissMappingApproval();
         if (!HostCaptureService.decideMapping(id, allow)) {
-            Toast.makeText(this, "确认请求已结束", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, getString(R.string.request_ended), Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1060,7 +1066,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         MediaProjectionManager mgr =
                 (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (mgr == null) {
-            Toast.makeText(this, "当前设备不支持屏幕共享（MediaProjection）", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, getString(R.string.projection_unavailable), Toast.LENGTH_LONG).show();
             return;
         }
         pendingAccountSharing = account.signedIn();
@@ -1092,7 +1098,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                     startService(svc);
                 }
             } else {
-                Toast.makeText(this, "未授予屏幕录制权限，未开始共享", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, getString(R.string.projection_denied), Toast.LENGTH_SHORT).show();
             }
             pendingAccountSharing = false;
         }
@@ -1110,7 +1116,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             if (!granted) {
                 Toast.makeText(
                         this,
-                        "未授予录音权限，将继续仅共享屏幕画面（不含系统声音）",
+                        getString(R.string.audio_denied),
                         Toast.LENGTH_SHORT)
                         .show();
             }
@@ -1124,19 +1130,19 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             HostCaptureService.answerRecording(notice, false);
             return;
         }
-        new AlertDialog.Builder(this).setTitle("允许对方录制本次会话？")
-                .setMessage("对方将把屏幕视频保存在其设备上。你可以在共享页面或通知中停止录制。")
-                .setNegativeButton("拒绝", (d, w) -> HostCaptureService.answerRecording(notice, false))
-                .setPositiveButton("允许录制", (d, w) -> HostCaptureService.answerRecording(notice, true))
+        new AlertDialog.Builder(this).setTitle(getString(R.string.recording_title))
+                .setMessage(getString(R.string.recording_detail))
+                .setNegativeButton(getString(R.string.deny), (d, w) -> HostCaptureService.answerRecording(notice, false))
+                .setPositiveButton(getString(R.string.allow_recording), (d, w) -> HostCaptureService.answerRecording(notice, true))
                 .show();
     }
 
     private void renderSnapshot(HostCaptureService.HostSnapshot snap) {
-        statusBadge.setText(snap.sharing ? "正在共享" : "未共享");
+        statusBadge.setText(snap.sharing ? getString(R.string.sharing_now) : getString(R.string.not_sharing));
         statusBadge.setTextColor(snap.sharing ? ui.success : ui.muted);
         int activeBackground = ui.dark ? 0xFF234635 : 0xFFE4F4ED;
         statusBadge.setBackground(ui.background(snap.sharing ? activeBackground : ui.page, 16, 0));
-        toggleShareBtn.setText(snap.sharing ? "停止共享" : "开始共享");
+        toggleShareBtn.setText(snap.sharing ? getString(R.string.stop_sharing) : getString(R.string.start_sharing));
         if (snap.sharing) {
             styleButton(toggleShareBtn, ui.danger, ui.surface, ui.danger);
         } else {
@@ -1148,17 +1154,17 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         sessionChatBtn.setVisibility(hasViewer && HostCaptureService.hasSessionChat() ? View.VISIBLE : View.GONE);
         HostCaptureService.RecordingNotice recording = HostCaptureService.currentRecordingNotice();
         sessionRecordingBtn.setVisibility(hasViewer && recording != null ? View.VISIBLE : View.GONE);
-        if (recording != null) sessionRecordingBtn.setText(recording.approved() ? "停止远端录制" : "查看录制请求");
+        if (recording != null) sessionRecordingBtn.setText(recording.approved() ? getString(R.string.stop_remote_recording) : getString(R.string.view_recording_request));
         HostCaptureService.SummaryPermission summary = HostCaptureService.currentSummaryPermission();
         summaryPermissionBtn.setVisibility(hasViewer && summary != null ? View.VISIBLE : View.GONE);
         if (summary != null) {
-            summaryPermissionBtn.setText(summary.allowed() ? "撤销系统摘要许可" : "允许查看系统摘要");
+            summaryPermissionBtn.setText(summary.allowed() ? getString(R.string.revoke_summary) : getString(R.string.allow_summary));
         }
         if (hasViewer) {
             String name = snap.viewerName == null ? "" : snap.viewerName.trim();
-            sharingTitle.setText(name.isEmpty() ? "远端已连接" : name + " 已连接");
+            sharingTitle.setText(name.isEmpty() ? getString(R.string.remote_connected) : getString(R.string.device_connected, name));
             boolean controlLive = HostCaptureService.isRemoteControlAllowed();
-            String detail = controlLive ? "当前会话 · 允许控制" : "当前会话 · 仅观看";
+            String detail = controlLive ? getString(R.string.session_control) : getString(R.string.session_view);
             if (recording != null) {
                 detail += recording.approved() ? "\n已允许对方录制视频" : "\n对方正在请求录制";
             }
@@ -1167,7 +1173,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             }
             viewerBanner.setText(detail);
         } else {
-            sharingTitle.setText(snap.sharing ? "等待远端连接" : "共享这台 Android 设备");
+            sharingTitle.setText(snap.sharing ? getString(R.string.wait_remote) : getString(R.string.share_this_device));
             if (snap.lastError != null && !snap.lastError.isEmpty()) {
                 viewerBanner.setText(snap.lastError);
             } else if (account.signedIn() && pairingCode.isEmpty()) {
@@ -1210,13 +1216,13 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         boolean settingOn = QuietDeskAccessibilityService.isSettingChecked(this);
         boolean serviceLive = QuietDeskAccessibilityService.isServiceConnected();
         if (!serviceLive) {
-            a11yStatusText.setText(settingOn ? "未生效 · 等待无障碍服务连接" : "未生效 · 无障碍服务未开启");
+            a11yStatusText.setText(settingOn ? getString(R.string.accessibility_pending) : getString(R.string.accessibility_off));
         } else if (!(snap.sharing ? snap.allowControl : desiredAllowControl)) {
-            a11yStatusText.setText("远端控制已关闭 · 仅观看");
+            a11yStatusText.setText(getString(R.string.view_only));
         } else if (snap.sharing && !HostCaptureService.isRemoteControlAllowed()) {
-            a11yStatusText.setText("本机确认期间暂停远端控制");
+            a11yStatusText.setText(getString(R.string.control_paused));
         } else {
-            a11yStatusText.setText(snap.sharing ? "已生效 · 允许控制" : "无障碍服务已连接");
+            a11yStatusText.setText(snap.sharing ? getString(R.string.control_live) : getString(R.string.accessibility_connected));
         }
         boolean controlLive = snap.sharing && HostCaptureService.isRemoteControlAllowed();
         a11yStatusText.setTextColor(controlLive ? ui.success : ui.muted);
@@ -1252,7 +1258,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             }
             audioStatusText.setText(summary);
         } else {
-            audioStatusText.setText(granted ? "" : "开启时需要录音权限");
+            audioStatusText.setText(granted ? "" : getString(R.string.audio_permission_required));
         }
         audioStatusText.setVisibility(audioStatusText.length() == 0 ? View.GONE : View.VISIBLE);
     }

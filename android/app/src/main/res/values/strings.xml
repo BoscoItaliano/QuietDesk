@@ -1,6 +1,341 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Chinese remains the fallback for unsupported system languages. -->
+    <item type="string" name="accessibility_connected">@string/zh_accessibility_connected</item>
+    <item type="string" name="accessibility_connected_help">@string/zh_accessibility_connected_help</item>
+    <item type="string" name="accessibility_disconnected_help">@string/zh_accessibility_disconnected_help</item>
+    <item type="string" name="accessibility_off">@string/zh_accessibility_off</item>
+    <item type="string" name="accessibility_pending">@string/zh_accessibility_pending</item>
+    <item type="string" name="accessibility_service_description">@string/zh_accessibility_service_description</item>
+    <item type="string" name="accessibility_service_label">@string/zh_accessibility_service_label</item>
+    <item type="string" name="accessibility_settings">@string/zh_accessibility_settings</item>
+    <item type="string" name="account_connect_failed">@string/zh_account_connect_failed</item>
+    <item type="string" name="account_relay_unavailable">@string/zh_account_relay_unavailable</item>
+    <item type="string" name="account_request">@string/zh_account_request</item>
+    <item type="string" name="all_devices">@string/zh_all_devices</item>
+    <item type="string" name="allow">@string/zh_allow</item>
+    <item type="string" name="allow_control">@string/zh_allow_control</item>
+    <item type="string" name="allow_mapping">@string/zh_allow_mapping</item>
+    <item type="string" name="allow_once">@string/zh_allow_once</item>
+    <item type="string" name="allow_recording">@string/zh_allow_recording</item>
+    <item type="string" name="allow_summary">@string/zh_allow_summary</item>
+    <item type="string" name="application">@string/zh_application</item>
+    <item type="string" name="approval_code_match">@string/zh_approval_code_match</item>
+    <item type="string" name="approval_confirm">@string/zh_approval_confirm</item>
+    <item type="string" name="approval_hint">@string/zh_approval_hint</item>
+    <item type="string" name="approval_missing">@string/zh_approval_missing</item>
+    <item type="string" name="approval_retry">@string/zh_approval_retry</item>
+    <item type="string" name="approval_route_hint">@string/zh_approval_route_hint</item>
+    <item type="string" name="approval_save_failed">@string/zh_approval_save_failed</item>
+    <item type="string" name="approval_saved">@string/zh_approval_saved</item>
+    <item type="string" name="approval_sending">@string/zh_approval_sending</item>
+    <item type="string" name="approval_status_failed">@string/zh_approval_status_failed</item>
+    <item type="string" name="approval_storage_hint">@string/zh_approval_storage_hint</item>
+    <item type="string" name="approval_unavailable">@string/zh_approval_unavailable</item>
+    <item type="string" name="approval_wait">@string/zh_approval_wait</item>
+    <item type="string" name="approve">@string/zh_approve</item>
+    <item type="string" name="approve_trust">@string/zh_approve_trust</item>
+    <item type="string" name="assist_background">@string/zh_assist_background</item>
+    <item type="string" name="assist_end">@string/zh_assist_end</item>
+    <item type="string" name="assist_ended">@string/zh_assist_ended</item>
+    <item type="string" name="audio_denied">@string/zh_audio_denied</item>
+    <item type="string" name="audio_permission_required">@string/zh_audio_permission_required</item>
+    <item type="string" name="cancel">@string/zh_cancel</item>
+    <item type="string" name="cancel_connect">@string/zh_cancel_connect</item>
+    <item type="string" name="clipboard_empty">@string/zh_clipboard_empty</item>
+    <item type="string" name="code_request">@string/zh_code_request</item>
+    <item type="string" name="comparison_help">@string/zh_comparison_help</item>
+    <item type="string" name="confirm_connection">@string/zh_confirm_connection</item>
+    <item type="string" name="confirm_pairing">@string/zh_confirm_pairing</item>
+    <item type="string" name="connect">@string/zh_connect</item>
+    <item type="string" name="connect_config_hint">@string/zh_connect_config_hint</item>
+    <item type="string" name="connect_device">@string/zh_connect_device</item>
+    <item type="string" name="connect_failed">@string/zh_connect_failed</item>
+    <item type="string" name="connect_help">@string/zh_connect_help</item>
+    <item type="string" name="connect_id">@string/zh_connect_id</item>
+    <item type="string" name="connect_instructions">@string/zh_connect_instructions</item>
+    <item type="string" name="connect_secure">@string/zh_connect_secure</item>
+    <item type="string" name="connection_config_invalid">@string/zh_connection_config_invalid</item>
+    <item type="string" name="control_live">@string/zh_control_live</item>
+    <item type="string" name="control_paused">@string/zh_control_paused</item>
+    <item type="string" name="deny">@string/zh_deny</item>
+    <item type="string" name="device_connected">@string/zh_device_connected</item>
+    <item type="string" name="devices">@string/zh_devices</item>
+    <item type="string" name="disconnect">@string/zh_disconnect</item>
+    <item type="string" name="disconnect_detail">@string/zh_disconnect_detail</item>
+    <item type="string" name="disconnect_prompt">@string/zh_disconnect_prompt</item>
+    <item type="string" name="done">@string/zh_done</item>
+    <item type="string" name="edit_connection">@string/zh_edit_connection</item>
+    <item type="string" name="end_remote">@string/zh_end_remote</item>
+    <item type="string" name="frequent_devices">@string/zh_frequent_devices</item>
+    <item type="string" name="how_connect">@string/zh_how_connect</item>
+    <item type="string" name="id_verify">@string/zh_id_verify</item>
+    <item type="string" name="id_wait">@string/zh_id_wait</item>
+    <item type="string" name="import_action">@string/zh_import_action</item>
+    <item type="string" name="import_invite">@string/zh_import_invite</item>
+    <item type="string" name="invite_contents">@string/zh_invite_contents</item>
+    <item type="string" name="invite_invalid">@string/zh_invite_invalid</item>
+    <item type="string" name="invite_unreadable">@string/zh_invite_unreadable</item>
+    <item type="string" name="language">@string/zh_language</item>
+    <item type="string" name="manual_entry">@string/zh_manual_entry</item>
+    <item type="string" name="mapping_request">@string/zh_mapping_request</item>
+    <item type="string" name="more_actions">@string/zh_more_actions</item>
+    <item type="string" name="new_connection">@string/zh_new_connection</item>
+    <item type="string" name="not_sharing">@string/zh_not_sharing</item>
+    <item type="string" name="pairing_request">@string/zh_pairing_request</item>
+    <item type="string" name="paste_clipboard">@string/zh_paste_clipboard</item>
+    <item type="string" name="paste_connection_invite">@string/zh_paste_connection_invite</item>
+    <item type="string" name="paste_invite">@string/zh_paste_invite</item>
+    <item type="string" name="port">@string/zh_port</item>
+    <item type="string" name="projection_denied">@string/zh_projection_denied</item>
+    <item type="string" name="projection_unavailable">@string/zh_projection_unavailable</item>
+    <item type="string" name="reconnect_wait">@string/zh_reconnect_wait</item>
+    <item type="string" name="reconnecting">@string/zh_reconnecting</item>
+    <item type="string" name="recording_approved">@string/zh_recording_approved</item>
+    <item type="string" name="recording_detail">@string/zh_recording_detail</item>
+    <item type="string" name="recording_pending">@string/zh_recording_pending</item>
+    <item type="string" name="recording_title">@string/zh_recording_title</item>
+    <item type="string" name="relay_unavailable">@string/zh_relay_unavailable</item>
+    <item type="string" name="remote_connected">@string/zh_remote_connected</item>
+    <item type="string" name="remote_control">@string/zh_remote_control</item>
+    <item type="string" name="renew_approval">@string/zh_renew_approval</item>
+    <item type="string" name="request_ended">@string/zh_request_ended</item>
+    <item type="string" name="restricted_guide">@string/zh_restricted_guide</item>
+    <item type="string" name="retry_attempt">@string/zh_retry_attempt</item>
+    <item type="string" name="retry_connect">@string/zh_retry_connect</item>
+    <item type="string" name="retry_now">@string/zh_retry_now</item>
+    <item type="string" name="return_action">@string/zh_return_action</item>
+    <item type="string" name="revoke_summary">@string/zh_revoke_summary</item>
+    <item type="string" name="same_account_request">@string/zh_same_account_request</item>
+    <item type="string" name="save_connect">@string/zh_save_connect</item>
+    <item type="string" name="save_failed">@string/zh_save_failed</item>
+    <item type="string" name="scan_accessible">@string/zh_scan_accessible</item>
+    <item type="string" name="scan_connect">@string/zh_scan_connect</item>
+    <item type="string" name="session_control">@string/zh_session_control</item>
+    <item type="string" name="session_ended">@string/zh_session_ended</item>
+    <item type="string" name="session_start_failed">@string/zh_session_start_failed</item>
+    <item type="string" name="session_view">@string/zh_session_view</item>
+    <item type="string" name="settings">@string/zh_settings</item>
+    <item type="string" name="share_audio">@string/zh_share_audio</item>
+    <item type="string" name="share_screen">@string/zh_share_screen</item>
+    <item type="string" name="share_this_device">@string/zh_share_this_device</item>
+    <item type="string" name="sharing">@string/zh_sharing</item>
+    <item type="string" name="sharing_now">@string/zh_sharing_now</item>
+    <item type="string" name="sharing_permissions">@string/zh_sharing_permissions</item>
+    <item type="string" name="show_qr">@string/zh_show_qr</item>
+    <item type="string" name="start_error">@string/zh_start_error</item>
+    <item type="string" name="start_sharing">@string/zh_start_sharing</item>
+    <item type="string" name="stop_notification">@string/zh_stop_notification</item>
+    <item type="string" name="stop_recording">@string/zh_stop_recording</item>
+    <item type="string" name="stop_remote_recording">@string/zh_stop_remote_recording</item>
+    <item type="string" name="stop_sharing">@string/zh_stop_sharing</item>
+    <item type="string" name="system_language">@string/zh_system_language</item>
+    <item type="string" name="team_control_request">@string/zh_team_control_request</item>
+    <item type="string" name="team_login_expired">@string/zh_team_login_expired</item>
+    <item type="string" name="team_request">@string/zh_team_request</item>
+    <item type="string" name="team_view_request">@string/zh_team_view_request</item>
+    <item type="string" name="trust_device">@string/zh_trust_device</item>
+    <item type="string" name="trust_help">@string/zh_trust_help</item>
+    <item type="string" name="verify_id">@string/zh_verify_id</item>
+    <item type="string" name="view_only">@string/zh_view_only</item>
+    <item type="string" name="view_only_help">@string/zh_view_only_help</item>
+    <item type="string" name="view_recording_request">@string/zh_view_recording_request</item>
+    <item type="string" name="wait_remote">@string/zh_wait_remote</item>
+    <item type="string" name="wait_response">@string/zh_wait_response</item>
+    <item type="string" name="approval_incomplete">@string/zh_approval_incomplete</item>
+    <item type="string" name="host_ended">@string/zh_host_ended</item>
+    <item type="string" name="disconnect_device">@string/zh_disconnect_device</item>
+    <item type="string" name="connection_denied">@string/zh_connection_denied</item>
+    <item type="string" name="bad_secret">@string/zh_bad_secret</item>
+    <item type="string" name="sharing_notification">@string/zh_sharing_notification</item>
+    <item type="string" name="sharing_channel">@string/zh_sharing_channel</item>
+    <item type="string" name="pending_notification">@string/zh_pending_notification</item>
+    <item type="string" name="viewer_control_notification">@string/zh_viewer_control_notification</item>
+    <item type="string" name="viewer_only_notification">@string/zh_viewer_only_notification</item>
+    <item type="string" name="wait_port">@string/zh_wait_port</item>
+    <item type="string" name="preparing_sharing">@string/zh_preparing_sharing</item>
+    <item type="string" name="view_only_label">@string/zh_view_only_label</item>
+    <item type="string" name="view_revoked">@string/zh_view_revoked</item>
+    <string name="zh_accessibility_connected">无障碍服务已连接</string>
+    <string name="zh_accessibility_connected_help">无障碍服务已连接。开启共享并允许远端控制后，远端才可以操作屏幕。</string>
+    <string name="zh_accessibility_disconnected_help">系统设置已开启，但无障碍服务尚未连接。可在系统设置中重新开启该服务。</string>
+    <string name="zh_accessibility_off">未生效 · 无障碍服务未开启</string>
+    <string name="zh_accessibility_pending">未生效 · 等待无障碍服务连接</string>
+    <string name="zh_accessibility_service_description">仅在您主动开启「共享本机屏幕」且勾选「允许远端控制」期间，代为执行经端到端加密认证的点击、滑动、返回与焦点文本框输入操作；停止共享后立即失效，绝不在后台读取或上传任何界面内容。</string>
+    <string name="zh_accessibility_service_label">QuietDesk 远端控制辅助服务</string>
+    <string name="zh_accessibility_settings">前往无障碍设置</string>
+    <string name="zh_account_connect_failed">无法初始化账号连接</string>
+    <string name="zh_account_relay_unavailable">来自账号的中继节点已不可用</string>
+    <string name="zh_account_request">「%1$s」（%2$s）请求连接此设备。它与此设备登录了同一账号。</string>
+    <string name="zh_all_devices">全部设备</string>
+    <string name="zh_allow">允许</string>
+    <string name="zh_allow_control">允许远端控制</string>
+    <string name="zh_allow_mapping">允许 TCP 端口映射？</string>
+    <string name="zh_allow_once">仅本次允许</string>
+    <string name="zh_allow_recording">允许录制</string>
+    <string name="zh_allow_summary">允许查看系统摘要</string>
     <string name="app_name">QuietDesk</string>
-    <string name="accessibility_service_label">QuietDesk 远端控制辅助服务</string>
-    <string name="accessibility_service_description">仅在您主动开启「共享本机屏幕」且勾选「允许远端控制」期间，代为执行经端到端加密认证的点击、滑动、返回与焦点文本框输入操作；停止共享后立即失效，绝不在后台读取或上传任何界面内容。</string>
+    <string name="zh_application">应用</string>
+    <string name="zh_approval_code_match">校验号一致</string>
+    <string name="zh_approval_confirm">确认本次连接</string>
+    <string name="zh_approval_hint">留空时由对方在被控设备上确认。同意后，此设备可直接连接。</string>
+    <string name="zh_approval_missing">连接未获授权</string>
+    <string name="zh_approval_retry">重新申请</string>
+    <string name="zh_approval_route_hint">请检查被控端地址或中继连接设置。</string>
+    <string name="zh_approval_save_failed">无法保存授权</string>
+    <string name="zh_approval_saved">已保存设备授权。</string>
+    <string name="zh_approval_sending">正在向被控设备发起授权请求。</string>
+    <string name="zh_approval_status_failed">无法读取被控端的授权状态。</string>
+    <string name="zh_approval_storage_hint">请检查设备的安全存储后重新连接。</string>
+    <string name="zh_approval_unavailable">无法发起授权</string>
+    <string name="zh_approval_wait">等待对方同意连接</string>
+    <string name="zh_approve">同意</string>
+    <string name="zh_approve_trust">同意并信任</string>
+    <string name="zh_assist_background">应用进入后台，协助已结束</string>
+    <string name="zh_assist_end">结束协助</string>
+    <string name="zh_assist_ended">已结束协助</string>
+    <string name="zh_audio_denied">未授予录音权限，将继续仅共享屏幕画面（不含系统声音）</string>
+    <string name="zh_audio_permission_required">开启时需要录音权限</string>
+    <string name="zh_cancel">取消</string>
+    <string name="zh_cancel_connect">取消连接</string>
+    <string name="zh_clipboard_empty">剪贴板中没有连接邀请</string>
+    <string name="zh_code_request">「%1$s」（账号 %2$s，设备 ID %3$s）请求远程此设备。验证码已核对正确。</string>
+    <string name="zh_comparison_help">校验号 %1$s\n请与被控端核对。号码一致时，双方分别确认。</string>
+    <string name="zh_confirm_connection">确认连接信息</string>
+    <string name="zh_confirm_pairing">确认传统连接</string>
+    <string name="zh_connect">连接</string>
+    <string name="zh_connect_config_hint">连接配置或中继密钥无效，请检查地址与配对码</string>
+    <string name="zh_connect_device">连接设备</string>
+    <string name="zh_connect_failed">无法连接此设备</string>
+    <string name="zh_connect_help">连接帮助</string>
+    <string name="zh_connect_id">通过设备 ID 连接</string>
+    <string name="zh_connect_instructions">在远端设备打开 QuietDesk 的共享页面。扫描连接二维码，或复制连接邀请并在这里导入。</string>
+    <string name="zh_connect_secure">正在建立加密连接</string>
+    <string name="zh_connection_config_invalid">连接设置无效。</string>
+    <string name="zh_control_live">已生效 · 允许控制</string>
+    <string name="zh_control_paused">本机确认期间暂停远端控制</string>
+    <string name="zh_deny">拒绝</string>
+    <string name="zh_device_connected">%1$s 已连接</string>
+    <string name="zh_devices">设备</string>
+    <string name="zh_disconnect">断开连接</string>
+    <string name="zh_disconnect_detail">将结束与 %1$s 的远控会话。</string>
+    <string name="zh_disconnect_prompt">断开连接？</string>
+    <string name="zh_done">完成</string>
+    <string name="zh_edit_connection">编辑连接</string>
+    <string name="zh_end_remote">退出远控</string>
+    <string name="zh_frequent_devices">常用设备</string>
+    <string name="zh_how_connect">如何连接</string>
+    <string name="zh_id_verify">正在验证设备 ID 连接。</string>
+    <string name="zh_id_wait">等待对方确认</string>
+    <string name="zh_import_action">导入</string>
+    <string name="zh_import_invite">导入连接邀请</string>
+    <string name="zh_invite_contents">邀请内容</string>
+    <string name="zh_invite_invalid">连接邀请格式不正确</string>
+    <string name="zh_invite_unreadable">无法读取此连接邀请</string>
+    <string name="zh_language">语言</string>
+    <string name="zh_manual_entry">手动输入</string>
+    <string name="zh_mapping_request">同账号设备请求将 TCP 端口映射到本机 %1$s。</string>
+    <string name="zh_more_actions">更多操作</string>
+    <string name="zh_new_connection">新建连接</string>
+    <string name="zh_not_sharing">未共享</string>
+    <string name="zh_pairing_request">「%1$s」请求连接。\n校验号 %2$s\n请与主控端核对。号码一致时，双方分别确认。可在「连接信息」撤销此设备的授权。</string>
+    <string name="zh_paste_clipboard">从剪贴板粘贴</string>
+    <string name="zh_paste_connection_invite">粘贴连接邀请</string>
+    <string name="zh_paste_invite">粘贴邀请</string>
+    <string name="zh_port">端口</string>
+    <string name="zh_projection_denied">未授予屏幕录制权限，未开始共享</string>
+    <string name="zh_projection_unavailable">当前设备不支持屏幕共享（MediaProjection）</string>
+    <string name="zh_reconnect_wait">等待重新连接</string>
+    <string name="zh_reconnecting">连接中断，正在重连</string>
+    <string name="zh_recording_approved">已允许远端录制视频，可随时停止</string>
+    <string name="zh_recording_detail">对方将把屏幕视频保存在其设备上。你可以在共享页面或通知中停止录制。</string>
+    <string name="zh_recording_pending">远端请求录制视频，等待本机同意</string>
+    <string name="zh_recording_title">允许对方录制本次会话？</string>
+    <string name="zh_relay_unavailable">中继节点不可用</string>
+    <string name="zh_remote_connected">远端已连接</string>
+    <string name="zh_remote_control">远端控制</string>
+    <string name="zh_renew_approval">保存并连接时重新申请授权</string>
+    <string name="zh_request_ended">确认请求已结束</string>
+    <string name="zh_restricted_guide">受限设置指引</string>
+    <string name="zh_retry_attempt">正在尝试重新连接</string>
+    <string name="zh_retry_connect">重试连接</string>
+    <string name="zh_retry_now">立即重连</string>
+    <string name="zh_return_action">返回</string>
+    <string name="zh_revoke_summary">撤销系统摘要许可</string>
+    <string name="zh_same_account_request">同账号设备请求连接</string>
+    <string name="zh_save_connect">保存并连接</string>
+    <string name="zh_save_failed">无法保存连接信息</string>
+    <string name="zh_scan_accessible">扫码连接，在远端设备打开连接二维码</string>
+    <string name="zh_scan_connect">扫码连接</string>
+    <string name="zh_session_control">当前会话 · 允许控制</string>
+    <string name="zh_session_ended">连接已结束</string>
+    <string name="zh_session_start_failed">无法启动会话</string>
+    <string name="zh_session_view">当前会话 · 仅观看</string>
+    <string name="zh_settings">设置</string>
+    <string name="zh_share_audio">共享系统音频</string>
+    <string name="zh_share_screen">共享屏幕</string>
+    <string name="zh_share_this_device">共享这台 Android 设备</string>
+    <string name="zh_sharing">共享</string>
+    <string name="zh_sharing_now">正在共享</string>
+    <string name="zh_sharing_permissions">共享权限</string>
+    <string name="zh_show_qr">在远端设备打开连接二维码</string>
+    <string name="zh_start_error">启动异常</string>
+    <string name="zh_start_sharing">开始共享</string>
+    <string name="zh_stop_notification">立即停止共享</string>
+    <string name="zh_stop_recording">停止录制</string>
+    <string name="zh_stop_remote_recording">停止远端录制</string>
+    <string name="zh_stop_sharing">停止共享</string>
+    <string name="zh_system_language">跟随系统</string>
+    <string name="zh_team_control_request">团队设备「%1$s」（%2$s）请求连接桌面，此批准仅本次有效。</string>
+    <string name="zh_team_login_expired">团队会话登录已失效</string>
+    <string name="zh_team_request">团队设备请求连接</string>
+    <string name="zh_team_view_request">团队设备「%1$s」（%2$s）请求仅查看桌面，此批准仅本次有效。</string>
+    <string name="zh_trust_device">信任此设备</string>
+    <string name="zh_trust_help">仅授权远程桌面。以后可以在 ID 连接设置撤销信任。</string>
+    <string name="zh_verify_id">验证设备 ID 连接</string>
+    <string name="zh_view_only">远端控制已关闭 · 仅观看</string>
+    <string name="zh_view_only_help">当前只允许观看屏幕。要让远端操作，请在系统无障碍设置中启用 QuietDesk。</string>
+    <string name="zh_view_recording_request">查看录制请求</string>
+    <string name="zh_wait_remote">等待远端连接</string>
+    <string name="zh_wait_response">正在等待远端设备响应。</string>
+    <string name="zh_approval_incomplete">被控端未完成确认。</string>
+    <string name="zh_host_ended">被控端已结束本次连接</string>
+    <string name="zh_disconnect_device">断开当前设备</string>
+    <string name="zh_connection_denied">被控端拒绝了连接请求</string>
+    <string name="zh_bad_secret">验证码不正确，请向对方确认后重试。</string>
+    <string name="zh_sharing_notification">QuietDesk 正在共享此安卓屏幕</string>
+    <string name="zh_sharing_channel">QuietDesk 屏幕共享服务</string>
+    <string name="zh_pending_notification">有远端设备等待本机确认</string>
+    <string name="zh_viewer_control_notification">远端已连接：%1$s（允许控制）</string>
+    <string name="zh_viewer_only_notification">远端已连接：%1$s（仅观看）</string>
+    <string name="zh_wait_port">等待连接 · 端口 %1$d</string>
+    <string name="zh_preparing_sharing">正在准备屏幕共享监听…</string>
+    <string name="zh_view_only_label">仅观看</string>
+    <string name="zh_view_revoked">远端已停止观看许可</string>
+    <item type="string" name="device_name_optional">@string/zh_device_name_optional</item>
+    <string name="zh_device_name_optional">设备名称（选填）</string>
+    <item type="string" name="device_name_example">@string/zh_device_name_example</item>
+    <string name="zh_device_name_example">例如：工作室 Mac mini</string>
+    <item type="string" name="host_address">@string/zh_host_address</item>
+    <string name="zh_host_address">主机地址</string>
+    <item type="string" name="address_hint">@string/zh_address_hint</item>
+    <string name="zh_address_hint">IP 或域名</string>
+    <item type="string" name="code_hint">@string/zh_code_hint</item>
+    <string name="zh_code_hint">64 位十六进制</string>
+    <item type="string" name="pairing_code_optional">@string/zh_pairing_code_optional</item>
+    <string name="zh_pairing_code_optional">配对码（可选）</string>
+    <item type="string" name="show_pairing_code">@string/zh_show_pairing_code</item>
+    <string name="zh_show_pairing_code">显示配对码</string>
+    <item type="string" name="hide_pairing_code">@string/zh_hide_pairing_code</item>
+    <string name="zh_hide_pairing_code">隐藏配对码</string>
+    <item type="string" name="account_route_hint">@string/zh_account_route_hint</item>
+    <string name="zh_account_route_hint">账号设备会自动选择线路。</string>
+    <item type="string" name="connection_details">@string/zh_connection_details</item>
+    <string name="zh_connection_details">连接信息</string>
+    <item type="string" name="address_qr">@string/zh_address_qr</item>
+    <string name="zh_address_qr">地址与离线二维码</string>
+    <item type="string" name="copy_invitation">@string/zh_copy_invitation</item>
+    <string name="zh_copy_invitation">复制连接信息</string>
+    <item type="string" name="show_offline_qr">@string/zh_show_offline_qr</item>
+    <string name="zh_show_offline_qr">显示离线二维码</string>
 </resources>

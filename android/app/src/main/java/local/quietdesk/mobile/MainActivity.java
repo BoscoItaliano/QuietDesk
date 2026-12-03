@@ -106,6 +106,11 @@ public final class MainActivity extends Activity {
             snapshot -> runOnUiThread(this::refreshSharingStatus);
 
     @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         diagnosticExport.restore(savedInstanceState);
@@ -251,17 +256,17 @@ public final class MainActivity extends Activity {
 
         LinearLayout header = ui.brandHeader();
         if (CONNECT.equals(page)) {
-            ImageView help = ui.iconButton(Icon.HELP, "连接帮助");
+            ImageView help = ui.iconButton(Icon.HELP, getString(R.string.connect_help));
             help.setOnClickListener(view -> ui.alert()
-                    .setTitle("如何连接")
-                    .setMessage("在远端设备打开 QuietDesk 的共享页面。扫描连接二维码，或复制连接邀请并在这里导入。")
-                    .setPositiveButton("完成", null)
+                    .setTitle(getString(R.string.how_connect))
+                    .setMessage(getString(R.string.connect_instructions))
+                    .setPositiveButton(getString(R.string.done), null)
                     .show());
             header.addView(help, new LinearLayout.LayoutParams(dp(48), dp(48)));
             content.addView(header);
             buildConnectPage(content);
         } else if (DEVICES.equals(page)) {
-            ImageView add = ui.iconButton(Icon.PLUS, "新建连接");
+            ImageView add = ui.iconButton(Icon.PLUS, getString(R.string.new_connection));
             add.setOnClickListener(view -> openManualEditor());
             header.addView(add, new LinearLayout.LayoutParams(dp(48), dp(48)));
             content.addView(header);
@@ -284,30 +289,30 @@ public final class MainActivity extends Activity {
     }
 
     private void buildConnectPage(LinearLayout content) {
-        addSpaced(content, pageHeading("连接设备"), 10);
+        addSpaced(content, pageHeading(getString(R.string.connect_device)), 10);
         addSpaced(content, scanBanner(), 17);
 
         LinearLayout alternatives = ui.horizontal();
-        LinearLayout paste = smallAction(Icon.CLIPBOARD, "粘贴邀请");
+        LinearLayout paste = smallAction(Icon.CLIPBOARD, getString(R.string.paste_invite));
         paste.setOnClickListener(view -> showInvitationDialog(invitation -> showImportedConnection(invitation, "邀请")));
         LinearLayout.LayoutParams first = new LinearLayout.LayoutParams(0, WRAP, 1f);
         first.setMarginEnd(dp(8));
         alternatives.addView(paste, first);
 
-        LinearLayout manual = smallAction(Icon.EDIT, "手动输入");
+        LinearLayout manual = smallAction(Icon.EDIT, getString(R.string.manual_entry));
         manual.setOnClickListener(view -> openManualEditor());
         alternatives.addView(manual, new LinearLayout.LayoutParams(0, WRAP, 1f));
         addSpaced(content, alternatives, 10);
 
-        idConnectEntry = inlineButton("通过设备 ID 连接", Icon.CHEVRON);
+        idConnectEntry = inlineButton(getString(R.string.connect_id), Icon.CHEVRON);
         idConnectEntry.setOnClickListener(view -> showIDConnect(0, null));
         addSpaced(content, idConnectEntry, 8);
         idConnectReason = ui.text("", 12, ui.muted, false);
         addSpaced(content, idConnectReason, 4);
 
         LinearLayout title = ui.horizontal();
-        title.addView(sectionTitle("常用设备"), new LinearLayout.LayoutParams(0, WRAP, 1f));
-        Button seeAll = inlineButton("全部设备", Icon.CHEVRON);
+        title.addView(sectionTitle(getString(R.string.frequent_devices)), new LinearLayout.LayoutParams(0, WRAP, 1f));
+        Button seeAll = inlineButton(getString(R.string.all_devices), Icon.CHEVRON);
         seeAll.setOnClickListener(view -> selectPage(DEVICES));
         title.addView(seeAll, new LinearLayout.LayoutParams(WRAP, WRAP));
         addSpaced(content, title, 19);
@@ -338,15 +343,15 @@ public final class MainActivity extends Activity {
         int endReserve = getResources().getConfiguration().fontScale > 1.3f ? 16
                 : Math.min(136, Math.max(72, getResources().getConfiguration().screenWidthDp - 227));
         labels.setPaddingRelative(dp(16), dp(18), dp(endReserve), dp(18));
-        labels.addView(ui.text("扫码连接", 24, Color.WHITE, true), new LinearLayout.LayoutParams(MATCH, WRAP));
-        addSpaced(labels, ui.text("在远端设备打开连接二维码", 12, 0xFFF0F5FF, false), 6);
+        labels.addView(ui.text(getString(R.string.scan_connect), 24, Color.WHITE, true), new LinearLayout.LayoutParams(MATCH, WRAP));
+        addSpaced(labels, ui.text(getString(R.string.show_qr), 12, 0xFFF0F5FF, false), 6);
         ImageView arrow = ui.iconView(Icon.ARROW, 22, Color.WHITE);
         LinearLayout.LayoutParams arrowParams = new LinearLayout.LayoutParams(dp(22), dp(22));
         arrowParams.topMargin = dp(10);
         labels.addView(arrow, arrowParams);
         banner.addView(labels, new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.CENTER_VERTICAL));
 
-        makeButton(banner, "扫码连接，在远端设备打开连接二维码");
+        makeButton(banner, getString(R.string.scan_accessible));
         banner.setOnClickListener(view -> startQrScan());
         return banner;
     }
@@ -407,7 +412,7 @@ public final class MainActivity extends Activity {
     }
 
     private void buildSettingsPage(LinearLayout content) {
-        addSpaced(content, pageHeading("设置"), 10);
+        addSpaced(content, pageHeading(getString(R.string.settings)), 10);
         addSpaced(content, sectionTitle("网络"), 19);
 
         LinearLayout network = group();
@@ -429,8 +434,10 @@ public final class MainActivity extends Activity {
         lines.setVisibility(AccountManager.get(this).signedIn() ? View.VISIBLE : View.GONE);
         addSpaced(content, lines, 8);
 
-        addSpaced(content, sectionTitle("应用"), 22);
+        addSpaced(content, sectionTitle(getString(R.string.application)), 22);
         LinearLayout app = group();
+        addRow(app, detailRow(null, getString(R.string.language), null, ui.muted, Icon.CHEVRON,
+                v -> showLanguageOptions()));
         addRow(app, detailRow(Icon.MONITOR, "账号", null, ui.muted, Icon.CHEVRON,
                 v -> startActivity(new Intent(this, AccountActivity.class))));
         addRow(app, detailRow(Icon.UPDATE, "检查更新", null,
@@ -441,6 +448,21 @@ public final class MainActivity extends Activity {
     }
 
     @SuppressWarnings("deprecation")
+    private void showLanguageOptions() {
+        String[] tags = {"", "zh-CN", "en"};
+        String selected = AppLanguage.choice(this);
+        int checked = java.util.Arrays.asList(tags).indexOf(selected);
+        ui.alert().setTitle(R.string.language)
+                .setSingleChoiceItems(new String[]{getString(R.string.system_language), "简体中文", "English"},
+                        checked, (dialog, position) -> {
+                            dialog.dismiss();
+                            if (!tags[position].equals(selected)) {
+                                AppLanguage.set(this, tags[position]);
+                                if (android.os.Build.VERSION.SDK_INT < 33) recreate();
+                            }
+                        }).setNegativeButton(R.string.cancel, null).show();
+    }
+
     private void startQrScan() {
         startActivityForResult(new Intent(this, QrScannerActivity.class), REQ_QR_SCAN);
     }
@@ -518,7 +540,7 @@ public final class MainActivity extends Activity {
         JSONObject state = AccountManager.get(this).state();
         boolean active = "loggedIn".equals(state.optString("phase"));
         accountSection.setVisibility(active ? View.VISIBLE : View.GONE);
-        if (devicesHeading != null) devicesHeading.setText(active ? "设备" : "我的设备");
+        if (devicesHeading != null) devicesHeading.setText(active ? getString(R.string.devices) : "我的设备");
         if (!active || directory == null) return merged;
         addSpaced(accountSection, sectionTitle("我的设备 · 个人空间"), 14);
         Button teams = ui.button("团队设备", false);
@@ -664,7 +686,7 @@ public final class MainActivity extends Activity {
     private void showDeviceActions(DeviceRecord record) {
         List<String> labels = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
-        labels.add("编辑连接");
+        labels.add(getString(R.string.edit_connection));
         actions.add(() -> {
             String code = store.secrets.loadPairingCode(record.id);
             showConnectionEditor(record.id, record.name, record.address, record.port, code, record.tcpOnly,
@@ -901,8 +923,8 @@ public final class MainActivity extends Activity {
         save.setText("保存为设备记录");
         save.setChecked(record != null);
         addSpaced(content, save, 8);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("通过设备 ID 连接").setView(content)
-                .setNegativeButton("取消", null).setPositiveButton("连接", null).create();
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(getString(R.string.connect_id)).setView(content)
+                .setNegativeButton(getString(R.string.cancel), null).setPositiveButton(getString(R.string.connect), null).create();
         dialog.setOnDismissListener(ignored -> secret.getText().clear());
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String unavailable = idConnectUnavailable();
@@ -959,7 +981,7 @@ public final class MainActivity extends Activity {
                     store.remove(rec.id);
                     renderLists();
                 })
-                .setNegativeButton("取消", null)
+                .setNegativeButton(getString(R.string.cancel), null)
                 .show();
     }
 
@@ -979,15 +1001,15 @@ public final class MainActivity extends Activity {
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         input.setSaveEnabled(false);
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        addSpaced(form, field("邀请内容", input), 6);
+        addSpaced(form, field(getString(R.string.invite_contents), input), 6);
 
-        Button paste = inlineButton("从剪贴板粘贴", Icon.CLIPBOARD);
+        Button paste = inlineButton(getString(R.string.paste_clipboard), Icon.CLIPBOARD);
         paste.setOnClickListener(view -> {
             android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
             android.content.ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
             CharSequence text = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).getText();
             if (text == null || text.length() == 0) {
-                input.setError("剪贴板中没有连接邀请");
+                input.setError(getString(R.string.clipboard_empty));
             } else {
                 input.setText(text);
                 input.setSelection(input.length());
@@ -996,22 +1018,22 @@ public final class MainActivity extends Activity {
         addSpaced(form, paste, 3);
 
         AlertDialog dialog = ui.alert()
-                .setTitle("粘贴连接邀请")
+                .setTitle(getString(R.string.paste_connection_invite))
                 .setView(form)
-                .setPositiveButton("导入", null)
-                .setNegativeButton("取消", null)
+                .setPositiveButton(getString(R.string.import_action), null)
+                .setNegativeButton(getString(R.string.cancel), null)
                 .create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             Invitation invitation;
             try {
                 JSONObject parsed = new JSONObject(NativeBridge.parseInvitation(input.getText().toString()));
                 if (!parsed.optBoolean("ok")) {
-                    input.setError("连接邀请格式不正确");
+                    input.setError(getString(R.string.invite_invalid));
                     return;
                 }
                 invitation = new Invitation(parsed.getString("address"), parsed.getInt("port"), parsed.getString("code"));
             } catch (Exception error) {
-                input.setError("无法读取此连接邀请");
+                input.setError(getString(R.string.invite_unreadable));
                 return;
             }
             dialog.dismiss();
@@ -1059,11 +1081,11 @@ public final class MainActivity extends Activity {
         LinearLayout toolbar = ui.horizontal();
         toolbar.setPadding(dp(12), 0, dp(12), 0);
         toolbar.setMinimumHeight(dp(54));
-        ImageView back = ui.iconButton(Icon.BACK, "返回");
+        ImageView back = ui.iconButton(Icon.BACK, getString(R.string.return_action));
         back.setOnClickListener(view -> dialog.dismiss());
         toolbar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
         toolbar.addView(new View(this), new LinearLayout.LayoutParams(0, 0, 1f));
-        ImageView importInvite = ui.iconButton(Icon.CLIPBOARD, "导入连接邀请");
+        ImageView importInvite = ui.iconButton(Icon.CLIPBOARD, getString(R.string.import_invite));
         toolbar.addView(importInvite, new LinearLayout.LayoutParams(dp(48), dp(48)));
         root.addView(toolbar, new LinearLayout.LayoutParams(MATCH, WRAP));
 
@@ -1077,7 +1099,7 @@ public final class MainActivity extends Activity {
                 WRAP, Gravity.CENTER_HORIZONTAL));
         root.addView(formScroll, new LinearLayout.LayoutParams(MATCH, 0, 1f));
 
-        String title = importedFrom != null ? "确认连接信息" : editingId == null ? "新建连接" : "编辑连接";
+        String title = importedFrom != null ? getString(R.string.confirm_connection) : editingId == null ? getString(R.string.new_connection) : getString(R.string.edit_connection);
         form.addView(pageHeading(title), new LinearLayout.LayoutParams(MATCH, WRAP));
         if (importedFrom != null) {
             LinearLayout imported = ui.horizontal();
@@ -1088,11 +1110,11 @@ public final class MainActivity extends Activity {
             addSpaced(form, imported, 14);
         }
 
-        EditText name = ui.input("例如：工作室 Mac mini", orEmpty(initialName),
+        EditText name = ui.input(getString(R.string.device_name_example), orEmpty(initialName),
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        addSpaced(form, field("设备名称（选填）", name), 19);
+        addSpaced(form, field(getString(R.string.device_name_optional), name), 19);
 
-        EditText address = ui.input("IP 或域名", orEmpty(initialAddress),
+        EditText address = ui.input(getString(R.string.address_hint), orEmpty(initialAddress),
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         EditText port = ui.input("5908", String.valueOf(initialPort > 0 ? initialPort : 5908), InputType.TYPE_CLASS_NUMBER);
 
@@ -1100,12 +1122,12 @@ public final class MainActivity extends Activity {
         target.setGravity(Gravity.TOP);
         LinearLayout.LayoutParams addressWidth = new LinearLayout.LayoutParams(0, WRAP, 1f);
         addressWidth.setMarginEnd(dp(8));
-        target.addView(field("主机地址", address), addressWidth);
-        View portField = field("端口", port);
+        target.addView(field(getString(R.string.host_address), address), addressWidth);
+        View portField = field(getString(R.string.port), port);
         target.addView(portField, new LinearLayout.LayoutParams(dp(92), WRAP));
         addSpaced(form, target, 12);
 
-        EditText code = ui.input("64 位十六进制", orEmpty(initialCode),
+        EditText code = ui.input(getString(R.string.code_hint), orEmpty(initialCode),
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         code.setSaveEnabled(false);
         code.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
@@ -1113,25 +1135,25 @@ public final class MainActivity extends Activity {
 
         FrameLayout codeRow = new FrameLayout(this);
         codeRow.addView(code, new FrameLayout.LayoutParams(MATCH, WRAP));
-        ImageView reveal = ui.iconButton(Icon.EYE, "显示配对码");
+        ImageView reveal = ui.iconButton(Icon.EYE, getString(R.string.show_pairing_code));
         reveal.setOnClickListener(view -> {
             boolean hidden = code.getTransformationMethod() instanceof PasswordTransformationMethod;
             int selection = code.getSelectionEnd();
             code.setTransformationMethod(hidden ? null : PasswordTransformationMethod.getInstance());
             if (selection >= 0) code.setSelection(selection);
-            reveal.setContentDescription(hidden ? "隐藏配对码" : "显示配对码");
+            reveal.setContentDescription(hidden ? getString(R.string.hide_pairing_code) : getString(R.string.show_pairing_code));
             reveal.setImageDrawable(ui.icon(hidden ? Icon.EYE_OFF : Icon.EYE, 20, ui.brand));
         });
         codeRow.addView(reveal, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END | Gravity.CENTER_VERTICAL));
-        View codeField = field("配对码（可选）", code, codeRow);
-        View codeHint = ui.text("留空时由对方在被控设备上确认。同意后，此设备可直接连接。", 12, ui.muted, false);
-        View accountHint = ui.text("账号设备会自动选择线路。", 12, ui.muted, false);
+        View codeField = field(getString(R.string.pairing_code_optional), code, codeRow);
+        View codeHint = ui.text(getString(R.string.approval_hint), 12, ui.muted, false);
+        View accountHint = ui.text(getString(R.string.account_route_hint), 12, ui.muted, false);
         addSpaced(form, codeField, 12);
         addSpaced(form, codeHint, 4);
         addSpaced(form, accountHint, 4);
         CheckBox resetApproval = new CheckBox(this);
         if (editingId != null && store.secrets.loadApprovedConnection(editingId) != null) {
-            resetApproval.setText("保存并连接时重新申请授权");
+            resetApproval.setText(getString(R.string.renew_approval));
             resetApproval.setTextColor(ui.text);
             addSpaced(form, resetApproval, 5);
         }
@@ -1141,7 +1163,7 @@ public final class MainActivity extends Activity {
             port.setText(String.valueOf(invitation.port));
             code.setText(invitation.code);
             code.setTransformationMethod(PasswordTransformationMethod.getInstance());
-            reveal.setContentDescription("显示配对码");
+            reveal.setContentDescription(getString(R.string.show_pairing_code));
             reveal.setImageDrawable(ui.icon(Icon.EYE, 20, ui.brand));
             if (name.getText().toString().trim().isEmpty()) name.setText(invitation.address);
         }));
@@ -1243,7 +1265,7 @@ public final class MainActivity extends Activity {
         LinearLayout footer = ui.vertical();
         footer.setBackgroundColor(ui.page);
         footer.setPadding(dp(20), dp(8), dp(20), dp(15));
-        Button save = ui.button("保存并连接", true);
+        Button save = ui.button(getString(R.string.save_connect), true);
         footer.addView(save, new LinearLayout.LayoutParams(MATCH, WRAP));
         root.addView(footer, new LinearLayout.LayoutParams(MATCH, WRAP));
         save.setOnClickListener(view -> {
@@ -1278,7 +1300,7 @@ public final class MainActivity extends Activity {
             } catch (NumberFormatException invalidPort) {
                 error.setText("端口号格式无效");
             } catch (Exception invalidRecord) {
-                error.setText(invalidRecord.getMessage() == null ? "无法保存连接信息" : invalidRecord.getMessage());
+                error.setText(invalidRecord.getMessage() == null ? getString(R.string.save_failed) : invalidRecord.getMessage());
             }
             error.setVisibility(View.VISIBLE);
             formScroll.post(() -> formScroll.smoothScrollTo(0, error.getBottom()));
@@ -1371,7 +1393,7 @@ public final class MainActivity extends Activity {
                         Toast.makeText(this, "已删除中继节点", Toast.LENGTH_SHORT).show();
                     }
                 })
-                .setNegativeButton("返回", null)
+                .setNegativeButton(getString(R.string.return_action), null)
                 .show();
     }
 
@@ -1490,7 +1512,7 @@ public final class MainActivity extends Activity {
                                     pinnedFp[0] = fp;
                                     fingerprintView.setText("已固定叶证书 SHA-256：\n" + fp);
                                 })
-                                .setNegativeButton("取消", null)
+                                .setNegativeButton(getString(R.string.cancel), null)
                                 .show());
                     } else {
                         final String err = res.optString("error", "证书探测失败");
@@ -1509,7 +1531,7 @@ public final class MainActivity extends Activity {
                 .setTitle(existing == null ? "添加中继节点" : "编辑中继节点")
                 .setView(scroll)
                 .setPositiveButton("保存", null)
-                .setNegativeButton("取消", null)
+                .setNegativeButton(getString(R.string.cancel), null)
                 .create();
 
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {

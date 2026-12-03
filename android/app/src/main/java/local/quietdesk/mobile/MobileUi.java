@@ -168,7 +168,7 @@ public final class MobileUi {
 
     public LinearLayout bar(String selected, Consumer<String> select) {
         String[] keys = {"connect", "devices", "share", "settings"};
-        String[] labels = {"连接", "设备", "共享", "设置"};
+        String[] labels = {activity.getString(R.string.connect), activity.getString(R.string.devices), activity.getString(R.string.sharing), activity.getString(R.string.settings)};
         Icon[] marks = {Icon.LINK, Icon.MONITOR, Icon.SHARE, Icon.SETTINGS};
         LinearLayout bar = horizontal();
         bar.setGravity(Gravity.FILL);
@@ -209,9 +209,9 @@ public final class MobileUi {
         LinearLayout tab = bar.findViewWithTag("share");
         if (tab == null || tab.isSelected()) return;
         TextView label = (TextView) tab.getChildAt(1);
-        label.setText(sharing ? "共享中" : "共享");
+        label.setText(sharing ? activity.getString(R.string.sharing_now) : activity.getString(R.string.sharing));
         label.setTextColor(sharing ? success : muted);
-        tab.setContentDescription(sharing ? "共享，正在共享本机屏幕" : "共享");
+        tab.setContentDescription(sharing ? activity.getString(R.string.sharing_now) : activity.getString(R.string.sharing));
     }
 
     public AlertDialog.Builder alert() {

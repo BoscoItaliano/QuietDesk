@@ -211,11 +211,14 @@ final class SessionWidgets {
         LinearLayout tile = column(context);
         tile.setGravity(Gravity.CENTER);
         tile.setSelected(selected);
+        tile.setFocusable(true);
+        tile.setContentDescription(label);
         tile.setBackground(shape(context, selected ? SessionPalette.ACCENT : SessionPalette.CARD, 12));
         tile.addView(icon(context, resource, SessionPalette.LABEL),
                 new LinearLayout.LayoutParams(dp(context, 27), dp(context, 27)));
         TextView text = text(context, label, 14, SessionPalette.LABEL, false);
         text.setGravity(Gravity.CENTER);
+        text.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.topMargin = dp(context, 6);
         tile.addView(text, lp);
