@@ -1,6 +1,8 @@
 import AppKit
 import CoreVideo
+import Darwin
 import Foundation
+import MachO.dyld.utils
 import Network
 import QuietDeskCore
 
@@ -12,51 +14,119 @@ enum MacAssistanceChecks {
         case "viewer": try await viewer()
         case "viewer-without-permissions": try await viewer(supportsPermissions: false)
         case "approved-app":
-            try await approvedApp(at: URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true))
+            try await approvedApp(at: URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true),
+                                  changedSliceAt: URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true),
+                                  thinAt: URL(fileURLWithPath: CommandLine.arguments[4], isDirectory: true))
         default: try await guest()
         }
     }
 
-    private static func approvedApp(at url: URL) async throws {
-        let application = try ApprovedApplication(at: url)
+    private static func approvedApp(at url: URL, changedSliceAt variant: URL, thinAt thin: URL) async throws {
+        let application = try await ApprovedApplication(at: url)
+        let copy = try copyApp(at: url, into: "second-installation")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        let registeredCopy = try await ApprovedApplication(at: copy)
+        let other = try await registeredCopy.launch()
+        defer { other.terminate() }
+
         let running = try await application.launch()
         defer { running.terminate() }
         let id = application.bundleID
         let pid = running.processIdentifier
+        try require(running.bundleURL?.path == url.path)
+        try require(other.bundleIdentifier == id && other.processIdentifier != pid && !other.isTerminated)
+        let reopened = try await application.launch()
+        try require(reopened == running)
         try require(application.matchesWindowOwner(bundleID: id, pid: pid, applicationPID: pid))
         try require(!application.matchesWindowOwner(bundleID: id, pid: pid + 1, applicationPID: pid))
         try require(!application.matchesWindowOwner(bundleID: "local.quietdesk.checks.other-app", pid: pid, applicationPID: pid))
         try require(!application.matchesWindowOwner(bundleID: nil, pid: nil, applicationPID: pid))
+        try await expectInvalidApp { try await registeredCopy.validateRunning(running) }
 
-        let changed = url.deletingLastPathComponent().appendingPathComponent("changed", isDirectory: true)
-        try FileManager.default.createDirectory(at: changed, withIntermediateDirectories: true)
-        let copy = changed.appendingPathComponent(url.lastPathComponent)
-        try FileManager.default.copyItem(at: url, to: copy)
-        defer { try? FileManager.default.removeItem(at: copy) }
-        let registeredCopy = try ApprovedApplication(at: copy)
-        do {
-            try registeredCopy.validateRunning(running)
-            fatalError("Accepted an instance at a different URL with the same name and bundle ID")
-        } catch is DeskError {}
-        let plist = copy.appendingPathComponent("Contents/Info.plist")
+        let malformed = try copyApp(at: url, into: "invalid-non-native-slice")
+        defer { try? FileManager.default.removeItem(at: malformed) }
+        let executablePath = "Contents/MacOS/ApprovedAppFixture"
+        let malformedExecutable = malformed.appendingPathComponent(executablePath)
+        var nonNativeOffset: Int?
+        let parsed = macho_for_each_slice(malformedExecutable.path) { header, offset, _, _ in
+            if Int(header.pointee.cputype) != running.executableArchitecture {
+                nonNativeOffset = Int(offset)
+            }
+        }
+        try require(parsed == 0)
+        guard let nonNativeOffset else { throw DeskError.invalid("Fixture lacks a non-native slice") }
+        let file = try FileHandle(forUpdating: malformedExecutable)
+        let reservedField = UInt64(nonNativeOffset + MemoryLayout<mach_header_64>.size - MemoryLayout<UInt32>.size)
+        try file.seek(toOffset: reservedField)
+        guard let byte = try file.read(upToCount: 1)?.first else { throw DeskError.invalid("Fixture slice is truncated") }
+        try file.seek(toOffset: reservedField)
+        try file.write(contentsOf: Data([byte ^ 1]))
+        try file.close()
+        try await expectInvalidApp { _ = try await ApprovedApplication(at: malformed) }
+
+        let current = copy.appendingPathComponent(executablePath)
+        let replacement = variant.appendingPathComponent(executablePath)
+        let staged = copy.deletingLastPathComponent().appendingPathComponent("replacement-executable")
+        try FileManager.default.copyItem(at: replacement, to: staged)
+        try require(rename(staged.path, current.path) == 0)
+        _ = try await ApprovedApplication(at: copy)
+        try await expectInvalidApp { try await registeredCopy.validateRegistration() }
+        try require(!other.isTerminated)
+        try await expectInvalidApp { try await registeredCopy.validateRunning(other) }
+        try await stopFixture(other)
+
+        let changedResource = try copyApp(at: url, into: "changed-resource")
+        defer { try? FileManager.default.removeItem(at: changedResource) }
+        let originallySigned = try await ApprovedApplication(at: changedResource)
+        let plist = changedResource.appendingPathComponent("Contents/Info.plist")
         var contents = try Data(contentsOf: plist)
         contents.append(10)
         try contents.write(to: plist)
+        try await expectInvalidApp { try await originallySigned.validateRegistration() }
+
+        let thinApp = try await ApprovedApplication(at: thin)
+        let cancelled = Task { @MainActor in
+            _ = try await thinApp.launch()
+        }
+        cancelled.cancel()
         do {
-            try registeredCopy.validateRegistration()
-            fatalError("Accepted changed signed content")
-        } catch is DeskError {}
-        try require(running.terminate())
+            try await cancelled.value
+            throw DeskError.invalid("Accepted a canceled launch")
+        } catch is CancellationError {}
+        try require(NSRunningApplication.runningApplications(withBundleIdentifier: id).allSatisfy { $0.bundleURL?.path != thin.path })
+
+        let thinRunning = try await thinApp.launch()
+        defer { thinRunning.terminate() }
+        try await thinApp.validateRunning(thinRunning)
+        try await stopFixture(running)
+        try await expectInvalidApp { try await application.validateRunning(running) }
+        emit("approved-app registered installation, Universal slices, native and thin launch, exit and cancellation passed")
+    }
+
+    private static func copyApp(at url: URL, into directory: String) throws -> URL {
+        let parent = url.deletingLastPathComponent().appendingPathComponent(directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let copy = parent.appendingPathComponent(url.lastPathComponent)
+        try FileManager.default.copyItem(at: url, to: copy)
+        return copy
+    }
+
+    private static func stopFixture(_ app: NSRunningApplication) async throws {
+        try require(app.terminate())
         for _ in 0..<40 {
-            if running.isTerminated { break }
+            if app.isTerminated { return }
             try await Task.sleep(for: .milliseconds(50))
         }
-        try require(running.isTerminated)
+        throw DeskError.invalid("Fixture did not exit")
+    }
+
+    private static func expectInvalidApp(_ operation: () async throws -> Void) async throws {
         do {
-            try application.validateRunning(running)
-            fatalError("Accepted a terminated process")
-        } catch is DeskError {}
-        emit("approved-app identity, native launch and exit passed")
+            try await operation()
+        } catch DeskError.invalid {
+            return
+        }
+        throw DeskError.invalid("Accepted an invalid package or process")
     }
 
     private static func guest() async throws {
@@ -129,7 +199,7 @@ enum MacAssistanceChecks {
             case "choose-window": session.chooseWindow()
             case "open-approved-app":
                 let fixture = ProcessInfo.processInfo.environment["QUIETDESK_ASSIST_TEST_APPROVED_APP"]!
-                session.chooseWindow(opening: try ApprovedApplication(at: URL(fileURLWithPath: fixture, isDirectory: true)))
+                session.chooseWindow(opening: try await ApprovedApplication(at: URL(fileURLWithPath: fixture, isDirectory: true)))
             case "select-window":
                 selection?.resume()
                 selection = nil

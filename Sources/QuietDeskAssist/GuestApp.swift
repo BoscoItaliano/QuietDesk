@@ -150,7 +150,7 @@ private final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         do {
             let filter = try await picker.select(onEnd: onEnd)
             try Task.checkCancellation()
-            var validateWindow: (() throws -> Void)?
+            var validateWindow: (() async throws -> Void)?
             if #available(macOS 15.2, *), let app, let launched {
                 let windows = filter.includedWindows
                 guard windows.count == 1, let window = windows.first,
@@ -160,7 +160,7 @@ private final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                     throw DeskError.invalid("所选窗口不属于刚打开的 App，协助已结束")
                 }
                 validateWindow = {
-                    try app.validateRunning(launched)
+                    try await app.validateRunning(launched)
                     let entries = CGWindowListCopyWindowInfo(.optionIncludingWindow, window.windowID) as? [[String: Any]]
                     guard entries?.contains(where: {
                         $0[kCGWindowNumber as String] as? CGWindowID == window.windowID &&
@@ -169,14 +169,14 @@ private final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                         throw DeskError.invalid("所选窗口已关闭或不可用，协助已结束")
                     }
                 }
-                try validateWindow?()
+                try await validateWindow?()
             }
             let settings = StreamSettings()
             let plan = try ScreenStreamer.prepareSelectedWindow(filter: filter, settings: settings)
             let streamer = ScreenStreamer()
             let hello = Self.hello(name: "QuietDesk 单窗口协助", plan: plan, settings: settings)
             return GuestSession.Desktop(hello: hello, start: { send, end in
-                try validateWindow?()
+                try await validateWindow?()
                 streamer.onFrame = send
                 streamer.onError = end
                 try await streamer.start(plan, includesCursor: false)
@@ -236,6 +236,7 @@ private struct GuestView: View {
     @State private var code = ""
     @State private var approvedApp: ApprovedApplication?
     @State private var registrationError: String?
+    @State private var registrationTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -352,6 +353,7 @@ private struct GuestView: View {
                 Button(approvedApp == nil ? "登记本机 App…" : "更换已登记的 App…", action: registerApp)
                 if approvedApp != nil {
                     Button("移除登记") {
+                        registrationTask?.cancel()
                         approvedApp = nil
                         registrationError = nil
                     }
@@ -365,17 +367,24 @@ private struct GuestView: View {
 
     private func registerApp() {
         guard let window = NSApp.keyWindow else { return }
+        registrationTask?.cancel()
+        registrationError = nil
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.applicationBundle]
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         panel.prompt = "登记"
         panel.beginSheetModal(for: window) { response in
             guard response == .OK, let url = panel.url else { return }
-            do {
-                approvedApp = try ApprovedApplication(at: url)
-                registrationError = nil
-            } catch {
-                registrationError = error.localizedDescription
+            registrationTask = Task { @MainActor in
+                do {
+                    registrationError = "正在核对 App 签名…"
+                    let registered = try await ApprovedApplication(at: url)
+                    try Task.checkCancellation()
+                    approvedApp = registered
+                    registrationError = nil
+                } catch {
+                    if !Task.isCancelled { registrationError = error.localizedDescription }
+                }
             }
         }
     }
