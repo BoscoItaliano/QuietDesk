@@ -179,6 +179,7 @@ class PathClassificationTests(unittest.TestCase):
             "AppChecks/AppChecks.swift",
             "scripts/tests/test_version.py",
             "scripts/run-video-checks.sh",
+            "scripts/run-windows-account-failover-check.sh",
             "scripts/run-quality-preset-media-checks.py",
             "scripts/release-changes.py",
             ".github/workflows/ci.yml",
