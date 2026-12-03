@@ -9,6 +9,7 @@ import (
 	"quietdesk/server/internal/keys"
 	"quietdesk/server/internal/lines"
 	"quietdesk/server/internal/mail"
+	"quietdesk/server/internal/organizations"
 	"quietdesk/server/internal/secret"
 	"quietdesk/server/internal/store"
 )
@@ -39,7 +40,7 @@ func rewrap(ctx context.Context, db *sql.DB, current *secret.Cipher, newKeyFile 
 	}
 	return store.Transaction(ctx, db, func(tx *sql.Tx) error {
 		for _, wrap := range []func(context.Context, *sql.Tx, *secret.Cipher, *secret.Cipher) error{
-			keys.Rewrap, accounts.Rewrap, lines.Rewrap, mail.Rewrap, rewrapOperationsSecrets,
+			keys.Rewrap, accounts.Rewrap, lines.Rewrap, mail.Rewrap, rewrapOperationsSecrets, organizations.RewrapWebhooks,
 		} {
 			if err := wrap(ctx, tx, current, next); err != nil {
 				return err

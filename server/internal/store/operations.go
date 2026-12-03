@@ -36,6 +36,7 @@ type SnapshotVerifier func(context.Context, *sql.DB) error
 const (
 	organizationManagementTokenSchemaVersion = 25
 	helpdeskSchemaVersion                    = 28
+	organizationWebhookSchemaVersion         = 29
 )
 
 // Backup opens the current schema without triggering a migration.
@@ -211,6 +212,11 @@ func revokeRestoredOrganizationCredentials(ctx context.Context, name string, ver
 				WHERE ended_at IS NULL;
 			UPDATE assist_invites SET state='revoked',reason='participant_revoked',closed_at=unixepoch()
 				WHERE helpdesk_ticket<>'' AND closed_at IS NULL;`)
+		if err != nil || version < organizationWebhookSchemaVersion {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE organization_webhooks SET revoked_at=unixepoch(),signing_key=NULL
+            WHERE revoked_at IS NULL`)
 		return err
 	})
 }

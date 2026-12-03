@@ -10,6 +10,7 @@ import (
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/clock"
 	"quietdesk/server/internal/presence"
+	"quietdesk/server/internal/secret"
 	"quietdesk/server/internal/store"
 )
 
@@ -18,6 +19,7 @@ type Service struct {
 	Clock    clock.Clock
 	Audit    audit.Log
 	Presence *presence.Service
+	Cipher   *secret.Cipher
 }
 
 // Principal resolves active membership and the current authorization revision in the caller's snapshot.
