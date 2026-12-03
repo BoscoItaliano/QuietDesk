@@ -62,6 +62,10 @@ struct MacHostSessionToolsControls: View {
     @ObservedObject var tools: MacHostSessionTools
 
     var body: some View {
+        if tools.mayAllowScreenshot {
+            Toggle("允许对方在本次会话保存截图", isOn: Binding(get: { tools.screenshotAllowed },
+                                                             set: tools.setScreenshotAllowed))
+        }
         if tools.hasChat {
             SessionChatControls(localConsent: tools.localChatConsent, peerConsent: tools.peerChatConsent,
                                 transcript: tools.transcript, consent: tools.setChatConsent, send: tools.sendChat)
@@ -106,7 +110,7 @@ struct MacViewerSessionToolsControls: View {
             (.view, "观看"), (.input, "键鼠输入"), (.clipboardToHost, "发送剪贴板"),
             (.clipboardToViewer, "接收剪贴板"), (.filesToHost, "发送文件"),
             (.filesToViewer, "接收文件"), (.chat, "请求聊天"), (.systemSummary, "获取系统摘要"),
-            (.recording, "请求录制"), (.power, "电源操作")
+            (.recording, "请求录制"), (.screenshot, "保存截图"), (.power, "电源操作")
         ]
         let allowed = labels.compactMap { grants.contains($0.0) ? $0.1 : nil }
         return allowed.isEmpty ? "暂无已授予权限" : allowed.joined(separator: "、")

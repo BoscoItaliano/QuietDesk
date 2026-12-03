@@ -794,7 +794,7 @@ struct SessionControlsView: View {
             case .fullScreen: close(); model.toggleFullScreen()
             case .sendText: model.pushClipboard()
             case .receiveText: model.pullClipboard()
-            case .captureFrame: model.copyRemoteFrame()
+            case .captureFrame: model.saveRemoteScreenshot()
             case .keyboard: model.refreshPermissions(checkScreenCapture: true, retryCapsLock: true)
             case .portMapping: openPortMapping()
             case .fileTransfer: close(); openFileTransfer()

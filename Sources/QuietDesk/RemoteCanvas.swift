@@ -554,6 +554,27 @@ final class RemoteCanvas: NSView {
         if displayWindowReady, #available(macOS 14.4, *) { collaboration?.setCanvas(state.canvasGeneration ?? 0) }
     }
 
+    private var screenshotCandidates: [(frame: CVPixelBuffer, enqueuedAt: TimeInterval)] = []
+
+    func confirmedScreenshotFrame() -> CVPixelBuffer? {
+        guard #available(macOS 14.4, *), displayWindowReady, !isHiddenOrHasHiddenAncestor,
+              window?.isKeyWindow == true, window?.isVisible == true, window?.isMiniaturized == false,
+              videoLayer.status == .rendering,
+              let presented = videoLayer.sampleBufferRenderer.displayedPixelBuffer() else { return nil }
+        let now = SessionClock.uptime
+        return screenshotCandidates.contains {
+            now - $0.enqueuedAt < 3 && Self.matchesSurface($0.frame, presented)
+        } ? presented : nil
+    }
+
+    private static func matchesSurface(_ candidate: CVPixelBuffer, _ presented: CVPixelBuffer) -> Bool {
+        if candidate === presented { return true }
+        guard let first = CVPixelBufferGetIOSurface(candidate), let second = CVPixelBufferGetIOSurface(presented) else {
+            return false
+        }
+        return IOSurfaceGetID(first.takeUnretainedValue()) == IOSurfaceGetID(second.takeUnretainedValue())
+    }
+
     struct DisplayPreview {
         let frame: CVPixelBuffer
         let stream: MediaStreamID
@@ -573,12 +594,7 @@ final class RemoteCanvas: NSView {
     private func displayedPreviewCandidate(width: Int, height: Int) -> CVPixelBuffer? {
         guard let frame = videoLayer.sampleBufferRenderer.displayedPixelBuffer(),
               CVPixelBufferGetWidth(frame) == width, CVPixelBufferGetHeight(frame) == height else { return nil }
-        let surface = CVPixelBufferGetIOSurface(frame).map { IOSurfaceGetID($0.takeUnretainedValue()) }
-        return annotationDisplayCandidates.contains { candidate in
-            candidate === frame || surface.map { id in
-                CVPixelBufferGetIOSurface(candidate).map { IOSurfaceGetID($0.takeUnretainedValue()) } == id
-            } == true
-        } ? frame : nil
+        return annotationDisplayCandidates.contains { Self.matchesSurface($0, frame) } ? frame : nil
     }
 
     private var waitingForAnnotationPresentation: Bool {
@@ -1217,6 +1233,7 @@ final class RemoteCanvas: NSView {
                            makeDecoder: (PerformanceDiagnostics?) -> MediaCanvasDecoding = { VideoDecoder(diagnostics: $0) }) -> (VideoPacket, @escaping () -> Void) -> Void {
         mediaReceiverID = nil
         displayStream = nil
+        screenshotCandidates.removeAll()
         annotationDisplayCandidates.removeAll()
         provedAnnotationGeometry = nil
         collaboration?.setCanvas(0)
@@ -1268,6 +1285,7 @@ final class RemoteCanvas: NSView {
             guard let self, self.mediaReceiverID == token, self.displayStream != stream else { return }
             self.displayStream = stream
             self.annotationPrevious = nil
+            self.screenshotCandidates.removeAll()
             self.annotationDisplayCandidates.removeAll()
             self.provedAnnotationGeometry = nil
             if self.requiresDisplayWindowBinding { self.videoLayer.flushAndRemoveImage() }
@@ -1279,6 +1297,7 @@ final class RemoteCanvas: NSView {
                 self.decoder.stop()
                 self.mailbox.stopDiagnostics()
                 self.cancelDisplayReadiness()
+                self.screenshotCandidates.removeAll()
                 self.videoLayer.flush()
                 self.displayedFrame = nil
                 self.formatCache.reset()
@@ -1378,6 +1397,8 @@ final class RemoteCanvas: NSView {
             refreshCursorImage(forcePublish: true)
         }
         videoLayer.enqueue(sample)
+        screenshotCandidates.append((image, SessionClock.uptime))
+        if screenshotCandidates.count > 4 { screenshotCandidates.removeFirst() }
         displayedFrame = image
         if (requiresDisplayWindowBinding || annotationDeclaration != nil || collaboration?.surfaceAvailable == true), displayStream != nil {
             if let last = annotationDisplayCandidates.last,
@@ -1424,6 +1445,7 @@ final class RemoteCanvas: NSView {
         annotationDeclaration = nil
         confirmedDisplayWindowSelection = false
         updateDisplayWindowCover()
+        screenshotCandidates.removeAll()
         annotationDisplayCandidates.removeAll()
         provedAnnotationGeometry = nil
         annotationPrevious = nil

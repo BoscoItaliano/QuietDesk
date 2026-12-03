@@ -3,6 +3,10 @@ import QuietDeskCore
 
 @MainActor
 final class MacHostSessionTools: ObservableObject {
+    @Published private(set) var mayAllowScreenshot = false
+    @Published private(set) var screenshotAllowed = false
+    private var basePermissions: SessionPermission = []
+
     @Published private(set) var hasChat = false
     @Published private(set) var localChatConsent = false
     @Published private(set) var peerChatConsent = false
@@ -70,7 +74,20 @@ final class MacHostSessionTools: ObservableObject {
         try sendSnapshot()
     }
 
-    func setPermissions(_ permissions: SessionPermission) {
+    func setScreenshotAllowed(_ allowed: Bool) {
+        guard mayAllowScreenshot else { return }
+        screenshotAllowed = allowed
+        setPermissions(basePermissions)
+    }
+
+    func setPermissions(_ permissions: SessionPermission, screenshotEligible: Bool? = nil) {
+        if let screenshotEligible {
+            mayAllowScreenshot = screenshotEligible
+            if !screenshotEligible { screenshotAllowed = false }
+        }
+        basePermissions = permissions
+        var permissions = permissions
+        if screenshotAllowed && permissions.contains(.view) { permissions.insert(.screenshot) }
         let previous = gate.snapshot.revision
         let removed = gate.replace(permissions)
         guard gate.snapshot.revision != previous else { return }
@@ -203,6 +220,8 @@ final class MacHostSessionTools: ObservableObject {
 
     private func end() {
         gate.end()
+        mayAllowScreenshot = false
+        screenshotAllowed = false
         send = nil
         stopRecording()
         recording = nil

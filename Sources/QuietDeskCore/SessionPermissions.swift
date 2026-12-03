@@ -19,6 +19,7 @@ public struct SessionPermission: OptionSet, Sendable {
     public static let touch = Self(rawValue: 1 << 12)
     public static let talkToHost = Self(rawValue: 1 << 13)
     public static let talkToViewer = Self(rawValue: 1 << 14)
+    public static let screenshot = Self(rawValue: 1 << 15)
 }
 
 /// Values come from authenticated admission and are kept off the wire.

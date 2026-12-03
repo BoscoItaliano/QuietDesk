@@ -273,7 +273,7 @@ private struct RemoteControlCommands: Commands {
             Button(QuietDeskText.text("打开文件传输…")) { models.openFileTransfer(for: activeViewer) }
                 .disabled(activeViewer.activeAccountFileTransferTarget == nil && activeViewer.selectedFileTransferRecord == nil && activeViewer.activeFileTransferDraft == nil)
 
-            Button("截取远端画面到剪贴板") { activeViewer.copyRemoteFrame() }
+            Button("保存远端截图…") { activeViewer.saveRemoteScreenshot() }
                 .keyboardShortcut("s", modifiers: [.control, .command])
                 .disabled(!activeViewer.connected)
 
@@ -843,9 +843,9 @@ struct DeskView: View {
                 Divider()
 
                 Button {
-                    sessionAction { model.copyRemoteFrame() }
+                    sessionAction { model.saveRemoteScreenshot() }
                 } label: {
-                    Label(QuietDeskText.text("截取当前远端画面（⌃⌘S）"), systemImage: SessionToolAction.captureFrame.symbol())
+                    Label(QuietDeskText.text("保存远端截图…（⌃⌘S）"), systemImage: SessionToolAction.captureFrame.symbol())
                 }
                 .disabled(!model.connected)
 
