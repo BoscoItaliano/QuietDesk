@@ -868,7 +868,8 @@ private struct SessionQualitySection: View {
     var body: some View {
         SessionQualityView(settings: Binding(get: { model.viewerSettings }, set: { model.chooseViewerSettings($0) }),
             presentation: SessionQualityPresentation(connected: model.connected, supportsLiveSettings: model.supportsLiveSettings,
-                applied: model.activeVideoState, tuning: model.videoTuning, status: model.videoSettingsStatus),
+                applied: model.activeVideoState, tuning: model.videoTuning, status: model.videoSettingsStatus,
+                mayView: model.viewerMayViewVideo),
             longestEdges: model.viewerLongestEdges, frameRates: model.viewerFrameRates, bitRates: model.viewerBitRates,
             supportsMediaTransport: model.supportsMediaTransport, supportsExtendedVideoSettings: model.supportsExtendedVideoSettings,
             supportsAdaptiveVideo: model.supportsAdaptiveVideo,
@@ -876,6 +877,8 @@ private struct SessionQualitySection: View {
             trueColor: Binding(get: { model.viewerTrueColor }, set: { model.setViewerTrueColor($0) }),
             appliedCodec: model.activeVideoCodec,
             appliedChroma: model.activeVideoChroma,
+            receipt: model.sessionQualityReceipt,
+            presetSettings: { model.viewerSettings(for: $0) },
             onSelectPreset: { model.chooseViewerPreset($0) },
             sharpnessFirst: model.supportsMediaTransport ? $model.videoPrefersSharpness : nil,
             localNetworkQuality: model.localNetworkQuality,

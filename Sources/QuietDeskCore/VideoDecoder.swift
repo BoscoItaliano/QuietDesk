@@ -231,6 +231,7 @@ public final class LatestFrameMailbox {
     private var scheduled = false
     private var latestSequence: UInt32?
     private var frameSequence: UInt32?
+    private var frameCodec: VideoCodec?
     private let diagnostics: PerformanceDiagnostics?
     private var decodedAt: PerformanceDiagnostics.Token?
     private var timingStopped = false
@@ -239,7 +240,7 @@ public final class LatestFrameMailbox {
     public func offer(_ frame: CVPixelBuffer, sequence: UInt32? = nil) -> Bool {
         offer(frame, sampleBuffer: nil, sequence: sequence)
     }
-    public func offer(_ frame: CVPixelBuffer, sampleBuffer: CMSampleBuffer?, sequence: UInt32? = nil) -> Bool {
+    public func offer(_ frame: CVPixelBuffer, sampleBuffer: CMSampleBuffer?, sequence: UInt32? = nil, codec: VideoCodec? = nil) -> Bool {
         lock.withLock {
             if let sequence {
                 if let latestSequence {
@@ -253,6 +254,7 @@ public final class LatestFrameMailbox {
             self.frame = frame
             self.sampleBuffer = sampleBuffer
             frameSequence = sequence
+            frameCodec = codec
             decodedAt = timingStopped ? nil : diagnostics?.start()
             if scheduled { return false }
             scheduled = true
@@ -266,11 +268,11 @@ public final class LatestFrameMailbox {
         guard let taken = takeSampleWithTiming() else { return nil }
         return (taken.frame, taken.decodedAt, taken.sequence)
     }
-    public func takeSampleWithTiming() -> (frame: CVPixelBuffer, sampleBuffer: CMSampleBuffer?, decodedAt: PerformanceDiagnostics.Token?, sequence: UInt32?)? {
+    public func takeSampleWithTiming() -> (frame: CVPixelBuffer, sampleBuffer: CMSampleBuffer?, decodedAt: PerformanceDiagnostics.Token?, sequence: UInt32?, codec: VideoCodec?)? {
         lock.withLock {
             defer { scheduled = false; decodedAt = nil }
             guard let frame else { return nil }
-            return (frame, sampleBuffer, decodedAt, frameSequence)
+            return (frame, sampleBuffer, decodedAt, frameSequence, frameCodec)
         }
     }
     public func stopDiagnostics() {

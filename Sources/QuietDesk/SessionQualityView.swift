@@ -6,6 +6,13 @@ enum SessionQualityPreset: String, CaseIterable, Equatable {
     case clearOffice
     case highRefresh
     case original
+    case designGradient
+
+    static let sharingPresets: [Self] = [.dataSaver, .clearOffice, .highRefresh, .original]
+
+    var isScenario: Bool {
+        self == .clearOffice || self == .highRefresh || self == .designGradient
+    }
 
     var title: String {
         switch self {
@@ -13,6 +20,7 @@ enum SessionQualityPreset: String, CaseIterable, Equatable {
         case .clearOffice: return "清晰办公"
         case .highRefresh: return "高刷流畅"
         case .original: return "原画"
+        case .designGradient: return "设计渐变"
         }
     }
 
@@ -21,7 +29,7 @@ enum SessionQualityPreset: String, CaseIterable, Equatable {
     var prefersTrueColor: Bool {
         switch self {
         case .clearOffice, .original: return true
-        case .dataSaver, .highRefresh: return false
+        case .dataSaver, .highRefresh, .designGradient: return false
         }
     }
 
@@ -42,6 +50,10 @@ enum SessionQualityPreset: String, CaseIterable, Equatable {
             edge = longestEdges.contains(1920) ? 1920 : (longestEdges.filter { $0 > 0 && $0 <= 1920 }.max() ?? 1920)
             fps = frameRates.filter { $0 <= 120 }.max() ?? (frameRates.max() ?? 60)
             mbps = bitRates.filter { $0 <= 30 }.max() ?? (bitRates.max() ?? 12)
+        case .designGradient:
+            edge = longestEdges.last(where: { $0 <= 3840 }) ?? longestEdges.first ?? 1280
+            fps = frameRates.last(where: { $0 <= 60 }) ?? frameRates.first ?? 30
+            mbps = bitRates.last(where: { $0 <= 60 }) ?? bitRates.first ?? 3
         case .original:
             edge = longestEdges.contains(StreamSettings.nativeLongestEdge)
                 ? StreamSettings.nativeLongestEdge
@@ -56,14 +68,115 @@ enum SessionQualityPreset: String, CaseIterable, Equatable {
                          longestEdges: [Int],
                          frameRates: [Int],
                          bitRates: [Int]) -> SessionQualityPreset? {
-        allCases.first {
+        sharingPresets.first {
             $0.resolvedSettings(longestEdges: longestEdges, frameRates: frameRates, bitRates: bitRates) == settings
         }
     }
 }
 
+struct SessionPresetPlan: Equatable {
+    let settings: StreamSettings
+    let codec: VideoCodec
+    let chroma: VideoChromaSubsampling
+    let acceptsMain10PQ: Bool
+}
+
+struct SessionPresetCapabilities {
+    let longestEdges: [Int]
+    let frameRates: [Int]
+    let bitRates: [Int]
+    var hostLimit: StreamSettings? = nil
+    var hevc = false
+    var hevc444 = false
+    var main10PQ = false
+
+    func plan(for preset: SessionQualityPreset, ceiling: StreamSettings? = nil) -> SessionPresetPlan {
+        let edges = longestEdges.filter { $0 <= min(hostLimit?.longestEdge ?? Int.max, ceiling?.longestEdge ?? Int.max) }
+        let rates = frameRates.filter { $0 <= min(hostLimit?.framesPerSecond ?? Int.max, ceiling?.framesPerSecond ?? Int.max) }
+        let bits = bitRates.filter { $0 <= min(hostLimit?.megabits ?? Int.max, ceiling?.megabits ?? Int.max) }
+        let ideal = preset.resolvedSettings(longestEdges: StreamSettings.longestEdges,
+                                            frameRates: StreamSettings.frameRates, bitRates: StreamSettings.bitRates)
+        let motionEdge = (rates.last ?? 30) > 60 ? 2560 : ideal.longestEdge
+        let edge = preset == .highRefresh ? motionEdge : ideal.longestEdge
+        let settings = StreamSettings(longestEdge: edges.last { $0 <= edge } ?? 1280,
+                                      framesPerSecond: rates.last { $0 <= ideal.framesPerSecond } ?? 10,
+                                      megabits: bits.last { $0 <= ideal.megabits } ?? 1)
+        let acceptsPQ = preset == .designGradient && hevc && main10PQ
+        let chroma: VideoChromaSubsampling = hevc && hevc444
+            && (preset.prefersTrueColor || (preset == .designGradient && !acceptsPQ)) ? .yuv444 : .yuv420
+        return SessionPresetPlan(settings: settings, codec: hevc ? .hevc : .h264,
+                                 chroma: chroma, acceptsMain10PQ: acceptsPQ)
+    }
+}
+
+extension SessionDecodedColor {
+    var label: String {
+        switch self {
+        case .sdr: return "SDR"
+        case .pq: return "P3 · 10 位 PQ"
+        case .toneMappedPQ: return "P3 · 10 位 PQ → SDR"
+        }
+    }
+}
+
+struct SessionQualityReceipt {
+    let state: VideoStreamState
+    let codec: VideoCodec?
+    let chroma: VideoChromaSubsampling
+    let color: SessionDecodedColor?
+    let audioActive: Bool
+    let audioAvailable: Bool
+    let preset: SessionQualityPreset?
+    let selected: StreamSettings
+    let selectedPlan: SessionPresetPlan?
+    let displayRefreshLimit: Int?
+    let adjustment: String
+
+    var video: String {
+        let sampling = chroma == .yuv444 ? "4:4:4" : "4:2:0"
+        let format = codec.map { "\($0.displayName) \(sampling)" } ?? "等待解码格式"
+        return "\(state.width)×\(state.height) · \(format)" + (color.map { " · " + $0.label } ?? "")
+    }
+
+    var rate: String {
+        let stream = "编码上限 \(state.settings.framesPerSecond) fps · 目标 \(state.settings.megabits) Mbps"
+        return stream + (displayRefreshLimit.map { " · 本机屏幕上限 \($0) Hz" } ?? "")
+    }
+
+    var audio: String {
+        if audioActive { return "音轨 · Opus 48 kHz 立体声" }
+        return audioAvailable ? "音轨 · 未启用" : "音轨 · 此会话不支持"
+    }
+
+    var reductions: [String] {
+        guard let preset else { return adjustment.isEmpty ? [] : [adjustment] }
+        var reasons: [String] = []
+        if preset == .highRefresh && state.settings.framesPerSecond < 120 {
+            reasons.append("高刷目标 120 fps，当前上限 \(state.settings.framesPerSecond) fps")
+        }
+        if let codec, selectedPlan?.codec == .hevc, codec != .hevc {
+            reasons.append("编码回退至 \(codec.displayName)")
+        }
+        if preset == .clearOffice, codec != nil, chroma != .yuv444 {
+            reasons.append("当前使用 4:2:0 色度")
+        }
+        if preset == .designGradient, state.settings.longestEdge < 3840 || state.settings.framesPerSecond < 60 {
+            reasons.append("当前编码上限低于 4K / 60 fps 目标")
+        }
+        if preset == .designGradient, let color, color != .pq {
+            reasons.append(color == .toneMappedPQ ? "当前屏幕使用 SDR 色调映射" : "当前收到 SDR")
+        }
+        if state.settings.longestEdge < selected.longestEdge || state.settings.megabits < selected.megabits
+            || (preset != .highRefresh && state.settings.framesPerSecond < selected.framesPerSecond) {
+            reasons.append("当前参数低于所选上限")
+        }
+        if !adjustment.isEmpty { reasons.append(adjustment) }
+        return reasons
+    }
+}
+
 struct SessionQualityPresentation {
-    enum Availability { case disconnected, unsupported, ready }
+    enum Availability { case disconnected, unavailable, unsupported, ready }
     enum Update: Equatable {
         case idle
         case preparing(StreamSettings)
@@ -75,16 +188,16 @@ struct SessionQualityPresentation {
     let update: Update
     let message: String?
 
-    init(connected: Bool, supportsLiveSettings: Bool, applied: VideoStreamState?, tuning: VideoTuningSession?, status: String) {
-        availability = !connected ? .disconnected : supportsLiveSettings ? .ready : .unsupported
-        self.applied = connected ? applied : nil
+    init(connected: Bool, supportsLiveSettings: Bool, applied: VideoStreamState?, tuning: VideoTuningSession?, status: String, mayView: Bool = true) {
+        availability = !connected ? .disconnected : !mayView ? .unavailable : supportsLiveSettings ? .ready : .unsupported
+        self.applied = connected && mayView ? applied : nil
         guard availability == .ready else { update = .idle; message = nil; return }
         if let tuning, let pending = tuning.pending {
             update = .awaiting(pending.settings, latest: tuning.desired == pending.settings ? nil : tuning.desired)
         } else if let tuning,
                   tuning.desired != tuning.applied.settings
                   || tuning.desiredCodec != tuning.appliedCodec
-                  || tuning.desiredChroma != tuning.appliedChroma {
+                  || tuning.desiredChroma != tuning.appliedChroma || tuning.colorPreferenceChanged {
             update = .preparing(tuning.desired)
         } else { update = .idle }
         message = status.isEmpty || status.hasPrefix("当前生效：") || status.hasPrefix("已生效：") || status.hasPrefix("正在应用：") ? nil : status
@@ -104,6 +217,8 @@ struct SessionQualityView: View {
     var trueColor: Binding<Bool>? = nil
     var appliedCodec: VideoCodec = .h264
     var appliedChroma: VideoChromaSubsampling = .yuv420
+    var receipt: SessionQualityReceipt? = nil
+    var presetSettings: ((SessionQualityPreset) -> StreamSettings)? = nil
     var onSelectPreset: ((SessionQualityPreset) -> Void)? = nil
     var sharpnessFirst: Binding<Bool>? = nil
     let localNetworkQuality: Bool
@@ -114,7 +229,7 @@ struct SessionQualityView: View {
 
     private var activePresetTitle: String? {
         guard let state = presentation.applied else { return nil }
-        return SessionQualityPreset.allCases.first { preset in
+        return SessionQualityPreset.sharingPresets.first { preset in
             preset.resolvedSettings(longestEdges: longestEdges, frameRates: frameRates, bitRates: bitRates) == state.settings
                 && (!supportsTrueColor || preset.prefersTrueColor == (appliedChroma == .yuv444))
         }?.title
@@ -170,11 +285,27 @@ struct SessionQualityView: View {
                 }
             }
 
+            if let receipt {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(receipt.video)
+                    Text(receipt.rate)
+                    Text(receipt.audio)
+                    ForEach(receipt.reductions, id: \.self) { reduction in
+                        Text(reduction).foregroundStyle(DeskPalette.amber)
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(DeskPalette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
             VStack(spacing: 2) {
                 ForEach(SessionQualityPreset.allCases, id: \.self) { preset in
-                    let resolved = preset.resolvedSettings(longestEdges: longestEdges, frameRates: frameRates, bitRates: bitRates)
-                    let isSelected = settings == resolved
-                        && (!supportsTrueColor || (trueColor?.wrappedValue ?? false) == preset.prefersTrueColor)
+                    let resolved = presetSettings?(preset)
+                        ?? preset.resolvedSettings(longestEdges: longestEdges, frameRates: frameRates, bitRates: bitRates)
+                    let isSelected = receipt?.preset.map { $0 == preset }
+                        ?? (preset != .designGradient && settings == resolved
+                            && (!supportsTrueColor || (trueColor?.wrappedValue ?? false) == preset.prefersTrueColor))
                     Button {
                         if let onSelectPreset {
                             onSelectPreset(preset)
@@ -250,6 +381,10 @@ struct SessionQualityView: View {
                 Text("连接建立后可即时调整画质，无需重启共享。")
                     .font(.caption)
                     .foregroundStyle(DeskPalette.secondary)
+            case .unavailable:
+                Text("观看权限已撤销")
+                    .font(.caption)
+                    .foregroundStyle(DeskPalette.amber)
             case .unsupported:
                 Label("共享端版本较旧，不支持会话中动态调画质；保留当前状态。", systemImage: "exclamationmark.circle")
                     .font(.caption)

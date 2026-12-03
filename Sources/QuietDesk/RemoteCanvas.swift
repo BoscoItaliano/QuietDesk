@@ -268,7 +268,7 @@ final class MediaCanvasReceiver: @unchecked Sendable {
                     stream.lastDecoded = frame.header.frameID
                     // The media envelope has a 64-bit frame ID. Its watermark above owns
                     // ordering; the legacy packet's independent 32-bit sequence is not reused.
-                    let offered = stream.mailbox.offer(image, sampleBuffer: preparedSample)
+                    let offered = stream.mailbox.offer(image, sampleBuffer: preparedSample, codec: frame.packet.codec)
                     shouldDisplay = active === stream && offered
                 }
             } else if case .failure(let error) = result {
@@ -747,6 +747,7 @@ final class RemoteCanvas: NSView {
     var onFailure: ((String) -> Void)?
     var onFullScreen: ((Bool) -> Void)?
     var onToggleFullScreen: (() -> Void)?
+    var onDecodedFormat: ((SessionDecodedColor, VideoCodec) -> Void)?
     var onCaptureFrame: (() -> Void)?
     var canAcceptFileDrop: (([URL]) -> Bool)?
     var onDropFiles: (([URL]) -> Bool)?
@@ -1254,7 +1255,7 @@ final class RemoteCanvas: NSView {
                 switch result {
                 case .success(let image):
                     let prepared = sampleLock.withLock { sampleCache.sampleBuffer(for: image) }
-                    if inbox.offer(image, sampleBuffer: prepared, sequence: packet.sequence) {
+                    if inbox.offer(image, sampleBuffer: prepared, sequence: packet.sequence, codec: packet.codec) {
                         DispatchQueue.main.async {
                             guard let self, self.mailbox === inbox else { return }
                             self.requestFramePresentation()
@@ -1399,6 +1400,7 @@ final class RemoteCanvas: NSView {
         videoLayer.enqueue(sample)
         screenshotCandidates.append((image, SessionClock.uptime))
         if screenshotCandidates.count > 4 { screenshotCandidates.removeFirst() }
+        if let codec = received.codec { onDecodedFormat?(hdr ? (useHDR ? .pq : .toneMappedPQ) : .sdr, codec) }
         displayedFrame = image
         if (requiresDisplayWindowBinding || annotationDeclaration != nil || collaboration?.surfaceAvailable == true), displayStream != nil {
             if let last = annotationDisplayCandidates.last,

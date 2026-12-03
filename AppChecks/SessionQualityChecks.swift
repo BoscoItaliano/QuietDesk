@@ -168,6 +168,92 @@ private struct SessionQualityChecks {
             try check(!SessionQualityPreset.dataSaver.prefersTrueColor && !SessionQualityPreset.highRefresh.prefersTrueColor,
                       "Data-saver and High-refresh presets should keep 4:2:0")
         }
+        run("Scenario plans choose probed formats and obey lower host and saved ceilings") {
+            var caps = SessionPresetCapabilities(longestEdges: StreamSettings.longestEdges,
+                frameRates: StreamSettings.frameRates, bitRates: StreamSettings.bitRates,
+                hevc: true, hevc444: true, main10PQ: true)
+            let office = caps.plan(for: .clearOffice)
+            let motion = caps.plan(for: .highRefresh)
+            let design = caps.plan(for: .designGradient)
+            try check(office.chroma == .yuv444 && !office.acceptsMain10PQ, "Office lost fine chroma")
+            try check(motion.settings == .init(longestEdge: 2560, framesPerSecond: 120, megabits: 30)
+                && motion.chroma == .yuv420 && !motion.acceptsMain10PQ, "Motion exceeded its format or timing budget")
+            try check(design.settings.longestEdge == 3840 && design.acceptsMain10PQ && design.chroma == .yuv420,
+                      "The gradient profile did not request the negotiated PQ path")
+            caps.hostLimit = .init(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
+            caps.hevc = false
+            let fallback = caps.plan(for: .designGradient)
+            try check(fallback.settings == caps.hostLimit && fallback.codec == .h264 && fallback.chroma == .yuv420
+                && !fallback.acceptsMain10PQ, "A low-end peer inherited advanced format flags")
+            caps.hostLimit = nil
+            let saved = StreamSettings(longestEdge: 1280, framesPerSecond: 30, megabits: 3)
+            try check(caps.plan(for: .designGradient, ceiling: saved).settings == saved,
+                      "A reconnect exceeded the saved ceiling")
+            try check(caps.plan(for: .highRefresh).settings == motion.settings,
+                      "The independent high refresh choice inherited another window's ceiling")
+        }
+        run("Voluntary downgrade and hostile upward acknowledgements preserve the preset ceiling") {
+            let target = StreamSettings(longestEdge: 2560, framesPerSecond: 120, megabits: 30)
+            var tuning = try VideoTuningSession(applied: initial, preferred: target)
+            tuning.chooseCodec(.hevc)
+            let request = tuning.nextRequest()!
+            try rejects("A successful acknowledgement exceeded the target") {
+                let inflated = VideoStreamState(settings: .init(longestEdge: 2560, framesPerSecond: 144, megabits: 30),
+                                                width: 2560, height: 1440)
+                _ = try tuning.completeRequest(.init(id: request.id, state: inflated, codec: .hevc), enforceRequestedCeiling: true)
+            }
+            let lower = VideoStreamState(settings: .init(longestEdge: 1920, framesPerSecond: 60, megabits: 12),
+                                         width: 1920, height: 1080)
+            _ = try tuning.completeRequest(.init(id: request.id, state: lower, codec: .h264), enforceRequestedCeiling: true)
+            try check(tuning.applied == lower && tuning.appliedCodec == .h264 && tuning.nextRequest() == nil,
+                      "The lower reply was lost or the unavailable format was requested again")
+        }
+        run("Receipt distinguishes tone mapping, missing format, stereo and revoked view") {
+            var tuning = try VideoTuningSession(applied: initial)
+            tuning.chooseCodec(.hevc)
+            tuning.acceptMain10PQ(true)
+            let request = tuning.nextRequest()!
+            let other = try VideoTuningSession(applied: initial)
+            try check(other.pending == nil && !other.acceptsMain10PQ, "A second session inherited the format request")
+            let hidden = SessionQualityPresentation(connected: true, supportsLiveSettings: true, applied: initial,
+                                                    tuning: tuning, status: "synthetic", mayView: false)
+            try check(hidden.availability == .unavailable && hidden.applied == nil && hidden.update == .idle,
+                      "Revoked view exposed a stale receipt or request")
+            _ = try tuning.receive(.init(id: request.id, state: initial, codec: .hevc))
+            tuning.acceptMain10PQ(false)
+            try check(presentation(tuning).update == .preparing(initial.settings),
+                      "A color-only reduction was reported as already applied")
+            let receipt = SessionQualityReceipt(state: initial, codec: .hevc, chroma: .yuv420,
+                color: .toneMappedPQ, audioActive: true, audioAvailable: true, preset: .designGradient,
+                selected: high, selectedPlan: nil, displayRefreshLimit: 60, adjustment: "")
+            try check(receipt.video.contains("PQ → SDR") && receipt.audio.contains("立体声")
+                && receipt.rate.contains("编码上限") && receipt.rate.contains("60 Hz")
+                && receipt.reductions.contains("当前屏幕使用 SDR 色调映射"),
+                "The receipt misstated observed transport or presented color")
+            let startup = SessionQualityReceipt(state: initial, codec: nil, chroma: .yuv420,
+                color: nil, audioActive: false, audioAvailable: true, preset: nil,
+                selected: high, selectedPlan: nil, displayRefreshLimit: nil, adjustment: "")
+            try check(startup.video.contains("等待解码格式") && startup.audio.contains("未启用"),
+                      "Startup claimed an observed format or audio track")
+        }
+        run("Existing host hello and connection records survive optional preset fields") {
+            let legacy = Hello(name: "fixture", width: 1920, height: 1080, settings: initial.settings, canControl: false)
+            let modern = Hello(name: "fixture", width: 1920, height: 1080, settings: initial.settings, canControl: false,
+                               maximumVideoSettings: low)
+            let encoder = JSONEncoder()
+            let decoder = JSONDecoder()
+            let legacyDecoded = try decoder.decode(Hello.self, from: encoder.encode(legacy))
+            let modernDecoded = try decoder.decode(Hello.self, from: encoder.encode(modern))
+            try modernDecoded.validate()
+            try check(legacyDecoded.maximumVideoSettings == nil && modernDecoded.maximumVideoSettings == low,
+                      "The Windows capability limit was lost or fabricated for older hosts")
+            var record = ConnectionRecord(address: "192.0.2.1", port: 55055, name: "fixture", videoSettings: high)
+            let older = try decoder.decode(ConnectionRecord.self, from: encoder.encode(record))
+            record.videoPresetID = SessionQualityPreset.designGradient.rawValue
+            let restored = try decoder.decode(ConnectionRecord.self, from: encoder.encode(record))
+            try check(older.videoPresetID == nil && restored.videoPresetID == record.videoPresetID && restored.videoSettings == high,
+                      "A legacy record or saved preset ceiling failed its round trip")
+        }
         run("Chroma-only 4:4:4 updates wait for host acknowledgement before showing idle") {
             var tuning = try VideoTuningSession(applied: initial)
             tuning.chooseCodec(.hevc)
@@ -188,6 +274,7 @@ private struct SessionQualityChecks {
         }
 
         runLiveSettingsChecks()
+        runRemoteAudioChecks()
         print("\(successes) passed, \(failures) failed")
         if failures != 0 { exit(1) }
     }
