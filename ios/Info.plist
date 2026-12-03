@@ -63,6 +63,8 @@
 	<array>
 		<string>_quietdesk._tcp</string>
 	</array>
+	<key>QuietDeskBroadcastGroup</key>
+	<string>$(QUIETDESK_BROADCAST_GROUP)</string>
 	<key>QuietDeskAccountServer</key>
 	<string>$(QUIETDESK_ACCOUNT_SERVER)</string>
 	<key>QuietDeskUpdateFeedURL</key>
