@@ -419,14 +419,14 @@ pub enum DesktopWait {
 impl DesktopWait {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Locked => "等待现场用户解锁 Windows 后重新连接",
+            Self::Locked => "等待现场用户解锁被控端后重新连接",
             Self::Protected => "等待现场用户完成系统批准或返回普通 Windows 桌面后重新连接",
-            Self::SignedOut => "Windows 用户正在注销，等待登录后重新授权",
-            Self::SessionChanged => "Windows 交互用户会话已切换，请返回原会话后重新连接",
+            Self::SignedOut => "被控端用户正在注销，等待登录后重新授权",
+            Self::SessionChanged => "被控端已切换登录会话，请返回原会话后重新连接",
             Self::SystemEnding => "Windows 正在结束系统会话，等待系统恢复后重新连接",
             Self::Suspended => "Windows 正在休眠，等待唤醒后重新连接",
             Self::Resumed => "Windows 已从休眠恢复，请重新连接并验证授权",
-            Self::Unavailable => "无法验证 Windows 交互桌面，等待现场用户检查后重新连接",
+            Self::Unavailable => "无法确认被控端桌面状态，等待现场用户检查后重新连接",
         }
     }
 }
