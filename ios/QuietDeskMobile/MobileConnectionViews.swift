@@ -142,6 +142,8 @@ struct MobileRootView: View {
             Text("QuietDesk")
                 .font(.title3.weight(.bold))
                 .tracking(-0.45)
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
                 .foregroundStyle(MobilePalette.ink)
             Spacer()
             switch tab {
