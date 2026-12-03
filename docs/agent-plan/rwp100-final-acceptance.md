@@ -21,11 +21,11 @@ Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Waylan
 | [72 限定窗口](cards/RWP-72.md) · `cd99b229`、`fff2578d` | Mac 14.2+ 或 Windows 便携求助端现场从单窗口入口选择目标，技术员只看。Mac 走系统选择器，Windows 用 WGC 绑定选窗。 | Mac 合成像素和权限复验、Windows 双架构编译见 `rwp-72/evidence/`。真实遮挡、弹窗、跨屏和窗口关闭待验；限定输入及已批准应用快捷启动未开放。 |
 | [73 屏幕墙](cards/RWP-73.md) · `a2a675a9`、`7a2e9446` | Mac 连接页「屏幕墙」→ 多台兼容 Mac，逐台同意，缩略流只看。进入单机控制须独立授权。 | 4、16 格隔离回环及凭据作用域见 `rwp-73/evidence/`。实体设备负载与多站线路待验；Windows 屏幕墙入口未实现。 |
 | [74 现场摄像](cards/RWP-74.md) · `b0679b02`、`920ee5e2` | iOS/Android 求助端选后置镜头 → Mac 技术员。冻结和恢复绑定当前画面，Mac 可加二维标记。iOS 可单独开启对讲。 | Android API 35 虚拟后摄通过本地账号与中继向 Mac 解码，覆盖拒绝、冻结、停止和后台退出。[Android 实测](../../outputs/agent-roadmap/rwp-74/android/validation.txt)。实体镜头、空间锚点及 Android 对讲待验或待实现。 |
-| [75 音视频设备映射](cards/RWP-75.md) · `91a13ee8`、`1adc6d0b` | 无产品会话入口。Windows 本地实验工具分别生成麦克风和摄像头数据，预期被控端应用选取系统端点。 | 合成工具双架构交叉构建见 `rwp-75/evidence/cross-build.log`。主控采集、会话映射和设备租约未接入。Windows 实机端点、签名发行与会议软件实测待验；Mac 被控端无对应实现。 |
+| [75 设备映射](cards/RWP-75.md) · `611ff6dc`、`91a13ee8`、`1adc6d0b` | Linux 主控指定 PipeWire 音源，被控端逐次同意后，应用可选择会话虚拟麦克风。Windows 有两个本地端点实验工具。 | Ubuntu ARM64、X11 隔离会话中，普通录音程序收到 1 kHz 合成音，静音期间录得数字静默，撤回后节点消失。实体麦克风和商业会议应用待验，虚拟摄像头尚无产品会话入口。[Linux 运行记录](../../outputs/agent-roadmap/rwp-75/linux/final-acceptance.log) |
 | [76 系统打印](cards/RWP-76.md) · `4b708384`、`273c8de8` | 被控 Mac 在入站会话选择「开启此会话的打印队列」，从办公应用提交 PDF 并确认发送。主控 Mac 或 Windows 独立接收并在系统面板选择打印机。 | 隔离队列和合成 PDF 见 `rwp-76/evidence/`。真实办公软件、实体纸张方向/双面/脱机待验；Windows 收件的协议复验和正常入口见[验收步骤](rwp76-windows-print-receive.md)，Windows 原生 spool 实机及被控端输入队列待验。 |
 | [77 外设桥接](cards/RWP-77.md) · `c633da7f` | Mac ↔ Mac，主控会话工具与被控入站会话面板打开「串口转发」，双方选择并批准设备。 | 伪终端、TLS 与释放复验见 `rwp-77/evidence/`。实体串口及目标应用待验。通用 USB、智能卡、扫描仪和 Windows 系统设备映射无产品入口。[串口协议](../../protocol/SessionSerialBridge.md) |
 | [78 键位和输入法](cards/RWP-78.md) · `e0598aca`、`fed06798` | iOS/Android 主控 → 支持输入的被控端。「操作 → 游戏触屏键位」单次启用，输入法仅转已确认文字；Windows 主控的现有相对鼠标使用 Raw Input。 | Android AVD 与合成互通、iOS 构建见 `rwp-78/evidence/`。物理手机输入法、实体高回报率鼠标待验；六轴虚拟设备未实现且需可发行的签名组件及 CAD 实机。 |
-| [79 文件中心](cards/RWP-79.md) · `413707f2`、`a4aaf61f`、`1fe74206`、`c6f7f56f` | Mac 应用菜单或菜单栏「文件中心」，可使用受限目录、校验续传和逐目标获准的分发。 | 十目标合成回环见 `rwp-79/evidence/parent.log`。分发大文件的跨公网实测待验，跨启动历史待实现。后续 `68d38943` 接入 Windows 账号设备页的文件中心；Wine 正常入口与双向传输回环见[Windows 证据](../../outputs/agent-roadmap/rwp-79/evidence/file-center-final-ui-wine.log)。 |
+| [79 文件中心](cards/RWP-79.md) · `c6f7f56f`、`68d38943`、`8429b012`、`f332a021` | Mac 文件中心及 Windows 账号设备页可收发、保存目录映射，在重启应用后核对账号、设备及源文件并恢复任务。批量分发逐台重新请求授权。 | Mac 进程被强制终止后，恢复传输的 SHA-256 一致。十个接收端可单独重试失败项。Wine 验证了 Windows 历史、映射和取消。实体 Windows 与跨公网大文件待验。[Mac 恢复](../../outputs/agent-roadmap/rwp-79/recovery/apple-transfer.log) · [Windows 恢复](../../outputs/agent-roadmap/rwp-79/recovery/file-recovery-win-wine.log) |
 | [80 外部协议](cards/RWP-80.md) · `3447afe5` | Mac/Windows「新建连接 → 外部协议」→ 已部署的 RDP、VNC、SSH 服务；身份核验由所选系统或已注册客户端完成。 | Mac 初始协议字节回环与 Windows 构建见 `rwp-80/evidence/`。完整真实认证、每种 Windows VNC 处理器待验。内嵌观看、RemoteApp 单窗和所需服务器许可待完成。[启动与回退](rwp80-system-client-handoff.md) |
 | [81 企业身份](cards/RWP-81.md) · `f540c70d`、`61a773ee`、`90aa8231` | 账号服务对接组织 IdP，通过 SAML 或 LDAPS 登录，SCIM 管理用户与组；依现有客户端授权流程进入设备。 | 迁移 030、隔离身份提供方与存储见 `rwp-81/evidence/`。生产供应商配置、轮换与四端真实停用后撤权待验。 |
 | [82 条件访问](cards/RWP-82.md) · `5bf3876f`、`14360cb3` | 网页「我的组织 → 委派与审批」，技术员经受限来源、时段和设备组获准，再从团队设备访问受管 Mac。 | 迁移 031，隔离租户/设备强制准入见 `rwp-82/evidence/`，本次另复跑服务端。Windows/Android 被控端强制模式未开放，Mac 离线及现场转换待验。 |
@@ -44,7 +44,7 @@ Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Waylan
 | [95 手机被协助](cards/RWP-95.md) · `ba680c8c` | 技术员 → Android 原生「临时协助 → 分享此 Android 屏幕」，当次 MediaProjection 同意，控制还需已绑定系统无障碍和现场选择。桌面 → iOS/iPadOS 从「临时协助 → 请求帮助」进入 ReplayKit 当次只看或现场摄像。 | Android API 37 的隔离 AVD 在补录提交 `34bc89e5` 上实测了已授权服务送达点击和文字，现场关闭控制后输入停止、视频继续。通知栏结束共享已复验。无 PIN 模拟器另一次锁屏采样显示 Keyguard 已出现且投影为空，夹具随后因连接关闭退出；锁屏后的逐项按键状态仍待验证。[单独撤权](../../outputs/agent-roadmap/rwp-95/evidence/candidate-recheck-2.log) · [休眠与唤醒](../../outputs/agent-roadmap/rwp-95/evidence/lifecycle.log) · [独立锁屏采样](../../outputs/agent-roadmap/rwp-95/evidence/lockscreen.log)。真实 PIN 锁屏、iOS 签名广播与 OEM 专用能力待验。 |
 | [96 排班预约](cards/RWP-96.md) · `2234bbd3` | 网页「我的组织 → 排班与预约」管理技术员时段、席位和用量。赴约后仍走独立的现场同意流程。 | 迁移 038，隔离夏令时、并发、过期和到场授权见 `rwp-96/evidence/parent.log`，本次另复跑。外部日历联调待验，付费计量未实现。 |
 | [97 演示](cards/RWP-97.md) · `c862e5ed`、`bb19b369` | Mac「本机共享 → 开始演示」选屏，逐个批准最多四位只读桌面观众。兼容 Mac 主控可举手，主持方可移除。 | 隔离 H.264、慢端与撤销见 `rwp-97/evidence/parent.log`。现有逐人语音/反向共享依单独许可；完整会议混音、摄像及无线投屏未实现，公网规模待验。[演示入口与限制](rwp97-presentation.md) |
-| [98 强验证和数据规则](cards/RWP-98.md) · `671548a5` | 组织「委派与审批」启用再验证和数据规则；兼容主控持有效授权访问受管 Mac。规则覆盖相应 QuietDesk 文件、剪贴板、录制和打印入口。 | TOTP、策略和剪贴板见 `rwp-98/evidence/`，本次另复跑服务端。其他被控平台未开放；系统外部截图/录屏或被控系统内其他应用超出控制范围。后续 `7658fcda`、`6bcf2688` 接入通行密钥。独立 Chromium 虚拟认证器验证登记、目标绑定、撤销和 TOTP 回退，物理认证器待验。[浏览器验收](../../outputs/agent-roadmap/rwp-98/evidence/RWP98-browser-acceptance.txt) |
+| [98 强验证和数据规则](cards/RWP-98.md) · `671548a5`、`7658fcda`、`6bcf2688`、`0dd24417`、`c4bf5a15` | 受管 Mac 按组织规则限制文件、剪贴板、录制及打印。组织可开启 15–60 秒会话空闲锁定，使用 TOTP 或允许的通行密钥恢复。 | 原生回环覆盖两种证明、真实超时与同机个人会话隔离。恢复后的新流首帧进入显示层后才解除遮罩。Chromium 验证密钥登记、目标绑定和撤销。其他被控平台、物理认证器和双机现场交互待验。[原生恢复](../../outputs/agent-roadmap/rwp-98/idle-lock/combined.log) · [浏览器验收](../../outputs/agent-roadmap/rwp-98/evidence/RWP98-browser-acceptance.txt) |
 | [99 集成 API 与助手](cards/RWP-99.md) · `3b2874f7`、`906d4d4f`、`69d7508a` | 管理员「我的组织 → 产品集成」发单设备短期凭据，集成方查在线及发协助请求，保管人登录审批；原生会话另走现场授权。 | 迁移 039、租户/设备及恢复中失效复验通过。Python SDK 和离线虚构工单样例可复现人工确认。生产助手及外部工单接入、供应商标注的画质增强仍待实现或验收。[接口与示例](integration-api-v1.md) |
 
 ## 继续开发与外部验收
@@ -53,7 +53,7 @@ Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Waylan
 
 | 可继续开发的软件范围 | 现有工作卡与责任 |
 | --- | --- |
-| 单窗口输入隔离、其他端屏幕墙、空间锚点与 Android 现场对讲、媒体映射会话、Windows 被控端系统打印输入、文件传输队列的跨启动恢复及内嵌协议 | [72–80](cards/RWP-72.md)，桌面、移动及外设负责人按各卡范围实施。 |
+| 单窗口输入隔离、其他端屏幕墙、空间锚点与 Android 现场对讲、摄像头与其他平台的麦克风映射、Windows 被控端系统打印输入及内嵌协议 | [72–80](cards/RWP-72.md)，桌面、移动及外设负责人按各卡范围实施。 |
 | Windows/Android 的受管准入与数据规则、商业连接器、媒体归档、其他平台品牌入口 | [82–88](cards/RWP-82.md)、[98](cards/RWP-98.md)，服务端和对应平台、发行负责人。 |
 | 其他端线路评分、环绕声、TV/HarmonyOS 目标、跨平台工作台、会议和助手正式入口 | [89–90](cards/RWP-89.md)、[92](cards/RWP-92.md)、[94](cards/RWP-94.md)、[97](cards/RWP-97.md)、[99](cards/RWP-99.md)，各功能主责。 |
 
@@ -66,7 +66,9 @@ Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Waylan
 
 ## 迁移、代表性复验与回退
 
-检查基线的 [迁移目录](../../server/internal/store/migrations)，001–039 各出现一次且连续。后续迁移 040 增加通行密钥，再验证旧快照恢复不会启用已撤销的密钥。[039 → 040 复验](../../outputs/agent-roadmap/rwp-98/evidence/040.log)空库从头迁移通过，旧版本选点覆盖地址簿、组织、审计、唤醒、Webhook、受管接入、健康数据及 038 快照恢复后升 039。覆盖按测试样本进行，任意生产数据库、跨机恢复和故障设备均需独立验收。
+检查基线的 [迁移目录](../../server/internal/store/migrations)，001–039 各出现一次且连续。后续迁移 040 增加通行密钥，再验证旧快照恢复不会启用已撤销的密钥。[039 → 040 复验](../../outputs/agent-roadmap/rwp-98/evidence/040.log)
+
+空库从头迁移通过，旧版本选点覆盖地址簿、组织、审计、唤醒、Webhook、受管接入、健康数据及 038 快照恢复后升 039。覆盖按测试样本进行，任意生产数据库、跨机恢复和故障设备均需独立验收。
 
 本次用 macOS 26.5.2（25F84）、Apple silicon、Go 1.26.4 运行 21 项服务端与存储用例。用例通过本地 HTTP/存储入口，使用临时 SQLite、合成组织及设备。迁移之外，覆盖工单领取和转派、Webhook 幂等、预约及独立现场批准、集成请求人工决策、委派与受管 Mac 准入及 TOTP 数据规则。用例和日志可从[本地总验收证据](../../outputs/agent-roadmap/rwp-100/evidence/) 或以下命令复核。
 
