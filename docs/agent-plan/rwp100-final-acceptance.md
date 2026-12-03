@@ -1,6 +1,6 @@
 # QuietDesk 路线验收与可用范围
 
-首轮实现及原型核对基线为本地 main `c0fdb1ff`，版本 0.7.3（25）。本轮代表性用例在该提交执行。集成候选冻结于 `50eb15a2`，增量为发行路径分类及其测试。四端候选已完成同源构建和独立验包。macOS 主程序和两个助手通过 Universal 与临时签名校验，iOS 含 arm64 广播扩展，Windows 包含 x64/ARM64，Android 的两个测试 APK 均通过 16 KiB 对齐与 v3 签名校验。源码 ZIP 的 1,797 个文件逐项匹配。制品及测试的提交见[本地验收索引](../../outputs/agent-roadmap/README.md)。历史四端同源包使用 `963f7b6f`，后续集成复验的黑洞 10 项及 `63359adc` 的损伤 11 项沿用 [RWP-69 的版本与日志记录](rwp69-foundation-acceptance.md)。旧包的签名、架构和源码校验仅适用于其标记的版本。
+首轮实现及原型核对基线为本地 main `c0fdb1ff`，版本 0.7.3（25）。本轮代表性用例在该提交执行。集成候选冻结于 `50eb15a2`，增量为发行路径分类及其测试。四端候选已完成同源构建和独立验包。macOS 主程序和两个助手通过 Universal 与临时签名校验，iOS 含 arm64 广播扩展，Windows 包含 x64/ARM64，Android 的两个测试 APK 均通过 16 KiB 对齐与 v3 签名校验。源码 ZIP 的 1,797 个文件逐项匹配。同一提交的 `scripts/run-all-checks.sh` 全量回归以 0 退出。[总回归摘要](../../outputs/agent-roadmap/base-50eb15a2/evidence/full-regression.txt) · [制品及校验](../../outputs/agent-roadmap/README.md)。历史四端同源包使用 `963f7b6f`，后续集成复验的黑洞 10 项及 `63359adc` 的损伤 11 项沿用 [RWP-69 的版本与日志记录](rwp69-foundation-acceptance.md)。旧包的签名、架构和源码校验仅适用于其标记的版本。
 
 - **找操作入口**　从[使用指南](../usage.md)进入日常远控，再按下表核查新功能的平台、方向、授权与测试边界。
 - **查基础能力**　[RWP-01 至 68 逐卡矩阵及 RWP-69 验收结论](rwp69-foundation-acceptance.md)包含桌面、移动、Linux、网页、账号服务、旧端兼容和发行门槛。

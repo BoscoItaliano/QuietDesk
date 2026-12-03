@@ -152,7 +152,7 @@
 | [RWP-97　一对多演示、音视频会议与投屏](cards/RWP-97.md) | 桌面 | RWP-18、RWP-33、RWP-71 | Mac 四人只读演示、逐人审批、举手与移除已合入。H.264 回环、慢端隔离和撤销停帧通过，完整音视频会议与无线投屏待实现 |
 | [RWP-98　强验证、受管设备访问与数据外发规则](cards/RWP-98.md) | 服务端 | RWP-50、RWP-51 | 已合入 TOTP、通行密钥再验证及受管 Mac 数据规则。Chromium 虚拟认证器和 039→040 通过，物理认证器、移动本人确认与空闲锁定另列 |
 | [RWP-99　开放 API、产品 SDK 与用户授权的助手](cards/RWP-99.md) | 服务端 | RWP-51、RWP-88 | API v1、Python SDK 与离线建议示例已合入。039 迁移、租户设备绑定和人工批准通过；批准记录不签发桌面凭据 |
-| [RWP-100　扩展路线总验收与竞品复查](cards/RWP-100.md) | 质量 | RWP-69、RWP-70、RWP-71、RWP-72、RWP-73、RWP-74、RWP-75、RWP-76、RWP-77、RWP-78、RWP-79、RWP-80、RWP-81、RWP-82、RWP-83、RWP-84、RWP-85、RWP-86、RWP-87、RWP-88、RWP-89、RWP-90、RWP-91、RWP-92、RWP-93、RWP-94、RWP-95、RWP-96、RWP-97、RWP-98、RWP-99 | 开发中，核对全部工作包、竞品差距、同源候选和剩余验收条件 |
+| [RWP-100　扩展路线总验收与竞品复查](cards/RWP-100.md) | 质量 | RWP-69、RWP-70、RWP-71、RWP-72、RWP-73、RWP-74、RWP-75、RWP-76、RWP-77、RWP-78、RWP-79、RWP-80、RWP-81、RWP-82、RWP-83、RWP-84、RWP-85、RWP-86、RWP-87、RWP-88、RWP-89、RWP-90、RWP-91、RWP-92、RWP-93、RWP-94、RWP-95、RWP-96、RWP-97、RWP-98、RWP-99 | 100 张卡首轮核对与竞品回访已合入。50eb15a2 四端同源制品和全量回归通过，软件缺口、真实硬件与正式发行条件见总验收表 |
 
 ## 首批交接记录 · 2026-12-02
 
