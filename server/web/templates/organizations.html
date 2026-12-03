@@ -42,6 +42,7 @@
     {{if $org.Role.Manages}}<a href="{{organizationURL $org.ID "deployment" "" ""}}"{{if eq $d.View "deployment"}} aria-current="page"{{end}}>设备入组</a>{{end}}
     {{if $org.Role.Manages}}<a href="{{organizationURL $org.ID "updates" "" ""}}">受管更新</a>{{end}}
     <a href="/me/organizations/{{$org.ID}}/helpdesk">服务台</a>
+    <a href="/me/organizations/{{$org.ID}}/integrations">产品集成</a>
     <a href="/me/organizations/{{$org.ID}}/booking">排班与预约</a>
     <a href="/me/organizations/{{$org.ID}}/archive">事件归档</a>
     {{if $org.Role.Manages}}<a href="/me/organizations/{{$org.ID}}/activity">审计与管理令牌</a>

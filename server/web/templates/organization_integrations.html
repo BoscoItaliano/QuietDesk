@@ -1,0 +1,41 @@
+{{define "organization-integrations"}}
+{{$d := .Data}}
+<section class="panel">
+  <nav class="action-row"><a href="/me/organizations">我的组织</a></nav>
+  <h2>待人工处理的协助请求</h2>
+  <p>批准表示同意继续沟通。发起屏幕协助时，仍需在 QuietDesk 发起独立会话并取得受助人的确认。</p>
+  {{range $d.Requests}}
+  <form method="post" action="{{$d.Path}}" class="action-row">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="id" value="{{.ID}}">
+    <div><div>请求 {{.ID}}</div><div>设备 {{.Machine}}</div><div>{{if eq .Reason "connectivity"}}连接排查{{else}}协助查看{{end}} · {{if eq .State "pending"}}待确认{{else if eq .State "approved"}}已批准{{else if eq .State "rejected"}}已拒绝{{else}}已撤销{{end}}</div></div>
+    {{if eq .State "pending"}}<button name="action" value="approved">批准继续沟通</button><button class="secondary" name="action" value="rejected">拒绝</button>{{end}}
+    {{if eq .State "approved"}}<button class="secondary" name="action" value="revoked">撤销批准</button>{{end}}
+  </form>
+  {{else}}<p>当前没有协助请求。</p>{{end}}
+</section>
+{{if $d.CanIssue}}
+<section class="panel">
+  <h2>设备集成令牌</h2>
+  {{if $d.Secret}}<label>立即复制令牌，此页仅显示一次<input type="text" readonly value="{{$d.Secret}}" spellcheck="false"></label>{{end}}
+  <form method="post" action="{{$d.Path}}">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label>组织设备 ID<input name="device" required maxlength="36"></label>
+    <label>有效分钟数<input type="number" name="minutes" min="1" max="60" value="15" required></label>
+    <label><input type="checkbox" name="scope" value="devices:read">查询在线状态</label>
+    <label><input type="checkbox" name="scope" value="assist:create">提交协助请求</label>
+    <label><input type="checkbox" name="scope" value="assist:read">查询请求状态</label>
+    <label><input type="checkbox" name="scope" value="assist:revoke">撤销请求</label>
+    <button name="action" value="issue">签发令牌</button>
+  </form>
+  {{range $d.Keys}}
+  <form method="post" action="{{$d.Path}}" class="action-row">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="id" value="{{.ID}}">
+    <span>设备 {{.Machine}} · {{.Scopes}} · 到期（Unix 秒）{{.ExpiresAt}}</span>
+    <button class="secondary" name="action" value="revoke-key">撤销令牌</button>
+  </form>
+  {{end}}
+</section>
+{{end}}
+{{end}}
